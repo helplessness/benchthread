@@ -5859,6 +5859,7 @@ async def _run_external_session_turn_background(
     expected_switch_version: Optional[int] = None,
     guidance_id: str = "",
     guidance_source_run_id: str = "",
+    before_reserve: Optional[Callable[[], None]] = None,
 ) -> dict[str, Any]:
     """Run a durable background turn through the selected external backend."""
 
@@ -5990,6 +5991,7 @@ async def _run_external_session_turn_background(
         context,
         client_request_id=run_id,
         **({"guidance_source_run_id": guidance_source_run_id} if guidance_source_run_id else {}),
+        **({"before_reserve": before_reserve} if before_reserve is not None else {}),
     )
     metadata = dict(getattr(persisted_root, "metadata", {}) or {})
     metadata["harness"] = harness_handoff_store.projection(state)
@@ -6102,6 +6104,7 @@ async def _run_session_turn_background(
     harness_switch_version: Optional[int] = None,
     guidance_id: str = "",
     guidance_source_run_id: str = "",
+    before_reserve: Optional[Callable[[], None]] = None,
 ) -> dict[str, Any]:
     """Dispatch a background turn through the session's authoritative Harness."""
 
@@ -6139,6 +6142,7 @@ async def _run_session_turn_background(
         expected_switch_version=harness_switch_version,
         guidance_id=guidance_id,
         guidance_source_run_id=guidance_source_run_id,
+        before_reserve=before_reserve,
     )
 
 
@@ -6167,6 +6171,17 @@ async def _drain_session_guidance_v2(session_id: str) -> None:
     from .guidance_runtime import guidance_runtime
 
     lock = ServerState.get_session_lock(session_id)
+    worker = asyncio.current_task()
+    unreserved_restart: Optional[asyncio.Task] = None
+
+    def check_restart_admission() -> None:
+        nonlocal unreserved_restart
+        if ServerState.session_cancelled(session_id) or (worker is not None and worker.cancelling()):
+            raise asyncio.CancelledError
+        # No await between this check and reserve. After admission the usual
+        # exact-Run cancellation owns the external execution.
+        unreserved_restart = None
+
     try:
         while True:
             if ServerState.session_cancelled(session_id):
@@ -6261,6 +6276,8 @@ async def _drain_session_guidance_v2(session_id: str) -> None:
                         workdir=workdir,
                     )
                 )[0]
+                if is_restart and ServerState.session_cancelled(session_id):
+                    return
                 run_task = asyncio.create_task(
                     _run_session_turn_background(
                         session_id,
@@ -6272,9 +6289,14 @@ async def _drain_session_guidance_v2(session_id: str) -> None:
                         model_id=applying.model_id,
                         harness_switch_version=applying.harness_switch_version,
                         guidance_id=applying.id,
-                        **({"guidance_source_run_id": applying.source_run_id} if is_restart else {}),
+                        **({
+                            "guidance_source_run_id": applying.source_run_id,
+                            "before_reserve": check_restart_admission,
+                        } if is_restart else {}),
                     )
                 )
+                if is_restart:
+                    unreserved_restart = run_task
                 message_written = False
                 while not run_task.done():
                     if await _guidance_message_persisted(
@@ -6335,7 +6357,13 @@ async def _drain_session_guidance_v2(session_id: str) -> None:
                         workdir=workdir,
                     )
     finally:
-        ServerState.set_guidance_task(session_id, None)
+        try:
+            if unreserved_restart is not None and not unreserved_restart.done():
+                unreserved_restart.cancel()
+                await asyncio.gather(unreserved_restart, return_exceptions=True)
+        finally:
+            if ServerState.get_guidance_task(session_id) is worker:
+                ServerState.set_guidance_task(session_id, None)
         try:
             persisted = await SessionManager.get(session_id)
             if persisted is not None:

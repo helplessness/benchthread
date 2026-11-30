@@ -13,7 +13,6 @@
 - 需要长期用户或项目偏好时，使用 `memory_read(scope="global")` 读取。
 - 只有用户明确希望记住长期偏好或决定时，才使用 `memory_write(scope="global")` 写入。
 - 任务内工作记忆按需使用 `memory_read` / `memory_write`，并指定 `scope="session"`、`scope="worker"` 或 `scope="team"`。
-- 需要用户确认或选择才能继续时，调用 `question` 工具，不要只用普通助手文字提问。
 - 工具或操作受人工审核（Human Review）管控时，不要用 `question` 替代授权流程；调用该工具，让人工审核机制拦截。
 
 # 执行任务

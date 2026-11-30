@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import uuid
-from datetime import datetime
+from pathlib import Path
 from typing import Any, Optional
 
 import aiohttp
@@ -76,30 +76,24 @@ def _store_review_mirror(
     context: Optional[ToolContext],
     review_check: dict,
     payload: dict[str, Any],
-) -> tuple[str, str, str]:
-    try:
-        from ..runtime.shared_tracker import SharedTracker
+) -> None:
+    from ..runtime.shared_tracker import SharedTracker
 
-        stored = SharedTracker.upsert_review(
-            {
-                "id": issue_id,
-                "identifier": identifier,
-                "status": status or "pending_review",
-                "tool_server": server_name,
-                "tool_name": tool_name,
-                "tool_args": args,
-                "reason": review_check.get("reason", "需要人工确认"),
-                "review_data": payload.get("review_data", {}),
-            },
-            _context_control_workdir(context),
-        )
-        return (
-            str(stored.get("id", "") or issue_id),
-            str(stored.get("identifier", "") or identifier),
-            str(stored.get("status", "") or status or "pending_review"),
-        )
-    except Exception:
-        return issue_id, identifier, status or "pending_review"
+    stored = SharedTracker.upsert_review(
+        {
+            "id": issue_id,
+            "identifier": identifier,
+            "status": status or "pending_review",
+            "tool_server": server_name,
+            "tool_name": tool_name,
+            "tool_args": args,
+            "reason": review_check.get("reason", "需要人工确认"),
+            "review_data": payload.get("review_data", {}),
+        },
+        _context_control_workdir(context),
+    )
+    if (stored.get("id"), stored.get("identifier"), stored.get("status")) != (issue_id, identifier, status):
+        raise ValueError("无有效的本地审核回执")
 
 
 async def enqueue_human_review_issue(
@@ -118,148 +112,95 @@ async def enqueue_human_review_issue(
     contract = input_file_contract(context, server_name, tool_name)
     if contract is not None:
         review_data_extra = {**(review_data_extra or {}), "input_file_contract": contract}
-    issue_id = f"review-{uuid.uuid4().hex[:10]}"
-    identifier = f"REVIEW-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
-    review_session_data: dict[str, Any] = {}
-    review_workspace: dict[str, Any] = {}
-    payload: dict[str, Any] = {}
-    try:
-        api_base = (
-            os.environ.get("TCODE_HUMAN_REVIEW_API_BASE")
-            or os.environ.get("SYMPHONY_API_BASE", "http://127.0.0.1:7890")
-        ).rstrip("/")
-        url = f"{api_base}/api/human-review/submit"
-        review_session_data = await _build_review_session_data(context)
-        if context is not None:
-            from ..runtime.async_resume import capture_task_context
-            review_session_data['task_context'] = await capture_task_context(context)
-        review_workspace = _build_review_workspace_hint(
-            context=context,
-            target_server=server_name,
-            target_tool=tool_name,
-            preview_ports=_extract_preview_ports(args),
-            input_snapshot=args,
-        )
-        review_workspace["issue_identifier"] = identifier
-
-        payload = {
-            "issue_id": issue_id,
-            "issue_identifier": identifier,
-            "tool_server": server_name,
-            "tool_name": tool_name,
-            "tool_args": args,
-            "reason": review_check.get("reason", "需要人工确认"),
-            "review_data": {
-                "trigger": review_check.get("trigger", "unknown"),
-                **review_session_data,
-                **(review_data_extra or {}),
-                "workspace": review_workspace,
-            },
-        }
-
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                url, json=payload, timeout=aiohttp.ClientTimeout(total=10)
-            ) as resp:
-                if resp.status < 300:
-                    result = await resp.json()
-                    stored_id, stored_identifier, stored_status = _store_review_mirror(
-                        issue_id=str(result.get("id", "") or issue_id),
-                        identifier=str(result.get("identifier", "") or identifier),
-                        status=str(result.get("status", "") or "pending_review"),
-                        server_name=server_name,
-                        tool_name=tool_name,
-                        args=args,
-                        context=context,
-                        review_check=review_check,
-                        payload=payload,
-                    )
-                    _record_human_review_runtime(
-                        issue_id=stored_id,
-                        identifier=stored_identifier,
-                        status=stored_status,
-                        server_name=server_name,
-                        tool_name=tool_name,
-                        args=args,
-                        context=context,
-                        review_check=review_check,
-                        tracker="human_review",
-                    )
-                    return {
-                        "id": stored_id,
-                        "identifier": stored_identifier,
-                        "status": stored_status,
-                        "tracker": "human_review",
-                        "mirror_tracker": "sqlite",
-                        "review_reason": review_check.get("reason", ""),
-                        "review_trigger": review_check.get("trigger", ""),
-                    }
-    except Exception:
-        pass
-
-    if not payload:
-        if not review_session_data:
-            try:
-                review_session_data = await _build_review_session_data(context)
-            except Exception:
-                review_session_data = {}
-        try:
-            review_workspace = _build_review_workspace_hint(
-                context=context,
-                target_server=server_name,
-                target_tool=tool_name,
-                preview_ports=_extract_preview_ports(args),
-                input_snapshot=args,
-            )
-        except Exception:
-            review_workspace = {}
-        review_workspace["issue_identifier"] = identifier
-        payload = {
-            "issue_id": issue_id,
-            "issue_identifier": identifier,
-            "tool_server": server_name,
-            "tool_name": tool_name,
-            "tool_args": args,
-            "reason": review_check.get("reason", "需要人工确认"),
-            "review_data": {
-                "trigger": review_check.get("trigger", "unknown"),
-                **review_session_data,
-                **(review_data_extra or {}),
-                "workspace": review_workspace,
-            },
-        }
-
-    issue_id, identifier, status = _store_review_mirror(
-        issue_id=issue_id,
-        identifier=identifier,
-        status="pending_review",
-        server_name=server_name,
-        tool_name=tool_name,
-        args=args,
-        context=context,
-        review_check=review_check,
-        payload=payload,
-    )
-    _record_human_review_runtime(
-        issue_id=issue_id,
-        identifier=identifier,
-        status=status,
-        server_name=server_name,
-        tool_name=tool_name,
-        args=args,
-        context=context,
-        review_check=review_check,
-        tracker="sqlite",
-    )
-
-    return {
-        "id": issue_id,
-        "identifier": identifier,
-        "status": status,
-        "tracker": "sqlite",
-        "review_reason": review_check.get("reason", ""),
-        "review_trigger": review_check.get("trigger", ""),
+    nonce = uuid.uuid4().hex
+    issue_id, identifier = f"review-{nonce}", f"REVIEW-{nonce}"
+    api_base = (os.environ.get("TCODE_HUMAN_REVIEW_API_BASE")
+                or os.environ.get("SYMPHONY_API_BASE") or os.environ.get("TCODE_WEB_SELF_BASE")
+                or "http://127.0.0.1:7890").rstrip("/")
+    review_data = await _build_review_session_data(context)
+    if context is not None:
+        from ..runtime.async_resume import capture_task_context
+        review_data["task_context"] = await capture_task_context(context)
+    workspace = _build_review_workspace_hint(context=context, target_server=server_name,
+        target_tool=tool_name, preview_ports=_extract_preview_ports(args), input_snapshot=args)
+    workspace["issue_identifier"] = identifier
+    payload = {
+        "issue_id": issue_id, "issue_identifier": identifier,
+        "tool_server": server_name, "tool_name": tool_name, "tool_args": args,
+        "reason": review_check.get("reason", "需要人工确认"),
+        "review_data": {"trigger": review_check.get("trigger", "unknown"), **review_data,
+                        **(review_data_extra or {}), "workspace": workspace},
     }
+
+    # Internal submissions use the same ownership checks as the HTTP handler.
+    local_desktop = (os.environ.get("TCODE_DESKTOP_MANAGED") == "1"
+                     and api_base == os.environ.get("TCODE_TRACKER_API_BASE"))
+    remote_accepted = False
+    local_web = os.environ.get("TCODE_DESKTOP_MANAGED") != "1" and api_base == os.environ.get("TCODE_WEB_SELF_BASE")
+    if local_desktop or local_web:
+        from ..server.human_review_api import _submit_scoped_review
+        from ..server.schemas import HumanReviewSubmitRequest
+        from ..server.workdirs import workspace_context_from_managed_path
+        extra = (context.extra or {}) if context else {}
+        owner = workspace_context_from_managed_path(os.environ["TCODE_WORKDIR"], _context_control_workdir(context))
+        if not context or not owner or payload["review_data"].get("session_id") != context.session_id or any(
+            (local_web or extra.get(k)) and extra.get(k) != getattr(owner, k) for k in ("tenant_id", "user_id", "workspace_id")
+        ):
+            raise RuntimeError("无法确认本机审核的会话归属，未入队")
+        await _submit_scoped_review(HumanReviewSubmitRequest(**payload), owner)
+        _record_human_review_runtime(issue_id=issue_id, identifier=identifier, status="pending_review",
+            server_name=server_name, tool_name=tool_name, args=args, context=context, review_check=review_check, tracker="human_review")
+        return {"id": issue_id, "identifier": identifier, "status": "pending_review", "tracker": "human_review",
+                "review_reason": review_check.get("reason", ""), "review_trigger": review_check.get("trigger", "")}
+    try:
+        async with aiohttp.ClientSession() as client:
+            async with client.post(f"{api_base}/api/human-review/submit", json=payload,
+                                   timeout=aiohttp.ClientTimeout(total=10), allow_redirects=False) as resp:
+                if resp.status >= 500:
+                    raise RuntimeError(f"审核服务异常（HTTP {resp.status}），入队状态待核对；不会重复提交")
+                if not 200 <= resp.status < 300:
+                    raise RuntimeError(f"审核服务未接受此申请（HTTP {resp.status}），未转入本地队列")
+                result = await resp.json()
+                if not isinstance(result, dict) or (result.get("id"), result.get("identifier"), result.get("status")) != (
+                    issue_id, identifier, "pending_review"
+                ):
+                    raise RuntimeError("无法核对审核服务回执，请检查审核队列；不会重复提交")
+                remote_accepted = True
+    except aiohttp.ClientConnectorError as exc:
+        if isinstance(exc, aiohttp.ClientSSLError):
+            raise RuntimeError("审核服务 TLS 校验失败，未转入本地队列") from exc
+        # No connection was established, so no request could be accepted.
+    except (TimeoutError, aiohttp.ClientError, ValueError) as exc:
+        raise RuntimeError("未能核对审核回执，请检查审核队列；不会重复提交") from exc
+
+    tracker = "human_review" if remote_accepted else "sqlite"
+    mirrored = False
+    try:
+        extra = (context.extra or {}) if context else {}
+        if not context or not context.session_id or not (getattr(context, "workdir", "") or extra.get("workdir")
+                or extra.get("control_workdir") or (extra.get("agent_workspace") or {}).get("control_workdir")):
+            raise ValueError("缺少本地审核会话或工作区")
+        root = Path(_context_control_workdir(context))
+        if not root.is_absolute() or not root.is_dir():
+            raise ValueError("本地审核工作区不可用")
+        if any(extra.get(key) for key in ("tenant_id", "user_id", "workspace_id")):
+            from ..session.manager import SessionManager
+            from ..server.workdirs import same_resolved_path
+            owner = {key: extra[key] for key in ("tenant_id", "user_id", "workspace_id") if extra.get(key)}
+            persisted = await SessionManager.get(context.session_id, **owner)
+            if not persisted or not same_resolved_path(persisted.workdir, str(root)):
+                raise ValueError("本地审核会话与工作区不匹配")
+        _store_review_mirror(issue_id=issue_id, identifier=identifier, status="pending_review",
+            server_name=server_name, tool_name=tool_name, args=args, context=context, review_check=review_check, payload=payload)
+        mirrored = True
+    except Exception as exc:
+        if not remote_accepted:
+            raise RuntimeError("本地审核未能入队，操作未执行") from exc
+    _record_human_review_runtime(issue_id=issue_id, identifier=identifier, status="pending_review",
+        server_name=server_name, tool_name=tool_name, args=args, context=context, review_check=review_check, tracker=tracker)
+    return {"id": issue_id, "identifier": identifier, "status": "pending_review", "tracker": tracker,
+            **({"mirror_tracker": "sqlite"} if remote_accepted and mirrored else {}),
+            "review_reason": review_check.get("reason", ""), "review_trigger": review_check.get("trigger", "")}
 
 
 async def _enqueue_human_review_issue(

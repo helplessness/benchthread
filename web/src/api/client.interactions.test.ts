@@ -6,6 +6,42 @@ import { markAsyncCompletionContinued } from './sessions';
 afterEach(() => vi.unstubAllGlobals());
 
 describe('session interaction failures and races', () => {
+  it.each([true, false])('only merges the newest permission poll per session (newest empty: %s)', async empty => {
+    const id = `poll-order-${empty}`, other = id + '-other';
+    const waiting: Array<(r: Response) => void> = [];
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(resolve => waiting.push(resolve))));
+    const response = (session: string, pending: boolean) => new Response(JSON.stringify({
+      session_id: session, permission_request: pending ? { session_id: session, request_id: 'live', tool_name: 'read' } : null,
+    }));
+    const older = getChatRuntimeStatus(id), newer = getChatRuntimeStatus(id), separate = getChatRuntimeStatus(other);
+    waiting[1](response(id, !empty)); await newer;
+    waiting[0](response(id, empty)); await older;
+    waiting[2](response(other, true)); await separate;
+    expect(sessionStore.getSessionRuntimeState(id).permissionRequest?.request_id).toBe(empty ? undefined : 'live');
+    expect(sessionStore.getSessionRuntimeState(other).permissionRequest?.request_id).toBe('live');
+  });
+  it('recovers a live native permission for its session only and clears it after resolution', async () => {
+    const id='cold-permission', p={session_id:id,request_id:'p1',tool_name:'read',arguments:{name:'demo'}};
+    const status = (permission:unknown) => vi.stubGlobal('fetch',vi.fn(async () =>
+      new Response(JSON.stringify({session_id:id,permission_request:permission}))));
+    status({...p,session_id:'elsewhere'}); await getChatRuntimeStatus(id);
+    expect(sessionStore.getSessionRuntimeState(id).permissionRequest).toBeFalsy();
+    status(p); await getChatRuntimeStatus(id);
+    expect(sessionStore.getSessionRuntimeState(id).permissionRequest).toMatchObject(p);
+    status(null); await getChatRuntimeStatus(id);
+    expect(sessionStore.getSessionRuntimeState(id).permissionRequest).toBeFalsy();
+  });
+  it('does not revive an answered permission from an earlier status request',async () => {
+    const id='permission-race', p={session_id:id,request_id:'answered',tool_name:'read',arguments:{}};
+    let finish!: (response:Response)=>void;
+    vi.stubGlobal('fetch',vi.fn(()=>new Promise<Response>(r=>{finish=r;})));
+    const poll=getChatRuntimeStatus(id);
+    sessionStore.setSessionPermissionRequest(id,p);
+    sessionStore.setSessionPermissionRequest(id,null);
+    finish(new Response(JSON.stringify({session_id:id,permission_request:p})));
+    await poll;
+    expect(sessionStore.getSessionRuntimeState(id).permissionRequest).toBeNull();
+  });
   it.each([409, 500])('does not consume a continuation without committed server acknowledgment (%s)', async status => {
     const sessionId = `continue-uncommitted-${status}`;
     sessionStore.unmarkAsyncJobContinued(sessionId, 'LOCAL-ORIGINAL');

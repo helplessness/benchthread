@@ -353,6 +353,12 @@ def _serialize_session_summary(session: Session) -> dict[str, Any]:
     )
     if not session.parent_id:
         summary["agent_name"] = normalize_primary_agent_name(summary.get("agent_name"))
+        runtime = ServerState.sessions.get(session.id)
+        if runtime and _runtime_session_matches_context(runtime, session_context, include_workspace=True):
+            summary["pending_permission_id"] = (ServerState.pending_permission_request(session.id) or {}).get("request_id", "")
+            summary["pending_question_ids"] = [
+                question["request_id"] for question in ServerState.pending_question_requests(session.id)
+            ]
     return summary
 
 

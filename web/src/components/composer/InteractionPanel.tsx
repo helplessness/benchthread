@@ -97,16 +97,17 @@ export default function InteractionPanel(props: { mode: 'permissions' | 'questio
         <QuestionPager requests={pendingQuestions()}/>
       </Show>
         <Show when={props.mode === 'questions' && currentQuestionHistory().length > 0}>
-          <div class="mb-4 rounded-2xl border border-[#2a3136] bg-[#13191d] px-4 py-4">
+          <div class="w-full max-w-3xl">
             <button
               type="button"
-              class="mb-3 rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1.5 text-xs font-semibold text-[#bdc8d1] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff]"
+              aria-expanded={showQuestionHistory()}
+              class="rounded-full border border-[#3e484f] px-3 py-1.5 text-xs text-[#bdc8d1] hover:text-[#8ed5ff]"
               onClick={() => setShowQuestionHistory(!showQuestionHistory())}
             >
               {showQuestionHistory() ? '收起已处理的问题' : `已处理的问题 · ${currentQuestionHistory().length}`}
             </button>
             <Show when={showQuestionHistory()}>
-              <div class="max-h-40 space-y-2 overflow-y-auto">
+              <div class="mt-2 max-h-40 space-y-2 overflow-y-auto">
                 <For each={currentQuestionHistory()}>
                   {(item) => (
                     <div class="rounded-2xl border border-[#2a3136] bg-[#0f1418] px-3 py-3 text-xs">

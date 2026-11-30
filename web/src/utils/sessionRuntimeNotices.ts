@@ -1,6 +1,6 @@
 import type { SessionTaskRuntimeSummary, TaskRuntimeItem } from '../api/client';
-import type { HumanReviewItem, SymphonyLocalIssue, WorkflowRun } from '../api/client';
-import type { Session } from '../stores/session';
+import type { ReviewNoticeItem, SymphonyLocalIssue, WorkflowRun } from '../api/client';
+import type { QuestionHistoryItem, Session } from '../stores/session';
 import { hasAcceptedSubmission, isDispatchingSubmission } from './unresolvedSubmission';
 
 export type RuntimeNotice = {
@@ -14,6 +14,34 @@ export type RuntimeNotice = {
   revision?: string;
 };
 
+export function pendingQuestionSessions(sessions: Pick<Session, 'session_id' | 'pending_question_ids'>[],
+  history: Pick<QuestionHistoryItem,'session_id' | 'request_id' | 'status'>[]) {
+  const pending = new Set<string>();
+  const resolved = new Set(history.filter(q => q.status !== 'pending').map(q => JSON.stringify([q.session_id, q.request_id])));
+  for (const s of sessions) {
+    if (s.pending_question_ids?.some(id => id && !resolved.has(JSON.stringify([s.session_id, id])))) pending.add(s.session_id);
+  }
+  for (const q of history) if (q.status === 'pending') pending.add(q.session_id);
+  return pending;
+}
+
+/** Only a concrete, addressable user action belongs in the session attention filter. */
+export function sessionAttention(
+  sessionId: string,
+  runtime: { permissionRequest?: { session_id: string; request_id: string } | null; questionRequest?: { session_id: string; request_id: string } | null },
+  pendingQuestion: boolean,
+  review?: RuntimeNotice,
+  pendingPermission = false,
+) {
+  if (pendingPermission || (runtime.permissionRequest?.session_id === sessionId && runtime.permissionRequest.request_id))
+    return { kind: 'permission', label: '等待授权' } as const;
+  if (pendingQuestion || (runtime.questionRequest?.session_id === sessionId && runtime.questionRequest.request_id))
+    return { kind: 'question', label: '等待回答' } as const;
+  if (review?.kind === 'review' && review.sessionId === sessionId && (review.reviewId || review.externalId))
+    return { kind: 'review', label: '等待审核', notice: review } as const;
+  return null;
+}
+
 export function sessionWorkspaceId(session?: Pick<Session, 'workspace_id' | 'workdir_name' | 'workdir'> | null): string {
   const explicit = String(session?.workspace_id || session?.workdir_name || '').trim();
   if (explicit) return explicit;
@@ -24,7 +52,7 @@ export function sessionWorkspaceId(session?: Pick<Session, 'workspace_id' | 'wor
 export function activeRuntimeNotices(
   sessions: Session[], workspaceId: string,
   workflowRuns: WorkflowRun[] | null = null,
-  reviews: HumanReviewItem[] | null = null,
+  reviews: ReviewNoticeItem[] | null = null,
   issues: SymphonyLocalIssue[] | null = null,
 ): RuntimeNotice[] {
   const notices: RuntimeNotice[] = [];
@@ -75,7 +103,8 @@ export function activeRuntimeNotices(
   }
   for (const review of reviews || []) {
     if (review.status !== 'pending_review') continue;
-    const sessionId = String(review.review_data?.session_id || review.review_data?.parent_session_id || '');
+    const owner = String(review.review_data?.session_id || '');
+    const sessionId = sessionIds.has(owner) ? owner : String(review.review_data?.parent_session_id || '');
     if (!sessionIds.has(sessionId)) continue;
     const id = String(review.identifier || review.id);
     if (seen.has(`review:${id}`)) continue;

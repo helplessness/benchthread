@@ -25,9 +25,10 @@ const batchItems = (request: QuestionRequest): BatchQuestionItem[] => {
 };
 
 function BatchQuestionCard(props: QuestionCardProps & { items: BatchQuestionItem[] }) {
-  const [page, setPage] = createSignal(0);
+  const [currentId, setCurrentId] = createSignal('');
+  const page = () => Math.max(0, props.items.findIndex(item => item.id === currentId()));
   let body: HTMLDivElement | undefined;
-  const goTo = (index: number) => { setPage(Math.max(0, Math.min(index, props.items.length - 1))); if (body) body.scrollTop = 0; };
+  const goTo = (index: number) => { setCurrentId(props.items[index]?.id || ''); if (body) body.scrollTop = 0; };
   const [selected, setSelected] = createSignal<Record<string, string[]>>({});
   const [custom, setCustom] = createSignal<Record<string, string>>({});
   const [customActive, setCustomActive] = createSignal<Record<string, boolean>>({});
@@ -69,58 +70,57 @@ function BatchQuestionCard(props: QuestionCardProps & { items: BatchQuestionItem
     }
   };
 
+  const paged = () => props.items.length > 1;
   return <section role="region" aria-label="待回答问题组" data-question-card data-question-batch
-    class={`flex ${props.compact ? 'h-[300px]' : 'h-[360px]'} w-full max-w-3xl shrink-0 flex-col overflow-hidden rounded-2xl border border-[#f1a02b]/28 bg-[#1d1b16] shadow-sm`}>
-    <header class="shrink-0 border-b border-[#f1a02b]/10 px-4 py-3 sm:px-5">
-      <div class="flex items-center gap-2 text-sm font-semibold text-[#ffe1b3]"><span class="h-2 w-2 rounded-full bg-[#f1a02b]" />需要你的回答 · {props.items.length} 项</div>
-      <p class="mt-1 text-xs text-[#9faeb7]">{props.request.question.question || '请一次补充以下信息，完成后统一提交。'}</p>
-      <div class="mt-2 flex items-center justify-between text-xs text-[#9faeb7]"><span aria-live="polite">第 {page() + 1} / {props.items.length} 题</span><span>已填写 {answeredCount()} 项</span></div>
+    class="question-sheet" classList={{'question-sheet--compact':props.compact}}>
+    <header class="question-sheet-head">
+      <span class="question-sheet-label">待回答</span>
+      <Show when={paged()}><span aria-live="polite">第 {page() + 1} / {props.items.length} 题 · 已答 {answeredCount()} 项</span></Show>
     </header>
-    <div ref={body} class="min-h-0 flex-1 overflow-y-auto px-4 py-3 sm:px-5" data-question-body>
-      <Show when={props.notice}><p role="status" class="mb-2 text-xs leading-5 text-[#ffe1b3]">{props.notice}</p></Show>
+    <div ref={body} class="question-sheet-body" data-question-body>
+      <Show when={props.request.question.question}><p class="question-context">{props.request.question.question}</p></Show>
+      <Show when={props.notice}><p class="question-context" role="status">{props.notice}</p></Show>
       <For each={props.items}>{(item, index) => {
         const itemOptions = () => options(item);
         const allowCustom = () => item.allow_custom !== false || !itemOptions().length;
         const isCustom = () => !itemOptions().length || Boolean(customActive()[item.id]);
         const isSelected = (option: string) => !isCustom() && (selected()[item.id] || []).includes(option);
-        const summary = () => isCustom() ? custom()[item.id]?.trim() || '请填写自定义答案'
-          : (selected()[item.id] || []).join('、') || '尚未选择';
-        return <fieldset hidden={index() !== page()} style={{display:index() === page() ? undefined : 'none'}} class="rounded-xl border border-[#3e484f] bg-[#171916]/60 p-3">
-          <legend class="px-1 text-xs font-semibold text-[#8ed5ff]">{index() + 1}. {item.header || '补充信息'}{item.required === false ? ' · 可选' : ''}</legend>
-          <p class="mb-3 whitespace-pre-wrap break-words text-sm leading-5 text-[#e6edf3]">{item.question}</p>
-          <Show when={item.recommendation}><p class="mb-3 text-xs text-[#9faeb7]">建议：{item.recommendation}</p></Show>
-          <Show when={itemOptions().length}><div class="mb-3 grid gap-2 sm:grid-cols-2">
+        let input: HTMLInputElement | undefined;
+        return <fieldset hidden={index() !== page()}>
+          <legend>
+            <Show when={item.header && item.header !== item.question}><span class="question-topic">{item.header}</span></Show>
+            {item.question}
+            <Show when={item.required === false}><small>可选</small></Show>
+            <Show when={item.type === 'multiple'}><small>可多选</small></Show>
+          </legend>
+          <Show when={item.recommendation}><p class="question-context">建议：{item.recommendation}</p></Show>
+          <Show when={itemOptions().length}><div class="question-choices" classList={{'question-choices--list':itemOptions().length > 3 || itemOptions().some(s => s.length > 28)}}>
             <For each={itemOptions()}>{option => <button type="button" disabled={pending()} aria-pressed={isSelected(option)}
-              class={`flex min-h-11 items-center gap-2 rounded-xl border px-3 py-2 text-left text-xs transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#8ed5ff] ${isSelected(option) ? 'border-[#8ed5ff] bg-[#38bdf8]/20 font-semibold text-[#c4ecff] ring-1 ring-[#38bdf8]/40' : 'border-[#3e484f] bg-[#0f1418] text-[#bdc8d1]'}`}
-              onClick={() => choose(item, option)}><span aria-hidden="true" class="w-4 shrink-0">{isSelected(option) ? '✓' : '○'}</span><span class="min-w-0 flex-1 break-words">{option}</span><Show when={isSelected(option)}><span class="shrink-0 text-[11px]">已选</span></Show></button>}</For>
+              onClick={() => choose(item, option)}><span aria-hidden="true" class="question-mark">{isSelected(option) ? '✓' : ''}</span>{option}</button>}</For>
+            <Show when={allowCustom()}><button type="button" class="question-other" disabled={pending()} aria-pressed={isCustom()}
+              onClick={() => { useCustom(item); input?.focus(); }}>自定义输入</button></Show>
           </div></Show>
-          <Show when={allowCustom()}>
-            <div class={`rounded-xl border p-2 transition-colors ${isCustom() ? 'border-[#8ed5ff] bg-[#38bdf8]/10 ring-1 ring-[#38bdf8]/40' : 'border-[#3e484f]'}`}>
-              <button type="button" disabled={pending()} aria-pressed={isCustom()} class="mb-2 flex min-h-11 w-full items-center gap-2 rounded-lg px-1 text-left text-xs text-[#c4ecff] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#8ed5ff]"
-                onClick={event => { useCustom(item); event.currentTarget.parentElement?.querySelector('input')?.focus(); }}>
-                <span aria-hidden="true">{isCustom() ? '✓' : '○'}</span><span>自定义输入</span><Show when={isCustom()}><span class="ml-auto">已选中</span></Show>
-              </button>
-            <input aria-label={`${item.header || `问题 ${index() + 1}`}的回答`} value={custom()[item.id] || ''} disabled={pending()}
-              onFocus={() => useCustom(item)}
+          <Show when={allowCustom() && isCustom()}>
+            <input ref={input} aria-label={`${item.question}的回答`} value={custom()[item.id] || ''} disabled={pending()}
               onInput={event => { useCustom(item); setCustom(previous => ({ ...previous, [item.id]: event.currentTarget.value })); }}
-              placeholder={itemOptions().length ? '也可输入其他答案' : '输入你的回答'}
-              class="h-10 w-full rounded-xl border border-[#3e484f] bg-[#0f1418] px-3 text-sm text-[#e6edf3]" />
-            </div>
+              placeholder="输入你的回答" />
           </Show>
-          <p role="status" aria-live="polite" class="mt-3 break-words text-xs leading-5 text-[#c4ecff]">{isCustom() ? '当前答案 · 自定义：' : '当前答案：'}{summary()}</p>
         </fieldset>;
       }}</For>
     </div>
-    <footer class="shrink-0 border-t border-[#f1a02b]/10 bg-[#171916]/60 px-4 py-3 sm:px-5">
-      <Show when={error()}><p role="alert" class="mb-2 text-xs text-red-300">{error()}</p></Show>
-      <div class="question-pagination" aria-label="问题组翻页">
-        <span class="text-xs text-[#9faeb7]">翻页不提交答案</span>
-        <div class="question-page-buttons"><button type="button" disabled={page() === 0 || pending()} onClick={() => goTo(page() - 1)}>上一题</button><button type="button" disabled={page() === props.items.length - 1 || pending()} onClick={() => goTo(page() + 1)}>下一题</button></div>
-      </div>
-      <div class="flex items-center justify-between gap-3"><Show when={page() === props.items.length - 1 && !complete()} fallback={<span class="text-xs text-[#9faeb7]">全部回答会一次提交</span>}><button type="button" disabled={pending()} class="text-xs text-[#8ed5ff]" onClick={() => goTo(firstMissing())}>返回未答题</button></Show>
-        <button type="button" disabled={pending() || !complete()} onClick={() => void submit()}
-          class="h-10 rounded-xl border border-[#38b46a]/28 bg-[#38b46a]/12 px-4 text-xs font-semibold text-[#9ee6bb] disabled:opacity-50">{pending() ? '正在提交…' : '提交全部回答'}</button>
-      </div>
+    <footer class="question-sheet-foot">
+      <Show when={error()}><p role="alert">{error()}</p></Show>
+      <Show when={paged()}>
+        <nav aria-label="问题组翻页">
+          <button type="button" disabled={page() === 0 || pending()} onClick={() => goTo(page() - 1)}>上一题</button>
+          <button type="button" disabled={page() === props.items.length - 1 || pending()} onClick={() => goTo(page() + 1)}>下一题</button>
+          <Show when={page() === props.items.length - 1 && firstMissing() >= 0 && firstMissing() !== page()}>
+            <button type="button" disabled={pending()} onClick={() => goTo(firstMissing())}>返回未答题</button>
+          </Show>
+        </nav>
+      </Show>
+      <button type="button" class="question-submit" disabled={pending() || !complete()} onClick={() => void submit()}>
+        {pending() ? '正在提交…' : paged() ? '提交全部回答' : '提交回答'}</button>
     </footer>
   </section>;
 }
@@ -183,7 +183,7 @@ function SingleQuestionCard(props: QuestionCardProps) {
 
   return (
     <section role="region" aria-label="待回答问题" data-question-card
-      class={`flex ${props.compact ? 'max-h-[300px]' : 'h-[360px]'} w-full max-w-3xl shrink-0 flex-col overflow-hidden rounded-2xl border border-[#f1a02b]/28 bg-[#1d1b16] shadow-sm`}>
+      class={`flex ${props.compact ? 'max-h-[300px]' : 'max-h-[360px]'} w-full max-w-3xl shrink-0 flex-col overflow-hidden rounded-2xl border border-[#f1a02b]/28 bg-[#1d1b16] shadow-sm`}>
       <header class="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[#f1a02b]/10 px-4 sm:px-5">
         <div class="flex min-w-0 items-center gap-2 text-sm font-semibold text-[#ffe1b3]">
           <span class="h-2 w-2 shrink-0 rounded-full bg-[#f1a02b]" />
@@ -195,7 +195,7 @@ function SingleQuestionCard(props: QuestionCardProps) {
       </header>
 
       <div ref={body} id={`question-details-${props.request.request_id}`} tabIndex={expanded() ? 0 : undefined}
-        data-question-body class={`min-h-0 flex-1 px-4 py-3 sm:px-5 ${expanded() ? 'overflow-y-auto overscroll-contain' : 'overflow-hidden'}`}>
+        data-question-body class="min-h-0 overflow-y-auto overscroll-contain px-4 py-3 sm:px-5">
         <h3 class={`mb-2 break-words text-sm font-semibold leading-5 text-[#e6edf3] ${expanded() ? '' : 'line-clamp-1'}`}>{title()}</h3>
         <p class={`whitespace-pre-wrap break-words text-sm leading-5 text-[#bdc8d1] ${expanded() ? '' : 'line-clamp-3'}`}>{description()}</p>
         <Show when={props.notice}><p role="status" class="mt-2 whitespace-pre-wrap break-words text-xs leading-5 text-[#ffe1b3]">{props.notice}</p></Show>
@@ -227,7 +227,7 @@ function SingleQuestionCard(props: QuestionCardProps) {
         </Show>
       </div>
 
-      <footer class="h-[100px] shrink-0 border-t border-[#f1a02b]/10 bg-[#171916]/60 px-4 py-3 sm:px-5">
+      <footer class="shrink-0 border-t border-[#f1a02b]/10 bg-[#171916]/60 px-4 py-3 sm:px-5">
         <div class="mb-2 flex h-5 min-w-0 items-center justify-between gap-2 text-xs text-[#9faeb7]">
           <span role="status" class="min-w-0 truncate" title={error() || selected().join('、')}>
             {pending() ? '正在提交回答…' : error() ? `提交失败：${error()}` : customActive() ? `已选自定义输入：${custom() || '请填写答案'}` : selected().length ? `当前答案：${selected().join('、')}` : directChoice() ? '点击选项直接提交' : '回答后继续'}

@@ -22,6 +22,7 @@ import {
   bindSessionToResearch,
   unbindSessionFromResearch,
   bootstrapSession,
+  getChatRuntimeStatus,
   getWorkdirs,
   createWorkdir,
   deleteWorkdir,
@@ -39,6 +40,7 @@ import { restoredSchedulerMode } from '../utils/schedulerCapabilities';
 import { mergeWithLocalSyntheticMessages, shouldApplyHydratedSession, shouldApplySessionSelection } from '../utils/messageSnapshots';
 import {
   taskRuntimeSessionOutcomeBadge,
+  pendingQuestionSessions, sessionAttention, type RuntimeNotice,
 } from '../utils/sessionRuntimeNotices';
 import { preferenceKeys, readPreference } from '../utils/userPreferences';
 import UsageDetailModal from './UsageDetailModal';
@@ -47,6 +49,9 @@ import { parseWorkspaceList, sessionWorkspaceKey, workspaceAccentHue, type Works
 import { watchWorkspaceMenus, watchSessionMenu } from '../utils/workspaceMenu';
 
 interface SessionListProps {
+  reviewNotices: RuntimeNotice[];
+  onOpenReview: (notice: RuntimeNotice) => void;
+  onOpenInteraction: (sessionId: string, kind: 'permission' | 'question') => void;
   embedded?: boolean;
   onSelect?: () => void;
   width: number;
@@ -178,6 +183,8 @@ export default function SessionList(props: SessionListProps) {
         workdir_name: s.workdir_name,
         task_runtime: s.task_runtime,
         async_completion_unread_count: Number(s.async_completion_unread_count || 0),
+        pending_question_ids: s.pending_question_ids,
+        pending_permission_id: s.pending_permission_id,
         mode: s.mode === 'research' ? 'research' as const : 'general' as const,
         research_id: String(s.research_id || ''),
         mode_source: String(s.mode_source || 'default'),
@@ -268,6 +275,8 @@ export default function SessionList(props: SessionListProps) {
         summaries.map(item => [item.session_id, {
           taskRuntime: item.task_runtime,
           unreadCount: Number(item.async_completion_unread_count || 0),
+          questionIds: item.pending_question_ids,
+          permissionId: item.pending_permission_id,
           updatedAt: normalizeTimestampMs(item.updated_at),
         }]),
       );
@@ -277,6 +286,8 @@ export default function SessionList(props: SessionListProps) {
           ...session,
           task_runtime: update.taskRuntime,
           async_completion_unread_count: update.unreadCount,
+          pending_question_ids: update.questionIds,
+          pending_permission_id: update.permissionId,
           updated_at: Math.max(session.updated_at || 0, update.updatedAt || 0),
         } : session;
       }));
@@ -793,6 +804,21 @@ export default function SessionList(props: SessionListProps) {
       (rank.get(a.session_id) ?? -1)-(rank.get(b.session_id) ?? -1) ||
       normalizeTimestampMs(b.created_at,0)-normalizeTimestampMs(a.created_at,0) || a.session_id.localeCompare(b.session_id));
   });
+  const pendingQuestions = createMemo(() => pendingQuestionSessions(sessionStore.sessions(), sessionStore.questionHistory()));
+  const reviewsBySession = createMemo(() => new Map(props.reviewNotices.map(n => [n.sessionId, n])));
+  const pendingPermissions = createMemo(() => new Set(sessionStore.sessions().filter(s => s.pending_permission_id).map(s => s.session_id)));
+  const attention = (id: string) => sessionAttention(id, sessionStore.getSessionRuntimeState(id),
+    pendingQuestions().has(id), reviewsBySession().get(id), pendingPermissions().has(id));
+  const openSessionRow = (id: string) => {
+    const action = sessionFilter() === 'attention' ? attention(id) : null;
+    if (action?.kind === 'review') return props.onOpenReview(action.notice);
+    void handleSelectSession(id).then(async () => {
+      if (!action || sessionStore.currentSessionId() !== id) return;
+      await getChatRuntimeStatus(id);
+      if (sessionStore.currentSessionId() === id) props.onOpenInteraction(id, action.kind);
+    });
+  };
+
   const visibleSessions = createMemo(() => {
     if (dragSnapshot()) return dragSnapshot()!;
     const query = sessionSearch().trim().toLocaleLowerCase();
@@ -801,10 +827,9 @@ export default function SessionList(props: SessionListProps) {
       if (session.is_archived) return false;
       if (query && ![session.title, session.workdir_name, session.workdir, workspacePreferences().names[sessionWorkspaceKey(session)]].some(value => String(value || '').toLocaleLowerCase().includes(query))) return false;
       const runtime = sessionStore.getSessionRuntimeState(session.session_id);
-      const needsAttention = Boolean(runtime.permissionRequest || runtime.questionRequest || String(runtime.status || '').includes('待'));
       const active = Boolean(runtime.isRunning || runtime.runningTool);
       const completed = ['completed', 'complete', 'succeeded', 'success'].includes(String(session.status || '').toLowerCase()) || taskRuntimeSessionOutcomeBadge(session.task_runtime)?.label === '已完成';
-      return filter === 'all' || (filter === 'active' && active) || (filter === 'attention' && needsAttention) || (filter === 'completed' && completed);
+      return filter === 'all' || (filter === 'active' && active) || (filter === 'attention' && attention(session.session_id)) || (filter === 'completed' && completed);
     });
   });
   const sortGroup = (id:string) => {
@@ -979,6 +1004,7 @@ export default function SessionList(props: SessionListProps) {
                 const runtime = () => sessionStore.getSessionRuntimeState(session.session_id);
                 const outcomeBadge = () => taskRuntimeSessionOutcomeBadge(session.task_runtime);
                 const runtimeLabel = () => {
+                  if (sessionFilter() === 'attention') return attention(session.session_id)?.label || '';
                   const runtimeStatus = String(runtime().status || '');
                   if (runtime().permissionRequest) return '等待权限';
                   if (runtime().questionRequest) return '等待回答';
@@ -1024,7 +1050,7 @@ export default function SessionList(props: SessionListProps) {
                   aria-current={sessionStore.currentSessionId() === session.session_id ? 'true' : undefined}
                   data-research-session={isResearchSession() ? 'true' : undefined}
                   data-context-focused={contextMenu()?.sessionId === session.session_id}
-                  onClick={() => { void handleSelectSession(session.session_id); }}
+                  onClick={() => openSessionRow(session.session_id)}
                   onContextMenu={(event) => void openSessionMenu(event, session.session_id, sessionTitle())}
                   onKeyDown={(event) => {
                     if (event.target === event.currentTarget && event.altKey && ['ArrowUp','ArrowDown'].includes(event.key)) {
@@ -1032,7 +1058,7 @@ export default function SessionList(props: SessionListProps) {
                     }
                     if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
                       event.preventDefault();
-                      void handleSelectSession(session.session_id);
+                      openSessionRow(session.session_id);
                     }
                   }}
                   class={`session-row group w-full rounded-md border p-2 text-left transition-colors ${sessionStore.currentSessionId() === session.session_id ? 'border-[#38bdf8]/38 bg-[#132028]' : 'border-transparent hover:border-[#3e484f] hover:bg-[#171f24]'}`}

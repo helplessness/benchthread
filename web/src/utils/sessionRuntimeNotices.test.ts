@@ -4,10 +4,19 @@ import type { HumanReviewItem, SessionTaskRuntimeSummary, SymphonyLocalIssue, Wo
 import type { Session } from '../stores/session';
 import {
   activeRuntimeNotices,
+  pendingQuestionSessions,
+  sessionAttention,
   taskRuntimeNoticeGroups,
   taskRuntimeItemTitle,
   taskRuntimeSessionOutcomeBadge,
 } from './sessionRuntimeNotices';
+
+it('restores unselected sessions from live question IDs, without reviving an answered question', () => {
+  const sessions = [{session_id:'a', pending_question_ids:['q1']}, {session_id:'b', pending_question_ids:[]}];
+  expect([...pendingQuestionSessions(sessions, [])]).toEqual(['a']);
+  expect([...pendingQuestionSessions(sessions, [{session_id:'a',request_id:'q1',status:'answered'}])]).toEqual([]);
+  expect([...pendingQuestionSessions(sessions, [{session_id:'b',request_id:'q1',status:'answered'}])]).toEqual(['a']);
+});
 
 const summary: SessionTaskRuntimeSummary = {
   session_id: 'session-1',
@@ -155,5 +164,39 @@ describe('session runtime notices', () => {
     expect(activeRuntimeNotices([session], 'ws1', runs, reviews, issues).map(item => `${item.kind}:${item.externalId}`)).toEqual([
       'review:needs-review', 'review:r1', 'workflow:live-flow', 'async:j1',
     ]);
+  });
+
+  it('does not turn waiting text, an unread file catalog, or an async run into a human action', () => {
+    const session = { session_id:'s1', async_completion_unread_count:1,
+      task_runtime:{...summary, items:[{runtime_id:'job', external_id:'j', runtime_kind:'mcp_job',
+        status:'waiting_external', phase:'waiting', updated_at:1}]} } as Session;
+    const [job] = activeRuntimeNotices([session], '');
+    for (const status of ['等待外部任务', '已登记远端文件清单，文件尚未自动下载到工作区。', '等待主模型响应', '待验收']) {
+      const runtime = {status, permissionRequest:null, questionRequest:null};
+      expect(sessionAttention('s1',runtime,false,job)).toBeNull();
+    }
+  });
+
+  it('routes live permissions and unanswered questions only to their own conversation', () => {
+    const request = {session_id:'s1',request_id:'req'};
+    expect(sessionAttention('s1',{permissionRequest:request},false)?.kind).toBe('permission');
+    expect(sessionAttention('s1',{questionRequest:request},false)?.kind).toBe('question');
+    expect(sessionAttention('s1',{},true)?.kind).toBe('question');
+    expect(sessionAttention('s2',{permissionRequest:request,questionRequest:request},false)).toBeNull();
+  });
+
+  it('opens the pending child review via its listed parent; a resolved review is not actionable', () => {
+    const parent = {session_id:'parent', workspace_id:'ws',task_runtime:{...summary,items:[
+      {runtime_id:'review:R-1', runtime_kind:'human_review', status:'waiting_review',external_id:'R-1',phase:'review',updated_at:1},
+    ]}} as Session;
+    const review = {id:'r1',identifier:'R-1',status:'pending_review',review_data:{
+      session_id:'child',parent_session_id:'parent',
+    }} as HumanReviewItem;
+    const [notice] = activeRuntimeNotices([parent],'ws',null,[review]);
+    expect(sessionAttention('parent',{},false,notice)).toMatchObject({
+      kind:'review',notice:{page:'review',sessionId:'parent',reviewId:'r1',externalId:'R-1'},
+    });
+    expect(sessionAttention('another',{},false,notice)).toBeNull();
+    expect(activeRuntimeNotices([parent],'ws',null,[])).toEqual([]);
   });
 });

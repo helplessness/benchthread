@@ -1054,6 +1054,18 @@
           "title": "Async Completion Unread Count",
           "type": "integer"
         },
+        "pending_question_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Pending Question Ids",
+          "type": "array"
+        },
+        "pending_permission_id": {
+          "default": "",
+          "title": "Pending Permission Id",
+          "type": "string"
+        },
         "usage": {
           "$ref": "#/$defs/TokenUsage"
         },

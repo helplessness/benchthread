@@ -2,6 +2,11 @@ import { withShortLivedGetCache } from './cache';
 import type { JobWorkspace } from './client';
 
 const API_BASE = '';
+export const reviewDecisions = new EventTarget();
+function publishDecision(data: {status?: string; review?: HumanReviewItem}, expected: string) {
+  if (data.status === expected && data.review?.id)
+    reviewDecisions.dispatchEvent(new CustomEvent('resolved', { detail: data.review }));
+}
 
 export type HumanReviewConfig = {
   enabled: boolean;
@@ -73,16 +78,22 @@ export async function getHumanReviewConfig(): Promise<HumanReviewConfig> {
   }
 }
 
-export async function getHumanReviewQueue(status = 'pending_review', limit = 50, target?: { reviewId?: string; reviewIdentifier?: string; sessionId?: string }): Promise<{
-  count: number;
-  total: number;
-  reviews: HumanReviewItem[];
-}> {
+export type ReviewNoticeItem = Pick<HumanReviewItem, 'id'|'identifier'|'status'|'tool_server'|'tool_name'|'review_data'>;
+
+export function getPendingReviewNotices() {
+  return fetchReviewQueue<ReviewNoticeItem>(new URLSearchParams({notices_only: 'true'}));
+}
+
+export function getHumanReviewQueue(status = 'pending_review', limit = 50, target?: { reviewId?: string; reviewIdentifier?: string; sessionId?: string }) {
+  const search = new URLSearchParams({ status, limit: String(limit) });
+  if (target?.reviewId?.trim()) search.set('review_id', target.reviewId.trim());
+  if (target?.reviewIdentifier?.trim()) search.set('review_identifier', target.reviewIdentifier.trim());
+  if (target?.sessionId?.trim()) search.set('session_id', target.sessionId.trim());
+  return fetchReviewQueue<HumanReviewItem>(search);
+}
+
+async function fetchReviewQueue<T>(search: URLSearchParams): Promise<{count: number; total: number; reviews: T[]}> {
   try {
-    const search = new URLSearchParams({ status, limit: String(limit) });
-    if (target?.reviewId?.trim()) search.set('review_id', target.reviewId.trim());
-    if (target?.reviewIdentifier?.trim()) search.set('review_identifier', target.reviewIdentifier.trim());
-    if (target?.sessionId?.trim()) search.set('session_id', target.sessionId.trim());
     const resp = await fetch(`${API_BASE}/api/human-review/queue?${search}`);
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
@@ -92,7 +103,7 @@ export async function getHumanReviewQueue(status = 'pending_review', limit = 50,
     return {
       count: Number(data.count || 0),
       total: Number(data.total || 0),
-      reviews: Array.isArray(data.reviews) ? data.reviews : [],
+      reviews: data.reviews,
     };
   } catch (e) {
     console.error('Human review queue error:', e);
@@ -123,6 +134,7 @@ export async function approveHumanReview(payload: {
   if (!resp.ok) {
     throw new Error(data.detail || '通过人工审核失败');
   }
+  publishDecision(data, 'approved');
   return data;
 }
 
@@ -148,6 +160,7 @@ export async function rejectHumanReview(payload: {
   if (!resp.ok) {
     throw new Error(data.detail || '驳回人工审核失败');
   }
+  publishDecision(data, 'rejected');
   return data;
 }
 
@@ -168,5 +181,6 @@ export async function deleteHumanReview(payload: {
   if (!resp.ok) {
     throw new Error(data.detail || '删除人工审核记录失败');
   }
+  publishDecision(data, 'deleted');
   return data;
 }
