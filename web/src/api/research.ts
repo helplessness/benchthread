@@ -1,3 +1,5 @@
+import type { WikiJob } from './paperWiki';
+
 export type ResearchCandidateState =
   | 'emerging'
   | 'stable'
@@ -978,6 +980,17 @@ export const listResearchExperimentRuns = (researchId: string, workspaceId?: str
 
 export const getResearchCenter = (workspaceId?: string) =>
   requestJson<ResearchCenter>(`/api/research/center?${workspaceQuery(workspaceId)}`);
+
+const topicWikiPath = (researchId: string) => `/api/research/projects/${encodeURIComponent(researchId)}/wiki`;
+
+export const getTopicWikiJob = (researchId: string, workspaceId: string) =>
+  requestJson<{job: WikiJob | null}>(`${topicWikiPath(researchId)}/job?${workspaceQuery(workspaceId)}`);
+
+export const getPublishedTopicWiki = (researchId: string, workspaceId: string) =>
+  requestJson<{page_id: string | null}>(`${topicWikiPath(researchId)}?${workspaceQuery(workspaceId)}`);
+
+export const buildTopicWiki = (researchId: string, workspaceId: string, pageIds: string[], requestId: string) =>
+  jsonPost<WikiJob>(topicWikiPath(researchId), {page_ids: pageIds, request_id: requestId}, workspaceId);
 
 export const getResearchProjectProvenance = (
   researchId: string,

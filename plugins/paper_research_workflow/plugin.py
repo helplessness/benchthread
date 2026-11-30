@@ -6767,6 +6767,10 @@ class PaperWikiSearchTool(_PaperWikiTool):
         return ToolResult(title="paper wiki search", output="\n".join(lines), metadata=result)
 
 
+def _wiki_file_reference(relative: Path) -> str:
+    return "可引用的工作区原文件：" + json.dumps(relative.as_posix(), ensure_ascii=False)
+
+
 class PaperWikiGetPageTool(_PaperWikiTool):
     @property
     def id(self) -> str:
@@ -6863,11 +6867,35 @@ class PaperWikiGetPageTool(_PaperWikiTool):
         ]
         if level != "summary":
             lines.append(f"- claims returned: {len(public.get('claims') or [])}")
+            topic_sources = {}
+            if scope is None and str(page.get("canonical_key", "")).startswith("research-topic:"):
+                ids = list(dict.fromkeys(eid for c in public["claims"] for eid in c.get("evidence_ids", [])))
+                records = await asyncio.to_thread(owner_store.evidence_records, ids, limit=100)
+                topic_sources = {r["evidence_id"]: r for r in records if r.get("status") == "active"}
+                public["topic_sources"] = []
+                lines.append("本页是课题已发布结论。页面来源列表是整理范围，不是逐条引用；"
+                             "只用各条结论下的原始证据作答，不从全工作区补充未审核结论。")
             for claim in list(public.get("claims") or [])[:max_claims]:
                 lines.append(
                     f"  - [{claim.get('support_status')}] {claim.get('statement')} "
                     f"(claim_id={claim.get('claim_id')})"
                 )
+                for eid in claim.get("evidence_ids") or []:
+                    if source := topic_sources.get(eid):
+                        lines.append(f"    原始证据：{source.get('title')}，{source.get('locator')}；"
+                                     f"摘录：{str(source.get('content') or '')[:500]}")
+                        path = Path(str(source.get("source_path") or ""))
+                        ref = {"doc_id": (source.get("artifact_refs") or {}).get("doc_id"),
+                               "title": str(source.get("title") or "来源文献")}
+                        if path.is_absolute() and path.resolve().is_relative_to(owner_store.workdir):
+                            relative = path.resolve().relative_to(owner_store.workdir)
+                            if not any(part.startswith('.') for part in relative.parts) and path.is_file():
+                                lines.append("    " + _wiki_file_reference(relative))
+                                ref["path"] = relative.as_posix()
+                        if ref["doc_id"] in (page.get("source_doc_ids") or []) and ref not in public["topic_sources"]:
+                            public["topic_sources"].append(ref)
+            if any(ref.get("path") for ref in public.get("topic_sources", [])):
+                lines.append("需要核对原文件时，用 read 读取上述相对路径；委派时原样传递路径，不能只传文献编号。")
         if level == "full":
             lines.extend(["", str(page.get("content") or "")])
         if (

@@ -142,6 +142,8 @@ const knowledgeTypeLabels: Record<string, string> = {
   finding: '研究结论',
 };
 
+import TopicWikiActions from './TopicWikiActions';
+
 export default function ResearchStatePanel(props: Props) {
   let moreMenu:HTMLDetailsElement|undefined;
   onMount(()=>onCleanup(dismissDetailsOnOutsideClick(()=>moreMenu)));
@@ -503,6 +505,9 @@ export default function ResearchStatePanel(props: Props) {
             </div></details>
           </div>
         </div>
+        <Show keyed when={(!props.view || props.view === 'overview') && selectedProject()?.status !== 'archived' && workspaceId() && researchId() && JSON.stringify([workspaceId(),researchId()])}>
+          {key => { const [workspace,project] = JSON.parse(key) as [string,string]; return <TopicWikiActions project={project} workspace={workspace} />; }}
+        </Show>
         <Show when={selectedProject()?.status === 'archived'}><p class="mt-3 text-xs">这是已归档课题，只供查看。</p></Show>
         <Show when={unavailable().length}><div role="alert" class="mt-3 text-sm">{unavailable().join('、')}暂时无法读取。 <button type="button" onClick={() => void load()}>重新读取</button></div></Show>
         <Show when={error()}><div class="mt-3 rounded-lg border border-[#ef4444]/30 bg-[#ef4444]/10 px-3 py-2 text-xs text-[#fca5a5]">{error()}</div></Show>

@@ -7,6 +7,7 @@ facts are read-only to users; personal notes are stored through a separate API.
 
 from .compiler import PaperWikiCompiler
 from .regenerator import PaperWikiLLMRegenerator
+from .topic import collect_topic_sources, synthesize_topic
 from .store import (
     PaperWikiStore,
     WikiConflictError,
