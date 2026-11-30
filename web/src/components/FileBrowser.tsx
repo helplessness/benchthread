@@ -1,5 +1,7 @@
 import { For, Show, createSignal, createEffect, createMemo, on, onCleanup, onMount } from 'solid-js';
 import type { FilePreviewRequest } from '../stores/session';
+import { sessionStore } from '../stores/session';
+import ForkChanges from './ForkChanges';
 import { composerIdentity } from '../stores/composer';
 import { ZoomableImage } from './ImageLightbox';
 import AssetHistory from './AssetHistory';
@@ -553,7 +555,15 @@ export default function FileBrowser(props: FileBrowserProps) {
       {/* 文件树与预览区域 */}
       <Show when={hasFileScope()} fallback={<p role="status" class="p-4 text-center text-sm text-[var(--tcode-text-muted)]">请先选择工作区</p>}>
       <Show keyed when={showHistory() && !props.jobId && props.workspaceId && browserScopeKey()}>{_scope =>
-        <AssetHistory workspaceId={props.workspaceId!} onPreview={props.onPreview} onQuote={props.onQuote} />
+        <>
+          <Show when={props.mode === 'changes' && sessionStore.currentSessionId()}>
+            <Show keyed when={sessionStore.currentSession()?.metadata?.agent_workspace?.isolated && sessionStore.currentSessionId()}
+              fallback={<Show keyed when={sessionStore.currentSessionId()}>{id=><ForkChanges direct sessionId={id} workspaceId={props.workspaceId!}/>}</Show>}>
+              {id => <ForkChanges sessionId={id} workspaceId={props.workspaceId!} />}
+            </Show>
+          </Show>
+          <AssetHistory workspaceId={props.workspaceId!} onPreview={props.onPreview} onQuote={props.onQuote} />
+        </>
       }</Show>
       <Show when={!showHistory() || props.jobId || !props.workspaceId}>
       <div ref={browserContentRef} class="flex min-h-0 flex-1">

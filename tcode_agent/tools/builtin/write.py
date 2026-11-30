@@ -93,8 +93,10 @@ Examples:
             if parent_dir:
                 parent_dir.mkdir(parents=True, exist_ok=True)
 
-            with open(filepath, "w", encoding="utf-8") as f:
-                f.write(parsed.content)
+            from ...workspace.write_receipt import capture
+            with capture(context, decision, parsed.content):
+                with open(filepath, "w", encoding="utf-8") as f:
+                    f.write(parsed.content)
 
             return ToolResult(
                 title=decision.display_path,

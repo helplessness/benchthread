@@ -553,6 +553,8 @@ async def _purge_workspace_data(
                 "purging",
                 purge_stage="workspace_data_cleanup",
             )
+            from ..workspace.write_receipt import purge_workspace_receipts
+            await asyncio.to_thread(purge_workspace_receipts, workspace_context)
             research_deleted: dict[str, Any] = {
                 "records": {},
                 "removed_paths": [],
