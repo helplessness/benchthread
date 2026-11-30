@@ -1,5 +1,6 @@
 const { app, BrowserWindow, WebContentsView, Menu, Tray, nativeImage, dialog, shell, session, ipcMain, Notification, globalShortcut, powerMonitor, clipboard, systemPreferences, safeStorage, screen } = require('electron');
 const { spawn } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -429,11 +430,28 @@ function showWindow() {
   window.focus();
 }
 
-function showStatus(title, detail) {
+function showStatus(title, detail, { calibration = false } = {}) {
   const escape = value => value.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const startupCss = fs.readFileSync(path.join(__dirname, 'startup.css'), 'utf8');
-  const orb = title.startsWith('正在') ? '<div class="startup-orb-wrapper" aria-hidden="true"><span>T</span><span>c</span><span>o</span><span>d</span><span>e</span><div class="startup-orb"></div></div>' : '';
-  const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>TCode Desktop</title><style>${startupCss}</style><main role="status">${orb}<h1>${escape(title)}</h1><p>${escape(detail)}</p></main></html>`;
+  let visual = '';
+  let script = '';
+  let scriptPolicy = '';
+  if (calibration) {
+    visual = `<div class="startup-wordmark">BenchThread</div>
+      <div class="startup-instrument" aria-hidden="true">
+        <div class="startup-tracks">${'<div><i></i></div>'.repeat(4)}</div>
+        <div class="startup-ruler"><i class="startup-zero"></i><i class="startup-needle"></i></div>
+        <div class="startup-markers"><i class="startup-warning"></i><i class="startup-success"></i><i class="startup-error"></i></div>
+        <div class="startup-readout"><span><em>Δt =</em> <b id="startup-deviation">0.000 ms</b></span><span id="startup-calibration-status">校准中</span></div>
+      </div>`;
+    const animation = fs.readFileSync(path.join(__dirname, 'startup-meter.js'), 'utf8').replace(/\r\n?/g, '\n');
+    const hash = createHash('sha256').update(animation).digest('base64');
+    scriptPolicy = `; script-src 'sha256-${hash}'`;
+    script = `<script>${animation}</script>`;
+  } else if (title.startsWith('正在')) {
+    visual = '<div class="startup-orb-wrapper" aria-hidden="true"><span>T</span><span>c</span><span>o</span><span>d</span><span>e</span><div class="startup-orb"></div></div>';
+  }
+  const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'${scriptPolicy}"><title>TCode Desktop</title><style>${startupCss}</style><main role="status"${calibration ? ' class="startup-calibration"' : ''}>${visual}<h1>${escape(title)}</h1><p>${escape(detail)}</p></main>${script}</html>`;
   return window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
 }
 
@@ -446,13 +464,14 @@ async function openExternal(url) {
   if (response === 0) await shell.openExternal(url);
 }
 
-async function start() {
+async function start({ coldStart = false } = {}) {
   if (starting || quitting) return false;
   starting = true;
   try {
     if (backend) { computer?.rotateSession('backend_restart'); await backend.stop(); await browser?.reset(); }
     origin = undefined;
-    await showStatus('正在启动 TCode', '正在加载本地运行环境与工作台。首次启动可能需要一些时间。');
+    await showStatus(coldStart ? '正在启动本地服务' : '正在启动 TCode',
+      '正在加载本地运行环境与工作台。首次启动可能需要一些时间。', { calibration: coldStart });
     const runtimeEntry = backendExecutable || python;
     if (!fs.existsSync(runtimeEntry)) throw new Error(app.isPackaged
       ? '安装包中的 TCode 后端缺失，请重新安装应用。'
@@ -471,6 +490,10 @@ async function start() {
       url: origin, name: 'tcode_desktop_gate', value: backend.token,
       httpOnly: true, sameSite: 'strict', path: '/', secure: false,
     });
+    if (coldStart && window.isVisible() && !window.isMinimized() &&
+        window.webContents.getURL().startsWith('data:text/html;charset=utf-8,')) {
+      void window.webContents.executeJavaScript("document.dispatchEvent(new Event('benchthread:startup-ready'))").catch(() => {});
+    }
     await window.loadURL(`${origin}/desktop.html`);
     // Startup may finish while the window is occluded by another app. Present
     // the loaded workbench again, but respect a window the user explicitly hid.
@@ -757,6 +780,6 @@ if (!app.requestSingleInstanceLock()) {
       ] },
       { role: 'windowMenu' },
     ]));
-    void start();
+    void start({ coldStart: true });
   });
 }

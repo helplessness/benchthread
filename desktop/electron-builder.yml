@@ -13,6 +13,7 @@ directories:
 files:
   - main.cjs
   - startup.css
+  - startup-meter.js
   - preload.cjs
   - backend.cjs
   - native.cjs
