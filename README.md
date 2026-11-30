@@ -210,6 +210,14 @@ TCODE_SANDBOX_EGRESS_PROXY_CONTAINER=tcode-egress-proxy
 - **接入示例**：[部署自己的 FastMCP 服务](tcode_agent/MCP_QUICKSTART.md#部署自己的-fastmcp-服务) · [纯 JSON 异步 MCP](examples/third_party_mcp/json-async/README.md)（不需要文件 SDK） · [文件传输 SDK](packages/artifact-sdk/README.md)（远端收发文件） · [插件 SDK](docs/plugin-sdk/README.md)（BenchThread 侧扩展） · [React / Vue 侧栏前端 SDK](packages/tcode-panel-sdk/README.md)。
 - **项目维护**：[文档目录](docs/README.md) · [项目架构](docs/MAINTENANCE.md) · [贡献指南](CONTRIBUTING.md) · [安全与漏洞报告](SECURITY.md)。
 
+## 从论文建立课题 Wiki
+
+在研究中心打开课题，点「整理论文为课题知识」，选择 2 至 8 篇已经在文献 Wiki 发布的论文。点「生成待审核建议」后，打开「审核本次建议」，只勾选你认可的结论。生成建议本身不会发布结论。
+
+离开后再回到同一课题，可以继续查看最近一次整理的进度或打开审核建议。如果整理被服务重启打断，页面会提示手动重试，不会自动再次调用模型。已归档课题不能新建整理任务。
+
+点「问这个课题」会把已发布的课题页带入聊天。你可以问：“这几篇资料的观察条件一样吗？请指出依据和仍不确定的地方。”当 Agent 读取课题页及其证据时，回答下方的「查看来源原文」用于打开相应资料；它并不是本次选中过的全部论文清单。
+
 ## 许可证与来源
 
 项目代码按 [MIT License](LICENSE) 提供。第三方组件和外部资料沿用各自的许可证及版权声明。

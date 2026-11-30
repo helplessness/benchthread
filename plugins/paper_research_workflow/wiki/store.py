@@ -1224,6 +1224,17 @@ class PaperWikiStore:
         finally:
             connection.close()
 
+    def published_topic_page_id(self, research_id: str) -> str | None:
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                "SELECT page_id FROM pages WHERE canonical_key=? AND status='canonical'",
+                (f"research-topic:{research_id}",),
+            ).fetchone()
+            return row["page_id"] if row else None
+        finally:
+            connection.close()
+
     def get_page_user_notes(self, page_id: str) -> dict[str, Any]:
         normalized_page_id = str(page_id or "").strip()
         connection = self._connect()
@@ -1961,6 +1972,8 @@ class PaperWikiStore:
         compiler_version: str = "paper-wiki-1",
         require_evidence: bool = True,
         parent_proposal_id: str = "",
+        topic_job_id: str = "",
+        topic_sources: list | None = None,
     ) -> dict[str, Any]:
         prepared_operations: list[dict[str, Any]] = []
         connection = self._connect()
@@ -2107,6 +2120,15 @@ class PaperWikiStore:
                 proposal_id=proposal_id,
                 payload={"status": status, "trigger_kind": trigger_kind},
             )
+            if topic_job_id:
+                changed = connection.execute(
+                    "UPDATE jobs SET status='completed',progress=1,message=?,result_json=?,updated_at=? "
+                    "WHERE job_id=? AND job_type='topic_synthesis' AND status='running'",
+                    ("整理完成，请审核修改建议", _json({"proposal_id": proposal_id, "sources": topic_sources or []}),
+                     now, topic_job_id),
+                ).rowcount
+                if not changed:
+                    raise WikiConflictError("整理任务已结束，未重复生成提案")
         proposal = self.get_proposal(proposal_id)
         self._materialize_proposal(proposal)
         return proposal
@@ -2214,6 +2236,22 @@ class PaperWikiStore:
                 raise WikiValidationError(str(exc)) from exc
             if not applied_operations:
                 raise WikiValidationError("at least one Wiki change must be selected")
+            if proposal["trigger_kind"] == "topic_synthesis":
+                for operation in applied_operations:
+                    page = operation["page"]
+                    if not page.get("page_id") and connection.execute(
+                        "SELECT 1 FROM pages WHERE canonical_key=?", (page["canonical_key"],)
+                    ).fetchone():
+                        raise WikiConflictError("此课题已发布其他版本，请重新整理")
+                    # The chat reads page content as well as claims. Rebuild only
+                    # from reviewed claims, never the old body or the full draft.
+                    page["content"] = self._default_content("", page.get("claims") or [])
+                    # trigger_doc_ids on the proposal records the input corpus;
+                    # source_doc_ids on the published page records cited papers.
+                    docs = [doc for claim in page.get("claims", [])
+                            for doc in (claim.get("scope") or {}).get("source_doc_ids", [])]
+                    if docs:
+                        page["source_doc_ids"] = list(dict.fromkeys(docs))
             approved_hash = approval_hash(
                 proposal_hash=str(proposal["proposal_hash"]),
                 selection=normalized_selection,
@@ -2924,14 +2962,27 @@ class PaperWikiStore:
             "duration_ms": int((time.time() - started) * 1000),
         }
 
+    def latest_topic_job(self, research_id: str):
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                "SELECT job_id FROM jobs WHERE job_type='topic_synthesis' AND "
+                "json_extract(payload_json,'$.research_id')=? ORDER BY rowid DESC LIMIT 1",
+                (research_id,),
+            ).fetchone()
+        finally:
+            connection.close()
+        return self.get_job(row["job_id"]) if row else None
+
     def create_job(
         self,
         *,
         job_type: str,
         payload: dict[str, Any] | None = None,
         message: str = "",
+        job_id: str | None = None,
     ) -> dict[str, Any]:
-        job_id = f"wiki-job-{uuid.uuid4().hex[:16]}"
+        job_id = job_id or f"wiki-job-{uuid.uuid4().hex[:16]}"
         now = utc_now()
         with self._transaction() as connection:
             connection.execute(
@@ -2959,14 +3010,17 @@ class PaperWikiStore:
         progress: float,
         message: str = "",
         result: dict[str, Any] | None = None,
+        only_if_running: bool = False,
     ) -> dict[str, Any]:
         normalized_status = str(status or "").strip()
         if normalized_status not in {"queued", "running", "completed", "failed"}:
             raise WikiValidationError(f"unsupported Wiki job status: {normalized_status}")
         with self._transaction() as connection:
-            current = connection.execute("SELECT job_id FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            current = connection.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if current is None:
                 raise WikiNotFoundError(f"Wiki job not found: {job_id}")
+            if only_if_running and current["status"] not in ("running", "queued"):
+                return self.get_job(job_id)
             connection.execute(
                 "UPDATE jobs SET status=?,progress=?,message=?,result_json=?,updated_at=? WHERE job_id=?",
                 (

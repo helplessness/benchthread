@@ -3249,7 +3249,7 @@ async def assign_worker_task(
             next_action=str(preflight.get("next_action", "") or ""),
             last_error="preflight_blocked",
         )
-        return "❌ 任务预检失败，已阻塞。请先修复工作目录、provider 或任务输入后重试。"
+        return f"❌ 任务预检失败，已阻塞。{preflight['next_action']}"
 
     workspace_session = await SessionManager.get(worker.session_id)
     workspace_agent_name = str(
@@ -3892,7 +3892,7 @@ async def run_worker_task_inline(
             next_action=str(preflight.get("next_action", "") or ""),
             last_error="preflight_blocked",
         )
-        blocker = "任务预检失败，已阻塞。请先修复工作目录、provider 或任务输入后重试。"
+        blocker = f"任务预检失败，已阻塞。{preflight['next_action']}"
         return build_subtask_handoff(
             result_text=blocker,
             tool_trace=[],

@@ -182,6 +182,17 @@ export function MainChatTurn(props: { turn: PresentedChatTurn; latestAssistantMe
   });
   const evidenceLinks=createMemo(()=>hypothesisMapLinks(collectProcessTools([...props.turn.processMessages,...(props.turn.result?[props.turn.result]:[])]).map(entry=>entry.tool)));
   const changeLinks=createMemo(()=>researchChangesLinks(collectProcessTools([...props.turn.processMessages,...(props.turn.result?[props.turn.result]:[])]).map(entry=>entry.tool)));
+  const topicPapers = createMemo(() => {
+    const papers = new Map<string, {title: string; path?: string}>();
+    for (const {tool} of collectProcessTools([...props.turn.processMessages, ...(props.turn.result ? [props.turn.result] : [])])) {
+      if (tool.tool_name !== 'paper_wiki_get_page' || tool.error || tool.state !== 'completed') continue;
+      const sources = tool.metadata?.topic_sources;
+      if (Array.isArray(sources)) for (const source of sources) {
+        if (typeof source?.doc_id === 'string' && typeof source.title === 'string') papers.set(source.doc_id, {title:source.title, path:source.path});
+      }
+    }
+    return [...papers.entries()];
+  });
   return <div class="flex flex-col gap-4" data-search-message-ids={[props.turn.user?.id, props.turn.result?.id, ...props.turn.processMessages.map(message=>message.id)].filter(Boolean).join(' ')}>
     <Show when={props.turn.user?.presentation !== 'async_hidden_prompt' ? props.turn.user : undefined}>
       {message => <div class="main-chat-row main-chat-row--user">
@@ -207,6 +218,12 @@ export function MainChatTurn(props: { turn: PresentedChatTurn; latestAssistantMe
     <Show when={!props.turn.running}><For each={actionCards()}>{action=><div class="main-chat-row main-chat-row--agent"><ResearchActionCard action={action}/></div>}</For></Show>
     <For each={evidenceLinks()}>{link=><div class="main-chat-row main-chat-row--agent"><HypothesisEvidenceSummary link={link}/></div>}</For>
     <For each={changeLinks()}>{link=><div class="main-chat-row main-chat-row--agent"><ResearchChangesSummary link={link} /></div>}</For>
+    <Show when={topicPapers().length}><div class="main-chat-row main-chat-row--agent flex flex-wrap items-center gap-2 text-sm">
+      <span>查看来源原文</span><For each={topicPapers()}>{([docId, {title,path}]) =>
+        <button class="text-left underline underline-offset-2" onClick={() => path ? sessionStore.requestFilePreview(path) : window.dispatchEvent(
+          new CustomEvent('tcode-preview-library-paper', {detail: {docId, title}}))}>{title}</button>
+      }</For>
+    </div></Show>
   </div>;
 }
 
