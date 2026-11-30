@@ -702,6 +702,10 @@ class ToolDefinitionRouter:
                 len(admitted),
                 "no_safe_match_keeps_full_catalog",
             )
+        if categories != ["text"]:
+            # Preserve the no-match fallback above and the original schema order.
+            keep = {id(tool) for tool in selected}
+            selected = [tool for tool in admitted if id(tool) in keep or tool.name == "question"]
         return ToolRoutingResult(
             selected,
             True,

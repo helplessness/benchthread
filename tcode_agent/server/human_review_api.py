@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from ..runtime import TaskRuntimeStore
 from ..runtime.shared_tracker import SharedTracker
+from ..session.manager import SessionManager
 from ..task.orchestration import build_action_policy
 from . import workflow_runtime
 from ._shared import (
@@ -20,20 +21,20 @@ from ._shared import (
     _resume_session_after_human_review,
 )
 from .workspace_scope import (
+    _resolve_workdir_from_name_or_path,
     _session_owner_kwargs,
     _user_workdirs_root,
     _workspace_context_from_request,
 )
-from .auth import auth_required
+from .auth import auth_required, current_user_from_request
+from .workdirs import same_resolved_path
 from .job_workspace import (
     _find_human_review_store_for_update,
     _has_approved_review_for_call,
     _load_aggregated_human_review_queue,
     _load_human_review_config,
-    _load_human_review_queue,
     _load_human_review_queue_for_workdir,
     _normalize_review_workspace,
-    _save_human_review_queue,
     _save_human_review_queue_for_workdir,
 )
 from .schemas import (
@@ -42,7 +43,6 @@ from .schemas import (
     HumanReviewRejectRequest,
     HumanReviewSubmitRequest,
 )
-from .state import ServerState
 from .workflow_api import _sync_workflow_human_review_decision
 
 router = APIRouter()
@@ -125,6 +125,7 @@ async def list_human_review_queue(
     review_id: str = "",
     review_identifier: str = "",
     session_id: str = "",
+    notices_only: bool = False,
 ):
     safe_limit = max(1, min(500, int(limit)))
     store = _load_aggregated_human_review_queue()
@@ -136,6 +137,8 @@ async def list_human_review_queue(
     ]
     _reconcile_resolved_human_review_runtimes(reviews)
 
+    if notices_only:
+        status = "pending_review"
     if status:
         status_lower = status.lower()
         reviews = [
@@ -159,7 +162,15 @@ async def list_human_review_queue(
     if review_identifier.strip():
         reviews = [r for r in reviews if str(r.get("identifier") or "") == review_identifier.strip()]
     ordered = list(reversed(reviews))
-    selected = ordered[:safe_limit]
+    if notices_only:
+        # Complete sidebar snapshot after account/session filtering. Never send
+        # full tool arguments, attachments or the review history in this view.
+        selected = [{
+            **{key: r.get(key) for key in ("id", "identifier", "status", "tool_server", "tool_name")},
+            "review_data": {key: (r.get("review_data") or {}).get(key) for key in ("session_id", "parent_session_id")},
+        } for r in ordered]
+    else:
+        selected = ordered[:safe_limit]
 
     return {
         "count": len(selected),
@@ -169,7 +180,13 @@ async def list_human_review_queue(
 
 
 @router.post("/api/human-review/submit")
-async def submit_human_review(request: HumanReviewSubmitRequest):
+async def submit_human_review(request: HumanReviewSubmitRequest, http_request: Request):
+    if auth_required() and current_user_from_request(http_request) is None:
+        raise HTTPException(401, "请先登录以提交审核")
+    return await _submit_scoped_review(request, _workspace_context_from_request(http_request))
+
+
+async def _submit_scoped_review(request: HumanReviewSubmitRequest, context):
     config = _load_human_review_config()
     if not config.get("enabled", False):
         raise HTTPException(400, "Human review is not enabled")
@@ -177,12 +194,43 @@ async def submit_human_review(request: HumanReviewSubmitRequest):
     issue_id = request.issue_id or f"review-{uuid.uuid4().hex[:10]}"
     issue_identifier = (
         request.issue_identifier
-        or f"REVIEW-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
+        or f"REVIEW-{uuid.uuid4().hex[:12]}"
     )
     now = datetime.utcnow().isoformat() + "Z"
-    review_data = request.review_data or {}
-    if not isinstance(review_data, dict):
-        review_data = {}
+    review_data = dict(request.review_data or {})
+    workspace = review_data.get("workspace") or {}
+    if not isinstance(workspace, dict):
+        raise HTTPException(422, "workspace 必须是对象")
+    session_id = str(review_data.get("session_id") or workspace.get("session_id") or "").strip()
+    if not session_id:
+        raise HTTPException(422, "缺少 session_id，无法确认审核所属工作区")
+    session = await SessionManager.get(session_id, **_session_owner_kwargs(context))
+    if not session:
+        raise HTTPException(404, "审核会话不存在或不属于当前账号")
+    workdir = _resolve_workdir_from_name_or_path(workdir_name=session.workspace_id, context=context)
+    if not session.workdir or not same_resolved_path(session.workdir, workdir):
+        raise HTTPException(409, "无法确认会话的工作区目录")
+    owner = dict(session_id=session.id, parent_session_id=session.parent_id or "",
+                 tenant_id=context.tenant_id, user_id=context.user_id, workspace_id=session.workspace_id)
+    for source in (review_data, workspace):
+        if any(source.get(k) and source[k] != v for k, v in {**owner, "workdir_name": session.workspace_id}.items()) or any(
+            source.get(k) and not same_resolved_path(source[k], workdir) for k in ("workdir", "store_workdir")
+        ):
+            raise HTTPException(409, "审核归属与当前会话工作区不一致")
+    if workspace.get("context_file"):
+        try:
+            in_workspace = Path(workspace["context_file"]).resolve().is_relative_to(Path(workdir).resolve())
+        except (TypeError, ValueError, OSError, RuntimeError):
+            in_workspace = False
+        if not in_workspace:
+            raise HTTPException(409, "审核上下文文件不属于当前工作区")
+    review_data.update(owner, workdir=workdir, store_workdir=workdir)
+    if workspace:
+        review_data["workspace"] = {**workspace, **owner, "workdir": workdir}
+    if (request.issue_id or request.issue_identifier) and _find_human_review_store_for_update(
+        issue_id=issue_id, issue_identifier=issue_identifier,
+    ):
+        raise HTTPException(409, "审核标识已存在，请使用唯一标识")
 
     review_record = {
         "id": issue_id,
@@ -211,7 +259,7 @@ async def submit_human_review(request: HumanReviewSubmitRequest):
         issue_ref = str(review_workspace.get("issue_identifier", "") or "").strip()
         if not task_id and issue_ref:
             tracker_task = SharedTracker.get_task(
-                identifier=issue_ref, workdir=ServerState.get_workdir()
+                identifier=issue_ref, workdir=workdir
             )
             if tracker_task:
                 task_id = str(tracker_task.get("task_id", "") or "").strip()
@@ -219,11 +267,7 @@ async def submit_human_review(request: HumanReviewSubmitRequest):
         if task_id:
             review_record["task_id"] = task_id
 
-    store = _load_human_review_queue()
-    reviews = store.get("reviews", [])
-    reviews.append(review_record)
-    store["reviews"] = reviews
-    _save_human_review_queue(store)
+    SharedTracker.upsert_review(review_record, workdir)
 
     task_id = str(review_record.get("task_id", "") or "").strip()
     if task_id:
@@ -236,7 +280,7 @@ async def submit_human_review(request: HumanReviewSubmitRequest):
                     "review_identifier": issue_identifier,
                     "reason": str(review_record.get("reason", "") or ""),
                 },
-                workdir=ServerState.get_workdir(),
+                workdir=workdir,
             )
         except Exception:
             pass

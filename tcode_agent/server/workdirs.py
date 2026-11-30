@@ -14,7 +14,7 @@ from ..sqlite_runtime import connect as sqlite_connect
 
 from fastapi import HTTPException
 
-from ..workspace_lifecycle import managed_workspace_owner_from_path
+from ..workspace_lifecycle import managed_workspace_owner_from_path, workspace_mutation_lock as _WORKSPACE_MUTATION_LOCK
 
 
 DEFAULT_USER_WORKDIRS = ("workspace-1", "workspace-2", "workspace-3")
@@ -22,7 +22,6 @@ DEFAULT_TENANT_ID = "admin_tenant"
 DEFAULT_USER_ID = "local-user"
 DEFAULT_WORKSPACE_ID = "workspace-1"
 _WORKSPACE_STATE_LOCK = threading.RLock()
-_WORKSPACE_MUTATION_LOCK = threading.RLock()
 _HIDDEN_WORKSPACE_STATUSES = {
     "deleting",
     "deleted",

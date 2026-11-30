@@ -236,12 +236,10 @@ async def compact_session(session_id: str, request: Request):
                     pass
 
 
-@router.get("/api/sessions/{session_id}/agent-workspace")
-async def get_main_agent_workspace(session_id: str, request: Request):
-    """Show a main session's private files and pending changes."""
+async def _main_agent_workspace(session_id: str, request: Request):
     workspace_context = _workspace_context_from_request(request)
     session = await SessionManager.get(
-        session_id, **_session_owner_kwargs(workspace_context)
+        session_id, **_session_owner_kwargs(workspace_context, include_workspace=True)
     )
     if session is None or session.parent_id:
         raise HTTPException(404, "Session not found")
@@ -264,15 +262,80 @@ async def get_main_agent_workspace(session_id: str, request: Request):
     )
     if workspace is None or workspace.status == "cleaned":
         raise HTTPException(404, "Session workspace not found")
-    workspace = AgentWorkspaceManager.inspect(workspace)
+    if workspace.session_id != session_id:
+        raise HTTPException(404, "Session workspace not found")
+    # The file record is inside the project. Anchor it to the session store
+    # before inspecting either tree or allowing a file to be brought back.
+    if (workspace.workspace_id != workspace_id or workspace.kind != "main-agent"
+            or not workspace.isolated or workspace.control_workdir != control_workdir
+            or any(getattr(workspace, key) != workspace_metadata.get(key)
+                   for key in ("strategy", "execution_workdir", "base_sha"))):
+        raise HTTPException(409, "副本与任务绑定不一致")
+    source = Path(control_workdir)
+    execution = Path(workspace.execution_workdir)
+    if workspace.strategy == "git_worktree":
+        repo = AgentWorkspaceManager._repo_root(source)
+        if not repo or repo != Path(workspace.repo_root) or not source.is_relative_to(repo):
+            raise HTTPException(409, "原项目位置已变化")
+        relative = source.relative_to(repo)
+    elif workspace.strategy == "snapshot":
+        relative = Path(".")
+    else:
+        raise HTTPException(409, "不支持此副本类型")
+    if workspace.worktree_path / relative != execution or execution.resolve() != execution:
+        raise HTTPException(409, "副本目录已变化")
+    return workspace
+
+
+@router.get("/api/sessions/{session_id}/agent-workspace")
+async def get_main_agent_workspace(session_id: str, request: Request):
+    workspace = await _main_agent_workspace(session_id, request)
+    workspace = await asyncio.to_thread(AgentWorkspaceManager.inspect, workspace)
     return {
         "session_id": session_id,
-        "control_workdir": control_workdir,
+        "control_workdir": workspace.control_workdir,
         "execution_workdir": workspace.execution_workdir,
+        "relative_to_start": workspace.strategy == "snapshot" or "fork_baseline" in workspace.provenance,
         "changed_files": workspace.changed_files,
         "dirty": workspace.dirty,
         "error": workspace.error,
     }
+
+
+class ForkFileRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+    confirmation: str | None = Field(default=None, min_length=64, max_length=64)
+
+
+class UndoFileRequest(BaseModel):
+    receipt: int | None = Field(default=None, gt=0)
+    confirmation: str | None = Field(default=None, min_length=64, max_length=64)
+
+
+@router.post("/api/sessions/{session_id}/direct-changes")
+async def session_direct_changes(session_id: str, payload: UndoFileRequest, request: Request):
+    from ..workspace.write_receipt import direct_changes
+    context = _workspace_context_from_request(request)
+    session = await SessionManager.get(session_id, **_session_owner_kwargs(context, include_workspace=True))
+    if not session or session.parent_id or (session.metadata or {}).get("agent_workspace", {}).get("isolated"):
+        raise HTTPException(404, "没有此任务的本地文件记录")
+    workdir_utils.assert_workspace_active(ServerState.get_workdir(), context)
+    try:
+        return await asyncio.to_thread(direct_changes, (context.tenant_id, context.user_id, context.workspace_id, session_id),
+                                       session.workdir, receipt=payload.receipt, confirmation=payload.confirmation,
+                                       desktop_scope=context)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(409, str(exc) if isinstance(exc, ValueError) else "文件无法安全访问") from exc
+
+
+@router.post("/api/sessions/{session_id}/agent-workspace/file")
+async def preview_or_apply_fork_file(session_id: str, payload: ForkFileRequest, request: Request):
+    from ..workspace.file_transfer import fork_file
+    workspace = await _main_agent_workspace(session_id, request)
+    try:
+        return await asyncio.to_thread(fork_file, workspace, payload.path, payload.confirmation)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(409, str(exc) if isinstance(exc, ValueError) else "文件无法安全访问") from exc
 
 
 def _serialize_session_summary(session: Session) -> dict[str, Any]:
@@ -290,6 +353,12 @@ def _serialize_session_summary(session: Session) -> dict[str, Any]:
     )
     if not session.parent_id:
         summary["agent_name"] = normalize_primary_agent_name(summary.get("agent_name"))
+        runtime = ServerState.sessions.get(session.id)
+        if runtime and _runtime_session_matches_context(runtime, session_context, include_workspace=True):
+            summary["pending_permission_id"] = (ServerState.pending_permission_request(session.id) or {}).get("request_id", "")
+            summary["pending_question_ids"] = [
+                question["request_id"] for question in ServerState.pending_question_requests(session.id)
+            ]
     return summary
 
 

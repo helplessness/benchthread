@@ -8,11 +8,11 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from tcode_agent.runtime.guidance_store import GuidanceSQLiteStore
-from tcode_agent.runtime.agent_backend import NormalizedRunInput
+from tcode_agent.runtime.agent_backend import NormalizedRunInput, RunContext
 from tcode_agent.runtime.guidance import (
     EXTERNAL_RESTART_CANCELLING, EXTERNAL_RESTART_READY, GuidanceMode, GuidanceSafePoint, GuidanceStaleTurn, OwnerScope,
 )
-from tcode_agent.runtime.run_coordinator import AgentRunStore, RunConflictError
+from tcode_agent.runtime.run_coordinator import AgentRunStore, RunConflictError, RunCoordinator
 from tcode_agent.server import _shared, chat_control_api
 from tcode_agent.server import auth
 from tcode_agent.server.guidance_runtime import GuidanceRuntime
@@ -663,6 +663,103 @@ def test_external_guidance_worker_only_dispatches_a_confirmed_restart(
     else:
         dispatch.assert_not_awaited()
         assert updated.status.value == "failed" and updated.failure_code == "expired_turn_unapplied"
+
+
+@pytest.mark.parametrize("runnable_at_stop", [False, True])
+def test_stop_cancels_external_guidance_before_it_reserves(
+    isolated_guidance_status, monkeypatch, tmp_path, runnable_at_stop,
+):
+    _, session, item, scope = isolated_guidance_status
+    sid = session.id
+    owner_key = "tenant:user"
+    runtime_id = "external-test"
+    with closing(SessionSQLiteStore._connect(scope["workdir"])) as conn:
+        conn.execute(
+            """UPDATE guidance_items SET runtime_id=?, source_run_id='source', status='pending',
+               effect=?, claim_token='', claim_lease_expires_at=NULL WHERE id=?""",
+            (runtime_id, EXTERNAL_RESTART_READY, item.id),
+        )
+        conn.execute("DELETE FROM messages WHERE session_id=? AND guidance_id=?", (sid, item.id))
+
+    store = AgentRunStore(tmp_path / "runs.sqlite")
+    store.reserve(
+        owner_key=owner_key, workspace_id="workspace",
+        run_input=NormalizedRunInput(thread_id=sid, run_id="source", runtime_id=runtime_id, messages=[]),
+        request_digest="source", client_request_id="source",
+    )
+    store.update(owner_key, sid, "source", status="cancelled", last_sequence=1)
+    coordinator = RunCoordinator(Mock(), store=store)
+    monkeypatch.setattr(chat_control_api.run_coordinator, "store", store)
+    monkeypatch.setattr("tcode_agent.presentation.result_selection.enabled", lambda: False)
+    state = _shared.ServerState
+    monkeypatch.setattr(state, "session_locks", {})
+    monkeypatch.setattr(state, "cancelled_session_ids", set())
+    monkeypatch.setattr(chat_control_api.guidance_runtime, "ensure_workdir", Mock())
+    monkeypatch.setattr(_shared, "_guidance_message_persisted", AsyncMock(return_value=False))
+
+    clear_guidance = _shared._clear_session_guidance
+    replacement = None
+
+    async def clear_after_stop(persisted):
+        nonlocal replacement
+        if runnable_at_stop:
+            # A fresh request can clear the session flag; cancellation of the
+            # old queue worker still has to fence its own dispatch.
+            state.clear_session_cancelled(sid)
+            replacement = asyncio.create_task(asyncio.Event().wait())
+            state.set_guidance_task(sid, replacement)
+        await clear_guidance(persisted)
+
+    monkeypatch.setattr(_shared, "_clear_session_guidance", clear_after_stop)
+
+    async def run():
+        preparing = asyncio.Event()
+        release = asyncio.Event()
+        reserve_checks = []
+        child = None
+        input_read = SessionManager.get
+
+        async def get_session(session_id, **kwargs):
+            if asyncio.current_task() is child:
+                preparing.set()
+                await release.wait()
+            return await input_read(session_id, **kwargs)
+
+        async def dispatch(_session_id, _message, *, before_reserve, guidance_source_run_id, **_kwargs):
+            nonlocal child
+            child = asyncio.current_task()
+            run_id = "guided"
+            context = RunContext("tenant", "user", "workspace", scope["workdir"], sid, run_id, "", runtime_id, run_id)
+
+            def check():
+                reserve_checks.append(True)
+                before_reserve()
+
+            await coordinator.prepare(
+                NormalizedRunInput(thread_id=sid, run_id=run_id, runtime_id=runtime_id, messages=[]),
+                context, guidance_source_run_id=guidance_source_run_id, before_reserve=check,
+            )
+            pytest.fail("stopped guidance reached Run reservation")
+
+        monkeypatch.setattr(SessionManager, "get", get_session)
+        monkeypatch.setattr(_shared, "_run_session_turn_background", dispatch)
+        assert _shared._ensure_session_guidance_drain_v2(sid)
+        worker = state.get_guidance_task(sid)
+        await asyncio.wait_for(preparing.wait(), timeout=3)
+        if runnable_at_stop:
+            release.set()  # Dispatch is runnable ahead of the cancelled worker's finally block.
+        state.mark_session_cancelled(sid)
+        await state.cancel_session(sid, clear_guidance=True)
+        assert isinstance((await asyncio.gather(worker, return_exceptions=True))[0], asyncio.CancelledError)
+        assert child.cancelled()
+        assert bool(reserve_checks) is runnable_at_stop
+        assert state.get_guidance_task(sid) is replacement
+
+    asyncio.run(run())
+    assert store.get(owner_key, sid, "guided") is None
+    assert store.get(owner_key, sid, "source")["status"] == "cancelled"
+    [updated] = GuidanceSQLiteStore.list_for_session(session_id=sid, **scope)
+    assert updated.status.value == "cancelled"
 
 
 @pytest.mark.parametrize(("archive", "terminal", "expected"), [

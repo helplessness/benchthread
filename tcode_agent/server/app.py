@@ -420,6 +420,11 @@ async def chat_status(session_id: str, request: Request):
     )
     if persisted is None and not runtime_matches:
         raise HTTPException(404, "Session not found")
+    def live_permission():
+        current = ServerState.sessions.get(session_id)
+        if isinstance(current, dict) and _runtime_session_matches_context(current, workspace_context):
+            return ServerState.pending_permission_request(session_id)
+        return None
     if persisted is not None:
         await _migrate_session_guidance_v2(persisted)
         guidance_scope = {
@@ -465,12 +470,13 @@ async def chat_status(session_id: str, request: Request):
         )
         return {
             **_chat_runtime_status_payload(session_id),
+            "permission_request": live_permission(),
             "pending_guidance_count": pending_total,
             "pending_guidance_interrupt": bool(counts.get("pending_steer_count", 0)),
             "guidance_worker_active": pending_total > 0,
             **counts,
         }
-    return _chat_runtime_status_payload(session_id)
+    return {**_chat_runtime_status_payload(session_id), "permission_request": live_permission()}
 
 
 app.include_router(workspaces_api.router)
@@ -989,6 +995,11 @@ def create_static_dir():
 
 def run_server(host: str = "127.0.0.1", port: int = 8080, reload: bool = False):
     create_static_dir()
+    # The actual listener, not the independently configurable tracker endpoint.
+    local_host = "::1" if host == "::" else "127.0.0.1" if host == "0.0.0.0" else host
+    os.environ["TCODE_WEB_SELF_BASE"] = f"http://{'[' + local_host + ']' if ':' in local_host else local_host}:{port}"
+    if os.getenv("HUMAN_REVIEW_ENABLED", "").lower() == "true" and not os.getenv("TCODE_HUMAN_REVIEW_API_BASE"):
+        os.environ["TCODE_HUMAN_REVIEW_API_BASE"] = os.environ["TCODE_WEB_SELF_BASE"]
     os.environ["TCODE_WEB_MODEL_LOOPBACK"] = "1" if host in {"127.0.0.1", "::1"} else "0"
     uvicorn.run(
         "tcode_agent.server.app:app",

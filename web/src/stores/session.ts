@@ -248,6 +248,8 @@ export interface Session {
   is_archived?: boolean;
   archived_at?: number;
   async_completion_unread_count?: number;
+  pending_question_ids?: string[];
+  pending_permission_id?: string;
   mode?: 'general' | 'research';
   research_id?: string;
   mode_source?: string;
@@ -304,6 +306,7 @@ type SessionRuntimeState = {
   status: string;
   runningTool: RunningTool | null;
   permissionRequest: PermissionRequest | null;
+  permissionRevision?: number;
   questionRequest: QuestionRequest | null;
 };
 
@@ -744,7 +747,8 @@ function createSessionStore() {
   };
 
   const setSessionPermissionRequest = (sessionId: string, value: PermissionRequest | null) => {
-    patchSessionRuntime(sessionId, { permissionRequest: value || null });
+    patchSessionRuntime(sessionId, { permissionRequest: value || null,
+      permissionRevision: (getSessionRuntime(sessionId).permissionRevision || 0) + 1 });
     if (currentSessionId() === sessionId) {
       setPermissionRequestSignal(value || null);
     }

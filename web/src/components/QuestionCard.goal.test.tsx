@@ -28,9 +28,9 @@ it('keeps the input after using a default and labels its provenance', () => {
   expect(html).toContain('提交答案');
 });
 
-it('leaves the ordinary question layout and default response path unchanged', () => {
+it('sizes an ordinary side question to its contents', () => {
   const html = renderToString(() => <QuestionCard request={{request_id:'q',session_id:'s',question:question.payload}}/>);
-  expect(html).toContain('h-[360px]');
+  expect(html).toContain('max-h-[360px]');
   expect(html).not.toContain('超时暂用默认值');
 });
 
@@ -45,17 +45,24 @@ it('renders every independent question without truncating the batch', () => {
     ],
   }}}/>);
   expect(html).toContain('data-question-batch');
-  expect(html).toContain('需要你的回答 ·');
-  expect(html).toContain('5<!--/--> 项');
+  expect(html).toContain('已答');
   expect(html).toContain('目标平台？');
   expect(html).toContain('需要哪些功能？');
   expect(html).toContain('谁会使用？');
   expect(html).toContain('如何分发？');
   expect(html).toContain('提交全部回答');
   expect(html).toContain('问题组翻页');
-  expect(html).toContain('翻页不提交答案');
   expect(html).not.toContain('max-h-[600px]');
   expect(html.match(/<fieldset[^>]*\shidden(?:\s|=|>)/g)?.length).toBe(4);
+});
+
+it('does not reserve a pager or a custom input for a single choice question', () => {
+  const html = renderToString(() => <QuestionPager requests={[{request_id:'pick',session_id:'owner',
+    question:{question:'使用哪组样本？',type:'single',options:['对照组','实验组'],allow_custom:true}}]}/>);
+  expect(html).toContain('使用哪组样本？');
+  expect(html).toContain('自定义输入');
+  expect(html).toContain('提交回答');
+  expect(html).not.toMatch(/问题组翻页|<input|第 1|h-\[360px\]/);
 });
 
 it('combines independent requests into one paged form and one submit action', () => {

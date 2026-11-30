@@ -121,7 +121,8 @@ requires a stable `id`, `question`, and its own type/options. The user sees the
 items together and submits them once. Keep `question` as an optional batch title.
 Do not pack unrelated questions into one free-text string.
 
-Use this when missing input or a blocking choice prevents further task execution.
+Ask for missing input or a material choice only the user can make, even if one
+could proceed by guessing. Check available evidence and prior answers first.
 In goal mode the host retains the question without blocking independent authorized
 work. Required inputs never expire. Only optional language/verbosity/format
 preferences with a valid default may time out; unanswered questions prevent final

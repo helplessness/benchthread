@@ -176,7 +176,10 @@ async def run_sandbox_file_io(
             payload['output'] = str(payload.get('output') or '').replace(str(state['work']), '/workspace')
             if operation in {'write', 'edit'} and not payload.get('error'):
                 relative = decision.relative_path
-                state['publish'](relative, (state['work'] / relative).read_bytes(), state['hashes'].get(relative))
+                from ..workspace.write_receipt import native_capture
+                data, previous = (state['work'] / relative).read_bytes(), state['hashes'].get(relative)
+                with native_capture(context, state, relative, data, previous):
+                    state['publish'](relative, data, previous)
         return ToolResult(
             title=title or decision.display_path,
             output=str(payload.get("output") or ""),

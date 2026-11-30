@@ -1789,20 +1789,11 @@ async def websocket_chat(websocket: WebSocket):
                     if requested_desktop_permission_mode == "auto":
                         return "always"
                     request_id = str(uuid.uuid4())
-                    future = ServerState.create_permission_future(
-                        session_id, request_id
-                    )
-
-                    await websocket.send_json(
-                        permission_request_event(
-                            request_id=request_id,
-                            session_id=session_id,
-                            tool_name=tool_name,
-                            arguments=arguments,
-                        )
-                    )
-
+                    event = permission_request_event(request_id=request_id, session_id=session_id,
+                                                     tool_name=tool_name, arguments=arguments)
+                    future = ServerState.create_permission_future(session_id, request_id, event)
                     try:
+                        await websocket.send_json(event)
                         decision = await asyncio.wait_for(future, timeout=120)
                         return decision
                     except asyncio.TimeoutError:

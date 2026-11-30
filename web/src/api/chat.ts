@@ -1812,6 +1812,7 @@ export async function confirmOutcomeResult(options: {
 
 export async function respondPermission(requestId: string, response: 'once' | 'always' | 'reject' | 'allow', sessionId = sessionStore.currentSessionId()): Promise<void> {
   if (!sessionId) throw new Error('没有活动会话');
+  const identity = composerIdentity();
 
   const result = await fetch(`${API_BASE}/api/chat/permission`, {
     method: 'POST',
@@ -1825,6 +1826,10 @@ export async function respondPermission(requestId: string, response: 'once' | 'a
     }),
   });
   await requireInteractionSuccess(result);
+  if (identity === composerIdentity()) {
+    sessionStore.setSessions(items => items.map(s => s.session_id === sessionId && s.pending_permission_id === requestId
+      ? {...s,pending_permission_id:''} : s));
+  }
 }
 
 export async function cancelMessage(): Promise<void> {
@@ -2034,14 +2039,32 @@ export async function deleteChatGuidanceItem(
   return normalizeChatGuidanceQueue(data, sessionId, 'deleted');
 }
 
+const recoverablePermissions = new WeakSet<object>();
+const latestPermissionPoll = new Map<string, symbol>();
 export async function getChatRuntimeStatus(sessionId: string): Promise<ChatRuntimeStatus | null> {
   // Callers may start polling inside a Solid effect: this snapshot must not
   // subscribe that effect to the runtime state it is about to update.
   const questionAtStart = untrack(() => sessionStore.getSessionRuntimeState(sessionId).questionRequest);
+  const {permissionRequest:permissionAtStart,permissionRevision} = untrack(() => sessionStore.getSessionRuntimeState(sessionId));
+  const identity = untrack(composerIdentity);
+  const pollKey = JSON.stringify([identity, sessionId]);
+  const poll = Symbol();
+  latestPermissionPoll.set(pollKey, poll);
   try {
     const resp = await fetch(`${API_BASE}/api/chat/status/${encodeURIComponent(sessionId)}`);
     if (!resp.ok) return null;
     const data = await resp.json();
+    if (composerIdentity() !== identity) return null;
+    if ('permission_request' in data && latestPermissionPoll.get(pollKey) === poll &&
+        sessionStore.getSessionRuntimeState(sessionId).permissionRevision === permissionRevision) {
+      const p = data.permission_request;
+      if (p?.session_id === sessionId && p.request_id && p.tool_name) {
+        if (permissionAtStart?.request_id !== p.request_id) sessionStore.setSessionPermissionRequest(sessionId, p);
+        recoverablePermissions.add(sessionStore.getSessionRuntimeState(sessionId).permissionRequest!);
+      } else if (permissionAtStart && recoverablePermissions.has(permissionAtStart)) {
+        sessionStore.setSessionPermissionRequest(sessionId, null);
+      }
+    }
     const normalized: ChatRuntimeStatus = {
       session_id: String(data.session_id || sessionId),
       running: isForegroundChatRunning(data),
@@ -2109,6 +2132,8 @@ export async function getChatRuntimeStatus(sessionId: string): Promise<ChatRunti
     return normalized;
   } catch {
     return null;
+  } finally {
+    if (latestPermissionPoll.get(pollKey) === poll) latestPermissionPoll.delete(pollKey);
   }
 }
 

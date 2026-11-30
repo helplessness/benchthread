@@ -128,8 +128,10 @@ NEVER:
 
             new_content = content.replace(parsed.oldString, parsed.newString, 1)
 
-            with open(filepath, "w", encoding="utf-8") as f:
-                f.write(new_content)
+            from ...workspace.write_receipt import capture
+            with capture(context, decision, new_content):
+                with open(filepath, "w", encoding="utf-8") as f:
+                    f.write(new_content)
 
             return ToolResult(
                 title=decision.display_path,

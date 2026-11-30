@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any
 from .sqlite_runtime import connect as sqlite_connect
+
+workspace_mutation_lock = threading.RLock()
 
 
 HIDDEN_WORKSPACE_STATUSES = frozenset(

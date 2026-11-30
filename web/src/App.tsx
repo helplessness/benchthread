@@ -31,11 +31,12 @@ import type { CollaborationTab } from './components/CollaborationPanel';
 import { composerDrafts, composerKey } from './stores/composer';
 import { readSideChatSelection, saveSideChatSelection, sideChatDraftKey } from './utils/sideChat';
 import { activeRuntimeNotices, sessionWorkspaceId, type RuntimeNotice } from './utils/sessionRuntimeNotices';
+import { reviewDecisions } from './api/humanReview';
 import { mergeWithLocalSyntheticMessages } from './utils/messageSnapshots';
 import type { StructureRequest } from './components/StructureWorkspace';
 import { sessionStore, toVisibleAgentName } from './stores/session';
 import type { SearchHit } from './api/globalSearch';
-import { bootstrapSession, getHumanReviewQueue, getSession, getSessions, getSymphonyLocalIssues, getTeamCatalog, listScheduledNotifications, listWorkflowRuns, type AuthUser, type HumanReviewItem, type KanbanCard, type MCPServerStatus, type SymphonyLocalIssue, type WorkflowRun } from './api/client';
+import { bootstrapSession, getPendingReviewNotices, getSession, getSessions, getSymphonyLocalIssues, getTeamCatalog, listScheduledNotifications, listWorkflowRuns, type AuthUser, type ReviewNoticeItem, type KanbanCard, type MCPServerStatus, type SymphonyLocalIssue, type WorkflowRun } from './api/client';
 import { getTeamCatalogEntryByAgentName, hydrateTeamCatalog, isFixedTeamBootstrapAgent, usesFixedScheduler } from './utils/teamRegistry';
 import { dismissDetailsOnOutsideClick } from './utils/dismissDetails';
 import { installButtonFeedback } from './utils/buttonFeedback';
@@ -307,7 +308,10 @@ export default function App(props: AppProps) {
     localStorage.setItem(key, JSON.stringify(stored));
   });
   const [workflowAlertRuns, setWorkflowAlertRuns] = createSignal<WorkflowRun[] | null>(null);
-  const [reviewAlerts, setReviewAlerts] = createSignal<HumanReviewItem[] | null>(null);
+  const [reviewAlerts, setReviewAlerts] = createSignal<ReviewNoticeItem[] | null>(null);
+  const [resolvedReviews, setResolvedReviews] = createSignal(new Set<string>());
+  const stillPending = (notice: RuntimeNotice) => notice.page !== 'review'
+    || !resolvedReviews().has(notice.reviewId || notice.externalId);
   const [asyncIssueAlerts, setAsyncIssueAlerts] = createSignal<SymphonyLocalIssue[] | null>(null);
   const [alertScope, setAlertScope] = createSignal('');
   let collaborationSession = '';
@@ -481,6 +485,8 @@ export default function App(props: AppProps) {
         workdir_name: session.workdir_name,
         task_runtime: session.task_runtime,
         async_completion_unread_count: Number(session.async_completion_unread_count || 0),
+        pending_question_ids: session.pending_question_ids,
+        pending_permission_id: session.pending_permission_id,
         mode: session.mode === 'research' ? 'research' as const : 'general' as const,
         research_id: session.research_id || undefined,
         mode_source: session.mode_source || undefined,
@@ -934,22 +940,35 @@ export default function App(props: AppProps) {
   createEffect(() => {
     const workspace = currentWorkspaceId();
     setWorkflowAlertRuns(null); setReviewAlerts(null); setAsyncIssueAlerts(null);
+    setResolvedReviews(new Set<string>());
     setAlertScope(`${identity()}:${workspace}`);
     if (!currentUser() || !workspace) return;
     let disposed = false;
     let loading = false;
+    let decisionRevision = 0;
+    const onDecision = (event: Event) => {
+      const review = (event as CustomEvent<ReviewNoticeItem>).detail;
+      decisionRevision++;
+      setResolvedReviews(prev => new Set([...prev, review.id, review.identifier || review.id]));
+    };
+    reviewDecisions.addEventListener('resolved', onDecision);
+    onCleanup(() => reviewDecisions.removeEventListener('resolved', onDecision));
     const refresh = async () => {
       if (loading) return;
       loading = true;
+      const revision = decisionRevision;
       try {
         const results = await Promise.allSettled([
           listWorkflowRuns({ workdir_name: workspace }),
-          getHumanReviewQueue('pending_review', 500),
+          getPendingReviewNotices(),
           getSymphonyLocalIssues(500, '', { workspaceId: workspace }),
         ]);
         if (disposed) return;
         if (results[0].status === 'fulfilled') setWorkflowAlertRuns(results[0].value.runs);
-        if (results[1].status === 'fulfilled') setReviewAlerts(results[1].value.reviews);
+        if (results[1].status === 'fulfilled') {
+          setReviewAlerts(results[1].value.reviews);
+          if (revision === decisionRevision) setResolvedReviews(new Set<string>());
+        }
         if (results[2].status === 'fulfilled') setAsyncIssueAlerts(results[2].value.issues);
       } finally { loading = false; }
     };
@@ -965,7 +984,7 @@ export default function App(props: AppProps) {
       fresh ? workflowAlertRuns() : null,
       fresh ? reviewAlerts() : null,
       fresh ? asyncIssueAlerts() : null,
-    );
+    ).filter(stillPending);
   });
   const noticeCounts = createMemo(() => {
     const notices = runtimeNotices();
@@ -977,6 +996,15 @@ export default function App(props: AppProps) {
       review: notices.filter(notice => notice.page === 'review').length,
       workflow: notices.filter(notice => notice.page === 'workflow' || notice.page === 'runtime-workflow').length,
     };
+  });
+  // The sidebar spans workspaces. The review queue is account-scoped, but the
+  // live workflow list is only authoritative for the selected workspace.
+  const sidebarReviews = createMemo(() => {
+    const workspace = currentWorkspaceId();
+    const otherSessions = sessionStore.sessions().filter(s => sessionWorkspaceId(s) !== workspace);
+    const reviews = alertScope() === `${identity()}:${workspace}` ? reviewAlerts() : null;
+    return [...runtimeNotices(), ...activeRuntimeNotices(otherSessions, '', null, reviews)]
+      .filter(n => n.kind === 'review' && (n.reviewId || n.externalId) && stillPending(n));
   });
   const openRuntimeNotice = (notice: RuntimeNotice) => {
     if (notice.sessionId && notice.sessionId !== sessionStore.currentSessionId()) {
@@ -1194,6 +1222,16 @@ export default function App(props: AppProps) {
           actions={props.accountMenu}
           sidebar={<Suspense fallback={<LazyPanelFallback label="正在加载会话列表..." />}>
             <SessionList embedded width={280} openCreateRequest={sessionLauncherRequest()}
+              reviewNotices={sidebarReviews()} onOpenReview={openRuntimeNotice}
+              onOpenInteraction={(id, kind) => {
+                setResearchSessionTab('task');
+                setMergedMainActive(true);
+                requestAnimationFrame(() => {
+                  if (sessionStore.currentSessionId() !== id) return;
+                  const selector = kind === 'permission' ? '.permission-request' : '.question-pager';
+                  document.querySelector(`.studio-chat ${selector}`)?.scrollIntoView({block:'nearest'});
+                });
+              }}
               onOpenHome={openConsole} onOpenHistory={openHistoryModal} />
           </Suspense>}
           inspectorScope={`${identity()}:${currentWorkspaceId()}:${sessionStore.currentSessionId() || ''}`}

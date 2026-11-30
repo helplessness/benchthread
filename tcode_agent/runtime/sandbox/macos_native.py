@@ -441,7 +441,7 @@ class MacOSNativeRuntime:
             else:
                 publish_file(workspace, relative, data, expected=previous)
         state = {'publish': publish, 'job': job, 'proc': proc, 'stdout': bytearray(), 'stderr': bytearray(), 'exit_code': None,
-                 'work': work, 'workspace': workspace, 'hashes': hashes, 'spec': spec}
+                 'work': work, 'workspace': workspace, 'hashes': hashes, 'spec': spec, 'bound': bound}
         async def drain(stream, output):
             while chunk := await stream.read(16384):
                 if len(output) + len(chunk) > MAX_OUTPUT:

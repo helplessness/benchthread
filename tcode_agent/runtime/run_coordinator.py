@@ -16,7 +16,7 @@ import uuid
 from contextlib import aclosing, closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 from ..sqlite_runtime import connect as sqlite_connect
 
 from ..adapters.registry import AgentBackendRegistry
@@ -481,6 +481,7 @@ class RunCoordinator:
         *,
         client_request_id: str = "",
         guidance_source_run_id: str = "",
+        before_reserve: Callable[[], None] | None = None,
     ) -> PreparedRun:
         await asyncio.to_thread(
             self.store.recover_stale,
@@ -522,6 +523,8 @@ class RunCoordinator:
             "model_context_snapshot": {"messages": [m.model_dump(mode="json") for m in run_input.messages
                                                      if m.role in {"user", "assistant"}]},
         }
+        if before_reserve is not None:
+            before_reserve()
         kind, existing = self.store.reserve(
             owner_key=owner_key,
             workspace_id=context.workspace_id,

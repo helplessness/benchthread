@@ -38,6 +38,7 @@ class ServerState:
     session_event_subscribers: dict[str, dict[str, Callable]] = {}
     abort_events: Dict[str, asyncio.Event] = {}
     permission_futures: Dict[str, Dict[str, asyncio.Future]] = {}
+    permission_requests: Dict[str, Dict[str, dict[str, Any]]] = {}
     question_futures: Dict[str, Dict[str, asyncio.Future]] = {}
     question_requests: Dict[str, Dict[str, dict[str, Any]]] = {}
     _workdir: str = None
@@ -506,6 +507,7 @@ class ServerState:
                 if not future.done():
                     future.set_result("reject")
             del cls.permission_futures[session_id]
+        cls.permission_requests.pop(session_id, None)
         if session_id in cls.agents:
             if session_id in cls.providers:
                 provider = cls.providers[session_id]
@@ -544,14 +546,22 @@ class ServerState:
 
     @classmethod
     def create_permission_future(
-        cls, session_id: str, request_id: str
+        cls, session_id: str, request_id: str, payload: Optional[dict[str, Any]] = None
     ) -> asyncio.Future:
         loop = asyncio.get_running_loop()
         future = loop.create_future()
         if session_id not in cls.permission_futures:
             cls.permission_futures[session_id] = {}
         cls.permission_futures[session_id][request_id] = future
+        if payload is not None:
+            cls.permission_requests.setdefault(session_id, {})[request_id] = deepcopy(payload)
         return future
+
+    @classmethod
+    def pending_permission_request(cls, session_id: str) -> Optional[dict[str, Any]]:
+        requests = cls.permission_requests.get(session_id, {})
+        return next((requests[k] for k, f in cls.permission_futures.get(session_id, {}).items()
+                     if not f.done() and k in requests), None)
 
     @classmethod
     def resolve_permission_future(
@@ -561,12 +571,15 @@ class ServerState:
         future = session_map.get(request_id)
         if not future:
             return False
-        if not future.done():
+        waiting = not future.done()
+        if waiting:
             future.set_result(response)
         del session_map[request_id]
+        cls.permission_requests.get(session_id, {}).pop(request_id, None)
         if not session_map and session_id in cls.permission_futures:
             del cls.permission_futures[session_id]
-        return True
+            cls.permission_requests.pop(session_id, None)
+        return waiting
 
     @classmethod
     def create_question_future(
