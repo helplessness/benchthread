@@ -4659,6 +4659,13 @@ class AgentHarnessEngine:
             self.agent._abort_event.clear()
         await self._recover_incomplete_turn_if_needed()
         turn_start_index = len(self.agent.messages)
+        from .subtask_resume import load_subtask_continuation
+        continuation = await load_subtask_continuation(
+            await self._turn_session(), self.agent.messages, user_message,
+        )
+        self.agent._subtask_continuation = continuation
+        if continuation:
+            next_user_metadata["subtask_resume_origin"] = continuation["origin"]
 
         user_msg = Message(
             role="user",

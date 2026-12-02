@@ -2000,6 +2000,7 @@ class TaskTool(Tool):
             context=context,
             contract=contract,
         )
+        session_metadata["supervisor_task"] = True
         if parsed.task_id and ephemeral_helpers:
             return ToolResult(
                 title=parsed.description,
@@ -4837,7 +4838,9 @@ class TaskWaitTool(Tool):
     def description(self) -> str:
         return (
             "Inspect or wait for one or more background task calls created with "
-            "task(wait=false). timeout_seconds=0 returns an immediate snapshot."
+            "task(wait=false). Use only task IDs returned by a successful task call. "
+            "If task is unavailable, activate it with capability_catalog before starting work. "
+            "timeout_seconds=0 returns an immediate snapshot."
         )
 
     @property
@@ -4872,7 +4875,9 @@ class TaskWaitTool(Tool):
                 return ToolResult(
                     title="Task wait",
                     output="",
-                    error=f"background task not found: {task_id}",
+                    error=f"background task not found: {task_id}. "
+                    "Start the work with task (activate it with capability_catalog if needed), "
+                    "then use the returned ID if it was started in the background.",
                 )
             records.append(record)
 

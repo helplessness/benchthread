@@ -2155,6 +2155,8 @@ class Agent:
         self._tool_definition_candidates = definitions
         # 目录保留完整候选，但专用工具只有激活后才送入模型，避免首轮膨胀。
         activated = self._discovered_tool_ids()
+        if getattr(self, "_subtask_continuation", None):
+            activated = list(dict.fromkeys([*activated, "task"]))
         if goal_routing:
             activated = list(dict.fromkeys([*activated, "goal_checkpoint"]))
         routing_definitions = [tool for tool in definitions
