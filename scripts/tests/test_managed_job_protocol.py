@@ -82,7 +82,7 @@ def test_desktop_owned_gateway_priority(tmp_path, monkeypatch, managed, legacy, 
 
 
 @asynccontextmanager
-async def echo_server(*, before_echo_return=None):
+async def echo_server(*, before_echo_return=None, routes=(), configure=None):
     from fastmcp import FastMCP
 
     server = FastMCP("Disposable echo")
@@ -138,9 +138,14 @@ async def echo_server(*, before_echo_return=None):
         remote[job_id.removeprefix("remote-")]["status"] = "cancelled"
         return {"status": "cancelled"}
 
+    if configure:
+        configure(server, echo_text)
+
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
-        http = uvicorn.Server(uvicorn.Config(server.http_app(), log_level="error"))
+        app = server.http_app()
+        app.routes[:0] = routes
+        http = uvicorn.Server(uvicorn.Config(app, log_level="error"))
         task = asyncio.create_task(http.serve(sockets=[sock]))
         try:
             async with asyncio.timeout(5):
@@ -249,6 +254,13 @@ def test_chat_prepares_check_before_real_echo_returns(tmp_path, monkeypatch, pre
                         answer = await engine.run('提交一次 echo_text，文本为 preparation echo。'
                                                   + ('同时准备正式的回显核对脚本。' if prepare else '只提交。'))
                         assert '等待' in answer.content and log == (['accepted','script written'] if prepare else ['accepted'])
+                        # Start a separate ordinary turn while this job is still held.
+                        async def next_chat(tools, **_):
+                            assert not release.is_set()
+                            return ('普通消息已处理。', None, ChatResponse(content='普通消息已处理。')), []
+                        monkeypatch.setattr(engine, '_call_llm_with_guidance_race', next_chat)
+                        separate = await asyncio.wait_for(agent.run('另一条普通消息，不等待上一任务。'), 5)
+                        assert separate.content == '普通消息已处理。' and calls == {'preparation echo':1}
                     finally:
                         release.set()
                     async with asyncio.timeout(8):
@@ -265,7 +277,8 @@ def test_chat_prepares_check_before_real_echo_returns(tmp_path, monkeypatch, pre
 
 @pytest.mark.parametrize("prepare,return_during_round,model_timeout,control", [
     (True, False, False, ''), (True, True, False, ''), (False, False, False, ''), (False, False, True, ''),
-    (True, False, False, 'paused'), (True, False, False, 'stopped')])
+    (True, False, False, 'paused'), (True, False, False, 'stopped'),
+    (True, False, False, 'budget'), (True, False, False, 'replaced')])
 def test_approved_goal_prepares_once_then_resumes_on_echo(tmp_path, monkeypatch, prepare, return_during_round, model_timeout, control):
     import time
     from types import SimpleNamespace
@@ -341,6 +354,9 @@ def test_approved_goal_prepares_once_then_resumes_on_echo(tmp_path, monkeypatch,
                         # Replay the same completion, independently of the watcher's own dedup.
                         stored = await SessionManager.get(session.id)
                         service.result_delivered(stored, 'goal-first', receipt['identifier'])
+                        await watcher._check_completed_jobs(workdir=root)
+                        events = (await SessionManager.get(session.id)).metadata['async_completion_events']
+                        assert [e['status'] for e in events if e['identifier']==receipt['identifier']] == ['completed']
 
                     engine = agent._engine
                     submit = 'mcp_job-protocol-mcp_submit_job'
@@ -399,14 +415,31 @@ def test_approved_goal_prepares_once_then_resumes_on_echo(tmp_path, monkeypatch,
                         if not return_during_round:
                             interim = await until('waiting_external',2)
                             assert phases==[True] and not interim.get('validation')
-                            if control:
-                                await goal_mode.change_goal(session.id,goal_mode.owner(session),goal['id'],status=control)
+                            if control == 'budget':
+                                # Exhaust the remaining round budget at the result barrier.
+                                await goal_mode.change_goal(session.id, goal_mode.owner(session),
+                                                            goal['id'], max_rounds=2)
+                                await service.tick((session.id, goal['id']))
+                                await until('budget_exhausted', 2)
+                            elif control in {'paused', 'stopped', 'replaced'}:
+                                await goal_mode.change_goal(session.id, goal_mode.owner(session), goal['id'],
+                                    status='stopped' if control == 'replaced' else control)
+                            if control == 'replaced':
+                                def replace(current):
+                                    current.metadata['stopped_goal_run_ids'] = goal_mode.public_goal(current)['run_ids']
+                                    current.metadata['goal_mode'] = {**goal, 'id':'replacement', 'run_ids':[],
+                                                                    'rounds_used':0, 'status':'ready'}
+                                await SessionManager.mutate(session.id, replace, **goal_mode.owner(session))
                             await deliver()
                         if control:
                             # Drain a wake queued just before a user stop/pause as well.
                             await service.tick((session.id,goal['id']))
-                            assert phases==[True] and (await until(control,2))['status']==control
-                            assert (await SessionManager.get(session.id)).metadata['async_completion_events']
+                            if control == 'replaced':
+                                assert (await until('ready',0))['id']=='replacement'
+                                assert (session.id, 'replacement', 'result:' + receipt['identifier']) not in service._seen
+                            else:
+                                await until('budget_exhausted' if control == 'budget' else control, 2)
+                            assert phases==[True]
                         else:
                             resumed = await until('needs_input',3)
                             assert phases==[True,False] and resumed['progress']=='已收到并核对回显', resumed
@@ -607,7 +640,13 @@ def test_real_echo_and_remote_job_restart(tmp_path, monkeypatch, launcher_kind):
                     async with asyncio.timeout(5):
                         while (await call(mcp, "get_job_status", receipt))["status"] != "completed":
                             await asyncio.sleep(0.05)
-                    assert (await call(mcp, "collect_job_result", receipt))["target_result"]["text"] == "local echo"
+                    collected = await call(mcp, "collect_job_result", receipt)
+                    assert collected["target_result"]["text"] == "local echo"
+                    from tcode_agent.workspace.async_protein_run import materialize_completed_generic_result
+                    artifact = materialize_completed_generic_result(
+                        tmp_path, tmp_path / "recovered-echo", json.dumps(collected),
+                    )
+                    assert artifact and json.loads(artifact.read_text())["target_result"] == {"text": "local echo"}
                     base_data = {**data, "target_server": name, "target_version": version}
                     remote_receipt = await call(mcp, "submit_job", {**base_data, "run_id": "remote-echo"})
                     cancel_receipt = await call(mcp, "submit_job", {**base_data, "run_id": "cancel-echo"})

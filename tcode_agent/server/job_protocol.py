@@ -491,6 +491,7 @@ class JobProtocol:
             if job["status"] == "completed" and job["tool"]["output"]["contract"] == "artifact-bundle-v1" and not bundle:
                 raise ValueError("远端结果缺少声明的 Artifact bundle")
             return {**self.receipt(job), "validated": job["status"] == "completed",
+                    **({"result_type": "generic"} if job["tool"]["output"]["contract"] == "json" else {}),
                     "target_result": result or {"error": job.get("error", "")},
                     "output_bundle": bundle}
         receipt = self.receipt(job)

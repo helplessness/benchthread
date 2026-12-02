@@ -139,6 +139,14 @@ npm --prefix desktop test
 
 Node 测试使用仓库内公开的合成样本，不依赖根目录的私有 `tests/`。smoke 在 macOS 图形会话启动真实 Electron 和 Python，业务数据写入 `tmp/desktop-smoke/runtime/`，检查健康接口、未授权/跨域阻断、页面渲染、关闭隐藏和退出；截图在 `tmp/desktop-smoke/desktop.png`。默认只验证登录页或本地工作台，不请求模型；不要提交测试截图或其中的账号信息。
 
+在 macOS 图形会话、已构建 `web/dist` 且安装 Electron 和 Python 测试依赖后，可从仓库根目录运行目标模式重启回归：
+
+```bash
+TCODE_RUN_DESKTOP_RESTART_E2E=1 .venv/bin/python -m pytest -q -s scripts/tests/test_goal_desktop_restart.py
+```
+
+它会启动两次独立桌面进程，复用同一份临时档案，使用本地测试模型和 `echo_text`。检查待审核刷新后仍有效、退出期间回传按原任务收回、暂停不会自行恢复，以及手动恢复后仍能切回普通聊天。不会读取正式配置或提交 GPU 任务。
+
 ## 五步实施与当前边界
 
 | 阶段 | 内容 | 状态 |
