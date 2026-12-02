@@ -422,6 +422,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     metadata: { source_runtime_id: selectedRuntimeId },
   });
 
+  browserLiveStore.beginObservationTurn(sessionId);
   setIsRunning(true);
   setStatus('思考中');
   if (sessionId) contextCompactingSessions.delete(sessionId);
