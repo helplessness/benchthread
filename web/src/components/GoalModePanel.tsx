@@ -150,7 +150,7 @@ export default function GoalModePanel(props: {sessionId?: string; workspaceId: s
   const control = () => <div class="flex items-center gap-1.5 text-xs" style={{ color: 'var(--tcode-text)' }}>
     <Show when={goal() || error()}><button type="button" onClick={() => setDetails(true)} aria-label="查看目标状态" aria-haspopup="dialog" class="goal-mode-status" data-status={goal()?.status} data-attention={Boolean(error() || ['needs_input','budget_exhausted'].includes(goal()?.status || ''))}>
       <span class="goal-mode-status-dot" aria-hidden="true" />
-      <span role="status">{error() ? '需要处理' : labels[goal()!.status] || '状态更新中'}</span>
+      <span role="status">{error() ? '需要处理' : goal()?.status === 'paused' && goal()?.received_result_identifier ? '已收回结果 · 目标暂停' : labels[goal()!.status] || '状态更新中'}</span>
       <span class="hidden xl:inline tabular-nums">{goal() ? `${goal()!.rounds_used}/${goal()!.max_rounds}` : ''}</span>
     </button></Show>
     <label class="inline-flex min-h-8 cursor-pointer items-center gap-2">
@@ -213,6 +213,14 @@ export default function GoalModePanel(props: {sessionId?: string; workspaceId: s
     <Show when={!editing() ? goal() : null}>{g => <div class="mt-4 space-y-4">
       <div class="goal-mode-metrics"><div><span>当前状态</span><strong>{labels[g().status] || '状态更新中'}</strong></div><div><span>已用轮次</span><strong>{g().rounds_used} <small>/ {g().max_rounds}</small></strong></div></div>
       <p class="goal-mode-notice" role="status">{goalControlNotice(g())}</p>
+      <Show when={g().status === 'paused' && g().received_result_identifier}>{identifier =>
+        <p class="goal-mode-notice">本目标已有计算结果收回，不会自动继续。
+          <button type="button" class="ml-2 underline" onClick={() => {
+            window.dispatchEvent(new CustomEvent('tcode-open-goal-result', {detail:{sessionId:props.sessionId, workspaceId:props.workspaceId, id:identifier()}}));
+            close();
+          }}>查看原任务结果</button>
+        </p>}
+      </Show>
       <Show when={['paused','needs_input'].includes(g().status) && goalBudgetExhausted(g())}><p class="goal-mode-notice">轮次或时间预算已耗尽，继续前需明确增加预算；等待和暂停也计时。</p></Show>
       <p class="goal-mode-intro">{externalRuntimeNotice(g().external_runtime)}</p>
       <section class="goal-mode-section"><h3>研究目标</h3><p>{g().objective}</p></section>

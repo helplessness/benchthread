@@ -1,5 +1,7 @@
 // Invoked twice by test_goal_desktop_restart.py. Each invocation runs the real desktop.
 const { app } = require('electron');
+// This fixture uses only an environment credential, never the operator's macOS Keychain.
+app.commandLine.appendSwitch('use-mock-keychain');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -47,7 +49,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
     await run(s => document.querySelector(s).click(), selector);
   };
   const composer = 'textarea[placeholder^="下达新指令"]';
-  const send = async message => {
+  const typeDraft = async message => {
     await until('composer', () => run(s => !!document.querySelector(s) && !document.querySelector(s).disabled, composer));
     await run((s, value) => {
       const input = document.querySelector(s);
@@ -55,6 +57,9 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       input.value = value;
       input.dispatchEvent(new Event('input', { bubbles: true }));
     }, composer, message);
+  };
+  const send = async message => {
+    await typeDraft(message);
     const submit = 'form:has(' + composer + ') button[type="submit"]:enabled';
     await select('ready to send', submit);
   };
@@ -70,7 +75,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
   const completions = async scope => (await api('/api/async-completions?session_id=' + scope.sid)).events;
   try {
     await until('desktop', () => button('新建任务'));
-    if (phase === 'before') {
+    if (phase === 'before' || phase === 'settings') {
       await click('新建任务');
       await until('workspace dialog', () => run(() => !!document.querySelector('#new-task-workdir')));
       await run(() => {
@@ -80,6 +85,46 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       });
       await click('添加', '[role="dialog"]');
       await click('创建任务', '[role="dialog"]');
+      // A model catalog is already visible on the welcome screen. Do not type into its separate draft.
+      await until('active fixture workspace', () => run(() =>
+        document.querySelector('.studio-breadcrumb')?.title === 'restart-fixture' && !document.querySelector('#new-task-workdir')));
+    }
+    if (phase === 'settings') {
+      const command = async label => {
+        await select('open search', '.studio-command-trigger');
+        await until('visible command palette', () => run(() => !!document.querySelector('.command-palette')));
+        await until(label, () => run(text => {
+          const option = [...document.querySelectorAll('[data-result-index]')].find(b => b.querySelector('b')?.textContent === text);
+          if (option) option.click();
+          return !!option;
+        }, label));
+      };
+      const draft = () => run(s => document.querySelector(s).value, composer);
+      await typeDraft('保留这段尚未发送的草稿');
+      await command('起草实验分支请求');
+      await click('取消', 'dialog.feedback-dialog');
+      assert.equal(await draft(), '保留这段尚未发送的草稿');
+      await command('起草实验分支请求');
+      await click('追加到草稿', 'dialog.feedback-dialog');
+      await until('preserved and appended', async () => (await draft()).startsWith('保留这段尚未发送的草稿\n请从当前任务'));
+      await typeDraft('');
+      await command('起草任务计划请求');
+      await until('empty draft prefilled', async () => (await draft()).startsWith('请先为当前任务制定计划'));
+      await command('设置：模型与执行');
+      await select('expand model providers', '.settings-provider-details > summary');
+      await click('编辑服务', '.model-service-card');
+      await run(() => {
+        const sel = document.querySelector('select[aria-label="本次测试模型"]');
+        sel.value = 'fixture-secondary'; sel.dispatchEvent(new Event('change', {bubbles:true}));
+      });
+      await click('测试连接', '.model-service-form');
+      await until('named non-stream probe receipt', () => ui('fixture-secondary · Restart fixture：文本响应正常；流式和工具调用未验证'));
+      await click('取消', '.model-service-form');
+      await select('close settings', '[aria-label="关闭设置窗口"]');
+      console.log('PASS: shortcut cancellation and append protected draft; only selected model was probed');
+      return;
+    }
+    if (phase === 'before') {
       await select('enable goal mode', toggle);
       await until('goal armed', () => run(s => document.querySelector(s)?.checked === true, toggle));
       await send(fixture.objective);
@@ -134,8 +179,17 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       assert.equal((await reviews()).filter(r => r.status === 'pending_review').length, 0);
       await select('reopen original session', '[data-session-id="' + scope.sid + '"]');
       await select('restored goal', details);
+      await click('查看原任务结果');
+      const jobDialog = '[aria-label="异步任务详情"]';
+      await until('opened original job only', () => run((s, id) => document.querySelector(s)?.textContent.includes(id), jobDialog, scope.identifier));
+      await click('关闭', jobDialog);
+      assert.equal((await getGoal(scope)).status, 'paused');
+      await send(fixture.guidance);
+      await until('paused guidance acknowledged', () => ui('目标指导已保存，进入下一轮时读取'));
+      assert.equal((await getGoal(scope)).status, 'paused');
+      await select('restored goal', details);
       await click('继续目标');
-      await until('original request and result in resumed model request', async () => (await probe()).resumed > 0);
+      await until('original request, guidance and result in resumed model request', async () => (await probe()).resumed > 0);
       await until('resumed response', () => ui(fixture.resumedReply));
       assert.equal((await getGoal(scope)).rounds_used, scope.rounds + 1);
       await select('turn off goal mode', toggle);

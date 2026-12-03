@@ -13,6 +13,7 @@ export type GoalState = {
   id: string; objective: string; criteria: string; status: string; reason: string;
   progress: string; next_step: string; rounds_used: number; max_rounds: number; deadline: number;
   questions?: GoalQuestion[];
+  received_result_identifier?: string | null;
   auto_approve_reviews?: boolean; max_auto_computations?: number; auto_approved_review_ids?: string[];
   external_runtime?: { source: 'local_snapshot' | 'unavailable'; active?: number; collecting?: number; observed_at?: number | null };
 };

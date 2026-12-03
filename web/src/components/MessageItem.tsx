@@ -1581,7 +1581,7 @@ function MessageItem(props: MessageItemProps) {
                 title={guidanceMetadata()?.applied_safe_point
                   ? `追加指导已在 ${guidanceMetadata()?.applied_safe_point} 应用`
                   : guidanceMetadata()?.mode === 'queue'
-                    ? '追加指导已排队'
+                    ? '已排队，当前轮结束后处理'
                     : '追加指导正在接入当前任务'}
               >
                 <span class={`h-1.5 w-1.5 rounded-full ${guidanceMetadata()?.applied_safe_point ? 'bg-[#6f7d87]' : 'animate-pulse bg-[#8ed5ff]'}`} />
@@ -1589,7 +1589,7 @@ function MessageItem(props: MessageItemProps) {
                   ? '已应用'
                   : guidanceMetadata()?.mode === 'queue'
                     ? '已排队'
-                    : '指导中'}
+                    : '已收到指导'}
               </span>
             </Show>
           </div>

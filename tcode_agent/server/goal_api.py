@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..session.manager import SessionManager
 from .workspace_scope import _workspace_context_from_request, _session_owner_kwargs
 from .state import ServerState
-from .goal_mode import ACTIVE, public_goal, change_goal, goal_service, flush_goal_guidance, record_goal_guidance
+from .goal_mode import ACTIVE, public_goal, change_goal, goal_service, flush_goal_guidance, record_goal_guidance, received_goal_results
 
 router = APIRouter()
 
@@ -59,6 +59,8 @@ def goal_response(session, goal):
         goal.pop('progress_observations', None)
         goal.pop('pending_text_repair', None)  # Private verifier/source handoff.
         goal.pop('text_repair_run_id', None)
+        if goal.get('status') == 'paused':
+            goal['received_result_identifier'] = next(reversed(tuple(received_goal_results(session, goal))), None)
         # A local observation is not a live remote health check or cancellation receipt.
         from ..runtime.task_runtime import TaskRuntimeStore
         try:

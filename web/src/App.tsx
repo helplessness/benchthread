@@ -689,6 +689,22 @@ export default function App(props: AppProps) {
     setMainSection(page);
     if (window.location.hash !== `#/${page}`) window.location.hash = `/${page}`;
   };
+  const prefillComposer = async (text: string, prepare?: () => void, append = false) => {
+    const currentKey = () => composerKey(sessionStore.currentSessionId());
+    const key = currentKey();
+    const addition = text.trim();
+    if (addition && composerDrafts.get(key).text && !append) {
+      if (!await confirmAction('输入框里已有未发送的文字。把这段请求追加到草稿末尾吗？不会自动发送。', { title: '保留现有草稿', confirmLabel: '追加到草稿' })) return;
+      if (currentKey() !== key) return;
+    }
+    navigate('console');
+    prepare?.();
+    if (addition) {
+      const existing = composerDrafts.get(key).text;
+      composerDrafts.update(key, {text: existing ? existing + '\n' + addition : addition});
+    }
+    window.dispatchEvent(new CustomEvent('tcode-focus-composer'));
+  };
   const openServiceSettings = (section: 'mcp' | 'desktop') => {
     if (section === 'mcp') navigate('mcp');
     else navigate('settings', 'desktop');
@@ -704,6 +720,16 @@ export default function App(props: AppProps) {
     if (mainSection() !== 'console') navigate(mainSection());
     let openingResearch = false;
     const listeners: Record<string, EventListener> = {
+      'tcode-prefill-composer': event => {
+        const detail = (event as CustomEvent).detail;
+        if (typeof detail?.text === 'string' && detail.text.trim()) void prefillComposer(detail.text, undefined, detail.append === true);
+      },
+      'tcode-open-goal-result': event => {
+        const detail = (event as CustomEvent).detail;
+        if (!detail?.id || detail.sessionId !== sessionStore.currentSessionId() || detail.workspaceId !== currentWorkspaceId()) return;
+        setSearchRecordFocus({kind:'job', id:detail.id, key:Date.now()});
+        navigate('jobs');
+      },
       'tcode-open-research-center': () => navigate('research'),
       'tcode-continue-research': event => {
         const detail = (event as CustomEvent).detail || {};
@@ -800,9 +826,9 @@ export default function App(props: AppProps) {
       },
       'tcode-use-research-pack-in-chat': event => {
         const detail = (event as CustomEvent).detail || {};
-        navigate('console');
-        window.dispatchEvent(new CustomEvent('tcode-set-research-context', {detail}));
-        window.dispatchEvent(new CustomEvent('tcode-prefill-composer', {detail:{text:`请基于导入研究资料「${detail.title || '导入研究资料'}」继续研究：`}}));
+        void prefillComposer(`请基于导入研究资料「${detail.title || '导入研究资料'}」继续研究：`, () => {
+          window.dispatchEvent(new CustomEvent('tcode-set-research-context', {detail}));
+        });
       },
       'tcode-open-hypothesis-map': async event => {
         const detail=(event as CustomEvent).detail;
@@ -840,11 +866,11 @@ export default function App(props: AppProps) {
       },
       'tcode-use-wiki-in-chat': event => {
         const detail = (event as CustomEvent).detail || {};
-        sessionStore.setSelectedAgentName('paper_auto');
-        sessionStore.setSelectedSchedulerMode(getEffectiveSchedulerMode('paper_auto','supervisor'));
-        navigate('console');
-        window.dispatchEvent(new CustomEvent('tcode-set-wiki-context',{detail}));
-        window.dispatchEvent(new CustomEvent('tcode-prefill-composer',{detail:{text:detail.text || ''}}));
+        void prefillComposer(detail.text || '', () => {
+          sessionStore.setSelectedAgentName('paper_auto');
+          sessionStore.setSelectedSchedulerMode(getEffectiveSchedulerMode('paper_auto','supervisor'));
+          window.dispatchEvent(new CustomEvent('tcode-set-wiki-context',{detail}));
+        });
       },
       'tcode-open-paper-wiki': event => {
         const detail = (event as CustomEvent).detail || {};
@@ -1143,8 +1169,8 @@ export default function App(props: AppProps) {
     {id:'review',label:'打开结果审查',detail:'处理待确认的结果和评论',keywords:'review',run:()=>navigate('review')},
     {id:'jobs',label:'显示远程计算',detail:'查看异步 MCP 进度、日志和取消',keywords:'mcp job log',run:()=>navigate('jobs')},
     {id:'collaboration',label:'打开协作',detail:'查看 Subagent 与旁支讨论',keywords:'subagent team',run:()=>navigate('subagents')},
-    {id:'plan',label:'制定任务计划',detail:'补充目标、阶段和完成条件',keywords:'goal plan',run:()=>{navigate('console');window.dispatchEvent(new CustomEvent('tcode-prefill-composer',{detail:{text:'请先为当前任务制定计划：列出目标、非目标、所需数据与服务、执行阶段、验证方式和完成条件。'}}));}},
-    {id:'branch',label:'创建实验分支',detail:'基于当前输入和参数派生独立实验',keywords:'branch compare',run:()=>{navigate('console');window.dispatchEvent(new CustomEvent('tcode-prefill-composer',{detail:{text:'请从当前任务创建一个实验分支，保留原始输入，使用独立输出目录和运行记录，并先询问需要修改的参数。'}}));}},
+    {id:'plan',label:'起草任务计划请求',detail:'填入聊天草稿，发送后再制定计划',keywords:'制定任务计划 goal plan',run:()=>void prefillComposer('请先为当前任务制定计划：列出目标、非目标、所需数据与服务、执行阶段、验证方式和完成条件。')},
+    {id:'branch',label:'起草实验分支请求',detail:'填入聊天草稿，不会立即创建分支',keywords:'创建实验分支 branch compare',run:()=>void prefillComposer('请从当前任务创建一个实验分支，保留原始输入，使用独立输出目录和运行记录，并先询问需要修改的参数。')},
   ]);
   let searchNavigationVersion = 0;
   const openSearchHit = async (hit: SearchHit) => {

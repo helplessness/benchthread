@@ -59,7 +59,6 @@ type WikiChatPage = {
 export default function MessageInput(props: { onOpenSkills?: () => void; onOpenModelSettings?: () => void } = {}) {
   const platform = useClientPlatform();
   const desktop = platform.surface === 'desktop';
-  const [goalRunning, setGoalRunning] = createSignal(false);
   const [goalMode, setGoalMode] = createSignal(false);
   const [guidingExistingGoal, setGuidingExistingGoal] = createSignal(false);
   let submitGoalMessage: ((text: string) => Promise<boolean>) | undefined;
@@ -443,8 +442,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         resp.guidance_status === 'classifying'
           ? '正在理解追加指导'
           : acceptedMode === 'steer'
-            ? '已收到，将在下一个安全点应用'
-            : '已加入下一轮队列'
+            ? '已收到指导，等待当前任务接入'
+            : '已排队，当前轮结束后处理'
       );
       if (sessionStore.currentSessionId() === sessionId) void refreshGuidanceQueue(false);
     } catch (e) {
@@ -476,7 +475,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     closeFileMentionMenu();
     setShowUpload(false);
     if (textareaRef) textareaRef.style.height = 'auto';
-    sessionStore.setStatus('追加指导已暂存，点击输入框上方的“追加”后发送');
+    sessionStore.setStatus('指导已暂存，尚未发送。点击“追加”才会交给当前任务。');
   };
 
   const resolveSideQuestionAgentName = () => {
@@ -524,6 +523,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       if (composerIdentity() !== identity) return;
 
       sessionStore.refreshSubagents();
+      if (sessionStore.currentSessionId() === parentSessionId) setCommandFeedback('已发送到侧边聊天，不改变主任务');
       if (sessionStore.currentSessionId() === parentSessionId) openSideChatWorkspace({
         parentSessionId,
         sessionId: resp.session_id,
@@ -783,26 +783,11 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     };
     const focusComposer = () => {
       if (!textareaRef) return;
+      autoSizeTextarea(textareaRef);
       textareaRef.focus();
       const cursor = textareaRef.value.length;
       textareaRef.setSelectionRange(cursor, cursor);
       textareaRef.scrollIntoView({ block: 'nearest' });
-    };
-    const prefillComposer = (event: Event) => {
-      const detail = (event as CustomEvent<{ text?: string; append?: boolean }>).detail || {};
-      const text = String(detail.text || '').trim();
-      if (!text) return;
-      setInput((current) => (
-        detail.append && current.trim() ? `${current.trimEnd()}\n${text}` : text
-      ));
-      queueMicrotask(() => {
-        if (!textareaRef) return;
-        textareaRef.focus();
-        textareaRef.value = input();
-        const cursor = textareaRef.value.length;
-        textareaRef.setSelectionRange(cursor, cursor);
-        autoSizeTextarea(textareaRef);
-      });
     };
     const setResearchContext = (event: Event) => {
       const detail = (event as CustomEvent<{
@@ -850,14 +835,12 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     window.addEventListener('tcode:settings-changed', reloadAfterModelSetup);
     window.addEventListener('tcode-focus-composer', focusComposer as EventListener);
     document.addEventListener('pointerdown', dismissCommands);
-    window.addEventListener('tcode-prefill-composer', prefillComposer as EventListener);
     window.addEventListener('tcode-set-research-context', setResearchContext as EventListener);
     window.addEventListener('tcode-set-wiki-context', setWikiContext as EventListener);
     onCleanup(() => {
       window.removeEventListener('tcode:settings-changed', reloadAfterModelSetup);
       window.removeEventListener('tcode-focus-composer', focusComposer as EventListener);
       document.removeEventListener('pointerdown', dismissCommands);
-      window.removeEventListener('tcode-prefill-composer', prefillComposer as EventListener);
       window.removeEventListener('tcode-set-research-context', setResearchContext as EventListener);
       window.removeEventListener('tcode-set-wiki-context', setWikiContext as EventListener);
     });
@@ -1259,9 +1242,13 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       if (runtimeChangePending() || modelChangePending() || !submitGoalMessage) { sessionStore.setStatus('目标模式仍在加载，请稍后发送'); return; }
       const identity = composerIdentity();
       const sessionId = sessionStore.currentSessionId();
+      const isGuidance = guidingExistingGoal();
       if (await submitGoalMessage(finalMessage)) {
-        if (identity === composerIdentity() && sessionId === sessionStore.currentSessionId() && buildFinalMessage() === finalMessage) resetComposer();
-        sessionStore.setStatus(goalRunning() ? '指导已保存，将在下一轮接收' : '目标已提交');
+        if (identity !== composerIdentity() || !sessionId) return;
+        if (sessionId === sessionStore.currentSessionId() && buildFinalMessage() === finalMessage) resetComposer();
+        const receipt = isGuidance ? '目标指导已保存，进入下一轮时读取' : '目标已提交';
+        sessionStore.setSessionStatus(sessionId, receipt);
+        if (isGuidance && sessionId === sessionStore.currentSessionId()) setCommandFeedback(receipt);
       }
       return;
     }
@@ -1478,7 +1465,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
 
   return (
     <div data-composer class="shrink-0 border-t px-3 pb-2 pt-0 backdrop-blur-xl md:px-4" style={{ background: 'color-mix(in srgb, var(--tcode-bg) 72%, transparent)', 'border-color': 'var(--tcode-border)' }}>
-      <GoalModePanel desktopPermissionMode={desktop ? desktopPermissionMode() : undefined} controlMount={goalControlMount()} sessionId={sessionStore.currentSessionId() || undefined} workspaceId={currentWorkspaceId()} identityKey={composerIdentity()} native={currentHarnessState().runtime_id === 'tcode-native'} onRunning={setGoalRunning} onMode={(enabled, guiding) => { setGoalMode(enabled); setGuidingExistingGoal(guiding); }} onSubmitReady={handler => {submitGoalMessage = handler;}} />
+      <GoalModePanel desktopPermissionMode={desktop ? desktopPermissionMode() : undefined} controlMount={goalControlMount()} sessionId={sessionStore.currentSessionId() || undefined} workspaceId={currentWorkspaceId()} identityKey={composerIdentity()} native={currentHarnessState().runtime_id === 'tcode-native'} onMode={(enabled, guiding) => { setGoalMode(enabled); setGuidingExistingGoal(guiding); }} onSubmitReady={handler => {submitGoalMessage = handler;}} />
       <div class="composer-resize-row mx-auto flex max-w-6xl items-center gap-2">
         <div role="separator" tabindex="0" aria-label="调整输入区高度" aria-orientation="horizontal"
           aria-valuemin={getTextareaMinHeight()} aria-valuemax={getTextareaMaxHeight()}
@@ -1623,7 +1610,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               role="status"
             >
               <span class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-[#8ed5ff]" />
-              <span class="shrink-0 text-[#b8c8d2]">{guidanceStatusLabel(item().status)}</span>
+              <span class="shrink-0 text-[#b8c8d2]">{guidanceStatusLabel(item().status, item().mode)}</span>
               <span class="min-w-0 flex-1 truncate" title={item().message}>{item().message}</span>
               <Show when={activeGuidanceItems().length > 1}>
                 <span aria-hidden="true" class="shrink-0">+{activeGuidanceItems().length - 1}</span>
@@ -1793,7 +1780,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               {(item, index) => (
                 <div class="flex min-w-0 items-center gap-2 px-2.5 py-2" classList={{ 'border-t': index() > 0 }} style={{ 'border-color': 'var(--tcode-border)' }}>
                   <span class="shrink-0 rounded-md bg-[#38bdf8]/10 px-2 py-1 text-[10px] font-semibold text-[#8ed5ff]">
-                    待追加
+                    暂存 · 未发送
                   </span>
                   <span class="min-w-0 flex-1 truncate text-xs" style={{ color: 'var(--tcode-text-muted)' }} title={item.text}>
                     {item.text}
@@ -1989,7 +1976,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               </Show>
               <Show when={sessionStore.isRunning() && !goalMode()}>
                 <Show when={!composerCollapsed()}>
-                  <span>Alt+回车旁路提问</span>
+                  <span>Alt+回车单独提问</span>
                 </Show>
               </Show>
             </div>
@@ -2041,7 +2028,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                   class={`inline-flex items-center justify-center rounded-full border border-[#7b61ff]/28 bg-[#7b61ff]/12 font-semibold text-[#d8ceff] disabled:opacity-50 ${isMinimalComposer() ? 'px-3 py-2 text-xs' : 'px-4 py-2.5 text-sm'}`}
                   title="主任务继续运行，这条消息走旁路子会话"
                 >
-                  {askingSideQuestion() ? '处理中...' : isMinimalComposer() ? '旁路' : '旁路提问'}
+                  {askingSideQuestion() ? '发送中…' : '单独提问'}
                 </button>
                 <button
                   type="button"
@@ -2055,7 +2042,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class={isMinimalComposer() ? 'h-3.5 w-3.5' : 'h-4 w-4'}>
                     <path d="M19 11H13V5h-2v6H5v2h6v6h2v-6h6z" />
                   </svg>
-                  {isMinimalComposer() ? '排队' : '排队追加'}
+                  {isMinimalComposer() ? '排队' : '排到下一轮'}
                 </button>
                 <button
                   type="button"
@@ -2080,7 +2067,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         <Show when={!composerCollapsed()}>
           <div class="mt-3 hidden text-center text-xs text-[#8b949e] sm:block">
             {goalMode() ? '从聊天框发送目标或补充指导；暂停、恢复与停止请使用目标状态入口。' : sessionStore.isRunning()
-              ? '运行中按回车先暂存到上方，点击“追加”才发送；Alt+回车可旁路提问，黄色按钮会排队执行。'
+              ? '回车只暂存，点击“追加”才发送；单独提问不改变主任务，排队消息在本轮结束后处理。'
               : '按回车发送消息，Shift+回车换行。'}
           </div>
         </Show>

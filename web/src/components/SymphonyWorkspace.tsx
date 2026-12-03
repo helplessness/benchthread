@@ -135,7 +135,10 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
     void getSymphonyLocalIssues(10, '', {workspaceId: workspace, query: request.id}).then(data => {
       if (props.focusRequest?.key !== request.key || currentWorkspaceId() !== workspace) return;
       const issue = data.issues.find(item => item.id === request.id || item.identifier === request.id);
-      if (issue) setSelectedIssueModal(issue);
+      setSelectedIssueModal(issue ?? null);
+      if (!issue) void showFeedback('当前工作区找不到这条任务记录，可能已被删除。');
+    }).catch(() => {
+      if (props.focusRequest?.key === request.key && currentWorkspaceId() === workspace) void showFeedback('暂时无法读取原任务，请稍后重试。');
     });
   }));
   const [announcedIssueKeys, setAnnouncedIssueKeys] = createSignal<Set<string>>(loadAnnouncedIssueKeys());
@@ -1004,7 +1007,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
 
                         <Show when={!progress()}>
                           <div class="mt-2 text-[10px] text-[#7f8b93]">
-                            {isUnresolvedSubmission(issue) ? '提交结果尚未确认，不会自动重新提交' : issueKanbanStatus(issue) === 'todo' ? '等待执行器领取任务' : '任务正在后台执行'}
+                            {isUnresolvedSubmission(issue) ? '尚未确认远端是否接单，请勿重复提交。打开原任务核对。' : issueKanbanStatus(issue) === 'todo' ? '等待执行器领取任务' : '任务正在后台执行'}
                           </div>
                         </Show>
                       </button>
@@ -1381,7 +1384,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                 }}
               />
               <Show when={isUnresolvedSubmission(selectedIssueModal())}>
-                <p class="text-xs text-[#ffe1b3]">远程提交状态尚未确认，无法凭本地记录确认停止。可以删除本地记录，但这不会停止可能已启动的远程计算。</p>
+                <p class="text-xs text-[#ffe1b3]">远端是否接单尚未确认，请勿重复提交；无法凭本地记录确认停止。可以删除本地记录，但这不会停止可能已启动的远程计算。</p>
               </Show>
               <Show when={isDeletableIssue(selectedIssueModal()?.state) || isUnresolvedSubmission(selectedIssueModal())}>
                 <div class="pt-3 border-t border-[#2a3136]">

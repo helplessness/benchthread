@@ -24,7 +24,8 @@ def short_desktop_profile():
 
 @pytest.mark.skipif(os.environ.get("TCODE_RUN_DESKTOP_RESTART_E2E") != "1",
                     reason="opt-in real Electron restart")
-def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, monkeypatch):
+@pytest.mark.parametrize("scenario", ["restart", "settings"])
+def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, monkeypatch, scenario):
     repo = Path(__file__).resolve().parents[2]
     electron = repo / "desktop/node_modules/.bin/electron"
     assert electron.is_file() and (repo / "web/dist/desktop.html").is_file(), "Build web and install desktop dependencies"
@@ -41,10 +42,12 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
     objective = "重启回归：申请人工审核并运行一次 echo_text，回传后核对测试回执。"
     echo = "isolated-restart-echo"
     marker = "REMOTE-RECEIPT-ONCE"
+    guidance = "恢复后检查原有回执，不申请新计算。"
     ordinary = "普通聊天隔离回归：只回复确认。"
     resumed_reply = "回显回执已读，等待确认。"
     ordinary_reply = "普通聊天已恢复。"
     observations = {"submitted": 0, "resumed": 0}
+    probe_models = []
     model_errors = []
     requested = False
     activated = False
@@ -53,6 +56,8 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
         nonlocal requested, activated
         body = await request.json()
         messages = body.get("messages", [])
+        if messages == [{"role": "user", "content": "Reply OK"}]:
+            probe_models.append(body['model'])
         prompt = json.dumps(messages, ensure_ascii=False)
         latest = next((str(m.get("content") or "") for m in reversed(messages) if m.get("role") == "user"), "")
         definitions = [item.get("function", {}).get("name", "") for item in body.get("tools", [])]
@@ -60,7 +65,7 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
         call = None
         if ordinary in latest:
             answer = ordinary_reply
-        elif marker in prompt and objective in prompt:
+        elif marker in prompt and objective in prompt and guidance in prompt:
             observations["resumed"] += 1
             answer = resumed_reply
         elif objective in latest and definitions and not requested:
@@ -140,7 +145,7 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
         async with echo_server(routes=routes, configure=external_gateway) as (endpoint, calls, _):
             base = endpoint.removesuffix("/mcp")
             service = dict(id="restart", name="Restart fixture", kind="chat", protocol="openai_compatible",
-                           base_url=base + "/v1", models=["fixture"])
+                           base_url=base + "/v1", models=["fixture", "fixture-secondary"])
             (config / "tcode.json").write_text(json.dumps({
                 "model": "desktop-restart/fixture", "provider": {"desktop-restart": provider(service)},
                 "desktop_model_services": {"restart": service}, "embeddings": {"enabled": False},
@@ -156,7 +161,7 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
                     "TCODE_DESKTOP_MODEL_RESTART_KEY": "fixture-only", "TCODE_BRIDGE_POLL_SECONDS": "1",
                     "TCODE_BRIDGE_LEASE_SECONDS": "15", "TCODE_ASYNC_WATCHER_INTERVAL_SECONDS": "1",
                     "PYTHONDONTWRITEBYTECODE": "1", "NO_PROXY": "127.0.0.1,localhost"},
-                probe=base + "/fixture-probe", objective=objective, input=echo, ordinary=ordinary,
+                probe=base + "/fixture-probe", objective=objective, input=echo, guidance=guidance, ordinary=ordinary,
                 resumedReply=resumed_reply, ordinaryReply=ordinary_reply)))
             env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "LANG", "USER", "LOGNAME") if key in os.environ}
             env.update(TCODE_DESKTOP_PYTHON=sys.executable, HOME=str(home))
@@ -189,8 +194,17 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
                 "job-protocol-mcp": {"url": endpoint},
                 **target,
             }))
+            original_model_config = (config / 'tcode.json').read_bytes()
             try:
+                if scenario == "settings":
+                    await desktop("settings")
+                    assert probe_models == ['fixture-secondary']
+                    assert observations == {"submitted": 0, "resumed": 0} and not calls
+                    assert (config / 'tcode.json').read_bytes() == original_model_config
+                    return
                 await desktop("before")
+                assert not probe_models
+                assert (config / 'tcode.json').read_bytes() == original_model_config
                 assert observations == {"submitted": 1, "resumed": 0} and calls == {} and remote_task
                 release.set()
                 await asyncio.wait_for(remote_task, timeout=5)

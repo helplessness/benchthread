@@ -25,6 +25,23 @@ from .state import ServerState
 ACTIVE = {'ready', 'running', 'waiting_external', 'recovering'}
 
 
+def received_goal_results(session, goal):
+    """Yield only successful, validated receipts belonging to this goal in this session."""
+    for event in (session.metadata or {}).get('async_completion_events', []):
+        if not isinstance(event, dict) or event.get('session_id') != session.id or event.get('status') != 'completed':
+            continue
+        identifier = event.get('identifier')
+        origin = event.get('origin_request_id')
+        receipt = event.get('result_receipt') or {}
+        if (identifier and isinstance(receipt, dict) and receipt.get('validated') is True
+                and receipt.get('status') in ('completed', 'succeeded', 'success', 'done')
+                and not event.get('error_summary') and not receipt.get('target_is_error')
+                and receipt.get('rejected_artifact_count') == 0
+                and (origin in goal.get('run_ids', []) if origin else any(
+                    row.get('identifier') == identifier for row in goal.get('computation_reviews', {}).values()))):
+            yield identifier
+
+
 def _progress_observations(messages, validation, session, goal):
     """Observable changes, not proof of completion. Never open model-supplied paths."""
     def key(*parts):
@@ -68,19 +85,8 @@ def _progress_observations(messages, validation, session, goal):
                 if isinstance(content, str) and content.strip():
                     yield key(name, args.get('filePath') if name == 'read' else None, content.strip())
 
-    for event in (session.metadata or {}).get('async_completion_events', []):
-        if not isinstance(event, dict) or event.get('session_id') != session.id or event.get('status') != 'completed':
-            continue
-        identifier = event.get('identifier')
-        origin = event.get('origin_request_id')
-        receipt = event.get('result_receipt') or {}
-        if (identifier and isinstance(receipt, dict) and receipt.get('validated') is True
-                and receipt.get('status') in ('completed', 'succeeded', 'success', 'done')
-                and not event.get('error_summary') and not receipt.get('target_is_error')
-                and receipt.get('rejected_artifact_count') == 0
-                and (origin in goal.get('run_ids', []) if origin else any(
-                    row.get('identifier') == identifier for row in goal.get('computation_reviews', {}).values()))):
-            yield key('received', identifier)
+    for identifier in received_goal_results(session, goal):
+        yield key('received', identifier)
 
     if validation:
         status = [validation.get(k) for k in ('verdict', 'goal_status', 'verification_status', 'achieved_proof_level')]
