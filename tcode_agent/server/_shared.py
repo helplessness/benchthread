@@ -23,6 +23,7 @@ import weakref
 import zipfile
 import aiohttp
 from datetime import datetime
+from contextlib import nullcontext
 from functools import lru_cache
 from typing import Awaitable, Callable, Dict, Optional, Any
 from pathlib import Path
@@ -1999,6 +2000,7 @@ async def _confirm_workflow_auto_route(
             "options": [yes, no],
             "allow_custom": False,
             "default_answer": no,
+            "required": False,
             "timeout_seconds": 300,
             "goal": question_goal,
             "metadata": {
@@ -2144,6 +2146,7 @@ def _inject_protein_design_resume_instruction(
 def _build_websocket_question_handler(
     session_id: str,
     websocket: WebSocket,
+    stream_activity=None,
 ) -> Callable[[Dict[str, Any]], Awaitable[str]]:
     async def question_handler(payload: Dict[str, Any]) -> str:
         request_id = str(uuid.uuid4())
@@ -2168,11 +2171,17 @@ def _build_websocket_question_handler(
                     # The authenticated status endpoint can restore this live wait
                     # after refresh even if its original socket has disappeared.
                     pass
-            answer = await asyncio.wait_for(future, timeout=timeout_seconds)
+            if payload.get("required", True):
+                with stream_activity.wait_for_user() if stream_activity else nullcontext():
+                    answer = await future
+            else:
+                answer = await asyncio.wait_for(future, timeout=timeout_seconds)
             final_answer = "" if answer is None else str(answer)
             return final_answer
         except asyncio.TimeoutError:
-            siblings = ServerState.pending_question_requests(session_id)
+            # An optional timer must never resolve a required sibling.
+            siblings = [item for item in ServerState.pending_question_requests(session_id)
+                        if not item["question"].get("required", True)]
             if siblings:
                 # A group timeout cannot turn a partial/default answer into a
                 # decision. Release every sibling with no answer/checkpoint.
@@ -5045,7 +5054,8 @@ async def _forward_subagent_question_to_parent(
                 "session_id": parent_session_id, "question": decorated_payload,
             },
         )
-        answer = await asyncio.wait_for(future, timeout=timeout_seconds)
+        answer = (await future if payload.get("required", True)
+                  else await asyncio.wait_for(future, timeout=timeout_seconds))
         final_answer = "" if answer is None else str(answer)
         return final_answer
     except asyncio.TimeoutError:

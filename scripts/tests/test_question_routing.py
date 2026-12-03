@@ -34,6 +34,178 @@ def test_material_choices_policy_is_in_each_assembled_prompt(model, monkeypatch)
     prompt = agent._get_system_prompt()
     assert prompt.count("先从已有对话、附件和获准读取的资料查明事实") == 1
     assert "提问不代替人工审核或结果验收" in prompt
+    assert "不依赖该步骤的已授权工作，就继续做" in prompt
+    assert "在执行依赖它的步骤前用可用的 `question` 问清楚" in prompt
+    assert "用可观察结果核实阻碍是否解除" in prompt
+    assert "先取得选择，再只交付所选分支" in prompt
+    assert "用户要比较备选或已委托你决定时，不必为此追问" in prompt
+
+
+def test_independent_choices_return_in_one_question_card():
+    import asyncio
+    import json
+    from tcode_agent.tools.base import ToolContext
+    from tcode_agent.tools.builtin.question import QuestionTool
+
+    cards = []
+    def answer(card):
+        cards.append(card)
+        return json.dumps({"baseline": "上一季度", "audience": "运营团队"})
+
+    questions = [{"id": "baseline", "question": "以哪个时期为对照？"},
+                 {"id": "audience", "question": "结论是给谁看的？"}]
+    ctx = ToolContext("session", "msg", "agent", None, extra={"__question_ask__": answer})
+    result = asyncio.run(QuestionTool().execute({"questions": questions}, ctx))
+    assert len(cards) == 1 and cards[0]["type"] == "batch"
+    assert result.metadata["answers"] == {"baseline": "上一季度", "audience": "运营团队"}
+
+
+def test_required_file_can_be_provided_without_expanding_read_access(tmp_path, monkeypatch):
+    import asyncio
+    from shutil import copyfile
+    from tcode_agent.tools.base import ToolContext
+    from tcode_agent.tools.builtin.question import QuestionTool
+    from tcode_agent.tools.builtin.read import ReadTool
+
+    monkeypatch.delenv("TCODE_DESKTOP_MANAGED", raising=False)
+    monkeypatch.setenv("TCODE_ISOLATION_MODE", "development")
+    monkeypatch.setenv("TCODE_WORKSPACE_IO_GUARD", "1")
+    monkeypatch.setenv("TCODE_WORKSPACE_IO_ALLOW_EXTERNAL_READ", "0")
+    workdir = tmp_path / "project"
+    workdir.mkdir()
+    original = tmp_path / "报告.md"
+    original.write_text("只在正文中的观测值：317", encoding="utf-8")
+
+    def provide_file(request):
+        assert request["required"] and request["type"] == "custom"
+        copyfile(original, workdir / original.name)
+        return original.name
+
+    ctx = ToolContext("session", "msg", "agent", None,
+                      extra={"workdir": str(workdir), "__question_ask__": provide_file})
+
+    async def verify():
+        read = ReadTool()
+        denied = await read.execute({"filePath": str(original)}, ctx)
+        assert denied.error and not denied.output
+        response = await QuestionTool().execute({"question": "请提供报告文件名。"}, ctx)
+        result = await read.execute({"filePath": response.metadata["answer"]}, ctx)
+        assert not result.error and "只在正文中的观测值：317" in result.output
+        assert (await read.execute({"filePath": str(original)}, ctx)).error
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("ending", ["answer", "stop", "close", "optional"])
+def test_native_question_lifetime(tmp_path, monkeypatch, ending):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from tcode_agent.adapters.native import TCodeNativeBackend
+    from tcode_agent.runtime.agent_backend import NormalizedRunInput, RunContext
+    from tcode_agent.runtime.interaction_store import InteractionConflictError, InteractionStore
+
+    store = InteractionStore(tmp_path / "gateway.sqlite")
+    clock = [1000.]
+    monkeypatch.setattr("tcode_agent.runtime.interaction_store.time.time", lambda: clock[0])
+    answers = []
+    class Agent:
+        def set_question_handler(self, handler):
+            self.ask = handler
+
+        async def run_stream(self, _):
+            answers.append(await self.ask({"question": "选哪一项？", "required": ending != "optional", "timeout_seconds": 300}))
+            from tcode_agent.types import Message
+            yield Message(id="answer", role="assistant", content=answers[-1])
+
+    async def verify():
+        backend = TCodeNativeBackend(interaction_store=store, agent_factory=AsyncMock(return_value=(Agent(), None)))
+        ctx = RunContext("t", "u", "w", str(tmp_path), "s", "r", "default", "tcode-native", "req")
+        stream = backend.run(NormalizedRunInput(thread_id="s", run_id="r"), ctx)
+        event = await anext(stream)
+        key = event.interaction_id
+        reopened = InteractionStore(store.path)
+        clock[0] += 301
+        if ending == "optional":
+            assert reopened.get(key, owner_key="t:u")["status"] == "expired"
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(anext(stream), 2)
+        else:
+            assert [q["interaction_id"] for q in reopened.list_pending(owner_key="t:u", session_id="s")] == [key]
+            if ending == "answer":
+                reopened.resolve(key, owner_key="t:u", resolution={"answer": "乙"})
+                assert (await asyncio.wait_for(anext(stream), 2)).type == "interaction.resolved"
+                assert any(item.type == "message.finished" for item in [item async for item in stream])
+                assert answers == ["乙"]
+            else:
+                if ending == "stop":
+                    await backend.cancel("r", ctx)
+                await stream.aclose()
+                assert reopened.get(key, owner_key="t:u")["status"] == "cancelled"
+                with pytest.raises(InteractionConflictError):
+                    reopened.resolve(key, owner_key="t:u", resolution={"answer": "乙"})
+                assert not answers
+    asyncio.run(verify())
+
+
+def test_worker_loss_retires_only_its_required_questions(tmp_path, monkeypatch):
+    from tcode_agent.runtime.agent_backend import NormalizedRunInput
+    from tcode_agent.runtime.interaction_store import InteractionStore
+    from tcode_agent.runtime.run_coordinator import AgentRunStore
+
+    clock = [1000.]
+    monkeypatch.setattr("tcode_agent.runtime.interaction_store.time.time", lambda: clock[0])
+    runs = AgentRunStore(tmp_path / "gateway.sqlite")
+    cards = InteractionStore(runs.path)
+    runs.reserve(owner_key="t:u", workspace_id="w", run_input=NormalizedRunInput(thread_id="s", run_id="r"),
+                 request_digest="digest", client_request_id="")
+    def card(session, kind, ttl):
+        return cards.create(owner_key="t:u", workspace_id="w", session_id=session, origin_run_id="r",
+                            kind=kind, reason=kind, prompt="?", request={}, expires_in_seconds=ttl)["interaction_id"]
+    lost, other = card("s", "question", None), card("other", "question", None)
+    permission, review = card("s", "permission", 60), card("s", "review", 60)
+    clock[0] += 31
+    assert runs.recover_stale() == 1
+    assert cards.get(lost, owner_key="t:u")["status"] == "cancelled"
+    assert {c["interaction_id"] for c in cards.list_pending(owner_key="t:u")} == {other, permission, review}
+    clock[0] += 30
+    assert {c["interaction_id"] for c in cards.list_pending(owner_key="t:u")} == {other}
+
+
+@pytest.mark.parametrize("refresh_first", [False, True])
+def test_required_question_after_restart_before_lease_expires(tmp_path, monkeypatch, refresh_first):
+    from tcode_agent.runtime.agent_backend import NormalizedRunInput
+    from tcode_agent.runtime.interaction_store import InteractionConflictError, InteractionStore
+    from tcode_agent.runtime.run_coordinator import AgentRunStore
+
+    clock = [1000.]
+    monkeypatch.setattr("time.time", lambda: clock[0])
+    runs = AgentRunStore(tmp_path / "gateway.sqlite")
+    cards = InteractionStore(runs.path)
+    def start(session):
+        runs.reserve(owner_key="t:u", workspace_id="w", run_input=NormalizedRunInput(thread_id=session, run_id="r"),
+                     request_digest="digest", client_request_id="")
+        assert runs.try_claim("t:u", session, "r", worker_id=session, lease_seconds=30, max_active=3) == "claimed"
+        return cards.create(owner_key="t:u", workspace_id="w", session_id=session, origin_run_id="r",
+                            kind="question", reason="test", prompt="?", request={}, expires_in_seconds=None)["interaction_id"]
+
+    lost, live = start("lost"), start("live")
+    clock[0] += 1
+    assert AgentRunStore(runs.path).recover_stale() == 0
+    reopened = InteractionStore(runs.path)
+    clock[0] += 20
+    assert runs.heartbeat("t:u", "live", "r", worker_id="live", lease_seconds=30)
+    clock[0] += 10
+    if refresh_first:
+        assert [row["interaction_id"] for row in reopened.list_pending(owner_key="t:u")] == [live]
+        assert reopened.get(lost, owner_key="t:u")["status"] == "cancelled"
+    assert not runs.heartbeat("t:u", "lost", "r", worker_id="lost", lease_seconds=30)
+    assert reopened.get(lost, owner_key="t:u")["status"] == "cancelled"
+    with pytest.raises(InteractionConflictError, match="cancelled"):
+        reopened.resolve(lost, owner_key="t:u", resolution={"answer": "A"})
+    assert reopened.get(lost, owner_key="t:u")["status"] == "cancelled"
+    assert reopened.resolve(live, owner_key="t:u", resolution={"answer": "B"})[0] == "resolved"
+
+
 def test_cold_session_summary_exposes_only_live_owned_question_ids(monkeypatch):
     import asyncio
     from tcode_agent.server import sessions_api as api
@@ -66,4 +238,50 @@ def test_cold_session_summary_exposes_only_live_owned_question_ids(monkeypatch):
         assert not state.pending_permission_request("cold") and not state.resolve_permission_future("cold","p1","once")
         f.cancel()
         assert not api._serialize_session_summary(session)["pending_question_ids"]
+    asyncio.run(verify())
+
+
+def test_required_card_survives_optional_timeout_and_wakes_original_turn(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from tcode_agent.server import _shared as api
+    from tcode_agent.server.stream_activity import StreamActivityTracker
+    from tcode_agent.harness.tool_executor import AgentToolExecutor
+
+    state = api.ServerState
+    monkeypatch.setattr(state, "question_requests", {})
+    monkeypatch.setattr(state, "question_futures", {})
+    monkeypatch.setattr(state, "send_session_event", AsyncMock(return_value=True))
+    now = [0.]
+    clock = StreamActivityTracker(clock=lambda: now[0])
+    handler = api._build_websocket_question_handler("test-session", None, clock)
+    executor = object.__new__(AgentToolExecutor)
+    executor.agent = SimpleNamespace(_question_handler=handler)
+    assert executor._builtin_tool_timeout_seconds("question") == 0
+
+    async def verify():
+        now[0] = 2.
+        task = asyncio.create_task(handler({"question": "选择标签", "required": True}))
+        await asyncio.sleep(0)
+        [pending] = state.pending_question_requests("test-session")
+        async def expire(future, *, timeout):
+            assert future is not state.question_futures["test-session"][pending["request_id"]]
+            future.cancel()
+            raise asyncio.TimeoutError
+        monkeypatch.setattr(asyncio, "wait_for", expire)
+        assert await handler({"question": "显示格式", "required": False, "default_answer": "简洁"}) == "简洁"
+        now[0] += 7200
+        assert clock.idle_seconds() == 0 and clock.elapsed_seconds() == 2
+        assert state.pending_question_requests("test-session") == [pending]
+        state.resolve_question_group("test-session", {pending["request_id"]: "蓝色"})
+        assert await task == "蓝色"
+        now[0] += 3
+        assert clock.idle_seconds() == 3 and clock.elapsed_seconds() == 5
+        # Explicit cancellation must still remove a pending card.
+        stopped = asyncio.create_task(handler({"question": "另一个选择", "required": True}))
+        await asyncio.sleep(0)
+        stopped.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stopped
+        assert not state.pending_question_requests("test-session")
     asyncio.run(verify())

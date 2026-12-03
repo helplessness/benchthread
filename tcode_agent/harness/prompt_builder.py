@@ -65,7 +65,7 @@ class AgentPromptBuilder:
             metadata = dict(getattr(session, "metadata", {}) or {})
             record = {**record, **{key: metadata[key] for key in
                       ("workflow_run_id", "workflow_stage_id") if metadata.get(key)}}
-            await SessionManager.update(session_id, tenant_id=session.tenant_id, user_id=session.user_id,
+            await SessionManager.update(session_id, agent_snapshot=True, tenant_id=session.tenant_id, user_id=session.user_id,
                 workspace_id=session.workspace_id, related_events=[{
                     "event_type": "model.call", "payload": record,
                     "idempotency_key": "model-call:" + record["call_id"] + ":" + record["status"]}])
@@ -175,7 +175,7 @@ class AgentPromptBuilder:
             try:
                 from ..session.manager import SessionManager
 
-                await SessionManager.update(existing_session.id, messages=list(self.agent.messages))
+                await SessionManager.update(existing_session.id, agent_snapshot=True, messages=list(self.agent.messages))
             except Exception:
                 pass
 
@@ -1327,7 +1327,7 @@ class AgentPromptBuilder:
                 from ..session.manager import SessionManager
 
                 await SessionManager.update(
-                    existing_session.id,
+                    existing_session.id, agent_snapshot=True,
                     messages=list(new_messages),
                     display_messages=existing_session.display_messages,
                 )

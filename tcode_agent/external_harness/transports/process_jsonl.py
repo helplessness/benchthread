@@ -58,7 +58,7 @@ class ProcessJsonlDriver:
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
-        await self.process_manager.register(context.run_id, process)
+        await self.process_manager.register(context.run_key, process)
         stderr_task = asyncio.create_task(self._drain_stderr(process))
         message_id = f"msg_{context.run_id}"
         message_started = False
@@ -66,6 +66,8 @@ class ProcessJsonlDriver:
         tools: dict[str, dict[str, Any]] = {}
         decoder = JsonLineDecoder()
         try:
+            if context.cancelled.is_set():
+                return
             if process.stdin is not None:
                 composed_prompt = compose_harness_prompt(
                     run_input.latest_user_text(),
@@ -175,7 +177,7 @@ class ProcessJsonlDriver:
         finally:
             if process.returncode is None:
                 await self.process_manager.terminate(process)
-            await self.process_manager.unregister(context.run_id, process)
+            await self.process_manager.unregister(context.run_key, process)
             if not stderr_task.done():
                 stderr_task.cancel()
             await asyncio.gather(stderr_task, return_exceptions=True)

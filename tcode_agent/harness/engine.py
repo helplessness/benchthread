@@ -2673,7 +2673,7 @@ class AgentHarnessEngine:
         try:
             from ..session.manager import SessionManager
 
-            session = await SessionManager.get(self.agent.session_id)
+            session = await SessionManager.get(self.agent.session_id, agent_snapshot=True)
             if session is not None:
                 self.agent._existing_session = session
                 if (
@@ -3187,8 +3187,9 @@ class AgentHarnessEngine:
             from ..session.manager import SessionManager
 
             update_coro = SessionManager.update(
-                session.id,
+                session.id, agent_snapshot=True,
                 metadata=metadata,
+                metadata_keys=(TURN_STATE_METADATA_KEY, LAST_TURN_METADATA_KEY) if terminal else (TURN_STATE_METADATA_KEY,),
                 messages=list(getattr(self.agent, "messages", []) or []),
                 related_events=[
                     {
@@ -3267,7 +3268,8 @@ class AgentHarnessEngine:
             from ..session.manager import SessionManager
 
             session.metadata = metadata
-            await SessionManager.update(session.id, metadata=metadata)
+            await SessionManager.update(session.id, agent_snapshot=True, metadata=metadata,
+                                        metadata_keys=(TURN_STATE_METADATA_KEY,))
         except Exception:
             pass
 

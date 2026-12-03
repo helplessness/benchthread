@@ -159,7 +159,7 @@ class AcpStdioDriver:
             # frames can legitimately exceed asyncio's 64 KiB default.
             limit=ACP_STREAM_READER_LIMIT,
         )
-        await self.process_manager.register(context.run_id, process)
+        await self.process_manager.register(context.run_key, process)
         stderr_task = asyncio.create_task(self._drain_stderr(process), name=f"acp-stderr-{context.run_id}")
         next_id = 0
 
@@ -195,6 +195,8 @@ class AcpStdioDriver:
                 return dict(result) if isinstance(result, dict) else {}
 
         try:
+            if context.cancelled.is_set():
+                return
             mcp_servers = (
                 [
                     acp_mcp_server(
@@ -388,7 +390,7 @@ class AcpStdioDriver:
         finally:
             if process.returncode is None:
                 await self.process_manager.terminate(process)
-            await self.process_manager.unregister(context.run_id, process)
+            await self.process_manager.unregister(context.run_key, process)
             if not stderr_task.done():
                 stderr_task.cancel()
             await asyncio.gather(stderr_task, return_exceptions=True)

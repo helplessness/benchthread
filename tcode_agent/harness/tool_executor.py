@@ -340,6 +340,9 @@ class AgentToolExecutor:
         """
 
         normalized = str(tool_name or "").strip().lower()
+        if normalized == "question" and callable(getattr(self.agent, "_question_handler", None)):
+            # The interaction transport owns its timeout and cancellation.
+            return 0.0
         if normalized in {"task", "assign_task"}:
             env_name = "TCODE_SUBAGENT_TOOL_TIMEOUT_SECONDS"
             default = 1800.0

@@ -467,15 +467,15 @@ class Agent:
 
         self._plan_mode = bool(enabled)
 
-        session = await SessionManager.get(self.session_id)
+        session = await SessionManager.get(self.session_id, agent_snapshot=True)
         active_session = self._existing_session or session
         metadata = dict(getattr(active_session, "metadata", {}) or {})
-        metadata["plan_mode"] = self._plan_mode
-        metadata["plan_mode_source"] = self._plan_mode_source or "build"
+        updates = {"plan_mode": self._plan_mode, "plan_mode_source": self._plan_mode_source or "build"}
         if goal:
-            metadata["task_goal"] = str(goal).strip()
+            updates["task_goal"] = str(goal).strip()
         if reason:
-            metadata["plan_mode_last_reason"] = str(reason).strip()
+            updates["plan_mode_last_reason"] = str(reason).strip()
+        metadata.update(updates)
 
         if active_session:
             active_session.metadata = metadata
@@ -483,8 +483,9 @@ class Agent:
         try:
             if session or active_session:
                 await SessionManager.update(
-                    self.session_id,
+                    self.session_id, agent_snapshot=True,
                     metadata=metadata,
+                    metadata_keys=updates,
                     last_active_at=time.time(),
                 )
         except Exception:
@@ -1440,7 +1441,7 @@ class Agent:
                         ),
                     }
                     await SessionManager.update(
-                        self.session_id,
+                        self.session_id, agent_snapshot=True,
                         **owner,
                         compaction_count=compaction_count,
                         last_compacted_at=compacted_at,
@@ -1885,7 +1886,7 @@ class Agent:
             from ..session.manager import SessionManager
             scope = {key: getattr(session, key, None)
                      for key in ("tenant_id", "user_id", "workspace_id")}
-            updated = await SessionManager.mutate(session.id, update, **scope)
+            updated = await SessionManager.mutate(session.id, update, agent_snapshot=True, **scope)
             if updated is None:
                 raise RuntimeError("Tool activation unavailable: session ownership or existence changed")
             payload, self._existing_session = updated

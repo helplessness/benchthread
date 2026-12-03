@@ -764,7 +764,7 @@ because the summarization request itself must remain inside the model input budg
                 # Save pruned session
                 if hasattr(session, "messages"):
                     await SessionManager.update(
-                        session.id,
+                        session.id, agent_snapshot=True,
                         messages=session.messages,
                         display_messages=session.display_messages,
                     )
@@ -789,7 +789,7 @@ because the summarization request itself must remain inside the model input budg
 
         # Save compacted session
         if result.status == "success":
-            await SessionManager.update(session.id, messages=session.messages)
+            await SessionManager.update(session.id, agent_snapshot=True, messages=session.messages)
             from .events import SessionEventStore
 
             SessionEventStore.compact(

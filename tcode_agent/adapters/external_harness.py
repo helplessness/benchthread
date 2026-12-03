@@ -149,12 +149,15 @@ class ExternalHarnessBackend:
                 yield self._public_event(event)
 
     async def cancel(self, run_id: str, context: RunContext) -> None:
+        if run_id != context.run_id:
+            raise ValueError("run_id does not match context")
         context.cancelled.set()
         self.interaction_store.cancel_pending_for_run(
             owner_key=f"{context.tenant_id}:{context.user_id}",
+            session_id=context.session_id,
             origin_run_id=run_id,
         )
-        await self.process_manager.cancel(run_id)
+        await self.process_manager.cancel(context.run_key)
 
 
 __all__ = ["ExternalHarnessBackend"]

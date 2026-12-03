@@ -1803,9 +1803,11 @@ async def websocket_chat(websocket: WebSocket):
                             session_id, request_id, "reject"
                         )
 
+                stream_activity = StreamActivityTracker()
                 question_handler = _build_websocket_question_handler(
                     session_id,
                     websocket,
+                    stream_activity,
                 )
                 agent.set_permission_handler(permission_handler)
                 agent._review_read_permissions = (
@@ -1816,7 +1818,6 @@ async def websocket_chat(websocket: WebSocket):
                 # 标记当前前端请求是否开启流式，供工具执行器按需补发实时事件。
                 setattr(agent, "_frontend_stream", bool(stream))
 
-                stream_activity = StreamActivityTracker()
                 async def agent_event_emitter(payload: Dict[str, Any]):
                     event = dict(payload or {})
                     event.setdefault("type", "agent_event")
