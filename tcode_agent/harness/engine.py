@@ -4970,7 +4970,7 @@ class AgentHarnessEngine:
 
     async def _check_final_answer_guards(
         self, assistant_msg: Message, *, turn_start_index: int,
-        turn_id: str, user_message_id: str, iteration: int,
+        turn_id: str, user_message_id: str, iteration: int, contract: OutcomeContract | None = None,
     ) -> Optional[Message]:
         """Record missing-evidence warnings without delaying final delivery."""
         from ..guard import (
@@ -4982,8 +4982,10 @@ class AgentHarnessEngine:
         if not guard_enabled():
             return None
         turn_msgs = self.agent.messages[turn_start_index:]
-        should_block, hint = check_thin_trace(turn_msgs, _CAPABILITY_MAP)
+        should_block, hint = check_thin_trace(turn_msgs, _CAPABILITY_MAP, contract=contract)
         if not should_block:
+            if hint:
+                assistant_msg.metadata = {**(assistant_msg.metadata or {}), "unverified_delivery": hint}
             should_block, hint = check_incomplete_paper_json(
                 assistant_msg.content, turn_msgs,
             )
@@ -5008,6 +5010,23 @@ class AgentHarnessEngine:
             else:
                 assistant_msg.content = f"{assistant_msg.content}\n\n{warning}"
         return None
+
+    def _merge_delivery_findings(self, assistant_msg, validation):
+        if not getattr(validation, "advisory", False):
+            return
+        metadata = assistant_msg.metadata or {}
+        failures = metadata.get("validation_warnings", [])
+        if failures:
+            validation.failed_criteria.extend(failures)
+            validation.verification_status = "PARTIAL"
+            validation.confidence = min(validation.confidence, 0.69)
+        elif metadata.get("unverified_delivery") and validation.verification_status == "NOT_REQUIRED" and validation.validator != "disabled":
+            # Only annotate an observational result. Never override independent validation.
+            validation.warnings.append(metadata["unverified_delivery"])
+            validation.verification_status = "UNVERIFIED"
+        else:
+            return
+        self.agent._last_outcome_validation.update(validation.to_dict())
 
     @record_asset_turn
     async def _drive_turn(
@@ -5418,7 +5437,7 @@ class AgentHarnessEngine:
                     block_msg = await self._check_final_answer_guards(
                         assistant_msg, turn_start_index=turn_start_index,
                         turn_id=turn_id, user_message_id=user_msg.id,
-                        iteration=iterations,
+                        iteration=iterations, contract=contract if has_model_answer else None,
                     )
                     if block_msg is not None:
                         yield block_msg
@@ -5437,12 +5456,7 @@ class AgentHarnessEngine:
                     turn_start_index=turn_start_index,
                     repair_attempt=outcome_repair_attempts,
                 )
-                delivery_warnings = (assistant_msg.metadata or {}).get("validation_warnings", [])
-                if delivery_warnings and getattr(validation, "advisory", False):
-                    validation.failed_criteria.extend(delivery_warnings)
-                    validation.verification_status = "PARTIAL"
-                    validation.confidence = min(validation.confidence, 0.69)
-                    self.agent._last_outcome_validation.update(validation.to_dict())
+                self._merge_delivery_findings(assistant_msg, validation)
                 if (
                     not terminal_summary_mode and not preparing_local
                     # Chat goals get their independent acceptance in GoalModeService.

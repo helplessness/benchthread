@@ -15,6 +15,7 @@ import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from ..task.outcome_contract import OutcomeContract
     from ..types import Message
     from ..tools.capabilities import ToolCapability
 
@@ -193,9 +194,37 @@ def _latest_guidance_scope(
     return turn_messages
 
 
+def _has_only_message_criteria(contract: OutcomeContract | None) -> bool:
+    """The contract lists no external effect, artifact, or execution check."""
+    return bool(
+        contract
+        and contract.risk_level in {"low", "medium"}
+        and contract.required_proof_level in {"P0", "P1"}
+        and contract.deliverables and all(d.kind == "message" for d in contract.deliverables)
+        and contract.success_criteria and all(
+            c.verifier_refs == ["semantic"] and not c.expected_artifacts for c in contract.success_criteria
+        )
+        and not contract.execution_constraints.get("requested_effect_classes")
+        and not contract.source_policy and all(c.verification == "semantic" for c in contract.constraints)
+    )
+
+
+def _has_user_answer(metadata: dict[str, object]) -> bool:
+    if metadata.get("auto_confirmed") or metadata.get("skipped"):
+        return False
+    if metadata.get("type") == "batch_questions":
+        items = metadata.get("items")
+        return isinstance(items, list) and any(_has_user_answer(it) for it in items if isinstance(it, dict))
+    if metadata.get("type") == "multiple_choice":
+        return bool(metadata.get("selected_options"))
+    key = "selected_option" if metadata.get("type") == "single_choice" else "answer"
+    return bool(str(metadata.get(key) or "").strip()) and metadata.get("type") in {"single_choice", "custom"}
+
+
 def check_thin_trace(
     turn_messages: list[Message],
     capabilities: dict[str, ToolCapability],
+    *, contract: OutcomeContract | None = None,
 ) -> tuple[bool, str | None]:
     """基于 ToolCapability.tags 判断本轮是否执行了实质性工作。
 
@@ -205,7 +234,7 @@ def check_thin_trace(
     - 如果所有剩余工具都失败 → 不应假装完成
 
     Returns:
-        (should_block, hint_message)
+        (should_block, hint_message); a nonblocking hint records uncertainty, not failure.
     """
     results = _collect_tool_results(_latest_guidance_scope(turn_messages))
     if not results:
@@ -225,6 +254,22 @@ def check_thin_trace(
                 retryable_or_unknown_failures += 1
 
     if productive == 0:
+        # A clarification is input to a chat deliverable, never execution proof.
+        # Only defer to content validation for a known response-only contract.
+        if (
+            _has_only_message_criteria(contract)
+            and any(name == "question" and _has_user_answer(meta) for name, _, _, meta in results)
+            and not any(error or meta.get("waiting_for_user") for _, error, _, meta in results)
+        ):
+            planning = contract.metadata.get("planning") or {}
+            if (contract.semantic_validation == "always" and isinstance(planning, dict)
+                    and planning.get("source") != "host_fallback"):
+                return False, None
+            if not contract.explicit and contract.required_proof_level == "P0":
+                return False, (
+                    "已收到你的回答，但本轮没有独立核实最终交付。"
+                    "提问记录不能证明写入文件、发送或其他外部操作已经完成。"
+                )
         return True, (
             "本轮你只使用了规划/交互/记忆类辅助工具，尚未执行任何实质性操作。"
             "请确认：用户任务是否真的不需要写操作、代码执行、搜索或外部交互？"

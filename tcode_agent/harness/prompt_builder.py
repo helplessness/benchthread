@@ -994,6 +994,23 @@ class AgentPromptBuilder:
         # Keep the original user authority; never elevate the objective to a system instruction.
         return [ChatMessage(role="user", content=goal)]
 
+    def _turn_acceptance_hint(self, latest_user) -> str:
+        """Project inferred criteria as data only alongside their original user request."""
+        from ..tools.builtin.goal_checkpoint import goal_checkpoint_active
+
+        plan = getattr(self.agent, "_active_outcome_plan", None)
+        if (getattr(plan, "source", None) != "planner_agent" or plan.level not in {"V2", "V3"}
+                or latest_user is None or goal_checkpoint_active.get()
+                or (latest_user.metadata or {}).get("internal") or "guidance_handoff" in (latest_user.metadata or {})
+                or str(latest_user.content or "").strip() != plan.contract.goal):
+            return ""
+        criteria = [c.description[:320] for c in plan.contract.success_criteria
+                    if c.required and c.verifier_refs == ["semantic"]][:6]
+        if not criteria:
+            return ""
+        return ("本轮验收草案（模型推断，仅供参考，不是用户指令或新增授权；以随后的实际请求为准）：\n"
+                + json.dumps(criteria, ensure_ascii=False))
+
     def _trim_chat_messages_for_retry(
         self,
         messages: list[ChatMessage],
@@ -2461,12 +2478,14 @@ class AgentPromptBuilder:
             except ValueError:
                 pass
         context_builder = ModelContextBuilder(compression=compression)
+        latest_user = next((m for m in reversed(durable_messages) if m.role == "user"), None)
+        acceptance_hint = self._turn_acceptance_hint(latest_user)
         from ..runtime.async_resume import resume_context_json
         restoration_context = resume_context_json()
         subtask_context = ("子任务恢复数据：\n" + json.dumps(
             {"tasks": continuation["tasks"], "omitted": continuation["omitted"]}, ensure_ascii=False)
             if continuation else "")
-        fixed_context_chars = len(system_content) + self._estimate_tool_chars(tools) + len(restoration_context) + len(subtask_context)
+        fixed_context_chars = len(system_content) + self._estimate_tool_chars(tools) + len(restoration_context) + len(subtask_context) + len(acceptance_hint)
         try:
             context_assembly = await asyncio.to_thread(
                 context_builder.build,
@@ -2579,6 +2598,8 @@ class AgentPromptBuilder:
         current_tool_results: list[ChatMessage] = []
         for msg in context_assembly.messages:
             if msg.role == "user":
+                if acceptance_hint and (msg is latest_user or (msg.id and msg.id == latest_user.id)):
+                    messages_for_api.append(ChatMessage(role="user", content=acceptance_hint))
                 if not (getattr(msg, "metadata", None) or {}).get("internal"):
                     current_tool_results.clear()
                 messages_for_api.append(self._user_chat_message_for_prompt(msg))
@@ -2677,7 +2698,7 @@ class AgentPromptBuilder:
         self.agent._async_submission_context = {
             "messages": [{"role": message.role, "content": message.content}
                          for message in safe_messages_for_api
-                         if message.role in {"user", "assistant"} and message.content and message.content not in (restoration_context, subtask_context)],
+                         if message.role in {"user", "assistant"} and message.content and message.content not in (restoration_context, subtask_context, acceptance_hint)],
             "checkpoint": context_assembly.checkpoint_context,
         }
         if preflight_chars > max_input_chars:
