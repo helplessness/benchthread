@@ -6,7 +6,7 @@ export type StudioShellProps = {
   inspectorScope: string;
   companionBar: CompanionBarProps;
   page: StudioPage; onNavigate: (page: StudioPage)=>void; identity: string;
-  workspace: string; sessionTitle: string; status: string;
+  workspace: string; workspaceLabel?: string; sessionTitle: string; status: string;
   sidebar: JSX.Element; inspector: JSX.Element; dock: JSX.Element; children: JSX.Element;
   actions: JSX.Element; sidebarRequest: number; onNewSession: () => void; onCommandPalette: () => void;
   pluginNavigation?: JSX.Element;
@@ -236,7 +236,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   const Brand = () => (
     <>
       <button class="studio-brand" onClick={()=>props.onNavigate('console')} aria-label="返回主聊天"><span>t</span><b>Tcode</b></button>
-      <span class="studio-breadcrumb" title={props.workspace}>{props.workspace || '选择工作区'} <i>/</i> {activeTitle()}</span>
+      <span class="studio-breadcrumb" title={props.workspaceLabel || props.workspace}>{props.workspaceLabel || props.workspace || '选择工作区'} <i>/</i> {activeTitle()}</span>
     </>
   );
   const Notices = () => (

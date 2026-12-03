@@ -1,4 +1,5 @@
 import { useClientPlatform } from './clientPlatform';
+import { getWorkdirs, type WorkdirItem } from './api/workdirs';
 import {hypothesisMapLink,type HypothesisFocus} from './api/hypothesisMap';
 import { AppLoading, LazyPanelFallback, WorkspaceInitError } from './components/WorkspaceLoading';
 import { displayWorkspacePath } from './utils/filePreview';
@@ -31,6 +32,7 @@ import type { CollaborationTab } from './components/CollaborationPanel';
 import { composerDrafts, composerKey } from './stores/composer';
 import { readSideChatSelection, saveSideChatSelection, sideChatDraftKey } from './utils/sideChat';
 import { activeRuntimeNotices, sessionWorkspaceId, type RuntimeNotice } from './utils/sessionRuntimeNotices';
+import { workspaceDisplayLabel } from './utils/sessionWorkspaces';
 import { reviewDecisions } from './api/humanReview';
 import { mergeWithLocalSyntheticMessages } from './utils/messageSnapshots';
 import type { StructureRequest } from './components/StructureWorkspace';
@@ -360,6 +362,19 @@ export default function App(props: AppProps) {
   const [searchRecordFocus, setSearchRecordFocus] = createSignal<{kind: string; id: string; key: number; project?: SearchHit['project']; comparison?:ResearchChangeFocus;hypothesis?:HypothesisFocus}>();
   const [structureRequest,setStructureRequest] = createSignal<StructureRequest>();
   const identity = () => props.user ? `${props.user.user_id}:${props.user.tenant_id}` : '';
+  const [directory, setDirectory] = createSignal<{owner: string; rows: WorkdirItem[]}>();
+  let directoryRevision = 0;
+  const refreshDirectory = async () => {
+    const owner = identity(), revision = ++directoryRevision;
+    const {workdirs} = await getWorkdirs();
+    if (identity() !== owner) return [];
+    if (revision === directoryRevision) setDirectory({owner, rows: workdirs});
+    return workdirs;
+  };
+  createEffect(on(identity, () => { void refreshDirectory().catch(() => undefined); }));
+  const workdirs = () => directory()?.owner === identity() ? directory()!.rows : [];
+  const workspaceLabels = createMemo(() => new Map(workdirs().map(row => [row.name, row.project_name || row.display_name || row.name])));
+  const workspaceLabel = (id: string) => workspaceDisplayLabel(id, workspaceLabels().get(id));
   const seenScheduledNotificationIds = new Set<string>();
 
   const getEffectiveSchedulerMode = (
@@ -1224,7 +1239,7 @@ export default function App(props: AppProps) {
         <StudioShell pluginNavigation={<For each={pluginPanels()}>{panel => <button aria-label={panel.title} onClick={() => openCompanion(panelView(panel))}><span>插</span>{panel.title}</button>}</For>} page={mainSection()} onNavigate={navigate}
           mergedMainActive={mergedMainActive()} onMergedChange={setWorkspaceMerged} splitRequest={splitRequest()}
           identity={`${currentUser()?.user_id}:${currentUser()?.tenant_id}`}
-          workspace={currentWorkspaceId()} sessionTitle={currentSessionTitle()} status={currentStatusLabel()}
+          workspace={currentWorkspaceId()} workspaceLabel={workspaceLabel(currentWorkspaceId())} sessionTitle={currentSessionTitle()} status={currentStatusLabel()}
           notices={runtimeNotices()} onNoticeSelect={openRuntimeNotice}
           noticeCounts={noticeCounts()}
           contextTabs={researchContextTabs()}
@@ -1247,7 +1262,7 @@ export default function App(props: AppProps) {
           inspectorTitle="伴随查看" inspectorRequest={inspectorRequest()} inspectorCloseRequest={inspectorCloseRequest()} onInspectorVisibility={setInspectorVisible}
           actions={props.accountMenu}
           sidebar={<Suspense fallback={<LazyPanelFallback label="正在加载会话列表..." />}>
-            <SessionList embedded width={280} openCreateRequest={sessionLauncherRequest()}
+            <SessionList embedded width={280} workspaceLabel={workspaceLabel} workdirs={workdirs} refreshDirectory={refreshDirectory} openCreateRequest={sessionLauncherRequest()}
               reviewNotices={sidebarReviews()} onOpenReview={openRuntimeNotice}
               onOpenInteraction={(id, kind) => {
                 setResearchSessionTab('task');
@@ -1370,7 +1385,7 @@ export default function App(props: AppProps) {
                       }} />
                       <TaskLifecycleStrip compact />
                       <div class="task-context-strip" aria-label="当前任务上下文">
-                        <button title={`研究空间：${currentSession()?.workdir || currentWorkspaceId()}`} onClick={()=>{openCompanion('assets');navigate('console');}}><span>研究空间</span><b>{currentSession()?.workdir_name || currentWorkspaceId() || '未选择'}</b></button>
+                        <button title={`研究空间：${workspaceLabel(currentWorkspaceId()) || '未选择'}`} onClick={()=>{openCompanion('assets');navigate('console');}}><span>研究空间</span><b>{workspaceLabel(currentWorkspaceId()) || '未选择'}</b></button>
                         <button title="当前 Agent"><span>执行</span><b>{currentAgentLabel()}</b></button>
                         <button title={mcpTooltip()} onClick={()=>navigate('mcp')}><span>MCP</span><b>{mcpStatusLabel()}</b></button>
                         <button title="打开协作" onClick={()=>openCompanion('collaboration')}><span>协作</span><b>{sessionStore.subagentStates().length ? `${sessionStore.subagentStates().length} 个任务` : '未启动'}</b></button>
