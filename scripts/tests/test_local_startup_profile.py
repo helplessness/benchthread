@@ -3,11 +3,18 @@ from contextlib import ExitStack, nullcontext
 import os
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
 from tcode_agent.server import desktop_launcher, launcher
+
+
+@pytest.fixture(autouse=True)
+def isolate_launcher_environment():
+    # Launchers configure their process directly, including previously unset keys.
+    with patch.dict(os.environ):
+        yield
 
 
 def test_local_profile_is_explicit_and_loopback_only(monkeypatch, tmp_path):
