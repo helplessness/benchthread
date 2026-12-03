@@ -168,7 +168,7 @@ class DraftIntake:
             raise ValueError('page limit must be between 1 and 500')
         where = '' if include_deleted else 'WHERE deleted_at IS NULL'
         return [dict(row) for row in self.db.execute(
-            f"SELECT id,state,deleted_at,deleted_by,json_extract(config,'$.model_ref') AS model_ref, (SELECT error FROM item WHERE job_id=job.id AND error IS NOT NULL LIMIT 1) AS error FROM job {where} ORDER BY rowid DESC LIMIT ?", (limit,)
+            f"SELECT id,state,deleted_at,deleted_by,json_extract(config,'$.model_ref') AS model_ref, (SELECT name FROM item WHERE job_id=job.id ORDER BY id LIMIT 1) AS source_name, (SELECT error FROM item WHERE job_id=job.id AND error IS NOT NULL LIMIT 1) AS error FROM job {where} ORDER BY rowid DESC LIMIT ?", (limit,)
         )]
 
     def inspect(self, job_id, *, limit=100, cursor=None, include_deleted=False):

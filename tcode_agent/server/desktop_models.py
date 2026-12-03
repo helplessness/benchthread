@@ -126,9 +126,22 @@ async def probe(service, key, model):
                             raise ValueError()
                         raw.extend(chunk)
             data = json.loads(raw)
-            if not data.get('choices') and not data.get('content'):
-                raise ValueError()
-            return {'ok': True, 'message': '聊天模型连接成功'}
+            if service['protocol'] == 'anthropic':
+                content = data.get('content')
+                if not isinstance(content, list) or not all(isinstance(p, dict) and p.get('type') for p in content):
+                    raise ValueError()
+            else:
+                choices = data.get('choices')
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0].get('message'), dict):
+                    raise ValueError()
+                content = choices[0]['message'].get('content')
+                if content is not None and not isinstance(content, (str, list)):
+                    raise ValueError()
+            has_text = bool(content.strip()) if isinstance(content, str) else (
+                isinstance(content, list) and any(isinstance(part, dict) and part.get('type') == 'text'
+                    and isinstance(part.get('text'), str) and part['text'].strip() for part in content))
+            scope = '文本响应正常' if has_text else '已收到接口响应，但未验证到文本回复'
+            return {'ok': True, 'text_verified': has_text, 'message': scope + '；流式和工具调用未验证'}
 
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20), trust_env=False) as client:
             async with client.post(url, json=body, headers=headers, allow_redirects=False) as response:

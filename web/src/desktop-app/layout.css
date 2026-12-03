@@ -172,6 +172,7 @@ html[data-desktop=true] .model-key-options label{display:flex;align-items:center
 html[data-desktop=true] .model-key-options input{width:16px;min-height:16px}
 html[data-desktop=true] .model-settings-feedback{padding:10px 12px;border-radius:6px;border:1px solid var(--tcode-border);font-size:13px;background:#fff4e9;color:#7f452a}
 html[data-desktop=true] .model-settings-feedback[data-success=true]{background:#edf5e8;color:#375532}
+html[data-desktop=true] .model-settings-feedback[data-success=partial]{background:var(--tcode-surface-muted);color:var(--tcode-text)}
 html[data-desktop=true] .paper-wiki-workspace>header :is(button,input,select) { font-size:12px; min-height:28px; line-height:1.3; }
 html[data-desktop=true] .paper-wiki-workspace>header h1 { font-size:15px; }
 html[data-desktop=true] .paper-wiki-workspace>header form { gap:6px; }

@@ -72,6 +72,52 @@ def test_probe_and_real_provider_use_same_route(monkeypatch, protocol, route):
     asyncio.run(run())
 
 
+def test_ontology_model_choices_keep_provider_identity_but_do_not_expose_config(monkeypatch, tmp_path):
+    from tcode_agent import ontology_host
+    provider_config = {'models': {'shared': {'name': 'Shared'}}, 'options': {'apiKey': 'fixture-only'}}
+    monkeypatch.setattr(ontology_host, 'ontology_model_config', lambda _: {
+        'provider': {'desktop-a': provider_config, 'other': {**provider_config, 'name': 'Second'}},
+        'desktop_model_services': {'a': {'name': 'First'}},
+    })
+    assert ontology_host.ontology_model_options(tmp_path) == [
+        {'id': 'desktop-a/shared', 'name': 'Shared', 'provider_id': 'desktop-a', 'provider_name': 'First'},
+        {'id': 'other/shared', 'name': 'Shared', 'provider_id': 'other', 'provider_name': 'Second'},
+    ]
+
+
+@pytest.mark.parametrize(('content','hint'), [('OK','文本响应正常'), (None,'未验证到文本回复')])
+def test_probe_checks_only_selected_model_and_reports_scope(monkeypatch, content, hint):
+    async def run():
+        requests = []
+        async def respond(request):
+            requests.append(await request.json())
+            return web.json_response({'choices':[{'message':{'content':content}}]})
+        monkeypatch.setenv('NO_PROXY', '127.0.0.1')
+        async with listener(respond) as origin:
+            result = await probe(dict(kind='chat', protocol='openai_compatible', base_url=origin,
+                                      models=['first','second']), '', 'second')
+        assert [r['model'] for r in requests] == ['second']
+        assert 'tools' not in requests[0] and not requests[0].get('stream')
+        assert hint in result['message'] and '流式和工具调用未验证' in result['message']
+        assert result['text_verified'] is bool(content)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(('protocol','payload'), [
+    ('openai_compatible', {'content':[{'type':'text','text':'OK'}]}),
+    ('anthropic', {'choices':[{'message':{'content':'OK'}}]}),
+])
+def test_probe_rejects_wrong_protocol(monkeypatch, protocol, payload):
+    async def run():
+        async def respond(request):
+            return web.json_response(payload)
+        monkeypatch.setenv('NO_PROXY', '127.0.0.1')
+        async with listener(respond) as origin:
+            with pytest.raises(HTTPException, match='格式与所选协议不兼容'):
+                await probe(dict(kind='chat', protocol=protocol, base_url=origin, models=['selected']), '', 'selected')
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(('status', 'hint'), [(403, '403.*模型服务或代理'), (407, '代理认证失败'), (502, '无法连接模型服务')])
 def test_https_proxy_tunnel_failure_never_falls_back_to_direct(monkeypatch, status, hint):
     from tcode_agent.providers.openai import OpenAIProvider

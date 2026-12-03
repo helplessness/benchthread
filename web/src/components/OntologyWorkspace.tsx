@@ -1,3 +1,4 @@
+import { modelDisplayLabel } from './composer/modelSelection';
 import { confirmAction } from './FeedbackDialog';
 import { createEffect, createSignal, For, lazy, onCleanup, Show, Suspense } from 'solid-js';
 import { deleteOntologyResource, ontologyQualifierFilters, ontologyRequest, uploadOntologySource } from '../api/ontology';
@@ -17,9 +18,13 @@ const SCIENTIFIC_FIELDS: Record<string,string> = {metric:'指标',value:'观测�
 const PREDICATE_LABELS: Record<string,string> = {has_observation:'研究观察',has_transition_state:'经过渡态',related_to:'相关',catalyzes_reported:'催化（文献报告）',has_participant:'参与者',derived_from:'衍生自',member_of:'属于',requires_cofactor:'需要辅因子',supports_capability:'支持能力'};
 const IMPORT_STATES: Record<string,string> = {queued:'等待处理',running:'正在抽取',succeeded:'处理完成',failed:'处理失败',cancelled:'已停止',canceled:'已停止'};
 
-function importStatusText(data: any): string {
+function readableModelError(value: string, id: string | undefined, modelLabel: (id: string) => string) {
+  return id && value ? value.split(id).join(modelLabel(id)) : value;
+}
+
+function importStatusText(data: any, modelLabel: (id: string) => string): string {
   const lines = [`导入任务：${IMPORT_STATES[data.state] || '状态待确认'}${data.cancel_requested ? '（已请求停止）' : ''}`];
-  if (data.model_ref) lines.push(`抽取模型：${data.model_ref}`);
+  if (data.model_ref) lines.push(`抽取模型：${modelLabel(data.model_ref)}`);
   for (const item of data.items || []) {
     const progress = item.progress;
     lines.push(`${item.name || '文档'}：${IMPORT_STATES[item.state] || '状态待确认'}`);
@@ -27,9 +32,9 @@ function importStatusText(data: any): string {
       lines.push(`已完成 ${progress.completed_spans ?? 0}/${progress.total_spans ?? 0} 个片段；已生成 ${progress.entities ?? 0} 个实体、${progress.draft_assertions ?? progress.assertions ?? 0} 条关系草稿。`);
       lines.push(progress.reviewable ? '草稿已准备好，可进入审核。' : '草稿尚未准备好，暂不能审核。');
     }
-    if (item.error) lines.push(`失败原因：${item.error}`);
+    if (item.error) lines.push(`失败原因：${readableModelError(item.error, data.model_ref, modelLabel)}`);
     for (const retry of item.gleaning_retries || []) {
-      if (retry.state === 'failed' && retry.error) lines.push(`补抽失败：${retry.error}`);
+      if (retry.state === 'failed' && retry.error) lines.push(`补抽失败：${readableModelError(retry.error, data.model_ref, modelLabel)}`);
     }
     const warnings = item.report?.warnings || [];
     const limits = [
@@ -75,6 +80,7 @@ export default function OntologyWorkspace(props: { workspaceId?: string; current
   const [references, setReferences] = createSignal<string[]>([]);
   const [model, setModel] = createSignal(false);
   const [models, setModels] = createSignal<Array<{id:string;name:string}>>([]);
+  const modelLabel = (id: string) => modelDisplayLabel(models().find(m => m.id === id) || {id, name:id});
   const [modelRef, setModelRef] = createSignal('');
   const [defaultModelRef, setDefaultModelRef] = createSignal('');
   const [modelError, setModelError] = createSignal('');
@@ -172,7 +178,7 @@ export default function OntologyWorkspace(props: { workspaceId?: string; current
     <header class="ontology-header"><div><h1 class="text-lg font-semibold">本体知识</h1><p class="text-sm">查询公共知识与当前 Workspace 私有知识，关系探索只读，发布仍需人工审核。</p></div><nav aria-label="本体知识视图"><button classList={{ active:view()==='query' }} onClick={()=>setView('query')}>知识查询</button><button classList={{ active:view()==='graph' }} onClick={()=>setView('graph')}>关系探索</button><button classList={{ active:view()==='review' }} onClick={()=>setView('review')}>知识审核</button><button classList={{ active:view()==='schema' }} onClick={()=>{setView('schema');void act(async(w,v)=>{const data=await ontologyRequest(w,'/schema');if(generation===v){setSchemaData(data);setSchemaClasses(data.workspace.classes || []);setSchemaPredicates(data.workspace.predicates || []);}})}}>实体定义</button><button classList={{active:view()==='conflicts'}} onClick={()=>setView('conflicts')}>冲突处理</button></nav></header>
     <div class="ontology-source-policy"><div><strong>Agent 可用知识源</strong><small>只影响后续 Agent 取证；图谱范围仍可独立查看。</small></div><label><input type="checkbox" checked={sourcePolicy().public} disabled={busy()} onChange={e=>setKnowledgeSource('public',e.currentTarget.checked)}/><span aria-hidden="true"/>公共本体</label><label><input type="checkbox" checked={sourcePolicy().private} disabled={busy()} onChange={e=>setKnowledgeSource('private',e.currentTarget.checked)}/><span aria-hidden="true"/>私有本体</label><Show when={!sourcePolicy().public&&!sourcePolicy().private}><em>当前无可用本体知识源</em></Show></div>
     <Show when={error()}><p role="alert" class="text-red-300">{error()}</p></Show>
-    <Show when={jobs().find(job => !job.deleted_at && job.error)}>{job => <p role="alert">导入任务提示：{job().error} 可在“导入任务与失败重试”中查看详情并重试。</p>}</Show>
+    <Show when={jobs().find(job => !job.deleted_at && job.error)}>{job => <p role="alert">导入任务提示：{readableModelError(job().error, job().model_ref, modelLabel)} 可在“导入任务与失败重试”中查看详情并重试。</p>}</Show>
     <Show when={notice()}><p role="status" class="whitespace-pre-wrap text-emerald-300">{notice()}</p></Show>
     <Show when={view()==='review'}><div class="ontology-review-view space-y-5"><div class="flex flex-wrap gap-3 items-center">
       <label class={button}>上传 PDF / TXT / Markdown
@@ -187,14 +193,14 @@ export default function OntologyWorkspace(props: { workspaceId?: string; current
         }}/>
       </label>
       <label><input type="checkbox" checked={model()} onChange={e=>setModel(e.currentTarget.checked)}/> 使用已配置模型抽取关系</label>
-      <Show when={model()}><select class={input} aria-label="本体抽取模型" value={modelRef()} onChange={e=>setModelRef(e.currentTarget.value)}><option value="">{props.currentModelRef ? `当前会话模型（${props.currentModelRef}）` : `用户默认模型（${defaultModelRef() || '未配置'}）`}</option><For each={models()}>{m=><option value={m.id}>{m.name}（{m.id}）</option>}</For></select><span>实际抽取模型：{effectiveModelRef() || '未配置，请先前往模型设置'}</span><Show when={modelError() && !effectiveModelRef()}><span role="alert">{modelError()}</span></Show></Show>
+      <Show when={model()}><select class={input} aria-label="本体抽取模型" value={modelRef()} onChange={e=>setModelRef(e.currentTarget.value)}><option value="">{props.currentModelRef ? `当前会话模型（${modelLabel(props.currentModelRef)}）` : `用户默认模型（${defaultModelRef() ? modelLabel(defaultModelRef()) : '未配置'}）`}</option><For each={models()}>{m=><option value={m.id}>{modelDisplayLabel(m)}</option>}</For></select><span>实际抽取模型：{effectiveModelRef() ? modelLabel(effectiveModelRef()) : '未配置，请先前往模型设置'}</span><Show when={modelError() && !effectiveModelRef()}><span role="alert">{modelError()}</span></Show></Show>
       <input class={input} aria-label="来源标识" placeholder="来源标识（修订时保持相同）" value={sourceId()} onInput={e=>setSourceId(e.currentTarget.value)}/>
       <input class={input} type="number" min="1" aria-label="原修订号" placeholder="原修订号（可选）" value={baseRevision()} onInput={e=>setBaseRevision(e.currentTarget.value)}/>
       <button class={button} disabled={busy()} onClick={()=>void act(refresh)}>刷新</button>
     </div>
     <p class="text-xs text-[#9aa9b3]">未勾选模型时只识别已知实体名称，不生成催化关系。选择云端模型会把本文文本发送到该已配置服务，仅影响本次任务；扫描件需要后续 OCR，引用定位通过不等于科学结论正确。</p>
-    <details><summary>导入任务与失败重试</summary><For each={jobs()}>{job=><div class="flex flex-wrap gap-3 p-2"><code>{job.id}</code><span>{job.deleted_at?'已删除':IMPORT_STATES[job.state] || '状态待确认'}</span><Show when={job.model_ref}><span>模型：{job.model_ref}</span></Show><Show when={job.error}><span role="alert">失败原因：{job.error}</span></Show>
-      <Show when={!job.deleted_at}><button class={button} disabled={busy()} onClick={()=>void act(async(w,v)=>{ const data=await ontologyRequest(w,`/jobs/${job.id}`); if(generation===v)setNotice(importStatusText(data)); })}>查看状态</button></Show>
+    <details><summary>导入任务与失败重试</summary><For each={jobs()}>{job=><div class="flex flex-wrap gap-3 p-2"><span>{job.source_name || '导入任务'}</span><span>{job.deleted_at?'已删除':IMPORT_STATES[job.state] || '状态待确认'}</span><Show when={job.model_ref}><span>模型：{modelLabel(job.model_ref)}</span></Show><Show when={job.error}><span role="alert">失败原因：{readableModelError(job.error, job.model_ref, modelLabel)}</span></Show>
+      <Show when={!job.deleted_at}><button class={button} disabled={busy()} onClick={()=>void act(async(w,v)=>{ const data=await ontologyRequest(w,`/jobs/${job.id}`); if(generation===v)setNotice(importStatusText(data, modelLabel)); })}>查看状态</button></Show>
       <Show when={!job.deleted_at && ['queued','running'].includes(job.state)}><button class={button} disabled={busy()} onClick={async()=>{if(await confirmAction('停止后才能删除。确认停止这个导入任务？'))void act(async(w,v)=>{await ontologyRequest(w,`/jobs/${job.id}/cancel`,{});setNotice('已请求停止任务；待当前模型调用结束后可删除。');await refresh(w,v);});}}>停止</button></Show>
       <Show when={!job.deleted_at && !['queued','running'].includes(job.state)}><button class={button} disabled={busy()} onClick={()=>void act(async(w,v)=>{await ontologyRequest(w,`/jobs/${job.id}/retry`,{});setNotice('已提交有界重试；失败草稿只保留审计，不可审核或发布。');await refresh(w,v);})}>重试 / 恢复</button><button class={button} disabled={busy()} onClick={async()=>{if(await confirmAction('删除后任务记录会从正常列表隐藏，但可恢复；不会删除已发布知识或来源文件。确认删除？'))void act(async(w,v)=>{await deleteOntologyResource(w,`/jobs/${job.id}`);setNotice('任务记录已软删除，可从本列表恢复；已发布知识与来源文件未受影响。');await refresh(w,v);});}}>删除</button></Show>
       <Show when={!job.deleted_at && job.state==='succeeded'}><button class={button} disabled={busy()} onClick={()=>void act(async(w,v)=>{await ontologyRequest(w,`/jobs/${job.id}/retry-gleaning`,{});setNotice('只补失败的补抽片段；成功结果与历史记录保持不变。');await refresh(w,v);})}>仅补失败补抽</button></Show>

@@ -15,12 +15,15 @@ export default function DesktopModelSettings(props:{onChanged:()=>void}) {
   const [defaultEmbedding,setDefaultEmbedding]=createSignal('');
   const [draft,setDraft]=createSignal<DesktopModelService>();
   const [modelText,setModelText]=createSignal('');
+  const [testSelection,setTestSelection]=createSignal('');
+  const draftModels=()=>[...new Set(modelText().split(/[\n,，]/).map(m=>m.trim()).filter(Boolean))];
+  const testModel=()=>draftModels().includes(testSelection())?testSelection():draftModels()[0] || '';
   const [key,setKey]=createSignal('');
   const [clearKey,setClearKey]=createSignal(false);
   const [showKey,setShowKey]=createSignal(false);
   const [busy,setBusy]=createSignal(false);
   const [message,setMessage]=createSignal('');
-  const [success,setSuccess]=createSignal(false);
+  const [success,setSuccess]=createSignal<boolean|'partial'>(false);
   const [ready,setReady]=createSignal(false);
   const [secure,setSecure]=createSignal(false);
   const [localOnly,setLocalOnly]=createSignal(false);
@@ -39,20 +42,23 @@ export default function DesktopModelSettings(props:{onChanged:()=>void}) {
   };
   const load=()=>{setMessage('');void call({action:'list'}).then(result=>{apply(result);setReady(true);}).catch(error=>setMessage(error.message));};
   onMount(load);
-  const edit=(service?:DesktopModelService,kind:'chat'|'embedding'='chat')=>{
+  const edit=(service?:DesktopModelService,kind:'chat'|'embedding'='chat',selected='')=>{
     setDraft(service?{...service,models:[...service.models]}:{id:crypto.randomUUID(),name:'',kind,protocol:'openai_compatible',base_url:'',models:[]});
+    setTestSelection(selected);
     setModelText(service?.models.join('\n') || '');setKey('');setClearKey(false);setShowKey(false);setMessage('');
   };
   const update=(field:Partial<DesktopModelService>)=>setDraft(value=>value?{...value,...field}:value);
   const credential=()=>key()?{api_key:key()}:clearKey()||!draft()?.key_saved?{api_key:''}:{};
   const run=async(action:'save'|'test')=>{
     const value=draft();if(!value)return;
-    setBusy(true);setSuccess(false);setMessage(action==='test'?'正在测试连接…':'正在保存…');
+    const target = testModel();
+    if(action==='test' && !target)return;
+    setBusy(true);setSuccess(false);setMessage(action==='test'?`正在测试 ${target}…`:'正在保存…');
     try{
-      const result=await call({...value,models:modelText().split(/[\n,，]/).map(m=>m.trim()).filter(Boolean),...credential(),action});
-      setSuccess(true);setMessage(result.message || '服务已保存');
+      const result=await call({...value,models:draftModels(),...(action==='test'?{model_id:target}:{}),...credential(),action});
+      setSuccess(action==='test' && result.text_verified===false ? 'partial' : true);setMessage(action==='test' ? `${target} · ${value.name || '当前服务'}：${result.message || '已收到测试响应'}` : result.message || '服务已保存');
       if(action==='save'){apply(result);setDraft(undefined);setKey('');props.onChanged();}
-    }catch(error){setMessage(error instanceof Error?error.message:'操作失败，请重试');}
+    }catch(error){setMessage((action==='test'?`${target} · ${value.name || '当前服务'}：`:'')+(error instanceof Error?error.message:'操作失败，请重试'));}
     finally{setBusy(false);}
   };
   const makeDefault=async(service:DesktopModelService,model:string)=>{
@@ -76,22 +82,26 @@ export default function DesktopModelSettings(props:{onChanged:()=>void}) {
         const [model,setModel]=createSignal(service.models[0]);
         const current=()=>kind==='chat'?defaultChat():defaultEmbedding();
         const isDefault=()=>current()===(kind==='chat'?'desktop-':'')+service.id+'/'+model();
-        return <article class="model-service-card"><div class="model-service-heading"><strong>{service.name}</strong><span>{service.key_saved?'密钥已保存':'无密钥'}</span></div><p title={service.base_url}>{service.base_url}</p><div class="model-service-actions"><select aria-label={`${service.name} 的模型`} value={model()} disabled={busy()} onChange={e=>setModel(e.currentTarget.value)}><For each={service.models}>{id=><option>{id}</option>}</For></select><button type="button" disabled={busy()} onClick={()=>edit(service)}>编辑服务</button><button type="button" disabled={busy()||isDefault()} onClick={()=>void makeDefault(service,model())}>{isDefault()?'当前默认':'设为默认'}</button></div></article>;
+        return <article class="model-service-card"><div class="model-service-heading"><strong>{service.name}</strong><span>{service.key_saved?'密钥已保存':'无密钥'}</span></div><p title={service.base_url}>{service.base_url}</p><div class="model-service-actions"><select aria-label={`${service.name} 的模型`} value={model()} disabled={busy()} onChange={e=>setModel(e.currentTarget.value)}><For each={service.models}>{id=><option>{id}</option>}</For></select><button type="button" disabled={busy()} onClick={()=>edit(service,kind,model())}>编辑服务</button><button type="button" disabled={busy()||isDefault()} onClick={()=>void makeDefault(service,model())}>{isDefault()?'当前默认':'设为默认'}</button></div></article>;
       }}</For>
     </section>}</For>
-    <Show when={draft()} keyed>{value=><form class="model-service-form" onSubmit={e=>{e.preventDefault();void run('save');}}>
-      <h3>{value.kind==='chat'?'聊天':'嵌入'}服务配置</h3>
-      <fieldset disabled={busy()}>
-      <label>服务预设<select aria-label="服务预设" value="custom" onChange={e=>{const p=presets[Number(e.currentTarget.value)];if(p)update({name:p.name,protocol:p.protocol,base_url:p.url});}}><option value="custom">选择预设或自行填写</option><For each={presets.filter(p=>value.kind==='chat'||p.protocol!=='anthropic')}>{p=><option value={presets.indexOf(p)}>{p.name}</option>}</For></select></label>
+    <Show when={draft()}>{value=><form class="model-service-form" onSubmit={e=>{e.preventDefault();void run('save');}}>
+      <h3>{value().kind==='chat'?'聊天':'嵌入'}服务配置</h3>
+      <fieldset disabled={busy()} onInput={()=>setMessage('')}>
+      <label>服务预设<select aria-label="服务预设" value="custom" onChange={e=>{const p=presets[Number(e.currentTarget.value)];if(p)update({name:p.name,protocol:p.protocol,base_url:p.url});}}><option value="custom">选择预设或自行填写</option><For each={presets.filter(p=>value().kind==='chat'||p.protocol!=='anthropic')}>{p=><option value={presets.indexOf(p)}>{p.name}</option>}</For></select></label>
       <label>服务名称<input aria-label="服务名称" required maxLength={100} value={draft()?.name || ''} onInput={e=>update({name:e.currentTarget.value})}/></label>
-      <label>接口协议<select aria-label="接口协议" value={draft()?.protocol} onChange={e=>update({protocol:e.currentTarget.value as DesktopModelService['protocol']})}><option value="openai_compatible">OpenAI 兼容</option><option value="ollama">Ollama</option><Show when={value.kind==='chat'}><option value="anthropic">Anthropic</option></Show></select></label>
+      <label>接口协议<select aria-label="接口协议" value={draft()?.protocol} onChange={e=>update({protocol:e.currentTarget.value as DesktopModelService['protocol']})}><option value="openai_compatible">OpenAI 兼容</option><option value="ollama">Ollama</option><Show when={value().kind==='chat'}><option value="anthropic">Anthropic</option></Show></select></label>
       <label>接口地址<input aria-label="接口地址" required type="url" value={draft()?.base_url || ''} placeholder="https://服务商地址/v1" onInput={e=>update({base_url:e.currentTarget.value})}/></label>
       <label>模型 ID（每行一个）<textarea aria-label="模型 ID" required rows={3} value={modelText()} placeholder="填写服务商提供的模型 ID" onInput={e=>setModelText(e.currentTarget.value)}/></label>
-      <label>API Key<input aria-label="模型服务 API Key" type={showKey()?'text':'password'} autocomplete="off" value={key()} placeholder={value.key_saved?'已安全保存；留空保留原密钥':'本地无密钥服务可留空'} onInput={e=>setKey(e.currentTarget.value)}/></label>
-      <div class="model-key-options"><label><input type="checkbox" checked={showKey()} onChange={e=>setShowKey(e.currentTarget.checked)}/>显示本次输入</label><Show when={value.key_saved}><label><input type="checkbox" checked={clearKey()} onChange={e=>setClearKey(e.currentTarget.checked)}/>清除原密钥</label></Show></div>
+      <label>API Key<input aria-label="模型服务 API Key" type={showKey()?'text':'password'} autocomplete="off" value={key()} placeholder={value().key_saved?'已安全保存；留空保留原密钥':'本地无密钥服务可留空'} onInput={e=>setKey(e.currentTarget.value)}/></label>
+      <div class="model-key-options"><label><input type="checkbox" checked={showKey()} onChange={e=>setShowKey(e.currentTarget.checked)}/>显示本次输入</label><Show when={value().key_saved}><label><input type="checkbox" checked={clearKey()} onChange={e=>setClearKey(e.currentTarget.checked)}/>清除原密钥</label></Show></div>
+      <label>本次测试模型<select aria-label="本次测试模型" disabled={!draftModels().length} onChange={e=>{setTestSelection(e.currentTarget.value);setMessage('');}}>
+        <Show when={!draftModels().length}><option>请先填写模型 ID</option></Show>
+        <For each={draftModels()}>{id=><option value={id} selected={id===testModel()}>{id}</option>}</For>
+      </select></label>
       <p>测试会向所填地址发送固定测试请求，可能产生少量费用。请确认地址属于你的服务商。</p>
       <Show when={message()}><p role="status" class="model-settings-feedback" data-success={success()}>{message()}</p></Show>
-      <div class="model-service-actions"><button type="button" onClick={()=>void run('test')}>测试连接</button><button type="button" onClick={()=>{setDraft(undefined);setKey('');}}>取消</button><button type="submit">保存服务</button></div>
+      <div class="model-service-actions"><button type="button" disabled={!testModel()} onClick={()=>void run('test')}>测试连接</button><button type="button" onClick={()=>{setDraft(undefined);setKey('');}}>取消</button><button type="submit">保存服务</button></div>
       </fieldset>
     </form>}</Show>
   </div>;

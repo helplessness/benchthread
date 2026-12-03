@@ -24,7 +24,7 @@ type DesktopBridge = {
   projectFolders?: (workspaceId: string, change?: {id: string; action: 'ro'|'rw'|'default'|'remove'; revision: number}) => Promise<ProjectFolderSet>;
   exportProjectFile?: (workspaceId: string, source: string) => Promise<void>;
   projectInput?: (workspaceId: string) => Promise<string | null>;
-  modelSettings?: (payload: Record<string, unknown>) => Promise<{ok?: boolean; message?: string; services?: DesktopModelService[]; default_chat?: string; default_embedding?: string; secure_storage?: boolean; embedding_local_only?: boolean}>;
+  modelSettings?: (payload: Record<string, unknown>) => Promise<{ok?: boolean; text_verified?: boolean; message?: string; services?: DesktopModelService[]; default_chat?: string; default_embedding?: string; secure_storage?: boolean; embedding_local_only?: boolean}>;
   browserPanel?: BrowserBridge['panel'];
   onBrowserNewTab?: BrowserBridge['onNewTab'];
   workspace: (workspaceId: string, action: 'finder' | 'terminal') => Promise<void>;
