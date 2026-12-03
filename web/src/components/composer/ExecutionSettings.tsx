@@ -37,6 +37,7 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
   const panelId=createUniqueId();
   let root!:HTMLDivElement;
   let trigger!:HTMLButtonElement;
+  let executionPanel: HTMLDivElement | undefined;
   let modelSelectRef: HTMLSelectElement | undefined;
   onMount(()=>{
     const pane = root.closest('.composer-input-card');
@@ -50,7 +51,11 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
     if (pane) observer.observe(pane);
     else details.open = true;
     onCleanup(() => observer.disconnect());
-    const dismiss=(event:PointerEvent)=>{if(!root.contains(event.target as Node))setShowExecution(false);};
+    const dismiss = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (compact && details.open && !details.contains(target)) details.open = false;
+      if (showExecution() && !trigger.contains(target) && !executionPanel?.contains(target)) setShowExecution(false);
+    };
     document.addEventListener('pointerdown',dismiss);
     onCleanup(()=>document.removeEventListener('pointerdown',dismiss));
   });
@@ -147,7 +152,7 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
       </Show>
 
       <Show when={showExecution()}>
-        <div id={panelId} role="region" aria-label="高级执行配置" class="composer-execution-popover grid gap-2 rounded-lg border p-2.5 backdrop-blur-xl md:grid-cols-3" style={{ background: 'var(--tcode-surface)', 'border-color': 'var(--tcode-border)' }}>
+        <div ref={executionPanel} id={panelId} role="region" aria-label="高级执行配置" class="composer-execution-popover grid gap-2 rounded-lg border p-2.5 backdrop-blur-xl md:grid-cols-3" style={{ background: 'var(--tcode-surface)', 'border-color': 'var(--tcode-border)' }}>
           <label class="min-w-0">
             <span class="mb-1 block text-[10px] uppercase tracking-[0.14em] text-[#7f8b93]">Harness</span>
             <select

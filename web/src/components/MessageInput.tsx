@@ -296,6 +296,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     deletingGuidanceIds
   } = createGuidanceQueue();
   let textareaRef: HTMLTextAreaElement | undefined;
+  let fileMentionMenu: HTMLDivElement | undefined;
   const {
     composerCollapsed,
     isMinimalComposer,
@@ -774,10 +775,11 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   };
 
   onMount(() => {
-    const dismissCommands = (event: PointerEvent) => {
+    const dismissSuggestions = (event: PointerEvent) => {
       const target = event.target;
-      if (target instanceof Element && showCommandMenu() && target !== textareaRef
-        && !target.closest('[data-testid="slash-command-menu"]')) {
+      if (!(target instanceof Element) || target === textareaRef) return;
+      if (isFileMentionMenuOpen() && !fileMentionMenu?.contains(target)) closeFileMentionMenu();
+      if (showCommandMenu() && !target.closest('[data-testid="slash-command-menu"]')) {
         setIsCommandMenuOpen(false); setCommandView('commands'); setCommandQuery('');
       }
     };
@@ -834,13 +836,13 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     };
     window.addEventListener('tcode:settings-changed', reloadAfterModelSetup);
     window.addEventListener('tcode-focus-composer', focusComposer as EventListener);
-    document.addEventListener('pointerdown', dismissCommands);
+    document.addEventListener('pointerdown', dismissSuggestions);
     window.addEventListener('tcode-set-research-context', setResearchContext as EventListener);
     window.addEventListener('tcode-set-wiki-context', setWikiContext as EventListener);
     onCleanup(() => {
       window.removeEventListener('tcode:settings-changed', reloadAfterModelSetup);
       window.removeEventListener('tcode-focus-composer', focusComposer as EventListener);
-      document.removeEventListener('pointerdown', dismissCommands);
+      document.removeEventListener('pointerdown', dismissSuggestions);
       window.removeEventListener('tcode-set-research-context', setResearchContext as EventListener);
       window.removeEventListener('tcode-set-wiki-context', setWikiContext as EventListener);
     });
@@ -1832,7 +1834,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
             />
 
             <Show when={isFileMentionMenuOpen()}>
-              <div class="absolute bottom-full left-0 right-0 z-30 mb-3 overflow-hidden rounded-2xl border border-[#2a3136] bg-[#13191d] shadow-[0_20px_40px_rgba(0,0,0,0.28)]">
+              <div ref={fileMentionMenu} class="absolute bottom-full left-0 right-0 z-30 mb-3 overflow-hidden rounded-2xl border border-[#2a3136] bg-[#13191d] shadow-[0_20px_40px_rgba(0,0,0,0.28)]">
                 <div class="flex items-center justify-between gap-3 border-b border-[#2a3136] bg-[#0f1418] px-4 py-3">
                   <span class="text-[11px] uppercase tracking-[0.18em] text-[#8b949e]">
                     Workspace 文件 · @ 选择
