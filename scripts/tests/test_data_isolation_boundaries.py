@@ -210,9 +210,11 @@ def test_upload_mirror_collision_retries_without_overwriting(tmp_path, monkeypat
     assert mirror.call_count == 2
 
 
-def test_delete_owned_session_still_cleans_up(monkeypatch):
+@pytest.mark.parametrize('workspace_batch', [False, True])
+def test_delete_owned_session_still_cleans_up(monkeypatch, workspace_batch):
     from tcode_agent.checkpoint.manager import CheckpointManager
-    session=SimpleNamespace(tenant_id='t',user_id='u',workspace_id='w',metadata={},workdir='/unused')
+    session=SimpleNamespace(tenant_id='t',user_id='u',workspace_id='w',
+                            metadata={'agent_workspace': {'workspace_id': 'tree-id'}},workdir='/unused')
     monkeypatch.setattr(session_lifecycle.SessionManager,'get',AsyncMock(return_value=session))
     delete=AsyncMock(); cancel=AsyncMock(); cleanup=AsyncMock()
     monkeypatch.setattr(session_lifecycle.SessionManager,'delete',delete)
@@ -224,10 +226,24 @@ def test_delete_owned_session_still_cleans_up(monkeypatch):
     monkeypatch.setattr(session_lifecycle.WorkerRegistry,'delete',AsyncMock())
     monkeypatch.setattr(session_lifecycle.SessionArchiveManager,'delete_bundle',Mock())
     monkeypatch.setattr(CheckpointManager,'delete',Mock())
-    run(session_lifecycle._delete_session_tree_background('mine',owner_kwargs={'tenant_id':'t','user_id':'u'}))
+    load_workspace = Mock(return_value=SimpleNamespace(isolated=True))
+    remove_workspace = Mock(return_value=SimpleNamespace(removed=True))
+    monkeypatch.setattr(session_lifecycle.AgentWorkspaceManager, 'load', load_workspace)
+    monkeypatch.setattr(session_lifecycle.AgentWorkspaceManager, 'cleanup', remove_workspace)
+    run(session_lifecycle._delete_session_tree_background(
+        'mine', owner_kwargs={'tenant_id':'t','user_id':'u'}, workspace_batch=workspace_batch,
+    ))
     delete.assert_awaited_once_with('mine',tenant_id='t',user_id='u')
     cancel.assert_awaited_once_with('mine')
-    cleanup.assert_awaited_once_with('mine')
+    cleanup.assert_awaited_once_with('mine', cleanup_tmp_dir=not workspace_batch)
+    if workspace_batch:
+        load_workspace.assert_not_called()
+        remove_workspace.assert_not_called()
+        session_lifecycle._delete_child_sessions.assert_not_awaited()
+    else:
+        load_workspace.assert_called_once()
+        remove_workspace.assert_called_once()
+        session_lifecycle._delete_child_sessions.assert_awaited_once()
 
 
 def test_interrupted_download_removes_private_copy(tmp_path):

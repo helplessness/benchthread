@@ -7,13 +7,27 @@ import asyncio
 import os
 import json
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, Field
 
 from .auth import require_current_user
 from .state import ServerState
 from . import workdirs, project_roots
 from .workspace_scope import _workspace_context_from_request, _resolve_user_workdir_path
+
+
+class ProjectFolderSelection(BaseModel):
+    path: str = Field(min_length=1)
+    identity: list[str] = Field(min_length=2, max_length=2)
+    access: Literal['ro', 'rw']
+
+
+class CreateDesktopProject(BaseModel):
+    workspace_id: str = Field(pattern=r'^ws-[a-f0-9]{24}$')
+    name: str = Field(min_length=1, max_length=100)
+    folders: list[ProjectFolderSelection] = Field(min_length=1)
 
 
 async def _probe_artifact_service(url: str, service_id: str = '') -> str:
@@ -75,6 +89,17 @@ def desktop_router(token: str) -> APIRouter:
                 raise HTTPException(409, "账号或租户已切换，操作已取消")
         return context
 
+    @router.post("/projects/create")
+    def create_project(request: Request, payload: CreateDesktopProject):
+        context = native_scope(request, payload.workspace_id)
+        name = payload.name.strip()
+        if not name or any(ord(char) < 32 or ord(char) == 127 for char in name):
+            raise HTTPException(400, "请输入有效的工作区名称")
+        try:
+            return project_roots.create_project(ServerState.get_workdir(), context, name, payload.folders)
+        except OSError as exc:
+            raise HTTPException(500, "无法创建工作区，请检查本机工作区目录是否可写") from exc
+
     @router.get("/project-roots")
     def get_project_roots(request: Request, workspace_id: str):
         from .project_files import available
@@ -82,7 +107,8 @@ def desktop_router(token: str) -> APIRouter:
         project = project_roots.inventory(ServerState.get_workdir(), context)
         if not project:
             raise HTTPException(404, "请先打开一个项目")
-        return {**project, "name": next((Path(r["path"]).name for r in project["roots"] if r["root_id"]=="primary"),
+        state = workdirs.workspace_state(ServerState.get_workdir(), context) or {}
+        return {**project, "name": state.get("display_name") or next((Path(r["path"]).name for r in project["roots"] if r["root_id"]=="primary"),
                                          context.workspace_id.rsplit("-",1)[0]), "roots": [{"id": r["root_id"], "path": r["path"],
                                       "name": Path(r["path"]).name, "access": r["access"], "available": available(r)}
                                      for r in project["roots"]]}

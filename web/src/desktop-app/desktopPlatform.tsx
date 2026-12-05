@@ -6,6 +6,7 @@ import DesktopBrowserPanel from './DesktopBrowserPanel';
 import DesktopModelSettings from './DesktopModelSettings';
 import InternetContentSettings from './InternetContentSettings';
 import ProjectFolders from './ProjectFolders';
+import CreateProjectDialog from './CreateProjectDialog';
 import { connectDesktopNotifications } from './notifications';
 
 function WorkspaceFileActions(props: WorkspaceFileActionsProps) {
@@ -37,7 +38,7 @@ export const desktopPlatform: ClientPlatform = {
   surface: 'desktop',
   artifactConfigUrl: '/api/desktop/services/config',
   serviceStatusUrl: retry => `/api/desktop/services?retry=${retry}`,
-  openProject: desktop?.openProject,
+  CreateProject: desktop?.selectProjectFolders && desktop?.createProject ? CreateProjectDialog : undefined,
   ProjectFolders: desktop?.projectFolders ? ProjectFolders : undefined,
   WorkspaceFileActions: desktop ? WorkspaceFileActions : undefined,
   FileLocationActions: desktop && (props => <>

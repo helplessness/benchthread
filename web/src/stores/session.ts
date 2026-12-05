@@ -1322,24 +1322,27 @@ function createSessionStore() {
     }
   };
 
-  const deleteSession = (sessionId: string) => {
+  const deleteSessions = (sessionIds: string[]) => {
+    if (!sessionIds.length) return;
+    const deleted = new Set(sessionIds);
     let nextSessionsSnapshot: Session[] = [];
     setSessions(prev => {
-      nextSessionsSnapshot = prev.filter(s => s.session_id !== sessionId);
+      nextSessionsSnapshot = prev.filter(s => !deleted.has(s.session_id));
       saveSessionsToStorage(nextSessionsSnapshot);
       return nextSessionsSnapshot;
     });
     setSessionRuntimeById(prev => {
-      if (!(sessionId in prev)) return prev;
+      if (!sessionIds.some(id => id in prev)) return prev;
       const next = { ...prev };
-      delete next[sessionId];
+      for (const id of sessionIds) delete next[id];
       return next;
     });
 
-    if (currentSessionId() === sessionId) {
+    const currentId = currentSessionId();
+    if (currentId && deleted.has(currentId)) {
       const fallbackSessionId = nextActiveSessionId(
         nextSessionsSnapshot,
-        sessionId,
+        currentId,
       );
       if (fallbackSessionId) {
         switchSession(fallbackSessionId);
@@ -1348,6 +1351,7 @@ function createSessionStore() {
       }
     }
   };
+  const deleteSession = (sessionId: string) => deleteSessions([sessionId]);
 
   const updateUsageStats = (usage: Usage) => {
     setUsageStats(prev => ({
@@ -1618,6 +1622,7 @@ function createSessionStore() {
     switchSession,
     clearCurrentSession,
     deleteSession,
+    deleteSessions,
     mergeSessions,
     upsertSession,
     markSessionArchived,

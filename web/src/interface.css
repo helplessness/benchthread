@@ -92,6 +92,7 @@
 .session-workspace-menu button { display:block;width:100%;min-height:36px;text-align:left;padding:8px 10px;color:var(--tcode-text);border-radius:6px;font-size:13px;cursor:pointer; }
 .session-workspace-menu button:hover:not(:disabled) { background:var(--tcode-surface-muted); }
 .session-workspace-menu button:disabled { opacity:.4;cursor:not-allowed; }
+.session-workspace-menu button.danger { margin-top:4px;color:var(--tcode-danger,#a13e36); }
 @media(prefers-reduced-motion:reduce) { .session-workspace-group,.session-workspace-chevron,.session-workspace-heading { transition:none; }.session-workspace-group.is-session-dragging { scale:1; } }
 html[data-reduce-motion=true] :is(.session-workspace-group,.session-workspace-chevron,.session-workspace-heading) { transition:none;scale:1; }
 .studio-theme .studio-context,.studio-theme .studio-execution { background:var(--tcode-surface-soft); }

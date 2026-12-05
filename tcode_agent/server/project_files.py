@@ -23,9 +23,9 @@ def project_names(runtime, context):
     if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
         return {}
     with project_roots.database(runtime) as db:
-        return {row["workspace"]: (Path(row["path"]).name if row["path"] else row["workspace"].rsplit("-",1)[0])
+        return {row["workspace"]: row["display_name"] or (Path(row["path"]).name if row["path"] else row["workspace"].rsplit("-",1)[0])
                 for row in db.execute(
-            """SELECT r.workspace,p.path FROM desktop_root_sets r JOIN workspace_states s
+            """SELECT r.workspace,p.path,s.display_name FROM desktop_root_sets r JOIN workspace_states s
                ON (s.workspace_id,s.tenant_id,s.user_id,s.generation)=(r.workspace,r.tenant,r.user,r.generation)
                LEFT JOIN desktop_roots p ON (p.tenant,p.user,p.workspace,p.generation)=(r.tenant,r.user,r.workspace,r.generation)
                AND p.root_id='primary' WHERE r.tenant=? AND r.user=?""",

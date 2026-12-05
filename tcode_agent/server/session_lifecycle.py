@@ -54,6 +54,7 @@ async def _delete_session_tree_background(
     session_id: str,
     *,
     owner_kwargs: dict[str, str],
+    workspace_batch: bool = False,
 ) -> None:
     """删除会话树、执行资源、归档和同 ID 的 checkpoint 文件。
 
@@ -75,7 +76,7 @@ async def _delete_session_tree_background(
         # The cancelled turn persists its final state in finally. Let that
         # finish before deleting rows/files, or it can recreate the workspace.
         await asyncio.wait_for(asyncio.gather(turn_task, return_exceptions=True), timeout=10)
-    if target:
+    if not workspace_batch:
         await _delete_child_sessions(
             session_id,
             owner_kwargs=_session_owner_kwargs_from_session(target),
@@ -91,7 +92,7 @@ async def _delete_session_tree_background(
         ),
     )
 
-    if target:
+    if not workspace_batch:
         workspace_metadata = dict(
             (getattr(target, "metadata", {}) or {}).get("agent_workspace") or {}
         )
@@ -107,12 +108,14 @@ async def _delete_session_tree_background(
                 control_workdir=workspace_control,
                 workspace_id=workspace_id,
             )
-        await SessionManager.delete(session_id, **owner)
-        await asyncio.to_thread(
-            SessionArchiveManager.delete_bundle,
-            session_id,
-            str(getattr(target, "workdir", "") or ServerState.get_workdir()),
-        )
+    # Workspace batches enumerate every owner-scoped row and retain its uploads
+    # and worktree. Archive bundles and checkpoints are private session history.
+    await SessionManager.delete(session_id, **owner)
+    await asyncio.to_thread(
+        SessionArchiveManager.delete_bundle,
+        session_id,
+        str(getattr(target, "workdir", "") or ServerState.get_workdir()),
+    )
 
     from ..checkpoint.manager import CheckpointManager
 
@@ -122,7 +125,7 @@ async def _delete_session_tree_background(
         str(getattr(target, "workdir", "") or ServerState.get_workdir()),
     )
 
-    await ServerState.cleanup_session(session_id)
+    await ServerState.cleanup_session(session_id, cleanup_tmp_dir=not workspace_batch)
     await WorkerRegistry.delete(session_id)
     if workspace is not None and workspace.isolated:
         # Run last: archive/checkpoint cleanup can create control directories.
@@ -133,7 +136,9 @@ async def _delete_session_tree_background(
             raise RuntimeError(f"临时工作区清理未完成：{result.reason}")
 
 
-def _schedule_session_delete(session_id: str, *, owner_kwargs: dict[str, str]) -> bool:
+def _schedule_session_delete(
+    session_id: str, *, owner_kwargs: dict[str, str], workspace_batch: bool = False
+) -> bool:
     normalized = str(session_id or "").strip()
     if not normalized:
         return False
@@ -149,7 +154,9 @@ def _schedule_session_delete(session_id: str, *, owner_kwargs: dict[str, str]) -
         return False
     _SESSION_DELETE_PENDING.add(normalized)
     task = asyncio.create_task(
-        _delete_session_tree_background(normalized, owner_kwargs=owner_kwargs)
+        _delete_session_tree_background(
+            normalized, owner_kwargs=owner_kwargs, workspace_batch=workspace_batch
+        )
     )
     task.add_done_callback(_session_delete_task_done(normalized))
     _SESSION_DELETE_TASKS[normalized] = task

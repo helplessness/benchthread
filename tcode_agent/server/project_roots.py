@@ -1,7 +1,9 @@
 """Desktop project membership. The managed workspace is not a host directory grant."""
 import os
+import shutil
 import stat
 import tempfile
+import time
 import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -71,14 +73,78 @@ def checked_directory(runtime, raw):
         info = path.stat()
     except OSError as exc:
         raise HTTPException(409, "目录不可用，请重新选择") from exc
-    managed = Path(runtime).resolve()
     identity = (info.st_dev, info.st_ino)
-    if (not stat.S_ISDIR(info.st_mode) or path.samefile(Path.home()) or path.samefile(path.anchor)
-            or path.is_relative_to(managed) or managed.is_relative_to(path)
-            or (managed.exists() and (identity in lineage(managed) or
-                (managed.stat().st_dev, managed.stat().st_ino) in lineage(path)))):
+    protected_roots = {Path(runtime).resolve(), workdirs.workspace_storage_root(runtime)}
+    if not stat.S_ISDIR(info.st_mode) or path.samefile(Path.home()) or path.samefile(path.anchor):
         raise HTTPException(400, "请选择独立于应用运行目录的项目文件夹")
+    ancestors = lineage(path)
+    for managed in protected_roots:
+        if (path.is_relative_to(managed) or managed.is_relative_to(path)
+                or (managed.exists() and (identity in lineage(managed) or
+                    (managed.stat().st_dev, managed.stat().st_ino) in ancestors))):
+            raise HTTPException(400, "请选择独立于应用运行目录的项目文件夹")
     return path, info
+
+
+def create_project(runtime, owner, display_name, folders):
+    """Create a managed workspace and publish its folder grants together."""
+    if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
+        raise HTTPException(403, "无效的桌面目录授权")
+    target = workdirs.resolve_user_workdir_path(
+        runtime, owner.workspace_id, tenant_id=owner.tenant_id, user_id=owner.user_id,
+    )
+    # Keep staging on the workspace volume, outside every user's folder list.
+    storage = workdirs.workspace_storage_root(runtime)
+    storage.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".project-create-", dir=storage) as stage:
+        staged = Path(stage) / "workspace"
+        staged.mkdir()
+        warning = workdirs.copy_template_to_workdir(runtime, staged)
+        roots = []
+        for folder in folders:
+            path, info = checked_directory(runtime, folder.path)
+            identity = (info.st_dev, info.st_ino)
+            if folder.identity != [str(value) for value in identity]:
+                raise HTTPException(409, "所选文件夹在确认期间已变更，请重新选择")
+            ancestors = lineage(path)
+            if any(root_identity in ancestors or identity in root_ancestors
+                   for _, _, root_identity, root_ancestors in roots):
+                raise HTTPException(409, "所选文件夹重复或有父子包含关系，请只保留其中一个")
+            roots.append((path, folder.access, identity, ancestors))
+
+        published = False
+        with workdirs._WORKSPACE_MUTATION_LOCK:
+            try:
+                with database(runtime) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    k = (owner.tenant_id, owner.user_id, owner.workspace_id, 1)
+                    state = db.execute("""SELECT status, generation, display_name FROM workspace_states
+                        WHERE tenant_id=? AND user_id=? AND workspace_id=?""", k[:3]).fetchone()
+                    if state or target.exists():
+                        current = db.execute(f"SELECT root_id,path,device,inode,access FROM desktop_roots WHERE {KEY}", k)
+                        expected = {(str(path), *identity, access) for path, access, identity, _ in roots}
+                        actual = {(row['path'], row['device'], row['inode'], row['access']) for row in current}
+                        if (state and state['status'] == 'active' and state['generation'] == 1
+                                and state['display_name'] == display_name and target.is_dir() and actual == expected):
+                            return {"name": owner.workspace_id, "warning": warning}
+                        raise HTTPException(409, "工作区已变更，请返回后重新创建")
+                    db.execute("""INSERT INTO workspace_states
+                        (tenant_id,user_id,workspace_id,status,display_name,updated_at)
+                        VALUES (?,?,?,'active',?,?)""", (*k[:3], display_name, time.time()))
+                    db.execute("""INSERT INTO desktop_root_sets (tenant,user,workspace,generation,default_id)
+                        VALUES (?,?,?,?,'primary')""", k)
+                    db.executemany("INSERT INTO desktop_roots VALUES (?,?,?,?,?,?,?,?,?,?)", [
+                        (*k, "primary" if index == 0 else uuid.uuid4().hex, str(path), *identity, access, uuid.uuid4().hex)
+                        for index, (path, access, identity, _) in enumerate(roots)
+                    ])
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    os.rename(staged, target)
+                    published = True
+            except Exception:
+                if published:
+                    shutil.rmtree(target)
+                raise
+    return {"name": owner.workspace_id, "warning": warning}
 
 
 def list_roots(runtime, owner):

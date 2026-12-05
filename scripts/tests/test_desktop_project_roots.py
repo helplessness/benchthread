@@ -166,6 +166,54 @@ def test_case_alias_does_not_create_overlapping_project_grants(tmp_path, monkeyp
         project_roots.attach(runtime, owner, str(alias), "rw")
 
 
+def test_create_project_validates_all_roots_before_publishing(tmp_path, monkeypatch):
+    from tcode_agent.server.desktop_api import ProjectFolderSelection
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    first = tmp_path / "first"
+    nested = first / "child"
+    nested.mkdir(parents=True)
+    second = tmp_path / "second"
+    second.mkdir()
+    (first / "keep.txt").write_text("source")
+    monkeypatch.setenv("TCODE_DESKTOP_MANAGED", "1")
+    monkeypatch.setenv("TCODE_WORKSPACE_STATE_DB", str(runtime / "state.sqlite"))
+    owner = workdirs.WorkspaceContext("t", "user", "ws-0123456789abcdef01234567")
+    managed_root = workdirs.resolve_user_workdir_path(str(runtime), owner.workspace_id, tenant_id="t", user_id="user")
+
+    def selection(path, access="ro"):
+        info = path.stat()
+        return ProjectFolderSelection(path=str(path), identity=[str(info.st_dev), str(info.st_ino)], access=access)
+
+    with pytest.raises(HTTPException, match="父子包含关系"):
+        project_roots.create_project(str(runtime), owner, "资料项目", [selection(first), selection(nested)])
+    assert not managed_root.exists()
+    assert workdirs.workspace_state(str(runtime), owner) is None
+    assert project_roots.inventory(str(runtime), owner) is None
+
+    stale = selection(first)
+    first.rename(tmp_path / "renamed")
+    first.mkdir()
+    with pytest.raises(HTTPException, match="已变更"):
+        project_roots.create_project(str(runtime), owner, "资料项目", [selection(second), stale])
+    assert not managed_root.exists()
+    assert project_roots.inventory(str(runtime), owner) is None
+    first.rmdir()
+    (tmp_path / "renamed").rename(first)
+
+    selected = [selection(second, "rw"), selection(first)]
+    workspace = project_roots.create_project(str(runtime), owner, "资料项目", selected)
+    assert workspace["name"] == owner.workspace_id
+    inventory = project_roots.inventory(str(runtime), owner)
+    assert inventory["default_id"] == "primary"
+    assert {(r["path"], r["access"]) for r in inventory["roots"]} == {(str(second), "rw"), (str(first), "ro")}
+    assert project_files.project_names(str(runtime), owner)[owner.workspace_id] == "资料项目"
+    assert (first / "keep.txt").read_text() == "source"
+    assert project_roots.create_project(str(runtime), owner, "资料项目", selected)["name"] == workspace["name"]
+    assert project_roots.inventory(str(runtime), owner) == inventory
+
+
 def test_project_membership_migration_and_revocation(tmp_path, monkeypatch):
     runtime = str(tmp_path / "runtime")
     monkeypatch.setenv("TCODE_DESKTOP_MANAGED", "1")
