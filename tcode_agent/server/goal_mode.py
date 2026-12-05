@@ -294,7 +294,7 @@ def record_goal_guidance(session, goal, note, *, acknowledge_questions=True):
         flush_goal_guidance(session)
 
 
-async def change_goal(session_id, scope, goal_id, *, expected_updated_at=None, expected_status=None, consumed_guidance_version=None, resume_on_guidance=False, guidance_note='', guidance_acknowledges_questions=True, **changes):
+async def change_goal(session_id, scope, goal_id, *, expected_updated_at=None, expected_status=None, round_revision=None, round_failed=False, consumed_guidance_version=None, resume_on_guidance=False, guidance_note='', guidance_acknowledges_questions=True, **changes):
     def mutate(session):
         goal = (session.metadata or {}).get('goal_mode')
         if not goal or goal['id'] != goal_id:
@@ -303,10 +303,38 @@ async def change_goal(session_id, scope, goal_id, *, expected_updated_at=None, e
             return None
         if expected_status is not None and goal.get('status') != expected_status:
             return None
+        revised = round_revision is not None and round_revision != goal.get('revision', 1)
+        if revised:
+            # The old transcript/receipts remain history, not a verdict, draft
+            # repair or next step for the replacement contract. Admission will
+            # recheck outstanding jobs, reviews, questions and remaining budget.
+            from .goal_questions import pending_questions
+            questions = bool(pending_questions(goal))
+            # A provider can fail *after* recording a question but before it
+            # returns the normal question-only verdict. Never use its answer
+            # to bypass an interrupted tool or a separate approval.
+            interrupted = _interrupted_round_reason(session, goal) if round_failed else ''
+            can_wait_for_answer = changes.get('waiting_questions') or (resume_on_guidance if round_failed else changes.get('status') == 'waiting_external')
+            waiting_for_answer = bool(questions and can_wait_for_answer and not interrupted)
+            waiting = waiting_state(session, ignore_goal_questions=waiting_for_answer)
+            waiting_for_answer = waiting_for_answer and waiting != 'needs_input'  # An approval is not a clarification.
+            keep_block = changes.get('status') == 'needs_input' and not resume_on_guidance and not changes.get('waiting_questions')
+            reason = changes.get('reason', '') if keep_block else '目标已修改，下一轮按新要求执行'
+            status = waiting or ('needs_input' if keep_block or questions else 'recovering' if round_failed else 'ready')
+            if waiting_for_answer and not waiting:
+                reason = '等待回答目标问题后继续'
+            if interrupted:
+                status, reason = 'needs_input', interrupted
+            if round_failed and (time.time() >= goal['deadline'] or goal['rounds_used'] >= goal['max_rounds']):
+                status, reason = 'budget_exhausted', '目标模式预算已耗尽'
+            changes.clear()
+            changes.update(status=status, waiting_questions=waiting_for_answer, reason=reason)
+        elif changes.get('waiting_questions'):
+            changes['waiting_questions'] = not waiting_state(session, ignore_goal_questions=True)
         if changes.get('pending_text_repair') and goal.get('guidance_version', 0) != consumed_guidance_version:
             changes.pop('pending_text_repair')
             changes.update(status='ready', validation=None, reason='收到新指导，将在下一轮处理后重新验收')
-        if ((changes.get('status') == 'completed' or (changes.get('status') == 'needs_input' and resume_on_guidance)) and consumed_guidance_version is not None
+        if (not revised and (changes.get('status') == 'completed' or (changes.get('status') == 'needs_input' and resume_on_guidance)) and consumed_guidance_version is not None
                 and goal.get('guidance_version', 0) != consumed_guidance_version):
             changes.update(status='ready', validation=None, reason='收到新指导，将在下一轮处理后重新验收')
             acknowledge_goal_questions(session, goal)
@@ -316,6 +344,16 @@ async def change_goal(session_id, scope, goal_id, *, expected_updated_at=None, e
             record_goal_guidance(session, goal, guidance_note, acknowledge_questions=guidance_acknowledges_questions)
         return deepcopy(goal)
     return await SessionManager.mutate(session_id, mutate, **scope)
+
+
+def _interrupted_round_reason(session, goal):
+    if goal.get('text_repair_run_id') and goal['text_repair_run_id'] == (goal.get('run_ids') or [''])[-1]:
+        return '聊天交付修订被中断，已保留原记录，不自动重试'
+    if (session.metadata or {}).get('active_turn') or any(
+            row.get('runtime_kind') == 'tool' and row.get('status') in {'running', 'queued'}
+            for row in TaskRuntimeStore.list(session_id=session.id, workdir=session.workdir)):
+        return '上轮工具结果不明确，请检查运行记录后再继续，避免重复执行'
+    return ''
 
 
 def waiting_state(session, *, ignore_goal_questions=False):
@@ -474,19 +512,22 @@ class GoalModeService:
             if time.time() >= goal['deadline'] or goal['rounds_used'] >= goal['max_rounds']:
                 await change_goal(session.id, owner(session), goal['id'], expected_updated_at=goal['updated_at'], status='budget_exhausted', reason='目标模式预算已耗尽')
                 continue
-            waiting = waiting_state(session)
-            if waiting and not _can_prepare_while_waiting(session, goal, waiting):
-                await change_goal(session.id, owner(session), goal['id'], expected_updated_at=goal['updated_at'], status=waiting, reason='等待已有计算或用户审批，不重复提交')
+            # A receipt releases the external wait, not an unanswered question.
+            awaiting_answer = (goal['status'] == 'waiting_external' and goal.get('waiting_questions')
+                               and any(q['status'] == 'pending' for q in goal.get('questions', [])))
+            waiting = waiting_state(session, ignore_goal_questions=bool(awaiting_answer))
+            if awaiting_answer and not waiting:
+                await change_goal(session.id, owner(session), goal['id'], expected_updated_at=goal['updated_at'],
+                                  status='needs_input', reason='等待回答目标问题后继续')
                 continue
-            if goal['status'] == 'recovering':
-                if goal.get('text_repair_run_id') and goal['text_repair_run_id'] == (goal.get('run_ids') or [''])[-1]:
-                    await change_goal(session.id, owner(session), goal['id'], expected_updated_at=goal['updated_at'], status='needs_input', reason='聊天交付修订被中断，已保留原记录，不自动重试')
-                    continue
-                open_tools = [row for row in TaskRuntimeStore.list(session_id=session.id, workdir=session.workdir)
-                              if row.get('runtime_kind') == 'tool' and row.get('status') in {'running', 'queued'}]
-                if open_tools or (session.metadata or {}).get('active_turn'):
-                    await change_goal(session.id, owner(session), goal['id'], expected_updated_at=goal['updated_at'], status='needs_input', reason='上轮工具结果不明确，请检查运行记录后再继续，避免重复执行')
-                    continue
+            if waiting and not _can_prepare_while_waiting(session, goal, waiting):
+                await change_goal(session.id, owner(session), goal['id'], expected_updated_at=goal['updated_at'], status=waiting,
+                                  **({'waiting_questions': False} if awaiting_answer and waiting == 'needs_input' else {}),
+                                  reason='等待已有计算或用户审批，不重复提交')
+                continue
+            if goal['status'] == 'recovering' and (reason := _interrupted_round_reason(session, goal)):
+                await change_goal(session.id, owner(session), goal['id'], expected_updated_at=goal['updated_at'], status='needs_input', reason=reason)
+                continue
             if ServerState.is_running(session.id):
                 continue
             task = asyncio.create_task(self._round(session, goal), name=f'goal-round-{session.id}')
@@ -549,7 +590,7 @@ class GoalModeService:
             authorization_blocked = []
             try:
                 started = await change_goal(session.id, scope, goal['id'], expected_updated_at=goal['updated_at'], status='running', rounds_used=goal['rounds_used'] + 1,
-                                  **({'pending_text_repair': None, 'text_repair_run_id': run_id} if repair else {}),
+                                  **({'pending_text_repair': None, 'text_repair_run_id': run_id, 'text_repair_revision': goal.get('revision', 1)} if repair else {}),
                                   **({'pending_preparation_job': ''} if goal.get('pending_preparation_job') else {}),
                                   run_ids=(goal.get('run_ids', []) + [run_id])[-100:])
                 if not started:
@@ -568,6 +609,8 @@ class GoalModeService:
                     prompt = '\n'.join([
                         '这是用户显式开启的目标模式。仅推进当前目标，不自行扩大权限或降低验收标准。',
                         f"目标：{goal['objective']}", f"完成条件：{goal['criteria']}",
+                        *(['用户已编辑目标。上述目标与完成条件取代旧版；历史记录仅供参考，复用已有计算，不取消或重提。']
+                          if goal.get('revision', 1) > 1 else []),
                         f"人工审核设置：{'工具 review 自动通过，不要重复请求人工确认' if goal.get('auto_approve_reviews') else '逐项人工审核，待审时等待用户处理'}；自动计算提交上限 {goal.get('max_auto_computations', 3)}，已自动批准 {len(goal.get('auto_approved_review_ids') or [])} 项。硬性安全拒绝与预算限制始终有效。",
                         f"已有进展：{goal.get('progress', '')}", f"下一步：{goal.get('next_step', '')}",
                         'Human Review 已批准且尚未执行的本地操作（只允许原工具和原参数一次；需要时按原参数调用，变更或重试须重新审核）：' + approval_context(fresh, goal),
@@ -665,7 +708,8 @@ class GoalModeService:
                     agent.set_permission_handler(permission_handler)
                     agent.set_question_handler(question_handler)
                     agent.set_agent_event_emitter(None)
-                    agent.set_next_user_message_context(metadata={'internal': True, 'purpose': 'goal_continuation', 'goal_id': goal['id'], 'goal_round_id': run_id})
+                    agent.set_next_user_message_context(metadata={'internal': True, 'purpose': 'goal_continuation', 'goal_id': goal['id'], 'goal_round_id': run_id,
+                                                                 'goal_revision': goal.get('revision', 1)})
                     # Compaction can shrink the live history during this round.
                     previous_messages = list(agent.messages)
                     previous_message_ids = {message.id or id(message) for message in previous_messages}
@@ -705,7 +749,7 @@ class GoalModeService:
                         if getattr(message, '_goal_chat_candidate', False) and message.role == 'assistant'
                         and str(message.content or '').strip() and not message.tool_calls
                         and message.presentation != 'commentary'), None) if not checkpoint or checkpoint.get('state') == 'complete' else None
-                    waiting_questions = bool(questions) and not blocked and not waiting_state(current, ignore_goal_questions=True)
+                    waiting_questions = bool(questions) and not blocked
                     if questions:
                         state = 'waiting_external' if state == 'waiting_external' and not blocked else 'needs_input'
                     elif blocked:
@@ -734,6 +778,7 @@ class GoalModeService:
                         outputs = []
                         goal_messages = []
                         in_goal = False
+                        in_revision = False
                         # Compacted model context is not the record of what tools actually returned.
                         for message in SessionManager.visible_messages(current, current_messages=agent.messages):
                             if message.role == 'user':
@@ -742,9 +787,10 @@ class GoalModeService:
                                     # Budget/repair notices are not new user requests.
                                     continue
                                 in_goal = metadata.get('goal_id') == goal['id']
+                                in_revision = metadata.get('goal_revision', 1) == goal.get('revision', 1)
                             if in_goal:
                                 goal_messages.append(message)
-                            if in_goal and message.role == 'assistant' and message.content:
+                            if in_goal and in_revision and message.role == 'assistant' and message.content:
                                 outputs.append(str(message.content))
                         candidate = str(chat_reply.content) if chat_reply is not None else '\n\n'.join(outputs)
                         ledger = EvidenceLedger.from_messages(goal_messages, include_web_evidence=True)
@@ -759,7 +805,8 @@ class GoalModeService:
                             invalid_bindings = unresolved or bool(metadata.get('goal_evidence_malformed'))
                         from .auth import session_result_verification_settings
                         verification_settings = await session_result_verification_settings(session)
-                        if (chat_reply is not None and not goal.get('text_repair_run_id') and not repair
+                        used_repair = goal.get('text_repair_run_id') and goal.get('text_repair_revision', 1) == goal.get('revision', 1)
+                        if (chat_reply is not None and not used_repair and not repair
                                 and verification_settings['enabled'] and verification_settings['mode'] in {'standard', 'strict'}
                                 and goal['rounds_used'] + 1 < goal['max_rounds']):
                             contract.metadata['goal_chat_text_repair'] = True
@@ -835,7 +882,7 @@ class GoalModeService:
                     if not preparation and not pending_repair and state == 'ready' and repeated >= 2:
                         state = 'needs_input'
                         blocked.append('连续多轮没有新进展，已停止自动重试')
-                    await change_goal(session.id, scope, goal['id'], expected_status='running', consumed_guidance_version=goal.get('guidance_version', 0), resume_on_guidance=not permission_blocked and not questions, status=state, progress=progress, next_step=next_step, waiting_questions=waiting_questions,
+                    await change_goal(session.id, scope, goal['id'], expected_status='running', round_revision=goal.get('revision', 1), consumed_guidance_version=goal.get('guidance_version', 0), resume_on_guidance=not permission_blocked and not questions, status=state, progress=progress, next_step=next_step, waiting_questions=waiting_questions,
                                       progress_observations=history, no_progress_rounds=repeated, validation=validation, validation_message_id=validation_message_id,
                                       **({'pending_text_repair': pending_repair} if pending_repair else {}),
                                       reason=blocked[0] if blocked else ('问题已保留，等待回答或非关键偏好超时；关键输入不会自动确认' if questions else (validation_reason if validation_failed else ('请检查结果或补充信息后继续' if state == 'needs_input' else ''))))
@@ -862,7 +909,9 @@ class GoalModeService:
                                      for row in TaskRuntimeStore.list(session_id=session.id, workdir=session.workdir))
                     if current and not unresolved and waiting != 'needs_input':
                         status, reason = waiting or 'recovering', '本地准备未完成；不重试准备或重投，按原机制处理计算结果。'
-                await change_goal(session.id, scope, goal['id'], expected_status='running', status=status, reason=reason)
+                await change_goal(session.id, scope, goal['id'], expected_status='running', round_revision=goal.get('revision', 1),
+                                  round_failed=True, resume_on_guidance=not (permission_blocked or authorization_blocked or blocked),
+                                  status=status, reason=reason)
             finally:
                 if agent and previous:
                     agent.agent_info = previous[0]

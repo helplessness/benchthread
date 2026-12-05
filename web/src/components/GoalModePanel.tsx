@@ -1,4 +1,4 @@
-import { Show, createSignal, createEffect, createMemo, createUniqueId, onCleanup, untrack } from 'solid-js';
+import { For, Show, createSignal, createEffect, createMemo, createUniqueId, onCleanup, untrack } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import { goalRequest, goalQuestionNotice, type GoalState } from '../api/goalMode';
 import QuestionPager from './QuestionPager';
@@ -28,6 +28,7 @@ export default function GoalModePanel(props: {sessionId?: string; workspaceId: s
   const [draftAutoReviews, setDraftAutoReviews] = createSignal(false);
   const [draftAutoLimit, setDraftAutoLimit] = createSignal(3);
   const [note, setNote] = createSignal('');
+  const [editDraft, setEditDraft] = createSignal<{id: string; revision: number; objective: string; criteria: string}>();
   const [extraRounds, setExtraRounds] = createSignal(4);
   const [extraMinutes, setExtraMinutes] = createSignal(15);
   const [error, setError] = createSignal('');
@@ -74,6 +75,7 @@ export default function GoalModePanel(props: {sessionId?: string; workspaceId: s
     setExtraRounds(4); setExtraMinutes(15);
     setAutoReviews(false); setAutoLimit(3);
     setAnswerSaved(false);
+    setEditDraft(undefined);
     readFailed = false;
     const poll = async () => {
       if (!sid || !workspace || busy()) return;
@@ -82,7 +84,7 @@ export default function GoalModePanel(props: {sessionId?: string; workspaceId: s
         const state = await goalRequest(sid, workspace, undefined, false, controller.signal);
         if (current !== generation || revision !== updateRevision) return;
         const changed = JSON.stringify(state) !== JSON.stringify(goal());
-        if (state?.id !== goal()?.id) setNote('');
+        if (state?.id !== goal()?.id) { setNote(''); setEditDraft(undefined); }
         setGoal(state);
         if (readFailed) { setError(''); readFailed = false; }
         if (changed && state && ['completed', 'stopped'].includes(state.status)) setArmed(false);
@@ -115,7 +117,7 @@ export default function GoalModePanel(props: {sessionId?: string; workspaceId: s
         ? {desktop_permission_mode: props.desktopPermissionMode} : {};
       const state = await goalRequest(props.sessionId, props.workspaceId, {...payload, ...settings}, action);
       if (current !== generation) return false;
-      if (state?.id !== goal()?.id) setNote('');
+      if (state?.id !== goal()?.id) { setNote(''); setEditDraft(undefined); }
       setGoal(state); setEditing(false);
       setAnswerSaved(payload.action === 'answer');
       if (payload.action === 'answer' && state && !['ready', 'running', 'waiting_external', 'recovering'].includes(state.status)) {
@@ -223,7 +225,29 @@ export default function GoalModePanel(props: {sessionId?: string; workspaceId: s
       </Show>
       <Show when={['paused','needs_input'].includes(g().status) && goalBudgetExhausted(g())}><p class="goal-mode-notice">轮次或时间预算已耗尽，继续前需明确增加预算；等待和暂停也计时。</p></Show>
       <p class="goal-mode-intro">{externalRuntimeNotice(g().external_runtime)}</p>
-      <section class="goal-mode-section"><h3>研究目标</h3><p>{g().objective}</p></section>
+      <section class="goal-mode-section">
+        <div class="flex flex-wrap items-center justify-between gap-2"><h3>研究目标</h3>
+          <Show when={active() && !editDraft() && props.native}><button type="button" class="min-h-8 rounded border px-3"
+            onClick={() => setEditDraft({id:g().id, revision:g().revision ?? 1, objective:g().objective, criteria:g().criteria})}>编辑目标</button></Show>
+        </div>
+        <Show when={editDraft()} fallback={<p>{g().objective}</p>}>{draft =>
+          <form class="mt-2 space-y-3" onSubmit={async e => { e.preventDefault();
+            if (!active()) return;
+            if (await send({action:'edit', goal_id:draft().id, revision:draft().revision, objective:draft().objective.trim(), criteria:draft().criteria.trim()}, true)) setEditDraft(undefined);
+          }}>
+            <label class="block">目标描述<textarea required maxLength={4000} rows={3} class="mt-1 block w-full rounded border p-2"
+              readOnly={!active() || busy()} value={draft().objective} onInput={e => setEditDraft({...draft(), objective:e.currentTarget.value})} /></label>
+            <label class="block">完成条件<textarea required maxLength={4000} rows={3} class="mt-1 block w-full rounded border p-2"
+              readOnly={!active() || busy()} value={draft().criteria} onInput={e => setEditDraft({...draft(), criteria:e.currentTarget.value})} /></label>
+            <p class="goal-mode-intro" role="status">{active() ? '下轮按新目标执行。保留历史和剩余预算，不会恢复暂停的目标，也不会取消或重跑已有计算。' : '目标已结束，以下改动未保存。你可以复制草稿，用于新目标。'}</p>
+            <Show when={(g().revision ?? 1) !== draft().revision}><p role="alert">目标已有新版，请取消后重新编辑。</p></Show>
+            <div class="flex gap-3"><button class="btn-primary rounded px-3 py-2" disabled={!active() || busy() || !draft().objective.trim() || !draft().criteria.trim() || (g().revision ?? 1) !== draft().revision}>{busy() ? '正在保存…' : '保存目标'}</button>
+              <button type="button" disabled={busy()} onClick={() => setEditDraft(undefined)}>{active() ? '取消编辑' : '丢弃草稿'}</button></div>
+          </form>}</Show>
+        <Show when={g().edit_history?.length}><details class="mt-3"><summary>修改历史（{g().edit_history!.length}）</summary>
+          <For each={g().edit_history!.slice().reverse()}>{item => <div class="mt-2"><strong>版本 {item.revision}</strong>
+            <p>{item.objective}</p><p>完成条件：{item.criteria}</p></div>}</For></details></Show>
+      </section>
       <Show when={g().progress}><section class="goal-mode-section"><h3>最新进展</h3><p>{g().progress}</p></section></Show>
       <Show when={g().next_step}><section class="goal-mode-section"><h3>下一步</h3><p>{g().next_step}</p></section></Show>
       <Show when={g().reason}><p class="goal-mode-notice">{g().reason}</p></Show>

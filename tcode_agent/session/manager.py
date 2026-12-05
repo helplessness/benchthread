@@ -1130,6 +1130,10 @@ class SessionManager:
                     kwargs = copy.deepcopy(kwargs)
                 if "metadata" in kwargs and isinstance(kwargs.get("metadata"), dict):
                     metadata = dict(kwargs.get("metadata") or {})
+                    if agent_snapshot and "goal_mode" in (live.metadata or {}):
+                        # The supervisor, not the agent's turn snapshot, owns
+                        # the goal. An edit can commit while that snapshot waits.
+                        metadata["goal_mode"] = live.metadata["goal_mode"]
                     if guarded and metadata_keys is not None:
                         # A detached turn only owns its fields; a watcher may
                         # have delivered a result since the agent opened it.
