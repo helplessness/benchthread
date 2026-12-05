@@ -368,7 +368,7 @@ class AgentToolExecutor:
             # so normal expiry can return a terminal response instead of
             # abandoning a still-live Host approval.
             env_name = "TCODE_COMPUTER_TOOL_TIMEOUT_SECONDS"
-            default = 660.0
+            default = 1810.0 if normalized == "computer_observe" else 660.0
         else:
             env_name = "TCODE_BUILTIN_TOOL_TIMEOUT_SECONDS"
             default = 540.0
@@ -1361,6 +1361,7 @@ class AgentToolExecutor:
                 "route_symphony_on_mcp_tool": self.agent._route_symphony_on_mcp_tool,
                 "__agent_event_emit__": emit_agent_event,
                 "__tool_progress_report__": report_progress,
+                "__computer_stream_wait__": getattr(self.agent, "_computer_stream_wait", None),
                 "__permission_ask__": self.agent._ask_permission_from_context,
                 "__goal_checkpoint__": getattr(self.agent, '_goal_checkpoint_callback', None),
                 "__goal_question__": getattr(self.agent, '_goal_question_callback', None),

@@ -5962,9 +5962,10 @@ class AgentHarnessEngine:
                         turn_messages=self.agent.messages[turn_start_index:],
                         turn_id=turn_id,
                         user_message_id=user_msg.id,
-                        completion_state=("completed" if tool_call.tool_name == "goal_checkpoint"
-                                          and not result.error and terminal_metadata.get("goal_checkpoint")
-                                          else "blocked"),
+                        completion_state="completed" if not result.error and (
+                            (tool_call.tool_name == "computer_observe" and terminal_metadata.get("computer_local_wait") == "matched")
+                            or (tool_call.tool_name == "goal_checkpoint" and terminal_metadata.get("goal_checkpoint"))
+                        ) else "blocked",
                     )
                     yield final_msg
                     return

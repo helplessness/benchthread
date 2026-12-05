@@ -111,6 +111,70 @@ test('one task confirmation covers screenshots; model switches reuse it and supp
   assert.equal(scope.expires_at, expiry);
   assert.equal((await broker.handle(request('other', 'vision-next'))).status, 'completed_known');
   assert.equal(broker.publicState().pending_approval, null);
+  scope.expires_at = Date.now() - 1;
+  const renewedRead = broker.handle(request('other', 'vision-next'));
+  await new Promise(resolve => setImmediate(resolve));
+  const renewal = broker.publicState().pending_approval;
+  assert.equal(renewal.action_summary.approval_kind, 'renewal');
+  broker.grantPending({ ...renewal, duration: 'task' });
+  assert.equal((await renewedRead).status, 'completed_known');
+  assert.equal(scope.duration, 'task');
+  assert.equal(scope.commit_attempted.intent_id, 'already-committed');
+  assert.equal((await broker.handle(request('other', 'vision-next'))).status, 'completed_known');
+  scope.read_started_at = Date.now() - 30 * 60_000;
+  assert.equal((await broker.handle(request('other', 'vision-next'))).error_code, 'computer_task_deadline');
+  assert.equal(broker.publicState().pending_approval, null);
+});
+
+test('remembering an app starts a fresh signed task scope and can be revoked', async () => {
+  const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-app-policy-'));
+  const app = { bundle_id: 'fixture.app', name: 'Fixture', pid: 42, process_start_identity: 'start-1' };
+  const driver = { call: async tool => {
+    if (tool === 'check_permissions') return permissions;
+    if (tool === 'list_apps') return { apps: [app] };
+    if (tool === 'list_windows') return { windows: [{ pid: 42, window_id: 7 }] };
+    if (tool === 'get_window_state') return { elements: [] };
+    return {};
+  } };
+  function createBroker() {
+    const broker = ready(new ComputerBroker({ runtimeRoot, driver }));
+    broker.appPolicyKey = payload => JSON.stringify([payload.app.bundle_id, payload.screenshot_service, payload.delivery_mode]);
+    return broker;
+  }
+  async function observe(broker, taskId) {
+    const request = (op, fields) => ({ ...message(broker, op, { task_id: taskId, ...fields }), request_id: crypto.randomBytes(16).toString('hex') });
+    const discovery = await broker.handle(request('list_apps', {}));
+    const windows = await broker.handle(request('list_windows', { target_ref: discovery.result.apps[0].target_ref }));
+    assert.ok(windows.result.windows, windows.error_code);
+    const intent = { task_id: taskId, text: '查看该窗口', turn_id: 'turn-human', user_message_id: 'human' };
+    const proof = crypto.createHmac('sha256', Buffer.from(broker.secret, 'hex')).update(JSON.stringify(intent)).digest('hex');
+    return broker.handle(request('observe', { target_ref: windows.result.windows[0].target_ref,
+      task_intent: intent, task_intent_proof: proof, screenshot_service: 'service', delivery_mode: 'background' }));
+  }
+  let broker = createBroker();
+  const first = observe(broker, 'first');
+  await new Promise(resolve => setImmediate(resolve));
+  broker.grantPending({ ...broker.publicState().pending_approval, remember_app: true, navigation: true, duration: 'task', allow_foreground: true });
+  assert.equal((await first).status, 'completed_known');
+  async function activate(taskId, expectPrompt) {
+    const result = broker.handle(message(broker, 'activate_app', { task_id: taskId, app, window: { window_id: 7 },
+      screenshot_service: 'service', delivery_mode: 'foreground' }));
+    await new Promise(resolve => setImmediate(resolve));
+    const approval = broker.publicState().pending_approval;
+    assert.equal(Boolean(approval), expectPrompt);
+    if (approval) broker.rejectPending(approval);
+    return result;
+  }
+  assert.equal((await activate('first', false)).status, 'completed_known');
+  broker = createBroker();
+  assert.deepEqual(broker.publicState().remembered_apps, ['Fixture']);
+  assert.equal((await observe(broker, 'second')).status, 'completed_known');
+  assert.equal(broker.publicState().pending_approval, null);
+  assert.equal(broker.taskGrants.get('second').navigation, true);
+  assert.equal(broker.taskGrants.get('second').commit_intent_id, undefined);
+  assert.equal((await activate('second', true)).error_code, 'approval_denied');
+  broker.forgetAppPolicies();
+  assert.deepEqual(createBroker().publicState().remembered_apps, []);
 });
 
 test('concurrent permission refreshes all return state and distinguish host/driver disagreement', async () => {
@@ -157,12 +221,28 @@ test('Driver adapter delegates lifecycle and calls to the official embedded SDK'
     async stop() { stops += 1; resolveExit({ generation: 'generation', success: true }); }
     uniffiDestroy() { destroyed += 1; }
   }
-  const adapter = new McpDriverAdapter({ executable, hostBundleId: 'com.tcode.test', sdkLoader: async () => ({
+  const adapter = new McpDriverAdapter({ executable, hostBundleId: 'com.tcode.test',
+    filePanel: (pid, window, token) => {
+      assert.equal(pid, 7);
+      assert.equal(window, 11);
+      if (token === 'picker:dispatched') return { state: 'awaiting_readback' };
+      if (token === 'picker:opened') return { state: 'observed_change', witness: 'directory_contents_visible' };
+      assert.equal(token, 'picker:expired');
+      return { state: 'stale' };
+    }, sdkLoader: async () => ({
     EmbeddedCuaDriverHost, CuaDriver: { connect: socket => { assert.equal(socket, '/tmp/fixture.sock'); return driver; } },
   }) });
   const [first, second] = await Promise.all([adapter.call('list_apps', {}), adapter.call('list_windows', { pid: 7 })]);
   assert.equal(starts, 1); assert.equal(first.tool, 'list_apps'); assert.equal(second.args.pid, 7);
   assert.deepEqual(first._image, { data: 'image', mime_type: 'image/png' });
+  for (const [token, verification] of [['picker:dispatched', 'pending'], ['picker:opened', 'native_confirmed']]) {
+    const opened = await adapter.call('click', { pid: 7, window_id: 11, element_token: token });
+    assert.equal(opened.action_receipt.verification, verification);
+  }
+  await assert.rejects(adapter.call('click', { pid: 7, window_id: 11, element_token: 'picker:expired' }),
+    error => error.safeCode === 'stale_observation');
+  await assert.rejects(adapter.call('set_value', { pid: 7, window_id: 11, element_token: 'picker:expired' }),
+    error => error.safeCode === 'stale_observation');
   await adapter.stop();
   assert.equal(stops, 1); assert.equal(destroyed, 2);
 });
@@ -602,6 +682,12 @@ test('known unverifiable receipt requires a fresh observation but does not halt 
   assert.equal(broker.recovery.get('task').attempts, 0);
   const premature = await broker.handle(message(broker, 'press_key', { ...firstPayload, key: 'tab' }));
   assert.equal(premature.error_code, 'recovery_observe_required');
+  assert.equal(premature.result.required_observation_target_ref, targetRef);
+  assert.equal(premature.executed, false);
+  await broker.handle({ ...message(broker, 'press_key', { ...firstPayload, key: 'tab' }), request_id: '1'.repeat(32) });
+  const looping = await broker.handle({ ...message(broker, 'press_key', { ...firstPayload, key: 'tab' }), request_id: '2'.repeat(32) });
+  assert.equal(looping.error_code, 'recovery_budget_exceeded');
+  assert.equal(looping.executed, false);
   assert.equal(broker.publicState().pending_approval, null);
   assert.equal(writes, 1);
   const other = await requestAndApprove(broker, message(broker, 'observe', { task_id: 'task', target_ref: windows.result.windows[1].target_ref }), 'task', 'observe');
@@ -1374,6 +1460,22 @@ test('window-owned context menu tokens survive while global menu history is remo
   assert.ok(stored.element_ids.has('s1:3'));
   assert.equal(stored.element_ids.has('s1:5'), false);
   assert.equal(stored.element_ids.has('s1:6'), false);
+});
+
+test('an attached sheet exposes its file controls without the dimmed document controls', async () => {
+  const elements = [
+    { element_index: 0, role: 'AXWindow' },
+    { element_index: 1, parent_index: 0, role: 'AXButton', element_token: 's:behind' },
+    { element_index: 2, parent_index: 0, role: 'AXSheet' },
+    { element_index: 3, parent_index: 2, role: 'AXTextField', element_token: 's:path' },
+  ];
+  const broker = ready(new ComputerBroker({ runtimeRoot: fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-sheet-')),
+    driver: { call: async tool => tool === 'check_permissions' ? permissions : { elements } } }));
+  const observed = await requestAndApprove(broker, message(broker, 'observe', {
+    task_id: 'task', app: { bundle_id: 'fixture.app' }, window: { window_id: 7 },
+  }), 'task', 'observe');
+  assert.deepEqual(observed.result.elements.map(item => item.element_index), [2, 3]);
+  assert.equal(broker.observations.get(observed.result.observation_ref).element_ids.has('s:behind'), false);
 });
 
 test('a mismatched PNG header cannot mint a coordinate capture', async () => {
@@ -2343,7 +2445,8 @@ test('atomic keyboard input consumes the exact image contract, scales once and r
     assert.equal(writes.length, 2);
     const current = await observe(); moved = true;
     assert.equal((await requestAndApprove(broker, request(operation, { ...input, observation_id: current.result.observation_ref }), 'task', operation)).executed, false);
-    assert.equal(writes.length, 2); assert.notEqual(newer.result.observation_ref, current.result.observation_ref);
+    assert.equal(writes.filter(item => item.tool === operation).length, 1);
+    assert.notEqual(newer.result.observation_ref, current.result.observation_ref);
   }
 });
 
@@ -2573,6 +2676,9 @@ test('preview uses only current observed capture and disappears on revocation', 
   const file = path.join(root, 'preview.png'); fs.writeFileSync(file, 'fixture');
   broker.latestPreview = { model_image_path: file, task_id: 'task', app: 'fixture.app', at: 123, epoch: broker.epoch, generation: broker.generation };
   assert.equal(broker.preview().observed_at, 123);
+  broker.latestPreview.display_name = '网易云音乐';
+  assert.equal(broker.preview().app, '网易云音乐');
+  assert.equal(broker.preview().task_id, 'task');
   broker.revoke('user_takeover');
   assert.equal(broker.preview(), null);
   fs.rmSync(root, { recursive: true, force: true });
@@ -2597,4 +2703,190 @@ test('observation without a coordinate contract directs rediscovery, not pixel r
     assert.match(result.result._note, /Rediscover the app and list_windows/);
     assert.match(result.result._note, /does not authorize pixel input/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('explicit user stop blocks rediscovery until the human turn ends', async () => {
+  for (const reason of ['emergency_stop', 'pause', 'user_takeover']) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-stop-fence-'));
+    let calls = 0;
+    const broker = ready(new ComputerBroker({ runtimeRoot: root, driver: {
+      call: async tool => { if (tool === 'check_permissions') return permissions; calls++; return { apps: [], active: false }; },
+      stop: async () => {},
+    } }));
+    const request = (operation, extra = {}) => ({ ...message(broker, operation, { task_id:'task', ...extra }), request_id:crypto.randomBytes(16).toString('hex') });
+    try {
+      assert.equal((await broker.handle(request('list_apps'))).status, 'completed_known');
+      broker.revoke(reason);
+      const before = calls;
+      for (const operation of ['list_apps', 'list_windows', 'observe', 'activate_app']) {
+        const result = await broker.handle(request(operation));
+        assert.equal(result.error_code, 'control_revoked', `${reason}/${operation}`);
+        assert.equal(result.result.user_stopped, true);
+      }
+      assert.equal(calls, before, 'stopped tasks must not restart or discover via the driver');
+      assert.equal(broker.publicState().pending_approval, null);
+      await broker.handle(request('end_task', { terminal_id:'finished-turn' }));
+      assert.equal((await broker.handle(request('list_apps'))).status, 'completed_known', 'a new human turn can discover again');
+    } finally { await broker.stop(); fs.rmSync(root, { recursive:true, force:true }); }
+  }
+});
+
+test('passive status polls and end-session cleanup do not restart a stopped driver', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-preview-stop-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const driver = new McpDriverAdapter({ executable: '/unused', sdkLoader: assert.fail });
+  const broker = new ComputerBroker({ runtimeRoot: root, driver });
+  broker.revoke('emergency_stop');
+  await broker.driverStop;
+  const state = await broker.refreshPermissions();
+  assert.equal(state.status, 'paused');
+  assert.deepEqual(await driver.call('end_session', { session: 'finished' }), { active: false });
+  assert.equal(driver.host, null);
+});
+
+test('local preview stacks only exact, authorized windows and releases them with their task', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-preview-grants-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const apps = ['music', 'pet'].map((name, i) => ({
+    name, bundle_id: name + '.app', pid: 41 + i, process_start_identity: name, running: true,
+  }));
+  const bounds = { x: 0, y: 0, width: 100, height: 50 };
+  const broker = ready(new ComputerBroker({ runtimeRoot: root, driver: { call: async (tool, args) => {
+    if (tool === 'check_permissions') return permissions;
+    if (tool === 'list_apps') return { apps };
+    if (tool === 'list_windows') return { windows: [{ pid: args.pid, window_id: args.pid + 10, bounds }] };
+    if (tool === 'get_window_state') return { capture_id: crypto.randomUUID(), elements: [], window_bounds: bounds,
+      screenshot_width: 100, screenshot_height: 50, _image: fakePng(100, 50) };
+    if (tool === 'end_session') return {};
+    throw Error(tool);
+  } } }));
+  async function request(task, op, fields = {}) {
+    return broker.handle({ ...message(broker, op, { task_id: task, delivery_mode: 'background', ...fields }),
+      request_id: crypto.randomBytes(16).toString('hex') });
+  }
+  async function observe(task, app, optIn, extra) {
+    const found = await request(task, 'list_apps', { query: app.name });
+    const windows = await request(task, 'list_windows', { target_ref: found.result.apps[0].target_ref });
+    const target_ref = windows.result.windows[0].target_ref;
+    const result = request(task, 'observe', { target_ref,
+      authorization: { purpose: 'app_task', target_label: 'Read this window', window_scope: 'current' } });
+    await new Promise(resolve => setImmediate(resolve));
+    const approval = broker.publicState().pending_approval;
+    assert.equal(Boolean(approval.action_summary.local_preview_proposal), extra);
+    if (extra) assert.ok(broker.previewTargets().some(card => card.app === 'music'), 'previously authorized preview survives a new approval');
+    broker.grantPending({ ...approval, local_preview: optIn });
+    assert.equal((await result).status, 'completed_known');
+    return target_ref;
+  }
+  const keys = () => broker.previewTargets().map(card => card.key);
+  const a = await observe('one', apps[0], false, false);
+  await observe('one', apps[1], false, true);
+  assert.deepEqual(keys(), [a]);
+  const b = await observe('one', apps[1], true, true);
+  assert.deepEqual(keys(), [b, a]);
+  await observe('one', apps[1], false, false);
+  assert.deepEqual(keys(), [b, a], 'the local feed keeps its existing consent');
+  assert.deepEqual(broker.taskGrants.get('one').allowed_apps, ['music.app']);
+  const other = await observe('two', apps[0], false, false);
+  assert.deepEqual(keys(), [other, b], 'one card per application across concurrent tasks');
+  await request('two', 'end_task', { terminal_id: 'second-finished' });
+  assert.deepEqual(keys(), [b, a], 'ending a different task keeps both live windows');
+  const scope = broker.taskGrants.get('one');
+  scope.expires_at = Date.now() - 1;
+  assert.deepEqual(keys(), []);
+  scope.expires_at = Date.now() + 60000;
+  scope.driver_generation--;
+  assert.deepEqual(keys(), []);
+  scope.driver_generation++;
+  broker.revoke('emergency_stop');
+  assert.deepEqual(keys(), []);
+});
+
+test('local capture renewal preserves full pixels, handles translation and fences changes/stop', async () => {
+  for (const scenario of ['expired', 'moved', 'changed', 'resized', 'stopped']) {
+    let reads = 0, clicks = 0, moved = false, broker;
+    const app = { bundle_id: 'fixture.app', pid: 42, process_start_identity: 'start-1' };
+    const bounds = { x: 0, y: 0, width: 100, height: 50 };
+    const currentBounds = () => ({ ...bounds, x: moved ? 80 : 0, width: scenario === 'resized' && moved ? 200 : 100 });
+    broker = ready(new ComputerBroker({ runtimeRoot: fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-renew-')), driver: { call: async (tool, args) => {
+      if (tool === 'check_permissions') return permissions;
+      if (tool === 'list_apps') return { apps: [app] };
+      if (tool === 'list_windows') return { windows: [{ pid: 42, window_id: 7, bounds: currentBounds() }] };
+      if (tool === 'get_window_state') {
+        reads++;
+        const image = fakePng(100, 50);
+        if (scenario === 'changed' && reads > 1) image.data = Buffer.concat([Buffer.from(image.data, 'base64'), Buffer.from('changed')]).toString('base64');
+        if (scenario === 'stopped' && reads > 1) broker.revoke('emergency_stop');
+        return { capture_id: `cap-${reads}`, elements: [], window_bounds: currentBounds(), screenshot_width: 100, screenshot_height: 50, _image: image };
+      }
+      if (tool === 'click') { clicks++; assert.equal(args.capture_id, 'cap-2'); assert.equal(args.x, 25); }
+      return {};
+    } } }));
+    const request = (op, fields = {}) => ({ ...message(broker, op, { task_id: 'task', delivery_mode: 'foreground', ...fields }), request_id: crypto.randomBytes(16).toString('hex') });
+    const apps = await broker.handle(request('list_apps'));
+    const windows = await broker.handle(request('list_windows', { target_ref: apps.result.apps[0].target_ref }));
+    const target_ref = windows.result.windows[0].target_ref;
+    const observed = await requestAndApprove(broker, request('observe', { target_ref }), 'task', 'observe');
+    broker.captures.get('cap-1').at -= 70_000;
+    moved = ['moved', 'resized'].includes(scenario);
+    const result = await requestAndApprove(broker, request('click_at', { target_ref, observation_id: observed.result.observation_ref,
+      x: 25, y: 25, coordinate_space: 'pixel', reference_width: 100, reference_height: 50 }), 'task', 'click_at');
+    const allowed = ['expired', 'moved'].includes(scenario);
+    assert.equal(clicks, allowed ? 1 : 0, scenario);
+    assert.equal(result.status === 'completed_known', allowed, `${scenario}: ${JSON.stringify(result)}`);
+    assert.equal(reads, scenario === 'resized' ? 1 : 2);
+    assert.equal(broker.observations.size, scenario === 'stopped' ? 0 : 1, 'local refresh must not become a model observation');
+  }
+});
+
+test('capture errors retain concrete codes and exhausted recovery cannot dispatch again', async () => {
+  for (const code of ['capture_expired', 'capture_not_found', 'capture_binding_failed']) {
+    assert.equal(classifyDriverError({ structuredContent: { code, effect: 'refused' } }), code);
+  }
+  const broker = ready(new ComputerBroker({ runtimeRoot: fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-recovery-cap-')), driver: { call: async tool => {
+    if (tool === 'check_permissions') return permissions;
+    throw new Error(`unexpected input ${tool}`);
+  } } }));
+  broker.recovery.set('task', { attempts: 2, needsObserve: false });
+  const result = await requestAndApprove(broker, message(broker, 'press_key', { task_id: 'task', app: { bundle_id: 'fixture.app' }, key: 'return' }), 'task', 'press_key');
+  assert.equal(result.error_code, 'recovery_budget_exceeded');
+  assert.equal(result.executed, false);
+});
+
+test('local wait reads only the previously observed window without a model capture or renewal', async () => {
+  const app = { bundle_id: 'fixture.wait', pid: 42, process_start_identity: 'start' };
+  let reads = 0;
+  const bounds = { x: 0, y: 0, width: 50, height: 50 };
+  const broker = ready(new ComputerBroker({ runtimeRoot: fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-wait-')),
+    driver: { call: async tool => {
+      if (tool === 'check_permissions') return permissions;
+      if (tool === 'list_apps') return { apps: [app] };
+      if (tool === 'list_windows') return { windows: [7, 8].map(window_id => ({ pid: 42, window_id, bounds })) };
+      if (tool === 'get_window_state') return { capture_id: 'cap-' + ++reads,
+        elements: [{ role: 'AXStaticText', label: 'job 0/3' }], _image: fakePng(100, 100),
+        window_bounds: bounds, screenshot_width: 100, screenshot_height: 100 };
+      return {};
+    } } }));
+  const intent = { task_id: 'task', text: '查看任务结果', turn_id: 'turn-human', user_message_id: 'human' };
+  const proof = crypto.createHmac('sha256', Buffer.from(broker.secret, 'hex')).update(JSON.stringify(intent)).digest('hex');
+  const request = (operation, fields) => ({ ...message(broker, operation, { task_id: 'task', ...fields }),
+    request_id: crypto.randomBytes(16).toString('hex') });
+  const discovery = await broker.handle(request('list_apps', {}));
+  const windows = await broker.handle(request('list_windows', { target_ref: discovery.result.apps[0].target_ref }));
+  const [first, second] = windows.result.windows;
+  const observe = (window, probe) => request('observe', { target_ref: window.target_ref, task_intent: intent,
+    task_intent_proof: proof, screenshot_service: 'kimi', local_wait_probe: probe });
+  assert.equal((await broker.handle(observe(first, true))).error_code, 'local_wait_scope_unavailable');
+  const initial = await requestAndApprove(broker, observe(first, false), 'task', 'observe');
+  assert.ok(initial.result.model_image_path, initial.error_code);
+  const local = await broker.handle(observe(first, true));
+  assert.equal(local.status, 'completed_known', local.error_code);
+  assert.equal(local.result.elements[0].label, 'job 0/3');
+  assert.equal(local.result.model_image_path, undefined);
+  assert.equal(local.result.coordinate_contract, undefined);
+  assert.equal((await broker.handle(observe(second, true))).error_code, 'local_wait_scope_unavailable');
+  broker.taskGrants.get('task').expires_at = Date.now() - 1;
+  assert.equal((await broker.handle(observe(first, true))).error_code, 'local_wait_scope_unavailable');
+  assert.equal(reads, 2);
+  assert.equal(broker.publicState().pending_approval, null);
 });

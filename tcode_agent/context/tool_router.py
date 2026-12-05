@@ -271,6 +271,9 @@ _DESKTOP_TERMS = (
     "微信",
     "音乐客户端",
     "桌面应用",
+    "用电脑操作",
+    "操作本机",
+    "computer use",
     "本地应用",
     "macos 应用",
     "desktop app",
@@ -531,7 +534,31 @@ class ToolDefinitionRouter:
 
     def categories_for(self, *, messages: list[Any], goal: str = "") -> list[str]:
         current_goal = str(goal or latest_user_goal(messages) or "").strip()
-        return self._categories(current_goal)
+        categories = self._categories(current_goal)
+        # Continue the preceding desktop task from executed tool evidence,
+        # not a growing list of application names. Explicit browser choice wins.
+        field_edit = (_contains_any(current_goal, ("替换", "输入", "填写", "改为", "改成", "replace", "fill"))
+                      and _contains_any(current_goal, ("搜索框", "输入框", "文本框", "search field", "text field")))
+        continuation = current_goal.lower().startswith(("继续", "接着", "再试", "重试", "continue", "retry"))
+        if (categories != ["text"] and "desktop" not in categories
+                and browser_selection(current_goal) == "unspecified"
+                and (field_edit or continuation)):
+            from ..message_context import is_real_user_message
+            from ..runtime.computer import COMPUTER_MODEL_TOOLS
+            user_indexes = [i for i, m in enumerate(messages) if is_real_user_message(m)]
+            end = len(messages)
+            if user_indexes and str(messages[user_indexes[-1]].content).strip() == current_goal:
+                end = user_indexes.pop()
+            previous = messages[user_indexes[-1]:end] if user_indexes else []
+            names = set()
+            for message in previous:
+                for call in getattr(message, "tool_calls", None) or []:
+                    names.add(call.get("tool_name") or (call.get("function") or {}).get("name")
+                              if isinstance(call, dict) else getattr(call, "tool_name", None))
+            if COMPUTER_MODEL_TOOLS.intersection(names) or (field_edit and previous
+                    and "desktop" in self._categories(str(previous[0].content))):
+                categories.append("desktop")
+        return categories
 
     def should_skip_catalog(self, *, messages: list[Any], goal: str = "") -> bool:
         """Fast path for unambiguous text-only turns.
@@ -590,6 +617,11 @@ class ToolDefinitionRouter:
         if not self.enabled or result.categories == ["text"] or result.estimated_tokens <= self.budget_tokens:
             return result
         protected = set(required) | {"capability_catalog", "skill", "question", "task_wait", "read", "inspect_file"}
+        from ..runtime.computer import COMPUTER_MODEL_TOOLS
+        if COMPUTER_MODEL_TOOLS.intersection(tool.name for tool in result.tools):
+            # Keep the admitted observe/action/input/control loop intact. Dropping
+            # alphabetically later typing/scroll tools forces unsafe workarounds.
+            protected.update(COMPUTER_MODEL_TOOLS)
         current_goal = goal or latest_user_goal(messages)
         preferred_ui_tool = intelligent_ui_intent(current_goal)
         if preferred_ui_tool:

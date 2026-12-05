@@ -23,6 +23,7 @@ class StreamActivityTracker:
         self.started_at = clock()
         self.last_activity_at = self.started_at
         self.last_activity_kind = "turn_started"
+        self._computer_deadlines: dict[object, float] = {}
         self._waiting = 0
         self._wait_started = self.started_at
 
@@ -40,12 +41,27 @@ class StreamActivityTracker:
                 self.started_at += self._clock() - self._wait_started
                 self.touch("user_wait_finished")
 
+    @contextmanager
+    def wait_for_computer(self, seconds: float):
+        # A broker response or local observation owns this bounded wait.
+        # Wall time still counts against the overall turn deadline.
+        token = object()
+        self._computer_deadlines[token] = self._clock() + seconds
+        try:
+            yield
+        finally:
+            del self._computer_deadlines[token]
+            self.touch("computer_wait_finished")
+
     def touch(self, kind: str) -> None:
         self.last_activity_at = self._clock()
         self.last_activity_kind = str(kind or "activity").strip() or "activity"
 
     def idle_seconds(self) -> float:
-        return 0.0 if self._waiting else max(0.0, self._clock() - self.last_activity_at)
+        now = self._clock()
+        if self._waiting or any(now < end for end in self._computer_deadlines.values()):
+            return 0.0
+        return max(0.0, now - self.last_activity_at)
 
     def elapsed_seconds(self) -> float:
         now = self._wait_started if self._waiting else self._clock()

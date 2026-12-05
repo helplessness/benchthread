@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
 import os
 import json
+from contextlib import nullcontext
 import hashlib
+import unicodedata
 from typing import Any, Literal
 
 from pydantic import Field, ValidationError, model_validator
@@ -12,7 +16,7 @@ from pydantic import Field, ValidationError, model_validator
 from ...runtime.computer import (
     COMPUTER_MODEL_TOOLS, COMPUTER_TOOL_IDS, computer_operation, is_computer_tool,
     COMPUTER_OBSERVATION_REF_PATTERN,
-    COMPUTER_WRITE_OPERATIONS,
+    COMPUTER_WRITE_OPERATIONS, COMPUTER_APPROVAL_CAPABLE_OPERATIONS, COMPUTER_APPROVAL_RESPONSE_SECONDS,
     ComputerBrokerError,
     computer_broker_client,
 )
@@ -24,7 +28,7 @@ from ..capabilities import get_tool_capability
 
 
 _RECOVERABLE_ERRORS = {
-    "failed_known", "stale_observation", "stale_capture", "target_not_found",
+    "failed_known", "stale_observation", "stale_capture", "capture_expired", "capture_not_found", "capture_binding_failed", "target_not_found",
     "recovery_observe_required", "task_authorization_required", "target_ref_required",
     "observation_contract_required", "target_ambiguous", "window_not_ready", "target_kind_mismatch",
     "effect_unverifiable", "partial_effect", "suspected_noop",
@@ -110,7 +114,126 @@ class ComputerAuthorization(ParameterSchema):
     window_scope: Literal["current", "same_app"] = Field(default="current", description="Current exact window only by default; same_app explicitly requests other windows of this same process.")
 
 
+class ComputerWaitCondition(ParameterSchema):
+    """Match a unique status from accessibility or locally recognized window text."""
+
+    model_config = {"extra": "forbid", "str_strip_whitespace": True}
+    anchors: list[str] = Field(min_length=1, max_length=5, description="Stable text fragments on the same task card, such as name and creation time. Together they must uniquely identify it.")
+    text: str | None = Field(default=None, min_length=1, max_length=200, description="Expected status text in that card.")
+    progress_at_least: int | None = Field(default=None, ge=1, description="For a visible N/M count: target N, e.g. 1 for the first result or 3 for all three.")
+    region: tuple[float, float, float, float] | None = Field(default=None, description="Optional tight rectangle around a single visible task card in the latest window image: normalized left, top, right, bottom. Used only for local OCR when accessibility omits the task.")
+    failure_text: list[str] = Field(default_factory=list, max_length=8, description="Failure/cancelled status text for this card.")
+    timeout_seconds: int = Field(default=1800, ge=1, le=1800, description="Omit for long background jobs unless the user set a shorter deadline.")
+
+    @model_validator(mode="after")
+    def valid_condition(self):
+        if (self.text is None) == (self.progress_at_least is None):
+            raise ValueError("Specify exactly one of text or progress_at_least")
+        if any(not part or len(part) > 200 for part in [*self.anchors, *self.failure_text]):
+            raise ValueError("Wait fragments must be nonempty and at most 200 characters")
+        if self.region:
+            x, y, right, bottom = self.region
+            if not (0 <= x < right <= 1 and 0 <= y < bottom <= 1):
+                raise ValueError("Invalid normalized task card rectangle")
+        return self
+
+    def bind_progress_caption(self, lines):
+        """Bind a unique heading and its adjacent progress caption on a detail view."""
+        if self.region or not lines:
+            return self, None
+        headings = [row for row in lines if all(a in row["text"] for a in self.anchors)]
+        counters = [row for row in lines if re.search(r"\d+\s*/\s*\d+", unicodedata.normalize("NFKC", row["text"]))]
+        if len(headings) != 1 or len(counters) != 1:
+            return self, None
+        head, caption = headings[0], counters[0]
+        gap = caption["y"] - (head["y"] + head["h"])
+        if not (0 <= gap <= caption["h"] and abs(caption["x"] - head["x"]) < caption["h"]):
+            return self, None
+        parts = re.split(r"[/／|·]", caption["text"], maxsplit=1)
+        if len(parts) != 2 or not parts[0].strip() or not re.search(r"[^\d\s]", parts[0]):
+            return self, None
+        counts = re.findall(r"(\d+)\s*/\s*(\d+)", unicodedata.normalize("NFKC", caption["text"]))
+        if len(counts) != 1:
+            return self, None
+        # Keep both original identity and the stable caption prefix on every poll.
+        # The status text can grow horizontally after completion.
+        rect = (max(0, min(head["x"], caption["x"]) - .01), max(0, head["y"] - .01),
+                min(1, max(head["x"] + head["w"], caption["x"] + caption["w"]) + .04),
+                min(1, caption["y"] + caption["h"] + .01))
+        bound = self.model_copy(update={"anchors": [*self.anchors, parts[0].strip()], "region": rect})
+        return bound, int(counts[0][1])
+
+    def check_receipt(self, data, expected_total=None):
+        state, detail = self.check(data.get("elements"), expected_total)
+        if state in {"matched", "failed"} or not data.get("local_wait_lines"):
+            return state, detail, False
+        lines = data["local_wait_lines"]
+        if self.region:
+            x, y, right, bottom = self.region
+            lines = [line for line in lines if x <= line["x"] and y <= line["y"]
+                     and line["x"] + line["w"] <= right and line["y"] + line["h"] <= bottom]
+            # A repeated anchor can indicate a neighbouring task inside the crop.
+            if any(sum(anchor in line["text"] for line in lines) > 1 for anchor in self.anchors):
+                return "unavailable", "该区域包含多条相似记录，已暂停本地等待。", False
+            labels = ["\n".join(line["text"] for line in lines)]
+        else:
+            labels = [line["text"] for line in lines]
+        visual_state, visual_detail = self.check([{"label": label} for label in labels], expected_total)
+        if visual_state == "unavailable":
+            return state, detail, False
+        return visual_state, visual_detail, True
+
+    def check(self, elements, expected_total=None):
+        matches = []
+        for item in elements or []:
+            if not isinstance(item, dict):
+                continue
+            label = "\n".join(str(item.get(key) or "") for key in ("title", "label", "value", "description"))
+            if all(part in label for part in self.anchors):
+                matches.append(label)
+        if len(matches) != 1:
+            return "unavailable", "无法唯一识别原任务的状态，已暂停本地等待。"
+        label = matches[0]
+        # OCR may omit spaces between CJK characters and numbers. Keep
+        # word boundaries in Latin status messages and numeric N/M ratios.
+        def status_key(value):
+            value = unicodedata.normalize("NFKC", value).strip()
+            return re.sub(r"(?<=[一-鿿])\s+(?=\d)|(?<=\d)\s+(?=[一-鿿])", "", value)
+        status_fields = {status_key(part) for part in re.split(
+            r"[\n,，|;；·]|(?<!\d)/|/(?!\d)", unicodedata.normalize("NFKC", label))}
+        for failure in self.failure_text:
+            if status_key(failure) in status_fields:
+                return "failed", f"任务显示「{failure}」，本地等待已结束。"
+        if self.text is not None:
+            target = status_key(self.text)
+            for field in status_fields:
+                if field == target or (expected_total and re.fullmatch(
+                    rf"{re.escape(target)}\s*{expected_total}\s*(?:张|个|项|条|件|份|items?|results?)", field
+                )):
+                    return "matched", f"已观察到目标状态「{field}」。"
+            if expected_total is None:
+                return "pending", "正在本机等待目标状态"
+        elif expected_total and self.progress_at_least <= expected_total:
+            # Some apps replace N/N with a terminal count after the last result.
+            for field in status_fields:
+                if re.fullmatch(rf"(?:已完成|completed)\s*{expected_total}\s*(?:张|个|项|条|件|份|items?|results?)", field, re.I):
+                    return "matched", f"目标任务进度为 {expected_total}/{expected_total}。"
+        counts = set(re.findall(r"(?<![\d/])(\d{1,9})\s*/\s*(\d{1,9})(?![\d/])", unicodedata.normalize("NFKC", label)))
+        if len(counts) != 1:
+            return "unavailable", "无法唯一识别该任务的进度计数，已暂停本地等待。"
+        count, total = map(int, counts.pop())
+        if not 0 <= count <= total or (expected_total is not None and total != expected_total) or (self.progress_at_least or 0) > total:
+            return "unavailable", "界面进度与等待目标不一致，已暂停本地等待。"
+        return ("matched" if self.progress_at_least is not None and count >= self.progress_at_least else "pending"), f"目标任务进度为 {count}/{total}。"
+
+
+def local_wait_result(state: str, detail: str) -> ToolResult:
+    return ToolResult(title="本地等待" + ("完成" if state == "matched" else "已停止"), output=detail,
+                      metadata={"computer_local_wait": state, "should_end_turn": True, "model_images": []})
+
+
 class ComputerParameters(ParameterSchema):
+    wait_for: ComputerWaitCondition | None = None
     operation: Literal[
         "capabilities", "list_apps", "list_windows", "observe", "click_element",
         "right_click", "open_menu", "select_option", "set_value", "click_at", "double_click", "scroll", "type_text", "press_key",
@@ -195,6 +318,8 @@ class ComputerParameters(ParameterSchema):
             raise ValueError("input_mode is only valid for type_text")
         if self.input_mode == "replace" and (self.element_id or self.x is None or self.y is None or self.delivery_mode != "foreground"):
             raise ValueError("replace requires current screenshot coordinates without element_id and delivery_mode=foreground")
+        if self.wait_for and self.operation != "observe":
+            raise ValueError("Local waiting requires an observed window")
         requires_target = {
             "list_windows", "observe", "click_element", "right_click", "open_menu", "select_option", "set_value", "click_at", "double_click",
             "scroll", "type_text", "press_key", "activate_app",
@@ -260,6 +385,7 @@ class ComputerDiscoverParameters(_ComputerFacadeParameters):
 
 
 class ComputerObserveParameters(_ComputerFacadeParameters):
+    wait_for: ComputerWaitCondition | None = Field(default=None, description="Wait locally in one call. Only request require_image when the user needs visual verification after the condition matches.")
     require_image: bool = Field(default=False, description="Only for observe: request visual evidence when the text controls cannot identify or verify the task target.")
     operation: Literal["list_windows", "observe"]
     target_ref: str = Field(
@@ -481,7 +607,7 @@ class ComputerTool(Tool):
                     },
                 },
             )
-        payload = parsed.model_dump(exclude_none=True, exclude={"require_image"})
+        payload = parsed.model_dump(exclude_none=True, exclude={"require_image", "wait_for"})
         operation = payload.pop("operation")
         progress_binding = bool(
             operation in {"click_element", "open_menu", "select_option", "set_value"}
@@ -514,9 +640,41 @@ class ComputerTool(Tool):
         if service:
             payload["screenshot_service"] = service
             payload["screenshot_model"] = f"{service}/{model}"
+        last_progress = {}
+        stream_wait = (context.extra or {}).get("__computer_stream_wait__")
+        wait_seconds = parsed.wait_for.timeout_seconds if parsed.wait_for else COMPUTER_APPROVAL_RESPONSE_SECONDS
+        guard = (stream_wait(wait_seconds + 5) if callable(stream_wait)
+                 and operation in COMPUTER_APPROVAL_CAPABLE_OPERATIONS else nullcontext())
         try:
-            result = await client.request(operation, payload)
+            with guard:
+                if parsed.wait_for:
+                    async with asyncio.timeout(parsed.wait_for.timeout_seconds):
+                        if context.abort is None:
+                            waiting_result = await self._wait_locally(client, payload, parsed, context, last_progress)
+                        else:
+                            polling = asyncio.create_task(self._wait_locally(client, payload, parsed, context, last_progress))
+                            stopped = asyncio.create_task(context.abort.wait())
+                            try:
+                                await asyncio.wait((polling, stopped), return_when=asyncio.FIRST_COMPLETED)
+                                if context.abort.is_set():
+                                    return local_wait_result("cancelled", "本地等待已停止。")
+                                waiting_result = polling.result()
+                            finally:
+                                polling.cancel()
+                                stopped.cancel()
+                                await asyncio.gather(polling, stopped, return_exceptions=True)
+                    if isinstance(waiting_result, ToolResult):
+                        return waiting_result
+                    result = waiting_result
+                else:
+                    result = await client.request(operation, payload)
+        except TimeoutError:
+            if not parsed.wait_for:
+                raise
+            return local_wait_result("timeout", "本地等待已到期，尚未核实目标结果。" + last_progress.get("detail", ""))
         except ComputerBrokerError as exc:
+            if parsed.wait_for:
+                return local_wait_result("unavailable", f"本地观察已停止（{exc.code}）。")
             recovery = _recovery_metadata(operation, exc.code)
             return ToolResult(
                 title="Computer action blocked",
@@ -532,6 +690,11 @@ class ComputerTool(Tool):
             public.setdefault("target_ref", public.get("window_target_ref") or parsed.target_ref)
         audit = dict(result.get("audit") or {})
         error_code = str(result.get("error_code") or "")
+        if error_code == "approval_expired":
+            return ToolResult(title="电脑操作授权已超时",
+                output="本次电脑操作的授权请求已到期，这一步未执行。",
+                metadata={"computer_audit": audit, "should_end_turn": True, "execution_skipped": True,
+                          "retryable": False, "user_action_required": True, "model_images": []})
         if error_code == "computer_disabled":
             return ToolResult(
                 title="Computer Use 尚未开启",
@@ -574,11 +737,26 @@ class ComputerTool(Tool):
         image_path = str(public.pop("model_image_path", "") or image.get("path") or "")
         image_forwarded = False
         if parsed.require_image and not image_path and not error_code:
+            if parsed.wait_for:
+                return local_wait_result("unavailable", "任务状态已达到等待条件，但未取得最终画面，无法核实视觉结果。")
+            # Native sheets may expose exact AX controls without a capturable
+            # surface. Preserve that evidence, never invent pixel coordinates.
+            ax_available = bool(public.get("text_observation_available") and
+                                public.get("actionable_elements_available"))
+            public.pop("coordinate_contract", None)
+            public["image_attached_to_model_input"] = False
+            public["_note"] = (
+                "Screenshot unavailable. Do not guess coordinates or repeat the same capture. "
+                "Exact AX controls remain available: if they suffice for the user's task, use their "
+                "current element tokens and observation_ref, then observe the effect. If visual "
+                "evidence is essential, report the limitation instead of claiming visual verification."
+                if ax_available else "本次观察未取得所需截图，无法核实视觉信息；不要猜测坐标或自动重复观察。"
+            )
             return ToolResult(title="Computer Use 未取得截图",
-                output="本次观察未取得所需截图，无法核实视觉信息；不要猜测坐标或自动重复观察。",
-                error="screenshot_unavailable", metadata={"computer_audit": audit, "model_images": [],
-                    "retryable": False, "terminal_tool_error": True, "should_end_turn": True,
-                    "requires_final_summary": True})
+                output=json.dumps(public, ensure_ascii=False, separators=(",", ":")),
+                error="screenshot_unavailable", metadata={"computer": public, "computer_audit": audit, "model_images": [],
+                    "retryable": False, "terminal_tool_error": not ax_available, "should_end_turn": not ax_available,
+                    "requires_final_summary": not ax_available})
         if image_path:
             workdir = str((context.extra or {}).get("workdir") or os.getcwd())
             ConfigManager.load(workdir)
@@ -645,10 +823,22 @@ class ComputerTool(Tool):
             public["recovery"] = recovery["recovery"]
         if error_code:
             public["recovery"] = recovery["recovery"]
+        model_output = public
+        if operation == "observe" and isinstance(public.get("elements"), list):
+            # Send compact labels and tokens before verbose capture metadata so
+            # a text-budget cut cannot silently hide the last visible button.
+            rows = [
+                [item.get("element_token"), item.get("role"),
+                 item.get("label") or item.get("title") or item.get("value") or item.get("description")]
+                for item in public["elements"] if isinstance(item, dict)
+                and item.get("element_token") and item.get("enabled") is not False
+            ]
+            model_output = {"target_ref": public.get("target_ref"), "observation_ref": public.get("observation_ref"),
+                            "control_index_token_role_label": rows, **public}
         result_fingerprint = str(public.get("result_fingerprint") or "")
         return ToolResult(
             title=str(result.get("title") or f"Computer {operation}"),
-            output=json.dumps(public, ensure_ascii=False, separators=(",", ":")),
+            output=json.dumps(model_output, ensure_ascii=False, separators=(",", ":")),
             error=error_code or None,
             metadata={
                 "computer": public,
@@ -670,6 +860,53 @@ class ComputerTool(Tool):
                 **recovery,
             },
         )
+
+    async def _wait_locally(self, client, payload, parsed, context, last_progress=None):
+        condition = parsed.wait_for
+        interval = 5
+        last_detail = None
+        confirm_ocr = False
+        first_read = True
+        expected_total = None
+        while not (context.abort and context.abort.is_set()):
+            receipt = await client.request("observe", {**payload, "local_wait_probe": True})
+            if context.abort and context.abort.is_set():
+                break
+            if receipt.get("status") != "completed_known" or receipt.get("error_code"):
+                return local_wait_result("unavailable", f"本地观察已停止（{receipt.get('error_code') or '窗口不可用'}）。")
+            data = receipt.get("result") or {}
+            if first_read:
+                condition, expected_total = condition.bind_progress_caption(data.get("local_wait_lines"))
+                first_read = False
+            state, detail, used_ocr = condition.check_receipt(data, expected_total)
+            if state == "matched" and used_ocr and not confirm_ocr:
+                confirm_ocr = True
+                await asyncio.sleep(1)
+                continue
+            if state == "pending":
+                confirm_ocr = False
+            if state != "pending":
+                if state != "matched" or not parsed.require_image:
+                    return local_wait_result(state, detail)
+                if context.abort and context.abort.is_set():
+                    break
+                final = await client.request("observe", {**payload, "local_wait_final": True})
+                if context.abort and context.abort.is_set():
+                    break
+                if final.get("status") != "completed_known" or condition.check_receipt(final.get("result") or {}, expected_total)[0] != "matched":
+                    return local_wait_result("unavailable", "最终画面与任务状态未能同时确认，本地等待已暂停。")
+                final["result"].pop("local_wait_lines", None)
+                return final
+            if last_progress is not None and detail.startswith("目标任务进度为"):
+                last_progress["detail"] = "最近一次观察：" + detail
+            if detail != last_detail:
+                await context.report_progress({"message": f"本机等待 · {detail}", "status": "running"})
+                last_detail = detail
+            if context.abort and context.abort.is_set():
+                break
+            await asyncio.sleep(interval)
+            interval = min(interval * 2, 30)
+        return local_wait_result("cancelled", "本地等待已停止。")
 
     @classmethod
     def register(cls) -> None:
@@ -762,6 +999,7 @@ class ComputerObserveTool(_ComputerFacade):
         "then copy one returned window ref into observe. An observe result contains actionable element_token "
         "values and, when available, a screenshot; partial or unknown AX coverage is not a reason to keep re-observing. "
         "Use an observed token or screenshot for one action, then observe again to verify the change. "
+        "For a request to see a newly generated result on a 0/N display, call observe once with wait_for.progress_at_least=1 and require_image=true to verify the visible result. Use N only if the user asks for all outputs. Omit timeout_seconds unless the user specified a deadline. Choose stable text on the progress line as anchors. If no stable task card is readable, pause and report. "
         "Host handles approval beside the tool call and resumes the same call after the user decides. Do not supply permission or approval fields."
     )
 
@@ -769,7 +1007,7 @@ class ComputerObserveTool(_ComputerFacade):
 class ComputerElementActionTool(_ComputerFacade):
     tool_id = "computer_element_action"
     schema = ComputerElementActionParameters
-    summary = "Act on one exact element from the current observation. set_value replaces the entire editable field contents; text='' clears it. Prefer it for native search/filter fields. Chromium/Electron AX writes may not reach the visible input: inspect a fresh screenshot, and if necessary use pixel focus, cmd+a, then computer_type_text once. Do not blindly append. Re-observe after every action."
+    summary = "Act on one exact element from the current observation. set_value replaces the entire editable field contents; text='' clears it. Prefer it for native search/filter fields. Chromium/Electron AX writes may not reach the visible input: observe, then use computer_type_text input_mode=replace with current screenshot coordinates for one host-controlled focus/select-all/type operation. Do not manually clear or split selection and typing. Re-observe the resulting value."
 
 
 class ComputerPointerActionTool(_ComputerFacade):
@@ -798,7 +1036,7 @@ class ComputerPressKeyTool(_ComputerFacade):
     tool_id = "computer_press_key"
     schema = ComputerPressKeyParameters
     fixed_operation = "press_key"
-    summary = "Press one key with optional modifiers, without inserting text. When replacing an existing query with incomplete AX, PREFER current screenshot coordinates with key=a modifiers=[cmd] to atomically focus and select all in one official Cua call, using exact image dimensions, without element_id. For a shortcut use key=a and modifiers=[cmd], then observe before any next action. Unverifiable requires a fresh observation; delivery is not proof of selection, submission or playback."
+    summary = "Press one key with optional modifiers, without inserting text. For replacing a field use computer_type_text input_mode=replace, which handles focus, selection and literal typing together; do not use separate select-all/delete keys to implement replacement. Use this tool for actual shortcuts or submission, then observe the effect. Unverifiable requires a fresh observation; delivery is not proof of selection, submission or playback."
 
 
 class ComputerScrollTool(_ComputerFacade):

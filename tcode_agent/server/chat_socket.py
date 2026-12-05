@@ -1804,6 +1804,7 @@ async def websocket_chat(websocket: WebSocket):
                         )
 
                 stream_activity = StreamActivityTracker()
+                agent._computer_stream_wait = stream_activity.wait_for_computer
                 question_handler = _build_websocket_question_handler(
                     session_id,
                     websocket,
@@ -2446,6 +2447,7 @@ async def websocket_chat(websocket: WebSocket):
                 await active_computer_finalizer.finish()
                 active_computer_finalizer = None
                 if session_id and session_id in ServerState.agents:
+                    ServerState.agents[session_id]._computer_stream_wait = None
                     ServerState.agents[session_id].set_permission_handler(None)
                     ServerState.agents[session_id]._review_read_permissions = False
                     ServerState.agents[session_id].set_question_handler(None)

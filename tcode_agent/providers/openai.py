@@ -30,6 +30,7 @@ class OpenAIProvider(LLMProvider):
         super().__init__(api_key or (os.environ.get("OPENAI_API_KEY", "") if use_env_key else ""))
         self._base_url = base_url or os.environ.get("OPENAI_BASE_URL")
         self._model = model
+        self._session_id = session_id
         raw_timeout = timeout_seconds
         if raw_timeout is None:
             raw_timeout = os.environ.get("TCODE_LLM_TIMEOUT", "120")
@@ -67,6 +68,19 @@ class OpenAIProvider(LLMProvider):
     @property
     def name(self) -> str:
         return "openai"
+
+    def _record_accepted_image_count(self, payload: dict[str, Any]) -> None:
+        """Count image parts on accepted session requests without logging their contents."""
+        if not self._session_id:
+            return
+        items = payload.get("messages") or payload.get("input") or []
+        count = sum(
+            1
+            for item in items if isinstance(item, dict) and isinstance(item.get("content"), list)
+            for part in item["content"]
+            if isinstance(part, dict) and part.get("type") in {"image_url", "input_image"}
+        )
+        print(f"[Provider] Accepted request: session={self._session_id}, image_parts={count}")
 
     def _provider_error(self, error: Exception, model: Optional[str] = None) -> Exception:
         status = getattr(error, "status_code", None)
@@ -296,6 +310,7 @@ class OpenAIProvider(LLMProvider):
         )
         try:
             response = await client.chat.completions.create(**effective)
+            self._record_accepted_image_count(effective)
             if has_images and effective is request_kwargs:
                 self._image_inputs_supported = True
             return response
@@ -311,12 +326,10 @@ class OpenAIProvider(LLMProvider):
                     "当前模型或接口拒绝了图片输入；请选择支持视觉输入的模型后重试。"
                 ) from exc
             self._image_inputs_supported = False
-            return await self._client.chat.completions.create(
-                **self._without_image_parts(
-                    request_kwargs,
-                    required_image_inputs=required_image_inputs,
-                )
-            )
+            fallback = self._without_image_parts(request_kwargs, required_image_inputs=required_image_inputs)
+            response = await self._client.chat.completions.create(**fallback)
+            self._record_accepted_image_count(fallback)
+            return response
 
     @staticmethod
     def _max_input_chars() -> int:
@@ -703,6 +716,7 @@ class OpenAIProvider(LLMProvider):
         )
         try:
             response = await self._client.responses.create(**effective)
+            self._record_accepted_image_count(effective)
             if has_images and effective is payload:
                 self._image_inputs_supported = True
             return response
@@ -718,12 +732,10 @@ class OpenAIProvider(LLMProvider):
                     "当前模型或接口拒绝了图片输入；请选择支持视觉输入的模型后重试。"
                 ) from exc
             self._image_inputs_supported = False
-            return await self._client.responses.create(
-                **responses_wire.without_image_inputs(
-                    payload,
-                    required_image_inputs=required_image_inputs,
-                )
-            )
+            fallback = responses_wire.without_image_inputs(payload, required_image_inputs=required_image_inputs)
+            response = await self._client.responses.create(**fallback)
+            self._record_accepted_image_count(fallback)
+            return response
 
     async def _responses_chat(
         self,

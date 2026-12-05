@@ -1,17 +1,21 @@
 // Loaded only by the isolated offline renderer test, never the production app.
 import { render } from 'solid-js/web';
-import type { ComputerState } from '../../../web/src/desktop';
+import type { ComputerState } from '../../../web/src/desktop-app/bridge';
 import type { CanvasData } from '../../../web/src/api/canvas';
 import '../../../web/src/studio.css';
 
 const host = window as any;
 let statusListener: (state: ComputerState) => void;
 let resolveStatus: (state: ComputerState) => void;
+let openPanel: (request: { request_id: number; reason: string }) => void;
+let outsidePanel: () => void;
 const previews: Array<(frame: unknown) => void> = [];
 host.tcodeDesktop = {
   computerStatus: () => new Promise(resolve => { resolveStatus = resolve; }),
   onComputerStatus: (listener: typeof statusListener) => { statusListener = listener; return () => {}; },
   computerPanelRequest: async () => ({request_id:null}),
+  onComputerPanelOpen: (listener: typeof openPanel) => { openPanel = listener; return () => {}; },
+  onComputerPanelOutside: (listener: typeof outsidePanel) => { outsidePanel = listener; return () => {}; },
   computerPreview: () => new Promise(resolve => previews.push(resolve)),
 };
 const requests: string[] = [];
@@ -37,7 +41,7 @@ host.fetch = async (url: string, options?: RequestInit) => {
   if (!url.startsWith('/api/intelligent-ui/v1/canvases/offline') || options?.method !== 'GET') throw new Error('Unexpected offline request');
   return new Response(JSON.stringify(url.includes('/research') ? {enabled:false,projects:[],record:null} : url.includes('/revisions') ? {items:[],next_before:'',current_revision_id:'revision-one'} : canvas));
 };
-const {default: ComputerUsePanel} = await import('../../../web/src/components/ComputerUsePanel');
+const {default: ComputerUsePanel} = await import('../../../web/src/desktop-app/ComputerUsePanel');
 const {default: CanvasBlock} = await import('../../../web/src/components/CanvasBlock');
 render(() => <><ComputerUsePanel/><main style={{'margin-top':'24px'}}><CanvasBlock allowSessionActions={false} block={{
   type:'canvas',canvas_id:'offline',session_id:'offline-session',revision_id:'revision-one',title:canvas.title,fallback:'离线画布',
@@ -45,6 +49,8 @@ render(() => <><ComputerUsePanel/><main style={{'margin-top':'24px'}}><CanvasBlo
 host.offline = {
   push: (state: ComputerState) => statusListener(state),
   resolveStatus: (state: ComputerState) => resolveStatus(state),
+  openPermissions: (request_id: number) => openPanel({request_id, reason:'permissions'}),
+  outsidePanel: () => outsidePanel(),
   preview: (index: number, frame: unknown) => previews[index]?.(frame),
   previewCount: () => previews.length,
   requests, canvas,

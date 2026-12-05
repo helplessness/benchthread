@@ -4,6 +4,9 @@ const { contextBridge, ipcRenderer } = require('electron');
 if (process.isMainFrame) {
   contextBridge.exposeInMainWorld('tcodeDesktop', Object.freeze({
     openProject: () => ipcRenderer.invoke('desktop:open-project'),
+    selectProjectFolders: draftId => ipcRenderer.invoke('desktop:select-project-folders', draftId),
+    createProject: payload => ipcRenderer.invoke('desktop:create-project', payload),
+    discardProjectFolders: draftId => ipcRenderer.invoke('desktop:discard-project-folders', draftId),
     addProjectFolder: workspaceId => ipcRenderer.invoke('desktop:add-project-folder', workspaceId),
     projectFolders: (workspaceId, change) => ipcRenderer.invoke('desktop:project-folders', workspaceId, change),
     exportProjectFile: (workspaceId, source) => ipcRenderer.invoke('desktop:export-project-file', workspaceId, source),
@@ -44,6 +47,11 @@ if (process.isMainFrame) {
     },
     computerPanelRequest: () => ipcRenderer.invoke('desktop:computer-panel-request'),
     computerPanelAck: requestId => ipcRenderer.invoke('desktop:computer-panel-ack', requestId),
+    onComputerPanelOutside: callback => {
+      const listener = () => callback();
+      ipcRenderer.on('desktop:computer-panel-outside', listener);
+      return () => ipcRenderer.removeListener('desktop:computer-panel-outside', listener);
+    },
     onComputerPanelOpen: callback => {
       const listener = (_event, payload) => callback(payload);
       ipcRenderer.on('desktop:computer-panel-open', listener);

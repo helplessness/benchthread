@@ -12,14 +12,20 @@ interface BrowserBridge {
 
 export type ComputerState = {
   available: boolean; enabled?: boolean; status: string; driver_generation?: number; control_epoch?: number;
+  remembered_apps?: string[];
   action_budget?: { used: number; limit: number };
   active_scope?: { purpose: string; display_name: string; target_label: string; file_root?: string; expires_at: number; remaining_actions: number } | null;
   permissions?: { status: string; accessibility: boolean | null; screen_recording: boolean | null; identity_verified: boolean; attribution: string; host_bundle_id: string; direct_capture_status?: string; host_accessibility?: boolean | null; host_screen_recording?: boolean | null; runtime_mismatch?: boolean };
   pending_approval?: { approval_id: string; revision?: number; task_id: string; operation: string; app?: { bundle_id?: string }; window?: Record<string, unknown>; delivery_mode: string; parameter_digest: string; action_summary?: Record<string, unknown>; expires_at?: number } | null;
 };
 export type ProjectFolderSet = {revision: number; default_id: string | null; roots: {id: string; path: string; name: string; access: 'ro'|'rw'; available: boolean}[]};
+export type ProjectFolderChoice = { id: string; path: string; name: string };
 type DesktopBridge = {
   openProject?: () => Promise<{ name: string } | null>;
+  selectProjectFolders?: (draftId?: string) => Promise<{ draftId: string; folders: ProjectFolderChoice[] } | null>;
+  createProject?: (payload: { draftId: string; name: string; defaultId: string; folders: { id: string; access: 'ro'|'rw' }[] })
+    => Promise<{ name: string; warning?: string } | null>;
+  discardProjectFolders?: (draftId: string) => Promise<void>;
   addProjectFolder?: (workspaceId: string) => Promise<string | null>;
   projectFolders?: (workspaceId: string, change?: {id: string; action: 'ro'|'rw'|'default'|'remove'; revision: number}) => Promise<ProjectFolderSet>;
   exportProjectFile?: (workspaceId: string, source: string) => Promise<void>;
@@ -44,12 +50,13 @@ type DesktopBridge = {
   computerOpenPermission?: (permission: 'accessibility' | 'screen_recording') => Promise<{ success: boolean }>;
   computerRefreshPermissions?: () => Promise<ComputerState>;
   computerSetEnabled?: (enabled: boolean) => Promise<ComputerState>;
-  computerControl?: (action: 'pause' | 'takeover' | 'emergency_stop') => Promise<ComputerState>;
-  computerGrant?: (grant: { approval_id: string; task_id: string; operation: string; parameter_digest: string; remember_control?: boolean; navigation?: boolean; single_message?: { recipient: string; text: string } }) => Promise<{ success: boolean; state: ComputerState }>;
+  computerControl?: (action: 'pause' | 'takeover' | 'emergency_stop' | 'forget_apps') => Promise<ComputerState>;
+  computerGrant?: (grant: { approval_id: string; task_id: string; operation: string; parameter_digest: string; remember_control?: boolean; remember_app?: boolean; allow_foreground?: boolean; duration?: 'ten_minutes' | 'task'; local_preview?: boolean; navigation?: boolean; single_message?: { recipient: string; text: string } }) => Promise<{ success: boolean; state: ComputerState }>;
   computerReject?: (approval: { approval_id: string; parameter_digest: string }) => Promise<ComputerState>;
   onComputerStatus?: (callback: (state: ComputerState) => void) => () => void;
   computerPanelRequest?: () => Promise<{ request_id: number | null; reason?: 'permissions' | 'approval' }>;
   computerPanelAck?: (requestId: number) => Promise<{ success: boolean }>;
+  onComputerPanelOutside?: (callback: () => void) => () => void;
   onComputerPanelOpen?: (callback: (request: { request_id: number; reason?: 'permissions' | 'approval' }) => void) => () => void;
 };
 declare global { interface Window { tcodeDesktop?: DesktopBridge } }

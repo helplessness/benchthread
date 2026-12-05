@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src blob:; img-src data:; style-src 'unsafe-inline'; script-src 'self'">
+<style>
+[hidden]{display:none!important}
+:root{color-scheme:light dark;--surface:rgba(245,247,250,.88);--ink:#20252e;--hover:rgba(30,65,110,.12);--line:rgba(70,85,105,.2)}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);font:13px -apple-system,BlinkMacSystemFont,sans-serif;background:transparent}
+main{position:relative;z-index:1;border:1px solid var(--line);border-radius:15px;overflow:hidden;background:var(--surface)}
+header{height:46px;display:flex;align-items:center;gap:5px;padding:0 8px 0 13px;user-select:none;touch-action:none;cursor:grab}header:active{cursor:grabbing}
+.dot{width:7px;height:7px;border-radius:50%;background:#278665;margin-right:3px}strong{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+button{-webkit-app-region:no-drag;width:30px;height:30px;border:0;border-radius:8px;background:transparent;color:inherit;cursor:pointer;display:grid;place-items:center}
+button:hover{background:var(--hover)}button:active{background:rgba(40,100,180,.23)}button:focus-visible{outline:2px solid #287ad5;outline-offset:-2px}
+svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+#stop{color:#b32932}figure{margin:0 8px 8px;height:182px;border-radius:9px;overflow:hidden;background:#151a22}video{width:100%;height:100%;object-fit:contain;display:block}figure{position:relative}#status{position:absolute;inset:0;display:grid;place-items:center;color:#f2f4f8;font-size:12px}#status[hidden],figure[hidden]{display:none}
+@media(prefers-color-scheme:dark){:root{--surface:rgba(32,36,43,.92);--ink:#f2f4f8;--hover:rgba(220,230,250,.15);--line:rgba(220,230,250,.22)}#stop{color:#ff8a92}}
+
+#stack{max-height:64px;overflow-y:auto;scrollbar-width:thin}
+#stack button{display:flex;gap:8px;align-items:center;margin:0 auto;width:calc(100% - 14px);height:32px;border:1px solid var(--line);border-top:0;border-radius:0 0 11px 11px;padding:0 9px 0 12px;background:var(--surface);text-align:left;font:500 12px -apple-system,BlinkMacSystemFont,sans-serif}
+#stack button:nth-child(n+2){width:calc(100% - 24px)}
+#stack button:hover{background:color-mix(in srgb,var(--surface) 84%,#729ce2)}
+#stack button:active{background:color-mix(in srgb,var(--surface) 68%,#729ce2)}
+#stack .name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.badge{flex:none;display:inline-grid;place-items:center;width:18px;height:18px;border-radius:5px;background:var(--hover);font-size:11px}.badge img{width:100%;height:100%;object-fit:contain}
+#stack .switch{font-size:15px;opacity:.6}
+</style></head><body><main><header><span class="dot" aria-hidden="true"></span><span id="front-icon" class="badge" hidden aria-hidden="true"></span><strong id="app">TCode</strong>
+<button id="stop" style="width:42px" title="停止电脑操作" aria-label="停止电脑操作">停止</button>
+<button id="collapse" title="收起预览" aria-label="收起预览" aria-expanded="true"><svg viewBox="0 0 24 24"><path d="m7 14 5-5 5 5"/></svg></button>
+<button id="close" title="关闭预览，任务继续" aria-label="关闭预览，任务继续"><svg viewBox="0 0 24 24"><path d="m7 7 10 10M17 7 7 17"/></svg></button>
+</header><figure id="frame" hidden><video id="video" role="img" autoplay muted playsinline aria-label="当前操作的应用实时画面"></video><span id="status" role="status">正在连接画面</span></figure></main><nav id="stack" aria-label="其他应用预览" hidden></nav><script src="computer-preview.js"></script></body></html>

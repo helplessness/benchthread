@@ -535,7 +535,7 @@ class AgentPromptBuilder:
     ) -> tuple[list[ChatMessage], bool, bool]:
         # A previous observation need not be re-attached on every later step.
         required = [(msg, {id(img) for img in msg.images or [] if img.get("source") == "computer_observation"})
-                    for msg in current_tool_results if msg.requires_computer_image]
+                    for msg in current_tool_results if msg.requires_computer_image][-1:]
         expanded = self._expand_tool_model_images(self._normalize_tool_call_message_chain(messages))
         delivered = {id(img) for msg in expanded for img in msg.images or []}
         missing = False

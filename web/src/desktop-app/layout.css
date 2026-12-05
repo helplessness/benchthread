@@ -13,6 +13,7 @@
 .computer-approval strong{font-size:15px;line-height:1.5}
 .computer-approval span,.computer-approval label,.computer-panel-scroll p{font-size:13px;line-height:1.65}
 .computer-approval label{display:block}
+.computer-approval-details{display:grid;gap:8px}
 .computer-approval input[type=checkbox]{margin-right:8px;accent-color:var(--tcode-primary)}
 .computer-controls{border-top:1px solid var(--tcode-border);padding-top:12px;gap:8px}
 .computer-controls button{min-height:40px;flex:1;white-space:normal;line-height:1.5}

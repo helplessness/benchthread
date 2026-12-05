@@ -42,17 +42,33 @@ async function main() {
       permissions:{status:'known',identity_verified:true,accessibility:true,screen_recording:true},
       pending_approval:{approval_id:'a',revision:1,task_id:'t',operation:'observe',delivery_mode:'background',parameter_digest:'d',
         action_summary:{approval_kind:'task',navigation_proposal:true,exact_action:'仅操作离线样本'}}};
+    const checking = {available:true, enabled:true, status:'paused', permissions:{status:'checking'}};
+    const checked = {...checking, permissions:ready.permissions};
+    const isOpen = () => evaluate('document.querySelector(".computer-use-trigger").getAttribute("aria-expanded") === "true"');
+    await evaluate(`window.offline.push(${JSON.stringify(checking)});document.querySelector(".computer-use-trigger").click();
+      window.dispatchEvent(new Event("blur"));window.offline.openPermissions(1);window.offline.push(${JSON.stringify(checked)})`);
+    assert.equal(await isOpen(), true, 'A manual panel survives focus changes and delayed permission results');
+    await evaluate('window.offline.outsidePanel()');
+    assert.equal(await isOpen(), false, 'An outside click dismisses the panel');
+    await evaluate(`window.offline.push(${JSON.stringify(checking)});window.offline.openPermissions(2)`);
+    assert.equal(await isOpen(), true);
+    await evaluate(`window.offline.push(${JSON.stringify(checked)})`);
+    assert.equal(await isOpen(), false, 'Automatic permission guidance closes once permissions are ready');
     await evaluate(`window.offline.push(${JSON.stringify(ready)});window.offline.resolveStatus({available:true,enabled:false,status:'paused'})`);
     await wait('document.querySelector(".computer-approval")');
     assert.match(await evaluate('document.querySelector(".computer-use-trigger").textContent'),/等待授权/);
+    await evaluate('window.dispatchEvent(new Event("blur"));document.querySelector("button[aria-controls=computer-approval-safety]").click()');
+    assert.equal(await isOpen(), true, 'Focus changes leave pending approvals available');
     await evaluate('document.querySelector(".computer-approval input").click()');
     assert.equal(await evaluate('document.querySelector(".computer-approval input").checked'),false);
     await evaluate(`window.offline.push(${JSON.stringify(ready)})`);
     assert.equal(await evaluate('document.querySelector(".computer-approval input").checked'),false,'Same revision preserves explicit choice');
     ready.pending_approval.revision = 2;
     await evaluate(`window.offline.push(${JSON.stringify(ready)})`);
+    await evaluate('document.querySelector("button[aria-controls=computer-approval-safety]").click()');
     assert.equal(await evaluate('document.querySelector(".computer-approval input").checked'),true,'New revision resets consent options');
     ready.control_epoch = 2;
+    ready.pending_approval = null; ready.status = 'running';
     await evaluate(`window.offline.push(${JSON.stringify(ready)});document.querySelector('.computer-app-preview').dispatchEvent(new MouseEvent('mouseenter'));window.offline.preview(0,{image:'data:image/png;base64,old',app:'OLD',observed_at:1})`);
     assert.equal(await evaluate('document.querySelector(".computer-app-frame")'),null,'Old preview must not return across control epochs');
     const image = 'data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="100" height="50" fill="#cbd5ee"/></svg>');

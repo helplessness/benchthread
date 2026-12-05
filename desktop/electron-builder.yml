@@ -19,9 +19,14 @@ files:
   - native.cjs
   - recovery.cjs
   - test-instance.cjs
+  - project-create.cjs
   - model-secrets.cjs
   - computer.cjs
   - browser.cjs
+  - computer-preview.cjs
+  - computer-preview-preload.cjs
+  - computer-preview.html
+  - computer-preview.js
   - tray-panel.cjs
   - tray-panel.html
   - tray-panel.js
@@ -33,6 +38,10 @@ files:
 extraResources:
   - from: ../build/release/backend
     to: backend
+  - from: vendor/preview-input.node
+    to: computer/preview-input.node
+  - from: vendor/wait-text
+    to: computer/wait-text
   - from: vendor/cua-driver
     to: computer/cua-driver
   - from: vendor/CUA_DRIVER_LICENSE

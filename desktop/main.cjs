@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, Menu, Tray, nativeImage, dialog, shell, session, ipcMain, Notification, globalShortcut, powerMonitor, clipboard, systemPreferences, safeStorage, screen } = require('electron');
+const { app, BrowserWindow, WebContentsView, Menu, Tray, nativeImage, dialog, shell, session, ipcMain, Notification, desktopCapturer, globalShortcut, powerMonitor, clipboard, systemPreferences, safeStorage, screen } = require('electron');
 const { spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
@@ -9,14 +9,18 @@ const { assertSender, downloadRoute, reloadDesktopPage, isResearchMapPopup } = r
 const { createRecoveryController } = require('./recovery.cjs');
 const { ComputerBroker, McpDriverAdapter, approvalPresentation, resolvedApprovalPanelRequest } = require('./computer.cjs');
 const { createTrayPanel } = require('./tray-panel.cjs');
+const { createComputerPreview } = require('./computer-preview.cjs');
 const { DesktopBrowser } = require('./browser.cjs');
 const { createTestInstance, readTestLogin } = require('./test-instance.cjs');
+const { installProjectCreationHandlers } = require('./project-create.cjs');
 const { modelSecrets, requestModelSettings } = require('./model-secrets.cjs');
 
 app.setName('TCode Desktop');
 // Keep desktop Chromium state separate from Electron and the Web runtime.
 app.setPath('userData', path.join(app.getPath('appData'), 'TCode Desktop'));
 const projectRoot = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..');
+const computerNativePath = app.isPackaged ? path.join(process.resourcesPath, 'computer/preview-input.node')
+  : path.join(__dirname, 'vendor/preview-input.node');
 const smoke = process.argv.includes('--smoke-test');
 const testInstance = process.argv.includes('--test-instance') ? createTestInstance(app.getPath('temp'), process.env,
   process.env.TCODE_DESKTOP_TEST_LOGIN_CONFIG ? readTestLogin(process.env.TCODE_DESKTOP_TEST_LOGIN_CONFIG) : undefined) : undefined;
@@ -41,6 +45,7 @@ const backendExecutable = app.isPackaged
 let window;
 let tray;
 let trayPanel;
+let computerPreviewPanel;
 let backend;
 let origin;
 let quitting = false;
@@ -77,13 +82,14 @@ function computerPreview() {
   if (!preview) return null;
   const image = nativeImage.createFromBuffer(preview.bytes);
   if (image.isEmpty()) return null;
-  return { image: image.resize({ width: 640 }).toDataURL(), app: preview.app, observed_at: preview.observed_at };
+  return { image: image.resize({ width: 640 }).toDataURL(), app: preview.app, observed_at: preview.observed_at, task_id: preview.task_id };
 }
 
 function emitComputerState() {
   const state = computer?.publicState() || { available: false, status: 'unavailable' };
   if (window && !window.isDestroyed()) window.webContents.send('desktop:computer-status', state);
   trayPanel?.update();
+  computerPreviewPanel?.update();
   const presentation = approvalPresentation(state, presentedComputerApproval);
   if (presentation.should_present) {
     presentedComputerApproval = presentation.key;
@@ -169,15 +175,20 @@ async function resolveWorkspaceFile(payload) {
 let projectLoginEpoch = 0;
 async function projectRequests(confirmation = false) {
   const epoch = projectLoginEpoch;
-  const check = () => { if (epoch !== projectLoginEpoch) throw new Error('账号或租户已切换，操作已取消'); };
-  const cookies = await window.webContents.session.cookies.get({ url: origin });
-  const headers = { Cookie: cookies.map(c => c.name + '=' + c.value).join('; '), 'X-TCode-Desktop-Native': backend.token, 'Content-Type': 'application/json' };
+  const requestOrigin = origin;
+  const token = backend.token;
+  const check = () => {
+    if (epoch !== projectLoginEpoch) throw new Error('账号或租户已切换，操作已取消');
+    if (origin !== requestOrigin || backend?.token !== token) throw new Error('本地服务已重启，请重新打开创建窗口');
+  };
+  const cookies = await window.webContents.session.cookies.get({ url: requestOrigin });
+  const headers = { Cookie: cookies.map(c => c.name + '=' + c.value).join('; '), 'X-TCode-Desktop-Native': token, 'Content-Type': 'application/json' };
   const request = async (route, method = 'GET', body) => {
     check();
-    const response = await fetch(origin + route, { method, headers, body: JSON.stringify(body) });
-    const data = await response.json();
+    const response = await fetch(requestOrigin + route, { method, headers, body: JSON.stringify(body) });
+    const data = await response.json().catch(() => ({}));
     check();
-    if (!response.ok) throw new Error(data.detail || '项目操作失败');
+    if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '项目操作失败');
     return data;
   };
   if (confirmation) {
@@ -190,6 +201,8 @@ async function projectRequests(confirmation = false) {
 const folderRoute = id => '/api/desktop/project-roots?' + new URLSearchParams({workspace_id:id});
 
 function installNativeHandlers() {
+  installProjectCreationHandlers({ ipcMain, dialog, window, projectRequests,
+    authorize: event => assertSender(event, window, origin) });
   ipcMain.handle('desktop:project-folders', async (event, workspaceId, change) => {
     assertSender(event, window, origin);
     const request = await projectRequests(Boolean(change));
@@ -396,6 +409,7 @@ function installNativeHandlers() {
   });
   ipcMain.handle('desktop:computer-control', (event, action) => {
     assertSender(event, window, origin);
+    if (action === 'forget_apps' && computer) { const state = computer.forgetAppPolicies(); emitComputerState(); return state; }
     if (!computer || !['pause', 'takeover', 'emergency_stop'].includes(action)) throw new Error('无效的电脑控制操作');
     const state = computer.revoke(action === 'takeover' ? 'user_takeover' : action);
     emitComputerState();
@@ -600,6 +614,7 @@ if (!app.requestSingleInstanceLock()) {
       await browser?.stop();
       recovery?.cancel();
       globalShortcut.unregisterAll();
+      computerPreviewPanel?.destroy();
       trayPanel?.destroy();
       tray?.destroy();
       recordLifecycle('cleanup_complete', { reason: quitReason || 'app_event', code: process.exitCode || 0 });
@@ -633,6 +648,7 @@ if (!app.requestSingleInstanceLock()) {
     desktopSession.webRequest.onCompleted(details => {
       if (origin && details.method === 'POST' && details.statusCode === 200 && isLocalNavigation(details.url, origin)
           && ['/api/auth/login', '/api/auth/logout'].includes(new URL(details.url).pathname)) {
+        if (computer?.appPolicies.size) computer.forgetAppPolicies();
         computer?.revoke('account_changed');
         void browser?.reset().catch(error => console.error('切换账号后清理浏览器失败', error.message));
       }
@@ -644,9 +660,11 @@ if (!app.requestSingleInstanceLock()) {
     const computerDriverPath = app.isPackaged ? packagedDriver : developmentDriver;
     computer = new ComputerBroker({
       runtimeRoot,
+      waitTextExecutable: path.join(path.dirname(computerNativePath), 'wait-text'),
       enabled: false,
       driver: fs.existsSync(computerDriverPath) ? new McpDriverAdapter({
         executable: computerDriverPath,
+        ...(process.platform === 'darwin' ? { filePanel: (...args) => JSON.parse(require(computerNativePath).filePanel(...args)) } : {}),
         hostBundleId: app.isPackaged ? 'com.tcode.desktop' : 'com.github.Electron',
         // The SDK passes dylib paths to native dlopen, which cannot read inside ASAR.
         ...(app.isPackaged ? { sdkLoader: () => import(pathToFileURL(path.join(process.resourcesPath,
@@ -674,6 +692,13 @@ if (!app.requestSingleInstanceLock()) {
       webPreferences: { session: desktopSession, preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, backgroundThrottling: false },
     });
     if (testInstance) window.on('page-title-updated', event => event.preventDefault());
+    window.on('blur', () => {
+      if (process.platform === 'darwin') {
+        try { if (!require(computerNativePath).mouseButtonDown()) return; }
+        catch { return; } // The trigger, Escape and in-window outside clicks still work.
+      }
+      window.webContents.send('desktop:computer-panel-outside');
+    });
     installNativeHandlers();
     desktopSession.on('will-download', (_event, item, contents) => {
       // Chromium owns the file picker and streaming write. Do not accept a
@@ -751,6 +776,9 @@ if (!app.requestSingleInstanceLock()) {
     trayPanel = createTrayPanel({ BrowserWindow, ipcMain, screen, tray, nativeImage,
       getState: () => computer?.publicState(), getPreview: computerPreview,
       showWindow, quit: () => requestQuit('tray_quit') });
+    computerPreviewPanel = createComputerPreview({ host: window, WebContentsView, ipcMain, desktopCapturer,
+      getState: () => computer?.publicState(), getTargets: () => computer?.previewTargets() || [],
+      stop: () => { computer?.revoke('emergency_stop'); emitComputerState(); } });
     Menu.setApplicationMenu(Menu.buildFromTemplate([
       { label: 'TCode Desktop', submenu: [
         { label: '关于 TCode Desktop', click: () => dialog.showMessageBox(window, { message: 'TCode Desktop · 本地开发版', detail: '关闭窗口后任务继续运行。系统唤醒或本地服务异常退出后会自动恢复；远程任务沿用原任务编号继续跟踪。' }) },
@@ -767,6 +795,7 @@ if (!app.requestSingleInstanceLock()) {
       { label: '显示', submenu: [
         { label: '显示主窗口', accelerator: 'Command+1', click: showWindow },
         { label: '菜单栏电脑控制状态', accelerator: 'Command+Option+U', click: () => trayPanel?.toggle() },
+        { label: '电脑操作预览', click: () => { showWindow(); computerPreviewPanel?.reopen(); } },
         { label: '电脑控制面板', accelerator: 'Control+Option+C', click: () => requestComputerPanelOpen() },
         { label: '重新加载', accelerator: 'Command+R', click: () => {
           if (!origin) { void start(); return; }
