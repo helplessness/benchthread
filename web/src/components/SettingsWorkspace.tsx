@@ -146,6 +146,7 @@ export default function SettingsWorkspace(props: {
   const [fileTransfer, setFileTransfer] = createSignal<MCPFileTransfer | null>(null);
   const [personalFiles, setPersonalFiles] = createSignal(false);
   const [personalToken, setPersonalToken] = createSignal('');
+  const [quickPersonal, setQuickPersonal] = createSignal(false);
   const [enabled, setEnabled] = createSignal(true);
   const [connectTimeout, setConnectTimeout] = createSignal(10000);
   const [timeout, setTimeout] = createSignal(30000);
@@ -329,7 +330,7 @@ export default function SettingsWorkspace(props: {
     catch (error) { setStatus(error instanceof Error ? error.message : '保存失败'); }
     finally { setBusy(false); }
   };
-  const resetEditor = () => { setPersonalToken(''); setPersonalFiles(false); setEditing(null); setName(''); setUrl(''); setTransport('streamable-http'); setInvocationMode('direct'); setEnabled(true); setConnectTimeout(10000); setTimeout(30000); setHeaders([]); setDynamicHeaders({}); setFileTransfer(null); setExistingHeaders([]); };
+  const resetEditor = () => { setQuickPersonal(false); setPersonalToken(''); setPersonalFiles(false); setEditing(null); setName(''); setUrl(''); setTransport('streamable-http'); setInvocationMode('direct'); setEnabled(true); setConnectTimeout(10000); setTimeout(30000); setHeaders([]); setDynamicHeaders({}); setFileTransfer(null); setExistingHeaders([]); };
   const editServer = (server?: MCPConfigServer) => {
     if (!server) { resetEditor(); setEditing(''); return; }
     setPersonalFiles(Boolean(server.personal_artifact)); setPersonalToken('');
@@ -347,6 +348,26 @@ export default function SettingsWorkspace(props: {
       const adapterRequired = fileTransfer()?.receiver === 'server_paths';
       resetEditor(); await loadMcp(); savedStatus(adapterRequired ? '配置已保存，但文件传输尚未接通：需要服务器适配器' : 'MCP 已保存，连接配置已重新加载（未提交计算）');
     } catch (error) { setStatus(error instanceof Error ? error.message : '保存失败'); }
+    finally { setBusy(false); }
+  };
+  const savePersonal = async () => {
+    if (busy()) return;
+    setBusy(true); setStatus('正在验证服务和令牌…');
+    try {
+      const address = url().trim();
+      const endpoint = new URL(address);
+      const base = ('personal-' + endpoint.host.replace(/[^a-z0-9.-]/gi, '-')).slice(0, 52);
+      const used = new Set(servers().map(server => server.name));
+      let serviceName = base;
+      for (let n = 2; used.has(serviceName); n++) serviceName = `${base}-${n}`;
+      await saveMCPConfig(serviceName, {
+        url: address, transport: 'streamable-http', invocation_mode: 'direct',
+        submit_via: 'job-protocol-mcp', enabled: true, connect_timeout: 10000, timeout: 30000,
+        headers: { Authorization: 'Bearer ' + personalToken().trim() },
+        personal_artifact: true, create_only: true,
+      }, props.workspaceId);
+      resetEditor(); await loadMcp(); savedStatus('个人 MCP 和文件服务已保存');
+    } catch (error) { setStatus(error instanceof Error ? error.message : '连接失败'); }
     finally { setBusy(false); }
   };
   const removeServer = async (serverName: string) => {
@@ -514,7 +535,16 @@ export default function SettingsWorkspace(props: {
         <button class="settings-save" disabled={busy() || !props.workspaceId || !sessionStore.currentSessionId()} onClick={()=>void saveKnowledge()}>保存更改</button>
       </div></Show>
       <Show when={section()==='mcp'}><div class="settings-page settings-page-wide service-page">
-        <div class="settings-title-row"><div><h2>MCP 服务</h2></div><Show when={canEdit()}><button class="settings-save service-add" onClick={()=>editServer()}>添加常规 MCP</button></Show></div>
+        <div class="settings-title-row"><div><h2>MCP 服务</h2></div><Show when={canEdit()}><div class="mcp-add-actions"><button class="settings-save service-add" onClick={()=>editServer()}>添加常规 MCP</button><Show when={desktop}><button class="settings-save service-add" onClick={()=>{ resetEditor(); setStatus(''); setQuickPersonal(true); }}>添加个人 MCP</button></Show></div></Show></div>
+        <Show when={quickPersonal()}><FeedbackDialog title="添加个人 MCP" onClose={() => { if (!busy()) resetEditor(); }}>
+          <form class="settings-form mcp-editor" onSubmit={event=>{event.preventDefault(); void savePersonal();}}>
+            <label>MCP 地址<input type="url" required value={url()} disabled={busy()} onInput={e=>setUrl(e.currentTarget.value)} placeholder="https://服务地址/mcp"/></label>
+            <label>个人访问令牌<input type="password" required autocomplete="new-password" value={personalToken()} disabled={busy()} onInput={e=>setPersonalToken(e.currentTarget.value)}/></label>
+            <p class="settings-muted">自动连接同一地址下的个人文件服务，无需另填文件服务地址。</p>
+            <div class="mcp-editor-actions"><button type="button" disabled={busy()} onClick={resetEditor}>取消</button><button class="btn" type="submit" disabled={busy() || !url().trim() || !personalToken().trim()}>保存并连接</button></div>
+            <Show when={status()}><p role="status">{status()}</p></Show>
+          </form>
+        </FeedbackDialog></Show>
         <h3 class="service-list-title">常规服务 <Show when={mcpListState()==='ready'}><span>{servers().length}</span></Show></h3>
         <section class="service-list" aria-label="常规 MCP 服务列表">
           <Show when={mcpListState()==='ready'} fallback={<p class="service-empty">{mcpListState()==='failed' ? '无法读取服务列表。' : '正在读取服务…'}</p>}>

@@ -98,6 +98,25 @@ def test_save_and_discover_check_original_owner_before_using_headers(tmp_path, m
     assert 'headers' not in json.loads(path.read_text())['mine']
 
 
+def test_quick_add_does_not_overwrite_existing_mcp(tmp_path, monkeypatch):
+    path = tmp_path/'desktop.json'
+    existing = {'url': 'https://original.invalid/mcp', 'headers': {'Authorization': 'Bearer original'}}
+    path.write_text(json.dumps({'personal-service': existing}))
+    monkeypatch.setenv('TCODE_DESKTOP_MANAGED', '1')
+    monkeypatch.setenv('TCODE_DESKTOP_MCP_CONFIG', str(path))
+    monkeypatch.setattr(api, '_require_admin', lambda _: None)
+    probe = AsyncMock()
+    monkeypatch.setattr(api, '_personal_artifact_id', probe)
+    req = SimpleNamespace(json=AsyncMock(return_value={
+        'url': 'https://new.invalid/mcp', 'personal_artifact': True, 'create_only': True,
+    }))
+    with pytest.raises(HTTPException) as denied:
+        asyncio.run(api._put_mcp_config('personal-service', req))
+    assert denied.value.status_code == 409
+    probe.assert_not_awaited()
+    assert json.loads(path.read_text()) == {'personal-service': existing}
+
+
 @pytest.mark.parametrize('tenant,user',[('lab','bob'),('other','alice'),('','')])
 def test_static_personal_target_denies_before_connect(tenant,user):
     protocol = SimpleNamespace(scope=JobProtocol.scope, static_targets=lambda:{'mine':{

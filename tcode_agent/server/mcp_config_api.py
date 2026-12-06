@@ -290,6 +290,8 @@ async def _put_mcp_config(name: str, request: Request):
     if invocation_mode == "async" and submit_via.lower() != "job-protocol-mcp":
         raise HTTPException(400, "当前异步任务网关仅支持 job-protocol-mcp")
     config = _read()
+    if payload.get("create_only") is True and name in config:
+        raise HTTPException(409, "服务名称已存在，请刷新后重试")
     old = config.get(name) if isinstance(config.get(name), dict) else {}
     _check_binding(old, request)
     same_url = url == str(old.get("url") or "")
