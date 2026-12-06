@@ -563,17 +563,23 @@ def run_artifact(*, data_dir, service_id=None, token=None, host='127.0.0.1', por
     ArtifactServer(uvicorn.Config(app, host=host, port=port, workers=1)).run()
 
 
-def run_personal_mcp(mcp, *, data_dir, files=False, service_id=None, host='127.0.0.1', port=10240,
+def run_personal_mcp(mcp, *, data_dir=None, service=None, files=False, service_id=None, host='127.0.0.1', port=10240,
                      max_file_bytes=DEFAULT_FILE_LIMIT, max_store_bytes=DEFAULT_STORE_LIMIT):
     """Serve stateless MCP with per-request personal auth and optional same-origin files."""
     from fastapi import FastAPI
     from starlette.datastructures import Headers
     from starlette.responses import JSONResponse
     import uvicorn
-    from .personal_tokens import PersonalTokens, request_identity
+    from .personal_tokens import PersonalTokens, request_identity, service_data_dir
 
     if not 1 <= port <= 65535:
         raise ValueError('invalid port')
+    if (data_dir is None) == (service is None):
+        raise ValueError('choose exactly one of service or data_dir')
+    if service is not None:
+        data_dir = service_data_dir(service, create=True)
+        if service_id is None:
+            service_id = service
     tokens = PersonalTokens(data_dir)
     mcp_http = mcp.http_app(path='/mcp', stateless_http=True)
     app = FastAPI(lifespan=mcp_http.lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -653,7 +659,9 @@ def main():
     operations = users.add_subparsers(dest='action', required=True)
     for operation in ('issue', 'rotate', 'revoke', 'list'):
         sub = operations.add_parser(operation)
-        sub.add_argument('--data-dir', type=Path, required=True)
+        location = sub.add_mutually_exclusive_group(required=True)
+        location.add_argument('--data-dir', type=Path)
+        location.add_argument('--service', help='name used to start this personal service')
         if operation != 'list':
             sub.add_argument('name')
     serve = commands.add_parser('serve')
@@ -673,8 +681,9 @@ def main():
     command = options.pop('command')
     try:
         if command == 'users':
-            from .personal_tokens import PersonalTokens
-            result = PersonalTokens(options.pop('data_dir')).manage(**options)
+            from .personal_tokens import PersonalTokens, service_data_dir
+            data_dir, service = options.pop('data_dir'), options.pop('service')
+            result = PersonalTokens(service_data_dir(service) if service is not None else data_dir).manage(**options)
             if isinstance(result, list):
                 for name, active in result:
                     print(name, 'active' if active else 'revoked', sep='\t')

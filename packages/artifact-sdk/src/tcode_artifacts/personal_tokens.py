@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -20,6 +21,30 @@ def current_owner():
     if identity is None:
         raise PermissionError('personal authentication required')
     return identity[0]
+
+
+def service_data_dir(name: str, *, create: bool = False) -> Path:
+    """Resolve a named personal service for the current OS user, independent of cwd."""
+    # Lowercase names are unambiguous on both case-sensitive and case-insensitive filesystems.
+    if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', name):
+        raise ValueError('service name must be 1–64 lowercase letters, digits, hyphens or underscores')
+    base = Path.home() / '.tcode-artifact'
+    parent = base / 'services'
+    root = parent / name
+    for directory in (base, parent, root):
+        if directory.is_symlink():
+            raise ValueError('named service directory must not be a symlink')
+        if create:
+            directory.mkdir(mode=0o700, exist_ok=True)
+        if not directory.is_dir():
+            raise ValueError(f"personal service '{name}' is not initialized; start it first")
+        if os.name == 'posix':
+            info = directory.stat()
+            if info.st_mode & 0o077 or info.st_uid != os.geteuid():
+                raise ValueError('named service directory must be private and owned by this OS user')
+    if not create and not (root / '.auth' / 'users.sqlite3').is_file():
+        raise ValueError(f"personal service '{name}' is not initialized; start it first")
+    return root
 
 
 class PersonalTokens:

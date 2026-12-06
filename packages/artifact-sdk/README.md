@@ -13,15 +13,21 @@
 ### 启动个人服务
 
 1. 在 TCode 仓库根目录，使用自己的 Python 虚拟环境安装：`python -m pip install './packages/artifact-sdk[server,example]'`。
-2. 进入服务账号专用、位于 Git 仓库之外的部署目录。将下面的同步工具保存为 `server.py`；签发令牌和启动时都在**这个目录**执行。
-3. 首次为 Alice 签发令牌，然后启动服务：
+2. 将下面的同步工具保存为 `server.py`，在服务账号下启动：
 
 ```sh
-tcode-artifact users issue alice --data-dir ./personal-service-data
 python server.py
 ```
 
-令牌只显示一次，私下交给 Alice。要增加 Bob，在同一目录另开终端执行 `tcode-artifact users issue bob --data-dir ./personal-service-data`，不用重启。重启只执行 `python server.py`；保留原私有数据目录和服务 ID，不要重新签发。此例默认只监听本机，两个入口分别是 `http://127.0.0.1:10240/mcp` 和 `http://127.0.0.1:10240/artifact`。
+3. 保持服务运行，用**同一个操作系统账号和 Python 环境**另开终端，给 Alice 签发令牌（不必回到启动目录）：
+
+   ```sh
+   tcode-artifact users issue alice --service lab
+   ```
+
+令牌只显示一次，私下交给 Alice。给 Bob 发令牌时把 `alice` 换成 `bob`，不用重启。管理命令 `users list/rotate/revoke` 也用同一个 `--service lab`。服务会自动在该系统账号下创建私有目录 `~/.tcode-artifact/services/lab`；这里存的是凭据和个人文件，不是共享目录。若名字对应的服务尚未初始化，命令会报错，不会为它签发令牌。重启保留原服务名和数据，不用重新签发。
+
+此例默认只监听本机，入口是 `http://127.0.0.1:10240/mcp` 和 `http://127.0.0.1:10240/artifact`。
 
 ### 同步工具
 
@@ -59,13 +65,12 @@ if __name__ == "__main__":
         mcp,
         files=True,
         port=10240,
-        data_dir="./personal-service-data",
-        service_id="lab",
+        service="lab",
     )
 ```
 
 
-不想复制代码？仓库自带的[完整示例](examples/mcp_server.py)支持同一模式：从仓库根目录运行 `python packages/artifact-sdk/examples/mcp_server.py --auth personal-tokens --with-artifact --service-id lab --data-dir /绝对路径/personal-service-data`。数据目录填刚才签发令牌的目录，二选一启动，不要同时占用同一个端口。
+已有显式目录的部署可继续用 `run_personal_mcp(..., data_dir=现有路径, service_id=已有ID)`，管理命令也继续用 `--data-dir`。不要同时使用 `service` 和 `data_dir`；切换为新名字不会搬迁已有文件和令牌。[仓库原示例](examples/mcp_server.py)和[其他启动组合](#一份服务供多人使用每人一个-token)仍支持显式目录。
 
 ### 桌面 HTTPS 接入
 

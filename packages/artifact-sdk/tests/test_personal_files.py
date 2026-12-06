@@ -1,7 +1,49 @@
+import os
+import sys
+
+import pytest
 from fastapi.testclient import TestClient
 
-from tcode_artifacts.personal_tokens import PersonalTokens
-from tcode_artifacts.server import _personal_artifact_app
+from tcode_artifacts.personal_tokens import PersonalTokens, service_data_dir
+from tcode_artifacts.server import _personal_artifact_app, main
+
+
+def test_manage_named_service_does_not_depend_on_cwd_or_create_unknown_service(tmp_path, monkeypatch, capsys):
+    home = tmp_path / 'home'
+    home.mkdir()
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setenv('USERPROFILE', str(home))
+    first = PersonalTokens(service_data_dir('gnina', create=True))
+    second = PersonalTokens(service_data_dir('other', create=True))
+    monkeypatch.chdir(elsewhere)
+
+    def users(*args):
+        monkeypatch.setattr(sys, 'argv', ['tcode-artifact', 'users', *args])
+        main()
+        return capsys.readouterr().out.strip()
+
+    with pytest.raises(SystemExit) as error:
+        users('issue', 'alice', '--service', 'typo')
+    assert error.value.code == 2
+    assert not (first.db.parents[2] / 'typo').exists()
+    with pytest.raises(ValueError, match='service name'):
+        service_data_dir('../gnina', create=True)
+    if os.name == 'posix':
+        link = first.db.parents[2] / 'alias'
+        link.symlink_to(first.db.parents[1], target_is_directory=True)
+        with pytest.raises(ValueError, match='symlink'):
+            service_data_dir('alias')
+    token = users('issue', 'alice', '--service', 'gnina')
+    assert first.owner(token) and not second.owner(token)
+    assert users('list', '--service', 'gnina') == 'alice\tactive'
+    replacement = users('rotate', 'alice', '--service', 'gnina')
+    assert first.owner(replacement) and not first.owner(token)
+    users('revoke', 'alice', '--service', 'gnina')
+    assert not first.owner(replacement)
+    legacy = tmp_path / 'legacy'
+    assert PersonalTokens(legacy).owner(users('issue', 'bob', '--data-dir', str(legacy)))
 
 
 def test_abandoned_worker_grant_expires_without_a_restart(tmp_path, monkeypatch):
