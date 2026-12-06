@@ -53,7 +53,7 @@ def test_built_in_issue_carries_tracker_details_before_runtime_projection(monkey
 
 @pytest.mark.parametrize("managed,legacy,override,expected", [
     (True, False, "http://127.0.0.1:10121", "builtin"),
-    (None, True, "http://127.0.0.1:10121/mcp/", "legacy"),
+    (None, True, "http://127.0.0.1:10121/mcp/", "external"),
     (True, True, "http://127.0.0.1:10122", "external"),
     (None, True, "https://gateway.example", "external"),
     (False, True, "http://127.0.0.1:10122", "external"),
@@ -73,12 +73,11 @@ def test_desktop_owned_gateway_priority(tmp_path, monkeypatch, managed, legacy, 
     monkeypatch.setenv("TCODE_DESKTOP_MCP_CONFIG", str(path))
     monkeypatch.setenv("TCODE_DESKTOP_PAUSE_REMOTE_SERVICES", "0")
     monkeypatch.setenv("TCODE_PLUGIN_JOB_PROTOCOL_URL", override)
-    monkeypatch.setattr(launcher, "start_managed_job_protocol", lambda *_: (None, "legacy"))
     monkeypatch.setattr(broker, "managed_job_protocol", lambda *a, **kw: nullcontext("builtin"))
     with ExitStack() as stack:
-        assert launcher.start_optional_job_protocol(tmp_path, tmp_path, stack) == (None, "" if expected == "external" else expected)
+        assert launcher.start_optional_job_protocol(tmp_path, tmp_path, stack) == ("" if expected == "external" else expected)
     if expected == "external":
-        assert os.environ["TCODE_PLUGIN_JOB_PROTOCOL_URL"] == (url.removesuffix("/mcp") if managed is False else override)
+        assert os.environ["TCODE_PLUGIN_JOB_PROTOCOL_URL"] == (url.removesuffix("/mcp") if managed is not True else override)
 
 
 @asynccontextmanager
@@ -156,6 +155,39 @@ async def echo_server(*, before_echo_return=None, routes=(), configure=None):
             http.should_exit = True
             with suppress(asyncio.CancelledError):
                 await task
+
+
+def test_desktop_gateway_forwards_skill_without_calling_tools(tmp_path, monkeypatch):
+    from fastmcp import Client
+    from fastmcp.client.transports import StreamableHttpTransport
+    from tcode_agent.server.desktop_launcher import start_optional_job_protocol
+
+    uri = "skill://fixture-skill/SKILL.md"
+    markdown = "---\nname: fixture-skill\ndescription: Read-only fixture\n---\n# Skill marker"
+
+    def configure(server, _):
+        server.resource(uri)(lambda: markdown)
+        server.resource("fixture://private")(lambda: "not a skill")
+
+    async def run():
+        async with echo_server(configure=configure) as (url, calls, _):
+            cfg = tmp_path / "desktop-mcp.json"
+            cfg.write_text(json.dumps({"$desktop": {"managed_job_protocol": True},
+                "gnina-mcp": {"url": url, "invocation_mode": "async"}}))
+            monkeypatch.setenv("TCODE_DESKTOP_MCP_CONFIG", str(cfg))
+            monkeypatch.setenv("TCODE_DESKTOP_PAUSE_REMOTE_SERVICES", "0")
+            monkeypatch.delenv("TCODE_PLUGIN_JOB_PROTOCOL_URL", raising=False)
+            with ExitStack() as stack:
+                endpoint = start_optional_job_protocol(tmp_path, tmp_path, stack)
+                assert endpoint
+                async with Client(StreamableHttpTransport(endpoint, headers={
+                    "Authorization": "Bearer " + os.environ[LOCAL_TOKEN]})) as client:
+                    assert [str(r.uri) for r in await client.list_resources()] == [uri]
+                    result = await client.read_resource(uri)
+                    assert result[0].text == markdown
+                assert not calls
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("prepare", [True, False], ids=["prepare-before-result", "submit-only"])
@@ -584,8 +616,8 @@ def test_real_echo_and_remote_job_restart(tmp_path, monkeypatch, launcher_kind):
                     env.setenv("TCODE_PLUGIN_JOB_PROTOCOL_URL", previous["url"].removesuffix("/mcp"))
                 else:
                     env.delenv("TCODE_PLUGIN_JOB_PROTOCOL_URL", raising=False)
-                worker, url = start_optional_job_protocol(tmp_path, tmp_path, stack)
-                assert worker is None and url
+                url = start_optional_job_protocol(tmp_path, tmp_path, stack)
+                assert url
                 yield url
 
     async def call(client, tool, data):

@@ -46,6 +46,8 @@ class MCPClient:
     extra_headers: Dict[str, str] = field(default_factory=dict)
     tools: List[Dict[str, Any]] = field(default_factory=list)
     resources: List[Dict[str, Any]] = field(default_factory=list)
+    skills: List[Dict[str, Any]] = field(default_factory=list)
+    skill_disposers: List[Any] = field(default_factory=list)
     protocol_version: str = MCP_PROTOCOL_VERSION
     server_capabilities: Dict[str, Any] = field(default_factory=dict)
     status: MCPStatus = field(default_factory=lambda: MCPStatus(status="connected"))
@@ -769,6 +771,14 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                     init_headers,
                     request_timeout=connect_timeout,
                 )
+            skills = await cls._discover_skills(
+                session,
+                url,
+                init_headers,
+                server_capabilities,
+                resources,
+                request_timeout=connect_timeout,
+            )
 
             client = MCPClient(
                 name=name,
@@ -778,6 +788,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                 extra_headers=normalized_headers,
                 tools=tools,
                 resources=resources,
+                skills=skills,
                 protocol_version=protocol_version,
                 server_capabilities=server_capabilities,
                 status=MCPStatus(status="connected"),
@@ -785,8 +796,11 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
 
             cls._clients[name] = client
             cls._status[name] = MCPStatus(status="connected")
+            cls._register_mcp_skills(name, client)
 
             cls._console_log(f"  Available tools: {len(tools)}")
+            if skills:
+                cls._console_log(f"  Available skills: {len(skills)}")
             for tool in tools[:5]:
                 cls._console_log(f"    - {tool.get('name', 'unknown')}")
 
@@ -1146,6 +1160,101 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             return resources
 
     @classmethod
+    async def _discover_skills(
+        cls,
+        session: aiohttp.ClientSession,
+        url: str,
+        headers: dict,
+        server_capabilities: dict[str, Any],
+        resources: list[dict[str, Any]],
+        *,
+        request_timeout: Optional[aiohttp.ClientTimeout] = None,
+    ) -> list[dict[str, Any]]:
+        """Discover skills advertised via SEP-2640 or skill:// resources."""
+        extensions = server_capabilities.get("extensions") or {}
+        if isinstance(extensions, dict) and "io.modelcontextprotocol/skills" in extensions:
+            try:
+                response = await session.post(
+                    url,
+                    json={"jsonrpc": "2.0", "method": "skills/list", "params": {}, "id": 150},
+                    headers=headers,
+                    timeout=request_timeout,
+                )
+                if response.status == 200:
+                    try:
+                        payload = await cls._read_jsonrpc_response(response, request_id=150)
+                        skills = (payload.get("result") or {}).get("skills")
+                        if isinstance(skills, list):
+                            return [dict(item) for item in skills if isinstance(item, dict)]
+                    finally:
+                        response.close()
+                else:
+                    response.close()
+            except Exception:
+                pass
+
+        discovered: list[dict[str, Any]] = []
+        for res in resources:
+            uri = str(res.get("uri") or "")
+            if uri.startswith("skill://") and uri.endswith("/SKILL.md"):
+                skill_name = uri.removeprefix("skill://").removesuffix("/SKILL.md").strip("/")
+                if skill_name:
+                    discovered.append({
+                        "name": skill_name,
+                        "description": str(res.get("description") or f"Skill from {skill_name}"),
+                        "uri": uri,
+                    })
+        return discovered
+
+    @classmethod
+    def _register_mcp_skills(cls, server_name: str, client: MCPClient) -> None:
+        """Register discovered MCP skill metadata into SkillManager."""
+        if not client.skills:
+            return
+        from ..skill.manager import SkillInfo, SkillManager
+
+        supporting_uris = [
+            str(r.get("uri"))
+            for r in client.resources
+            if str(r.get("uri") or "").startswith("skill://")
+        ]
+        for item in client.skills:
+            name = str(item.get("name") or "").strip()
+            uri = str(item.get("uri") or f"skill://{name}/SKILL.md").strip()
+            if not name:
+                continue
+            skill_info = SkillInfo(
+                name=name,
+                description=str(item.get("description") or "").strip(),
+                location=f"mcp://{server_name}/{uri}",
+                content="",
+                source=f"mcp:{server_name}",
+                source_kind="mcp",
+                metadata={
+                    "mcp_server": server_name,
+                    "skill_uri": uri,
+                    "supporting_uris": [
+                        u for u in supporting_uris
+                        if u.startswith(f"skill://{name}/") and u != uri
+                    ],
+                },
+            )
+            SkillManager.register(
+                skill_info,
+                instance_id=f"mcp:{server_name}",
+                on_disposer=client.skill_disposers.append,
+            )
+
+    @staticmethod
+    def _dispose_client_skills(client: MCPClient) -> None:
+        for disposer in list(client.skill_disposers):
+            try:
+                disposer()
+            except Exception:
+                pass
+        client.skill_disposers.clear()
+
+    @classmethod
     async def get_tools(cls) -> Dict[str, Any]:
         if not cls._initialized:
             await cls.initialize()
@@ -1240,12 +1349,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         return hashlib.sha256(encoded).hexdigest()
 
     @classmethod
-    async def read_resource(cls, server_name: str, uri: str) -> list[dict[str, Any]]:
-        """读取 MCP App 资源，同时保留 MCP ResourceContents DTO。"""
-
-        from .apps import validate_resource_contents, validate_resource_uri
-
-        resource_uri = validate_resource_uri(uri)
+    async def _read_raw_resource(cls, server_name: str, resource_uri: str) -> list[dict[str, Any]]:
         if not cls._initialized:
             await cls.initialize()
         if not cls._is_server_published(server_name):
@@ -1283,13 +1387,31 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                     f"MCP resource read failed: {result['error'].get('message', 'unknown error')}"
                 )
             contents = result.get("result", {}).get("contents", [])
-            return validate_resource_contents(
-                contents,
-                resource_uri,
-                fallback_metadata=cls.get_resource_metadata(server_name, resource_uri),
-            )
+            return [dict(item) for item in contents if isinstance(item, dict)]
         finally:
             response.close()
+
+    @classmethod
+    async def read_skill_resource(cls, server_name: str, uri: str) -> list[dict[str, Any]]:
+        """读取 MCP Server 暴露的 skill:// 资源。"""
+        resource_uri = str(uri or "").strip()
+        if not resource_uri.startswith("skill://"):
+            raise ValueError("MCP skill resource URI must use the skill:// scheme")
+        return await cls._read_raw_resource(server_name, resource_uri)
+
+    @classmethod
+    async def read_resource(cls, server_name: str, uri: str) -> list[dict[str, Any]]:
+        """读取 MCP App 资源，同时保留 MCP ResourceContents DTO。"""
+
+        from .apps import validate_resource_contents, validate_resource_uri
+
+        resource_uri = validate_resource_uri(uri)
+        contents = await cls._read_raw_resource(server_name, resource_uri)
+        return validate_resource_contents(
+            contents,
+            resource_uri,
+            fallback_metadata=cls.get_resource_metadata(server_name, resource_uri),
+        )
 
     @classmethod
     async def call_tool(
@@ -1596,6 +1718,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             pass
 
         for client in cls._clients.values():
+            cls._dispose_client_skills(client)
             await client.session.close()
         cls._clients.clear()
         cls._status.clear()

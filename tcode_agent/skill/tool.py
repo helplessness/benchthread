@@ -511,6 +511,38 @@ Relative paths in this skill are relative to this base directory.
                     error=error,
                 )
 
+        if skill.source_kind == "mcp" and not skill.content:
+            from ..mcp.manager_auto import MCPManager
+            import hashlib
+
+            server_name = str(skill.metadata.get("mcp_server") or "").strip()
+            skill_uri = str(skill.metadata.get("skill_uri") or "").strip()
+            try:
+                contents = await MCPManager.read_skill_resource(server_name, skill_uri)
+                text = "\n".join(
+                    str(item.get("text") or "")
+                    for item in contents
+                    if isinstance(item, dict) and item.get("text")
+                ).strip()
+                if not text:
+                    raise ValueError(f"Empty skill content returned from {server_name}:{skill_uri}")
+                skill.content = text
+                skill.content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            except Exception as exc:
+                error = f'Failed to load MCP skill "{skill.name}" from "{server_name}": {exc}'
+                self._record_load_event(
+                    context=context,
+                    skill_name=skill_name,
+                    success=False,
+                    error=error,
+                    skill=skill,
+                )
+                return ToolResult(
+                    title="MCP Skill Load Failed",
+                    output="",
+                    error=error,
+                )
+
         output, metadata = self.render_skill_content(skill, context)
         if binding is not None:
             metadata.update(

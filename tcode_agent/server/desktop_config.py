@@ -137,19 +137,15 @@ def prepare_services(project: Path, runtime: Path, *, managed_job_url: str = "")
         desktop_entry = candidate.get("$desktop", {})
         job_entry = candidate.get("job-protocol-mcp", {})
         desktop_managed = isinstance(desktop_entry, dict) and bool(desktop_entry.get("managed_job_protocol"))
-        # A desktop-owned legacy loopback URL is not a user-supplied endpoint.
+        # A desktop-owned loopback URL is not a user-supplied endpoint.
         owned_local_job = (
-            (desktop_managed or isinstance(desktop_entry, dict) and "managed_job_protocol" not in desktop_entry
-             and (runtime / ".tcode/job-protocol/jobs.sqlite3").exists()) and isinstance(job_entry, dict)
+            desktop_managed and isinstance(job_entry, dict)
             and urlsplit(str(job_entry.get("url") or "")).hostname in {"127.0.0.1", "localhost", "::1"}
         )
         if owned_local_job or not (isinstance(job_entry, dict) and job_entry.get("url")):
             candidate.pop("job-protocol-mcp", None)
         if managed_job_url:
-            if os.environ.get(LOCAL_URL):
-                candidate = effective_config(candidate)
-            else:  # Existing source-only TMCP store.
-                candidate["job-protocol-mcp"] = {"url": managed_job_url, "transport": "streamable-http", "timeout": 300000}
+            candidate = effective_config(candidate)
         elif (external := external_entry(candidate)):
             candidate["job-protocol-mcp"] = external
         for name, entry in candidate.items():

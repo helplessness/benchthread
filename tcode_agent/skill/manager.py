@@ -106,12 +106,22 @@ class SkillManager(metaclass=WorkspaceRegistryMeta):
     def _ensure_initialized(cls) -> None:
         if cls._loaded:
             return
+        # Preserve skills registered before directory scanning (e.g. from MCPManager).
+        preserved_mcp = [
+            skill
+            for candidates in cls._skill_candidates.values()
+            for skill in candidates
+            if getattr(skill, "source_kind", "") == "mcp"
+        ]
         cls._skills = {}
         cls._skill_candidates = {}
         cls._skill_sources = {}
         cls._duplicates = []
         cls._loaded_roots = set()
         cls._home_loaded = False
+        for skill in preserved_mcp:
+            cls._skill_candidates.setdefault(skill.name, []).append(skill)
+            cls._select_candidate(skill.name)
 
     @classmethod
     def _candidate_roots(cls, workdir: Optional[str]) -> list[str]:
@@ -685,6 +695,13 @@ class SkillManager(metaclass=WorkspaceRegistryMeta):
         cls._skills[name] = winner
         cls._skill_sources[name] = str(winner.source or "")
 
+    @staticmethod
+    def _normalize_location(location: str) -> str:
+        raw = str(location or "").strip()
+        if raw.startswith(("mcp://", "skill://")):
+            return raw
+        return str(Path(raw).expanduser().resolve())
+
     @classmethod
     def register(
         cls,
@@ -698,8 +715,8 @@ class SkillManager(metaclass=WorkspaceRegistryMeta):
         if not skill.skill_id:
             skill.skill_id = cls._build_skill_id(skill)
         candidates = cls._skill_candidates.setdefault(skill.name, [])
-        normalized_location = str(Path(skill.location).expanduser().resolve())
-        if any(str(Path(item.location).expanduser().resolve()) == normalized_location for item in candidates):
+        normalized_location = cls._normalize_location(skill.location)
+        if any(cls._normalize_location(item.location) == normalized_location for item in candidates):
             return cls._skills.get(skill.name) or skill
 
         policy = cls._duplicate_policy()

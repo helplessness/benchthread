@@ -2,22 +2,136 @@
 
 同仓库维护、可独立安装的文件客户端，可选安装 Artifact 服务端。发行包名 `tcode-artifact-sdk`，导入名 `tcode_artifacts`。当前版本 0.1.0，仅提供源码／wheel 安装，**尚未发布到 PyPI**。
 
-[最小 FastMCP 示例代码](#最小-fastmcp-示例) · [第一次让 MCP 收发文件：`echo_file` 快速开始](#echo_file-快速开始) · [只在聊天中使用文件服务，不接 MCP](../../docs/RUNNING.md#不绑定-mcp-使用-artifact)
+[个人模式最小示例](#最小-fastmcp-示例) · [桌面怎么连](#桌面-https-接入) · [后台任务怎么写](#异步工具) · [原有共享模式](#共享模式示例) · [只用文件服务](../../docs/RUNNING.md#不绑定-mcp-使用-artifact)
 
 基础客户端只依赖 `httpx`；安装基础包或导入 `ArtifactIO` 不会启动服务，也不导入 `tcode_agent` 或 `tmcp`。客户端和可选服务端沿用 Artifact HTTP v1 接口和 `ArtifactRef`／`BundleRef`，不实现计算、队列、审核或轮询。Python 3.10+。客户端在 Linux／macOS 保留安全目录描述符实现；**Windows 10+ 本地 NTFS 客户端为实验性支持（原生验收尚未完成）**，使用系统句柄，不提供关闭路径保护的降级方式。
 
-## 一份服务供多人使用：每人一个 Token
+## 最小 FastMCP 示例
 
-无需公共登录服务器。下面从仓库根目录、在自己的 Python 虚拟环境中执行。服务进程与管理命令必须使用**同一私有持久数据目录**；不要使用共享盘上的公共可写目录。
+**第一次部署多人 MCP，推荐个人令牌一体化模式**：一个进程提供 `/mcp` 和 `/artifact`，每个用户只访问自己的文件，不需要公共登录服务器。已有共享令牌部署不用迁移，继续使用[共享模式示例](#共享模式示例)。
+
+### 启动个人服务
+
+1. 在 TCode 仓库根目录，使用自己的 Python 虚拟环境安装：`python -m pip install './packages/artifact-sdk[server,example]'`。
+2. 进入服务账号专用、位于 Git 仓库之外的部署目录。将下面的同步工具保存为 `server.py`；签发令牌和启动时都在**这个目录**执行。
+3. 首次为 Alice 签发令牌，然后启动服务：
 
 ```sh
-python -m pip install -e './packages/artifact-sdk[server,example]'
-mkdir -m 700 ./personal-service-data
 tcode-artifact users issue alice --data-dir ./personal-service-data
-tcode-artifact users issue bob --data-dir ./personal-service-data
+python server.py
 ```
 
-签发命令只显示一次新 Token，请通过私密渠道交给对应用户，不要贴进聊天、日志或 Git。任选一种启动方式：
+令牌只显示一次，私下交给 Alice。要增加 Bob，在同一目录另开终端执行 `tcode-artifact users issue bob --data-dir ./personal-service-data`，不用重启。重启只执行 `python server.py`；保留原私有数据目录和服务 ID，不要重新签发。此例默认只监听本机，两个入口分别是 `http://127.0.0.1:10240/mcp` 和 `http://127.0.0.1:10240/artifact`。
+
+### 同步工具
+
+**启动用 `run_personal_mcp`，工具里读写用 `ArtifactIO()`。** 在每次调用里创建客户端，它会使用这次请求的个人凭据，不要放到模块全局。输入是文件引用，不是用户电脑上的路径；返回引用，不返回服务器临时路径。下面这个工具在返回前完成文件回显，换掉复制文件的那一行就是自己的处理逻辑。
+
+```python
+import shutil
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from fastmcp import FastMCP
+from tcode_artifacts import ArtifactIO
+from tcode_artifacts.server import run_personal_mcp
+
+mcp = FastMCP("Artifact file echo")
+
+
+@mcp.tool
+def echo_file(input_file: dict) -> dict:
+    """原样回传一个文件。输入为 ArtifactRef，输出包含 echo.dat。"""
+    if input_file.get("kind") != "artifact":
+        raise ValueError("echo_file requires an ArtifactRef")
+    files = ArtifactIO()
+    with TemporaryDirectory(prefix="artifact-echo-") as directory:
+        root = Path(directory).resolve()
+        source = files.materialize(input_file, root / "input.dat")
+        output = root / "output"
+        output.mkdir()
+        shutil.copyfile(source, output / "echo.dat")
+        return {"status": "completed", "output_bundle": files.upload_directory(output)}
+
+
+if __name__ == "__main__":
+    run_personal_mcp(
+        mcp,
+        files=True,
+        port=10240,
+        data_dir="./personal-service-data",
+        service_id="lab",
+    )
+```
+
+
+不想复制代码？仓库自带的[完整示例](examples/mcp_server.py)支持同一模式：从仓库根目录运行 `python packages/artifact-sdk/examples/mcp_server.py --auth personal-tokens --with-artifact --service-id lab --data-dir /绝对路径/personal-service-data`。数据目录填刚才签发令牌的目录，二选一启动，不要同时占用同一个端口。
+
+### 桌面 HTTPS 接入
+
+默认桌面不接受上面的环回 MCP 地址。让提供者在文件服务主机配置 HTTPS 反向代理：例如将 `https://lab.example.org/mcp` 和 `https://lab.example.org/artifact/…` 原路径转发至同机 `127.0.0.1:10240`，保留认证头并支持 MCP 流式响应。把示例域名换成桌面后端可达、证书受信任的真实域名。
+
+在 **设置 → MCP 服务 → 添加常规 MCP** 填服务名称和上述 HTTPS **/mcp** 地址，勾选 **使用此 MCP 自带的个人文件服务**，填写提供者签发的个人令牌（只填令牌值），点 **保存并连接**。桌面会用同一凭据验证同源的 `/artifact/health`；不用再手工添加 Artifact，也不会覆盖已登记的同 ID 服务。可在聊天里按服务名称列目录，并选一个自己的文件下载到工作区。
+
+只连接 MCP 的其他 Agent 使用同一个 `/mcp` 地址和 `Authorization: Bearer <个人令牌>` 即可；不处理文件时无需配置 `/artifact` 或安装 Artifact SDK。
+
+桌面的个人绑定只属于保存时的账号和租户。切换身份后不能连接或沿用这份凭据；切回原身份，在自己的工作区即可继续使用。原用户取消勾选、改为普通 MCP 时，不会自动把旧个人认证头变成共享凭据；如需认证，请重新填写。
+
+### 本机自测个人 MCP
+
+先启动上面的个人服务（服务 ID 为 `lab`）。另开终端，激活安装了 SDK 的虚拟环境，运行以下代码。它会隐藏令牌输入，上传临时文件、通过 MCP 调用 `echo_file`，再用 Artifact 下载并逐字节核对。**无需启动 BenchThread，也不需要 Job Protocol。**
+
+```sh
+python - <<'PY'
+import asyncio, getpass, tempfile
+from pathlib import Path
+from fastmcp import Client
+from fastmcp.client.transports import StreamableHttpTransport
+from tcode_artifacts import ArtifactIO
+
+async def main():
+    token = getpass.getpass("个人令牌: ")
+    base = "http://127.0.0.1:10240"
+    files = ArtifactIO(base + "/artifact", token=token, service_id="lab")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        src = root / "sample.txt"
+        src.write_bytes(b"BenchThread file echo\n")
+        ref = files.upload_file(src)
+        async with Client(StreamableHttpTransport(base + "/mcp", headers={"Authorization": "Bearer " + token})) as mcp:
+            reply = await mcp.call_tool("echo_file", {"input_file": ref})
+        out = files.materialize(reply.structured_content["output_bundle"], root / "received")
+        assert (out / "echo.dat").read_bytes() == src.read_bytes()
+        print("echo_file 文件往返通过")
+
+asyncio.run(main())
+PY
+```
+
+## 异步工具
+
+这里的“异步”指**先返回 Job ID，断开连接后后台仍继续**，不是把 `def` 换成 `async def`。SDK 负责文件授权，不会替你创建队列或保存任务状态。照着[可运行的第三方异步 MCP](../../examples/third_party_mcp/remote_server.py)写即可：
+
+| 在哪里 | 应该做什么 |
+| --- | --- |
+| `submit_prediction`（仍在用户请求中） | 按当前用户和 `request_id` 查重；相同请求返回原 Job ID，不同参数复用同一 ID 要拒绝。调用 `io = ArtifactIO()`、`grant = io.delegate_job(data_dir, input_refs)`，把任务、服务 ID 和受限凭据存到服务端私有存储。只向调用方返回 Job ID 和状态。 |
+| 后台 worker（已经离开请求） | 使用服务端受信的文件服务地址和保存的任务凭据创建 `ArtifactIO(base_url, token=grant, service_id=service_id, services={})`。它只能读取获准的输入、写入预分配的一个输出包。用 `materialize()` 取输入、`upload_directory()` 发布输出，再持久化结果引用。不要保存或转交用户的个人 Token。 |
+| 查询、取消、领取结果 | 每次按当前用户检查任务归属；领取只读已保存的引用，不重新执行。取消或发布结束后回收任务凭据。示例重启后继续未开始发布的任务；中断在发布中的任务标记失败，不盲目重传。 |
+
+试运行现成示例：从仓库根目录、在上述虚拟环境执行。使用独立的私有目录和服务 ID，不占用同步示例的端口。个人模式不能同时注入共享凭据 `EXAMPLE_MCP_TOKEN`；如果已有共享部署，请另开干净的终端，不改原服务环境。
+
+```sh
+export EXAMPLE_DATA_ROOT="$HOME/.local/share/benchthread/lab-async"
+tcode-artifact users issue alice --data-dir "$EXAMPLE_DATA_ROOT"  # 仅首次
+EXAMPLE_AUTH_MODE=personal-tokens TMCP_ARTIFACT_SERVICE_ID=lab-async \
+  python examples/third_party_mcp/remote_server.py
+```
+
+默认监听本机 `10230`。示例中的四个工具分别是 `submit_prediction`、`get_prediction_status`、`cancel_prediction` 和 `get_prediction_result`。这是服务提供者的持久任务示例，不代表在桌面保存个人文件绑定后就自动完成 Job Protocol 注册。
+
+## 一份服务供多人使用：每人一个 Token
+
+以下是同一 SDK 支持的其他启动组合。表中 Python 命令从仓库根目录运行，`--data-dir` 应替换为已签发令牌的私有目录的绝对路径。
 
 | 服务形态 | 启动命令（示例默认仅监听本机） | 客户端入口 |
 | --- | --- | --- |
@@ -75,47 +189,6 @@ tcode-artifact serve --auth personal-tokens --service-id lab-library --port 1808
 BenchThread 中把这个端点单独添加为「实验室共享资料」，**不绑定 MCP，不用作任务输出或默认上传服务**。单用户使用自己的读者令牌；多人 Web 后端可为共享区单独签发一个服务账号，将它加入 `--reader`，仅后端保存令牌，再按[文件服务授权步骤](../../docs/RUNNING.md#不绑定-mcp-使用-artifact)用 `TCODE_ARTIFACT_IMPORT_ACCESS` 限定哪些租户和用户可以读取；不要授予上传权限。例如在聊天中说「从实验室共享资料列出 results 目录，再下载 report.csv 到当前工作区」。共享服务本身也拒绝写入，即使是名单内的读者也不能覆盖服务器上的文件。
 
 **接入其他 Harness：** 远程 MCP 使用 `Authorization: Bearer <个人令牌>`；文件 HTTP 接口支持相同的 Bearer，也兼容 SDK 的 `X-Artifact-Token`。无文件工具不用安装客户端 SDK。有文件工具先上传取得引用、调用 MCP、再按引用下载。列根目录请求 `GET /artifact/api/v1/files`；按列表返回的 artifact_id 下载 `GET /artifact/api/v1/artifacts/{artifact_id}/content`。客户端不要把令牌转发给引用中出现的其他主机。跨主机部署使用 HTTPS。
-
-**第三方作者：** 用 `run_personal_mcp(mcp, data_dir=..., files=True, service_id="lab")` 启动；同步工具内部继续使用 `ArtifactIO()`，自动选择经过认证的当前请求，不必自己传 owner_id。持久任务必须另外记录归属、校验查询和取消；SDK 不会自动保护自定义的 HTTP 接口或业务数据库。可参考[异步示例](../../examples/third_party_mcp/remote_server.py)：设置 `EXAMPLE_AUTH_MODE=personal-tokens`，用 `EXAMPLE_DATA_ROOT` 指向签发凭据的目录；个人模式下，示例用 ArtifactIO.delegate_job 为后台 worker 授权指定输入和一个输出包。用户断开后 worker 仍会发布文件；重启会继续处理尚未开始的任务，不会盲目重传已中断的发布。领取结果只读已持久化的引用，不启动计算。取消排队任务或发布结束后回收任务凭据。
-
-### 本机自测个人 MCP
-
-先按上表签发个人令牌，启动「MCP 与文件服务一体」示例（服务 ID 为 `lab`）。另开终端，激活安装了 SDK 的虚拟环境，运行以下代码。它会隐藏令牌输入，上传临时文件、通过 MCP 调用 `echo_file`，再用 Artifact 下载并逐字节核对。**无需启动 BenchThread，也不需要 Job Protocol。**
-
-```sh
-python - <<'PY'
-import asyncio, getpass, tempfile
-from pathlib import Path
-from fastmcp import Client
-from fastmcp.client.transports import StreamableHttpTransport
-from tcode_artifacts import ArtifactIO
-
-async def main():
-    token = getpass.getpass("个人令牌: ")
-    base = "http://127.0.0.1:10240"
-    files = ArtifactIO(base + "/artifact", token=token, service_id="lab")
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp).resolve()
-        src = root / "sample.txt"
-        src.write_bytes(b"BenchThread file echo\n")
-        ref = files.upload_file(src)
-        async with Client(StreamableHttpTransport(base + "/mcp", headers={"Authorization": "Bearer " + token})) as mcp:
-            reply = await mcp.call_tool("echo_file", {"input_file": ref})
-        out = files.materialize(reply.structured_content["output_bundle"], root / "received")
-        assert (out / "echo.dat").read_bytes() == src.read_bytes()
-        print("echo_file 文件往返通过")
-
-asyncio.run(main())
-PY
-```
-
-### 桌面 HTTPS 接入
-
-默认桌面不接受上面的环回 MCP 地址。让提供者在文件服务主机配置 HTTPS 反向代理：例如将 `https://lab.example.org/mcp` 和 `https://lab.example.org/artifact/…` 原路径转发至同机 `127.0.0.1:10240`，保留认证头并支持 MCP 流式响应。把示例域名换成桌面后端可达、证书受信任的真实域名。
-
-在 **设置 → MCP 服务 → 添加常规 MCP** 填服务名称和上述 HTTPS **/mcp** 地址，勾选 **使用此 MCP 自带的个人文件服务**，填写提供者签发的个人令牌（只填令牌值），点 **保存并连接**。桌面会用同一凭据验证同源的 `/artifact/health`；不用再手工添加 Artifact，也不会覆盖已登记的同 ID 服务。可在聊天里按服务名称列目录，并选一个自己的文件下载到工作区。
-
-桌面的个人绑定只属于保存时的账号和租户。切换身份后不能连接或沿用这份凭据；切回原身份，在自己的工作区即可继续使用。原用户取消勾选、改为普通 MCP 时，不会自动把旧个人认证头变成共享凭据；如需认证，请重新填写。
 
 ### Web 手动配置
 
@@ -198,7 +271,7 @@ SDK 的最小依赖只有 httpx；运行 MCP 示例还需安装 `fastmcp>=3.2,<4
 
 ## 启动 Artifact 服务端
 
-先决定文件存在哪里，再选一种方式。下面的命令从仓库根目录运行；用 wheel 部署时，给 wheel 安装路径加上相同的 extras。
+本节保留原有共享凭据部署。它不是上文每人一个 Token 的启动流程。先决定文件存在哪里，再选一种方式。下面的命令从仓库根目录运行；用 wheel 部署时，给 wheel 安装路径加上相同的 extras。
 
 | 部署方式 | 在哪台机器启动 | BenchThread 里填什么 |
 | --- | --- | --- |
@@ -215,7 +288,7 @@ python packages/artifact-sdk/examples/mcp_server.py --with-artifact --port 18080
   --data-dir ./artifact-data --service-id echo-files
 ```
 
-这条命令仅监听环回：本机测试地址为 `http://127.0.0.1:18080/mcp` 和 `http://127.0.0.1:18080/artifact`。**即使 Web 与 MCP 同机，也不要把这个 MCP 环回地址填进普通 Web 的 MCP 表单。** 接入 Web 时，按 [快速开始](#echo_file-快速开始)让示例监听可达的私网地址，或通过带认证的 HTTPS 反向代理提供 `/mcp` 和 `/artifact`。两者同端口不代表共用凭据：文件请求使用 `X-Artifact-Token`，MCP 的认证独立设置。开发自己的 FastMCP 服务时，参考[最小示例代码](#最小-fastmcp-示例)，把已有的 `mcp = FastMCP(...)` 对象交给 `run_with_artifact` 即可。
+这条命令仅监听环回：本机测试地址为 `http://127.0.0.1:18080/mcp` 和 `http://127.0.0.1:18080/artifact`。**即使 Web 与 MCP 同机，也不要把这个 MCP 环回地址填进普通 Web 的 MCP 表单。** 接入 Web 时，按 [快速开始](#echo_file-快速开始)让示例监听可达的私网地址，或通过带认证的 HTTPS 反向代理提供 `/mcp` 和 `/artifact`。两者同端口不代表共用凭据：文件请求使用 `X-Artifact-Token`，MCP 的认证独立设置。开发自己的 FastMCP 服务时，参考[共享模式示例](#共享模式示例)，把已有的 `mcp = FastMCP(...)` 对象交给 `run_with_artifact` 即可。
 
 入口默认只监听环回地址。若已设置非空 `TMCP_ARTIFACT_SERVICE_URL`，或配置了 `TMCP_ARTIFACT_SERVICES` 和默认服务 ID，只启动 MCP，沿用 SDK 的外部配置；不会创建本地存储或在连接失败后切换。`run_with_artifact(..., token=...)` 只接受内置服务的令牌；复用外部服务时传这个参数会明确报错。外部凭据通过 `TMCP_ARTIFACT_API_TOKEN` 或服务映射的 `token_env` 设置。
 
@@ -306,7 +379,7 @@ result = {"status": "completed", "output_bundle": output_ref}
 
 HTTP／校验错误会抛异常，不返回虚假成功、不跟随重定向、不自动重试 POST／PUT。失败的目录下载可能保留已校验的部分文件，失败的上传可能保留远端草稿包；应记录失败并在新的私有目录重试文件操作，不能把残留目录当作完整结果。不要因此重新提交状态不明的科学计算。
 
-## 最小 FastMCP 示例
+## 共享模式示例
 
 下面是一份可独立运行的 `server.py`。和仓库里的 [完整示例](examples/mcp_server.py) 一样，它用 `@mcp.tool` 注册文件回显工具。调用方传的是上传后得到的 `ArtifactRef`，不是调用方机器的文件路径。工具用 `materialize()` 下载到私有临时目录，再用 `upload_directory()` 返回包含 `echo.dat` 的文件包引用。
 
@@ -356,7 +429,7 @@ if __name__ == "__main__":
 
 ### 1. 启动示例
 
-将[上面的最小示例](#最小-fastmcp-示例)保存为仓库根目录下的 `server.py`，然后从仓库根目录运行下面的命令。只在隔离的测试网络上使用合成文件；把 `192.168.1.20` 改成 **运行 MCP 的机器实际持有、且 Web 后端可以访问的私网 IP**。这是监听地址，不是 Web 的地址。测试令牌由安装者生成，不要提交到仓库或发送给 Agent。
+将[上面的共享模式示例](#共享模式示例)保存为仓库根目录下的 `server.py`，然后从仓库根目录运行下面的命令。只在隔离的测试网络上使用合成文件；把 `192.168.1.20` 改成 **运行 MCP 的机器实际持有、且 Web 后端可以访问的私网 IP**。这是监听地址，不是 Web 的地址。测试令牌由安装者生成，不要提交到仓库或发送给 Agent。
 
 ```bash
 source .venv/bin/activate

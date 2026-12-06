@@ -134,12 +134,16 @@ class JobProtocol:
             with db:
                 yield db
 
-    def static_targets(self):
-        from .desktop_config import remote_url
+    def configured_entries(self):
         targets = {}
         for path in self.config_paths:
             for name, entry in read_config(path).items():
                 targets.setdefault(name, entry)
+        return targets
+
+    def static_targets(self):
+        from .desktop_config import remote_url
+        targets = self.configured_entries()
         return {name: {**entry, "server": name, "version": _digest(entry)[:24], "execution": {"mode": "blocking"}}
                 for name, entry in configured_async_targets(targets).items()
                 if IDENTIFIER.fullmatch(name) and not entry.get("file_transfer")
@@ -508,6 +512,8 @@ def create_app(protocol, token, registry_token, host, worker_token):
     from starlette.middleware.base import BaseHTTPMiddleware
 
     server = FastMCP("TCode Job Protocol")
+    from .job_skill_resources import JobSkillResources
+    server.add_provider(JobSkillResources(protocol, host, _client))
 
     class Gate(BaseHTTPMiddleware):
         async def dispatch(self, request, call_next):

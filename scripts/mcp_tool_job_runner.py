@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run one MCP tool call and persist raw result JSON.
 
-This helper is designed to be launched by job_protocol_mcp.submit_job.
+This helper executes an MCP tool request in a separate runner process.
 """
 
 import argparse

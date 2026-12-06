@@ -124,28 +124,10 @@ def test_desktop_only_starts_configured_managed_gateway(monkeypatch, tmp_path, c
     monkeypatch.setattr(managed_job_protocol, "managed_job_protocol", start)
     with ExitStack() as stack:
         result = desktop_launcher.start_optional_job_protocol(tmp_path, tmp_path, stack)
-    assert bool(result[1]) is expected
+    assert bool(result) is expected
     assert start.call_count == int(expected)
 
 
-def test_legacy_desktop_store_is_not_replaced(monkeypatch, tmp_path):
-    from tcode_agent.server import managed_job_protocol
-
-    path = tmp_path / "desktop-mcp.json"
-    path.write_text(json.dumps({"job-protocol-mcp": {"url": "http://localhost:10121/mcp"}}))
-    state = tmp_path / ".tcode/job-protocol"
-    state.mkdir(parents=True)
-    (state / "jobs.sqlite3").touch()
-    monkeypatch.setenv("TCODE_DESKTOP_MCP_CONFIG", str(path))
-    monkeypatch.delenv("TCODE_PLUGIN_JOB_PROTOCOL_URL", raising=False)
-    legacy = Mock(return_value=(object(), "http://127.0.0.1:10121/mcp"))
-    builtin = Mock(side_effect=AssertionError("must not replace legacy jobs"))
-    monkeypatch.setattr(desktop_launcher, "start_managed_job_protocol", legacy)
-    monkeypatch.setattr(managed_job_protocol, "managed_job_protocol", builtin)
-    with ExitStack() as stack:
-        assert desktop_launcher.start_optional_job_protocol(tmp_path, tmp_path, stack)[1].endswith("/mcp")
-    legacy.assert_called_once()
-    builtin.assert_not_called()
 
 
 def test_missing_artifact_has_configuration_hint(monkeypatch):
