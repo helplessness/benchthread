@@ -34,13 +34,20 @@ gnina_service() {
 
 SDK_PYTHONPATH="$TCODE_ROOT/packages/artifact-sdk/src:$PROJECT_ROOT:${PYTHONPATH:-}"
 
-if [ "$ACTION" = "issue-token" ]; then
-    if [[ ( "$TARGET" != "gnina" && "$TARGET" != "gnina-test" ) || $# -ne 3 ]]; then
-        echo "usage: $0 issue-token {gnina|gnina-test} USER" >&2
-        exit 2
-    fi
-    PYTHONPATH="$SDK_PYTHONPATH" exec "$PYTHON_BIN" -m tcode_artifacts.server users issue --service "$(gnina_service "$TARGET")" -- "$3"
-fi
+case "$ACTION" in
+    issue-token|list-users)
+        if [[ ( "$TARGET" != "gnina" && "$TARGET" != "gnina-test" ) ||
+              ( "$ACTION" = "list-users" && $# -ne 2 ) || ( "$ACTION" != "list-users" && $# -ne 3 ) ]]; then
+            echo "usage: $0 $ACTION {gnina|gnina-test} [USER]" >&2
+            exit 2
+        fi
+        service=$(gnina_service "$TARGET")
+        if [ "$ACTION" = "list-users" ]; then
+            PYTHONPATH="$SDK_PYTHONPATH" exec "$PYTHON_BIN" -m tcode_artifacts.server users list --files-only --service "$service"
+        fi
+        PYTHONPATH="$SDK_PYTHONPATH" exec "$PYTHON_BIN" -m tcode_artifacts.server users "${ACTION%-token}" --service "$service" -- "$3"
+        ;;
+esac
 
 # Job Protocol 与所有计算 MCP 必须共享同一个短期凭据签名密钥。配置文件
 # 只保存相对路径；启动时才锚定到项目目录，便于 macOS/Linux 间迁移。
@@ -161,7 +168,7 @@ start_server() {
         command+=(--artifact-service "$(gnina_service "$name")" --port "$(port_for "$name")")
         if [ "$name" = "gnina-test" ]; then
             # No test request can run docking, even when the caller has a production broker credential.
-            command=(env -u TMCP_BROKER_SECRET TMCP_COMPUTE_SUBMISSION_POLICY=job-protocol-only "${command[@]}")
+            command=(env -u TMCP_BROKER_SECRET TMCP_COMPUTE_SUBMISSION_POLICY=job-protocol-only "${command[@]}" --files-only --host 127.0.0.1)
         fi
     fi
     if [ "$name" = "community-predict" ]; then
@@ -331,6 +338,7 @@ case "$ACTION" in
     *)
         echo "usage: $0 {start|stop|restart|status} [all|ligandmpnn|boltz|gnina|gnina-test|simulation|placer|plip|rfdiffusion|evolvepro|mutation-scoring|simple-demo|paper-search|paper-download|community-predict|pythia|foldx|homology]" >&2
         echo "       $0 issue-token {gnina|gnina-test} USER" >&2
+        echo "       $0 list-users {gnina|gnina-test}" >&2
         exit 1
         ;;
 esac

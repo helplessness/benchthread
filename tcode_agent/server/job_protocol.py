@@ -136,6 +136,10 @@ def _input(input, input_config, payload):
     return _wire(supplied[0])
 
 
+class ComputeAccessDenied(ValueError):
+    """The remote service answered the authorization probe but did not grant access."""
+
+
 class JobProtocol:
     def __init__(self, root, config_paths=()):
         self.path = root / "tcode-jobs.sqlite3"
@@ -194,17 +198,8 @@ class JobProtocol:
             raise ValueError("获批的文件连接已变化，不能用新连接提交或恢复原任务")
         return {**target, "headers": {"Authorization": tokens[0]}, "personal_artifact_id": entry["personal_artifact_id"]}
 
-    def target_client(self, target, context=None, timeout=20, *, dispatch=False):
-        resolved = self.personal_target(target)
-        if dispatch and target.get("compute_credential"):
-            from ..mcp.manager_auto import MCPManager
-            entry = self.configured_entries()[target["credential_binding"]]
-            headers = MCPManager._resolve_header_environment(entry.get("headers") or {})
-            key = next((v for k,v in headers.items() if k.lower() == "x-tcode-compute-token"), "")
-            if not key or not hmac.compare_digest(_digest(key), target["compute_credential"]):
-                raise ValueError("计算授权已变化；未发送任务")
-            resolved = {**resolved, "headers": {**resolved["headers"], "X-TCode-Compute-Token":key}}
-        return _client(resolved, context, timeout)
+    def target_client(self, target, context=None, timeout=20):
+        return _client(self.personal_target(target), context, timeout)
 
     def published_entries(self):
         if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
@@ -222,9 +217,19 @@ class JobProtocol:
             if len(parts) != 1 or len(getattr(parts[0], "text", "").encode()) > 262144:
                 raise ValueError("服务未发布有效的异步声明")
             declaration = json.loads(parts[0].text)
+            if not isinstance(declaration, dict) or declaration.get("version") != 1:
+                raise ValueError("服务未发布受支持的异步声明")
+            if "computeCredential" in declaration:
+                if declaration["computeCredential"] != "account":
+                    raise ValueError("服务声明了不支持的计算授权方式，请服务提供者更新异步接口")
+                parts = await client.read_resource("tcode://async-target/authorization")
+                answer = json.loads(parts[0].text) if len(parts) == 1 else None
+                if not isinstance(answer, dict) or type(answer.get("authorized")) is not bool:
+                    raise ValueError("服务端未返回有效的计算授权状态")
+                if not answer["authorized"]:
+                    raise ComputeAccessDenied("服务端未授权当前账号提交计算")
+                target["account_compute"] = True
             available = {t.name for t in await client.list_tools()}
-        if not isinstance(declaration, dict) or declaration.get("version") != 1:
-            raise ValueError("服务未发布受支持的异步声明")
         execution = _wire(declaration.get("execution"))
         if (execution.get("mode") != "remote-job" or execution.keys() - {"mode", *METHODS, *OPTIONAL_METHODS}
                 or not all(isinstance(execution.get(k), str) and execution[k] in available
@@ -245,17 +250,6 @@ class JobProtocol:
                 raise ValueError("异步工具输出契约无效")
             _file_contract(name, n, tool.get("files", []))
         target.update(execution=execution, tools=tools)
-        if declaration.get("computeCredential") == "separate":
-            from ..mcp.manager_auto import MCPManager
-            key = next((v for k,v in MCPManager._resolve_header_environment(entry.get("headers") or {}).items()
-                        if k.lower() == "x-tcode-compute-token"), "")
-            if not key:
-                raise ValueError("文件已绑定，缺少服务商单独签发的计算凭据 X-TCode-Compute-Token")
-            target["compute_credential"] = _digest(key)
-            async with self.target_client(target, dispatch=True) as client:
-                parts = await client.read_resource("tcode://async-target/authorization")
-                if len(parts) != 1 or json.loads(parts[0].text).get("authorized") is not True:
-                    raise ValueError("服务端未授权当前账号提交计算")
         target["version"] = _digest(target)[:24]
         return target
 
@@ -389,7 +383,8 @@ class JobProtocol:
             entry = self.published_entries().get(data.get("target_server"))
             if entry and not data.get("target_tool") and data.get("detail") == "connection":
                 target = await self.published_target(data["target_server"], entry, self.scope(data))
-                return {"ok":True, "tools":len(target["tools"]), "tool_names":[tool["name"] for tool in target["tools"]], "target_version":target["version"]}
+                return {"ok":True, "tools":len(target["tools"]), "tool_names":[tool["name"] for tool in target["tools"]], "target_version":target["version"],
+                        "compute_authorized": bool(target.get("account_compute"))}
             if data.get("detail") == "connection" and not data.get("target_tool"):
                 target = self.static_targets().get(data.get("target_server"))
                 if target and allows_owner(target, *self.scope(data)[:2]):
@@ -417,6 +412,8 @@ class JobProtocol:
             if isinstance(fields, list):
                 result["fields"] = {key: value for key, value in schema.get("properties", {}).items() if key in fields}
             return result
+        except ComputeAccessDenied as exc:
+            return {"ok": False, "code": "compute_not_authorized", "message": str(exc)}
         except ValueError as exc:
             return {"ok": False, "message": str(exc)}
 
@@ -508,9 +505,11 @@ class JobProtocol:
             timeout = job["timeout"]
             if job["deadline"] and job["deadline"] <= time.time():
                 job.update(status="timed_out", error="发送前已超过任务期限")
+            elif "compute_credential" in target:
+                job.update(status="failed", error="已停用原任务绑定的计算授权方式，尚未发送任务")
             else:
                 call_timeout = job.get("call_timeout", 20 if execution["mode"] == "remote-job" else timeout or 20)
-                async with self.target_client(target, job["context"], timeout=call_timeout, **({"dispatch":True} if target.get("compute_credential") else {})) as client:
+                async with self.target_client(target, job["context"], timeout=call_timeout) as client:
                     if job["deadline"] and job["deadline"] <= time.time():
                         job.update(status="timed_out", error="发送前已超过任务期限")
                     else:

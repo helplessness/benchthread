@@ -396,7 +396,10 @@ export default function SettingsWorkspace(props: {
       setTesting(true); setCheck(undefined);
       try {
         const result = await testMCPConnection(server.name);
-        setCheck({ ok: true, message: result.check === 'published_jobs' ? `文件服务已连通 · 网关已识别 ${result.tools} 个后台工具 · 未提交任务` : result.check === 'job_protocol_contract' ? 'Job Protocol 已识别执行契约 · 未提交任务' : `连接正常 · 发现 ${result.tools} 个工具` });
+        const message = result.check === 'discovery_only' ? `已连接 · 发现 ${result.tools} 个公开工具`
+          : result.check === 'published_jobs' ? '文件服务已连通 · 网关已识别后台工具 · 未提交任务'
+          : result.check === 'job_protocol_contract' ? 'Job Protocol 已识别执行契约 · 未提交任务' : `连接正常 · 发现 ${result.tools} 个工具`;
+        setCheck({ ok: true, message });
       } catch (error) {
         setCheck({ ok: false, message: error instanceof Error ? error.message : '连接测试失败' });
       } finally { setTesting(false); }

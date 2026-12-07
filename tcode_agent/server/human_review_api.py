@@ -862,21 +862,26 @@ def _check_output_result(output: str, conditions: dict) -> tuple[bool, str]:
 @router.post("/api/human-review/check-required")
 async def check_human_review_required(payload: dict[str, Any], request: Request):
     """Check if a tool call requires human review based on config and auto-rules"""
+    config = _load_human_review_config()
+    if not config.get("enabled", False):
+        return {"requires_review": False, "reason": "human_review_disabled"}
+    allowed_workdir_root = ""
+    if auth_required():
+        allowed_workdir_root = _user_workdirs_root(
+            _workspace_context_from_request(request)
+        ).as_posix()
+    return _evaluate_human_review(payload, config, allowed_workdir_root=allowed_workdir_root)
+
+
+def _evaluate_human_review(payload, config, *, allowed_workdir_root):
+    if not config.get("enabled", False):
+        return {"requires_review": False, "reason": "human_review_disabled"}
     tool_server = str(payload.get("tool_server", "")).strip().lower()
     tool_name = str(payload.get("tool_name", "")).strip()
     tool_args = payload.get("tool_args", {})
     user_message = str(payload.get("user_message", "") or "").lower()
     tool_output = str(payload.get("tool_output", "") or "")
 
-    config = _load_human_review_config()
-    if not config.get("enabled", False):
-        return {"requires_review": False, "reason": "human_review_disabled"}
-
-    allowed_workdir_root = ""
-    if auth_required():
-        allowed_workdir_root = _user_workdirs_root(
-            _workspace_context_from_request(request)
-        ).as_posix()
     approved = _has_approved_review_for_call(
         tool_server,
         tool_name,
@@ -907,7 +912,10 @@ async def check_human_review_required(payload: dict[str, Any], request: Request)
             auto_conditions = tool_config.get("auto_review_conditions", {})
 
             if auto_conditions:
-                match, trigger = _check_input_params(tool_args, auto_conditions)
+                condition_args = tool_args
+                if isinstance(tool_args, dict) and set(tool_args) == {"input_config"} and isinstance(tool_args["input_config"], dict):
+                    condition_args = tool_args["input_config"]
+                match, trigger = _check_input_params(condition_args, auto_conditions)
                 if match:
                     return {
                         "requires_review": True,

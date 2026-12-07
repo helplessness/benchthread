@@ -761,6 +761,8 @@ async def _check_human_review_required(
     user_message: str = "",
     tool_output: str = "",
     context: Optional[ToolContext] = None,
+    *,
+    async_admission: bool = False,
 ) -> dict:
     """Check if a tool call requires human review via API"""
     if callable((getattr(context, 'extra', None) or {}).get('__goal_checkpoint__')):
@@ -774,6 +776,51 @@ async def _check_human_review_required(
             # Compute submissions are separately forced through one-shot grants
             # in the proxy; this only skips ordinary tool review waits.
             return {'requires_review': False, 'reason': 'goal_auto_review_policy'}
+    payload = {
+        "tool_server": tool_server.lower(),
+        "tool_name": tool_name,
+        "tool_args": tool_args,
+        "user_message": user_message,
+        "tool_output": tool_output,
+    }
+    api_base = os.environ.get("TCODE_HUMAN_REVIEW_API_BASE", "").rstrip("/")
+    unavailable = {"requires_review": False, "reason": "check_unavailable"}
+    if async_admission:
+        if os.environ.get("HUMAN_REVIEW_ENABLED", "").strip().lower() in {"0", "false", "no", "off"}:
+            return {"requires_review": False, "reason": "human_review_disabled"}
+        tracker_base = os.environ.get("TCODE_TRACKER_API_BASE", "").rstrip("/")
+        desktop = os.environ.get("TCODE_DESKTOP_MANAGED") == "1"
+        web_base = os.environ.get("TCODE_WEB_SELF_BASE", "").rstrip("/")
+        if (desktop and (not api_base or api_base == tracker_base)) or (
+            not desktop and web_base and (not api_base or api_base == web_base)
+        ):
+            # Unlike an unauthenticated loopback HTTP call, this path knows the
+            # owning workspace. Use the same evaluator as the HTTP endpoint.
+            from ..server.human_review_api import _evaluate_human_review
+            from ..server.job_workspace import _human_review_config_path
+            from ..server.auth import auth_required
+            from ..server.state import ServerState
+            from ..server.workdirs import workspace_context_from_managed_path
+            workdir = _context_control_workdir(context)
+            try:
+                path = _human_review_config_path()
+                if (not path.exists() and not os.environ.get("HUMAN_REVIEW_ENABLED")
+                        and not os.environ.get("HUMAN_REVIEW_CONFIG_PATH")):
+                    return {"requires_review": False, "reason": "human_review_not_configured"}
+                owner = workspace_context_from_managed_path(ServerState.get_workdir(), workdir)
+                extra = getattr(context, "extra", None) or {}
+                if not workdir or ((desktop or auth_required()) and (
+                    not owner or any(extra.get(k) and extra[k] != getattr(owner, k)
+                                     for k in ("tenant_id", "user_id", "workspace_id"))
+                )):
+                    return unavailable
+                config = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(config, dict) or type(config.get("enabled")) is not bool:
+                    return unavailable
+                return _evaluate_human_review(payload, config, allowed_workdir_root=workdir)
+            except Exception:
+                return unavailable
+
     def _local_review_fallback() -> dict:
         def _check_input_params_local(args: dict, conditions: dict) -> tuple[bool, str]:
             for param, condition in conditions.items():
@@ -871,27 +918,20 @@ async def _check_human_review_required(
         return {"requires_review": False, "reason": "check_unavailable"}
 
     try:
-        api_base = os.environ.get("TCODE_HUMAN_REVIEW_API_BASE")
         url = f"{api_base}/api/human-review/check-required"
-
-        payload = {
-            "tool_server": tool_server.lower(),
-            "tool_name": tool_name,
-            "tool_args": tool_args,
-            "user_message": user_message,
-            "tool_output": tool_output,
-        }
-
         async with aiohttp.ClientSession() as session:
             async with session.post(
-                url, json=payload, timeout=aiohttp.ClientTimeout(total=5)
+                url, json=payload, timeout=aiohttp.ClientTimeout(total=5),
+                **({"allow_redirects": False} if async_admission else {}),
             ) as resp:
                 if resp.status == 200:
-                    return await resp.json()
+                    decision = await resp.json()
+                    if not async_admission or (isinstance(decision, dict) and type(decision.get("requires_review")) is bool):
+                        return decision
     except Exception:
-        return _local_review_fallback()
+        pass
 
-    return _local_review_fallback()
+    return unavailable if async_admission else _local_review_fallback()
 
 
 async def _build_review_session_data(context: Optional[ToolContext]) -> dict[str, str]:

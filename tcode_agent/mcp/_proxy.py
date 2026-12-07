@@ -859,7 +859,12 @@ async def _submit_authorized_job(self, context, target_server, target_tool, targ
         tool_args,
         user_message,
         context=context,
+        async_admission=True,
     ))
+    if review_check.get("reason") == "check_unavailable":
+        return ToolResult(title="无法验证人工审核", output="",
+                          error="审核策略暂不可用，未上传文件，也未提交计算。请检查审核服务后再试。",
+                          metadata={"submission_state": "submission_not_sent"})
     review_decision = {
         "requires_review": bool(review_check.get("requires_review", False)),
         "reason": str(review_check.get("reason", "") or ""),

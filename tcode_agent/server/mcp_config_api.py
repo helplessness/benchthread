@@ -271,10 +271,16 @@ async def test_mcp_service(name: str, request: Request):
             info = _extract_contract_payload(raw)
         except Exception:
             raise HTTPException(502, "文件服务已连通；无法验证后台任务声明，请检查网关和服务版本。未提交任务") from None
+        if info.get("code") == "compute_not_authorized":
+            raise HTTPException(403, "文件和 MCP 已连通；当前计算授权未通过，请联系服务提供者核对权限。未提交任务")
         if not info.get("ok") or not info.get("tools"):
-            raise HTTPException(409, "文件服务已连通；后台任务声明或计算凭据未就绪。未提交任务")
-        return {"tools":info["tools"], "check":"published_jobs"}
-    if desktop_opt_in_async(name):
+            raise HTTPException(409, "文件服务已连通；网关尚未识别后台任务声明。未提交任务")
+        return {"tools":info["tools"], "check":"published_jobs", "compute_authorized":info.get("compute_authorized") is True}
+    # An address alone on the built-in gateway is not a personal compute binding.
+    discovery_only = (entry.get("invocation_mode") == "async"
+                      and bool(os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"))
+                      and not any(entry.get(k) for k in ("headers", "dynamic_headers", "personal_artifact_id", "file_transfer")))
+    if desktop_opt_in_async(name) and not discovery_only:
         if entry.get("invocation_mode") != "async":
             raise HTTPException(409, "Gnina 必须配置为异步执行（通过 Job Protocol）")
         from ..mcp._proxy import _extract_contract_payload
@@ -310,7 +316,7 @@ async def test_mcp_service(name: str, request: Request):
         async with Client(protocol(entry["url"], headers=headers, **personal_http_transport_options(entry)),
                           init_timeout=15, timeout=15) as client:
             tools = await client.list_tools()
-        return {"tools": len(tools)}
+        return {"tools": len(tools), **({"check": "discovery_only"} if discovery_only else {})}
     except Exception:
         raise HTTPException(502, "连接测试失败，请检查服务地址、凭据和网络") from None
 
@@ -358,8 +364,8 @@ async def _put_mcp_config(name: str, request: Request):
         headers.update({k.strip(): v for k, v in supplied.items() if k.strip() and v})
     for key in payload.get("remove_headers") or []:
         headers.pop(str(key), None)
-    if any(k.lower() == "x-tcode-compute-token" for k in headers) and not (personal_files and invocation_mode == "async"):
-        raise HTTPException(400, "计算凭据只能用于绑定文件的异步网关，切换调用方式前请先移除该凭据")
+    if any(k.lower() == "x-tcode-compute-token" for k in headers):
+        raise HTTPException(400, "请移除旧的独立计算请求头；绑定私人文件只需个人文件令牌")
     from ..mcp.dynamic_headers import validate_rules
     try:
         dynamic_headers = validate_rules(payload.get('dynamic_headers', old.get('dynamic_headers', {}) if same_url else {}), headers)

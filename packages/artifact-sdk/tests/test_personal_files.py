@@ -8,6 +8,17 @@ from tcode_artifacts.personal_tokens import PersonalTokens, service_data_dir
 from tcode_artifacts.server import _personal_artifact_app, main
 
 
+def test_personal_mcp_stays_private_unless_discovery_is_enabled(tmp_path, monkeypatch):
+    from tcode_artifacts.server import run_personal_mcp
+    import uvicorn
+    fastmcp = pytest.importorskip('fastmcp')
+    def check(app, **kwargs):
+        with TestClient(app) as http:
+            assert http.post('/mcp', json={}).status_code == 401
+    monkeypatch.setattr(uvicorn, 'run', check)
+    run_personal_mcp(fastmcp.FastMCP('private'), data_dir=tmp_path)
+
+
 def test_manage_named_service_does_not_depend_on_cwd_or_create_unknown_service(tmp_path, monkeypatch, capsys):
     home = tmp_path / 'home'
     home.mkdir()
@@ -37,7 +48,7 @@ def test_manage_named_service_does_not_depend_on_cwd_or_create_unknown_service(t
             service_data_dir('alias')
     token = users('issue', 'alice', '--service', 'gnina')
     assert first.owner(token) and not second.owner(token)
-    assert users('list', '--service', 'gnina') == 'alice\tactive'
+    assert 'alice\t已启用\t未授权' in users('list', '--service', 'gnina')
     replacement = users('rotate', 'alice', '--service', 'gnina')
     assert first.owner(replacement) and not first.owner(token)
     users('revoke', 'alice', '--service', 'gnina')

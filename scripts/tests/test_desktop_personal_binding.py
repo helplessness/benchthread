@@ -18,6 +18,39 @@ from tcode_agent.server.desktop_config import personal_url
 from tcode_agent.tools.builtin import artifact_import
 
 
+def test_settings_distinguishes_discovery_permissions_and_execution(tmp_path, monkeypatch):
+    import fastmcp
+    from tcode_agent.server import managed_job_protocol
+    entry = {'url': 'https://example.test/mcp', 'invocation_mode':'async'}
+    monkeypatch.setattr(api, '_read', lambda: {'gnina-mcp':entry})
+    monkeypatch.setattr(managed_job_protocol, 'effective_config', lambda config:config)
+    monkeypatch.setenv('TCODE_INTERNAL_JOB_PROTOCOL_URL', 'http://127.0.0.1')
+    monkeypatch.setenv('TCODE_DESKTOP_MANAGED', '1')
+    monkeypatch.setenv('TCODE_DESKTOP_PAUSE_REMOTE_SERVICES','0')
+    monkeypatch.setattr(api, '_require_admin', lambda _: None)
+    monkeypatch.setattr(api, 'require_current_user', lambda _: SimpleNamespace(tenant_id='lab', user_id='alice'))
+    client = AsyncMock()
+    client.list_tools.return_value = ['public-tool']
+    client.__aenter__.return_value = client
+    monkeypatch.setattr(fastmcp, 'Client', lambda *a, **kw:client)
+    def probe():
+        return asyncio.run(api.test_mcp_service('gnina-mcp', object()))
+    assert probe() == {'tools':1, 'check':'discovery_only'}
+    client.call_tool.assert_not_awaited()
+    entry.update(personal_artifact_id='files',personal_artifact_owner=['lab','alice'])
+    monkeypatch.setattr(api, '_personal_artifact_id', AsyncMock(return_value='files'))
+    monkeypatch.setattr(api.ServerState, 'get_workdir', lambda: tmp_path)
+    monkeypatch.setattr(MCPManager, 'initialize', AsyncMock())
+    gateway = AsyncMock(return_value={'ok':False, 'code':'compute_not_authorized'})
+    monkeypatch.setattr(MCPManager, 'call_tool', gateway)
+    with pytest.raises(HTTPException) as denied:
+        probe()
+    assert denied.value.status_code == 403 and '已连通' in denied.value.detail
+    gateway.return_value = {'ok':True, 'tools':1, 'compute_authorized':True}
+    assert probe()['compute_authorized'] is True
+    assert all(c.args[:2] == ('job-protocol-mcp', 'describe_target_tool') for c in gateway.await_args_list)
+
+
 def test_desktop_accepts_http_without_per_origin_configuration(monkeypatch):
     monkeypatch.setenv("TCODE_DESKTOP_MANAGED", "1")
     addresses = ["http://10.114.114.103:10098", "http://192.168.1.42:10198",

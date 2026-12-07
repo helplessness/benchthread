@@ -72,6 +72,8 @@ if __name__ == "__main__":
 
 已有显式目录的部署可继续用 `run_personal_mcp(..., data_dir=现有路径, service_id=已有ID)`，管理命令也继续用 `--data-dir`。不要同时使用 `service` 和 `data_dir`；切换为新名字不会搬迁已有文件和令牌。[仓库原示例](examples/mcp_server.py)和[其他启动组合](#一份服务供多人使用每人一个-token)仍支持显式目录。
 
+**可选：只公开工具说明。** 默认连握手也需要个人令牌。如果希望其他 MCP 客户端只填地址就能发现服务，可以给 `run_personal_mcp` 增加 `public_tools=("echo_file",)`（替换为实际注册的工具名）。可用 `public_json_resources={URI: 公开的 JSON 对象}` 一起发布静态说明。仅传可以公开的元数据，勿放令牌、文件内容或用户信息。匿名客户端只看到列出的定义，调用不会进入工具实现；`/artifact` 和所有私人结果仍需认证。
+
 ### 桌面 HTTPS 接入
 
 默认桌面不接受上面的环回 MCP 地址。让提供者在文件服务主机配置 HTTPS 反向代理：例如将 `https://lab.example.org/mcp` 和 `https://lab.example.org/artifact/…` 原路径转发至同机 `127.0.0.1:10240`，保留认证头并支持 MCP 流式响应。把示例域名换成桌面后端可达、证书受信任的真实域名。
@@ -117,6 +119,8 @@ PY
 
 这里的“异步”指**先返回 Job ID，断开连接后后台仍继续**，不是把 `def` 换成 `async def`。SDK 负责文件授权，不会替你创建队列或保存任务状态。照着[可运行的第三方异步 MCP](../../examples/third_party_mcp/remote_server.py)写即可：
 
+若要像 Gnina 一样开放 MCP 调用，在 `run_personal_mcp` 中用 `public_call_tools=("echo",)` 指定可匿名调用的工具。只列出可以公开执行的实现；匿名调用不继承服务进程的 Artifact 凭据。调用方传入个人令牌后才能使用自己的文件。Gnina 不检查计算账号；桌面使用方法见[部署说明](../../desktop/README.md)。其他服务原有的认证和可选账号策略不变。
+
 | 在哪里 | 应该做什么 |
 | --- | --- |
 | `submit_prediction`（仍在用户请求中） | 按当前用户和 `request_id` 查重；相同请求返回原 Job ID，不同参数复用同一 ID 要拒绝。调用 `io = ArtifactIO()`、`grant = io.delegate_job(data_dir, input_refs)`，把任务、服务 ID 和受限凭据存到服务端私有存储。只向调用方返回 Job ID 和状态。 |
@@ -133,6 +137,8 @@ EXAMPLE_AUTH_MODE=personal-tokens TMCP_ARTIFACT_SERVICE_ID=lab-async \
 ```
 
 默认监听本机 `10230`。示例中的四个工具分别是 `submit_prediction`、`get_prediction_status`、`cancel_prediction` 和 `get_prediction_result`。这是服务提供者的持久任务示例，不代表在桌面保存个人文件绑定后就自动完成 Job Protocol 注册。
+
+若服务向桌面发布 `tcode://async-target/v1` 的 `remote-job` 声明，可在同一声明中设置 `"computeCredential": "account"`。同时提供**非公开**资源 `tcode://async-target/authorization`，在已认证请求中返回 `{"authorized": true}` 或 `{"authorized": false}`。网关用同一份个人凭据做只读检查；真正提交时，服务仍须重新检查权限。不要把授权状态放进 `public_json_resources`，也不要给查询本人已有状态和结果的工具加上“可新建计算”的要求。
 
 桌面内置 Job Protocol 的受信注册端可用 `credential_binding` 引用「MCP 服务」中已有的个人文件绑定名称。注册仅适用于 `remote-job`，目标 URL 和账号须与绑定一致，不要在注册请求传 `headers` 或个人令牌。网关只保存连接指纹；配置或令牌变化时，旧任务不会换成新身份提交或查询。远端仍需实现上面的持久任务协议和任务级文件授权。
 

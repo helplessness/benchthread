@@ -564,7 +564,8 @@ def run_artifact(*, data_dir, service_id=None, token=None, host='127.0.0.1', por
 
 
 def run_personal_mcp(mcp, *, data_dir=None, service=None, files=False, service_id=None, host='127.0.0.1', port=10240,
-                     max_file_bytes=DEFAULT_FILE_LIMIT, max_store_bytes=DEFAULT_STORE_LIMIT):
+                     max_file_bytes=DEFAULT_FILE_LIMIT, max_store_bytes=DEFAULT_STORE_LIMIT,
+                     public_tools=(), public_json_resources=None, public_call_tools=()):
     """Serve stateless MCP with per-request personal auth and optional same-origin files."""
     from fastapi import FastAPI
     from starlette.datastructures import Headers
@@ -582,7 +583,37 @@ def run_personal_mcp(mcp, *, data_dir=None, service=None, files=False, service_i
             service_id = service
     tokens = PersonalTokens(data_dir)
     mcp_http = mcp.http_app(path='/mcp', stateless_http=True)
-    app = FastAPI(lifespan=mcp_http.lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    public_http = None
+    lifespan = mcp_http.lifespan
+    if public_tools or public_json_resources or public_call_tools:
+        # A stateless catalogue at the same URL, with no private handlers, worker
+        # middleware, or file client. Never forward anonymous RPCs to the real MCP.
+        from contextlib import asynccontextmanager
+        from fastmcp import FastMCP
+        from fastmcp.resources import TextResource
+        from fastmcp.tools import Tool
+
+        public = FastMCP(mcp.name)
+        class PublicTool(Tool):
+            async def run(self, arguments):
+                raise PermissionError('Personal token required to call this tool')
+
+        for uri, value in (public_json_resources or {}).items():
+            public.add_resource(TextResource(name=uri, uri=uri, mime_type='application/json', text=json.dumps(value)))
+        public_http = public.http_app(path='/mcp', stateless_http=True)
+        @asynccontextmanager
+        async def lifespan(app):
+            async with mcp_http.lifespan(app) as state:
+                for name in dict.fromkeys((*public_tools, *public_call_tools)):
+                    tool = await mcp.get_tool(name)
+                    if tool is None:
+                        raise ValueError(f'unknown public tool: {name}')
+                    public.add_tool(tool if name in public_call_tools else PublicTool(
+                        name=name, description=tool.description, parameters=tool.parameters, output_schema=tool.output_schema))
+                async with public_http.lifespan(app):
+                    yield state
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     local_url = None
     if files:
         artifact = _personal_artifact_app(data_dir, service_id, max_file_bytes, max_store_bytes)
@@ -593,7 +624,15 @@ def run_personal_mcp(mcp, *, data_dir=None, service=None, files=False, service_i
         app.mount(PREFIX, artifact)
 
     async def authenticated(scope, receive, send):
-        scheme, _, credential = Headers(scope=scope).get('authorization', '').partition(' ')
+        headers = Headers(scope=scope)
+        if public_http is not None and 'authorization' not in headers:
+            # No personal identity or ambient provider file credentials for public tools.
+            binding = request_identity.set(('', '', None, None))
+            try:
+                return await public_http(scope, receive, send)
+            finally:
+                request_identity.reset(binding)
+        scheme, _, credential = headers.get('authorization', '').partition(' ')
         owner = tokens.owner(credential) if scheme.lower() == 'bearer' else None
         if not owner:
             return await JSONResponse({'detail': 'Personal token required'}, 401)(scope, receive, send)
@@ -657,13 +696,15 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     users = commands.add_parser('users', help='manage personal credentials locally')
     operations = users.add_subparsers(dest='action', required=True)
-    for operation in ('issue', 'rotate', 'revoke', 'list'):
+    for operation in ('issue', 'rotate', 'revoke', 'list', 'grant-compute', 'revoke-compute'):
         sub = operations.add_parser(operation)
         location = sub.add_mutually_exclusive_group(required=True)
         location.add_argument('--data-dir', type=Path)
         location.add_argument('--service', help='name used to start this personal service')
         if operation != 'list':
             sub.add_argument('name')
+        else:
+            sub.add_argument('--files-only', action='store_true')
     serve = commands.add_parser('serve')
     serve.add_argument('--host', default='127.0.0.1')
     serve.add_argument('--port', type=int, default=18081)
@@ -683,11 +724,21 @@ def main():
         if command == 'users':
             from .personal_tokens import PersonalTokens, service_data_dir
             data_dir, service = options.pop('data_dir'), options.pop('service')
-            result = PersonalTokens(service_data_dir(service) if service is not None else data_dir).manage(**options)
-            if isinstance(result, list):
-                for name, active in result:
-                    print(name, 'active' if active else 'revoked', sep='\t')
-            elif result:
+            directory = service_data_dir(service) if service is not None else data_dir
+            if options['action'] == 'list':
+                rows = PersonalTokens.list_access(directory)
+                if options['files_only']:
+                    print('账号\t文件令牌')
+                    for name, active, _ in rows:
+                        print(name, '已启用' if active else '已撤销', sep='\t')
+                    return
+                print('账号\t文件令牌\t计算授权')
+                for name, active, compute in rows:
+                    status = '已授权' if active else '已授权（文件令牌已撤销，暂不可用）'
+                    print(name, '已启用' if active else '已撤销', status if compute else '未授权', sep='\t')
+                return
+            result = PersonalTokens(directory).manage(**options)
+            if result:
                 print(result)
             return
         run_artifact(**options)

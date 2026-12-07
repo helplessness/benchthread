@@ -72,3 +72,79 @@ async def test_all_pending_notices_are_compact_scoped_and_not_limited_to_500(mon
     assert notices["count"] == notices["total"] == 501
     assert {r["id"] for r in notices["reviews"]} == {str(n) for n in range(501)}
     assert all("tool_args" not in r and "private" not in r["review_data"] for r in notices["reviews"])
+
+
+@pytest.mark.anyio
+async def test_desktop_async_checks_review_before_any_upload_or_queue(tmp_path, monkeypatch):
+    import json
+    from unittest.mock import AsyncMock, Mock
+
+    from tcode_agent.mcp import _proxy, _review, _utils, artifact_boundary
+    from tcode_agent.tools.base import ToolContext
+
+    workdir = tmp_path / "workdirs" / "tenant" / "alice" / "lab"
+    workdir.mkdir(parents=True)
+    config = tmp_path / "review.json"
+    config.write_text(json.dumps({
+        "enabled": True,
+        "required_review_tools": {"fixture": {"tools": ["compute"],
+            "auto_review_conditions": {"count": {"operator": "gt", "value": 10}}}},
+        "auto_review_rules": {"user_request_keywords": {"enabled": True, "keywords": ["审核"]}},
+    }))
+    monkeypatch.setenv("TCODE_DESKTOP_MANAGED", "1")
+    monkeypatch.setenv("TCODE_TRACKER_API_BASE", "http://127.0.0.1:12345")
+    monkeypatch.setenv("TCODE_HUMAN_REVIEW_API_BASE", "http://127.0.0.1:12345")
+    monkeypatch.setenv("TCODE_USER_WORKDIRS_ROOT", str(tmp_path / "workdirs"))
+    monkeypatch.setenv("HUMAN_REVIEW_ENABLED", "true")
+    monkeypatch.setenv("HUMAN_REVIEW_CONFIG_PATH", str(config))
+    monkeypatch.setattr(ServerState, "get_workdir", lambda: str(tmp_path))
+    approvals = Mock(return_value=None)
+    monkeypatch.setattr(api, "_has_approved_review_for_call", approvals)
+    http = Mock(side_effect=AssertionError("desktop uses scoped evaluation, not loopback HTTP"))
+    monkeypatch.setattr(_utils.aiohttp, "ClientSession", http)
+    review = AsyncMock(return_value={"identifier": "REVIEW-test", "status": "pending_review"})
+    upload = AsyncMock(side_effect=AssertionError("must not upload before review"))
+    monkeypatch.setattr(_review, "enqueue_human_review_issue", review)
+    monkeypatch.setattr(artifact_boundary, "prepare_mcp_artifact_arguments", upload)
+    ctx = ToolContext(session_id="test", message_id="test", agent="build", abort=None,
+                      extra={"workdir": str(workdir), "tenant_id": "tenant", "user_id": "alice", "workspace_id": "lab"})
+
+    async def submit():
+        return await _proxy._submit_authorized_job(None, ctx, "fixture", "compute", "fixture",
+                                                  {"input_config": {"count": 9}}, "请先审核", "notify")
+
+    result = await submit()
+    assert result.metadata["human_review_required"] is True
+    assert review.call_args.kwargs["review_check"]["trigger"] == "user_keyword_match"
+    assert approvals.call_args.kwargs["allowed_workdir_root"] == str(workdir)
+    upload.assert_not_awaited()
+    http.assert_not_called()
+    normal = await _utils._check_human_review_required("fixture", "compute", {"input_config":{"count": 9}},
+                                                     context=ctx, async_admission=True)
+    assert normal == {"requires_review": False, "reason": "no_review_required"}
+    threshold = await _utils._check_human_review_required("fixture", "compute", {"input_config":{"count": 11}},
+                                                        context=ctx, async_admission=True)
+    assert threshold["requires_review"] is True
+    config.write_text("malformed")
+    blocked = await submit()
+    assert blocked.metadata["submission_state"] == "submission_not_sent"
+    assert review.await_count == 1
+    upload.assert_not_awaited()
+
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    @asynccontextmanager
+    async def forbidden(*args, **kwargs):
+        assert kwargs["allow_redirects"] is False
+        yield SimpleNamespace(status=403)
+
+    @asynccontextmanager
+    async def external():
+        yield SimpleNamespace(post=forbidden)
+
+    monkeypatch.setenv("TCODE_HUMAN_REVIEW_API_BASE", "http://127.0.0.1:12346")
+    monkeypatch.setattr(_utils.aiohttp, "ClientSession", external)
+    assert (await submit()).metadata["submission_state"] == "submission_not_sent"
+    assert review.await_count == 1
+    upload.assert_not_awaited()

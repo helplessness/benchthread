@@ -316,7 +316,12 @@ class MCPTool(Tool):
                 args,
                 user_message,
                 context=context,
+                **({"async_admission": True} if should_route else {}),
             )
+            if should_route and review_check.get("reason") == "check_unavailable":
+                return ToolResult(title="无法验证人工审核", output="",
+                                  error="审核策略暂不可用，未上传文件，也未提交计算。",
+                                  metadata={"submission_state": "submission_not_sent"})
             approved_override = review_check.get("approved_tool_args_override")
             if isinstance(approved_override, dict) and approved_override:
                 args = dict(approved_override)
