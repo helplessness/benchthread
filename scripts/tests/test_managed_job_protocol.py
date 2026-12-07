@@ -60,9 +60,6 @@ def test_new_job_store_leaves_legacy_archive_untouched(tmp_path, monkeypatch):
     archive = root / "jobs.sqlite3"
     archive.write_bytes(b"legacy job archive")
     monkeypatch.delenv("TCODE_PLUGIN_JOB_PROTOCOL_URL", raising=False)
-    with pytest.raises(RuntimeError, match="旧 TMCP 任务库"):
-        with managed_job_protocol(tmp_path):
-            pytest.fail("gateway must not start before opting out of legacy recovery")
 
     async def check(endpoint):
         async with Client(StreamableHttpTransport(endpoint, headers={
@@ -70,7 +67,7 @@ def test_new_job_store_leaves_legacy_archive_untouched(tmp_path, monkeypatch):
         })) as client:
             assert "submit_job" in {tool.name for tool in await client.list_tools()}
 
-    with managed_job_protocol(tmp_path, allow_legacy_archive=True) as endpoint:
+    with managed_job_protocol(tmp_path) as endpoint:
         asyncio.run(check(endpoint))
         assert (root / "tcode-jobs.sqlite3").exists()
     assert archive.read_bytes() == b"legacy job archive"

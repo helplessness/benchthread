@@ -177,12 +177,7 @@ def start_optional_job_protocol(project: Path, runtime: Path, stack: ExitStack) 
     except (OSError, ValueError, AttributeError, TypeError):
         return ""
     try:
-        # The built-in gateway uses tcode-jobs.sqlite3. This explicit desktop
-        # opt-in only skips the legacy-file guard; it never opens jobs.sqlite3.
-        return stack.enter_context(managed_job_protocol(
-            runtime, configs=[path],
-            allow_legacy_archive=os.environ.get("TCODE_DESKTOP_JOB_PROTOCOL_NEW_STORE") == "1",
-        ))
+        return stack.enter_context(managed_job_protocol(runtime, configs=[path]))
     except Exception as exc:
         os.environ["TCODE_INTERNAL_JOB_PROTOCOL_FAILED"] = "1"
         print(f"Job Protocol 不可用，桌面端将以降级模式继续启动：{exc}", file=sys.stderr)

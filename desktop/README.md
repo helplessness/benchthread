@@ -69,7 +69,7 @@ bash scripts/start_tmcp_mcp.sh list-users gnina
 
 测试连接只检查工具、文件绑定及后台任务声明，不运行计算。已有文件令牌无需重发；如曾手填 `X-TCode-Compute-Token`，从高级请求头中移除。桌面任务仍走 Job Protocol 和原审核流程；任务记录与结果不会因 MCP 开放而公开。
 
-若从旧版切换到桌面内置 Job Protocol，**确定不需要恢复旧任务**后，可用 `TCODE_DESKTOP_JOB_PROTOCOL_NEW_STORE=1 ./scripts/start_desktop.sh` 启动。内置网关使用单独的任务库，不迁移或覆盖旧记录，也不替换显式配置的外部网关。
+内置 Job Protocol 只使用 `tcode-jobs.sqlite3`，不需要切库开关。显式配置的外部网关仍使用自己的任务存储。
 
 启动优先使用 `.tcode-local/desktop.env`；可用 `TCODE_DESKTOP_ENV_FILE` 指定其他文件。保留对 `TCODE_ENV_FILE` 的显式开发配置兼容。没有桌面环境文件时复用现有模型/登录配置，但 MCP 路由始终使用独立桌面文件，不继承 Web 的本机 MCP 或 Runner。缺基础配置时按[配置指南](../docs/CONFIGURATION.md)初始化。
 

@@ -106,12 +106,9 @@ def stop_child(child):
 
 
 @contextmanager
-def managed_job_protocol(runtime: Path, *, configs=(), allow_legacy_archive: bool = False):
+def managed_job_protocol(runtime: Path, *, configs=()):
     global _worker_token
     root = runtime / ".tcode/job-protocol"
-    old_db = root / "jobs.sqlite3"
-    if old_db.exists() and not allow_legacy_archive:
-        raise RuntimeError("检测到旧 TMCP 任务库；请配置原 Job Protocol 地址，避免旧任务失联")
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
     with (root / "owner.lock").open("a+b") as owner, TemporaryDirectory(prefix="tcode-job-ready-") as temp:
         lock_file(owner, blocking=False)
