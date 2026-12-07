@@ -1,4 +1,4 @@
-import { Show, createResource, createSignal, onCleanup } from 'solid-js';
+import { Show, createResource, createSignal, createUniqueId, onCleanup } from 'solid-js';
 import {
   AppBridge,
   PostMessageTransport,
@@ -112,6 +112,9 @@ const resolveApp = async (block: McpAppContentBlock): Promise<AppResolution> => 
 
 export default function McpAppHost(props: McpAppHostProps) {
   const [opened, setOpened] = createSignal(false);
+  const [collapsed, setCollapsed] = createSignal(false);
+  const [scale, setScale] = createSignal(1);
+  const panelId = createUniqueId();
   const jobRequest = (call?: {name: string; arguments: Record<string, unknown>}) => fetch('/api/mcp-apps/v1/job-result', {
     method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ session_id: props.block.session_id, identifier: props.block.async_task, call }),
@@ -334,9 +337,17 @@ export default function McpAppHost(props: McpAppHostProps) {
           : 'border border-[#2a3136]'
       }`}
     >
-      <div class="border-b border-[#2a3136] px-4 py-2 text-xs text-[#9faeb7]">
-        交互式分析界面
+      <div class="flex items-center gap-2 px-3 text-xs text-[var(--tcode-text,#b5c2cb)]">
+        <button type="button" class="flex min-w-0 flex-1 items-center justify-between py-2 text-left" aria-expanded={!collapsed()} aria-controls={panelId} onClick={() => setCollapsed(!collapsed())}>
+          <span>交互式分析界面</span><span>{collapsed() && pendingToolCall() ? '待确认 · ' : ''}{collapsed() ? '展开 ▾' : '收起 ▴'}</span>
+        </button>
+        <Show when={!collapsed()}>
+          <select aria-label="交互界面缩放" class="shrink-0 rounded bg-[var(--tcode-surface-muted,#20292f)] px-1 py-1" value={scale()} onChange={e => setScale(Number(e.currentTarget.value))}>
+            {[0.5, 0.75, 0.9, 1, 1.25].map(value => <option value={value}>{Math.round(value * 100)}%</option>)}
+          </select>
+        </Show>
       </div>
+      <div id={panelId} inert={collapsed()} classList={{'h-0': collapsed(), 'invisible': collapsed(), 'overflow-hidden': collapsed()}}>
       <Show when={selectionNotice()}><div role="status" class="px-4 py-2 text-sm text-green-300">{selectionNotice()}</div></Show>
       <Show when={pendingToolCall()}>
         {(pending) => (
@@ -378,6 +389,8 @@ export default function McpAppHost(props: McpAppHostProps) {
         )}
       >
         {(hosted) => (
+          <div class="overflow-auto border-t border-[#2a3136]" style={{ 'max-height': '65dvh' }}>
+          <div class="relative overflow-hidden" style={{height: `${height() * scale()}px`}}>
           <iframe
             title="交互式分析界面"
             sandbox="allow-scripts"
@@ -385,8 +398,9 @@ export default function McpAppHost(props: McpAppHostProps) {
             referrerPolicy="no-referrer"
             srcdoc={hosted().document}
             onLoad={(event) => { void connectBridge(event.currentTarget); }}
-            style={{ width: '100%', height: `${height()}px`, border: '0' }}
+            style={{ position: 'absolute', inset: '0 auto auto 0', width: `${100 / scale()}%`, height: `${height()}px`, border: '0', transform: `scale(${scale()})`, 'transform-origin': 'top left' }}
           />
+          </div></div>
         )}
       </Show>
       <Show when={bridgeError()}>
@@ -394,6 +408,7 @@ export default function McpAppHost(props: McpAppHostProps) {
           {props.block.fallback}（{bridgeError()}）
         </div>
       </Show>
+      </div>
     </div></Show>
   );
 }
