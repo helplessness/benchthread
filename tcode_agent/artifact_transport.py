@@ -87,13 +87,21 @@ def _response_error(exc: Exception) -> ArtifactMaterializationError:
     return ArtifactMaterializationError(f"Artifact service request failed: {exc}")
 
 
-def _request_json(url: str, *, headers: Optional[dict[str, str]] = None) -> dict[str, Any]:
+def _open_personal(request, *, timeout):
+    from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *args):
+            return None
+    return build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=timeout)
+
+
+def _request_json(url: str, *, headers: Optional[dict[str, str]] = None, _open=None) -> dict[str, Any]:
     request = Request(url, headers=_artifact_headers() if headers is None else headers, method="GET")
     token = request.headers.pop('X-artifact-token', None)
     if token:
         request.add_unredirected_header('X-Artifact-Token', token)
     try:
-        with urlopen(request, timeout=_request_timeout()) as response:
+        with (_open or urlopen)(request, timeout=_request_timeout()) as response:
             limit = _env_int('TCODE_ARTIFACT_MANIFEST_MAX_BYTES', 16 * 1024 * 1024)
             raw = response.read(limit + 1)
             if len(raw) > limit:
@@ -120,6 +128,8 @@ def _valid_bundle_ref(value: Any) -> Optional[dict[str, str]]:
     ref = {"kind": "artifact_bundle", "bundle_id": bundle_id}
     if value.get('service_id'):
         ref['service_id'] = value['service_id']
+    if value.get('binding_fingerprint'):
+        ref['binding_fingerprint'] = value['binding_fingerprint']
     return ref
 
 
@@ -213,6 +223,7 @@ def _download_artifact(
     max_file_bytes: int,
     preserve_existing: bool = False,
     headers: Optional[dict[str, str]] = None,
+    _open=None,
 ) -> bool:
     """Download one artifact atomically; return False when reused locally."""
 
@@ -238,7 +249,7 @@ def _download_artifact(
     digest = hashlib.sha256()
     received = 0
     try:
-        with urlopen(request, timeout=_request_timeout()) as response, temp.open(
+        with (_open or urlopen)(request, timeout=_request_timeout()) as response, temp.open(
             "xb"
         ) as output:
             while True:
@@ -319,6 +330,7 @@ def materialize_output_bundle(
     expected_file: Optional[dict[str, Any]] = None,
     rename_conflicts: bool = True,
     target_server: str | None = None,
+    control_workdir: str = "",
 ) -> Optional[dict[str, Any]]:
     """Download and verify an ``output_bundle`` below ``destination``.
 
@@ -333,12 +345,29 @@ def materialize_output_bundle(
     service_id = bundle_ref.get('service_id', '')
     if target_server == '':
         raise ArtifactMaterializationError('无法识别产物所属 MCP，请选择来源服务后取回文件')
-    selected, configured_url, headers = _artifact_endpoint(service_id, target_server=target_server) if target_server else _artifact_endpoint(service_id)
+    personal = {}
+    if bundle_ref.get('binding_fingerprint'):
+        from .workspace_lifecycle import managed_workspace_owner_from_path
+        from .server.state import ServerState
+        from .mcp.personal_binding import async_file_endpoint, async_entry
+        from .server.job_protocol import _digest
+        owner = managed_workspace_owner_from_path(control_workdir, server_workdir=ServerState.get_workdir())
+        if not owner or not target_server or not async_entry(target_server):
+            raise ArtifactMaterializationError("原文件绑定或工作区归属不可用，不改用其他服务")
+        selected, configured_url, headers = async_file_endpoint(target_server, service_id, dict(zip(("tenant_id","user_id"), owner)))
+        fingerprint = _digest([target_server,list(owner[:2]),configured_url.removesuffix('/artifact')+'/mcp',selected,
+                               "Bearer " + headers["X-Artifact-Token"]])
+        if fingerprint != bundle_ref["binding_fingerprint"] or base_url:
+            raise ArtifactMaterializationError("原任务的文件绑定已变化，未下载")
+        personal = {"_open":_open_personal}
+    else:
+        selected, configured_url, headers = _artifact_endpoint(service_id, target_server=target_server) if target_server else _artifact_endpoint(service_id)
     if selected and base_url and base_url.rstrip('/') != configured_url:
         raise ArtifactMaterializationError('Artifact service_id conflicts with base_url')
     service_url = str(base_url or configured_url).rstrip("/")
     metadata = _request_json(
         f"{service_url}/api/v1/bundles/{quote(bundle_id, safe='')}",
+        **personal,
         **({'headers': headers} if selected else {}),
     )
     if str(metadata.get("bundle_id") or "").strip() != bundle_id:
@@ -498,6 +527,7 @@ def materialize_output_bundle(
             expected_sha256=entry["sha256"],
             max_file_bytes=max_file_bytes,
             preserve_existing=preserve_existing,
+            **personal,
             **({'headers': headers} if selected else {}),
         )
         downloaded_count += int(downloaded)

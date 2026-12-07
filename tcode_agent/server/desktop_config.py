@@ -47,9 +47,15 @@ def local_development_services() -> bool:
             and os.environ.get("TCODE_DESKTOP_DEV_LOCAL_SERVICES") == "1")
 
 
+def desktop_remote_personal_http(url: str) -> bool:
+    """Desktop personal MCP can use HTTP without permitting new local destinations."""
+    return os.environ.get("TCODE_DESKTOP_MANAGED") == "1" and remote_url(url) and urlsplit(url).scheme == "http"
+
+
 def personal_url(url, *, allow_loopback):
     return remote_url(url, allow_loopback=allow_loopback) and (
-        urlsplit(url).scheme == 'https' or urlsplit(url).hostname in {'localhost', '127.0.0.1', '::1'})
+        urlsplit(url).scheme == 'https' or urlsplit(url).hostname in {'localhost', '127.0.0.1', '::1'}
+        or desktop_remote_personal_http(url))
 
 
 def artifact_configuration(entry: dict, *, allow_loopback: bool | None = None, saving: bool = False) -> dict:

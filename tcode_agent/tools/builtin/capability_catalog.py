@@ -284,6 +284,8 @@ class CapabilityCatalogTool(Tool):
             server = str(value.get("server") or "")
             route = MCPManager.get_server_route_info(server)
             connected = str(getattr(status.get(server), "status", "")) == "connected"
+            if not connected and not include_unavailable:
+                continue
             callable_now = connected and bool(route.get("user_callable"))
             item = {
                 "kind": "mcp_tool",
@@ -297,7 +299,7 @@ class CapabilityCatalogTool(Tool):
                 "callable": callable_now and tool_id in current,
                 "available": connected,
                 "loaded": tool_id in current,
-                "execution_route": "direct" if callable_now else "async_submission",
+                "execution_route": "direct" if route.get("user_callable") else "async_submission",
                 "route_mode": route.get("route_mode"),
                 "submit_via": route.get("submit_via"),
                 "call_via": {"tool": tool_id} if callable_now else None,

@@ -58,6 +58,12 @@ def pin_input_file_contract(context, server: str, tool: str, payload: dict) -> d
                 "files": deepcopy(files), "files_hash": digest,
                 "schema_hash": str(payload.get("schema_hash") or ""),
                 "source": "tmcp.describe_target_tool"}
+    if "binding_fingerprint" in payload:
+        fingerprint = payload["binding_fingerprint"]
+        if not isinstance(fingerprint, str) or not re.fullmatch("[a-f0-9]{64}", fingerprint):
+            raise ValueError("个人文件绑定摘要无效")
+        contract["binding_fingerprint"] = fingerprint
+        contract["target_version"] = str(payload.get("target_version") or "")
     contracts = dict(getattr(context, "_mcp_file_contracts", {}))
     existing = contracts.get((server, tool))
     if existing is not None:
@@ -69,7 +75,8 @@ def pin_input_file_contract(context, server: str, tool: str, payload: dict) -> d
 
 async def prepare_input_file_contract(server: str, tool: str, arguments: dict, context) -> None:
     server, tool, _, _ = _target_arguments(server, tool, arguments)
-    if (server, tool) not in PUBLISHED_INPUT_TARGETS or input_file_contract(context, server, tool) is not None:
+    from ..mcp.personal_binding import async_entry
+    if ((server, tool) not in PUBLISHED_INPUT_TARGETS and not async_entry(server)) or input_file_contract(context, server, tool) is not None:
         return
     if context is None:
         raise ValueError("文件声明缺少调用上下文，未上传或入队")
@@ -78,8 +85,10 @@ async def prepare_input_file_contract(server: str, tool: str, arguments: dict, c
     try:
         if not MCPManager.is_initialized():
             await MCPManager.initialize()
+        from ..mcp._utils import _context_workspace_claims
         raw = await MCPManager.call_tool("job-protocol-mcp", "describe_target_tool", {"input": {
             "target_server": server, "target_tool": tool, "detail": "compact", "fields": [],
+            **(_context_workspace_claims(context) if async_entry(server) else {}),
         }})
     except Exception as exc:
         raise ValueError(f"无法取得TMCP文件声明（{type(exc).__name__}），请检查Job Protocol连接与部署；"
@@ -166,7 +175,8 @@ def declared_resource_paths(
     """Parse one pinned declaration for both snapshots and transport."""
     server, tool, values, prefix = _target_arguments(server, tool, arguments)
     fields = NATIVE_INPUT_FILES.get((server, tool))
-    if (server, tool) in PUBLISHED_INPUT_TARGETS and not legacy:
+    from ..mcp.personal_binding import async_entry
+    if ((server, tool) in PUBLISHED_INPUT_TARGETS or async_entry(server)) and not legacy:
         contract = input_file_contract(context, server, tool)
         if contract is None:
             raise ValueError("TMCP文件声明尚未加载，不能按静态表或关键词猜测输入")

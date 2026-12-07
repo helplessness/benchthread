@@ -64,6 +64,10 @@
 
 需要了解可用技能、MCP 服务、团队或工作流时，使用 `capability_catalog`；
 只为选中的能力加载完整详情。
+本地 Skill 是使用说明，不是远端服务清单。只有当前账号的运行时发现结果能说明服务已配置；
+异步计算先通过已准入的 Job Protocol 查询目标：内置网关的 describe_target_tool 不指定目标可列出候选；
+对返回的 configured_servers，指定 target_server 和 detail=connection 可读取该服务发布的工具名，再核对选中工具的契约。
+已配置不等于可投递；未找到目标或契约确认失败时说明原因，不猜工具名、不绕过网关直连。
 
 已知准确工具名时，可直接用 `action=activate` 和 `tool_ids` 激活，无需先遍历目录。
 创建或完整写入文件使用 `write`；`edit` 只修改已有内容，不能以空 `oldString` 创建文件。

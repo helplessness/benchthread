@@ -23,7 +23,7 @@ def test_personal_binding_tracks_owner_removal_and_explicit_routes(tmp_path, mon
                                 'url':'https://lab.example/mcp','headers':{'Authorization':'Bearer fixture'}}}))
     assert artifact_import._service_candidates('',owner) == {'lab-files':'echo'}
     assert not artifact_import._service_candidates('',{**owner,'user_id':'bob'})
-    assert artifact_import._file_endpoint('lab-files',owner) == ('lab-files','https://lab.example/artifact',{'X-Artifact-Token':'fixture'})
+    assert artifact_import._file_endpoint('lab-files',owner) == ('lab-files','https://lab.example/artifact',{'X-Artifact-Token':'fixture'},False)
     monkeypatch.setenv('TMCP_ARTIFACT_SERVICES','{"lab-files":{"url":"https://other.example/artifact"}}')
     assert not artifact_import._service_candidates('',owner)
     assert artifact_import._file_endpoint('lab-files',owner)[2] == {}

@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from fastmcp.resources import Resource
 from fastmcp.server.providers import Provider
 
+from ..mcp.personal_binding import is_personal
 from .desktop_config import remote_url
 
 class JobSkillResources(Provider):
@@ -33,7 +34,7 @@ class JobSkillResources(Provider):
             and target.get("invocation_mode") == "async" and not target.get("file_transfer")
             and target.get("transport", "streamable-http") == "streamable-http"
             and remote_url(target.get("url", ""), allow_loopback=True)
-            and not target.get("dynamic_headers")
+            and not target.get("dynamic_headers") and not is_personal(target)
             and not (urlsplit(target["url"]).port == self.port
                      and urlsplit(target["url"]).hostname in {"localhost", "127.0.0.1", "::1"})
         }

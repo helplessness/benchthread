@@ -76,7 +76,7 @@ if __name__ == "__main__":
 
 默认桌面不接受上面的环回 MCP 地址。让提供者在文件服务主机配置 HTTPS 反向代理：例如将 `https://lab.example.org/mcp` 和 `https://lab.example.org/artifact/…` 原路径转发至同机 `127.0.0.1:10240`，保留认证头并支持 MCP 流式响应。把示例域名换成桌面后端可达、证书受信任的真实域名。
 
-在 **设置 → MCP 服务 → 添加常规 MCP** 填服务名称和上述 HTTPS **/mcp** 地址，勾选 **使用此 MCP 自带的个人文件服务**，填写提供者签发的个人令牌（只填令牌值），点 **保存并连接**。桌面会用同一凭据验证同源的 `/artifact/health`；不用再手工添加 Artifact，也不会覆盖已登记的同 ID 服务。可在聊天里按服务名称列目录，并选一个自己的文件下载到工作区。
+在 **设置 → MCP 服务 → 添加 MCP** 填服务名称和上述 HTTPS **/mcp** 地址，打开 **绑定个人文件**，填写提供者签发的个人令牌（只填令牌值），点 **保存并连接**。桌面会用同一凭据验证同源的 `/artifact/health`；不用再手工添加 Artifact，也不会覆盖已登记的同 ID 服务。可在聊天里按服务名称列目录，并选一个自己的文件下载到工作区。
 
 只连接 MCP 的其他 Agent 使用同一个 `/mcp` 地址和 `Authorization: Bearer <个人令牌>` 即可；不处理文件时无需配置 `/artifact` 或安装 Artifact SDK。
 
@@ -133,6 +133,8 @@ EXAMPLE_AUTH_MODE=personal-tokens TMCP_ARTIFACT_SERVICE_ID=lab-async \
 ```
 
 默认监听本机 `10230`。示例中的四个工具分别是 `submit_prediction`、`get_prediction_status`、`cancel_prediction` 和 `get_prediction_result`。这是服务提供者的持久任务示例，不代表在桌面保存个人文件绑定后就自动完成 Job Protocol 注册。
+
+桌面内置 Job Protocol 的受信注册端可用 `credential_binding` 引用「MCP 服务」中已有的个人文件绑定名称。注册仅适用于 `remote-job`，目标 URL 和账号须与绑定一致，不要在注册请求传 `headers` 或个人令牌。网关只保存连接指纹；配置或令牌变化时，旧任务不会换成新身份提交或查询。远端仍需实现上面的持久任务协议和任务级文件授权。
 
 ## 一份服务供多人使用：每人一个 Token
 
@@ -459,7 +461,7 @@ TCODE_MANAGED_JOB_PROTOCOL=1 PYTHON_BIN="$PWD/.venv/bin/python" \
 ### 2. 在 Web 登记 MCP 和文件服务
 
 1. 登录 Web，先选择或新建工作区，例如 `artifact-demo`。文件传输声明按工作区保存；后续在同一工作区测试。
-2. 打开 **设置 → MCP 服务 → 添加常规 MCP**。服务名称填 `sdk-echo`，MCP 地址填 `http://192.168.1.20:18080/mcp`（替换 IP），传输方式选 **Streamable HTTP**，调用方式选 **异步执行（通过 Job Protocol）**。
+2. 打开 **设置 → MCP 服务 → 添加 MCP**。服务名称填 `sdk-echo`，MCP 地址填 `http://192.168.1.20:18080/mcp`（替换 IP），传输方式选 **Streamable HTTP**，调用方式选 **异步执行（通过 Job Protocol）**。
 3. 勾选 **为自定义异步 MCP 配置文件字段**，远端接收方式选 **已支持产物引用**。点击 **发现工具与参数（不提交计算）**，展开 `echo_file`，勾选 **启用此工具的异步接入**，把 `input_file` 设为 **文件 / 文件列表**，点 **保存并连接**。保存后应看到 **已注册文件传输**。
 4. 打开 **设置 → 文件服务**（也可能显示为 **设置 → 远端服务**），点「添加服务」。服务 ID 填 `echo-files`，显示名称可填「Echo 文件服务」，服务地址填 `http://192.168.1.20:18080/artifact`（替换 IP），凭据环境变量名填 `ECHO_ARTIFACT_TOKEN`（**不是令牌本身**），绑定的 MCP 名称填 `sdk-echo`。普通上传的默认服务可按需勾选。点 **保存 Artifact 配置**，用同一个运行目录**重启 Web**（无需重启 MCP），再回到该页面点 **测试连接**，应显示「连接正常」。只有下一步取回文件才算跑通。
 

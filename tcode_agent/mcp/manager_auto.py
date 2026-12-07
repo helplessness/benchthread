@@ -20,7 +20,7 @@ from .apps import (
     tool_is_visible_to_model,
 )
 from .sandbox_boundary import mcp_sandbox_boundary_error
-from .personal_binding import allows_workspace
+from .personal_binding import allows_workspace, is_personal, personal_http_transport_options, personal_transport_allowed
 
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
@@ -326,6 +326,9 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             return True
 
         server = (server_name or "").strip().lower()
+        from .executor_config import desktop_opt_in_async
+        if desktop_opt_in_async(server):
+            return False
         config = next(
             (value for name, value in cls._server_configs.items() if name.lower() == server),
             {},
@@ -383,6 +386,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         )
         invocation_mode = str(config.get("invocation_mode") or "auto").strip().lower()
         configured_submit_via = str(config.get("submit_via") or "job-protocol-mcp").strip()
+        from .executor_config import desktop_opt_in_async
 
         in_direct = server in direct
         in_routed = server in routed
@@ -395,6 +399,10 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                 "当前进程启用了 SYMPHONY_ALLOW_NON_DIRECT_MCP=1，"
                 "已临时放开非直连 MCP 的直接调用限制。"
             )
+        elif desktop_opt_in_async(server):
+            route_mode = "job_protocol"
+            route_label = "异步任务"
+            route_reason = "Gnina 只通过 Job Protocol 提交；请在 MCP 设置中配置并测试异步接入。"
         elif invocation_mode == "direct":
             route_mode = "direct"
             route_label = "配置为直连"
@@ -591,7 +599,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
 
     @classmethod
     async def _connect_server_locked(cls, name: str, config: dict, source: str = "", *, only_if_missing=False):
-        from ..server.desktop_config import remote_services_paused
+        from ..server.desktop_config import desktop_remote_personal_http, remote_services_paused
         if not allows_workspace(config):
             raise PermissionError("当前账号或租户不能使用该个人 MCP 绑定")
         if remote_services_paused():
@@ -615,6 +623,12 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                 cls._status[name] = MCPStatus(status="disabled")
                 return
 
+            from .executor_config import desktop_opt_in_async
+            if ((desktop_opt_in_async(name) or (is_personal(config) and config.get("invocation_mode") == "async"))
+                    and os.getenv("SYMPHONY_ALLOW_NON_DIRECT_MCP", "").strip() != "1"):
+                cls._status[name] = MCPStatus(status="configured")
+                return  # Never open a foreground connection for a desktop Gnina target.
+
             url = config.get("url")
             try:
                 timeout_ms = max(1000, int(config.get("timeout", 30000) or 30000))
@@ -628,6 +642,10 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                 cls._status[name] = MCPStatus(
                     status="failed", error="No URL configured"
                 )
+                return
+
+            if not personal_transport_allowed(config):
+                cls._status[name] = MCPStatus(status="disabled", error="该个人 MCP 的 HTTP 地址未获得授权")
                 return
 
             if extra_headers is None:
@@ -645,9 +663,15 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
 
             cls._console_log(f"Connecting to MCP server: {name} ({url})")
 
-            session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=timeout_ms / 1000)
-            )
+            tracing = []
+            if is_personal(config) and desktop_remote_personal_http(url):
+                async def reject_redirect(_session, _context, _params):
+                    raise aiohttp.ClientConnectionError("HTTP 个人 MCP 不允许重定向")
+                trace = aiohttp.TraceConfig()
+                trace.on_request_redirect.append(reject_redirect)
+                tracing.append(trace)
+            session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_ms / 1000),
+                                            trace_configs=tracing)
 
             base_headers = {
                 "Content-Type": "application/json",
@@ -1255,6 +1279,20 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         client.skill_disposers.clear()
 
     @classmethod
+    def _compute_requires_job_protocol(cls, server_name: str, tool_name: str) -> bool:
+        from .executor_config import GNINA_SERVER, desktop_opt_in_async
+
+        if (desktop_opt_in_async(GNINA_SERVER) and tool_name in {"gnina_mcp_server", "submit_gnina"}
+                and os.getenv("SYMPHONY_ALLOW_NON_DIRECT_MCP", "").strip() != "1"):
+            return True
+        if not is_personal(cls._server_configs.get(server_name, {})):
+            return False
+        from ..workspace.input_resources import PUBLISHED_INPUT_TARGETS
+
+        # A renamed file binding is not a new execution route for a protected tool.
+        return any(tool_name == protected for _, protected in PUBLISHED_INPUT_TARGETS)
+
+    @classmethod
     async def get_tools(cls) -> Dict[str, Any]:
         if not cls._initialized:
             await cls.initialize()
@@ -1266,6 +1304,8 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             for tool in client.tools:
                 if (client_name, tool["name"]) == ("job-protocol-mcp", "lookup_job_submission"):
                     continue  # Worker-only receipt lookup; never advertise it to models.
+                if cls._compute_requires_job_protocol(client_name, tool["name"]):
+                    continue
                 if not tool_is_visible_to_model(tool.get("_meta")):
                     continue
                 tool_name = f"mcp_{client_name}_{tool['name']}"
@@ -1439,6 +1479,9 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         if not cls._initialized:
             await cls.initialize()
 
+        if cls._compute_requires_job_protocol(server_name, tool_name):
+            raise PermissionError("此计算必须通过 Job Protocol 提交，不支持直接调用")
+
         if not cls._is_server_published(server_name):
             if (server_name, tool_name) == ("job-protocol-mcp", "submit_job"):
                 raise RuntimeError("MCP server 'job-protocol-mcp' not found. Remote calculation was "
@@ -1546,6 +1589,8 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         config = cls._server_configs[server_name]
         if config.get('enabled') is False:
             raise ValueError('MCP 服务已停用，未发送请求')
+        if not personal_transport_allowed(config):
+            raise ValueError('该个人 MCP 的 HTTP 地址未获得授权')
         headers = cls._resolve_header_environment(config.get('headers') or {})
         headers.update(render(call_context['rules'], call_context['values']))
         transport = SSETransport if config.get('transport') == 'sse' else StreamableHttpTransport
@@ -1554,7 +1599,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             async def progress(progress, total=None, message=None):
                 if progress_callback:
                     await progress_callback({'progress': progress, 'total': total, 'message': message})
-            async with Client(transport(config['url'], headers=headers), timeout=timeout,
+            async with Client(transport(config['url'], headers=headers, **personal_http_transport_options(config)), timeout=timeout,
                               init_timeout=cls._connect_timeout_ms(server_name, config, 30000) / 1000) as client:
                 result = await client.call_tool(tool_name, arguments, raise_on_error=False, progress_handler=progress)
                 return {'content': [block.model_dump(mode='json', by_alias=True) for block in result.content],

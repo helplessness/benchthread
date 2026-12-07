@@ -51,6 +51,32 @@ def test_built_in_issue_carries_tracker_details_before_runtime_projection(monkey
     assert "job_id" not in external_ref["workspace"] and not external_ref["timeline"]
 
 
+def test_new_job_store_leaves_legacy_archive_untouched(tmp_path, monkeypatch):
+    from fastmcp import Client
+    from fastmcp.client.transports import StreamableHttpTransport
+
+    root = tmp_path / ".tcode/job-protocol"
+    root.mkdir(parents=True)
+    archive = root / "jobs.sqlite3"
+    archive.write_bytes(b"legacy job archive")
+    monkeypatch.delenv("TCODE_PLUGIN_JOB_PROTOCOL_URL", raising=False)
+    with pytest.raises(RuntimeError, match="旧 TMCP 任务库"):
+        with managed_job_protocol(tmp_path):
+            pytest.fail("gateway must not start before opting out of legacy recovery")
+
+    async def check(endpoint):
+        async with Client(StreamableHttpTransport(endpoint, headers={
+            "Authorization": "Bearer " + os.environ[LOCAL_TOKEN],
+        })) as client:
+            assert "submit_job" in {tool.name for tool in await client.list_tools()}
+
+    with managed_job_protocol(tmp_path, allow_legacy_archive=True) as endpoint:
+        asyncio.run(check(endpoint))
+        assert (root / "tcode-jobs.sqlite3").exists()
+    assert archive.read_bytes() == b"legacy job archive"
+    assert "TCODE_PLUGIN_JOB_PROTOCOL_URL" not in os.environ
+
+
 @pytest.mark.parametrize("managed,legacy,override,expected", [
     (True, False, "http://127.0.0.1:10121", "builtin"),
     (None, True, "http://127.0.0.1:10121/mcp/", "external"),
@@ -169,11 +195,17 @@ def test_desktop_gateway_forwards_skill_without_calling_tools(tmp_path, monkeypa
         server.resource(uri)(lambda: markdown)
         server.resource("fixture://private")(lambda: "not a skill")
 
+    def configure_private(server, _):
+        server.resource("skill://owner-only/SKILL.md")(lambda: "not for the global gateway")
+
     async def run():
-        async with echo_server(configure=configure) as (url, calls, _):
+        async with (echo_server(configure=configure) as (url, calls, _),
+                    echo_server(configure=configure_private) as (private_url, private_calls, _)):
             cfg = tmp_path / "desktop-mcp.json"
             cfg.write_text(json.dumps({"$desktop": {"managed_job_protocol": True},
-                "gnina-mcp": {"url": url, "invocation_mode": "async"}}))
+                "gnina-mcp": {"url": url, "invocation_mode": "async"},
+                "owner-only": {"url": private_url, "invocation_mode": "async",
+                               "personal_artifact_id": "owner-files", "personal_artifact_owner": ["lab", "alice"]}}))
             monkeypatch.setenv("TCODE_DESKTOP_MCP_CONFIG", str(cfg))
             monkeypatch.setenv("TCODE_DESKTOP_PAUSE_REMOTE_SERVICES", "0")
             monkeypatch.delenv("TCODE_PLUGIN_JOB_PROTOCOL_URL", raising=False)
@@ -185,7 +217,7 @@ def test_desktop_gateway_forwards_skill_without_calling_tools(tmp_path, monkeypa
                     assert [str(r.uri) for r in await client.list_resources()] == [uri]
                     result = await client.read_resource(uri)
                     assert result[0].text == markdown
-                assert not calls
+                assert not calls and not private_calls
 
     asyncio.run(run())
 

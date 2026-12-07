@@ -17,10 +17,12 @@ describe('list-first services and tasks', () => {
     expect(html).not.toContain('生成确认预览');
     expect(html).not.toContain('390px_minmax');
   });
-  it('opens regular MCP configuration on demand and keeps diagnostics collapsed', () => {
+  it('shows one MCP service list without separate personal or regular categories', () => {
     vi.stubGlobal('localStorage', { getItem: () => null });
     const html = renderToString(() => <SettingsWorkspace initialSection="mcp" />);
     expect(html).toContain('MCP 服务');
+    expect(html).toContain('aria-label="MCP 服务列表"');
+    expect(html).not.toMatch(/添加(?:个人|常规) MCP/);
     expect(html).not.toContain('placeholder="例如 literature-search"');
     expect(html).toContain('<summary>高级：连接诊断与代理路由</summary>');
     expect(html).toContain('<summary>高级：配置文件与重新加载</summary>');
@@ -34,7 +36,7 @@ describe('list-first services and tasks', () => {
     vi.stubGlobal('localStorage', { getItem: () => null });
     const html = renderToString(() => <SettingsWorkspace initialSection="mcp" section="models" />);
     expect(html).toContain('<h2>模型与执行</h2>');
-    expect(html).not.toContain('添加常规 MCP');
+    expect(html).not.toContain('MCP 服务列表');
   });
   it('places task result controls ahead of timestamps and technical policies', () => {
     const html = renderToString(() => <JobWorkspacePanel workspace={{ workdir: '/workspace/test', tool: 'test', status: 'completed' } as any} />);

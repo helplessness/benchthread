@@ -17,7 +17,7 @@ from ..agent.agents import BuiltinAgents
 from ..config.manager import ConfigManager
 from ..config.options import TEMPLATE_MODEL_REFS
 from ..mcp.manager_auto import MCPManager
-from ..mcp.executor_config import resolve_executor_mcp_config, executor_config_candidates, broker_servers
+from ..mcp.executor_config import resolve_executor_mcp_config, executor_config_candidates, broker_servers, desktop_opt_in_async
 from ..plugins.manager import PluginManager
 from ..plugins.registry import PluginRegistry
 from ..runtime.gateway import agent_backend_registry, runtime_registry
@@ -72,6 +72,8 @@ async def _async_executor_services() -> list[dict]:
     configs: dict[str, dict] = {}
     services: list[tuple[str, dict]] = []
     for name in sorted(routed):
+        if desktop_opt_in_async(name):
+            continue  # On desktop, Gnina is shown only in the user's configured services.
         path = resolve_executor_mcp_config(name, workdir=ServerState.get_workdir())
         if path is None:
             continue
@@ -159,7 +161,7 @@ async def _async_executor_services() -> list[dict]:
             "user_callable": False,
             "submit_via": "job-protocol-mcp",
             "route_label": "异步执行端",
-            "route_reason": "已验证 MCP 握手；实际任务由 job-protocol-mcp 提交，执行结果以任务记录为准。" if connected else "MCP 握手未通过；实际任务由 job-protocol-mcp 提交。",
+            "route_reason": "执行端已响应。能否提交还取决于 Job Protocol 的配置与审核。" if connected else "无法连接执行端，请核对服务地址、网络和凭据。此状态不表示任务可提交。",
             "policy_flags": {"execution_plane": True, "configured_invocation_mode": "async"},
         }
 
@@ -570,6 +572,8 @@ async def mcp_status(refresh_failed: bool = Query(False)):
     tools = await MCPManager.get_tools()
     servers = []
     for name, mcp_status in status.items():
+        if desktop_opt_in_async(name):
+            continue  # The configured row can test its actual Job Protocol route.
         server_tools = [t for t in tools.values() if t.get("server") == name]
         route_info = MCPManager.get_server_route_info(name)
         servers.append(

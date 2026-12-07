@@ -82,7 +82,7 @@ export async function reloadMCPConfig() {
   return mcpConfigRequest('/reload', { method: 'POST' });
 }
 
-export function testMCPConnection(name: string): Promise<{ tools: number }> {
+export function testMCPConnection(name: string): Promise<{ tools: number; check?: 'job_protocol_contract' | 'published_jobs' }> {
   return mcpConfigRequest(`/${encodeURIComponent(name)}/test`, { method: 'POST' });
 }
 

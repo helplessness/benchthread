@@ -146,7 +146,6 @@ export default function SettingsWorkspace(props: {
   const [fileTransfer, setFileTransfer] = createSignal<MCPFileTransfer | null>(null);
   const [personalFiles, setPersonalFiles] = createSignal(false);
   const [personalToken, setPersonalToken] = createSignal('');
-  const [quickPersonal, setQuickPersonal] = createSignal(false);
   const [enabled, setEnabled] = createSignal(true);
   const [connectTimeout, setConnectTimeout] = createSignal(10000);
   const [timeout, setTimeout] = createSignal(30000);
@@ -330,44 +329,36 @@ export default function SettingsWorkspace(props: {
     catch (error) { setStatus(error instanceof Error ? error.message : '保存失败'); }
     finally { setBusy(false); }
   };
-  const resetEditor = () => { setQuickPersonal(false); setPersonalToken(''); setPersonalFiles(false); setEditing(null); setName(''); setUrl(''); setTransport('streamable-http'); setInvocationMode('direct'); setEnabled(true); setConnectTimeout(10000); setTimeout(30000); setHeaders([]); setDynamicHeaders({}); setFileTransfer(null); setExistingHeaders([]); };
+  const resetEditor = () => { setPersonalToken(''); setPersonalFiles(false); setEditing(null); setName(''); setUrl(''); setTransport('streamable-http'); setInvocationMode('direct'); setEnabled(true); setConnectTimeout(10000); setTimeout(30000); setHeaders([]); setDynamicHeaders({}); setFileTransfer(null); setExistingHeaders([]); };
+  const isDesktopGnina = (value: string, allowShortName = false) => {
+    const key = value.trim().toLowerCase();
+    return desktop && (key === 'gnina-mcp' || (allowShortName && key === 'gnina'));
+  };
+  const gnina = () => isDesktopGnina(name(), editing() === '');
+  const updateServiceName = (value: string) => {
+    setName(value);
+    if (gnina()) { setInvocationMode('async'); setTransport('streamable-http'); setFileTransfer(null); }
+  };
   const editServer = (server?: MCPConfigServer) => {
     if (!server) { resetEditor(); setEditing(''); return; }
     setPersonalFiles(Boolean(server.personal_artifact)); setPersonalToken('');
     setEditing(server.name); setName(server.name); setUrl(server.url); setTransport(server.transport); setInvocationMode(server.invocation_mode); setEnabled(server.enabled);
     setConnectTimeout(server.connect_timeout); setTimeout(server.timeout); setExistingHeaders(server.header_names); setHeaders([]); setFileTransfer(server.file_transfer || null); setDynamicHeaders(server.dynamic_headers || {});
+    if (isDesktopGnina(server.name)) updateServiceName(server.name);
   };
   const saveServer = async () => {
-    const serverName = name().trim();
+    const serverName = editing() || (gnina() ? 'gnina-mcp' : name().trim());
     if (!serverName || !url().trim()) { setStatus('请填写服务名称和地址'); return; }
     setBusy(true); setStatus('正在保存并连接…');
     try {
       const secretHeaders = Object.fromEntries(headers().filter(row => row.name.trim() && row.value).map(row => [row.name.trim(), row.value]));
       if (desktop && personalFiles() && personalToken().trim()) secretHeaders.Authorization = 'Bearer ' + personalToken().trim();
-      await saveMCPConfig(serverName, { url: url().trim(), transport: transport(), invocation_mode: invocationMode(), submit_via: 'job-protocol-mcp', enabled: enabled(), connect_timeout: connectTimeout(), timeout: timeout(), headers: secretHeaders, dynamic_headers: dynamicHeaders(), file_transfer: fileTransfer(), ...(desktop ? {personal_artifact: personalFiles()} : {}) }, props.workspaceId);
+      await saveMCPConfig(serverName, { url: url().trim(), transport: transport(), invocation_mode: invocationMode(), submit_via: 'job-protocol-mcp', enabled: enabled(), connect_timeout: connectTimeout(), timeout: timeout(), headers: secretHeaders, dynamic_headers: dynamicHeaders(), file_transfer: fileTransfer(), ...(!editing() ? { create_only: true } : {}), ...(desktop ? {personal_artifact: personalFiles()} : {}) }, props.workspaceId);
       const adapterRequired = fileTransfer()?.receiver === 'server_paths';
-      resetEditor(); await loadMcp(); savedStatus(adapterRequired ? '配置已保存，但文件传输尚未接通：需要服务器适配器' : 'MCP 已保存，连接配置已重新加载（未提交计算）');
+      const statusText = gnina() ? 'Gnina 已保存。请测试异步接入，确认 Job Protocol 已登记此服务。'
+        : adapterRequired ? '配置已保存，但文件传输尚未接通：需要服务器适配器' : 'MCP 已保存，连接配置已重新加载（未提交计算）';
+      resetEditor(); await loadMcp(); savedStatus(statusText);
     } catch (error) { setStatus(error instanceof Error ? error.message : '保存失败'); }
-    finally { setBusy(false); }
-  };
-  const savePersonal = async () => {
-    if (busy()) return;
-    setBusy(true); setStatus('正在验证服务和令牌…');
-    try {
-      const address = url().trim();
-      const endpoint = new URL(address);
-      const base = ('personal-' + endpoint.host.replace(/[^a-z0-9.-]/gi, '-')).slice(0, 52);
-      const used = new Set(servers().map(server => server.name));
-      let serviceName = base;
-      for (let n = 2; used.has(serviceName); n++) serviceName = `${base}-${n}`;
-      await saveMCPConfig(serviceName, {
-        url: address, transport: 'streamable-http', invocation_mode: 'direct',
-        submit_via: 'job-protocol-mcp', enabled: true, connect_timeout: 10000, timeout: 30000,
-        headers: { Authorization: 'Bearer ' + personalToken().trim() },
-        personal_artifact: true, create_only: true,
-      }, props.workspaceId);
-      resetEditor(); await loadMcp(); savedStatus('个人 MCP 和文件服务已保存');
-    } catch (error) { setStatus(error instanceof Error ? error.message : '连接失败'); }
     finally { setBusy(false); }
   };
   const removeServer = async (serverName: string) => {
@@ -398,26 +389,28 @@ export default function SettingsWorkspace(props: {
 
   function McpServiceRow(props: { server: MCPConfigServer }) {
     const server = props.server;
+    const gninaService = isDesktopGnina(server.name);
     const [testing, setTesting] = createSignal(false);
     const [check, setCheck] = createSignal<{ ok: boolean; message: string }>();
     async function test() {
       setTesting(true); setCheck(undefined);
       try {
         const result = await testMCPConnection(server.name);
-        setCheck({ ok: true, message: `连接正常 · 发现 ${result.tools} 个工具` });
+        setCheck({ ok: true, message: result.check === 'published_jobs' ? `文件服务已连通 · 网关已识别 ${result.tools} 个后台工具 · 未提交任务` : result.check === 'job_protocol_contract' ? 'Job Protocol 已识别执行契约 · 未提交任务' : `连接正常 · 发现 ${result.tools} 个工具` });
       } catch (error) {
         setCheck({ ok: false, message: error instanceof Error ? error.message : '连接测试失败' });
       } finally { setTesting(false); }
     }
     return <article class="service-row" aria-label={server.name}>
       <div class="service-summary">
-        <h4>{server.name}<small>{server.enabled ? '已启用' : '已停用'}</small></h4>
+        <h4>{gninaService ? 'Gnina' : server.name}<small>{server.enabled ? '已启用' : '已停用'}</small></h4>
         <p>{server.managed_message || server.url}</p>
-        <small>{server.editable === false ? '平台托管' : server.invocation_mode === 'direct' ? '直接调用' : server.invocation_mode === 'async' ? `异步任务 · ${server.submit_via}` : '自动判断'}</small>
+        <small>{server.editable === false ? '平台托管' : gninaService && server.invocation_mode !== 'async' ? '需改为异步执行' : server.invocation_mode === 'direct' ? '直接调用' : server.invocation_mode === 'async' ? '异步任务 · Job Protocol' : '自动判断'}</small>
+        <Show when={server.personal_artifact}><p>个人文件已绑定</p></Show>
         <Show when={server.file_transfer}><p>{server.file_transfer_status === 'adapter_required' ? '文件传输需要服务器适配器' : server.file_transfer_status === 'registered' ? '文件传输已注册，读取需授权' : server.file_transfer_status === 'disabled' ? '文件传输已停用' : '文件传输待启用，请编辑后保存'}</p></Show>
       </div>
       <div class="service-actions">
-        <button type="button" class="service-test" disabled={!canEdit() || !server.enabled || testing()} title={!server.enabled ? '启用服务后可测试连接' : '验证 MCP 握手与工具发现'} onClick={()=>void test()}>{testing() ? '测试中…' : '测试连接'}</button>
+        <button type="button" class="service-test" disabled={!canEdit() || !server.enabled || testing()} title={!server.enabled ? '启用服务后可测试连接' : gninaService ? '通过 Job Protocol 验证异步契约，不提交任务' : '验证 MCP 握手与工具发现'} onClick={()=>void test()}>{testing() ? '测试中…' : gninaService ? '测试异步接入' : '测试连接'}</button>
         <Show when={server.editable !== false && canEdit()}><button type="button" onClick={()=>editServer(server)}>编辑</button></Show>
       </div>
       <Show when={check()}>{result=><p class="service-result" data-state={result().ok ? 'connected' : 'failed'} role="status">{result().message}</p>}</Show>
@@ -535,29 +528,26 @@ export default function SettingsWorkspace(props: {
         <button class="settings-save" disabled={busy() || !props.workspaceId || !sessionStore.currentSessionId()} onClick={()=>void saveKnowledge()}>保存更改</button>
       </div></Show>
       <Show when={section()==='mcp'}><div class="settings-page settings-page-wide service-page">
-        <div class="settings-title-row"><div><h2>MCP 服务</h2></div><Show when={canEdit()}><div class="mcp-add-actions"><button class="settings-save service-add" onClick={()=>editServer()}>添加常规 MCP</button><Show when={desktop}><button class="settings-save service-add" onClick={()=>{ resetEditor(); setStatus(''); setQuickPersonal(true); }}>添加个人 MCP</button></Show></div></Show></div>
-        <Show when={quickPersonal()}><FeedbackDialog title="添加个人 MCP" onClose={() => { if (!busy()) resetEditor(); }}>
-          <form class="settings-form mcp-editor" onSubmit={event=>{event.preventDefault(); void savePersonal();}}>
-            <label>MCP 地址<input type="url" required value={url()} disabled={busy()} onInput={e=>setUrl(e.currentTarget.value)} placeholder="https://服务地址/mcp"/></label>
-            <label>个人访问令牌<input type="password" required autocomplete="new-password" value={personalToken()} disabled={busy()} onInput={e=>setPersonalToken(e.currentTarget.value)}/></label>
-            <p class="settings-muted">自动连接同一地址下的个人文件服务，无需另填文件服务地址。</p>
-            <div class="mcp-editor-actions"><button type="button" disabled={busy()} onClick={resetEditor}>取消</button><button class="btn" type="submit" disabled={busy() || !url().trim() || !personalToken().trim()}>保存并连接</button></div>
-            <Show when={status()}><p role="status">{status()}</p></Show>
-          </form>
-        </FeedbackDialog></Show>
-        <h3 class="service-list-title">常规服务 <Show when={mcpListState()==='ready'}><span>{servers().length}</span></Show></h3>
-        <section class="service-list" aria-label="常规 MCP 服务列表">
+        <div class="settings-title-row"><div><h2>MCP 服务</h2></div><Show when={canEdit()}><button class="settings-save service-add" onClick={()=>editServer()}>添加 MCP</button></Show></div>
+        <h3 class="service-list-title">已配置服务 <Show when={mcpListState()==='ready'}><span>{servers().length}</span></Show></h3>
+        <section class="service-list" aria-label="MCP 服务列表">
           <Show when={mcpListState()==='ready'} fallback={<p class="service-empty">{mcpListState()==='failed' ? '无法读取服务列表。' : '正在读取服务…'}</p>}>
-            <For each={servers()} fallback={<p class="service-empty">暂无常规 MCP 服务。{canEdit() && '点击「添加常规 MCP」连接第一个服务。'}</p>}>{server=><McpServiceRow server={server}/>}</For>
+            <For each={servers()} fallback={<p class="service-empty">暂无 MCP 服务。{canEdit() && '点击「添加 MCP」连接第一个服务。'}</p>}>{server=><McpServiceRow server={server}/>}</For>
           </Show>
         </section>
-        <Show when={editing() !== null}><FeedbackDialog title={editing() ? `编辑 ${editing()}` : '添加常规 MCP'} onClose={() => { if (!busy()) resetEditor(); }}><section class="settings-form mcp-editor"><div class="mcp-form-grid"><label>服务名称<input value={name()} disabled={Boolean(editing())} onInput={e=>setName(e.currentTarget.value)} placeholder="例如 literature-search"/></label><label>传输方式<select value={transport()} onChange={e=>setTransport(e.currentTarget.value as 'streamable-http'|'sse')}><option value="streamable-http">Streamable HTTP</option><option value="sse">SSE</option></select></label></div><label>MCP 地址<input value={url()} onInput={e=>setUrl(e.currentTarget.value)} placeholder="https://mcp.example.com/mcp"/></label><label>调用方式<select value={invocationMode()} onChange={e=>setInvocationMode(e.currentTarget.value as 'auto'|'direct'|'async')}><option value="auto">自动判断（遵循服务器策略）</option><option value="direct">直接调用</option><option value="async">异步执行（通过 Job Protocol）</option></select></label><Show when={invocationMode()==='async'}><p class="settings-callout">内置工具保持现有路由。自定义服务可在下方配置文件传输，无需制作插件；读取和计算仍遵循现有授权。</p><MCPFileTransferEditor value={fileTransfer()} onChange={setFileTransfer} disabled={busy()} connection={() => ({name: name(), url: url(), transport: transport(), headers: Object.fromEntries(headers().filter(r => r.name.trim() && r.value).map(r => [r.name.trim(), r.value]))})}/></Show><Show when={invocationMode() !== 'async' && fileTransfer()}><p role="alert">请先切回异步执行并关闭输入文件传输，再改为直接调用。</p></Show>
+        <Show when={editing() !== null}><FeedbackDialog title={editing() ? `编辑 ${editing()}` : '添加 MCP'} onClose={() => { if (!busy()) resetEditor(); }}><section class="settings-form mcp-editor">
+          <div class="mcp-form-grid"><label>服务名称<input value={name()} disabled={Boolean(editing())} onInput={e=>updateServiceName(e.currentTarget.value)} placeholder="例如 literature-search"/></label><label>传输方式<select value={transport()} disabled={gnina()} onChange={e=>setTransport(e.currentTarget.value as 'streamable-http'|'sse')}><option value="streamable-http">Streamable HTTP</option><option value="sse">SSE</option></select></label></div>
+          <label>MCP 地址<input value={url()} onInput={e=>setUrl(e.currentTarget.value)} placeholder="https://mcp.example.com/mcp"/></label>
+          <label>调用方式<select value={invocationMode()} disabled={gnina()} onChange={e=>setInvocationMode(e.currentTarget.value as 'auto'|'direct'|'async')}><option value="auto">自动判断（遵循服务器策略）</option><option value="direct">直接调用</option><option value="async">异步执行（通过 Job Protocol）</option></select></label>
+          <Show when={gnina()}><p class="settings-muted">Gnina 仅通过 Job Protocol 执行。保存后请在列表里测试异步接入；测试不会提交计算。</p></Show>
+          <Show when={!gnina() && invocationMode()==='async'}><p class="settings-callout">自定义服务可在下方配置文件传输；读取和计算仍遵循现有授权。</p><MCPFileTransferEditor value={fileTransfer()} onChange={setFileTransfer} disabled={busy()} connection={() => ({name: name(), url: url(), transport: transport(), headers: Object.fromEntries(headers().filter(r => r.name.trim() && r.value).map(r => [r.name.trim(), r.value]))})}/></Show>
+          <Show when={invocationMode() !== 'async' && fileTransfer()}><p role="alert">请先切回异步执行并关闭输入文件传输，再改为直接调用。</p></Show>
           <Show when={desktop}>
-            <label><input type="checkbox" checked={personalFiles()} disabled={busy()} onChange={e=>{setPersonalFiles(e.currentTarget.checked);setPersonalToken('')}}/> 使用此 MCP 自带的个人文件服务</label>
+            {toggle('绑定个人文件', '仅在服务提供了个人文件令牌时开启；不会开放计算工具直连。', personalFiles(), value => { setPersonalFiles(value); setPersonalToken(''); }, busy())}
             <Show when={personalFiles()}><label>个人访问令牌<input type="password" autocomplete="new-password" value={personalToken()} onInput={e=>setPersonalToken(e.currentTarget.value)} placeholder={existingHeaders().some(h=>h.toLowerCase()==='authorization')?'已保存，留空保留':'填写服务提供者签发的 Token'}/></label>
               <p class="settings-muted">保存时验证同一地址下的文件服务。聊天中可按服务名称列出和下载自己的文件。</p></Show>
           </Show>{toggle('启用此 MCP','关闭后保留配置，但不会连接或暴露工具。',enabled(),setEnabled)}<details><summary>高级设置</summary><div class="mcp-form-grid"><label>连接超时（毫秒）<input type="number" value={connectTimeout()} onInput={e=>setConnectTimeout(Number(e.currentTarget.value))}/></label><label>调用超时（毫秒）<input type="number" value={timeout()} onInput={e=>setTimeout(Number(e.currentTarget.value))}/></label></div><Show when={existingHeaders().length}><p class="settings-muted">已保存的请求头：{existingHeaders().join('、')}。留空会保留原值。</p></Show><For each={headers()}>{(row,index)=><div class="mcp-header-row"><input value={row.name} onInput={e=>updateHeader(index(),'name',e.currentTarget.value)} placeholder="Header 名称"/><input type="password" value={row.value} onInput={e=>updateHeader(index(),'value',e.currentTarget.value)} placeholder="值（保存后不回显）"/><button onClick={()=>setHeaders(rows=>rows.filter((_,i)=>i!==index()))}>移除</button></div>}</For><p class="settings-muted">固定值直接填写；环境变量使用 <code>{'${ENV_NAME}'}</code>，可与 Bearer 前缀组合，凭据不提供给 Agent。</p><button class="settings-link" onClick={addHeader}>添加固定值／环境变量请求头</button><DynamicHeadersEditor value={dynamicHeaders()} onChange={setDynamicHeaders} disabled={busy()}/></details><div class="mcp-editor-actions"><Show when={editing()}>{serverName=><button class="service-remove" disabled={busy()} onClick={()=>void removeServer(serverName())}>删除服务</button>}</Show><button onClick={resetEditor}>取消</button><button class="btn" disabled={busy()} onClick={()=>void saveServer()}>保存并连接</button></div><Show when={status()}><p role="status">{status()}</p></Show></section></FeedbackDialog></Show>
-        <PluginAsyncTargetsSettings workspaceId={props.workspaceId}/><details class="settings-service-details"><summary>高级：配置文件与重新加载</summary><div class="settings-config-path" title={configFile()}>常规 MCP 配置文件：{configFile() || '读取中…'} <Show when={canEdit()}><button onClick={()=>void reloadMCPConfig().then(()=>setStatus('MCP 连接已重新加载')).catch(error=>setStatus(error.message))}>重新加载</button></Show></div></details><details class="settings-service-details"><summary>高级：连接诊断与代理路由</summary><div class="settings-embedded-panel"><MCPAndSkillsPanel embedded width={640}/></div></details></div></Show>
+        <PluginAsyncTargetsSettings workspaceId={props.workspaceId}/><details class="settings-service-details"><summary>高级：配置文件与重新加载</summary><div class="settings-config-path" title={configFile()}>MCP 配置文件：{configFile() || '读取中…'} <Show when={canEdit()}><button onClick={()=>void reloadMCPConfig().then(()=>setStatus('MCP 连接已重新加载')).catch(error=>setStatus(error.message))}>重新加载</button></Show></div></details><details class="settings-service-details"><summary>高级：连接诊断与代理路由</summary><div class="settings-embedded-panel"><MCPAndSkillsPanel embedded width={640}/></div></details></div></Show>
       <Show when={section()==='desktop'}><div class="settings-page settings-page-wide service-page">
         <div class="settings-title-row"><div><h2>Artifact 文件服务</h2></div>
           <Show when={desktopConfigAvailable() && artifactEditable()}><button class="settings-save service-add" disabled={artifactSaving() || artifactServices().length >= 64} onClick={addArtifact}>添加服务</button></Show>

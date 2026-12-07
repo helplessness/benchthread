@@ -54,15 +54,17 @@ def _personal_services(owner):
     return result
 
 
-def _file_endpoint(key, owner):
+def _file_endpoint(key, owner, *, required_binding=None):
     from ...server import personal_artifacts
-    if key in personal_artifacts.personal_entries():
-        return personal_artifacts.endpoint(key, owner)
+    if required_binding is None and key in personal_artifacts.personal_entries():
+        return (*personal_artifacts.endpoint(key, owner), False)
     binding = _personal_services(owner).get(key)
+    if required_binding is not None and (binding is None or binding[0] != required_binding):
+        raise ValueError("所选账号的个人文件绑定不可用")
     if binding is None:
-        return artifact_service(key)
+        return (*artifact_service(key), False)
     from ...mcp.manager_auto import MCPManager
-    from ...server.desktop_config import personal_url, local_development_services
+    from ...server.desktop_config import desktop_remote_personal_http, personal_url, local_development_services
     entry = binding[1]
     url = entry['url'].rstrip('/')
     if not personal_url(url, allow_loopback=local_development_services()) or not url.endswith('/mcp'):
@@ -73,7 +75,7 @@ def _file_endpoint(key, owner):
     value = MCPManager._resolve_header_environment({'Authorization': values[0]})['Authorization']
     if not re.fullmatch(r'Bearer [!-~]{1,512}', value, re.I):
         raise ValueError('invalid personal credential')
-    return key, url[:-4] + '/artifact', {'X-Artifact-Token': value[7:]}
+    return key, url[:-4] + '/artifact', {'X-Artifact-Token': value[7:]}, desktop_remote_personal_http(url)
 
 
 def _service_candidates(name, owner, access_variable="TCODE_ARTIFACT_IMPORT_ACCESS", *, service_id=""):
@@ -136,11 +138,16 @@ class _DownloadValidationError(ValueError):
     """The remote response did not pass file integrity checks."""
 
 
+def _artifact_http_client(headers, *, direct):
+    return httpx.AsyncClient(headers=headers, follow_redirects=False, timeout=30,
+                             trust_env=not direct)
+
+
 async def _download(key, path, artifact_id="", owner=None):
-    _, base, headers = _file_endpoint(key, owner)
+    _, base, headers, direct = _file_endpoint(key, owner)
     if not headers.get("X-Artifact-Token"):
         raise ValueError("文件服务需要配置认证令牌")
-    async with httpx.AsyncClient(headers=headers, follow_redirects=False, timeout=30) as client:
+    async with _artifact_http_client(headers, direct=direct) as client:
         query = {"path": path}
         if artifact_id:
             query["artifact_id"] = artifact_id
@@ -308,10 +315,10 @@ class ArtifactBrowseTool(ArtifactImportTool):
         if not await context.ask("read", [f"artifact:{key}/{directory}"]):
             return ToolResult(title=title, output="", error="目录读取未获授权")
         try:
-            _, base, headers = _file_endpoint(key, owner)
+            _, base, headers, direct = _file_endpoint(key, owner)
             if not headers.get("X-Artifact-Token"):
                 return ToolResult(title=title, output="", error="文件服务需要配置认证令牌")
-            async with httpx.AsyncClient(headers=headers, follow_redirects=False, timeout=30) as client:
+            async with _artifact_http_client(headers, direct=direct) as client:
                 response = await client.get(f"{base}/api/v1/files", params={
                     "directory": directory, "offset": params.offset, "limit": params.limit,
                 })
@@ -413,7 +420,7 @@ class ArtifactUploadTool(_ArtifactFileTool):
             if info.st_nlink != 1 or not path.is_file() or info.st_size > MAX_BYTES:
                 raise ValueError
             identity = file_identity(info)
-            _, base, headers = _file_endpoint(key, owner)
+            _, base, headers, direct = _file_endpoint(key, owner)
             if not headers.get("X-Artifact-Token"):
                 raise ValueError
         except (ValueError, OSError, HTTPException):
@@ -438,7 +445,7 @@ class ArtifactUploadTool(_ArtifactFileTool):
         if context.abort is not None and context.abort.is_set():
             return ToolResult(title=title, output="", error="上传已取消")
         try:
-            async with httpx.AsyncClient(headers=headers, follow_redirects=False, timeout=30) as client:
+            async with _artifact_http_client(headers, direct=direct) as client:
                 # This is the last reversible point: never change the approved source or
                 # destination, or retry a PUT that may already have reached the service.
                 try:
@@ -447,7 +454,7 @@ class ArtifactUploadTool(_ArtifactFileTool):
                     elif source.metadata.get("managed_input") and not project_files.tool_owner(extra):
                         raise ValueError
                     if (not _service_candidates("", owner, "TCODE_ARTIFACT_UPLOAD_ACCESS", service_id=key)
-                            or _file_endpoint(key, owner) != (key, base, headers)):
+                            or _file_endpoint(key, owner) != (key, base, headers, direct)):
                         raise ValueError
                 except (HTTPException, ValueError, TypeError, AttributeError):
                     return ToolResult(title=title, output="", error="文件或服务授权已变更，未上传；请重新确认")

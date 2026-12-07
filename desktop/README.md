@@ -54,6 +54,22 @@ macOS arm64 独立 Python 后端和未签名 DMG 已经可以构建，不依赖�
 TCODE_DESKTOP_PYTHON=/absolute/path/to/python ./scripts/start_desktop.sh
 ```
 
+**接入 MCP 和文件服务**：打开 **设置 → MCP 服务 → 添加 MCP**，填写服务的 `/mcp` 地址，例如 `http://10.10.0.8:10098/mcp`。如果服务提供了个人文件令牌，开启「绑定个人文件」并粘贴令牌。同一地址下的文件服务会在保存时验证，无需再添加一个 MCP 或单独填写文件服务地址。已有绑定可在对应服务的「编辑」中查看状态，留空保留原令牌。
+
+HTTP 不加密令牌和文件，公网和不可信网络仍建议用 HTTPS。桌面个人 HTTP 请求不走系统代理、不跟随重定向。绑定个人令牌不会改变计算路由或代替审核；Web 的个人令牌接入规则不变。
+
+**Gnina（可选）**：桌面不会从预置执行端列表自动启用 Gnina。需要时打开 **设置 → MCP 服务 → 添加 MCP**，服务名称填 `gnina` 或 `gnina-mcp`，地址填部署者提供的 `/mcp`。调用方式固定为「异步执行（通过 Job Protocol）」。若服务有个人文件令牌，在同一表单绑定即可；令牌不会授权直接计算。保存后点「测试异步接入」，只检查 Job Protocol 是否识别该目标和文件契约，不提交任务。若网关尚未登记该契约，不能只凭 MCP 地址已连通就开始计算。
+
+新版 Gnina 同时保留原同步 MCP 工具，并通过只读 MCP 资源 `tcode://async-target/v1` 发布后台任务契约。使用内置桌面网关时，提供方在服务器上为已有文件用户单独签发计算凭据（在包含 `tmcp/`、`tcode/` 的父目录运行）：
+
+```bash
+PYTHONPATH="$PWD:$PWD/tcode/packages/artifact-sdk/src" python -m tmcp.funcdir.gnina.mcp_server.async_jobs issue alice
+```
+
+使用启动 Gnina 的 Python 环境。将输出仅填入该服务的「高级设置 → 固定请求头」：名称 `X-TCode-Compute-Token`，值不加 Bearer。不要在聊天中粘贴，也不要把服务器的 `TMCP_BROKER_SECRET` 复制到桌面。再次 issue 会替换原计算凭据；将 issue 改为 revoke 可单独撤销计算权限。文件令牌仍填在「绑定个人文件」中。测试连接不运行计算，且不表示 Docker 或 GPU 已验收。正常审核通过后只提交一次；连接中断时按原请求查询，不重提。原第三方同步客户端不需要添加此请求头。
+
+若从旧版切换到桌面内置 Job Protocol，**确定不需要恢复旧任务**后，可用 `TCODE_DESKTOP_JOB_PROTOCOL_NEW_STORE=1 ./scripts/start_desktop.sh` 启动。内置网关使用单独的任务库，不迁移或覆盖旧记录，也不替换显式配置的外部网关。
+
 启动优先使用 `.tcode-local/desktop.env`；可用 `TCODE_DESKTOP_ENV_FILE` 指定其他文件。保留对 `TCODE_ENV_FILE` 的显式开发配置兼容。没有桌面环境文件时复用现有模型/登录配置，但 MCP 路由始终使用独立桌面文件，不继承 Web 的本机 MCP 或 Runner。缺基础配置时按[配置指南](../docs/CONFIGURATION.md)初始化。
 
 ### 网页操作与电脑控制
