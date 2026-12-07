@@ -1,8 +1,20 @@
 import { renderToString } from 'solid-js/web';
 import { describe, expect, it } from 'vitest';
 import StructuredContentBlocks from './StructuredContentBlocks';
+import McpAppHost from './McpAppHost';
 
 describe('StructuredContentBlocks job results', () => {
+  it('shows a compact opt-in entry without an iframe or internal job identifier', () => {
+    const html = renderToString(() => <McpAppHost block={{
+      type: 'mcp_app', schema: 'tcode.mcp-app.v2', app_id: 'app-test', session_id: 'session',
+      async_task: 'LOCAL-test-internal', server_name: 'arbitrary-service', tool_name: 'report',
+      resource_uri: 'ui://reports/chart', mime_type: 'text/html;profile=mcp-app',
+      tool_input: {}, tool_result: {}, fallback: '查看结果',
+    }} />);
+    expect(html).toContain('打开交互结果');
+    expect(html).not.toContain('<iframe');
+    expect(html).not.toContain('LOCAL-test-internal');
+  });
   it('renders a metric summary and ranking table without exposing undeclared row fields', () => {
     const html = renderToString(() => (
       <StructuredContentBlocks

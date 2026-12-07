@@ -59,7 +59,12 @@ def test_current_owner_hands_off_only_approved_files_and_recovers_original_job(t
         assert current_owner() == owner
         return {"status": jobs[job_id]["status"]}
 
-    @mcp.tool
+    uri = "ui://file-copy/checksum"
+    @mcp.resource(uri, mime_type="text/html;profile=mcp-app")
+    def copy_view() -> str:
+        return "<html><title>Copy checksum</title></html>"
+
+    @mcp.tool(meta={"ui":{"resourceUri":uri}}, annotations={"readOnlyHint":True})
     def copy_result(job_id: str) -> dict:
         assert current_owner() == owner
         return jobs[job_id]
@@ -156,6 +161,40 @@ def test_current_owner_hands_off_only_approved_files_and_recovers_original_job(t
                             assert (await worker.call_tool("collect_job_result", {"input": recovered}, raise_on_error=False)).is_error
                             config.write_text(json.dumps({"file-store": binding}))
                             collected = await call(worker, "collect_job_result", recovered)
+                            assert collected["result_app"] == {"uri":uri, "tool":"copy_result", "server":name}
+                            endpoint = url.removesuffix("/mcp") + "/api/v1/job-app"
+                            credentials = {"Authorization":"Bearer " + os.environ[LOCAL_TOKEN],
+                                           WORKER_HEADER:bridge_worker_environment()[WORKER_TOKEN]}
+                            body = {**recovered, **{k:data[k] for k in ("tenant_id","user_id","workspace_id")}}
+                            opened = (await http.post(endpoint, headers=credentials, json=body)).raise_for_status().json()
+                            assert "Copy checksum" in opened["contents"][0]["text"]
+                            assert opened["tool_result"]["structuredContent"]["sha256"] == digest
+                            for altered in ({"user_id":"bob"}, {"call":{"name":"submit_copy","arguments":{}}}):
+                                assert (await http.post(endpoint,headers=credentials,json={**body,**altered})).status_code == 409
+                            # The web host gets the receipt from the tracker, never from the browser.
+                            from fastapi import FastAPI
+                            from types import SimpleNamespace
+                            from unittest.mock import AsyncMock
+                            from tcode_agent.runtime.shared_tracker import SharedTracker
+                            from tcode_agent.server import mcp_apps_api
+                            public = FastAPI()
+                            public.include_router(mcp_apps_api.router)
+                            scope = {k:data[k] for k in ("user_id","tenant_id","workspace_id")}
+                            session = SimpleNamespace(id="chat", workdir=tmp_path, **scope)
+                            task = {"session_id":"chat", "execution_channel":"bridge","workspace":scope,
+                                    "job_ref":{**recovered, "broker":"tcode-local"}}
+                            with monkeypatch.context() as patch:
+                                patch.setenv("TCODE_MCP_APPS_ENABLED", "1")
+                                patch.setattr(mcp_apps_api, "_owned_session", AsyncMock(return_value=session))
+                                patch.setattr(SharedTracker, "get_task", lambda **kw: task)
+                                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=public), base_url="http://test") as web:
+                                    path = "/api/mcp-apps/v1/job-result"
+                                    pointer = {"session_id":"chat","identifier":"local-copy"}
+                                    visible = (await web.post(path,json=pointer)).raise_for_status()
+                                    assert visible.json()["contents"] == opened["contents"]
+                                    assert recovered["job_token"] not in visible.text and alice not in visible.text
+                                    task["session_id"] = "different-chat"
+                                    assert (await web.post(path,json=pointer)).status_code == 404
                     assert collected["output_bundle"] == bundle
                     assert collected["target_result"]["sha256"] == hashlib.sha256(source).hexdigest()
                     downloaded = await asyncio.to_thread(ArtifactIO(base + "/artifact", token=alice, service_id=service,

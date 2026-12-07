@@ -543,6 +543,21 @@ class JobProtocol:
             else:
                 job.update(status="completed", result=result.structured_content or result.data or
                            {"content": [block.model_dump(mode="json") for block in result.content]})
+                await self.capture_app(client, job, tool["name"], result)
+
+    @staticmethod
+    async def capture_app(client, job, tool_name, result):
+        from .job_apps import discover
+        app = await discover(client, tool_name)
+        if app:
+            payload = {"content": [b.model_dump(mode="json", by_alias=True) for b in result.content],
+                       "structuredContent": result.structured_content or {}, "_meta": result.meta or {}}
+            try:
+                size = len(_json(payload).encode())
+            except (TypeError, ValueError, RecursionError):
+                return  # Optional UI metadata must never invalidate a successful result.
+            if size <= 2_000_000:
+                job.update(result_app=app, app_payload=payload)
 
     @staticmethod
     def valid_remote_id(value):
@@ -618,12 +633,16 @@ class JobProtocol:
                             job["status"] = "timed_out" if cancel and expired and action != "cancel" and status == "cancelled" else status
                         self.save(db, job)
                 if action == "result" and job["status"] == "completed" and "result" not in job:
-                    collected = _unwrap(await client.call_tool(execution["resultTool"], args, raise_on_error=False))
+                    response = await client.call_tool(execution["resultTool"], args, raise_on_error=False)
+                    collected = _unwrap(response)
                     if job["tool"]["output"]["contract"] == "artifact-bundle-v1" and not find_output_bundle(collected):
                         raise ValueError("远端结果缺少声明的 Artifact bundle")
+                    presentation = {}
+                    await self.capture_app(client, presentation, execution["resultTool"], response)
                     with self.db() as db:
                         job = self.load(db, identifier)
                         job.setdefault("result", collected)
+                        job.update(presentation)
                         self.save(db, job)
         if action == "cancel":
             if job["status"] not in TERMINAL:
@@ -641,6 +660,7 @@ class JobProtocol:
             return {**self.receipt(job), "validated": job["status"] == "completed",
                     **({"result_type": "generic"} if job["tool"]["output"]["contract"] == "json" else {}),
                     "target_result": result or {"error": job.get("error", "")},
+                    **({"result_app": {**job["result_app"], "server": job["target"]["server"]}} if job.get("result_app") else {}),
                     "output_bundle": bundle}
         receipt = self.receipt(job)
         if orphaned and not job.get("remote_id"):
@@ -668,6 +688,16 @@ def create_app(protocol, token, registry_token, host, worker_token):
                     or not hmac.compare_digest(request.headers.get(key, "").encode(), expected.encode())):
                 return JSONResponse({"detail": "Job Protocol credential required"}, status_code=401)
             return await call_next(request)
+
+    @server.custom_route("/api/v1/job-app", methods=["POST"])
+    async def job_app(request):
+        from .job_apps import access
+        if not worker_token or not hmac.compare_digest(request.headers.get(WORKER_HEADER, "").encode(), worker_token.encode()):
+            return JSONResponse({"detail": "结果界面不可用"}, status_code=403)
+        try:
+            return JSONResponse(await access(protocol, await request.json()))
+        except Exception:
+            return JSONResponse({"detail": "无法读取原任务的交互结果；计算不会重新提交"}, status_code=409)
 
     @server.custom_route("/api/v1/target-registrations", methods=["GET"])
     async def list_targets(request):

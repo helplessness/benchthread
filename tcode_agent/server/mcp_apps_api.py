@@ -131,6 +131,45 @@ async def _owned_session(request: Request, session_id: str):
     return session
 
 
+class JobAppBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: str = Field(min_length=1, max_length=200)
+    identifier: str = Field(min_length=1, max_length=200)
+    call: CallToolBody | None = None
+
+
+@router.post("/job-result")
+async def access_job_app(payload: JobAppBody, request: Request):
+    import httpx
+    from ..runtime.shared_tracker import SharedTracker
+    from .managed_job_protocol import LOCAL_TOKEN, LOCAL_URL, WORKER_HEADER, WORKER_TOKEN, bridge_worker_environment
+
+    _enabled()
+    session = await _owned_session(request, payload.session_id)
+    task = SharedTracker.get_task(identifier=payload.identifier, workdir=str(session.workdir))
+    ref = (task or {}).get("job_ref") or {}
+    owner = {k: getattr(session, k) for k in ("tenant_id", "user_id", "workspace_id")}
+    if (not task or task["session_id"] != session.id or task.get("execution_channel") != "bridge"
+            or not all(owner.values()) or any(task["workspace"].get(k) != v for k, v in owner.items())
+            or ref.get("broker") != "tcode-local" or not ref.get("job_token")):
+        raise HTTPException(404, "当前会话中没有这项结果")
+    _consume(f"{session.id}:{payload.identifier}", "job-app", 60)
+    try:
+        env = bridge_worker_environment()
+        url = env[LOCAL_URL].removesuffix("/mcp") + "/api/v1/job-app"
+        data = {k: ref.get(k) for k in ("job_id", "job_token", "process_id")}
+        data.update(owner)
+        if payload.call:
+            data["call"] = payload.call.model_dump()
+        async with httpx.AsyncClient(timeout=25, trust_env=False, follow_redirects=False) as client:
+            result = await client.post(url, json=data, headers={
+                "Authorization": "Bearer " + env[LOCAL_TOKEN], WORKER_HEADER: env[WORKER_TOKEN]})
+            result.raise_for_status()
+            return result.json()
+    except (RuntimeError, KeyError, httpx.HTTPError) as exc:
+        raise HTTPException(409, "暂时无法打开原任务的交互结果；仍可查看或下载已有产物") from exc
+
+
 @router.post("/resolve")
 async def resolve_mcp_app(payload: ResolveAppBody, request: Request):
     """Resolve a persisted App descriptor into a fresh least-privilege token."""

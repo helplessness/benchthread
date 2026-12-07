@@ -232,7 +232,8 @@ def normalize_content_blocks(value: Any) -> list[dict[str, Any]]:
             app_id = str(item.get("app_id") or computed_app_id).strip()
             if not re.fullmatch(r"app_[0-9a-f]{24}", app_id):
                 continue
-            key = f"mcp_app:{session_id}:{app_id}:{resource_uri}"
+            async_task = str(item.get("async_task") or "")[:200]
+            key = f"mcp_app:{session_id}:{app_id}:{resource_uri}:{async_task}"
             if key in seen:
                 continue
             seen.add(key)
@@ -245,6 +246,7 @@ def normalize_content_blocks(value: Any) -> list[dict[str, Any]]:
                 "tool_name": tool_name[:300],
                 "resource_uri": resource_uri[:2000],
                 "mime_type": "text/html;profile=mcp-app",
+                **({"async_task": async_task} if async_task else {}),
                 "tool_input": (
                     dict(item.get("tool_input") or {})
                     if isinstance(item.get("tool_input"), dict)

@@ -1879,6 +1879,15 @@ def _build_continuation_payload(
         session_id=str(reg.get("session_id") or "").strip(),
     )
     presentation_summary = tmcp_summary_text(collect_payload)
+    ref = workspace.get("job_ref") or issue.get("job_ref") or {}
+    app = collect_payload.get("result_app") if isinstance(collect_payload, dict) else None
+    if (isinstance(app, dict) and status == "completed" and collect_payload.get("validated") is True
+            and collect_payload.get("status") == "completed" and reg.get("session_id") and identifier
+            and isinstance(ref, dict) and ref.get("broker") == "tcode-local" and ref.get("job_id")
+            and ref["job_id"] == collect_payload.get("job_id")):
+        content_blocks.append({"type":"mcp_app", "session_id":reg["session_id"], "server_name":app.get("server"),
+                               "tool_name":app.get("tool"), "resource_uri":app.get("uri"),
+                               "async_task":identifier, "fallback":"查看交互结果"})
     result_receipt = _completion_result_receipt(collect_payload, result_payload)
     failure_record = _parse_json_object(error_summary)
     local_wait_timeout = status == "failed" and isinstance(failure_record, dict) and (
