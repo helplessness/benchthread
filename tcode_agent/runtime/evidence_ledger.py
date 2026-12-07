@@ -148,6 +148,12 @@ class EvidenceLedger:
                     limit = max(limit, 8500)
                     refs["web_evidence_section"] = True
                 refs["call_order"] = len(entries) + 1
+                if (state_value == "completed" and not error and metadata.get("tracker") == "sqlite"
+                        and metadata.get("accepted_async") is True and metadata.get("identifier_kind") == "local_acceptance_id"
+                        and metadata.get("status") in {"queued", "deduped"}
+                        and tool_name in {"mcp_job-protocol-mcp_submit_job", f"mcp_{metadata.get('routed_server')}_{metadata.get('routed_tool')}"}
+                        and re.fullmatch(r"LOCAL-[\w-]{1,100}", str(metadata.get("identifier") or ""))):
+                    refs["local_queue_receipt"] = {"identifier": metadata["identifier"], "status": metadata["status"]}
                 if (
                     state_value in {"completed", "error", "interrupted"}
                     and not metadata.get("execution_skipped")
@@ -277,6 +283,8 @@ class EvidenceLedger:
             path_match = 1.0 if entry.output_path in expected_paths else 0.0
             failure_weight = 0.15 if entry.status in {"error", "failed"} else 0.0
             score = contract_overlap * 0.55 + candidate_overlap * 0.2 + path_match + failure_weight
+            if entry.references.get("local_queue_receipt"):
+                score += 1
             if (entry.references.get("web_evidence_section") or entry.references.get("browser_page_read")) and candidate_overlap:
                 score += 0.25
             if entry.call_id in bound_ids:

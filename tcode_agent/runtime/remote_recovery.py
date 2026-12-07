@@ -230,7 +230,7 @@ async def reconcile_task(task_id: str, workdir: str) -> None:
                     target = task.get("tool_server") or (task.get("submit_input") or {}).get("target_server") or ""
                     target = owner_alias(target, workdir, workspace)
                     saved = await asyncio.to_thread(materialize_output_bundle, raw, destination, preserve_existing=True,
-                                                    automatic=True, target_server=target)
+                                                    automatic=True, target_server=target, control_workdir=str(local_root))
                     patch.update(output_root=saved["root"], artifacts=[item["path"] for item in saved["files"]])
                     # Card preview comes from actual materialized files, not the remote manifest.
                     patch["returned_file_preview"] = [
@@ -274,8 +274,7 @@ async def reconcile_roots(server_root: str) -> list[str]:
     async def one(task_id: str, root: str):
         async with semaphore:
             await reconcile_task(task_id, root)
-    pending = []
-    for root in roots:
+    async def scan(root: str):
         from ..workflow.manager import WorkflowRunManager
         for run in WorkflowRunManager.list_runs(status="terminated", workdir=root):
             if run.metadata.get("termination_cleanup_pending"):
@@ -283,19 +282,17 @@ async def reconcile_roots(server_root: str) -> list[str]:
                     await reconcile_workflow_termination(run, root)
                 except Exception:
                     pass
+        task_ids = []
         offset = 0
         while True:
             tasks = SharedTracker.list_tasks(root, kind="symphony_local_issue", limit=500, offset=offset)
-            pending.extend(one(task["task_id"], root) for task in tasks if needs_recovery(task, time.time()))
+            task_ids.extend(task["task_id"] for task in tasks if needs_recovery(task, time.time()))
             if len(tasks) < 500:
                 break
             offset += len(tasks)
-    if pending:
-        await asyncio.gather(*pending, return_exceptions=True)
-    # Existing workflow executor owns checkpoints and stage CAS. Only resume
-    # eligible workflows; never replay a running local stage during discovery.
-    from ..server.workflow_api import _sync_workflow_async_waiting_run, _schedule_workflow_auto_continue_for_run
-    for root in roots:
+        await asyncio.gather(*(one(task_id, root) for task_id in task_ids), return_exceptions=True)
+        # Existing workflow executor owns checkpoints and stage CAS.
+        from ..server.workflow_api import _sync_workflow_async_waiting_run, _schedule_workflow_auto_continue_for_run
         for run in WorkflowRunManager.list_runs(workdir=root):
             if run.metadata.get("terminated") or run.status not in {"queued", "running", "waiting_external_job", "collecting", "validating"}:
                 continue
@@ -306,6 +303,8 @@ async def reconcile_roots(server_root: str) -> list[str]:
             except Exception:
                 # Version conflict or missing input remains visible; retry next scan.
                 pass
+    # A retired or unreadable workspace must not starve unrelated owners.
+    await asyncio.gather(*(scan(root) for root in roots), return_exceptions=True)
     return roots
 
 

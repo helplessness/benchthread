@@ -882,7 +882,9 @@ def _evaluate_human_review(payload, config, *, allowed_workdir_root):
     user_message = str(payload.get("user_message", "") or "").lower()
     tool_output = str(payload.get("tool_output", "") or "")
 
-    approved = _has_approved_review_for_call(
+    # An approved async action is executed by its review handler. It is
+    # not a reusable grant to enqueue another job with the same inputs.
+    approved = None if payload.get("async_admission") is True else _has_approved_review_for_call(
         tool_server,
         tool_name,
         tool_args,

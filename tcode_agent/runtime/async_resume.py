@@ -6,6 +6,7 @@ from contextlib import closing
 from contextvars import ContextVar
 import json
 import os
+import re
 import socket
 import uuid
 from typing import Any
@@ -114,8 +115,29 @@ def claim_resume(session, identifier: str, request_id: str) -> dict[str, Any]:
         "result": {name: event.get(name) for name in (
             "id", "identifier", "job_id", "run_id", "status", "result_summary",
             "result_receipt", "content_blocks", "artifacts", "output_path", "output_abs_path",
-        )},
+        )} | {"workspace_files": _workspace_files(event)},
     }
+
+
+def _workspace_files(event):
+    if event.get("status") != "completed":
+        return []
+    files = event.get("workspace_files")
+    if files is None:
+        # Older events already persisted the host-generated file header. Never
+        # look for a path in the remote summary or an arbitrary message body.
+        lines = str(event.get("message") or "").splitlines()[:5]
+        if (len(lines) == 5 and lines[0] == f"[Symphony:{event.get('identifier')}]"
+                and lines[1].endswith("异步任务已完成。") and lines[2] == f"任务编号: `{event.get('identifier')}`"
+                and lines[3].startswith("任务状态: ") and lines[4].startswith("已回传的工作区文件: ")):
+            try:
+                files = json.loads(lines[4].partition(": ")[2])
+            except ValueError:
+                pass
+    if not isinstance(files, list):
+        return []
+    return [p for p in files[:5] if isinstance(p, str) and p.startswith("artifacts/jobs/")
+            and not re.search(r"[\\\x00-\x1f]", p) and all(x not in {"", ".", ".."} for x in p.split("/"))]
 
 
 def finish_resume(scope: dict[str, Any], *, completed: bool) -> None:
@@ -143,8 +165,10 @@ def resume_context_json(scope: dict[str, Any] | None = None) -> str:
     scope = scope or active_resume.get()
     if not scope:
         return ""
-    return json.dumps({"schema": RESUME_CONTEXT_SCHEMA,
-                       "task": scope["task_context"], "result": scope["result"]}, ensure_ascii=False)
+    capsule = {"schema": RESUME_CONTEXT_SCHEMA, "task": scope["task_context"], "result": scope["result"]}
+    if scope["result"].get("workspace_files"):
+        capsule["file_access"] = "请从当前工作区按 result.workspace_files 读取本次回传文件；不要扫描内部目录或把旧任务文件当成本次结果。"
+    return json.dumps(capsule, ensure_ascii=False)
 
 
 async def commit_resume(scope: dict[str, Any], *, session_id: str, **owner) -> None:

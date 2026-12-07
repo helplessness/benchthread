@@ -1385,10 +1385,10 @@ export default function App(props: AppProps) {
                       }} />
                       <TaskLifecycleStrip compact />
                       <div class="task-context-strip" aria-label="当前任务上下文">
-                        <button title={`研究空间：${workspaceLabel(currentWorkspaceId()) || '未选择'}`} onClick={()=>{openCompanion('assets');navigate('console');}}><span>研究空间</span><b>{workspaceLabel(currentWorkspaceId()) || '未选择'}</b></button>
-                        <button title="当前 Agent"><span>执行</span><b>{currentAgentLabel()}</b></button>
-                        <button title={mcpTooltip()} onClick={()=>navigate('mcp')}><span>MCP</span><b>{mcpStatusLabel()}</b></button>
-                        <button title="打开协作" onClick={()=>openCompanion('collaboration')}><span>协作</span><b>{sessionStore.subagentStates().length ? `${sessionStore.subagentStates().length} 个任务` : '未启动'}</b></button>
+                        <button type="button" data-ripple title={`打开研究空间：${workspaceLabel(currentWorkspaceId()) || '未选择'}`} onClick={()=>{openCompanion('assets');navigate('console');}}><span>研究空间</span><b>{workspaceLabel(currentWorkspaceId()) || '未选择'}</b></button>
+                        <div class="task-context-agent" title="当前 Agent"><span>执行</span><b>{currentAgentLabel()}</b></div>
+                        <button type="button" data-ripple title={`打开 MCP 服务设置 · ${mcpTooltip()}`} onClick={()=>navigate('mcp')}><span>MCP</span><b>{mcpStatusLabel()}</b></button>
+                        <button type="button" data-ripple title="打开协作" onClick={()=>openCompanion('collaboration')}><span>协作</span><b>{sessionStore.subagentStates().length ? `${sessionStore.subagentStates().length} 个任务` : '未启动'}</b></button>
                       </div>
                       <span class={`shrink-0 rounded-full border px-2 text-[10px] ${currentStatusClass()}`}>{currentStatusLabel()}</span>
                       <Show when={currentSessionIsArchived()}><span class="shrink-0 text-[10px]">已归档</span></Show>

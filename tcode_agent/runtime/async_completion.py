@@ -334,6 +334,7 @@ async def record_completion_event(
         "presentation_summary": str(
             continuation.get("presentation_summary") or ""
         ).strip()[:4000],
+        "workspace_files": list(continuation.get("workspace_files") or [])[:5],
         "result_summary": str(continuation.get("result_summary") or "").strip(),
         "result_receipt": (
             dict(continuation.get("result_receipt") or {})

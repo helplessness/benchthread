@@ -98,7 +98,7 @@ async def test_desktop_async_checks_review_before_any_upload_or_queue(tmp_path, 
     monkeypatch.setenv("HUMAN_REVIEW_ENABLED", "true")
     monkeypatch.setenv("HUMAN_REVIEW_CONFIG_PATH", str(config))
     monkeypatch.setattr(ServerState, "get_workdir", lambda: str(tmp_path))
-    approvals = Mock(return_value=None)
+    approvals = Mock(return_value={"identifier":"old-approved"})
     monkeypatch.setattr(api, "_has_approved_review_for_call", approvals)
     http = Mock(side_effect=AssertionError("desktop uses scoped evaluation, not loopback HTTP"))
     monkeypatch.setattr(_utils.aiohttp, "ClientSession", http)
@@ -111,14 +111,18 @@ async def test_desktop_async_checks_review_before_any_upload_or_queue(tmp_path, 
 
     async def submit():
         return await _proxy._submit_authorized_job(None, ctx, "fixture", "compute", "fixture",
-                                                  {"input_config": {"count": 9}}, "请先审核", "notify")
+                                                  {"input_config": {"count": 9}}, "", "notify")
 
+    from types import SimpleNamespace
+    ctx.messages = [SimpleNamespace(role="user", content="请先审核"),
+                    SimpleNamespace(role="user", content="内部回传", metadata={"internal": True})]
     result = await submit()
     assert result.metadata["human_review_required"] is True
     assert review.call_args.kwargs["review_check"]["trigger"] == "user_keyword_match"
-    assert approvals.call_args.kwargs["allowed_workdir_root"] == str(workdir)
+    approvals.assert_not_called()
     upload.assert_not_awaited()
     http.assert_not_called()
+    ctx.messages.append(SimpleNamespace(role="user", content="普通请求"))
     normal = await _utils._check_human_review_required("fixture", "compute", {"input_config":{"count": 9}},
                                                      context=ctx, async_admission=True)
     assert normal == {"requires_review": False, "reason": "no_review_required"}

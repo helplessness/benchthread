@@ -593,7 +593,7 @@ export default function FileBrowser(props: FileBrowserProps) {
                     title={displayPath(item.path)}
                     onClick={() => handleNavigate(item)}
                     onKeyDown={(event) => {
-                      if (event.key === 'Enter' || event.key === ' ') {
+                      if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
                         event.preventDefault();
                         handleNavigate(item);
                       }

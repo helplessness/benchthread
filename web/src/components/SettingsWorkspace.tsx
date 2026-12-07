@@ -135,6 +135,7 @@ export default function SettingsWorkspace(props: {
   };
   const [desktopConfigAvailable, setDesktopConfigAvailable] = createSignal(false);
   const [servers, setServers] = createSignal<MCPConfigServer[]>([]);
+  const boundFileServers = () => mcpListState() === 'ready' ? servers().filter(server => server.personal_artifact) : [];
   const [mcpListState, setMcpListState] = createSignal<'loading' | 'ready' | 'failed'>('loading');
   const [canEdit, setCanEdit] = createSignal(false);
   const [configFile, setConfigFile] = createSignal('');
@@ -555,11 +556,20 @@ export default function SettingsWorkspace(props: {
         <div class="settings-title-row"><div><h2>Artifact 文件服务</h2></div>
           <Show when={desktopConfigAvailable() && artifactEditable()}><button class="settings-save service-add" disabled={artifactSaving() || artifactServices().length >= 64} onClick={addArtifact}>添加服务</button></Show>
         </div>
+        <Show when={boundFileServers().length > 0}>
+          <h3 class="service-list-title">通过 MCP 绑定 <span>{boundFileServers().length}</span></h3>
+          <section class="service-list" aria-label="通过 MCP 绑定的文件服务">
+            <For each={boundFileServers()}>{server => <article class="service-row">
+              <div class="service-summary"><h4>{isDesktopGnina(server.name) ? 'Gnina' : server.name}<small>{server.enabled ? '已绑定' : 'MCP 已停用'}</small></h4></div>
+              <Show when={canEdit() && server.editable !== false}><div class="service-actions"><button type="button" onClick={() => { setSection('mcp'); editServer(server); }}>管理绑定</button></div></Show>
+            </article>}</For>
+          </section>
+        </Show>
         <Show when={desktopConfigAvailable()} fallback={<p class="service-empty">{status() || '正在读取配置…'}</p>}>
-        <h3 class="service-list-title">文件服务 <span>{artifactServices().length}</span></h3>
+        <h3 class="service-list-title">独立文件服务 <span>{artifactServices().length}</span></h3>
         <Show when={!artifactEditable()}><p class="settings-muted">服务地址由部署管理员管理；个人令牌由你自己绑定。</p></Show>
         <section class="service-list" aria-label="Artifact 服务配置列表">
-          <Index each={artifactServices()} fallback={<p class="service-empty">暂无文件服务。{artifactEditable() && '点击「添加服务」配置文件存储。'}</p>}>{(entry, index) => <article class="service-row">
+          <Index each={artifactServices()} fallback={<p class="service-empty">暂无独立文件服务。</p>}>{(entry, index) => <article class="service-row">
             <div class="service-summary"><h4>{entry().name || entry().service_id || '新文件服务'}
               <Show when={entry().service_id && entry().service_id === defaultArtifact()}><small>普通上传默认</small></Show>
               <Show when={!savedArtifacts().includes(entry())}><small>待保存</small></Show>

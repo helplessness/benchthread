@@ -497,6 +497,11 @@ const enhanceRenderedContent = async (
   renderEvidenceMarkerButtons(container);
   container.querySelectorAll('img.markdown-inline-image').forEach((image) => {
     if (!image.getAttribute('title')) image.setAttribute('title', '双击查看大图');
+    if (!image.closest('a,button')) {
+      image.setAttribute('role', 'button');
+      image.setAttribute('tabindex', '0');
+      image.setAttribute('aria-label', `查看大图：${image.getAttribute('alt') || '图片'}`);
+    }
   });
 
   const codeBlocks = Array.from(container.querySelectorAll('pre code')).filter(
@@ -801,6 +806,11 @@ export default function MarkdownContent(props: MarkdownContentProps) {
           if (event.key !== 'Enter' && event.key !== ' ') return;
           const target = event.target;
           if (!(target instanceof Element)) return;
+          if (target.matches('img.markdown-inline-image[role=button]') && target instanceof HTMLImageElement) {
+            event.preventDefault();
+            openInlineImage(target);
+            return;
+          }
           const localRef = target.closest('[data-local-path]') as HTMLElement | null;
           const localPath = String(localRef?.dataset?.localPath || '').trim();
           if (!localPath) return;

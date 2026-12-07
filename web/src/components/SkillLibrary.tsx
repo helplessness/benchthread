@@ -308,47 +308,35 @@ export default function SkillLibrary(props: SkillLibraryProps) {
                     {(skill) => {
                       const enabled = () => stateFor(skill).enabled;
                       return (
-                        <button
-                          type="button"
-                          onClick={() => void openSkill(skill.name)}
-                          class={`group w-full rounded-2xl border p-3 text-left transition ${
-                            selectedSkill() === skill.name
-                              ? 'border-[#38bdf8]/40 bg-[#17232a] shadow-[0_10px_30px_rgba(0,0,0,0.2)]'
-                              : 'border-[#293137] bg-[#13191d] hover:border-[#3b4a53] hover:bg-[#171e22]'
-                          }`}
-                        >
-                          <div class="flex items-start justify-between gap-3">
-                            <div class="min-w-0">
-                              <div class="truncate text-sm font-bold text-[#eaf0f4]">{skill.name}</div>
-                              <div class="mt-1 line-clamp-2 text-xs leading-5 text-[#8f9da6]">{skill.description || '暂无描述'}</div>
+                        <div class="relative">
+                          <button
+                            type="button"
+                            onClick={() => void openSkill(skill.name)}
+                            class={`group w-full rounded-2xl border p-3 pr-16 text-left transition ${
+                              selectedSkill() === skill.name
+                                ? 'border-[#38bdf8]/40 bg-[#17232a] shadow-[0_10px_30px_rgba(0,0,0,0.2)]'
+                                : 'border-[#293137] bg-[#13191d] hover:border-[#3b4a53] hover:bg-[#171e22]'
+                            }`}
+                          >
+                            <div class="flex items-start justify-between gap-3">
+                              <div class="min-w-0">
+                                <div class="truncate text-sm font-bold text-[#eaf0f4]">{skill.name}</div>
+                                <div class="mt-1 line-clamp-2 text-xs leading-5 text-[#8f9da6]">{skill.description || '暂无描述'}</div>
+                              </div>
                             </div>
-                            <span
-                              role="switch"
-                              aria-checked={enabled()}
-                              tabIndex={0}
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                void toggleSkill(skill, !enabled());
-                              }}
-                              onKeyDown={(event) => {
-                                if (event.key !== 'Enter' && event.key !== ' ') return;
-                                event.preventDefault();
-                                event.stopPropagation();
-                                void toggleSkill(skill, !enabled());
-                              }}
-                              class={`skill-toggle ${enabled() ? 'enabled' : ''} ${mutating() === skill.name ? 'opacity-50' : ''}`}
-                              title={enabled() ? '关闭后从当前 Agent 隐藏' : '为当前 Agent 动态加载'}
-                            >
-                              <span />
-                            </span>
-                          </div>
-                          <div class="mt-3 flex items-center gap-2 overflow-hidden text-[10px]">
-                            <span class="shrink-0 rounded-full border border-[#344149] bg-[#0f1418] px-2 py-1 text-[#9cabb4]">
-                              {sourceLabels[skill.source_kind] || skill.source_kind}
-                            </span>
-                            <span class="truncate text-[#65737c]">{skill.plugin || skill.category}</span>
-                          </div>
-                        </button>
+                            <div class="mt-3 flex items-center gap-2 overflow-hidden text-[10px]">
+                              <span class="shrink-0 rounded-full border border-[#344149] bg-[#0f1418] px-2 py-1 text-[#9cabb4]">
+                                {sourceLabels[skill.source_kind] || skill.source_kind}
+                              </span>
+                              <span class="truncate text-[#65737c]">{skill.plugin || skill.category}</span>
+                            </div>
+                          </button>
+                          <button type="button" role="switch" aria-checked={enabled()}
+                            aria-label={`启用技能：${skill.name}`} disabled={Boolean(mutating())}
+                            class={`skill-toggle absolute right-3 top-3 ${enabled() ? 'enabled' : ''}`}
+                            title={enabled() ? '关闭后从当前 Agent 隐藏' : '为当前 Agent 动态加载'}
+                            onClick={() => void toggleSkill(skill, !enabled())}><span /></button>
+                        </div>
                       );
                     }}
                   </For>
@@ -399,7 +387,7 @@ export default function SkillLibrary(props: SkillLibraryProps) {
                           <div class="mt-1 text-sm font-semibold text-[#e6edf3]">{currentAgent()?.display_name || selectedAgent()}</div>
                           <button
                             type="button"
-                            disabled={mutating() === item().name}
+                            disabled={Boolean(mutating())}
                             onClick={() => void toggleSkill(item(), !enabled())}
                             class={`mt-4 flex min-w-[156px] items-center justify-between gap-4 rounded-xl border px-3 py-2.5 text-xs font-semibold transition ${
                               enabled()

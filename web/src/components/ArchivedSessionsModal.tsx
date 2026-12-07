@@ -201,7 +201,7 @@ export default function ArchivedSessionsModal(props: ArchivedSessionsModalProps)
                           class="group rounded-3xl border border-[#2a3136] bg-[#141a1f] p-4 text-left transition-colors hover:border-[#3e484f] hover:bg-[#182128]"
                           onClick={() => void handleOpenSession(session.session_id)}
                           onKeyDown={(event) => {
-                            if (event.key === 'Enter' || event.key === ' ') {
+                            if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
                               event.preventDefault();
                               void handleOpenSession(session.session_id);
                             }

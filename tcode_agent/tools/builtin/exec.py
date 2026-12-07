@@ -186,6 +186,8 @@ Set wait=true to block until completion (or timeout)."""
                         result_error = (
                             f"Sandbox command ended with status {managed.status}"
                         )
+                    elif managed.returncode not in (None, 0) or managed.status == "failed":
+                        result_error = f"Sandbox command failed (exit code: {managed.returncode})"
                     return ToolResult(
                         title=parsed.description or "Exec completed",
                         output=output,
@@ -318,6 +320,7 @@ Set wait=true to block until completion (or timeout)."""
         return ToolResult(
             title=parsed.description or "Exec completed",
             output=output,
+            error=f"Command failed (exit code: {managed.returncode})" if managed.returncode not in (None, 0) else None,
             metadata={
                 "process_id": managed.process_id,
                 "status": managed.status,

@@ -28,7 +28,7 @@ export function reviewPhase(review: HumanReviewItem): string {
   if (['cancelled', 'canceled', 'terminated'].includes(nativeStatus)) return '已批准，操作已取消';
   if (review.resume_status === 'failed') return '已批准，但提交或恢复失败';
   const result = review.resume_result || {};
-  if (result.started === true && ['queued', 'deduped'].includes(result.approved_action?.status)) return '已受理，计算结果待返回';
+  if (result.started === true && ['queued', 'deduped'].includes(result.approved_action?.status)) return '审核已通过，任务已受理';
   if (review.status === 'approved') return '已批准，执行状态待确认';
   return '审核状态待确认';
 }

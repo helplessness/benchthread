@@ -1447,11 +1447,12 @@ export default function ResearchWorkspace(props: Props) {
                 {(candidate) => (
                   <article
                     class={`cursor-pointer rounded-xl border p-4 transition-colors ${selectedCandidateId() === candidate.candidate_id ? 'border-[#38bdf8]/45 bg-[#38bdf8]/8' : 'border-[#2a3136] bg-[#11171b] hover:border-[#3b4a54]'}`}
-                    onClick={() => selectCandidate(candidate.candidate_id)}
+                    onClick={event => { if (!(event.target as Element).closest('button,input')) selectCandidate(candidate.candidate_id); }}
                   >
                     <div class="flex items-start gap-3">
                       <input
                         type="checkbox"
+                        aria-label={`选择合并：${candidate.suggested_title}`}
                         disabled={candidate.state === 'confirmed'}
                         checked={mergeSelected().has(candidate.candidate_id)}
                         onClick={(event) => event.stopPropagation()}
@@ -1467,7 +1468,7 @@ export default function ResearchWorkspace(props: Props) {
                                   ? '根据论文信息归纳'
                                   : '系统归纳课题名'}
                             </div>
-                            <h2 class="mt-0.5 truncate text-sm font-semibold text-[#e6edf3]">{candidate.suggested_title}</h2>
+                            <h2 class="mt-0.5 truncate text-sm font-semibold text-[#e6edf3]"><button type="button" class="max-w-full truncate text-left hover:underline" aria-pressed={selectedCandidateId() === candidate.candidate_id} onClick={() => selectCandidate(candidate.candidate_id)}>{candidate.suggested_title}</button></h2>
                           </div>
                           <span class="rounded-full border border-[#3e484f] px-2 py-0.5 text-[10px] text-[#bdc8d1]">{stateLabels[candidate.state] || researchStatusLabel(candidate.state)}</span>
                         </div>

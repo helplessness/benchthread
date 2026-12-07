@@ -776,6 +776,9 @@ async def _check_human_review_required(
             # Compute submissions are separately forced through one-shot grants
             # in the proxy; this only skips ordinary tool review waits.
             return {'requires_review': False, 'reason': 'goal_auto_review_policy'}
+    if not user_message and context is not None:
+        from ..message_context import latest_user_goal
+        user_message = latest_user_goal(getattr(context, "messages", None) or [])
     payload = {
         "tool_server": tool_server.lower(),
         "tool_name": tool_name,
@@ -786,6 +789,7 @@ async def _check_human_review_required(
     api_base = os.environ.get("TCODE_HUMAN_REVIEW_API_BASE", "").rstrip("/")
     unavailable = {"requires_review": False, "reason": "check_unavailable"}
     if async_admission:
+        payload["async_admission"] = True
         if os.environ.get("HUMAN_REVIEW_ENABLED", "").strip().lower() in {"0", "false", "no", "off"}:
             return {"requires_review": False, "reason": "human_review_disabled"}
         tracker_base = os.environ.get("TCODE_TRACKER_API_BASE", "").rstrip("/")
@@ -926,6 +930,9 @@ async def _check_human_review_required(
             ) as resp:
                 if resp.status == 200:
                     decision = await resp.json()
+                    if async_admission and isinstance(decision, dict) and decision.get("reason") == "approved_review_reused":
+                        # Older external review services may ignore async_admission.
+                        return {"requires_review": True, "reason": "新的计算申请，需要重新审核。", "trigger": "fresh_submission"}
                     if not async_admission or (isinstance(decision, dict) and type(decision.get("requires_review")) is bool):
                         return decision
     except Exception:

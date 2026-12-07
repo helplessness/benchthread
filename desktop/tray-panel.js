@@ -9,6 +9,7 @@ function render(state) {
   document.getElementById('status').textContent = state.label;
   document.getElementById('app').textContent = state.app || '暂无正在操作的软件';
   hasImage = Boolean(state.image);
+  row.disabled = !hasImage;
   frame.hidden = !hasImage;
   showPreview(previewRequested);
   row.lastElementChild.hidden = !hasImage;
@@ -24,6 +25,6 @@ document.getElementById('open').addEventListener('click', () => bridge.action('o
 document.getElementById('quit').addEventListener('click', () => bridge.action('quit'));
 document.addEventListener('keydown', event => { if (event.key === 'Escape') bridge.action('hide'); });
 bridge.onState(render);
-bridge.onHide(() => { showPreview(false); hasImage = false; frame.removeAttribute('src'); });
+bridge.onHide(() => { showPreview(false); hasImage = false; row.disabled = true; frame.removeAttribute('src'); });
 bridge.state().then(render);
 new ResizeObserver(() => bridge.height(Math.ceil(document.getElementById('content').getBoundingClientRect().height + 16))).observe(document.getElementById('content'));

@@ -1690,6 +1690,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                     </Show>
                     <Show when={!file.path || !isImageFileRef(file.path)}><button
                       type="button"
+                      aria-label={`移除附件：${file.name}`} title={`移除附件：${file.name}`}
                       onClick={() => setAttachedFiles(prev => prev.filter(f => f.id !== file.id))}
                       class="inline-flex h-9 w-9 items-center justify-center rounded-full border border-[#5a2d32] bg-[#2d1418] text-[#ffb6b0] transition-colors hover:bg-[#3a171c]"
                     >
@@ -1861,10 +1862,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                         data-file-mention-index={index()}
                         class={`h-16 w-full px-4 py-3 text-left transition-colors ${index() === highlightedFileMentionIndex() ? 'bg-[#182027]' : 'hover:bg-[#171f24]'}`}
                         onMouseEnter={() => setHighlightedFileMentionIndex(index())}
-                        onMouseDown={(event) => {
-                          event.preventDefault();
-                          applyFileMention(item);
-                        }}
+                        onMouseDown={event => event.preventDefault()}
+                        onClick={() => applyFileMention(item)}
                       >
                         <div class="flex items-center justify-between gap-4">
                           <div class="min-w-0 flex-1">

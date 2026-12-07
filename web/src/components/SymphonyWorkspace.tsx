@@ -160,6 +160,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
   const completionNoticeTimers = new Map<string, number>();
 
   const issueKey = (issue: SymphonyLocalIssue) => issue.identifier || issue.id || '';
+  const issuesByKey = createMemo(() => new Map(issues().map(issue => [issueKey(issue), issue])));
 
   const clearIssueSelection = () => {
     setSelectedIssueKeys(new Set<string>());
@@ -1218,9 +1219,11 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                           when={(issuesByKanbanStatus().get(column.status)?.length || 0) > 0}
                           fallback={<div class="rounded-2xl border border-dashed border-[#303539] px-4 py-8 text-center text-xs text-[#6f7d87]">暂无任务</div>}
                         >
-                          <For each={issuesByKanbanStatus().get(column.status) || []}>
-                            {(issue) => (
-                              <article class={`overflow-hidden rounded-2xl border bg-[#171c20] shadow-[0_12px_28px_rgba(0,0,0,0.16)] ${selectedIssueKeys().has(issueKey(issue)) ? 'border-[#ff9c96]/55 ring-1 ring-[#ff9c96]/20' : 'border-[#2a3136]'}`}>
+                          <For each={(issuesByKanbanStatus().get(column.status) || []).map(issueKey)}>
+                            {key => {
+                              const issue = () => issuesByKey().get(key)!;
+                              return (
+                              <article class={`overflow-hidden rounded-2xl border bg-[#171c20] shadow-[0_12px_28px_rgba(0,0,0,0.16)] ${selectedIssueKeys().has(key) ? 'border-[#ff9c96]/55 ring-1 ring-[#ff9c96]/20' : 'border-[#2a3136]'}`}>
                                 <div class="flex items-start">
                                   <Show when={selectionMode()}>
                                     <label
@@ -1230,46 +1233,46 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                                       <input
                                         type="checkbox"
                                         class="h-4 w-4 cursor-pointer accent-[#da3633]"
-                                        checked={selectedIssueKeys().has(issueKey(issue))}
-                                        disabled={batchDeleting() || (selectedIssueKeys().size >= BATCH_DELETE_LIMIT && !selectedIssueKeys().has(issueKey(issue)))}
-                                        onChange={() => toggleIssueSelection(issue)}
+                                        checked={selectedIssueKeys().has(key)}
+                                        disabled={batchDeleting() || (selectedIssueKeys().size >= BATCH_DELETE_LIMIT && !selectedIssueKeys().has(key))}
+                                        onChange={() => toggleIssueSelection(issue())}
                                       />
                                     </label>
                                   </Show>
                                   <button
                                     type="button"
                                     class="block min-w-0 flex-1 px-3.5 py-3 text-left transition-colors hover:bg-[#1a2126]"
-                                    onClick={() => toggleIssue(issue)}
+                                    onClick={() => toggleIssue(issue())}
                                   >
                                   <div class="flex items-start justify-between gap-2">
-                                    <span class="min-w-0 truncate font-mono text-[10px] text-[#7bd0ff]">{issue.identifier || issue.id}</span>
-                                    <span class={`shrink-0 rounded-full px-2 py-0.5 text-[10px] ${issueStateClass(issue.state)}`}>
-                                      {issueStateLabel(issue.state, issue)}
+                                    <span class="min-w-0 truncate font-mono text-[10px] text-[#7bd0ff]">{issue().identifier || issue().id}</span>
+                                    <span class={`shrink-0 rounded-full px-2 py-0.5 text-[10px] ${issueStateClass(issue().state)}`}>
+                                      {issueStateLabel(issue().state, issue())}
                                     </span>
                                   </div>
-                                  <div class="mt-2 line-clamp-3 text-sm font-semibold leading-5 text-[#f1f5f8]">{issue.title || '(未命名)'}</div>
+                                  <div class="mt-2 line-clamp-3 text-sm font-semibold leading-5 text-[#f1f5f8]">{issue().title || '(未命名)'}</div>
                                   <div class="mt-3 flex items-center justify-between gap-2 text-[10px] text-[#6f7d87]">
-                                    <span class="truncate" title={issueWorkspaceLabel(issue)}>Workspace: {issueWorkspaceLabel(issue)}</span>
-                                    <span>{formatTimestamp(issue.updated_at)}</span>
+                                    <span class="truncate" title={issueWorkspaceLabel(issue())}>Workspace: {issueWorkspaceLabel(issue())}</span>
+                                    <span>{formatTimestamp(issue().updated_at)}</span>
                                   </div>
                                   <div class="mt-2 flex items-center gap-1.5 text-[10px] text-[#8b949e]">
                                     <svg
                                       xmlns="http://www.w3.org/2000/svg"
-                                      class={`h-3 w-3 transition-transform ${expandedIssue() === issueKey(issue) ? 'rotate-90' : ''}`}
+                                      class={`h-3 w-3 transition-transform ${expandedIssue() === key ? 'rotate-90' : ''}`}
                                       fill="none"
                                       viewBox="0 0 24 24"
                                       stroke="currentColor"
                                     >
                                       <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
                                     </svg>
-                                    {expandedIssue() === issueKey(issue) ? '收起详情' : '展开详情'}
+                                    {expandedIssue() === key ? '收起详情' : '展开详情'}
                                   </div>
                                   </button>
                                 </div>
 
-                                <Show when={expandedIssue() === issueKey(issue)}>
+                                <Show when={expandedIssue() === key}>
                                   <div class="space-y-3 border-t border-[#2a3136] bg-[#13191d] px-3.5 py-3">
-                                    <For each={buildIssueDetailRows(issue)}>
+                                    <For each={buildIssueDetailRows(issue())}>
                                       {(row) => (
                                         <div class="rounded-xl border border-[#2a3136] bg-[#10161a] px-3 py-2">
                                           <div class="text-[10px] text-[#6f7d87]">{row.label}</div>
@@ -1277,20 +1280,20 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                                         </div>
                                       )}
                                     </For>
-                                    <Show when={formatAsyncResultSummary(issue.result_summary).text}>
+                                    <Show when={formatAsyncResultSummary(issue().result_summary).text}>
                                       <div>
                                         <div class="mb-1.5 text-[10px] text-[#8b949e]">结果</div>
-                                        <div class="tcode-scrollbar max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[#238636]/30 bg-[#0f1913] p-3 text-[11px] text-[#9ee6bb]">{formatAsyncResultSummary(issue.result_summary).text}</div>
+                                        <div class="tcode-scrollbar max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[#238636]/30 bg-[#0f1913] p-3 text-[11px] text-[#9ee6bb]">{formatAsyncResultSummary(issue().result_summary).text}</div>
                                       </div>
                                     </Show>
-                                    <Show when={issue.error_summary}>
+                                    <Show when={issue().error_summary}>
                                       <div>
                                         <div class="mb-1.5 text-[10px] text-[#8b949e]">错误</div>
-                                        <div class="tcode-scrollbar max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[#5a1e23] bg-[#201317] p-3 text-[11px] text-[#ffb6b0]">{issue.error_summary}</div>
+                                        <div class="tcode-scrollbar max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[#5a1e23] bg-[#201317] p-3 text-[11px] text-[#ffb6b0]">{issue().error_summary}</div>
                                       </div>
                                     </Show>
                                     <JobWorkspacePanel
-                                      workspace={issue.workspace}
+                                      workspace={issue().workspace}
                                       title="任务工作区"
                                       onBrowserOpenChange={setWorkspaceBrowserOpen}
                                       onActionComplete={() => {
@@ -1300,33 +1303,33 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                                     <div class="flex flex-wrap items-center gap-2 pt-1">
                                       <button
                                         class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-2 text-[11px] font-semibold text-[#bdc8d1]"
-                                        onClick={() => setSelectedIssueModal(issue)}
+                                        onClick={() => setSelectedIssueModal(issue())}
                                       >
                                         查看完整结果
                                       </button>
-                                      <Show when={isCancellableIssue(issue.state) && !isUnresolvedSubmission(issue)}>
+                                      <Show when={isCancellableIssue(issue().state) && !isUnresolvedSubmission(issue())}>
                                         <button
                                           class="rounded-full border border-[#f1a02b]/28 bg-[#f1a02b]/12 px-3 py-2 text-[11px] font-semibold text-[#ffe1b3]"
-                                          onClick={() => cancelIssue(issue)}
-                                          disabled={cancellingIssue() === issueKey(issue)}
+                                          onClick={() => cancelIssue(issue())}
+                                          disabled={cancellingIssue() === key}
                                         >
-                                          {cancellingIssue() === issueKey(issue) ? '正在确认...' : issue.workspace?.cancellation?.state === 'pending' ? '重试取消' : '停止任务'}
+                                          {cancellingIssue() === key ? '正在确认...' : issue().workspace?.cancellation?.state === 'pending' ? '重试取消' : '停止任务'}
                                         </button>
                                       </Show>
-                                      <Show when={isDeletableIssue(issue.state) || isUnresolvedSubmission(issue)}>
+                                      <Show when={isDeletableIssue(issue().state) || isUnresolvedSubmission(issue())}>
                                         <button
                                           class="rounded-full border border-[#ff9c96]/28 bg-[#ff9c96]/12 px-3 py-2 text-[11px] font-semibold text-[#ffd0cb]"
-                                          onClick={() => deleteIssue(issue)}
-                                          disabled={deletingIssue() === issueKey(issue)}
+                                          onClick={() => deleteIssue(issue())}
+                                          disabled={deletingIssue() === key}
                                         >
-                                          {deletingIssue() === issueKey(issue) ? '删除中...' : isUnresolvedSubmission(issue) ? '删除本地记录' : '删除任务'}
+                                          {deletingIssue() === key ? '删除中...' : isUnresolvedSubmission(issue()) ? '删除本地记录' : '删除任务'}
                                         </button>
                                       </Show>
                                     </div>
                                   </div>
                                 </Show>
                               </article>
-                            )}
+                            );}}
                           </For>
                         </Show>
                       </div>

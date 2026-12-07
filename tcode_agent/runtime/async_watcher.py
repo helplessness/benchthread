@@ -1904,10 +1904,12 @@ def _build_continuation_payload(
     ]
     materialization = (reg.get("settlement_details") or {}).get("artifact_materialization") or {}
     catalog = workspace.get("artifact_catalog") or materialization.get("remote_catalog")
+    returned_files = []
     if status == "completed" and workspace.get("transfer_state") == "ready" and not isinstance(catalog, dict):
         preview = workspace.get("returned_file_preview")
         if isinstance(preview, list) and preview:
-            lines.append("已回传的工作区文件: " + json.dumps(preview[:5], ensure_ascii=False))
+            returned_files = preview[:5]
+            lines.append("已回传的工作区文件: " + json.dumps(returned_files, ensure_ascii=False))
     if isinstance(catalog, dict):
         lines.append(f"远端产物清单已登记：{catalog.get('total_files', 0)} 个文件，共 {catalog.get('total_size', 0)} 字节；"
                      "文件内容未自动下载。使用 artifact_query 的 list 分页查看，再按当前分析需要 resolve 单个引用；清单不代表文件内容已读取或验证。")
@@ -1963,6 +1965,7 @@ def _build_continuation_payload(
         "message": "\n".join(lines),
         "content_blocks": content_blocks,
         "presentation_summary": _short_text(presentation_summary, 4000),
+        "workspace_files": returned_files,
         "tool_result_text": async_tool_text(collect_payload) if status == "completed" else "",
         "result_summary": _short_text(result_summary, 4000),
         "result_receipt": result_receipt,

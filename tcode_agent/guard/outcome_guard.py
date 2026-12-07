@@ -1007,6 +1007,8 @@ async def _semantic_validation(
         "A requested timeout is not elapsed time or the effective runtime timeout. "
         "Host argument-validation rejections with execution_skipped=true never executed; "
         "a corrected successful call may resolve them. Judge the saved final deliverable, "
+        "and count a local_queue_receipt as confirmed local queue acceptance only. It is not "
+        "evidence of human approval, remote execution or returned results. Judge those separately, "
         "not the absence of mistakes during preparation. A successful hypothesis_map or research_changes platform receipt proves a saved clickable view with named targets; it does not prove actual mouse clicks, original PDF correctness, or scientific validity. For canvas, a successful saved SVG with named parts and descriptions proves an illustrated explanation with click bindings; no external image file, image-generation tool or Markdown image is required. It does not prove an actual desktop click. For intelligent_page, the saved "
         "document and platform theme/interaction contract are deliverable evidence; do not "
         "require HTML to be printed in the final response. Read-back proves definition and "

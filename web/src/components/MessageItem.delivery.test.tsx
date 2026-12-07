@@ -33,6 +33,15 @@ it('keeps the completion summary, shows short tool text literally and folds long
   }
 });
 
+it('offers workspace file actions only for validated paths in the host completion header', () => {
+  const card = (path: string) => renderToString(() => <MessageItem message={{
+    id:'receipt', role:'assistant', presentation:'async_completion',
+    content:'[Symphony:test]\ndocking 异步任务已完成。\n任务编号: test\n任务状态: Done\n已回传的工作区文件: ' + JSON.stringify([path]) + '\n结果摘要: 完成',
+  }}/>);
+  expect(card('artifacts/jobs/one/art-' + 'a'.repeat(32) + '-poses.sdf.gz').replace(/<!--.*?-->/g, '')).toMatch(/<button[^>]*>poses\.sdf\.gz · 查看文件<\/button>/);
+  expect(card('artifacts/jobs/../outside')).not.toContain('· 查看文件');
+});
+
 const verification = {advisory:true, verification_status:'PARTIAL' as const, confidence:.23,
   criteria_total:2, criteria_passed:0, criteria_failed:1, criteria_unverified:1,
   findings:[{status:'failed' as const,title:'报告完整性',reason:'报告缺少计算依据'}]};

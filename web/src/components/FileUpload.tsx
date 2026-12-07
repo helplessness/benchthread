@@ -225,7 +225,7 @@ export default function FileUpload(props: FileUploadProps) {
     if (!target) return;
     if (target.closest('button')) return;
     if (target.tagName === 'INPUT') return;
-    if (uploading()) return;
+    if (uploading() || props.disabled) return;
     if (inputRef) inputRef.click();
   };
 
@@ -248,11 +248,11 @@ export default function FileUpload(props: FileUploadProps) {
       </FeedbackDialog></Show>
       <div
         ref={dropTarget}
-        class={`upload-drop-target border-2 border-dashed rounded-lg p-4 text-center cursor-pointer transition-colors ${
+        class={`upload-drop-target border-2 border-dashed rounded-lg p-4 text-center transition-colors ${
           dragOver()
             ? 'border-[#58a6ff] bg-[#21262d]'
             : 'border-[#30363d] hover:border-[#58a6ff]'
-        } ${uploading() ? 'opacity-50 pointer-events-none' : ''}`}
+        } ${uploading() || props.disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
         onDrop={handleDrop}
         onDragEnter={e => { if (Array.from(e.dataTransfer?.types || []).includes('Files')) dragDepth++; }}
         onDragOver={handleDragOver}
@@ -287,7 +287,7 @@ export default function FileUpload(props: FileUploadProps) {
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
               </svg>
               <div class="text-sm text-[#8b949e]">
-                将文件拖到这里，或 <span class="text-[#58a6ff]">浏览选择</span>
+                将文件拖到这里，或 <button type="button" class="text-[#58a6ff] underline underline-offset-2" disabled={props.disabled} onClick={() => inputRef?.click()}>浏览选择</button>
               </div>
               <div class="text-xs text-[#8b949e] mt-1">
                 单文件上限 100MB；先保存到当前 Workspace，远端 MCP 按需传输
