@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import os
 import posixpath
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
 
+from ..runtime.desktop_permissions import ApprovalReview, approval_allowed, has_full_access
 from ..runtime.sandbox.workspace_protection import (
     hidden_workspace_paths,
     read_only_workspace_paths,
@@ -29,6 +30,8 @@ class WorkspacePathDecision:
     blocked: bool = False
     reason: str = ""
     metadata: dict[str, object] = field(default_factory=dict)
+    host_access: bool = False
+    needs_approval: bool = False
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -121,7 +124,7 @@ def _resolve_host_path(raw_path: str, workdir: Path) -> Path:
     if raw.startswith(f"{container_root}/"):
         rel = raw[len(container_root) + 1 :]
         return (workdir / rel).expanduser().resolve(strict=False)
-    candidate = Path(raw)
+    candidate = Path(raw).expanduser()
     if candidate.is_absolute():
         return candidate.expanduser().resolve(strict=False)
     return (workdir / candidate).expanduser().resolve(strict=False)
@@ -346,7 +349,11 @@ def resolve_workspace_io_path(
 ) -> WorkspacePathDecision:
     workdir = _workdir_from_context(context)
     guarded = _guard_enabled(context)
-    if os.environ.get("TCODE_DESKTOP_MANAGED") == "1" and tool_id in {"read","write","edit","glob","grep","artifact_import","artifact_upload"}:
+    desktop_file = os.environ.get("TCODE_DESKTOP_MANAGED") == "1" and tool_id in {
+        "read", "write", "edit", "glob", "grep",
+    }
+    full = desktop_file and has_full_access(context)
+    if os.environ.get("TCODE_DESKTOP_MANAGED") == "1" and tool_id in {"read","write","edit","glob","grep","artifact_import","artifact_upload","environment_prepare"}:
         from ..server import project_files, project_roots
         from fastapi import HTTPException
         owner = project_files.tool_owner(getattr(context, "extra", None) or {})
@@ -370,9 +377,16 @@ def resolve_workspace_io_path(
                 container = "/workspace/" + managed
                 return WorkspacePathDecision(raw, workdir/managed, container, managed, container, True,
                                              metadata={"workspace_io_guarded": True, "relative_path": managed, "container_path": container, "managed_input": True})
-        if project_roots.uses_project_root(project, raw):
+        candidate = Path(raw).expanduser()
+        outside_project = desktop_file and candidate.is_absolute() and not any(
+            candidate.is_relative_to(root["path"]) for root in (project or {}).get("roots", [])
+        )
+        if not outside_project and project_roots.uses_project_root(project, raw):
             try:
-                grant, rel = project_roots.resolve(project, "" if raw == "." else raw, write=operation in {"write","edit","delete"})
+                grant, rel = project_roots.resolve(
+                    project, "" if raw == "." else raw, write=operation in {"write","edit","delete"},
+                    environment=tool_id == "environment_prepare",
+                )
             except HTTPException as exc:
                 return WorkspacePathDecision(raw, workdir, raw, "", "", True, True, str(exc.detail))
             blocked = _platform_workspace_path_block(rel, workdir, guarded=guarded, operation=operation)
@@ -384,6 +398,12 @@ def resolve_workspace_io_path(
             if not target.is_relative_to(workdir) or (operation in {"write","edit","delete"} and
                     any(_inside(target, ro) for ro in _read_only_workspace_roots(context))):
                 return WorkspacePathDecision(raw, workdir, display, rel, "", True, True, "该项目路径不可写或已变更")
+            if full:
+                host_root = Path(grant["path"])
+                host_target = (host_root / rel).resolve(strict=False)
+                if not project_files.available(grant) or not host_target.is_relative_to(host_root):
+                    return WorkspacePathDecision(raw, workdir, display, rel, "", True, True, "该项目路径不可访问或已变更")
+                return WorkspacePathDecision(raw, host_target, str(host_target), rel, "", True, host_access=True)
             path = "/workspace" + ("/" + rel if rel else "")
             return WorkspacePathDecision(raw, target, display, rel, path, True, metadata={
                 "workspace_io_guarded": True, "relative_path": rel, "container_path": path,
@@ -443,6 +463,9 @@ def resolve_workspace_io_path(
         )
 
     host_path = _resolve_host_path(raw_path, workdir)
+    resolved_block = _platform_workspace_path_block(str(host_path), workdir, guarded=guarded, operation=operation)
+    if resolved_block is not None:
+        return resolved_block
     inside = _inside(host_path, workdir)
     rel, container = _relative_and_container(host_path, workdir)
     display_path = container if guarded and container else host_path.as_posix()
@@ -485,7 +508,7 @@ def resolve_workspace_io_path(
     if container:
         metadata["container_path"] = container
 
-    if guarded and not inside and not _operation_allowed_outside_workspace(operation):
+    if guarded and not inside and not full and not _operation_allowed_outside_workspace(operation):
         reason = (
             f"Workspace IO blocked: tool '{tool_id}' cannot {operation} outside "
             f"the active workspace while sandbox mode is enabled. Call import_resource "
@@ -501,6 +524,7 @@ def resolve_workspace_io_path(
             blocked=True,
             reason=reason,
             metadata={**metadata, "workspace_io_blocked": True},
+            needs_approval=desktop_file and getattr(context, "desktop_permissions", None) is not None,
         )
 
     return WorkspacePathDecision(
@@ -511,7 +535,39 @@ def resolve_workspace_io_path(
         container_path=container,
         guarded=guarded,
         metadata=metadata,
+        host_access=full,
     )
+
+
+async def authorize_workspace_io_path(
+    raw_path: str, context: ToolContext, *, tool_id: str, operation: str, arguments: dict | None = None,
+) -> WorkspacePathDecision:
+    decision = resolve_workspace_io_path(raw_path, context, tool_id=tool_id, operation=operation)
+    if not decision.needs_approval:
+        return decision
+    prompt = (context.extra or {}).get("__permission_prompt__")
+    if not callable(prompt):
+        return decision
+    answer = await prompt(tool_id, {
+        "path": str(decision.host_path), "operation": operation, "sandbox_escalation": "external_path",
+        **(arguments or {}),
+    })
+    if approval_allowed(answer):
+        return replace(decision, blocked=False, reason="", needs_approval=False, host_access=True,
+                       metadata={**decision.metadata, "workspace_io_blocked": False, "desktop_host": True})
+    reason = answer.refusal_message() if isinstance(answer, ApprovalReview) else "该文件操作未获批准。请使用权限范围内的文件。"
+    return replace(decision, reason=reason, needs_approval=False, metadata={
+        **decision.metadata, "permission_denied": True, "execution_skipped": True,
+    })
+
+
+def resolve_desktop_host_cwd(raw_path: str | None, context: ToolContext) -> Path:
+    decision = resolve_workspace_io_path(raw_path or ".", context, tool_id="read", operation="read")
+    if decision.blocked:
+        raise ValueError(decision.reason)
+    if decision.host_access:
+        return decision.host_path
+    return _resolve_host_path(raw_path or ".", _workdir_from_context(context))
 
 
 def display_path_for_host_path(path: str | Path, context: Optional[ToolContext]) -> str:

@@ -12,6 +12,22 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 LOCAL_CONFIG_ROOT = PROJECT_ROOT / ".tcode-local"
 DEFAULT_EXECUTOR_CONFIG = PROJECT_ROOT / "config" / "templates" / "mcp_exec_only.example.json"
 DEFAULT_FULL_CONFIG = PROJECT_ROOT / "config" / "templates" / "mcp.example.json"
+GNINA_SERVER = "gnina-mcp"
+
+
+def desktop_opt_in_async(server_name: str) -> bool:
+    return os.getenv("TCODE_DESKTOP_MANAGED") == "1" and server_name.lower() == GNINA_SERVER
+
+
+def desktop_async_opted_in(server_name: str) -> bool:
+    from ..server.managed_job_protocol import read_config
+
+    try:
+        entry = read_config(os.getenv("TCODE_DESKTOP_MCP_CONFIG")).get(server_name.lower())
+    except (OSError, ValueError):
+        return False
+    return bool(isinstance(entry, dict) and entry.get("enabled", True) and entry.get("url")
+                and entry.get("invocation_mode") == "async")
 
 
 def broker_servers() -> set[str]:

@@ -51,6 +51,7 @@ COMPUTER_WRITE_OPERATIONS = frozenset({
     "type_text", "press_key", "activate_app",
 })
 COMPUTER_CONTROL_OPERATIONS = frozenset({"release_control", "end_task"})
+COMPUTER_APPROVAL_RESPONSE_SECONDS = 605
 COMPUTER_APPROVAL_CAPABLE_OPERATIONS = frozenset({"observe", *COMPUTER_WRITE_OPERATIONS})
 # Cross-layer protocol constant: Host-issued observation refs are exactly
 # ``obs_`` plus 32 lowercase hexadecimal characters (36 characters total).
@@ -147,7 +148,7 @@ class ComputerBrokerClient:
             # timeout; ordinary discovery/status reads retain the short bound.
             approval_capable = operation in COMPUTER_APPROVAL_CAPABLE_OPERATIONS
             response = await asyncio.wait_for(
-                self._read(reader), timeout=max(timeout, 10 * 60 + 5) if approval_capable else timeout
+                self._read(reader), timeout=max(timeout, COMPUTER_APPROVAL_RESPONSE_SECONDS) if approval_capable else timeout
             )
             if response.get("request_id") != request_id:
                 raise ComputerBrokerError("protocol_error")

@@ -1879,6 +1879,15 @@ def _build_continuation_payload(
         session_id=str(reg.get("session_id") or "").strip(),
     )
     presentation_summary = tmcp_summary_text(collect_payload)
+    ref = workspace.get("job_ref") or issue.get("job_ref") or {}
+    app = collect_payload.get("result_app") if isinstance(collect_payload, dict) else None
+    if (isinstance(app, dict) and status == "completed" and collect_payload.get("validated") is True
+            and collect_payload.get("status") == "completed" and reg.get("session_id") and identifier
+            and isinstance(ref, dict) and ref.get("broker") == "tcode-local" and ref.get("job_id")
+            and ref["job_id"] == collect_payload.get("job_id")):
+        content_blocks.append({"type":"mcp_app", "session_id":reg["session_id"], "server_name":app.get("server"),
+                               "tool_name":app.get("tool"), "resource_uri":app.get("uri"),
+                               "async_task":identifier, "fallback":"查看交互结果"})
     result_receipt = _completion_result_receipt(collect_payload, result_payload)
     failure_record = _parse_json_object(error_summary)
     local_wait_timeout = status == "failed" and isinstance(failure_record, dict) and (
@@ -1895,10 +1904,12 @@ def _build_continuation_payload(
     ]
     materialization = (reg.get("settlement_details") or {}).get("artifact_materialization") or {}
     catalog = workspace.get("artifact_catalog") or materialization.get("remote_catalog")
+    returned_files = []
     if status == "completed" and workspace.get("transfer_state") == "ready" and not isinstance(catalog, dict):
         preview = workspace.get("returned_file_preview")
         if isinstance(preview, list) and preview:
-            lines.append("已回传的工作区文件: " + json.dumps(preview[:5], ensure_ascii=False))
+            returned_files = preview[:5]
+            lines.append("已回传的工作区文件: " + json.dumps(returned_files, ensure_ascii=False))
     if isinstance(catalog, dict):
         lines.append(f"远端产物清单已登记：{catalog.get('total_files', 0)} 个文件，共 {catalog.get('total_size', 0)} 字节；"
                      "文件内容未自动下载。使用 artifact_query 的 list 分页查看，再按当前分析需要 resolve 单个引用；清单不代表文件内容已读取或验证。")
@@ -1954,6 +1965,7 @@ def _build_continuation_payload(
         "message": "\n".join(lines),
         "content_blocks": content_blocks,
         "presentation_summary": _short_text(presentation_summary, 4000),
+        "workspace_files": returned_files,
         "tool_result_text": async_tool_text(collect_payload) if status == "completed" else "",
         "result_summary": _short_text(result_summary, 4000),
         "result_receipt": result_receipt,

@@ -6,41 +6,76 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TCODE_ROOT="$(dirname "$SCRIPT_DIR")"
 PROJECT_ROOT="$(dirname "$TCODE_ROOT")"
 cd "$TCODE_ROOT"
+ACTION="${1:-start}"
+TARGET="${2:-all}"
 
 # Artifact Server 与领域 MCP 默认使用 MCP 主机配置。
 # 显式 TCODE_ENV_FILE 仍可为测试或特殊部署覆盖它。
 # shellcheck source=scripts/load_tcode_env.sh
 source "$TCODE_ROOT/scripts/load_tcode_env.sh"
-load_tcode_env "$TCODE_ROOT" "mcp_host.env" || exit 1
+if [ "$ACTION" = "issue-token" ]; then
+    load_tcode_env "$TCODE_ROOT" "mcp_host.env" >&2 || exit 1
+else
+    load_tcode_env "$TCODE_ROOT" "mcp_host.env" || exit 1
+fi
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 LOG_DIR="${LOG_DIR:-$TCODE_ROOT/runs/mcp_logs}"
 PID_DIR="${PID_DIR:-$TCODE_ROOT/runs/mcp_pids}"
 TCODE_WORKDIR="${TCODE_WORKDIR:-$TCODE_ROOT}"
 
+personal_service() {
+    if [ "$1" = "gnina-test" ]; then
+        echo "gnina-test"
+    elif [ "$1" = "paper-download" ]; then
+        echo "paper-download-files"
+    else
+        echo "gnina-files"
+    fi
+}
+
+SDK_PYTHONPATH="$TCODE_ROOT/packages/artifact-sdk/src:$PROJECT_ROOT:${PYTHONPATH:-}"
+
+case "$ACTION" in
+    issue-token|list-users)
+        if [[ ( "$TARGET" != "gnina" && "$TARGET" != "gnina-test" && "$TARGET" != "paper-download" ) ||
+              ( "$ACTION" = "list-users" && $# -ne 2 ) || ( "$ACTION" != "list-users" && $# -ne 3 ) ]]; then
+            echo "usage: $0 $ACTION {gnina|gnina-test|paper-download} [USER]" >&2
+            exit 2
+        fi
+        service=$(personal_service "$TARGET")
+        if [ "$ACTION" = "list-users" ]; then
+            PYTHONPATH="$SDK_PYTHONPATH" exec "$PYTHON_BIN" -m tcode_artifacts.server users list --files-only --service "$service"
+        fi
+        PYTHONPATH="$SDK_PYTHONPATH" exec "$PYTHON_BIN" -m tcode_artifacts.server users "${ACTION%-token}" --service "$service" -- "$3"
+        ;;
+esac
+
 # Job Protocol 与所有计算 MCP 必须共享同一个短期凭据签名密钥。配置文件
 # 只保存相对路径；启动时才锚定到项目目录，便于 macOS/Linux 间迁移。
-if [ -z "${TMCP_BROKER_SECRET:-}" ]; then
-    BROKER_SECRET_FILE="${TMCP_BROKER_SECRET_FILE:-runs/mcp_broker_secret}"
-    if [[ "$BROKER_SECRET_FILE" = /* ]]; then
-        BROKER_SECRET_PATH="$BROKER_SECRET_FILE"
-    else
-        BROKER_SECRET_PATH="$TCODE_ROOT/$BROKER_SECRET_FILE"
+if [[ "$TARGET" != "gnina-test" && "$TARGET" != "paper-download" ]]; then
+    if [ -z "${TMCP_BROKER_SECRET:-}" ]; then
+        BROKER_SECRET_FILE="${TMCP_BROKER_SECRET_FILE:-runs/mcp_broker_secret}"
+        if [[ "$BROKER_SECRET_FILE" = /* ]]; then
+            BROKER_SECRET_PATH="$BROKER_SECRET_FILE"
+        else
+            BROKER_SECRET_PATH="$TCODE_ROOT/$BROKER_SECRET_FILE"
+        fi
+        mkdir -p "$(dirname "$BROKER_SECRET_PATH")"
+        if [ ! -s "$BROKER_SECRET_PATH" ]; then
+            PREVIOUS_UMASK="$(umask)"
+            umask 077
+            "$PYTHON_BIN" -c 'import secrets; print(secrets.token_urlsafe(48))' >"$BROKER_SECRET_PATH"
+            umask "$PREVIOUS_UMASK"
+        fi
+        TMCP_BROKER_SECRET="$(tr -d '\r\n' <"$BROKER_SECRET_PATH")"
     fi
-    mkdir -p "$(dirname "$BROKER_SECRET_PATH")"
-    if [ ! -s "$BROKER_SECRET_PATH" ]; then
-        PREVIOUS_UMASK="$(umask)"
-        umask 077
-        "$PYTHON_BIN" -c 'import secrets; print(secrets.token_urlsafe(48))' >"$BROKER_SECRET_PATH"
-        umask "$PREVIOUS_UMASK"
+    if [ "${#TMCP_BROKER_SECRET}" -lt 24 ]; then
+        echo "[error] TMCP_BROKER_SECRET must contain at least 24 characters" >&2
+        exit 1
     fi
-    TMCP_BROKER_SECRET="$(tr -d '\r\n' <"$BROKER_SECRET_PATH")"
+    export TMCP_BROKER_SECRET
 fi
-if [ "${#TMCP_BROKER_SECRET}" -lt 24 ]; then
-    echo "[error] TMCP_BROKER_SECRET must contain at least 24 characters" >&2
-    exit 1
-fi
-export TMCP_BROKER_SECRET
 
 # Resolve the portable TCode workspace scope after TCODE_WORKDIR is known.
 # Protein Runs live below individual workspaces, so allowing the workdirs root
@@ -73,7 +108,7 @@ module_for() {
     case "$1" in
         ligandmpnn) echo "tmcp.funcdir.lingandmpnn.mcp_server.ligandmpnn_run_mcp" ;;
         boltz) echo "tmcp.funcdir.boltz.mcp_server.boltz_run_mcp" ;;
-        gnina) echo "tmcp.funcdir.gnina.mcp_server.gnina_run_mcp" ;;
+        gnina|gnina-test) echo "tmcp.funcdir.gnina.mcp_server.gnina_run_mcp" ;;
         simulation) echo "tmcp.funcdir.simulation.mcp_server.simulation_run_mcp" ;;
         placer) echo "tmcp.funcdir.placer.mcp_server.placer_run_mcp" ;;
         plip) echo "tmcp.funcdir.plip_func.mcp_server.plip_run_mcp" ;;
@@ -99,6 +134,7 @@ port_for() {
         ligandmpnn) echo "10096" ;;
         boltz) echo "10097" ;;
         gnina) echo "10098" ;;
+        gnina-test) echo "10198" ;;
         simulation) echo "10099" ;;
         placer) echo "10100" ;;
         plip) echo "10101" ;;
@@ -128,6 +164,17 @@ start_server() {
     module="$(module_for "$name")"
     local python_bin="$PYTHON_BIN"
     local command=("$python_bin" -m "$module")
+    local python_path="$PROJECT_ROOT:${PYTHONPATH:-}"
+    if [[ "$name" = "paper-download" ]]; then
+        python_path="$SDK_PYTHONPATH"
+    elif [[ "$name" = "gnina" || "$name" = "gnina-test" ]]; then
+        python_path="$SDK_PYTHONPATH"
+        command+=(--artifact-service "$(personal_service "$name")" --port "$(port_for "$name")")
+        if [ "$name" = "gnina-test" ]; then
+            # No test request can run docking, even when the caller has a production broker credential.
+            command=(env -u TMCP_BROKER_SECRET TMCP_COMPUTE_SUBMISSION_POLICY=job-protocol-only "${command[@]}" --files-only --host 127.0.0.1)
+        fi
+    fi
     if [ "$name" = "community-predict" ]; then
         command=("$python_bin" "$TCODE_ROOT/examples/third_party_mcp/remote_server.py")
         export EXAMPLE_HOST="${EXAMPLE_HOST:-0.0.0.0}"
@@ -147,9 +194,15 @@ start_server() {
         rm -f "$pid_file"
     fi
 
-    if ! PYTHONPATH="$PROJECT_ROOT:${PYTHONPATH:-}" "$python_bin" -c "import fastmcp" >/dev/null 2>&1; then
+    if ! PYTHONPATH="$python_path" "$python_bin" -c "import fastmcp" >/dev/null 2>&1; then
         echo "[error] fastmcp not found for $name in interpreter: $python_bin" >&2
         return 1
+    fi
+    if [[ "$name" = "gnina" || "$name" = "gnina-test" || "$name" = "paper-download" ]]; then
+        if ! PYTHONPATH="$python_path" "$python_bin" -c 'from tcode_artifacts.server import run_personal_mcp; import uvicorn, fastapi, python_multipart' >/dev/null 2>&1; then
+            echo "[error] $name requires the Artifact SDK server; install ./packages/artifact-sdk[server] in $python_bin" >&2
+            return 1
+        fi
     fi
     if [ "$name" = "mutation-scoring" ] && ! "$python_bin" -c "import pandas, pydantic, torch, transformers" >/dev/null 2>&1; then
         echo "[error] mutation-scoring requires pandas, pydantic, torch and transformers: $python_bin" >&2
@@ -157,7 +210,7 @@ start_server() {
     fi
 
     echo "[start] $name (module=$module, port=$(port_for "$name"), python=$python_bin)"
-    PYTHONPATH="$PROJECT_ROOT:${PYTHONPATH:-}" TCODE_WORKDIR="$TCODE_WORKDIR" nohup "${command[@]}" >"$log_file" 2>&1 &
+    PYTHONPATH="$python_path" TCODE_WORKDIR="$TCODE_WORKDIR" nohup "${command[@]}" >"$log_file" 2>&1 &
     local pid=$!
     echo "$pid" >"$pid_file"
     sleep 1
@@ -240,6 +293,10 @@ resolve_targets() {
         echo "$SERVERS"
         return 0
     fi
+    if [ "$target" = "gnina-test" ]; then
+        echo "$target"
+        return 0
+    fi
 
     for s in $SERVERS; do
         if [ "$s" = "$target" ]; then
@@ -252,25 +309,24 @@ resolve_targets() {
     exit 1
 }
 
-ACTION="${1:-start}"
-TARGET="${2:-all}"
 TARGETS="$(resolve_targets "$TARGET")"
+
+if [[ "$TARGET" != "gnina-test" && ( "$ACTION" = "start" || "$ACTION" = "stop" || "$ACTION" = "restart" ) ]]; then
+    stop_legacy_paper_servers
+fi
 
 case "$ACTION" in
     start)
-        stop_legacy_paper_servers
         for s in $TARGETS; do
             start_server "$s"
         done
         ;;
     stop)
-        stop_legacy_paper_servers
         for s in $TARGETS; do
             stop_server "$s"
         done
         ;;
     restart)
-        stop_legacy_paper_servers
         for s in $TARGETS; do
             stop_server "$s"
         done
@@ -284,7 +340,9 @@ case "$ACTION" in
         done
         ;;
     *)
-        echo "usage: $0 {start|stop|restart|status} [all|ligandmpnn|boltz|gnina|simulation|placer|plip|rfdiffusion|evolvepro|mutation-scoring|simple-demo|paper-search|paper-download|community-predict|pythia|foldx|homology]" >&2
+        echo "usage: $0 {start|stop|restart|status} [all|ligandmpnn|boltz|gnina|gnina-test|simulation|placer|plip|rfdiffusion|evolvepro|mutation-scoring|simple-demo|paper-search|paper-download|community-predict|pythia|foldx|homology]" >&2
+        echo "       $0 issue-token {gnina|gnina-test|paper-download} USER" >&2
+        echo "       $0 list-users {gnina|gnina-test|paper-download}" >&2
         exit 1
         ;;
 esac

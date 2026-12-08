@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -17,27 +18,74 @@ request_identity = ContextVar('tcode_personal_request', default=None)
 
 def current_owner():
     identity = request_identity.get()
-    if identity is None:
-        raise PermissionError('personal authentication required')
+    if not identity or not identity[0]:
+        raise PermissionError('personal file token required for private files or job records')
     return identity[0]
 
 
+def service_data_dir(name: str, *, create: bool = False) -> Path:
+    """Resolve a named personal service for the current OS user, independent of cwd."""
+    # Lowercase names are unambiguous on both case-sensitive and case-insensitive filesystems.
+    if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', name):
+        raise ValueError('service name must be 1–64 lowercase letters, digits, hyphens or underscores')
+    base = Path.home() / '.tcode-artifact'
+    parent = base / 'services'
+    root = parent / name
+    for directory in (base, parent, root):
+        if directory.is_symlink():
+            raise ValueError('named service directory must not be a symlink')
+        if create:
+            directory.mkdir(mode=0o700, exist_ok=True)
+        if not directory.is_dir():
+            raise ValueError(f"personal service '{name}' is not initialized; start it first")
+        if os.name == 'posix':
+            info = directory.stat()
+            if info.st_mode & 0o077 or info.st_uid != os.geteuid():
+                raise ValueError('named service directory must be private and owned by this OS user')
+    if not create and not (root / '.auth' / 'users.sqlite3').is_file():
+        raise ValueError(f"personal service '{name}' is not initialized; start it first")
+    return root
+
+
 class PersonalTokens:
-    def __init__(self, data_dir):
+    @staticmethod
+    def _path(data_dir, *, create):
         root = Path(data_dir).expanduser()
         private = root / '.auth'
         for directory in (root, private):
-            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if create:
+                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not directory.is_dir():
+                raise ValueError('personal credential directory is not initialized')
             if directory.is_symlink() or (os.name == 'posix' and directory.stat().st_mode & 0o077):
                 raise ValueError('personal credential directory must be private and not a symlink')
-        self.db = private / 'users.sqlite3'
-        if self.db.is_symlink():
+        path = private / 'users.sqlite3'
+        if path.is_symlink():
             raise ValueError('personal credential database must not be a symlink')
+        if not create and not path.is_file():
+            raise ValueError('personal credential database is not initialized')
+        return path
+
+    def __init__(self, data_dir):
+        self.db = self._path(data_dir, create=True)
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute('CREATE TABLE IF NOT EXISTS users '
                        '(name TEXT PRIMARY KEY, owner TEXT UNIQUE NOT NULL, digest TEXT UNIQUE)')
             db.execute('CREATE TABLE IF NOT EXISTS job_grants '
                        '(digest TEXT PRIMARY KEY, owner TEXT NOT NULL, permissions TEXT NOT NULL, output TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS compute_accounts (owner TEXT PRIMARY KEY)')
+
+    def can_submit(self):
+        """Provider-side account permission; never take an owner from tool arguments."""
+        with closing(sqlite3.connect(self.db)) as db:
+            return db.execute('SELECT 1 FROM compute_accounts WHERE owner=?', (current_owner(),)).fetchone() is not None
+
+    @classmethod
+    def list_access(cls, data_dir):
+        path = cls._path(data_dir, create=False).absolute()
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+            return db.execute('SELECT u.name, u.digest IS NOT NULL, c.owner IS NOT NULL FROM users u '
+                              'LEFT JOIN compute_accounts c ON c.owner=u.owner ORDER BY u.name').fetchall()
 
     def delegate_files(self, permissions, output):
         """Called locally on authenticated submit, never an HTTP or model-facing tool."""
@@ -70,6 +118,15 @@ class PersonalTokens:
                 return db.execute('SELECT name, digest IS NOT NULL FROM users ORDER BY name').fetchall()
             if not name or len(name) > 128 or not name.isprintable() or name.strip() != name:
                 raise ValueError('invalid user name')
+            if action in ('grant-compute', 'revoke-compute'):
+                row = db.execute('SELECT owner, digest IS NOT NULL FROM users WHERE name=?', (name,)).fetchone()
+                if not row:
+                    raise ValueError('unknown user')
+                if action == 'grant-compute' and not row[1]:
+                    raise ValueError('active personal user required to grant compute')
+                db.execute('INSERT OR IGNORE INTO compute_accounts(owner) VALUES (?)' if action == 'grant-compute'
+                           else 'DELETE FROM compute_accounts WHERE owner=?', (row[0],))
+                return
             token = secrets.token_urlsafe(32)
             digest = hashlib.sha256(token.encode()).hexdigest()
             if action == 'issue':

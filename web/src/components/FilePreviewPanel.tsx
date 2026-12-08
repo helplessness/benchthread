@@ -1,7 +1,7 @@
 import { useClientPlatform } from '../clientPlatform';
-import { Show, createEffect, createSignal, on, onCleanup } from 'solid-js';
+import { Show, createEffect, createMemo, createSignal, on, onCleanup } from 'solid-js';
 import { getInlineFileUrl } from '../api/client';
-import { displayWorkspacePath, isHtmlFile, isImageFile, isOfficeFile, isPdfFile } from '../utils/filePreview';
+import { displayWorkspacePath, isHtmlFile, isImageFile, isOfficeFile, isPdfFile, isZipFile } from '../utils/filePreview';
 import { ZoomableImage } from './ImageLightbox';
 import OfficeFilePreview from './OfficeFilePreview';
 import TextFilePreview from './TextFilePreview';
@@ -14,6 +14,7 @@ interface FilePreviewPanelProps {
 
 export default function FilePreviewPanel(props: FilePreviewPanelProps) {
   const [content, setContent] = createSignal('');
+  const [truncated, setTruncated] = createSignal(false);
   const [error, setError] = createSignal('');
   const [loading, setLoading] = createSignal(false);
   const path = () => String(props.path || '').trim();
@@ -30,12 +31,18 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
     return getInlineFileUrl(path(), props.workdir, props.workspaceId);
   };
 
-  createEffect(on(() => [path(), props.workspaceId, props.workdir] as const, async ([selected, workspaceId, workdir]) => {
+  // Session polling can replace the session object without changing these values.
+  // Memoize primitives so that an unchanged file does not reload and lose its view.
+  const selectedPath = createMemo(path);
+  const workspace = createMemo(() => props.workspaceId);
+  const workdir = createMemo(() => props.workdir);
+  createEffect(on([selectedPath, workspace, workdir], async ([selected, workspaceId, workdir]) => {
     const controller = new AbortController();
     onCleanup(() => controller.abort());
     setContent(''); setError('');
+    setTruncated(false);
     setLoading(false);
-    if (!selected || isRichPreview()) return;
+    if (!selected || isRichPreview() || isZipFile(selected)) return;
     setLoading(true);
     try {
       const params = new URLSearchParams({ path: selected });
@@ -44,7 +51,10 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
       const response = await fetch(`/api/files/content?${params}`, { signal: controller.signal });
       const data = await response.json();
       if (!response.ok) throw new Error(String(data.detail || `读取失败 (${response.status})`));
-      if (!controller.signal.aborted) setContent(String(data.content || ''));
+      if (!controller.signal.aborted) {
+        setContent(String(data.content || ''));
+        setTruncated(data.truncated === true);
+      }
     } catch (reason) {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : '文件预览失败');
     } finally {
@@ -76,8 +86,9 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
         <Show when={isOfficeFile(path())}>
           <OfficeFilePreview src={previewUrl()} fileName={path()} onError={setError} />
         </Show>
-        <Show when={!isRichPreview()}>
-          <TextFilePreview path={path()} content={content()} />
+        <Show when={isZipFile(path())}><p class="text-sm">ZIP 压缩包可下载后查看。</p></Show>
+        <Show when={!isRichPreview() && !isZipFile(path())}>
+          <TextFilePreview path={path()} content={content()} truncated={truncated()} />
         </Show>
       </Show>
     </div>

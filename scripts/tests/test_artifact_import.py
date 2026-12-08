@@ -23,7 +23,7 @@ def test_personal_binding_tracks_owner_removal_and_explicit_routes(tmp_path, mon
                                 'url':'https://lab.example/mcp','headers':{'Authorization':'Bearer fixture'}}}))
     assert artifact_import._service_candidates('',owner) == {'lab-files':'echo'}
     assert not artifact_import._service_candidates('',{**owner,'user_id':'bob'})
-    assert artifact_import._file_endpoint('lab-files',owner) == ('lab-files','https://lab.example/artifact',{'X-Artifact-Token':'fixture'})
+    assert artifact_import._file_endpoint('lab-files',owner) == ('lab-files','https://lab.example/artifact',{'X-Artifact-Token':'fixture'},False)
     monkeypatch.setenv('TMCP_ARTIFACT_SERVICES','{"lab-files":{"url":"https://other.example/artifact"}}')
     assert not artifact_import._service_candidates('',owner)
     assert artifact_import._file_endpoint('lab-files',owner)[2] == {}
@@ -239,6 +239,9 @@ def test_artifact_import_uses_authorized_service_and_workspace(tmp_path, monkeyp
                 assert not transfer_argv("git clone https://github.com/octocat/Hello-World ../escape")
                 assert not transfer_argv("curl -o file https://example.org/f && echo extra")
                 checkout = ExecParameters(command="git clone --depth 1 https://github.com/octocat/Hello-World sample")
+                unauthorized = await run_project_transfer(checkout, ctx, "exec")
+                assert unauthorized.metadata["permission_denied"]
+                ctx.extra["__permission_prompt__"] = lambda *_: "once"
                 import sys
                 if sys.platform == "darwin":
                     import subprocess
@@ -263,7 +266,7 @@ def test_artifact_import_uses_authorized_service_and_workspace(tmp_path, monkeyp
                         assert (trash / "test-folder/entry").read_text() == "keep"
                         assert not transfer_argv("trash ../outside")
                 with monkeypatch.context() as denied:
-                    denied.setitem(ctx.extra,"__permission_ask__",lambda *_:False)
+                    denied.setitem(ctx.extra,"__permission_prompt__",lambda *_:False)
                     assert (await run_project_transfer(checkout,ctx,"exec")).error
                     assert not (source_dir/"sample").exists()
                 if artifact_import.os.environ.get("TCODE_TEST_PUBLIC_GITHUB") == "1":

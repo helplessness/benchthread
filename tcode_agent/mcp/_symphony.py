@@ -518,6 +518,10 @@ async def enqueue_symphony_local_issue(
             target_version = str(_extract_contract_payload(observed).get("target_version") or "")
         if not target_version:
             raise ValueError("无法确认异步目标的获批版本，未入队")
+        from ..workspace.input_resources import input_file_contract
+        approved = input_file_contract(context, server_name, tool_name) or {}
+        if approved.get("binding_fingerprint") and approved.get("target_version") != target_version:
+            raise ValueError("获批的文件或执行契约已变化，请重新审核，未入队")
     workdir_text = _context_control_workdir(context)
     tracker_workdir = workdir_text or str(
         os.environ.get("TCODE_WORKDIR", "") or ""

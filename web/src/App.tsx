@@ -1,4 +1,5 @@
 import { useClientPlatform } from './clientPlatform';
+import { getWorkdirs, type WorkdirItem } from './api/workdirs';
 import {hypothesisMapLink,type HypothesisFocus} from './api/hypothesisMap';
 import { AppLoading, LazyPanelFallback, WorkspaceInitError } from './components/WorkspaceLoading';
 import { displayWorkspacePath } from './utils/filePreview';
@@ -31,11 +32,13 @@ import type { CollaborationTab } from './components/CollaborationPanel';
 import { composerDrafts, composerKey } from './stores/composer';
 import { readSideChatSelection, saveSideChatSelection, sideChatDraftKey } from './utils/sideChat';
 import { activeRuntimeNotices, sessionWorkspaceId, type RuntimeNotice } from './utils/sessionRuntimeNotices';
+import { workspaceDisplayLabel } from './utils/sessionWorkspaces';
+import { reviewDecisions } from './api/humanReview';
 import { mergeWithLocalSyntheticMessages } from './utils/messageSnapshots';
 import type { StructureRequest } from './components/StructureWorkspace';
 import { sessionStore, toVisibleAgentName } from './stores/session';
 import type { SearchHit } from './api/globalSearch';
-import { bootstrapSession, getHumanReviewQueue, getSession, getSessions, getSymphonyLocalIssues, getTeamCatalog, listScheduledNotifications, listWorkflowRuns, type AuthUser, type HumanReviewItem, type KanbanCard, type MCPServerStatus, type SymphonyLocalIssue, type WorkflowRun } from './api/client';
+import { bootstrapSession, getPendingReviewNotices, getSession, getSessions, getSymphonyLocalIssues, getTeamCatalog, listScheduledNotifications, listWorkflowRuns, type AuthUser, type ReviewNoticeItem, type KanbanCard, type MCPServerStatus, type SymphonyLocalIssue, type WorkflowRun } from './api/client';
 import { getTeamCatalogEntryByAgentName, hydrateTeamCatalog, isFixedTeamBootstrapAgent, usesFixedScheduler } from './utils/teamRegistry';
 import { dismissDetailsOnOutsideClick } from './utils/dismissDetails';
 import { installButtonFeedback } from './utils/buttonFeedback';
@@ -307,7 +310,10 @@ export default function App(props: AppProps) {
     localStorage.setItem(key, JSON.stringify(stored));
   });
   const [workflowAlertRuns, setWorkflowAlertRuns] = createSignal<WorkflowRun[] | null>(null);
-  const [reviewAlerts, setReviewAlerts] = createSignal<HumanReviewItem[] | null>(null);
+  const [reviewAlerts, setReviewAlerts] = createSignal<ReviewNoticeItem[] | null>(null);
+  const [resolvedReviews, setResolvedReviews] = createSignal(new Set<string>());
+  const stillPending = (notice: RuntimeNotice) => notice.page !== 'review'
+    || !resolvedReviews().has(notice.reviewId || notice.externalId);
   const [asyncIssueAlerts, setAsyncIssueAlerts] = createSignal<SymphonyLocalIssue[] | null>(null);
   const [alertScope, setAlertScope] = createSignal('');
   let collaborationSession = '';
@@ -356,6 +362,19 @@ export default function App(props: AppProps) {
   const [searchRecordFocus, setSearchRecordFocus] = createSignal<{kind: string; id: string; key: number; project?: SearchHit['project']; comparison?:ResearchChangeFocus;hypothesis?:HypothesisFocus}>();
   const [structureRequest,setStructureRequest] = createSignal<StructureRequest>();
   const identity = () => props.user ? `${props.user.user_id}:${props.user.tenant_id}` : '';
+  const [directory, setDirectory] = createSignal<{owner: string; rows: WorkdirItem[]}>();
+  let directoryRevision = 0;
+  const refreshDirectory = async () => {
+    const owner = identity(), revision = ++directoryRevision;
+    const {workdirs} = await getWorkdirs();
+    if (identity() !== owner) return [];
+    if (revision === directoryRevision) setDirectory({owner, rows: workdirs});
+    return workdirs;
+  };
+  createEffect(on(identity, () => { void refreshDirectory().catch(() => undefined); }));
+  const workdirs = () => directory()?.owner === identity() ? directory()!.rows : [];
+  const workspaceLabels = createMemo(() => new Map(workdirs().map(row => [row.name, row.project_name || row.display_name || row.name])));
+  const workspaceLabel = (id: string) => workspaceDisplayLabel(id, workspaceLabels().get(id));
   const seenScheduledNotificationIds = new Set<string>();
 
   const getEffectiveSchedulerMode = (
@@ -481,6 +500,8 @@ export default function App(props: AppProps) {
         workdir_name: session.workdir_name,
         task_runtime: session.task_runtime,
         async_completion_unread_count: Number(session.async_completion_unread_count || 0),
+        pending_question_ids: session.pending_question_ids,
+        pending_permission_id: session.pending_permission_id,
         mode: session.mode === 'research' ? 'research' as const : 'general' as const,
         research_id: session.research_id || undefined,
         mode_source: session.mode_source || undefined,
@@ -683,6 +704,22 @@ export default function App(props: AppProps) {
     setMainSection(page);
     if (window.location.hash !== `#/${page}`) window.location.hash = `/${page}`;
   };
+  const prefillComposer = async (text: string, prepare?: () => void, append = false) => {
+    const currentKey = () => composerKey(sessionStore.currentSessionId());
+    const key = currentKey();
+    const addition = text.trim();
+    if (addition && composerDrafts.get(key).text && !append) {
+      if (!await confirmAction('输入框里已有未发送的文字。把这段请求追加到草稿末尾吗？不会自动发送。', { title: '保留现有草稿', confirmLabel: '追加到草稿' })) return;
+      if (currentKey() !== key) return;
+    }
+    navigate('console');
+    prepare?.();
+    if (addition) {
+      const existing = composerDrafts.get(key).text;
+      composerDrafts.update(key, {text: existing ? existing + '\n' + addition : addition});
+    }
+    window.dispatchEvent(new CustomEvent('tcode-focus-composer'));
+  };
   const openServiceSettings = (section: 'mcp' | 'desktop') => {
     if (section === 'mcp') navigate('mcp');
     else navigate('settings', 'desktop');
@@ -698,6 +735,16 @@ export default function App(props: AppProps) {
     if (mainSection() !== 'console') navigate(mainSection());
     let openingResearch = false;
     const listeners: Record<string, EventListener> = {
+      'tcode-prefill-composer': event => {
+        const detail = (event as CustomEvent).detail;
+        if (typeof detail?.text === 'string' && detail.text.trim()) void prefillComposer(detail.text, undefined, detail.append === true);
+      },
+      'tcode-open-goal-result': event => {
+        const detail = (event as CustomEvent).detail;
+        if (!detail?.id || detail.sessionId !== sessionStore.currentSessionId() || detail.workspaceId !== currentWorkspaceId()) return;
+        setSearchRecordFocus({kind:'job', id:detail.id, key:Date.now()});
+        navigate('jobs');
+      },
       'tcode-open-research-center': () => navigate('research'),
       'tcode-continue-research': event => {
         const detail = (event as CustomEvent).detail || {};
@@ -794,9 +841,9 @@ export default function App(props: AppProps) {
       },
       'tcode-use-research-pack-in-chat': event => {
         const detail = (event as CustomEvent).detail || {};
-        navigate('console');
-        window.dispatchEvent(new CustomEvent('tcode-set-research-context', {detail}));
-        window.dispatchEvent(new CustomEvent('tcode-prefill-composer', {detail:{text:`请基于导入研究资料「${detail.title || '导入研究资料'}」继续研究：`}}));
+        void prefillComposer(`请基于导入研究资料「${detail.title || '导入研究资料'}」继续研究：`, () => {
+          window.dispatchEvent(new CustomEvent('tcode-set-research-context', {detail}));
+        });
       },
       'tcode-open-hypothesis-map': async event => {
         const detail=(event as CustomEvent).detail;
@@ -834,11 +881,11 @@ export default function App(props: AppProps) {
       },
       'tcode-use-wiki-in-chat': event => {
         const detail = (event as CustomEvent).detail || {};
-        sessionStore.setSelectedAgentName('paper_auto');
-        sessionStore.setSelectedSchedulerMode(getEffectiveSchedulerMode('paper_auto','supervisor'));
-        navigate('console');
-        window.dispatchEvent(new CustomEvent('tcode-set-wiki-context',{detail}));
-        window.dispatchEvent(new CustomEvent('tcode-prefill-composer',{detail:{text:detail.text || ''}}));
+        void prefillComposer(detail.text || '', () => {
+          sessionStore.setSelectedAgentName('paper_auto');
+          sessionStore.setSelectedSchedulerMode(getEffectiveSchedulerMode('paper_auto','supervisor'));
+          window.dispatchEvent(new CustomEvent('tcode-set-wiki-context',{detail}));
+        });
       },
       'tcode-open-paper-wiki': event => {
         const detail = (event as CustomEvent).detail || {};
@@ -934,22 +981,35 @@ export default function App(props: AppProps) {
   createEffect(() => {
     const workspace = currentWorkspaceId();
     setWorkflowAlertRuns(null); setReviewAlerts(null); setAsyncIssueAlerts(null);
+    setResolvedReviews(new Set<string>());
     setAlertScope(`${identity()}:${workspace}`);
     if (!currentUser() || !workspace) return;
     let disposed = false;
     let loading = false;
+    let decisionRevision = 0;
+    const onDecision = (event: Event) => {
+      const review = (event as CustomEvent<ReviewNoticeItem>).detail;
+      decisionRevision++;
+      setResolvedReviews(prev => new Set([...prev, review.id, review.identifier || review.id]));
+    };
+    reviewDecisions.addEventListener('resolved', onDecision);
+    onCleanup(() => reviewDecisions.removeEventListener('resolved', onDecision));
     const refresh = async () => {
       if (loading) return;
       loading = true;
+      const revision = decisionRevision;
       try {
         const results = await Promise.allSettled([
           listWorkflowRuns({ workdir_name: workspace }),
-          getHumanReviewQueue('pending_review', 500),
+          getPendingReviewNotices(),
           getSymphonyLocalIssues(500, '', { workspaceId: workspace }),
         ]);
         if (disposed) return;
         if (results[0].status === 'fulfilled') setWorkflowAlertRuns(results[0].value.runs);
-        if (results[1].status === 'fulfilled') setReviewAlerts(results[1].value.reviews);
+        if (results[1].status === 'fulfilled') {
+          setReviewAlerts(results[1].value.reviews);
+          if (revision === decisionRevision) setResolvedReviews(new Set<string>());
+        }
         if (results[2].status === 'fulfilled') setAsyncIssueAlerts(results[2].value.issues);
       } finally { loading = false; }
     };
@@ -965,7 +1025,7 @@ export default function App(props: AppProps) {
       fresh ? workflowAlertRuns() : null,
       fresh ? reviewAlerts() : null,
       fresh ? asyncIssueAlerts() : null,
-    );
+    ).filter(stillPending);
   });
   const noticeCounts = createMemo(() => {
     const notices = runtimeNotices();
@@ -977,6 +1037,15 @@ export default function App(props: AppProps) {
       review: notices.filter(notice => notice.page === 'review').length,
       workflow: notices.filter(notice => notice.page === 'workflow' || notice.page === 'runtime-workflow').length,
     };
+  });
+  // The sidebar spans workspaces. The review queue is account-scoped, but the
+  // live workflow list is only authoritative for the selected workspace.
+  const sidebarReviews = createMemo(() => {
+    const workspace = currentWorkspaceId();
+    const otherSessions = sessionStore.sessions().filter(s => sessionWorkspaceId(s) !== workspace);
+    const reviews = alertScope() === `${identity()}:${workspace}` ? reviewAlerts() : null;
+    return [...runtimeNotices(), ...activeRuntimeNotices(otherSessions, '', null, reviews)]
+      .filter(n => n.kind === 'review' && (n.reviewId || n.externalId) && stillPending(n));
   });
   const openRuntimeNotice = (notice: RuntimeNotice) => {
     if (notice.sessionId && notice.sessionId !== sessionStore.currentSessionId()) {
@@ -1115,8 +1184,8 @@ export default function App(props: AppProps) {
     {id:'review',label:'打开结果审查',detail:'处理待确认的结果和评论',keywords:'review',run:()=>navigate('review')},
     {id:'jobs',label:'显示远程计算',detail:'查看异步 MCP 进度、日志和取消',keywords:'mcp job log',run:()=>navigate('jobs')},
     {id:'collaboration',label:'打开协作',detail:'查看 Subagent 与旁支讨论',keywords:'subagent team',run:()=>navigate('subagents')},
-    {id:'plan',label:'制定任务计划',detail:'补充目标、阶段和完成条件',keywords:'goal plan',run:()=>{navigate('console');window.dispatchEvent(new CustomEvent('tcode-prefill-composer',{detail:{text:'请先为当前任务制定计划：列出目标、非目标、所需数据与服务、执行阶段、验证方式和完成条件。'}}));}},
-    {id:'branch',label:'创建实验分支',detail:'基于当前输入和参数派生独立实验',keywords:'branch compare',run:()=>{navigate('console');window.dispatchEvent(new CustomEvent('tcode-prefill-composer',{detail:{text:'请从当前任务创建一个实验分支，保留原始输入，使用独立输出目录和运行记录，并先询问需要修改的参数。'}}));}},
+    {id:'plan',label:'起草任务计划请求',detail:'填入聊天草稿，发送后再制定计划',keywords:'制定任务计划 goal plan',run:()=>void prefillComposer('请先为当前任务制定计划：列出目标、非目标、所需数据与服务、执行阶段、验证方式和完成条件。')},
+    {id:'branch',label:'起草实验分支请求',detail:'填入聊天草稿，不会立即创建分支',keywords:'创建实验分支 branch compare',run:()=>void prefillComposer('请从当前任务创建一个实验分支，保留原始输入，使用独立输出目录和运行记录，并先询问需要修改的参数。')},
   ]);
   let searchNavigationVersion = 0;
   const openSearchHit = async (hit: SearchHit) => {
@@ -1170,7 +1239,7 @@ export default function App(props: AppProps) {
         <StudioShell pluginNavigation={<For each={pluginPanels()}>{panel => <button aria-label={panel.title} onClick={() => openCompanion(panelView(panel))}><span>插</span>{panel.title}</button>}</For>} page={mainSection()} onNavigate={navigate}
           mergedMainActive={mergedMainActive()} onMergedChange={setWorkspaceMerged} splitRequest={splitRequest()}
           identity={`${currentUser()?.user_id}:${currentUser()?.tenant_id}`}
-          workspace={currentWorkspaceId()} sessionTitle={currentSessionTitle()} status={currentStatusLabel()}
+          workspace={currentWorkspaceId()} workspaceLabel={workspaceLabel(currentWorkspaceId())} sessionTitle={currentSessionTitle()} status={currentStatusLabel()}
           notices={runtimeNotices()} onNoticeSelect={openRuntimeNotice}
           noticeCounts={noticeCounts()}
           contextTabs={researchContextTabs()}
@@ -1193,7 +1262,17 @@ export default function App(props: AppProps) {
           inspectorTitle="伴随查看" inspectorRequest={inspectorRequest()} inspectorCloseRequest={inspectorCloseRequest()} onInspectorVisibility={setInspectorVisible}
           actions={props.accountMenu}
           sidebar={<Suspense fallback={<LazyPanelFallback label="正在加载会话列表..." />}>
-            <SessionList embedded width={280} openCreateRequest={sessionLauncherRequest()}
+            <SessionList embedded width={280} workspaceLabel={workspaceLabel} workdirs={workdirs} refreshDirectory={refreshDirectory} openCreateRequest={sessionLauncherRequest()}
+              reviewNotices={sidebarReviews()} onOpenReview={openRuntimeNotice}
+              onOpenInteraction={(id, kind) => {
+                setResearchSessionTab('task');
+                setMergedMainActive(true);
+                requestAnimationFrame(() => {
+                  if (sessionStore.currentSessionId() !== id) return;
+                  const selector = kind === 'permission' ? '.permission-request' : '.question-pager';
+                  document.querySelector(`.studio-chat ${selector}`)?.scrollIntoView({block:'nearest'});
+                });
+              }}
               onOpenHome={openConsole} onOpenHistory={openHistoryModal} />
           </Suspense>}
           inspectorScope={`${identity()}:${currentWorkspaceId()}:${sessionStore.currentSessionId() || ''}`}
@@ -1306,10 +1385,10 @@ export default function App(props: AppProps) {
                       }} />
                       <TaskLifecycleStrip compact />
                       <div class="task-context-strip" aria-label="当前任务上下文">
-                        <button title={`研究空间：${currentSession()?.workdir || currentWorkspaceId()}`} onClick={()=>{openCompanion('assets');navigate('console');}}><span>研究空间</span><b>{currentSession()?.workdir_name || currentWorkspaceId() || '未选择'}</b></button>
-                        <button title="当前 Agent"><span>执行</span><b>{currentAgentLabel()}</b></button>
-                        <button title={mcpTooltip()} onClick={()=>navigate('mcp')}><span>MCP</span><b>{mcpStatusLabel()}</b></button>
-                        <button title="打开协作" onClick={()=>openCompanion('collaboration')}><span>协作</span><b>{sessionStore.subagentStates().length ? `${sessionStore.subagentStates().length} 个任务` : '未启动'}</b></button>
+                        <button type="button" data-ripple title={`打开研究空间：${workspaceLabel(currentWorkspaceId()) || '未选择'}`} onClick={()=>{openCompanion('assets');navigate('console');}}><span>研究空间</span><b>{workspaceLabel(currentWorkspaceId()) || '未选择'}</b></button>
+                        <div class="task-context-agent" title="当前 Agent"><span>执行</span><b>{currentAgentLabel()}</b></div>
+                        <button type="button" data-ripple title={`打开 MCP 服务设置 · ${mcpTooltip()}`} onClick={()=>navigate('mcp')}><span>MCP</span><b>{mcpStatusLabel()}</b></button>
+                        <button type="button" data-ripple title="打开协作" onClick={()=>openCompanion('collaboration')}><span>协作</span><b>{sessionStore.subagentStates().length ? `${sessionStore.subagentStates().length} 个任务` : '未启动'}</b></button>
                       </div>
                       <span class={`shrink-0 rounded-full border px-2 text-[10px] ${currentStatusClass()}`}>{currentStatusLabel()}</span>
                       <Show when={currentSessionIsArchived()}><span class="shrink-0 text-[10px]">已归档</span></Show>
@@ -1320,7 +1399,7 @@ export default function App(props: AppProps) {
                       </details>
                     </div>
 
-                    <div class="min-h-0 flex flex-1 flex-col">
+                    <div class="studio-chat-body min-h-0 flex flex-1 flex-col">
                       <Suspense fallback={<LazyPanelFallback label="正在加载对话..." />}>
                         <ChatView
                           turns={chatTurns()}

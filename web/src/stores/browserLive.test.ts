@@ -2,6 +2,23 @@ import { describe, expect, it } from 'vitest';
 import { browserLiveStore } from './browserLive';
 
 describe('browser live store', () => {
+  it('waits for a new browser event before showing a previous turn again', () => {
+    const parentSessionId = 'new-turn-parent';
+    const browserSessionId = 'reused-browser';
+    const update = { parentSessionId, browserSessionId, status: 'ready' };
+    const active = () => browserLiveStore.activeForParent(parentSessionId, item => !item.previousTurn);
+    browserLiveStore.upsert(update);
+    expect(active()?.browserSessionId).toBe(browserSessionId);
+
+    browserLiveStore.beginObservationTurn(parentSessionId);
+    browserLiveStore.upsert({ ...update, frameSeq: 8 }, true);
+    expect(active()).toBeNull();
+    expect(browserLiveStore.activeForParent(parentSessionId)?.browserSessionId).toBe(browserSessionId);
+
+    browserLiveStore.upsert(update);
+    expect(active()?.browserSessionId).toBe(browserSessionId);
+  });
+
   it('routes a browser event to its parent session and preserves viewer state', () => {
     const suffix = Date.now().toString(36);
     const parentSessionId = `parent-${suffix}`;

@@ -97,7 +97,6 @@ describe('ComputerUsePanel accessibility contract', () => {
     } };
     expect(computerPanelOpenForState(false, state, false, 'a:1')).toBe(false);
     expect(computerPanelOpenForState(false, { ...state, pending_approval: { ...state.pending_approval, revision: 2 } }, false, 'a:1')).toBe(true);
-    expect(computerPanelDisclosureTransition(true, 'blur')).toEqual({ open: false, focusTrigger: false });
   });
 
 });

@@ -1,6 +1,7 @@
 # Project Rules
 
 ## Tool Usage
+- 以下文献规则只约束已配置且当前可用的入口，不代表这些服务已经连接；入口不可用时说明缺口，不绕过既有下载限制。
 - Use specialized tools over bash: `read` not `cat`, `edit` not `sed`, `write` not `echo >`
 - Use relative paths like `src/main.py`, NOT `workdir/` prefix
 - Complete tasks efficiently - stop when done
@@ -8,28 +9,8 @@
 - 对远程论文或网页 PDF 下载：只有当本地文件已经落地，且运行 `python3 .tcode/skills/paper-literature-search/scripts/validate_downloaded_pdf.py <文件路径>` 返回 `ok=true` 时，才允许宣称“PDF 下载成功”。
 
 ## Async Domain MCP
-计算型 MCP 禁止直调；先加载对应 runner skill，再通过 `mcp_job-protocol-mcp_submit_job` 提交：
-
-```json
-{"input_config":{"target_server":"<server>","target_tool":"<tool>","...":"target args"}}
-```
-
-映射：
-- `boltz-mcp` → `boltz_mcp_server` → `boltz-runner`
-- `gnina-mcp` → `gnina_mcp_server` → `gnina-runner`
-- `ligandmpnn-mcp` → `ligandmpnn_run_mcp_server` → `ligandmpnn-runner`
-- `placer-mcp` → `placer_mcp_server` → `placer-runner`
-- `plip-mcp` → `plip_mcp_server` → `plip-runner`
-- `rfdiffusion-mcp` → `rfdiffusion_mcp_server` → `rfdiffusion-runner`
-- `evolvepro-mcp` → `evolvepro_single_round_mcp_server` / `evolvepro_multi_round_mcp_server` → `evolvepro-runner`
-- `mutation-scoring-mcp` → `multi_model_sequence_mutation_scoring_mcp_server` → `multi-model-sequence-mutation-scoring`
-- `simulation-mcp` → `simulation_run_mcp_server` → `simulation-runner`
-- `simple-demo-mcp` → `echo_text` / `sleep_then_echo`
-- `homology-mcp` → `homology_search_mcp_server` / `homology_align_mcp_server` / `homology_conservation_mcp_server` → `homology-runner`
-- `pythia-mcp` → `pythia_mcp_server` → `pythia-runner`
-- `foldx-mcp` → `foldx_repair_mcp_server` / `foldx_scan_mcp_server` → `foldx-runner`
-
-参数不确定时调用 `mcp_job-protocol-mcp_describe_target_tool`；默认用 `detail=compact` 或指定 `fields`，只有确需完整 Schema 时才用 `detail=full`。目标参数与 `target_server/target_tool` 放在同一个 `input_config`，不要额外嵌套。每个子任务提交一次；返回 `LOCAL-*` 后本轮不调用状态/结果工具。无专用 skill 时加载 `protein-job-protocol`。
+项目说明不列出已安装的计算服务。先从当前会话已准入的能力或能力目录找到 Job Protocol；通过其只读目标描述查询当前账号的目标，按返回的实际名称选择服务、工具和适用的 Skill。说明文档、历史回执和用户提到的名称都不是当前可投递的证据。
+计算型 MCP 禁止直调；确认目标契约后，仅通过 `mcp_job-protocol-mcp_submit_job` 投递。目标参数与 `target_server/target_tool` 放在同一个 `input_config`，不要额外嵌套。优先查询紧凑契约，只在必要时读取完整 Schema。每个子任务提交一次；返回 `LOCAL-*` 后本轮不调用状态/结果工具。
 
 ## Workflow
 1. Understand the request

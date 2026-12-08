@@ -1,3 +1,6 @@
+import { isOfficeFile, isZipFile } from './filePreview';
+import type { ToolCall } from '../stores/session';
+
 const WORKSPACE_FILE_EXTENSION_PATTERN = /\.(?:png|jpe?g|webp|gif|bmp|pdf|txt|md|json|csv|tsv|html?|css|scss|js|jsx|ts|tsx|py|sh|ya?ml|xml|sql|pdb|cif|mmcif|sdf|mol2)(?:[?#].*)?$/i;
 const IMAGE_FILE_EXTENSION_PATTERN = /\.(?:png|jpe?g|webp|gif|bmp)(?:[?#].*)?$/i;
 const STANDALONE_IMAGE_PATH_PATTERN = /^(?:(?:\/workspace)?\/|\.{1,2}\/)?[A-Za-z0-9_.@%+~()-]+(?:\/[A-Za-z0-9_.@%+~()-]+)*\.(?:png|jpe?g|webp|gif|bmp)(?:[?#][^\s]*)?$/i;
@@ -10,6 +13,9 @@ export const isLocalFileRef = (value: string) => {
     text.startsWith('/')
     || text.startsWith('./')
     || text.startsWith('../')
+    || /^(?:artifacts|project-inputs|upload)\/[^\s]/.test(text)
+    || isOfficeFile(text)
+    || isZipFile(text)
     || WORKSPACE_FILE_EXTENSION_PATTERN.test(text)
   );
 };
@@ -29,6 +35,31 @@ export const normalizeInlineFilePath = (path: string, managedPaths = false) => {
   return text.startsWith('/workspace/') ? text.slice('/workspace/'.length) : text;
 };
 
+export function publishedFileAliases(tools: readonly ToolCall[]) {
+  const aliases = new Map<string, string>();
+  const ambiguous = new Set<string>();
+  for (const tool of tools) {
+    const metadata = tool.metadata;
+    const job = metadata?.sandbox_job_id;
+    const outputs = metadata?.published_outputs;
+    if (tool.state !== 'completed' || tool.error || metadata?.sandbox !== true
+        || typeof job !== 'string' || !/^native-[a-f0-9]{32}$/.test(job) || !Array.isArray(outputs)) continue;
+    const prefix = `artifacts/local/${job}/`;
+    for (const output of outputs) {
+      if (typeof output?.path !== 'string') continue;
+      const path = normalizeInlineFilePath(output.path);
+      if (!path.startsWith(prefix)) continue;
+      const relative = path.slice(prefix.length);
+      if (relative.split('/').some(part => !part || part === '.' || part === '..')) continue;
+      const target = `/workspace/${path}`;
+      if (aliases.has(relative) && aliases.get(relative) !== target) ambiguous.add(relative);
+      aliases.set(relative, target);
+    }
+  }
+  for (const path of ambiguous) aliases.delete(path);
+  return aliases;
+}
+
 export const getInlineFileUrl = (path: string, workspaceId = '', managedPaths = false) => {
   const search = new URLSearchParams({ path: normalizeInlineFilePath(path, managedPaths) });
   const normalizedWorkspaceId = String(workspaceId || '').trim();
@@ -38,7 +69,9 @@ export const getInlineFileUrl = (path: string, workspaceId = '', managedPaths = 
 
 export const toInlineHref = (value: string, workspaceId = '', managedPaths = false) => {
   const text = String(value || '').trim();
-  return isLocalFileRef(text) ? getInlineFileUrl(text, workspaceId, managedPaths) : text;
+  if (!isLocalFileRef(text)) return text;
+  const url = getInlineFileUrl(text, workspaceId, managedPaths);
+  return isZipFile(text) ? url.replace('/api/files/inline?', '/api/files/download?') : url;
 };
 
 const markdownImageTarget = (path: string) => (

@@ -5,6 +5,8 @@ import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
+from ..desktop_permissions import has_full_access
+
 if TYPE_CHECKING:
     from ...tools.base import ToolContext
 
@@ -169,7 +171,8 @@ def sandbox_tool_block_reason(tool_id: str, context: Optional[ToolContext] = Non
         # canvas is platform-owned SVG data, not a host UI/script runner.
         if tool_id not in {"canvas", "intelligent_page"} and not desktop_browser and matches_sandbox_pattern(tool_id, ("group:plugins", "group:ui", "import_resource")):
             return "此工具尚未接入桌面原生隔离；请用文件界面导入本地输入，计算任务使用远程 MCP。"
-        if matches_sandbox_pattern(tool_id, ("group:runtime",)) and os.environ.get("TCODE_DESKTOP_NATIVE_READY") != "1":
+        host_tool = tool_id in {"exec", "bash", "process"} and has_full_access(context)
+        if not host_tool and matches_sandbox_pattern(tool_id, ("group:runtime",)) and os.environ.get("TCODE_DESKTOP_NATIVE_READY") != "1":
             return "桌面本地隔离自检未通过；远程 MCP 无需本机 Sandbox Runner。"
     if not sandbox_session_enabled(context):
         return ""
@@ -189,6 +192,8 @@ def tool_should_run_in_sandbox(tool_id: str, context: Optional[ToolContext] = No
     # Even stale/direct tool calls must enter the rejecting desktop runtime,
     # never interpret a policy denial as permission to execute on the host.
     if os.environ.get("TCODE_DESKTOP_MANAGED") == "1" and matches_sandbox_pattern(tool_id, ("group:runtime", "group:plugins")):
+        if tool_id in {"exec", "bash", "process"} and has_full_access(context):
+            return False
         return True
     if not sandbox_session_enabled(context):
         return False

@@ -240,6 +240,7 @@ async def _guide_chat_v2(
     runtime: Optional[dict[str, Any]],
     session_owner: dict[str, str],
     start_if_idle: bool = True,
+    desktop_user_queue: bool = False,
 ) -> dict[str, Any]:
     await _migrate_session_guidance_v2(persisted)
     guidance_workdir = _guidance_store_workdir()
@@ -348,6 +349,7 @@ async def _guide_chat_v2(
                     allow_unbound_steer=restart_turn_steer,
                     initial_effect=initial_effect,
                     require_active_steer=native_steer,
+                    desktop_user_queue=desktop_user_queue,
                 )
                 break
             except GuidanceStaleTurn:
@@ -737,6 +739,7 @@ async def guide_chat(payload: ChatGuideRequest, request: Request):
         persisted=persisted,
         runtime=runtime,
         session_owner=session_owner,
+        desktop_user_queue=getattr(request.state, "desktop_gate", None) is not None,
     )
     return JSONResponse(
         result,

@@ -541,6 +541,10 @@ async def _run_task(session: aiohttp.ClientSession, task: dict[str, Any]) -> Non
             if bindings is not None:
                 arguments = remap_submission_arguments(run_link, arguments)
             legacy_declarations = False
+            if bindings is not None and (workspace.get("input_file_contract") or {}).get("binding_fingerprint"):
+                from tcode_agent.workspace.input_resources import pin_input_file_contract
+                pin_input_file_contract(context, str(submit_input.get("target_server") or ""),
+                                        str(submit_input.get("target_tool") or ""), workspace["input_file_contract"])
             if bindings is None:
                 from tcode_agent.workspace.input_resources import pin_input_file_contract
                 if "input_file_contract" in workspace:

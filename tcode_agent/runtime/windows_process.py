@@ -135,7 +135,7 @@ class _WindowsProcess(asyncio.subprocess.Process):
         return await super().wait()
 
 
-async def start_windows_process(command, *, cwd, stdin, stdout, stderr, may_start):
+async def start_windows_process(command, *, cwd, stdin, stdout, stderr, may_start, env=None):
     if getattr(sys, "frozen", False) or sys.implementation.name != "cpython":
         raise RuntimeError("Windows 本地进程管理需要源码或虚拟环境中的 CPython")
     if stdin not in (None, asyncio.subprocess.PIPE, asyncio.subprocess.DEVNULL):
@@ -154,7 +154,7 @@ async def start_windows_process(command, *, cwd, stdin, stdout, stderr, may_star
         transport, protocol = await loop.subprocess_exec(
             lambda: _ExitProtocol(loop),
             sys.executable, "-I", "-S", "-c", _BOOTSTRAP, "shell" if shell else "exec",
-            workdir, *args,
+            workdir, *args, env=env,
             # Do not start the pre-assignment interpreter in an untrusted workspace.
             cwd=os.path.dirname(sys.executable), stdin=asyncio.subprocess.PIPE,
             stdout=stdout, stderr=stderr,

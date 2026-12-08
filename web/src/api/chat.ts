@@ -336,7 +336,6 @@ export type SendMessageOptions = {
   execution_profile?: 'fast' | 'standard' | 'deep' | 'orchestrated';
   reasoning_effort?: 'minimal' | 'low' | 'medium' | 'high';
   route_symphony_on_mcp_tool?: boolean;
-  desktop_permission_mode?: 'ask' | 'auto';
   scheduler_mode?: 'supervisor' | 'chain' | 'swarm' | 'auto_swarm_builder';
   use_swarms?: boolean;
   swarm_topology?: 'concurrent' | 'sequential' | 'voting' | 'rearrange';
@@ -364,6 +363,12 @@ export type SendMessageOptions = {
     };
   };
 };
+
+export function isDesktopPermissionPending(sessionId: string, runtimeId?: string): boolean {
+  return Boolean(typeof window !== 'undefined' && window.tcodeDesktop?.chatPermissions && sessionId
+    && (runtimeId || sessionStore.currentSession()?.metadata?.harness?.runtime_id || 'tcode-native') === 'tcode-native'
+    && !sessionStore.getSessionRuntimeState(sessionId).desktopPermissionReady);
+}
 
 export async function sendMessage(message: string, options: SendMessageOptions = {}): Promise<void> {
   const { currentSessionId, addMessage, setIsRunning, setStatus } = sessionStore;
@@ -403,6 +408,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
   if (!await confirmModelSwitch(sessionId, selectedModel || currentSession?.model)) throw new Error('已取消使用切换后的模型发送');
   const latestSocket = activeChatSockets.get(sessionId);
   if (currentSessionId() !== sessionId || (latestSocket && (latestSocket.readyState === WebSocket.CONNECTING || latestSocket.readyState === WebSocket.OPEN))) throw new Error('会话状态已改变，请重新发送');
+  if (isDesktopPermissionPending(sessionId, selectedRuntimeId)) throw new Error('请先确认桌面权限设置，再发送消息');
   const clientRequestId = String(options.request_id || generateId()).trim();
   const optimisticUserMessageId = generateId();
   const optimisticAssistantMessageId = generateId();
@@ -422,6 +428,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     metadata: { source_runtime_id: selectedRuntimeId },
   });
 
+  browserLiveStore.beginObservationTurn(sessionId);
   setIsRunning(true);
   setStatus('思考中');
   if (sessionId) contextCompactingSessions.delete(sessionId);
@@ -498,7 +505,6 @@ export async function sendMessage(message: string, options: SendMessageOptions =
         execution_profile: executionProfile || undefined,
         reasoning_effort: reasoningEffort,
         route_symphony_on_mcp_tool: routeSymphonyOnMcpTool,
-        desktop_permission_mode: options.desktop_permission_mode,
         // These settings belong to TCode Native's task tool, not external backends.
         ...(selectedRuntimeId === 'tcode-native' ? {
           scheduler_mode: schedulerMode,
@@ -981,6 +987,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
                 question: {
                   ...questionEvent.question,
                   display: questionEvent.question.display || undefined,
+                  recommended_option: questionEvent.question.recommended_option ?? undefined,
                 },
               };
               if (targetSessionId && sessionStore.getSessionRuntimeState(targetSessionId).questionRequest?.request_id !== requestObj.request_id) {
@@ -1812,6 +1819,7 @@ export async function confirmOutcomeResult(options: {
 
 export async function respondPermission(requestId: string, response: 'once' | 'always' | 'reject' | 'allow', sessionId = sessionStore.currentSessionId()): Promise<void> {
   if (!sessionId) throw new Error('没有活动会话');
+  const identity = composerIdentity();
 
   const result = await fetch(`${API_BASE}/api/chat/permission`, {
     method: 'POST',
@@ -1825,6 +1833,10 @@ export async function respondPermission(requestId: string, response: 'once' | 'a
     }),
   });
   await requireInteractionSuccess(result);
+  if (identity === composerIdentity()) {
+    sessionStore.setSessions(items => items.map(s => s.session_id === sessionId && s.pending_permission_id === requestId
+      ? {...s,pending_permission_id:''} : s));
+  }
 }
 
 export async function cancelMessage(): Promise<void> {
@@ -2034,14 +2046,36 @@ export async function deleteChatGuidanceItem(
   return normalizeChatGuidanceQueue(data, sessionId, 'deleted');
 }
 
+const recoverablePermissions = new WeakSet<object>();
+const latestPermissionPoll = new Map<string, symbol>();
 export async function getChatRuntimeStatus(sessionId: string): Promise<ChatRuntimeStatus | null> {
   // Callers may start polling inside a Solid effect: this snapshot must not
   // subscribe that effect to the runtime state it is about to update.
   const questionAtStart = untrack(() => sessionStore.getSessionRuntimeState(sessionId).questionRequest);
+  const {permissionRequest:permissionAtStart,permissionRevision} = untrack(() => sessionStore.getSessionRuntimeState(sessionId));
+  const identity = untrack(composerIdentity);
+  const pollKey = JSON.stringify([identity, sessionId]);
+  const poll = Symbol();
+  latestPermissionPoll.set(pollKey, poll);
   try {
     const resp = await fetch(`${API_BASE}/api/chat/status/${encodeURIComponent(sessionId)}`);
     if (!resp.ok) return null;
     const data = await resp.json();
+    if (composerIdentity() !== identity) return null;
+    if (latestPermissionPoll.get(pollKey) === poll && 'active_desktop_permission_mode' in data) {
+      sessionStore.setSessionDesktopApprovalStatus(sessionId, data.permission_review ?? null,
+        data.active_desktop_permission_mode ?? null);
+    }
+    if ('permission_request' in data && latestPermissionPoll.get(pollKey) === poll &&
+        sessionStore.getSessionRuntimeState(sessionId).permissionRevision === permissionRevision) {
+      const p = data.permission_request;
+      if (p?.session_id === sessionId && p.request_id && p.tool_name) {
+        if (permissionAtStart?.request_id !== p.request_id) sessionStore.setSessionPermissionRequest(sessionId, p);
+        recoverablePermissions.add(sessionStore.getSessionRuntimeState(sessionId).permissionRequest!);
+      } else if (permissionAtStart && recoverablePermissions.has(permissionAtStart)) {
+        sessionStore.setSessionPermissionRequest(sessionId, null);
+      }
+    }
     const normalized: ChatRuntimeStatus = {
       session_id: String(data.session_id || sessionId),
       running: isForegroundChatRunning(data),
@@ -2109,6 +2143,8 @@ export async function getChatRuntimeStatus(sessionId: string): Promise<ChatRunti
     return normalized;
   } catch {
     return null;
+  } finally {
+    if (latestPermissionPoll.get(pollKey) === poll) latestPermissionPoll.delete(pollKey);
   }
 }
 

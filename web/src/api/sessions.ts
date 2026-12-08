@@ -99,16 +99,23 @@ export async function markAsyncCompletionContinued(
 }
 
 
-export async function getSessions(
-  options: { archived?: boolean; signal?: AbortSignal } = {},
-): Promise<SessionSummary[]> {
+type SessionListOptions = { archived?: boolean; signal?: AbortSignal };
+
+export async function getSessionList(
+  options: SessionListOptions & { includeArchiveCounts?: boolean } = {},
+): Promise<{ sessions: SessionSummary[]; archiveCounts: Record<string, number> }> {
   const params = new URLSearchParams();
   if (options.archived) params.set('archived', 'true');
+  if (options.includeArchiveCounts) params.set('include_archive_counts', 'true');
   const query = params.toString();
   const resp = await fetch(`${API_BASE}/api/sessions${query ? `?${query}` : ''}`, { signal: options.signal });
   if (!resp.ok) throw new Error(`Sessions request failed: ${resp.status}`);
   const data = await resp.json();
-  return data.sessions || [];
+  return { sessions: data.sessions || [], archiveCounts: data.archived_workspace_counts || {} };
+}
+
+export async function getSessions(options: SessionListOptions = {}): Promise<SessionSummary[]> {
+  return (await getSessionList(options)).sessions;
 }
 
 
@@ -195,6 +202,33 @@ export async function forkSession(
     ...data.session,
     messages: sanitizeVisibleMessages(data.session?.messages || []),
   } as SessionDetailView;
+}
+
+
+export type WorkspaceSessionDeletionPreview = {
+  total: number;
+  archived: number;
+  nested: number;
+  confirmation_token: string;
+};
+
+export async function previewWorkspaceSessionDeletion(workspaceId: string): Promise<WorkspaceSessionDeletionPreview> {
+  const response = await fetch(`/api/workdirs/${encodeURIComponent(workspaceId)}/session-deletion`, { cache: 'no-store' });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '无法读取工作区会话数量');
+  return data;
+}
+
+export async function clearWorkspaceSessions(workspaceId: string, token: string): Promise<{ deleted_ids: string[]; failed_count: number }> {
+  const response = await fetch(`/api/workdirs/${encodeURIComponent(workspaceId)}/session-deletion`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ confirmation_token: token }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '清空工作区会话失败');
+  for (const sessionId of data.deleted_ids) invalidateSessionGetCache(sessionId);
+  return data;
 }
 
 

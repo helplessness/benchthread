@@ -67,8 +67,10 @@ async def discover(entry: dict) -> list[dict]:
     from fastmcp import Client
     from fastmcp.client.transports import StreamableHttpTransport
     from .manager_auto import MCPManager
+    from .personal_binding import personal_http_transport_options
     headers = MCPManager._resolve_header_environment(entry.get("headers") or {})
-    async with Client(StreamableHttpTransport(entry["url"], headers=headers), timeout=15) as client:
+    async with Client(StreamableHttpTransport(entry["url"], headers=headers,
+                                             **personal_http_transport_options(entry)), timeout=15) as client:
         tools = await client.list_tools()
     if len(tools) > 100:
         raise ValueError("自定义文件传输最多支持 100 个工具")

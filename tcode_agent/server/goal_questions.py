@@ -108,6 +108,11 @@ async def defer_question(session_id, scope, goal_id, payload, call_id):
     # The host, not the model, bounds the waiting window.
     timeout = max(30, min(300, int(payload.get('timeout_seconds') or 60)))
 
+    def batch_identity(body):
+        # Recommendation is display metadata, not a different unresolved question.
+        return [{k: v for k, v in item.items() if k != 'recommended_option'} if isinstance(item, dict) else item
+                for item in body.get('questions') or []]
+
     def mutate(session):
         goal = public_goal(session)
         if not goal or goal['id'] != goal_id or goal['status'] != 'running':
@@ -118,7 +123,7 @@ async def defer_question(session_id, scope, goal_id, payload, call_id):
                          and q['required'] == (not optional)
                          and (q['payload'].get('type') or 'custom') == (payload.get('type') or 'custom')
                          and (q['payload'].get('options') or []) == (payload.get('options') or [])
-                         and (q['payload'].get('questions') or []) == (payload.get('questions') or [])
+                         and batch_identity(q['payload']) == batch_identity(payload)
                          and (q['payload'].get('allow_custom') is not False) == (payload.get('allow_custom') is not False)
                          and (q['payload'].get('known_context') or '') == (payload.get('known_context') or '')
                          and (not optional or q.get('default_answer') == default)), None)
@@ -130,8 +135,8 @@ async def defer_question(session_id, scope, goal_id, payload, call_id):
                     created_at=time.time(), deadline=time.time() + timeout if optional else None,
                     default_answer=default if optional else '', answer='', call_id=call_id,
                     payload={key: deepcopy(payload.get(key)) for key in (
-                        'question', 'type', 'options', 'allow_custom', 'known_context', 'recommendation', 'preference',
-                        'questions') if key != 'questions' or payload.get('questions')})
+                        'question', 'type', 'options', 'allow_custom', 'known_context', 'recommendation', 'recommended_option', 'preference',
+                        'questions') if key not in ('questions', 'recommended_option') or payload.get(key)})
         questions.append(item)
         session.metadata['goal_mode'] = goal
         return item

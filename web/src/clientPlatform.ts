@@ -31,7 +31,7 @@ export interface ClientPlatform {
   surface: 'desktop' | 'web';
   artifactConfigUrl: string;
   serviceStatusUrl: (retry: boolean) => string;
-  openProject?: () => Promise<{ name: string } | null>;
+  CreateProject?: Component<{ onClose: () => void; onCreated: (project: { name: string; warning?: string }) => void }>;
   ProjectFolders?: Component<{ workspace: string; changed: () => Promise<unknown> }>;
   WorkspaceFileActions?: Component<WorkspaceFileActionsProps>;
   FileLocationActions?: Component<{

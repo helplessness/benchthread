@@ -7,6 +7,8 @@ from dataclasses import replace
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import asyncio
+import hashlib
+import json
 import uuid
 from pathlib import Path
 from typing import Any
@@ -56,7 +58,7 @@ from .session_lifecycle import (
 )
 from .session_presenter import serialize_session_summary
 from .state import ServerState
-from .workspaces_api import _record_targets_hidden_workspace
+from .workspaces_api import _record_targets_hidden_workspace, _record_targets_workspace
 from ..workspace.manager import AgentWorkspaceError, AgentWorkspaceManager
 
 router = APIRouter()
@@ -236,12 +238,10 @@ async def compact_session(session_id: str, request: Request):
                     pass
 
 
-@router.get("/api/sessions/{session_id}/agent-workspace")
-async def get_main_agent_workspace(session_id: str, request: Request):
-    """Show a main session's private files and pending changes."""
+async def _main_agent_workspace(session_id: str, request: Request):
     workspace_context = _workspace_context_from_request(request)
     session = await SessionManager.get(
-        session_id, **_session_owner_kwargs(workspace_context)
+        session_id, **_session_owner_kwargs(workspace_context, include_workspace=True)
     )
     if session is None or session.parent_id:
         raise HTTPException(404, "Session not found")
@@ -264,15 +264,80 @@ async def get_main_agent_workspace(session_id: str, request: Request):
     )
     if workspace is None or workspace.status == "cleaned":
         raise HTTPException(404, "Session workspace not found")
-    workspace = AgentWorkspaceManager.inspect(workspace)
+    if workspace.session_id != session_id:
+        raise HTTPException(404, "Session workspace not found")
+    # The file record is inside the project. Anchor it to the session store
+    # before inspecting either tree or allowing a file to be brought back.
+    if (workspace.workspace_id != workspace_id or workspace.kind != "main-agent"
+            or not workspace.isolated or workspace.control_workdir != control_workdir
+            or any(getattr(workspace, key) != workspace_metadata.get(key)
+                   for key in ("strategy", "execution_workdir", "base_sha"))):
+        raise HTTPException(409, "副本与任务绑定不一致")
+    source = Path(control_workdir)
+    execution = Path(workspace.execution_workdir)
+    if workspace.strategy == "git_worktree":
+        repo = AgentWorkspaceManager._repo_root(source)
+        if not repo or repo != Path(workspace.repo_root) or not source.is_relative_to(repo):
+            raise HTTPException(409, "原项目位置已变化")
+        relative = source.relative_to(repo)
+    elif workspace.strategy == "snapshot":
+        relative = Path(".")
+    else:
+        raise HTTPException(409, "不支持此副本类型")
+    if workspace.worktree_path / relative != execution or execution.resolve() != execution:
+        raise HTTPException(409, "副本目录已变化")
+    return workspace
+
+
+@router.get("/api/sessions/{session_id}/agent-workspace")
+async def get_main_agent_workspace(session_id: str, request: Request):
+    workspace = await _main_agent_workspace(session_id, request)
+    workspace = await asyncio.to_thread(AgentWorkspaceManager.inspect, workspace)
     return {
         "session_id": session_id,
-        "control_workdir": control_workdir,
+        "control_workdir": workspace.control_workdir,
         "execution_workdir": workspace.execution_workdir,
+        "relative_to_start": workspace.strategy == "snapshot" or "fork_baseline" in workspace.provenance,
         "changed_files": workspace.changed_files,
         "dirty": workspace.dirty,
         "error": workspace.error,
     }
+
+
+class ForkFileRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+    confirmation: str | None = Field(default=None, min_length=64, max_length=64)
+
+
+class UndoFileRequest(BaseModel):
+    receipt: int | None = Field(default=None, gt=0)
+    confirmation: str | None = Field(default=None, min_length=64, max_length=64)
+
+
+@router.post("/api/sessions/{session_id}/direct-changes")
+async def session_direct_changes(session_id: str, payload: UndoFileRequest, request: Request):
+    from ..workspace.write_receipt import direct_changes
+    context = _workspace_context_from_request(request)
+    session = await SessionManager.get(session_id, **_session_owner_kwargs(context, include_workspace=True))
+    if not session or session.parent_id or (session.metadata or {}).get("agent_workspace", {}).get("isolated"):
+        raise HTTPException(404, "没有此任务的本地文件记录")
+    workdir_utils.assert_workspace_active(ServerState.get_workdir(), context)
+    try:
+        return await asyncio.to_thread(direct_changes, (context.tenant_id, context.user_id, context.workspace_id, session_id),
+                                       session.workdir, receipt=payload.receipt, confirmation=payload.confirmation,
+                                       desktop_scope=context)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(409, str(exc) if isinstance(exc, ValueError) else "文件无法安全访问") from exc
+
+
+@router.post("/api/sessions/{session_id}/agent-workspace/file")
+async def preview_or_apply_fork_file(session_id: str, payload: ForkFileRequest, request: Request):
+    from ..workspace.file_transfer import fork_file
+    workspace = await _main_agent_workspace(session_id, request)
+    try:
+        return await asyncio.to_thread(fork_file, workspace, payload.path, payload.confirmation)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(409, str(exc) if isinstance(exc, ValueError) else "文件无法安全访问") from exc
 
 
 def _serialize_session_summary(session: Session) -> dict[str, Any]:
@@ -290,6 +355,12 @@ def _serialize_session_summary(session: Session) -> dict[str, Any]:
     )
     if not session.parent_id:
         summary["agent_name"] = normalize_primary_agent_name(summary.get("agent_name"))
+        runtime = ServerState.sessions.get(session.id)
+        if runtime and _runtime_session_matches_context(runtime, session_context, include_workspace=True):
+            summary["pending_permission_id"] = (ServerState.pending_permission_request(session.id) or {}).get("request_id", "")
+            summary["pending_question_ids"] = [
+                question["request_id"] for question in ServerState.pending_question_requests(session.id)
+            ]
     return summary
 
 
@@ -473,6 +544,7 @@ async def list_sessions(
     request: Request,
     archived: bool = Query(False),
     workspace_id: str = Query(""),
+    include_archive_counts: bool = False,
 ):
     """List top-level sessions from SessionManager"""
     from ..session.manager import SessionManager
@@ -502,13 +574,12 @@ async def list_sessions(
     root_sessions = [
         s
         for s in sessions.values()
-        if (
-            not s.parent_id
-            and s.id not in _SESSION_DELETE_PENDING
-            and SessionManager.is_archived_session(s) == bool(archived)
-        )
+        if not s.parent_id and s.id not in _SESSION_DELETE_PENDING
     ]
-    root_by_id = {s.id: s for s in root_sessions}
+    root_by_id = {
+        s.id: s for s in root_sessions
+        if SessionManager.is_archived_session(s) == bool(archived)
+    }
 
     # Merge active in-memory root sessions so refresh works even before first disk sync.
     if not archived:
@@ -575,7 +646,7 @@ async def list_sessions(
             timestamp = float(item.last_active_at or item.created_at or 0)
         return (-timestamp, str(item.id))
 
-    return {
+    result = {
         "tenant_id": workspace_context.tenant_id,
         "user_id": workspace_context.user_id,
         "workspace_id": filter_workspace or "",
@@ -584,6 +655,13 @@ async def list_sessions(
             for s in sorted(root_by_id.values(), key=_sort_key)
         ]
     }
+    if include_archive_counts:
+        archive_counts: dict[str, int] = {}
+        for session in root_sessions:
+            if session.workspace_id and SessionManager.is_archived_session(session):
+                archive_counts[session.workspace_id] = archive_counts.get(session.workspace_id, 0) + 1
+        result["archived_workspace_counts"] = archive_counts
+    return result
 
 
 @router.post("/api/sessions/{session_id}/fork")
@@ -986,6 +1064,73 @@ async def rename_session(session_id: str, payload: dict[str, Any], request: Requ
     return {
         "status": "ok",
         "session": _serialize_session_summary(updated),
+    }
+
+
+class ClearWorkspaceSessionsRequest(BaseModel):
+    confirmation_token: str = Field(min_length=64, max_length=64)
+
+
+async def _workspace_session_deletion_snapshot(workspace_id: str, request: Request):
+    if not workspace_id or workspace_id != workdir_utils.sanitize_workdir_name(workspace_id):
+        raise HTTPException(400, "工作区标识无效")
+    context = _workspace_context_from_request(request, workspace_id=workspace_id)
+    owner = _session_owner_kwargs(context)
+    server_workdir = ServerState.get_workdir()
+    persisted = await SessionManager.list(**owner)
+    sessions = [
+        session for session in persisted
+        if _record_targets_workspace(session, context, server_workdir=server_workdir)
+    ]
+    workdir_utils.assert_workspace_active(server_workdir, context)
+    session_ids = sorted(session.id for session in sessions)
+    if _SESSION_DELETE_PENDING.intersection(session_ids):
+        raise HTTPException(409, "该工作区有会话正在删除，请稍后重试")
+    persisted_ids = {session.id for session in persisted}
+    if any(
+        session_id not in persisted_ids
+        and _record_targets_workspace(runtime, context, server_workdir=server_workdir)
+        and WorkerRegistry.get(session_id) is None
+        for session_id, runtime in ServerState.sessions.items()
+    ):
+        raise HTTPException(409, "该工作区有会话正在保存，请稍后重试")
+    known_ids = set(session_ids)
+    roots = [session for session in sessions if session.parent_id not in known_ids]
+    return owner, session_ids, {
+        "total": len(roots),
+        "archived": sum(SessionManager.is_archived_session(session) for session in roots),
+        "nested": len(sessions) - len(roots),
+        "confirmation_token": hashlib.sha256(json.dumps(session_ids).encode()).hexdigest(),
+    }
+
+
+@router.get("/api/workdirs/{workspace_id}/session-deletion")
+async def preview_workspace_session_deletion(workspace_id: str, request: Request):
+    _, _, preview = await _workspace_session_deletion_snapshot(workspace_id, request)
+    return preview
+
+
+@router.post("/api/workdirs/{workspace_id}/session-deletion")
+async def clear_workspace_sessions(
+    workspace_id: str, payload: ClearWorkspaceSessionsRequest, request: Request
+):
+    owner, session_ids, preview = await _workspace_session_deletion_snapshot(workspace_id, request)
+    if payload.confirmation_token != preview["confirmation_token"]:
+        raise HTTPException(409, "会话列表已变更。请重新打开菜单核对数量后确认")
+    tasks = []
+    for session_id in session_ids:
+        _schedule_session_delete(session_id, owner_kwargs=owner, workspace_batch=True)
+        tasks.append(_SESSION_DELETE_TASKS[session_id])
+    results = await asyncio.gather(
+        *(asyncio.shield(task) for task in tasks), return_exceptions=True
+    )
+    deleted_ids = [
+        session_id for session_id, result in zip(session_ids, results)
+        if not isinstance(result, BaseException)
+    ]
+    return {
+        "deleted_ids": deleted_ids,
+        "failed_count": len(session_ids) - len(deleted_ids),
     }
 
 

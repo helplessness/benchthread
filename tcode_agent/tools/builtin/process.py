@@ -1,7 +1,11 @@
 """Process tool - manage long-running processes started by exec."""
 
 import asyncio
+import os
 from typing import Any, Optional
+from urllib.parse import urlencode
+
+from fastapi import HTTPException
 
 from ..base import Tool, ToolContext, ParameterSchema
 from ...types import ToolResult
@@ -15,6 +19,8 @@ class ProcessParameters(ParameterSchema):
     process_id: Optional[str] = None
     lines: int | None = 200
     timeout: int | None = 120
+    port: int | None = None
+    path: str = "/"
 
 
 class ProcessTool(Tool):
@@ -26,13 +32,20 @@ class ProcessTool(Tool):
 
     @property
     def description(self) -> str:
-        return """Manage long-running or background processes started by `exec(wait=false)`.
+        description = """Manage long-running or background processes started by `exec(wait=false)`.
 Actions:
 - list: list all tracked processes
 - status: get one process status
 - output: get latest output lines
 - wait: wait for process completion
 - terminate: stop a running process"""
+        if os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
+            description = (
+                "To get a desktop preview for a sandbox HTTP service, use action=request with "
+                "process_id, port and path. The start command must use exec(wait=false, service_ports=[port]). "
+                "No host port is required.\n" + description
+            )
+        return description
 
     @property
     def parameters(self) -> type:
@@ -56,7 +69,7 @@ Actions:
                 )
             return ToolResult(title="Process list", output="\n".join(lines))
 
-        if action in {"status", "output", "wait", "terminate"} and not parsed.process_id:
+        if action in {"status", "output", "wait", "terminate", "request"} and not parsed.process_id:
             return ToolResult(
                 title="Process error",
                 output="",
@@ -71,11 +84,46 @@ Actions:
             return await self._wait(parsed.process_id, parsed.timeout or 120, owner)
         if action == "terminate":
             return await self._terminate(parsed.process_id, owner)
+        if action == "request":
+            return await self._request(parsed, owner)
 
         return ToolResult(
             title="Process error",
             output="",
             error=f"Unsupported action: {parsed.action}",
+        )
+
+    async def _request(self, parsed: ProcessParameters, owner: dict[str, str]) -> ToolResult:
+        from ...runtime.sandbox import get_sandbox_runtime
+        from ...runtime.sandbox.macos_native import MacOSNativeRuntime
+
+        title = "沙箱服务响应"
+        if parsed.port is None or not all(owner.values()):
+            return ToolResult(title=title, output="", error="服务请求需要端口和会话身份")
+        managed = await ProcessRuntime.get(parsed.process_id, owner=owner)
+        runtime = get_sandbox_runtime()
+        if not isinstance(runtime, MacOSNativeRuntime) or managed is None:
+            return ToolResult(title=title, output="", error="当前会话没有此沙箱服务")
+        try:
+            status, mime, body = await runtime.request_service(
+                managed.sandbox_job_id, owner, parsed.port, parsed.path,
+            )
+        except (OSError, ValueError, TimeoutError, HTTPException) as exc:
+            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            return ToolResult(title=title, output="", error=str(detail or "沙箱服务请求超时"))
+        preview_url = "https://tcode-service.invalid/preview?" + urlencode({
+            "workspace_id": owner["workspace_id"], "session_id": owner["session_id"],
+            "process_id": parsed.process_id, "port": parsed.port, "path": parsed.path,
+        })
+        output = f"HTTP {status}"
+        if status < 300:
+            output += f"\n[打开沙箱服务预览]({preview_url})"
+        if mime.startswith("text/") or mime in {"", "application/json", "application/xml"} or mime.endswith("+json"):
+            output += "\n" + body[:16_384].decode("utf-8", errors="replace")
+        return ToolResult(
+            title=title, output=output,
+            truncated=len(body) > 16_384,
+            metadata={"status_code": status, "content_type": mime, "bytes": len(body), "preview_url": preview_url},
         )
 
     async def _status(

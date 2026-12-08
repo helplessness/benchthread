@@ -20,7 +20,8 @@ from tcode_agent.types import AgentInfo, Message, ToolCall, ToolState
 @pytest.mark.parametrize('case', [
     'fixed', 'second_rejection', 'attempted_tool', 'pseudo_tool', 'missing_binding', 'foreign_source',
     'missing_data', 'blocked', 'unavailable', 'last_round', 'light', 'pause', 'stop', 'interrupted',
-    'deadline', 'disabled', 'guidance', 'strict', 'paraphrased_binding', 'fabricated_quote',
+    'deadline', 'disabled', 'guidance', 'strict', 'paraphrased_binding', 'fabricated_quote', 'edit_during_validation',
+    'edit_then_error', 'edit_then_error_last_round', 'edit_then_error_open_tool', 'edit_then_error_external_and_open_tool',
 ])
 def test_bounded_chat_revision(monkeypatch, tmp_path, case):
     monkeypatch.chdir(tmp_path)
@@ -37,6 +38,10 @@ def test_bounded_chat_revision(monkeypatch, tmp_path, case):
     async def judge(*, messages, tools, **_):
         assert tools is None
         reviews.append(messages[-1].content)
+        if case == 'edit_during_validation' or case.startswith('edit_then_error'):
+            if case == 'edit_during_validation' and len(reviews) == 1:
+                await edit_current()
+            return ChatResponse(content=json.dumps({'verdict':'pass', 'confidence':0.98}))
         if case == 'unavailable':
             return ChatResponse(content='not a verifier JSON response')
         verdict = ('blocked' if case == 'blocked' else 'repair') if len(reviews) == 1 or case == 'second_rejection' else 'pass'
@@ -54,10 +59,18 @@ def test_bounded_chat_revision(monkeypatch, tmp_path, case):
             goal_repair_sources=[hint])))
 
     async def run():
+        nonlocal edit_current
         goal = dict(id='g', objective='Explain the observed timing in chat.', criteria='Quote the original result.',
             status='ready', updated_at=time.time(), deadline=time.time()+90, rounds_used=0,
-            max_rounds=1 if case=='last_round' else 4, steps_per_round=3)
+            max_rounds=1 if case in {'last_round', 'edit_then_error_last_round'} else 4, steps_per_round=3)
         session = await SessionManager.create(workdir=str(tmp_path), agent_name='build', metadata={'goal_mode':goal})
+        async def edit_current():
+            from tcode_agent.server import goal_api
+            monkeypatch.setattr(goal_api, 'scoped_session', AsyncMock(return_value=(session, goal_mode.owner(session))))
+            updated = await goal_api.goal_action(session.id, goal_api.GoalAction(action='edit', workspace_id=session.workspace_id,
+                goal_id='g', revision=1, objective='Explain only the second batch.', criteria='Give one sentence.'), None)
+            assert updated['goal']['status'] == 'running'
+            assert updated['goal']['rounds_used'] == 1 and updated['goal']['deadline'] == goal['deadline']
         service = goal_mode.GoalModeService()
         agent = Agent(AgentInfo(name='build', steps=3), SimpleNamespace(name='fixture', chat=judge), session.id,str(tmp_path))
         monkeypatch.setattr(native_execution,'open_native_agent',AsyncMock(return_value=(agent,None)))
@@ -78,12 +91,24 @@ def test_bounded_chat_revision(monkeypatch, tmp_path, case):
         monkeypatch.setattr(engine,'_call_llm_with_guidance_race',model)
         async def turn(*, run_input, discover_workflows, **_):
             turns.append(agent._goal_text_repair)
+            if case.startswith('edit_then_error') and len(turns) == 1:
+                await edit_current()
+                if case.endswith('open_tool'):
+                    runtime_rows.append(dict(runtime_kind='tool', status='running'))
+                    if case == 'edit_then_error_external_and_open_tool':
+                        runtime_rows.append(dict(runtime_kind='mcp_job', status='waiting_external'))
+                    monkeypatch.setattr(goal_mode.TaskRuntimeStore, 'list', lambda **_: runtime_rows)
+                raise RuntimeError('old provider call interrupted')
+            if (case == 'edit_during_validation' or case == 'edit_then_error') and len(turns) == 2:
+                assert '目标：Explain only the second batch.' in run_input.latest_user_text()
+                assert '完成条件：Give one sentence.' in run_input.latest_user_text()
+                assert agent._next_user_message_metadata['goal_revision'] == 2
             if turns[-1]:
                 assert not discover_workflows
                 assert quote in run_input.latest_user_text()
                 await engine.run(run_input.latest_user_text())
                 return
-            draft = Message(id='draft',role='assistant',content='Batch A finished the test.')
+            draft = Message(id='draft' if len(turns) == 1 else 'revised-draft',role='assistant',content='Batch A finished the test.')
             if case in ('paraphrased_binding','fabricated_quote'):
                 draft.metadata['goal_evidence'] = [dict(hint,claim='A paraphrase absent from the draft',
                     quote=quote if case=='paraphrased_binding' else 'No source returned this invented timing data.')]
@@ -98,8 +123,31 @@ def test_bounded_chat_revision(monkeypatch, tmp_path, case):
         monkeypatch.setattr(native_execution,'run_native_turn',turn)
         async def current():
             return goal_mode.public_goal(await SessionManager.get(session.id))
+        runtime_rows = []
         await service._round(session,goal)
         first = await current()
+        if case.startswith('edit_then_error'):
+            if case == 'edit_then_error_external_and_open_tool':
+                runtime_rows[1]['status'] = 'completed'
+                service.result_delivered(session, first['run_ids'][-1], 'mock-receipt')
+            if not case.endswith('open_tool'):
+                assert first['status'] == ('budget_exhausted' if case.endswith('last_round') else 'recovering')
+            await service.tick((session.id, 'g'))
+            if case == 'edit_then_error':
+                await service.tasks[session.id]
+                assert (await current())['status'] == 'completed' and len(turns) == 2
+            else:
+                assert (await current())['status'] == ('needs_input' if case.endswith('open_tool') else 'budget_exhausted')
+                assert len(turns) == 1 and session.id not in service.tasks
+            return
+        if case == 'edit_during_validation':
+            assert first['status'] == 'ready' and first.get('validation') is None
+            assert first['edit_history'][0]['objective'] == goal['objective']
+            await service._round(session, first)
+            last = await current()
+            assert len(reviews) == 2 and 'Give one sentence.' in reviews[-1]
+            assert last['status'] == 'completed' and last['rounds_used'] == 2 and len(last['run_ids']) == 2
+            return
         if case in ('foreign_source','fabricated_quote','missing_data','blocked','unavailable','last_round','light'):
             assert first['status']=='needs_input' and not first.get('pending_text_repair'), first
             assert turns==[False] and len(reviews)==1
@@ -146,4 +194,5 @@ def test_bounded_chat_revision(monkeypatch, tmp_path, case):
         if case=='fixed':
             final = next(m for m in (await SessionManager.get(session.id)).messages if m.id==last['validation_message_id'])
             assert final.content==quote and final.id!='draft'
+    edit_current = None
     asyncio.run(run())

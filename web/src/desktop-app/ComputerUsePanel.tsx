@@ -3,11 +3,10 @@ import { desktop, type ComputerState } from './bridge';
 
 export function computerPanelDisclosureTransition(
   open: boolean,
-  event: 'toggle' | 'escape' | 'outside' | 'blur',
+  event: 'toggle' | 'escape' | 'outside',
   targetInside = false,
 ): { open: boolean; focusTrigger: boolean } {
   if (event === 'toggle') return { open: !open, focusTrigger: false };
-  if (event === 'blur') return { open: false, focusTrigger: false };
   if (event === 'escape' && open) return { open: false, focusTrigger: true };
   if (event === 'outside' && open && !targetInside) return { open: false, focusTrigger: false };
   return { open, focusTrigger: false };
@@ -68,7 +67,9 @@ export default function ComputerUsePanel() {
   const [preview, setPreview] = createSignal<{ image: string; app: string; observed_at?: number } | null>(null);
   const [error, setError] = createSignal('');
   const [busy, setBusy] = createSignal(false);
+  const [localPreview, setLocalPreview] = createSignal(false);
   const [rememberControl, setRememberControl] = createSignal(false);
+  const [rememberApp, setRememberApp] = createSignal(false);
   const [navigation, setNavigation] = createSignal(false);
   const [singleMessage, setSingleMessage] = createSignal(false);
   const [recipient, setRecipient] = createSignal('');
@@ -80,15 +81,12 @@ export default function ComputerUsePanel() {
     stateRevision += 1;
     setState(next);
     setPanelOpen(open => computerPanelOpenForState(open, next, permissionGuidance(), dismissedApproval));
-  };
-  createEffect(() => {
-    if (permissionGuidance() && computerPermissionsReady(state())) {
-      setPanelOpen(Boolean(state()?.pending_approval));
+    if (permissionGuidance() && computerPermissionsReady(next)) {
       setPermissionGuidance(false);
       setError('');
     }
-  });
-  createEffect(on(approvalId, () => { setRememberControl(false); setNavigation(computerNavigationDefault(state()?.pending_approval?.action_summary || {})); setSingleMessage(false); setRecipient(''); setMessageText(''); }));
+  };
+  createEffect(on(approvalId, () => { setLocalPreview(false); setRememberControl(false); setRememberApp(false); setSafetyOpen(false); setNavigation(computerNavigationDefault(state()?.pending_approval?.action_summary || {})); setSingleMessage(false); setRecipient(''); setMessageText(''); }));
   const label = () => !state() ? '状态读取中' : !state()?.enabled ? '已关闭' : state()?.pending_approval ? '等待授权'
     : ({ running: '正在操作电脑', paused: '本地已暂停', taken_over: '由你接管', unavailable: '不可用' } as Record<string, string>)[state()?.status || 'unavailable'] || '等待操作';
   const summary = () => state()?.pending_approval?.action_summary || {};
@@ -125,12 +123,13 @@ export default function ComputerUsePanel() {
         void desktop?.computerPanelAck?.(requestId);
         return;
       }
-      setPermissionGuidance(isPermission);
+      if (!isPermission || !panelOpen()) setPermissionGuidance(isPermission);
       setPanelOpen(true);
       queueMicrotask(() => trigger.focus());
       void desktop?.computerPanelAck?.(requestId);
     };
     const closeOutside = (event: PointerEvent) => {
+      if (!panelOpen()) return;
       const next = computerPanelDisclosureTransition(panelOpen(), 'outside', container.contains(event.target as Node));
       if (!next.open) dismissPanel();
     };
@@ -148,7 +147,7 @@ export default function ComputerUsePanel() {
         queueMicrotask(() => trigger.focus());
       }
     };
-    window.addEventListener('blur', dismissPanel);
+    const disposeOutside = desktop?.onComputerPanelOutside?.(() => { if (panelOpen()) dismissPanel(); });
     document.addEventListener('pointerdown', closeOutside, true);
     document.addEventListener('keydown', closeOnEscape);
     document.addEventListener('keydown', toggleFromKeyboard);
@@ -163,7 +162,7 @@ export default function ComputerUsePanel() {
     onCleanup(() => {
       disposed = true; stateRevision += 1; previewRequest += 1;
       dispose?.(); disposePanelOpen?.(); window.clearInterval(timer);
-      window.removeEventListener('blur', dismissPanel);
+      disposeOutside?.();
       document.removeEventListener('pointerdown', closeOutside, true);
       document.removeEventListener('keydown', closeOnEscape);
       document.removeEventListener('keydown', toggleFromKeyboard);
@@ -189,6 +188,7 @@ export default function ComputerUsePanel() {
   }
   async function setEnabled(enabled: boolean) {
     if (!desktop?.computerSetEnabled || busy()) return;
+    setPermissionGuidance(false);
     setBusy(true); setError('');
     const revision = ++stateRevision;
     try { const next = await desktop.computerSetEnabled(enabled); if (revision === stateRevision) applyState(next); }
@@ -210,13 +210,13 @@ export default function ComputerUsePanel() {
     catch { setError('权限检查未完成，请重试。'); }
     finally { setBusy(false); }
   }
-  async function approve() {
+  async function approve(duration?: 'ten_minutes' | 'task') {
     const pending = state()?.pending_approval;
     if (!pending || !desktop?.computerGrant || busy()) return;
     setBusy(true); setError('');
     const revision = ++stateRevision;
     try {
-      const response = await desktop.computerGrant({ approval_id: pending.approval_id, task_id: pending.task_id, operation: pending.operation, parameter_digest: pending.parameter_digest, remember_control: rememberControl(), navigation: navigation(),
+      const response = await desktop.computerGrant({ approval_id: pending.approval_id, task_id: pending.task_id, operation: pending.operation, parameter_digest: pending.parameter_digest, duration, allow_foreground: duration === 'task', local_preview: localPreview(), remember_control: rememberControl(), remember_app: rememberApp(), navigation: navigation(),
         ...(singleMessage() ? { single_message: { recipient: recipient(), text: messageText() } } : {}) });
       if (revision === stateRevision) applyState(response.state);
     } catch { setError('授权目标已经变化，请让 Agent 重新观察'); }
@@ -240,8 +240,12 @@ export default function ComputerUsePanel() {
     </button>
     <Show when={panelOpen()}><div id="computer-use-controls" role="region" aria-label="电脑控制">
       <div class="computer-panel-scroll" role="region" tabIndex={0} aria-label="电脑控制与授权内容">
+      <Show when={!state()?.pending_approval}>
       <b>本机电脑控制</b>
-      <p>默认后台执行；需要前台时单独请求授权。你可继续使用其他应用。</p>
+      <Show when={state()?.remembered_apps?.length}><p>已记住的应用：{state()?.remembered_apps?.join('、')}
+        <button onClick={async () => { const next = await desktop?.computerControl?.('forget_apps'); if (next) applyState(next); }}>清除应用授权并停止控制</button>
+      </p></Show>
+      <p>默认在后台操作，你可以随时停止。</p>
       <div class="computer-app-preview" onMouseEnter={() => setPreviewVisible(true)} onMouseLeave={() => setPreviewVisible(false)}>
         <button type="button" class="computer-app-row" aria-expanded={previewVisible()} aria-controls="computer-app-frame"
           onFocus={() => setPreviewVisible(true)} onBlur={() => setPreviewVisible(false)} onClick={() => setPreviewVisible(value => !value)}>
@@ -268,6 +272,7 @@ export default function ComputerUsePanel() {
       <Show when={state()?.permissions}>{permissions => <p class="computer-permissions">
         权限归属 {permissions().identity_verified ? 'TCode' : '未知（已阻断）'} · 辅助功能 {permissions().accessibility ? '已确认' : permissions().status === 'known' ? '进程未确认' : '检查未完成'} · 屏幕录制 {permissions().screen_recording ? '已确认' : permissions().status === 'known' ? '进程未确认' : '检查未完成'}
       </p>}</Show>
+      </Show>
       <Show when={state()?.enabled && state()?.permissions && (state()?.permissions?.accessibility !== true || state()?.permissions?.screen_recording !== true || !state()?.permissions?.identity_verified)}>
         <div class="computer-approval" role="status" aria-label="电脑控制权限引导">
           <strong>{state()?.permissions?.runtime_mismatch ? '系统授权与控制进程检测不一致' : '控制进程尚未确认系统权限'}</strong>
@@ -288,12 +293,28 @@ export default function ComputerUsePanel() {
         </div>
       </Show>
       <Show when={state()?.pending_approval}>{pending => <div class="computer-approval">
-        <strong>{readable('title', '允许 TCode 执行这项电脑操作？')}</strong>
-        <span><b>允许范围</b>：{readable('allowed', '仅执行当前显示的操作')}</span>
-        <span><b>再次确认</b>：{readable('ask_again', '目标或权限范围变化时会再次询问')}</span>
-        <span><b>有效时间</b>：{readable('duration', '本次授权可随时暂停或撤销')}</span>
+        <Show when={error()}><span role="alert">{error()}</span></Show>
+        <strong>{summary().navigation_proposal ? `允许 TCode 使用 ${readable('application', '此应用')} 吗？` : readable('title', '允许这次操作吗？')}</strong>
+        <Show when={summary().navigation_proposal} fallback={<>
+          <Show when={summary().purpose}><span>{readable('purpose')}</span></Show>
+          <Show when={summary().exact_action}><ExactComputerAction text={readable('exact_action')} /></Show>
+        </>}>
+          <span>{summary().screenshot_recipient ? `窗口画面将发送给 ${readable('screenshot_recipient')}` : '操作期间可随时停止'}。</span>
+        </Show>
+        <Show when={summary().navigation_proposal || summary().approval_kind === 'renewal'}>
+          <span>选择「本次任务始终允许」后，需要时会将此应用切到前台。</span>
+        </Show>
+        <button type="button" aria-expanded={safetyOpen()} aria-controls="computer-approval-safety"
+          onClick={() => setSafetyOpen(open => !open)}>授权详情</button>
+        <Show when={safetyOpen()}><div class="computer-approval-details" id="computer-approval-safety">
+        <Show when={summary().remember_app_proposal}><label>
+          <input type="checkbox" checked={rememberApp()} onChange={event => setRememberApp(event.currentTarget.checked)} />
+          记住此应用
+        </label></Show>
+        <span>{readable('allowed', '仅执行当前操作')}</span>
+        <span>{readable('ask_again')}</span>
+        <span>{readable('duration')}</span>
         <Show when={summary().screenshot}><span>{readable('screenshot')}</span></Show>
-        <Show when={summary().exact_action}><ExactComputerAction text={readable('exact_action')} /></Show>
         <Show when={summary().navigation_proposal}><label>
           <input type="checkbox" checked={navigation()} onChange={event => setNavigation(event.currentTarget.checked)} />
           允许本任务的一般导航（默认勾选，可取消）：在上方应用与任务范围内搜索、导航、输入任务中的原文，以及按新鲜截图点击，无需逐项确认。不含发送、付款、删除；未知位置和按键不能保证语义，可能产生实际影响。
@@ -307,26 +328,31 @@ export default function ComputerUsePanel() {
           <label>精确正文<textarea aria-label="本任务消息精确正文" value={messageText()} onInput={event => setMessageText(event.currentTarget.value)} /></label>
           <span>发送前仍须新观察中核实唯一收件人与精确正文；无法核实时停止，不猜测。最终提交仅一次，回车与点击发送共享消费。</span>
         </Show>
+        <Show when={summary().local_preview_proposal}><label>
+          <input type="checkbox" checked={localPreview()} onChange={event => setLocalPreview(event.currentTarget.checked)} />
+          本轮在 TCode 主窗口内实时预览此窗口，停止控制或任务授权到期时收起
+        </label></Show>
         <Show when={summary().control_proposal}><label>
           <input type="checkbox" checked={rememberControl()} onChange={event => setRememberControl(event.currentTarget.checked)} />
           将这项精确控件操作加入本轮任务范围（其他控件、文本及提交动作仍需确认）
         </label></Show>
-        <button type="button" aria-expanded={safetyOpen()} aria-controls="computer-approval-safety"
-          onClick={() => setSafetyOpen(open => !open)}>安全详情</button>
-        <Show when={safetyOpen()}><small id="computer-approval-safety">
+        <small>
           应用 {pending().app?.bundle_id || '系统发现'} · 操作 {operationLabel()} · 模式 {pending().delivery_mode} · 到期 {pending().expires_at ? new Date(pending().expires_at!).toLocaleTimeString() : '本轮'} · 校验 {pending().parameter_digest.slice(0, 10)}
-        </small></Show>
+        </small></div></Show>
       </div>}</Show>
       <Show when={!state()?.pending_approval && state()?.active_scope}>{scope => <p role="status">正在{scope().display_name}{scope().target_label} · 剩余 {scope().remaining_actions} 个动作 · 可随时停止</p>}</Show>
       </div>
       <div class="computer-controls">
         <Show when={state()?.pending_approval}>
-          <button disabled={busy()} onClick={() => void approve()}>{summary().approval_kind === 'task' ? navigation() || singleMessage() ? '按以上范围允许本任务' : '仅允许观察与基础操作' : '仅允许这次操作'}</button>
-          <button disabled={busy()} onClick={() => void reject()}>拒绝</button>
+          <Show when={summary().navigation_proposal || summary().approval_kind === 'renewal'} fallback={<button disabled={busy()} onClick={() => void approve()}>允许</button>}>
+            <button disabled={busy()} onClick={() => void approve('task')}>本次任务始终允许</button>
+            <button disabled={busy()} onClick={() => void approve('ten_minutes')}>允许 10 分钟</button>
+          </Show>
+          <button disabled={busy()} onClick={() => void reject()}>不允许</button>
         </Show>
-        <button class="danger" disabled={busy() || !state()?.available || !state()?.enabled} onClick={() => void control('emergency_stop')}>停止控制</button>
+        <Show when={!state()?.pending_approval}><button class="danger" disabled={busy() || !state()?.available || !state()?.enabled} onClick={() => void control('emergency_stop')}>停止控制</button></Show>
       </div>
-      <small>本轮已执行 {state()?.action_budget?.used ?? '未知'}/{state()?.action_budget?.limit ?? '未记录'} 个动作；动作回执不等于任务完成。</small>
+      <Show when={!state()?.pending_approval}><small>本轮已执行 {state()?.action_budget?.used ?? '未知'}/{state()?.action_budget?.limit ?? '未记录'} 个动作；动作回执不等于任务完成。</small></Show>
     </div></Show>
   </div>;
 }

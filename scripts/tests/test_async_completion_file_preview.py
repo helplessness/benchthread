@@ -55,6 +55,10 @@ def test_file_preview_only_for_delivered_success(tmp_path, state, transfer, cata
         result_output="{}",
     )
     assert ("已回传的工作区文件: " + json.dumps(files) in payload["message"]) == show
+    from tcode_agent.runtime.async_resume import _workspace_files
+    assert _workspace_files(payload) == (files if show else [])
+    assert _workspace_files({k:v for k,v in payload.items() if k != "workspace_files"}) == (files if show else [])
+    assert not _workspace_files({**payload, "workspace_files":["artifacts/jobs/../escape"]})
 
 
 def test_legacy_completion_without_local_receipt_preserves_summary(tmp_path):

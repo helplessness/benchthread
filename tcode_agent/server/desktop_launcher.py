@@ -17,8 +17,6 @@ import socket
 import subprocess
 import sys
 import threading
-import time
-from urllib.request import urlopen
 
 GATE_COOKIE = "tcode_desktop_gate"
 
@@ -144,65 +142,24 @@ def configure_environment(project: Path, runtime: Path, port: int) -> None:
     os.environ["TCODE_TRACKER_API_TOKEN_FILE"] = str(runtime / ".tcode/tracker-api.token")
 
 
-def _available_port(start: int = 10121) -> int:
-    for port in range(start, min(start + 100, 65536)):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            try:
-                probe.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-            return port
-    raise RuntimeError("Job Protocol 没有可用的本地端口")
 
 
-def start_managed_job_protocol(project: Path, runtime: Path) -> tuple[subprocess.Popen, str]:
-    """Compatibility for source deployments with a preexisting TMCP job store."""
-    if getattr(sys, "frozen", False) or not (project.parent / "tmcp/funcdir/job_protocol_mcp.py").is_file():
-        raise RuntimeError("旧 TMCP 任务需要连接原 Job Protocol")
-    import secrets
-    os.environ.setdefault('TMCP_TARGET_REGISTRY_TOKEN', secrets.token_urlsafe(32))
-    port = _available_port(int(os.environ.get("TCODE_DESKTOP_JOB_PROTOCOL_PORT", "10121") or 10121))
-    environment = dict(os.environ)
-    environment.update(
-        TMCP_JOB_PROTOCOL_HOST="127.0.0.1",
-        TMCP_JOB_PROTOCOL_PORT=str(port),
-        TMCP_JOB_DATA_ROOT=str(runtime / ".tcode/job-protocol"),
-    )
-    command = [sys.executable, "-m", "tmcp.funcdir.job_protocol_mcp"]
-    environment["PYTHONPATH"] = os.pathsep.join(filter(None, (str(project.parent), environment.get("PYTHONPATH", ""))))
-    worker = subprocess.Popen(command, cwd=runtime, env=environment)
-    health_url = f"http://127.0.0.1:{port}/health"
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        if worker.poll() is not None:
-            raise RuntimeError("随桌面端启动的 Job Protocol 未能启动")
-        try:
-            with urlopen(health_url, timeout=1) as response:
-                if 200 <= response.status < 300:
-                    return worker, f"http://127.0.0.1:{port}/mcp"
-        except Exception:
-            time.sleep(0.2)
-    worker.terminate()
-    raise RuntimeError("随桌面端启动的 Job Protocol 在 30 秒内未就绪")
 
 
-def start_optional_job_protocol(project: Path, runtime: Path, stack: ExitStack) -> tuple[subprocess.Popen | None, str]:
+def start_optional_job_protocol(project: Path, runtime: Path, stack: ExitStack) -> str:
     """Start the compute facade without making the desktop UI depend on it."""
     from .desktop_config import desktop_mcp_config_path, remote_services_paused
     from .managed_job_protocol import async_enabled, enabled_flag, external_entry, managed_job_protocol, read_config
     if remote_services_paused():
-        return None, ''
+        return ''
     try:
         path = desktop_mcp_config_path(project)
         config = read_config(path)
         desktop = config.get("$desktop", {})
         job = config.get("job-protocol-mcp", {})
         managed = desktop.get("managed_job_protocol")
-        # A previous desktop may have persisted a generated loopback address.
-        # Older installations used the legacy task store instead of an ownership marker.
         from urllib.parse import urlsplit
-        legacy_db = (runtime / ".tcode/job-protocol/jobs.sqlite3").exists()
-        owned_url = (managed is True or managed is None and legacy_db) and (
+        owned_url = managed is True and (
             urlsplit(str(job.get("url") or "")).hostname in {"localhost", "127.0.0.1", "::1"}
         )
         external = external_entry({} if owned_url else config)
@@ -213,20 +170,18 @@ def start_optional_job_protocol(project: Path, runtime: Path, stack: ExitStack) 
             external = {}
         if external:
             os.environ["TCODE_PLUGIN_JOB_PROTOCOL_URL"] = external["url"].removesuffix("/mcp").rstrip("/")
-            return None, ""
+            return ""
         opted_in = enabled_flag() or os.environ.get("TCODE_DESKTOP_MANAGED_JOB_PROTOCOL") == "1"
         if managed is not True and not owned_url and not opted_in and not async_enabled(config):
-            return None, ""
+            return ""
     except (OSError, ValueError, AttributeError, TypeError):
-        return None, ""
+        return ""
     try:
-        if legacy_db:
-            return start_managed_job_protocol(project, runtime)
-        return None, stack.enter_context(managed_job_protocol(runtime, configs=[path]))
+        return stack.enter_context(managed_job_protocol(runtime, configs=[path]))
     except Exception as exc:
         os.environ["TCODE_INTERNAL_JOB_PROTOCOL_FAILED"] = "1"
         print(f"Job Protocol 不可用，桌面端将以降级模式继续启动：{exc}", file=sys.stderr)
-        return None, ""
+        return ""
 
 
 def sidecar_scripts(environment) -> list[str]:
@@ -281,7 +236,7 @@ async def _serve(token, project, runtime, computer, browser, stack):
     from ..browser.desktop import configure_desktop_browser
     configure_desktop_browser(browser)
     os.environ["TCODE_COMPUTER_USE_ENABLED"] = "1" if computer and computer.get("enabled") is True else "0"
-    job_worker, job_url = start_optional_job_protocol(project, runtime, stack)
+    job_url = start_optional_job_protocol(project, runtime, stack)
     if job_url:
         os.environ['TCODE_PLUGIN_JOB_PROTOCOL_URL'] = job_url.removesuffix('/mcp')
     from .desktop_blender import start_optional_blender, stop_blender
@@ -299,7 +254,7 @@ async def _serve(token, project, runtime, computer, browser, stack):
         gate, host="127.0.0.1", port=port, log_config=uvicorn_log_config(desktop=True),
         timeout_graceful_shutdown=5,
     ))
-    workers: list[subprocess.Popen] = [job_worker] if job_worker is not None else []
+    workers: list[subprocess.Popen] = []
 
     def parent_watch():
         # Electron keeps this pipe open. EOF means its process went away.

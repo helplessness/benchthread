@@ -551,8 +551,8 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
     });
   });
 
+  let runtimeScope = '';
   createEffect(() => {
-    // 统一 Job Runtime 只读取当前 Owner 可见的 Session 与 Workspace。
     const jobId = effectiveJobId();
     const currentSession = sessionStore.currentSession();
     const sessionId = String(
@@ -561,9 +561,14 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
     const workspaceId = String(
       effectiveWorkspace().workspace_id || currentSession?.workspace_id || '',
     ).trim();
-    setRuntimeJob(null);
-    setRuntimeEvents([]);
-    setRuntimeJobError('');
+    const workspace = effectiveWorkspace();
+    const scope = JSON.stringify([workspace.tenant_id, workspace.user_id, workspaceId, sessionId, jobId, workspace.issue_identifier]);
+    if (scope !== runtimeScope) {
+      runtimeScope = scope;
+      setRuntimeJob(null);
+      setRuntimeEvents([]);
+      setRuntimeJobError('');
+    }
     if (!jobId || !sessionId || !workspaceId) {
       return;
     }
@@ -573,7 +578,13 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
       trackerIdentifier: effectiveWorkspace().issue_identifier,
     })
       .then(async (job) => {
-        if (cancelled || !job) return;
+        if (cancelled) return;
+        if (!job) {
+          setRuntimeJob(null);
+          setRuntimeEvents([]);
+          setRuntimeJobError('');
+          return;
+        }
         const eventPage = await getRuntimeJobEvents(jobId, sessionId, workspaceId);
         if (cancelled) return;
         setRuntimeJob(job);
@@ -658,6 +669,9 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
         <div class="space-y-3 p-4 text-[11px] text-[#c9d1d9]">
           <div>操作: {toolDisplayLabel(effectiveWorkspace().tool || effectiveWorkspace().task_type)}</div>
           <div>状态: {describeLifecycleStatus(effectiveWorkspace())}</div>
+          <Show when={isBuiltInJob(effectiveJobId(), effectiveWorkspace()) && effectiveWorkspace().lifecycle_status === 'completed'}>
+            <div role="status">{effectiveWorkspace().transfer_state === 'ready' ? '结果已就绪' : '计算已完成，结果待取回，无需重新提交。'}</div>
+          </Show>
           <div class="flex flex-wrap gap-2 border-t border-[#2a3136] pt-3">
             <button
               class={panelButtonClass}
@@ -759,14 +773,16 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
           <Show when={runtimeJob()}>
             {(jobAccessor) => (
               <div class="space-y-2 border-t border-[#2a3136] pt-2">
-                <div class="text-[10px] text-[#8b949e]">统一任务运行时</div>
-                <div>状态: {jobAccessor().status} · {jobAccessor().phase || '-'}</div>
+                <Show when={!isTerminalState()}>
+                  <div>执行状态：{describeLifecycleStatus({ status: jobAccessor().status })}</div>
+                </Show>
                 <details><summary class="cursor-pointer">高级：运行时技术信息</summary>
+                  <div>最近一次运行时记录：{jobAccessor().phase || '-'}</div>
                   <div>Provider: {jobAccessor().provider}</div>
                   <div>Cursor: {jobAccessor().cursor}</div>
                   <div>Workspace Owner: {jobAccessor().owner.workspace_id}</div>
                 </details>
-                <Show when={jobAccessor().cancellation_supported && !['completed', 'failed', 'cancelled'].includes(jobAccessor().status)}>
+                <Show when={!isTerminalState() && jobAccessor().cancellation_supported && !['completed', 'failed', 'cancelled'].includes(jobAccessor().status)}>
                   <button
                     class={panelButtonClass}
                     onClick={() => void handleRuntimeCancel()}

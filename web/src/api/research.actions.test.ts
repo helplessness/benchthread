@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { buildResearchPack, confirmResearchCandidate, getResearchCenter, listResearchPackImports, removeResearchPackListing } from './research';
+import { buildResearchPack, buildTopicWiki, confirmResearchCandidate, getPublishedTopicWiki, getResearchCenter, listResearchPackImports, removeResearchPackListing } from './research';
+import { getTopicWikiJob } from './research';
 
 
 afterEach(() => {
@@ -21,6 +22,21 @@ const installBrowserGlobals = (fetchMock: ReturnType<typeof vi.fn>) => {
 };
 
 describe('research natural-language actions', () => {
+  it('scopes wiki selection, publication lookup and job polling to the same workspace', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(response({}));
+    installBrowserGlobals(fetchMock);
+    await buildTopicWiki('topic/A', 'w', ['paper-1', 'paper-2'], 'stable-request');
+    await getTopicWikiJob('topic/A', 'w');
+    await getPublishedTopicWiki('topic/A', 'w');
+    expect(fetchMock.mock.calls.map(call => call[0])).toEqual([
+      '/api/research/projects/topic%2FA/wiki?workspace_id=w',
+      '/api/research/projects/topic%2FA/wiki/job?workspace_id=w',
+      '/api/research/projects/topic%2FA/wiki?workspace_id=w',
+    ]);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      page_ids: ['paper-1','paper-2'], request_id: 'stable-request',
+    });
+  });
   it('loads the workspace research-center snapshot', async () => {
     const fetchMock = vi.fn().mockResolvedValue(response({
       current_project: null,

@@ -944,6 +944,7 @@ def settle_result(
         destination / "artifacts" / "bundles",
         automatic=True,
         target_server=target_server,
+        control_workdir=workspace.control_workdir,
     )
     copied, skipped = _copy_registered_artifacts(
         workspace=workspace,

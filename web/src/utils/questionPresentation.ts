@@ -14,6 +14,12 @@ export function normalizeQuestionOptions(raw: unknown): string[] {
   return raw.split(',').map(item => item.trim()).filter(Boolean);
 }
 
+export function recommendedQuestionOption(type: unknown, suggestion: unknown, options: string[]): string {
+  const label = text(suggestion);
+  return (type === 'single' || type === 'multiple') && label && options.filter(option => option === label).length === 1
+    ? label : '';
+}
+
 export function questionAnswerValue(options: string[], selected: string[], custom: string, multiple: boolean): string {
   if (custom.trim()) return custom.trim();
   // The backend accepts comma-separated 1-based indices; labels may themselves

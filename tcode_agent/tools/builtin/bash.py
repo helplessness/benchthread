@@ -1,5 +1,7 @@
 """Bash tool - Execute shell commands"""
 
+from typing import Literal
+
 import asyncio
 import codecs
 import os
@@ -11,6 +13,7 @@ from ...runtime.tool_progress import report_progress_line
 from ...runtime.output_budget import BoundedTextBuffer, bound_text
 from ...runtime.command_policy import authorize_command, denied_command_result
 from ...runtime.local_process import start_local_process, stop_local_process
+from ...runtime.desktop_permissions import has_full_access, host_command_environment
 from ...runtime.sandbox import (
     build_tool_sandbox_spec,
     get_sandbox_runtime,
@@ -24,6 +27,9 @@ class BashParameters(ParameterSchema):
     command: str
     description: str | None = None
     workdir: str | None = None
+    environment: str | None = None
+    backend: Literal["native", "linux"] | None = None
+    runtime: str | None = None
     timeout: int | None = None
 
 
@@ -38,12 +44,15 @@ class BashTool(Tool):
     def description(self) -> str:
         if os.environ.get('TCODE_DESKTOP_MANAGED') == '1':
             from ...runtime.sandbox.project_network_exec import PROJECT_TRANSFER_HELP
-            return PROJECT_TRANSFER_HELP + (' For other commands, execute one offline command in a private copy of the current workspace using macOS Seatbelt. '
-                    'Use relative paths and workdir; /workspace is not a native filesystem mount. '
-                    'Use python3 -I -S for standard-library file processing. Fork, pipelines, background jobs, '
-                    'network, application control, third-party packages and access outside this task are unavailable. '
+            return PROJECT_TRANSFER_HELP + (' For other commands, run offline shell commands and pipelines in macOS Seatbelt. '
+                    'Use workspace-relative paths, workdir, or TALL_WORKSPACE in scripts; /workspace is not a native filesystem mount. '
+                    'Use "$TMPDIR/name" for temporary files needed only within this call. '
+                    'Network, application control and access outside this task are unavailable. '
+                    'Desktop automatically selects a configured Linux image for compound commands and Node commands. Set backend or runtime to select explicitly. '
+                    'For Python or Node.js dependencies, pass the identifier returned by environment_prepare as environment. '
                     'Prefer read/write/edit/glob/grep for file operations. Inputs are never modified in place; '
                     'changed command files are saved under artifacts/local/<job-id> and reported in metadata. '
+                    'Recent published outputs in the same chat are also restored at their original relative paths in later private copies when available. '
                     'Maximum 120 seconds, 2000 input files / 64 MiB. Do not retry a denied operation on the host.')
         return """Execute a shell command.
 
@@ -104,8 +113,14 @@ Parallel Commands:
 
     async def execute(self, args: dict[str, Any], context: ToolContext) -> ToolResult:
         parsed = BashParameters(**args)
+        if parsed.environment and os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
+            return ToolResult(title="Bash error", output="", error="当前执行后端不支持此已准备环境")
+        if parsed.runtime and parsed.backend != "linux":
+            return ToolResult(title="Execution error", output="", error="选择 Linux 工具链需要 backend=linux")
+        if parsed.backend == "linux" and os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
+            return ToolResult(title="Execution error", output="", error="当前会话没有桌面 Linux 容器后端")
         from ...runtime.sandbox.project_network_exec import run_project_transfer
-        transfer = await run_project_transfer(parsed, context, self.id)
+        transfer = None if parsed.environment or parsed.backend == "linux" or has_full_access(context) else await run_project_transfer(parsed, context, self.id)
         if transfer is not None:
             return transfer
         command_decision = await authorize_command(
@@ -113,6 +128,8 @@ Parallel Commands:
             context=context,
             tool_name=self.id,
             requested_workdir=parsed.workdir,
+            desktop_backend=parsed.backend,
+            prepared_environment=parsed.environment,
         )
         if not command_decision.allowed:
             return denied_command_result(
@@ -128,7 +145,7 @@ Parallel Commands:
                 stream=source,
             )
 
-        if tool_should_run_in_sandbox(self.id, context):
+        if not command_decision.desktop_host and (parsed.backend == "linux" or parsed.environment or tool_should_run_in_sandbox(self.id, context)):
             phase = "build_spec"
             job = None
             managed = None
@@ -139,7 +156,12 @@ Parallel Commands:
                     requested_workdir=parsed.workdir,
                     timeout_seconds=parsed.timeout,
                     context=context,
-                    metadata={"description": parsed.description or ""},
+                    metadata={
+                        "description": parsed.description or "",
+                        **({"prepared_environment": parsed.environment} if parsed.environment else {}),
+                        **({"desktop_backend": parsed.backend} if parsed.backend else {}),
+                        **({"desktop_runtime": parsed.runtime} if parsed.runtime else {}),
+                    },
                 )
                 phase = "start_job"
                 runtime = get_sandbox_runtime()
@@ -282,6 +304,7 @@ Parallel Commands:
                 cwd=command_decision.workdir,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=host_command_environment() if command_decision.desktop_host else None,
             )
 
             async def drain_stream(

@@ -69,6 +69,7 @@ if [ ! -f web/dist/desktop.html ] || [ -n "$(find packages/tcode-panel-sdk/index
     npm --prefix web run build
 fi
 if [ "$MANAGED_E2E" = 1 ]; then
+    node desktop/scripts/prepare-preview-input.cjs
     exec node desktop/scripts/managed-e2e.cjs
 fi
 # Desktop loads its own service configuration and an isolated runtime root.

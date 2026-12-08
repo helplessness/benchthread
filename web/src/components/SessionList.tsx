@@ -12,17 +12,19 @@ import {
 } from '../stores/session';
 import {
   getMCPServers,
-  getSessions,
+  getSessionList,
   getSession,
   getSessionUsageSummary,
   markSessionAsyncCompletionsRead,
   deleteSession as deleteSessionApi,
+  clearWorkspaceSessions,
+  previewWorkspaceSessionDeletion,
   archiveSession as archiveSessionApi,
   renameSession as renameSessionApi,
   bindSessionToResearch,
   unbindSessionFromResearch,
   bootstrapSession,
-  getWorkdirs,
+  getChatRuntimeStatus,
   createWorkdir,
   deleteWorkdir,
   getDeletedWorkdirs,
@@ -39,6 +41,7 @@ import { restoredSchedulerMode } from '../utils/schedulerCapabilities';
 import { mergeWithLocalSyntheticMessages, shouldApplyHydratedSession, shouldApplySessionSelection } from '../utils/messageSnapshots';
 import {
   taskRuntimeSessionOutcomeBadge,
+  pendingQuestionSessions, sessionAttention, type RuntimeNotice,
 } from '../utils/sessionRuntimeNotices';
 import { preferenceKeys, readPreference } from '../utils/userPreferences';
 import UsageDetailModal from './UsageDetailModal';
@@ -47,6 +50,12 @@ import { parseWorkspaceList, sessionWorkspaceKey, workspaceAccentHue, type Works
 import { watchWorkspaceMenus, watchSessionMenu } from '../utils/workspaceMenu';
 
 interface SessionListProps {
+  workspaceLabel?: (id: string) => string;
+  workdirs: () => WorkdirItem[];
+  refreshDirectory: () => Promise<WorkdirItem[]>;
+  reviewNotices: RuntimeNotice[];
+  onOpenReview: (notice: RuntimeNotice) => void;
+  onOpenInteraction: (sessionId: string, kind: 'permission' | 'question') => void;
   embedded?: boolean;
   onSelect?: () => void;
   width: number;
@@ -65,7 +74,7 @@ export default function SessionList(props: SessionListProps) {
   const [mcpServers, setMcpServers] = createSignal<MCPServerStatus[]>([]);
   const [showWorkdirModal, setShowWorkdirModal] = createSignal(false);
   const [manageWorkdirs, setManageWorkdirs] = createSignal(false);
-  const [workdirs, setWorkdirs] = createSignal<WorkdirItem[]>([]);
+  const workdirs = () => props.workdirs();
   const [deletedWorkdirs, setDeletedWorkdirs] = createSignal<DeletedWorkdirItem[]>([]);
   const [selectedWorkdirName, setSelectedWorkdirName] = createSignal('');
   const [creatingSession, setCreatingSession] = createSignal(false);
@@ -74,9 +83,11 @@ export default function SessionList(props: SessionListProps) {
   const [deletingWorkdirName, setDeletingWorkdirName] = createSignal('');
   const [purgingWorkdirName, setPurgingWorkdirName] = createSignal('');
   const [restoringWorkdirName, setRestoringWorkdirName] = createSignal('');
-  const [purgeConfirmation, setPurgeConfirmation] = createSignal<{ name: string; residual: boolean; typed: string } | null>(null);
+  const [purgeConfirmation, setPurgeConfirmation] = createSignal<{ name: string; label: string; residual: boolean; typed: string } | null>(null);
   const [showUsageDetail, setShowUsageDetail] = createSignal(false);
   const [deletingSessionIds, setDeletingSessionIds] = createSignal<Record<string, boolean>>({});
+  const [clearingWorkspace, setClearingWorkspace] = createSignal('');
+  const [archiveCounts, setArchiveCounts] = createSignal(new Map<string, number>());
   const [contextMenu, setContextMenu] = createSignal<{sessionId:string;title:string;x:number;y:number;researchId:string;researchTitle:string;researchUnavailableReason:string;isResearch:boolean} | null>(null);
   const [renamingSession, setRenamingSession] = createSignal<{sessionId:string;title:string} | null>(null);
   const [deleteConfirmation, setDeleteConfirmation] = createSignal<{sessionId:string;title:string} | null>(null);
@@ -98,18 +109,19 @@ export default function SessionList(props: SessionListProps) {
   const [dragSnapshot, setDragSnapshot] = createSignal<ReturnType<typeof sessionStore.sessions>>();
   const [sortAnnouncement, setSortAnnouncement] = createSignal('');
   const platform = useClientPlatform();
-  const { ProjectFolders, openProject } = platform;
+  const { ProjectFolders, CreateProject } = platform;
   const desktop = () => platform.surface === 'desktop';
   const workspacePreferenceKey=`${orderKey}:workspaces`;
   const [workspacePreferences,setWorkspacePreferences]=createSignal(parseWorkspaceList(readPreference(workspacePreferenceKey,'')));
   const grouped=()=>desktop()&&workspacePreferences().grouped;
   const [renamingWorkspace,setRenamingWorkspace]=createSignal<{id:string;name:string}|null>(null);
   const [editingProject, setEditingProject] = createSignal('');
+  const [creatingProject, setCreatingProject] = createSignal(false);
   const editProjectFolders = async (id: string) => {
     try {
-      const { workdirs: items } = await getWorkdirs();
+      const items = await props.refreshDirectory();
       if (items.some(item => item.name === id && item.project_name)) setEditingProject(id);
-      else await showFeedback('这个工作区没有关联本机项目。请从「新建任务 → 打开项目文件夹」选择主目录。', {title:'编辑工作区'});
+      else await showFeedback('这个工作区没有关联本机项目。可以在「新建任务 → 从本地文件夹创建工作区」选择目录。', {title:'编辑工作区'});
     } catch { await showFeedback('未能读取工作区，请重试。', {title:'编辑工作区'}); }
   };
   function saveWorkspaces(change:Partial<WorkspaceListPreferences>){
@@ -159,9 +171,21 @@ export default function SessionList(props: SessionListProps) {
     }
   };
 
+  let sidebarListRequest = 0;
+  let archiveCountsRevision = 0;
+  const getSidebarSessions = async () => {
+    const revision = ++sidebarListRequest;
+    const result = await getSessionList({ includeArchiveCounts: desktop() });
+    if (!disposed && revision > archiveCountsRevision) {
+      archiveCountsRevision = revision;
+      setArchiveCounts(new Map(Object.entries(result.archiveCounts)));
+    }
+    return result.sessions;
+  };
+
   const loadSessions = async () => {
     try {
-      const sessions = await getSessions();
+      const sessions = await getSidebarSessions();
       if (disposed) return;
       const frontendSessions = sessions.map(s => ({
         title: s.title,
@@ -178,6 +202,8 @@ export default function SessionList(props: SessionListProps) {
         workdir_name: s.workdir_name,
         task_runtime: s.task_runtime,
         async_completion_unread_count: Number(s.async_completion_unread_count || 0),
+        pending_question_ids: s.pending_question_ids,
+        pending_permission_id: s.pending_permission_id,
         mode: s.mode === 'research' ? 'research' as const : 'general' as const,
         research_id: String(s.research_id || ''),
         mode_source: String(s.mode_source || 'default'),
@@ -261,13 +287,15 @@ export default function SessionList(props: SessionListProps) {
 
   const refreshTaskRuntimeSummaries = async () => {
     try {
-      const summaries = await getSessions();
+      const summaries = await getSidebarSessions();
       if (disposed) return;
       if (summaries.length === 0) return;
       const runtimeBySession = new Map(
         summaries.map(item => [item.session_id, {
           taskRuntime: item.task_runtime,
           unreadCount: Number(item.async_completion_unread_count || 0),
+          questionIds: item.pending_question_ids,
+          permissionId: item.pending_permission_id,
           updatedAt: normalizeTimestampMs(item.updated_at),
         }]),
       );
@@ -277,6 +305,8 @@ export default function SessionList(props: SessionListProps) {
           ...session,
           task_runtime: update.taskRuntime,
           async_completion_unread_count: update.unreadCount,
+          pending_question_ids: update.questionIds,
+          pending_permission_id: update.permissionId,
           updated_at: Math.max(session.updated_at || 0, update.updatedAt || 0),
         } : session;
       }));
@@ -344,13 +374,12 @@ export default function SessionList(props: SessionListProps) {
   );
 
   const refreshWorkdirs = async () => {
-    const [payload, deleted] = await Promise.all([
-      getWorkdirs(),
+    const [items, deleted] = await Promise.all([
+      props.refreshDirectory(),
       getDeletedWorkdirs(),
     ]);
-    setWorkdirs(payload.workdirs || []);
     setDeletedWorkdirs(deleted);
-    return payload.workdirs || [];
+    return items;
   };
 
   const openWorkdirModal = async () => {
@@ -371,7 +400,7 @@ export default function SessionList(props: SessionListProps) {
     const name = newWorkdirName().trim();
     if (!name) return;
     setWorkdirError('');
-    const deletedMatch = deletedWorkdirs().find((item) => item.workspace_id === name);
+    const deletedMatch = deletedWorkdirs().find((item) => item.workspace_id === name || item.display_name === name);
     if (deletedMatch) {
       if (deletedMatch.status === 'purged') {
         const confirmed = await confirmAction(
@@ -399,9 +428,9 @@ export default function SessionList(props: SessionListProps) {
         if (!confirmed) return;
         setRestoringWorkdirName(name);
         try {
-          await restoreWorkdir(name);
+          await restoreWorkdir(deletedMatch.workspace_id);
           const current = await refreshWorkdirs();
-          setSelectedWorkdirName(name || current[0]?.name || '');
+          setSelectedWorkdirName(deletedMatch.workspace_id || current[0]?.name || '');
           setNewWorkdirName('');
         } catch (e) {
           setWorkdirError(e instanceof Error ? e.message : '恢复 Workspace 失败');
@@ -428,7 +457,7 @@ export default function SessionList(props: SessionListProps) {
 
   const handleDeleteWorkdir = async (name: string) => {
     const confirmed = await confirmAction(
-      `确定删除工作目录“${name}”吗？\n\n运行中的任务会停止，相关沙盒容器会被删除；宿主机上的文件和历史会话会保留。`,
+      `确定删除工作目录“${workdirs().find(d=>d.name===name)?.display_name || name}”吗？\n\n运行中的任务会停止，相关沙盒容器会被删除；宿主机上的文件和历史会话会保留。`,
     );
     if (!confirmed) return;
     setDeletingWorkdirName(name);
@@ -466,13 +495,13 @@ export default function SessionList(props: SessionListProps) {
       (item) => item.workspace_id === name && item.status === 'purged',
     );
     setWorkdirError('');
-    setPurgeConfirmation({ name, residual: isPurgedResidual, typed: '' });
+    setPurgeConfirmation({ name, label: deletedWorkdirs().find(d=>d.workspace_id===name)?.display_name || name, residual: isPurgedResidual, typed: '' });
   };
 
   const handleConfirmPurgeWorkdir = async () => {
     const confirmation = purgeConfirmation();
     if (!confirmation) return;
-    if (confirmation.typed !== confirmation.name) {
+    if (confirmation.typed !== confirmation.label) {
       setWorkdirError('输入的 Workspace 名称不匹配，未执行永久删除。');
       return;
     }
@@ -658,6 +687,50 @@ export default function SessionList(props: SessionListProps) {
     }
   };
 
+  const handleClearWorkspaceSessions = async (workspaceId: string, title: string) => {
+    if (clearingWorkspace()) return;
+    setClearingWorkspace(workspaceId);
+    try {
+      const preview = await previewWorkspaceSessionDeletion(workspaceId);
+      if (disposed) return;
+      if (!preview.total && !preview.nested) {
+        await showFeedback(`「${title}」没有可清空的会话。`, { title: '清空工作区会话', tone: 'info' });
+        return;
+      }
+      const nested = preview.nested ? `另有 ${preview.nested} 个关联子会话会一并删除。` : '';
+      const confirmed = await confirmAction(
+        `将永久删除「${title}」的 ${preview.total} 个会话，其中 ${preview.archived} 个已归档。${nested}进行中的会话会停止。\n\n工作区和本地文件将保留，已删除的会话无法恢复。`,
+        { title: '清空工作区会话', tone: 'danger', confirmLabel: '确认清空' },
+      );
+      if (!confirmed || disposed) return;
+
+      sessionStore.setStatus('正在清空工作区会话…');
+      const result = await clearWorkspaceSessions(workspaceId, preview.confirmation_token);
+      if (disposed) return;
+      if (!result.failed_count) {
+        archiveCountsRevision = sidebarListRequest;
+        const remaining = new Map(archiveCounts());
+        remaining.delete(workspaceId);
+        setArchiveCounts(remaining);
+      }
+      sessionStore.deleteSessions(result.deleted_ids);
+      await loadSessions();
+      if (disposed) return;
+      sessionStore.setStatus('');
+      if (result.failed_count) {
+        await showFeedback(`有 ${result.failed_count} 条会话记录删除未完成。可以重新打开菜单，查看剩余会话后重试。`, { title: '会话清空未完成' });
+      }
+    } catch (error) {
+      if (disposed) return;
+      await loadSessions();
+      if (disposed) return;
+      sessionStore.setStatus('');
+      await showFeedback(error instanceof Error ? error.message : '清空工作区会话失败');
+    } finally {
+      setClearingWorkspace('');
+    }
+  };
+
   const handleArchiveSession = async (e: Event, sessionId: string) => {
     e.stopPropagation();
     try {
@@ -666,6 +739,7 @@ export default function SessionList(props: SessionListProps) {
         sessionId,
         archived.archived_at ? archived.archived_at * 1000 : Date.now(),
       );
+      if (desktop()) void refreshTaskRuntimeSummaries();
     } catch (err) {
       console.error('Failed to archive session on backend:', err);
     }
@@ -793,18 +867,32 @@ export default function SessionList(props: SessionListProps) {
       (rank.get(a.session_id) ?? -1)-(rank.get(b.session_id) ?? -1) ||
       normalizeTimestampMs(b.created_at,0)-normalizeTimestampMs(a.created_at,0) || a.session_id.localeCompare(b.session_id));
   });
+  const pendingQuestions = createMemo(() => pendingQuestionSessions(sessionStore.sessions(), sessionStore.questionHistory()));
+  const reviewsBySession = createMemo(() => new Map(props.reviewNotices.map(n => [n.sessionId, n])));
+  const pendingPermissions = createMemo(() => new Set(sessionStore.sessions().filter(s => s.pending_permission_id).map(s => s.session_id)));
+  const attention = (id: string) => sessionAttention(id, sessionStore.getSessionRuntimeState(id),
+    pendingQuestions().has(id), reviewsBySession().get(id), pendingPermissions().has(id));
+  const openSessionRow = (id: string) => {
+    const action = sessionFilter() === 'attention' ? attention(id) : null;
+    if (action?.kind === 'review') return props.onOpenReview(action.notice);
+    void handleSelectSession(id).then(async () => {
+      if (!action || sessionStore.currentSessionId() !== id) return;
+      await getChatRuntimeStatus(id);
+      if (sessionStore.currentSessionId() === id) props.onOpenInteraction(id, action.kind);
+    });
+  };
+
   const visibleSessions = createMemo(() => {
     if (dragSnapshot()) return dragSnapshot()!;
     const query = sessionSearch().trim().toLocaleLowerCase();
     const filter = sessionFilter();
     return orderedSessions().filter(session => {
       if (session.is_archived) return false;
-      if (query && ![session.title, session.workdir_name, session.workdir, workspacePreferences().names[sessionWorkspaceKey(session)]].some(value => String(value || '').toLocaleLowerCase().includes(query))) return false;
+      if (query && ![session.title, props.workspaceLabel?.(session.workspace_id || session.workdir_name || ''), session.workdir_name, session.workdir, workspacePreferences().names[sessionWorkspaceKey(session)]].some(value => String(value || '').toLocaleLowerCase().includes(query))) return false;
       const runtime = sessionStore.getSessionRuntimeState(session.session_id);
-      const needsAttention = Boolean(runtime.permissionRequest || runtime.questionRequest || String(runtime.status || '').includes('待'));
       const active = Boolean(runtime.isRunning || runtime.runningTool);
       const completed = ['completed', 'complete', 'succeeded', 'success'].includes(String(session.status || '').toLowerCase()) || taskRuntimeSessionOutcomeBadge(session.task_runtime)?.label === '已完成';
-      return filter === 'all' || (filter === 'active' && active) || (filter === 'attention' && needsAttention) || (filter === 'completed' && completed);
+      return filter === 'all' || (filter === 'active' && active) || (filter === 'attention' && attention(session.session_id)) || (filter === 'completed' && completed);
     });
   });
   const sortGroup = (id:string) => {
@@ -822,15 +910,24 @@ export default function SessionList(props: SessionListProps) {
     const groups=new Map<string,{id:string;title:string;sessions:ReturnType<typeof sessionStore.sessions>}>();
     for(const session of visibleSessions()){
       const id=sessionWorkspaceKey(session);
-      if(!groups.has(id))groups.set(id,{id,title:workspacePreferences().names[id]||session.workdir_name||session.workspace_id||session.workdir?.split('/').filter(Boolean).slice(-1)[0]||'未分配工作区',sessions:[]});
+      if(!groups.has(id))groups.set(id,{id,title:workspacePreferences().names[id]||props.workspaceLabel?.(session.workspace_id || session.workdir_name || '')||session.workdir_name||session.workspace_id||session.workdir?.split('/').filter(Boolean).slice(-1)[0]||'未分配工作区',sessions:[]});
       groups.get(id)!.sessions.push(session);
+    }
+    if (!sessionSearch().trim() && sessionFilter() === 'all') {
+      for (const workspace of workdirs()) {
+        const id = `id:${workspace.name}`;
+        if (groups.has(id) || !archiveCounts().get(workspace.name)) continue;
+        const title = workspacePreferences().names[id] || props.workspaceLabel?.(workspace.name)
+          || workspace.project_name || workspace.display_name || workspace.name;
+        groups.set(id, { id, title, sessions: [] });
+      }
     }
     const preferences=workspacePreferences(),rank=new Map(preferences.order.map((id,i)=>[id,i]));
     return [...groups.values()].sort((a,b)=>Number(preferences.pinned.includes(b.id))-Number(preferences.pinned.includes(a.id))||(rank.get(a.id)??-1)-(rank.get(b.id)??-1));
   });
   const workspaceMoveGroup=(id:string)=>workspaceGroups().filter(group=>workspacePreferences().pinned.includes(group.id)===workspacePreferences().pinned.includes(id)).map(group=>group.id);
   function moveWorkspace(id:string,target:string){
-    const all=[...new Set([...workspacePreferences().order,...orderedSessions().map(sessionWorkspaceKey)])];
+    const all=[...new Set([...workspacePreferences().order,...orderedSessions().map(sessionWorkspaceKey),...workspaceGroups().map(group=>group.id)])];
     saveWorkspaces({order:reorderSessions(all,workspaceMoveGroup(id),id,target)});
   }
   const stepWorkspace=(id:string,delta:number)=>{const group=workspaceMoveGroup(id),target=group[group.indexOf(id)+delta];if(target)moveWorkspace(id,target);};
@@ -935,7 +1032,7 @@ export default function SessionList(props: SessionListProps) {
       <div class="sr-only" role="status" aria-live="polite">{sortAnnouncement()}</div>
       <div ref={sessionScroll} class="session-list-scroll min-h-0 flex-1 overflow-y-auto px-2 py-2" data-context-open={Boolean(contextMenu())}>
         <Show
-          when={visibleSessions().length > 0}
+          when={grouped() ? workspaceGroups().length > 0 : visibleSessions().length > 0}
           fallback={
             <div class="rounded-2xl border border-dashed border-[#3e484f] bg-[#171c20]/80 px-4 py-6 text-center text-[#8b949e]">
               <div class="text-sm">{sessionSearch().trim()||sessionFilter()!=='all'?'没有匹配的任务':'还没有任务'}</div>
@@ -951,6 +1048,10 @@ export default function SessionList(props: SessionListProps) {
           <div class="space-y-1">
             <For each={renderedGroups()}>{id=>{
               const group={id,get title(){return workspaceGroups().find(item=>item.id===id)?.title||'';},get sessions(){return grouped()?workspaceGroups().find(item=>item.id===id)?.sessions||[]:visibleSessions();}};
+              const workspaceId = id.startsWith('id:') ? id.slice(3) : '';
+              const archivedOnly = () => group.sessions.length ? 0 : archiveCounts().get(workspaceId) || 0;
+              const countLabel = () => archivedOnly() ? `${archivedOnly()} 个已归档会话`
+                : `${group.sessions.length} 个${sessionSearch().trim() ? '匹配' : ''}会话`;
               return <section classList={{'session-workspace-group':grouped()}} style={grouped()?{'--workspace-hue':String(workspaceAccentHue(group.id))}:undefined} data-current={grouped()&&group.sessions.some(session=>session.session_id===sessionStore.currentSessionId())?'true':undefined} data-workspace-sort-id={grouped()?group.id:undefined} data-sort-group={grouped()?String(workspacePreferences().pinned.includes(group.id)):undefined}>
               <Show when={grouped()}>
                 <div class="session-workspace-heading" role="button" tabIndex={0} aria-label={`工作区：${group.title}`} aria-expanded={!workspacePreferences().collapsed.includes(group.id)||!!sessionSearch().trim()} title="点击折叠；长按拖动工作区；Alt + ↑/↓ 排序"
@@ -958,17 +1059,26 @@ export default function SessionList(props: SessionListProps) {
                   <svg class="session-workspace-chevron" aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 5 7 7-7 7"/></svg>
                   <span class="session-workspace-icon" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M3 11h18"/></svg></span>
                   <Show when={workspacePreferences().pinned.includes(group.id)}><span class="session-pin-mark" aria-label="已置顶">◆</span></Show>
-                  <span class="session-workspace-name" title={group.title}>{group.title}</span><span class="session-workspace-count" aria-label={`${group.sessions.length} 个会话`} title={sessionSearch().trim()?`${group.sessions.length} 个匹配会话`:`${group.sessions.length} 个会话`}><svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M20 14a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2Z"/></svg><span>{group.sessions.length}</span></span>
+                  <span class="session-workspace-name" title={group.title}>{group.title}</span>
+                  <span class="session-workspace-count" aria-label={countLabel()} title={countLabel()}>
+                    <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M20 14a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2Z"/></svg>
+                    <span>{archivedOnly() ? `归档 ${archivedOnly()}` : group.sessions.length}</span>
+                  </span>
                   <details class="session-workspace-menu" onClick={event=>event.stopPropagation()} onKeyDown={event=>{event.stopPropagation();if(event.key==='Escape'){event.currentTarget.open=false;event.currentTarget.querySelector('summary')?.focus();}}}>
                     <summary aria-label={`工作区操作：${group.title}`}>⋯</summary>
                     <div onClick={event=>{if((event.target as Element).closest('button'))event.currentTarget.closest('details')!.open=false;}}>
                       <button type="button" onClick={()=>toggleWorkspace('pinned',group.id)}>{workspacePreferences().pinned.includes(group.id)?'取消置顶':'置顶工作区'}</button>
                       <button type="button" onClick={()=>setRenamingWorkspace({id:group.id,name:group.title})}>重命名</button>
-                      <Show when={ProjectFolders && group.sessions[0]?.workspace_id}>{id =>
-                        <button type="button" onClick={() => void editProjectFolders(id())}>编辑工作区</button>
-                      }</Show>
+                      <Show when={ProjectFolders && workspaceId}>
+                        <button type="button" onClick={() => void editProjectFolders(workspaceId)}>编辑工作区</button>
+                      </Show>
                       <button type="button" disabled={workspaceMoveGroup(group.id).indexOf(group.id)<=0} onClick={()=>stepWorkspace(group.id,-1)}>上移</button>
                       <button type="button" disabled={workspaceMoveGroup(group.id).indexOf(group.id)>=workspaceMoveGroup(group.id).length-1} onClick={()=>stepWorkspace(group.id,1)}>下移</button>
+                      <Show when={workspaceId}>
+                        <button type="button" class="danger" disabled={!!clearingWorkspace()} onClick={() => void handleClearWorkspaceSessions(workspaceId, group.title)}>
+                          {clearingWorkspace() === workspaceId ? '正在清空…' : '清空工作区会话'}
+                        </button>
+                      </Show>
                     </div>
                   </details>
                 </div>
@@ -979,6 +1089,7 @@ export default function SessionList(props: SessionListProps) {
                 const runtime = () => sessionStore.getSessionRuntimeState(session.session_id);
                 const outcomeBadge = () => taskRuntimeSessionOutcomeBadge(session.task_runtime);
                 const runtimeLabel = () => {
+                  if (sessionFilter() === 'attention') return attention(session.session_id)?.label || '';
                   const runtimeStatus = String(runtime().status || '');
                   if (runtime().permissionRequest) return '等待权限';
                   if (runtime().questionRequest) return '等待回答';
@@ -1011,7 +1122,8 @@ export default function SessionList(props: SessionListProps) {
                 };
                 const sessionTitle = () => session.title || session.messages[0]?.content || '新会话';
                 const isResearchSession = () => session.mode === 'research' || session.metadata?.mode === 'research';
-                const sessionDescription = () => [sessionTitle(), isResearchSession() ? '已关联课题' : '', session.workdir_name, formatTime(getSessionDisplayTimestamp(session)), runtimeLabel()].filter(Boolean).join(' · ');
+                const label = () => props.workspaceLabel?.(session.workspace_id || session.workdir_name || '') || session.workdir_name;
+                const sessionDescription = () => [sessionTitle(), isResearchSession() ? '已关联课题' : '', label(), formatTime(getSessionDisplayTimestamp(session)), runtimeLabel()].filter(Boolean).join(' · ');
 
                 return <div
                   role="button"
@@ -1024,7 +1136,7 @@ export default function SessionList(props: SessionListProps) {
                   aria-current={sessionStore.currentSessionId() === session.session_id ? 'true' : undefined}
                   data-research-session={isResearchSession() ? 'true' : undefined}
                   data-context-focused={contextMenu()?.sessionId === session.session_id}
-                  onClick={() => { void handleSelectSession(session.session_id); }}
+                  onClick={() => openSessionRow(session.session_id)}
                   onContextMenu={(event) => void openSessionMenu(event, session.session_id, sessionTitle())}
                   onKeyDown={(event) => {
                     if (event.target === event.currentTarget && event.altKey && ['ArrowUp','ArrowDown'].includes(event.key)) {
@@ -1032,7 +1144,7 @@ export default function SessionList(props: SessionListProps) {
                     }
                     if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
                       event.preventDefault();
-                      void handleSelectSession(session.session_id);
+                      openSessionRow(session.session_id);
                     }
                   }}
                   class={`session-row group w-full rounded-md border p-2 text-left transition-colors ${sessionStore.currentSessionId() === session.session_id ? 'border-[#38bdf8]/38 bg-[#132028]' : 'border-transparent hover:border-[#3e484f] hover:bg-[#171f24]'}`}
@@ -1045,7 +1157,7 @@ export default function SessionList(props: SessionListProps) {
                         {sessionTitle()}
                       </div>
                       <div class="session-row-meta mt-1 flex items-center gap-1 text-[10px] text-[#7f8b93]">
-                        <Show when={session.workdir_name}><span class="session-row-workspace truncate">{session.workdir_name}</span></Show>
+                        <Show when={label()}><span class="session-row-workspace truncate">{label()}</span></Show>
                         <span class="session-row-time">{formatTime(getSessionDisplayTimestamp(session))}</span>
                             <span class={`session-row-status truncate rounded-full border px-1 ${runtimeBadgeClass()}`}>
                               {runtimeLabel()}
@@ -1179,6 +1291,18 @@ export default function SessionList(props: SessionListProps) {
       />
       </Show>
 
+      <Show when={creatingProject() && CreateProject}>
+        {CreateProject && <CreateProject onClose={() => setCreatingProject(false)} onCreated={async project => {
+          setCreatingProject(false);
+          setWorkdirError(project.warning || '');
+          try {
+            await refreshWorkdirs();
+            if (!disposed) setSelectedWorkdirName(project.name);
+          } catch {
+            if (!disposed) setWorkdirError('工作区已创建，暂时无法刷新列表。重新打开「新建任务」即可选择。');
+          }
+        }}/>}
+      </Show>
       <Show when={showWorkdirModal()}>
         <div class="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
           <div role="dialog" aria-labelledby="new-task-heading" class="task-create-panel flex max-h-[90dvh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border shadow-2xl">
@@ -1199,15 +1323,14 @@ export default function SessionList(props: SessionListProps) {
               <div class="flex flex-wrap items-center gap-3 text-sm">
                 <strong class="mr-auto">工作区 <span class="ml-1 text-xs font-normal">{workdirs().length}</span></strong>
                 <button class="btn btn-sm" type="button" aria-pressed={manageWorkdirs()} onClick={() => setManageWorkdirs(!manageWorkdirs())}>{manageWorkdirs() ? '完成管理' : '管理'}</button>
-                <Show when={openProject}>
-                  <button class="btn btn-sm" type="button" onClick={async () => {
-                    try {
-                      const project = await openProject?.();
-                      if (project) { await refreshWorkdirs(); setSelectedWorkdirName(project.name); setWorkdirError(''); }
-                    } catch (error) { setWorkdirError(String(error)); }
-                  }}>打开项目文件夹</button>
-                </Show>
               </div>
+              <Show when={CreateProject}>
+                <button class="task-create-local-workspace" type="button" disabled={creatingSession() || workspaceMutationActive()}
+                  onClick={() => setCreatingProject(true)}>
+                  <FolderIcon/>
+                  <span><strong>从本地文件夹创建工作区</strong><small>可关联多个本机文件夹</small></span>
+                </button>
+              </Show>
               <Show keyed when={manageWorkdirs() && ProjectFolders && workdirs().find(d => d.name === selectedWorkdirName())?.project_name && selectedWorkdirName()}>
                 {id => ProjectFolders && <ProjectFolders workspace={id} changed={refreshWorkdirs}/>}
               </Show>
@@ -1224,14 +1347,14 @@ export default function SessionList(props: SessionListProps) {
                           onChange={() => setSelectedWorkdirName(dir.name)}
                           disabled={workspaceMutationActive()}
                         />
-                        <span class="truncate text-sm text-[#e6edf3]" title={dir.project_name || dir.name}>{dir.project_name || dir.name}</span>
+                        <span class="truncate text-sm text-[#e6edf3]" title={dir.project_name || dir.display_name || dir.name}>{dir.project_name || dir.display_name || dir.name}</span>
                       </label>
                       <Show when={manageWorkdirs()}>
                       <button
                         type="button"
                         class="mr-3 inline-flex h-8 shrink-0 items-center justify-center rounded border border-[#6b2d2d] px-2.5 text-xs text-[#ff9c96] transition-colors hover:bg-[#3a1d1d] disabled:cursor-not-allowed disabled:opacity-50"
-                        title={`删除工作目录 ${dir.name}`}
-                        aria-label={`删除工作目录 ${dir.name}`}
+                        title={`删除工作目录 ${dir.display_name || dir.name}`}
+                        aria-label={`删除工作目录 ${dir.display_name || dir.name}`}
                         onClick={() => void handleDeleteWorkdir(dir.name)}
                         disabled={workspaceMutationActive() || creatingSession()}
                       >
@@ -1256,8 +1379,8 @@ export default function SessionList(props: SessionListProps) {
                       {(dir) => (
                         <div class="flex min-h-12 items-center gap-2 border-b border-[#30282a] px-3 py-2 last:border-b-0">
                           <div class="min-w-0 flex-1">
-                            <div class="truncate text-sm text-[#e6edf3]" title={dir.workspace_id}>
-                              {dir.workspace_id}
+                            <div class="truncate text-sm text-[#e6edf3]" title={dir.display_name || dir.workspace_id}>
+                              {dir.display_name || dir.workspace_id}
                             </div>
                             <div class="truncate text-[11px] text-[#9a8588]">
                               {dir.status === 'deleting'
@@ -1277,7 +1400,7 @@ export default function SessionList(props: SessionListProps) {
                             <button
                               type="button"
                               class="inline-flex h-8 shrink-0 items-center justify-center rounded border border-[#303539] px-2.5 text-xs text-[#9faeb7] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff] disabled:opacity-50"
-                              title={`恢复 Workspace ${dir.workspace_id}`}
+                              title={`恢复 Workspace ${dir.display_name || dir.workspace_id}`}
                               onClick={() => void handleRestoreWorkdir(dir.workspace_id)}
                               disabled={workspaceMutationActive() || !dir.files_present}
                             >
@@ -1291,8 +1414,8 @@ export default function SessionList(props: SessionListProps) {
                                 type="button"
                                 class="inline-flex h-8 shrink-0 items-center justify-center rounded border border-[#7c3030] px-2.5 text-xs text-[#ff9c96] transition-colors hover:bg-[#3a1d1d] disabled:opacity-50"
                                 title={dir.status === 'purged'
-                                  ? `清理 Workspace ${dir.workspace_id} 的残留文件`
-                                  : `永久删除 Workspace ${dir.workspace_id}`}
+                                  ? `清理 Workspace ${dir.display_name || dir.workspace_id} 的残留文件`
+                                  : `永久删除 Workspace ${dir.display_name || dir.workspace_id}`}
                                 onClick={() => void handlePurgeWorkdir(dir.workspace_id)}
                                 disabled={workspaceMutationActive() || (dir.status === 'purging' && dir.purge_running)}
                               >
@@ -1309,7 +1432,7 @@ export default function SessionList(props: SessionListProps) {
                             <button
                               type="button"
                               class="inline-flex h-8 shrink-0 items-center justify-center rounded border border-[#7c3030] px-2.5 text-xs text-[#ff9c96] transition-colors hover:bg-[#3a1d1d] disabled:opacity-50"
-                              title={`重试删除 Workspace ${dir.workspace_id}`}
+                              title={`重试删除 Workspace ${dir.display_name || dir.workspace_id}`}
                               onClick={() => void handleDeleteWorkdir(dir.workspace_id)}
                               disabled={workspaceMutationActive()}
                             >
@@ -1378,8 +1501,8 @@ export default function SessionList(props: SessionListProps) {
                 </div>
                 <div class="mt-2 text-xs leading-5 text-[#b9a6a8]">
                   {confirmation.residual
-                    ? `“${confirmation.name}”已永久删除。此操作将清理残留文件，且无法恢复。`
-                    : `此操作将清除“${confirmation.name}”的文件、Memory、会话历史和关联任务，且无法恢复。`}
+                    ? `“${confirmation.label}”已永久删除。此操作将清理残留文件，且无法恢复。`
+                    : `此操作将清除“${confirmation.label}”的文件、Memory、会话历史和关联任务，且无法恢复。`}
                 </div>
               </div>
               <form
@@ -1390,7 +1513,7 @@ export default function SessionList(props: SessionListProps) {
                 }}
               >
                 <label class="block text-xs text-[#9faeb7]" for="purge-workspace-confirmation">
-                  输入 Workspace 名称 <span class="font-semibold text-[#e6edf3]">{confirmation.name}</span> 以确认
+                  输入 Workspace 名称 <span class="font-semibold text-[#e6edf3]">{confirmation.label}</span> 以确认
                 </label>
                 <input
                   id="purge-workspace-confirmation"
@@ -1417,7 +1540,7 @@ export default function SessionList(props: SessionListProps) {
                   <button
                     type="submit"
                     class="rounded-xl border border-[#7c3030] bg-[#6b2929] px-4 py-2 text-sm font-semibold text-[#ffd6d2] transition-colors hover:bg-[#813333] disabled:cursor-not-allowed disabled:opacity-50"
-                    disabled={confirmation.typed !== confirmation.name}
+                    disabled={confirmation.typed !== confirmation.label}
                   >
                     {confirmation.residual ? '确认清理' : '确认永久删除'}
                   </button>

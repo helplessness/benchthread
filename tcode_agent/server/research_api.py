@@ -1581,6 +1581,124 @@ async def get_research_project(research_id: str, request: Request):
     return {"project": project.to_dict()}
 
 
+class TopicWikiBuildRequest(BaseModel):
+    page_ids: list[str] = Field(min_length=2, max_length=8)
+    request_id: uuid.UUID
+
+
+_topic_wiki_tasks: set[asyncio.Task] = set()
+
+
+def _try_topic_lock(store, research_id):
+    from ..file_lock import lock_file
+    handle = (store.state_root / (hashlib.sha256(research_id.encode()).hexdigest() + ".lock")).open("a+b")
+    try:
+        lock_file(handle, blocking=False)
+        return handle
+    except BlockingIOError:
+        handle.close()
+        return None
+    except BaseException:
+        handle.close()
+        raise
+
+
+def _topic_job_state(store, research_id, lock):
+    job = store.latest_topic_job(research_id)
+    if lock and job and job["status"] in ("queued", "running"):
+        return store.update_job(job["job_id"], status="failed", progress=1, message="整理已中断，可手动重试")
+    return job
+
+
+@router.get("/projects/{research_id}/wiki/job")
+async def latest_topic_wiki_job(research_id: str, request: Request):
+    from .wiki_service import _paper_wiki_http_error
+    try:
+        _, store, _ = _topic_wiki_scope(research_id, request)
+        lock = _try_topic_lock(store, research_id)
+        try:
+            return {"job": _topic_job_state(store, research_id, lock)}
+        finally:
+            if lock:
+                lock.close()
+    except Exception as exc:
+        raise _paper_wiki_http_error(exc) from exc
+
+
+def _topic_wiki_scope(research_id, request):
+    from .wiki_service import _paper_wiki_store_for_request
+    context = _workspace_context(request)
+    store, owner = _paper_wiki_store_for_request(request, context.workspace_id)
+    project = ResearchTopicStore.get_project(research_id, **_experiment_owner(owner))
+    if project is None:
+        raise HTTPException(404, "未找到此课题")
+    return project, store, owner
+
+
+@router.get("/projects/{research_id}/wiki")
+async def published_topic_wiki(research_id: str, request: Request):
+    from .wiki_service import _paper_wiki_http_error
+    try:
+        _, store, _ = _topic_wiki_scope(research_id, request)
+        return {"page_id": store.published_topic_page_id(research_id)}
+    except Exception as exc:
+        raise _paper_wiki_http_error(exc) from exc
+
+
+@router.post("/projects/{research_id}/wiki")
+async def build_topic_wiki(research_id: str, body: TopicWikiBuildRequest, request: Request):
+    import sqlite3
+    from .wiki_service import paper_wiki_module, _paper_wiki_http_error
+    lease = None
+    try:
+        project, store, owner = _topic_wiki_scope(research_id, request)
+        if project.status == "archived":
+            raise HTTPException(409, "已归档课题只供查看，不能新建整理任务")
+        wiki = paper_wiki_module()
+        payload = {"research_id": research_id, "page_ids": sorted(set(body.page_ids))}
+        key = hashlib.sha256(f"{research_id}:{body.request_id}".encode()).hexdigest()
+        job_id = f"wiki-job-{key}"
+        lease = _try_topic_lock(store, research_id)
+        latest = _topic_job_state(store, research_id, lease)
+        if lease is None:
+            if latest and latest["payload"] == payload and latest["status"] in ("queued", "running"):
+                return latest
+            raise HTTPException(409, "课题任务状态正在更新，请刷新后重试")
+        try:
+            job = store.create_job(job_id=job_id, job_type="topic_synthesis", payload=payload,
+                                   message="等待整理所选论文")
+        except sqlite3.IntegrityError:
+            job = store.get_job(job_id)
+            if job["payload"] != payload:
+                raise HTTPException(409, "本次整理的论文选择已变化")
+            return job
+
+        async def run():
+            try:
+                store.update_job(job_id, status="running", progress=.1, message="正在核对论文证据")
+                sources = await asyncio.to_thread(wiki.collect_topic_sources, store, payload["page_ids"])
+                await wiki.synthesize_topic(store, research_id=research_id, title=project.title,
+                                            sources=sources, actor=owner.user_id, job_id=job_id)
+            except (Exception, asyncio.CancelledError) as exc:
+                store.update_job(job_id, status="failed", progress=1, only_if_running=True,
+                                 message=str(exc) if isinstance(exc, wiki.WikiValidationError)
+                                 else "整理未完成，请检查来源或模型连接后重试")
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+        task = asyncio.create_task(run())
+        held_lock = lease
+        lease = None
+        task.add_done_callback(lambda _: held_lock.close())
+        _topic_wiki_tasks.add(task)
+        task.add_done_callback(_topic_wiki_tasks.discard)
+        return job
+    except Exception as exc:
+        raise _paper_wiki_http_error(exc) from exc
+    finally:
+        if lease:
+            lease.close()
+
+
 _PROVENANCE_TECH_REF_PATTERN = re.compile(
     r"(?i)(?:^|\s)(?:session|trace|event|turn|call|episode|checkpoint|run)"
     r"\s*[:#-]\s*[a-z0-9._:-]+"

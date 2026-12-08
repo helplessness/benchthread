@@ -4,10 +4,27 @@ import {
   getInlineFileUrl,
   isImageFileRef,
   normalizeInlineFilePath,
+  publishedFileAliases,
   toInlineImageMarkdown,
+  toInlineHref,
 } from './inlineFiles';
 
 describe('inline workspace images', () => {
+  it('resolves only unique, successful publishes in the supplied turn', () => {
+    const first = 'native-' + '1'.repeat(32);
+    const second = 'native-' + '2'.repeat(32);
+    const receipt = (job: string, paths: string[]) => ({
+      tool_name: 'exec', call_id: job, arguments: {}, state: 'completed' as const,
+      metadata: { sandbox: true, sandbox_job_id: job, published_outputs: paths.map(path => ({ path })) },
+    });
+    const aliases = publishedFileAliases([
+      receipt(first, [`artifacts/local/${first}/out/result.xlsx`, `artifacts/local/${first}/out/docs.pdf`,
+        `artifacts/local/${first}/../skip.txt`, `artifacts/local/${second}/wrong.txt`]),
+      receipt(second, [`/workspace/artifacts/local/${second}/out/docs.pdf`]),
+      {...receipt(second, [`artifacts/local/${second}/out/failed.txt`]), state: 'error'},
+    ]);
+    expect([...aliases]).toEqual([['out/result.xlsx', `/workspace/artifacts/local/${first}/out/result.xlsx`]]);
+  });
   it('keeps the managed source in desktop link targets and inline URLs only', () => {
     for (const desktop of [false, true]) {
       for (const rel of ['project-inputs/hash/report.txt', 'artifacts/jobs/job/report.txt', 'artifacts/local/job/report.txt']) {
@@ -19,6 +36,16 @@ describe('inline workspace images', () => {
       expect(normalizeInlineFilePath('/workspace/docs/report.txt', desktop)).toBe('docs/report.txt');
     }
   });
+  it('recognizes workspace artifacts regardless of extension', () => {
+    for (const file of ['sample.fasta', 'README']) {
+      expect(toInlineHref('artifacts/local/job/' + file)).toMatch(/^\/api\/files\/inline/);
+    }
+  });
+  it('routes workspace ZIP references to downloads and preserves external links', () => {
+    expect(toInlineHref('archive.zip', 'ws')).toBe('/api/files/download?path=archive.zip&workspace_id=ws');
+    expect(toInlineHref('https://example.com/archive.zip')).toBe('https://example.com/archive.zip');
+  });
+
   it('maps the sandbox workspace root to a browser-visible workspace path', () => {
     expect(normalizeInlineFilePath('/workspace/docs/figure.png')).toBe('docs/figure.png');
     expect(getInlineFileUrl('/workspace/docs/figure.png', 'research')).toBe(
@@ -29,6 +56,13 @@ describe('inline workspace images', () => {
   it('recognizes local images but not remote images', () => {
     expect(isImageFileRef('artifacts/plot.webp')).toBe(true);
     expect(isImageFileRef('https://example.com/plot.webp')).toBe(false);
+  });
+
+  it('routes a relative Excel artifact through the workspace file API', () => {
+    expect(toInlineHref('artifacts/local/job/primers.xlsx', 'ws1', true)).toBe(
+      '/api/files/inline?path=artifacts%2Flocal%2Fjob%2Fprimers.xlsx&workspace_id=ws1',
+    );
+    expect(toInlineHref('https://example.com/primers.xlsx')).toBe('https://example.com/primers.xlsx');
   });
 
   it('embeds a standalone image path without changing code fences', () => {

@@ -210,6 +210,9 @@ export interface UsageStats {
 }
 
 export type PermissionRequest = Omit<PermissionRequestEvent, 'type'>;
+export type PermissionReview = {
+  status: 'reviewing' | 'approved' | 'denied' | 'timed_out' | 'unavailable' | 'cancelled';
+};
 
 export interface RunningTool {
   tool_name: string;
@@ -248,6 +251,8 @@ export interface Session {
   is_archived?: boolean;
   archived_at?: number;
   async_completion_unread_count?: number;
+  pending_question_ids?: string[];
+  pending_permission_id?: string;
   mode?: 'general' | 'research';
   research_id?: string;
   mode_source?: string;
@@ -304,6 +309,10 @@ type SessionRuntimeState = {
   status: string;
   runningTool: RunningTool | null;
   permissionRequest: PermissionRequest | null;
+  permissionRevision?: number;
+  desktopPermissionReady?: boolean;
+  permissionReview?: PermissionReview | null;
+  activeDesktopPermissionMode?: 'ask' | 'review' | 'full' | null;
   questionRequest: QuestionRequest | null;
 };
 
@@ -744,11 +753,20 @@ function createSessionStore() {
   };
 
   const setSessionPermissionRequest = (sessionId: string, value: PermissionRequest | null) => {
-    patchSessionRuntime(sessionId, { permissionRequest: value || null });
+    patchSessionRuntime(sessionId, { permissionRequest: value || null,
+      permissionRevision: (getSessionRuntime(sessionId).permissionRevision || 0) + 1 });
     if (currentSessionId() === sessionId) {
       setPermissionRequestSignal(value || null);
     }
   };
+
+  const setSessionDesktopApprovalStatus = (
+    sessionId: string, permissionReview: PermissionReview | null,
+    activeDesktopPermissionMode: SessionRuntimeState['activeDesktopPermissionMode'],
+  ) => patchSessionRuntime(sessionId, {permissionReview, activeDesktopPermissionMode});
+
+  const setDesktopPermissionReady = (sessionId: string, desktopPermissionReady: boolean) =>
+    patchSessionRuntime(sessionId, {desktopPermissionReady});
 
   const setSessionQuestionRequest = (sessionId: string, value: QuestionRequest | null) => {
     patchSessionRuntime(sessionId, { questionRequest: value || null });
@@ -1318,24 +1336,27 @@ function createSessionStore() {
     }
   };
 
-  const deleteSession = (sessionId: string) => {
+  const deleteSessions = (sessionIds: string[]) => {
+    if (!sessionIds.length) return;
+    const deleted = new Set(sessionIds);
     let nextSessionsSnapshot: Session[] = [];
     setSessions(prev => {
-      nextSessionsSnapshot = prev.filter(s => s.session_id !== sessionId);
+      nextSessionsSnapshot = prev.filter(s => !deleted.has(s.session_id));
       saveSessionsToStorage(nextSessionsSnapshot);
       return nextSessionsSnapshot;
     });
     setSessionRuntimeById(prev => {
-      if (!(sessionId in prev)) return prev;
+      if (!sessionIds.some(id => id in prev)) return prev;
       const next = { ...prev };
-      delete next[sessionId];
+      for (const id of sessionIds) delete next[id];
       return next;
     });
 
-    if (currentSessionId() === sessionId) {
+    const currentId = currentSessionId();
+    if (currentId && deleted.has(currentId)) {
       const fallbackSessionId = nextActiveSessionId(
         nextSessionsSnapshot,
-        sessionId,
+        currentId,
       );
       if (fallbackSessionId) {
         switchSession(fallbackSessionId);
@@ -1344,6 +1365,7 @@ function createSessionStore() {
       }
     }
   };
+  const deleteSession = (sessionId: string) => deleteSessions([sessionId]);
 
   const updateUsageStats = (usage: Usage) => {
     setUsageStats(prev => ({
@@ -1572,10 +1594,12 @@ function createSessionStore() {
     permissionRequest,
     setPermissionRequest,
     setSessionPermissionRequest,
+    setSessionDesktopApprovalStatus,
     questionRequest,
     setQuestionRequest,
     setSessionQuestionRequest,
     getSessionRuntimeState,
+    setDesktopPermissionReady,
     questionHistory,
     addQuestionHistory,
     resolveQuestionHistory,
@@ -1614,6 +1638,7 @@ function createSessionStore() {
     switchSession,
     clearCurrentSession,
     deleteSession,
+    deleteSessions,
     mergeSessions,
     upsertSession,
     markSessionArchived,

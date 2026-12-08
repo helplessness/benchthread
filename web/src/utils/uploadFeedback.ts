@@ -9,7 +9,7 @@ export function installUploadFeedback(target: HTMLElement, accepts: (event?: Dra
   const reset = () => { target.removeAttribute('data-upload-near'); };
   const over = (event: DragEvent) => {
     const files = Array.from(event.dataTransfer?.types || []).includes('Files');
-    if (files && accepts() && nearUploadTarget(target.getBoundingClientRect(), event.clientX, event.clientY)) target.dataset.uploadNear = 'true';
+    if (files && accepts(event) && nearUploadTarget(target.getBoundingClientRect(), event.clientX, event.clientY)) target.dataset.uploadNear = 'true';
     else reset();
   };
   const leave = (event: DragEvent) => { if (event.clientX <= 0 || event.clientY <= 0 || event.clientX >= window.innerWidth || event.clientY >= window.innerHeight) reset(); };

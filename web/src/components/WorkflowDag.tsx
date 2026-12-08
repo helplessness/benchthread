@@ -33,7 +33,7 @@ export default function WorkflowDag(props: Props) {
         <button type="button" aria-label="放大 DAG" onClick={() => changeZoom(zoom() + .1)}>+</button>
       </div>
     </header>
-    <div class="workflow-dag" role="img" aria-label={props.label || 'Workflow DAG'} title="点击节点查看详情；点击空白处关闭" on:wheel={passVerticalScrollToParent} onClick={() => { setSelectedStageId(''); props.onStageSelect?.(''); }}>
+    <div class="workflow-dag" role="group" aria-label={props.label || 'Workflow DAG'} title="点击节点查看详情；点击空白处关闭" on:wheel={passVerticalScrollToParent} onClick={() => { setSelectedStageId(''); props.onStageSelect?.(''); }}>
     <Show when={graph().nodes.length} fallback={<p>该 Workflow 没有可展示的阶段。</p>}>
       <svg viewBox={`0 0 ${graph().width} ${graph().height}`} style={{ width: `${graph().width * zoom()}px`, height: `${graph().height * zoom()}px` }}>
         <defs><marker id={arrowId} markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 Z" /></marker></defs>
@@ -43,7 +43,7 @@ export default function WorkflowDag(props: Props) {
           const middle = () => (from().x + 218 + to().x) / 2;
           return <path class="workflow-dag-edge" data-active={to().status === 'running'} marker-end={`url(#${arrowId})`} d={`M ${from().x + 218} ${from().y + 49} H ${middle()} V ${to().y + 49} H ${to().x - 8}`} />;
         }}</For>
-        <For each={graph().nodes}>{node => <g class="workflow-dag-node" classList={{ 'workflow-dag-node--selected': selectedStageId() === node.stage_id }} data-status={node.status || 'queued'} transform={`translate(${node.x} ${node.y})`} role="button" tabindex="0" onClick={(event) => { event.stopPropagation(); setSelectedStageId(node.stage_id); props.onStageSelect?.(node.stage_id); }} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSelectedStageId(node.stage_id); props.onStageSelect?.(node.stage_id); } }}>
+        <For each={graph().nodes}>{node => <g class="workflow-dag-node" classList={{ 'workflow-dag-node--selected': selectedStageId() === node.stage_id }} data-status={node.status || 'queued'} transform={`translate(${node.x} ${node.y})`} role="button" tabindex="0" aria-pressed={selectedStageId() === node.stage_id} onClick={(event) => { event.stopPropagation(); setSelectedStageId(node.stage_id); props.onStageSelect?.(node.stage_id); }} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSelectedStageId(node.stage_id); props.onStageSelect?.(node.stage_id); } }}>
           <rect class="workflow-dag-node__surface" width="218" height="98" rx="10" />
           <rect class="workflow-dag-node__bar" width="4" height="98" rx="2" />
           <circle cx="22" cy="24" r="6" />

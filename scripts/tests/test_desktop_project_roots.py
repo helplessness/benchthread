@@ -11,13 +11,15 @@ from tcode_agent.server import project_files, project_roots, workdirs
 
 
 @pytest.mark.parametrize("kind", ["curl", "git"])
-@pytest.mark.parametrize("change", ["switch_default", "revoke_at_prompt", "revoke_before_publish"])
+@pytest.mark.parametrize("change", ["switch_default", "revoke_at_prompt", "revoke_before_publish", "reject", "no_prompt"])
 def test_shortcut_keeps_confirmed_root_and_rechecks_grant(tmp_path, monkeypatch, kind, change):
     from unittest.mock import AsyncMock
     from tcode_agent.runtime.sandbox.project_network_exec import run_project_transfer
     from tcode_agent.tools.base import ToolContext
     from tcode_agent.tools.builtin.exec import ExecParameters
     from tcode_agent.tools.builtin.read import ReadTool
+    from tcode_agent.server.desktop_permissions import turn_permissions
+    from tcode_agent.session.manager import Session
 
     if sys.platform != "darwin" and change == "switch_default":
         pytest.skip("native publication uses Darwin's exclusive rename")
@@ -38,18 +40,24 @@ def test_shortcut_keeps_confirmed_root_and_rechecks_grant(tmp_path, monkeypatch,
     namesake.parent.mkdir(exist_ok=True)
     namesake.write_text("untouched")
     url = "https://example.invalid/source"
-    def approve(permission, patterns):
-        if permission == "read":
-            return True
-        assert str(b) in patterns[0]
-        if permission == "write":
-            if change == "switch_default":
-                project_roots.update(runtime, owner, "primary", make_default=True)
-            elif change == "revoke_at_prompt":
-                project_roots.update(runtime, owner, grant["root_id"], access="ro")
-        return True
+    confirmation_count = 0
+    async def approve(tool, action):
+        nonlocal confirmation_count
+        confirmation_count += 1
+        assert tool == "exec" and action["workdir"] == str(b)
+        assert action["url"] == url and action["path"] == str(b / "result")
+        if change == "switch_default":
+            project_roots.update(runtime, owner, "primary", make_default=True)
+        elif change == "revoke_at_prompt":
+            project_roots.update(runtime, owner, grant["root_id"], access="ro")
+        return "reject" if change == "reject" else "once"
     ctx = ToolContext("session", "msg", "build", None, extra={"tenant_id":"tenant", "user_id":"alice",
-        "workspace_id":owner.workspace_id, "workdir":str(managed), "__permission_ask__":approve})
+        "workspace_id":owner.workspace_id, "workdir":str(managed),
+        "__permission_ask__":lambda *_: True, "__permission_prompt__":approve},
+        desktop_permissions=turn_permissions(Session(id="session"), use_chat_setting=False))
+    if change == "no_prompt":
+        ctx.extra.pop("__permission_prompt__")
+        ctx.desktop_permissions = None
     async def local_process(*argv, cwd, **kwargs):
         payload = cwd / "payload"
         if kind == "git":
@@ -70,12 +78,15 @@ def test_shortcut_keeps_confirmed_root_and_rechecks_grant(tmp_path, monkeypatch,
             transfer.setattr(asyncio.get_running_loop(), "getaddrinfo", dns)
             transfer.setattr(asyncio, "create_subprocess_exec", child)
             result = await run_project_transfer(ExecParameters(command=command), ctx, "exec")
-        if change == "revoke_at_prompt":
+        assert confirmation_count == (0 if change == "no_prompt" else 1)
+        if change in {"revoke_at_prompt", "reject", "no_prompt"}:
             dns.assert_not_awaited()
             child.assert_not_awaited()
         else:
             child.assert_awaited_once()
-        if change != "switch_default":
+        if change in {"reject", "no_prompt"}:
+            assert result.metadata["permission_denied"] and not (b / "result").exists()
+        elif change != "switch_default":
             assert result.error and "变更" in result.error and not (b/"result").exists()
         else:
             assert not result.error and str(b/"result") in result.output
@@ -164,6 +175,87 @@ def test_case_alias_does_not_create_overlapping_project_grants(tmp_path, monkeyp
     project_roots.attach(runtime, owner, str(nested), "rw", primary=True)
     with pytest.raises(HTTPException, match="重叠"):
         project_roots.attach(runtime, owner, str(alias), "rw")
+
+
+def test_project_upload_mirror_and_snapshot_copy_without_reading_full_file(tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+    from tcode_agent.server import project_files
+
+    runtime = str(tmp_path / 'runtime')
+    monkeypatch.setenv('TCODE_WORKSPACE_STATE_DB', str(tmp_path / 'state.sqlite'))
+    monkeypatch.setenv('TCODE_USER_WORKDIRS_ROOT', str(tmp_path / 'workdirs'))
+    monkeypatch.setenv('TCODE_DESKTOP_MANAGED', '1')
+    owner = workdirs.WorkspaceContext('tenant', 'alice', 'project')
+    workdirs.create_user_workdir(runtime, owner.workspace_id, tenant_id=owner.tenant_id, user_id=owner.user_id)
+    workspace = workdirs.resolve_user_workdir_path(runtime, owner.workspace_id, tenant_id=owner.tenant_id, user_id=owner.user_id)
+    project = tmp_path / 'project'
+    project.mkdir()
+    grant = project_roots.attach(runtime, owner, str(project), 'rw', primary=True)
+    source = tmp_path / 'staged.txt'
+    contents = b'x' * (2 * 1024 * 1024) + b'tail'
+    source.write_bytes(contents)
+    original_read = Path.read_bytes
+
+    def check_read(path):
+        assert path != source, 'mirror loaded the entire staged file'
+        return original_read(path)
+
+    monkeypatch.setattr(Path, 'read_bytes', check_read)
+    project_files.mirror_upload(runtime, owner, grant, 'upload/file.txt', source)
+    snapshot = project_files.snapshot(grant, 'upload/file.txt', workspace)
+    assert snapshot.parent.name == hashlib.sha256(contents).hexdigest()
+    assert snapshot.read_bytes() == contents
+    assert (project / 'upload/file.txt').read_bytes() == contents
+    assert not list((workspace / 'project-inputs').glob('.tmp-*'))
+
+
+def test_create_project_validates_all_roots_before_publishing(tmp_path, monkeypatch):
+    from tcode_agent.server.desktop_api import ProjectFolderSelection
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    first = tmp_path / "first"
+    nested = first / "child"
+    nested.mkdir(parents=True)
+    second = tmp_path / "second"
+    second.mkdir()
+    (first / "keep.txt").write_text("source")
+    monkeypatch.setenv("TCODE_DESKTOP_MANAGED", "1")
+    monkeypatch.setenv("TCODE_WORKSPACE_STATE_DB", str(runtime / "state.sqlite"))
+    owner = workdirs.WorkspaceContext("t", "user", "ws-0123456789abcdef01234567")
+    managed_root = workdirs.resolve_user_workdir_path(str(runtime), owner.workspace_id, tenant_id="t", user_id="user")
+
+    def selection(path, access="ro"):
+        info = path.stat()
+        return ProjectFolderSelection(path=str(path), identity=[str(info.st_dev), str(info.st_ino)], access=access)
+
+    with pytest.raises(HTTPException, match="父子包含关系"):
+        project_roots.create_project(str(runtime), owner, "资料项目", [selection(first), selection(nested)])
+    assert not managed_root.exists()
+    assert workdirs.workspace_state(str(runtime), owner) is None
+    assert project_roots.inventory(str(runtime), owner) is None
+
+    stale = selection(first)
+    first.rename(tmp_path / "renamed")
+    first.mkdir()
+    with pytest.raises(HTTPException, match="已变更"):
+        project_roots.create_project(str(runtime), owner, "资料项目", [selection(second), stale])
+    assert not managed_root.exists()
+    assert project_roots.inventory(str(runtime), owner) is None
+    first.rmdir()
+    (tmp_path / "renamed").rename(first)
+
+    selected = [selection(second, "rw"), selection(first)]
+    workspace = project_roots.create_project(str(runtime), owner, "资料项目", selected)
+    assert workspace["name"] == owner.workspace_id
+    inventory = project_roots.inventory(str(runtime), owner)
+    assert inventory["default_id"] == "primary"
+    assert {(r["path"], r["access"]) for r in inventory["roots"]} == {(str(second), "rw"), (str(first), "ro")}
+    assert project_files.project_names(str(runtime), owner)[owner.workspace_id] == "资料项目"
+    assert (first / "keep.txt").read_text() == "source"
+    assert project_roots.create_project(str(runtime), owner, "资料项目", selected)["name"] == workspace["name"]
+    assert project_roots.inventory(str(runtime), owner) == inventory
 
 
 def test_project_membership_migration_and_revocation(tmp_path, monkeypatch):

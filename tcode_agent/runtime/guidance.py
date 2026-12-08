@@ -83,6 +83,7 @@ class GuidanceItem:
     model_id: str = ""
     harness_switch_version: int = 0
     source_run_id: str = ""
+    desktop_user_queue: bool = False
     claimed_safe_point: str = ""
     claim_owner: str = ""
     claim_token: str = ""

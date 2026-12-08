@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 from ..learning import LearningManager
 from ..presentation import collect_presented_image_blocks, normalize_content_blocks
+from ..providers.base import ProviderRequestError
 from ..session.usage import normalize_usage
 from ..tools.capabilities import get_tool_capability
 from ..runtime.computer import computer_operation, is_computer_tool
@@ -2176,13 +2177,25 @@ class AgentHarnessEngine:
     ) -> list[ToolCall]:
         fingerprint = self._tool_call_fingerprint(tool_call)
         matches: list[ToolCall] = []
+        script = None
+        if tool_call.tool_name == "exec":
+            command = str((tool_call.arguments or {}).get("command") or "").strip()
+            # A standalone workspace Python script can be retried after a tracked edit.
+            match = re.fullmatch(r"(?:exec[ \t]+)?python(?:3)?[ \t]+([\w./-]+\.py)", command)
+            if match:
+                path = Path(match[1])
+                if not path.is_absolute() and ".." not in path.parts:
+                    script = path
         for msg in (getattr(self.agent, "messages", None) or [])[turn_start_index:]:
             if str(getattr(msg, "role", "") or "") != "tool":
                 continue
             for existing in getattr(msg, "tool_calls", []) or []:
-                if self._tool_call_fingerprint(existing) != fingerprint:
-                    continue
-                if self._tool_call_failed(existing):
+                if matches and script and existing.tool_name in {"edit", "write"}:
+                    edited = str((existing.arguments or {}).get("filePath") or "")
+                    state = getattr(existing.state, "value", existing.state)
+                    if Path(edited) == script and state == ToolState.COMPLETED.value and not existing.error:
+                        matches.clear()
+                if self._tool_call_fingerprint(existing) == fingerprint and self._tool_call_failed(existing):
                     matches.append(existing)
         return matches
 
@@ -2673,7 +2686,7 @@ class AgentHarnessEngine:
         try:
             from ..session.manager import SessionManager
 
-            session = await SessionManager.get(self.agent.session_id)
+            session = await SessionManager.get(self.agent.session_id, agent_snapshot=True)
             if session is not None:
                 self.agent._existing_session = session
                 if (
@@ -3187,8 +3200,9 @@ class AgentHarnessEngine:
             from ..session.manager import SessionManager
 
             update_coro = SessionManager.update(
-                session.id,
+                session.id, agent_snapshot=True,
                 metadata=metadata,
+                metadata_keys=(TURN_STATE_METADATA_KEY, LAST_TURN_METADATA_KEY) if terminal else (TURN_STATE_METADATA_KEY,),
                 messages=list(getattr(self.agent, "messages", []) or []),
                 related_events=[
                     {
@@ -3267,7 +3281,8 @@ class AgentHarnessEngine:
             from ..session.manager import SessionManager
 
             session.metadata = metadata
-            await SessionManager.update(session.id, metadata=metadata)
+            await SessionManager.update(session.id, agent_snapshot=True, metadata=metadata,
+                                        metadata_keys=(TURN_STATE_METADATA_KEY,))
         except Exception:
             pass
 
@@ -4659,6 +4674,13 @@ class AgentHarnessEngine:
             self.agent._abort_event.clear()
         await self._recover_incomplete_turn_if_needed()
         turn_start_index = len(self.agent.messages)
+        from .subtask_resume import load_subtask_continuation
+        continuation = await load_subtask_continuation(
+            await self._turn_session(), self.agent.messages, user_message,
+        )
+        self.agent._subtask_continuation = continuation
+        if continuation:
+            next_user_metadata["subtask_resume_origin"] = continuation["origin"]
 
         user_msg = Message(
             role="user",
@@ -4961,7 +4983,7 @@ class AgentHarnessEngine:
 
     async def _check_final_answer_guards(
         self, assistant_msg: Message, *, turn_start_index: int,
-        turn_id: str, user_message_id: str, iteration: int,
+        turn_id: str, user_message_id: str, iteration: int, contract: OutcomeContract | None = None,
     ) -> Optional[Message]:
         """Record missing-evidence warnings without delaying final delivery."""
         from ..guard import (
@@ -4973,8 +4995,10 @@ class AgentHarnessEngine:
         if not guard_enabled():
             return None
         turn_msgs = self.agent.messages[turn_start_index:]
-        should_block, hint = check_thin_trace(turn_msgs, _CAPABILITY_MAP)
+        should_block, hint = check_thin_trace(turn_msgs, _CAPABILITY_MAP, contract=contract)
         if not should_block:
+            if hint:
+                assistant_msg.metadata = {**(assistant_msg.metadata or {}), "unverified_delivery": hint}
             should_block, hint = check_incomplete_paper_json(
                 assistant_msg.content, turn_msgs,
             )
@@ -4999,6 +5023,23 @@ class AgentHarnessEngine:
             else:
                 assistant_msg.content = f"{assistant_msg.content}\n\n{warning}"
         return None
+
+    def _merge_delivery_findings(self, assistant_msg, validation):
+        if not getattr(validation, "advisory", False):
+            return
+        metadata = assistant_msg.metadata or {}
+        failures = metadata.get("validation_warnings", [])
+        if failures:
+            validation.failed_criteria.extend(failures)
+            validation.verification_status = "PARTIAL"
+            validation.confidence = min(validation.confidence, 0.69)
+        elif metadata.get("unverified_delivery") and validation.verification_status == "NOT_REQUIRED" and validation.validator != "disabled":
+            # Only annotate an observational result. Never override independent validation.
+            validation.warnings.append(metadata["unverified_delivery"])
+            validation.verification_status = "UNVERIFIED"
+        else:
+            return
+        self.agent._last_outcome_validation.update(validation.to_dict())
 
     @record_asset_turn
     async def _drive_turn(
@@ -5297,6 +5338,31 @@ class AgentHarnessEngine:
                     )
                     yield fallback
                     return
+                if contract is not None and (
+                    isinstance(exc, ProviderRequestError) or self._is_llm_timeout_error(exc)
+                ) and not self._task_result_timeout_fallback_block_reason(turn_start_index=turn_start_index):
+                    from ..guard.deterministic_verifiers import verified_publication_links
+                    from ..runtime.evidence_ledger import EvidenceLedger
+
+                    messages = self.agent.messages[turn_start_index:]
+                    links = verified_publication_links(contract, EvidenceLedger.from_messages(messages), self.agent.workdir)
+                    if links:
+                        final = Message(
+                            role="assistant",
+                            content=f"文件已生成并通过完整性校验。模型响应中断，任务的其他要求仍待验收。\n\n{links}",
+                            id=self.agent._generate_id(), parent_id=user_msg.id,
+                        )
+                        self.agent.messages.append(final)
+                        self.agent._last_outcome_validation = {
+                            "verdict": "partial", "validator": "deterministic_file_recovery",
+                            "warnings": [str(exc)[:1000]],
+                        }
+                        yield await self._finalize_turn(
+                            user_message=user_message, final_message=final, turn_id=turn_id,
+                            user_message_id=user_msg.id, turn_messages=self.agent.messages[turn_start_index:],
+                            completion_state="partial",
+                        )
+                        return
                 fallback = await self._finalize_from_task_result_after_llm_timeout(
                     user_message=user_message,
                     turn_start_index=turn_start_index,
@@ -5409,7 +5475,7 @@ class AgentHarnessEngine:
                     block_msg = await self._check_final_answer_guards(
                         assistant_msg, turn_start_index=turn_start_index,
                         turn_id=turn_id, user_message_id=user_msg.id,
-                        iteration=iterations,
+                        iteration=iterations, contract=contract if has_model_answer else None,
                     )
                     if block_msg is not None:
                         yield block_msg
@@ -5428,12 +5494,7 @@ class AgentHarnessEngine:
                     turn_start_index=turn_start_index,
                     repair_attempt=outcome_repair_attempts,
                 )
-                delivery_warnings = (assistant_msg.metadata or {}).get("validation_warnings", [])
-                if delivery_warnings and getattr(validation, "advisory", False):
-                    validation.failed_criteria.extend(delivery_warnings)
-                    validation.verification_status = "PARTIAL"
-                    validation.confidence = min(validation.confidence, 0.69)
-                    self.agent._last_outcome_validation.update(validation.to_dict())
+                self._merge_delivery_findings(assistant_msg, validation)
                 if (
                     not terminal_summary_mode and not preparing_local
                     # Chat goals get their independent acceptance in GoalModeService.
@@ -5939,9 +6000,10 @@ class AgentHarnessEngine:
                         turn_messages=self.agent.messages[turn_start_index:],
                         turn_id=turn_id,
                         user_message_id=user_msg.id,
-                        completion_state=("completed" if tool_call.tool_name == "goal_checkpoint"
-                                          and not result.error and terminal_metadata.get("goal_checkpoint")
-                                          else "blocked"),
+                        completion_state="completed" if not result.error and (
+                            (tool_call.tool_name == "computer_observe" and terminal_metadata.get("computer_local_wait") == "matched")
+                            or (tool_call.tool_name == "goal_checkpoint" and terminal_metadata.get("goal_checkpoint"))
+                        ) else "blocked",
                     )
                     yield final_msg
                     return

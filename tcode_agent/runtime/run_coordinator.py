@@ -13,15 +13,15 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import aclosing, closing
+from contextlib import aclosing, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 from ..sqlite_runtime import connect as sqlite_connect
 
 from ..adapters.registry import AgentBackendRegistry
 from ..protocol.v2 import RuntimeEventStateMachine, RuntimeEventValue
-from ..session.manager import SessionManager
+from ..session.manager import SessionManager, agent_snapshot_scope
 from ..session.transcript import without_legacy_native_agui_user_echoes
 from ..types import Message
 from .agent_backend import NormalizedRunInput, RunContext
@@ -37,6 +37,10 @@ class RunConflictError(ValueError):
 
 
 class RunUnavailableError(ValueError):
+    pass
+
+
+class _WorkerLeaseLost(RuntimeError):
     pass
 
 
@@ -147,6 +151,17 @@ class AgentRunStore:
                     now - max(1.0, float(queued_grace_seconds)),
                 ),
             )
+            # A required question has no clock deadline, but cannot outlive its worker.
+            if cursor.rowcount and connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='interactions'"
+            ).fetchone():
+                connection.execute("""
+                    UPDATE interactions SET status='cancelled', updated_at=?
+                    WHERE kind='question' AND status='pending' AND expires_at=0 AND EXISTS (
+                        SELECT 1 FROM agent_runs r WHERE r.owner_key=interactions.owner_key
+                        AND r.session_id=interactions.session_id AND r.run_id=interactions.origin_run_id
+                        AND r.status='failed' AND r.error_code='worker_lost')
+                """, (now,))
             connection.commit()
             return int(cursor.rowcount or 0)
 
@@ -224,14 +239,18 @@ class AgentRunStore:
         status: str,
         last_sequence: int,
         terminal: dict[str, Any] | None = None,
+        worker_id: str | None = None,
     ) -> None:
-        now = time.time()
         terminal = dict(terminal or {})
         terminal_type = str(terminal.get("type") or "")
         outcome = str(terminal.get("outcome") or terminal_type.removeprefix("run.") or "")
         error_code = str(terminal.get("code") or "")
         with self._lock, closing(self._connect()) as connection:
-            connection.execute(
+            connection.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            fence = (" AND worker_id=? AND status IN ('running','committing') AND lease_expires_at>=?"
+                     if worker_id is not None else "")
+            cursor = connection.execute(
                 """
                 UPDATE agent_runs SET status=?, last_sequence=?, terminal_outcome=?,
                     error_code=?, terminal_json=?,
@@ -242,7 +261,7 @@ class AgentRunStore:
                     lease_expires_at=CASE WHEN ? IN ('succeeded','failed','cancelled','interrupted')
                         THEN 0 ELSE lease_expires_at END
                 WHERE owner_key=? AND session_id=? AND run_id=?
-                """,
+                """ + fence,
                 (
                     status,
                     int(last_sequence),
@@ -257,8 +276,11 @@ class AgentRunStore:
                     owner_key,
                     session_id,
                     run_id,
+                    *((worker_id, now) if worker_id is not None else ()),
                 ),
             )
+            if worker_id is not None and not cursor.rowcount:
+                raise _WorkerLeaseLost()
             connection.commit()
 
     def try_claim(
@@ -347,13 +369,15 @@ class AgentRunStore:
         worker_id: str,
         lease_seconds: float,
     ) -> bool:
-        now = time.time()
         with self._lock, closing(self._connect()) as connection:
+            # Use the time after acquiring the writer lock, as question resolution does.
+            connection.execute("BEGIN IMMEDIATE")
+            now = time.time()
             cursor = connection.execute(
                 """
                 UPDATE agent_runs SET heartbeat_at=?, lease_expires_at=?
                 WHERE owner_key=? AND session_id=? AND run_id=?
-                    AND worker_id=? AND status IN ('running','committing')
+                    AND worker_id=? AND status IN ('running','committing') AND lease_expires_at >= ?
                 """,
                 (
                     now,
@@ -362,6 +386,7 @@ class AgentRunStore:
                     session_id,
                     run_id,
                     worker_id,
+                    now,
                 ),
             )
             connection.commit()
@@ -437,6 +462,7 @@ class PreparedRun:
     request_digest: str
     existing: dict[str, Any]
     heartbeat_task: asyncio.Task | None = None
+    lease_expires_at: float = 0
 
 
 @dataclass
@@ -481,6 +507,7 @@ class RunCoordinator:
         *,
         client_request_id: str = "",
         guidance_source_run_id: str = "",
+        before_reserve: Callable[[], None] | None = None,
     ) -> PreparedRun:
         await asyncio.to_thread(
             self.store.recover_stale,
@@ -522,6 +549,8 @@ class RunCoordinator:
             "model_context_snapshot": {"messages": [m.model_dump(mode="json") for m in run_input.messages
                                                      if m.role in {"user", "assistant"}]},
         }
+        if before_reserve is not None:
+            before_reserve()
         kind, existing = self.store.reserve(
             owner_key=owner_key,
             workspace_id=context.workspace_id,
@@ -532,16 +561,48 @@ class RunCoordinator:
         )
         return PreparedRun(kind, run_input, context, backend, digest, existing)
 
+    def _require_lease(self, prepared: PreparedRun, *, streaming: bool = False) -> None:
+        # Recovery cannot reap an unexpired lease. Cache only its confirmed
+        # deadline for streaming deltas, never for durable commits.
+        if streaming and time.time() < prepared.lease_expires_at:
+            return
+        row = self.store.get(*prepared.context.run_key)
+        if (not row or row["worker_id"] != self.worker_id or row["status"] not in {"running", "committing"}
+                or row["lease_expires_at"] < time.time()):
+            raise _WorkerLeaseLost()
+        prepared.lease_expires_at = row["lease_expires_at"]
+
+    @contextmanager
+    def _snapshot_fence(self, key):
+        # Runs on the snapshot I/O worker. Order this short durable write and
+        # recovery across processes; never keep a SQLite transaction across await.
+        with closing(self.store._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute(
+                "SELECT 1 FROM agent_runs WHERE owner_key=? AND session_id=? AND run_id=? "
+                "AND worker_id=? AND status IN ('running','committing') AND lease_expires_at>=?",
+                (*key, self.worker_id, time.time()),
+            ).fetchone():
+                raise _WorkerLeaseLost()
+            yield
+
     async def stream(self, prepared: PreparedRun) -> AsyncIterator[RuntimeEventValue]:
-        from .async_resume import (active_origin, active_resume, claim_resume,
+        from .async_resume import (active_origin, active_resume, claim_resume, commit_resume,
                                    finish_resume, resume_context_json)
-        from .async_completion import async_continuation_identifier, mark_completion_continued, rollback_completion_continued
+        from .async_completion import async_continuation_identifier, rollback_completion_continued
         context = prepared.context
         scope = context.async_resume_scope
         resume_token = origin_token = None
         completed = False
         pending_terminal = None
         terminal_delivered = False
+        last_published = context._sequence
+
+        async def undo_ack():
+            await rollback_completion_continued(session_id=context.session_id,
+                identifier=scope["identifier"], attempt_id=scope["claim_id"],
+                **{key: getattr(context, key) for key in ("tenant_id", "user_id", "workspace_id")})
+
         try:
             if prepared.kind != "existing":
                 identifier = async_continuation_identifier(prepared.run_input.latest_user_text())
@@ -571,47 +632,64 @@ class RunCoordinator:
                     if event.type in RUN_TERMINALS:
                         pending_terminal = event
                     else:
+                        last_published = event.sequence
                         yield event
-            if scope and prepared.kind != "existing" and pending_terminal is not None:
-                if pending_terminal.type == "run.finished" and pending_terminal.outcome == "completed":
+            # Other terminals were already committed inside _stream_run.
+            if prepared.kind != "existing" and pending_terminal is not None and pending_terminal.type == "run.finished":
+                if scope and pending_terminal.outcome == "completed":
                     try:
-                        await mark_completion_continued(session_id=context.session_id, identifier=scope["identifier"],
-                            attempt_id=scope["claim_id"],
-                            **{key: getattr(context, key) for key in ("tenant_id", "user_id", "workspace_id")})
+                        self._require_lease(prepared)
+                        with agent_snapshot_scope(context.session_id, context.snapshot_fence):
+                            await commit_resume(scope, session_id=context.session_id,
+                                before_commit=lambda: self._require_lease(prepared),
+                                **{key: getattr(context, key) for key in ("tenant_id", "user_id", "workspace_id")})
                         completed = True
+                    except asyncio.CancelledError:
+                        # A shielded session write may already be durable.
+                        await undo_ack()
+                        raise
+                    except _WorkerLeaseLost:
+                        raise
                     except Exception as exc:
                         completed = False
                         # The withheld terminal has not occupied a public sequence.
                         context._sequence = pending_terminal.sequence - 1
                         pending_terminal = context.event("run.error", code="continuation_commit_failed",
                             message=str(exc)[:2000] or type(exc).__name__, retryable=True)
-                        self.store.update(f"{context.tenant_id}:{context.user_id}", context.session_id,
-                            context.run_id, status="failed", last_sequence=pending_terminal.sequence,
-                            terminal=pending_terminal.model_dump(mode="json", by_alias=True))
-            if pending_terminal is not None and prepared.kind != "existing":
-                status = {"run.finished": "succeeded", "run.error": "failed",
-                          "run.cancelled": "cancelled", "run.interrupted": "interrupted"}[pending_terminal.type]
+                status = "succeeded" if pending_terminal.type == "run.finished" else "failed"
                 try:
                     self.store.update(f"{context.tenant_id}:{context.user_id}", context.session_id,
-                        context.run_id, status=status, last_sequence=pending_terminal.sequence,
+                        context.run_id, worker_id=self.worker_id, status=status, last_sequence=pending_terminal.sequence,
                         terminal=pending_terminal.model_dump(mode="json", by_alias=True))
+                except _WorkerLeaseLost:
+                    raise
                 except Exception as exc:
                     if completed and scope:
-                        await rollback_completion_continued(session_id=context.session_id, identifier=scope["identifier"],
-                            attempt_id=scope["claim_id"],
-                            **{key: getattr(context, key) for key in ("tenant_id", "user_id", "workspace_id")})
+                        await undo_ack()
                     completed = False
                     context._sequence = pending_terminal.sequence - 1
                     pending_terminal = context.event("run.error", code="run_commit_failed",
                         message=str(exc)[:2000] or type(exc).__name__, retryable=True)
                     self.store.update(f"{context.tenant_id}:{context.user_id}", context.session_id,
-                        context.run_id, status="failed", last_sequence=pending_terminal.sequence,
+                        context.run_id, worker_id=self.worker_id, status="failed", last_sequence=pending_terminal.sequence,
                         terminal=pending_terminal.model_dump(mode="json", by_alias=True))
             if scope and prepared.kind != "existing":
                 finish_resume(scope, completed=completed)
             if pending_terminal is not None:
                 terminal_delivered = True
                 yield pending_terminal
+        except _WorkerLeaseLost:
+            context.cancelled.set()
+            if completed and scope:
+                await undo_ack()
+            completed = False
+            if scope:
+                finish_resume(scope, completed=False)
+            self.store.recover_stale(queued_grace_seconds=self.queued_grace_seconds)
+            context._sequence = last_published
+            terminal_delivered = True
+            lost = self.store._lost_terminal()
+            yield context.event(lost.pop("type"), **lost)
         finally:
             try:
                 if prepared.heartbeat_task is not None:
@@ -620,9 +698,12 @@ class RunCoordinator:
                 if pending_terminal is not None and not terminal_delivered and prepared.kind != "existing":
                     row = self.store.get(f"{context.tenant_id}:{context.user_id}", context.session_id, context.run_id)
                     if row and row["status"] in {"running", "committing"}:
-                        self.store.update(f"{context.tenant_id}:{context.user_id}", context.session_id, context.run_id,
-                            status="cancelled", last_sequence=context._sequence,
-                            terminal={"type": "run.cancelled", "reason": "continuation_interrupted"})
+                        try:
+                            self.store.update(*context.run_key, worker_id=self.worker_id,
+                                status="cancelled", last_sequence=context._sequence,
+                                terminal={"type": "run.cancelled", "reason": "continuation_interrupted"})
+                        except _WorkerLeaseLost:
+                            self.store.recover_stale(queued_grace_seconds=self.queued_grace_seconds)
                 if scope and prepared.kind != "existing":
                     finish_resume(scope, completed=completed)
             finally:
@@ -675,18 +756,21 @@ class RunCoordinator:
             machine = RuntimeEventStateMachine(require_contiguous=True)
             terminal: RuntimeEventValue | None = None
             completed_messages: list[dict[str, Any]] = []
+            closing_stream = False
             heartbeat_task = asyncio.create_task(
                 self._heartbeat_loop(owner_key, context),
                 name=f"agui-heartbeat:{context.run_id}",
             )
             prepared.heartbeat_task = heartbeat_task
+            context.snapshot_fence = lambda: self._snapshot_fence(key)
             cancel_watch_task = asyncio.create_task(
                 self._cancel_watch_loop(owner_key, active),
                 name=f"agui-cancel-watch:{context.run_id}",
             )
             try:
                 await self._prepare_platform_bridge(prepared)
-                await self._repair_legacy_native_transcript(prepared)
+                with agent_snapshot_scope(context.session_id, context.snapshot_fence):
+                    await self._repair_legacy_native_transcript(prepared)
                 started = context.event(
                     "run.started",
                     agent_id=prepared.run_input.agent_id,
@@ -698,12 +782,15 @@ class RunCoordinator:
                     context.session_id,
                     context.run_id,
                     status="running",
+                    worker_id=self.worker_id,
                     last_sequence=started.sequence,
                 )
                 yield started
 
+                self._require_lease(prepared)
                 async with aclosing(prepared.backend.run(prepared.run_input, context)) as backend_events:
                     async for event in backend_events:
+                        self._require_lease(prepared, streaming=True)
                         if event.type in RUN_TERMINALS:
                             terminal = event
                             break
@@ -743,7 +830,13 @@ class RunCoordinator:
                 # Validate a backend terminal before any durable commit, without
                 # occupying its public slot until the commit barrier succeeds.
                 copy.deepcopy(machine).accept(terminal)
+            except _WorkerLeaseLost:
+                raise
+            except GeneratorExit:
+                closing_stream = True
+                raise
             except asyncio.CancelledError:
+                closing_stream = True
                 context.cancelled.set()
                 try:
                     await prepared.backend.cancel(context.run_id, context)
@@ -778,15 +871,22 @@ class RunCoordinator:
                     # Keep the foreground claim until its transcript is durable.
                     # Watchers cannot see idle while an older snapshot is pending.
                     if completed_messages:
-                        await self._persist_completed_messages(prepared, completed_messages, status)
+                        self._require_lease(prepared)
+                        with agent_snapshot_scope(context.session_id, context.snapshot_fence):
+                            await self._persist_completed_messages(prepared, completed_messages, status)
                     self.store.update(
                         owner_key,
                         context.session_id,
                         context.run_id,
                         status="committing" if status == "succeeded" else status,
+                        worker_id=self.worker_id,
                         last_sequence=context._sequence,
                         terminal=terminal_json,
                     )
+                except _WorkerLeaseLost:
+                    status = "failed"
+                    if not closing_stream:
+                        raise
                 except Exception as exc:
                     # Never expose success before persistence. Reuse only the
                     # unsent terminal slot, keeping public sequences contiguous.
@@ -796,8 +896,11 @@ class RunCoordinator:
                     status = "failed"
                     try:
                         self.store.update(owner_key, context.session_id, context.run_id,
-                            status=status, last_sequence=terminal.sequence,
+                            status=status, worker_id=self.worker_id, last_sequence=terminal.sequence,
                             terminal=terminal.model_dump(mode="json", by_alias=True))
+                    except _WorkerLeaseLost:
+                        if not closing_stream:
+                            raise
                     except Exception:
                         logging.getLogger(__name__).exception("run_failure_commit_failed run_id=%s", context.run_id)
                 finally:
@@ -974,7 +1077,7 @@ class RunCoordinator:
                 "run.error",
                 code=terminal_data.get("code") or row.get("error_code") or "run_failed",
                 message=terminal_data.get("message") or "The previous run failed",
-                retryable=False,
+                retryable=bool(terminal_data.get("retryable", False)),
             )
 
     async def _persist_completed_messages(
@@ -1017,6 +1120,7 @@ class RunCoordinator:
             )
 
         def commit(session):
+            self._require_lease(prepared)
             existing = without_legacy_native_agui_user_echoes(session.messages or [], session_metadata=session.metadata)
             known = {message.id for message in existing}
             for message in additions:
@@ -1032,6 +1136,7 @@ class RunCoordinator:
         await SessionManager.mutate(
             context.session_id,
             commit,
+            agent_snapshot=True,
             tenant_id=context.tenant_id,
             user_id=context.user_id,
             workspace_id=context.workspace_id,
@@ -1058,6 +1163,7 @@ class RunCoordinator:
             return
         await SessionManager.update(
             context.session_id,
+            agent_snapshot=True,
             tenant_id=context.tenant_id,
             user_id=context.user_id,
             workspace_id=context.workspace_id,

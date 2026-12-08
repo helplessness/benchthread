@@ -17,12 +17,15 @@ app.whenReady().then(async () => {
     fs.writeFileSync(files[1], `
       import { render } from 'solid-js/web';
       import QuestionCard from './src/components/QuestionCard';
+      import './src/index.css';
+      import './src/paper-theme.css';
       import './src/interface.css';
+      document.documentElement.classList.add('studio-theme');
       window.answer = null;
       render(() => <QuestionCard request={{request_id:'smoke',session_id:'smoke',question:{
         question:'交互验证',type:'batch',questions:[
           {id:'platform',question:'目标平台',type:'single',options:['macOS','Linux'],allow_custom:true},
-          {id:'features',question:'所需功能',type:'multiple',options:['预览','远程 MCP'],allow_custom:true},
+          {id:'features',question:'所需功能',type:'multiple',options:['预览','远程 MCP',...Array.from({length:10},(_,n)=>'选项'+n+'：'+'长标签'.repeat(n+1))],allow_custom:true},
           {id:'note',question:'备注',required:false},
         ]}}} onAnswer={async answer => {window.answer = JSON.parse(answer);}}/>, document.getElementById('root'));
     `);
@@ -41,17 +44,29 @@ app.whenReady().then(async () => {
       const button = (text, scope = document) => [...scope.querySelectorAll('button')].find(item => item.textContent.trim().includes(text));
       const fill = text => { const input = current().querySelector('input'); input.focus(); input.value = text; input.dispatchEvent(new Event('input',{bubbles:true})); };
       const selected = text => button(text,current()).getAttribute('aria-pressed') === 'true';
+      check(!current().querySelector('input'),'Custom input stays hidden until requested');
+      button('自定义输入',current()).click();
+      check(document.activeElement === current().querySelector('input'),'Choosing custom must focus the answer field');
       fill('保留的自定义草稿');
       check(selected('自定义输入'),'Typing must select custom mode');
       button('macOS',current()).click();
       check(selected('macOS') && !selected('自定义输入'),'An option must override the custom draft');
-      check(current().querySelector('[role=status]').textContent.includes('macOS'),'Selected answer must be visible');
+      check(button('macOS',current()).innerText.includes('✓'),'Selected answer must have a visible mark');
       button('下一题').click();
+      const list=current().querySelector('.question-choices--list');
+      for (const width of [320,900]) {
+        document.getElementById('root').style.width=width+'px';
+        check(list.scrollWidth<=list.clientWidth+1 && list.scrollHeight>list.clientHeight,'Long list must scroll vertically only');
+        const last=button('选项9',current()); last.scrollIntoView({block:'nearest'});last.click();
+        check(selected('选项9'),'Last option must remain selectable');last.click();
+        const bounds=list.getBoundingClientRect(),legend=current().querySelector('legend').getBoundingClientRect();
+        check(legend.bottom<=bounds.top && !current().closest('[data-question-body]').scrollTop,'Question stays above scrolling choices');
+      }
       button('预览',current()).click(); button('远程 MCP',current()).click();
       button('上一题').click();
       check(selected('macOS'),'Previous-page selection must survive');
-      check(current().querySelector('input').value === '保留的自定义草稿','Custom draft must survive switching and paging');
       button('自定义输入',current()).click();
+      check(current().querySelector('input').value === '保留的自定义草稿','Custom draft must survive switching and paging');
       check(selected('自定义输入') && !selected('macOS'),'Custom mode must deselect options visually');
       button('Linux',current()).click();
       button('下一题').click();

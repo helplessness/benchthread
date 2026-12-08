@@ -27,6 +27,7 @@ import StructuredContentBlocks from './StructuredContentBlocks';
 import SideChatTranscript from './SideChatTranscript';
 import { agentDisplayLabel } from './composer/executionLabels';
 import QuestionCard from './QuestionCard';
+import InteractionPanel from './composer/InteractionPanel';
 import { isWorkflowExecutionSession } from '../utils/collaborationTasks';
 
 type SideChatWorkspaceProps = {
@@ -815,15 +816,23 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
           const next=normalizeMessages(payload.messages);
           setMessages(current=>reconcileLiveMessages(current,next,Boolean(payload.runtime?.running)));
           setRuntime(payload.runtime || {running:false}); setQuestion(payload.question || null); setLoadingMessages(false);
+          sessionStore.setSessionPermissionRequest(id, payload.permission || null);
         } else if (payload.type==='side_chat_deleted') { stream.close(); props.onDeleted?.(); }
         else if (payload.type==='question') setQuestion(payload);
         else if (payload.type==='question_timeout') setQuestion(null);
+        else if (payload.type === 'permission' && payload.session_id === id) sessionStore.setSessionPermissionRequest(id, payload);
+        else if (payload.type === 'permission_closed') {
+          if (sessionStore.getSessionRuntimeState(id).permissionRequest?.request_id === payload.request_id) {
+            sessionStore.setSessionPermissionRequest(id, null);
+          }
+        }
         else if (payload.kind?.startsWith('model_output')) {
           if(payload.message_id) liveTextIds.add(payload.message_id);
           setMessages(current=>applySideChatText(current,payload));
         }
         else if (payload.type==='side_chat_result') {
           setRuntime({running:false,status:payload.status}); setQuestion(null);
+          sessionStore.setSessionPermissionRequest(id, null);
           if(payload.status==='failed') {setError(payload.error || '侧聊运行失败');setLastFailedText([...messages()].reverse().find(m=>m.role==='user')?.content || '');}
           void loadItems();
         }
@@ -1132,6 +1141,9 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
           </Show>
           <Show when={selectedRunning()}><p class="side-chat-progress" role="status">{question() ? '等待你的回答' : '正在回复…'}</p></Show>
           <Show when={question()} keyed>{request=><QuestionCard request={request}/>}</Show>
+          <Show when={requestedSelectedId()}>{id =>
+            <InteractionPanel mode="permissions" sessionId={id()} />
+          }</Show>
         </div>
         <form class="side-chat-composer" onSubmit={event=>{event.preventDefault();void sendSideMessage();}}>
           <Show when={attachedFiles().length}><ul class="side-chat-attachments" aria-label="侧聊附件">

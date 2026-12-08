@@ -6,6 +6,8 @@ import asyncio
 import copy
 import json
 import uuid
+from contextvars import ContextVar
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional
 from datetime import datetime
@@ -14,6 +16,24 @@ from ..presentation import normalize_content_blocks
 from ..types import Message, ToolCall, ToolState, Usage
 import os
 from .store_sqlite import SessionSQLiteStore
+
+# Only Agent-owned snapshot writes opt in. Watchers and user/API actions do
+# not acquire a foreground lease even if a task inherited its ContextVars.
+_leased_snapshot = ContextVar("_leased_snapshot", default=None)
+
+
+@contextmanager
+def agent_snapshot_scope(session_id, fence):
+    token = _leased_snapshot.set((session_id, fence) if fence is not None else None)
+    try:
+        yield
+    finally:
+        _leased_snapshot.reset(token)
+
+
+def _snapshot_fence(session_id):
+    scope = _leased_snapshot.get()
+    return scope[1] if scope and scope[0] == session_id else None
 
 ARCHIVED_AT_METADATA_KEY = "archived_at"
 ARCHIVED_BY_USER_METADATA_KEY = "archived_by_user"
@@ -738,6 +758,7 @@ class SessionManager:
         related_events_by_session: Optional[
             dict[str, list[dict[str, Any]]]
         ] = None,
+        staged_session: Optional[Session] = None,
     ):
         """先追加 Canonical Snapshot，再原子更新 SQLite 查询投影。
 
@@ -750,7 +771,7 @@ class SessionManager:
         SessionSQLiteStore.ensure_initialized()
         target_ids = session_ids or list(cls._sessions.keys())
         for session_id in target_ids:
-            session = cls._sessions.get(session_id)
+            session = staged_session if staged_session is not None and staged_session.id == session_id else cls._sessions.get(session_id)
             if session is None:
                 continue
             snapshot = cls._serialize_session(session)
@@ -779,6 +800,7 @@ class SessionManager:
         related_events_by_session: Optional[
             dict[str, list[dict[str, Any]]]
         ] = None,
+        staged_session: Optional[Session] = None,
     ) -> None:
         """在线程中保存权威快照和 SQLite 投影，避免阻塞 Web 事件循环。
 
@@ -794,11 +816,16 @@ class SessionManager:
             无返回值；底层写入异常会原样传播给调用方。
         """
 
-        save = asyncio.create_task(asyncio.to_thread(
-            cls._save_to_disk,
-            session_ids,
-            related_events_by_session=related_events_by_session,
-        ))
+        def persist():
+            if staged_session is None:
+                return cls._save_to_disk(session_ids, related_events_by_session=related_events_by_session)
+            # Linearize the disk write against lease recovery. Never hold
+            # the gateway transaction across an await or while waiting for I/O workers.
+            with _snapshot_fence(staged_session.id)():
+                cls._save_to_disk([staged_session.id], staged_session=staged_session,
+                                  related_events_by_session=related_events_by_session)
+
+        save = asyncio.create_task(asyncio.to_thread(persist))
         try:
             await asyncio.shield(save)
         except asyncio.CancelledError as cancelled:
@@ -815,6 +842,10 @@ class SessionManager:
                 save.result()
             except Exception as error:
                 raise cancelled from error
+            if staged_session is not None:
+                # The shielded write already committed. Do not leave the live
+                # cache behind disk merely because its original caller stopped.
+                cls._sessions[staged_session.id].__dict__.update(staged_session.__dict__)
             raise
 
     @classmethod
@@ -1036,6 +1067,7 @@ class SessionManager:
         tenant_id: Optional[str] = None,
         user_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
+        agent_snapshot: bool = False,
     ) -> Optional[Session]:
         """Get a session by ID"""
         cls._load_from_disk()
@@ -1047,7 +1079,7 @@ class SessionManager:
             workspace_id=workspace_id,
         ):
             return None
-        return session
+        return copy.deepcopy(session) if agent_snapshot and _snapshot_fence(session_id) else session
 
     @classmethod
     async def get_or_create(cls, session_id: str, **kwargs) -> Session:
@@ -1074,6 +1106,8 @@ class SessionManager:
         user_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
         related_events: Optional[list[dict[str, Any]]] = None,
+        agent_snapshot: bool = False,
+        metadata_keys: Optional[Iterable[str]] = None,
         **kwargs,
     ):
         """更新 Session Projection，并在消息变化时保存同工作区恢复点。
@@ -1089,8 +1123,27 @@ class SessionManager:
                 user_id=user_id,
                 workspace_id=workspace_id,
             ):
+                live = cls._sessions[session_id]
+                guarded = agent_snapshot and _snapshot_fence(session_id) is not None
+                session = copy.copy(live) if guarded else live
+                if guarded:
+                    kwargs = copy.deepcopy(kwargs)
                 if "metadata" in kwargs and isinstance(kwargs.get("metadata"), dict):
                     metadata = dict(kwargs.get("metadata") or {})
+                    if agent_snapshot and "goal_mode" in (live.metadata or {}):
+                        # The supervisor, not the agent's turn snapshot, owns
+                        # the goal. An edit can commit while that snapshot waits.
+                        metadata["goal_mode"] = live.metadata["goal_mode"]
+                    if guarded and metadata_keys is not None:
+                        # A detached turn only owns its fields; a watcher may
+                        # have delivered a result since the agent opened it.
+                        merged = dict(live.metadata or {})
+                        for key in metadata_keys:
+                            if key in metadata:
+                                merged[key] = metadata[key]
+                            else:
+                                merged.pop(key, None)
+                        metadata = merged
                     imports = dict((cls._sessions[session_id].metadata or {}).get("side_chat_imports") or {})
                     imports.update(metadata.get("side_chat_imports") or {})
                     if imports:
@@ -1104,7 +1157,6 @@ class SessionManager:
                     kwargs["metadata"] = metadata
                 if "messages" in kwargs:
                     incoming = list(kwargs["messages"])
-                    session = cls._sessions[session_id]
                     has_compaction_context = any(
                         cls._is_compaction_context_message(message)
                         for message in incoming
@@ -1122,7 +1174,10 @@ class SessionManager:
                         session.display_messages = []
                     known = {getattr(m, "id", "") for m in incoming}
                     if incoming:
-                        incoming.extend(m for m in cls._sessions[session_id].messages if getattr(m, "metadata", {}).get("event_type") == "result_selection" and m.id not in known)
+                        incoming.extend(m for m in live.messages if m.id not in known and (
+                            getattr(m, "metadata", {}).get("event_type") == "result_selection"
+                            or (guarded and not has_compaction_context and m.presentation == "async_completion")
+                        ))
                     # A running Agent can still be persisting its pre-injection
                     # snapshot. Pending transfers survive until its next safe point.
                     from ..message_context import side_chat_import_message
@@ -1132,14 +1187,17 @@ class SessionManager:
                             known.add(record["id"])
                     kwargs["messages"] = incoming
                 for key, value in kwargs.items():
-                    if hasattr(cls._sessions[session_id], key):
-                        setattr(cls._sessions[session_id], key, value)
+                    if hasattr(session, key):
+                        setattr(session, key, value)
                 await cls._save_to_disk_async(
                     [session_id],
                     related_events_by_session={
                         session_id: list(related_events or [])
                     },
+                    **({"staged_session": session} if guarded else {}),
                 )
+                if guarded:
+                    live.__dict__.update(session.__dict__)
                 
                 # Save only meaningful execution milestones. The transcript is
                 # already durable; duplicating every persistence heartbeat as a
@@ -1164,6 +1222,7 @@ class SessionManager:
         tenant_id: Optional[str] = None,
         user_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
+        agent_snapshot: bool = False,
     ) -> Any:
         """Atomically mutate one persisted session and return the callback result.
 
@@ -1183,19 +1242,26 @@ class SessionManager:
             ):
                 return None
 
+            live = session
             before = copy.deepcopy(session)
+            guarded = agent_snapshot and _snapshot_fence(session_id) is not None
+            if guarded:
+                session = before
             try:
                 result = mutator(session)
                 if isinstance(getattr(session, "metadata", None), dict):
                     session.metadata.setdefault("tenant_id", session.tenant_id)
                     session.metadata.setdefault("user_id", session.user_id)
                     session.metadata.setdefault("workspace_id", session.workspace_id)
-                await cls._save_to_disk_async([session_id])
+                await cls._save_to_disk_async([session_id], **({"staged_session": session} if guarded else {}))
+                if guarded:
+                    live.__dict__.update(copy.deepcopy(session.__dict__))
             except BaseException:
                 # Failed writes/cancellation must not leave phantom success in
                 # the shared in-memory projection seen by later requests.
-                session.__dict__.clear()
-                session.__dict__.update(before.__dict__)
+                if not guarded:
+                    session.__dict__.clear()
+                    session.__dict__.update(before.__dict__)
                 raise
             try:
                 from ..checkpoint.milestone import maybe_save_session_milestone
@@ -1347,6 +1413,10 @@ class SessionManager:
                     return
                 if current is None:
                     return
+                if os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
+                    from ..server.desktop_permissions import set_mode
+
+                    await asyncio.to_thread(set_mode, current, "ask")
                 from .events import SessionEventStore
 
                 SessionEventStore.append(
@@ -1555,6 +1625,10 @@ class SessionManager:
                 session = cls._sessions.get(session_id)
                 if session is None:
                     continue
+                if os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
+                    from ..server.desktop_permissions import set_mode
+
+                    set_mode(session, "ask")
                 projection = SessionEventStore.project(session_id)
                 SessionEventStore.append(
                     session_id=session_id,

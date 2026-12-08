@@ -1,4 +1,5 @@
 import DOMPurify from 'dompurify';
+import { isZipFile } from '../utils/filePreview';
 import { useClientPlatform } from '../clientPlatform';
 import { isLiteralSmilesLink } from '../utils/smilesMarkdown';
 import { marked } from 'marked';
@@ -36,6 +37,7 @@ type MarkdownContentProps = {
   role?: MarkdownRole;
   class?: string;
   renderKey?: string;
+  fileAliases?: ReadonlyMap<string, string>;
   onEvidenceClick?: (evidenceId: string) => void;
   allowSessionActions?: boolean;
 };
@@ -181,23 +183,27 @@ const highlightAssistantCallouts = (content: string) => {
     .join('\n');
 };
 
-const buildMarkdownRenderer = (workspaceId: string, role: MarkdownRole, managedPaths: boolean) => {
+const buildMarkdownRenderer = (workspaceId: string, role: MarkdownRole, managedPaths: boolean,
+  fileAliases?: ReadonlyMap<string, string>) => {
   const renderer = new marked.Renderer();
   const displayLocalPath = (path: string) => path.startsWith('/') ? path : `/workspace/${path}`;
+  const publishedPath = (path: string) => managedPaths && role === 'assistant'
+    ? fileAliases?.get(normalizeInlineFilePath(path).replace(/^\.\//, '')) ?? path : path;
 
   renderer.codespan = function ({ text }) {
     const raw = String(text || '').trim();
     const internalLabel = role !== 'user' ? internalEvidenceTokenLabel(raw) : undefined;
     if (internalLabel) return `<code>${escapeHtml(internalLabel)}</code>`;
-    if (!isLocalFileRef(raw)) return `<code>${escapeHtml(String(text || ''))}</code>`;
-    const localPath = normalizeInlineFilePath(raw, managedPaths);
+    const target = publishedPath(raw);
+    if (!isLocalFileRef(target)) return `<code>${escapeHtml(String(text || ''))}</code>`;
+    const localPath = normalizeInlineFilePath(target, managedPaths);
     return `<code class="markdown-local-file" role="button" tabindex="0" data-local-path="${escapeHtml(localPath)}" title="${escapeHtml(displayLocalPath(localPath))}">${escapeHtml(String(text || ''))}</code>`;
   };
 
   renderer.link = function (token) {
     const { href, title, tokens } = token;
     if (isLiteralSmilesLink(token)) return escapeHtml(token.raw);
-    const rawTarget = String(href || '').trim();
+    const rawTarget = publishedPath(String(href || '').trim());
     const body = this.parser.parseInline(tokens);
     if (!rawTarget) return body;
 
@@ -214,7 +220,7 @@ const buildMarkdownRenderer = (workspaceId: string, role: MarkdownRole, managedP
   };
 
   renderer.image = function ({ href, title, text }) {
-    const rawTarget = String(href || '').trim();
+    const rawTarget = publishedPath(String(href || '').trim());
     if (!rawTarget) return '';
 
     const localPath = isLocalFileRef(rawTarget) ? normalizeInlineFilePath(rawTarget, managedPaths) : '';
@@ -497,6 +503,11 @@ const enhanceRenderedContent = async (
   renderEvidenceMarkerButtons(container);
   container.querySelectorAll('img.markdown-inline-image').forEach((image) => {
     if (!image.getAttribute('title')) image.setAttribute('title', '双击查看大图');
+    if (!image.closest('a,button')) {
+      image.setAttribute('role', 'button');
+      image.setAttribute('tabindex', '0');
+      image.setAttribute('aria-label', `查看大图：${image.getAttribute('alt') || '图片'}`);
+    }
   });
 
   const codeBlocks = Array.from(container.querySelectorAll('pre code')).filter(
@@ -514,13 +525,14 @@ const enhanceRenderedContent = async (
   await renderMermaidBlocks(mermaidBlocks, renderKey, isCurrentRun);
 };
 
-const renderMarkdown = (content: string, role: MarkdownRole, workspaceId: string, managedPaths: boolean) => {
+const renderMarkdown = (content: string, role: MarkdownRole, workspaceId: string, managedPaths: boolean,
+  fileAliases?: ReadonlyMap<string, string>) => {
   const imageCompatibleContent = autoEmbedStandaloneImagePaths(content);
   const source = role === 'assistant' ? highlightAssistantCallouts(imageCompatibleContent) : imageCompatibleContent;
   const html = marked.parse(source, {
     gfm: true,
     breaks: true,
-    renderer: buildMarkdownRenderer(workspaceId, role, managedPaths),
+    renderer: buildMarkdownRenderer(workspaceId, role, managedPaths, fileAliases),
   });
 
   return DOMPurify.sanitize(String(html || ''), {
@@ -584,6 +596,16 @@ export default function MarkdownContent(props: MarkdownContentProps) {
     const currentSession = sessionStore.currentSession();
     return String(currentSession?.workspace_id || currentSession?.workdir_name || '').trim();
   });
+  const openLocalFile = (path: string) => {
+    if (!isZipFile(path)) {
+      sessionStore.requestFilePreview(path);
+      return;
+    }
+    const link = document.createElement('a');
+    link.href = toInlineHref(path, workspaceId(), true);
+    link.download = '';
+    link.click();
+  };
   const evidenceDetails = createMemo(() => evidenceModal().evidence || {});
   const evidenceClaims = createMemo(() => evidenceList(evidenceDetails().claims));
   const evidenceEntities = createMemo(() => evidenceList(evidenceDetails().entities));
@@ -675,7 +697,7 @@ export default function MarkdownContent(props: MarkdownContentProps) {
     const raw = String(props.content || '');
     if (!raw) return '';
     try {
-      const html = renderMarkdown(raw, role(), workspaceId(), surface === 'desktop');
+      const html = renderMarkdown(raw, role(), workspaceId(), surface === 'desktop', props.fileAliases);
       const output = html || escapeHtml(raw).replace(/\n/g, '<br>');
       if (role() !== 'assistant' && role() !== 'tool') return output;
       const container = document.createElement('div');
@@ -773,7 +795,7 @@ export default function MarkdownContent(props: MarkdownContentProps) {
           const localPath = String(localRef?.dataset?.localPath || '').trim();
           if (!localPath) return;
           event.preventDefault();
-          if (props.allowSessionActions !== false) sessionStore.requestFilePreview(localPath);
+          if (props.allowSessionActions !== false) openLocalFile(localPath);
         }}
         onMouseOver={(event) => {
           if (props.allowSessionActions === false) return;
@@ -801,11 +823,16 @@ export default function MarkdownContent(props: MarkdownContentProps) {
           if (event.key !== 'Enter' && event.key !== ' ') return;
           const target = event.target;
           if (!(target instanceof Element)) return;
+          if (target.matches('img.markdown-inline-image[role=button]') && target instanceof HTMLImageElement) {
+            event.preventDefault();
+            openInlineImage(target);
+            return;
+          }
           const localRef = target.closest('[data-local-path]') as HTMLElement | null;
           const localPath = String(localRef?.dataset?.localPath || '').trim();
           if (!localPath) return;
           event.preventDefault();
-          if (props.allowSessionActions !== false) sessionStore.requestFilePreview(localPath);
+          if (props.allowSessionActions !== false) openLocalFile(localPath);
         }}
         onDblClick={(event) => {
           const target = event.target;
@@ -823,14 +850,14 @@ export default function MarkdownContent(props: MarkdownContentProps) {
           <Portal>
             <div class="markdown-file-context-layer" onPointerDown={() => setLocalFileMenu(null)}>
               <div
-                class="resource-library-context-menu markdown-file-context-menu"
+                class="session-context-menu markdown-file-context-menu" role="menu"
                 style={{
-                  left: `${Math.min(menu.x, window.innerWidth - 190)}px`,
-                  top: `${Math.min(menu.y, window.innerHeight - 190)}px`,
+                  left: `${Math.min(menu.x, window.innerWidth - 206)}px`,
+                  top: `${Math.min(menu.y, Math.max(0, window.innerHeight - 290))}px`,
                 }}
                 onPointerDown={(event) => event.stopPropagation()}
               >
-                <button onClick={() => { setLocalFileMenu(null); sessionStore.requestFilePreview(menu.path); }}>预览文件</button>
+                <button onClick={() => { setLocalFileMenu(null); openLocalFile(menu.path); }}>{isZipFile(menu.path) ? '下载压缩包' : '预览文件'}</button>
                 {FileLocationActions && <FileLocationActions workspaceId={workspaceId()} path={menu.path} menu copyPath
                   onAction={action => {
                     setLocalFileMenu(null);

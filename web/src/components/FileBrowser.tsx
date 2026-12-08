@@ -1,12 +1,14 @@
 import { For, Show, createSignal, createEffect, createMemo, on, onCleanup, onMount } from 'solid-js';
 import type { FilePreviewRequest } from '../stores/session';
+import { sessionStore } from '../stores/session';
+import ForkChanges from './ForkChanges';
 import { composerIdentity } from '../stores/composer';
 import { ZoomableImage } from './ImageLightbox';
 import AssetHistory from './AssetHistory';
 import { useClientPlatform } from '../clientPlatform';
 import { previewFolderImport } from '../utils/folderImport';
 import { installUploadFeedback } from '../utils/uploadFeedback';
-import { isHtmlFile, isImageFile, isOfficeFile, isPdfFile } from '../utils/filePreview';
+import { isHtmlFile, isImageFile, isOfficeFile, isPdfFile, isZipFile } from '../utils/filePreview';
 import OfficeFilePreview from './OfficeFilePreview';
 import TextFilePreview from './TextFilePreview';
 import {
@@ -55,6 +57,7 @@ export default function FileBrowser(props: FileBrowserProps) {
   const [editingWorkspace, setEditingWorkspace] = createSignal('');
   const [selectedFile, setSelectedFile] = createSignal<string | null>(null);
   const [fileContent, setFileContent] = createSignal<string>('');
+  const [previewTruncated, setPreviewTruncated] = createSignal(false);
   const [previewError, setPreviewError] = createSignal<string>('');
   const [previewLoading, setPreviewLoading] = createSignal(false);
   const [leftPaneWidth, setLeftPaneWidth] = createSignal(42);
@@ -189,8 +192,9 @@ export default function FileBrowser(props: FileBrowserProps) {
     setPreviewError('');
     setSelectedFile(path);
     setFileContent('');
+    setPreviewTruncated(false);
     try {
-      if (isImageFile(path) || isPdfFile(path) || isHtmlFile(path) || isOfficeFile(path)) {
+      if (isZipFile(path) || isImageFile(path) || isPdfFile(path) || isHtmlFile(path) || isOfficeFile(path)) {
         return;
       }
       if (isArtifactMode() && props.jobId && props.artifactRoot) {
@@ -210,6 +214,7 @@ export default function FileBrowser(props: FileBrowserProps) {
         }
         if (requestId !== latestPreviewRequest) return;
         setFileContent(data.content || '');
+        setPreviewTruncated(data.truncated === true);
       }
     } catch (e) {
       if (requestId !== latestPreviewRequest) return;
@@ -553,7 +558,15 @@ export default function FileBrowser(props: FileBrowserProps) {
       {/* 文件树与预览区域 */}
       <Show when={hasFileScope()} fallback={<p role="status" class="p-4 text-center text-sm text-[var(--tcode-text-muted)]">请先选择工作区</p>}>
       <Show keyed when={showHistory() && !props.jobId && props.workspaceId && browserScopeKey()}>{_scope =>
-        <AssetHistory workspaceId={props.workspaceId!} onPreview={props.onPreview} onQuote={props.onQuote} />
+        <>
+          <Show when={props.mode === 'changes' && sessionStore.currentSessionId()}>
+            <Show keyed when={sessionStore.currentSession()?.metadata?.agent_workspace?.isolated && sessionStore.currentSessionId()}
+              fallback={<Show keyed when={sessionStore.currentSessionId()}>{id=><ForkChanges direct sessionId={id} workspaceId={props.workspaceId!}/>}</Show>}>
+              {id => <ForkChanges sessionId={id} workspaceId={props.workspaceId!} />}
+            </Show>
+          </Show>
+          <AssetHistory workspaceId={props.workspaceId!} onPreview={props.onPreview} onQuote={props.onQuote} />
+        </>
       }</Show>
       <Show when={!showHistory() || props.jobId || !props.workspaceId}>
       <div ref={browserContentRef} class="flex min-h-0 flex-1">
@@ -583,7 +596,7 @@ export default function FileBrowser(props: FileBrowserProps) {
                     title={displayPath(item.path)}
                     onClick={() => handleNavigate(item)}
                     onKeyDown={(event) => {
-                      if (event.key === 'Enter' || event.key === ' ') {
+                      if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
                         event.preventDefault();
                         handleNavigate(item);
                       }
@@ -653,8 +666,10 @@ export default function FileBrowser(props: FileBrowserProps) {
                         fileName={selectedFile() || ''}
                         onError={setPreviewError}
                       />
+                    ) : isZipFile(selectedFile()) ? (
+                      <p class="text-sm">ZIP 压缩包可下载后查看。</p>
                     ) : (
-                      <TextFilePreview path={selectedFile() || ''} content={fileContent()} />
+                      <TextFilePreview path={selectedFile() || ''} content={fileContent()} truncated={previewTruncated()} />
                     )}
                   >
                     <div class="overflow-hidden rounded-2xl border border-[#2a3136] bg-[#0d1216]">

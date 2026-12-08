@@ -259,6 +259,59 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function diffElements(previous, current) {
+  const groups = new Map();
+  for (const [side, elements] of [["before", previous], ["after", current]]) {
+    for (const item of elements) {
+      // Refs and positional selectors can change when an unrelated element moves.
+      const key = JSON.stringify([
+        item.frame_index, item.frame_url, item.shadow_dom,
+        item.tag, item.type, item.role, item.name, item.text,
+      ]);
+      if (!groups.has(key)) groups.set(key, { before: [], after: [] });
+      groups.get(key)[side].push(item);
+    }
+  }
+  const states = ["enabled", "editable", "checked"];
+  const added = [];
+  const removed = [];
+  const changed = [];
+  const identity = (item) => ({
+    role: item.role || item.tag,
+    label: item.name || item.text,
+    ...(item.name && item.text && item.name !== item.text ? { text: item.text } : {}),
+    ...(item.frame_index ? { frame: item.frame_index } : {}),
+  });
+  const describe = (item) => ({
+    ...identity(item),
+    ...Object.fromEntries(states.filter((key) => item[key] != null).map((key) => [key, item[key]])),
+  });
+  for (const { before, after } of groups.values()) {
+    const unmatched = before.filter((item) => {
+      const match = after.findIndex((candidate) => states.every((key) => item[key] === candidate[key]));
+      if (match === -1) return true;
+      after.splice(match, 1);
+      return false;
+    });
+    if (unmatched.length === 1 && after.length === 1) {
+      const from = unmatched[0];
+      const to = after[0];
+      const changes = Object.fromEntries(
+        states.filter((key) => from[key] !== to[key]).map((key) => [key, [from[key], to[key]]])
+      );
+      changed.push({ ...identity(to), changes });
+    } else {
+      removed.push(...unmatched.map(describe));
+      added.push(...after.map(describe));
+    }
+  }
+  return Object.fromEntries(
+    Object.entries({ added, removed, changed })
+      .filter(([, items]) => items.length)
+      .map(([kind, items]) => [kind, { count: items.length, items: items.slice(0, 5) }])
+  );
+}
+
 async function main() {
   const config = JSON.parse(process.env.TCODE_BROWSER_WORKER_CONFIG || "{}");
   const { chromium } = require("playwright");
@@ -316,6 +369,7 @@ async function main() {
   context.setDefaultTimeout(timeoutMs);
   let page = context.pages()[0] || await context.newPage();
   let lastObservation = null;
+  let lastElements = null;
   const nativeDialogs = [];
   const watchedPages = new WeakSet();
   function watchPage(candidate) {
@@ -764,7 +818,11 @@ async function main() {
       frame_count: frames.length,
       element_signature: elements.map((item) => `${item.frame_index}:${refs[item.ref]?.signature || ""}:${item.selector}`).join("\n"),
     };
-    const pageChanged = Boolean(lastObservation) && JSON.stringify(lastObservation) !== JSON.stringify(currentObservation);
+    const elementChanges = lastElements ? diffElements(lastElements, elements) : {};
+    const pageChanged = Boolean(lastObservation) && (
+      JSON.stringify(lastObservation) !== JSON.stringify(currentObservation) ||
+      Object.keys(elementChanges).length > 0
+    );
     let changeReason = "";
     if (pageChanged) {
       if (lastObservation.url !== currentObservation.url) changeReason = "url_changed";
@@ -774,12 +832,14 @@ async function main() {
       else changeReason = "interactive_dom_changed";
     }
     lastObservation = currentObservation;
+    lastElements = elements;
     return {
       page_revision: pageRevision,
       viewport,
       elements,
       page_changed: pageChanged,
       change_reason: changeReason,
+      element_changes: elementChanges,
       page_count: currentObservation.page_count,
       frame_count: currentObservation.frame_count,
       native_dialogs: nativeDialogs.splice(0),
@@ -1063,6 +1123,7 @@ async function main() {
       visual_summary: observation ? observation.visual_summary : {},
       page_changed: observation ? observation.page_changed : false,
       change_reason: observation ? observation.change_reason : "",
+      element_changes: observation ? observation.element_changes : {},
       page_count: observation ? observation.page_count : context.pages().filter((candidate) => !candidate.isClosed()).length,
       frame_count: observation ? observation.frame_count : page.frames().length,
       native_dialogs: observation ? observation.native_dialogs : [],
@@ -1132,6 +1193,7 @@ async function main() {
           visual_summary: recoveryObservation ? recoveryObservation.visual_summary : {},
           page_changed: recoveryObservation ? recoveryObservation.page_changed : false,
           change_reason: recoveryObservation ? recoveryObservation.change_reason : "",
+          element_changes: recoveryObservation ? recoveryObservation.element_changes : {},
           page_count: recoveryObservation ? recoveryObservation.page_count : context.pages().filter((candidate) => !candidate.isClosed()).length,
           frame_count: recoveryObservation ? recoveryObservation.frame_count : page.frames().length,
           native_dialogs: recoveryObservation ? recoveryObservation.native_dialogs : [],
@@ -1849,6 +1911,11 @@ This tool is designed for Docker + gVisor browser sandboxes and does not control
             lines.append(
                 f"page_changed: true ({str(data.get('change_reason') or 'changed')})"
             )
+        if element_changes := data.get("element_changes"):
+            lines.append("interactive_element_changes (since previous observation):")
+            for kind, group in element_changes.items():
+                items = json.dumps(group["items"], ensure_ascii=False)
+                lines.append(f"- {kind} ({group['count']}): {items}")
         page_count = int(data.get("page_count") or 0)
         frame_count = int(data.get("frame_count") or 0)
         if page_count or frame_count:

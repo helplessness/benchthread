@@ -155,10 +155,16 @@ def ontology_model_settings(server_root, requested_model=None):
 
 def ontology_model_options(server_root):
     """Configured choices only; no credentials or endpoint details in the UI."""
-    providers = ontology_model_config(server_root).get('provider', {})
-    return [{'id': f'{pid}/{mid}', 'name': str(model.get('name') or mid)}
-            for pid, provider in providers.items() for mid, model in provider.get('models', {}).items()
-            if isinstance(model, dict)]
+    config = ontology_model_config(server_root)
+    services = config.get('desktop_model_services') or {}
+    choices = []
+    for pid, provider in config.get('provider', {}).items():
+        service = services.get(pid.removeprefix('desktop-'), {}) if pid.startswith('desktop-') else {}
+        for mid, model in provider.get('models', {}).items():
+            if isinstance(model, dict):
+                choices.append({'id': f'{pid}/{mid}', 'name': str(model.get('name') or mid),
+                                'provider_id': pid, 'provider_name': service.get('name') or provider.get('name') or ''})
+    return choices
 
 
 def ontology_model_error(exc, model_ref):

@@ -1,6 +1,14 @@
 import {expect,it} from 'vitest';
-import {parseWorkspaceList,sessionWorkspaceKey,workspaceAccentHue} from './sessionWorkspaces';
+import {parseWorkspaceList,sessionWorkspaceKey,workspaceAccentHue,workspaceDisplayLabel} from './sessionWorkspaces';
 import {reorderSessions} from './sessionReorder';
+it('uses human names without exposing generated keys while loading or after restore',()=>{
+  const id='ws-'+ 'a'.repeat(24);
+  expect(workspaceDisplayLabel(id)).toBe('工作区');
+  expect(workspaceDisplayLabel(id,id)).toBe('工作区');
+  expect(workspaceDisplayLabel(id,'交互验收')).toBe('交互验收');
+  expect(workspaceDisplayLabel('my-lab')).toBe('my-lab');
+  expect(sessionWorkspaceKey({workspace_id:id,workdir_name:'交互验收'})).toBe('id:'+id);
+});
 it('keeps project accents stable across rename, filtering and sort',()=>{
   const before=sessionWorkspaceKey({workspace_id:'project-a',workdir_name:'旧名字'});
   const after=sessionWorkspaceKey({workspace_id:'project-a',workdir_name:'新名字'});

@@ -32,6 +32,7 @@ export type ImageContentBlock = {
 };
 
 export type McpAppContentBlock = {
+  async_task?: string;
   type: 'mcp_app';
   schema: 'tcode.mcp-app.v2';
   app_id: string;
@@ -320,11 +321,13 @@ export const sanitizeMessageContentBlocks = (value: unknown): MessageContentBloc
         || !toolName
         || !resourceUri.startsWith('ui://')
       ) continue;
-      const key = `mcp_app:${sessionId}:${appId || legacyAppId}:${resourceUri}`;
+      const asyncTask = typeof item.async_task === 'string' ? item.async_task.slice(0, 200) : '';
+      const key = `mcp_app:${sessionId}:${appId || legacyAppId}:${resourceUri}:${asyncTask}`;
       if (seen.has(key)) continue;
       seen.add(key);
       blocks.push({
         type: 'mcp_app',
+        ...(asyncTask ? { async_task: asyncTask } : {}),
         schema: 'tcode.mcp-app.v2',
         app_id: appId.slice(0, 200),
         session_id: sessionId,

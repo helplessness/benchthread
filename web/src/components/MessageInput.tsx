@@ -19,7 +19,7 @@ import SlashCommandMenu from './composer/SlashCommandMenu';
 import { builtinCommands, filterCommands, findCommandTrigger, parseBuiltinCommand, skillCommandItems, type CommandItem } from './composer/slashCommands';
 import { compactSession, getSkillCatalog, type SkillCatalogItem } from '../api/client';
 import { createSignal, createUniqueId, Show, For, onMount, createEffect, onCleanup, createMemo, on, untrack } from 'solid-js';
-import { sendMessage, cancelMessage, getAgents, getModels, getChatRuntimes, selectModel, getPluginCommands, bootstrapSession, closeSessionSubagents, guideRunningSession, askSideQuestion, chatWithSubagent, getTeamCatalog, type ChatRuntimeOption, type PluginCommand } from '../api/client';
+import { sendMessage, isDesktopPermissionPending, cancelMessage, getAgents, getModels, getChatRuntimes, selectModel, getPluginCommands, bootstrapSession, closeSessionSubagents, guideRunningSession, askSideQuestion, chatWithSubagent, getTeamCatalog, type ChatRuntimeOption, type PluginCommand } from '../api/client';
 import { getHarnessState, HarnessSwitchApiError, switchHarness, type HarnessStateProjection } from '../api/harness';
 import { sessionStore } from '../stores/session';
 import { composerDrafts, composerKey, composerIdentity, type AttachedFile, type ComposerDraft, type StagedGuidance, type StructureRef } from '../stores/composer';
@@ -38,6 +38,16 @@ import {
   usesFixedScheduler,
 } from '../utils/teamRegistry';
 import { useClientPlatform } from '../clientPlatform';
+import type { DesktopPermissionMode } from '../desktop-app/bridge';
+
+const permissionDescriptions: Record<DesktopPermissionMode, string> = {
+  ask: '在工作区内工作，需要更广访问时请你批准。',
+  review: '在工作区内工作，需要更广访问时交给独立审查。',
+  full: '允许访问本机文件和网络，执行本机命令无需逐次批准。',
+};
+const permissionLabels: Record<DesktopPermissionMode, string> = {
+  ask: '请求批准', review: '代我审批', full: '完全访问',
+};
 
 type ResearchChatAsset = {
   asset_id: string;
@@ -59,17 +69,67 @@ type WikiChatPage = {
 export default function MessageInput(props: { onOpenSkills?: () => void; onOpenModelSettings?: () => void } = {}) {
   const platform = useClientPlatform();
   const desktop = platform.surface === 'desktop';
-  const [goalRunning, setGoalRunning] = createSignal(false);
   const [goalMode, setGoalMode] = createSignal(false);
   const [guidingExistingGoal, setGuidingExistingGoal] = createSignal(false);
   let submitGoalMessage: ((text: string) => Promise<boolean>) | undefined;
   const [goalControlMount, setGoalControlMount] = createSignal<HTMLDivElement>();
-  const [desktopPermissionMode, setDesktopPermissionMode] = createSignal<'ask' | 'auto'>(
-    localStorage.getItem('tcode.desktop.permission-mode') === 'auto' ? 'auto' : 'ask',
-  );
-  const updateDesktopPermissionMode = (mode: 'ask' | 'auto') => {
-    setDesktopPermissionMode(mode);
-    localStorage.setItem('tcode.desktop.permission-mode', mode);
+  const [desktopPermissionMode, setDesktopPermissionMode] = createSignal<DesktopPermissionMode>();
+  const [permissionModeLoading, setPermissionModeLoading] = createSignal(false);
+  const [permissionModeError, setPermissionModeError] = createSignal('');
+  const [permissionRefresh, setPermissionRefresh] = createSignal(0);
+  const permissionBridge = desktop ? window.tcodeDesktop?.chatPermissions : undefined;
+  const pendingPermissionWrites = new Set<string>();
+  const permissionPending = () => isDesktopPermissionPending(sessionStore.currentSessionId() || '', currentHarnessState().runtime_id);
+  const activeDesktopPermissionMode = () => sessionStore.isRunning()
+    ? sessionStore.getSessionRuntimeState(sessionStore.currentSessionId() || '').activeDesktopPermissionMode
+    : null;
+  const applyPermissionMode = (sessionId: string, result: {mode: DesktopPermissionMode; active_mode: DesktopPermissionMode | null}) => {
+    setDesktopPermissionMode(result.mode);
+    const state = untrack(() => sessionStore.getSessionRuntimeState(sessionId));
+    sessionStore.setSessionDesktopApprovalStatus(sessionId, state.permissionReview ?? null, result.active_mode);
+    sessionStore.setDesktopPermissionReady(sessionId, true);
+  };
+  createEffect(() => {
+    const sessionId = sessionStore.currentSessionId();
+    composerIdentity();
+    permissionRefresh();
+    setDesktopPermissionMode(undefined);
+    setPermissionModeError('');
+    setPermissionModeLoading(false);
+    if (!permissionBridge || !sessionId) return;
+    sessionStore.setDesktopPermissionReady(sessionId, false);
+    if (pendingPermissionWrites.has(composerKey(sessionId))) return;
+    setPermissionModeLoading(true);
+    let active = true;
+    onCleanup(() => { active = false; });
+    void permissionBridge(sessionId).then(result => {
+      if (active) applyPermissionMode(sessionId, result);
+    }).catch(() => {
+      if (active) setPermissionModeError('读取权限失败');
+    }).finally(() => {
+      if (active) setPermissionModeLoading(false);
+    });
+  });
+  const updateDesktopPermissionMode = async (mode: DesktopPermissionMode) => {
+    const sessionId = sessionStore.currentSessionId();
+    const identity = composerIdentity();
+    if (!permissionBridge || !sessionId) return;
+    const key = composerKey(sessionId);
+    if (pendingPermissionWrites.has(key)) return;
+    pendingPermissionWrites.add(key);
+    sessionStore.setDesktopPermissionReady(sessionId, false);
+    setPermissionModeError('');
+    try {
+      const result = await permissionBridge(sessionId, mode);
+      if (composerIdentity() === identity && sessionStore.currentSessionId() === sessionId) applyPermissionMode(sessionId, result);
+    } catch (error) {
+      if (composerIdentity() === identity && sessionStore.currentSessionId() === sessionId) {
+        setDesktopPermissionMode(undefined);
+        setPermissionModeError('权限更新未获确认，请重新读取');
+      }
+    } finally {
+      pendingPermissionWrites.delete(key);
+    }
   };
   const draftKey = () => composerKey(sessionStore.currentSessionId());
   const input = () => composerDrafts.get(draftKey()).text;
@@ -297,6 +357,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     deletingGuidanceIds
   } = createGuidanceQueue();
   let textareaRef: HTMLTextAreaElement | undefined;
+  let fileMentionMenu: HTMLDivElement | undefined;
   const {
     composerCollapsed,
     isMinimalComposer,
@@ -396,6 +457,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     mode: 'steer' | 'queue' = 'steer',
     staged?: StagedGuidance,
   ) => {
+    if (mode === 'queue' && permissionPending()) return;
     if (!staged && roundRef()) { setCommandFeedback(roundSendHint); return; }
     if (selectedSkills().length) { setCommandFeedback('请等待当前任务完成后发送带 Skill 的任务'); return; }
     const sessionId = sessionStore.currentSessionId();
@@ -443,8 +505,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         resp.guidance_status === 'classifying'
           ? '正在理解追加指导'
           : acceptedMode === 'steer'
-            ? '已收到，将在下一个安全点应用'
-            : '已加入下一轮队列'
+            ? '已收到指导，等待当前任务接入'
+            : '已排队，当前轮结束后处理'
       );
       if (sessionStore.currentSessionId() === sessionId) void refreshGuidanceQueue(false);
     } catch (e) {
@@ -476,7 +538,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     closeFileMentionMenu();
     setShowUpload(false);
     if (textareaRef) textareaRef.style.height = 'auto';
-    sessionStore.setStatus('追加指导已暂存，点击输入框上方的“追加”后发送');
+    sessionStore.setStatus('指导已暂存，尚未发送。点击“追加”才会交给当前任务。');
   };
 
   const resolveSideQuestionAgentName = () => {
@@ -524,6 +586,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       if (composerIdentity() !== identity) return;
 
       sessionStore.refreshSubagents();
+      if (sessionStore.currentSessionId() === parentSessionId) setCommandFeedback('已发送到侧边聊天，不改变主任务');
       if (sessionStore.currentSessionId() === parentSessionId) openSideChatWorkspace({
         parentSessionId,
         sessionId: resp.session_id,
@@ -774,35 +837,21 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   };
 
   onMount(() => {
-    const dismissCommands = (event: PointerEvent) => {
+    const dismissSuggestions = (event: PointerEvent) => {
       const target = event.target;
-      if (target instanceof Element && showCommandMenu() && target !== textareaRef
-        && !target.closest('[data-testid="slash-command-menu"]')) {
+      if (!(target instanceof Element) || target === textareaRef) return;
+      if (isFileMentionMenuOpen() && !fileMentionMenu?.contains(target)) closeFileMentionMenu();
+      if (showCommandMenu() && !target.closest('[data-testid="slash-command-menu"]')) {
         setIsCommandMenuOpen(false); setCommandView('commands'); setCommandQuery('');
       }
     };
     const focusComposer = () => {
       if (!textareaRef) return;
+      autoSizeTextarea(textareaRef);
       textareaRef.focus();
       const cursor = textareaRef.value.length;
       textareaRef.setSelectionRange(cursor, cursor);
       textareaRef.scrollIntoView({ block: 'nearest' });
-    };
-    const prefillComposer = (event: Event) => {
-      const detail = (event as CustomEvent<{ text?: string; append?: boolean }>).detail || {};
-      const text = String(detail.text || '').trim();
-      if (!text) return;
-      setInput((current) => (
-        detail.append && current.trim() ? `${current.trimEnd()}\n${text}` : text
-      ));
-      queueMicrotask(() => {
-        if (!textareaRef) return;
-        textareaRef.focus();
-        textareaRef.value = input();
-        const cursor = textareaRef.value.length;
-        textareaRef.setSelectionRange(cursor, cursor);
-        autoSizeTextarea(textareaRef);
-      });
     };
     const setResearchContext = (event: Event) => {
       const detail = (event as CustomEvent<{
@@ -849,15 +898,13 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     };
     window.addEventListener('tcode:settings-changed', reloadAfterModelSetup);
     window.addEventListener('tcode-focus-composer', focusComposer as EventListener);
-    document.addEventListener('pointerdown', dismissCommands);
-    window.addEventListener('tcode-prefill-composer', prefillComposer as EventListener);
+    document.addEventListener('pointerdown', dismissSuggestions);
     window.addEventListener('tcode-set-research-context', setResearchContext as EventListener);
     window.addEventListener('tcode-set-wiki-context', setWikiContext as EventListener);
     onCleanup(() => {
       window.removeEventListener('tcode:settings-changed', reloadAfterModelSetup);
       window.removeEventListener('tcode-focus-composer', focusComposer as EventListener);
-      document.removeEventListener('pointerdown', dismissCommands);
-      window.removeEventListener('tcode-prefill-composer', prefillComposer as EventListener);
+      document.removeEventListener('pointerdown', dismissSuggestions);
       window.removeEventListener('tcode-set-research-context', setResearchContext as EventListener);
       window.removeEventListener('tcode-set-wiki-context', setWikiContext as EventListener);
     });
@@ -1243,13 +1290,14 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     e.preventDefault();
     const finalMessage = buildFinalMessage();
     if (!finalMessage) return;
+    if ((!sessionStore.isRunning() || goalMode()) && permissionPending()) return;
     if (!sessionStore.isRunning() && modelTurnBlock()) return;
     const modelNoticeSession = sessionStore.currentSessionId();
     const modelNoticeIdentity = composerIdentity();
     const requestedModel = activeModel();
     if (modelNoticeSession && !sessionStore.isRunning() && !guidingExistingGoal()) {
       if (!await confirmModelSwitch(modelNoticeSession, requestedModel)) return;
-      if (sessionStore.currentSessionId() !== modelNoticeSession || composerIdentity() !== modelNoticeIdentity || activeModel() !== requestedModel || sessionStore.isRunning() || modelTurnBlock()) return;
+      if (sessionStore.currentSessionId() !== modelNoticeSession || composerIdentity() !== modelNoticeIdentity || activeModel() !== requestedModel || sessionStore.isRunning() || modelTurnBlock() || permissionPending()) return;
     }
     const submittedRound = roundRef();
     if (submittedRound && (goalMode() || sessionStore.isRunning() || selectedRuntimeId() !== 'tcode-native')) { setCommandFeedback(roundSendHint); return; }
@@ -1259,9 +1307,13 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       if (runtimeChangePending() || modelChangePending() || !submitGoalMessage) { sessionStore.setStatus('目标模式仍在加载，请稍后发送'); return; }
       const identity = composerIdentity();
       const sessionId = sessionStore.currentSessionId();
+      const isGuidance = guidingExistingGoal();
       if (await submitGoalMessage(finalMessage)) {
-        if (identity === composerIdentity() && sessionId === sessionStore.currentSessionId() && buildFinalMessage() === finalMessage) resetComposer();
-        sessionStore.setStatus(goalRunning() ? '指导已保存，将在下一轮接收' : '目标已提交');
+        if (identity !== composerIdentity() || !sessionId) return;
+        if (sessionId === sessionStore.currentSessionId() && buildFinalMessage() === finalMessage) resetComposer();
+        const receipt = isGuidance ? '目标指导已保存，进入下一轮时读取' : '目标已提交';
+        sessionStore.setSessionStatus(sessionId, receipt);
+        if (isGuidance && sessionId === sessionStore.currentSessionId()) setCommandFeedback(receipt);
       }
       return;
     }
@@ -1316,7 +1368,6 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       runtime_id: currentHarnessState().runtime_id,
       reasoning_effort: sessionStore.selectedReasoningEffort(),
       route_symphony_on_mcp_tool: sessionStore.selectedRouteSymphonyOnMcpTool(),
-      ...(desktop ? { desktop_permission_mode: desktopPermissionMode() } : {}),
       scheduler_mode: sessionStore.selectedSchedulerMode(),
       research_context: {
         schema: 'tcode.research-chat-context.v1',
@@ -1477,8 +1528,25 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   };
 
   return (
-    <div data-composer class="shrink-0 border-t px-3 pb-2 pt-0 backdrop-blur-xl md:px-4" style={{ background: 'color-mix(in srgb, var(--tcode-bg) 72%, transparent)', 'border-color': 'var(--tcode-border)' }}>
-      <GoalModePanel desktopPermissionMode={desktop ? desktopPermissionMode() : undefined} controlMount={goalControlMount()} sessionId={sessionStore.currentSessionId() || undefined} workspaceId={currentWorkspaceId()} identityKey={composerIdentity()} native={currentHarnessState().runtime_id === 'tcode-native'} onRunning={setGoalRunning} onMode={(enabled, guiding) => { setGoalMode(enabled); setGuidingExistingGoal(guiding); }} onSubmitReady={handler => {submitGoalMessage = handler;}} />
+    <div data-composer ref={element => {
+      if (!desktop) return;
+      onMount(() => {
+        const body = element.closest<HTMLElement>('.studio-chat-body');
+        const timeline = body?.querySelector<HTMLElement>('[data-chat-timeline]');
+        if (!body || !timeline) return;
+        const observer = new ResizeObserver(() => {
+          const atBottom = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop <= 2;
+          body.style.setProperty('--chat-composer-height', `${element.offsetHeight}px`);
+          if (atBottom) timeline.scrollTop = timeline.scrollHeight;
+        });
+        observer.observe(element);
+        onCleanup(() => {
+          observer.disconnect();
+          body.style.removeProperty('--chat-composer-height');
+        });
+      });
+    }} data-running={sessionStore.isRunning()} class="shrink-0 border-t px-3 pb-2 pt-0 backdrop-blur-xl md:px-4" style={{ background: 'var(--composer-background, color-mix(in srgb, var(--tcode-bg) 72%, transparent))', 'border-color': 'var(--tcode-border)' }}>
+      <GoalModePanel desktopPermissionMode={desktopPermissionMode()} permissionPending={permissionPending()} controlMount={goalControlMount()} sessionId={sessionStore.currentSessionId() || undefined} workspaceId={currentWorkspaceId()} identityKey={composerIdentity()} native={currentHarnessState().runtime_id === 'tcode-native'} onMode={(enabled, guiding) => { setGoalMode(enabled); setGuidingExistingGoal(guiding); }} onSubmitReady={handler => {submitGoalMessage = handler;}} />
       <div class="composer-resize-row mx-auto flex max-w-6xl items-center gap-2">
         <div role="separator" tabindex="0" aria-label="调整输入区高度" aria-orientation="horizontal"
           aria-valuemin={getTextareaMinHeight()} aria-valuemax={getTextareaMaxHeight()}
@@ -1623,7 +1691,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               role="status"
             >
               <span class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-[#8ed5ff]" />
-              <span class="shrink-0 text-[#b8c8d2]">{guidanceStatusLabel(item().status)}</span>
+              <span class="shrink-0 text-[#b8c8d2]">{guidanceStatusLabel(item().status, item().mode)}</span>
               <span class="min-w-0 flex-1 truncate" title={item().message}>{item().message}</span>
               <Show when={activeGuidanceItems().length > 1}>
                 <span aria-hidden="true" class="shrink-0">+{activeGuidanceItems().length - 1}</span>
@@ -1701,6 +1769,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                     </Show>
                     <Show when={!file.path || !isImageFileRef(file.path)}><button
                       type="button"
+                      aria-label={`移除附件：${file.name}`} title={`移除附件：${file.name}`}
                       onClick={() => setAttachedFiles(prev => prev.filter(f => f.id !== file.id))}
                       class="inline-flex h-9 w-9 items-center justify-center rounded-full border border-[#5a2d32] bg-[#2d1418] text-[#ffb6b0] transition-colors hover:bg-[#3a171c]"
                     >
@@ -1793,7 +1862,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               {(item, index) => (
                 <div class="flex min-w-0 items-center gap-2 px-2.5 py-2" classList={{ 'border-t': index() > 0 }} style={{ 'border-color': 'var(--tcode-border)' }}>
                   <span class="shrink-0 rounded-md bg-[#38bdf8]/10 px-2 py-1 text-[10px] font-semibold text-[#8ed5ff]">
-                    待追加
+                    暂存 · 未发送
                   </span>
                   <span class="min-w-0 flex-1 truncate text-xs" style={{ color: 'var(--tcode-text-muted)' }} title={item.text}>
                     {item.text}
@@ -1830,7 +1899,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
           </div>
         </Show>
 
-        <div class={`composer-input-card rounded-xl border shadow-[0_12px_30px_rgba(0,0,0,0.16)] backdrop-blur-xl ${isMinimalComposer() ? 'p-2' : 'p-2.5 md:p-3'}`} style={{ background: 'color-mix(in srgb, var(--tcode-surface) 82%, transparent)', 'border-color': 'var(--tcode-border)' }}>
+        <div class={`composer-input-card rounded-xl border shadow-[0_12px_30px_rgba(0,0,0,0.16)] backdrop-blur-xl ${isMinimalComposer() ? 'p-2' : 'p-2.5 md:p-3'}`} style={{ background: 'var(--composer-card-background, color-mix(in srgb, var(--tcode-surface) 82%, transparent))', 'border-color': 'var(--composer-card-border, var(--tcode-border))' }}>
           <div class="relative">
             <textarea
               ref={textareaRef}
@@ -1838,14 +1907,15 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               onInput={handleInput}
               onKeyDown={handleKeyDown}
               onClick={handleTextareaClick}
-              placeholder="下达新指令，输入 / 选择命令、$ 选择 Skill、@ 引用文件…"
+              aria-label="消息输入"
+              placeholder={desktop ? '输入消息，@ 引用文件，/ 打开命令' : '下达新指令，输入 / 选择命令、$ 选择 Skill、@ 引用文件…'}
               rows={1}
               class={`w-full resize-none border-0 bg-transparent px-1 outline-none placeholder:text-[var(--tcode-text-muted)] ${isMinimalComposer() ? 'py-1 text-[14px] leading-6' : 'py-1.5 text-[15px] leading-6'}`}
               style={{ resize: 'none', 'overflow-y': 'auto', color: 'var(--tcode-text)' }}
             />
 
             <Show when={isFileMentionMenuOpen()}>
-              <div class="absolute bottom-full left-0 right-0 z-30 mb-3 overflow-hidden rounded-2xl border border-[#2a3136] bg-[#13191d] shadow-[0_20px_40px_rgba(0,0,0,0.28)]">
+              <div ref={fileMentionMenu} class="absolute bottom-full left-0 right-0 z-30 mb-3 overflow-hidden rounded-2xl border border-[#2a3136] bg-[#13191d] shadow-[0_20px_40px_rgba(0,0,0,0.28)]">
                 <div class="flex items-center justify-between gap-3 border-b border-[#2a3136] bg-[#0f1418] px-4 py-3">
                   <span class="text-[11px] uppercase tracking-[0.18em] text-[#8b949e]">
                     Workspace 文件 · @ 选择
@@ -1872,10 +1942,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                         data-file-mention-index={index()}
                         class={`h-16 w-full px-4 py-3 text-left transition-colors ${index() === highlightedFileMentionIndex() ? 'bg-[#182027]' : 'hover:bg-[#171f24]'}`}
                         onMouseEnter={() => setHighlightedFileMentionIndex(index())}
-                        onMouseDown={(event) => {
-                          event.preventDefault();
-                          applyFileMention(item);
-                        }}
+                        onMouseDown={event => event.preventDefault()}
+                        onClick={() => applyFileMention(item)}
                       >
                         <div class="flex items-center justify-between gap-4">
                           <div class="min-w-0 flex-1">
@@ -1909,8 +1977,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
             <details class="composer-goal-slot" ref={element => onMount(() => {
               const pane = element.closest('.composer-input-card')!;
               let compact: boolean | undefined;
-              const observer = new ResizeObserver(() => {
-                const next = pane.clientWidth - 24 <= 620;
+              const observer = new ResizeObserver(([entry]) => {
+                const next = entry.contentRect.width <= 620;
                 if (next !== compact) element.open = !next;
                 compact = next;
               });
@@ -1943,6 +2011,25 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               model={{selected:activeModel,available:models,visible:visibleModelOptions,error:modelLoadError,pending:modelChangePending,onChange:handleModelChange,onRefresh:()=>{if(!modelsLoading()) void loadAvailableModels(sessionStore.currentSessionId(), true);}}}
             />
           </div>
+          <Show when={permissionBridge && currentHarnessState().runtime_id === 'tcode-native' && sessionStore.currentSessionId()}>
+            <Show when={permissionModeError()}>
+              <div class="flex flex-wrap items-center gap-x-2 text-xs text-[var(--tcode-text-muted)]">
+                <span role="status">{permissionModeError()}</span>
+                <button type="button" class="min-h-8 rounded px-1 text-[var(--tcode-primary)] underline focus-visible:outline" onClick={() => setPermissionRefresh(n => n + 1)}>重新读取权限</button>
+              </div>
+            </Show>
+            <Show when={!goalMode() && activeDesktopPermissionMode()}>
+              {active => <Show when={permissionPending() || active() !== desktopPermissionMode()}>
+                <p role="status" data-desktop-permission-turn class="px-1 py-1 text-xs text-[var(--tcode-text-muted)]">
+                  当前轮 <span classList={{ 'text-[var(--tcode-danger)]': active() === 'full' }}>{permissionLabels[active()]}</span>
+                  {' · 下一轮 '}{permissionPending() ? '权限待确认' : permissionLabels[desktopPermissionMode()!]}
+                </p>
+              </Show>}
+            </Show>
+            <Show when={goalMode() && (desktopPermissionMode() === 'full' || desktopPermissionMode() === 'review')}>
+              <p class="px-1 py-1 text-xs text-[var(--tcode-text-muted)]">目标模式的执行操作仍需在「结果审查」中批准。</p>
+            </Show>
+          </Show>
           <div class="composer-toolbar">
             <div class="composer-tools-left">
               <button
@@ -1970,38 +2057,49 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               >
                 <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-6 w-6"><path d="M3 17C8 10 13 2 15 4S5 20 10 20s9-14 11-10-5 8-1 9" /></svg>
               </button>
-              <Show when={desktop}>
-                <select
-                  aria-label="权限模式"
-                  title="请求批准：包括文件读取在内的操作按权限规则确认；目标后台遇到审批会停下。自动批准不绕过拒绝规则或沙箱。"
-                  class="h-10 rounded-full border border-[#3e484f] bg-[#171c20] px-3 text-sm font-medium text-[#bdc8d1]"
-                  value={desktopPermissionMode()}
-                  onChange={(event) => updateDesktopPermissionMode(event.currentTarget.value as 'ask' | 'auto')}
-                  disabled={sessionStore.isRunning()}
-                >
-                  <option value="ask">请求批准</option>
-                  <option value="auto">自动批准</option>
-                </select>
-              </Show>
               <span class="composer-key-hint">{goalMode() ? (guidingExistingGoal() ? '回车补充指导' : '回车发送目标') : sessionStore.isRunning() ? '回车暂存' : '回车发送'}</span>
               <Show when={!composerCollapsed()}>
-                <span>Shift+回车换行</span>
+                <span class="composer-inline-hint">Shift+回车换行</span>
               </Show>
               <Show when={sessionStore.isRunning() && !goalMode()}>
                 <Show when={!composerCollapsed()}>
-                  <span>Alt+回车旁路提问</span>
+                  <span class="composer-inline-hint">Alt+回车单独提问</span>
                 </Show>
               </Show>
             </div>
 
             <div class="composer-tools-right">
+              <Show when={permissionBridge && currentHarnessState().runtime_id === 'tcode-native'}>
+                <select
+                  aria-label="权限模式"
+                  title={permissionModeError() || permissionDescriptions[desktopPermissionMode() ?? 'ask']}
+                  class="h-10 rounded-full border border-[#3e484f] bg-[#171c20] px-3 text-sm font-medium"
+                  style={{ color: desktopPermissionMode() === 'full' ? 'var(--tcode-danger)' : undefined }}
+                  classList={{ 'text-[#bdc8d1]': desktopPermissionMode() !== 'full' }}
+                  value={desktopPermissionMode() ?? ''}
+                  onChange={(event) => {
+                    const mode = event.currentTarget.value as DesktopPermissionMode;
+                    event.currentTarget.value = desktopPermissionMode() ?? '';
+                    void updateDesktopPermissionMode(mode);
+                  }}
+                  disabled={!sessionStore.currentSessionId() || permissionPending()}
+                >
+                  <option value="" disabled>{permissionModeError() ? '权限未确认' : permissionModeLoading() ? '正在读取权限' : '权限待确认'}</option>
+                  <option value="ask">请求批准</option>
+                  <option value="review">代我审批</option>
+                  <option value="full">完全访问</option>
+                </select>
+              </Show>
             <Show
               when={sessionStore.isRunning()}
               fallback={
                 <button
                   type="submit"
+                  aria-label="发送消息"
+                  title="发送消息（回车）"
                   disabled={
                     Boolean(modelTurnBlock())
+                    || permissionPending()
                     || runtimeChangePending()
                     || modelChangePending()
                     || (!input().trim() && attachedFiles().length === 0)
@@ -2011,7 +2109,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class={isMinimalComposer() ? 'h-3.5 w-3.5' : 'h-4 w-4'}>
                     <path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z" />
                   </svg>
-                  {isMinimalComposer() ? '发送' : '发送指令'}
+                  <span class="composer-send-label">{isMinimalComposer() ? '发送' : '发送指令'}</span>
                 </button>
               }
             >
@@ -2041,21 +2139,21 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                   class={`inline-flex items-center justify-center rounded-full border border-[#7b61ff]/28 bg-[#7b61ff]/12 font-semibold text-[#d8ceff] disabled:opacity-50 ${isMinimalComposer() ? 'px-3 py-2 text-xs' : 'px-4 py-2.5 text-sm'}`}
                   title="主任务继续运行，这条消息走旁路子会话"
                 >
-                  {askingSideQuestion() ? '处理中...' : isMinimalComposer() ? '旁路' : '旁路提问'}
+                  {askingSideQuestion() ? '发送中…' : '单独提问'}
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     void handleGuideSubmit('queue');
                   }}
-                  disabled={!input().trim() && attachedFiles().length === 0}
+                  disabled={permissionPending() || (!input().trim() && attachedFiles().length === 0)}
                   class={`inline-flex items-center justify-center gap-2 rounded-full border border-[#f1a02b]/28 bg-[#f1a02b]/12 font-semibold text-[#ffe1b3] disabled:opacity-50 ${isMinimalComposer() ? 'px-3 py-2 text-xs' : 'px-4 py-2.5 text-sm'}`}
                   title="明确作为下一轮消息执行"
                 >
                   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class={isMinimalComposer() ? 'h-3.5 w-3.5' : 'h-4 w-4'}>
                     <path d="M19 11H13V5h-2v6H5v2h6v6h2v-6h6z" />
                   </svg>
-                  {isMinimalComposer() ? '排队' : '排队追加'}
+                  {isMinimalComposer() ? '排队' : '排到下一轮'}
                 </button>
                 <button
                   type="button"
@@ -2078,9 +2176,9 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         </div>
 
         <Show when={!composerCollapsed()}>
-          <div class="mt-3 hidden text-center text-xs text-[#8b949e] sm:block">
+          <div class="composer-footer-hint mt-3 hidden text-center text-xs text-[#8b949e] sm:block">
             {goalMode() ? '从聊天框发送目标或补充指导；暂停、恢复与停止请使用目标状态入口。' : sessionStore.isRunning()
-              ? '运行中按回车先暂存到上方，点击“追加”才发送；Alt+回车可旁路提问，黄色按钮会排队执行。'
+              ? '回车只暂存，点击“追加”才发送；单独提问不改变主任务，排队消息在本轮结束后处理。'
               : '按回车发送消息，Shift+回车换行。'}
           </div>
         </Show>

@@ -100,14 +100,14 @@ class _BoundedMember:
         return chunk
 
 
-async def _upload_directory(path, workspace_id, *, _open_file=None, _check_directory=None, service_id=''):
+async def _upload_directory(path, workspace_id, *, _open_file=None, _check_directory=None, service_id='', _endpoint=None):
     if _check_directory:
         _check_directory()
     files = _directory_entries(path, _open_file=_open_file)
     from .custom_targets import file_identity
     from ..artifact_transport import _artifact_endpoint
-    selected, base, headers = _artifact_endpoint(service_id)
-    async with httpx.AsyncClient(timeout=900, headers=headers) as client:
+    selected, base, headers = _endpoint or _artifact_endpoint(service_id)
+    async with httpx.AsyncClient(timeout=900, headers=headers, **({"trust_env":False, "follow_redirects":False} if _endpoint else {})) as client:
         if _check_directory:
             _check_directory()
         response = await client.post(base + '/api/v1/bundles', json={'name': path.name, 'workspace_id': workspace_id})
@@ -204,13 +204,14 @@ async def upload_file_as_artifact(
     workspace_id: str,
     _open_file=None,
     service_id: str = '',
+    _endpoint=None,
 ) -> dict[str, str]:
     from ..artifact_transport import _artifact_endpoint
-    selected, base, headers = _artifact_endpoint(service_id)
+    selected, base, headers = _endpoint or _artifact_endpoint(service_id)
     timeout = float(os.environ.get("TMCP_ARTIFACT_PROXY_TIMEOUT_SECONDS", "900") or 900)
     media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, **({"trust_env":False, "follow_redirects":False} if _endpoint else {})) as client:
             with (_open_file(path) if _open_file else path.open("rb")) as stream:
                 response = await client.post(
                     f"{base}/api/v1/artifacts",
@@ -267,6 +268,10 @@ async def prepare_mcp_artifact_arguments(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Upload only local file values needed by this remote MCP invocation."""
 
+    # Files mentioned in a contract query describe possible inputs, not a transfer.
+    if (server_name, tool_name) == ("job-protocol-mcp", "describe_target_tool"):
+        return arguments, []
+
     from .dynamic_headers import split, CONTEXT
     business, values = split(arguments)
     if values or CONTEXT in arguments:
@@ -279,14 +284,26 @@ async def prepare_mcp_artifact_arguments(
     from ..artifact_transport import _artifact_endpoint
     from .custom_targets import configured_alias, pinned_target, validate_read_bindings, open_authorized_input, verify_authorized_directory
     artifact_target = target_server
+    from .personal_binding import async_file_endpoint
+    from ._utils import _context_workspace_claims
+    personal_endpoint = async_file_endpoint(target_server, '', _context_workspace_claims(context))
+    from ..workspace.input_resources import input_file_contract, _target_arguments
+    claimed_server, claimed_tool, _, _ = _target_arguments(server_name, tool_name, arguments)
+    pinned = input_file_contract(context, claimed_server, claimed_tool) or {}
+    if pinned.get("binding_fingerprint") and not personal_endpoint:
+        raise ArtifactBoundaryError("原个人文件绑定不可用，不改用共享服务")
     if target_server.startswith('plugin-'):
         from ..artifact_services import _mapping
         if target_server not in _mapping('TMCP_ARTIFACT_TARGET_SERVICES'):
             artifact_target = configured_alias(target_server, context)
     if artifact_target:
         for source in _reference_services(arguments):
-            _artifact_endpoint(source, target_server=artifact_target)
-    if not target_server.startswith('plugin-') and not requires_lazy_artifact_transport(server_name, tool_name, arguments):
+            if personal_endpoint:
+                if source != personal_endpoint[0]:
+                    raise ArtifactBoundaryError("输入引用与绑定文件服务不匹配")
+            else:
+                _artifact_endpoint(source, target_server=artifact_target)
+    if not personal_endpoint and not target_server.startswith('plugin-') and not requires_lazy_artifact_transport(server_name, tool_name, arguments):
         return arguments, []
 
     workspace_id = _context_workspace_id(context)
@@ -322,6 +339,15 @@ async def prepare_mcp_artifact_arguments(
         raise ArtifactBoundaryError(str(exc)) from exc
     except (KeyError, IndexError, TypeError) as exc:
         raise ArtifactBoundaryError("持久输入路径绑定与参数不一致，未上传；不能重新推断输入") from exc
+    if personal_endpoint:
+        from ..server.job_protocol import _digest
+        pinned = input_file_contract(context, claimed_server, claimed_tool) or {}
+        owner = _context_workspace_claims(context)
+        key, base, headers = personal_endpoint
+        current = _digest([claimed_server, [owner.get('tenant_id'), owner.get('user_id')], base.removesuffix('/artifact') + '/mcp',
+                           key, 'Bearer ' + headers['X-Artifact-Token']])
+        if current != pinned.get('binding_fingerprint'):
+            raise ArtifactBoundaryError("任务原文件绑定不可用或已变化；未上传")
     resolved_inputs: dict[tuple, Path] = {}
     for path, kind in (declared or {}).items():
         if custom:
@@ -391,7 +417,7 @@ async def prepare_mcp_artifact_arguments(
             cache_key = resolved.resolve(strict=True).as_posix()
         artifact_ref = uploaded_by_path.get(cache_key)
         if artifact_ref is None:
-            service_id, _, _ = _artifact_endpoint(target_server=artifact_target)
+            service_id, _, _ = personal_endpoint or _artifact_endpoint(target_server=artifact_target)
             if context is not None:
                 await context.report_progress(
                     {
@@ -402,6 +428,8 @@ async def prepare_mcp_artifact_arguments(
                 )
             options = {}
             directory = grant['kind'] == 'directory' if grant else resolved.is_dir()
+            if personal_endpoint:
+                options['_endpoint'] = personal_endpoint
             if grant:
                 options['_open_file'] = lambda item: open_authorized_input(grant, item)
                 if directory:

@@ -1020,6 +1020,11 @@ class AgentWorkspaceManager:
                     workspace=workspace,
                     resource_context=resource_context,
                 )
+                if copy_control_changes:
+                    workspace.provenance["fork_baseline"] = {
+                        name: cls._fork_signature(worktree_root, name)
+                        for name in cls._fork_candidates(worktree_root, base_sha)
+                    }
             except Exception:
                 cls._run_git(
                     repo_root,
@@ -1033,6 +1038,26 @@ class AgentWorkspaceManager:
                 raise
             cls._write_metadata(workspace)
             return workspace
+
+    @classmethod
+    def _fork_candidates(cls, root: Path, base: str) -> set[str]:
+        tracked = cls._run_git(root, "diff", "--name-only", "--no-renames", "-z", base, "--").stdout
+        untracked = cls._run_git(root, "ls-files", "--others", "--exclude-standard", "-z").stdout
+        return set(filter(None, (tracked + untracked).split("\0")))
+
+    @staticmethod
+    def _fork_signature(root: Path, name: str) -> str:
+        path = root / name
+        if any(p.is_symlink() for p in path.parents if p.is_relative_to(root)):
+            return "unavailable"
+        if path.is_symlink():
+            return "link:" + os.readlink(path)
+        if not path.exists():
+            return "missing"
+        if not path.is_file():
+            return "directory"
+        with path.open("rb") as source:
+            return f"{path.stat().st_mode & 0o111}:{hashlib.file_digest(source, 'sha256').hexdigest()}"
 
     @classmethod
     def _copy_control_changes(cls, repo_root: Path, worktree_root: Path) -> None:
@@ -1129,24 +1154,32 @@ class AgentWorkspaceManager:
             cls._write_metadata(workspace)
             return workspace
         try:
-            output = cls._run_git(
-                workspace.worktree_path,
-                "status",
-                "--porcelain=v1",
-                "-uall",
-            ).stdout.rstrip("\r\n")
-            changed_files = []
-            for line in output.splitlines():
-                path_text = line[3:].strip() if len(line) >= 4 else line.strip()
-                if " -> " in path_text:
-                    path_text = path_text.split(" -> ", 1)[1]
-                if path_text:
-                    changed_files.append(path_text)
             input_paths = {
                 str(item.get("worktree_relative_path") or "").strip().strip("/")
                 for item in list(workspace.input_resources or [])
                 if isinstance(item, dict) and bool(item.get("snapshot_created"))
             }
+            baseline = workspace.provenance.get("fork_baseline")
+            if isinstance(baseline, dict):
+                candidates = cls._fork_candidates(workspace.worktree_path, workspace.base_sha)
+                changed_files = [
+                    name for name in candidates | baseline.keys()
+                    if name not in baseline or cls._fork_signature(workspace.worktree_path, name) != baseline[name]
+                ]
+            else:
+                output = cls._run_git(
+                    workspace.worktree_path,
+                    "status",
+                    "--porcelain=v1",
+                    "-uall",
+                ).stdout.rstrip("\r\n")
+                changed_files = []
+                for line in output.splitlines():
+                    path_text = line[3:].strip() if len(line) >= 4 else line.strip()
+                    if " -> " in path_text:
+                        path_text = path_text.split(" -> ", 1)[1]
+                    if path_text:
+                        changed_files.append(path_text)
             changed_files = [
                 path
                 for path in changed_files

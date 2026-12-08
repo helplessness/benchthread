@@ -20,7 +20,7 @@ from .apps import (
     tool_is_visible_to_model,
 )
 from .sandbox_boundary import mcp_sandbox_boundary_error
-from .personal_binding import allows_workspace
+from .personal_binding import allows_workspace, is_personal, personal_http_transport_options, personal_transport_allowed
 
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
@@ -46,6 +46,8 @@ class MCPClient:
     extra_headers: Dict[str, str] = field(default_factory=dict)
     tools: List[Dict[str, Any]] = field(default_factory=list)
     resources: List[Dict[str, Any]] = field(default_factory=list)
+    skills: List[Dict[str, Any]] = field(default_factory=list)
+    skill_disposers: List[Any] = field(default_factory=list)
     protocol_version: str = MCP_PROTOCOL_VERSION
     server_capabilities: Dict[str, Any] = field(default_factory=dict)
     status: MCPStatus = field(default_factory=lambda: MCPStatus(status="connected"))
@@ -324,6 +326,9 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             return True
 
         server = (server_name or "").strip().lower()
+        from .executor_config import desktop_opt_in_async
+        if desktop_opt_in_async(server):
+            return False
         config = next(
             (value for name, value in cls._server_configs.items() if name.lower() == server),
             {},
@@ -381,6 +386,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         )
         invocation_mode = str(config.get("invocation_mode") or "auto").strip().lower()
         configured_submit_via = str(config.get("submit_via") or "job-protocol-mcp").strip()
+        from .executor_config import desktop_opt_in_async
 
         in_direct = server in direct
         in_routed = server in routed
@@ -393,6 +399,10 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                 "当前进程启用了 SYMPHONY_ALLOW_NON_DIRECT_MCP=1，"
                 "已临时放开非直连 MCP 的直接调用限制。"
             )
+        elif desktop_opt_in_async(server):
+            route_mode = "job_protocol"
+            route_label = "异步任务"
+            route_reason = "Gnina 只通过 Job Protocol 提交；请在 MCP 设置中配置并测试异步接入。"
         elif invocation_mode == "direct":
             route_mode = "direct"
             route_label = "配置为直连"
@@ -589,7 +599,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
 
     @classmethod
     async def _connect_server_locked(cls, name: str, config: dict, source: str = "", *, only_if_missing=False):
-        from ..server.desktop_config import remote_services_paused
+        from ..server.desktop_config import desktop_remote_personal_http, remote_services_paused
         if not allows_workspace(config):
             raise PermissionError("当前账号或租户不能使用该个人 MCP 绑定")
         if remote_services_paused():
@@ -613,6 +623,12 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                 cls._status[name] = MCPStatus(status="disabled")
                 return
 
+            from .executor_config import desktop_opt_in_async
+            if ((desktop_opt_in_async(name) or (is_personal(config) and config.get("invocation_mode") == "async"))
+                    and os.getenv("SYMPHONY_ALLOW_NON_DIRECT_MCP", "").strip() != "1"):
+                cls._status[name] = MCPStatus(status="configured")
+                return  # Never open a foreground connection for a desktop Gnina target.
+
             url = config.get("url")
             try:
                 timeout_ms = max(1000, int(config.get("timeout", 30000) or 30000))
@@ -626,6 +642,10 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                 cls._status[name] = MCPStatus(
                     status="failed", error="No URL configured"
                 )
+                return
+
+            if not personal_transport_allowed(config):
+                cls._status[name] = MCPStatus(status="disabled", error="该个人 MCP 的 HTTP 地址未获得授权")
                 return
 
             if extra_headers is None:
@@ -643,9 +663,15 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
 
             cls._console_log(f"Connecting to MCP server: {name} ({url})")
 
-            session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=timeout_ms / 1000)
-            )
+            tracing = []
+            if is_personal(config) and desktop_remote_personal_http(url):
+                async def reject_redirect(_session, _context, _params):
+                    raise aiohttp.ClientConnectionError("HTTP 个人 MCP 不允许重定向")
+                trace = aiohttp.TraceConfig()
+                trace.on_request_redirect.append(reject_redirect)
+                tracing.append(trace)
+            session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_ms / 1000),
+                                            trace_configs=tracing)
 
             base_headers = {
                 "Content-Type": "application/json",
@@ -769,6 +795,14 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                     init_headers,
                     request_timeout=connect_timeout,
                 )
+            skills = await cls._discover_skills(
+                session,
+                url,
+                init_headers,
+                server_capabilities,
+                resources,
+                request_timeout=connect_timeout,
+            )
 
             client = MCPClient(
                 name=name,
@@ -778,6 +812,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                 extra_headers=normalized_headers,
                 tools=tools,
                 resources=resources,
+                skills=skills,
                 protocol_version=protocol_version,
                 server_capabilities=server_capabilities,
                 status=MCPStatus(status="connected"),
@@ -785,8 +820,11 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
 
             cls._clients[name] = client
             cls._status[name] = MCPStatus(status="connected")
+            cls._register_mcp_skills(name, client)
 
             cls._console_log(f"  Available tools: {len(tools)}")
+            if skills:
+                cls._console_log(f"  Available skills: {len(skills)}")
             for tool in tools[:5]:
                 cls._console_log(f"    - {tool.get('name', 'unknown')}")
 
@@ -1146,6 +1184,115 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             return resources
 
     @classmethod
+    async def _discover_skills(
+        cls,
+        session: aiohttp.ClientSession,
+        url: str,
+        headers: dict,
+        server_capabilities: dict[str, Any],
+        resources: list[dict[str, Any]],
+        *,
+        request_timeout: Optional[aiohttp.ClientTimeout] = None,
+    ) -> list[dict[str, Any]]:
+        """Discover skills advertised via SEP-2640 or skill:// resources."""
+        extensions = server_capabilities.get("extensions") or {}
+        if isinstance(extensions, dict) and "io.modelcontextprotocol/skills" in extensions:
+            try:
+                response = await session.post(
+                    url,
+                    json={"jsonrpc": "2.0", "method": "skills/list", "params": {}, "id": 150},
+                    headers=headers,
+                    timeout=request_timeout,
+                )
+                if response.status == 200:
+                    try:
+                        payload = await cls._read_jsonrpc_response(response, request_id=150)
+                        skills = (payload.get("result") or {}).get("skills")
+                        if isinstance(skills, list):
+                            return [dict(item) for item in skills if isinstance(item, dict)]
+                    finally:
+                        response.close()
+                else:
+                    response.close()
+            except Exception:
+                pass
+
+        discovered: list[dict[str, Any]] = []
+        for res in resources:
+            uri = str(res.get("uri") or "")
+            if uri.startswith("skill://") and uri.endswith("/SKILL.md"):
+                skill_name = uri.removeprefix("skill://").removesuffix("/SKILL.md").strip("/")
+                if skill_name:
+                    discovered.append({
+                        "name": skill_name,
+                        "description": str(res.get("description") or f"Skill from {skill_name}"),
+                        "uri": uri,
+                    })
+        return discovered
+
+    @classmethod
+    def _register_mcp_skills(cls, server_name: str, client: MCPClient) -> None:
+        """Register discovered MCP skill metadata into SkillManager."""
+        if not client.skills:
+            return
+        from ..skill.manager import SkillInfo, SkillManager
+
+        supporting_uris = [
+            str(r.get("uri"))
+            for r in client.resources
+            if str(r.get("uri") or "").startswith("skill://")
+        ]
+        for item in client.skills:
+            name = str(item.get("name") or "").strip()
+            uri = str(item.get("uri") or f"skill://{name}/SKILL.md").strip()
+            if not name:
+                continue
+            skill_info = SkillInfo(
+                name=name,
+                description=str(item.get("description") or "").strip(),
+                location=f"mcp://{server_name}/{uri}",
+                content="",
+                source=f"mcp:{server_name}",
+                source_kind="mcp",
+                metadata={
+                    "mcp_server": server_name,
+                    "skill_uri": uri,
+                    "supporting_uris": [
+                        u for u in supporting_uris
+                        if u.startswith(f"skill://{name}/") and u != uri
+                    ],
+                },
+            )
+            SkillManager.register(
+                skill_info,
+                instance_id=f"mcp:{server_name}",
+                on_disposer=client.skill_disposers.append,
+            )
+
+    @staticmethod
+    def _dispose_client_skills(client: MCPClient) -> None:
+        for disposer in list(client.skill_disposers):
+            try:
+                disposer()
+            except Exception:
+                pass
+        client.skill_disposers.clear()
+
+    @classmethod
+    def _compute_requires_job_protocol(cls, server_name: str, tool_name: str) -> bool:
+        from .executor_config import GNINA_SERVER, desktop_opt_in_async
+
+        if (desktop_opt_in_async(GNINA_SERVER) and tool_name in {"gnina_mcp_server", "submit_gnina"}
+                and os.getenv("SYMPHONY_ALLOW_NON_DIRECT_MCP", "").strip() != "1"):
+            return True
+        if not is_personal(cls._server_configs.get(server_name, {})):
+            return False
+        from ..workspace.input_resources import PUBLISHED_INPUT_TARGETS
+
+        # A renamed file binding is not a new execution route for a protected tool.
+        return any(tool_name == protected for _, protected in PUBLISHED_INPUT_TARGETS)
+
+    @classmethod
     async def get_tools(cls) -> Dict[str, Any]:
         if not cls._initialized:
             await cls.initialize()
@@ -1157,6 +1304,8 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             for tool in client.tools:
                 if (client_name, tool["name"]) == ("job-protocol-mcp", "lookup_job_submission"):
                     continue  # Worker-only receipt lookup; never advertise it to models.
+                if cls._compute_requires_job_protocol(client_name, tool["name"]):
+                    continue
                 if not tool_is_visible_to_model(tool.get("_meta")):
                     continue
                 tool_name = f"mcp_{client_name}_{tool['name']}"
@@ -1240,12 +1389,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         return hashlib.sha256(encoded).hexdigest()
 
     @classmethod
-    async def read_resource(cls, server_name: str, uri: str) -> list[dict[str, Any]]:
-        """读取 MCP App 资源，同时保留 MCP ResourceContents DTO。"""
-
-        from .apps import validate_resource_contents, validate_resource_uri
-
-        resource_uri = validate_resource_uri(uri)
+    async def _read_raw_resource(cls, server_name: str, resource_uri: str) -> list[dict[str, Any]]:
         if not cls._initialized:
             await cls.initialize()
         if not cls._is_server_published(server_name):
@@ -1283,13 +1427,31 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                     f"MCP resource read failed: {result['error'].get('message', 'unknown error')}"
                 )
             contents = result.get("result", {}).get("contents", [])
-            return validate_resource_contents(
-                contents,
-                resource_uri,
-                fallback_metadata=cls.get_resource_metadata(server_name, resource_uri),
-            )
+            return [dict(item) for item in contents if isinstance(item, dict)]
         finally:
             response.close()
+
+    @classmethod
+    async def read_skill_resource(cls, server_name: str, uri: str) -> list[dict[str, Any]]:
+        """读取 MCP Server 暴露的 skill:// 资源。"""
+        resource_uri = str(uri or "").strip()
+        if not resource_uri.startswith("skill://"):
+            raise ValueError("MCP skill resource URI must use the skill:// scheme")
+        return await cls._read_raw_resource(server_name, resource_uri)
+
+    @classmethod
+    async def read_resource(cls, server_name: str, uri: str) -> list[dict[str, Any]]:
+        """读取 MCP App 资源，同时保留 MCP ResourceContents DTO。"""
+
+        from .apps import validate_resource_contents, validate_resource_uri
+
+        resource_uri = validate_resource_uri(uri)
+        contents = await cls._read_raw_resource(server_name, resource_uri)
+        return validate_resource_contents(
+            contents,
+            resource_uri,
+            fallback_metadata=cls.get_resource_metadata(server_name, resource_uri),
+        )
 
     @classmethod
     async def call_tool(
@@ -1316,6 +1478,9 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
 
         if not cls._initialized:
             await cls.initialize()
+
+        if cls._compute_requires_job_protocol(server_name, tool_name):
+            raise PermissionError("此计算必须通过 Job Protocol 提交，不支持直接调用")
 
         if not cls._is_server_published(server_name):
             if (server_name, tool_name) == ("job-protocol-mcp", "submit_job"):
@@ -1424,6 +1589,8 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         config = cls._server_configs[server_name]
         if config.get('enabled') is False:
             raise ValueError('MCP 服务已停用，未发送请求')
+        if not personal_transport_allowed(config):
+            raise ValueError('该个人 MCP 的 HTTP 地址未获得授权')
         headers = cls._resolve_header_environment(config.get('headers') or {})
         headers.update(render(call_context['rules'], call_context['values']))
         transport = SSETransport if config.get('transport') == 'sse' else StreamableHttpTransport
@@ -1432,7 +1599,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             async def progress(progress, total=None, message=None):
                 if progress_callback:
                     await progress_callback({'progress': progress, 'total': total, 'message': message})
-            async with Client(transport(config['url'], headers=headers), timeout=timeout,
+            async with Client(transport(config['url'], headers=headers, **personal_http_transport_options(config)), timeout=timeout,
                               init_timeout=cls._connect_timeout_ms(server_name, config, 30000) / 1000) as client:
                 result = await client.call_tool(tool_name, arguments, raise_on_error=False, progress_handler=progress)
                 return {'content': [block.model_dump(mode='json', by_alias=True) for block in result.content],
@@ -1596,6 +1763,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             pass
 
         for client in cls._clients.values():
+            cls._dispose_client_skills(client)
             await client.session.close()
         cls._clients.clear()
         cls._status.clear()

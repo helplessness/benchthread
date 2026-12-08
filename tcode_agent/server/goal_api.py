@@ -6,14 +6,17 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..session.manager import SessionManager
 from .workspace_scope import _workspace_context_from_request, _session_owner_kwargs
 from .state import ServerState
-from .goal_mode import ACTIVE, public_goal, change_goal, goal_service, flush_goal_guidance, record_goal_guidance
+from .goal_mode import ACTIVE, public_goal, change_goal, goal_service, flush_goal_guidance, record_goal_guidance, received_goal_results
 
 router = APIRouter()
 
 
+GoalDesktopPermission = Literal['ask', 'auto', 'review', 'full']
+
+
 class GoalStart(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    desktop_permission_mode: Literal['ask', 'auto'] | None = None
+    desktop_permission_mode: GoalDesktopPermission | None = None
     workspace_id: str = Field(min_length=1, max_length=128)
     objective: str = Field(min_length=1, max_length=4000)
     criteria: str = Field(default='完成用户研究目标中的要求，结论必须有可核验证据；不明确时先询问用户，不得虚构实验结果。', min_length=1, max_length=4000)
@@ -27,10 +30,13 @@ class GoalStart(BaseModel):
 
 class GoalAction(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    desktop_permission_mode: Literal['ask', 'auto'] | None = None
+    desktop_permission_mode: GoalDesktopPermission | None = None
     workspace_id: str = Field(min_length=1, max_length=128)
     goal_id: str = Field(min_length=1, max_length=100)
-    action: Literal['pause', 'resume', 'stop', 'guide', 'answer', 'review_policy']
+    action: Literal['pause', 'resume', 'stop', 'guide', 'answer', 'review_policy', 'edit']
+    revision: int | None = Field(default=None, ge=1)
+    objective: str = Field(default='', max_length=4000)
+    criteria: str = Field(default='', max_length=4000)
     auto_approve_reviews: bool = False
     max_auto_computations: int = Field(default=3, ge=1, le=100)
     question_id: str = Field(default='', max_length=100)
@@ -59,6 +65,12 @@ def goal_response(session, goal):
         goal.pop('progress_observations', None)
         goal.pop('pending_text_repair', None)  # Private verifier/source handoff.
         goal.pop('text_repair_run_id', None)
+        goal.pop('text_repair_revision', None)
+        if 'edit_history' in goal:
+            goal['edit_history'] = [{k: item[k] for k in ('revision', 'objective', 'criteria', 'edited_at')}
+                                    for item in goal['edit_history']]
+        if goal.get('status') == 'paused':
+            goal['received_result_identifier'] = next(reversed(tuple(received_goal_results(session, goal))), None)
         # A local observation is not a live remote health check or cancellation receipt.
         from ..runtime.task_runtime import TaskRuntimeStore
         try:
@@ -132,12 +144,38 @@ async def goal_action(session_id: str, body: GoalAction, request: Request):
 
 
 async def _apply_goal_action(session_id, body, request):
-    session, scope = await scoped_session(request, session_id, body.workspace_id, native=body.action in {'resume', 'guide', 'answer'})
+    session, scope = await scoped_session(request, session_id, body.workspace_id, native=body.action in {'resume', 'guide', 'answer', 'edit'})
     goal = public_goal(session)
     if not goal or goal['id'] != body.goal_id:
         raise HTTPException(409, '目标状态已变化，请刷新后重试')
     if goal['status'] == 'stopped' or (goal['status'] == 'completed' and body.action != 'answer'):
         raise HTTPException(409, '目标已经结束，请创建新目标')
+    if body.action == 'edit':
+        objective, criteria = body.objective.strip(), body.criteria.strip()
+        if not objective or not criteria or body.revision is None:
+            raise HTTPException(422, '请填写研究目标和完成条件，并从目标详情保存')
+
+        def edit(current):
+            latest = public_goal(current)
+            if (not latest or latest['id'] != body.goal_id or latest['status'] in {'completed', 'stopped'}
+                    or latest.get('revision', 1) != body.revision):
+                raise HTTPException(409, '目标已结束或被修改，请重新打开编辑后核对')
+            if (latest['objective'], latest['criteria']) == (objective, criteria):
+                return latest
+            prior = {k: latest[k] for k in ('objective', 'criteria', 'progress', 'next_step', 'validation',
+                                            'validation_message_id') if k in latest}
+            latest.setdefault('edit_history', []).append(dict(prior, revision=body.revision, edited_at=time.time()))
+            for key in ('validation', 'validation_message_id', 'pending_text_repair',
+                        'progress_observations', 'no_progress_rounds'):
+                latest.pop(key, None)
+            latest.update(objective=objective, criteria=criteria, revision=body.revision + 1,
+                          updated_at=time.time(), next_step='', progress='')
+            current.metadata['goal_mode'] = latest
+            return latest
+
+        # Editing isn't a resume, approval, or new submission. The existing
+        # supervisor picks up the revision on its next eligible round.
+        return goal_response(session, await SessionManager.mutate(session_id, edit, **scope))
     if body.action == 'review_policy':
         result = await change_goal(session_id, scope, goal['id'],
                                   auto_approve_reviews=body.auto_approve_reviews,

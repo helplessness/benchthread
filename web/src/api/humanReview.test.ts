@@ -1,5 +1,37 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { getHumanReviewQueue } from './humanReview';
+import { approveHumanReview, deleteHumanReview, getHumanReviewQueue, getPendingReviewNotices, rejectHumanReview, reviewDecisions } from './humanReview';
+import { activeRuntimeNotices } from '../utils/sessionRuntimeNotices';
+
+it('keeps the oldest actionable session visible in a 501-review snapshot', async () => {
+  const reviews = Array.from({length:501}, (_, i) => ({id:String(i),status:'pending_review',
+    tool_server:'demo', tool_name:'echo', review_data:{session_id:i ? 'recent':'oldest'}})).reverse();
+  const fetcher = vi.fn(async (_url:string) => Response.json({count:501,total:501,reviews}));
+  vi.stubGlobal('fetch', fetcher);
+  const result = await getPendingReviewNotices();
+  expect(fetcher.mock.calls[0][0]).toBe('/api/human-review/queue?notices_only=true');
+  const sessions = ['oldest','recent'].map(session_id => ({session_id,workspace_id:'w'})) as Parameters<typeof activeRuntimeNotices>[0];
+  expect(activeRuntimeNotices(sessions,'w',null,result.reviews)).toContainEqual(
+    expect.objectContaining({sessionId:'oldest',reviewId:'0',page:'review'}));
+});
+
+it('notifies the sidebar only about the specific review confirmed by the server', async () => {
+  const resolved: string[] = [];
+  const onDecision = (e: Event) => { resolved.push((e as CustomEvent).detail.id); };
+  reviewDecisions.addEventListener('resolved', onDecision);
+  try {
+    for (const [status, action] of [
+      ['approved', () => approveHumanReview({issue_id:'a'})],
+      ['rejected', () => rejectHumanReview({issue_id:'b',reason:'test'})],
+      ['deleted', () => deleteHumanReview({issue_id:'c'})],
+    ] as const) {
+      vi.stubGlobal('fetch', async () => Response.json({status, review:{id:status}}));
+      await action();
+    }
+    vi.stubGlobal('fetch', async () => Response.json({detail:'denied'}, {status:403}));
+    await expect(approveHumanReview({issue_id:'other'})).rejects.toThrow('denied');
+    expect(resolved).toEqual(['approved','rejected','deleted']);
+  } finally { reviewDecisions.removeEventListener('resolved', onDecision); }
+});
 
 afterEach(() => vi.unstubAllGlobals());
 

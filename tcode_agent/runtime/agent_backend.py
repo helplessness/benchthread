@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Protocol, runtime_checkable
+from typing import Any, AsyncIterator, Callable, ContextManager, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -77,6 +77,12 @@ class RunContext:
     platform_tool_state: dict[str, Any] = field(default_factory=dict)
     cancelled: asyncio.Event = field(default_factory=asyncio.Event)
     _sequence: int = 0
+    snapshot_fence: Callable[[], ContextManager[None]] | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def run_key(self) -> tuple[str, str, str]:
+        """Match the coordinator's (owner, session, run) identity."""
+        return f"{self.tenant_id}:{self.user_id}", self.session_id, self.run_id
 
     def event(self, event_type: str, **payload: Any) -> RuntimeEventValue:
         """构造一个严格校验且在当前 run 内单调递增的 v2 事件。"""

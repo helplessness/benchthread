@@ -21,6 +21,7 @@ select_tcode_mcp_profile "$PROJECT_DIR"
 PYTHON_BIN=${PYTHON_BIN:-python3}
 WORKER_LOG_DIR="${TCODE_WORKER_LOG_DIR:-$PROJECT_DIR/runs/worker_logs}"
 SERVER_PORT="8080"
+SERVER_HOST="127.0.0.1"
 WORKDIR_PATH=""
 WORKER_PIDS=()
 SERVER_PID=""
@@ -100,7 +101,7 @@ start_background_worker() {
 }
 
 wait_for_web_server() {
-    local health_url="http://127.0.0.1:${SERVER_PORT}/api/health"
+    local health_url="${WEB_BASE}/api/health"
     local started_at=$SECONDS
     local last_warning=0
     local elapsed
@@ -110,7 +111,7 @@ wait_for_web_server() {
             echo "Error: web server exited before becoming ready." >&2
             return 1
         fi
-        if "$PYTHON_BIN" -c "import urllib.request; urllib.request.urlopen('$health_url', timeout=1).read()" >/dev/null 2>&1; then
+        if "$PYTHON_BIN" -c 'import sys, urllib.request as u; u.build_opener(u.ProxyHandler({})).open(sys.argv[1], timeout=1).read()' "$health_url" >/dev/null 2>&1; then
             return 0
         fi
         elapsed=$((SECONDS - started_at))
@@ -195,6 +196,16 @@ i=0
 while [ $i -lt ${#args[@]} ]; do
     arg="${args[$i]}"
     case $arg in
+        --host|--host=*)
+            if [ "$arg" = "--host" ]; then
+                i=$((i + 1))
+                SERVER_HOST="${args[$i]:?--host requires a host argument}"
+            else
+                SERVER_HOST="${arg#*=}"
+            fi
+            OTHER_ARGS+=("--host=$SERVER_HOST")
+            i=$((i + 1))
+            ;;
         --port=*)
             SERVER_PORT="${arg#*=}"
             OTHER_ARGS+=("$arg")
@@ -304,8 +315,16 @@ if frontend_needs_build; then
 fi
 
 export TCODE_TRACKER_API_BASE="$(normalize_local_api_base "${TCODE_TRACKER_API_BASE:-}" "$SERVER_PORT")"
-if [ -n "${TCODE_HUMAN_REVIEW_API_BASE:-}" ] || [ "${HUMAN_REVIEW_ENABLED:-false}" = "true" ]; then
-    export TCODE_HUMAN_REVIEW_API_BASE="$(normalize_local_api_base "${TCODE_HUMAN_REVIEW_API_BASE:-}" "$SERVER_PORT")"
+case "$SERVER_HOST" in
+    0.0.0.0) WEB_HOST=127.0.0.1 ;;
+    ::) WEB_HOST='[::1]' ;;
+    *:*) WEB_HOST="[$SERVER_HOST]" ;;
+    *) WEB_HOST="$SERVER_HOST" ;;
+esac
+WEB_BASE="http://$WEB_HOST:$SERVER_PORT"
+# The launcher and its workers must see the same review address.
+if [ "${HUMAN_REVIEW_ENABLED:-false}" = "true" ]; then
+    export TCODE_HUMAN_REVIEW_API_BASE="${TCODE_HUMAN_REVIEW_API_BASE:-$WEB_BASE}"
 fi
 export TCODE_TRACKER_API_TOKEN_FILE="${TCODE_TRACKER_API_TOKEN_FILE:-$PROJECT_DIR/tmp/tracker-api.token}"
 TCODE_TRACKER_API_TOKEN="$(

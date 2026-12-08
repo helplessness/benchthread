@@ -5,37 +5,39 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
-from typing import Any
+from typing import TypeAlias
+
+RunKey: TypeAlias = tuple[str, str, str]
 
 
 class HarnessProcessManager:
     def __init__(self) -> None:
-        self._active: dict[str, asyncio.subprocess.Process] = {}
+        self._active: dict[RunKey, asyncio.subprocess.Process] = {}
         self._lock = asyncio.Lock()
 
-    async def register(self, run_id: str, process: asyncio.subprocess.Process) -> None:
+    async def register(self, key: RunKey, process: asyncio.subprocess.Process) -> None:
         async with self._lock:
-            if run_id in self._active:
+            if key in self._active:
                 raise RuntimeError("harness process already exists for run")
-            self._active[run_id] = process
+            self._active[key] = process
 
-    async def unregister(self, run_id: str, process: asyncio.subprocess.Process) -> None:
+    async def unregister(self, key: RunKey, process: asyncio.subprocess.Process) -> None:
         async with self._lock:
-            if self._active.get(run_id) is process:
-                self._active.pop(run_id, None)
+            if self._active.get(key) is process:
+                self._active.pop(key, None)
 
-    async def cancel(self, run_id: str) -> bool:
+    async def cancel(self, key: RunKey) -> bool:
         async with self._lock:
-            process = self._active.get(run_id)
+            process = self._active.get(key)
         if process is None:
             return False
         await self.terminate(process)
         return True
 
     async def is_active(self, run_id: str) -> bool:
+        """Read-only conformance probe; never use an unscoped id to signal a process."""
         async with self._lock:
-            process = self._active.get(run_id)
-        return bool(process is not None and process.returncode is None)
+            return any(key[2] == run_id and proc.returncode is None for key, proc in self._active.items())
 
     async def terminate(self, process: asyncio.subprocess.Process) -> None:
         if process.returncode is not None:

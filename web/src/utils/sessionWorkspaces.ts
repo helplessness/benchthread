@@ -1,4 +1,8 @@
 export type WorkspaceListPreferences = { grouped:boolean; order:string[]; pinned:string[]; collapsed:string[]; names:Record<string,string> };
+/** Keep opaque directory keys for API calls; use a human label even while the list loads. */
+export function workspaceDisplayLabel(id: string, label?: string) {
+  return label && label !== id ? label : /^ws-[0-9a-f]{24}$/.test(id) ? '工作区' : id;
+}
 export const workspaceListDefaults = ():WorkspaceListPreferences => ({grouped:false,order:[],pinned:[],collapsed:[],names:{}});
 export function parseWorkspaceList(raw:string|null):WorkspaceListPreferences {
   const result=workspaceListDefaults();

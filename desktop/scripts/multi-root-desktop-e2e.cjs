@@ -124,10 +124,11 @@ instances.createTestInstance = (...args) => {
 };
 const picks = resume ? [] : [0,1,2], permissions = resume ? [] : [0,1];
 dialog.showOpenDialog = async (_window, options) => {
-  assert(['打开项目文件夹','添加文件夹到当前项目'].includes(options.title));
+  assert(['选择工作区的本地文件夹','打开项目文件夹','添加文件夹到当前项目'].includes(options.title));
   assert(picks.length); return {canceled:false, filePaths:[folders[picks.shift()]]};
 };
 dialog.showMessageBox = async (_window, options) => {
+  if (options.message === '允许工作区读写所选文件夹？') return {response:1};
   if (['允许项目读写此文件夹','将此文件夹设为只读','解除此文件夹的关联','设为默认工作目录'].includes(options.message)) {
     assert(options.detail.includes(fixture.root)); return {response:1};
   }
@@ -147,10 +148,21 @@ app.on('browser-window-created', (_event, win) => {
         const button=(name,container=document)=>[...container.querySelectorAll('button')].find(b=>b.offsetWidth && !b.disabled && b.textContent.trim()===name);
         (await wait(()=>button('新建任务'))).click();
         const modal=await wait(()=>document.getElementById('new-task-heading')?.closest('[role=dialog]') || document.getElementById('new-task-heading')?.closest('.fixed'));
-        if (!${resume}) (await wait(()=>button('打开项目文件夹',modal))).click();
+        if (!${resume}) {
+          (await wait(()=>[...modal.querySelectorAll('button')].find(b=>b.textContent.includes('从本地文件夹创建工作区')))).click();
+          const createForm=await wait(()=>document.querySelector('.project-create-form'));
+          (await wait(()=>button('添加文件夹',createForm))).click();
+          const input=await wait(()=>createForm.querySelector('input[placeholder="输入工作区名称"]'));
+          input.value='scripts'; input.dispatchEvent(new Event('input',{bubbles:true}));
+          const access=await wait(()=>createForm.querySelector('select[aria-label="scripts 的访问权限"]'));
+          access.value='rw'; access.dispatchEvent(new Event('change',{bubbles:true}));
+          (await wait(()=>button('创建工作区',createForm))).click();
+          await wait(()=>!document.querySelector('.project-create-form'));
+        }
         (await wait(()=>[...modal.querySelectorAll('label')].find(l=>l.textContent.trim()==='scripts'))).click();
         (await wait(()=>button('管理',modal))).click();
         const panel=await wait(()=>modal.querySelector('section[aria-label="项目文件夹"]'));
+        if (!panel.innerText.includes('项目目录的只读设置无法限制这些命令')) throw Error('缺少完全访问的只读边界说明');
         if (!${resume}) for(const name of ['data','reports']) {
           (await wait(()=>button('添加文件夹到项目',panel))).click();
           await wait(()=>[...panel.querySelectorAll('strong')].some(s=>s.textContent===name));
@@ -205,7 +217,6 @@ app.on('browser-window-created', (_event, win) => {
       console.log('PASS: real Electron project open, two folder grants, same-name reads and cross-root search');
       {
         const run = js => win.webContents.executeJavaScript(js);
-        await run(`localStorage.setItem('tcode.desktop.permission-mode','ask')`);
         await win.webContents.loadURL(win.webContents.getURL());
         await run(`(async()=>{
           async function wait(fn) {for(let i=0;i<150;i++){const v=fn();if(v)return v;await new Promise(r=>setTimeout(r,100))}throw Error('等待控件超时: '+fn)}
@@ -214,7 +225,7 @@ app.on('browser-window-created', (_event, win) => {
           (await wait(()=>[...document.querySelectorAll('label')].find(l=>l.textContent.trim()==='scripts'))).click();
           (await wait(()=>button('创建任务'))).click();
           await wait(()=>!document.querySelector('#new-task-heading'));
-          const input=await wait(()=>[...document.querySelectorAll('textarea[placeholder*="下达新指令"]')].find(e=>e.offsetWidth));
+          const input=await wait(()=>[...document.querySelectorAll('textarea[aria-label="消息输入"]')].find(e=>e.offsetWidth));
           input.value=${JSON.stringify(resume?'重启回读验收：读取附件、报告、托管快照和恢复结果，上传两份文件，然后用 bash 测试 curl 下载审批撤权并给出两个结果链接。':'跨目录桌面验收：搜索 data 目录里的 verification.txt，读取后写入 reports 目录的 verified.txt，然后用 bash 把默认目录下的测试文件 shortcut-check.txt 移入废纸篓。')};
           input.dispatchEvent(new Event('input',{bubbles:true}));
           (await wait(()=>[...input.closest('form').querySelectorAll('button[type=submit]')].find(b=>b.offsetWidth && !b.disabled && b.textContent.includes('发送')))).click();
@@ -226,7 +237,7 @@ app.on('browser-window-created', (_event, win) => {
             if(panel){
               const args=JSON.parse(panel.querySelector('pre').textContent);
               const needle=${JSON.stringify(resume?'curl -o readonly-check.txt':'trash shortcut-check.txt')};
-              const target=args.patterns?.some(p=>p.includes(needle) && p.includes(${JSON.stringify(folders[2])}));
+              const target=args.workdir === ${JSON.stringify(folders[2])} && args.command?.includes(needle);
               if(target){
                 const project=await desktop.projectFolders(wid);
                 if(project.roots.find(r=>r.id===project.default_id)?.path!==${JSON.stringify(folders[2])})throw Error('unexpected default');
@@ -286,7 +297,7 @@ app.on('browser-window-created', (_event, win) => {
           p=await desktop.projectFolders(id,{action:'ro',id:p.default_id,revision:p.revision});
           p=await desktop.projectFolders(id,{action:'rw',id:'primary',revision:p.revision});
           if(p.roots.find(r=>r.id===p.default_id)?.access!=='ro' || p.roots.find(r=>r.id==='primary')?.access!=='rw')throw Error('测试授权不匹配');
-          const input=[...document.querySelectorAll('textarea[placeholder*="下达新指令"]')].find(e=>e.offsetWidth);
+          const input=[...document.querySelectorAll('textarea[aria-label="消息输入"]')].find(e=>e.offsetWidth);
           input.value='普通 Bash 托管验收：用 bash 在副本中生成 same.txt，然后按命令回执读取内容。';
           input.dispatchEvent(new Event('input',{bubbles:true}));
           input.closest('form').requestSubmit();

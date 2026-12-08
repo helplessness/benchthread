@@ -554,6 +554,18 @@
           ],
           "default": null,
           "title": "Display"
+        },
+        "recommended_option": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Recommended Option"
         }
       },
       "required": [
@@ -1053,6 +1065,18 @@
           "default": 0,
           "title": "Async Completion Unread Count",
           "type": "integer"
+        },
+        "pending_question_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Pending Question Ids",
+          "type": "array"
+        },
+        "pending_permission_id": {
+          "default": "",
+          "title": "Pending Permission Id",
+          "type": "string"
         },
         "usage": {
           "$ref": "#/$defs/TokenUsage"

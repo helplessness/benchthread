@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import math
 import re
 from typing import Any, Literal
 
@@ -26,6 +27,15 @@ from ..base import ParameterSchema, Tool, ToolContext
 
 CapabilityKind = Literal["tools", "skills", "mcp", "teams", "workflows"]
 
+_CATALOG_PAGE_MAX_CHARS = 8_000
+
+# Narrow bilingual vocabulary for recurrent capability names, not query rewriting
+# by another model. Phrases in a group describe the same operation.
+_SEARCH_ALIASES = (
+    ("assay conditions", "measurement methodology", "measurement conditions", "实验条件", "测量口径", "检测条件"),
+    ("citation check", "check citations", "citation support", "quoted provenance", "cross-check cited sources", "引文核实", "核对引用", "引文有没有原文依据"),
+)
+
 
 class CapabilityCatalogParameters(ParameterSchema):
     model_config = ConfigDict(extra="forbid")
@@ -36,6 +46,7 @@ class CapabilityCatalogParameters(ParameterSchema):
     )
     query: str = Field(default="", max_length=200)
     name: str = Field(default="", max_length=200)
+    source: str = Field(default="", max_length=200, description="Exact source shown in a visible catalog result, e.g. mcp:docs.")
     detail: Literal["summary", "compact", "full"] = "compact"
     include_unavailable: bool = False
     offset: int = Field(default=0, ge=0)
@@ -117,6 +128,15 @@ class CapabilityCatalogTool(Tool):
             "to load bounded details. Use action=search to find admitted tools, then "
             "action=activate with exact tool_ids to expose their complete schemas on the next "
             "model call. Activation never executes tools or grants permission. "
+            "For a domain task, use action=search with kinds=['skills'] and the operation "
+            "before writing a custom script. "
+            "Load the matching skill via call_via, activating the skill tool first if needed. "
+            "For broad browsing, follow next_offset while has_more is true. "
+            "When the source is known, pass its exact source value (e.g. mcp:docs) to scope "
+            "search or list; omit the query to browse that source without guessing a tool name. "
+            "If search returns weak_match or no_match and no item clearly fits, try one "
+            "different, shorter capability phrase or an English equivalent, then stop "
+            "if still unsure. Do not activate an item just because it ranks first. "
             "A rejection with next_action=stop_discovery is final for this agent; do not retry synonyms "
             "or imitate a workflow by directly calling its stage tools. "
             "Use kinds=['tools'] for tool search. Use action=reset when starting an unrelated task "
@@ -151,7 +171,8 @@ class CapabilityCatalogTool(Tool):
                     tags = list(get_tool_capability(tool.name).tags)
                     aliases = {"structure": "蛋白 三维结构 残基 选区 颜色 测距", "local_fs": "本地 文件 读取 写入 检查",
                                "web": "网页 联网 搜索", "research": "研究 文献", "evidence": "证据 核实",
-                               "planning": "计划 待办", "orchestration": "协作 子代理 任务", "memory": "记忆 历史"}
+                               "planning": "计划 待办", "orchestration": "协作 子代理 任务", "memory": "记忆 历史",
+                               "environment": "运行环境 缺包 安装依赖 系统包 requirements wheel Python node npm package-lock devcontainer deb"}
                     item = {"kind": "tool", "id": tool.name, "name": tool.name,
                             "summary": tool.description, "available": True,
                             "tags": tags, "search_terms": " ".join(aliases.get(tag, tag) for tag in tags),
@@ -171,20 +192,40 @@ class CapabilityCatalogTool(Tool):
             if "workflows" in kinds:
                 items.extend(self._workflows(context, parsed.detail, parsed.include_unavailable))
 
+        source = parsed.source.strip()
+        if source:
+            items = [item for item in items if item.get("source") == source]
+
         needle = (parsed.name or parsed.query).strip().lower()
         if needle:
-            words = re.findall(r"[a-z0-9_\-.]+|[\u4e00-\u9fff]+", needle)
+            terms = re.findall(r"[a-z0-9_\-.]+|[\u4e00-\u9fff]+", needle)
+            words = terms
             words = list(dict.fromkeys(words + [word[i:i+2] for word in words
                           if re.fullmatch(r"[\u4e00-\u9fff]+", word)
                           for i in range(len(word)-1)]))
-            def score(item: dict[str, Any]) -> int:
-                name = str(item.get("id") or "").lower()
-                text = " ".join(str(item.get(key) or "") for key in ("id", "name", "summary", "search_terms")).lower()
-                return (100 if name == needle else 20 if name in words else 0) + sum(1 for word in words if word in text)
+            def fields(item):
+                return [str(item.get(key) or "").lower() for key in ("id", "name", "summary", "search_terms")]
+
+            texts = {id(item): " ".join(fields(item)) for item in items}
+            aliases = [group for group in _SEARCH_ALIASES if any(term in needle for term in group)]
+            weights = {word: math.log1p((len(items) + 1) /
+                       (1 + sum(word in text for text in texts.values()))) for word in words}
+
+            def alias_match(text):
+                return any(any(term in text for term in group) for group in aliases)
+
+            def score(item: dict[str, Any]):
+                name, label, *_ = fields(item)
+                text = texts[id(item)]
+                # Rank exact names separately from textual evidence; rare words
+                # count more, without comparing model scores or embeddings.
+                rank = 3 if needle in (name, label) else 2 if name in terms or alias_match(text) else 1
+                weight = sum(weights[word] for word in words if word in text)
+                return (rank, weight) if rank > 1 or weight else (0, 0)
             items = [item for item in items if (
                 str(item.get("id") or "").lower() == needle or str(item.get("name") or "").lower() == needle
-            )] if parsed.name else [item for item in items if score(item)]
-            items.sort(key=lambda item: (-score(item), str(item.get("kind")), str(item.get("id"))))
+            )] if parsed.name else [item for item in items if score(item)[0]]
+            items.sort(key=lambda item: (*(-x for x in score(item)), str(item.get("kind")), str(item.get("id"))))
         else:
             items.sort(key=lambda item: (str(item.get("kind")), str(item.get("id"))))
         total = len(items)
@@ -192,8 +233,6 @@ class CapabilityCatalogTool(Tool):
         if parsed.detail != "full":
             page = [{**item, "summary": str(item.get("summary") or "")[:500]}
                     if item.get("kind") == "tool" else item for item in page]
-        next_offset = parsed.offset + len(page)
-        has_more = next_offset < total
         payload = {
             "scope": {
                 "workspace_id": str(extra.get("workspace_id") or ""),
@@ -204,14 +243,39 @@ class CapabilityCatalogTool(Tool):
             "items": page,
             "total": total,
             "offset": parsed.offset,
-            "has_more": has_more,
-            "next_offset": next_offset if has_more else None,
         }
-        if parsed.name and not page:
+        if source:
+            payload["scope"]["source"] = source
+            if not total:
+                payload["message"] = "No visible capability matched within this source."
+        if parsed.action == "search" and needle and not parsed.name:
+            def strong(item):
+                fields = [str(item.get(key) or "").lower() for key in ("id", "name", "summary", "search_terms")]
+                return needle in fields[:2] or alias_match(" ".join(fields)) or (
+                    bool(terms) and all(any(term in field for field in fields) for term in terms)
+                )
+            if not items or not any(strong(item) for item in items):
+                payload["match_quality"] = "weak_match" if items else "no_match"
+                payload["search_hint"] = (
+                    "Text matches do not establish a capability fit. If no item clearly fits, "
+                    "retry once with a shorter capability phrase or an English equivalent; "
+                    "if already retried, stop rather than activating a guess. "
+                    "A search miss does not mean the capability is unconfigured."
+                )
+        if parsed.name and not page and not source:
             payload["message"] = "No visible capability matched that name."
             status = extra.get("__tool_discovery_status__")
             if "tools" in parsed.kinds and callable(status):
                 payload["availability"] = status(parsed.name)
+        while True:
+            next_offset = parsed.offset + len(page)
+            payload["has_more"] = next_offset < total
+            payload["next_offset"] = next_offset if payload["has_more"] else None
+            if parsed.detail == "full" or len(page) <= 1:
+                break
+            if len(json.dumps(payload, ensure_ascii=False, indent=2)) <= _CATALOG_PAGE_MAX_CHARS:
+                break
+            page.pop()
         return _discovery_result(payload)
 
     async def _skills(
@@ -284,6 +348,8 @@ class CapabilityCatalogTool(Tool):
             server = str(value.get("server") or "")
             route = MCPManager.get_server_route_info(server)
             connected = str(getattr(status.get(server), "status", "")) == "connected"
+            if not connected and not include_unavailable:
+                continue
             callable_now = connected and bool(route.get("user_callable"))
             item = {
                 "kind": "mcp_tool",
@@ -297,7 +363,7 @@ class CapabilityCatalogTool(Tool):
                 "callable": callable_now and tool_id in current,
                 "available": connected,
                 "loaded": tool_id in current,
-                "execution_route": "direct" if callable_now else "async_submission",
+                "execution_route": "direct" if route.get("user_callable") else "async_submission",
                 "route_mode": route.get("route_mode"),
                 "submit_via": route.get("submit_via"),
                 "call_via": {"tool": tool_id} if callable_now else None,

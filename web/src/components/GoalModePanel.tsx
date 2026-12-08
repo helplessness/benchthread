@@ -1,4 +1,4 @@
-import { Show, createSignal, createEffect, createMemo, createUniqueId, onCleanup, untrack } from 'solid-js';
+import { For, Show, createSignal, createEffect, createMemo, createUniqueId, onCleanup, untrack } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import { goalRequest, goalQuestionNotice, type GoalState } from '../api/goalMode';
 import QuestionPager from './QuestionPager';
@@ -8,11 +8,12 @@ import { mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
 import ResearchDialog from './ResearchDialog';
 import { goalAnswerNotice, goalBudgetExhausted, goalControlNotice, externalRuntimeNotice } from '../utils/runBudget';
 import './GoalModePanel.css';
+import type { DesktopPermissionMode } from '../desktop-app/bridge';
 
 const labels: Record<string, string> = {ready:'准备推进', running:'正在推进', waiting_external:'等待已有计算', recovering:'检查恢复状态',
   needs_input:'需要你处理', paused:'本地已暂停', stopped:'目标已停止', completed:'已完成验收', budget_exhausted:'预算耗尽／禁止新提交'};
 
-export default function GoalModePanel(props: {sessionId?: string; workspaceId: string; native: boolean; desktopPermissionMode?: 'ask' | 'auto'; identityKey?: string; controlMount?: HTMLElement; onRunning?: (value: boolean) => void; onMode?: (enabled: boolean, guidingExistingGoal: boolean) => void; onSubmitReady?: (handler: ((text: string) => Promise<boolean>) | undefined) => void}) {
+export default function GoalModePanel(props: {sessionId?: string; workspaceId: string; native: boolean; desktopPermissionMode?: DesktopPermissionMode; permissionPending?: boolean; identityKey?: string; controlMount?: HTMLElement; onRunning?: (value: boolean) => void; onMode?: (enabled: boolean, guidingExistingGoal: boolean) => void; onSubmitReady?: (handler: ((text: string) => Promise<boolean>) | undefined) => void}) {
   const [goal, setGoal] = createSignal<GoalState | null>(null);
   const [editing, setEditing] = createSignal(false);
   const [details, setDetails] = createSignal(false);
@@ -28,6 +29,7 @@ export default function GoalModePanel(props: {sessionId?: string; workspaceId: s
   const [draftAutoReviews, setDraftAutoReviews] = createSignal(false);
   const [draftAutoLimit, setDraftAutoLimit] = createSignal(3);
   const [note, setNote] = createSignal('');
+  const [editDraft, setEditDraft] = createSignal<{id: string; revision: number; objective: string; criteria: string}>();
   const [extraRounds, setExtraRounds] = createSignal(4);
   const [extraMinutes, setExtraMinutes] = createSignal(15);
   const [error, setError] = createSignal('');
@@ -74,6 +76,7 @@ export default function GoalModePanel(props: {sessionId?: string; workspaceId: s
     setExtraRounds(4); setExtraMinutes(15);
     setAutoReviews(false); setAutoLimit(3);
     setAnswerSaved(false);
+    setEditDraft(undefined);
     readFailed = false;
     const poll = async () => {
       if (!sid || !workspace || busy()) return;
@@ -82,7 +85,7 @@ export default function GoalModePanel(props: {sessionId?: string; workspaceId: s
         const state = await goalRequest(sid, workspace, undefined, false, controller.signal);
         if (current !== generation || revision !== updateRevision) return;
         const changed = JSON.stringify(state) !== JSON.stringify(goal());
-        if (state?.id !== goal()?.id) setNote('');
+        if (state?.id !== goal()?.id) { setNote(''); setEditDraft(undefined); }
         setGoal(state);
         if (readFailed) { setError(''); readFailed = false; }
         if (changed && state && ['completed', 'stopped'].includes(state.status)) setArmed(false);
@@ -106,16 +109,21 @@ export default function GoalModePanel(props: {sessionId?: string; workspaceId: s
   createEffect(() => props.onRunning?.(Boolean(goal() && ['ready','running','waiting_external','recovering'].includes(goal()!.status))));
   const send = async (payload: Record<string, unknown>, action = false) => {
     if (!props.sessionId || busy()) return false;
+    const usesPermissions = !action || ['resume', 'guide', 'answer'].includes(String(payload.action));
+    if (usesPermissions && props.permissionPending) {
+      setError('请先确认桌面权限设置');
+      return false;
+    }
     const current = generation;
     updateRevision += 1;
     readFailed = false;
     setBusy(true); setError('');
     try {
-      const settings = props.desktopPermissionMode && (!action || ['resume', 'guide', 'answer'].includes(String(payload.action)))
+      const settings = usesPermissions && props.desktopPermissionMode
         ? {desktop_permission_mode: props.desktopPermissionMode} : {};
       const state = await goalRequest(props.sessionId, props.workspaceId, {...payload, ...settings}, action);
       if (current !== generation) return false;
-      if (state?.id !== goal()?.id) setNote('');
+      if (state?.id !== goal()?.id) { setNote(''); setEditDraft(undefined); }
       setGoal(state); setEditing(false);
       setAnswerSaved(payload.action === 'answer');
       if (payload.action === 'answer' && state && !['ready', 'running', 'waiting_external', 'recovering'].includes(state.status)) {
@@ -150,7 +158,7 @@ export default function GoalModePanel(props: {sessionId?: string; workspaceId: s
   const control = () => <div class="flex items-center gap-1.5 text-xs" style={{ color: 'var(--tcode-text)' }}>
     <Show when={goal() || error()}><button type="button" onClick={() => setDetails(true)} aria-label="查看目标状态" aria-haspopup="dialog" class="goal-mode-status" data-status={goal()?.status} data-attention={Boolean(error() || ['needs_input','budget_exhausted'].includes(goal()?.status || ''))}>
       <span class="goal-mode-status-dot" aria-hidden="true" />
-      <span role="status">{error() ? '需要处理' : labels[goal()!.status] || '状态更新中'}</span>
+      <span role="status">{error() ? '需要处理' : goal()?.status === 'paused' && goal()?.received_result_identifier ? '已收回结果 · 目标暂停' : labels[goal()!.status] || '状态更新中'}</span>
       <span class="hidden xl:inline tabular-nums">{goal() ? `${goal()!.rounds_used}/${goal()!.max_rounds}` : ''}</span>
     </button></Show>
     <label class="inline-flex min-h-8 cursor-pointer items-center gap-2">
@@ -181,7 +189,7 @@ export default function GoalModePanel(props: {sessionId?: string; workspaceId: s
       <strong>让目标持续推进</strong>
       <p>{tip()}</p>
       <div class="goal-mode-help-steps"><span>设定目标</span><span aria-hidden="true">→</span><span>限定预算</span><span aria-hidden="true">→</span><span>检查结果</span></div>
-      <small>暂停与等待也计时 · 权限与安全检查保持不变</small>
+      <small>暂停与等待也计时 · 目标轮次按独立的后台审批规则执行</small>
     </div></Portal>}</Show>
     <Show when={props.controlMount} fallback={control()}>{mount => <Portal mount={mount()}>{control()}</Portal>}</Show>
     <Show when={answerSaved() && goal()}>{state => <p class="goal-mode-notice mt-2" role="status">{goalAnswerNotice(state())}</p>}</Show>
@@ -213,9 +221,39 @@ export default function GoalModePanel(props: {sessionId?: string; workspaceId: s
     <Show when={!editing() ? goal() : null}>{g => <div class="mt-4 space-y-4">
       <div class="goal-mode-metrics"><div><span>当前状态</span><strong>{labels[g().status] || '状态更新中'}</strong></div><div><span>已用轮次</span><strong>{g().rounds_used} <small>/ {g().max_rounds}</small></strong></div></div>
       <p class="goal-mode-notice" role="status">{goalControlNotice(g())}</p>
+      <Show when={g().status === 'paused' && g().received_result_identifier}>{identifier =>
+        <p class="goal-mode-notice">本目标已有计算结果收回，不会自动继续。
+          <button type="button" class="ml-2 underline" onClick={() => {
+            window.dispatchEvent(new CustomEvent('tcode-open-goal-result', {detail:{sessionId:props.sessionId, workspaceId:props.workspaceId, id:identifier()}}));
+            close();
+          }}>查看原任务结果</button>
+        </p>}
+      </Show>
       <Show when={['paused','needs_input'].includes(g().status) && goalBudgetExhausted(g())}><p class="goal-mode-notice">轮次或时间预算已耗尽，继续前需明确增加预算；等待和暂停也计时。</p></Show>
       <p class="goal-mode-intro">{externalRuntimeNotice(g().external_runtime)}</p>
-      <section class="goal-mode-section"><h3>研究目标</h3><p>{g().objective}</p></section>
+      <section class="goal-mode-section">
+        <div class="flex flex-wrap items-center justify-between gap-2"><h3>研究目标</h3>
+          <Show when={active() && !editDraft() && props.native}><button type="button" class="min-h-8 rounded border px-3"
+            onClick={() => setEditDraft({id:g().id, revision:g().revision ?? 1, objective:g().objective, criteria:g().criteria})}>编辑目标</button></Show>
+        </div>
+        <Show when={editDraft()} fallback={<p>{g().objective}</p>}>{draft =>
+          <form class="mt-2 space-y-3" onSubmit={async e => { e.preventDefault();
+            if (!active()) return;
+            if (await send({action:'edit', goal_id:draft().id, revision:draft().revision, objective:draft().objective.trim(), criteria:draft().criteria.trim()}, true)) setEditDraft(undefined);
+          }}>
+            <label class="block">目标描述<textarea required maxLength={4000} rows={3} class="mt-1 block w-full rounded border p-2"
+              readOnly={!active() || busy()} value={draft().objective} onInput={e => setEditDraft({...draft(), objective:e.currentTarget.value})} /></label>
+            <label class="block">完成条件<textarea required maxLength={4000} rows={3} class="mt-1 block w-full rounded border p-2"
+              readOnly={!active() || busy()} value={draft().criteria} onInput={e => setEditDraft({...draft(), criteria:e.currentTarget.value})} /></label>
+            <p class="goal-mode-intro" role="status">{active() ? '下轮按新目标执行。保留历史和剩余预算，不会恢复暂停的目标，也不会取消或重跑已有计算。' : '目标已结束，以下改动未保存。你可以复制草稿，用于新目标。'}</p>
+            <Show when={(g().revision ?? 1) !== draft().revision}><p role="alert">目标已有新版，请取消后重新编辑。</p></Show>
+            <div class="flex gap-3"><button class="btn-primary rounded px-3 py-2" disabled={!active() || busy() || !draft().objective.trim() || !draft().criteria.trim() || (g().revision ?? 1) !== draft().revision}>{busy() ? '正在保存…' : '保存目标'}</button>
+              <button type="button" disabled={busy()} onClick={() => setEditDraft(undefined)}>{active() ? '取消编辑' : '丢弃草稿'}</button></div>
+          </form>}</Show>
+        <Show when={g().edit_history?.length}><details class="mt-3"><summary>修改历史（{g().edit_history!.length}）</summary>
+          <For each={g().edit_history!.slice().reverse()}>{item => <div class="mt-2"><strong>版本 {item.revision}</strong>
+            <p>{item.objective}</p><p>完成条件：{item.criteria}</p></div>}</For></details></Show>
+      </section>
       <Show when={g().progress}><section class="goal-mode-section"><h3>最新进展</h3><p>{g().progress}</p></section></Show>
       <Show when={g().next_step}><section class="goal-mode-section"><h3>下一步</h3><p>{g().next_step}</p></section></Show>
       <Show when={g().reason}><p class="goal-mode-notice">{g().reason}</p></Show>

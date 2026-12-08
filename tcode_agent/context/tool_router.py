@@ -21,6 +21,18 @@ _EXPLICIT_TOOL_RE = re.compile(
     r"(?:\b(?:skill|plugin|mcp|tool)\b|技能|插件|工具)",
     re.IGNORECASE,
 )
+_USER_CHOICE_RE = re.compile(
+    r"先(?:问我|让我[^，。！？；\n]{0,24}(?:选|确认|决定))"
+    r"|(?:等|待)我(?:选|确认|决定|回答|回复)"
+    r"|我(?:选好|选定|确认|决定|回答|回复)(?:之后|以后|后|再)"
+    r"|\b(?:ask me (?:first|to choose)|(?:wait for|after) (?:my choice|my confirmation|me to choose))\b",
+    re.IGNORECASE,
+)
+_NO_USER_WAIT_RE = re.compile(
+    r"(?:不用|无需|不必|不要|别)[^，。！？；\n]{0,12}(?:问我|等我|我确认)"
+    r"|\b(?:don't|do not|no need to)\s+(?:ask me|wait for)\b",
+    re.IGNORECASE,
+)
 _BROWSER_REFERENCE_RE = re.compile(
     r"(?P<builtin>(?:tcode(?:'s)?\s*)?(?:built[ -]?in|sandbox(?:ed)?)\s+browser|"
     r"(?:tcode\s*)?(?:内置|沙箱)浏览器|tcode\s*浏览器)|"
@@ -271,6 +283,9 @@ _DESKTOP_TERMS = (
     "微信",
     "音乐客户端",
     "桌面应用",
+    "用电脑操作",
+    "操作本机",
+    "computer use",
     "本地应用",
     "macos 应用",
     "desktop app",
@@ -340,6 +355,7 @@ _CATEGORY_TOOL_PATTERNS: dict[str, tuple[str, ...]] = {
         "edit",
         "write",
         "exec",
+        "environment_prepare",
         "execute_code",
         "process",
         "todo",
@@ -526,12 +542,39 @@ class ToolDefinitionRouter:
             )
             and (explicitly_tool_free or not requests_named_capability)
         ):
-            categories.append("text")
+            # A text deliverable can still be blocked on a decision. Keep only
+            # the admitted question in this case, not the execution catalog.
+            needs_choice = not explicitly_tool_free and _USER_CHOICE_RE.search(goal) and not _NO_USER_WAIT_RE.search(goal)
+            categories.append("clarification" if needs_choice else "text")
         return categories
 
     def categories_for(self, *, messages: list[Any], goal: str = "") -> list[str]:
         current_goal = str(goal or latest_user_goal(messages) or "").strip()
-        return self._categories(current_goal)
+        categories = self._categories(current_goal)
+        # Continue the preceding desktop task from executed tool evidence,
+        # not a growing list of application names. Explicit browser choice wins.
+        field_edit = (_contains_any(current_goal, ("替换", "输入", "填写", "改为", "改成", "replace", "fill"))
+                      and _contains_any(current_goal, ("搜索框", "输入框", "文本框", "search field", "text field")))
+        continuation = current_goal.lower().startswith(("继续", "接着", "再试", "重试", "continue", "retry"))
+        if (categories != ["text"] and "desktop" not in categories
+                and browser_selection(current_goal) == "unspecified"
+                and (field_edit or continuation)):
+            from ..message_context import is_real_user_message
+            from ..runtime.computer import COMPUTER_MODEL_TOOLS
+            user_indexes = [i for i, m in enumerate(messages) if is_real_user_message(m)]
+            end = len(messages)
+            if user_indexes and str(messages[user_indexes[-1]].content).strip() == current_goal:
+                end = user_indexes.pop()
+            previous = messages[user_indexes[-1]:end] if user_indexes else []
+            names = set()
+            for message in previous:
+                for call in getattr(message, "tool_calls", None) or []:
+                    names.add(call.get("tool_name") or (call.get("function") or {}).get("name")
+                              if isinstance(call, dict) else getattr(call, "tool_name", None))
+            if COMPUTER_MODEL_TOOLS.intersection(names) or (field_edit and previous
+                    and "desktop" in self._categories(str(previous[0].content))):
+                categories.append("desktop")
+        return categories
 
     def should_skip_catalog(self, *, messages: list[Any], goal: str = "") -> bool:
         """Fast path for unambiguous text-only turns.
@@ -590,12 +633,21 @@ class ToolDefinitionRouter:
         if not self.enabled or result.categories == ["text"] or result.estimated_tokens <= self.budget_tokens:
             return result
         protected = set(required) | {"capability_catalog", "skill", "question", "task_wait", "read", "inspect_file"}
+        from ..runtime.computer import COMPUTER_MODEL_TOOLS
+        if COMPUTER_MODEL_TOOLS.intersection(tool.name for tool in result.tools):
+            # Keep the admitted observe/action/input/control loop intact. Dropping
+            # alphabetically later typing/scroll tools forces unsafe workarounds.
+            protected.update(COMPUTER_MODEL_TOOLS)
         current_goal = goal or latest_user_goal(messages)
         preferred_ui_tool = intelligent_ui_intent(current_goal)
         if preferred_ui_tool:
             protected.add(preferred_ui_tool)
         if knowledge_lookup_intent(current_goal):
             protected.add('knowledge_search')
+        if "code" in result.categories and _contains_any(current_goal, (
+            "依赖", "锁文件", "dependency", "dependencies", "requirements.txt", "package-lock.json",
+        )):
+            protected.add("environment_prepare")
         normalized_goal = " " + re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", current_goal.lower()).strip() + " "
         protected.update(tool.name for tool in result.tools if
                          " " + re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", tool.name.lower()).strip() + " " in normalized_goal)
@@ -656,6 +708,11 @@ class ToolDefinitionRouter:
             return ToolRoutingResult(
                 admitted, False, [], len(admitted), len(admitted), "disabled"
             )
+        current_goal = str(goal or latest_user_goal(messages) or "").strip()
+        categories = self.categories_for(messages=messages, goal=current_goal)
+        if categories == ["clarification"]:
+            selected = [tool for tool in admitted if tool.name == "question"]
+            return ToolRoutingResult(selected, True, categories, len(admitted), len(selected), "explicit_user_choice")
         if len(admitted) < self.minimum_tools:
             return ToolRoutingResult(
                 admitted,
@@ -665,8 +722,6 @@ class ToolDefinitionRouter:
                 len(admitted),
                 "below_minimum_tool_count",
             )
-        current_goal = str(goal or latest_user_goal(messages) or "").strip()
-        categories = self.categories_for(messages=messages, goal=current_goal)
         if not categories:
             return ToolRoutingResult(
                 admitted,
@@ -702,6 +757,10 @@ class ToolDefinitionRouter:
                 len(admitted),
                 "no_safe_match_keeps_full_catalog",
             )
+        if categories != ["text"]:
+            # Preserve the no-match fallback above and the original schema order.
+            keep = {id(tool) for tool in selected}
+            selected = [tool for tool in admitted if id(tool) in keep or tool.name == "question"]
         return ToolRoutingResult(
             selected,
             True,

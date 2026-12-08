@@ -5,7 +5,7 @@ from typing import Any
 import pydantic
 
 from ..base import Tool, ToolContext, ParameterSchema
-from ..path_policy import resolve_workspace_io_path
+from ..path_policy import authorize_workspace_io_path
 from ...types import ToolResult
 
 
@@ -64,11 +64,12 @@ NEVER:
 
     async def execute(self, args: dict[str, Any], context: ToolContext) -> ToolResult:
         parsed = EditParameters(**args)
-        decision = resolve_workspace_io_path(
+        decision = await authorize_workspace_io_path(
             parsed.filePath,
             context,
             tool_id=self.id,
             operation="edit",
+            arguments={"old_string": parsed.oldString, "new_string": parsed.newString},
         )
         if decision.blocked:
             return ToolResult(
@@ -84,7 +85,7 @@ NEVER:
                 decision.metadata['citation_format_repairs'] = repairs
         from ...runtime.sandbox.base import file_isolation_enabled
 
-        if file_isolation_enabled():
+        if file_isolation_enabled() and not decision.host_access:
             from ..sandbox_file_io import run_sandbox_file_io
 
             return await run_sandbox_file_io(
@@ -128,8 +129,10 @@ NEVER:
 
             new_content = content.replace(parsed.oldString, parsed.newString, 1)
 
-            with open(filepath, "w", encoding="utf-8") as f:
-                f.write(new_content)
+            from ...workspace.write_receipt import capture
+            with capture(context, decision, new_content):
+                with open(filepath, "w", encoding="utf-8") as f:
+                    f.write(new_content)
 
             return ToolResult(
                 title=decision.display_path,

@@ -33,7 +33,7 @@ macOS arm64 独立 Python 后端和未签名 DMG 已经可以构建，不依赖�
 打开工作台后发送第一条消息：
 
 1. 打开 **设置 → 模型与执行 → 添加聊天服务**。用 OpenAI 兼容接口时选 **OpenAI 兼容**，填写接口基础地址（通常以 `/v1` 结尾，不附加 `/chat/completions`）、真实模型 ID 和服务所需的 API Key，不用执行 Web 文件配置里的 `TCODE_DEMO_*` 命令。
-2. 依次点 **测试连接 → 保存服务 → 设为默认**。如询问钥匙串访问，先确认请求来自刚启动的应用；不要把密钥发到聊天里。
+2. 在 **本次测试模型** 选择要验证的模型，再点 **测试连接**。只发送一个固定请求：聊天模型验证文本响应，不验证流式或工具调用，也不会测试同一服务的其他模型。测试不会更改默认值。确认后再点 **保存服务 → 设为默认**。如询问钥匙串访问，先确认请求来自刚启动的应用；不要把密钥发到聊天里。
 3. 点 **新建会话**，选择工作目录；如果列表为空，可在「新增目录名」填 `workspace-1` 并点「新增目录」。点「创建会话」，发送一条问候并确认收到回复。
 
 **本地 Ollama 与代理（可选）**：例如 Ollama 在本机监听 `http://127.0.0.1:11434`，在聊天服务里选 Ollama，填写这个地址和已安装的模型 ID。如果启动终端已配置 HTTP/HTTPS 代理，希望本机模型不走代理，可先退出桌面端，再从仓库根目录运行：
@@ -54,7 +54,54 @@ macOS arm64 独立 Python 后端和未签名 DMG 已经可以构建，不依赖�
 TCODE_DESKTOP_PYTHON=/absolute/path/to/python ./scripts/start_desktop.sh
 ```
 
+**接入 MCP 和文件服务**：打开 **设置 → MCP 服务 → 添加 MCP**，填写服务的 `/mcp` 地址，例如 `http://10.10.0.8:10098/mcp`。如果服务提供了个人文件令牌，开启「绑定个人文件」并粘贴令牌。同一地址下的文件服务会在保存时验证，无需再添加一个 MCP 或单独填写文件服务地址。已有绑定可在对应服务的「编辑」中查看状态，留空保留原令牌。
+
+HTTP 不加密令牌和文件，公网和不可信网络仍建议用 HTTPS。桌面个人 HTTP 请求不走系统代理、不跟随重定向。绑定个人令牌不会改变计算路由或代替审核；Web 的个人令牌接入规则不变。
+
+**Gnina（可选）**：桌面不会从预置执行端列表自动启用 Gnina。需要时打开 **设置 → MCP 服务 → 添加 MCP**，服务名称填 `gnina` 或 `gnina-mcp`，地址填部署者提供的 `/mcp`。调用方式固定为「异步执行（通过 Job Protocol）」。若服务有个人文件令牌，在同一表单绑定即可；令牌不会授权直接计算。保存后点「测试异步接入」，只检查 Job Protocol 是否识别该目标和文件契约，不提交任务。若网关尚未登记该契约，不能只凭 MCP 地址已连通就开始计算。
+
+新版 Gnina 的 MCP 工具对外开放，不需要为用户开通计算权限。对接任务会读取私人受体和配体、写入私人结果，所以要在「绑定个人文件」里填自己的文件令牌。服务端签发和查看文件用户：
+
+```bash
+bash scripts/start_tmcp_mcp.sh issue-token gnina alice
+bash scripts/start_tmcp_mcp.sh list-users gnina
+```
+
+测试连接只检查工具、文件绑定及后台任务声明，不运行计算。已有文件令牌无需重发；如曾手填 `X-TCode-Compute-Token`，从高级请求头中移除。桌面任务仍走 Job Protocol 和原审核流程；任务记录与结果不会因 MCP 开放而公开。
+
+内置 Job Protocol 只使用 `tcode-jobs.sqlite3`，不需要切库开关。显式配置的外部网关仍使用自己的任务存储。
+
 启动优先使用 `.tcode-local/desktop.env`；可用 `TCODE_DESKTOP_ENV_FILE` 指定其他文件。保留对 `TCODE_ENV_FILE` 的显式开发配置兼容。没有桌面环境文件时复用现有模型/登录配置，但 MCP 路由始终使用独立桌面文件，不继承 Web 的本机 MCP 或 Runner。缺基础配置时按[配置指南](../docs/CONFIGURATION.md)初始化。
+
+### 执行环境
+
+关联 Git 主项目可提交 `.tcode/setup.sh`。新会话第一次运行时，TCode 创建独立 Git worktree，并用本机 macOS 沙箱执行脚本。普通 Git 仓库可直接按 README 使用 `environment_prepare` 的 `ecosystem=native`，提供 `project` 和 `setup_command`。后续命令继续使用该 worktree，优先从其中的 `.venv/bin` 和 `node_modules/.bin` 查找工具。
+
+原生 setup 默认断网。需要下载依赖时可声明 `setup_hosts`，经现有网络授权后仅在初始化阶段通过 HTTPS 代理访问指定的 PyPI 或 npm 包源。启动本机 HTTP 服务可用 `exec(backend="native", wait=false, service_ports=[端口])`，让服务绑定 `127.0.0.1`，再用 `process.request` 验证或预览。
+
+如果本机网络工具给公网域名返回 Fake-IP，可在启动 TCode 时显式设置 `TCODE_PUBLIC_DNS_OVER_HTTPS=1`。下载代理会将已批准的域名交给 Google Public DNS 解析，仍然只连接校验后的公网地址。其他命令和系统 DNS 设置不受影响。
+
+macOS 原生沙箱支持断网的 Shell 管道和复合命令。单程序也可以用 `exec.argv` 直接启动。沙箱内脚本使用工作区相对路径或 `TALL_WORKSPACE`。同一聊天近期发布的文件可在后续命令的私有副本中按原相对路径访问，已有工作区文件优先。交付回执中的路径仍可用于读取和预览。带依赖清单的 Python 项目或 Skill 可通过 `environment_prepare` 使用本地 wheel，或按网络审批从公开包源下载 wheel。环境标识可传给 `exec`、`bash` 或 `skill_run`，任务进程以只读方式使用依赖缓存。
+
+每次命令都有私有的 `$TMPDIR`，适合当次调用内使用的临时文件。只有需要兼容硬编码路径的程序时，才在启动 TCode 时设置 `TCODE_DESKTOP_ALLOW_HOST_TMP=1`。该选项默认关闭，开启后原生 `exec` 和 `bash` 可读写宿主机共享的 `/tmp`（macOS 实际路径为 `/private/tmp`）。显式选择 `backend=native` 可指定使用这个宿主机路径。
+
+需要 Linux 工具链时，可在桌面启动环境中设置 `TCODE_DESKTOP_CONTAINER_IMAGE` 为已审核并存在于本机 Docker 的镜像。桌面会将管道等复合 Shell 命令及 Node 命令路由到可用的默认 Linux 镜像。Agent 也可显式指定 `backend=linux`。后端使用私有工作区副本，默认断网，取消后清理容器。用 `backend=native` 可明确选择 macOS 执行。Linux 容器使用自己的工具链，每次执行后仍按桌面工作区规则发布文件。
+
+维护者还可设置 `TCODE_DESKTOP_CONTAINER_PROFILES`，例如 `{"node-20":"tall-executor:py312"}`，将工具链名称映射到已审核的本机镜像。`exec` 和 `bash` 可用 `runtime` 选择其中的名称，未指定时使用默认工具链。Node.js 准备阶段会优先根据 `package.json` 中简单的 `engines.node` 版本匹配如 `node-20` 或 `node-20.19.2` 的名称，再由 npm 核对版本约束。明确指定的工具链名称不存在时会直接报告配置缺失。
+
+带有 `package.json` 和 npm v2/v3 `package-lock.json` 的项目可调用 `environment_prepare`，设置 `ecosystem=node` 和工作区相对路径 `project`。当前支持锁定到公开 npm 包源、带 SHA-512 的依赖。可提供本地 tarball 离线安装。缺少 tarball 时先申请下载授权，校验摘要后才在断网容器中执行 `npm ci`，安装阶段禁用生命周期脚本。后续 `exec` 或 `bash` 使用 `backend=linux` 并传入回执中的 `environment`。依赖缓存按项目清单、锁文件和镜像摘要区分，并以只读方式挂载。
+
+带有镜像型 Dev Container 声明的项目可用 `environment_prepare`，设置 `ecosystem=linux` 和 `devcontainer_file`。声明的 `image` 必须对应现有可信工具链，支持 JSONC 注释和尾逗号。需要系统依赖时，可用 `system_packages` 提供项目现成的 Debian 包，或用 `system_packages_file` 提供相对于清单目录的包路径。准备过程在断网容器中安装，依赖不齐则失败。成功后用返回的环境标识运行 `exec` 或 `bash`，选择 `backend=linux`。缓存只在当前工作区可用。
+
+Dev Container 的 `onCreateCommand`、`updateContentCommand` 和 `postCreateCommand` 按顺序在断网 Linux 容器的私有项目副本中运行，支持命令字符串、参数数组和命名并行命令。准备完成后才能执行任务，脚本失败时可重新准备。普通项目也可直接用 `setup_command` 运行任务提供的脚本。缓存包含项目内的文件变更、目录、执行位和符号链接，原项目保持原样。缓存依赖项目输入和镜像版本，脚本生成的内容默认只供后续任务使用。宿主机初始化以及容器启动或连接阶段的脚本尚未接入。
+
+Dockerfile 项目可在 Dev Container 声明中使用 `build.dockerfile`、`build.context`、`build.args` 和 `build.target`，也可以用 `dockerfile` 与 `build_context` 直接准备。构建使用项目的受限快照和 `.dockerignore`，支持多阶段构建。BuildKit 只可读取当前上下文及获准的本机基础镜像，构建步骤保持断网。成功后镜像绑定到工作区，后续命令使用返回的 `environment` 和 `backend=linux`。
+
+Compose 项目可在 Dev Container 声明里使用 `dockerComposeFile`、`service` 和可选的 `runServices`，也可直接给 `environment_prepare` 传入 `compose_files` 和 `compose_service`。服务可使用本机可信镜像或项目 Dockerfile。每次执行在选定的主服务中运行命令，依赖服务由平台按 `depends_on` 和健康条件启动，可通过服务名访问。服务、网络和临时数据随任务结束清理。后台预览继续使用 `service_ports`。当前 Compose 不支持宿主机挂载、宿主机端口映射、持久卷和创建阶段脚本。
+
+Debian bookworm/trixie 的 amd64 与 arm64 工具链也可用 `apt_packages` 按包名或 `包名=版本` 准备系统依赖。下载前申请访问 `deb.debian.org`，APT 在断网容器中验证 Debian 签名索引并解析依赖，平台核对每个软件包的 SHA-256 后才安装。执行环境保持断网；拒绝联网或下载校验失败时不会发布环境。
+
+后台 HTTP 服务用 `exec` 的 `wait=false` 和 `service_ports` 启动，服务在容器内监听。之后通过 `process` 的 `request` 操作请求已声明的端口和路径，或点击回执中的「打开沙箱服务预览」。默认运行期限 30 分钟，最长一小时，可用 `process.terminate` 提前停止。服务窗口使用独立的桌面浏览环境，支持同一服务的页面和静态资源 GET，禁止外部跳转和下载。容器保持断网，无宿主机端口映射。预览只对启动该服务的会话开放，每条响应最多 512 KiB，需要镜像提供 `/usr/bin/curl`。
 
 ### 网页操作与电脑控制
 
@@ -64,6 +111,8 @@ TCODE_DESKTOP_PYTHON=/absolute/path/to/python ./scripts/start_desktop.sh
 打开「允许 Computer Use」后，按应用提示在 macOS「系统设置 → 隐私与安全性」中授予辅助功能，以及截屏需要的屏幕录制权限。如果系统提示重启应用，按提示退出后重开；开发版和打包版是不同的应用身份，授权不一定互通。
 
 电脑控制每次启动默认关闭。关闭时，查看状态、重新检查权限或清理任务都不会启动 Cua 驱动，因此不会从该实例发送驱动遥测。只有显式打开窗口内的「允许 Computer Use」才会启动驱动；关掉会撤销授权并停止驱动。启用时 Cua 默认可能发送产品遥测，可按 [Cua 驱动版本说明](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.35.2)确认版本，并用驱动自身的 `telemetry status` / `telemetry disable` 查询或关闭。启用开关不替代 macOS 系统权限或任务授权。
+
+普通聊天运行时，回车只暂存指导；点 **追加** 才交给当前任务。**排队** 在本轮结束后处理，**单独提问** 进入侧边聊天，不改变主任务。目标模式的补充说明保存给后续轮次，给已暂停的目标发说明不等于继续它。
 
 追加指导统一使用持久化队列，不再读取 `TCODE_STEER_V2_ENABLED`。原生 Harness 的「追加」接入当前轮；「排队」仍明确启动下一轮。已有旧队列在读取时迁移。
 
@@ -85,12 +134,12 @@ npm --prefix desktop run dev:test
 
 客户端不启动 Sandbox Runner，也不要求 Docker。公开桌面包包含 BenchThread 自带的通用 Job Protocol，不打包私有 TMCP；实际计算服务和计算沙箱仍可部署在远端。
 
-- `.tcode-local/desktop-mcp.json`：已有外部 Job Protocol 地址则复用。没有外部地址时，启用通用异步 MCP 后重启，或设置 `TCODE_MANAGED_JOB_PROTOCOL=1`，即自动启动本机网关。无异步配置不启动。旧 TMCP 任务继续依赖原服务；不自动迁移或重投。可用 `TCODE_DESKTOP_MCP_CONFIG` 指定其他文件。
+- `.tcode-local/desktop-mcp.json`：已有外部 Job Protocol 地址则复用。没有外部地址时，启用通用异步 MCP 后重启，或设置 `TCODE_MANAGED_JOB_PROTOCOL=1`，即自动启动本机网关。无异步配置不启动。可用 `TCODE_DESKTOP_MCP_CONFIG` 指定其他文件。
 - `.tcode-local/desktop.env`：配置 `TCODE_DESKTOP_ARTIFACT_SERVICE_URL` 为远程文件服务地址，以及相应的 `TMCP_ARTIFACT_API_TOKEN`。模板为 `config/templates/desktop.env.example`，可继续引用本机 `local.env` 的模型和登录配置。
 - 修改后使用应用菜单“重启本地服务”。有未结束远程任务时不要切换服务器。桌面标题栏提供连接状态及重新检查按钮，不显示密钥。
 - 缺失或无效配置时仍可打开桌面、浏览本地内容；不启动任务提交 worker，不回退连接 Web 的 localhost 服务。文件服务缺失时明确阻断相关传输。
 
-本地原生隔离现已接入基础文件工具、断网单进程命令、离线技能动作和隔离型插件工具。每次启动运行真实 Seatbelt 正反向自检；失败时阻断执行，不退回宿主或 Docker。插件工具使用只读源码副本和受监督 Worker，宿主导入型插件仍禁用。技能动作不能联网、派生进程或依赖尚未开放的外部挂载。本地 stdio MCP、外部 CLI Harness 和自动 Git worktree 尚未接入，继续禁用。
+本地原生隔离现已接入基础文件工具、断网命令、离线技能动作和隔离型插件工具。每次启动运行真实 Seatbelt 正反向自检；失败时阻断执行。插件工具使用只读源码副本和受监督 Worker，宿主导入型插件仍禁用。技能动作不能联网、派生进程或依赖尚未开放的外部挂载。本地 stdio MCP 和外部 CLI Harness 仍禁用。
 
 ### 本地执行方式和限制
 
@@ -139,6 +188,14 @@ npm --prefix desktop test
 
 Node 测试使用仓库内公开的合成样本，不依赖根目录的私有 `tests/`。smoke 在 macOS 图形会话启动真实 Electron 和 Python，业务数据写入 `tmp/desktop-smoke/runtime/`，检查健康接口、未授权/跨域阻断、页面渲染、关闭隐藏和退出；截图在 `tmp/desktop-smoke/desktop.png`。默认只验证登录页或本地工作台，不请求模型；不要提交测试截图或其中的账号信息。
 
+在 macOS 图形会话、已构建 `web/dist` 且安装 Electron 和 Python 测试依赖后，可从仓库根目录运行目标模式重启回归：
+
+```bash
+TCODE_RUN_DESKTOP_RESTART_E2E=1 .venv/bin/python -m pytest -q -s scripts/tests/test_goal_desktop_restart.py
+```
+
+两个场景可独立运行：在上述路径后加 `::test_goal_survives_real_desktop_restart[settings]`（整个测试路径用引号包住）只测快捷草稿与模型选择；使用 `[restart]` 只测目标恢复。恢复场景先后启动两次 Electron，复用同一临时档案，检查待审核刷新、退出期间结果回传、暂停时查看结果与补充指导、手动继续及切回普通聊天。两个场景均使用本机模拟服务，不读取正式配置、不提交 GPU 任务。
+
 ## 五步实施与当前边界
 
 | 阶段 | 内容 | 状态 |
@@ -165,6 +222,12 @@ Node 测试使用仓库内公开的合成样本，不依赖根目录的私有 `t
 
 ### 同一项目使用多个本机文件夹
 
+**查看与撤销单文件修改：** 打开「任务改动」。在当前文件夹执行的任务，可选择有写入凭据的文件，先预览，再点「撤销此次写入」。凭据只针对成功的本机文本写入（最多 1 MiB），不从文件时间戳推断是谁修改的；没有凭据的变化仍可能出现在下方资产历史中。目录解除授权、变成只读或文件内容与记录不一致时，不能强制覆盖。
+
+同一租户内，每个账号最多保留最近 256 条撤销记录。如果另一个会话对同一文件有更新的写入记录，即使内容后来相同，旧会话也不能撤销该写入。永久删除工作区时，会清理该账号在此工作区保存的撤销记录及旧内容；归档或停止任务不会清理这些记录。升级前已打开的撤销预览需要重新打开。
+
+从会话分叉创建隔离副本后，同一面板显示副本相对创建起点的变化。选择文件并确认「带回原目录」，只处理预览中的单个文件。非 Git 副本带回到已有文件时保留原目录权限。旧 Git 副本若没有起点记录，仅可查看列表。停止任务不会自动撤销文件，这些操作也不会取消计算、撤回下载或修改 Protein Run 历史。
+
 已有对话不用重新建任务：在左侧按工作区分组后，点工作区名称旁的「⋯」→「编辑工作区」→「添加文件夹到项目」。也可以点聊天顶部的「研究空间」，从文件面板进入同一个编辑器。这会关联原文件夹，不会复制它，也不改变当前对话或默认目录；仅需要一份副本时才选「导入」。
 
 在「新建任务」里选择「打开项目文件夹」建立主项目。要把另一个目录加入这个项目，选择该项目、点「管理」→「添加文件夹到项目」，在系统对话框里选择只读或读写。同一项目的新聊天共用这些关联；可以按文件夹名称和路径要求 Agent 读取、生成或编辑文件。重名时请指明路径。目录权限和默认目录可以在同一面板调整，解除关联不会删除磁盘上的文件。旧的 `@project/` 引用仍指向原主目录，不随默认目录切换。
@@ -173,7 +236,7 @@ Node 测试使用仓库内公开的合成样本，不依赖根目录的私有 `t
 
 只读项目也能发聊天附件，附件保存在当前账号的托管工作区，不会写入只读目录。「选取项目输入」保留实际选中的目录；从文件服务上传或下载时，相对路径使用当前默认目录。使用登录模式时，目录授权按账号和租户隔离；切换身份后，之前打开的确认框不能再修改项目。解除目录请在「编辑工作区」中逐个操作。
 
-这些权限用于桌面文件工具，不是远程计算授权。**Bash/Python 原地命令未启用**：本地命令仍使用原有隔离副本，不能把额外目录当作可执行命令的宿主目录；检查结果时要区分副本写回和原地运行。Web、Protein Run、MCP 与异步恢复不继承桌面目录权限。
+桌面文件工具按目录授权读写原文件。常规受限命令使用隔离环境，明确批准的宿主机操作按该次授权处理。启用「完全访问」后，宿主机 Shell 按当前系统账号权限运行，直接委派的子 Agent 继承本轮模式。项目目录的只读设置仍约束文件工具，无法限制宿主机命令。Web、Protein Run、MCP 与异步恢复不继承桌面目录权限。
 
 两端共享业务组件，桌面端使用独立的布局默认值、账号布局存储和样式。桌面导航按会话、工作区、知识、设置分组；默认隐藏重复活动栏、右侧面板和底部执行区，仍可通过布局菜单恢复。顶部次要操作集中到“更多操作”，所有既有功能路由保留。账号与租户管理入口位于 Web 端。
 
@@ -194,3 +257,15 @@ Node 测试使用仓库内公开的合成样本，不依赖根目录的私有 `t
 后台每 3 秒扫描本地管理的工作区，过期执行只查询已有远程引用；恢复操作有 SQLite 租约，失败按 2–60 秒退避。计算完成与文件传输分别记录，下载失败继续重试，已通过大小和 SHA-256 校验的文件直接复用；用户修改过的同名文件另存副本。单文件中断会重新下载该文件，不是 HTTP Range 续传。只有产物保存成功才允许工作流推进。系统唤醒会检查后端健康状态，失联时自动重启；后端重启后，本地 Workflow 从持久化阶段检查点有限重试，默认最多 3 次。显式取消和终止状态不会自动恢复。
 
 这些改动针对现用 Symphony / SharedTracker 任务路径。统一 `/api/runtime/jobs` 未注册的取消适配器仍失败关闭；Workspace 删除链路、变更远程服务配置后的来源迁移、服务端幂等查询及下游 GPU/队列终止验收仍未覆盖。Job Protocol 的进程终止回执不能单独证明所有下游计算已停止。
+
+## Computer Use 本地实时预览
+
+电脑操作预览位于 TCode 主窗口右下角，随主窗口移动、隐藏和最小化。切换到其他应用时，预览遵循 TCode 主窗口的层级。返回 TCode 可继续查看当前获准的窗口。
+
+多个应用获准预览后会堆叠在同一处，默认跟随正在操作的应用。点击后排的应用名称可切换并固定画面。单次观察其他应用时，可以在确认面板勾选本轮保留该窗口的本地预览。
+
+浮窗仅采集当前展示的已批准且观察过的精确窗口，通过本地视频轨道显示，最高 30 FPS、960×720；实际刷新率取决于系统采集。视频帧不进入模型请求、聊天历史或截图文件。收起、关闭、停止、任务结束和授权失效均释放轨道；关闭预览不等于停止任务。
+
+模型操作仍以获准的单次观察为依据。坐标凭证超过 45 秒或窗口平移时，输入前最多执行一次本地窗口核验：完整像素、窗口尺寸、图像尺寸必须保持一致，使用新凭证交由原生驱动映射坐标；不延长原凭证的 60 秒寿命，也不重放已执行或结果未知的操作。缩放、内容变化或核验期间停止会阻断输入。动态界面可能需要模型重新观察；连续恢复失败两次后停止自动输入，避免无限循环。
+
+验证命令：`npm --prefix desktop test` 和 `env -u ELECTRON_RUN_AS_NODE npm --prefix desktop run test:computer-preview`。后者用真实 Electron 视频轨道验证持续更新、收起/关闭/停止/结束释放、重新打开及失败后重连；不调用模型，也不代表真实业务任务已完成。

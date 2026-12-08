@@ -137,6 +137,12 @@ _CAPABILITY_MAP: dict[str, ToolCapability] = {
     ),
     "skill": ToolCapability("skill", side_effect_level="none", tags=("read_only", "skill")),
     "goal_checkpoint": ToolCapability('goal_checkpoint', side_effect_level='none', tags=('goal', 'checkpoint', 'progress', 'interaction')),
+    "environment_prepare": ToolCapability(
+        "environment_prepare",
+        side_effect_level="high",
+        concurrency_safe=False,
+        tags=("sandbox_required", "environment", "install"),
+    ),
     "skill_run": ToolCapability(
         "skill_run",
         side_effect_level="high",

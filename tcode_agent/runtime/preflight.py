@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,27 @@ def _looks_like_file_dependent_task(worker_name: str, task_prompt: str) -> bool:
         "原文",
     ]
     return any(keyword in text for keyword in keywords)
+
+
+def _workspace_file_reference_present(prompt: str, root: Path) -> bool:
+    # A workspace-relative name is evidence of an input only if it actually exists.
+    root = root.resolve()
+    for match in re.finditer(r""""(?:[^"\\\r\n]|\\.)*"|([`'])([^\r\n]*?)\1|(?<![\w./\\:-])(?:[\w-]+/)*[\w-]+(?:\.[\w-]+)+""", prompt):
+        name = match.group(2) if match.group(1) else match.group()
+        if name.startswith('"') and not match.group(1):
+            try:
+                name = json.loads(name)
+            except ValueError:
+                name = name[1:-1]
+        if Path(name).is_absolute() or ".." in Path(name).parts or not Path(name).suffix:
+            continue
+        try:
+            path = (root / name).resolve(strict=True)
+            if path.is_relative_to(root) and path.is_file():
+                return True
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return False
 
 
 def _resource_file_count(resource_context: dict[str, Any] | None) -> int:
@@ -99,7 +121,8 @@ def run_preflight_checks(
     )
 
     file_required = _looks_like_file_dependent_task(worker_name, task_prompt)
-    file_available = _explicit_file_reference_present(task_prompt) or _resource_file_count(resource_context) > 0
+    file_available = (_explicit_file_reference_present(task_prompt) or _resource_file_count(resource_context) > 0
+                      or (file_required and _workspace_file_reference_present(task_prompt, workdir_path)))
     checks.append(
         {
             "name": "file_resources_available",
@@ -113,9 +136,11 @@ def run_preflight_checks(
     )
 
     has_fail = any(item.get("status") == "fail" for item in checks)
+    missing_input_only = [item["name"] for item in checks if item["status"] == "fail"] == ["file_resources_available"]
     return {
         "status": "blocked" if has_fail else "pass",
         "summary": "预检失败，任务已阻塞。" if has_fail else "预检通过，准备执行任务。",
-        "next_action": "修复预检失败项后再重试。" if has_fail else "进入执行阶段。",
+        "next_action": ("请在交接中传入工作区内的原文件路径或附件，不能只传文献编号。"
+                        if missing_input_only else "修复预检失败项后再重试。" if has_fail else "进入执行阶段。"),
         "checks": checks,
     }

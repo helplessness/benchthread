@@ -14,6 +14,7 @@ export type BrowserLiveSession = {
   error: string;
   updatedAt: number;
   hidden: boolean;
+  previousTurn?: boolean;
 };
 
 const normalizedText = (value: unknown) => String(value || '').trim();
@@ -51,7 +52,7 @@ export const browserLiveStore = createRoot(() => {
   const upsert = (input: Partial<BrowserLiveSession> & {
     parentSessionId: string;
     browserSessionId: string;
-  }) => {
+  }, frameUpdate = false) => {
     const parentSessionId = normalizedText(input.parentSessionId);
     const browserSessionId = normalizedText(input.browserSessionId);
     if (!parentSessionId || !browserSessionId) return;
@@ -75,6 +76,7 @@ export const browserLiveStore = createRoot(() => {
         error: terminal ? '' : normalizedText(input.error ?? previous?.error),
         updatedAt: Date.now(),
         hidden: input.hidden ?? previous?.hidden ?? current.find((item) => item.parentSessionId === parentSessionId)?.hidden ?? false,
+        previousTurn: frameUpdate ? previous?.previousTurn : false,
       };
       if (index < 0) {
         const updated = [...current, next].slice(-12);
@@ -102,10 +104,10 @@ export const browserLiveStore = createRoot(() => {
     });
   };
 
-  const activeForParent = (parentSessionId: string) => {
+  const activeForParent = (parentSessionId: string, matches?: (item: BrowserLiveSession) => boolean) => {
     const normalized = normalizedText(parentSessionId);
     return sessions()
-      .filter((item) => item.parentSessionId === normalized)
+      .filter((item) => item.parentSessionId === normalized && (!matches || matches(item)))
       .sort((left, right) => right.updatedAt - left.updatedAt)[0] || null;
   };
 
@@ -123,6 +125,15 @@ export const browserLiveStore = createRoot(() => {
 
   return {
     sessions,
+    beginObservationTurn(parentSessionId: string) {
+      setSessions((current) => {
+        const next = current.map((item) => item.parentSessionId === parentSessionId
+          ? { ...item, previousTurn: true }
+          : item);
+        persistSessions(next);
+        return next;
+      });
+    },
     upsert,
     upsertFromAgentEvent,
     clear() { setSessions([]); persistSessions([]); },

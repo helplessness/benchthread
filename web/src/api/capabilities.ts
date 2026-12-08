@@ -68,7 +68,7 @@ export async function getMCPConfig(workdirName?: string): Promise<{ servers: MCP
   return mcpConfigRequest(workdirName ? `?workdir_name=${encodeURIComponent(workdirName)}` : '');
 }
 
-export async function saveMCPConfig(name: string, config: Omit<MCPConfigServer, 'name' | 'header_names'> & { headers?: Record<string, string>; remove_headers?: string[] }, workdirName?: string) {
+export async function saveMCPConfig(name: string, config: Omit<MCPConfigServer, 'name' | 'header_names'> & { headers?: Record<string, string>; remove_headers?: string[]; create_only?: boolean }, workdirName?: string) {
   return mcpConfigRequest(`/${encodeURIComponent(name)}${workdirName ? `?workdir_name=${encodeURIComponent(workdirName)}` : ''}`, {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(config),
   });
@@ -82,7 +82,7 @@ export async function reloadMCPConfig() {
   return mcpConfigRequest('/reload', { method: 'POST' });
 }
 
-export function testMCPConnection(name: string): Promise<{ tools: number }> {
+export function testMCPConnection(name: string): Promise<{ tools: number; check?: 'job_protocol_contract' | 'published_jobs' | 'discovery_only'; compute_authorized?: boolean }> {
   return mcpConfigRequest(`/${encodeURIComponent(name)}/test`, { method: 'POST' });
 }
 

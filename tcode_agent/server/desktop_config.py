@@ -9,18 +9,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-DESKTOP_PERMISSION_MODES = frozenset({"ask", "auto"})
-
-
 def remote_services_paused() -> bool:
     """Pause service traffic, not the native plugin isolation backend."""
     return os.environ.get('TCODE_DESKTOP_MANAGED') == '1' and os.environ.get('TCODE_DESKTOP_PAUSE_REMOTE_SERVICES') == '1'
-
-
-def desktop_permission_mode(value: object) -> str:
-    """Normalize the desktop-only approval UX without changing policy rules."""
-    normalized = str(value or "ask").strip().lower()
-    return normalized if normalized in DESKTOP_PERMISSION_MODES else "ask"
 
 
 def remote_url(value: str, *, allow_loopback: bool = False) -> bool:
@@ -47,9 +38,15 @@ def local_development_services() -> bool:
             and os.environ.get("TCODE_DESKTOP_DEV_LOCAL_SERVICES") == "1")
 
 
+def desktop_remote_personal_http(url: str) -> bool:
+    """Desktop personal MCP can use HTTP without permitting new local destinations."""
+    return os.environ.get("TCODE_DESKTOP_MANAGED") == "1" and remote_url(url) and urlsplit(url).scheme == "http"
+
+
 def personal_url(url, *, allow_loopback):
     return remote_url(url, allow_loopback=allow_loopback) and (
-        urlsplit(url).scheme == 'https' or urlsplit(url).hostname in {'localhost', '127.0.0.1', '::1'})
+        urlsplit(url).scheme == 'https' or urlsplit(url).hostname in {'localhost', '127.0.0.1', '::1'}
+        or desktop_remote_personal_http(url))
 
 
 def artifact_configuration(entry: dict, *, allow_loopback: bool | None = None, saving: bool = False) -> dict:
@@ -137,19 +134,15 @@ def prepare_services(project: Path, runtime: Path, *, managed_job_url: str = "")
         desktop_entry = candidate.get("$desktop", {})
         job_entry = candidate.get("job-protocol-mcp", {})
         desktop_managed = isinstance(desktop_entry, dict) and bool(desktop_entry.get("managed_job_protocol"))
-        # A desktop-owned legacy loopback URL is not a user-supplied endpoint.
+        # A desktop-owned loopback URL is not a user-supplied endpoint.
         owned_local_job = (
-            (desktop_managed or isinstance(desktop_entry, dict) and "managed_job_protocol" not in desktop_entry
-             and (runtime / ".tcode/job-protocol/jobs.sqlite3").exists()) and isinstance(job_entry, dict)
+            desktop_managed and isinstance(job_entry, dict)
             and urlsplit(str(job_entry.get("url") or "")).hostname in {"127.0.0.1", "localhost", "::1"}
         )
         if owned_local_job or not (isinstance(job_entry, dict) and job_entry.get("url")):
             candidate.pop("job-protocol-mcp", None)
         if managed_job_url:
-            if os.environ.get(LOCAL_URL):
-                candidate = effective_config(candidate)
-            else:  # Existing source-only TMCP store.
-                candidate["job-protocol-mcp"] = {"url": managed_job_url, "transport": "streamable-http", "timeout": 300000}
+            candidate = effective_config(candidate)
         elif (external := external_entry(candidate)):
             candidate["job-protocol-mcp"] = external
         for name, entry in candidate.items():

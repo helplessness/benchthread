@@ -32,7 +32,7 @@ describe('human review presentation', () => {
     expect(reviewPhase(review())).toBe('等待审核');
     expect(reviewPhase(review({status:'approved'}))).toContain('执行状态待确认');
     expect(reviewPhase(review({status:'approved',resume_status:'failed'}))).toContain('失败');
-    expect(reviewPhase(review({status:'approved',resume_status:'completed',resume_result:{started:true,approved_action:{status:'queued'}}}))).toContain('计算结果待返回');
+    expect(reviewPhase(review({status:'approved',resume_status:'completed',resume_result:{started:true,approved_action:{status:'queued'}}}))).toBe('审核已通过，任务已受理');
     expect(reviewPhase(review({status:'rejected'}))).toBe('已拒绝');
   });
   it('shows required scientific parameters and input names, not addresses or credentials', () => {

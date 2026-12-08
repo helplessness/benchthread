@@ -51,9 +51,32 @@ def test_built_in_issue_carries_tracker_details_before_runtime_projection(monkey
     assert "job_id" not in external_ref["workspace"] and not external_ref["timeline"]
 
 
+def test_new_job_store_leaves_legacy_archive_untouched(tmp_path, monkeypatch):
+    from fastmcp import Client
+    from fastmcp.client.transports import StreamableHttpTransport
+
+    root = tmp_path / ".tcode/job-protocol"
+    root.mkdir(parents=True)
+    archive = root / "jobs.sqlite3"
+    archive.write_bytes(b"legacy job archive")
+    monkeypatch.delenv("TCODE_PLUGIN_JOB_PROTOCOL_URL", raising=False)
+
+    async def check(endpoint):
+        async with Client(StreamableHttpTransport(endpoint, headers={
+            "Authorization": "Bearer " + os.environ[LOCAL_TOKEN],
+        })) as client:
+            assert "submit_job" in {tool.name for tool in await client.list_tools()}
+
+    with managed_job_protocol(tmp_path) as endpoint:
+        asyncio.run(check(endpoint))
+        assert (root / "tcode-jobs.sqlite3").exists()
+    assert archive.read_bytes() == b"legacy job archive"
+    assert "TCODE_PLUGIN_JOB_PROTOCOL_URL" not in os.environ
+
+
 @pytest.mark.parametrize("managed,legacy,override,expected", [
     (True, False, "http://127.0.0.1:10121", "builtin"),
-    (None, True, "http://127.0.0.1:10121/mcp/", "legacy"),
+    (None, True, "http://127.0.0.1:10121/mcp/", "external"),
     (True, True, "http://127.0.0.1:10122", "external"),
     (None, True, "https://gateway.example", "external"),
     (False, True, "http://127.0.0.1:10122", "external"),
@@ -73,16 +96,15 @@ def test_desktop_owned_gateway_priority(tmp_path, monkeypatch, managed, legacy, 
     monkeypatch.setenv("TCODE_DESKTOP_MCP_CONFIG", str(path))
     monkeypatch.setenv("TCODE_DESKTOP_PAUSE_REMOTE_SERVICES", "0")
     monkeypatch.setenv("TCODE_PLUGIN_JOB_PROTOCOL_URL", override)
-    monkeypatch.setattr(launcher, "start_managed_job_protocol", lambda *_: (None, "legacy"))
     monkeypatch.setattr(broker, "managed_job_protocol", lambda *a, **kw: nullcontext("builtin"))
     with ExitStack() as stack:
-        assert launcher.start_optional_job_protocol(tmp_path, tmp_path, stack) == (None, "" if expected == "external" else expected)
+        assert launcher.start_optional_job_protocol(tmp_path, tmp_path, stack) == ("" if expected == "external" else expected)
     if expected == "external":
-        assert os.environ["TCODE_PLUGIN_JOB_PROTOCOL_URL"] == (url.removesuffix("/mcp") if managed is False else override)
+        assert os.environ["TCODE_PLUGIN_JOB_PROTOCOL_URL"] == (url.removesuffix("/mcp") if managed is not True else override)
 
 
 @asynccontextmanager
-async def echo_server(*, before_echo_return=None):
+async def echo_server(*, before_echo_return=None, routes=(), configure=None):
     from fastmcp import FastMCP
 
     server = FastMCP("Disposable echo")
@@ -138,9 +160,14 @@ async def echo_server(*, before_echo_return=None):
         remote[job_id.removeprefix("remote-")]["status"] = "cancelled"
         return {"status": "cancelled"}
 
+    if configure:
+        configure(server, echo_text)
+
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
-        http = uvicorn.Server(uvicorn.Config(server.http_app(), log_level="error"))
+        app = server.http_app()
+        app.routes[:0] = routes
+        http = uvicorn.Server(uvicorn.Config(app, log_level="error"))
         task = asyncio.create_task(http.serve(sockets=[sock]))
         try:
             async with asyncio.timeout(5):
@@ -151,6 +178,45 @@ async def echo_server(*, before_echo_return=None):
             http.should_exit = True
             with suppress(asyncio.CancelledError):
                 await task
+
+
+def test_desktop_gateway_forwards_skill_without_calling_tools(tmp_path, monkeypatch):
+    from fastmcp import Client
+    from fastmcp.client.transports import StreamableHttpTransport
+    from tcode_agent.server.desktop_launcher import start_optional_job_protocol
+
+    uri = "skill://fixture-skill/SKILL.md"
+    markdown = "---\nname: fixture-skill\ndescription: Read-only fixture\n---\n# Skill marker"
+
+    def configure(server, _):
+        server.resource(uri)(lambda: markdown)
+        server.resource("fixture://private")(lambda: "not a skill")
+
+    def configure_private(server, _):
+        server.resource("skill://owner-only/SKILL.md")(lambda: "not for the global gateway")
+
+    async def run():
+        async with (echo_server(configure=configure) as (url, calls, _),
+                    echo_server(configure=configure_private) as (private_url, private_calls, _)):
+            cfg = tmp_path / "desktop-mcp.json"
+            cfg.write_text(json.dumps({"$desktop": {"managed_job_protocol": True},
+                "gnina-mcp": {"url": url, "invocation_mode": "async"},
+                "owner-only": {"url": private_url, "invocation_mode": "async",
+                               "personal_artifact_id": "owner-files", "personal_artifact_owner": ["lab", "alice"]}}))
+            monkeypatch.setenv("TCODE_DESKTOP_MCP_CONFIG", str(cfg))
+            monkeypatch.setenv("TCODE_DESKTOP_PAUSE_REMOTE_SERVICES", "0")
+            monkeypatch.delenv("TCODE_PLUGIN_JOB_PROTOCOL_URL", raising=False)
+            with ExitStack() as stack:
+                endpoint = start_optional_job_protocol(tmp_path, tmp_path, stack)
+                assert endpoint
+                async with Client(StreamableHttpTransport(endpoint, headers={
+                    "Authorization": "Bearer " + os.environ[LOCAL_TOKEN]})) as client:
+                    assert [str(r.uri) for r in await client.list_resources()] == [uri]
+                    result = await client.read_resource(uri)
+                    assert result[0].text == markdown
+                assert not calls and not private_calls
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("prepare", [True, False], ids=["prepare-before-result", "submit-only"])
@@ -171,8 +237,11 @@ def test_chat_prepares_check_before_real_echo_returns(tmp_path, monkeypatch, pre
     for key,value in {'TCODE_WORKDIR':str(tmp_path),'TCODE_CONFIG_ROOT':str(tmp_path),
                       'TCODE_MCP_CONFIG':str(tmp_path/'mcp.json'),'TCODE_ASYNC_EXECUTION_MODE':'bridge',
                       'TCODE_ASYNC_ACCEPT_END_TURN':'0','TCODE_SANDBOX_ENABLED':'false',
-                      'TCODE_DESKTOP_MANAGED':'0','TCODE_AUTH_REQUIRED':'0','TCODE_RESEARCH_ENABLED':'false'}.items():
+                      'TCODE_DESKTOP_MANAGED':'0','TCODE_AUTH_REQUIRED':'0','TCODE_RESEARCH_ENABLED':'false',
+                      'HUMAN_REVIEW_CONFIG_PATH':str(tmp_path/'human_review.json'),
+                      'TCODE_HUMAN_REVIEW_API_BASE':'','HUMAN_REVIEW_ENABLED':'true'}.items():
         monkeypatch.setenv(key,value)
+    (tmp_path/'human_review.json').write_text('{"enabled":true}')
     async def scenario():
         started, release = asyncio.Event(), asyncio.Event()
         script = tmp_path/'verify_echo.py'
@@ -249,6 +318,13 @@ def test_chat_prepares_check_before_real_echo_returns(tmp_path, monkeypatch, pre
                         answer = await engine.run('提交一次 echo_text，文本为 preparation echo。'
                                                   + ('同时准备正式的回显核对脚本。' if prepare else '只提交。'))
                         assert '等待' in answer.content and log == (['accepted','script written'] if prepare else ['accepted'])
+                        # Start a separate ordinary turn while this job is still held.
+                        async def next_chat(tools, **_):
+                            assert not release.is_set()
+                            return ('普通消息已处理。', None, ChatResponse(content='普通消息已处理。')), []
+                        monkeypatch.setattr(engine, '_call_llm_with_guidance_race', next_chat)
+                        separate = await asyncio.wait_for(agent.run('另一条普通消息，不等待上一任务。'), 5)
+                        assert separate.content == '普通消息已处理。' and calls == {'preparation echo':1}
                     finally:
                         release.set()
                     async with asyncio.timeout(8):
@@ -265,7 +341,8 @@ def test_chat_prepares_check_before_real_echo_returns(tmp_path, monkeypatch, pre
 
 @pytest.mark.parametrize("prepare,return_during_round,model_timeout,control", [
     (True, False, False, ''), (True, True, False, ''), (False, False, False, ''), (False, False, True, ''),
-    (True, False, False, 'paused'), (True, False, False, 'stopped')])
+    (True, False, False, 'paused'), (True, False, False, 'stopped'),
+    (True, False, False, 'budget'), (True, False, False, 'replaced')])
 def test_approved_goal_prepares_once_then_resumes_on_echo(tmp_path, monkeypatch, prepare, return_during_round, model_timeout, control):
     import time
     from types import SimpleNamespace
@@ -341,6 +418,9 @@ def test_approved_goal_prepares_once_then_resumes_on_echo(tmp_path, monkeypatch,
                         # Replay the same completion, independently of the watcher's own dedup.
                         stored = await SessionManager.get(session.id)
                         service.result_delivered(stored, 'goal-first', receipt['identifier'])
+                        await watcher._check_completed_jobs(workdir=root)
+                        events = (await SessionManager.get(session.id)).metadata['async_completion_events']
+                        assert [e['status'] for e in events if e['identifier']==receipt['identifier']] == ['completed']
 
                     engine = agent._engine
                     submit = 'mcp_job-protocol-mcp_submit_job'
@@ -399,14 +479,31 @@ def test_approved_goal_prepares_once_then_resumes_on_echo(tmp_path, monkeypatch,
                         if not return_during_round:
                             interim = await until('waiting_external',2)
                             assert phases==[True] and not interim.get('validation')
-                            if control:
-                                await goal_mode.change_goal(session.id,goal_mode.owner(session),goal['id'],status=control)
+                            if control == 'budget':
+                                # Exhaust the remaining round budget at the result barrier.
+                                await goal_mode.change_goal(session.id, goal_mode.owner(session),
+                                                            goal['id'], max_rounds=2)
+                                await service.tick((session.id, goal['id']))
+                                await until('budget_exhausted', 2)
+                            elif control in {'paused', 'stopped', 'replaced'}:
+                                await goal_mode.change_goal(session.id, goal_mode.owner(session), goal['id'],
+                                    status='stopped' if control == 'replaced' else control)
+                            if control == 'replaced':
+                                def replace(current):
+                                    current.metadata['stopped_goal_run_ids'] = goal_mode.public_goal(current)['run_ids']
+                                    current.metadata['goal_mode'] = {**goal, 'id':'replacement', 'run_ids':[],
+                                                                    'rounds_used':0, 'status':'ready'}
+                                await SessionManager.mutate(session.id, replace, **goal_mode.owner(session))
                             await deliver()
                         if control:
                             # Drain a wake queued just before a user stop/pause as well.
                             await service.tick((session.id,goal['id']))
-                            assert phases==[True] and (await until(control,2))['status']==control
-                            assert (await SessionManager.get(session.id)).metadata['async_completion_events']
+                            if control == 'replaced':
+                                assert (await until('ready',0))['id']=='replacement'
+                                assert (session.id, 'replacement', 'result:' + receipt['identifier']) not in service._seen
+                            else:
+                                await until('budget_exhausted' if control == 'budget' else control, 2)
+                            assert phases==[True]
                         else:
                             resumed = await until('needs_input',3)
                             assert phases==[True,False] and resumed['progress']=='已收到并核对回显', resumed
@@ -551,8 +648,8 @@ def test_real_echo_and_remote_job_restart(tmp_path, monkeypatch, launcher_kind):
                     env.setenv("TCODE_PLUGIN_JOB_PROTOCOL_URL", previous["url"].removesuffix("/mcp"))
                 else:
                     env.delenv("TCODE_PLUGIN_JOB_PROTOCOL_URL", raising=False)
-                worker, url = start_optional_job_protocol(tmp_path, tmp_path, stack)
-                assert worker is None and url
+                url = start_optional_job_protocol(tmp_path, tmp_path, stack)
+                assert url
                 yield url
 
     async def call(client, tool, data):
@@ -607,7 +704,13 @@ def test_real_echo_and_remote_job_restart(tmp_path, monkeypatch, launcher_kind):
                     async with asyncio.timeout(5):
                         while (await call(mcp, "get_job_status", receipt))["status"] != "completed":
                             await asyncio.sleep(0.05)
-                    assert (await call(mcp, "collect_job_result", receipt))["target_result"]["text"] == "local echo"
+                    collected = await call(mcp, "collect_job_result", receipt)
+                    assert collected["target_result"]["text"] == "local echo"
+                    from tcode_agent.workspace.async_protein_run import materialize_completed_generic_result
+                    artifact = materialize_completed_generic_result(
+                        tmp_path, tmp_path / "recovered-echo", json.dumps(collected),
+                    )
+                    assert artifact and json.loads(artifact.read_text())["target_result"] == {"text": "local echo"}
                     base_data = {**data, "target_server": name, "target_version": version}
                     remote_receipt = await call(mcp, "submit_job", {**base_data, "run_id": "remote-echo"})
                     cancel_receipt = await call(mcp, "submit_job", {**base_data, "run_id": "cancel-echo"})

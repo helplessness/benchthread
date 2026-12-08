@@ -34,7 +34,7 @@ export default function ResourceLibraryWorkspace(props: {workspaceId?: string; a
   onMount(() => {
     const closeOnBlur = () => setFileMenu();
     const closeOutside = (event: PointerEvent) => {
-      if ((event.target as HTMLElement | null)?.closest('.resource-library-context-menu')) return;
+      if ((event.target as HTMLElement | null)?.closest('.resource-file-menu')) return;
       setFileMenu();
     };
     window.addEventListener('blur', closeOnBlur);
@@ -128,14 +128,14 @@ export default function ResourceLibraryWorkspace(props: {workspaceId?: string; a
         <For each={files()}>{file=><article onContextMenu={event=>{event.preventDefault();setFileMenu({file,x:event.clientX,y:event.clientY});}}><span>{file.name.split('.').pop()?.slice(0,4).toUpperCase() || 'FILE'}</span><div><b title={file.name}>{file.name}</b><small title={file.display_path || file.path}>{file.display_path || file.path}</small><em>{file.origin==='project'?'项目文件':file.origin==='uploaded'?'用户上传':'任务生成'} · {formatBytes(file.size)} · {formatDate(file.modified_at)}</em></div><footer><button onClick={()=>openFile(file.path)}>预览</button><button onClick={()=>useFileInChat(file)}>加入聊天</button></footer></article>}</For>
       </div></Show>
     </Show>
-    <Show when={fileMenu()} keyed>{menu=><div class="resource-library-context-menu" style={{left:`${Math.min(menu.x,window.innerWidth-190)}px`,top:`${Math.min(menu.y,window.innerHeight-190)}px`}} onPointerDown={event=>event.stopPropagation()}>
+    <Show when={fileMenu()} keyed>{menu=><div class="session-context-menu resource-file-menu" role="menu" style={{left:`${Math.min(menu.x,window.innerWidth-206)}px`,top:`${Math.min(menu.y,Math.max(0,window.innerHeight-350))}px`}} onPointerDown={event=>event.stopPropagation()}>
       <button onClick={()=>{setFileMenu();openFile(menu.file.path);}}>预览</button>
       <button onClick={()=>{setFileMenu();useFileInChat(menu.file);}}>加入聊天</button>
       <button onClick={()=>{setFileMenu();void renameFile(menu.file);}}>重命名</button>
       {FileLocationActions && <FileLocationActions workspaceId={String(props.workspaceId || '')}
-        path={menu.file.path} menu onAction={action => {
+        path={menu.file.path} menu copyPath onAction={action => {
           setFileMenu();
-          void action().then(() => setNotice(`已在 Finder 中定位 ${menu.file.name}`))
+          void action()
             .catch(reason => setError(reason instanceof Error ? reason.message : String(reason)));
         }}/>}
       <hr/><button class="danger" onClick={()=>{setFileMenu();void deleteFile(menu.file);}}>删除</button>

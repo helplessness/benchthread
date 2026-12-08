@@ -1,6 +1,7 @@
 """Glob tool - Find files by pattern"""
 
 import glob as glob_module
+from pathlib import Path
 from typing import Any
 
 import pydantic
@@ -8,7 +9,7 @@ import pydantic
 from ..base import Tool, ToolContext, ParameterSchema
 from ..path_policy import (
     display_path_for_host_path,
-    resolve_workspace_io_path,
+    authorize_workspace_io_path,
     workspace_platform_path_access,
 )
 from ...types import ToolResult
@@ -42,11 +43,16 @@ class GlobTool(Tool):
     async def execute(self, args: dict[str, Any], context: ToolContext) -> ToolResult:
         parsed = GlobParameters(**args)
         pattern = parsed.pattern
-        decision = resolve_workspace_io_path(
+        if context.desktop_permissions is not None and (
+            Path(pattern).is_absolute() or ".." in Path(pattern).parts
+        ):
+            return ToolResult(title="Glob", output="", error="请在 path 中指定目录，并使用相对搜索模式。")
+        decision = await authorize_workspace_io_path(
             parsed.path or ".",
             context,
             tool_id=self.id,
             operation="glob",
+            arguments={"pattern": pattern},
         )
         if decision.blocked:
             return ToolResult(
@@ -57,7 +63,7 @@ class GlobTool(Tool):
             )
         from ...runtime.sandbox.base import file_isolation_enabled
 
-        if file_isolation_enabled():
+        if file_isolation_enabled() and not decision.host_access:
             from ..sandbox_file_io import run_sandbox_file_io
 
             return await run_sandbox_file_io(
@@ -73,6 +79,8 @@ class GlobTool(Tool):
                 match
                 for match in sorted(matches)
                 if workspace_platform_path_access(match, context) != "hidden"
+                and (not decision.metadata.get("desktop_host")
+                     or Path(match).resolve().is_relative_to(path))
             ]
             display_matches = [
                 display_path_for_host_path(match, context)

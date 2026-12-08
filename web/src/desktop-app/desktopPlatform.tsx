@@ -6,6 +6,7 @@ import DesktopBrowserPanel from './DesktopBrowserPanel';
 import DesktopModelSettings from './DesktopModelSettings';
 import InternetContentSettings from './InternetContentSettings';
 import ProjectFolders from './ProjectFolders';
+import CreateProjectDialog from './CreateProjectDialog';
 import { connectDesktopNotifications } from './notifications';
 
 function WorkspaceFileActions(props: WorkspaceFileActionsProps) {
@@ -37,10 +38,17 @@ export const desktopPlatform: ClientPlatform = {
   surface: 'desktop',
   artifactConfigUrl: '/api/desktop/services/config',
   serviceStatusUrl: retry => `/api/desktop/services?retry=${retry}`,
-  openProject: desktop?.openProject,
+  CreateProject: desktop?.selectProjectFolders && desktop?.createProject ? CreateProjectDialog : undefined,
   ProjectFolders: desktop?.projectFolders ? ProjectFolders : undefined,
   WorkspaceFileActions: desktop ? WorkspaceFileActions : undefined,
   FileLocationActions: desktop && (props => <>
+    <Show when={props.menu && desktop!.openFile}>
+      <button onClick={() => props.onAction(() => desktop!.openFile(props.workspaceId, props.path))}>打开文件</button>
+      <button onClick={() => props.onAction(() => desktop!.openFile(props.workspaceId, props.path, true))}>打开方式…</button>
+    </Show>
+    <Show when={props.menu && desktop!.saveFile}>
+      <button onClick={() => props.onAction(() => desktop!.saveFile({ workspaceId: props.workspaceId, path: props.path }))}>另存为…</button>
+    </Show>
     <Show when={desktop!.revealFile}>
       <button class={props.menu ? undefined : 'btn btn-sm'}
         onClick={() => props.onAction(() => desktop!.revealFile(props.workspaceId, props.path))}>

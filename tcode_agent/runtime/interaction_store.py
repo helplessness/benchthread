@@ -113,7 +113,7 @@ class InteractionStore:
         request: dict[str, Any],
         response_schema: dict[str, Any] | None = None,
         tool_call_id: str = "",
-        expires_in_seconds: int = 3600,
+        expires_in_seconds: int | None = 3600,
         interaction_id: str = "",
         idempotency_key: str = "",
     ) -> dict[str, Any]:
@@ -122,7 +122,10 @@ class InteractionStore:
             raise ValueError("unsupported interaction kind")
         interaction_id = interaction_id or f"int_{uuid.uuid4().hex}"
         now = time.time()
-        expires_at = now + max(30, min(int(expires_in_seconds), 7 * 24 * 60 * 60))
+        if expires_in_seconds is None and not (normalized_kind == "question" and request.get("required", True)):
+            raise ValueError("Only required questions can wait without a deadline")
+        # Zero means no deadline; existing rows retain their original expiry.
+        expires_at = 0 if expires_in_seconds is None else now + max(30, min(int(expires_in_seconds), 7 * 24 * 60 * 60))
         request_json = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
         schema_json = json.dumps(response_schema or {}, ensure_ascii=False, separators=(",", ":"))
         with self._lock, closing(self._connect()) as connection:
@@ -167,22 +170,37 @@ class InteractionStore:
             ).fetchone()
         return self._public(dict(row))
 
+    @staticmethod
+    def _lost_question_worker(connection: sqlite3.Connection, row: sqlite3.Row, now: float) -> bool:
+        if row["kind"] != "question" or row["expires_at"] != 0 or row["status"] != "pending":
+            return False
+        # A standalone adapter can use this store without a run coordinator.
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='agent_runs' AND type='table'").fetchone():
+            return False
+        return connection.execute("""
+            SELECT 1 FROM agent_runs WHERE owner_key=? AND session_id=? AND run_id=?
+            AND (status IN ('succeeded','failed','cancelled','interrupted') OR
+                 (status IN ('running','committing') AND lease_expires_at > 0 AND lease_expires_at < ?))
+        """, (row["owner_key"], row["session_id"], row["origin_run_id"], now)).fetchone() is not None
+
     def get(self, interaction_id: str, *, owner_key: str) -> dict[str, Any] | None:
         with self._lock, closing(self._connect()) as connection:
             row = connection.execute(
                 "SELECT * FROM interactions WHERE interaction_id=? AND owner_key=?",
                 (interaction_id, owner_key),
             ).fetchone()
-        if row is None:
-            return None
-        record = dict(row)
-        if str(record.get("status") or "") == "pending" and float(record.get("expires_at") or 0) <= time.time():
+            if row is None:
+                return None
+            record = dict(row)
+            if self._lost_question_worker(connection, row, time.time()):
+                record["status"] = "cancelled"
+        if record["status"] == "pending" and 0 < record["expires_at"] <= time.time():
             self._set_status(interaction_id, owner_key=owner_key, status="expired")
             record["status"] = "expired"
         return self._public(record)
 
     def list_pending(self, *, owner_key: str, session_id: str = "") -> list[dict[str, Any]]:
-        clauses = ["owner_key=?", "status='pending'", "expires_at>?"]
+        clauses = ["owner_key=?", "status='pending'", "(expires_at=0 OR expires_at>?)"]
         params: list[Any] = [owner_key, time.time()]
         if session_id:
             clauses.append("session_id=?")
@@ -192,7 +210,8 @@ class InteractionStore:
                 f"SELECT * FROM interactions WHERE {' AND '.join(clauses)} ORDER BY created_at ASC",
                 tuple(params),
             ).fetchall()
-        return [self._public(dict(row)) for row in rows]
+            now = time.time()
+            return [self._public(dict(row)) for row in rows if not self._lost_question_worker(connection, row, now)]
 
     def resolve(
         self,
@@ -202,8 +221,10 @@ class InteractionStore:
         resolution: dict[str, Any],
     ) -> tuple[str, dict[str, Any]]:
         digest = _digest(resolution)
-        now = time.time()
         with self._lock, closing(self._connect()) as connection:
+            # Keep the lease check and the answer mutually exclusive with worker recovery.
+            connection.execute("BEGIN IMMEDIATE")
+            now = time.time()
             row = connection.execute(
                 "SELECT * FROM interactions WHERE interaction_id=? AND owner_key=?",
                 (interaction_id, owner_key),
@@ -218,7 +239,14 @@ class InteractionStore:
                 return "existing", self._public(record)
             if status != "pending":
                 raise InteractionConflictError(f"interaction is {status}")
-            if float(record.get("expires_at") or 0) <= now:
+            if self._lost_question_worker(connection, row, now):
+                connection.execute(
+                    "UPDATE interactions SET status='cancelled', updated_at=? WHERE interaction_id=?",
+                    (now, interaction_id),
+                )
+                connection.commit()
+                raise InteractionConflictError("interaction is cancelled")
+            if 0 < record["expires_at"] <= now:
                 connection.execute(
                     "UPDATE interactions SET status='expired', updated_at=? WHERE interaction_id=?",
                     (now, interaction_id),
@@ -273,13 +301,9 @@ class InteractionStore:
                     raise InteractionCancelledError("interaction was cancelled")
                 if existing["status"] == "expired":
                     raise asyncio.TimeoutError("interaction expired")
-                remaining = float(existing["expires_at"]) - time.time()
-                if remaining <= 0:
-                    raise asyncio.TimeoutError("interaction expired")
                 try:
-                    return await asyncio.wait_for(
-                        asyncio.shield(future), timeout=min(0.25, remaining)
-                    )
+                    # get() also sees resolutions, cancellation and expiry from other processes.
+                    return await asyncio.wait_for(asyncio.shield(future), timeout=0.25)
                 except asyncio.TimeoutError:
                     continue
         finally:
@@ -289,22 +313,23 @@ class InteractionStore:
             if not waiters:
                 self._waiters.pop(interaction_id, None)
 
-    def cancel_pending_for_run(self, *, owner_key: str, origin_run_id: str) -> int:
+    def cancel_pending_for_run(self, *, owner_key: str, session_id: str, origin_run_id: str) -> int:
         now = time.time()
         with self._lock, closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
             rows = connection.execute(
                 """
                 SELECT interaction_id FROM interactions
-                WHERE owner_key=? AND origin_run_id=? AND status='pending'
+                WHERE owner_key=? AND session_id=? AND origin_run_id=? AND status='pending'
                 """,
-                (owner_key, origin_run_id),
+                (owner_key, session_id, origin_run_id),
             ).fetchall()
             connection.execute(
                 """
                 UPDATE interactions SET status='cancelled', updated_at=?
-                WHERE owner_key=? AND origin_run_id=? AND status='pending'
+                WHERE owner_key=? AND session_id=? AND origin_run_id=? AND status='pending'
                 """,
-                (now, owner_key, origin_run_id),
+                (now, owner_key, session_id, origin_run_id),
             )
             connection.commit()
         for row in rows:
@@ -315,6 +340,16 @@ class InteractionStore:
                         InteractionCancelledError("interaction was cancelled")
                     )
         return len(rows)
+
+    def cancel_required_question(self, interaction_id: str, *, owner_key: str) -> None:
+        """The native producer disappeared; don't leave an unanswerable pending card."""
+        with self._lock, closing(self._connect()) as connection:
+            connection.execute(
+                "UPDATE interactions SET status='cancelled', updated_at=? WHERE interaction_id=? AND owner_key=? "
+                "AND kind='question' AND expires_at=0 AND status='pending'",
+                (time.time(), interaction_id, owner_key),
+            )
+            connection.commit()
 
     def reserve_tool_execution(
         self,

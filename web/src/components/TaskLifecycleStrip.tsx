@@ -1,5 +1,6 @@
-import { createMemo, For } from 'solid-js';
+import { createMemo, For, onCleanup } from 'solid-js';
 import { sessionStore } from '../stores/session';
+import { dismissDetailsOnOutsideClick } from '../utils/dismissDetails';
 import { deriveTaskLifecyclePhase, taskLifecycleLabels, type TaskLifecyclePhase } from '../utils/taskLifecycle';
 
 const stages: TaskLifecyclePhase[] = ['clarifying', 'planning', 'executing', 'awaiting_review', 'completed'];
@@ -26,7 +27,8 @@ export default function TaskLifecycleStrip(props:{compact?:boolean}={}) {
       <i aria-hidden="true">{index() < activeIndex() ? '✓' : index() + 1}</i>{index() === activeIndex() ? taskLifecycleLabels[phase()] : taskLifecycleLabels[stage]}
     </span>}</For>
   </div>;
-  return props.compact?<details class="task-phase-menu" data-phase={phase()}>
+  return props.compact?<details class="task-phase-menu" data-phase={phase()}
+    ref={menu => { onCleanup(dismissDetailsOnOutsideClick(() => menu)); }}>
     <summary aria-label={`任务阶段：${taskLifecycleLabels[phase()]}，查看完整进度`}><span class="task-phase-dot" aria-hidden="true"/>{taskLifecycleLabels[phase()]}<svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></summary>
     {strip()}
   </details>:strip();

@@ -11,11 +11,12 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
+from ..mcp.executor_config import GNINA_SERVER, desktop_opt_in_async
 from ..mcp.manager_auto import MCPManager
-from ..mcp.personal_binding import allows_owner, is_personal
+from ..mcp.personal_binding import allows_owner, is_personal, personal_http_transport_options, personal_transport_allowed
 from ..runtime.workspace_registry import registry_workspace
 from .auth import auth_required, require_current_user, workdir_utils
-from .desktop_config import local_development_services, personal_url, remote_url
+from .desktop_config import desktop_remote_personal_http, local_development_services, personal_url, remote_url
 from .state import ServerState
 
 router = APIRouter(prefix="/api/mcp/config", tags=["mcp-config"])
@@ -40,7 +41,7 @@ async def _personal_artifact_id(mcp_url, headers):
     if not parts.path.rstrip('/').endswith('/mcp') or not remote_url(mcp_url, allow_loopback=local_development_services()):
         raise HTTPException(400, "个人文件服务需要以 /mcp 结尾的 SDK 地址")
     if not personal_url(mcp_url, allow_loopback=local_development_services()):
-        raise HTTPException(400, "跨主机个人凭据连接需要 HTTPS")
+        raise HTTPException(400, "个人 MCP 地址无效")
     credentials = [v for k, v in headers.items() if k.lower() == 'authorization']
     if len(credentials) != 1:
         raise HTTPException(400, "需要一个 Authorization Bearer 个人令牌")
@@ -102,7 +103,10 @@ def _write(config: dict[str, Any]) -> None:
     # copying desktop-only metadata into the MCP manager.
     effective = os.environ.get("TCODE_MCP_CONFIG")
     if os.environ.get("TCODE_DESKTOP_MANAGED") == "1" and effective:
-        safe = {name: entry for name, entry in config.items() if not name.startswith("$") and isinstance(entry, dict)}
+        from .managed_job_protocol import effective_config
+
+        safe = {name: entry for name, entry in effective_config(config).items()
+                if not name.startswith("$") and isinstance(entry, dict)}
         target = Path(effective)
         target.parent.mkdir(parents=True, exist_ok=True)
         target_temp = target.with_suffix(target.suffix + ".tmp")
@@ -213,14 +217,20 @@ async def discover_mcp_files(request: Request):
         raise HTTPException(400, "地址必须是有效的 HTTP(S) MCP URL")
     old = _read().get(str(payload.get("name") or ""), {})
     _check_binding(old, request)
-    headers = dict(old.get("headers") or {}) if url == str(old.get("url") or "") else {}
+    same_url = url == str(old.get("url") or "")
+    if same_url and not personal_transport_allowed(old):
+        raise HTTPException(400, "该个人 MCP 的 HTTP 地址未获得授权")
+    headers = dict(old.get("headers") or {}) if same_url else {}
     supplied = payload.get("headers") or {}
     if not isinstance(supplied, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in supplied.items()):
         raise HTTPException(400, "headers 必须是字符串键值对象")
     headers.update(supplied)
     from ..mcp.custom_targets import discover
     try:
-        return {"tools": await discover({"url": url, "headers": headers, "transport": payload.get("transport")})}
+        entry = {"url": url, "headers": headers, "transport": payload.get("transport")}
+        if same_url and is_personal(old):
+            entry["personal_artifact_id"] = old.get("personal_artifact_id")
+        return {"tools": await discover(entry)}
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except Exception as exc:
@@ -246,8 +256,50 @@ async def test_mcp_service(name: str, request: Request):
     if name.startswith("$") or not isinstance(entry, dict):
         raise HTTPException(404, "未找到此 MCP 服务")
     _check_binding(entry, request)
+    if not personal_transport_allowed(entry):
+        raise HTTPException(400, "该个人 MCP 的 HTTP 地址未获得授权")
     if entry.get("enabled") is False or remote_services_paused():
         raise HTTPException(409, "服务已停用或远端连接已暂停")
+    if entry.get("personal_artifact_id") and entry.get("invocation_mode") == "async" and os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"):
+        from ..mcp._proxy import _extract_contract_payload
+        user = require_current_user(request)
+        await _personal_artifact_id(entry["url"], entry.get("headers") or {})
+        try:
+            await MCPManager.initialize(ServerState.get_workdir())
+            raw = await MCPManager.call_tool("job-protocol-mcp", "describe_target_tool", {"input":{
+                "target_server":name, "detail":"connection", "tenant_id":user.tenant_id, "user_id":user.user_id}})
+            info = _extract_contract_payload(raw)
+        except Exception:
+            raise HTTPException(502, "文件服务已连通；无法验证后台任务声明，请检查网关和服务版本。未提交任务") from None
+        if info.get("code") == "compute_not_authorized":
+            raise HTTPException(403, "文件和 MCP 已连通；当前计算授权未通过，请联系服务提供者核对权限。未提交任务")
+        if not info.get("ok") or not info.get("tools"):
+            raise HTTPException(409, "文件服务已连通；网关尚未识别后台任务声明。未提交任务")
+        return {"tools":info["tools"], "check":"published_jobs", "compute_authorized":info.get("compute_authorized") is True}
+    # An address alone on the built-in gateway is not a personal compute binding.
+    discovery_only = (entry.get("invocation_mode") == "async"
+                      and bool(os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"))
+                      and not any(entry.get(k) for k in ("headers", "dynamic_headers", "personal_artifact_id", "file_transfer")))
+    if desktop_opt_in_async(name) and not discovery_only:
+        if entry.get("invocation_mode") != "async":
+            raise HTTPException(409, "Gnina 必须配置为异步执行（通过 Job Protocol）")
+        from ..mcp._proxy import _extract_contract_payload
+
+        user = require_current_user(request)
+        try:
+            await MCPManager.initialize(ServerState.get_workdir())
+            raw = await MCPManager.call_tool("job-protocol-mcp", "describe_target_tool", {"input": {
+                "target_server": GNINA_SERVER, "target_tool": "gnina_mcp_server", "detail": "compact", "fields": [],
+                "tenant_id": user.tenant_id, "user_id": user.user_id,
+            }})
+            contract = _extract_contract_payload(raw)
+        except Exception:
+            raise HTTPException(502, "无法连接 Job Protocol，请先测试任务网关；未提交计算") from None
+        if not (contract.get("ok") is True and contract.get("target_server") == GNINA_SERVER
+                and contract.get("target_tool") == "gnina_mcp_server"
+                and isinstance(contract.get("files"), list) and contract.get("files_hash")):
+            raise HTTPException(409, "Job Protocol 尚未登记可用的 Gnina 文件与执行契约；未提交计算")
+        return {"tools": 1, "check": "job_protocol_contract"}
     transport = entry.get("transport", "streamable-http")
     if transport not in {"streamable-http", "sse"} or not entry.get("url"):
         raise HTTPException(400, "该服务未配置可测试的 HTTP 或 SSE 地址")
@@ -261,9 +313,10 @@ async def test_mcp_service(name: str, request: Request):
     try:
         headers = MCPManager._resolve_header_environment(entry.get("headers") or {})
         protocol = SSETransport if transport == "sse" else StreamableHttpTransport
-        async with Client(protocol(entry["url"], headers=headers), init_timeout=15, timeout=15) as client:
+        async with Client(protocol(entry["url"], headers=headers, **personal_http_transport_options(entry)),
+                          init_timeout=15, timeout=15) as client:
             tools = await client.list_tools()
-        return {"tools": len(tools)}
+        return {"tools": len(tools), **({"check": "discovery_only"} if discovery_only else {})}
     except Exception:
         raise HTTPException(502, "连接测试失败，请检查服务地址、凭据和网络") from None
 
@@ -285,11 +338,19 @@ async def _put_mcp_config(name: str, request: Request):
     submit_via = str(payload.get("submit_via") or "job-protocol-mcp").strip()
     if invocation_mode not in {"auto", "direct", "async"}:
         raise HTTPException(400, "调用方式仅支持 auto、direct 或 async")
+    config = _read()
+    requested_name = name
+    if (name not in config and desktop_opt_in_async(GNINA_SERVER)
+            and name.lower() in {"gnina", GNINA_SERVER}):
+        name = GNINA_SERVER  # Only for new entries; never rename an existing user's service.
+    if (payload.get("create_only") is True or name != requested_name) and name in config:
+        raise HTTPException(409, "服务已存在，请在列表中编辑现有配置")
+    if desktop_opt_in_async(name) and (name != GNINA_SERVER or invocation_mode != "async" or transport != "streamable-http"):
+        raise HTTPException(400, "请使用服务名 gnina-mcp、Streamable HTTP 和异步执行（通过 Job Protocol）")
     if invocation_mode == "async" and name.lower() == submit_via.lower():
         raise HTTPException(400, "异步 MCP 不能通过自身提交任务")
     if invocation_mode == "async" and submit_via.lower() != "job-protocol-mcp":
         raise HTTPException(400, "当前异步任务网关仅支持 job-protocol-mcp")
-    config = _read()
     old = config.get(name) if isinstance(config.get(name), dict) else {}
     _check_binding(old, request)
     same_url = url == str(old.get("url") or "")
@@ -303,6 +364,8 @@ async def _put_mcp_config(name: str, request: Request):
         headers.update({k.strip(): v for k, v in supplied.items() if k.strip() and v})
     for key in payload.get("remove_headers") or []:
         headers.pop(str(key), None)
+    if any(k.lower() == "x-tcode-compute-token" for k in headers):
+        raise HTTPException(400, "请移除旧的独立计算请求头；绑定私人文件只需个人文件令牌")
     from ..mcp.dynamic_headers import validate_rules
     try:
         dynamic_headers = validate_rules(payload.get('dynamic_headers', old.get('dynamic_headers', {}) if same_url else {}), headers)
@@ -329,6 +392,8 @@ async def _put_mcp_config(name: str, request: Request):
             raise HTTPException(400, "实例共用的任务网关不能使用个人 MCP 绑定")
         if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
             raise HTTPException(400, "个人文件服务快捷绑定仅适用于本地桌面端")
+        if invocation_mode == 'async' and (transport != 'streamable-http' or dynamic_headers or payload.get("file_transfer", old.get("file_transfer"))):
+            raise HTTPException(400, "个人文件异步任务需要 Streamable HTTP 和服务端发布的契约，不能手工覆盖传输或动态凭据")
         try:
             config[name]['personal_artifact_id'] = await _personal_artifact_id(url, headers)
             actor = require_current_user(request)
@@ -341,6 +406,8 @@ async def _put_mcp_config(name: str, request: Request):
         except ValueError as exc:
             raise HTTPException(400, "无法读取个人令牌，请检查后端凭据设置") from exc
     settings = payload.get("file_transfer", old.get("file_transfer"))
+    if desktop_opt_in_async(name) and settings is not None:
+        raise HTTPException(400, "Gnina 由 Job Protocol 发布文件契约，无需手工登记输入字段")
     if settings is not None:
         config[name]["file_transfer"] = settings
     transfer_workdir = None

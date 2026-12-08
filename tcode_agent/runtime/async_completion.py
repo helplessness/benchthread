@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import json
 import re
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ..presentation.media import normalize_content_blocks
 from ..session.manager import Session, SessionManager
@@ -334,6 +334,7 @@ async def record_completion_event(
         "presentation_summary": str(
             continuation.get("presentation_summary") or ""
         ).strip()[:4000],
+        "workspace_files": list(continuation.get("workspace_files") or [])[:5],
         "result_summary": str(continuation.get("result_summary") or "").strip(),
         "result_receipt": (
             dict(continuation.get("result_receipt") or {})
@@ -397,6 +398,11 @@ async def mark_completion_read(
     return await asyncio.to_thread(record_reads, receipts)
 
 
+def _continuation_key(record: dict, collection: str) -> str:
+    # Only a legacy pending record uses its id as the job identifier.
+    return str(record.get("identifier") or (record.get("id") if collection == "pending_continuations" else "") or "").strip()
+
+
 async def mark_completion_continued(
     *,
     session_id: str,
@@ -405,6 +411,7 @@ async def mark_completion_continued(
     user_id: Optional[str] = None,
     workspace_id: Optional[str] = None,
     attempt_id: str = "",
+    before_commit: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Persist that an async result has started its continuation turn.
 
@@ -437,6 +444,8 @@ async def mark_completion_continued(
         }
 
     def _mutate(session: Session) -> dict[str, Any]:
+        if before_commit is not None:
+            before_commit()
         metadata = dict(getattr(session, "metadata", {}) or {})
         events = [
             dict(item)
@@ -447,7 +456,7 @@ async def mark_completion_continued(
         events_changed = 0
         matched = False
         for event in events:
-            if str(event.get("identifier") or "").strip() != target_identifier:
+            if _continuation_key(event, ASYNC_COMPLETION_EVENTS_KEY) != target_identifier:
                 continue
             matched = True
             if str(event.get("continuation_status") or "").strip() != "continued":
@@ -470,10 +479,7 @@ async def mark_completion_continued(
                     next_pending.append(item)
                     continue
                 next_item = dict(item)
-                item_identifier = str(
-                    next_item.get("identifier") or next_item.get("id") or ""
-                ).strip()
-                if item_identifier == target_identifier:
+                if _continuation_key(next_item, "pending_continuations") == target_identifier:
                     matched = True
                     next_item["continuation_status"] = "continued"
                     if attempt_id:
@@ -482,9 +488,7 @@ async def mark_completion_continued(
                 next_pending.append(next_item)
             metadata["pending_continuations"] = next_pending
 
-        if events_changed:
-            metadata[ASYNC_COMPLETION_EVENTS_KEY] = events
-        elif matched and events:
+        if matched and events:
             # Keep timestamps/status updates even when it was already continued.
             metadata[ASYNC_COMPLETION_EVENTS_KEY] = events
         session.metadata = metadata
@@ -496,7 +500,7 @@ async def mark_completion_continued(
             "messages_removed": 0,
         }
 
-    result = await SessionManager.mutate(target_session_id, _mutate, **owner)
+    result = await SessionManager.mutate(target_session_id, _mutate, agent_snapshot=bool(attempt_id), **owner)
     return dict(
         result
         or {
@@ -509,10 +513,16 @@ async def mark_completion_continued(
 
 async def rollback_completion_continued(*, session_id: str, identifier: str, attempt_id: str, **owner) -> None:
     """Undo only this failed commit attempt, never a different continuation."""
+    target = str(identifier or "").strip()
+    if not attempt_id or not target:
+        return
+
     def rollback(session):
         for collection in (ASYNC_COMPLETION_EVENTS_KEY, "pending_continuations"):
-            for event in (session.metadata or {}).get(collection, []):
-                if isinstance(event, dict) and event.get("identifier") == identifier and event.get("continuation_attempt_id") == attempt_id:
+            for event in (session.metadata or {}).get(collection) or []:
+                if not isinstance(event, dict) or event.get("continuation_attempt_id") != attempt_id:
+                    continue
+                if _continuation_key(event, collection) == target:
                     for key in ("continuation_status", "continuation_attempt_id", "continuation_requested_at", "continuation_completed_at", "consumed_at"):
                         event.pop(key, None)
     await SessionManager.mutate(session_id, rollback, **owner)

@@ -73,6 +73,33 @@ def test_only_new_owned_successful_async_receipt_counts_as_progress():
     assert snapshot() == (seen, 1)
 
 
+def test_paused_goal_projects_only_its_verified_receipt(tmp_path):
+    from tcode_agent.server.goal_api import goal_response
+
+    receipt = {'status': 'completed', 'validated': True, 'rejected_artifact_count': 0}
+    event = dict(session_id='s', origin_request_id='old', identifier='job', status='completed', result_receipt=receipt)
+    goal = {'status': 'paused', 'run_ids': ['current'], 'computation_reviews': {'review': {'identifier': 'job'}}}
+    session = SimpleNamespace(id='s', workdir=str(tmp_path), metadata={'async_completion_events': [event]})
+    def projection():
+        return goal_response(session, goal)['goal'].get('received_result_identifier')
+    assert projection() is None  # Wrong origin wins even if identifier matches.
+    event.update(origin_request_id='current', status='cancelled')
+    assert projection() is None
+    event.update(status='completed', session_id='elsewhere')
+    assert projection() is None
+    event.update(session_id='s', result_receipt={})
+    assert projection() is None
+    event.update(result_receipt=receipt)
+    assert projection() == 'job'
+    session.metadata['async_completion_events'].extend([
+        {**event, 'identifier': 'newer'}, {**event, 'identifier': 'unrelated', 'origin_request_id': 'other'},
+    ])
+    assert projection() == 'newer'
+    assert 'received_result_identifier' not in goal
+    goal['status'] = 'stopped'
+    assert projection() is None
+
+
 def test_bound_excerpt_is_resolved_from_the_exact_record_and_prioritized():
     claim = 'Release A ran the mixed workload in 12 seconds'
     quote = 'On the mixed workload, Release A took 12 seconds.'

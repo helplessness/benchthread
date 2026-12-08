@@ -240,12 +240,16 @@ async def update_scheduled_task(task_id: str, payload: dict[str, Any], request: 
 
 @router.delete("/api/scheduled-tasks/{task_id}")
 async def delete_scheduled_task(task_id: str, request: Request):
-    user = require_current_user(request)
-    deleted = get_scheduled_task_store().delete_task(
-        task_id,
-        tenant_id=user.tenant_id,
-        user_id=user.user_id,
-    )
+    return _delete_task(task_id, require_current_user(request))
+
+
+def _delete_task(task_id: str, user: CurrentUserContext, *, admin: bool = False):
+    try:
+        deleted = get_scheduled_task_store().delete_task(
+            task_id, tenant_id=user.tenant_id, user_id=None if admin else user.user_id,
+        )
+    except (RuntimeError, ValueError) as exc:
+        raise _handle_error(exc) from exc
     if not deleted:
         raise HTTPException(404, "Scheduled task not found")
     return {"status": "deleted"}
@@ -273,13 +277,16 @@ async def _change_status(
                 raise ScheduleValidationError("一次性任务的执行时间已过，请编辑时间后恢复")
         except Exception as exc:
             raise _handle_error(exc) from exc
-    updated = get_scheduled_task_store().set_status(
-        task_id,
-        status,
-        tenant_id=user.tenant_id,
-        user_id=None if admin else user.user_id,
-        next_run_at=next_run_at,
-    )
+    try:
+        updated = get_scheduled_task_store().set_status(
+            task_id,
+            status,
+            tenant_id=user.tenant_id,
+            user_id=None if admin else user.user_id,
+            next_run_at=next_run_at,
+        )
+    except (RuntimeError, ValueError) as exc:
+        raise _handle_error(exc) from exc
     return {"task": _serialize_task(updated)}
 
 
@@ -426,15 +433,7 @@ async def admin_update_scheduled_task(
 
 @router.delete("/api/admin/scheduled-tasks/{task_id}")
 async def admin_delete_scheduled_task(task_id: str, request: Request):
-    user = _admin_user(request)
-    deleted = get_scheduled_task_store().delete_task(
-        task_id,
-        tenant_id=user.tenant_id,
-        user_id=None,
-    )
-    if not deleted:
-        raise HTTPException(404, "Scheduled task not found")
-    return {"status": "deleted"}
+    return _delete_task(task_id, _admin_user(request), admin=True)
 
 
 @router.post("/api/admin/scheduled-tasks/{task_id}/pause")

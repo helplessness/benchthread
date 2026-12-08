@@ -15,6 +15,7 @@ import {
   getSession,
   getWorkflowRun,
   hasActiveChatSocket,
+  isDesktopPermissionPending,
   markAsyncCompletionContinued,
   sendMessage,
   rewindUserMessage,
@@ -51,6 +52,7 @@ interface MessageItemProps {
   latestAssistantMessageId?: string;
   displayMode?: 'default' | 'process' | 'commentary';
   renderResultContent?: () => JSX.Element;
+  fileAliases?: ReadonlyMap<string, string>;
 }
 
 type HumanReviewAlert = {
@@ -357,7 +359,7 @@ function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolTex
   const formatted = createMemo(() => formatAsyncResultSummary(props.alert.summary));
   const details = createMemo(() => chatTechnicalDetails(formatted(), props.alert));
   const displaySummary = createMemo(() => {
-    if (props.alert.returnedFiles.length) return '文件已回传到当前工作区：\n' + props.alert.returnedFiles.join('\n');
+    if (props.alert.returnedFiles.length) return '文件已回传到当前工作区：';
     if (props.alert.catalogOnly) return '已登记远端文件清单，文件尚未自动下载到工作区。';
     const summary = formatted();
     if (props.toolText && !summary.structured && /^[\[{]/.test(summary.raw)) return '任务摘要不完整，工具返回文本见下方。';
@@ -427,6 +429,10 @@ function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolTex
           <Show when={displaySummary()}>
             <div class={`mt-2 whitespace-pre-line text-sm ${tone().soft}`}>{displaySummary()}</div>
           </Show>
+          <For each={props.alert.returnedFiles}>{path =>
+            <button type="button" class="block max-w-full break-all text-left underline underline-offset-2"
+              onClick={() => sessionStore.requestFilePreview(path)}>{path.split('/').pop()?.replace(/^art-[a-f0-9]{32}-/i, '')} · 查看文件</button>
+          }</For>
           <Show when={props.alert.status === 'completed' && typeof props.toolText === 'string' && props.toolText}>
             {(value) => {
               const text = () => hideTargetId(value());
@@ -1208,6 +1214,7 @@ function MessageItem(props: MessageItemProps) {
   const [editText, setEditText] = createSignal('');
   const [editPending, setEditPending] = createSignal(false);
   const [editError, setEditError] = createSignal('');
+  const editPermissionPending = () => isDesktopPermissionPending(sessionStore.currentSessionId() || '');
   const submitEdit = async () => {
     const sessionId = sessionStore.currentSessionId();
     if (!sessionId || editPending() || sessionStore.isRunning() || !editText().trim()) return;
@@ -1217,6 +1224,7 @@ function MessageItem(props: MessageItemProps) {
       const text = editText().trim();
       if (!await confirmModelSwitch(sessionId, sessionStore.currentSession()?.model)) return;
       if (sessionStore.currentSessionId() !== sessionId || sessionStore.isRunning()) return;
+      if (editPermissionPending()) { setEditError('请先确认桌面权限设置，再发送消息'); return; }
       await rewindUserMessage(sessionId, props.message.id);
       if (sessionStore.currentSessionId() !== sessionId) return;
       const messages = sessionStore.messages();
@@ -1225,7 +1233,6 @@ function MessageItem(props: MessageItemProps) {
       sessionStore.setMessages(messages.slice(0, cutoff));
       await sendMessage(text, {
         model: sessionStore.currentSession()?.model,
-        ...(desktop ? { desktop_permission_mode: localStorage.getItem('tcode.desktop.permission-mode') === 'auto' ? 'auto' as const : 'ask' as const } : {}),
       });
     } catch (error) {
       setEditError(error instanceof Error ? error.message : '发送失败，请重试');
@@ -1581,7 +1588,7 @@ function MessageItem(props: MessageItemProps) {
                 title={guidanceMetadata()?.applied_safe_point
                   ? `追加指导已在 ${guidanceMetadata()?.applied_safe_point} 应用`
                   : guidanceMetadata()?.mode === 'queue'
-                    ? '追加指导已排队'
+                    ? '已排队，当前轮结束后处理'
                     : '追加指导正在接入当前任务'}
               >
                 <span class={`h-1.5 w-1.5 rounded-full ${guidanceMetadata()?.applied_safe_point ? 'bg-[#6f7d87]' : 'animate-pulse bg-[#8ed5ff]'}`} />
@@ -1589,7 +1596,7 @@ function MessageItem(props: MessageItemProps) {
                   ? '已应用'
                   : guidanceMetadata()?.mode === 'queue'
                     ? '已排队'
-                    : '指导中'}
+                    : '已收到指导'}
               </span>
             </Show>
           </div>
@@ -1609,11 +1616,12 @@ function MessageItem(props: MessageItemProps) {
             >
               <button
                 type="button"
+                data-ripple
                 data-verification-score-toggle
                 aria-expanded={verificationExpanded()}
                 aria-controls={`verification-details-${props.message.id}`}
                 onClick={() => setVerificationExpanded((value) => !value)}
-                class="flex w-full items-center gap-3 px-3 py-2 text-left transition-colors hover:bg-[#141c21]"
+                class="flex w-full items-center gap-3 px-3 py-2 text-left"
               >
                 <span
                   class={`h-2 w-2 flex-shrink-0 rounded-full ${
@@ -1644,11 +1652,12 @@ function MessageItem(props: MessageItemProps) {
                     {props.message.verification?.advisory && props.message.verification?.validator === 'semantic_unavailable' && !verificationScore()
                       ? '暂无法评估' : `${verificationScore()}%`}
                   </span>
+                  <span class="verification-disclosure-label">{verificationExpanded() ? '收起' : '详情'}</span>
                   <svg
                     viewBox="0 0 20 20"
                     fill="none"
                     aria-hidden="true"
-                    class={`h-3.5 w-3.5 text-[#74828b] transition-transform ${verificationExpanded() ? 'rotate-180' : ''}`}
+                    class={`h-3.5 w-3.5 text-[#74828b] ${verificationExpanded() ? 'rotate-180' : ''}`}
                   >
                     <path d="m5 7.5 5 5 5-5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
                   </svg>
@@ -1806,7 +1815,7 @@ function MessageItem(props: MessageItemProps) {
                 if (event.key === 'Escape' && !editPending()) setEditing(false);
                 if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) { event.preventDefault(); void submitEdit(); }
               }} ref={element => queueMicrotask(() => { element.focus(); element.setSelectionRange(element.value.length, element.value.length); })}/>
-              <div class="user-message-edit-footer"><small>从这里重新运行后续对话；不会撤销已执行的操作。</small><button type="button" disabled={editPending()} onClick={() => setEditing(false)}>取消</button><button type="button" disabled={editPending() || sessionStore.isRunning() || !editText().trim()} onClick={() => void submitEdit()}>{editPending() ? '发送中…' : '发送'}</button></div>
+              <div class="user-message-edit-footer"><small>{editPermissionPending() ? '等待桌面权限确认' : '从这里重新运行后续对话；不会撤销已执行的操作。'}</small><button type="button" disabled={editPending()} onClick={() => setEditing(false)}>取消</button><button type="button" disabled={editPending() || sessionStore.isRunning() || !editText().trim() || editPermissionPending()} onClick={() => void submitEdit()}>{editPending() ? '发送中…' : '发送'}</button></div>
             </div>
           </Show>
           <Show when={!editing() && (displayContent() || (props.message.content_blocks?.length || 0) > 0 || props.renderResultContent)}>
@@ -1855,6 +1864,7 @@ function MessageItem(props: MessageItemProps) {
                                   (_, heading, path) => heading + '项目文件：' + displayWorkspacePath(path, desktop),
                                 ) : String(displayContent() || '')}
                                 role={props.message.role}
+                                fileAliases={props.fileAliases}
                                 renderKey={String(props.message.id || 'message')}
                                 class="text-sm text-[#dee3e8]"
                                 />}

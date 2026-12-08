@@ -8,15 +8,21 @@
     "node": ">=22.12.0"
   },
   "scripts": {
+    "predev": "node scripts/prepare-preview-input.cjs",
     "dev": "electron .",
+    "predev:test": "node scripts/prepare-preview-input.cjs",
     "dev:test": "node scripts/launch-test.cjs",
     "test": "node --test test/*.test.cjs",
     "smoke": "electron . --smoke-test",
+    "pretest:computer-preview": "node scripts/prepare-preview-input.cjs",
+    "test:computer-preview": "electron scripts/computer-preview-test.cjs",
     "build:web": "npm --prefix ../web run build",
     "build:icon:mac": "./scripts/build-icon-mac.sh",
     "build:backend:mac": "./scripts/build-backend-mac.sh",
     "smoke:backend:mac": "node ./scripts/smoke-backend-mac.cjs",
     "prepare:computer": "./scripts/prepare-computer-driver.sh",
+    "prepackage:mac:dir": "node scripts/prepare-preview-input.cjs",
+    "prepackage:mac": "node scripts/prepare-preview-input.cjs",
     "package:mac:dir": "npm run prepare:computer && npm run build:web && npm run build:icon:mac && npm run build:backend:mac && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dir --arm64",
     "package:mac": "npm run prepare:computer && npm run build:web && npm run build:icon:mac && npm run build:backend:mac && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dmg --arm64"
   },

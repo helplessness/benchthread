@@ -1,5 +1,5 @@
 import { renderToString } from 'solid-js/web';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import QuestionCard from './QuestionCard';
 import QuestionPager from './QuestionPager';
 import { goalQuestionNotice, type GoalQuestion } from '../api/goalMode';
@@ -28,9 +28,9 @@ it('keeps the input after using a default and labels its provenance', () => {
   expect(html).toContain('提交答案');
 });
 
-it('leaves the ordinary question layout and default response path unchanged', () => {
+it('sizes an ordinary side question to its contents', () => {
   const html = renderToString(() => <QuestionCard request={{request_id:'q',session_id:'s',question:question.payload}}/>);
-  expect(html).toContain('h-[360px]');
+  expect(html).toContain('max-h-[360px]');
   expect(html).not.toContain('超时暂用默认值');
 });
 
@@ -45,17 +45,24 @@ it('renders every independent question without truncating the batch', () => {
     ],
   }}}/>);
   expect(html).toContain('data-question-batch');
-  expect(html).toContain('需要你的回答 ·');
-  expect(html).toContain('5<!--/--> 项');
+  expect(html).toContain('已答');
   expect(html).toContain('目标平台？');
   expect(html).toContain('需要哪些功能？');
   expect(html).toContain('谁会使用？');
   expect(html).toContain('如何分发？');
   expect(html).toContain('提交全部回答');
   expect(html).toContain('问题组翻页');
-  expect(html).toContain('翻页不提交答案');
   expect(html).not.toContain('max-h-[600px]');
   expect(html.match(/<fieldset[^>]*\shidden(?:\s|=|>)/g)?.length).toBe(4);
+});
+
+it('does not reserve a pager or a custom input for a single choice question', () => {
+  const html = renderToString(() => <QuestionPager requests={[{request_id:'pick',session_id:'owner',
+    question:{question:'使用哪组样本？',type:'single',options:['对照组','实验组'],allow_custom:true}}]}/>);
+  expect(html).toContain('使用哪组样本？');
+  expect(html).toContain('自定义输入');
+  expect(html).toContain('提交回答');
+  expect(html).not.toMatch(/问题组翻页|<input|第 1|h-\[360px\]/);
 });
 
 it('combines independent requests into one paged form and one submit action', () => {
@@ -66,4 +73,26 @@ it('combines independent requests into one paged form and one submit action', ()
   expect(html.match(/data-question-card/g)?.length).toBe(1);
   expect(html.match(/<fieldset[^>]*\shidden(?:\s|=|>)/g)?.length).toBe(1);
   expect(html.match(/提交全部回答/g)?.length).toBe(1);
+});
+
+it('shows the recommended option in the collapsed card without pressing or enabling submission', () => {
+  const onAnswer = vi.fn(async (_: string) => {});
+  const html = renderToString(() => <QuestionCard onAnswer={onAnswer} request={{request_id:'q',session_id:'s',
+    question:{question:'用什么格式？',type:'single',options:['Markdown','HTML','PDF'],
+      recommended_option:'PDF',allow_custom:false}}}/>);
+  expect(html).toMatch(/<button[^>]*aria-pressed="false"[^>]*title="PDF"[^>]*>(?:(?!<\/button>)[\s\S])*class="question-recommendation">推荐/);
+  expect(html).toMatch(/<button[^>]*type="submit"[^>]*disabled/);
+  expect(html).not.toContain('aria-pressed="true"');
+  expect(onAnswer).not.toHaveBeenCalled();
+});
+
+it('only renders explicit, unambiguous recommendations in the grouped question pager', () => {
+  const html = renderToString(() => <QuestionPager requests={[
+    {request_id:'first',session_id:'s',question:{question:'格式？',type:'single',options:['PDF','Markdown'],recommended_option:'PDF'}},
+    {request_id:'second',session_id:'s',question:{question:'范围？',type:'single',options:['概要','全文'],recommendation:'概要',recommended_option:'表格'}},
+    {request_id:'third',session_id:'s',question:{question:'样式？',type:'single',options:['简洁','简洁'],recommended_option:'简洁'}},
+  ]}/>);
+  expect(html.match(/class="question-recommendation"/g)).toHaveLength(1);
+  expect(html).toMatch(/>PDF<\/span>(?:(?!<\/button>)[\s\S])*class="question-recommendation">推荐/);
+  expect(html).toMatch(/<button[^>]*class="question-submit"[^>]*disabled/);
 });

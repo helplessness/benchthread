@@ -21,7 +21,7 @@ export default function QuestionPager(props: {
       <QuestionCard compact={props.compact}
         request={{
           request_id: 'question-group', session_id: sessionId,
-          question: {question:'请完成当前问题组后统一提交', type:'batch', questions:group().questions},
+          question: {question:'', type:'batch', questions:group().questions},
         }}
         notice={props.requests.map(request => props.notice?.(request)).filter(Boolean).join('\n')}
         onAnswer={answer => submit(group().answers(answer))}/>

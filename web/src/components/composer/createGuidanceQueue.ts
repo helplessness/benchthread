@@ -36,10 +36,10 @@ export function createGuidanceQueue() {
     const items = activeGuidanceItems();
     return items.length > 0 ? items[items.length - 1] : null;
   });
-  const guidanceStatusLabel = (status?: string) => {
+  const guidanceStatusLabel = (status?: string, mode?: 'steer' | 'queue') => {
     const labels: Record<string, string> = {
       classifying: '理解指导中',
-      pending: '等待安全点',
+      pending: mode === 'queue' ? '已排队，当前轮结束后处理' : '已收到，等待当前任务接入',
       claimed: '正在接入',
       deferred: '等待当前交互',
       applying: '正在应用',

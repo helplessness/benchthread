@@ -169,6 +169,14 @@ def test_file_http_upload_download_preview_and_delete(tmp_path, monkeypatch):
     monkeypatch.setattr(files_api, '_require_visible_workspace_file', lambda path, _: (root, root/path))
     monkeypatch.setattr(files_api, '_workdir_name_from_path', lambda *a: 'w')
     monkeypatch.setattr(ResearchEventSink, 'append', lambda *a, **k: None)
+    response_on_disk = managed_files.response
+
+    def snapshot_in_worker(*args, **kwargs):
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        return response_on_disk(*args, **kwargs)
+
+    monkeypatch.setattr(managed_files, 'response', snapshot_in_worker)
     app = FastAPI(); app.include_router(files_api.router)
     with TestClient(app) as client:
         uploaded = client.post('/api/files/upload?workspace_id=w', files={'file':('note.txt',b'hello')})
@@ -178,6 +186,12 @@ def test_file_http_upload_download_preview_and_delete(tmp_path, monkeypatch):
         assert duplicate.status_code == 200
         assert duplicate.json()['relative_path'] != path
         assert client.get('/api/files/content',params={'path':path}).json()['content'] == 'hello'
+        monkeypatch.setattr(files_api, '_TEXT_PREVIEW_BYTES', 6)
+        large = 'hello你好'.encode()
+        (root/'upload/large.txt').write_bytes(large)
+        preview = client.get('/api/files/content', params={'path': 'upload/large.txt'}).json()
+        assert preview == {'path': 'upload/large.txt', 'content': 'hello', 'size': len(large), 'truncated': True}
+        assert client.get('/api/files/download', params={'path': 'upload/large.txt'}).content == large
         response=client.get('/api/files/download',params={'path':path},headers={'Range':'bytes=1-3'})
         assert response.status_code == 206 and response.content == b'ell'
         assert client.get('/api/files/inline',params={'path':path}).content == b'hello'
@@ -210,9 +224,47 @@ def test_upload_mirror_collision_retries_without_overwriting(tmp_path, monkeypat
     assert mirror.call_count == 2
 
 
-def test_delete_owned_session_still_cleans_up(monkeypatch):
+@pytest.mark.parametrize('mode', ['declared', 'chunked', 'within_overhead'])
+def test_upload_limits_reject_before_publishing(monkeypatch, mode):
+    import httpx
+    from fastapi import FastAPI
+
+    monkeypatch.setenv('TCODE_UPLOAD_MAX_FILE_SIZE_BYTES', '16')
+    resolve = Mock(side_effect=AssertionError('oversized file reached publication'))
+    monkeypatch.setattr(files_api, '_workspace_context_from_request', resolve)
+    app = FastAPI()
+    app.include_router(files_api.router)
+    headers = {'content-type': 'multipart/form-data; boundary=sample'}
+    consumed = []
+
+    async def body():
+        parts = [
+            b'--sample\r\nContent-Disposition: form-data; name="file"; filename="big.txt"\r\n\r\n',
+            b'x' * (70000 if mode != 'within_overhead' else 17),
+            b'\r\n--sample--\r\n',
+        ]
+        for part in parts:
+            consumed.append(len(part))
+            yield part
+
+    async def upload():
+        if mode == 'declared':
+            headers['content-length'] = '80000'
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            return await client.post('/api/files/upload', headers=headers, content=body())
+
+    response = run(upload())
+    assert response.status_code == 413, response.text
+    assert '16 字节' in response.json()['detail']
+    assert len(consumed) == {'declared': 0, 'chunked': 2, 'within_overhead': 3}[mode]
+    resolve.assert_not_called()
+
+
+@pytest.mark.parametrize('workspace_batch', [False, True])
+def test_delete_owned_session_still_cleans_up(monkeypatch, workspace_batch):
     from tcode_agent.checkpoint.manager import CheckpointManager
-    session=SimpleNamespace(tenant_id='t',user_id='u',workspace_id='w',metadata={},workdir='/unused')
+    session=SimpleNamespace(tenant_id='t',user_id='u',workspace_id='w',
+                            metadata={'agent_workspace': {'workspace_id': 'tree-id'}},workdir='/unused')
     monkeypatch.setattr(session_lifecycle.SessionManager,'get',AsyncMock(return_value=session))
     delete=AsyncMock(); cancel=AsyncMock(); cleanup=AsyncMock()
     monkeypatch.setattr(session_lifecycle.SessionManager,'delete',delete)
@@ -224,10 +276,24 @@ def test_delete_owned_session_still_cleans_up(monkeypatch):
     monkeypatch.setattr(session_lifecycle.WorkerRegistry,'delete',AsyncMock())
     monkeypatch.setattr(session_lifecycle.SessionArchiveManager,'delete_bundle',Mock())
     monkeypatch.setattr(CheckpointManager,'delete',Mock())
-    run(session_lifecycle._delete_session_tree_background('mine',owner_kwargs={'tenant_id':'t','user_id':'u'}))
+    load_workspace = Mock(return_value=SimpleNamespace(isolated=True))
+    remove_workspace = Mock(return_value=SimpleNamespace(removed=True))
+    monkeypatch.setattr(session_lifecycle.AgentWorkspaceManager, 'load', load_workspace)
+    monkeypatch.setattr(session_lifecycle.AgentWorkspaceManager, 'cleanup', remove_workspace)
+    run(session_lifecycle._delete_session_tree_background(
+        'mine', owner_kwargs={'tenant_id':'t','user_id':'u'}, workspace_batch=workspace_batch,
+    ))
     delete.assert_awaited_once_with('mine',tenant_id='t',user_id='u')
     cancel.assert_awaited_once_with('mine')
-    cleanup.assert_awaited_once_with('mine')
+    cleanup.assert_awaited_once_with('mine', cleanup_tmp_dir=not workspace_batch)
+    if workspace_batch:
+        load_workspace.assert_not_called()
+        remove_workspace.assert_not_called()
+        session_lifecycle._delete_child_sessions.assert_not_awaited()
+    else:
+        load_workspace.assert_called_once()
+        remove_workspace.assert_called_once()
+        session_lifecycle._delete_child_sessions.assert_awaited_once()
 
 
 def test_interrupted_download_removes_private_copy(tmp_path):

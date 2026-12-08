@@ -238,7 +238,7 @@ export function ZoomableImage(props: ZoomableImageProps) {
     downloadName: props.downloadName,
   });
 
-  const openPreview = (event: MouseEvent) => {
+  const openPreview = (event: MouseEvent | KeyboardEvent) => {
     event.preventDefault();
     event.stopPropagation();
     setOpen(true);
@@ -251,7 +251,11 @@ export function ZoomableImage(props: ZoomableImageProps) {
         alt={props.alt || '图片'}
         class={`${props.class || ''} cursor-zoom-in select-none`.trim()}
         loading={props.loading || 'lazy'}
-        title={props.title || '双击查看大图'}
+        role="button"
+        tabindex="0"
+        aria-label={`查看大图：${props.alt || '图片'}`}
+        title={props.title || '查看大图'}
+        onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') openPreview(event); }}
         draggable={false}
         onError={() => props.onError?.()}
         onClick={(event) => {

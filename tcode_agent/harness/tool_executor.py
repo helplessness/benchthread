@@ -19,6 +19,7 @@ from typing import Any, Optional
 from ..mcp.agent_integration import MCPTool
 from ..mcp.manager_auto import MCPManager
 from ..runtime import RuntimeArtifactManager
+from ..runtime.desktop_permissions import ApprovalReview
 from ..runtime.output_budget import bound_text, project_tool_output
 from ..runtime.tool_arguments import validate_tool_arguments
 from ..runtime.task_runtime import (
@@ -340,6 +341,9 @@ class AgentToolExecutor:
         """
 
         normalized = str(tool_name or "").strip().lower()
+        if normalized == "question" and callable(getattr(self.agent, "_question_handler", None)):
+            # The interaction transport owns its timeout and cancellation.
+            return 0.0
         if normalized in {"task", "assign_task"}:
             env_name = "TCODE_SUBAGENT_TOOL_TIMEOUT_SECONDS"
             default = 1800.0
@@ -365,7 +369,7 @@ class AgentToolExecutor:
             # so normal expiry can return a terminal response instead of
             # abandoning a still-live Host approval.
             env_name = "TCODE_COMPUTER_TOOL_TIMEOUT_SECONDS"
-            default = 660.0
+            default = 1810.0 if normalized == "computer_observe" else 660.0
         else:
             env_name = "TCODE_BUILTIN_TOOL_TIMEOUT_SECONDS"
             default = 540.0
@@ -1289,6 +1293,7 @@ class AgentToolExecutor:
             call_id=tool_call.call_id,
             messages=self.agent.messages,
             progress_callback=report_progress,
+            desktop_permissions=self.agent.desktop_permissions,
             extra={
                 "computer_task_intent": getattr(self.agent, "_computer_task_intent", None),
                 "workdir": self.agent.workdir,
@@ -1358,6 +1363,7 @@ class AgentToolExecutor:
                 "route_symphony_on_mcp_tool": self.agent._route_symphony_on_mcp_tool,
                 "__agent_event_emit__": emit_agent_event,
                 "__tool_progress_report__": report_progress,
+                "__computer_stream_wait__": getattr(self.agent, "_computer_stream_wait", None),
                 "__permission_ask__": self.agent._ask_permission_from_context,
                 "__goal_checkpoint__": getattr(self.agent, '_goal_checkpoint_callback', None),
                 "__goal_question__": getattr(self.agent, '_goal_question_callback', None),
@@ -2489,9 +2495,8 @@ class AgentToolExecutor:
             if not approved:
                 tool_call.state = ToolState.ERROR
                 tool_call.end_time = self.agent._current_time()
-                tool_call.error = (
-                    f"Permission rejected for tool: {tool_call.tool_name}"
-                )
+                tool_call.error = approved.refusal_message() if isinstance(approved, ApprovalReview) else (
+                    f"Permission rejected for tool: {tool_call.tool_name}")
                 metadata = dict(policy.metadata or {})
                 metadata.update(
                     {
@@ -2515,7 +2520,7 @@ class AgentToolExecutor:
                     result=ToolResult(
                         title=tool_call.tool_name,
                         output="",
-                        error=f"Permission rejected for tool: {tool_call.tool_name}",
+                        error=tool_call.error,
                         metadata=metadata,
                     ),
                     context=context,

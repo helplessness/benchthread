@@ -7,6 +7,7 @@ run lifetime. No plugin-specific routing, prompts or tool policy are allowed.
 from __future__ import annotations
 
 import asyncio
+import os
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
@@ -109,6 +110,19 @@ def configure_native_agent(agent, session, *, execution_profile=None, reasoning_
     return profile
 
 
+async def prepare_chat_project(agent, profile, runtime, scope, session_id):
+    if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
+        return
+    from ..runtime.execution_profile import profile_allows_tool
+    from .native_project import prepare
+
+    # Automatic setup runs before interactive approval. Only use existing grants.
+    for tool in ("exec", "write"):
+        if not profile_allows_tool(profile, tool) or agent._resolve_permission_action(tool, [".tcode/setup.sh"]) != "allow":
+            return
+    await prepare(runtime, scope, session_id)
+
+
 async def open_native_agent(run_input, context):
     runtime = import_module("tcode_agent.server.app")
     from ..config.manager import ConfigManager
@@ -116,7 +130,7 @@ async def open_native_agent(run_input, context):
 
     ConfigManager.load(context.workdir)
     await PluginManager.get_global(context.workdir)
-    persisted = await SessionManager.get(context.session_id, **owner_scope(context))
+    persisted = await SessionManager.get(context.session_id, agent_snapshot=True, **owner_scope(context))
     if persisted is None:
         raise ValueError("Native session not found")
     if Path(persisted.workdir).resolve() != Path(context.workdir).resolve():
@@ -155,16 +169,20 @@ async def open_native_agent(run_input, context):
     agent._existing_session = persisted
     prepare_async_artifacts(persisted, session, agent, run_input)
     runtime._bind_guidance_v2_to_agent(agent, persisted)
-    configure_native_agent(agent, session)
+    profile = configure_native_agent(agent, session)
+    await prepare_chat_project(agent, profile, os.environ.get("TCODE_WORKDIR", context.workdir), context, context.session_id)
     agent._active_client_request_id = context.request_id
     agent._native_server_session = context.session_id
-    metadata.update({
+    updates = {
         key: session[key] for key in (
             "config_snapshot_id", "config_fingerprint", "config_policy_fingerprint", "config_summary",
             "execution_profile", "scheduler_mode", "reasoning_effort", "resource_context",
         ) if key in session
-    })
-    await SessionManager.update(context.session_id, **owner_scope(context), metadata=metadata, agent_name=name)
+    }
+    metadata.update(updates)
+    persisted.metadata = metadata
+    await SessionManager.update(context.session_id, agent_snapshot=True, **owner_scope(context),
+                                metadata=metadata, metadata_keys=updates, agent_name=name)
     await runtime._initialize_chat_turn_runtime(session=session, fallback_workdir=context.workdir)
     return agent, ServerState.providers[context.session_id]
 

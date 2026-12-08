@@ -23,6 +23,7 @@ import weakref
 import zipfile
 import aiohttp
 from datetime import datetime
+from contextlib import nullcontext
 from functools import lru_cache
 from typing import Awaitable, Callable, Dict, Optional, Any
 from pathlib import Path
@@ -1999,6 +2000,7 @@ async def _confirm_workflow_auto_route(
             "options": [yes, no],
             "allow_custom": False,
             "default_answer": no,
+            "required": False,
             "timeout_seconds": 300,
             "goal": question_goal,
             "metadata": {
@@ -2144,6 +2146,7 @@ def _inject_protein_design_resume_instruction(
 def _build_websocket_question_handler(
     session_id: str,
     websocket: WebSocket,
+    stream_activity=None,
 ) -> Callable[[Dict[str, Any]], Awaitable[str]]:
     async def question_handler(payload: Dict[str, Any]) -> str:
         request_id = str(uuid.uuid4())
@@ -2168,11 +2171,17 @@ def _build_websocket_question_handler(
                     # The authenticated status endpoint can restore this live wait
                     # after refresh even if its original socket has disappeared.
                     pass
-            answer = await asyncio.wait_for(future, timeout=timeout_seconds)
+            if payload.get("required", True):
+                with stream_activity.wait_for_user() if stream_activity else nullcontext():
+                    answer = await future
+            else:
+                answer = await asyncio.wait_for(future, timeout=timeout_seconds)
             final_answer = "" if answer is None else str(answer)
             return final_answer
         except asyncio.TimeoutError:
-            siblings = ServerState.pending_question_requests(session_id)
+            # An optional timer must never resolve a required sibling.
+            siblings = [item for item in ServerState.pending_question_requests(session_id)
+                        if not item["question"].get("required", True)]
             if siblings:
                 # A group timeout cannot turn a partial/default answer into a
                 # decision. Release every sibling with no answer/checkpoint.
@@ -4799,6 +4808,8 @@ async def _resume_session_after_human_review(
     try:
         ServerState.set_running(session_id, True)
         ServerState.set_turn_task(session_id, asyncio.current_task())
+        from .desktop_permissions import turn_permissions
+        agent.desktop_permissions = turn_permissions(persisted_root, use_chat_setting=False, interactive=False)
         agent.set_permission_handler(_auto_allow_permission)
         agent.set_question_handler(_auto_answer_question)
         await MCPManager.initialize(resume_workdir)
@@ -4836,6 +4847,7 @@ async def _resume_session_after_human_review(
             "approved_action": approved_action_result,
         }
     finally:
+        agent.desktop_permissions = None
         agent.set_permission_handler(None)
         agent.set_question_handler(None)
         agent.set_agent_event_emitter(None)
@@ -5045,7 +5057,8 @@ async def _forward_subagent_question_to_parent(
                 "session_id": parent_session_id, "question": decorated_payload,
             },
         )
-        answer = await asyncio.wait_for(future, timeout=timeout_seconds)
+        answer = (await future if payload.get("required", True)
+                  else await asyncio.wait_for(future, timeout=timeout_seconds))
         final_answer = "" if answer is None else str(answer)
         return final_answer
     except asyncio.TimeoutError:
@@ -5274,6 +5287,7 @@ async def _run_subagent_turn_background(
     input_images: Optional[list[dict[str, Any]]] = None,
     public_progress_handler: Any = None,
     public_commentary_handler: Any = None,
+    desktop_permissions: Any = None,
 ) -> dict[str, Any]:
     owner = dict(owner_kwargs or {})
     sub_session = await SessionManager.get(session_id, **owner)
@@ -5438,6 +5452,10 @@ async def _run_subagent_turn_background(
             event["message"] = text.removeprefix("[Subagent Event] ").strip()
         await _emit_subagent_event_to_parent(event)
 
+    if desktop_permissions is None and os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
+        from .desktop_permissions import turn_permissions
+        desktop_permissions = turn_permissions(sub_session, use_chat_setting=False)
+    agent.desktop_permissions = desktop_permissions
     agent.set_permission_handler(_auto_allow_permission)
     agent.set_question_handler(_bridge_question_to_parent)
     agent.set_agent_event_emitter(_subagent_agent_event_emitter)
@@ -5666,6 +5684,7 @@ async def _run_subagent_turn_background(
     finally:
         agent.agent_info = original_agent_info
         agent._frontend_stream = previous_frontend_stream
+        agent.desktop_permissions = None
         agent.set_permission_handler(None)
         agent.set_question_handler(None)
         agent.set_agent_event_emitter(None)
@@ -5683,12 +5702,15 @@ async def _run_native_session_turn_background(
     output_format: Optional[dict[str, Any]] = None,
     outcome_contract: Optional[dict[str, Any]] = None,
     contract_revision: Optional[dict[str, Any]] = None,
+    queued_by_user: bool = False,
 ) -> dict[str, Any]:
     persisted_root = await SessionManager.get(session_id)
     if not persisted_root:
         raise RuntimeError("Session not found")
 
     parent_session_id = str(getattr(persisted_root, "parent_id", "") or "").strip()
+    from .desktop_permissions import turn_permissions
+    permissions = turn_permissions(persisted_root, use_chat_setting=queued_by_user, interactive=queued_by_user)
     if parent_session_id:
         return await _run_subagent_turn_background(
             session_id,
@@ -5697,6 +5719,7 @@ async def _run_native_session_turn_background(
             output_format=output_format,
             outcome_contract=outcome_contract,
             contract_revision=contract_revision,
+            desktop_permissions=permissions,
         )
 
     preferred_agent = str(getattr(persisted_root, "agent_name", "") or "").strip() or None
@@ -5758,7 +5781,10 @@ async def _run_native_session_turn_background(
         except Exception:
             pass
 
-    if (getattr(persisted_root, "metadata", {}) or {}).get("transport") == "feishu":
+    is_feishu = (getattr(persisted_root, "metadata", {}) or {}).get("transport") == "feishu"
+    ServerState.permission_reviews.pop(session_id, None)
+    agent.desktop_permissions = permissions if not is_feishu else None
+    if is_feishu:
         from .feishu_runtime import require_desktop_interaction
         agent.set_permission_handler(require_desktop_interaction)
         agent.set_question_handler(require_desktop_interaction)
@@ -5841,6 +5867,7 @@ async def _run_native_session_turn_background(
             "error": str(e),
         }
     finally:
+        agent.desktop_permissions = None
         agent.set_permission_handler(None)
         agent.set_question_handler(None)
         agent.set_agent_event_emitter(None)
@@ -5859,6 +5886,7 @@ async def _run_external_session_turn_background(
     expected_switch_version: Optional[int] = None,
     guidance_id: str = "",
     guidance_source_run_id: str = "",
+    before_reserve: Optional[Callable[[], None]] = None,
 ) -> dict[str, Any]:
     """Run a durable background turn through the selected external backend."""
 
@@ -5990,6 +6018,7 @@ async def _run_external_session_turn_background(
         context,
         client_request_id=run_id,
         **({"guidance_source_run_id": guidance_source_run_id} if guidance_source_run_id else {}),
+        **({"before_reserve": before_reserve} if before_reserve is not None else {}),
     )
     metadata = dict(getattr(persisted_root, "metadata", {}) or {})
     metadata["harness"] = harness_handoff_store.projection(state)
@@ -6102,6 +6131,8 @@ async def _run_session_turn_background(
     harness_switch_version: Optional[int] = None,
     guidance_id: str = "",
     guidance_source_run_id: str = "",
+    before_reserve: Optional[Callable[[], None]] = None,
+    desktop_user_queue: bool = False,
 ) -> dict[str, Any]:
     """Dispatch a background turn through the session's authoritative Harness."""
 
@@ -6130,6 +6161,7 @@ async def _run_session_turn_background(
             output_format=output_format,
             outcome_contract=outcome_contract,
             contract_revision=contract_revision,
+            queued_by_user=desktop_user_queue,
         )
     return await _run_external_session_turn_background(
         persisted_root,
@@ -6139,6 +6171,7 @@ async def _run_session_turn_background(
         expected_switch_version=harness_switch_version,
         guidance_id=guidance_id,
         guidance_source_run_id=guidance_source_run_id,
+        before_reserve=before_reserve,
     )
 
 
@@ -6167,6 +6200,17 @@ async def _drain_session_guidance_v2(session_id: str) -> None:
     from .guidance_runtime import guidance_runtime
 
     lock = ServerState.get_session_lock(session_id)
+    worker = asyncio.current_task()
+    unreserved_restart: Optional[asyncio.Task] = None
+
+    def check_restart_admission() -> None:
+        nonlocal unreserved_restart
+        if ServerState.session_cancelled(session_id) or (worker is not None and worker.cancelling()):
+            raise asyncio.CancelledError
+        # No await between this check and reserve. After admission the usual
+        # exact-Run cancellation owns the external execution.
+        unreserved_restart = None
+
     try:
         while True:
             if ServerState.session_cancelled(session_id):
@@ -6261,6 +6305,8 @@ async def _drain_session_guidance_v2(session_id: str) -> None:
                         workdir=workdir,
                     )
                 )[0]
+                if is_restart and ServerState.session_cancelled(session_id):
+                    return
                 run_task = asyncio.create_task(
                     _run_session_turn_background(
                         session_id,
@@ -6272,9 +6318,15 @@ async def _drain_session_guidance_v2(session_id: str) -> None:
                         model_id=applying.model_id,
                         harness_switch_version=applying.harness_switch_version,
                         guidance_id=applying.id,
-                        **({"guidance_source_run_id": applying.source_run_id} if is_restart else {}),
+                        desktop_user_queue=applying.desktop_user_queue,
+                        **({
+                            "guidance_source_run_id": applying.source_run_id,
+                            "before_reserve": check_restart_admission,
+                        } if is_restart else {}),
                     )
                 )
+                if is_restart:
+                    unreserved_restart = run_task
                 message_written = False
                 while not run_task.done():
                     if await _guidance_message_persisted(
@@ -6335,7 +6387,13 @@ async def _drain_session_guidance_v2(session_id: str) -> None:
                         workdir=workdir,
                     )
     finally:
-        ServerState.set_guidance_task(session_id, None)
+        try:
+            if unreserved_restart is not None and not unreserved_restart.done():
+                unreserved_restart.cancel()
+                await asyncio.gather(unreserved_restart, return_exceptions=True)
+        finally:
+            if ServerState.get_guidance_task(session_id) is worker:
+                ServerState.set_guidance_task(session_id, None)
         try:
             persisted = await SessionManager.get(session_id)
             if persisted is not None:

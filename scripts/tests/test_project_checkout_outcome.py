@@ -7,6 +7,17 @@ from tcode_agent.runtime.evidence_ledger import EvidenceLedger
 from tcode_agent.task.outcome_planner import OutcomeContractPlanner
 
 
+def test_local_acceptance_survives_projection_after_rejected_arguments():
+    def result(state, meta):
+        call = NS(tool_name="mcp_job-protocol-mcp_submit_job", state=state, metadata=meta, arguments={})
+        return NS(role="tool", content="提交结果", tool_calls=[call])
+    meta = dict(tracker="sqlite", accepted_async=True, status="queued", identifier_kind="local_acceptance_id", identifier="LOCAL-123")
+    ledger = EvidenceLedger.from_messages([result("error", {"execution_skipped":True}), result("completed", meta)])
+    entry = ledger.slice_for_contract({"goal":"审批后再入队"}, max_entries=1)["entries"][0]
+    assert entry["references"]["local_queue_receipt"] == {"identifier":"LOCAL-123","status":"queued"}
+    assert "local_queue_receipt" not in EvidenceLedger.from_messages([result("error", meta)]).entries[0].references
+
+
 @pytest.mark.parametrize("origin,state,expected", [
     ("https://github.com/octocat/Hello-World.git", "completed", "pass"),
     ("https://github.com/another/Hello-World", "completed", "uncertain"),

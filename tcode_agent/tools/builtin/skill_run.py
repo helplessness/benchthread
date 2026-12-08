@@ -37,6 +37,7 @@ class SkillRunParameters(ParameterSchema):
     action: str
     arguments: dict[str, Any] = Field(default_factory=dict)
     wait: bool = True
+    environment: str | None = None
     timeout: int | None = None
 
 
@@ -66,7 +67,7 @@ class SkillRunTool(Tool):
         return (
             "Run a declared executable action from a skill in its configured sandbox.\n"
             "The action, arguments, capability, and entrypoint are validated by the server. "
-            "Do not pass shell commands or sandbox profile names.\n\n"
+            "Do not pass shell commands or sandbox profile names. On macOS desktop, an existing workspace Python environment may be selected.\n\n"
             f"Executable skills:\n{catalog}"
         )
 
@@ -83,6 +84,9 @@ class SkillRunTool(Tool):
                 "or configure the Linux sandbox and Sandbox Runner before running this action.",
                 sandbox_required=True,
             )
+
+        if parsed.environment and os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
+            return self._error(parsed, "当前执行后端不支持此 Python 环境")
 
         workdir = self._context_workdir(context)
         await SkillManager.load(workdir=workdir)
@@ -198,6 +202,7 @@ class SkillRunTool(Tool):
                     "skill": skill.name,
                     "skill_action": action.name,
                     "sandbox_capability": action.capability,
+                    **({"prepared_environment": parsed.environment} if parsed.environment else {}),
                     "skill_source": skill.source or "",
                     "skill_plugin": skill.plugin or "",
                     **({"desktop_skill_source_dir": sandbox_metadata["skill_source_dir"]}

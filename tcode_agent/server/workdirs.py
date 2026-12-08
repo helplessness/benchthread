@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -14,7 +15,7 @@ from ..sqlite_runtime import connect as sqlite_connect
 
 from fastapi import HTTPException
 
-from ..workspace_lifecycle import managed_workspace_owner_from_path
+from ..workspace_lifecycle import managed_workspace_owner_from_path, workspace_mutation_lock as _WORKSPACE_MUTATION_LOCK
 
 
 DEFAULT_USER_WORKDIRS = ("workspace-1", "workspace-2", "workspace-3")
@@ -22,7 +23,6 @@ DEFAULT_TENANT_ID = "admin_tenant"
 DEFAULT_USER_ID = "local-user"
 DEFAULT_WORKSPACE_ID = "workspace-1"
 _WORKSPACE_STATE_LOCK = threading.RLock()
-_WORKSPACE_MUTATION_LOCK = threading.RLock()
 _HIDDEN_WORKSPACE_STATUSES = {
     "deleting",
     "deleted",
@@ -68,6 +68,7 @@ def _workspace_state_connection(server_workdir: str) -> sqlite3.Connection:
             status TEXT NOT NULL,
             generation INTEGER NOT NULL DEFAULT 1,
             purge_stage TEXT NOT NULL DEFAULT '',
+            display_name TEXT NOT NULL DEFAULT '',
             last_error TEXT NOT NULL DEFAULT '',
             delete_started_at REAL NOT NULL DEFAULT 0,
             deleted_at REAL NOT NULL DEFAULT 0,
@@ -78,27 +79,24 @@ def _workspace_state_connection(server_workdir: str) -> sqlite3.Connection:
         )
         """
     )
-    columns = {
-        str(row["name"] or "")
-        for row in connection.execute("PRAGMA table_info(workspace_states)").fetchall()
+    migrations = {
+        "purge_started_at": "REAL NOT NULL DEFAULT 0",
+        "purged_at": "REAL NOT NULL DEFAULT 0",
+        "generation": "INTEGER NOT NULL DEFAULT 1",
+        "purge_stage": "TEXT NOT NULL DEFAULT ''",
+        "display_name": "TEXT NOT NULL DEFAULT ''",
     }
-    if "purge_started_at" not in columns:
-        connection.execute(
-            "ALTER TABLE workspace_states ADD COLUMN purge_started_at REAL NOT NULL DEFAULT 0"
-        )
-    if "purged_at" not in columns:
-        connection.execute(
-            "ALTER TABLE workspace_states ADD COLUMN purged_at REAL NOT NULL DEFAULT 0"
-        )
-    if "generation" not in columns:
-        connection.execute(
-            "ALTER TABLE workspace_states ADD COLUMN generation INTEGER NOT NULL DEFAULT 1"
-        )
-    if "purge_stage" not in columns:
-        connection.execute(
-            "ALTER TABLE workspace_states ADD COLUMN purge_stage TEXT NOT NULL DEFAULT ''"
-        )
-    connection.commit()
+    def columns():
+        return {row["name"] for row in connection.execute("PRAGMA table_info(workspace_states)")}
+
+    if migrations.keys() - columns():
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            # A concurrent process may have upgraded the database while we waited.
+            missing = migrations.keys() - columns()
+            for name, definition in migrations.items():
+                if name in missing:
+                    connection.execute(f"ALTER TABLE workspace_states ADD COLUMN {name} {definition}")
     return connection
 
 
@@ -111,7 +109,7 @@ def workspace_state(
     ) as connection:
         row = connection.execute(
             """
-            SELECT tenant_id, user_id, workspace_id, status, generation,
+            SELECT tenant_id, user_id, workspace_id, display_name, status, generation,
                    purge_stage, last_error,
                    delete_started_at, deleted_at, purge_started_at,
                    purged_at, updated_at
@@ -130,6 +128,7 @@ def set_workspace_state(
     *,
     last_error: str = "",
     purge_stage: str | None = None,
+    display_name: str | None = None,
 ) -> dict[str, Any]:
     normalized = str(status or "").strip().lower()
     if normalized not in _WORKSPACE_STATUSES:
@@ -209,6 +208,9 @@ def set_workspace_state(
                 now,
             ),
         )
+        if display_name is not None:
+            connection.execute("UPDATE workspace_states SET display_name=? WHERE tenant_id=? AND user_id=? AND workspace_id=?",
+                               (display_name, context.tenant_id, context.user_id, context.workspace_id))
         connection.commit()
     return workspace_state(server_workdir, context) or {}
 
@@ -238,7 +240,7 @@ def list_workspace_states(
     ) as connection:
         rows = connection.execute(
             f"""
-            SELECT tenant_id, user_id, workspace_id, status, generation,
+            SELECT tenant_id, user_id, workspace_id, display_name, status, generation,
                    purge_stage, last_error,
                    delete_started_at, deleted_at, purge_started_at,
                    purged_at, updated_at
@@ -613,7 +615,8 @@ def list_user_workdirs(
             user_id=safe_user_id,
             workspace_id=entry.name,
         )
-        if workspace_is_hidden(server_workdir, context):
+        state = workspace_state(server_workdir, context) or {}
+        if state.get("status") in _HIDDEN_WORKSPACE_STATUSES:
             continue
         try:
             stat = entry.stat()
@@ -640,6 +643,7 @@ def list_user_workdirs(
                     "updated_at": 0.0,
                 }
             )
+        rows[-1]["display_name"] = state.get("display_name") or entry.name
     return rows
 
 
@@ -660,6 +664,11 @@ def create_user_workdir(
             user_id=safe_user_id,
         ).mkdir(parents=True, exist_ok=True)
         safe_name = sanitize_workdir_name(name)
+        label = name.strip()
+        if not label.isascii():
+            if len(label) > 100 or any(not (c.isalnum() or c in " ._-（）()") for c in label):
+                raise HTTPException(400, "工作区名称最多 100 字，可使用中文、字母、数字、空格、括号、点、下划线或短横线")
+            safe_name = "ws-" + hashlib.sha256(label.encode()).hexdigest()[:24]
         if not safe_name:
             raise HTTPException(400, "workdir name is required")
         target = resolve_user_workdir_path(
@@ -720,7 +729,7 @@ def create_user_workdir(
         try:
             target.mkdir(parents=True, exist_ok=False)
             warning = copy_template_to_workdir(server_workdir, target)
-            set_workspace_state(server_workdir, context, "active")
+            set_workspace_state(server_workdir, context, "active", display_name=label if not label.isascii() else "")
             stat = target.stat()
         except Exception:
             # Do not leave a directory with a hidden/purged state: the next
@@ -743,6 +752,7 @@ def create_user_workdir(
                 warning = f"{warning}; {cleanup_warning}" if warning else cleanup_warning
     return {
         "name": target.name,
+        "display_name": label if not label.isascii() else target.name,
         "workspace_id": target.name,
         "tenant_id": safe_tenant_id,
         "owner_user_id": safe_user_id,

@@ -46,6 +46,7 @@ _BARE_FILE = re.compile(
     r"(?::\d+(?::\d+)?)?)(?![A-Za-z0-9_.-])"
 )
 _NEGATED_MUTATION = re.compile(r"(?:不要|不能|不得|无需|不必|禁止|勿|do\s+not\b|don't\b|without\b)[^。；;！!？?\n]{0,48}$", re.IGNORECASE)
+_ATTRIBUTIVE_MUTATION = re.compile(r"(?:完成|出来|好)?(?:了|过)?的")
 _LINE_SUFFIX = re.compile(r":\d+(?::\d+)?$")
 _INPUT_WORDS = re.compile(r"输入|只读|读取|阅读|读回|核对|对照|打开|(?<![A-Za-z])(?:read|inspect|open)(?![A-Za-z])", re.IGNORECASE)
 _COMPLEX_TASK_WORDS = re.compile(
@@ -59,10 +60,16 @@ _HIGH_RISK_WORDS = re.compile(
     r"delete|purge|overwrite|publish|deploy|send|payment|transfer|authorize|production)",
     re.IGNORECASE,
 )
+_DELIVERY_LINK = re.compile(
+    r"文件链接|下载链接|产物链接|可打开的[^。；;]{0,20}链接|"
+    r"可(?:直接)?(?:点击)?(?:打开|预览|下载)的(?:文件|附件|产物)|"
+    r"\b(?:download|file|artifact) link\b|\blink to (?:the )?(?:file|artifact|result)\b", re.IGNORECASE,
+)
+_EXPLICIT_ROOT = re.compile(r"根目录|\b(?:workspace|repository|project|repo) root\b|\broot directory\b", re.IGNORECASE)
 _WORKFLOW_WORDS = re.compile(r"(?:workflow|工作流|流程模板|子任务编排)", re.IGNORECASE)
 _CLEAR_SIMPLE_CHAT = re.compile(
-    r"^(?:你好|您好|嗨|谢谢|感谢|再见|解释|介绍|什么是|为什么|为何|如何|怎么|怎样|"
-    r"hello|hi|thanks|thank\s+you|bye|explain|what\s+is|why|how\s+to)",
+    r"^(?:(?P<greeting>你好|您好|嗨|谢谢|感谢|再见|(?:hello|hi|thanks|thank\s+you|bye)\b)|"
+    r"解释|介绍|什么是|为什么|为何|如何|怎么|怎样|(?:explain|what\s+is|why|how\s+to)\b)",
     re.IGNORECASE,
 )
 _LEVEL_RANK = {"V0": 0, "V1": 1, "V2": 2, "V3": 3}
@@ -128,7 +135,8 @@ class OutcomeContractPlanner:
             return structured
 
 
-        targets = cls._mutation_targets(user_message, workspace_root)
+        managed_delivery_targets: list[str] = []
+        targets = cls._mutation_targets(user_message, workspace_root, delivery_targets=managed_delivery_targets)
         if targets:
             baselines = [
                 cls._artifact_baseline(path, workspace_root)
@@ -168,6 +176,7 @@ class OutcomeContractPlanner:
                             "reason_code": "explicit_file_mutation_target",
                             "level": "V2",
                             "targets": targets,
+                            "managed_delivery_targets": managed_delivery_targets,
                         }
                     },
                 },
@@ -293,7 +302,26 @@ class OutcomeContractPlanner:
 
     @staticmethod
     def _clearly_simple_chat(user_message: str) -> bool:
-        return bool(_CLEAR_SIMPLE_CHAT.search(str(user_message or "").strip()))
+        text = str(user_message or "").strip()
+        opening = _CLEAR_SIMPLE_CHAT.match(text)
+        if not opening:
+            return False
+        if opening.group("greeting"):
+            # Classify the request after the salutation, independent of punctuation.
+            rest = re.sub(r"^[\W_]+", "", text[opening.end():])
+            concept = _CLEAR_SIMPLE_CHAT.match(rest)
+            if not concept or concept.group("greeting"):
+                # Unknown follow-ups go through normal planning, not the greeting shortcut.
+                return not rest or bool(re.fullmatch(
+                    r"(?:请)?只(?:回复|回答)[：:\s]*[^，,。.！？!?；;\n]{1,40}[。.!！]?", rest
+                ) and not any(p.search(rest) for p in (_COMPLEX_TASK_WORDS, _HIGH_RISK_WORDS, _WORKFLOW_WORDS)))
+            text = rest
+        clauses = re.split(r"[，,.。！？!?；;\n]+|然后|再帮我|\bthen\b", text, flags=re.I)
+        for clause in clauses[1:]:
+            action = re.sub(r"^(?:然后|再|请|帮我|please\b|then\b|and\b|\s)+", "", clause, flags=re.I)
+            if _COMPLEX_TASK_WORDS.match(action) or _HIGH_RISK_WORDS.match(action):
+                return False
+        return True
 
     @staticmethod
     def _agent_planner_enabled() -> bool:
@@ -330,8 +358,13 @@ class OutcomeContractPlanner:
             "have low consequence. Keep high/critical for material effects such as "
             "irreversible changes, sensitive data disclosure, or privileged/shared systems; "
             "do not assume unknown or unbounded execution is safe. Require tool evidence "
-            "for actual execution requests. If acceptance details are missing, infer the smallest "
-            "reasonable criterion instead of asking the user.\n\nUser request:\n"
+            "for actual execution requests. Keep the scope small, not the quality bar: "
+            "describe what would let the user act on or trust the requested result, "
+            "and what observation would distinguish that outcome from a plausible but "
+            "incomplete answer. Do not prescribe tools, quotas, or extra deliverables. "
+            "If a single result depends on a choice the user explicitly reserves, "
+            "require the actual choice and only its resulting deliverable, not alternatives. "
+            "A straightforward question can be satisfied by a direct answer.\n\nUser request:\n"
             + str(user_message or "")[:24_000]
         )
         try:
@@ -422,11 +455,9 @@ class OutcomeContractPlanner:
         if requires_tool_evidence and _LEVEL_RANK[level] < 2:
             level = "V2"
 
-        criteria = [
-            str(item).strip()
-            for item in decision.get("success_criteria", [])
-            if str(item or "").strip()
-        ][:6]
+        proposed = decision.get("success_criteria")
+        criteria = ([item.strip() for item in proposed if isinstance(item, str) and item.strip()][:6]
+                    if isinstance(proposed, list) else [])
         if not criteria:
             criteria = [
                 "The final deliverable directly satisfies the user's stated goal and constraints."
@@ -579,11 +610,17 @@ class OutcomeContractPlanner:
         cls,
         user_message: str,
         workspace_root: Optional[str],
+        *,
+        delivery_targets: Optional[list[str]] = None,
     ) -> list[str]:
         text = str(user_message or "")
+        def mutation_actions(value):
+            return [match for match in _MUTATION_WORDS.finditer(value)
+                    if not _ATTRIBUTIVE_MUTATION.match(value, match.end())
+                    and not _NEGATED_MUTATION.search(value[max(0, match.start()-64):match.start()])]
+
         def positive_mutation(value):
-            return any(not _NEGATED_MUTATION.search(value[max(0, m.start()-64):m.start()])
-                       for m in _MUTATION_WORDS.finditer(value))
+            return bool(mutation_actions(value))
 
         if not positive_mutation(text) or not workspace_root:
             return []
@@ -609,6 +646,8 @@ class OutcomeContractPlanner:
             candidates.append((match.group("target"), match.start()))
 
         resolved: list[str] = []
+        named_delivery: dict[str, bool] = {}
+        delivery_requested = bool(delivery_targets is not None and _DELIVERY_LINK.search(text) and not _EXPLICIT_ROOT.search(text))
         unique_candidates = list(dict.fromkeys(value for value, _ in candidates))
         for raw, position in candidates:
             # Multiple mentioned files are only accepted when the mutation intent is
@@ -619,7 +658,7 @@ class OutcomeContractPlanner:
             # A read target stays an input even if an earlier clause creates
             # a Worker or another file. Never demand that sources be changed.
             inputs = list(_INPUT_WORDS.finditer(nearby))
-            mutations = list(_MUTATION_WORDS.finditer(nearby))
+            mutations = mutation_actions(nearby)
             if inputs and (not mutations or inputs[-1].start() > mutations[-1].start()):
                 continue
             if len(unique_candidates) > 1 and not positive_mutation(nearby):
@@ -628,9 +667,17 @@ class OutcomeContractPlanner:
                     and not positive_mutation(nearby)):
                 continue  # A namespaced Workflow ID is not a promised file.
             normalized = cls._workspace_relative_file(raw, workspace_root)
-            if normalized and normalized not in resolved:
+            if not normalized:
+                continue
+            if normalized not in resolved:
                 resolved.append(normalized)
-        return resolved[:10]
+            if delivery_requested:
+                bare_name = raw.strip().strip("<>'\"") == normalized and Path(normalized).name == normalized
+                named_delivery[normalized] = named_delivery.get(normalized, True) and bare_name
+        targets = resolved[:10]
+        if delivery_targets is not None:
+            delivery_targets.extend(path for path in targets if named_delivery.get(path))
+        return targets
 
     @staticmethod
     def _workspace_relative_file(

@@ -11,6 +11,7 @@ from typing import Any
 from ..protocol.v2 import RuntimeEventValue, runtime_message_from_legacy
 from ..runtime.agent_backend import NormalizedRunInput, RunContext
 from ..runtime.interaction_store import InteractionStore
+from ..session.manager import agent_snapshot_scope
 
 
 AgentFactory = Callable[[NormalizedRunInput, RunContext], Awaitable[tuple[Any, Any]]]
@@ -27,8 +28,8 @@ class TCodeNativeBackend:
     ) -> None:
         self.interaction_store = interaction_store or InteractionStore()
         self._agent_factory = agent_factory or self._default_agent_factory
-        self._active_agents: dict[str, Any] = {}
-        self._active_tasks: dict[str, asyncio.Task] = {}
+        self._active_agents: dict[tuple[str, str, str], Any] = {}
+        self._active_tasks: dict[tuple[str, str, str], asyncio.Task] = {}
 
     async def get_capabilities(self) -> dict[str, object]:
         from ..swarm.capabilities import auto_swarm_builder_availability
@@ -60,7 +61,8 @@ class TCodeNativeBackend:
         run_input: NormalizedRunInput,
         context: RunContext,
     ) -> AsyncIterator[RuntimeEventValue]:
-        agent, provider = await self._agent_factory(run_input, context)
+        with agent_snapshot_scope(context.session_id, context.snapshot_fence):
+            agent, provider = await self._agent_factory(run_input, context)
         latest_user = next(
             (message for message in reversed(run_input.messages) if message.role == "user"),
             None,
@@ -72,7 +74,8 @@ class TCodeNativeBackend:
             metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
             metadata["source_runtime_id"] = context.runtime_id
             set_user_context(metadata=metadata, message_id=latest_user.id)
-        self._active_agents[context.run_id] = agent
+        key = context.run_key
+        self._active_agents[key] = agent
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(256)
         activity_states: set[str] = set()
         closing = False
@@ -98,25 +101,20 @@ class TCodeNativeBackend:
                     "required": ["answer"],
                     "additionalProperties": False,
                 },
-                expires_in_seconds=int(payload.get("timeout_seconds") or 3600),
+                expires_in_seconds=None if payload.get("required", True) else int(payload.get("timeout_seconds") or 3600),
             )
-            await queue.put(
-                (
-                    "runtime_event",
-                    (
-                        "interaction.requested",
-                        {
-                            "interaction_id": record["interaction_id"],
-                            "kind": "question",
-                            "prompt": prompt,
-                            "payload": dict(payload),
-                        },
-                    ),
+            try:
+                await queue.put(("runtime_event", ("interaction.requested", {
+                    "interaction_id": record["interaction_id"], "kind": "question",
+                    "prompt": prompt, "payload": dict(payload),
+                })))
+                resolution = await self.interaction_store.wait_for_resolution(
+                    record["interaction_id"], owner_key=owner_key
                 )
-            )
-            resolution = await self.interaction_store.wait_for_resolution(
-                record["interaction_id"], owner_key=owner_key
-            )
+            except asyncio.CancelledError:
+                if not record["expires_at"]:
+                    self.interaction_store.cancel_required_question(record["interaction_id"], owner_key=owner_key)
+                raise
             await queue.put(
                 (
                     "runtime_event",
@@ -192,6 +190,12 @@ class TCodeNativeBackend:
 
         async def produce() -> None:
             try:
+                # A stop can arrive while the factory is still opening the agent.
+                if context.cancelled.is_set():
+                    return
+                current = asyncio.current_task()
+                assert current is not None
+                self._active_tasks[key] = current
                 if getattr(agent, "_native_server_session", None) == context.session_id:
                     from ..server.native_execution import run_native_turn
 
@@ -216,8 +220,8 @@ class TCodeNativeBackend:
                 if not closing:
                     await queue.put(("done", None))
 
-        producer = asyncio.create_task(produce(), name=f"tcode-native-{context.run_id}")
-        self._active_tasks[context.run_id] = producer
+        with agent_snapshot_scope(context.session_id, context.snapshot_fence):
+            producer = asyncio.create_task(produce(), name=f"tcode-native-{context.run_id}")
         seen_messages: set[str] = set()
         started_tools: set[str] = set()
         try:
@@ -252,8 +256,8 @@ class TCodeNativeBackend:
             if not producer.done():
                 producer.cancel()
             await asyncio.gather(producer, return_exceptions=True)
-            self._active_agents.pop(context.run_id, None)
-            self._active_tasks.pop(context.run_id, None)
+            self._active_agents.pop(key, None)
+            self._active_tasks.pop(key, None)
             # The server owns cached providers and their child inheritance.
             close = None if getattr(agent, "_native_server_session", None) else getattr(provider, "close", None)
             if close is not None:
@@ -265,15 +269,18 @@ class TCodeNativeBackend:
                     pass
 
     async def cancel(self, run_id: str, context: RunContext) -> None:
+        if run_id != context.run_id:
+            raise ValueError("run_id does not match context")
         context.cancelled.set()
         self.interaction_store.cancel_pending_for_run(
             owner_key=f"{context.tenant_id}:{context.user_id}",
+            session_id=context.session_id,
             origin_run_id=run_id,
         )
-        agent = self._active_agents.get(run_id)
+        agent = self._active_agents.get(context.run_key)
         if agent is not None and hasattr(agent, "stop"):
             agent.stop()
-        task = self._active_tasks.get(run_id)
+        task = self._active_tasks.get(context.run_key)
         if task is not None and not task.done():
             task.cancel()
 

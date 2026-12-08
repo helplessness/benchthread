@@ -167,6 +167,8 @@ export interface SessionSummary {
   message_count: number;
   message_preview?: string;
   async_completion_unread_count?: number;
+  pending_question_ids?: Array<string>;
+  pending_permission_id?: string;
   usage: TokenUsage;
   task_runtime: SessionTaskRuntimeSummary;
   is_archived?: boolean;
@@ -263,6 +265,7 @@ export interface QuestionPayload {
   options?: Array<string>;
   allow_custom?: boolean;
   display?: string | null;
+  recommended_option?: string | null;
   [key: string]: unknown;
 }
 

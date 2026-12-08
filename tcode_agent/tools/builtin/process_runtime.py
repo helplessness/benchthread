@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 import stat
 import uuid
 from dataclasses import dataclass, field
@@ -397,18 +398,20 @@ class ProcessRuntime:
     @classmethod
     async def start(
         cls,
-        command: str,
+        command: str | list[str],
         workdir: Optional[str],
         *,
         owner: Optional[dict[str, str]] = None,
         output_callback: Any = None,
+        desktop_host: bool = False,
     ) -> ManagedProcess:
-        if os.environ.get('TCODE_DESKTOP_MANAGED') == '1':
+        from ...runtime.desktop_permissions import host_command_environment
+        if os.environ.get('TCODE_DESKTOP_MANAGED') == '1' and not desktop_host:
             raise RuntimeError('桌面本地命令必须通过原生隔离执行器启动')
         process_id = str(uuid.uuid4())
         managed = ManagedProcess(
             process_id=process_id,
-            command=command,
+            command=shlex.join(command) if isinstance(command, list) else command,
             workdir=workdir,
             output_callback=output_callback,
             max_chars=_managed_output_max_chars(),
@@ -419,6 +422,7 @@ class ProcessRuntime:
             cwd=workdir,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=host_command_environment() if desktop_host else None,
         )
         managed.proc = proc
         try:

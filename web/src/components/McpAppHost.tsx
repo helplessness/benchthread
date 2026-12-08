@@ -1,4 +1,4 @@
-import { Show, createResource, createSignal, onCleanup } from 'solid-js';
+import { Show, createResource, createSignal, createUniqueId, onCleanup } from 'solid-js';
 import {
   AppBridge,
   PostMessageTransport,
@@ -34,6 +34,7 @@ type AppResolution = {
 };
 
 type HostedResource = AppResolution & {
+  jobPayload?: {tool_input: Record<string,unknown>; tool_result: Record<string,unknown>; contents: unknown[]};
   document: string;
   resourceMeta: ResourceMeta;
 };
@@ -110,6 +111,14 @@ const resolveApp = async (block: McpAppContentBlock): Promise<AppResolution> => 
 };
 
 export default function McpAppHost(props: McpAppHostProps) {
+  const [opened, setOpened] = createSignal(false);
+  const [collapsed, setCollapsed] = createSignal(false);
+  const [scale, setScale] = createSignal(1);
+  const panelId = createUniqueId();
+  const jobRequest = (call?: {name: string; arguments: Record<string, unknown>}) => fetch('/api/mcp-apps/v1/job-result', {
+    method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: props.block.session_id, identifier: props.block.async_task, call }),
+  });
   let bridge: AppBridge | undefined;
   let transport: PostMessageTransport | undefined;
   let connectedFrame: HTMLIFrameElement | undefined;
@@ -129,9 +138,21 @@ export default function McpAppHost(props: McpAppHostProps) {
     reject: (reason: unknown) => void;
   };
   const [pendingToolCall, setPendingToolCall] = createSignal<PendingToolCall | null>(null);
-  const [resource] = createResource(
-    () => `${props.block.app_id}:${props.block.session_id}:${props.block.resource_uri}`,
+  const [resource, { refetch }] = createResource(
+    () => (!props.block.async_task || opened()) && JSON.stringify([props.block.app_id,props.block.session_id,props.block.resource_uri,props.block.async_task]),
     async (): Promise<HostedResource> => {
+      if (props.block.async_task) {
+        const response = await jobRequest();
+        if (!response.ok) throw new Error('无法读取原任务的交互结果；已有产物不受影响');
+        const payload = await response.json();
+        const item = payload.contents?.[0];
+        const html = item?.text ?? (typeof item?.blob === 'string'
+          ? new TextDecoder().decode(Uint8Array.from(atob(item.blob), c => c.charCodeAt(0))) : '');
+        if (!html) throw new Error('结果服务未提供可显示的界面');
+        return {resource_token: props.block.async_task, tools: payload.tools, resources: [{uri: props.block.resource_uri,
+          mimeType: props.block.mime_type}], jobPayload: payload, resourceMeta: payload.resourceMeta,
+          document: isolatedDocument(html, payload.resourceMeta)};
+      }
       const resolution = await resolveApp(props.block);
       const response = await fetch(
         `/api/mcp-apps/v1/resources/${encodeURIComponent(resolution.resource_token)}`,
@@ -204,6 +225,10 @@ export default function McpAppHost(props: McpAppHostProps) {
       };
       bridge.onlistresources = async () => ({ resources: hosted.resources || [] }) as any;
       bridge.onreadresource = async (params) => {
+        if (hosted.jobPayload) {
+          if (params.uri !== props.block.resource_uri) throw new Error('只能读取当前结果界面');
+          return {contents: hosted.jobPayload.contents} as any;
+        }
         const response = await fetch(
           `/api/mcp-apps/v1/resources/${encodeURIComponent(hosted.resource_token)}/read`,
           {
@@ -220,6 +245,7 @@ export default function McpAppHost(props: McpAppHostProps) {
         return result as any;
       };
       bridge.oncalltool = async (params) => {
+        if (hosted.jobPayload && !hosted.tools?.some(t => t.name === params.name)) throw new Error('此操作未获结果界面授权');
         if (pendingToolCall()) {
           throw new Error('已有 MCP App 工具调用等待确认');
         }
@@ -235,9 +261,9 @@ export default function McpAppHost(props: McpAppHostProps) {
         }) as any;
       };
       bridge.oninitialized = () => {
-        void bridge?.sendToolInput({ arguments: props.block.tool_input });
+        void bridge?.sendToolInput({ arguments: hosted.jobPayload?.tool_input || props.block.tool_input });
         void bridge?.sendToolResult(
-          {content: [], ...props.block.tool_result, tcode_selections: hosted.selections || []} as Parameters<AppBridge['sendToolResult']>[0],
+          {content: [], ...(hosted.jobPayload?.tool_result || props.block.tool_result), tcode_selections: hosted.selections || []} as Parameters<AppBridge['sendToolResult']>[0],
         );
       };
       transport = new PostMessageTransport(frame.contentWindow, frame.contentWindow);
@@ -269,7 +295,7 @@ export default function McpAppHost(props: McpAppHostProps) {
     if (!pending || !hosted) return;
     setPendingToolCall(null);
     try {
-      const response = await fetch(
+      const response = hosted.jobPayload ? await jobRequest({ name: pending.name, arguments: pending.arguments }) : await fetch(
         `/api/mcp-apps/v1/tools/${encodeURIComponent(hosted.resource_token)}/call`,
         {
           method: 'POST',
@@ -303,6 +329,7 @@ export default function McpAppHost(props: McpAppHostProps) {
   };
 
   return (
+    <Show when={!props.block.async_task || opened()} fallback={<button type="button" class="rounded-lg border border-[#345365] px-3 py-2 text-sm text-[#9dd9fa]" onClick={() => setOpened(true)}>打开交互结果</button>}>
     <div
       class={`overflow-hidden rounded-2xl bg-[#0f1418] ${
         availableResource()?.resourceMeta.prefersBorder === false
@@ -310,14 +337,22 @@ export default function McpAppHost(props: McpAppHostProps) {
           : 'border border-[#2a3136]'
       }`}
     >
-      <div class="border-b border-[#2a3136] px-4 py-2 text-xs text-[#9faeb7]">
-        交互式分析界面
+      <div class="flex items-center gap-2 px-3 text-xs text-[var(--tcode-text,#b5c2cb)]">
+        <button type="button" class="flex min-w-0 flex-1 items-center justify-between py-2 text-left" aria-expanded={!collapsed()} aria-controls={panelId} onClick={() => setCollapsed(!collapsed())}>
+          <span>交互式分析界面</span><span>{collapsed() && pendingToolCall() ? '待确认 · ' : ''}{collapsed() ? '展开 ▾' : '收起 ▴'}</span>
+        </button>
+        <Show when={!collapsed()}>
+          <select aria-label="交互界面缩放" class="shrink-0 rounded bg-[var(--tcode-surface-muted,#20292f)] px-1 py-1" value={scale()} onChange={e => setScale(Number(e.currentTarget.value))}>
+            {[0.5, 0.75, 0.9, 1, 1.25].map(value => <option value={value}>{Math.round(value * 100)}%</option>)}
+          </select>
+        </Show>
       </div>
+      <div id={panelId} inert={collapsed()} classList={{'h-0': collapsed(), 'invisible': collapsed(), 'overflow-hidden': collapsed()}}>
       <Show when={selectionNotice()}><div role="status" class="px-4 py-2 text-sm text-green-300">{selectionNotice()}</div></Show>
       <Show when={pendingToolCall()}>
         {(pending) => (
           <div class="border-b border-[#f1a02b]/30 bg-[#211a0f] px-4 py-3 text-xs text-[#ffe1b3]">
-            <div class="font-semibold">交互界面请求调用：{pending().name}</div>
+            <div class="font-semibold">{props.block.async_task ? '交互界面请求读取这次任务的结果' : `交互界面请求调用：${pending().name}`}</div>
             <pre class="mt-2 max-h-28 overflow-auto whitespace-pre-wrap text-[11px] text-[#c9b997]">
               {JSON.stringify(redactToolArguments(pending().arguments), null, 2)}
             </pre>
@@ -347,10 +382,15 @@ export default function McpAppHost(props: McpAppHostProps) {
             {resource.error
               ? `${props.block.fallback}（${resource.error.message}）`
               : '正在加载交互界面…'}
+            <Show when={props.block.async_task && resource.error}>
+              <button type="button" class="ml-2 underline" onClick={() => void refetch()}>重新打开</button>
+            </Show>
           </div>
         )}
       >
         {(hosted) => (
+          <div class="overflow-auto border-t border-[#2a3136]" style={{ 'max-height': '65dvh' }}>
+          <div class="relative overflow-hidden" style={{height: `${height() * scale()}px`}}>
           <iframe
             title="交互式分析界面"
             sandbox="allow-scripts"
@@ -358,8 +398,9 @@ export default function McpAppHost(props: McpAppHostProps) {
             referrerPolicy="no-referrer"
             srcdoc={hosted().document}
             onLoad={(event) => { void connectBridge(event.currentTarget); }}
-            style={{ width: '100%', height: `${height()}px`, border: '0' }}
+            style={{ position: 'absolute', inset: '0 auto auto 0', width: `${100 / scale()}%`, height: `${height()}px`, border: '0', transform: `scale(${scale()})`, 'transform-origin': 'top left' }}
           />
+          </div></div>
         )}
       </Show>
       <Show when={bridgeError()}>
@@ -367,6 +408,7 @@ export default function McpAppHost(props: McpAppHostProps) {
           {props.block.fallback}（{bridgeError()}）
         </div>
       </Show>
-    </div>
+      </div>
+    </div></Show>
   );
 }

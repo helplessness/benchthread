@@ -3,6 +3,7 @@
 const API_BASE = '';
 
 export type WorkdirItem = {
+  display_name?: string;
   project_name?: string;
   name: string;
   path: string;
@@ -83,6 +84,7 @@ export async function deleteWorkdir(name: string): Promise<DeleteWorkdirResult> 
 }
 
 export type DeletedWorkdirItem = {
+  display_name?: string;
   workspace_id: string;
   status: 'deleting' | 'deleted' | 'purging' | 'purge_failed' | 'purged';
   last_error?: string;

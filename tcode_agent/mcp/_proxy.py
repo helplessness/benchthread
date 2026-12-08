@@ -157,7 +157,8 @@ async def _validate_target_args_contract(
     try:
         from .manager_auto import MCPManager
         from ._utils import _context_workspace_claims
-        claims = _context_workspace_claims(context) if target_server.startswith('plugin-') else {}
+        from .personal_binding import async_entry
+        claims = _context_workspace_claims(context) if target_server.startswith('plugin-') or async_entry(target_server) else {}
         from .dynamic_headers import snapshot
         business_args, _ = snapshot(target_server, tool_args, context)
         validation_args = business_args
@@ -265,7 +266,7 @@ async def _validate_target_args_contract(
         )
     if validation.get("valid") is True:
         from ..workspace.input_resources import PUBLISHED_INPUT_TARGETS, pin_input_file_contract
-        if (target_server, target_tool) in PUBLISHED_INPUT_TARGETS:
+        if (target_server, target_tool) in PUBLISHED_INPUT_TARGETS or async_entry(target_server):
             try:
                 pin_input_file_contract(context, target_server, target_tool, payload)
             except ValueError as exc:
@@ -664,6 +665,10 @@ async def _proxy_submit_job(
     requested_registry_id = target_server.startswith('plugin-')
     from .custom_targets import configured_alias
     target_server_key = configured_alias(target_server, context).lower()
+    from .executor_config import desktop_async_opted_in, desktop_opt_in_async
+    if desktop_opt_in_async(target_server_key) and not desktop_async_opted_in(target_server_key):
+        return ToolResult(title="Gnina 尚未配置", output="",
+                          error="请先在设置 → MCP 服务中添加 Gnina，选择异步执行（通过 Job Protocol）。未提交任务。")
     try:
         assert_submission_allowed(target_server_key, target_tool)
     except PermissionError as exc:
@@ -854,7 +859,12 @@ async def _submit_authorized_job(self, context, target_server, target_tool, targ
         tool_args,
         user_message,
         context=context,
+        async_admission=True,
     ))
+    if review_check.get("reason") == "check_unavailable":
+        return ToolResult(title="无法验证人工审核", output="",
+                          error="审核策略暂不可用，未上传文件，也未提交计算。请检查审核服务后再试。",
+                          metadata={"submission_state": "submission_not_sent"})
     review_decision = {
         "requires_review": bool(review_check.get("requires_review", False)),
         "reason": str(review_check.get("reason", "") or ""),
@@ -873,6 +883,10 @@ async def _submit_authorized_job(self, context, target_server, target_tool, targ
 
     if review_check.get("requires_review", False):
         from ._review import enqueue_human_review_issue
+        from .personal_binding import async_entry
+        from ..workspace.input_resources import prepare_input_file_contract
+        if async_entry(target_server):
+            await prepare_input_file_contract(target_server, target_tool, tool_args, context)
 
         review_issue = await enqueue_human_review_issue(
             server_name=target_server,
