@@ -9,18 +9,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-DESKTOP_PERMISSION_MODES = frozenset({"ask", "auto"})
-
-
 def remote_services_paused() -> bool:
     """Pause service traffic, not the native plugin isolation backend."""
     return os.environ.get('TCODE_DESKTOP_MANAGED') == '1' and os.environ.get('TCODE_DESKTOP_PAUSE_REMOTE_SERVICES') == '1'
-
-
-def desktop_permission_mode(value: object) -> str:
-    """Normalize the desktop-only approval UX without changing policy rules."""
-    normalized = str(value or "ask").strip().lower()
-    return normalized if normalized in DESKTOP_PERMISSION_MODES else "ask"
 
 
 def remote_url(value: str, *, allow_loopback: bool = False) -> bool:

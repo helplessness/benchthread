@@ -23,6 +23,7 @@ files:
   - model-secrets.cjs
   - computer.cjs
   - browser.cjs
+  - service-preview.cjs
   - computer-preview.cjs
   - computer-preview-preload.cjs
   - computer-preview.html

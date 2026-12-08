@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 from ..learning import LearningManager
 from ..presentation import collect_presented_image_blocks, normalize_content_blocks
+from ..providers.base import ProviderRequestError
 from ..session.usage import normalize_usage
 from ..tools.capabilities import get_tool_capability
 from ..runtime.computer import computer_operation, is_computer_tool
@@ -2176,13 +2177,25 @@ class AgentHarnessEngine:
     ) -> list[ToolCall]:
         fingerprint = self._tool_call_fingerprint(tool_call)
         matches: list[ToolCall] = []
+        script = None
+        if tool_call.tool_name == "exec":
+            command = str((tool_call.arguments or {}).get("command") or "").strip()
+            # A standalone workspace Python script can be retried after a tracked edit.
+            match = re.fullmatch(r"(?:exec[ \t]+)?python(?:3)?[ \t]+([\w./-]+\.py)", command)
+            if match:
+                path = Path(match[1])
+                if not path.is_absolute() and ".." not in path.parts:
+                    script = path
         for msg in (getattr(self.agent, "messages", None) or [])[turn_start_index:]:
             if str(getattr(msg, "role", "") or "") != "tool":
                 continue
             for existing in getattr(msg, "tool_calls", []) or []:
-                if self._tool_call_fingerprint(existing) != fingerprint:
-                    continue
-                if self._tool_call_failed(existing):
+                if matches and script and existing.tool_name in {"edit", "write"}:
+                    edited = str((existing.arguments or {}).get("filePath") or "")
+                    state = getattr(existing.state, "value", existing.state)
+                    if Path(edited) == script and state == ToolState.COMPLETED.value and not existing.error:
+                        matches.clear()
+                if self._tool_call_fingerprint(existing) == fingerprint and self._tool_call_failed(existing):
                     matches.append(existing)
         return matches
 
@@ -5325,6 +5338,31 @@ class AgentHarnessEngine:
                     )
                     yield fallback
                     return
+                if contract is not None and (
+                    isinstance(exc, ProviderRequestError) or self._is_llm_timeout_error(exc)
+                ) and not self._task_result_timeout_fallback_block_reason(turn_start_index=turn_start_index):
+                    from ..guard.deterministic_verifiers import verified_publication_links
+                    from ..runtime.evidence_ledger import EvidenceLedger
+
+                    messages = self.agent.messages[turn_start_index:]
+                    links = verified_publication_links(contract, EvidenceLedger.from_messages(messages), self.agent.workdir)
+                    if links:
+                        final = Message(
+                            role="assistant",
+                            content=f"文件已生成并通过完整性校验。模型响应中断，任务的其他要求仍待验收。\n\n{links}",
+                            id=self.agent._generate_id(), parent_id=user_msg.id,
+                        )
+                        self.agent.messages.append(final)
+                        self.agent._last_outcome_validation = {
+                            "verdict": "partial", "validator": "deterministic_file_recovery",
+                            "warnings": [str(exc)[:1000]],
+                        }
+                        yield await self._finalize_turn(
+                            user_message=user_message, final_message=final, turn_id=turn_id,
+                            user_message_id=user_msg.id, turn_messages=self.agent.messages[turn_start_index:],
+                            completion_state="partial",
+                        )
+                        return
                 fallback = await self._finalize_from_task_result_after_llm_timeout(
                     user_message=user_message,
                     turn_start_index=turn_start_index,

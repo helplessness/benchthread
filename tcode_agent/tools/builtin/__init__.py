@@ -2,6 +2,7 @@
 
 from .bash import BashTool
 from .exec import ExecTool
+from .environment_prepare import EnvironmentPrepareTool
 from .process import ProcessTool
 from .plan import PlanEnterTool, PlanExitTool, PlanValidateTool, PlanReviewTool
 from .read import ReadTool
@@ -86,6 +87,7 @@ except Exception:
 _TOOLS = [
     BashTool,
     ExecTool,
+    EnvironmentPrepareTool,
     ProcessTool,
     PlanEnterTool,
     PlanExitTool,

@@ -19,6 +19,7 @@ from typing import Any, Optional
 from ..mcp.agent_integration import MCPTool
 from ..mcp.manager_auto import MCPManager
 from ..runtime import RuntimeArtifactManager
+from ..runtime.desktop_permissions import ApprovalReview
 from ..runtime.output_budget import bound_text, project_tool_output
 from ..runtime.tool_arguments import validate_tool_arguments
 from ..runtime.task_runtime import (
@@ -1292,6 +1293,7 @@ class AgentToolExecutor:
             call_id=tool_call.call_id,
             messages=self.agent.messages,
             progress_callback=report_progress,
+            desktop_permissions=self.agent.desktop_permissions,
             extra={
                 "computer_task_intent": getattr(self.agent, "_computer_task_intent", None),
                 "workdir": self.agent.workdir,
@@ -2493,9 +2495,8 @@ class AgentToolExecutor:
             if not approved:
                 tool_call.state = ToolState.ERROR
                 tool_call.end_time = self.agent._current_time()
-                tool_call.error = (
-                    f"Permission rejected for tool: {tool_call.tool_name}"
-                )
+                tool_call.error = approved.refusal_message() if isinstance(approved, ApprovalReview) else (
+                    f"Permission rejected for tool: {tool_call.tool_name}")
                 metadata = dict(policy.metadata or {})
                 metadata.update(
                     {
@@ -2519,7 +2520,7 @@ class AgentToolExecutor:
                     result=ToolResult(
                         title=tool_call.tool_name,
                         output="",
-                        error=f"Permission rejected for tool: {tool_call.tool_name}",
+                        error=tool_call.error,
                         metadata=metadata,
                     ),
                     context=context,

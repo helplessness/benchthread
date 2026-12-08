@@ -1399,7 +1399,7 @@ export default function App(props: AppProps) {
                       </details>
                     </div>
 
-                    <div class="min-h-0 flex flex-1 flex-col">
+                    <div class="studio-chat-body min-h-0 flex flex-1 flex-col">
                       <Suspense fallback={<LazyPanelFallback label="正在加载对话..." />}>
                         <ChatView
                           turns={chatTurns()}

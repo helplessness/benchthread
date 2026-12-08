@@ -1,7 +1,7 @@
 import { createMemo, createSignal, For, Show } from 'solid-js';
 import { respondQuestion } from '../api/client';
 import type { QuestionRequest } from '../stores/session';
-import { normalizeQuestionOptions, questionAnswerValue, workflowQuestionSummary } from '../utils/questionPresentation';
+import { normalizeQuestionOptions, questionAnswerValue, recommendedQuestionOption, workflowQuestionSummary } from '../utils/questionPresentation';
 
 type QuestionCardProps = { request: QuestionRequest; onAnswer?: (answer: string) => Promise<void>; notice?: string; compact?: boolean };
 type BatchQuestionItem = {
@@ -13,6 +13,7 @@ type BatchQuestionItem = {
   allow_custom?: boolean;
   required?: boolean;
   recommendation?: string | null;
+  recommended_option?: string | null;
 };
 
 const batchItems = (request: QuestionRequest): BatchQuestionItem[] => {
@@ -82,6 +83,7 @@ function BatchQuestionCard(props: QuestionCardProps & { items: BatchQuestionItem
       <Show when={props.notice}><p class="question-context" role="status">{props.notice}</p></Show>
       <For each={props.items}>{(item, index) => {
         const itemOptions = () => options(item);
+        const recommended = () => recommendedQuestionOption(item.type, item.recommended_option, itemOptions());
         const allowCustom = () => item.allow_custom !== false || !itemOptions().length;
         const isCustom = () => !itemOptions().length || Boolean(customActive()[item.id]);
         const isSelected = (option: string) => !isCustom() && (selected()[item.id] || []).includes(option);
@@ -96,7 +98,11 @@ function BatchQuestionCard(props: QuestionCardProps & { items: BatchQuestionItem
           <Show when={item.recommendation}><p class="question-context">建议：{item.recommendation}</p></Show>
           <Show when={itemOptions().length}><div class="question-choices" classList={{'question-choices--list':itemOptions().length > 3 || itemOptions().some(s => s.length > 28)}}>
             <For each={itemOptions()}>{option => <button type="button" disabled={pending()} aria-pressed={isSelected(option)}
-              onClick={() => choose(item, option)}><span aria-hidden="true" class="question-mark">{isSelected(option) ? '✓' : ''}</span>{option}</button>}</For>
+              onClick={() => choose(item, option)}>
+                <span aria-hidden="true" class="question-mark">{isSelected(option) ? '✓' : ''}</span>
+                <span class="min-w-0">{option}</span>
+                <Show when={option === recommended()}><span class="question-recommendation">推荐</span></Show>
+              </button>}</For>
             <Show when={allowCustom()}><button type="button" class="question-other" disabled={pending()} aria-pressed={isCustom()}
               onClick={() => { useCustom(item); input?.focus(); }}>自定义输入</button></Show>
           </div></Show>
@@ -138,6 +144,7 @@ function SingleQuestionCard(props: QuestionCardProps) {
   const q = () => props.request.question;
   const workflow = createMemo(() => workflowQuestionSummary(q()));
   const options = createMemo(() => normalizeQuestionOptions(q().options));
+  const recommended = createMemo(() => recommendedQuestionOption(q().type, q().recommended_option, options()));
   const multiple = () => q().type === 'multiple';
   const allowCustom = () => q().allow_custom !== false || !options().length;
   const directChoice = () => Boolean(workflow() && q().type === 'single' && !allowCustom());
@@ -150,7 +157,7 @@ function SingleQuestionCard(props: QuestionCardProps) {
   let body: HTMLDivElement | undefined;
   const description = () => workflow()?.reason || q().question || q().display || '请回答后继续';
   const title = () => workflow()?.title || text(q().goal) || '请补充信息，帮助我继续';
-  const visibleOptions = () => expanded() ? options() : options().slice(0, 2);
+  const visibleOptions = () => expanded() ? options() : options().filter((option, index) => index < 2 || option === recommended());
   const answer = () => questionAnswerValue(options(), customActive() ? [] : selected(), customActive() ? custom() : '', multiple());
 
   const submit = async (override?: string) => {
@@ -220,6 +227,7 @@ function SingleQuestionCard(props: QuestionCardProps) {
                 onClick={() => choose(option)}>
                 <span aria-hidden="true">{!customActive() && selected().includes(option) ? '✓' : '○'}</span>
                 <span class={`min-w-0 flex-1 ${expanded() ? 'whitespace-pre-wrap break-words' : 'truncate'}`}>{option}</span>
+                <Show when={option === recommended()}><span class="question-recommendation">推荐</span></Show>
                 <Show when={!customActive() && selected().includes(option)}><span class="shrink-0">已选</span></Show>
               </button>
             )}</For>
@@ -232,7 +240,7 @@ function SingleQuestionCard(props: QuestionCardProps) {
           <span role="status" class="min-w-0 truncate" title={error() || selected().join('、')}>
             {pending() ? '正在提交回答…' : error() ? `提交失败：${error()}` : customActive() ? `已选自定义输入：${custom() || '请填写答案'}` : selected().length ? `当前答案：${selected().join('、')}` : directChoice() ? '点击选项直接提交' : '回答后继续'}
           </span>
-          <Show when={!expanded() && options().length > 2}>
+          <Show when={!expanded() && options().length > visibleOptions().length}>
             <button type="button" class="shrink-0 text-[#8ed5ff]" onClick={toggleDetails}>查看全部 {options().length} 个选项</button>
           </Show>
         </div>

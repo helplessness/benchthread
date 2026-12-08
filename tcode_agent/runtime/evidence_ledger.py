@@ -56,14 +56,39 @@ def _call_facts(tool_name: str, arguments: dict, metadata: dict) -> dict[str, An
         status = metadata.get("sandbox_status") or metadata.get("status")
         if status in ("completed", "failed", "running", "timed_out", "conflict", "terminated", "missing"):
             execution["process_status"] = status
-        if metadata.get("backend") == "macos-seatbelt" and metadata.get("sandbox") is True:
-            execution["isolation"] = "macos-seatbelt"
+        if metadata.get("backend") in {"macos-seatbelt", "desktop-linux"} and metadata.get("sandbox") is True:
+            execution["isolation"] = metadata["backend"]
             if metadata.get("network") == "disabled":
                 execution["network"] = "disabled"
             if isinstance(metadata.get("artifacts"), list):
                 execution["exported_artifact_count"] = len(metadata["artifacts"])
         if execution:
             facts["execution"] = execution
+    if tool_name in {"bash", "exec", "skill_run", "write", "edit"} and metadata.get("sandbox") is True:
+        job = str(metadata.get("sandbox_job_id") or "")
+        if (
+            metadata.get("backend") in {"macos-seatbelt", "desktop-linux"}
+            and re.fullmatch(r"native-[0-9a-f]{32}", job)
+            and isinstance(metadata.get("published_outputs"), list)
+        ):
+            prefix = f"artifacts/local/{job}/"
+            file_write = tool_name in {"write", "edit"}
+            managed_path = metadata.get("relative_path")
+            outputs = []
+            for item in metadata["published_outputs"][:256]:
+                if not isinstance(item, dict):
+                    continue
+                path = str(item.get("path") or "").removeprefix("/workspace/")
+                digest, size = item.get("sha256"), item.get("size")
+                if (
+                    (path == managed_path if file_write else path.startswith(prefix))
+                    and len(path) <= 4096
+                    and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest)
+                    and type(size) is int and size >= 0
+                ):
+                    outputs.append({"path": path, "sha256": digest, "size": size})
+            if outputs:
+                facts["published_outputs"] = outputs
     return facts
 
 

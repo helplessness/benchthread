@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+from inspect import isawaitable
 
 from pydantic import Field
 
+from ...runtime.desktop_permissions import ApprovalReview, approval_allowed
 from ...skill.installer import install_skill_from_github
 from ...skill.source_resolver import select_skill_source
 from ...types import ToolResult
@@ -61,9 +63,12 @@ class SkillInstallTool(Tool):
                     "ref": candidate["ref"], "scope": parsed.scope,
                     "notice": "仅安装技能文件，不执行脚本；来源内容未通过安全审计。",
                 })
-                if hasattr(decision, "__await__"):
+                if isawaitable(decision):
                     decision = await decision
-                if decision is not True and str(decision or "").strip().lower() not in {"allow", "once", "y", "yes", "true", "always", "allow_always"}:
+                if isinstance(decision, ApprovalReview) and not decision:
+                    return ToolResult(title="技能安装未获批准", output="", error=decision.refusal_message(),
+                                      metadata={"permission_denied": True, "execution_skipped": True})
+                if not approval_allowed(decision):
                     return ToolResult(title="已取消技能安装", output="未安装技能，也未修改已有技能。", metadata={"cancelled": True})
                 parsed.path, parsed.ref = candidate["install_path"], candidate["ref"]
             installed = await install_skill_from_github(

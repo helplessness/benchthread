@@ -148,6 +148,7 @@ class GuidanceSQLiteStore:
             model_id=str(row["model_id"] or ""),
             harness_switch_version=int(row["harness_switch_version"] or 0),
             source_run_id=str(row["source_run_id"] or ""),
+            desktop_user_queue=bool(row["desktop_user_queue"]),
             claimed_safe_point=str(row["claimed_safe_point"] or ""),
             claim_owner=str(row["claim_owner"] or ""),
             claim_token=str(row["claim_token"] or ""),
@@ -302,6 +303,7 @@ class GuidanceSQLiteStore:
         source_run_id: str = "",
         allow_unbound_steer: bool = False,
         require_active_steer: bool = False,
+        desktop_user_queue: bool = False,
     ) -> tuple[GuidanceItem, bool]:
         normalized_session_id = str(session_id or "").strip()
         normalized_request_id = str(client_request_id or "").strip()
@@ -448,8 +450,8 @@ class GuidanceSQLiteStore:
                     outcome_contract_json, contract_revision_json, apply_policy,
                     descendant_policy, supersedes_guidance_id, received_phase,
                     runtime_id, model_id, harness_switch_version, source_run_id,
-                    effect, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    effect, created_at, updated_at, desktop_user_queue
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     guidance_id,
@@ -476,6 +478,7 @@ class GuidanceSQLiteStore:
                     effect,
                     now,
                     time.time(),
+                    int(desktop_user_queue and accepted_mode is GuidanceMode.QUEUE),
                 ),
             )
             inserted = cls._owned_item(conn, guidance_id, owner)

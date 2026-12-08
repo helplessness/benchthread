@@ -332,3 +332,115 @@ html[data-desktop=true] .asset-change-diff>div[data-prefix="+"] { background:#ed
 html[data-desktop=true] .asset-change-diff>div[data-prefix="-"] { background:#fcf0ed; }
 html[data-desktop=true] .asset-change-diff>div[data-prefix="@"], html[data-desktop=true] .asset-change-diff>div[data-header="true"] { color:#687462!important; background:#f4f6f1; }
 html[data-desktop=true].studio-theme .studio-chat-header { height:auto;min-height:46px;padding:6px 14px;gap:10px; }
+
+/* Keep the composer centered within the chat pane, including split layouts. */
+html[data-desktop=true].studio-theme [data-composer] {
+  --composer-background: transparent;
+  position: relative;
+  z-index: 11;
+  backdrop-filter: none;
+  flex-shrink: 0;
+  border-top: 0;
+  padding-inline: var(--chat-composer-gutter, clamp(10px, 2vw, 24px));
+  padding-bottom: clamp(12px, 2vh, 22px);
+}
+/* Let messages scroll behind the card. The composer height reserves space at the end. */
+html[data-desktop=true] .studio-chat-body {
+  --chat-composer-gutter: clamp(10px, 2vw, 24px);
+  --chat-composer-width: clamp(640px, 86%, 780px);
+  --chat-bottom-clearance: calc(var(--chat-composer-height, 0px) + var(--chat-running-dock-height, 0px) + 16px);
+  position: relative;
+  display: grid;
+  grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
+}
+html[data-desktop=true] .studio-chat-body > [data-chat-timeline] {
+  grid-area: 1 / 1 / 3;
+  padding-bottom: var(--chat-bottom-clearance);
+  scroll-padding-bottom: var(--chat-bottom-clearance);
+}
+html[data-desktop=true] .studio-chat-body > [data-chat-timeline] > .sticky {
+  bottom: var(--chat-composer-height, 0px);
+}
+html[data-desktop=true] .studio-chat-body > [data-chat-timeline] > :is(.chat-latest-reply, .chat-running-dock) {
+  position: absolute;
+  inset-inline: 0;
+  padding-block: 0;
+}
+html[data-desktop=true] .studio-chat-body .chat-running-dock {
+  padding-inline: var(--chat-composer-gutter);
+  padding-bottom: 0;
+  pointer-events: none;
+}
+html[data-desktop=true] .studio-chat-body .chat-running-card {
+  width: var(--chat-composer-width);
+  max-width: 100%;
+  background: var(--tcode-surface);
+  pointer-events: auto;
+}
+html[data-desktop=true] .studio-chat-body > [data-composer] {
+  grid-area: 2 / 1;
+  pointer-events: none;
+}
+html[data-desktop=true] .studio-chat-body [data-composer] > :is(form, .composer-resize-row) > *,
+html[data-desktop=true] .studio-chat-body [data-composer] > [aria-label="目标待回答问题"] {
+  pointer-events: auto;
+}
+
+html[data-desktop=true].studio-theme [data-composer] > :is(form, .composer-resize-row) {
+  width: var(--chat-composer-width, clamp(640px, 86%, 780px));
+  max-width: 100%;
+  margin-inline: auto;
+}
+html[data-desktop=true] .composer-input-card {
+  --composer-card-background: var(--tcode-surface);
+  --composer-card-border: color-mix(in srgb, var(--tcode-primary-strong) 62%, var(--tcode-surface));
+  padding: 10px 12px 8px;
+  border-radius: 20px;
+  box-shadow: 0 5px 18px #2934251a;
+}
+html[data-desktop=true] .composer-input-card:focus-within {
+  --composer-card-border: var(--tcode-primary-strong);
+}
+html[data-desktop=true] .composer-input-card textarea { padding-inline: 4px; }
+html[data-desktop=true] .composer-config-row {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 4px 0;
+  border-bottom: 0;
+}
+html[data-desktop=true] .composer-config-row > .composer-execution-settings { margin-inline-start: auto; }
+html[data-desktop=true] .composer-toolbar { margin-top: 2px; gap: 6px 10px; }
+html[data-desktop=true] :is(.composer-tools-left,.composer-tools-right) { gap: 6px; }
+html[data-desktop=true] .composer-inline-hint,
+html[data-desktop=true] [data-composer][data-running=false] .composer-footer-hint { display: none; }
+
+html[data-desktop=true] [data-composer][data-running=false] .composer-tools-right > button[type=submit] {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--tcode-primary-strong);
+  border-color: var(--tcode-primary-strong);
+  color: var(--tcode-surface);
+}
+html[data-desktop=true] [data-composer][data-running=false] .composer-tools-right > button:disabled {
+  background: var(--tcode-surface-muted);
+  color: var(--tcode-text-muted);
+  border-color: var(--tcode-border);
+  opacity: 1;
+}
+html[data-desktop=true] .composer-send-label { display: none; }
+
+html[data-desktop=true] .composer-tools-right > select {
+  height: 34px;
+  min-width: 0;
+  font-size: 12px;
+  padding-inline: 6px;
+}
+
+@container composer (max-width: 660px) {
+  html[data-desktop=true] [data-composer][data-running=true] .composer-toolbar { flex-wrap: wrap; }
+  html[data-desktop=true] .composer-tools-right { flex-wrap: wrap; }
+  html[data-desktop=true] .composer-tools-right > div { flex-wrap: wrap; justify-content: flex-end; }
+}

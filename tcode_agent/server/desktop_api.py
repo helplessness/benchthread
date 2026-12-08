@@ -4,6 +4,7 @@ from __future__ import annotations
 import hmac
 import hashlib
 import asyncio
+import base64
 import os
 import json
 from pathlib import Path
@@ -13,9 +14,11 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from .auth import require_current_user
+from .desktop_permissions import get_mode, live_permission_mode, set_mode
 from .state import ServerState
 from . import workdirs, project_roots
 from .workspace_scope import _workspace_context_from_request, _resolve_user_workdir_path
+from ..session.manager import SessionManager
 
 
 class ProjectFolderSelection(BaseModel):
@@ -88,6 +91,54 @@ def desktop_router(token: str) -> APIRouter:
             if expected is not None and expected != getattr(context, field):
                 raise HTTPException(409, "账号或租户已切换，操作已取消")
         return context
+
+    @router.get("/chat-permissions")
+    async def chat_permissions(request: Request, session_id: str):
+        context = native_scope(request, "")
+        session = await SessionManager.get(session_id, tenant_id=context.tenant_id, user_id=context.user_id)
+        if session is None:
+            raise HTTPException(404, "会话不存在")
+        return {"mode": get_mode(session), "active_mode": live_permission_mode(session.id)}
+
+    @router.put("/chat-permissions")
+    async def update_chat_permissions(
+        request: Request, session_id: str, mode: Literal["ask", "review", "full"],
+    ):
+        context = native_scope(request, "")
+        session = await SessionManager.get(session_id, tenant_id=context.tenant_id, user_id=context.user_id)
+        if session is None or SessionManager.is_archived_session(session):
+            raise HTTPException(404, "会话不存在或已归档")
+        set_mode(session, mode)
+        agent = ServerState.agents.get(session.id)
+        permissions = getattr(agent, "desktop_permissions", None)
+        if permissions is not None and ServerState.is_running(session.id):
+            permissions.change_reviewer(mode)
+        return {"mode": mode, "active_mode": live_permission_mode(session.id)}
+
+    @router.get("/sandbox-service")
+    async def sandbox_service(
+        request: Request, workspace_id: str, session_id: str, process_id: str, port: int, path: str = "/",
+    ):
+        from ..runtime.sandbox import get_sandbox_runtime
+        from ..runtime.sandbox.macos_native import MacOSNativeRuntime
+        from ..tools.builtin.process_runtime import ProcessRuntime
+
+        context = native_scope(request, workspace_id)
+        if not 1 <= port <= 65535 or not session_id:
+            raise HTTPException(400, "无效的沙箱服务地址")
+        owner = dict(
+            tenant_id=context.tenant_id, user_id=context.user_id,
+            workspace_id=context.workspace_id, session_id=session_id,
+        )
+        process = await ProcessRuntime.get(process_id, owner=owner)
+        runtime = get_sandbox_runtime()
+        if not isinstance(runtime, MacOSNativeRuntime) or not process:
+            raise HTTPException(404, "当前会话没有此沙箱服务")
+        try:
+            status, content_type, body = await runtime.request_service(process.sandbox_job_id, owner, port, path)
+        except (OSError, TimeoutError, ValueError) as exc:
+            raise HTTPException(404, str(exc) or "沙箱服务不可用") from exc
+        return {"status": status, "content_type": content_type, "body": base64.b64encode(body).decode("ascii")}
 
     @router.post("/projects/create")
     def create_project(request: Request, payload: CreateDesktopProject):

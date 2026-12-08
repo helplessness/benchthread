@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..base import ParameterSchema, Tool, ToolContext
+from ...runtime.desktop_permissions import ApprovalReview, approval_allowed
 from ...runtime.resource_import import (
     mount_resource_for_workspace,
     path_is_inside_workspace,
@@ -82,7 +83,7 @@ async def _request_external_import_permission(
     sources: list[Path],
     *,
     reason: str = "",
-) -> bool:
+) -> bool | ApprovalReview:
     if not _env_bool("TCODE_IMPORT_RESOURCE_REQUIRE_PERMISSION", True):
         return True
 
@@ -101,7 +102,7 @@ async def _request_external_import_permission(
         )
         if hasattr(decision, "__await__"):
             decision = await decision
-        if isinstance(decision, bool):
+        if isinstance(decision, (bool, ApprovalReview)):
             return decision
 
         normalized = str(decision or "").strip().lower()
@@ -110,7 +111,7 @@ async def _request_external_import_permission(
             if callable(remember):
                 remember("import_resource", patterns)
             return True
-        return normalized in {"allow", "once", "y", "yes", "true"}
+        return approval_allowed(decision)
 
     return await context.ask("import_resource", patterns)
 
@@ -186,7 +187,8 @@ Examples:
                 return ToolResult(
                     title="Import resource",
                     output="",
-                    error="Permission rejected for importing external resources.",
+                    error=(approved.refusal_message() if isinstance(approved, ApprovalReview)
+                           else "Permission rejected for importing external resources."),
                     metadata={
                         "workspace_io_import": True,
                         "permission_rejected": True,

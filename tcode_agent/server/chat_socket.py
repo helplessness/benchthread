@@ -18,7 +18,7 @@ from starlette.websockets import WebSocketState
 from ..agent.agents import BuiltinAgents
 from ..plugins.command_registry import PluginCommandRegistry
 from ..presentation import normalize_content_blocks
-from ..protocol import permission_request_event, tool_using_event, usage_status_event
+from ..protocol import tool_using_event, usage_status_event
 from ..protocol.v2 import RuntimeEventEmitter
 from ..protocol.v2.adapters import TCodeWebSocketAdapter
 from ..research import (
@@ -40,6 +40,7 @@ from ..types import AgentMode, Message
 from ..workflow import guard_protein_design_brainstorming_route
 from . import harness_api
 from . import workdirs as workdir_utils
+from .desktop_permissions import request_user_approval, turn_permissions
 from ._shared import (
     _append_message_to_session,
     _attempt_server_side_workflow_auto_route,
@@ -110,7 +111,7 @@ from .input_limits import (
     validate_chat_frame,
     validate_chat_message,
 )
-from .native_execution import configure_native_agent
+from .native_execution import configure_native_agent, prepare_chat_project
 from .state import ServerState
 from .chat_transport import ChatTransport
 from .stream_activity import StreamActivityTracker, cancel_pending_stream_item
@@ -459,13 +460,6 @@ async def websocket_chat(websocket: WebSocket):
             requested_route_symphony_on_mcp_tool = request.get(
                 "route_symphony_on_mcp_tool"
             )
-            requested_desktop_permission_mode = "ask"
-            if os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
-                from .desktop_config import desktop_permission_mode
-
-                requested_desktop_permission_mode = desktop_permission_mode(
-                    request.get("desktop_permission_mode")
-                )
             if not isinstance(requested_use_swarms, bool):
                 requested_use_swarms = None
             if requested_swarm_topology not in {
@@ -1248,6 +1242,7 @@ async def websocket_chat(websocket: WebSocket):
                 agent, session, execution_profile=requested_execution_profile,
                 reasoning_effort=requested_reasoning_effort,
             )
+            await prepare_chat_project(agent, effective_execution_profile, os.environ.get("TCODE_WORKDIR", session_workdir), workspace_context, session_id)
             agent.set_use_swarms(requested_use_swarms)
             agent.set_swarm_topology(requested_swarm_topology)
             agent.set_external_swarm_communication_mode(
@@ -1600,6 +1595,12 @@ async def websocket_chat(websocket: WebSocket):
             stream_iter: Any = None
             next_item_task: asyncio.Task | None = None
             try:
+                ServerState.permission_reviews.pop(session_id, None)
+                agent.desktop_permissions = (
+                    turn_permissions(persisted_root, send=websocket.send_json)
+                    if persisted_root is not None and getattr(websocket.state, "desktop_gate", None)
+                    else None
+                )
                 if auto_workflow_run is not None:
                     takeover_succeeded = False
                     try:
@@ -1711,6 +1712,7 @@ async def websocket_chat(websocket: WebSocket):
                         integrate_to_parent=False,
                         owner_kwargs=session_workspace_owner,
                         input_images=current_input_images,
+                        desktop_permissions=agent.desktop_permissions.for_child() if agent.desktop_permissions else None,
                     )
                     if delegated_result.get("status") == "failed":
                         delegated_error = str(
@@ -1786,22 +1788,7 @@ async def websocket_chat(websocket: WebSocket):
                 )
 
                 async def permission_handler(tool_name: str, arguments: Dict[str, Any]):
-                    if requested_desktop_permission_mode == "auto":
-                        return "always"
-                    request_id = str(uuid.uuid4())
-                    event = permission_request_event(request_id=request_id, session_id=session_id,
-                                                     tool_name=tool_name, arguments=arguments)
-                    future = ServerState.create_permission_future(session_id, request_id, event)
-                    try:
-                        await websocket.send_json(event)
-                        decision = await asyncio.wait_for(future, timeout=120)
-                        return decision
-                    except asyncio.TimeoutError:
-                        return "reject"
-                    finally:
-                        ServerState.resolve_permission_future(
-                            session_id, request_id, "reject"
-                        )
+                    return await request_user_approval(session_id, tool_name, arguments, send=websocket.send_json)
 
                 stream_activity = StreamActivityTracker()
                 agent._computer_stream_wait = stream_activity.wait_for_computer
@@ -1811,10 +1798,6 @@ async def websocket_chat(websocket: WebSocket):
                     stream_activity,
                 )
                 agent.set_permission_handler(permission_handler)
-                agent._review_read_permissions = (
-                    os.environ.get("TCODE_DESKTOP_MANAGED") == "1"
-                    and requested_desktop_permission_mode == "ask"
-                )
                 agent.set_question_handler(question_handler)
                 # 标记当前前端请求是否开启流式，供工具执行器按需补发实时事件。
                 setattr(agent, "_frontend_stream", bool(stream))
@@ -2192,6 +2175,7 @@ async def websocket_chat(websocket: WebSocket):
                                     else None,
                                     integrate_to_parent=False,
                                     owner_kwargs=session_workspace_owner,
+                                    desktop_permissions=agent.desktop_permissions.for_child() if agent.desktop_permissions else None,
                                 )
                             if delegated_result.get("status") == "failed":
                                 delegated_error = str(
@@ -2449,7 +2433,7 @@ async def websocket_chat(websocket: WebSocket):
                 if session_id and session_id in ServerState.agents:
                     ServerState.agents[session_id]._computer_stream_wait = None
                     ServerState.agents[session_id].set_permission_handler(None)
-                    ServerState.agents[session_id]._review_read_permissions = False
+                    ServerState.agents[session_id].desktop_permissions = None
                     ServerState.agents[session_id].set_question_handler(None)
                     ServerState.agents[session_id].set_agent_event_emitter(None)
                 release_turn_claim()

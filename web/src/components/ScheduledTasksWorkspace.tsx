@@ -71,6 +71,11 @@ function statusLabel(status: string): string {
     active: '运行中',
     paused: '已暂停',
     completed: '已完成',
+    succeeded: '已完成',
+    running: '执行中',
+    blocked: '受阻',
+    partial: '部分完成',
+    interrupted: '执行中断，待核对',
     failed: '失败',
     deleted: '已删除',
   } as Record<string, string>)[status] || status;
@@ -461,14 +466,14 @@ export default function ScheduledTasksWorkspace(props: Props) {
                     <article class="rounded-2xl border border-[#2a3136] bg-[#151b1f]/92 p-4">
                       <div class="flex flex-wrap items-start justify-between gap-3">
                         <div class="min-w-0"><div class="flex flex-wrap items-center gap-2"><h3 class="font-semibold text-[#eef3f6]">{task.name}</h3><span class={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${statusClass(task.status)}`}>{task.claimed ? '执行中' : statusLabel(task.status)}</span><Show when={adminScope()}><span class="rounded-full border border-[#3e484f] px-2 py-0.5 text-[10px] text-[#9faeb7]">{task.user_id}</span></Show></div><div class="mt-1 text-xs text-[#8ed5ff]">{scheduleSummary(task)}</div></div>
-                        <div class="text-right text-[11px] text-[#7f8b93]"><div>下次：{formatTimestamp(task.next_run_at)}</div><div>上次：{task.last_status || '尚未执行'}</div></div>
+                        <div class="text-right text-[11px] text-[#7f8b93]"><div>下次：{formatTimestamp(task.next_run_at)}</div><div>上次：{task.last_status ? statusLabel(task.last_status) : '尚未执行'}</div></div>
                       </div>
                       <p class="mt-3 whitespace-pre-wrap text-sm text-[#bdc8d1]">{task.instruction}</p>
                       <Show when={task.last_error}><div class="mt-3 rounded-lg border border-[#ef4444]/25 bg-[#ef4444]/8 px-3 py-2 text-xs text-[#fca5a5]">{task.last_error}</div></Show>
                       <div class="mt-4 flex flex-wrap gap-2">
                         <Show when={task.status === 'active' || task.status === 'paused'}><button class={buttonClass} disabled={task.claimed} onClick={() => void runAction(task, task.status === 'paused' ? 'resume' : 'pause')}>{task.status === 'paused' ? '恢复' : '暂停'}</button></Show>
                         <button class={buttonClass} disabled={task.claimed} onClick={() => void runAction(task, 'run')}>立即运行</button>
-                        <Show when={task.last_status === 'failed' || task.status === 'failed'}><button class={`${buttonClass} !border-[#f1a02b]/35 !text-[#ffc176]`} disabled={task.claimed} onClick={() => void runAction(task, 'retry')}>手动重试</button></Show>
+                        <Show when={['failed', 'blocked', 'partial'].includes(task.last_status || task.status)}><button class={`${buttonClass} !border-[#f1a02b]/35 !text-[#ffc176]`} disabled={task.claimed} onClick={() => void runAction(task, 'retry')}>手动重试</button></Show>
                         <button class={buttonClass} disabled={task.claimed} onClick={() => beginEdit(task)}>编辑</button>
                         <button class={buttonClass} onClick={() => void openHistory(task)}>执行记录</button>
                         <button class={`${buttonClass} !border-[#ef4444]/30 !text-[#fca5a5]`} disabled={task.claimed} onClick={() => void removeTask(task)}>删除</button>
@@ -492,7 +497,7 @@ export default function ScheduledTasksWorkspace(props: Props) {
       </Show>
 
       <Show when={historyTask()}>
-        {(task) => <div class="fixed inset-0 z-[80] flex items-center justify-center bg-black/65 p-4" onClick={() => setHistoryTask(null)}><div class="custom-scrollbar max-h-[82vh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-[#303539] bg-[#11171b] p-5 shadow-2xl" onClick={(event) => event.stopPropagation()}><div class="mb-4 flex items-center justify-between gap-3"><div><div class="text-xs text-[#7bd0ff]">执行记录</div><h2 class="mt-1 text-lg font-semibold text-[#f7fafc]">{task().name}</h2></div><button class={buttonClass} onClick={() => setHistoryTask(null)}>关闭</button></div><Show when={runs().length > 0} fallback={<div class="text-sm text-[#7f8b93]">尚无执行记录。</div>}><div class="space-y-3"><For each={runs()}>{(run) => <div class="rounded-xl border border-[#2a3136] bg-[#0f1418] p-4"><div class="flex flex-wrap items-center justify-between gap-2"><span class={`rounded-full border px-2 py-0.5 text-[10px] ${run.status === 'succeeded' ? 'border-[#22c55e]/35 text-[#9ee6bb]' : run.status === 'failed' ? 'border-[#ef4444]/35 text-[#fca5a5]' : 'border-[#38bdf8]/35 text-[#8ed5ff]'}`}>{run.status}</span><span class="text-[11px] text-[#7f8b93]">{formatTimestamp(run.started_at)} · {run.trigger}</span></div><Show when={run.output}><div class="mt-3 whitespace-pre-wrap text-sm text-[#bdc8d1]">{run.output}</div></Show><Show when={run.error}><div class="mt-3 whitespace-pre-wrap text-sm text-[#fca5a5]">{run.error}</div></Show></div>}</For></div></Show></div></div>}
+        {(task) => <div class="fixed inset-0 z-[80] flex items-center justify-center bg-black/65 p-4" onClick={() => setHistoryTask(null)}><div class="custom-scrollbar max-h-[82vh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-[#303539] bg-[#11171b] p-5 shadow-2xl" onClick={(event) => event.stopPropagation()}><div class="mb-4 flex items-center justify-between gap-3"><div><div class="text-xs text-[#7bd0ff]">执行记录</div><h2 class="mt-1 text-lg font-semibold text-[#f7fafc]">{task().name}</h2></div><button class={buttonClass} onClick={() => setHistoryTask(null)}>关闭</button></div><Show when={runs().length > 0} fallback={<div class="text-sm text-[#7f8b93]">尚无执行记录。</div>}><div class="space-y-3"><For each={runs()}>{(run) => <div class="rounded-xl border border-[#2a3136] bg-[#0f1418] p-4"><div class="flex flex-wrap items-center justify-between gap-2"><span class={`rounded-full border px-2 py-0.5 text-[10px] ${run.status === 'succeeded' ? 'border-[#22c55e]/35 text-[#9ee6bb]' : run.status === 'failed' ? 'border-[#ef4444]/35 text-[#fca5a5]' : 'border-[#38bdf8]/35 text-[#8ed5ff]'}`}>{statusLabel(run.status)}</span><span class="text-[11px] text-[#7f8b93]">{formatTimestamp(run.started_at)} · {run.trigger}</span></div><Show when={run.output}><div class="mt-3 whitespace-pre-wrap text-sm text-[#bdc8d1]">{run.output}</div></Show><Show when={run.error}><div class="mt-3 whitespace-pre-wrap text-sm text-[#fca5a5]">{run.error}</div></Show></div>}</For></div></Show></div></div>}
       </Show>
     </section>
   );

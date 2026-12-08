@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
+import sqlite3
 import time
 from typing import Any, Awaitable, Callable
 
@@ -11,6 +13,7 @@ from .store import ScheduledTaskStore, get_scheduled_task_store
 
 TaskExecutor = Callable[[dict[str, Any]], Awaitable[str | dict[str, Any]]]
 TaskCompletionNotifier = Callable[[dict[str, Any], dict[str, Any]], Awaitable[None]]
+logger = logging.getLogger(__name__)
 
 
 class ScheduledTaskService:
@@ -77,7 +80,10 @@ class ScheduledTaskService:
 
     async def _run_loop(self) -> None:
         while not self._stopping:
-            await self.run_due_once()
+            try:
+                await self.run_due_once()
+            except sqlite3.OperationalError:
+                logger.warning("定时任务领取失败，将在下一轮重新检查", exc_info=True)
             await asyncio.sleep(self.poll_interval)
 
     def _track(self, task: asyncio.Task) -> None:
@@ -133,23 +139,27 @@ class ScheduledTaskService:
                     task=task,
                     run_id=run_id,
                     trigger=trigger,
-                    success=False,
+                    status="failed",
                     error=error,
                     preserve_schedule=preserve_schedule,
                 )
             try:
                 result = await self._executor(task)
+                status = "completed"
                 if isinstance(result, dict):
-                    if str(result.get("status") or "").lower() in {"failed", "error"}:
-                        raise RuntimeError(str(result.get("error") or "任务执行失败"))
+                    status = str(result.get("status") or "").strip().lower()
                     output = str(
                         result.get("output")
                         or result.get("response")
                         or result.get("content")
                         or ""
                     )
+                    if status not in {"completed", "success", "succeeded", "blocked", "partial"}:
+                        raise RuntimeError(str(result.get("error") or output or "未确认任务完成状态"))
                 else:
                     output = str(result or "")
+                if status not in {"blocked", "partial"} and not output.strip():
+                    raise ValueError("本次任务没有返回可交付结果")
                 next_run_at = None
                 if task.get("schedule_type") not in {"at", "delay"} and not preserve_schedule:
                     # Calculate from the current wall clock so service recovery replays only
@@ -164,7 +174,7 @@ class ScheduledTaskService:
                     task=task,
                     run_id=run_id,
                     trigger=trigger,
-                    success=True,
+                    status=status if status in {"blocked", "partial"} else "succeeded",
                     output=output,
                     next_run_at=next_run_at,
                     preserve_schedule=preserve_schedule,
@@ -187,7 +197,7 @@ class ScheduledTaskService:
                     task=task,
                     run_id=run_id,
                     trigger=trigger,
-                    success=False,
+                    status="failed",
                     error=str(exc) or "任务执行失败",
                     next_run_at=next_run_at,
                     preserve_schedule=preserve_schedule,
@@ -199,7 +209,7 @@ class ScheduledTaskService:
         task: dict[str, Any],
         run_id: str,
         trigger: str,
-        success: bool,
+        status: str,
         output: str = "",
         error: str = "",
         next_run_at: float | None = None,
@@ -207,7 +217,7 @@ class ScheduledTaskService:
     ) -> dict[str, Any]:
         finished = self.store.finish_run(
             run_id,
-            success=success,
+            run_status=status,
             output=output,
             error=error,
             next_run_at=next_run_at,
@@ -217,7 +227,7 @@ class ScheduledTaskService:
             **dict(finished or {}),
             "run_id": run_id,
             "trigger": trigger,
-            "success": bool(success),
+            "success": status == "succeeded",
             "output": str(output or ""),
             "error": str(error or ""),
         }

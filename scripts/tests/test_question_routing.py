@@ -24,6 +24,31 @@ def test_question_does_not_enable_tools_for_text_or_hide_unknown_catalog():
     assert names == ["thirdparty_x", "question"] and reason == "no_safe_match_keeps_full_catalog"
 
 
+@pytest.mark.parametrize("goal", [
+    "改写两种标题，先让我在 A 和 B 之间选一个，我确认后再给完整稿",
+    "先问我准备采用哪种语气，我回答后再润色",
+    "Rewrite for a different audience, but wait for my choice before drafting.",
+])
+def test_text_deliverable_keeps_only_admitted_question_for_user_owned_choice(goal):
+    router = ToolDefinitionRouter(enabled=True, minimum_tools=12, budget_tokens=1)
+    assert not router.should_skip_catalog(messages=[], goal=goal)
+    tools = [SimpleNamespace(name=name) for name in ["read", "question", "exec"]]
+    result = router.route(tools, messages=[], goal=goal)
+    assert [tool.name for tool in result.tools] == ["question"]
+    assert not router.route(tools[:1], messages=[], goal=goal).tools
+
+
+@pytest.mark.parametrize("goal", [
+    "改写一段标题，不用等我确认",
+    "请润色这句：我们明天开始。",
+    "不要调用任何工具，先让我在 A 和 B 之间选一个",
+    "Rewrite this, don't wait for my choice.",
+])
+def test_plain_or_explicitly_tool_free_chat_keeps_fast_path(goal):
+    assert ToolDefinitionRouter(enabled=True).should_skip_catalog(messages=[], goal=goal)
+    assert not routed("read question exec", goal)[0]
+
+
 @pytest.mark.parametrize("model", ["gpt-5", "claude", "gemini", "deepseek"])
 def test_material_choices_policy_is_in_each_assembled_prompt(model, monkeypatch):
     from tcode_agent.agent.agent import Agent
@@ -38,7 +63,9 @@ def test_material_choices_policy_is_in_each_assembled_prompt(model, monkeypatch)
     assert "在执行依赖它的步骤前用可用的 `question` 问清楚" in prompt
     assert "用可观察结果核实阻碍是否解除" in prompt
     assert "先取得选择，再只交付所选分支" in prompt
-    assert "用户要比较备选或已委托你决定时，不必为此追问" in prompt
+    assert "不要把“请回复 A 或 B”写成最终答复" in prompt
+    assert "普通聊天、比较备选、已委托你决定或已给出选择时，不为此弹卡" in prompt
+    assert "只有有明确依据时才标推荐" in prompt
 
 
 def test_independent_choices_return_in_one_question_card():
@@ -52,12 +79,39 @@ def test_independent_choices_return_in_one_question_card():
         cards.append(card)
         return json.dumps({"baseline": "上一季度", "audience": "运营团队"})
 
-    questions = [{"id": "baseline", "question": "以哪个时期为对照？"},
-                 {"id": "audience", "question": "结论是给谁看的？"}]
+    questions = [{"id": "baseline", "question": "以哪个时期为对照？", "type": "single",
+                  "options": ["上个月", "上一季度"], "recommended_option": "上个月"},
+                 {"id": "audience", "question": "结论是给谁看的？", "recommended_option": "运营团队"}]
     ctx = ToolContext("session", "msg", "agent", None, extra={"__question_ask__": answer})
     result = asyncio.run(QuestionTool().execute({"questions": questions}, ctx))
     assert len(cards) == 1 and cards[0]["type"] == "batch"
+    assert cards[0]["questions"][0]["recommended_option"] == "上个月"
+    assert "recommended_option" not in cards[0]["questions"][1]
     assert result.metadata["answers"] == {"baseline": "上一季度", "audience": "运营团队"}
+
+
+@pytest.mark.parametrize(("suggested", "options", "expected"), [
+    (" 青色 ", ["青色", "蓝色"], "青色"),
+    (None, ["青色", "蓝色"], None),
+    ("建议选青色", ["青色", "蓝色"], None),
+    ("青色", ["青色", " 青色 ", "蓝色"], None),
+])
+def test_question_recommends_one_existing_option_without_providing_an_answer(suggested, options, expected):
+    import asyncio
+    from tcode_agent.protocol import question_request_event
+    from tcode_agent.tools.base import ToolContext
+    from tcode_agent.tools.builtin.question import QuestionTool
+
+    def answer(payload):
+        wire = question_request_event(request_id="q", session_id="session", question=payload)["question"]
+        assert wire.get("recommended_option") == expected
+        assert wire.get("default_answer") is None
+        return "蓝色"
+
+    ctx = ToolContext("session", "msg", "agent", None, extra={"__question_ask__": answer})
+    result = asyncio.run(QuestionTool().execute({"question": "标签用哪种颜色？", "type": "single",
+        "options": options, "recommended_option": suggested}, ctx))
+    assert result.metadata["selected_option"] == "蓝色"
 
 
 def test_required_file_can_be_provided_without_expanding_read_access(tmp_path, monkeypatch):
@@ -261,9 +315,11 @@ def test_required_card_survives_optional_timeout_and_wakes_original_turn(monkeyp
 
     async def verify():
         now[0] = 2.
-        task = asyncio.create_task(handler({"question": "选择标签", "required": True}))
+        task = asyncio.create_task(handler({"question": "选择标签", "required": True,
+            "type": "single", "options": ["青色", "蓝色"], "recommended_option": "青色"}))
         await asyncio.sleep(0)
         [pending] = state.pending_question_requests("test-session")
+        assert pending["question"]["recommended_option"] == "青色" and not task.done()
         async def expire(future, *, timeout):
             assert future is not state.question_futures["test-session"][pending["request_id"]]
             future.cancel()

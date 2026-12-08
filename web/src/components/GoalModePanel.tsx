@@ -8,11 +8,12 @@ import { mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
 import ResearchDialog from './ResearchDialog';
 import { goalAnswerNotice, goalBudgetExhausted, goalControlNotice, externalRuntimeNotice } from '../utils/runBudget';
 import './GoalModePanel.css';
+import type { DesktopPermissionMode } from '../desktop-app/bridge';
 
 const labels: Record<string, string> = {ready:'准备推进', running:'正在推进', waiting_external:'等待已有计算', recovering:'检查恢复状态',
   needs_input:'需要你处理', paused:'本地已暂停', stopped:'目标已停止', completed:'已完成验收', budget_exhausted:'预算耗尽／禁止新提交'};
 
-export default function GoalModePanel(props: {sessionId?: string; workspaceId: string; native: boolean; desktopPermissionMode?: 'ask' | 'auto'; identityKey?: string; controlMount?: HTMLElement; onRunning?: (value: boolean) => void; onMode?: (enabled: boolean, guidingExistingGoal: boolean) => void; onSubmitReady?: (handler: ((text: string) => Promise<boolean>) | undefined) => void}) {
+export default function GoalModePanel(props: {sessionId?: string; workspaceId: string; native: boolean; desktopPermissionMode?: DesktopPermissionMode; permissionPending?: boolean; identityKey?: string; controlMount?: HTMLElement; onRunning?: (value: boolean) => void; onMode?: (enabled: boolean, guidingExistingGoal: boolean) => void; onSubmitReady?: (handler: ((text: string) => Promise<boolean>) | undefined) => void}) {
   const [goal, setGoal] = createSignal<GoalState | null>(null);
   const [editing, setEditing] = createSignal(false);
   const [details, setDetails] = createSignal(false);
@@ -108,12 +109,17 @@ export default function GoalModePanel(props: {sessionId?: string; workspaceId: s
   createEffect(() => props.onRunning?.(Boolean(goal() && ['ready','running','waiting_external','recovering'].includes(goal()!.status))));
   const send = async (payload: Record<string, unknown>, action = false) => {
     if (!props.sessionId || busy()) return false;
+    const usesPermissions = !action || ['resume', 'guide', 'answer'].includes(String(payload.action));
+    if (usesPermissions && props.permissionPending) {
+      setError('请先确认桌面权限设置');
+      return false;
+    }
     const current = generation;
     updateRevision += 1;
     readFailed = false;
     setBusy(true); setError('');
     try {
-      const settings = props.desktopPermissionMode && (!action || ['resume', 'guide', 'answer'].includes(String(payload.action)))
+      const settings = usesPermissions && props.desktopPermissionMode
         ? {desktop_permission_mode: props.desktopPermissionMode} : {};
       const state = await goalRequest(props.sessionId, props.workspaceId, {...payload, ...settings}, action);
       if (current !== generation) return false;
@@ -183,7 +189,7 @@ export default function GoalModePanel(props: {sessionId?: string; workspaceId: s
       <strong>让目标持续推进</strong>
       <p>{tip()}</p>
       <div class="goal-mode-help-steps"><span>设定目标</span><span aria-hidden="true">→</span><span>限定预算</span><span aria-hidden="true">→</span><span>检查结果</span></div>
-      <small>暂停与等待也计时 · 权限与安全检查保持不变</small>
+      <small>暂停与等待也计时 · 目标轮次按独立的后台审批规则执行</small>
     </div></Portal>}</Show>
     <Show when={props.controlMount} fallback={control()}>{mount => <Portal mount={mount()}>{control()}</Portal>}</Show>
     <Show when={answerSaved() && goal()}>{state => <p class="goal-mode-notice mt-2" role="status">{goalAnswerNotice(state())}</p>}</Show>

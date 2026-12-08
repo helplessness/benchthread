@@ -5,8 +5,21 @@ import { composerIdentity, composerKey } from '../../stores/composer';
 import QuestionPager from '../QuestionPager';
 
 /** Permissions remain in the composer; all Questions share the timeline card. */
-export default function InteractionPanel(props: { mode: 'permissions' | 'questions' }) {
-  const draftKey = () => composerKey(sessionStore.currentSessionId());
+const reviewLabels = {
+  reviewing: '正在自动审批', approved: '自动审批已通过', denied: '自动审批已拒绝',
+  timed_out: '自动审批超时', unavailable: '自动审批暂不可用', cancelled: '自动审批已中止',
+};
+
+const approvalFields = [
+  ['command', '命令'], ['path', '路径'], ['workdir', '工作目录'], ['url', '来源'],
+  ['dockerfile', 'Dockerfile'], ['options', '构建参数'],
+  ['hosts', '允许访问的来源'], ['packages', '依赖包'],
+] as const;
+
+export default function InteractionPanel(props: { mode: 'permissions' | 'questions'; sessionId?: string }) {
+  const interactionSession = () => props.sessionId || sessionStore.currentSessionId();
+  const runtime = () => sessionStore.getSessionRuntimeState(interactionSession() || '');
+  const draftKey = () => composerKey(interactionSession());
   const [interactionErrors, setInteractionErrors] = createSignal<Record<string, string>>({});
   const pendingInteractions = new Set<string>();
   const interactionKey = (requestId: string) => `${draftKey()}:${requestId}`;
@@ -24,8 +37,8 @@ export default function InteractionPanel(props: { mode: 'permissions' | 'questio
     return sessionId ? sessionStore.questionHistory().filter(item => item.session_id === sessionId && item.status !== 'pending').slice(0, 8) : [];
   });
   const handlePermission = async (response: 'once' | 'always' | 'reject' | 'allow') => {
-    const request = sessionStore.permissionRequest();
-    const sessionId = sessionStore.currentSessionId();
+    const request = runtime().permissionRequest;
+    const sessionId = interactionSession();
     if (!request || !sessionId) return;
     const key = interactionKey(request.request_id);
     if (pendingInteractions.has(key)) return;
@@ -52,16 +65,32 @@ export default function InteractionPanel(props: { mode: 'permissions' | 'questio
   createEffect(on(sessionStore.currentSessionId, () => setShowQuestionHistory(false)));
   return (
     <>
-        <Show when={props.mode === 'permissions' && sessionStore.permissionRequest()}>
-          {(request) => (
+        <Show when={props.mode === 'permissions' && runtime().permissionReview}>
+          {review => <p role="status" data-desktop-approval-status class="px-1 pb-1 text-xs text-[var(--tcode-text-muted)]">{reviewLabels[review().status]}</p>}
+        </Show>
+        <Show when={props.mode === 'permissions' && runtime().permissionRequest}>
+          {(request) => {
+            const fields = () => approvalFields.flatMap(([key, label]) => {
+              const value = request().arguments?.[key];
+              if (typeof value === 'string' && value) return [{label, value}];
+              if (Array.isArray(value) && value.length) return [{label, value: JSON.stringify(value)}];
+              return [];
+            });
+            return (
             <div class="permission-request mb-4 rounded-2xl border border-[#f1a02b]/28 bg-[#211a0f] px-4 py-4">
               <div class="permission-request-body" role="region" aria-label="本次工具授权内容" tabIndex={0}>
               <Show when={interactionErrors()[interactionKey(request().request_id)]}>{error => <p role="alert" class="mb-2 text-sm text-red-300">{error()}</p>}</Show>
               <div class="mb-3 text-sm text-[#ffe1b3]">
-                允许使用工具：<span class="font-semibold text-[#fff0d5]">{request().tool_name}</span>
+                <span class="font-semibold text-[#fff0d5]">需要批准</span>
+                <span class="ml-2 font-mono text-xs">{request().tool_name}</span>
               </div>
-              <details>
-                <summary class="cursor-pointer text-sm">查看本次工具参数</summary>
+              <Show when={fields().length > 0}>
+                <dl class="mb-2 grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-xs">
+                  <For each={fields()}>{field => <><dt class="text-[#ffe1b3]">{field.label}</dt><dd class="min-w-0 whitespace-pre-wrap font-mono text-[#fff0d5]">{field.value}</dd></>}</For>
+                </dl>
+              </Show>
+              <details open={Boolean(request().arguments?.sandbox_escalation) && fields().length === 0}>
+                <summary class="cursor-pointer text-sm">查看完整参数</summary>
                 <pre>{JSON.stringify(request().arguments, null, 2)}</pre>
               </details>
               </div>
@@ -73,13 +102,13 @@ export default function InteractionPanel(props: { mode: 'permissions' | 'questio
                 >
                   仅一次
                 </button>
-                <button
+                <Show when={!request().arguments?.sandbox_escalation}><button
                   type="button"
                   class="rounded-full border border-[#38bdf8]/28 bg-[#38bdf8]/12 px-4 py-2 text-xs font-semibold text-[#8ed5ff]"
                   onClick={() => handlePermission('always')}
                 >
                   始终允许
-                </button>
+                </button></Show>
                 <button
                   type="button"
                   class="rounded-full border border-[#ff9c96]/28 bg-[#ff9c96]/12 px-4 py-2 text-xs font-semibold text-[#ffcbc7]"
@@ -89,7 +118,8 @@ export default function InteractionPanel(props: { mode: 'permissions' | 'questio
                 </button>
               </div>
             </div>
-          )}
+            );
+          }}
         </Show>
 
 

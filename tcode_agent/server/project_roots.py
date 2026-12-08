@@ -199,7 +199,25 @@ def uses_project_root(project, raw):
     return not attachment_path(raw.removeprefix("/workspace/"))
 
 
-def resolve(project, raw, *, write=False):
+def environment_readable(relative: str) -> bool:
+    parts = relative.split("/")
+    if ".devcontainer" not in parts:
+        return False
+    parent = parts.index(".devcontainer")
+    if any(not part or part.startswith(".") or part == "node_modules" for part in parts[:parent]):
+        return False
+    if parent == len(parts) - 1:
+        return True
+    name = parts[-1]
+    return parent == len(parts) - 2 and (
+        name in {"devcontainer.json", "system-packages.txt", "Dockerfile"}
+        or not name.startswith(".") and (
+            name.endswith((".deb", ".Dockerfile", ".yaml", ".yml")) or name.startswith("Dockerfile.")
+        )
+    )
+
+
+def resolve(project, raw, *, write=False, environment=False):
     """Bind references before filesystem access; a missing explicit root never falls back."""
     roots = project["roots"]
     root_id = project["default_id"]
@@ -222,7 +240,10 @@ def resolve(project, raw, *, write=False):
     root = next((r for r in roots if r["root_id"] == root_id), None)
     if not root:
         raise HTTPException(404, "原目录已解除或不可用")
-    if relative and any(not p or p.startswith(".") or p == "node_modules" for p in relative.split("/")):
+    if (
+        relative and any(not p or p.startswith(".") or p == "node_modules" for p in relative.split("/"))
+        and not (environment and not write and environment_readable(relative))
+    ):
         raise HTTPException(403, "项目路径不可访问")
     if write and root["access"] != "rw":
         raise HTTPException(403, "项目目录为只读")

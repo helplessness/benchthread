@@ -210,6 +210,9 @@ export interface UsageStats {
 }
 
 export type PermissionRequest = Omit<PermissionRequestEvent, 'type'>;
+export type PermissionReview = {
+  status: 'reviewing' | 'approved' | 'denied' | 'timed_out' | 'unavailable' | 'cancelled';
+};
 
 export interface RunningTool {
   tool_name: string;
@@ -307,6 +310,9 @@ type SessionRuntimeState = {
   runningTool: RunningTool | null;
   permissionRequest: PermissionRequest | null;
   permissionRevision?: number;
+  desktopPermissionReady?: boolean;
+  permissionReview?: PermissionReview | null;
+  activeDesktopPermissionMode?: 'ask' | 'review' | 'full' | null;
   questionRequest: QuestionRequest | null;
 };
 
@@ -753,6 +759,14 @@ function createSessionStore() {
       setPermissionRequestSignal(value || null);
     }
   };
+
+  const setSessionDesktopApprovalStatus = (
+    sessionId: string, permissionReview: PermissionReview | null,
+    activeDesktopPermissionMode: SessionRuntimeState['activeDesktopPermissionMode'],
+  ) => patchSessionRuntime(sessionId, {permissionReview, activeDesktopPermissionMode});
+
+  const setDesktopPermissionReady = (sessionId: string, desktopPermissionReady: boolean) =>
+    patchSessionRuntime(sessionId, {desktopPermissionReady});
 
   const setSessionQuestionRequest = (sessionId: string, value: QuestionRequest | null) => {
     patchSessionRuntime(sessionId, { questionRequest: value || null });
@@ -1580,10 +1594,12 @@ function createSessionStore() {
     permissionRequest,
     setPermissionRequest,
     setSessionPermissionRequest,
+    setSessionDesktopApprovalStatus,
     questionRequest,
     setQuestionRequest,
     setSessionQuestionRequest,
     getSessionRuntimeState,
+    setDesktopPermissionReady,
     questionHistory,
     addQuestionHistory,
     resolveQuestionHistory,

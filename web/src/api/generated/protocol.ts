@@ -265,6 +265,7 @@ export interface QuestionPayload {
   options?: Array<string>;
   allow_custom?: boolean;
   display?: string | null;
+  recommended_option?: string | null;
   [key: string]: unknown;
 }
 

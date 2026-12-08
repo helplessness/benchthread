@@ -2,6 +2,7 @@
 
 import os
 import re
+from pathlib import Path
 from typing import Any
 
 import pydantic
@@ -9,7 +10,7 @@ import pydantic
 from ..base import Tool, ToolContext, ParameterSchema
 from ..path_policy import (
     display_path_for_host_path,
-    resolve_workspace_io_path,
+    authorize_workspace_io_path,
     workspace_platform_path_access,
 )
 from ...types import ToolResult
@@ -45,11 +46,12 @@ class GrepTool(Tool):
     async def execute(self, args: dict[str, Any], context: ToolContext) -> ToolResult:
         parsed = GrepParameters(**args)
         pattern = parsed.pattern
-        decision = resolve_workspace_io_path(
+        decision = await authorize_workspace_io_path(
             parsed.path or ".",
             context,
             tool_id=self.id,
             operation="grep",
+            arguments={"pattern": pattern, "include": parsed.include},
         )
         if decision.blocked:
             return ToolResult(
@@ -60,7 +62,7 @@ class GrepTool(Tool):
             )
         from ...runtime.sandbox.base import file_isolation_enabled
 
-        if file_isolation_enabled():
+        if file_isolation_enabled() and not decision.host_access:
             from ..sandbox_file_io import run_sandbox_file_io
 
             return await run_sandbox_file_io(
@@ -97,6 +99,8 @@ class GrepTool(Tool):
 
                     filepath = os.path.join(root, file)
                     if workspace_platform_path_access(filepath, context) == "hidden":
+                        continue
+                    if decision.metadata.get("desktop_host") and not Path(filepath).resolve().is_relative_to(path):
                         continue
                     try:
                         with open(

@@ -554,6 +554,18 @@
           ],
           "default": null,
           "title": "Display"
+        },
+        "recommended_option": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Recommended Option"
         }
       },
       "required": [

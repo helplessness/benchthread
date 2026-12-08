@@ -740,6 +740,13 @@ class GoalModeService:
                     if confirmation_required:
                         permission_blocked.append(True)
                         blocked.append('新增计算或启动执行需要单独确认；请切回普通模式审批执行，再继续目标。未提交本次计算，轮次／时间预算和补充指导不代表计算授权。')
+                    elif state == 'needs_input' and any(
+                        (call.metadata or {}).get('human_review_required')
+                        for message in round_messages
+                        for call in (message.tool_calls or [])
+                    ):
+                        permission_blocked.append(True)
+                        blocked.append('操作正在等待审批。请在「结果审查」中处理，批准后目标会继续。')
                     if checkpoint.get('state') == 'blocked':
                         blocked.append(str(checkpoint.get('next_step') or '').strip()
                                        or str(checkpoint.get('progress') or '').strip()

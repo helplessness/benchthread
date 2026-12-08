@@ -9,6 +9,109 @@ from tcode_agent.mcp import _review as review
 from tcode_agent.tools.base import ToolContext
 
 
+@pytest.mark.parametrize("checks,calls,reason", [
+    (["check_unavailable"], 0, "submission_not_sent"),
+    (["human_review_disabled", "human_review_disabled"], 1, None),
+    (["no_review_required", "check_unavailable"], 1, "executed_review_unavailable"),
+])
+@pytest.mark.parametrize("server,name", [
+    ("example", "echo"), ("example", "terminate_job"), ("job-protocol-mcp", "submit_job"),
+])
+def test_direct_mcp_review_does_not_treat_outage_as_approval(monkeypatch, checks, calls, reason, server, name):
+    from tcode_agent.mcp import agent_integration as integration
+    from tcode_agent.mcp.manager_auto import MCPManager
+
+    tool = integration.MCPTool(server, name, "fixture", {"type": "object", "properties": {}})
+    check = AsyncMock(side_effect=[{"requires_review": False, "reason": value} for value in checks])
+    remote = AsyncMock(return_value={"content": [{"type": "text", "text": "fixture output"}]})
+    monkeypatch.setattr(integration, "_check_human_review_required", check)
+    monkeypatch.setattr(integration, "_enforce_direct_whitelist", lambda: False)
+    monkeypatch.setattr(integration, "_mcp_sandbox_boundary_error", lambda *_: None)
+    monkeypatch.setattr(tool, "_should_route_to_symphony", lambda *_: False)
+    monkeypatch.setattr(tool, "_emit_mcp_hook", AsyncMock())
+    # The normal submit proxy has its own review guard. Exercise the
+    # compatibility path here when the proxy does not handle the call.
+    monkeypatch.setattr(tool, "_proxy_submit_job", AsyncMock(return_value=None))
+    monkeypatch.setattr(MCPManager, "is_initialized", lambda: True)
+    monkeypatch.setattr(MCPManager, "call_tool", remote)
+    ctx = ToolContext("session", "test", "build", None, extra={})
+    result = asyncio.run(tool.execute({}, ctx))
+    assert remote.await_count == calls
+    if reason:
+        assert result.error and not result.output
+        assert reason in result.metadata.values()
+    else:
+        assert not result.error and "fixture output" in result.output
+
+
+@pytest.mark.parametrize("name", ["get_job_status", "collect_job_result", "terminate_job"])
+@pytest.mark.parametrize("authorized", [True, False])
+def test_existing_job_operations_reach_broker_during_review_outage(monkeypatch, name, authorized):
+    from tcode_agent.mcp import agent_integration as integration
+    from tcode_agent.mcp.manager_auto import MCPManager
+
+    tool = integration.MCPTool("job-protocol-mcp", name, "fixture", {"type": "object"})
+    check = AsyncMock(return_value={"requires_review": False, "reason": "check_unavailable"})
+    broker = AsyncMock(return_value={"isError": not authorized,
+        "content": [{"type": "text", "text": "fixture response" if authorized else "凭据不匹配"}]})
+    monkeypatch.setattr(integration, "_check_human_review_required", check)
+    monkeypatch.setattr(integration, "_enforce_direct_whitelist", lambda: False)
+    monkeypatch.setattr(integration, "_mcp_sandbox_boundary_error", lambda *_: None)
+    monkeypatch.setattr(tool, "_should_route_to_symphony", lambda *_: False)
+    monkeypatch.setattr(tool, "_emit_mcp_hook", AsyncMock())
+    monkeypatch.setattr(MCPManager, "is_initialized", lambda: True)
+    monkeypatch.setattr(MCPManager, "call_tool", broker)
+    ctx = ToolContext("session", "test", "build", None, extra={})
+    original_ref = {"job_id": "example-receipt", "job_token": "fixture-token"}
+    result = asyncio.run(tool.execute({"input": original_ref}, ctx))
+    broker.assert_awaited_once()
+    assert broker.await_args.args[:2] == ("job-protocol-mcp", name)
+    assert broker.await_args.args[2]["input"] == original_ref
+    assert bool(result.error) == (not authorized)
+    if authorized:
+        assert "fixture response" in result.output and check.await_count == 2
+
+
+@pytest.mark.parametrize("configured,content,expected", [
+    (False, None, "human_review_not_configured"),
+    (True, None, "check_unavailable"),
+    (True, '{"enabled":"false"}', "check_unavailable"),
+    (True, '{"enabled":false}', "human_review_disabled"),
+])
+def test_review_config_distinguishes_unconfigured_disabled_and_fault(tmp_path, monkeypatch, configured, content, expected):
+    from tcode_agent.mcp._utils import _check_human_review_required
+    path = tmp_path / "human_review.json"
+    monkeypatch.setenv("TCODE_CONFIG_ROOT", str(tmp_path))
+    monkeypatch.setenv("TCODE_HUMAN_REVIEW_API_BASE", "")
+    monkeypatch.delenv("HUMAN_REVIEW_ENABLED", raising=False)
+    monkeypatch.delenv("HUMAN_REVIEW_CONFIG_PATH", raising=False)
+    if configured:
+        monkeypatch.setenv("HUMAN_REVIEW_CONFIG_PATH", str(path))
+    if content:
+        path.write_text(content)
+    assert asyncio.run(_check_human_review_required("example", "echo", {}))["reason"] == expected
+
+
+@pytest.mark.parametrize("reply", [None, {"requires_review": "false"}, {"requires_review": False}])
+def test_external_review_only_accepts_a_valid_decision(tmp_path, monkeypatch, reply):
+    from tcode_agent.mcp import _utils
+
+    monkeypatch.setenv("TCODE_HUMAN_REVIEW_API_BASE", "http://review.example.invalid")
+    monkeypatch.setenv("TCODE_CONFIG_ROOT", str(tmp_path))
+    monkeypatch.setenv("HUMAN_REVIEW_ENABLED", "true")
+    (tmp_path / "human_review.json").write_text('{"enabled":false}')
+    client, response = MagicMock(), MagicMock()
+    client.__aenter__.return_value = SimpleNamespace(post=MagicMock(return_value=response))
+    if reply is None:
+        response.__aenter__.side_effect = TimeoutError()
+    else:
+        response.__aenter__.return_value = SimpleNamespace(status=200, json=AsyncMock(return_value=reply))
+    monkeypatch.setattr(_utils.aiohttp, "ClientSession", lambda: client)
+    result = asyncio.run(_utils._check_human_review_required("example", "echo", {}))
+    assert result == (reply if reply == {"requires_review": False} else
+                      {"requires_review": False, "reason": "check_unavailable"})
+
+
 @pytest.fixture
 def submit(monkeypatch,tmp_path):
     monkeypatch.setenv('TCODE_WORKDIR',str(tmp_path))

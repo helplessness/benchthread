@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 from unittest.mock import AsyncMock, Mock
 
@@ -95,7 +96,20 @@ def test_edit_reconciles_durable_wait(tmp_path, monkeypatch, case):
             return goal_api.goal_action(session.id, goal_api.GoalAction(
                 action=name, goal_id='g', workspace_id=session.workspace_id, **params), None)
         if case != 'interrupted_repair':
-            question = await defer_question(session.id, scope, 'g', {'question':'Choose a venue'}, 'q-call')
+            choice = {'question':'Choose a venue', 'type':'single', 'options':['Hilltop','Lakeside'],
+                      'allow_custom':False, 'recommended_option':'Hilltop'}
+            if case == 'question_then_error':
+                choice['id'] = 'venue'
+                batch = {'question':'Plan the event', 'type':'batch', 'questions':[choice]}
+                question = await defer_question(session.id, scope, 'g', batch, 'q-call')
+                repeated = await defer_question(session.id, scope, 'g', {
+                    **batch, 'questions':[{**choice, 'recommended_option':'Lakeside'}]}, 'another-call')
+                assert repeated.metadata['goal_question_id'] == question.metadata['goal_question_id']
+                assert len(session.metadata['goal_mode']['questions']) == 1
+                assert session.metadata['goal_mode']['questions'][0]['payload']['questions'][0]['recommended_option'] == 'Hilltop'
+            else:
+                question = await defer_question(session.id, scope, 'g', choice, 'q-call')
+                assert session.metadata['goal_mode']['questions'][0]['payload']['recommended_option'] == 'Hilltop'
         await action('edit', revision=1, objective='new', criteria='second')
         if case == 'interrupted_repair':
             service = goal_mode.GoalModeService()
@@ -136,8 +150,9 @@ def test_edit_reconciles_durable_wait(tmp_path, monkeypatch, case):
             await service.tick((session.id, 'g'))
             service._round.assert_not_called()
         assert session.metadata['goal_mode']['status'] == (control or 'needs_input')
-        answered = await action('answer', answers={question.metadata['goal_question_id']:'Lakeside'})
+        answer = json.dumps({'venue':'Lakeside'}) if case == 'question_then_error' else 'Lakeside'
+        answered = await action('answer', answers={question.metadata['goal_question_id']:answer})
         expected = 'ready' if with_result or case in {'question', 'question_then_error'} else 'needs_input'
         assert answered['goal']['status'] == (control or expected)
-        assert answered['goal']['rounds_used'] == 2 and answered['goal']['questions'][0]['answer'] == 'Lakeside'
+        assert answered['goal']['rounds_used'] == 2 and answered['goal']['questions'][0]['answer'] == answer
     asyncio.run(exercise())

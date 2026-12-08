@@ -15,6 +15,7 @@ import {
   getSession,
   getWorkflowRun,
   hasActiveChatSocket,
+  isDesktopPermissionPending,
   markAsyncCompletionContinued,
   sendMessage,
   rewindUserMessage,
@@ -51,6 +52,7 @@ interface MessageItemProps {
   latestAssistantMessageId?: string;
   displayMode?: 'default' | 'process' | 'commentary';
   renderResultContent?: () => JSX.Element;
+  fileAliases?: ReadonlyMap<string, string>;
 }
 
 type HumanReviewAlert = {
@@ -1212,6 +1214,7 @@ function MessageItem(props: MessageItemProps) {
   const [editText, setEditText] = createSignal('');
   const [editPending, setEditPending] = createSignal(false);
   const [editError, setEditError] = createSignal('');
+  const editPermissionPending = () => isDesktopPermissionPending(sessionStore.currentSessionId() || '');
   const submitEdit = async () => {
     const sessionId = sessionStore.currentSessionId();
     if (!sessionId || editPending() || sessionStore.isRunning() || !editText().trim()) return;
@@ -1221,6 +1224,7 @@ function MessageItem(props: MessageItemProps) {
       const text = editText().trim();
       if (!await confirmModelSwitch(sessionId, sessionStore.currentSession()?.model)) return;
       if (sessionStore.currentSessionId() !== sessionId || sessionStore.isRunning()) return;
+      if (editPermissionPending()) { setEditError('请先确认桌面权限设置，再发送消息'); return; }
       await rewindUserMessage(sessionId, props.message.id);
       if (sessionStore.currentSessionId() !== sessionId) return;
       const messages = sessionStore.messages();
@@ -1229,7 +1233,6 @@ function MessageItem(props: MessageItemProps) {
       sessionStore.setMessages(messages.slice(0, cutoff));
       await sendMessage(text, {
         model: sessionStore.currentSession()?.model,
-        ...(desktop ? { desktop_permission_mode: localStorage.getItem('tcode.desktop.permission-mode') === 'auto' ? 'auto' as const : 'ask' as const } : {}),
       });
     } catch (error) {
       setEditError(error instanceof Error ? error.message : '发送失败，请重试');
@@ -1812,7 +1815,7 @@ function MessageItem(props: MessageItemProps) {
                 if (event.key === 'Escape' && !editPending()) setEditing(false);
                 if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) { event.preventDefault(); void submitEdit(); }
               }} ref={element => queueMicrotask(() => { element.focus(); element.setSelectionRange(element.value.length, element.value.length); })}/>
-              <div class="user-message-edit-footer"><small>从这里重新运行后续对话；不会撤销已执行的操作。</small><button type="button" disabled={editPending()} onClick={() => setEditing(false)}>取消</button><button type="button" disabled={editPending() || sessionStore.isRunning() || !editText().trim()} onClick={() => void submitEdit()}>{editPending() ? '发送中…' : '发送'}</button></div>
+              <div class="user-message-edit-footer"><small>{editPermissionPending() ? '等待桌面权限确认' : '从这里重新运行后续对话；不会撤销已执行的操作。'}</small><button type="button" disabled={editPending()} onClick={() => setEditing(false)}>取消</button><button type="button" disabled={editPending() || sessionStore.isRunning() || !editText().trim() || editPermissionPending()} onClick={() => void submitEdit()}>{editPending() ? '发送中…' : '发送'}</button></div>
             </div>
           </Show>
           <Show when={!editing() && (displayContent() || (props.message.content_blocks?.length || 0) > 0 || props.renderResultContent)}>
@@ -1861,6 +1864,7 @@ function MessageItem(props: MessageItemProps) {
                                   (_, heading, path) => heading + '项目文件：' + displayWorkspacePath(path, desktop),
                                 ) : String(displayContent() || '')}
                                 role={props.message.role}
+                                fileAliases={props.fileAliases}
                                 renderKey={String(props.message.id || 'message')}
                                 class="text-sm text-[#dee3e8]"
                                 />}

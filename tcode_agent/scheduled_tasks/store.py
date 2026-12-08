@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from ..sqlite_runtime import connect as sqlite_connect
+from .schedule import ScheduleValidationError, compute_next_run
 
 
 def _dumps(value: Any) -> str:
@@ -388,14 +389,14 @@ class ScheduledTaskStore:
             raise RuntimeError("任务正在执行，暂时不能修改")
         now = time.time()
         with self._lock, self._connect() as conn:
-            conn.execute(
+            changed = conn.execute(
                 """
                 UPDATE scheduled_tasks SET
                     name = ?, instruction = ?, schedule_type = ?, schedule_json = ?,
                     timezone = ?, status = 'active', next_run_at = ?, last_error = NULL,
-                    source_session_id = ?, agent_name = ?, workdir = ?, claimed_at = NULL,
+                    source_session_id = ?, agent_name = ?, workdir = ?,
                     updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND updated_at = ? AND claimed_at IS NULL AND deleted_at IS NULL
                 """,
                 (
                     str(spec.get("name") or task["name"]),
@@ -409,8 +410,11 @@ class ScheduledTaskStore:
                     str(spec.get("workdir") or task.get("workdir") or ""),
                     now,
                     task_id,
+                    task["updated_at"],
                 ),
             )
+            if changed.rowcount != 1:
+                raise RuntimeError("任务已变更或正在执行，请刷新后重试")
             conn.commit()
         updated = self.get_task(task_id, tenant_id=tenant_id, user_id=user_id)
         if updated is None:
@@ -440,14 +444,16 @@ class ScheduledTaskStore:
             raise ValueError("只有已暂停的任务可以恢复")
         resolved_next = next_run_at if status == "active" else task.get("next_run_at")
         with self._lock, self._connect() as conn:
-            conn.execute(
+            changed = conn.execute(
                 """
                 UPDATE scheduled_tasks
-                SET status = ?, next_run_at = ?, claimed_at = NULL, updated_at = ?
-                WHERE id = ?
+                SET status = ?, next_run_at = ?, updated_at = ?
+                WHERE id = ? AND updated_at = ? AND claimed_at IS NULL AND deleted_at IS NULL
                 """,
-                (status, resolved_next, time.time(), task_id),
+                (status, resolved_next, time.time(), task_id, task["updated_at"]),
             )
+            if changed.rowcount != 1:
+                raise RuntimeError("任务已变更或正在执行，请刷新后重试")
             conn.commit()
         return self.get_task(task_id, tenant_id=tenant_id, user_id=user_id) or {}
 
@@ -465,33 +471,58 @@ class ScheduledTaskStore:
             raise RuntimeError("任务正在执行，暂时不能删除")
         now = time.time()
         with self._lock, self._connect() as conn:
-            conn.execute(
+            changed = conn.execute(
                 """
                 UPDATE scheduled_tasks
-                SET status = 'deleted', deleted_at = ?, claimed_at = NULL, updated_at = ?
-                WHERE id = ?
+                SET status = 'deleted', deleted_at = ?, updated_at = ?
+                WHERE id = ? AND updated_at = ? AND claimed_at IS NULL AND deleted_at IS NULL
                 """,
-                (now, now, task_id),
+                (now, now, task_id, task["updated_at"]),
             )
+            if changed.rowcount != 1:
+                raise RuntimeError("任务已变更或正在执行，请刷新后重试")
             conn.commit()
         return True
 
     def recover_interrupted(self) -> int:
         now = time.time()
+        reason = "服务重启时执行尚未确认结束；请先核对原会话或远程任务，本次不会自动重跑。"
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             running = conn.execute(
-                "SELECT id FROM scheduled_task_runs WHERE status = 'running'"
+                "SELECT task_id, trigger FROM scheduled_task_runs WHERE status = 'running'"
             ).fetchall()
+            scheduled_ids = {row["task_id"] for row in running if row["trigger"] == "scheduled"}
+            for task_id in {row["task_id"] for row in running}:
+                task = conn.execute("SELECT * FROM scheduled_tasks WHERE id = ?", (task_id,)).fetchone()
+                if not task or task["deleted_at"] is not None:
+                    continue
+                status = task["status"]
+                next_run = task["next_run_at"]
+                if task["schedule_type"] in {"at", "delay"}:
+                    # An early manual run does not consume an independent future schedule.
+                    if task_id in scheduled_ids or next_run is None or next_run <= now:
+                        status, next_run = "interrupted", None
+                elif status == "active" and (next_run is None or next_run <= now):
+                    try:
+                        next_run = compute_next_run(
+                            task["schedule_type"], _loads(task["schedule_json"], {}),
+                            task["timezone"], after_ts=now,
+                        )
+                    except (ScheduleValidationError, ValueError, TypeError):
+                        status, next_run = "interrupted", None
+                conn.execute(
+                    """UPDATE scheduled_tasks SET status = ?, next_run_at = ?, last_status = 'interrupted',
+                       last_error = ?, last_run_at = ?, claimed_at = NULL, updated_at = ? WHERE id = ?""",
+                    (status, next_run, reason, now, now, task_id),
+                )
             conn.execute(
                 """
                 UPDATE scheduled_task_runs
-                SET status = 'failed', error = '服务重启导致上次执行中断', finished_at = ?
+                SET status = 'interrupted', error = ?, finished_at = ?
                 WHERE status = 'running'
                 """,
-                (now,),
-            )
-            conn.execute(
-                "UPDATE scheduled_tasks SET claimed_at = NULL WHERE claimed_at IS NOT NULL"
+                (reason, now),
             )
             conn.commit()
             return len(running)
@@ -597,7 +628,7 @@ class ScheduledTaskStore:
         self,
         run_id: str,
         *,
-        success: bool,
+        run_status: str,
         output: str = "",
         error: str = "",
         next_run_at: float | None = None,
@@ -612,13 +643,16 @@ class ScheduledTaskStore:
             if run is None:
                 conn.rollback()
                 raise KeyError("执行记录不存在")
+            if run["status"] != "running":
+                raise RuntimeError("执行记录已结束，不能写入迟到的执行结果")
             task = conn.execute(
                 "SELECT * FROM scheduled_tasks WHERE id = ?", (run["task_id"],)
             ).fetchone()
             if task is None:
                 conn.rollback()
                 raise KeyError("任务不存在")
-            run_status = "succeeded" if success else "failed"
+            success = run_status == "succeeded"
+            terminal_status = "completed" if success else run_status
             safe_output = str(output or "")[:100_000]
             safe_error = str(error or "")[:20_000]
             conn.execute(
@@ -637,10 +671,10 @@ class ScheduledTaskStore:
                 if recurring:
                     status = current_status
                 else:
-                    status = "completed" if success else "failed"
+                    status = terminal_status
             else:
                 next_value = next_run_at if recurring else None
-                status = "active" if recurring else ("completed" if success else "failed")
+                status = "active" if recurring else terminal_status
                 if current_status == "deleted":
                     status = "deleted"
             conn.execute(
@@ -665,6 +699,11 @@ class ScheduledTaskStore:
                 title = f"任务完成：{task['name']}"
                 content = safe_output or "任务已执行完成。"
                 kind = "task_succeeded"
+            elif run_status in {"partial", "blocked"}:
+                label = "部分完成" if run_status == "partial" else "受阻"
+                title = f"任务{label}：{task['name']}"
+                content = safe_output or f"本次任务{label}，未提供详细说明。"
+                kind = f"task_{run_status}"
             else:
                 title = f"任务失败：{task['name']}"
                 content = safe_error or "任务执行失败，可在任务中心手动重试。"

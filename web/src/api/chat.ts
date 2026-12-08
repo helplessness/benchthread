@@ -336,7 +336,6 @@ export type SendMessageOptions = {
   execution_profile?: 'fast' | 'standard' | 'deep' | 'orchestrated';
   reasoning_effort?: 'minimal' | 'low' | 'medium' | 'high';
   route_symphony_on_mcp_tool?: boolean;
-  desktop_permission_mode?: 'ask' | 'auto';
   scheduler_mode?: 'supervisor' | 'chain' | 'swarm' | 'auto_swarm_builder';
   use_swarms?: boolean;
   swarm_topology?: 'concurrent' | 'sequential' | 'voting' | 'rearrange';
@@ -364,6 +363,12 @@ export type SendMessageOptions = {
     };
   };
 };
+
+export function isDesktopPermissionPending(sessionId: string, runtimeId?: string): boolean {
+  return Boolean(typeof window !== 'undefined' && window.tcodeDesktop?.chatPermissions && sessionId
+    && (runtimeId || sessionStore.currentSession()?.metadata?.harness?.runtime_id || 'tcode-native') === 'tcode-native'
+    && !sessionStore.getSessionRuntimeState(sessionId).desktopPermissionReady);
+}
 
 export async function sendMessage(message: string, options: SendMessageOptions = {}): Promise<void> {
   const { currentSessionId, addMessage, setIsRunning, setStatus } = sessionStore;
@@ -403,6 +408,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
   if (!await confirmModelSwitch(sessionId, selectedModel || currentSession?.model)) throw new Error('已取消使用切换后的模型发送');
   const latestSocket = activeChatSockets.get(sessionId);
   if (currentSessionId() !== sessionId || (latestSocket && (latestSocket.readyState === WebSocket.CONNECTING || latestSocket.readyState === WebSocket.OPEN))) throw new Error('会话状态已改变，请重新发送');
+  if (isDesktopPermissionPending(sessionId, selectedRuntimeId)) throw new Error('请先确认桌面权限设置，再发送消息');
   const clientRequestId = String(options.request_id || generateId()).trim();
   const optimisticUserMessageId = generateId();
   const optimisticAssistantMessageId = generateId();
@@ -499,7 +505,6 @@ export async function sendMessage(message: string, options: SendMessageOptions =
         execution_profile: executionProfile || undefined,
         reasoning_effort: reasoningEffort,
         route_symphony_on_mcp_tool: routeSymphonyOnMcpTool,
-        desktop_permission_mode: options.desktop_permission_mode,
         // These settings belong to TCode Native's task tool, not external backends.
         ...(selectedRuntimeId === 'tcode-native' ? {
           scheduler_mode: schedulerMode,
@@ -982,6 +987,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
                 question: {
                   ...questionEvent.question,
                   display: questionEvent.question.display || undefined,
+                  recommended_option: questionEvent.question.recommended_option ?? undefined,
                 },
               };
               if (targetSessionId && sessionStore.getSessionRuntimeState(targetSessionId).questionRequest?.request_id !== requestObj.request_id) {
@@ -2056,6 +2062,10 @@ export async function getChatRuntimeStatus(sessionId: string): Promise<ChatRunti
     if (!resp.ok) return null;
     const data = await resp.json();
     if (composerIdentity() !== identity) return null;
+    if (latestPermissionPoll.get(pollKey) === poll && 'active_desktop_permission_mode' in data) {
+      sessionStore.setSessionDesktopApprovalStatus(sessionId, data.permission_review ?? null,
+        data.active_desktop_permission_mode ?? null);
+    }
     if ('permission_request' in data && latestPermissionPoll.get(pollKey) === poll &&
         sessionStore.getSessionRuntimeState(sessionId).permissionRevision === permissionRevision) {
       const p = data.permission_request;

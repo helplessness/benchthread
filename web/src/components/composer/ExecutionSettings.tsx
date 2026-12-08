@@ -43,8 +43,8 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
     const pane = root.closest('.composer-input-card');
     const details = root.querySelector<HTMLDetailsElement>('.composer-model-slot')!;
     let compact: boolean | undefined;
-    const observer = new ResizeObserver(() => {
-      const next = (pane?.clientWidth ?? window.innerWidth) - 24 <= 420;
+    const observer = new ResizeObserver(([entry]) => {
+      const next = entry.contentRect.width <= 420;
       if (next !== compact) details.open = !next;
       compact = next;
     });

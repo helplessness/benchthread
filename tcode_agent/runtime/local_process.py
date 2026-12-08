@@ -5,7 +5,7 @@ import os
 import signal
 
 
-async def start_local_process(command, *, cwd=None, stdin=None, stdout=None, stderr=None):
+async def start_local_process(command, *, cwd=None, stdin=None, stdout=None, stderr=None, env=None):
     """Start a shell command or a trusted configured argv in its own process group."""
     cancelled = False
     owner = asyncio.current_task()
@@ -16,7 +16,7 @@ async def start_local_process(command, *, cwd=None, stdin=None, stdout=None, std
         return not cancelled and (owner is None or owner.cancelling() <= cancellation_count)
 
     async def launch():
-        options = dict(cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr)
+        options = dict(cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr, env=env)
         if os.name == "nt":
             from .windows_process import start_windows_process
 

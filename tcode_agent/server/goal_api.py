@@ -11,9 +11,12 @@ from .goal_mode import ACTIVE, public_goal, change_goal, goal_service, flush_goa
 router = APIRouter()
 
 
+GoalDesktopPermission = Literal['ask', 'auto', 'review', 'full']
+
+
 class GoalStart(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    desktop_permission_mode: Literal['ask', 'auto'] | None = None
+    desktop_permission_mode: GoalDesktopPermission | None = None
     workspace_id: str = Field(min_length=1, max_length=128)
     objective: str = Field(min_length=1, max_length=4000)
     criteria: str = Field(default='完成用户研究目标中的要求，结论必须有可核验证据；不明确时先询问用户，不得虚构实验结果。', min_length=1, max_length=4000)
@@ -27,7 +30,7 @@ class GoalStart(BaseModel):
 
 class GoalAction(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    desktop_permission_mode: Literal['ask', 'auto'] | None = None
+    desktop_permission_mode: GoalDesktopPermission | None = None
     workspace_id: str = Field(min_length=1, max_length=128)
     goal_id: str = Field(min_length=1, max_length=100)
     action: Literal['pause', 'resume', 'stop', 'guide', 'answer', 'review_policy', 'edit']

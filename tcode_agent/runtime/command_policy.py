@@ -5,17 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shlex
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Optional
 
 from ..runtime.execution_profile import profile_allows_tool
 from ..runtime.telemetry import TelemetryGateway
+from .desktop_permissions import ApprovalReview, approval_allowed, has_full_access
 from ..types import ToolResult
 
 from ..file_lock import append_locked_text, state_thread_lock
@@ -80,6 +82,7 @@ class CommandPolicyDecision:
     violations: tuple[str, ...] = ()
     path_checks: tuple[dict[str, Any], ...] = ()
     approval_granted: tuple[str, ...] = ()
+    desktop_host: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -147,6 +150,33 @@ def _first_subcommand(args: list[str]) -> str:
         if not item.startswith("-"):
             return item.strip().lower()
     return ""
+
+
+def _without_literal_heredoc(command: str) -> str:
+    """Exclude a quoted stdin document from shell classification, not execution."""
+    header, newline, rest = command.partition('\n')
+    # ponytail: handle a quoted delimiter on a complete, leading command line.
+    # More complex shell syntax still follows the existing policy path.
+    match = re.fullmatch(
+        r'''(.+?)(?<![<\\])<<(-?)\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\3[ \t]*''', header,
+    )
+    if not (newline and match):
+        return command
+    prefix, strip_tabs, _, delimiter = match.groups()
+    # An opener inside an unfinished quote or an expansion isn't a simple
+    # shell redirection. Leave those commands to the existing classifier.
+    if any(operator in prefix for operator in ('<<', '`', '$(', '#')):
+        return command
+    try:
+        if not _segments(prefix):
+            return command
+    except ValueError:
+        return command
+    ending_prefix = '\t*' if strip_tabs else ''
+    closing = re.search(rf'(?m)^{ending_prefix}{re.escape(delimiter)}$', rest)
+    if not closing:
+        raise ValueError('命令缺少 here-document 的结束标记。')
+    return prefix + '\n;\n' + rest[closing.end():]
 
 
 def _classify(command: str, *, background: bool) -> tuple[set[str], list[str], list[list[str]]]:
@@ -234,8 +264,10 @@ def _path_tokens(
             checks.extend((item, "read") for item in path_candidates)
             continue
         if executable in {"cp", "install", "ln", "mv"} and path_candidates:
-            checks.extend((item, "read") for item in path_candidates[:-1])
-            checks.append((path_candidates[-1], "write"))
+            positional = [item for item in args if not item.startswith("-")]
+            destination = positional[-1]
+            checks.extend((item, "read") for item in path_candidates if item != destination)
+            checks.append((destination, "write"))
         elif executable in _WRITE_COMMANDS or executable in {"sed", "find"}:
             checks.extend((item, "write") for item in path_candidates)
     deduped: dict[tuple[str, str], None] = {}
@@ -298,6 +330,13 @@ def _permission_action(context: ToolContext, name: str) -> str:
     return "allow"
 
 
+_DESKTOP_BOUNDARY = frozenset({
+    "external_workdir", "external_read", "external_write", "sandbox_network_none",
+    "network_approval", "write_approval", "dynamic_code_write_capability",
+    "dynamic_code_network_capability",
+})
+
+
 def _effective_network(context: ToolContext, tool_name: str) -> str:
     try:
         from .sandbox import tool_should_run_in_sandbox
@@ -331,6 +370,9 @@ def evaluate_command_policy(
     background: bool = False,
     policy_override: Optional[dict[str, Any]] = None,
     approval_granted: tuple[str, ...] = (),
+    desktop_backend: Optional[str] = None,
+    prepared_environment: Optional[str] = None,
+    desktop_host: bool = False,
 ) -> CommandPolicyDecision:
     """Classify and decide without executing or prompting."""
 
@@ -341,23 +383,48 @@ def evaluate_command_policy(
         mode = "enforce"
     snapshot_id = str(extra.get("config_snapshot_id") or "")
     policy_fingerprint = str(extra.get("config_policy_fingerprint") or "")
+    force_desktop_sandbox = bool(prepared_environment or desktop_backend == "linux")
+    desktop_host = desktop_host or (has_full_access(context) and not force_desktop_sandbox)
     workspace = Path(
         str(extra.get("workdir") or os.getcwd())
     ).expanduser().resolve(strict=False)
     try:
         from .sandbox import tool_should_run_in_sandbox
 
-        sandboxed = tool_should_run_in_sandbox(tool_name, context)
+        sandboxed = not desktop_host and (force_desktop_sandbox or tool_should_run_in_sandbox(tool_name, context))
     except Exception:
         sandboxed = False
-    cwd = _policy_path(
-        str(requested_workdir or workspace),
-        workspace=workspace,
-        cwd=workspace,
-        sandboxed=sandboxed,
+    desktop_sandbox = (
+        sandboxed and tool_name in {"exec", "bash"}
+        and os.environ.get("TCODE_DESKTOP_MANAGED") == "1"
+        and os.environ.get("TCODE_DESKTOP_NATIVE_READY") == "1"
     )
+    desktop_linux = desktop_sandbox and desktop_backend == "linux"
+    host_tmp = None
+    if desktop_sandbox:
+        from .sandbox.native_temp import host_tmp_root, private_tmp_path
+
+        if not desktop_linux:
+            host_tmp = host_tmp_root()
+    # These handles fail closed in the desktop runtime before launching any
+    # process and always use a job-owned network with no external gateway.
+    internal_compose = desktop_linux and re.fullmatch(r"linux-compose-[0-9a-f]{64}", prepared_environment or "")
     fingerprint = _command_fingerprint(command)
-    if _WINDOWS and not sandboxed:
+    if desktop_host and has_full_access(context):
+        from ..tools.path_policy import resolve_desktop_host_cwd
+
+        try:
+            cwd = resolve_desktop_host_cwd(requested_workdir, context)
+        except (OSError, ValueError) as exc:
+            return CommandPolicyDecision(
+                False, "command.denied.workdir", str(exc), mode, (), (), fingerprint,
+                workspace.as_posix(), snapshot_id, policy_fingerprint, ("invalid_workdir",),
+            )
+    else:
+        cwd = _policy_path(
+            str(requested_workdir or workspace), workspace=workspace, cwd=workspace, sandboxed=sandboxed,
+        )
+    if _WINDOWS and not sandboxed and not desktop_host:
         # A POSIX lexer cannot approve cmd.exe expansion, redirection or
         # executable resolution. Job Objects do not enforce those permissions.
         return CommandPolicyDecision(
@@ -398,7 +465,7 @@ def evaluate_command_policy(
 
     try:
         categories, executables, parsed_segments = _classify(
-            command,
+            _without_literal_heredoc(command) if desktop_sandbox else command,
             background=background,
         )
     except ValueError as exc:
@@ -418,7 +485,7 @@ def evaluate_command_policy(
 
     violations: list[str] = []
     path_checks: list[dict[str, Any]] = []
-    if not _inside(cwd, workspace):
+    if not _inside(cwd, workspace) and not desktop_host:
         violations.append("external_workdir")
         path_checks.append(
             {
@@ -429,6 +496,26 @@ def evaluate_command_policy(
         )
 
     for raw_path, operation in _path_tokens(parsed_segments, categories):
+        if desktop_sandbox:
+            private_temp = private_tmp_path(raw_path)
+            if private_temp is not None:
+                if not private_temp:
+                    violations.append("external_write" if operation == "write" else "external_read")
+                continue
+        if desktop_linux and raw_path.startswith("/"):
+            raw_path = posixpath.normpath("/" + raw_path.lstrip("/"))
+            if raw_path != "/workspace" and not raw_path.startswith("/workspace/"):
+                path_checks.append(
+                    {
+                        "path_fingerprint": hashlib.sha256(raw_path.encode("utf-8")).hexdigest(),
+                        "operation": operation,
+                        "inside_workspace": False,
+                        "namespace": "desktop_linux",
+                    }
+                )
+                if operation != "read":
+                    violations.append("external_write" if operation == "write" else "external_read")
+                continue
         resolved = _policy_path(
             raw_path,
             workspace=workspace,
@@ -436,6 +523,7 @@ def evaluate_command_policy(
             sandboxed=sandboxed,
         )
         inside = _inside(resolved, workspace)
+        policy_root = workspace if inside else cwd if desktop_host else None
         path_checks.append(
             {
                 "path_fingerprint": hashlib.sha256(
@@ -445,7 +533,7 @@ def evaluate_command_policy(
                 "inside_workspace": inside,
             }
         )
-        if inside:
+        if policy_root is not None and _inside(resolved, policy_root):
             try:
                 from .sandbox.workspace_protection import (
                     hidden_workspace_paths,
@@ -453,7 +541,7 @@ def evaluate_command_policy(
                     workspace_path_matches,
                 )
 
-                relative = resolved.relative_to(workspace).as_posix()
+                relative = resolved.relative_to(policy_root).as_posix()
                 if workspace_path_matches(relative, hidden_workspace_paths()):
                     violations.append("hidden_workspace_path")
                 if operation == "write" and workspace_path_matches(
@@ -462,9 +550,11 @@ def evaluate_command_policy(
                     violations.append("read_only_workspace_path")
             except Exception:
                 pass
-        elif operation == "write" and not bool(policy.get("allow_external_write", False)):
+        elif host_tmp is not None and resolved.is_relative_to(host_tmp):
+            continue
+        elif not desktop_host and operation == "write" and not bool(policy.get("allow_external_write", False)):
             violations.append("external_write")
-        elif operation in {"read", "execute"} and not bool(
+        elif not desktop_host and operation in {"read", "execute"} and not bool(
             policy.get("allow_external_read", False)
         ):
             violations.append("external_read")
@@ -477,16 +567,16 @@ def evaluate_command_policy(
             violations.append("workspace_write_policy")
         if write_action == "deny" or not profile_allows_tool(execution_profile, "write"):
             violations.append("write_permission")
-        if write_action == "ask" and "write" not in approval_granted:
+        if not desktop_host and write_action == "ask" and "write" not in approval_granted:
             violations.append("write_approval")
     if "network" in categories:
         if not bool(policy.get("allow_network", True)):
             violations.append("network_policy")
         if network_action == "deny":
             violations.append("network_permission")
-        if network_action == "ask" and "network" not in approval_granted:
+        if not desktop_host and not internal_compose and network_action == "ask" and "network" not in approval_granted:
             violations.append("network_approval")
-        if _effective_network(context, tool_name) == "none":
+        if not desktop_host and not internal_compose and _effective_network(context, tool_name) == "none":
             violations.append("sandbox_network_none")
     if "dependency_install" in categories and not bool(
         policy.get("allow_dependency_install", True)
@@ -503,9 +593,9 @@ def evaluate_command_policy(
 
     # Arbitrary inline code can otherwise become an obvious permission bypass.
     if "dynamic_code" in categories:
-        if write_action != "allow" and "write" not in approval_granted:
+        if write_action == "deny" or (not desktop_host and write_action != "allow" and "write" not in approval_granted):
             violations.append("dynamic_code_write_capability")
-        if network_action != "allow" and "network" not in approval_granted:
+        if network_action == "deny" or (not desktop_host and network_action != "allow" and "network" not in approval_granted and not internal_compose):
             violations.append("dynamic_code_network_capability")
 
     unique_violations = tuple(sorted(set(violations)))
@@ -540,6 +630,7 @@ def evaluate_command_policy(
         violations=unique_violations,
         path_checks=tuple(path_checks),
         approval_granted=tuple(sorted(set(approval_granted))),
+        desktop_host=desktop_host and not enforced,
     )
 
 
@@ -582,6 +673,8 @@ async def authorize_command(
     tool_name: str,
     requested_workdir: Optional[str] = None,
     background: bool = False,
+    desktop_backend: Optional[str] = None,
+    prepared_environment: Optional[str] = None,
 ) -> CommandPolicyDecision:
     decision = evaluate_command_policy(
         command,
@@ -589,24 +682,62 @@ async def authorize_command(
         tool_name=tool_name,
         requested_workdir=requested_workdir,
         background=background,
+        desktop_backend=desktop_backend,
+        prepared_environment=prepared_environment,
     )
+    if (os.environ.get("TCODE_DESKTOP_MANAGED") == "1"
+            and getattr(context, "desktop_permissions", None) is not None
+            and not decision.desktop_host
+            and not prepared_environment and desktop_backend != "linux"
+            and set(decision.violations) & {"external_workdir", "external_read", "external_write", "sandbox_network_none"}
+            and set(decision.violations) <= _DESKTOP_BOUNDARY):
+        host_decision = evaluate_command_policy(
+            command, context=context, tool_name=tool_name, requested_workdir=decision.workdir,
+            background=background, desktop_host=True,
+        )
+        prompt = (context.extra or {}).get("__permission_prompt__")
+        if host_decision.allowed and callable(prompt):
+            answer = await prompt(tool_name, {
+                "command": command, "workdir": host_decision.workdir, "background": background,
+                "execution": "outside_sandbox",
+                "sandbox_escalation": list(decision.violations),
+            })
+            if approval_allowed(answer):
+                decision = replace(host_decision, approval_granted=("desktop_host",))
+            else:
+                decision = replace(
+                    decision, allowed=False, code="command.denied.approval",
+                    reason=answer.refusal_message() if isinstance(answer, ApprovalReview)
+                    else "该操作未获批准。请改用权限范围内的一条实际不同的路径。",
+                )
+        CommandPolicyAudit.record(decision, context, tool_name)
+        return decision
     approvals: list[str] = []
+    review_refusal = None
     if decision.mode == "enforce":
         ask_callback = (context.extra or {}).get("__permission_ask__")
+        desktop_prompt = (context.extra or {}).get("__permission_prompt__") if context.desktop_permissions else None
         for permission, marker in (
             ("write", "write_approval"),
             ("network", "network_approval"),
         ):
             if marker not in decision.violations:
                 continue
-            if not callable(ask_callback):
+            if callable(desktop_prompt):
+                answer = await desktop_prompt(tool_name, {
+                    "command": command, "workdir": decision.workdir, "permission": permission,
+                    "sandbox_escalation": [marker],
+                })
+                if isinstance(answer, ApprovalReview) and not answer:
+                    review_refusal = answer
+            elif callable(ask_callback):
+                answer = await context.ask(permission, [f"{tool_name}: {', '.join(decision.categories)}"])
+            else:
                 continue
-            approved = await context.ask(
-                permission,
-                [f"{tool_name}: {', '.join(decision.categories)}"],
-            )
-            if approved:
+            if approval_allowed(answer):
                 approvals.append(permission)
+            elif callable(desktop_prompt):
+                break
         if approvals:
             decision = evaluate_command_policy(
                 command,
@@ -615,7 +746,12 @@ async def authorize_command(
                 requested_workdir=requested_workdir,
                 background=background,
                 approval_granted=tuple(approvals),
+                desktop_backend=desktop_backend,
+                prepared_environment=prepared_environment,
             )
+    if review_refusal is not None:
+        decision = replace(decision, allowed=False, code="command.denied.approval",
+                           reason=review_refusal.refusal_message())
     CommandPolicyAudit.record(decision, context, tool_name)
     return decision
 
@@ -630,25 +766,37 @@ def denied_command_result(
         compatibility_message = (
             " Current runtime does not grant write permission."
         )
-    recoverable_read_denial = (
-        set(decision.categories).issubset({"read_only"})
-        and bool(decision.violations)
-        and set(decision.violations).issubset(
-            {"external_read", "external_workdir", "hidden_workspace_path"}
-        )
+    violations = set(decision.violations)
+    recoverable_path_denial = (
+        set(decision.categories).issubset({"read_only", "workspace_write"})
+        and bool(violations)
+        and violations.issubset({"external_read", "external_workdir", "external_write", "hidden_workspace_path"})
     )
+    recoverable_setup_denial = (
+        os.environ.get("TCODE_DESKTOP_MANAGED") == "1"
+        and set(decision.categories) == {"dependency_install", "network", "workspace_write"}
+        and "sandbox_network_none" in violations
+        and violations.issubset({"network_approval", "sandbox_network_none"})
+    )
+    recoverable = recoverable_path_denial or recoverable_setup_denial or decision.code == "command.denied.approval"
+    if recoverable_setup_denial:
+        compatibility_message += " 请使用 environment_prepare 按当前工作区权限准备依赖，然后复用返回的环境。"
+    if recoverable_path_denial:
+        compatibility_message += " 可将输入或临时输出改为当前工作区内允许访问的相对路径后继续。"
+        if "external_write" in violations and os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
+            compatibility_message += " 桌面命令可在 \"$TMPDIR\" 写入本次执行的临时文件。准备依赖可使用 environment_prepare。"
     return ToolResult(
         title=title,
         output="",
         error=f"[{decision.code}] {decision.reason}{compatibility_message}",
         metadata={
             "execution_skipped": True,
-            # A denied read remains denied, but the Agent can safely retry with
-            # an allowed workspace path.  Treating it as terminal incorrectly
-            # changed otherwise successful async tasks to "blocked".
-            "terminal_tool_error": not recoverable_read_denial,
-            "retryable": recoverable_read_denial,
-            "should_end_turn": not recoverable_read_denial,
+            "permission_denied": decision.code == "command.denied.approval",
+            # The refused command stays denied. The task may continue via an
+            # allowed path or the separately authorized provisioner.
+            "terminal_tool_error": not recoverable,
+            "retryable": recoverable,
+            "should_end_turn": not recoverable,
             "blocked_by_write_permission": (
                 "write_permission" in decision.violations
             ),

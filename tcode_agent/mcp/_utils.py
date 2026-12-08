@@ -790,155 +790,60 @@ async def _check_human_review_required(
     unavailable = {"requires_review": False, "reason": "check_unavailable"}
     if async_admission:
         payload["async_admission"] = True
-        if os.environ.get("HUMAN_REVIEW_ENABLED", "").strip().lower() in {"0", "false", "no", "off"}:
-            return {"requires_review": False, "reason": "human_review_disabled"}
-        tracker_base = os.environ.get("TCODE_TRACKER_API_BASE", "").rstrip("/")
-        desktop = os.environ.get("TCODE_DESKTOP_MANAGED") == "1"
-        web_base = os.environ.get("TCODE_WEB_SELF_BASE", "").rstrip("/")
-        if (desktop and (not api_base or api_base == tracker_base)) or (
-            not desktop and web_base and (not api_base or api_base == web_base)
-        ):
-            # Unlike an unauthenticated loopback HTTP call, this path knows the
-            # owning workspace. Use the same evaluator as the HTTP endpoint.
+    enabled = os.environ.get("HUMAN_REVIEW_ENABLED", "").strip().lower()
+    if enabled in {"0", "false", "no", "off"}:
+        return {"requires_review": False, "reason": "human_review_disabled"}
+
+    desktop = os.environ.get("TCODE_DESKTOP_MANAGED") == "1"
+    local_base = os.environ.get(
+        "TCODE_TRACKER_API_BASE" if desktop else "TCODE_WEB_SELF_BASE", ""
+    ).rstrip("/")
+    if not api_base or api_base == local_base:
+        try:
             from ..server.human_review_api import _evaluate_human_review
             from ..server.job_workspace import _human_review_config_path
             from ..server.auth import auth_required
             from ..server.state import ServerState
             from ..server.workdirs import workspace_context_from_managed_path
+
+            path = _human_review_config_path()
+            if not path.exists() and not enabled and not os.environ.get("HUMAN_REVIEW_CONFIG_PATH"):
+                return {"requires_review": False, "reason": "human_review_not_configured"}
+            config = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(config, dict) or type(config.get("enabled")) is not bool:
+                return unavailable
+            if not config["enabled"]:
+                return {"requires_review": False, "reason": "human_review_disabled"}
             workdir = _context_control_workdir(context)
-            try:
-                path = _human_review_config_path()
-                if (not path.exists() and not os.environ.get("HUMAN_REVIEW_ENABLED")
-                        and not os.environ.get("HUMAN_REVIEW_CONFIG_PATH")):
-                    return {"requires_review": False, "reason": "human_review_not_configured"}
+            if not workdir:
+                return unavailable
+            if desktop or auth_required():
                 owner = workspace_context_from_managed_path(ServerState.get_workdir(), workdir)
                 extra = getattr(context, "extra", None) or {}
-                if not workdir or ((desktop or auth_required()) and (
-                    not owner or any(extra.get(k) and extra[k] != getattr(owner, k)
-                                     for k in ("tenant_id", "user_id", "workspace_id"))
-                )):
+                if not owner or any(extra.get(k) and extra[k] != getattr(owner, k)
+                                    for k in ("tenant_id", "user_id", "workspace_id")):
                     return unavailable
-                config = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(config, dict) or type(config.get("enabled")) is not bool:
-                    return unavailable
-                return _evaluate_human_review(payload, config, allowed_workdir_root=workdir)
-            except Exception:
-                return unavailable
-
-    def _local_review_fallback() -> dict:
-        def _check_input_params_local(args: dict, conditions: dict) -> tuple[bool, str]:
-            for param, condition in conditions.items():
-                if param not in args:
-                    continue
-                op = condition.get("operator", "eq")
-                threshold = condition.get("value")
-                value = args[param]
-
-                if op == "gt" and isinstance(value, (int, float)) and value > threshold:
-                    return True, f"parameter_{param}_exceeds_threshold"
-                if op == "lt" and isinstance(value, (int, float)) and value < threshold:
-                    return True, f"parameter_{param}_below_threshold"
-                if op == "gte" and isinstance(value, (int, float)) and value >= threshold:
-                    return True, f"parameter_{param}_gte_threshold"
-                if op == "lte" and isinstance(value, (int, float)) and value <= threshold:
-                    return True, f"parameter_{param}_lte_threshold"
-                if op == "eq" and str(value) == str(threshold):
-                    return True, f"parameter_{param}_equals_{threshold}"
-                if op == "neq" and str(value) != str(threshold):
-                    return True, f"parameter_{param}_not_equals_{threshold}"
-            return False, ""
-
-        try:
-            enabled = str(os.environ.get("HUMAN_REVIEW_ENABLED", "true")).strip().lower()
-            if enabled in {"0", "false", "no", "off"}:
-                return {"requires_review": False, "reason": "human_review_disabled"}
-
-            approved = _find_approved_review_for_call_local(
-                tool_server=tool_server,
-                tool_name=tool_name,
-                tool_args=tool_args,
-                context=context,
-            )
-            if approved is not None:
-                approved_override = approved.get("approved_tool_args_override")
-                if not isinstance(approved_override, dict):
-                    approved_override = None
-                return {
-                    "requires_review": False,
-                    "reason": "approved_review_reused",
-                    "trigger": "approved_review_match_local",
-                    "approved_review_identifier": str(
-                        approved.get("identifier", "") or ""
-                    ),
-                    "approved_comments": str(approved.get("comments", "") or ""),
-                    "approved_tool_args_override": approved_override,
-                }
-
-            config_path = os.environ.get("HUMAN_REVIEW_CONFIG_PATH", "").strip()
-            if not config_path:
-                base = (
-                    os.environ.get("TCODE_CONFIG_ROOT")
-                    or os.environ.get("TCODE_WORKDIR")
-                    or os.getcwd()
-                )
-                config_path = str(Path(base) / "human_review.json")
-            cfg = Path(config_path)
-            if not cfg.is_file():
-                return {"requires_review": False, "reason": "check_unavailable"}
-
-            config = json.loads(cfg.read_text(encoding="utf-8"))
-            if not isinstance(config, dict) or not config.get("enabled", False):
-                return {"requires_review": False, "reason": "human_review_disabled"}
-
-            required_tools = config.get("required_review_tools", {})
-            server = str(tool_server or "").strip().lower()
-            name = str(tool_name or "").strip()
-            if isinstance(required_tools, dict):
-                server_cfg = required_tools.get(server)
-                if isinstance(server_cfg, dict):
-                    tools = server_cfg.get("tools", [])
-                    if isinstance(tools, list) and name in tools:
-                        auto_conditions = server_cfg.get("auto_review_conditions", {})
-                        if isinstance(auto_conditions, dict) and auto_conditions:
-                            match, trigger = _check_input_params_local(
-                                tool_args, auto_conditions
-                            )
-                            if match:
-                                return {
-                                    "requires_review": True,
-                                    "reason": str(server_cfg.get("reason", "需要人工确认") or "需要人工确认"),
-                                    "trigger": trigger,
-                                    "check_type": "input_param",
-                                }
-                        else:
-                            return {
-                                "requires_review": True,
-                                "reason": str(server_cfg.get("reason", "需要人工确认") or "需要人工确认"),
-                                "trigger": "local_config_fallback",
-                                "check_type": "input_param",
-                            }
+            return _evaluate_human_review(payload, config, allowed_workdir_root=workdir)
         except Exception:
-            pass
-        return {"requires_review": False, "reason": "check_unavailable"}
+            return unavailable
 
     try:
         url = f"{api_base}/api/human-review/check-required"
         async with aiohttp.ClientSession() as session:
             async with session.post(
-                url, json=payload, timeout=aiohttp.ClientTimeout(total=5),
-                **({"allow_redirects": False} if async_admission else {}),
+                url, json=payload, timeout=aiohttp.ClientTimeout(total=5), allow_redirects=False,
             ) as resp:
                 if resp.status == 200:
                     decision = await resp.json()
-                    if async_admission and isinstance(decision, dict) and decision.get("reason") == "approved_review_reused":
-                        # Older external review services may ignore async_admission.
-                        return {"requires_review": True, "reason": "新的计算申请，需要重新审核。", "trigger": "fresh_submission"}
-                    if not async_admission or (isinstance(decision, dict) and type(decision.get("requires_review")) is bool):
+                    if isinstance(decision, dict) and type(decision.get("requires_review")) is bool:
+                        if async_admission and decision.get("reason") == "approved_review_reused":
+                            # An older external evaluator may ignore async_admission.
+                            return {"requires_review": True, "reason": "新的计算申请，需要重新审核。", "trigger": "fresh_submission"}
                         return decision
     except Exception:
         pass
 
-    return unavailable if async_admission else _local_review_fallback()
+    return unavailable
 
 
 async def _build_review_session_data(context: Optional[ToolContext]) -> dict[str, str]:

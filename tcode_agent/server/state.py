@@ -39,6 +39,7 @@ class ServerState:
     abort_events: Dict[str, asyncio.Event] = {}
     permission_futures: Dict[str, Dict[str, asyncio.Future]] = {}
     permission_requests: Dict[str, Dict[str, dict[str, Any]]] = {}
+    permission_reviews: dict[str, dict[str, Any]] = {}
     question_futures: Dict[str, Dict[str, asyncio.Future]] = {}
     question_requests: Dict[str, Dict[str, dict[str, Any]]] = {}
     _workdir: str = None
@@ -508,6 +509,7 @@ class ServerState:
                     future.set_result("reject")
             del cls.permission_futures[session_id]
         cls.permission_requests.pop(session_id, None)
+        cls.permission_reviews.pop(session_id, None)
         if session_id in cls.agents:
             if session_id in cls.providers:
                 provider = cls.providers[session_id]

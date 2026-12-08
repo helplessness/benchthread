@@ -262,6 +262,7 @@ class QuestionPayload(BaseModel):
     options: list[str] = Field(default_factory=list)
     allow_custom: bool = True
     display: Optional[str] = None
+    recommended_option: Optional[str] = None
 
 
 class ToolUsingEvent(ProtocolModel):

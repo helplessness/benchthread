@@ -33,9 +33,11 @@ def project_names(runtime, context):
 
 
 @contextmanager
-def opened(row, rel, directory=False):
+def opened(row, rel, directory=False, *, environment=False):
     parts = rel.split("/") if rel else []
-    if any(not p or p.startswith(".") or p == "node_modules" for p in parts):
+    if any(not p or p.startswith(".") or p == "node_modules" for p in parts) and not (
+        environment and project_roots.environment_readable(rel)
+    ):
         raise HTTPException(403, "项目路径不可访问")
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with ExitStack() as stack:
@@ -67,46 +69,48 @@ def available(row):
 
 def snapshot(row, rel, workspace):
     # Publish the selected version under its digest for sandbox reads and remote uploads.
-    with opened(row, rel) as fd:
+    cache = workspace / "project-inputs"
+    with opened(row, rel) as fd, ExitStack() as stack:
         before = os.fstat(fd)
         limit = 100 * 1024 * 1024
         if before.st_size > limit:
             raise HTTPException(413, "输入文件超过 100 MiB")
-        data = bytearray()
-        while chunk := os.read(fd, 1024 * 1024):
-            data.extend(chunk)
-            if len(data) > limit:
-                raise HTTPException(413, "输入文件超过 100 MiB")
-        after = os.fstat(fd)
-        if before.st_mtime_ns != after.st_mtime_ns or before.st_size != len(data):
-            raise HTTPException(409, "文件在读取期间发生变化，请重试")
-    cache = workspace / "project-inputs"
-    cache.mkdir(exist_ok=True)
-    with ExitStack() as stack:
+        cache.mkdir(exist_ok=True)
+
         def op(path, flags, **kwargs):
-            fd = os.open(path, flags | os.O_NOFOLLOW, **kwargs)
-            stack.callback(os.close, fd)
-            return fd
+            descriptor = os.open(path, flags | os.O_NOFOLLOW, **kwargs)
+            stack.callback(os.close, descriptor)
+            return descriptor
+
         parent = op(cache, os.O_DIRECTORY)
-        digest = hashlib.sha256(data).hexdigest()
-        try:
-            os.mkdir(digest, 0o700, dir_fd=parent)
-        except FileExistsError:
-            pass
-        dest = op(digest, os.O_DIRECTORY, dir_fd=parent)
         name = Path(rel).name
         temporary = ".tmp-" + secrets.token_hex(12)
-        out = op(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode=0o600, dir_fd=dest)
+        out = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=parent)
         try:
-            with os.fdopen(os.dup(out), "wb") as output:
-                output.write(data)
-            os.replace(temporary, name, src_dir_fd=dest, dst_dir_fd=dest)
+            digest = hashlib.sha256()
+            size = 0
+            with os.fdopen(out, "wb") as output:
+                while chunk := os.read(fd, 1024 * 1024):
+                    size += len(chunk)
+                    if size > limit:
+                        raise HTTPException(413, "输入文件超过 100 MiB")
+                    digest.update(chunk)
+                    output.write(chunk)
+            if before.st_mtime_ns != os.fstat(fd).st_mtime_ns or before.st_size != size:
+                raise HTTPException(409, "文件在读取期间发生变化，请重试")
+            digest_name = digest.hexdigest()
+            try:
+                os.mkdir(digest_name, 0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+            dest = op(digest_name, os.O_DIRECTORY, dir_fd=parent)
+            os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=dest)
         finally:
             try:
-                os.unlink(temporary, dir_fd=dest)
+                os.unlink(temporary, dir_fd=parent)
             except FileNotFoundError:
                 pass
-    return cache / digest / name
+    return cache / digest_name / name
 
 
 def managed_input_snapshot(workspace, relative):
@@ -173,7 +177,8 @@ def mirror_upload(runtime, owner, grant, relative, temporary):
     with workdirs._WORKSPACE_MUTATION_LOCK:
         workdirs.assert_workspace_active(runtime, owner)
         if grant["access"] == "rw" and binding(runtime, owner) == grant:
-            publish_bound(runtime, owner, grant, relative, temporary.read_bytes())
+            with temporary.open("rb") as source:
+                publish_bound(runtime, owner, grant, relative, source)
 
 
 def rename_bound(runtime, owner, grant, relative, name):

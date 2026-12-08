@@ -3,7 +3,7 @@ import {researchActionReceipts,researchActionDisplayKey} from '../utils/research
 import {hypothesisMapLinks} from '../api/hypothesisMap';
 import {HypothesisEvidenceSummary} from './HypothesisEvidenceMap';
 import { publicNarrationText, toolDisplayLabel } from '../utils/userFacingLabels';
-import { For, Index, Show, createEffect, createMemo, createSignal, on, onCleanup, untrack, type JSX } from 'solid-js';
+import { For, Index, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX } from 'solid-js';
 import { sessionStore, type Message } from '../stores/session';
 import MessageItem, { ToolCallItem } from './MessageItem';
 import HumanReviewCard, { reviewReferences } from './HumanReviewCard';
@@ -19,6 +19,7 @@ import ResearchSessionPanel, { type ResearchSessionTab } from './ResearchSession
 import { ResearchChangesSummary } from './ResearchChangesPanel';
 import { researchChangesLinks } from '../api/researchChanges';
 import ArtifactDirectoryCard, { directoryFromTool, withoutDirectoryEcho } from './ArtifactDirectoryCard';
+import { publishedFileAliases } from '../utils/inlineFiles';
 
 interface ChatViewProps {
   turns: PresentedChatTurn[];
@@ -161,9 +162,11 @@ export function MainProcessGroup(props: {
 }
 
 export function MainChatTurn(props: { turn: PresentedChatTurn; latestAssistantMessageId: string }) {
-  const directories = createMemo(() => collectProcessTools([
+  const turnTools = createMemo(() => collectProcessTools([
     ...props.turn.processMessages, ...(props.turn.result ? [props.turn.result] : []),
-  ]).flatMap(({tool}) => directoryFromTool(tool) || []));
+  ]).map(({tool}) => tool));
+  const directories = createMemo(() => turnTools().flatMap(tool => directoryFromTool(tool) || []));
+  const fileAliases = createMemo(() => publishedFileAliases(turnTools()));
   const renderDirectories = () => <Index each={directories()}>{page =>
     <ArtifactDirectoryCard page={page()} sessionId={sessionStore.currentSessionId() || ''} />
   }</Index>;
@@ -208,6 +211,7 @@ export function MainChatTurn(props: { turn: PresentedChatTurn; latestAssistantMe
     <Show when={props.turn.result}>
       {message => <div class="main-chat-row main-chat-row--agent">
         <MessageItem message={cleanDirectoryEcho(message())} latestAssistantMessageId={props.latestAssistantMessageId}
+          fileAliases={fileAliases()}
           renderResultContent={directories().length ? renderDirectories : undefined}/>
       </div>}
     </Show>
@@ -653,7 +657,7 @@ export default function ChatView(props: ChatViewProps) {
       </Show>
 
       <Show when={userScrolledUp() && (sessionStore.questionRequest() || (!sessionStore.isRunning() && presentedTurns().length > 0))}>
-        <div class="pointer-events-none sticky bottom-0 z-10 flex justify-center py-3">
+        <div class="chat-latest-reply pointer-events-none sticky bottom-0 z-10 flex justify-center py-3">
           <div class="pointer-events-auto">
             <Show when={sessionStore.questionRequest()} fallback={<JumpToLatestButton />}>
               <button type="button" class="rounded-full border border-[#f1a02b]/30 bg-[#211a0f] px-4 py-2 text-xs text-[#ffe1b3]" onClick={jumpToLatest}>
@@ -664,8 +668,24 @@ export default function ChatView(props: ChatViewProps) {
         </div>
       </Show>
       <Show when={sessionStore.isRunning() && !sessionStore.questionRequest()}>
-        <div class="sticky bottom-0 z-10 pb-3 pt-4">
-          <div class="mx-auto flex max-w-6xl gap-3 rounded-2xl border border-[#38b46a]/28 bg-[#102017]/92 px-4 py-3 shadow-[0_18px_40px_rgba(0,0,0,0.26)] backdrop-blur">
+        <div class="chat-running-dock sticky bottom-0 z-10 pb-3 pt-4" ref={element => {
+          if (document.documentElement.dataset.desktop !== 'true') return;
+          onMount(() => {
+            const body = element.closest<HTMLElement>('.studio-chat-body');
+            if (!body) return;
+            const observer = new ResizeObserver(() => {
+              body.style.setProperty('--chat-running-dock-height', `${element.offsetHeight}px`);
+              scheduleScrollAfterContentResize();
+            });
+            observer.observe(element);
+            onCleanup(() => {
+              observer.disconnect();
+              body.style.removeProperty('--chat-running-dock-height');
+              scheduleScrollAfterContentResize();
+            });
+          });
+        }}>
+          <div class="chat-running-card mx-auto flex max-w-6xl gap-3 rounded-2xl border border-[#38b46a]/28 bg-[#102017]/92 px-4 py-3 shadow-[0_18px_40px_rgba(0,0,0,0.26)] backdrop-blur">
             <div class="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-[#38b46a]/14">
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="h-5 w-5 text-[#7ee787]">
                 <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/>

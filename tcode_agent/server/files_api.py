@@ -5,6 +5,7 @@ This module never imports the application entry point.
 """
 
 import asyncio
+import codecs
 import hashlib
 import mimetypes
 import os
@@ -14,9 +15,13 @@ import tempfile
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
+from python_multipart.exceptions import MultipartParseError
 from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile as MultipartUploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 from . import project_files, project_roots, managed_files
 
 from ._shared import (
@@ -34,6 +39,9 @@ from ..presentation import find_presented_image_block, inspect_image_file
 from .workspace_files import collect_user_visible_workspace_files
 
 router = APIRouter()
+_TEXT_PREVIEW_BYTES = 512 * 1024
+_DEFAULT_UPLOAD_BYTES = 100 * 1024 * 1024
+_MULTIPART_OVERHEAD_BYTES = 64 * 1024
 
 
 @router.get("/api/files/history")
@@ -350,13 +358,22 @@ async def get_file_content(
     if not full_path.is_file():
         raise HTTPException(404, "File not found")
     try:
-        data = await asyncio.to_thread(managed_files.read, _base_dir, full_path)
-        content = data.decode("utf-8")
-        if "\x00" in content[:8192]:
-            raise HTTPException(400, "Binary file")
-        return {"path": path, "content": content, "size": len(data)}
+        content, size, truncated = await asyncio.to_thread(_read_text_preview, _base_dir, full_path)
+        return {"path": path, "content": content, "size": size, "truncated": truncated}
     except UnicodeDecodeError:
         raise HTTPException(400, "Cannot read file")
+
+
+def _read_text_preview(root: Path, path: Path) -> tuple[str, int, bool]:
+    with managed_files.opened(root, path) as stream:
+        data = stream.read(_TEXT_PREVIEW_BYTES + 1)
+        size = os.fstat(stream.fileno()).st_size
+    truncated = len(data) > _TEXT_PREVIEW_BYTES
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    content = decoder.decode(data[:_TEXT_PREVIEW_BYTES], final=not truncated)
+    if "\x00" in content[:8192]:
+        raise HTTPException(400, "Binary file")
+    return content, size, truncated
 
 
 def _resolve_local_file_access(
@@ -390,8 +407,8 @@ async def download_file(
         raise HTTPException(404, "File not found")
 
     filename = full_path.name
-    return managed_files.response(
-        _base_dir, full_path,
+    return await run_in_threadpool(
+        managed_files.response, _base_dir, full_path,
         filename=filename,
         media_type="application/octet-stream",
     )
@@ -411,13 +428,13 @@ async def inline_file(
     filename = full_path.name
     media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
     if _is_unsafe_inline_file(filename, media_type):
-        return managed_files.response(
-            _base_dir, full_path,
+        return await run_in_threadpool(
+            managed_files.response, _base_dir, full_path,
             filename=filename,
             media_type="application/octet-stream",
         )
-    return managed_files.response(
-        _base_dir, full_path,
+    return await run_in_threadpool(
+        managed_files.response, _base_dir, full_path,
         filename=filename,
         media_type=media_type,
         content_disposition_type="inline",
@@ -435,8 +452,8 @@ async def html_preview(
     _base_dir, full_path = _resolve_local_file_access(path, workspace_context)
     if not full_path.is_file() or full_path.suffix.lower() not in {".html", ".htm"}:
         raise HTTPException(404, "HTML file not found")
-    return managed_files.response(
-        _base_dir, full_path,
+    return await run_in_threadpool(
+        managed_files.response, _base_dir, full_path,
         media_type="text/html; charset=utf-8",
         content_disposition_type="inline",
         headers={
@@ -509,23 +526,72 @@ async def presented_image(
         raise
 
 
-@router.post("/api/files/upload")
+def _upload_limit() -> int:
+    try:
+        return max(1, int(os.environ.get("TCODE_UPLOAD_MAX_FILE_SIZE_BYTES") or _DEFAULT_UPLOAD_BYTES))
+    except ValueError:
+        return _DEFAULT_UPLOAD_BYTES
+
+
+def _upload_too_large(limit: int) -> HTTPException:
+    return HTTPException(413, f"单文件不能超过 {limit / (1024 * 1024):g} MiB（{limit} 字节）")
+
+
+class _UploadBodyTooLarge(MultiPartException):
+    pass
+
+
+async def _workspace_upload(request: Request):
+    limit = _upload_limit()
+    body_limit = limit + _MULTIPART_OVERHEAD_BYTES
+    content_length = request.headers.get("content-length", "")
+    if content_length.isdecimal() and int(content_length) > body_limit:
+        raise _upload_too_large(limit)
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "multipart/form-data":
+        raise HTTPException(422, "缺少上传文件")
+
+    async def bounded_body():
+        received = 0
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > body_limit:
+                # MultiPartException also closes partially spooled files on older Starlette versions.
+                raise _UploadBodyTooLarge("Upload body exceeds size limit")
+            yield chunk
+
+    try:
+        form = await MultiPartParser(request.headers, bounded_body(), max_files=1).parse()
+    except _UploadBodyTooLarge as exc:
+        raise _upload_too_large(limit) from exc
+    except (MultiPartException, MultipartParseError) as exc:
+        raise HTTPException(400, "上传表单格式无效") from exc
+    try:
+        file = form.get("file")
+        if not isinstance(file, MultipartUploadFile):
+            raise HTTPException(422, "缺少上传文件")
+        if file.size is not None and file.size > limit:
+            raise _upload_too_large(limit)
+        yield file
+    finally:
+        await form.close()
+
+
+@router.post("/api/files/upload", openapi_extra={"requestBody": {
+    "required": True,
+    "content": {"multipart/form-data": {"schema": {
+        "type": "object", "required": ["file"],
+        "properties": {"file": {"type": "string", "format": "binary"}},
+    }}},
+}})
 async def upload_file(
     request: Request,
-    file: UploadFile = File(...),
+    file: Annotated[UploadFile, Depends(_workspace_upload)],
     session_id: str = Query(""),
     workdir_name: str = Query(""),
     workspace_id: str = Query(""),
     relative_path: str = Query(""),
 ):
-    default_max_file_size = 100 * 1024 * 1024
-    try:
-        max_file_size = max(
-            1,
-            int(os.environ.get("TCODE_UPLOAD_MAX_FILE_SIZE_BYTES") or default_max_file_size),
-        )
-    except Exception:
-        max_file_size = default_max_file_size
+    max_file_size = _upload_limit()
     filename = os.path.basename(file.filename or "uploaded_file")
     if not filename:
         filename = "uploaded_file"
@@ -583,13 +649,6 @@ async def upload_file(
     with tempfile.NamedTemporaryFile(prefix="tcode-upload-", delete=False) as staging:
         temp_path = Path(staging.name)
 
-    def _cleanup_temp_upload() -> None:
-        try:
-            if temp_path.exists():
-                temp_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-
     try:
         with open(temp_path, "wb") as f:
             while True:
@@ -598,7 +657,7 @@ async def upload_file(
                     break
                 total_bytes += len(chunk)
                 if total_bytes > max_file_size:
-                    raise HTTPException(413, "single file exceeds 100MB limit")
+                    raise _upload_too_large(max_file_size)
                 content_hasher.update(chunk)
                 f.write(chunk)
         # Publish through pinned directory descriptors; retain the private staging
@@ -693,11 +752,14 @@ async def upload_file(
             "message": "File uploaded successfully",
         }
     except HTTPException:
-        _cleanup_temp_upload()
         raise
     except Exception as e:
-        _cleanup_temp_upload()
         raise HTTPException(500, f"Upload failed: {str(e)}")
+    finally:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _artifact_service_url(service_id: str = '') -> str:

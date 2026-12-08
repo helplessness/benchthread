@@ -201,6 +201,7 @@ Use this tool when you recognize that a task matches one of the available skills
                 "sandbox_dir": staged_item.get("container_path"),
                 "host_dir": staged_item.get("source_path"),
                 "workspace_dir": staged_item.get("path"),
+                "workspace_relative_dir": staged_item.get("relative_path"),
                 "sandbox_access": "workspace",
                 "import_mode": staged_item.get("import_mode"),
                 "imported": bool(staged_item.get("imported")),
@@ -254,14 +255,16 @@ Use this tool when you recognize that a task matches one of the available skills
         skill_dir = os.path.dirname(skill.location)
         sandbox_metadata = cls._sandbox_skill_metadata(skill, context)
         sandbox_dir = str(sandbox_metadata.get("sandbox_dir") or "").strip()
-        display_dir = sandbox_dir or skill_dir
+        desktop_dir = (sandbox_metadata.get("workspace_relative_dir")
+                       if os.environ.get("TCODE_DESKTOP_MANAGED") == "1" else None)
+        display_dir = desktop_dir or sandbox_dir or skill_dir
         related_files = cls._related_files(skill)
         display_files: list[str] = []
         for file_path in related_files:
             if sandbox_dir:
                 try:
                     rel = Path(file_path).resolve().relative_to(Path(skill_dir).resolve()).as_posix()
-                    display_files.append(f"{sandbox_dir.rstrip('/')}/{rel}")
+                    display_files.append(f"{display_dir.rstrip('/')}/{rel}")
                     continue
                 except Exception:
                     pass
@@ -316,6 +319,12 @@ Use this tool when you recognize that a task matches one of the available skills
                 "\nSandbox note: this skill directory is mounted read-only inside the sandbox. "
                 "Use the base directory above and the container's `python`/`python3`; "
                 "do not use host Python interpreter paths or host skill paths in bash/exec commands.\n"
+            )
+        elif desktop_dir:
+            sandbox_note = (
+                "\nThe base directory is relative to the workspace root. Use it directly from the default "
+                "working directory, or resolve it against the `TALL_WORKSPACE` environment variable "
+                "in scripts started from another directory. Use workspace-relative output paths.\n"
             )
         elif sandbox_access == "workspace":
             sandbox_note = (
@@ -544,6 +553,11 @@ Relative paths in this skill are relative to this base directory.
                 )
 
         output, metadata = self.render_skill_content(skill, context)
+        activate = extra.get("__tool_discovery_activate__")
+        if skill.actions and callable(activate) and "skill_run" not in (extra.get("current_tool_ids") or ()):
+            activation = await activate(["skill_run"])
+            if "skill_run" in activation.get("activated", []):
+                output = "Declared actions are available through skill_run on the next model call.\n" + output
         if binding is not None:
             metadata.update(
                 {

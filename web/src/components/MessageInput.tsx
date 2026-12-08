@@ -19,7 +19,7 @@ import SlashCommandMenu from './composer/SlashCommandMenu';
 import { builtinCommands, filterCommands, findCommandTrigger, parseBuiltinCommand, skillCommandItems, type CommandItem } from './composer/slashCommands';
 import { compactSession, getSkillCatalog, type SkillCatalogItem } from '../api/client';
 import { createSignal, createUniqueId, Show, For, onMount, createEffect, onCleanup, createMemo, on, untrack } from 'solid-js';
-import { sendMessage, cancelMessage, getAgents, getModels, getChatRuntimes, selectModel, getPluginCommands, bootstrapSession, closeSessionSubagents, guideRunningSession, askSideQuestion, chatWithSubagent, getTeamCatalog, type ChatRuntimeOption, type PluginCommand } from '../api/client';
+import { sendMessage, isDesktopPermissionPending, cancelMessage, getAgents, getModels, getChatRuntimes, selectModel, getPluginCommands, bootstrapSession, closeSessionSubagents, guideRunningSession, askSideQuestion, chatWithSubagent, getTeamCatalog, type ChatRuntimeOption, type PluginCommand } from '../api/client';
 import { getHarnessState, HarnessSwitchApiError, switchHarness, type HarnessStateProjection } from '../api/harness';
 import { sessionStore } from '../stores/session';
 import { composerDrafts, composerKey, composerIdentity, type AttachedFile, type ComposerDraft, type StagedGuidance, type StructureRef } from '../stores/composer';
@@ -38,6 +38,16 @@ import {
   usesFixedScheduler,
 } from '../utils/teamRegistry';
 import { useClientPlatform } from '../clientPlatform';
+import type { DesktopPermissionMode } from '../desktop-app/bridge';
+
+const permissionDescriptions: Record<DesktopPermissionMode, string> = {
+  ask: '在工作区内工作，需要更广访问时请你批准。',
+  review: '在工作区内工作，需要更广访问时交给独立审查。',
+  full: '允许访问本机文件和网络，执行本机命令无需逐次批准。',
+};
+const permissionLabels: Record<DesktopPermissionMode, string> = {
+  ask: '请求批准', review: '代我审批', full: '完全访问',
+};
 
 type ResearchChatAsset = {
   asset_id: string;
@@ -63,12 +73,63 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   const [guidingExistingGoal, setGuidingExistingGoal] = createSignal(false);
   let submitGoalMessage: ((text: string) => Promise<boolean>) | undefined;
   const [goalControlMount, setGoalControlMount] = createSignal<HTMLDivElement>();
-  const [desktopPermissionMode, setDesktopPermissionMode] = createSignal<'ask' | 'auto'>(
-    localStorage.getItem('tcode.desktop.permission-mode') === 'auto' ? 'auto' : 'ask',
-  );
-  const updateDesktopPermissionMode = (mode: 'ask' | 'auto') => {
-    setDesktopPermissionMode(mode);
-    localStorage.setItem('tcode.desktop.permission-mode', mode);
+  const [desktopPermissionMode, setDesktopPermissionMode] = createSignal<DesktopPermissionMode>();
+  const [permissionModeLoading, setPermissionModeLoading] = createSignal(false);
+  const [permissionModeError, setPermissionModeError] = createSignal('');
+  const [permissionRefresh, setPermissionRefresh] = createSignal(0);
+  const permissionBridge = desktop ? window.tcodeDesktop?.chatPermissions : undefined;
+  const pendingPermissionWrites = new Set<string>();
+  const permissionPending = () => isDesktopPermissionPending(sessionStore.currentSessionId() || '', currentHarnessState().runtime_id);
+  const activeDesktopPermissionMode = () => sessionStore.isRunning()
+    ? sessionStore.getSessionRuntimeState(sessionStore.currentSessionId() || '').activeDesktopPermissionMode
+    : null;
+  const applyPermissionMode = (sessionId: string, result: {mode: DesktopPermissionMode; active_mode: DesktopPermissionMode | null}) => {
+    setDesktopPermissionMode(result.mode);
+    const state = untrack(() => sessionStore.getSessionRuntimeState(sessionId));
+    sessionStore.setSessionDesktopApprovalStatus(sessionId, state.permissionReview ?? null, result.active_mode);
+    sessionStore.setDesktopPermissionReady(sessionId, true);
+  };
+  createEffect(() => {
+    const sessionId = sessionStore.currentSessionId();
+    composerIdentity();
+    permissionRefresh();
+    setDesktopPermissionMode(undefined);
+    setPermissionModeError('');
+    setPermissionModeLoading(false);
+    if (!permissionBridge || !sessionId) return;
+    sessionStore.setDesktopPermissionReady(sessionId, false);
+    if (pendingPermissionWrites.has(composerKey(sessionId))) return;
+    setPermissionModeLoading(true);
+    let active = true;
+    onCleanup(() => { active = false; });
+    void permissionBridge(sessionId).then(result => {
+      if (active) applyPermissionMode(sessionId, result);
+    }).catch(() => {
+      if (active) setPermissionModeError('读取权限失败');
+    }).finally(() => {
+      if (active) setPermissionModeLoading(false);
+    });
+  });
+  const updateDesktopPermissionMode = async (mode: DesktopPermissionMode) => {
+    const sessionId = sessionStore.currentSessionId();
+    const identity = composerIdentity();
+    if (!permissionBridge || !sessionId) return;
+    const key = composerKey(sessionId);
+    if (pendingPermissionWrites.has(key)) return;
+    pendingPermissionWrites.add(key);
+    sessionStore.setDesktopPermissionReady(sessionId, false);
+    setPermissionModeError('');
+    try {
+      const result = await permissionBridge(sessionId, mode);
+      if (composerIdentity() === identity && sessionStore.currentSessionId() === sessionId) applyPermissionMode(sessionId, result);
+    } catch (error) {
+      if (composerIdentity() === identity && sessionStore.currentSessionId() === sessionId) {
+        setDesktopPermissionMode(undefined);
+        setPermissionModeError('权限更新未获确认，请重新读取');
+      }
+    } finally {
+      pendingPermissionWrites.delete(key);
+    }
   };
   const draftKey = () => composerKey(sessionStore.currentSessionId());
   const input = () => composerDrafts.get(draftKey()).text;
@@ -396,6 +457,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     mode: 'steer' | 'queue' = 'steer',
     staged?: StagedGuidance,
   ) => {
+    if (mode === 'queue' && permissionPending()) return;
     if (!staged && roundRef()) { setCommandFeedback(roundSendHint); return; }
     if (selectedSkills().length) { setCommandFeedback('请等待当前任务完成后发送带 Skill 的任务'); return; }
     const sessionId = sessionStore.currentSessionId();
@@ -1228,13 +1290,14 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     e.preventDefault();
     const finalMessage = buildFinalMessage();
     if (!finalMessage) return;
+    if ((!sessionStore.isRunning() || goalMode()) && permissionPending()) return;
     if (!sessionStore.isRunning() && modelTurnBlock()) return;
     const modelNoticeSession = sessionStore.currentSessionId();
     const modelNoticeIdentity = composerIdentity();
     const requestedModel = activeModel();
     if (modelNoticeSession && !sessionStore.isRunning() && !guidingExistingGoal()) {
       if (!await confirmModelSwitch(modelNoticeSession, requestedModel)) return;
-      if (sessionStore.currentSessionId() !== modelNoticeSession || composerIdentity() !== modelNoticeIdentity || activeModel() !== requestedModel || sessionStore.isRunning() || modelTurnBlock()) return;
+      if (sessionStore.currentSessionId() !== modelNoticeSession || composerIdentity() !== modelNoticeIdentity || activeModel() !== requestedModel || sessionStore.isRunning() || modelTurnBlock() || permissionPending()) return;
     }
     const submittedRound = roundRef();
     if (submittedRound && (goalMode() || sessionStore.isRunning() || selectedRuntimeId() !== 'tcode-native')) { setCommandFeedback(roundSendHint); return; }
@@ -1305,7 +1368,6 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       runtime_id: currentHarnessState().runtime_id,
       reasoning_effort: sessionStore.selectedReasoningEffort(),
       route_symphony_on_mcp_tool: sessionStore.selectedRouteSymphonyOnMcpTool(),
-      ...(desktop ? { desktop_permission_mode: desktopPermissionMode() } : {}),
       scheduler_mode: sessionStore.selectedSchedulerMode(),
       research_context: {
         schema: 'tcode.research-chat-context.v1',
@@ -1466,8 +1528,25 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   };
 
   return (
-    <div data-composer class="shrink-0 border-t px-3 pb-2 pt-0 backdrop-blur-xl md:px-4" style={{ background: 'color-mix(in srgb, var(--tcode-bg) 72%, transparent)', 'border-color': 'var(--tcode-border)' }}>
-      <GoalModePanel desktopPermissionMode={desktop ? desktopPermissionMode() : undefined} controlMount={goalControlMount()} sessionId={sessionStore.currentSessionId() || undefined} workspaceId={currentWorkspaceId()} identityKey={composerIdentity()} native={currentHarnessState().runtime_id === 'tcode-native'} onMode={(enabled, guiding) => { setGoalMode(enabled); setGuidingExistingGoal(guiding); }} onSubmitReady={handler => {submitGoalMessage = handler;}} />
+    <div data-composer ref={element => {
+      if (!desktop) return;
+      onMount(() => {
+        const body = element.closest<HTMLElement>('.studio-chat-body');
+        const timeline = body?.querySelector<HTMLElement>('[data-chat-timeline]');
+        if (!body || !timeline) return;
+        const observer = new ResizeObserver(() => {
+          const atBottom = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop <= 2;
+          body.style.setProperty('--chat-composer-height', `${element.offsetHeight}px`);
+          if (atBottom) timeline.scrollTop = timeline.scrollHeight;
+        });
+        observer.observe(element);
+        onCleanup(() => {
+          observer.disconnect();
+          body.style.removeProperty('--chat-composer-height');
+        });
+      });
+    }} data-running={sessionStore.isRunning()} class="shrink-0 border-t px-3 pb-2 pt-0 backdrop-blur-xl md:px-4" style={{ background: 'var(--composer-background, color-mix(in srgb, var(--tcode-bg) 72%, transparent))', 'border-color': 'var(--tcode-border)' }}>
+      <GoalModePanel desktopPermissionMode={desktopPermissionMode()} permissionPending={permissionPending()} controlMount={goalControlMount()} sessionId={sessionStore.currentSessionId() || undefined} workspaceId={currentWorkspaceId()} identityKey={composerIdentity()} native={currentHarnessState().runtime_id === 'tcode-native'} onMode={(enabled, guiding) => { setGoalMode(enabled); setGuidingExistingGoal(guiding); }} onSubmitReady={handler => {submitGoalMessage = handler;}} />
       <div class="composer-resize-row mx-auto flex max-w-6xl items-center gap-2">
         <div role="separator" tabindex="0" aria-label="调整输入区高度" aria-orientation="horizontal"
           aria-valuemin={getTextareaMinHeight()} aria-valuemax={getTextareaMaxHeight()}
@@ -1820,7 +1899,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
           </div>
         </Show>
 
-        <div class={`composer-input-card rounded-xl border shadow-[0_12px_30px_rgba(0,0,0,0.16)] backdrop-blur-xl ${isMinimalComposer() ? 'p-2' : 'p-2.5 md:p-3'}`} style={{ background: 'color-mix(in srgb, var(--tcode-surface) 82%, transparent)', 'border-color': 'var(--tcode-border)' }}>
+        <div class={`composer-input-card rounded-xl border shadow-[0_12px_30px_rgba(0,0,0,0.16)] backdrop-blur-xl ${isMinimalComposer() ? 'p-2' : 'p-2.5 md:p-3'}`} style={{ background: 'var(--composer-card-background, color-mix(in srgb, var(--tcode-surface) 82%, transparent))', 'border-color': 'var(--composer-card-border, var(--tcode-border))' }}>
           <div class="relative">
             <textarea
               ref={textareaRef}
@@ -1828,7 +1907,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               onInput={handleInput}
               onKeyDown={handleKeyDown}
               onClick={handleTextareaClick}
-              placeholder="下达新指令，输入 / 选择命令、$ 选择 Skill、@ 引用文件…"
+              aria-label="消息输入"
+              placeholder={desktop ? '输入消息，@ 引用文件，/ 打开命令' : '下达新指令，输入 / 选择命令、$ 选择 Skill、@ 引用文件…'}
               rows={1}
               class={`w-full resize-none border-0 bg-transparent px-1 outline-none placeholder:text-[var(--tcode-text-muted)] ${isMinimalComposer() ? 'py-1 text-[14px] leading-6' : 'py-1.5 text-[15px] leading-6'}`}
               style={{ resize: 'none', 'overflow-y': 'auto', color: 'var(--tcode-text)' }}
@@ -1897,8 +1977,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
             <details class="composer-goal-slot" ref={element => onMount(() => {
               const pane = element.closest('.composer-input-card')!;
               let compact: boolean | undefined;
-              const observer = new ResizeObserver(() => {
-                const next = pane.clientWidth - 24 <= 620;
+              const observer = new ResizeObserver(([entry]) => {
+                const next = entry.contentRect.width <= 620;
                 if (next !== compact) element.open = !next;
                 compact = next;
               });
@@ -1931,6 +2011,25 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               model={{selected:activeModel,available:models,visible:visibleModelOptions,error:modelLoadError,pending:modelChangePending,onChange:handleModelChange,onRefresh:()=>{if(!modelsLoading()) void loadAvailableModels(sessionStore.currentSessionId(), true);}}}
             />
           </div>
+          <Show when={permissionBridge && currentHarnessState().runtime_id === 'tcode-native' && sessionStore.currentSessionId()}>
+            <Show when={permissionModeError()}>
+              <div class="flex flex-wrap items-center gap-x-2 text-xs text-[var(--tcode-text-muted)]">
+                <span role="status">{permissionModeError()}</span>
+                <button type="button" class="min-h-8 rounded px-1 text-[var(--tcode-primary)] underline focus-visible:outline" onClick={() => setPermissionRefresh(n => n + 1)}>重新读取权限</button>
+              </div>
+            </Show>
+            <Show when={!goalMode() && activeDesktopPermissionMode()}>
+              {active => <Show when={permissionPending() || active() !== desktopPermissionMode()}>
+                <p role="status" data-desktop-permission-turn class="px-1 py-1 text-xs text-[var(--tcode-text-muted)]">
+                  当前轮 <span classList={{ 'text-[var(--tcode-danger)]': active() === 'full' }}>{permissionLabels[active()]}</span>
+                  {' · 下一轮 '}{permissionPending() ? '权限待确认' : permissionLabels[desktopPermissionMode()!]}
+                </p>
+              </Show>}
+            </Show>
+            <Show when={goalMode() && (desktopPermissionMode() === 'full' || desktopPermissionMode() === 'review')}>
+              <p class="px-1 py-1 text-xs text-[var(--tcode-text-muted)]">目标模式的执行操作仍需在「结果审查」中批准。</p>
+            </Show>
+          </Show>
           <div class="composer-toolbar">
             <div class="composer-tools-left">
               <button
@@ -1958,38 +2057,49 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               >
                 <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-6 w-6"><path d="M3 17C8 10 13 2 15 4S5 20 10 20s9-14 11-10-5 8-1 9" /></svg>
               </button>
-              <Show when={desktop}>
-                <select
-                  aria-label="权限模式"
-                  title="请求批准：包括文件读取在内的操作按权限规则确认；目标后台遇到审批会停下。自动批准不绕过拒绝规则或沙箱。"
-                  class="h-10 rounded-full border border-[#3e484f] bg-[#171c20] px-3 text-sm font-medium text-[#bdc8d1]"
-                  value={desktopPermissionMode()}
-                  onChange={(event) => updateDesktopPermissionMode(event.currentTarget.value as 'ask' | 'auto')}
-                  disabled={sessionStore.isRunning()}
-                >
-                  <option value="ask">请求批准</option>
-                  <option value="auto">自动批准</option>
-                </select>
-              </Show>
               <span class="composer-key-hint">{goalMode() ? (guidingExistingGoal() ? '回车补充指导' : '回车发送目标') : sessionStore.isRunning() ? '回车暂存' : '回车发送'}</span>
               <Show when={!composerCollapsed()}>
-                <span>Shift+回车换行</span>
+                <span class="composer-inline-hint">Shift+回车换行</span>
               </Show>
               <Show when={sessionStore.isRunning() && !goalMode()}>
                 <Show when={!composerCollapsed()}>
-                  <span>Alt+回车单独提问</span>
+                  <span class="composer-inline-hint">Alt+回车单独提问</span>
                 </Show>
               </Show>
             </div>
 
             <div class="composer-tools-right">
+              <Show when={permissionBridge && currentHarnessState().runtime_id === 'tcode-native'}>
+                <select
+                  aria-label="权限模式"
+                  title={permissionModeError() || permissionDescriptions[desktopPermissionMode() ?? 'ask']}
+                  class="h-10 rounded-full border border-[#3e484f] bg-[#171c20] px-3 text-sm font-medium"
+                  style={{ color: desktopPermissionMode() === 'full' ? 'var(--tcode-danger)' : undefined }}
+                  classList={{ 'text-[#bdc8d1]': desktopPermissionMode() !== 'full' }}
+                  value={desktopPermissionMode() ?? ''}
+                  onChange={(event) => {
+                    const mode = event.currentTarget.value as DesktopPermissionMode;
+                    event.currentTarget.value = desktopPermissionMode() ?? '';
+                    void updateDesktopPermissionMode(mode);
+                  }}
+                  disabled={!sessionStore.currentSessionId() || permissionPending()}
+                >
+                  <option value="" disabled>{permissionModeError() ? '权限未确认' : permissionModeLoading() ? '正在读取权限' : '权限待确认'}</option>
+                  <option value="ask">请求批准</option>
+                  <option value="review">代我审批</option>
+                  <option value="full">完全访问</option>
+                </select>
+              </Show>
             <Show
               when={sessionStore.isRunning()}
               fallback={
                 <button
                   type="submit"
+                  aria-label="发送消息"
+                  title="发送消息（回车）"
                   disabled={
                     Boolean(modelTurnBlock())
+                    || permissionPending()
                     || runtimeChangePending()
                     || modelChangePending()
                     || (!input().trim() && attachedFiles().length === 0)
@@ -1999,7 +2109,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class={isMinimalComposer() ? 'h-3.5 w-3.5' : 'h-4 w-4'}>
                     <path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z" />
                   </svg>
-                  {isMinimalComposer() ? '发送' : '发送指令'}
+                  <span class="composer-send-label">{isMinimalComposer() ? '发送' : '发送指令'}</span>
                 </button>
               }
             >
@@ -2036,7 +2146,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                   onClick={() => {
                     void handleGuideSubmit('queue');
                   }}
-                  disabled={!input().trim() && attachedFiles().length === 0}
+                  disabled={permissionPending() || (!input().trim() && attachedFiles().length === 0)}
                   class={`inline-flex items-center justify-center gap-2 rounded-full border border-[#f1a02b]/28 bg-[#f1a02b]/12 font-semibold text-[#ffe1b3] disabled:opacity-50 ${isMinimalComposer() ? 'px-3 py-2 text-xs' : 'px-4 py-2.5 text-sm'}`}
                   title="明确作为下一轮消息执行"
                 >
@@ -2066,7 +2176,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         </div>
 
         <Show when={!composerCollapsed()}>
-          <div class="mt-3 hidden text-center text-xs text-[#8b949e] sm:block">
+          <div class="composer-footer-hint mt-3 hidden text-center text-xs text-[#8b949e] sm:block">
             {goalMode() ? '从聊天框发送目标或补充指导；暂停、恢复与停止请使用目标状态入口。' : sessionStore.isRunning()
               ? '回车只暂存，点击“追加”才发送；单独提问不改变主任务，排队消息在本轮结束后处理。'
               : '按回车发送消息，Shift+回车换行。'}

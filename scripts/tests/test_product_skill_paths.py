@@ -12,11 +12,35 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from tcode_agent.runtime.sandbox.base import load_sandbox_config
 from tcode_agent.runtime.sandbox.runner_policy import SandboxRunnerPolicy
-from tcode_agent.skill.manager import SkillManager
+from tcode_agent.skill.manager import SkillInfo, SkillManager
+from tcode_agent.tools.base import ToolContext
 from tcode_agent.tools.builtin.skill_run import SkillRunTool
+from tcode_agent.skill.tool import SkillTool
 
 
 PROJECT = Path(__file__).resolve().parents[2]
+
+
+def test_desktop_skill_shows_a_path_usable_inside_native_scripts(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = tmp_path / "fixture"
+    source.mkdir()
+    manifest = source / "SKILL.md"
+    manifest.write_text("Fixture")
+    (source / "run.py").write_text("print('ready')")
+    monkeypatch.setenv("TCODE_DESKTOP_MANAGED", "1")
+    monkeypatch.setattr("tcode_agent.runtime.sandbox.tool_policy.sandbox_session_enabled", lambda _: True)
+    context = ToolContext("chat", "message", "build", None, extra={"workdir": str(workspace)})
+    skill = SkillInfo("fixture", "Fixture", str(manifest), "Fixture")
+
+    output, metadata = SkillTool.render_skill_content(skill, context)
+
+    relative_path = metadata["dir"]
+    assert not Path(relative_path).is_absolute()
+    assert metadata["sandbox_dir"] == f"/workspace/{relative_path}"
+    assert (workspace / relative_path / "run.py").read_text() == "print('ready')"
+    assert f"<file>{relative_path}/run.py</file>" in output
 
 
 def test_catalog_reads_product_and_legacy_skills(tmp_path, monkeypatch):

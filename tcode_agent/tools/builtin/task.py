@@ -4624,6 +4624,8 @@ class TaskTool(Tool):
                 if event_context else "ask",
             )
             if event_context:
+                if event_context.desktop_permissions:
+                    agent.desktop_permissions = event_context.desktop_permissions.for_child()
                 async def forward_browser_session_event(
                     payload: dict[str, Any],
                 ) -> None:

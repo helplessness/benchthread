@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+from pathlib import Path
 import shlex
 from typing import Any
 
@@ -25,6 +27,11 @@ request = json.loads(base64.b64decode(os.environ["TCODE_FILE_IO_REQUEST"]))
 root = Path("/workspace")
 root = Path(os.environ.get("TALL_WORKSPACE") or root).resolve(strict=True)
 raw_path = request["path"]
+project_prefix = os.environ.get("TCODE_FILE_IO_PROJECT_PREFIX")
+if project_prefix:
+    raw_path = "/workspace/" + Path(raw_path).relative_to("/workspace", project_prefix).as_posix()
+if "TCODE_FILE_IO_RESULT_ROOT" in os.environ:
+    request["result_root"] = os.environ["TCODE_FILE_IO_RESULT_ROOT"]
 path = (root / raw_path.removeprefix("/workspace").lstrip("/") if raw_path == "/workspace" or raw_path.startswith("/workspace/") else Path(raw_path)).resolve(strict=False)
 try:
     path.relative_to(root)
@@ -159,6 +166,10 @@ async def run_sandbox_file_io(
         if native and operation in {"read", "write", "edit"} and decision.relative_path:
             spec.metadata["project_file_input"] = decision.relative_path
         if native and decision.metadata.get("desktop_root_id"):
+            from ..server.project_roots import explicit_reference
+            raw = decision.raw_path
+            if explicit_reference(raw) or (Path(raw).is_absolute() and not raw.startswith("/workspace/") and raw != "/workspace"):
+                spec.metadata["desktop_relative_path"] = decision.relative_path
             spec.metadata.update({k:decision.metadata[k] for k in ("desktop_root_id","desktop_grant_id")})
         elif native and (decision.metadata.get("managed_input") or decision.relative_path.split("/", 1)[0] == "upload"):
             spec.metadata["managed_input"] = True
@@ -170,21 +181,31 @@ async def run_sandbox_file_io(
         payload = json.loads(result.stdout)
         if not isinstance(payload, dict):
             raise ValueError("invalid sandbox file response")
+        publication = {}
         if native:
             from ..runtime.sandbox.macos_native import _jobs
             state = _jobs[result.sandbox_job_id]
             payload['output'] = str(payload.get('output') or '').replace(str(state['work']), '/workspace')
-            if operation in {'write', 'edit'} and not payload.get('error'):
+            if operation in {'write', 'edit'} and not payload.get('error') and not state.get("native_project"):
                 relative = decision.relative_path
                 from ..workspace.write_receipt import native_capture
                 data, previous = (state['work'] / relative).read_bytes(), state['hashes'].get(relative)
                 with native_capture(context, state, relative, data, previous):
                     state['publish'](relative, data, previous)
+                extra = context.extra or {}
+                workspace_root = Path(extra.get("control_workdir") or extra.get("workdir") or "").resolve()
+                digest = hashlib.sha256(data).hexdigest()
+                if (not state["bound"] and state["workspace"] == workspace_root and digest != previous):
+                    publication = {
+                        "sandbox_job_id": result.sandbox_job_id,
+                        "backend": "macos-seatbelt",
+                        "published_outputs": [{"path": relative, "sha256": digest, "size": len(data)}],
+                    }
         return ToolResult(
             title=title or decision.display_path,
             output=str(payload.get("output") or ""),
             error=str(payload.get("error") or "") or None,
-            metadata={**decision.metadata, "sandbox": True,
+            metadata={**decision.metadata, "sandbox": True, **publication,
                       **{key: payload[key] for key in ('count', 'scanned_files', 'complete', 'truncated', 'prefixOmitted', 'hasMore') if key in payload}},
         )
     except Exception as exc:

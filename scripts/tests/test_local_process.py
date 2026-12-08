@@ -127,6 +127,54 @@ def test_windows_host_shell_cannot_use_posix_enforcement(monkeypatch, tmp_path):
     assert audit.categories == ("unclassified",)
 
 
+def test_desktop_linux_reads_use_the_container_namespace(monkeypatch, tmp_path):
+    from tcode_agent.runtime import command_policy, sandbox
+    from tcode_agent.tools.base import ToolContext
+
+    monkeypatch.setenv("TCODE_DESKTOP_MANAGED", "1")
+    monkeypatch.setenv("TCODE_DESKTOP_NATIVE_READY", "1")
+    monkeypatch.setenv("TCODE_SANDBOX_CONTAINER_WORKDIR", "/workspace")
+    monkeypatch.setattr(sandbox, "tool_should_run_in_sandbox", lambda *_: True)
+    context = ToolContext("test", "test", "test", None, extra={"workdir": str(tmp_path)})
+
+    def decide(command, backend=None):
+        return command_policy.evaluate_command_policy(
+            command, context=context, tool_name="exec", desktop_backend=backend,
+        )
+
+    image_path = "/usr/share/tcode-prepared.txt"
+    assert "external_read" in decide(f"cat {image_path}").violations
+    assert decide(f"cat {image_path}", "linux").allowed
+    assert decide(f"cp {image_path} result.txt", "linux").allowed
+    assert "external_write" in decide(f"touch {image_path}", "linux").violations
+    assert "hidden_workspace_path" in decide("cat /usr/../workspace/.env", "linux").violations
+    monkeypatch.setenv("TCODE_DESKTOP_NATIVE_READY", "0")
+    assert "external_read" in decide(f"cat {image_path}", "linux").violations
+
+
+def test_desktop_checks_literal_heredoc_redirection_and_following_command(monkeypatch, tmp_path):
+    from tcode_agent.runtime import command_policy, sandbox
+    from tcode_agent.tools.base import ToolContext
+
+    monkeypatch.setenv("TCODE_DESKTOP_MANAGED", "1")
+    monkeypatch.setenv("TCODE_DESKTOP_NATIVE_READY", "1")
+    monkeypatch.setattr(sandbox, "tool_should_run_in_sandbox", lambda *_: True)
+    context = ToolContext("test", "test", "test", None, extra={"workdir": str(tmp_path)})
+
+    def decide(command):
+        return command_policy.evaluate_command_policy(command, context=context, tool_name="exec")
+
+    command = "cat > 'report notes.py' <<'PY'\n# Today's report\nprint(42)\nPY\npython3 'report notes.py'"
+    result = decide(command)
+    assert result.allowed and result.executables == ("cat", "python3")
+    assert "external_write" in decide(command.replace("'report notes.py'", "/unlikely-allowed/report.py", 1)).violations
+    assert "external_write" in decide(command.rsplit("\n", 1)[0] + "\ntouch /unlikely-allowed/file").violations
+    assert "parse" in decide(command.replace("\nPY\n", "\nTYPO\n")).violations
+    piped_script = decide("python3 - <<-\"SCRIPT\"\n\t# Today's report\n\tprint(42)\n\tSCRIPT")
+    assert piped_script.allowed and piped_script.executables == ("python3",)
+    assert "dynamic_code" in piped_script.categories
+
+
 def test_registration_failure_does_not_leave_a_running_child(monkeypatch, tmp_path):
     from tcode_agent.tools.builtin import process_runtime
 
@@ -158,7 +206,7 @@ def test_bash_timeout_reaps_local_process(monkeypatch, tmp_path):
 
     monkeypatch.setattr(bash, "tool_should_run_in_sandbox", lambda *_: False)
     monkeypatch.setattr(bash, "authorize_command", AsyncMock(
-        return_value=SimpleNamespace(allowed=True, workdir=str(tmp_path)),
+        return_value=SimpleNamespace(allowed=True, workdir=str(tmp_path), desktop_host=False),
     ))
     started = []
 

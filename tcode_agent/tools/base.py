@@ -7,6 +7,7 @@ from typing import Any, Optional, Type
 import pydantic
 
 from ..types import ToolResult
+from ..runtime.desktop_permissions import DesktopTurnPermissions
 from .capabilities import ToolCapability, get_tool_capability
 
 
@@ -28,6 +29,7 @@ class ToolContext:
     extra: Optional[dict[str, Any]] = None
     messages: list = field(default_factory=list)
     progress_callback: Any = None
+    desktop_permissions: Optional[DesktopTurnPermissions] = None
 
     def metadata(self, title: Optional[str] = None, metadata: Optional[dict] = None):
         """Set metadata for the tool call"""

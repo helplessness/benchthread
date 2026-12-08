@@ -73,6 +73,36 @@ bash scripts/start_tmcp_mcp.sh list-users gnina
 
 启动优先使用 `.tcode-local/desktop.env`；可用 `TCODE_DESKTOP_ENV_FILE` 指定其他文件。保留对 `TCODE_ENV_FILE` 的显式开发配置兼容。没有桌面环境文件时复用现有模型/登录配置，但 MCP 路由始终使用独立桌面文件，不继承 Web 的本机 MCP 或 Runner。缺基础配置时按[配置指南](../docs/CONFIGURATION.md)初始化。
 
+### 执行环境
+
+关联 Git 主项目可提交 `.tcode/setup.sh`。新会话第一次运行时，TCode 创建独立 Git worktree，并用本机 macOS 沙箱执行脚本。普通 Git 仓库可直接按 README 使用 `environment_prepare` 的 `ecosystem=native`，提供 `project` 和 `setup_command`。后续命令继续使用该 worktree，优先从其中的 `.venv/bin` 和 `node_modules/.bin` 查找工具。
+
+原生 setup 默认断网。需要下载依赖时可声明 `setup_hosts`，经现有网络授权后仅在初始化阶段通过 HTTPS 代理访问指定的 PyPI 或 npm 包源。启动本机 HTTP 服务可用 `exec(backend="native", wait=false, service_ports=[端口])`，让服务绑定 `127.0.0.1`，再用 `process.request` 验证或预览。
+
+如果本机网络工具给公网域名返回 Fake-IP，可在启动 TCode 时显式设置 `TCODE_PUBLIC_DNS_OVER_HTTPS=1`。下载代理会将已批准的域名交给 Google Public DNS 解析，仍然只连接校验后的公网地址。其他命令和系统 DNS 设置不受影响。
+
+macOS 原生沙箱支持断网的 Shell 管道和复合命令。单程序也可以用 `exec.argv` 直接启动。沙箱内脚本使用工作区相对路径或 `TALL_WORKSPACE`。同一聊天近期发布的文件可在后续命令的私有副本中按原相对路径访问，已有工作区文件优先。交付回执中的路径仍可用于读取和预览。带依赖清单的 Python 项目或 Skill 可通过 `environment_prepare` 使用本地 wheel，或按网络审批从公开包源下载 wheel。环境标识可传给 `exec`、`bash` 或 `skill_run`，任务进程以只读方式使用依赖缓存。
+
+每次命令都有私有的 `$TMPDIR`，适合当次调用内使用的临时文件。只有需要兼容硬编码路径的程序时，才在启动 TCode 时设置 `TCODE_DESKTOP_ALLOW_HOST_TMP=1`。该选项默认关闭，开启后原生 `exec` 和 `bash` 可读写宿主机共享的 `/tmp`（macOS 实际路径为 `/private/tmp`）。显式选择 `backend=native` 可指定使用这个宿主机路径。
+
+需要 Linux 工具链时，可在桌面启动环境中设置 `TCODE_DESKTOP_CONTAINER_IMAGE` 为已审核并存在于本机 Docker 的镜像。桌面会将管道等复合 Shell 命令及 Node 命令路由到可用的默认 Linux 镜像。Agent 也可显式指定 `backend=linux`。后端使用私有工作区副本，默认断网，取消后清理容器。用 `backend=native` 可明确选择 macOS 执行。Linux 容器使用自己的工具链，每次执行后仍按桌面工作区规则发布文件。
+
+维护者还可设置 `TCODE_DESKTOP_CONTAINER_PROFILES`，例如 `{"node-20":"tall-executor:py312"}`，将工具链名称映射到已审核的本机镜像。`exec` 和 `bash` 可用 `runtime` 选择其中的名称，未指定时使用默认工具链。Node.js 准备阶段会优先根据 `package.json` 中简单的 `engines.node` 版本匹配如 `node-20` 或 `node-20.19.2` 的名称，再由 npm 核对版本约束。明确指定的工具链名称不存在时会直接报告配置缺失。
+
+带有 `package.json` 和 npm v2/v3 `package-lock.json` 的项目可调用 `environment_prepare`，设置 `ecosystem=node` 和工作区相对路径 `project`。当前支持锁定到公开 npm 包源、带 SHA-512 的依赖。可提供本地 tarball 离线安装。缺少 tarball 时先申请下载授权，校验摘要后才在断网容器中执行 `npm ci`，安装阶段禁用生命周期脚本。后续 `exec` 或 `bash` 使用 `backend=linux` 并传入回执中的 `environment`。依赖缓存按项目清单、锁文件和镜像摘要区分，并以只读方式挂载。
+
+带有镜像型 Dev Container 声明的项目可用 `environment_prepare`，设置 `ecosystem=linux` 和 `devcontainer_file`。声明的 `image` 必须对应现有可信工具链，支持 JSONC 注释和尾逗号。需要系统依赖时，可用 `system_packages` 提供项目现成的 Debian 包，或用 `system_packages_file` 提供相对于清单目录的包路径。准备过程在断网容器中安装，依赖不齐则失败。成功后用返回的环境标识运行 `exec` 或 `bash`，选择 `backend=linux`。缓存只在当前工作区可用。
+
+Dev Container 的 `onCreateCommand`、`updateContentCommand` 和 `postCreateCommand` 按顺序在断网 Linux 容器的私有项目副本中运行，支持命令字符串、参数数组和命名并行命令。准备完成后才能执行任务，脚本失败时可重新准备。普通项目也可直接用 `setup_command` 运行任务提供的脚本。缓存包含项目内的文件变更、目录、执行位和符号链接，原项目保持原样。缓存依赖项目输入和镜像版本，脚本生成的内容默认只供后续任务使用。宿主机初始化以及容器启动或连接阶段的脚本尚未接入。
+
+Dockerfile 项目可在 Dev Container 声明中使用 `build.dockerfile`、`build.context`、`build.args` 和 `build.target`，也可以用 `dockerfile` 与 `build_context` 直接准备。构建使用项目的受限快照和 `.dockerignore`，支持多阶段构建。BuildKit 只可读取当前上下文及获准的本机基础镜像，构建步骤保持断网。成功后镜像绑定到工作区，后续命令使用返回的 `environment` 和 `backend=linux`。
+
+Compose 项目可在 Dev Container 声明里使用 `dockerComposeFile`、`service` 和可选的 `runServices`，也可直接给 `environment_prepare` 传入 `compose_files` 和 `compose_service`。服务可使用本机可信镜像或项目 Dockerfile。每次执行在选定的主服务中运行命令，依赖服务由平台按 `depends_on` 和健康条件启动，可通过服务名访问。服务、网络和临时数据随任务结束清理。后台预览继续使用 `service_ports`。当前 Compose 不支持宿主机挂载、宿主机端口映射、持久卷和创建阶段脚本。
+
+Debian bookworm/trixie 的 amd64 与 arm64 工具链也可用 `apt_packages` 按包名或 `包名=版本` 准备系统依赖。下载前申请访问 `deb.debian.org`，APT 在断网容器中验证 Debian 签名索引并解析依赖，平台核对每个软件包的 SHA-256 后才安装。执行环境保持断网；拒绝联网或下载校验失败时不会发布环境。
+
+后台 HTTP 服务用 `exec` 的 `wait=false` 和 `service_ports` 启动，服务在容器内监听。之后通过 `process` 的 `request` 操作请求已声明的端口和路径，或点击回执中的「打开沙箱服务预览」。默认运行期限 30 分钟，最长一小时，可用 `process.terminate` 提前停止。服务窗口使用独立的桌面浏览环境，支持同一服务的页面和静态资源 GET，禁止外部跳转和下载。容器保持断网，无宿主机端口映射。预览只对启动该服务的会话开放，每条响应最多 512 KiB，需要镜像提供 `/usr/bin/curl`。
+
 ### 网页操作与电脑控制
 
 - **Agent 浏览器**使用 Electron 内置 Chromium。源码启动下载 Electron，DMG 自带 Electron；两者都不需要另装浏览器、ChromeDriver、Docker 或 Cua，也不要求给浏览器授予 macOS 辅助功能或屏幕录制权限。配置支持工具调用的模型后，可在新会话说「用内置浏览器打开 https://example.com，读取页面主标题」，同时检查浏览器侧栏是否出现页面。
@@ -109,7 +139,7 @@ npm --prefix desktop run dev:test
 - 修改后使用应用菜单“重启本地服务”。有未结束远程任务时不要切换服务器。桌面标题栏提供连接状态及重新检查按钮，不显示密钥。
 - 缺失或无效配置时仍可打开桌面、浏览本地内容；不启动任务提交 worker，不回退连接 Web 的 localhost 服务。文件服务缺失时明确阻断相关传输。
 
-本地原生隔离现已接入基础文件工具、断网单进程命令、离线技能动作和隔离型插件工具。每次启动运行真实 Seatbelt 正反向自检；失败时阻断执行，不退回宿主或 Docker。插件工具使用只读源码副本和受监督 Worker，宿主导入型插件仍禁用。技能动作不能联网、派生进程或依赖尚未开放的外部挂载。本地 stdio MCP、外部 CLI Harness 和自动 Git worktree 尚未接入，继续禁用。
+本地原生隔离现已接入基础文件工具、断网命令、离线技能动作和隔离型插件工具。每次启动运行真实 Seatbelt 正反向自检；失败时阻断执行。插件工具使用只读源码副本和受监督 Worker，宿主导入型插件仍禁用。技能动作不能联网、派生进程或依赖尚未开放的外部挂载。本地 stdio MCP 和外部 CLI Harness 仍禁用。
 
 ### 本地执行方式和限制
 
@@ -206,7 +236,7 @@ TCODE_RUN_DESKTOP_RESTART_E2E=1 .venv/bin/python -m pytest -q -s scripts/tests/t
 
 只读项目也能发聊天附件，附件保存在当前账号的托管工作区，不会写入只读目录。「选取项目输入」保留实际选中的目录；从文件服务上传或下载时，相对路径使用当前默认目录。使用登录模式时，目录授权按账号和租户隔离；切换身份后，之前打开的确认框不能再修改项目。解除目录请在「编辑工作区」中逐个操作。
 
-这些权限用于桌面文件工具，不是远程计算授权。**Bash/Python 原地命令未启用**：本地命令仍使用原有隔离副本，不能把额外目录当作可执行命令的宿主目录；检查结果时要区分副本写回和原地运行。Web、Protein Run、MCP 与异步恢复不继承桌面目录权限。
+桌面文件工具按目录授权读写原文件。常规受限命令使用隔离环境，明确批准的宿主机操作按该次授权处理。启用「完全访问」后，宿主机 Shell 按当前系统账号权限运行，直接委派的子 Agent 继承本轮模式。项目目录的只读设置仍约束文件工具，无法限制宿主机命令。Web、Protein Run、MCP 与异步恢复不继承桌面目录权限。
 
 两端共享业务组件，桌面端使用独立的布局默认值、账号布局存储和样式。桌面导航按会话、工作区、知识、设置分组；默认隐藏重复活动栏、右侧面板和底部执行区，仍可通过布局菜单恢复。顶部次要操作集中到“更多操作”，所有既有功能路由保留。账号与租户管理入口位于 Web 端。
 

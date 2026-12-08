@@ -57,7 +57,7 @@ export default function ProjectFolders(props: { workspace: string; changed: () =
           onClick={() => void change(folder.id,'remove')}>解除关联</button>
         </div>
       </details>}</For></div>}</Show>
-    <p class="pf-note"><strong>权限范围</strong> 文件工具按授权读写原文件。Bash 和 Python 仍在隔离副本中运行。</p>
+    <p class="pf-note"><strong>权限范围</strong> 文件工具按目录授权读写原文件。启用「完全访问」后，宿主机命令按系统账号权限运行，项目目录的只读设置无法限制这些命令。</p>
     <p class="pf-status" role="status">{busy() ? '正在处理…' : message()}</p>
   </section>;
 }

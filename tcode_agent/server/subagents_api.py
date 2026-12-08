@@ -233,6 +233,7 @@ def _side_chat_snapshot(session, *, public=True):
             and (not public or not _is_internal_frontend_message(m))],
         "runtime": _chat_runtime_status_payload(session.id),
         "question": ServerState.pending_question_request(session.id),
+        "permission": ServerState.pending_permission_request(session.id),
     }
 
 

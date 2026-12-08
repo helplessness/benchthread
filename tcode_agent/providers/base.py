@@ -9,6 +9,10 @@ if TYPE_CHECKING:
     from ..types import Usage
 
 
+class ProviderRequestError(Exception):
+    """A model provider rejected or failed to complete a request."""
+
+
 @dataclass
 class ChatMessage:
     """Chat message for LLM"""

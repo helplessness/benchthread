@@ -1,22 +1,20 @@
 """A reviewed foreground argv, never a network-enabled shell."""
 
 import asyncio
-import base64
+import inspect
 import ctypes
-import ipaddress
 import os
 from pathlib import Path
 import re
 import shlex
-import secrets
 import signal
-import socket
 import shutil
 import tempfile
 from urllib.parse import urlsplit
 
 from ...types import ToolResult
 from .macos_native import MAX_BYTES, _excluded
+from .network_proxy import authorized_https_proxy
 
 PROJECT_TRANSFER_HELP = (
     "In a linked desktop folder, download a public repository by running a standalone "
@@ -98,6 +96,7 @@ async def run_project_transfer(parsed, context, tool):
         profile_allows_tool,
     )
     from fastapi import HTTPException
+    from ..desktop_permissions import ApprovalReview, approval_allowed
 
     kind, url, dest, shallow = spec
     extra = context.extra or {}
@@ -127,17 +126,25 @@ async def run_project_transfer(parsed, context, tool):
             or not (extra.get("command_policy") or {}).get(
                 "allow_workspace_write", True
             )
-            or not callable(extra.get("__permission_ask__"))
         ):
             raise ValueError("当前命令策略不允许这次项目操作")
         scope = workdirs.resolve_workspace_context(
             **{k: extra[k] for k in ("workspace_id", "tenant_id", "user_id")}
         )
         runtime = os.environ["TCODE_WORKDIR"]
-        label = f"{parsed.command}  [工作目录: {grant['path']}; 目标: {dest}]"
-        for permission in (("write",) if kind == "trash" else ("network", "write")):
-            if not await context.ask(permission, [label]):
-                raise ValueError("本次操作未获授权")
+        prompt = extra.get("__permission_prompt__")
+        answer = False
+        if callable(prompt):
+            answer = prompt(tool, {
+                "command": parsed.command, "workdir": grant["path"], "path": str(Path(grant["path"]) / dest),
+                "operation": kind, "sandbox_escalation": "project_transfer", **({"url": url} if url else {}),
+            })
+            if inspect.isawaitable(answer):
+                answer = await answer
+        if not approval_allowed(answer):
+            reason = answer.refusal_message() if isinstance(answer, ApprovalReview) else "本次操作未获授权"
+            return ToolResult(title=parsed.command, output="", error=reason,
+                              metadata={"permission_denied": True, "execution_skipped": True})
 
         def cancelled():
             if context.abort and context.abort.is_set():
@@ -152,81 +159,9 @@ async def run_project_transfer(parsed, context, tool):
             raise ValueError("托管工作区存在同名路径，未覆盖")
         # A default change is fine; revoking the grant shown in the prompt is not.
         project_files.selected_tool_grant(target, extra)
-        host = urlsplit(url).hostname
-        records = await asyncio.get_running_loop().getaddrinfo(
-            host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM
-        )
-        ips = [ipaddress.ip_address(r[4][0]) for r in records]
-        if not ips or any(not ip.is_global or ip.is_multicast for ip in ips):
-            raise ValueError("仅允许公开 HTTPS 来源")
-        # Seatbelt can restrict a remote port to localhost, not to an arbitrary IP.
-        # Proxy only CONNECT for the approved host; connect to the prevalidated numeric IP.
-        password = secrets.token_hex(24)
-        auth = b"basic " + base64.b64encode(f"project:{password}".encode())
-
-        async def tunnel(reader, writer):
-            upstream = None
-            try:
-                header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
-                if header.split(b"\r\n", 1)[0].split()[:2] != [
-                    b"CONNECT",
-                    f"{host}:443".encode(),
-                ]:
-                    return
-                if not any(
-                    line.partition(b":")[0].lower() == b"proxy-authorization"
-                    and secrets.compare_digest(
-                        line.partition(b":")[2].strip()[6:], auth[6:]
-                    )
-                    and line.partition(b":")[2].strip()[:6].lower() == b"basic "
-                    for line in header.split(b"\r\n")[1:]
-                ):
-                    writer.write(
-                        b'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="project"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
-                    )
-                    await writer.drain()
-                    return
-                remote, upstream = await asyncio.wait_for(
-                    asyncio.open_connection(str(ips[0]), 443), 10
-                )
-                writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
-
-                async def pump(source, destination):
-                    size = 0
-                    while data := await source.read(65536):
-                        size += len(data)
-                        if size > 2 * MAX_BYTES:
-                            break
-                        destination.write(data)
-                        await destination.drain()
-
-                tasks = [
-                    asyncio.create_task(pump(reader, upstream)),
-                    asyncio.create_task(pump(remote, writer)),
-                ]
-                try:
-                    await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                finally:
-                    for task in tasks:
-                        task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
-            except (
-                OSError,
-                TimeoutError,
-                asyncio.IncompleteReadError,
-                asyncio.LimitOverrunError,
-            ):
-                pass
-            finally:
-                writer.close()
-                if upstream:
-                    upstream.close()
-
-        listener = await asyncio.start_server(tunnel, "127.0.0.1", 0)
-        async with listener:
+        async with authorized_https_proxy({urlsplit(url).hostname}, max_bytes=2 * MAX_BYTES) as proxy:
             return await _execute_transfer(
-                listener,
-                password,
+                proxy,
                 kind,
                 url,
                 dest,
@@ -247,8 +182,7 @@ async def run_project_transfer(parsed, context, tool):
 
 
 async def _execute_transfer(
-    listener,
-    password,
+    network_proxy,
     kind,
     url,
     dest,
@@ -261,8 +195,8 @@ async def _execute_transfer(
 ):
     from ...server import workdirs, project_files
 
-    port = listener.sockets[0].getsockname()[1]
-    proxy = f"http://project:{password}@127.0.0.1:{port}"
+    port = network_proxy.port
+    proxy = network_proxy.url
     with tempfile.TemporaryDirectory(dir=runtime, prefix=".net-exec-") as tmp:
         root = Path(tmp).resolve()
         env = dict(
@@ -420,6 +354,7 @@ async def _execute_transfer(
     return ToolResult(
         title=parsed.command,
         output=(f"已克隆到项目：{published}；已核对 .git/HEAD 和来源 {url}。普通文件列表隐藏 .git。"
+                f" 如需按 README 准备本机依赖，可使用 environment_prepare 的 native 模式，项目路径为 {ref}。"
                 if kind == "git" and checkout_verified else f"已保存到项目：{published}"),
         metadata={"exitCode": 0, "sandbox": True, "project_path": ref, **(
             {"published_checkout": {"origin": url, "path": ref}}

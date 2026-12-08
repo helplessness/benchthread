@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, Menu, Tray, nativeImage, dialog, shell, session, ipcMain, Notification, desktopCapturer, globalShortcut, powerMonitor, clipboard, systemPreferences, safeStorage, screen } = require('electron');
+const { app, BrowserWindow, WebContentsView, protocol, Menu, Tray, nativeImage, dialog, shell, session, ipcMain, Notification, desktopCapturer, globalShortcut, powerMonitor, clipboard, systemPreferences, safeStorage, screen } = require('electron');
 const { spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
@@ -15,6 +15,9 @@ const { createTestInstance, readTestLogin } = require('./test-instance.cjs');
 const { installProjectCreationHandlers } = require('./project-create.cjs');
 const { modelSecrets, requestModelSettings } = require('./model-secrets.cjs');
 
+const { servicePreviewTarget, registerServicePreviewProtocol, openServicePreview } = require('./service-preview.cjs');
+
+registerServicePreviewProtocol(protocol);
 app.setName('TCode Desktop');
 // Keep desktop Chromium state separate from Electron and the Web runtime.
 app.setPath('userData', path.join(app.getPath('appData'), 'TCode Desktop'));
@@ -203,6 +206,29 @@ const folderRoute = id => '/api/desktop/project-roots?' + new URLSearchParams({w
 function installNativeHandlers() {
   installProjectCreationHandlers({ ipcMain, dialog, window, projectRequests,
     authorize: event => assertSender(event, window, origin) });
+  ipcMain.handle('desktop:chat-permissions', async (event, sessionId, mode) => {
+    assertSender(event, window, origin);
+    if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256 ||
+        (mode !== undefined && !['ask', 'review', 'full'].includes(mode))) {
+      throw new Error('无效的会话权限设置');
+    }
+    const request = await projectRequests(mode !== undefined);
+    const route = '/api/desktop/chat-permissions?' + new URLSearchParams({session_id: sessionId});
+    const current = await request(route);
+    if (!mode || current.mode === mode) return current;
+    if (mode === 'full') {
+      const { response } = await dialog.showMessageBox(window, {
+        type: 'warning',
+        message: '为此会话启用完全访问？',
+        detail: '后续回合可使用你当前系统账号的权限读写本机文件（包括工作区以外的文件）、访问网络并执行命令，无需逐次确认。项目目录的「只读」设置无法限制宿主机命令。',
+        buttons: ['取消', '启用完全访问'],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (response !== 1) return current;
+    }
+    return request(route + '&' + new URLSearchParams({mode}), 'PUT');
+  });
   ipcMain.handle('desktop:project-folders', async (event, workspaceId, change) => {
     assertSender(event, window, origin);
     const request = await projectRequests(Boolean(change));
@@ -305,6 +331,24 @@ function installNativeHandlers() {
       });
     }
     return { success: true };
+  });
+  ipcMain.handle('desktop:open-file', async (event, payload) => {
+    assertSender(event, window, origin);
+    const file = await resolveWorkspaceFile(payload);
+    if (payload.chooseApp) {
+      const choice = await dialog.showOpenDialog(window, {
+        title: '选择打开文件的应用', defaultPath: '/Applications',
+        filters: [{ name: '应用程序', extensions: ['app'] }], properties: ['openFile'],
+      });
+      if (choice.canceled) return;
+      const application = choice.filePaths[0];
+      if (path.extname(application).toLowerCase() !== '.app') throw new Error('请选择应用程序');
+      await require('node:util').promisify(require('node:child_process').execFile)(
+        '/usr/bin/open', ['-a', application, file]);
+      return;
+    }
+    const error = await shell.openPath(file);
+    if (error) throw new Error(error);
   });
   ipcMain.handle('desktop:reveal-file', async (event, payload) => {
     assertSender(event, window, origin);
@@ -725,6 +769,12 @@ if (!app.requestSingleInstanceLock()) {
       if (!origin || !isLocalNavigation(url, origin)) event.preventDefault();
     });
     window.webContents.setWindowOpenHandler(({ url, frameName, referrer }) => {
+      const target = servicePreviewTarget(url);
+      if (target) {
+        void projectRequests().then(request => openServicePreview({ BrowserWindow, session, request, target, parent: window }))
+          .catch(() => dialog.showMessageBox(window, { type: 'warning', message: '无法打开沙箱服务预览' }));
+        return { action: 'deny' };
+      }
       // 仅允许主界面的只读研究地图空窗口；不继承原生能力桥。
       if (isResearchMapPopup({ url, frameName, referrer }, origin)) {
         return { action: 'allow', overrideBrowserWindowOptions: { title: '研究地图', width: 1280, height: 900,

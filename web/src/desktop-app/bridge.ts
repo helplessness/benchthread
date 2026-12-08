@@ -1,4 +1,5 @@
 import type { DownloadResult } from '../clientPlatform';
+export type DesktopPermissionMode = 'ask' | 'review' | 'full';
 
 export type BrowserCommand = { action: 'attach' | 'detach' | 'close' | 'state' | 'menu' | 'navigate' | 'back' | 'forward' | 'reload' | 'zoom' | 'fit' | 'find' | 'print' | 'screenshot' | 'clear-data' | 'downloads-enabled' | 'reveal-download'; bounds?: { x: number; y: number; width: number; height: number }; url?: string; factor?: number; text?: string; forward?: boolean; enabled?: boolean; id?: string };
 export type BrowserState = { url: string; title: string; loading: boolean; error?: string; canGoBack: boolean; canGoForward: boolean; zoom: number; fitWidth?: boolean; history?: { url: string; title: string; time: number }[]; downloads?: { id: string; name: string; state: string; received: number; total: number }[]; downloadsEnabled?: boolean };
@@ -30,12 +31,16 @@ type DesktopBridge = {
   projectFolders?: (workspaceId: string, change?: {id: string; action: 'ro'|'rw'|'default'|'remove'; revision: number}) => Promise<ProjectFolderSet>;
   exportProjectFile?: (workspaceId: string, source: string) => Promise<void>;
   projectInput?: (workspaceId: string) => Promise<string | null>;
+  chatPermissions?: (sessionId: string, mode?: DesktopPermissionMode) => Promise<{
+    mode: DesktopPermissionMode; active_mode: DesktopPermissionMode | null;
+  }>;
   modelSettings?: (payload: Record<string, unknown>) => Promise<{ok?: boolean; text_verified?: boolean; message?: string; services?: DesktopModelService[]; default_chat?: string; default_embedding?: string; secure_storage?: boolean; embedding_local_only?: boolean}>;
   browserPanel?: BrowserBridge['panel'];
   onBrowserNewTab?: BrowserBridge['onNewTab'];
   workspace: (workspaceId: string, action: 'finder' | 'terminal') => Promise<void>;
   revealFile: (workspaceId: string, path: string) => Promise<void>;
   resolveFile: (workspaceId: string, path: string) => Promise<{ path: string }>;
+  openFile: (workspaceId: string, path: string, chooseApp?: boolean) => Promise<void>;
   copyFilePath: (workspaceId: string, path: string) => Promise<{ path: string }>;
   copyText?: (text: string) => Promise<{ success: boolean }>;
   saveFile: (resource: { path: string; workspaceId?: string; jobId?: string; root?: string }) => Promise<void>;

@@ -5,7 +5,7 @@ from typing import Any
 import pydantic
 
 from ..base import Tool, ToolContext, ParameterSchema
-from ..path_policy import resolve_workspace_io_path
+from ..path_policy import authorize_workspace_io_path
 from ...types import ToolResult
 
 
@@ -57,11 +57,12 @@ Examples:
 
     async def execute(self, args: dict[str, Any], context: ToolContext) -> ToolResult:
         parsed = WriteParameters(**args)
-        decision = resolve_workspace_io_path(
+        decision = await authorize_workspace_io_path(
             parsed.filePath,
             context,
             tool_id=self.id,
             operation="write",
+            arguments={"content": parsed.content},
         )
         if decision.blocked:
             return ToolResult(
@@ -77,7 +78,7 @@ Examples:
                 decision.metadata['citation_format_repairs'] = repairs
         from ...runtime.sandbox.base import file_isolation_enabled
 
-        if file_isolation_enabled():
+        if file_isolation_enabled() and not decision.host_access:
             from ..sandbox_file_io import run_sandbox_file_io
 
             return await run_sandbox_file_io(

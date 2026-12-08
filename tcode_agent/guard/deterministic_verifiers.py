@@ -11,9 +11,11 @@ import hashlib
 import json
 import mimetypes
 import os
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import quote, unquote
 
 from ..runtime.evidence_ledger import EvidenceLedger
 from ..task.outcome_contract import OutcomeContract, OutcomeSuccessCriterion
@@ -74,6 +76,64 @@ def _safe_artifact_path(raw_path: str, workspace_root: Optional[str]) -> tuple[O
     return candidate, ""
 
 
+_FENCED_CODE = re.compile(r"(?ms)^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]{0,3}\1[ \t]*(?:\n|\Z)|\Z)")
+_FILE_LINK = re.compile(r'\[[^\]\n]+\]\((?:<([^>\n]+)>|([^\s)]+))(?:[ \t]+"[^"\n]*")?\)')
+_FILE_CODE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
+
+
+def _delivered_paths(candidate: str) -> set[str]:
+    text = _FENCED_CODE.sub("", candidate)
+    references = [match.group(1) or match.group(2) for match in _FILE_LINK.finditer(text)]
+    references.extend(match.group(1) for match in _FILE_CODE.finditer(text))
+    return {unquote(path.strip()).removeprefix("/workspace/") for path in references}
+
+
+def _artifact_candidate(raw_path: str, context: _DeterministicExecutionContext) -> tuple[Optional[Path], str, bool]:
+    candidate, path_error = _safe_artifact_path(raw_path, context.workspace_root)
+    planning = context.contract.metadata.get("planning") or {}
+    if (
+        path_error or candidate is None
+        or planning.get("source") != "automatic"
+        or planning.get("reason_code") != "explicit_file_mutation_target"
+        or raw_path not in (planning.get("managed_delivery_targets") or ())
+        or candidate.exists()
+    ):
+        return candidate, path_error, False
+
+    # A file link must name the actual publication. Narrative claims, old
+    # artifacts, and unrelated tool results are not a replacement for it.
+    linked_paths = _delivered_paths(str(context.candidate or ""))
+    root = Path(context.workspace_root or os.getcwd()).expanduser().resolve()
+    matched: dict[Path, tuple[int, str]] = {}
+    for entry in context.ledger.entries:
+        if entry.status != "completed":
+            continue
+        for receipt in entry.references.get("published_outputs", ()):
+            relative = receipt["path"]
+            if relative not in linked_paths or Path(relative).name != raw_path:
+                continue
+            published, error = _safe_artifact_path(relative, context.workspace_root)
+            if error or published is None or published != root / relative:
+                continue
+            matched[published] = receipt["size"], receipt["sha256"]
+    if len(matched) != 1:
+        return candidate, path_error, False
+    (published, (size, digest)), = matched.items()
+    if _matches_publication(published, size, digest):
+        return published, "", True
+    return candidate, path_error, False
+
+
+def _matches_publication(published: Path, size: int, digest: str) -> bool:
+    try:
+        if published.is_file() and published.stat().st_size == size <= _artifact_hash_max_bytes():
+            with published.open("rb") as handle:
+                return hashlib.file_digest(handle, "sha256").hexdigest() == digest
+    except OSError:
+        pass
+    return False
+
+
 def _artifact_hash_max_bytes() -> int:
     try:
         configured = int(
@@ -84,10 +144,51 @@ def _artifact_hash_max_bytes() -> int:
     return max(1024, min(configured, 4 * 1024 * 1024 * 1024))
 
 
+def verified_publication_links(contract: OutcomeContract, ledger: EvidenceLedger, workspace_root: str) -> str:
+    """Recover links for a named file delivery from current, authenticated writes."""
+    planning = contract.metadata.get("planning") or {}
+    targets = planning.get("managed_delivery_targets") or []
+    if (
+        planning.get("source") != "automatic"
+        or planning.get("reason_code") != "explicit_file_mutation_target"
+        or not targets or targets != planning.get("targets")
+    ):
+        return ""
+    criteria = [c for c in contract.success_criteria if "artifact_changed" in c.verifier_refs]
+    if len(criteria) != 1:
+        return ""
+    newest: dict[str, dict] = {}
+    for entry in ledger.entries:
+        if entry.status != "completed":
+            continue
+        for receipt in entry.references.get("published_outputs", ()):
+            relative = receipt["path"]
+            target = Path(relative).name
+            if target in targets:
+                newest[target] = receipt
+    if any(target not in newest for target in targets):
+        return ""
+    expected_paths = set()
+    root = Path(workspace_root).resolve()
+    for receipt in newest.values():
+        relative = receipt["path"]
+        candidate, error = _safe_artifact_path(relative, workspace_root)
+        if error or candidate is None or candidate != root / relative or not _matches_publication(
+            candidate, receipt["size"], receipt["sha256"],
+        ):
+            return ""
+        expected_paths.add(str(candidate))
+    links = "\n".join(f"- [{target}](/workspace/{quote(newest[target]['path'], safe='/')})" for target in targets)
+    result = verify_criterion_deterministic(links, criteria[0], contract, ledger, workspace_root=workspace_root)
+    if result.status != "pass" or {ref.get("path") for ref in result.artifact_refs} != expected_paths:
+        return ""
+    return links
+
+
 def _artifact_checks(
     criterion: OutcomeSuccessCriterion,
     *,
-    workspace_root: Optional[str],
+    context: _DeterministicExecutionContext,
     check_integrity: bool,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     checks: list[dict[str, Any]] = []
@@ -95,7 +196,7 @@ def _artifact_checks(
     for expectation in criterion.expected_artifacts:
         raw_path = str(expectation.get("path") or "").strip()
         required = bool(expectation.get("required", True))
-        candidate, path_error = _safe_artifact_path(raw_path, workspace_root)
+        candidate, path_error, published = _artifact_candidate(raw_path, context)
         if path_error:
             checks.append(
                 {
@@ -124,6 +225,8 @@ def _artifact_checks(
             "exists": exists,
             "required": required,
         }
+        if published:
+            artifact_ref["requested_path"] = raw_path
         if exists:
             try:
                 stat = candidate.stat()
@@ -242,7 +345,7 @@ def _artifact_checks(
 def _artifact_changed_checks(
     criterion: OutcomeSuccessCriterion,
     *,
-    workspace_root: Optional[str],
+    context: _DeterministicExecutionContext,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Compare requested files with the host snapshot captured before execution."""
 
@@ -268,7 +371,7 @@ def _artifact_changed_checks(
                 }
             )
             continue
-        candidate, path_error = _safe_artifact_path(raw_path, workspace_root)
+        candidate, path_error, published = _artifact_candidate(raw_path, context)
         if path_error:
             checks.append(
                 {
@@ -298,6 +401,8 @@ def _artifact_changed_checks(
             "exists": exists,
             "required": required,
         }
+        if published:
+            artifact_ref["requested_path"] = raw_path
         refs.append(artifact_ref)
         if not exists:
             checks.append(
@@ -329,7 +434,7 @@ def _artifact_changed_checks(
             checks.append(
                 {
                     "status": "pass",
-                    "reason_code": "artifact_created",
+                    "reason_code": "artifact_published" if published else "artifact_created",
                     "path": str(candidate),
                 }
             )
@@ -702,7 +807,7 @@ def _run_core_verifier(
     if kind == "artifact_exists":
         checks, artifact_refs = _artifact_checks(
             criterion,
-            workspace_root=context.workspace_root,
+            context=context,
             check_integrity=False,
         )
         return _aggregate_core_checks(
@@ -713,7 +818,7 @@ def _run_core_verifier(
     if kind == "artifact_integrity":
         checks, artifact_refs = _artifact_checks(
             criterion,
-            workspace_root=context.workspace_root,
+            context=context,
             check_integrity=True,
         )
         return _aggregate_core_checks(
@@ -724,7 +829,7 @@ def _run_core_verifier(
     if kind == "artifact_changed":
         checks, artifact_refs = _artifact_changed_checks(
             criterion,
-            workspace_root=context.workspace_root,
+            context=context,
         )
         return _aggregate_core_checks(
             checks

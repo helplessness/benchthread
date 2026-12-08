@@ -2,6 +2,7 @@
 """
 
 import asyncio
+import os
 
 from fastapi import HTTPException
 
@@ -134,6 +135,12 @@ async def _delete_session_tree_background(
         result = await asyncio.to_thread(AgentWorkspaceManager.cleanup, workspace, force=True)
         if not result.removed:
             raise RuntimeError(f"临时工作区清理未完成：{result.reason}")
+    if target is not None and os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
+        from .native_project import cleanup as cleanup_native_project
+        from .workdirs import resolve_workspace_context
+
+        scope = resolve_workspace_context(tenant_id=target.tenant_id, user_id=target.user_id, workspace_id=target.workspace_id)
+        await asyncio.to_thread(cleanup_native_project, os.environ["TCODE_WORKDIR"], scope, session_id)
 
 
 def _schedule_session_delete(

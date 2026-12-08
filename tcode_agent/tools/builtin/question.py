@@ -24,6 +24,21 @@ class QuestionType(str, Enum):
     CUSTOM = "custom"  # Free text input
 
 
+def _recommended_option(label: str | None, kind: QuestionType, options: list[str] | None) -> str | None:
+    text = (label or "").strip()
+    if text and kind in (QuestionType.SINGLE_CHOICE, QuestionType.MULTIPLE_CHOICE):
+        if sum(option.strip() == text for option in options or []) == 1:
+            return text
+    return None
+
+
+_RECOMMENDED_OPTION_DESCRIPTION = (
+    "Optional exact label of one listed option. Use only when evidence or the user's stated goals "
+    "support a clear recommendation; omit for neutral choices or missing facts. "
+    "Display only, never a default, a confirmation, or an answer."
+)
+
+
 class BatchQuestionItem(ParameterSchema):
     """One question in a compact multi-question request."""
 
@@ -35,6 +50,7 @@ class BatchQuestionItem(ParameterSchema):
     allow_custom: bool = True
     required: bool = True
     recommendation: str | None = pydantic.Field(default=None, max_length=500)
+    recommended_option: str | None = pydantic.Field(default=None, description=_RECOMMENDED_OPTION_DESCRIPTION)
 
     @pydantic.field_validator("options", mode="before")
     @classmethod
@@ -59,6 +75,7 @@ class QuestionParameters(ParameterSchema):
     preference: Literal['language', 'verbosity', 'format'] | None = pydantic.Field(
         default=None, description='Goal mode only: optional report presentation preference. Only exact host-defined question templates in the goal instructions are eligible for timeout defaults. Arbitrary wording, scientific input, file input format, permissions and confirmations never default; required=true never expires.')
     recommendation: str | None = None
+    recommended_option: str | None = pydantic.Field(default=None, description=_RECOMMENDED_OPTION_DESCRIPTION)
     confirmation_option: str | None = pydantic.Field(
         default=None,
         description=(
@@ -120,6 +137,11 @@ For multiple independent clarifications, prefer one call with `questions`. Each 
 requires a stable `id`, `question`, and its own type/options. The user sees the
 items together and submits them once. Keep `question` as an optional batch title.
 Do not pack unrelated questions into one free-text string.
+
+When asking the user to choose and you have a clear, grounded suggestion, put the
+exact option label in `recommended_option` (per item for a batch). Do not append a
+recommendation marker to an option label or put the suggestion in `default_answer`.
+Leave it unset if no option can be justified or only the user knows the answer.
 
 Ask for missing input or a material choice only the user can make, even if one
 could proceed by guessing. Check available evidence and prior answers first.
@@ -218,7 +240,16 @@ belong to the separate Human Review mechanism."""
             "metadata": metadata,
         }
         if batch:
-            callback_payload["questions"] = [item.model_dump(mode="json") for item in batch]
+            items = []
+            for item in batch:
+                data = item.model_dump(mode="json", exclude={"recommended_option"})
+                suggested = _recommended_option(item.recommended_option, item.type, item.options)
+                if suggested is not None:
+                    data["recommended_option"] = suggested
+                items.append(data)
+            callback_payload["questions"] = items
+        elif (suggested := _recommended_option(parsed.recommended_option, q_type, options)) is not None:
+            callback_payload["recommended_option"] = suggested
 
         if callable(goal_question):
             return await goal_question(callback_payload, context.call_id)

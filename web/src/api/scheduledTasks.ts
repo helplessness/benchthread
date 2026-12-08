@@ -14,7 +14,7 @@ export type ScheduledTask = {
   schedule_type: ScheduleType;
   schedule: Record<string, any>;
   timezone: string;
-  status: 'active' | 'paused' | 'completed' | 'failed' | 'deleted';
+  status: 'active' | 'paused' | 'completed' | 'failed' | 'blocked' | 'partial' | 'deleted';
   next_run_at?: number | null;
   next_run_at_iso?: string | null;
   next_run_at_local?: string | null;
@@ -36,7 +36,7 @@ export type ScheduledTaskRun = {
   scheduled_for: number;
   scheduled_for_iso?: string;
   trigger: string;
-  status: 'running' | 'succeeded' | 'failed';
+  status: 'running' | 'succeeded' | 'failed' | 'blocked' | 'partial';
   output?: string;
   error?: string;
   started_at: number;

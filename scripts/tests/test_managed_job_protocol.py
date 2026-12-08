@@ -237,8 +237,11 @@ def test_chat_prepares_check_before_real_echo_returns(tmp_path, monkeypatch, pre
     for key,value in {'TCODE_WORKDIR':str(tmp_path),'TCODE_CONFIG_ROOT':str(tmp_path),
                       'TCODE_MCP_CONFIG':str(tmp_path/'mcp.json'),'TCODE_ASYNC_EXECUTION_MODE':'bridge',
                       'TCODE_ASYNC_ACCEPT_END_TURN':'0','TCODE_SANDBOX_ENABLED':'false',
-                      'TCODE_DESKTOP_MANAGED':'0','TCODE_AUTH_REQUIRED':'0','TCODE_RESEARCH_ENABLED':'false'}.items():
+                      'TCODE_DESKTOP_MANAGED':'0','TCODE_AUTH_REQUIRED':'0','TCODE_RESEARCH_ENABLED':'false',
+                      'HUMAN_REVIEW_CONFIG_PATH':str(tmp_path/'human_review.json'),
+                      'TCODE_HUMAN_REVIEW_API_BASE':'','HUMAN_REVIEW_ENABLED':'true'}.items():
         monkeypatch.setenv(key,value)
+    (tmp_path/'human_review.json').write_text('{"enabled":true}')
     async def scenario():
         started, release = asyncio.Event(), asyncio.Event()
         script = tmp_path/'verify_echo.py'

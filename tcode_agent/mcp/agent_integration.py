@@ -250,6 +250,12 @@ class MCPTool(Tool):
                 if local_proxy_result is not None:
                     return local_proxy_result
 
+            # Existing-job operations still go through the normal MCP and
+            # broker authorization checks; they never create a new submission.
+            existing_job_operation = self.server_name.lower() == "job-protocol-mcp" and self._tool_name in {
+                "get_job_status", "collect_job_result", "terminate_job",
+            }
+
             if self._tool_name in {
                 "submit_job",
                 "get_job_status",
@@ -318,10 +324,12 @@ class MCPTool(Tool):
                 context=context,
                 **({"async_admission": True} if should_route else {}),
             )
-            if should_route and review_check.get("reason") == "check_unavailable":
-                return ToolResult(title="无法验证人工审核", output="",
-                                  error="审核策略暂不可用，未上传文件，也未提交计算。",
-                                  metadata={"submission_state": "submission_not_sent"})
+            if review_check.get("reason") == "check_unavailable":
+                if not existing_job_operation or should_route:
+                    return ToolResult(title="无法验证人工审核", output="",
+                                      error="审核策略暂不可用，未上传文件，也未提交计算。",
+                                      metadata={"submission_state": "submission_not_sent"})
+                review_check = {}
             approved_override = review_check.get("approved_tool_args_override")
             if isinstance(approved_override, dict) and approved_override:
                 args = dict(approved_override)
@@ -630,6 +638,11 @@ class MCPTool(Tool):
                 text_content,
                 context=context,
             )
+            if output_review_check.get("reason") == "check_unavailable" and not existing_job_operation:
+                return ToolResult(title="无法验证结果审核", output="",
+                                  error="工具已执行，但审核策略暂不可用，未展示结果。请勿重复执行。",
+                                  metadata={"review_state": "executed_review_unavailable",
+                                            "retryable": False, "should_end_turn": True})
             if (
                 output_review_check.get("requires_review", False)
                 and output_review_check.get("check_type") == "output_result"

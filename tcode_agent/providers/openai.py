@@ -8,7 +8,7 @@ from typing import Any, AsyncIterator, Optional
 import openai
 
 from . import openai_responses as responses_wire
-from .base import LLMProvider, ChatMessage, ChatResponse, ToolDefinition
+from .base import LLMProvider, ChatMessage, ChatResponse, ProviderRequestError, ToolDefinition
 from .opencode_go import opencode_go_headers
 
 
@@ -106,7 +106,7 @@ class OpenAIProvider(LLMProvider):
             hint = '请求超过模型上下文限制，请压缩上下文后重试'
         elif 'tool' in message and any(word in message for word in ('schema', 'parameter')):
             hint = '模型拒绝了工具参数定义，请检查工具 Schema 兼容性'
-        return Exception(f"Model provider request failed ({detail})" + (f"：{hint}" if hint else ''))
+        return ProviderRequestError(f"Model provider request failed ({detail})" + (f"：{hint}" if hint else ''))
 
     @staticmethod
     def _normalize_sampling(payload: dict[str, Any], model: str) -> None:

@@ -52,6 +52,7 @@
 .question-choices button { display:inline-flex;align-items:baseline;gap:7px;min-width:0;max-width:100%;text-align:start;overflow-wrap:anywhere; }
 .question-sheet .question-other { border-style:dashed; }
 .question-mark { display:inline-grid;place-content:center;align-self:center;width:13px;height:13px;flex:none;border:1px solid currentColor;border-radius:50%;font-size:10px; }
+.question-recommendation { flex:none;white-space:nowrap;border-radius:999px;padding:1px 6px;background:var(--tcode-surface-muted);color:var(--tcode-primary-strong);font-size:12px;font-weight:650; }
 .question-choices button[aria-pressed=true] { color:var(--tcode-primary-strong);border-color:currentColor;background:color-mix(in srgb,var(--tcode-primary) 10%,var(--tcode-surface));font-weight:650; }
 .question-sheet input { width:100%;background:var(--tcode-bg);color:var(--tcode-text); }
 .question-sheet-foot { justify-content:space-between;padding:7px 14px;border-top:1px solid var(--tcode-border); }

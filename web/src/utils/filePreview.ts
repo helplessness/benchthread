@@ -17,3 +17,5 @@ export const isPdfFile = (path: string | null | undefined) => extension(path) ==
 export const isHtmlFile = (path: string | null | undefined) => ['html', 'htm'].includes(extension(path));
 export const isOfficeFile = (path: string | null | undefined) => OFFICE_EXTENSIONS.has(extension(path));
 
+
+export const isZipFile = (path: string | null | undefined) => extension(path) === 'zip';

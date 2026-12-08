@@ -420,11 +420,16 @@ async def chat_status(session_id: str, request: Request):
     )
     if persisted is None and not runtime_matches:
         raise HTTPException(404, "Session not found")
-    def live_permission():
+    def live_permissions():
         current = ServerState.sessions.get(session_id)
         if isinstance(current, dict) and _runtime_session_matches_context(current, workspace_context):
-            return ServerState.pending_permission_request(session_id)
-        return None
+            from .desktop_permissions import live_permission_mode
+            return {
+                "permission_request": ServerState.pending_permission_request(session_id),
+                "permission_review": ServerState.permission_reviews.get(session_id),
+                "active_desktop_permission_mode": live_permission_mode(session_id),
+            }
+        return {"permission_request": None}
     if persisted is not None:
         await _migrate_session_guidance_v2(persisted)
         guidance_scope = {
@@ -470,13 +475,13 @@ async def chat_status(session_id: str, request: Request):
         )
         return {
             **_chat_runtime_status_payload(session_id),
-            "permission_request": live_permission(),
+            **live_permissions(),
             "pending_guidance_count": pending_total,
             "pending_guidance_interrupt": bool(counts.get("pending_steer_count", 0)),
             "guidance_worker_active": pending_total > 0,
             **counts,
         }
-    return {**_chat_runtime_status_payload(session_id), "permission_request": live_permission()}
+    return {**_chat_runtime_status_payload(session_id), **live_permissions()}
 
 
 app.include_router(workspaces_api.router)
@@ -551,7 +556,7 @@ from . import ontology_api
 app.include_router(ontology_api.router)
 
 
-async def _execute_scheduled_agent_task(task: dict[str, Any]) -> str:
+async def _execute_scheduled_agent_task(task: dict[str, Any]) -> str | dict[str, str]:
     """Run a confirmed scheduled instruction in its isolated persistent session."""
 
     instruction = str(task.get("instruction") or "").strip()
@@ -674,6 +679,7 @@ async def _execute_scheduled_agent_task(task: dict[str, Any]) -> str:
     try:
         await _initialize_chat_turn_runtime(runtime, fallback_workdir=workdir)
         result = await agent.run(prompt)
+        outcome = agent._last_outcome_status
         await SessionManager.update(
             execution_session_id,
             **owner,
@@ -683,7 +689,7 @@ async def _execute_scheduled_agent_task(task: dict[str, Any]) -> str:
             last_active_at=datetime.now().timestamp(),
         )
         output = str(getattr(result, "content", "") or "").strip()
-        return output or "任务已执行完成。"
+        return {"status": outcome, "output": output}
     finally:
         agent.agent_info = original_agent_info
         agent.set_permission_handler(None)
@@ -718,12 +724,14 @@ async def _notify_scheduled_task_completion(
 
     success = bool(completion.get("success"))
     task_name = str(task.get("name") or "定时任务").strip() or "定时任务"
-    body = str(
-        (completion.get("output") if success else completion.get("error")) or ""
-    ).strip()
+    body = str(completion.get("error") or completion.get("output") or "").strip()
     if not body:
         body = "任务已执行完成。" if success else "任务执行失败，请前往定时任务中心查看详情。"
     heading = f"⏰ 定时任务完成：{task_name}" if success else f"⚠️ 定时任务失败：{task_name}"
+    if completion.get("status") in {"blocked", "partial"}:
+        label = "受阻" if completion["status"] == "blocked" else "部分完成"
+        heading = f"⚠️ 定时任务{label}：{task_name}"
+        body = str(completion.get("output") or f"本次任务{label}，未提供详细说明。")
     await _append_message_to_session(
         source_session_id,
         Message(

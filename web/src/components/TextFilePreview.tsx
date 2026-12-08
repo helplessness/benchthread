@@ -3,7 +3,7 @@ import DOMPurify from 'dompurify';
 import { marked } from 'marked';
 import { csvPreview } from '../utils/csvPreview';
 
-export default function TextFilePreview(props: { path: string; content: string }) {
+export default function TextFilePreview(props: { path: string; content: string; truncated?: boolean }) {
   const [sourceFor, setSourceFor] = createSignal('');
   const markdown = () => /\.md(?:own)?$|\.markdown$/i.test(props.path);
   const csv = () => /\.csv$/i.test(props.path);
@@ -13,8 +13,20 @@ export default function TextFilePreview(props: { path: string; content: string }
     { ALLOWED_TAGS: ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr', 'blockquote', 'pre', 'code', 'strong', 'em', 'del', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'th', 'td'], ALLOWED_ATTR: ['start'] },
   ) : '');
   const table = createMemo(() => csv() ? csvPreview(props.content) : undefined);
+  const plainText = createMemo(() => {
+    const text = props.content;
+    if (props.truncated || !/\.json$/i.test(props.path)) return text;
+    try {
+      return JSON.stringify(JSON.parse(text.replace(/^\uFEFF/, '')), null, 2);
+    } catch {
+      return text;
+    }
+  });
 
   return <>
+    <Show when={props.truncated}>
+      <p class="mb-2 text-sm text-[#b6c2c9]" role="status">仅预览文件开头，请下载原文件查看完整内容。</p>
+    </Show>
     <Show when={markdown()}>
       <button type="button" class="mb-2 min-h-11 rounded border border-[#2a3136] px-3 text-sm text-[#dee3e8]"
         onClick={() => setSourceFor(source() ? '' : props.path)}>
@@ -40,7 +52,7 @@ export default function TextFilePreview(props: { path: string; content: string }
       </Show>
     </>}</Show>
     <Show when={!csv() && (!markdown() || source())}>
-      <pre class="overflow-x-auto rounded border border-[#2a3136] bg-[#0d1216] p-4 font-mono text-xs text-[#e6edf3] whitespace-pre-wrap">{props.content}</pre>
+      <pre class="overflow-x-auto rounded border border-[#2a3136] bg-[#0d1216] p-4 font-mono text-xs text-[#e6edf3] whitespace-pre-wrap">{plainText()}</pre>
     </Show>
   </>;
 }

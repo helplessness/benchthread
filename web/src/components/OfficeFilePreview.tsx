@@ -1,4 +1,4 @@
-import { Show, createEffect, createSignal, on, onCleanup, onMount } from 'solid-js';
+import { Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
 import type { FileViewer } from '@open-file-viewer/core';
 import { useClientPlatform } from '../clientPlatform';
 import '@open-file-viewer/core/style.css';
@@ -16,8 +16,12 @@ export default function OfficeFilePreview(props: OfficeFilePreviewProps) {
   let viewer: FileViewer | undefined;
   let version = 0;
 
+  // Session polling may invalidate prop getters while the file itself is unchanged.
+  const source = createMemo(() => props.src);
+  const name = createMemo(() => props.fileName);
+
   onMount(() => {
-    createEffect(on(() => [props.src, props.fileName] as const, async ([src, fileName]) => {
+    createEffect(on([source, name], async ([src, fileName]) => {
       const currentVersion = ++version;
       viewer?.destroy();
       viewer = undefined;

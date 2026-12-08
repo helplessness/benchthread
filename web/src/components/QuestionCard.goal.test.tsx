@@ -1,5 +1,5 @@
 import { renderToString } from 'solid-js/web';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import QuestionCard from './QuestionCard';
 import QuestionPager from './QuestionPager';
 import { goalQuestionNotice, type GoalQuestion } from '../api/goalMode';
@@ -73,4 +73,26 @@ it('combines independent requests into one paged form and one submit action', ()
   expect(html.match(/data-question-card/g)?.length).toBe(1);
   expect(html.match(/<fieldset[^>]*\shidden(?:\s|=|>)/g)?.length).toBe(1);
   expect(html.match(/提交全部回答/g)?.length).toBe(1);
+});
+
+it('shows the recommended option in the collapsed card without pressing or enabling submission', () => {
+  const onAnswer = vi.fn(async (_: string) => {});
+  const html = renderToString(() => <QuestionCard onAnswer={onAnswer} request={{request_id:'q',session_id:'s',
+    question:{question:'用什么格式？',type:'single',options:['Markdown','HTML','PDF'],
+      recommended_option:'PDF',allow_custom:false}}}/>);
+  expect(html).toMatch(/<button[^>]*aria-pressed="false"[^>]*title="PDF"[^>]*>(?:(?!<\/button>)[\s\S])*class="question-recommendation">推荐/);
+  expect(html).toMatch(/<button[^>]*type="submit"[^>]*disabled/);
+  expect(html).not.toContain('aria-pressed="true"');
+  expect(onAnswer).not.toHaveBeenCalled();
+});
+
+it('only renders explicit, unambiguous recommendations in the grouped question pager', () => {
+  const html = renderToString(() => <QuestionPager requests={[
+    {request_id:'first',session_id:'s',question:{question:'格式？',type:'single',options:['PDF','Markdown'],recommended_option:'PDF'}},
+    {request_id:'second',session_id:'s',question:{question:'范围？',type:'single',options:['概要','全文'],recommendation:'概要',recommended_option:'表格'}},
+    {request_id:'third',session_id:'s',question:{question:'样式？',type:'single',options:['简洁','简洁'],recommended_option:'简洁'}},
+  ]}/>);
+  expect(html.match(/class="question-recommendation"/g)).toHaveLength(1);
+  expect(html).toMatch(/>PDF<\/span>(?:(?!<\/button>)[\s\S])*class="question-recommendation">推荐/);
+  expect(html).toMatch(/<button[^>]*class="question-submit"[^>]*disabled/);
 });

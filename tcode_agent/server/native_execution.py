@@ -7,6 +7,7 @@ run lifetime. No plugin-specific routing, prompts or tool policy are allowed.
 from __future__ import annotations
 
 import asyncio
+import os
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
@@ -109,6 +110,19 @@ def configure_native_agent(agent, session, *, execution_profile=None, reasoning_
     return profile
 
 
+async def prepare_chat_project(agent, profile, runtime, scope, session_id):
+    if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
+        return
+    from ..runtime.execution_profile import profile_allows_tool
+    from .native_project import prepare
+
+    # Automatic setup runs before interactive approval. Only use existing grants.
+    for tool in ("exec", "write"):
+        if not profile_allows_tool(profile, tool) or agent._resolve_permission_action(tool, [".tcode/setup.sh"]) != "allow":
+            return
+    await prepare(runtime, scope, session_id)
+
+
 async def open_native_agent(run_input, context):
     runtime = import_module("tcode_agent.server.app")
     from ..config.manager import ConfigManager
@@ -155,7 +169,8 @@ async def open_native_agent(run_input, context):
     agent._existing_session = persisted
     prepare_async_artifacts(persisted, session, agent, run_input)
     runtime._bind_guidance_v2_to_agent(agent, persisted)
-    configure_native_agent(agent, session)
+    profile = configure_native_agent(agent, session)
+    await prepare_chat_project(agent, profile, os.environ.get("TCODE_WORKDIR", context.workdir), context, context.session_id)
     agent._active_client_request_id = context.request_id
     agent._native_server_session = context.session_id
     updates = {

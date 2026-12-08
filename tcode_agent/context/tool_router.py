@@ -21,6 +21,18 @@ _EXPLICIT_TOOL_RE = re.compile(
     r"(?:\b(?:skill|plugin|mcp|tool)\b|技能|插件|工具)",
     re.IGNORECASE,
 )
+_USER_CHOICE_RE = re.compile(
+    r"先(?:问我|让我[^，。！？；\n]{0,24}(?:选|确认|决定))"
+    r"|(?:等|待)我(?:选|确认|决定|回答|回复)"
+    r"|我(?:选好|选定|确认|决定|回答|回复)(?:之后|以后|后|再)"
+    r"|\b(?:ask me (?:first|to choose)|(?:wait for|after) (?:my choice|my confirmation|me to choose))\b",
+    re.IGNORECASE,
+)
+_NO_USER_WAIT_RE = re.compile(
+    r"(?:不用|无需|不必|不要|别)[^，。！？；\n]{0,12}(?:问我|等我|我确认)"
+    r"|\b(?:don't|do not|no need to)\s+(?:ask me|wait for)\b",
+    re.IGNORECASE,
+)
 _BROWSER_REFERENCE_RE = re.compile(
     r"(?P<builtin>(?:tcode(?:'s)?\s*)?(?:built[ -]?in|sandbox(?:ed)?)\s+browser|"
     r"(?:tcode\s*)?(?:内置|沙箱)浏览器|tcode\s*浏览器)|"
@@ -343,6 +355,7 @@ _CATEGORY_TOOL_PATTERNS: dict[str, tuple[str, ...]] = {
         "edit",
         "write",
         "exec",
+        "environment_prepare",
         "execute_code",
         "process",
         "todo",
@@ -529,7 +542,10 @@ class ToolDefinitionRouter:
             )
             and (explicitly_tool_free or not requests_named_capability)
         ):
-            categories.append("text")
+            # A text deliverable can still be blocked on a decision. Keep only
+            # the admitted question in this case, not the execution catalog.
+            needs_choice = not explicitly_tool_free and _USER_CHOICE_RE.search(goal) and not _NO_USER_WAIT_RE.search(goal)
+            categories.append("clarification" if needs_choice else "text")
         return categories
 
     def categories_for(self, *, messages: list[Any], goal: str = "") -> list[str]:
@@ -628,6 +644,10 @@ class ToolDefinitionRouter:
             protected.add(preferred_ui_tool)
         if knowledge_lookup_intent(current_goal):
             protected.add('knowledge_search')
+        if "code" in result.categories and _contains_any(current_goal, (
+            "依赖", "锁文件", "dependency", "dependencies", "requirements.txt", "package-lock.json",
+        )):
+            protected.add("environment_prepare")
         normalized_goal = " " + re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", current_goal.lower()).strip() + " "
         protected.update(tool.name for tool in result.tools if
                          " " + re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", tool.name.lower()).strip() + " " in normalized_goal)
@@ -688,6 +708,11 @@ class ToolDefinitionRouter:
             return ToolRoutingResult(
                 admitted, False, [], len(admitted), len(admitted), "disabled"
             )
+        current_goal = str(goal or latest_user_goal(messages) or "").strip()
+        categories = self.categories_for(messages=messages, goal=current_goal)
+        if categories == ["clarification"]:
+            selected = [tool for tool in admitted if tool.name == "question"]
+            return ToolRoutingResult(selected, True, categories, len(admitted), len(selected), "explicit_user_choice")
         if len(admitted) < self.minimum_tools:
             return ToolRoutingResult(
                 admitted,
@@ -697,8 +722,6 @@ class ToolDefinitionRouter:
                 len(admitted),
                 "below_minimum_tool_count",
             )
-        current_goal = str(goal or latest_user_goal(messages) or "").strip()
-        categories = self.categories_for(messages=messages, goal=current_goal)
         if not categories:
             return ToolRoutingResult(
                 admitted,

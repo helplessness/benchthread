@@ -772,6 +772,9 @@ class SessionSQLiteStore:
         schema_changed |= cls._ensure_column(
             conn, "guidance_items", "source_run_id TEXT NOT NULL DEFAULT ''"
         )
+        schema_changed |= cls._ensure_column(
+            conn, "guidance_items", "desktop_user_queue INTEGER NOT NULL DEFAULT 0"
+        )
         conn.executescript(
             """
             CREATE INDEX IF NOT EXISTS idx_sessions_tenant_user

@@ -1413,6 +1413,10 @@ class SessionManager:
                     return
                 if current is None:
                     return
+                if os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
+                    from ..server.desktop_permissions import set_mode
+
+                    await asyncio.to_thread(set_mode, current, "ask")
                 from .events import SessionEventStore
 
                 SessionEventStore.append(
@@ -1621,6 +1625,10 @@ class SessionManager:
                 session = cls._sessions.get(session_id)
                 if session is None:
                     continue
+                if os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
+                    from ..server.desktop_permissions import set_mode
+
+                    set_mode(session, "ask")
                 projection = SessionEventStore.project(session_id)
                 SessionEventStore.append(
                     session_id=session_id,
