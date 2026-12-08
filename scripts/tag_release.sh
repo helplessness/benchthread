@@ -27,4 +27,4 @@ if git rev-parse "$TAG" >/dev/null 2>&1; then
 fi
 
 git tag -a "$TAG" -m "TCode $VERSION"
-echo "已创建本地标签 $TAG；确认后可手动执行: git push origin $TAG"
+echo "已创建本地标签 ${TAG}；确认后可手动执行: git push origin ${TAG}"
