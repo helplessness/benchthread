@@ -2494,7 +2494,7 @@ wheels = [
 
 [[package]]
 name = "tcode-agent"
-version = "0.0.3a2"
+version = "0.0.4a1"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
