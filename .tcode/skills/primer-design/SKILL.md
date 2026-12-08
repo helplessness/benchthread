@@ -8,9 +8,9 @@ description: 使用内置 primer_designer 包按 QuikChange II 或通用 Primer3
 
 ## 运行约定
 
-- 使用当前隔离环境中的 `python`；如果命令不存在，再使用 `python3`。不要硬编码解释器路径。
+- 以下示例使用 `python`，按实际环境也可用 `python3`。
 - 新设计通过 `scripts/run_primer_design.py` 启动；外部引物评价通过 `scripts/run_primer_evaluation.py` 启动。两者只导入同目录中的内置包。
-- 运行依赖记录在当前 Skill 的 `requirements.txt`。先检查 `primer3` 和 `openpyxl` 是否可导入；缺失时报告依赖问题，不要修改宿主机全局 Python。
+- 运行依赖见同目录的 `requirements.txt`。如果程序报告缺依赖，指出具体缺失项。
 - 当前算法生成包含突变密码子的正向引物，反向引物是它的完全反向互补序列。
 - 使用 `--preset quikchange_ii`（默认）或 `--preset primer3_generic` 明确选择判定和排名逻辑。
 - QuikChange 模式使用经验 Tm、最短侧翼、软长度/GC/3′ GC 建议及 Primer3 估算自由能成本；可选启用目标长度、目标 Tm 和最高 Tm 扩展；Primer3 Tm、发卡和二聚体仍作为辅助指标。
@@ -28,7 +28,7 @@ description: 使用内置 primer_designer 包按 QuikChange II 或通用 Primer3
 
 只有缺少上述必需输入时才询问用户。接受用户给出的长度、Tm、GC、结构阈值和输出格式；未指定时使用包默认值。
 
-如果用户直接粘贴 DNA，把它保存为当前任务输出目录中的 FASTA 文件，不修改用户已有文件。位置是从 1 开始的氨基酸坐标，默认输入应为从起始密码子到终止密码子的完整 CDS。
+母本文件用 `--sequence` 传入。用户直接粘贴的 DNA 可用 `--dna "<母本碱基序列>"`，也可以保存为新的 FASTA 后用 `--sequence`。两个选项二选一。位置是从 1 开始的氨基酸坐标，默认输入应为从起始密码子到终止密码子的完整 CDS。
 
 不要擅自补充目标密码子：
 
@@ -81,7 +81,7 @@ python "<skill-dir>/scripts/run_primer_design.py" \
   --min-gc 40 --max-gc 65
 ```
 
-多个突变时重复传入 `--mutation`，或使用 `--mutations` 指向 TXT/CSV 清单：
+多个突变时可重复传入 `--mutation`，使用 `--mutations-inline C231A Y248F`，或使用 `--mutations` 指向 TXT/CSV 清单：
 
 ```bash
 python "<skill-dir>/scripts/run_primer_design.py" \
@@ -115,8 +115,6 @@ python "<skill-dir>/scripts/run_primer_design.py" \
 向用户说明：`opt` 只调整内部排名，不保证第一名恰好等于目标；`min`、
 `absolute-max-length` 和 `max-tm` 才决定 PASS/NEAR_MISS；`65/70/75℃`
 是用户扩展区间，不是 Agilent 官方最低 `78℃`。
-
-不要自动安装、升级或替换 Python 依赖。如果启动脚本报告依赖缺失，停止并清楚报告缺失项；只有用户授权且当前环境明确为隔离环境时，才使用当前 Skill 的 `requirements.txt` 安装。
 
 ### 4. 评价网站或其他外部引物
 
@@ -164,7 +162,7 @@ python "<skill-dir>/scripts/run_primer_evaluation.py" \
 - `2`：任务正常完成并生成文件，但至少一个突变没有 `PASS` 候选；不要误报成程序崩溃。
 - `1`：输入、参数、序列、突变格式或文件读取错误；修正明确问题后最多重试一次。
 
-确认输出文件存在且非空，然后运行：
+确认输出文件存在且非空，并根据程序报告核对各突变的合格候选数。需要查看首选引物或补充汇总时，运行：
 
 ```bash
 python "<skill-dir>/scripts/summarize_results.py" \
@@ -177,7 +175,7 @@ python "<skill-dir>/scripts/summarize_results.py" \
 
 向用户报告：
 
-- 输出文件绝对路径。
+- 交付生成的原始结果文件，并提供可用的文件链接或路径。
 - 成功位点数和总位点数。
 - 使用的预设和所有非默认 QuikChange 扩展参数，以及每个位点排名第一的 F/R 序列（5′→3′）、长度、Primer3 Tm、GC、状态。
 - QuikChange 模式还报告 QuikChange Tm、估算自由能成本和 `advisories`。

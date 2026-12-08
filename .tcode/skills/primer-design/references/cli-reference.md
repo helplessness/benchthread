@@ -4,8 +4,9 @@
 
 ## 输入格式
 
-- `--sequence FILE`：必填；FASTA 或仅含 DNA 的文本文件。
+- `--sequence FILE` / `--dna SEQUENCE`：设计时二选一。前者接受 FASTA 或纯 DNA 文件，后者接受直接传入的 DNA。
 - `--mutation MUTATION`：可重复；支持 `C231A`、`C231A:GCC`、`C267NNK`、`267NNS`。
+- `--mutations-inline MUTATION [MUTATION ...]`：从命令行传入一组突变。
 - `--mutations FILE`：TXT 每行一个突变；CSV 优先读取 `mutation` 列，否则读取第一列。
 - `--output FILE`：必填；扩展名为 `.xlsx` 时导出 Excel，其他扩展名按 CSV 导出。
 - `--include-near-misses`：将未通过硬约束的近似候选写入输出文件。

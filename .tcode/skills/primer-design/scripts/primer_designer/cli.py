@@ -21,9 +21,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     io_group = parser.add_argument_group("输入与输出")
-    io_group.add_argument(
-        "--sequence", required=True, metavar="FILE", help="FASTA 或纯 DNA 序列文件"
-    )
+    template = io_group.add_mutually_exclusive_group(required=True)
+    template.add_argument("--sequence", metavar="FILE", help="FASTA 或纯 DNA 序列文件")
+    template.add_argument("--dna", help="直接传入母本 DNA 序列")
+    io_group.add_argument("--mutations-inline", nargs="+", default=[], help="突变列表")
     io_group.add_argument(
         "--mutations", metavar="FILE", help="突变清单 TXT/CSV 文件"
     )
@@ -54,12 +55,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         # --mutation 可以重复传入，并可与 --mutations 文件中的任务合并。
-        mutations = list(args.mutation)
+        mutations = [*args.mutation, *args.mutations_inline]
         if args.mutations:
             mutations.extend(read_mutations_file(args.mutations))
         # 把命令行参数转换为与 Python API 完全一致的配置对象。
         config = config_from_args(args)
-        result = PrimerDesigner(config).design(read_sequence_file(args.sequence), mutations)
+        sequence = read_sequence_file(args.sequence) if args.sequence else args.dna
+        result = PrimerDesigner(config).design(sequence, mutations)
         output = Path(args.output)
         # 根据文件扩展名选择 Excel 或 CSV；其他扩展名默认按 CSV 处理。
         if output.suffix.lower() == ".xlsx":
@@ -73,6 +75,9 @@ def main(argv: list[str] | None = None) -> int:
     # 退出码 0 表示全部成功，2 表示任务完成但部分位点无合格候选。
     succeeded = sum(item.has_valid_candidate for item in result.results)
     print(f"已完成：{succeeded}/{len(result.results)} 个突变存在合格候选")
+    for item in result.results:
+        valid_count = sum(pair.valid for pair in item.candidates)
+        print(f"{item.mutation.label}: {valid_count} 对 PASS 候选")
     print(f"结果文件：{output.resolve()}")
     return 0 if result.all_succeeded else 2
 
