@@ -63,10 +63,12 @@ class OutcomeValidationResult:
     criterion_assessments: dict[str, str] = field(default_factory=dict)
     # Ephemeral handoff for goal chat only; never project private source excerpts.
     goal_repair_sources: list = field(default_factory=list, repr=False)
+    evidence_gap: str = field(default="", repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         value = asdict(self)
         value.pop("goal_repair_sources")
+        value.pop("evidence_gap")
         return value
 
 
@@ -1049,6 +1051,14 @@ async def _semantic_validation(
                    "Give 1-4 objects with call_id and a verbatim quote (24-480 characters) from the result "
                    "supporting each omission. Otherwise omit this key, especially for missing data, "
                    "unsupported conclusions, new execution, artifacts, unresolved requirements or authority.")
+    if ledger.ordinary_source_review:
+        prompt += ("\nFor source-dependent conclusions check the particular record and passage, not merely a "
+                   "successful call, link, file path or a different record in a batch. A heading index is not "
+                   "body text. Qualify a claim to what the observed excerpt actually establishes. "
+                   "Only for a material unresolved factual question with a plausible permitted read-only "
+                   "check, return evidence_gap as one short question in the user's language, not commands "
+                   "or a URL, and verdict partial. Do not suggest a check already exhausted, forbidden by "
+                   "the user, or unnecessary for the requested conclusion. Otherwise omit evidence_gap.")
     timeout_seconds = policy["timeout"]
     options = _semantic_provider_options(provider)
     options["max_tokens"] = min(options["max_tokens"], policy["max_tokens"])
@@ -1133,6 +1143,9 @@ async def _semantic_validation(
                   if isinstance(item, dict) and item.get("status") in {"failed", "unverified"}][:5]
         if isinstance(parsed.get("findings"), list) else [],
         validator="semantic",
+        evidence_gap=(parsed["evidence_gap"].strip()[:320] if verdict in {"partial", "repair"}
+                      and ledger.ordinary_source_review
+                      and isinstance(parsed.get("evidence_gap"), str) else ""),
         goal_repair_sources=parsed["goal_repair_sources"]
         if (offer_sources and parsed.get("verdict") == "repair" and not needs_user_confirmation
             and isinstance(parsed.get("goal_repair_sources"), list) and 1 <= len(parsed["goal_repair_sources"]) <= 4) else [],

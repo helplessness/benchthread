@@ -1,4 +1,5 @@
 import { For, Show, createSignal, onMount } from 'solid-js';
+import { SettingsFormDialog } from './FeedbackDialog';
 import './WebModelSettings.css';
 
 type Result = { ok: boolean; reason: string; tested_at: string };
@@ -17,6 +18,8 @@ const initialDraft = (): Service => ({ name: '', protocol: 'openai_compatible', 
 export default function WebModelSettings(props: { onChanged: () => void }) {
   const [data, setData] = createSignal<Settings>();
   const [draft, setDraft] = createSignal<Service>();
+  const [original, setOriginal] = createSignal<Service>();
+  let editorForm!: HTMLFormElement;
   const [modelList, setModelList] = createSignal('');
   const [key, setKey] = createSignal('');
   const [clear, setClear] = createSignal(false);
@@ -59,11 +62,16 @@ export default function WebModelSettings(props: { onChanged: () => void }) {
 
   function edit(service?: Service) {
     setFeedback('');
-    setDraft(service || initialDraft());
+    const initial = service || initialDraft();
+    setOriginal(initial);
+    setDraft(initial);
     setModelList(service?.models.join('\n') || '');
     setKey('');
     setClear(false);
   }
+  const closeEditor = () => { setDraft(undefined); setOriginal(undefined); setKey(''); setFeedback(''); };
+  const dirty = () => JSON.stringify(draft()) !== JSON.stringify(original())
+    || modelList() !== (original()?.models.join('\n') || '') || !!key() || clear();
   const patchDraft = (patch: Partial<Service>) => setDraft(value => value && { ...value, ...patch });
   const save = (event: SubmitEvent) => {
     event.preventDefault();
@@ -76,6 +84,7 @@ export default function WebModelSettings(props: { onChanged: () => void }) {
         ...(key().trim() ? { api_key: key().trim() } : clear() ? { api_key: '' } : {}),
       }));
       setDraft(undefined);
+      setOriginal(undefined);
       setKey('');
       setFeedback('服务已保存，可以开始测试。');
       props.onChanged();
@@ -138,9 +147,10 @@ export default function WebModelSettings(props: { onChanged: () => void }) {
         </label>
       </div>
       <p class="settings-muted">图片测试只发送内置测试图；两项测试都可能消耗少量额度，不验证工具调用。</p>
-      <Show when={draft()}>{value => <form class="web-model-editor" onSubmit={save}>
-        <h4>{value().id ? '编辑聊天服务' : '添加聊天服务'}</h4>
-        <fieldset disabled={!!busy()}>
+      <Show when={draft()}>{value => <SettingsFormDialog title={value().id ? '编辑聊天服务' : '添加聊天服务'}
+        dirty={dirty()} busy={!!busy()} onClose={closeEditor} onSave={() => editorForm.requestSubmit()}>
+        {requestClose => <form ref={editorForm} onSubmit={save}>
+        <fieldset class="settings-editor-fields" disabled={!!busy()}>
           <label>服务名称<input required maxlength={100} value={value().name} onInput={e => patchDraft({ name: e.currentTarget.value })}/></label>
           <label>接口协议<select value={value().protocol} onChange={e => patchDraft({ protocol: e.currentTarget.value })}>
             <option value="openai_compatible">OpenAI 兼容</option><option value="ollama">Ollama</option><option value="anthropic">Anthropic</option>
@@ -150,9 +160,10 @@ export default function WebModelSettings(props: { onChanged: () => void }) {
           <label>API Key<input type="password" autocomplete="new-password" maxlength={4096} value={key()} onInput={e => setKey(e.currentTarget.value)} placeholder={value().key_saved ? '已保存，留空保留' : '无密钥服务可留空'}/></label>
           <Show when={value().key_saved}><label class="web-model-clear"><input type="checkbox" checked={clear()} onChange={e => setClear(e.currentTarget.checked)}/>清除原密钥</label></Show>
           <p class="settings-muted">密钥仅保存在服务端，不会回显。远程地址须用 HTTPS；回环地址仅在本机模式可用。</p>
-          <div class="web-model-actions"><button type="submit" class="btn">保存服务</button><button type="button" class="btn" onClick={() => { setDraft(undefined); setKey(''); }}>取消</button></div>
+          <Show when={busy() || feedback()}><p class="web-model-feedback" data-error={failure()} role="status">{busy() || feedback()}</p></Show>
+          <footer class="feedback-dialog-actions"><button type="button" onClick={requestClose}>取消</button><button type="submit" class="feedback-primary">保存服务</button></footer>
         </fieldset>
-      </form>}</Show>
+      </form>}</SettingsFormDialog>}</Show>
       <Show when={!data()?.services.length && !draft()}><p class="settings-muted">还没有在网页添加服务。可先添加一个聊天服务，也可以继续使用文件配置。</p></Show>
       <For each={data()?.services}>{service => <div class="web-model-service">
         <div class="web-model-service-heading"><h4>{service.name}</h4><button type="button" class="btn" disabled={!!busy() || !!draft()} onClick={() => edit(service)}>编辑</button></div>

@@ -349,6 +349,34 @@ def _artifact_changed_checks(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Compare requested files with the host snapshot captured before execution."""
 
+    planning = context.contract.metadata.get("planning") or {}
+    if (not criterion.expected_artifacts and context.workspace_root
+            and planning.get("reason_code") == "current_workspace_file_delivery"
+            and planning.get("source") == "automatic"):
+        root = Path(context.workspace_root).resolve()
+        refs = []
+        calls = []
+        for entry in context.ledger.entries:
+            if entry.status != "completed":
+                continue
+            for receipt in entry.references.get("published_outputs", ()):
+                if not isinstance(receipt, dict):
+                    continue
+                relative = receipt.get("path")
+                size, digest = receipt.get("size"), receipt.get("sha256")
+                if not isinstance(relative, str) or not relative or type(size) is not int or not isinstance(digest, str):
+                    continue
+                path, error = _safe_artifact_path(relative, context.workspace_root)
+                if error or path is None or path != root / relative or not path.is_relative_to(root):
+                    continue
+                if criterion.parameters.get("workspace_root_only") and path.parent != root:
+                    continue
+                if _matches_publication(path, size, digest):
+                    refs.append({"path": str(path), "size": size, "sha256": digest, "exists": True})
+                    calls.append(entry.call_id)
+        return ([{"status": "pass", "reason_code": "artifact_integrity_verified", "call_ids": calls}] if refs else
+                [{"status": "fail", "reason_code": "artifact_missing"}]), refs
+
     raw_baselines = criterion.parameters.get("artifact_baselines", [])
     baselines = {
         str(item.get("path") or "").strip(): dict(item)

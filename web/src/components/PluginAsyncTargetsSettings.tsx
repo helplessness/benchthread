@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createSignal } from 'solid-js';
 import './PluginAsyncTargetsSettings.css';
-import FeedbackDialog from './FeedbackDialog';
+import { SettingsFormDialog } from './FeedbackDialog';
 import DynamicHeadersEditor from './DynamicHeadersEditor';
 import type { DynamicHeaders } from '../api/capabilities';
 
@@ -39,6 +39,16 @@ export default function PluginAsyncTargetsSettings(props: { workspaceId?: string
     const [editorOpen, setEditorOpen] = createSignal(false);
     const [status, setStatus] = createSignal('');
     const [failed, setFailed] = createSignal(false);
+    const dirty = () => url() !== target.url || tokenEnv() !== target.token_env || approved()
+      || JSON.stringify(dynamicHeaders()) !== JSON.stringify(target.dynamic_headers || {});
+    const closeEditor = () => {
+      setEditorOpen(false);
+      setUrl(target.url);
+      setTokenEnv(target.token_env);
+      setDynamicHeaders(target.dynamic_headers || {});
+      setApproved(false);
+      setStatus('');
+    };
     async function act(action: 'save' | 'check' | 'activate' | 'deactivate') {
       if (busy()) return;
       setBusy(true); setFailed(false); setStatus(action === 'check' ? '正在检查网关和远端工具…' : '正在保存…');
@@ -61,7 +71,11 @@ export default function PluginAsyncTargetsSettings(props: { workspaceId?: string
       <Show when={!editorOpen() && status()}><p role={failed() ? 'alert' : 'status'}>{status()}</p></Show>
       <Show when={target.error}><p role="alert">{target.error}</p></Show>
     </article>
-    <Show when={editorOpen()}><FeedbackDialog title={`配置 ${target.plugin} / ${target.target}`} onClose={() => { if (!busy()) setEditorOpen(false); }}>
+    <Show when={editorOpen()}><SettingsFormDialog title={`配置 ${target.plugin} / ${target.target}`}
+      dirty={dirty()} busy={busy()} onClose={closeEditor} saveLabel="保存草稿" onSave={() => {
+        if (!url().trim()) { setFailed(true); setStatus('请填写计算 MCP 地址。'); return; }
+        void act('save');
+      }}>{requestClose => <>
       <details><summary>高级：声明与目标标识</summary><p class="settings-muted">声明文件：{target.declaration_files.join('、')}<br/>目标标识：<code>{target.server}</code></p></details>
       <label>计算 MCP 地址<input type="url" value={url()} onInput={e => { setUrl(e.currentTarget.value); setApproved(false); }} placeholder="https://compute.example.com/mcp" required /></label>
       <details><summary>可选：服务认证</summary><label>Bearer Token 环境变量名（可选，不是令牌值）<input value={tokenEnv()} onInput={e => { setTokenEnv(e.currentTarget.value); setApproved(false); }} placeholder="TCODE_PLUGIN_TOKEN_MY_COMPUTE" /></label>
@@ -76,8 +90,8 @@ export default function PluginAsyncTargetsSettings(props: { workspaceId?: string
       </div>
       <Show when={status()}><p role={failed() ? 'alert' : 'status'}>{status()}</p></Show>
       <Show when={target.error}><p role="alert">{target.error}</p></Show>
-      <div class="feedback-dialog-actions"><button type="button" disabled={busy()} onClick={() => setEditorOpen(false)}>返回服务列表</button></div>
-    </FeedbackDialog></Show></>;
+      <div class="feedback-dialog-actions"><button type="button" disabled={busy()} onClick={requestClose}>返回服务列表</button></div>
+    </>}</SettingsFormDialog></Show></>;
   }
   return <section class="plugin-async-settings" aria-label="插件异步 MCP 配置">
     <div class="service-plugin-header"><h3 class="service-list-title">插件异步 MCP <Show when={catalog()}>{data=><span>{data().targets.length}</span>}</Show></h3>

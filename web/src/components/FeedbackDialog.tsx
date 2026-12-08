@@ -1,18 +1,52 @@
-import { createUniqueId, onCleanup, onMount, type JSX } from 'solid-js';
+import { createSignal, createUniqueId, onCleanup, onMount, Show, type JSX } from 'solid-js';
 import { render } from 'solid-js/web';
 import './FeedbackDialog.css';
 
 type Tone='info'|'success'|'warning'|'danger';
-export default function FeedbackDialog(props:{title:string;tone?:Tone;eyebrow?:string;icon?:JSX.Element;onClose:()=>void;children:JSX.Element}){
+export default function FeedbackDialog(props:{title:string;tone?:Tone;eyebrow?:string;icon?:JSX.Element;closeButton?:boolean;busy?:boolean;onClose:()=>void;children:JSX.Element}){
   let dialog!:HTMLDialogElement;
   const titleId=createUniqueId();
   const tone=()=>props.tone||'info';
   onMount(()=>dialog.showModal());
   onCleanup(()=>dialog.close());
   return <dialog ref={dialog} class="feedback-dialog" data-tone={tone()} aria-labelledby={titleId} onKeyDown={event=>event.stopPropagation()} onCancel={event=>{event.preventDefault();props.onClose();}}>
-    <header><span class="feedback-dialog-icon" aria-hidden="true">{props.icon ?? <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/>{tone()==='success'?<path d="m8 12 3 3 5-6"/>:<><path d="M12 7v6"/><path d="M12 17h.01"/></>}</svg>}</span><div><small>{props.eyebrow ?? ('TCode · ' + (tone()==='success'?'操作完成':tone()==='danger'?'谨慎操作':tone()==='warning'?'操作确认':'操作提示'))}</small><h2 id={titleId}>{props.title}</h2></div></header>
+    <header><span class="feedback-dialog-icon" aria-hidden="true">{props.icon ?? <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/>{tone()==='success'?<path d="m8 12 3 3 5-6"/>:<><path d="M12 7v6"/><path d="M12 17h.01"/></>}</svg>}</span><div><small>{props.eyebrow ?? ('TCode · ' + (tone()==='success'?'操作完成':tone()==='danger'?'谨慎操作':tone()==='warning'?'操作确认':'操作提示'))}</small><h2 id={titleId}>{props.title}</h2></div>
+      <Show when={props.closeButton}><button type="button" class="feedback-close" aria-label="关闭" disabled={props.busy} onClick={props.onClose}>×</button></Show>
+    </header>
     <div class="feedback-dialog-body">{props.children}</div>
   </dialog>;
+}
+
+export function SettingsFormDialog(props: {
+  title: string;
+  eyebrow?: string;
+  dirty: boolean;
+  busy?: boolean;
+  saveLabel?: string;
+  onSave: () => void;
+  onClose: () => void;
+  children: (requestClose: () => void) => JSX.Element;
+}) {
+  const [confirmClose, setConfirmClose] = createSignal(false);
+  const keepEditing = () => setConfirmClose(false);
+  const requestClose = () => {
+    if (props.busy) return;
+    if (props.dirty) setConfirmClose(true);
+    else props.onClose();
+  };
+  return <FeedbackDialog title={props.title} eyebrow={props.eyebrow ?? '设置'} closeButton busy={props.busy} onClose={requestClose}>
+    {props.children(requestClose)}
+    <Show when={confirmClose()}>
+      <FeedbackDialog title="保存更改？" tone="warning" onClose={keepEditing}>
+        <p>关闭前可以保存表单，或放弃本次更改。</p>
+        <footer class="feedback-dialog-actions">
+          <button type="button" autofocus onClick={keepEditing}>继续编辑</button>
+          <button type="button" onClick={() => { keepEditing(); props.onClose(); }}>放弃更改</button>
+          <button type="button" class="feedback-primary" onClick={() => { keepEditing(); props.onSave(); }}>{props.saveLabel ?? '保存并关闭'}</button>
+        </footer>
+      </FeedbackDialog>
+    </Show>
+  </FeedbackDialog>;
 }
 
 function requestFeedback(message:string,options:{title:string;tone:Tone;confirmLabel:string;cancel:boolean}):Promise<boolean>{

@@ -40,6 +40,16 @@ _ATTACHMENT_BLOCK = re.compile(
     r"(?:\r?\n[ \t]*Path:[^\r\n]*)?"
 )
 _RESOURCE_CONTEXT_BLOCK = re.compile(r"(?ms)^# Resource Context\n.*?(?=^# |\Z)")
+_SOURCE_IDENTIFIER = re.compile(
+    r"(?:\b[a-z][a-z0-9+.-]*://|(?<![\w./])10\.\d{4,9}/)"
+    r"[^\s，、。；！？<>\"'`\]\[(){}]+",
+    re.IGNORECASE,
+)
+_WORKSPACE_DOWNLOAD = re.compile(
+    r"(?:(?:保存|下载[^，。！？；\n]{0,160}?)(?:到|至|在)|\b(?:save|download)\b[^\n!?;]{0,160}?\b(?:to|in|into)\b)"
+    r"\s*(?:(?:当前|本地|这个|本)\s*)?(?:工作区|\b(?:(?:the|current|this)\s+){0,2}workspace\b)",
+    re.IGNORECASE,
+)
 _BARE_FILE = re.compile(
     r"(?P<target>(?:\.\.?/|/)?(?:[^\s，、。；;：:()\[\]{}<>]+/)*"
     r"[^\s，、。；;：:()\[\]{}<>/]+\.[A-Za-z0-9][A-Za-z0-9._-]{0,15}"
@@ -190,6 +200,25 @@ class OutcomeContractPlanner:
                 confidence=0.95,
                 targets=tuple(targets),
             )
+
+        if (workspace_root and cls._host_minimum_level(user_message) != "V3"
+                and re.search(r"下载|\bdownload\b", user_message, re.IGNORECASE)
+                and any(not _NEGATED_MUTATION.search(user_message[max(0, match.start()-64):match.start()])
+                        for match in _WORKSPACE_DOWNLOAD.finditer(user_message))):
+            reason = "current_workspace_file_delivery"
+            contract = OutcomeContract.compile(user_message, supplied={
+                "schema_version": "tcode.outcome/v2",
+                "required_proof_level": "P2",
+                "semantic_validation": "always",
+                "deliverables": [{"name": "workspace_file", "kind": "artifact"}],
+                "success_criteria": [{
+                    "description": "The requested file was delivered into this workspace during this turn.",
+                    "verifier_refs": ["artifact_changed", "semantic"],
+                    "parameters": {"workspace_root_only": bool(_EXPLICIT_ROOT.search(user_message))},
+                }],
+                "metadata": {"planning": {"source": "automatic", "reason_code": reason, "level": "V2"}},
+            })
+            return OutcomePlan(contract, "V2", "automatic", reason, True, 0.95)
 
         contract = OutcomeContract.compile(
             user_message,
@@ -344,7 +373,8 @@ class OutcomeContractPlanner:
             "Classify the user's task for result verification. Do not execute the task. "
             "Return exactly one JSON object with: level (V0|V1|V2|V3), confidence "
             "(0..1), risk_level (low|medium|high|critical), requires_tool_evidence "
-            "(boolean), published_origin (optional HTTPS repository URL "
+            "(boolean), source_scope (optional: supplied_only when the user limits evidence to material "
+            "already supplied; do not turn that restriction into a tool requirement), published_origin (optional HTTPS repository URL "
             "only if the user explicitly requests a checkout of that origin), reason_code (short string), and success_criteria (array of 1-6 "
             "plain-language requirements taken only from the user's intent). V0 is only "
             "for simple conversational answers with no tools or persistent effects; V1 "
@@ -509,6 +539,7 @@ class OutcomeContractPlanner:
                 "required_proof_level": "P1",
                 "risk_level": proposed_risk,
                 "semantic_validation": "always",
+                "source_policy": {"scope": "supplied_only"} if decision.get("source_scope") == "supplied_only" else {},
                 "max_repair_attempts": 2,
                 "success_criteria": success_criteria,
                 "metadata": {
@@ -634,6 +665,7 @@ class OutcomeContractPlanner:
             match.span() for pattern in (_ATTACHMENT_BLOCK, _RESOURCE_CONTEXT_BLOCK)
             for match in pattern.finditer(text)
         ]
+        source_spans = [match.span() for match in _SOURCE_IDENTIFIER.finditer(text)]
         for pattern in (_MARKDOWN_LINK, _CODE_SPAN):
             for match in pattern.finditer(text):
                 if any(start <= match.start() < end for start, end in occupied):
@@ -641,7 +673,7 @@ class OutcomeContractPlanner:
                 candidates.append((match.group("target"), match.start()))
                 occupied.append(match.span())
         for match in _BARE_FILE.finditer(text):
-            if any(start <= match.start() < end for start, end in occupied):
+            if any(match.start() < end and start < match.end() for start, end in (*occupied, *source_spans)):
                 continue
             candidates.append((match.group("target"), match.start()))
 
@@ -686,7 +718,7 @@ class OutcomeContractPlanner:
     ) -> str:
         value = str(raw_path or "").strip().strip("<>'\"")
         value = _LINE_SUFFIX.sub("", value)
-        if not value or "://" in value:
+        if not value or "://" in value or _SOURCE_IDENTIFIER.match(re.sub(r"(?i)^doi\s*:\s*", "", value)):
             return ""
         # Decimal values and numeric version strings are not bare file targets.
         # An explicit relative path such as ./10.6 remains a valid filename.

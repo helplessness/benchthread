@@ -8,6 +8,67 @@ from tcode_agent.runtime.evidence_ledger import EvidenceLedger
 from tcode_agent.task.outcome_planner import OutcomeContractPlanner
 
 
+@pytest.mark.parametrize("source", [
+    "DOI 10.55400/journal.2029.0142",
+    "`10.77881/reports/supplement.pdf`",
+    "`doi:10.77881/old(archive).supplement`",
+    "https://example.org/papers/source.pdf?download=1",
+    "[原文](https://example.org/file.pdf)",
+])
+def test_download_source_identifier_is_not_a_destination(tmp_path, source):
+    prompt = f"下载 {source} 的文件，保存到当前工作区。"
+    plan = OutcomeContractPlanner.plan(prompt, workspace_root=str(tmp_path))
+    assert plan.reason_code == "current_workspace_file_delivery"
+    assert not plan.targets
+    assert not plan.contract.success_criteria[0].expected_artifacts
+    named = OutcomeContractPlanner.plan(prompt + "请保存为 final.pdf。", workspace_root=str(tmp_path))
+    assert named.targets == ("final.pdf",)
+
+
+def test_unnamed_download_contract_does_not_replace_higher_risk_planning(tmp_path):
+    root = str(tmp_path)
+    english = OutcomeContractPlanner.plan(
+        "Download https://example.org/source.pdf into the current workspace.", workspace_root=root)
+    assert english.reason_code == "current_workspace_file_delivery"
+    risky = OutcomeContractPlanner.plan(
+        "下载 https://example.org/source.pdf 保存到当前工作区，然后发布到生产环境。", workspace_root=root)
+    assert risky.reason_code != "current_workspace_file_delivery"
+
+
+@pytest.mark.parametrize("scenario", [
+    "current", "old", "failed", "fake", "tampered", "wrong_name", "right_name",
+    "wrong_directory", "right_directory", "outside",
+])
+def test_download_receipt_checks_actual_file_without_weakening_explicit_paths(tmp_path, scenario):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    prompt = "下载 DOI 10.55400/journal.2029.0142 的文件，保存到当前工作区。"
+    if scenario in {"wrong_name", "right_name"}:
+        prompt += "请写入 final.pdf。"
+    if scenario in {"wrong_directory", "right_directory"}:
+        prompt += "请写入 reports/final.pdf。"
+    plan = OutcomeContractPlanner.plan(prompt, workspace_root=str(root))
+    relative = {"right_name": "final.pdf", "wrong_directory": "elsewhere/final.pdf",
+                "right_directory": "reports/final.pdf", "outside": "../outside.pdf"}.get(scenario, "imports/actual.pdf")
+    path = root / relative
+    path.parent.mkdir(exist_ok=True)
+    contents = b"downloaded bytes"
+    path.write_bytes(b"changed since import" if scenario == "tampered" else contents)
+    receipt = {"path": relative, "size": len(contents), "sha256": hashlib.sha256(contents).hexdigest()}
+    ledger = EvidenceLedger.from_messages([] if scenario == "old" else [
+        NS(role="tool", content="test", tool_calls=[NS(
+            tool_name="untrusted_mcp" if scenario == "fake" else "artifact_import",
+            call_id="import-call", state="error" if scenario == "failed" else "completed",
+            arguments={}, metadata={"published_outputs": [receipt]},
+        )]),
+    ])
+    criterion = plan.contract.success_criteria[0]
+    criterion.verifier_refs = [ref for ref in criterion.verifier_refs if ref != "semantic"]
+    result = verify_criterion_deterministic(f"已保存 `{relative}`", criterion, plan.contract, ledger,
+                                            workspace_root=str(root))
+    assert result.status == ("pass" if scenario in {"current", "right_name", "right_directory"} else "fail")
+
+
 @pytest.mark.parametrize("case", [
     "published", "inline_path", "explicit_directory", "explicit_root", "unauthenticated_tool",
     "failed_execution", "no_link", "wrong_link", "tampered", "symlink", "fenced_example",

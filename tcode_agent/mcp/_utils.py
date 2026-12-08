@@ -249,6 +249,13 @@ def _inject_context_workspace_root_hint(
         hinted = dict(payload or {})
         if str(tool_name or "").strip() not in {"download_paper", "batch_download_papers"}:
             return hinted
+        from .manager_auto import MCPManager
+        if MCPManager._server_configs.get(server_name, {}).get("personal_artifact_id"):
+            # File-bound downloads publish remote references; never send a local root.
+            hinted.pop("workspace_root", None)
+            if hinted.get("output_dir"):
+                raise ValueError("文献下载由远端文件服务返回文件，请通过工作区导入设置本地保存位置。")
+            return hinted
         workdir = _context_workdir(context)
         if workdir:
             hinted["workspace_root"] = workdir

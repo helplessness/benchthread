@@ -1,4 +1,4 @@
-import FeedbackDialog, { confirmAction } from './FeedbackDialog';
+import { SettingsFormDialog, confirmAction } from './FeedbackDialog';
 import { verificationStageLabels, verificationStageStatus, verificationEffectiveLabel, type VerificationSettings } from '../utils/verificationSettings';
 import { For, Index, Show, createEffect, createSignal, onMount } from 'solid-js';
 import MCPAndSkillsPanel from './MCPAndSkillsPanel';
@@ -84,29 +84,24 @@ export default function SettingsWorkspace(props: {
   const [savedVerification, setSavedVerification] = createSignal<VerificationSettings>();
   const [learningEditable, setLearningEditable] = createSignal(true);
   type ArtifactEntry = { service_id: string; name: string; url: string; token_env: string; targets: string; auth_mode?: 'personal-tokens' };
+  const emptyArtifact: ArtifactEntry = { service_id: '', name: '', url: '', token_env: '', targets: '' };
   const [personalAvailable, setPersonalAvailable] = createSignal(false);
   const [myBindings, setMyBindings] = createSignal<string[]>([]);
   const [savedBindings, setSavedBindings] = createSignal<string[]>([]);
   const [artifactServices, setArtifactServices] = createSignal<ArtifactEntry[]>([]);
   const [defaultArtifact, setDefaultArtifact] = createSignal('');
-  const [artifactEditor, setArtifactEditor] = createSignal<number | null>(null);
-  const [savedArtifacts, setSavedArtifacts] = createSignal<ArtifactEntry[]>([]);
-  const [savedDefault, setSavedDefault] = createSignal('');
+  const [artifactDraft, setArtifactDraft] = createSignal<{ original?: ArtifactEntry; entry: ArtifactEntry; useAsDefault: boolean }>();
   const removedBindings = () => savedBindings().filter(id =>
-    !savedArtifacts().some(entry => entry.service_id === id && entry.auth_mode === 'personal-tokens'));
+    !artifactServices().some(entry => entry.service_id === id && entry.auth_mode === 'personal-tokens'));
   function updateBinding(id: string, bound: boolean) {
     const update = (ids: string[]) => [...ids.filter(key => key !== id), ...(bound ? [id] : [])];
     setMyBindings(update);
     setSavedBindings(update);
   }
-  const artifactDirty = () => savedArtifacts() !== artifactServices() || savedDefault() !== defaultArtifact();
-  const rememberArtifacts = () => {
-    setSavedArtifacts(artifactServices());
-    setSavedDefault(defaultArtifact());
-  };
-  const addArtifact = () => {
-    setArtifactEditor(artifactServices().length);
-    setArtifactServices(items => [...items, { service_id: '', name: '', url: '', token_env: '', targets: '' }]);
+  const isDefaultArtifact = (entry?: ArtifactEntry) => Boolean(entry?.service_id && entry.service_id === defaultArtifact());
+  const editArtifact = (original?: ArtifactEntry) => {
+    setStatus('');
+    setArtifactDraft({ original, entry: original || emptyArtifact, useAsDefault: isDefaultArtifact(original) });
   };
   const [artifactSaving, setArtifactSaving] = createSignal(false);
   const [artifactEditable, setArtifactEditable] = createSignal(true);
@@ -128,11 +123,8 @@ export default function SettingsWorkspace(props: {
     }
   }
   const artifactConfigUrl = platform.artifactConfigUrl;
-  const updateArtifact = (index: number, patch: Partial<ArtifactEntry>) => {
-    const old = artifactServices()[index];
-    if (patch.service_id !== undefined && old.service_id && defaultArtifact() === old.service_id) setDefaultArtifact(patch.service_id);
-    setArtifactServices(items => items.map((item, i) => i === index ? { ...item, ...patch } : item));
-  };
+  const updateArtifact = (patch: Partial<ArtifactEntry>) =>
+    setArtifactDraft(draft => draft && { ...draft, entry: { ...draft.entry, ...patch } });
   const [desktopConfigAvailable, setDesktopConfigAvailable] = createSignal(false);
   const [servers, setServers] = createSignal<MCPConfigServer[]>([]);
   const boundFileServers = () => mcpListState() === 'ready' ? servers().filter(server => server.personal_artifact) : [];
@@ -204,7 +196,6 @@ export default function SettingsWorkspace(props: {
       setPersonalAvailable(data.personal_available === true);
       setMyBindings(data.personal_bound || []);
       setSavedBindings(data.personal_saved || []);
-      rememberArtifacts();
       setDesktopConfigAvailable(true);
     }).catch(() => setStatus('远端服务配置暂不可用'));
   });
@@ -248,11 +239,11 @@ export default function SettingsWorkspace(props: {
     window.dispatchEvent(new CustomEvent('tcode:settings-changed'));
     savedStatus('通知偏好已保存');
   };
-  const saveArtifact = async () => {
+  const saveArtifacts = async (entries: ArtifactEntry[], defaultId: string) => {
     if (artifactSaving() || !artifactEditable()) return;
     const services: Record<string, { name: string; url: string; token_env: string; auth_mode?: string }> = Object.create(null);
     const routes: Record<string, string> = Object.create(null);
-    for (const item of artifactServices()) {
+    for (const item of entries) {
       const id = item.service_id.trim();
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id) || id in services) { setStatus('服务 ID 无效或重复，请使用 1–64 位字母、数字、点、下划线或连字符。'); return; }
       services[id] = { name: item.name.trim() || id, url: item.url.trim(), token_env: item.token_env.trim(), auth_mode: item.auth_mode };
@@ -262,18 +253,33 @@ export default function SettingsWorkspace(props: {
         routes[target] = id;
       }
     }
-    if (defaultArtifact() && !(defaultArtifact().trim() in services)) { setStatus('请选择默认 Artifact 服务。'); return; }
+    if (defaultId && !(defaultId in services)) { setStatus('请选择默认 Artifact 服务。'); return; }
     setArtifactSaving(true); setStatus('正在保存…');
     try {
-      const response = await fetch(artifactConfigUrl, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ artifact_services: services, artifact_default_service_id: defaultArtifact().trim(), artifact_target_services: routes }) });
+      const response = await fetch(artifactConfigUrl, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ artifact_services: services, artifact_default_service_id: defaultId, artifact_target_services: routes }) });
       const data = await response.json().catch(() => ({}));
       if (response.ok) {
-        rememberArtifacts(); setArtifactEditor(null);
+        setArtifactServices(entries);
+        setDefaultArtifact(defaultId);
+        setArtifactDraft(undefined);
         savedStatus(`Artifact 配置已保存，重启${desktop ? '本地服务' : 'TCode 服务'}后生效；请先等待运行中的任务结束。`);
       }
       else setStatus(String(data.detail || '保存失败'));
     } catch { setStatus('保存失败，请检查本地服务连接；当前编辑内容已保留。'); }
     finally { setArtifactSaving(false); }
+  };
+  const saveArtifactDraft = () => {
+    const draft = artifactDraft();
+    if (!draft) return;
+    const { original, useAsDefault } = draft;
+    const entry = { ...draft.entry, service_id: draft.entry.service_id.trim(), url: draft.entry.url.trim() };
+    const entries = original ? artifactServices().map(item => item === original ? entry : item) : [...artifactServices(), entry];
+    const defaultId = useAsDefault ? entry.service_id : isDefaultArtifact(original) ? '' : defaultArtifact();
+    void saveArtifacts(entries, defaultId);
+  };
+  const removeArtifact = async (entry: ArtifactEntry) => {
+    if (!await confirmAction(`移除“${entry.name || entry.service_id}”的连接配置？远端文件会保留。`, { confirmLabel: '移除配置' })) return;
+    await saveArtifacts(artifactServices().filter(item => item !== entry), isDefaultArtifact(entry) ? '' : defaultArtifact());
   };
   const saveExecution = async () => {
     savePreference(preferenceKeys.mcpMode, defaultMcpMode());
@@ -331,6 +337,11 @@ export default function SettingsWorkspace(props: {
     finally { setBusy(false); }
   };
   const resetEditor = () => { setPersonalToken(''); setPersonalFiles(false); setEditing(null); setName(''); setUrl(''); setTransport('streamable-http'); setInvocationMode('direct'); setEnabled(true); setConnectTimeout(10000); setTimeout(30000); setHeaders([]); setDynamicHeaders({}); setFileTransfer(null); setExistingHeaders([]); };
+  const mcpDraftState = () => JSON.stringify([
+    name(), url(), transport(), invocationMode(), enabled(), connectTimeout(), timeout(),
+    headers().filter(row => row.name || row.value), dynamicHeaders(), fileTransfer(), personalFiles(), personalToken(),
+  ]);
+  const [initialMcpState, setInitialMcpState] = createSignal('');
   const isDesktopGnina = (value: string, allowShortName = false) => {
     const key = value.trim().toLowerCase();
     return desktop && (key === 'gnina-mcp' || (allowShortName && key === 'gnina'));
@@ -341,13 +352,16 @@ export default function SettingsWorkspace(props: {
     if (gnina()) { setInvocationMode('async'); setTransport('streamable-http'); setFileTransfer(null); }
   };
   const editServer = (server?: MCPConfigServer) => {
-    if (!server) { resetEditor(); setEditing(''); return; }
+    setStatus('');
+    if (!server) { resetEditor(); setInitialMcpState(mcpDraftState()); setEditing(''); return; }
     setPersonalFiles(Boolean(server.personal_artifact)); setPersonalToken('');
     setEditing(server.name); setName(server.name); setUrl(server.url); setTransport(server.transport); setInvocationMode(server.invocation_mode); setEnabled(server.enabled);
     setConnectTimeout(server.connect_timeout); setTimeout(server.timeout); setExistingHeaders(server.header_names); setHeaders([]); setFileTransfer(server.file_transfer || null); setDynamicHeaders(server.dynamic_headers || {});
     if (isDesktopGnina(server.name)) updateServiceName(server.name);
+    setInitialMcpState(mcpDraftState());
   };
   const saveServer = async () => {
+    if (busy()) return;
     const serverName = editing() || (gnina() ? 'gnina-mcp' : name().trim());
     if (!serverName || !url().trim()) { setStatus('请填写服务名称和地址'); return; }
     setBusy(true); setStatus('正在保存并连接…');
@@ -539,7 +553,7 @@ export default function SettingsWorkspace(props: {
             <For each={servers()} fallback={<p class="service-empty">暂无 MCP 服务。{canEdit() && '点击「添加 MCP」连接第一个服务。'}</p>}>{server=><McpServiceRow server={server}/>}</For>
           </Show>
         </section>
-        <Show when={editing() !== null}><FeedbackDialog title={editing() ? `编辑 ${editing()}` : '添加 MCP'} onClose={() => { if (!busy()) resetEditor(); }}><section class="settings-form mcp-editor">
+        <Show when={editing() !== null}><SettingsFormDialog title={editing() ? `编辑 ${editing()}` : '添加 MCP'} dirty={mcpDraftState() !== initialMcpState()} busy={busy()} onClose={resetEditor} onSave={() => void saveServer()}>{requestClose => <fieldset class="settings-form settings-editor-fields mcp-editor" disabled={busy()}>
           <div class="mcp-form-grid"><label>服务名称<input value={name()} disabled={Boolean(editing())} onInput={e=>updateServiceName(e.currentTarget.value)} placeholder="例如 literature-search"/></label><label>传输方式<select value={transport()} disabled={gnina()} onChange={e=>setTransport(e.currentTarget.value as 'streamable-http'|'sse')}><option value="streamable-http">Streamable HTTP</option><option value="sse">SSE</option></select></label></div>
           <label>MCP 地址<input value={url()} onInput={e=>setUrl(e.currentTarget.value)} placeholder="https://mcp.example.com/mcp"/></label>
           <label>调用方式<select value={invocationMode()} disabled={gnina()} onChange={e=>setInvocationMode(e.currentTarget.value as 'auto'|'direct'|'async')}><option value="auto">自动判断（遵循服务器策略）</option><option value="direct">直接调用</option><option value="async">异步执行（通过 Job Protocol）</option></select></label>
@@ -550,11 +564,11 @@ export default function SettingsWorkspace(props: {
             {toggle('绑定个人文件', '仅在服务提供了个人文件令牌时开启；不会开放计算工具直连。', personalFiles(), value => { setPersonalFiles(value); setPersonalToken(''); }, busy())}
             <Show when={personalFiles()}><label>个人访问令牌<input type="password" autocomplete="new-password" value={personalToken()} onInput={e=>setPersonalToken(e.currentTarget.value)} placeholder={existingHeaders().some(h=>h.toLowerCase()==='authorization')?'已保存，留空保留':'填写服务提供者签发的 Token'}/></label>
               <p class="settings-muted">保存时验证同一地址下的文件服务。聊天中可按服务名称列出和下载自己的文件。</p></Show>
-          </Show>{toggle('启用此 MCP','关闭后保留配置，但不会连接或暴露工具。',enabled(),setEnabled)}<details><summary>高级设置</summary><div class="mcp-form-grid"><label>连接超时（毫秒）<input type="number" value={connectTimeout()} onInput={e=>setConnectTimeout(Number(e.currentTarget.value))}/></label><label>调用超时（毫秒）<input type="number" value={timeout()} onInput={e=>setTimeout(Number(e.currentTarget.value))}/></label></div><Show when={existingHeaders().length}><p class="settings-muted">已保存的请求头：{existingHeaders().join('、')}。留空会保留原值。</p></Show><For each={headers()}>{(row,index)=><div class="mcp-header-row"><input value={row.name} onInput={e=>updateHeader(index(),'name',e.currentTarget.value)} placeholder="Header 名称"/><input type="password" value={row.value} onInput={e=>updateHeader(index(),'value',e.currentTarget.value)} placeholder="值（保存后不回显）"/><button onClick={()=>setHeaders(rows=>rows.filter((_,i)=>i!==index()))}>移除</button></div>}</For><p class="settings-muted">固定值直接填写；环境变量使用 <code>{'${ENV_NAME}'}</code>，可与 Bearer 前缀组合，凭据不提供给 Agent。</p><button class="settings-link" onClick={addHeader}>添加固定值／环境变量请求头</button><DynamicHeadersEditor value={dynamicHeaders()} onChange={setDynamicHeaders} disabled={busy()}/></details><div class="mcp-editor-actions"><Show when={editing()}>{serverName=><button class="service-remove" disabled={busy()} onClick={()=>void removeServer(serverName())}>删除服务</button>}</Show><button onClick={resetEditor}>取消</button><button class="btn" disabled={busy()} onClick={()=>void saveServer()}>保存并连接</button></div><Show when={status()}><p role="status">{status()}</p></Show></section></FeedbackDialog></Show>
+          </Show>{toggle('启用此 MCP','关闭后保留配置，但不会连接或暴露工具。',enabled(),setEnabled)}<details><summary>高级设置</summary><div class="mcp-form-grid"><label>连接超时（毫秒）<input type="number" value={connectTimeout()} onInput={e=>setConnectTimeout(Number(e.currentTarget.value))}/></label><label>调用超时（毫秒）<input type="number" value={timeout()} onInput={e=>setTimeout(Number(e.currentTarget.value))}/></label></div><Show when={existingHeaders().length}><p class="settings-muted">已保存的请求头：{existingHeaders().join('、')}。留空会保留原值。</p></Show><For each={headers()}>{(row,index)=><div class="mcp-header-row"><input value={row.name} onInput={e=>updateHeader(index(),'name',e.currentTarget.value)} placeholder="Header 名称"/><input type="password" value={row.value} onInput={e=>updateHeader(index(),'value',e.currentTarget.value)} placeholder="值（保存后不回显）"/><button onClick={()=>setHeaders(rows=>rows.filter((_,i)=>i!==index()))}>移除</button></div>}</For><p class="settings-muted">固定值直接填写；环境变量使用 <code>{'${ENV_NAME}'}</code>，可与 Bearer 前缀组合，凭据不提供给 Agent。</p><button class="settings-link" onClick={addHeader}>添加固定值／环境变量请求头</button><DynamicHeadersEditor value={dynamicHeaders()} onChange={setDynamicHeaders} disabled={busy()}/></details><footer class="feedback-dialog-actions"><Show when={editing()}>{serverName=><button class="service-remove" disabled={busy()} onClick={()=>void removeServer(serverName())}>删除服务</button>}</Show><button type="button" disabled={busy()} onClick={requestClose}>取消</button><button type="button" class="feedback-primary" disabled={busy()} onClick={()=>void saveServer()}>保存并连接</button></footer><Show when={status()}><p role="status">{status()}</p></Show></fieldset>}</SettingsFormDialog></Show>
         <PluginAsyncTargetsSettings workspaceId={props.workspaceId}/><details class="settings-service-details"><summary>高级：配置文件与重新加载</summary><div class="settings-config-path" title={configFile()}>MCP 配置文件：{configFile() || '读取中…'} <Show when={canEdit()}><button onClick={()=>void reloadMCPConfig().then(()=>setStatus('MCP 连接已重新加载')).catch(error=>setStatus(error.message))}>重新加载</button></Show></div></details><details class="settings-service-details"><summary>高级：连接诊断与代理路由</summary><div class="settings-embedded-panel"><MCPAndSkillsPanel embedded width={640}/></div></details></div></Show>
       <Show when={section()==='desktop'}><div class="settings-page settings-page-wide service-page">
         <div class="settings-title-row"><div><h2>Artifact 文件服务</h2></div>
-          <Show when={desktopConfigAvailable() && artifactEditable()}><button class="settings-save service-add" disabled={artifactSaving() || artifactServices().length >= 64} onClick={addArtifact}>添加服务</button></Show>
+          <Show when={desktopConfigAvailable() && artifactEditable()}><button class="settings-save service-add" disabled={artifactSaving() || artifactServices().length >= 64} onClick={() => editArtifact()}>添加服务</button></Show>
         </div>
         <Show when={boundFileServers().length > 0}>
           <h3 class="service-list-title">通过 MCP 绑定 <span>{boundFileServers().length}</span></h3>
@@ -569,42 +583,58 @@ export default function SettingsWorkspace(props: {
         <h3 class="service-list-title">独立文件服务 <span>{artifactServices().length}</span></h3>
         <Show when={!artifactEditable()}><p class="settings-muted">服务地址由部署管理员管理；个人令牌由你自己绑定。</p></Show>
         <section class="service-list" aria-label="Artifact 服务配置列表">
-          <Index each={artifactServices()} fallback={<p class="service-empty">暂无独立文件服务。</p>}>{(entry, index) => <article class="service-row">
+          <Index each={artifactServices()} fallback={<p class="service-empty">暂无独立文件服务。</p>}>{entry => <article class="service-row">
             <div class="service-summary"><h4>{entry().name || entry().service_id || '新文件服务'}
               <Show when={entry().service_id && entry().service_id === defaultArtifact()}><small>普通上传默认</small></Show>
-              <Show when={!savedArtifacts().includes(entry())}><small>待保存</small></Show>
             </h4><p>{entry().url}</p><Show when={entry().targets}><p>绑定 MCP · {entry().targets}</p></Show></div>
             <div class="service-actions">
               <Show when={!entry().auth_mode}><button type="button" class="service-test" disabled={artifactSaving() || !artifactEditable() || !entry().service_id || !entry().url || artifactChecks().get(entry())?.state === 'checking'} onClick={() => void testArtifact(entry())}>{artifactChecks().get(entry())?.state === 'checking' ? '测试中…' : '测试连接'}</button></Show>
-              <Show when={artifactEditable()}><button type="button" aria-expanded={artifactEditor()===index} onClick={()=>setArtifactEditor(artifactEditor()===index ? null : index)}>{artifactEditor()===index ? '收起' : '编辑'}</button></Show>
+              <Show when={artifactEditable()}><button type="button" disabled={artifactSaving()} onClick={() => editArtifact(entry())}>编辑</button></Show>
             </div>
             <Show when={artifactChecks().get(entry())}>{check=><p class="service-result" role="status" data-state={check().state}>
               {({ connected: '连接正常', reachable: '可达 · 认证未验证', failed: '测试失败', checking: '测试中…' } as Record<string,string>)[check().state] || '未验证'}{check().reason && ` · ${check().reason}`}
               <Show when={check().tested_at}>{time=><time dateTime={time()}>{new Date(time()).toLocaleTimeString()}</time>}</Show>
             </p>}</Show>
-            <Show when={personalAvailable() && entry().auth_mode && savedArtifacts().includes(entry()) ? entry() : undefined} keyed>{item =>
+            <Show when={personalAvailable() && entry().auth_mode ? entry() : undefined} keyed>{item =>
               <PersonalArtifactBinding id={item.service_id} url={item.url} bound={myBindings().includes(item.service_id)} saved={savedBindings().includes(item.service_id)}
                 changed={bound => updateBinding(item.service_id, bound)}/>
             }</Show>
-            <Show when={artifactEditor()===index}><div class="artifact-settings-list settings-form"><fieldset disabled={artifactSaving() || !artifactEditable()}><legend>连接配置</legend>
-            <label><span>服务 ID<span aria-hidden="true">（必填）</span></span><input ref={input => queueMicrotask(() => input.focus())} required value={entry().service_id} onInput={e => updateArtifact(index, { service_id: e.currentTarget.value })} placeholder="例如 store-eu" /></label>
-            <label>显示名称<input value={entry().name} onInput={e => updateArtifact(index, { name: e.currentTarget.value })} /></label>
-            <label><span>服务地址<span aria-hidden="true">（必填）</span></span><input type="url" required value={entry().url} onInput={e => updateArtifact(index, { url: e.currentTarget.value })} placeholder="https://artifacts.example.com" /></label>
-            <Show when={personalAvailable()}><label><input type="checkbox" checked={!!entry().auth_mode}
-              onChange={e => updateArtifact(index, {auth_mode: e.currentTarget.checked ? 'personal-tokens' : undefined})}/>按 Web 登录账号绑定个人令牌（仅同步文件）</label></Show>
-            <label>凭据环境变量名（个人模式请留空）<input value={entry().token_env} onInput={e => updateArtifact(index, { token_env: e.currentTarget.value })} placeholder="ARTIFACT_STORE_TOKEN" /></label>
-            <label>绑定的 MCP 名称（逗号分隔，可选）<input value={entry().targets} onInput={e => updateArtifact(index, { targets: e.currentTarget.value })} /></label>
-            <label class="artifact-default"><input type="checkbox" disabled={!entry().service_id.trim()} checked={defaultArtifact() === entry().service_id && !!entry().service_id} onChange={e => setDefaultArtifact(e.currentTarget.checked ? entry().service_id : '')} />用作普通上传的默认服务（可选）</label>
-            <p class="service-hint">{entry().auth_mode ? '保存并重启 Web 后，每位用户可在此绑定自己的令牌。' : '服务 ID 用于定位已有文件。共享凭据取自服务进程的环境变量。需要传文件的 MCP 请逐个填写名称，留空表示不绑定。'}</p>
-            <button class="service-remove" onClick={() => { if (defaultArtifact() === entry().service_id) setDefaultArtifact(''); setArtifactServices(items => items.filter((_, i) => i !== index)); setArtifactEditor(null); }}>移除此配置（保留远端文件）</button>
-          </fieldset></div></Show></article>}</Index>
+          </article>}</Index>
         </section>
         <Show when={personalAvailable() && removedBindings().length > 0}>
           <h3 class="service-list-title">已失效的个人绑定</h3>
           <For each={removedBindings()}>{id => <PersonalArtifactBinding id={id} bound={false} saved
             changed={bound => updateBinding(id, bound)} />}</For>
         </Show>
-        <Show when={artifactDirty()}><div class="service-save-bar"><span>有待保存的更改</span><button class="settings-save" disabled={!artifactEditable() || artifactSaving()} onClick={()=>void saveArtifact()}>{artifactSaving() ? '保存中…' : '保存 Artifact 配置'}</button></div></Show>
+        <Show when={artifactDraft()}>{draft => {
+          let form!: HTMLFormElement;
+          const entry = () => draft().entry;
+          const dirty = () => JSON.stringify(entry()) !== JSON.stringify(draft().original || emptyArtifact)
+            || draft().useAsDefault !== isDefaultArtifact(draft().original);
+          return <SettingsFormDialog title={draft().original ? '编辑文件传输服务' : '添加文件传输服务'} dirty={dirty()}
+            busy={artifactSaving()} onClose={() => setArtifactDraft(undefined)} onSave={() => form.requestSubmit()}>
+            {requestClose => <form ref={form} class="settings-form" onSubmit={event => { event.preventDefault(); saveArtifactDraft(); }}>
+              <fieldset class="settings-editor-fields" disabled={artifactSaving() || !artifactEditable()}>
+                <label>服务 ID<input autofocus required value={entry().service_id} onInput={e => updateArtifact({ service_id: e.currentTarget.value })} placeholder="例如 store-eu" /></label>
+                <label>显示名称<input value={entry().name} onInput={e => updateArtifact({ name: e.currentTarget.value })} /></label>
+                <label>服务地址<input required type="url" value={entry().url} onInput={e => updateArtifact({ url: e.currentTarget.value })} placeholder="https://artifacts.example.com" /></label>
+                <Show when={personalAvailable()}><label class="settings-editor-check"><input type="checkbox" checked={!!entry().auth_mode}
+                  onChange={e => updateArtifact({ auth_mode: e.currentTarget.checked ? 'personal-tokens' : undefined })} />按 Web 登录账号绑定个人令牌（仅同步文件）</label></Show>
+                <label>凭据环境变量名（个人模式请留空）<input value={entry().token_env} onInput={e => updateArtifact({ token_env: e.currentTarget.value })} placeholder="ARTIFACT_STORE_TOKEN" /></label>
+                <label>绑定的 MCP 名称（逗号分隔，可选）<input value={entry().targets} onInput={e => updateArtifact({ targets: e.currentTarget.value })} /></label>
+                <label class="settings-editor-check"><input type="checkbox" disabled={!entry().service_id.trim()} checked={draft().useAsDefault}
+                  onChange={e => setArtifactDraft(value => value && { ...value, useAsDefault: e.currentTarget.checked })} />用作普通上传的默认服务</label>
+                <p class="service-hint">{entry().auth_mode ? '保存并重启 Web 后，每位用户可在此绑定自己的令牌。' : '服务 ID 用于定位已有文件。共享凭据取自服务进程的环境变量。'}</p>
+                <Show when={status()}><p role="status">{status()}</p></Show>
+                <footer class="feedback-dialog-actions">
+                  <Show when={draft().original}>{original => <button type="button" class="service-remove" onClick={() => void removeArtifact(original())}>移除配置</button>}</Show>
+                  <button type="button" onClick={requestClose}>取消</button>
+                  <button type="submit" class="feedback-primary">{artifactSaving() ? '保存中…' : '保存服务'}</button>
+                </footer>
+              </fieldset>
+            </form>}
+          </SettingsFormDialog>;
+        }}</Show>
         </Show></div></Show>
       <Show when={status()}><div class="settings-status" data-success={statusSuccess()} role="status"><Show when={statusSuccess()}><svg class="tcode-success-check" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m7 12 3 3 7-7"/></svg></Show>{status()}</div></Show>
     </main>

@@ -40,6 +40,15 @@ TERMINAL_TURN_STATES = {
 }
 
 _PREPARATION_TOOLS = frozenset({"read", "glob", "grep", "write", "edit"})
+_SOURCE_READS = frozenset({"read", "webfetch", "websearch", "knowledge_search"})
+
+
+def _evidence_read_names(tools, source_policy=None):
+    # Use only admitted builtins. Never trust a remote tool's self-declared read-only flag here.
+    if (source_policy or {}).get("scope") == "supplied_only":
+        return set()  # Work from the material already present; do not introduce new sources.
+    return {tool.name for tool in tools if tool.name in _SOURCE_READS
+            and getattr(tool, "provider_id", "") == "tcode.builtin"}
 _PUBLIC_QUEUE_RECEIPT = "远程任务已受理，结果等待后台回传。"
 _ACCEPTED_WORK_HINT = (
     "远程任务已有本地受理回执，不等于已经执行成功。根据用户原始需求判断：若有不依赖远程结果的本地"
@@ -1314,10 +1323,20 @@ class AgentHarnessEngine:
         if not guard_is_enabled and not pack_is_enabled:
             return OutcomeValidationResult(verdict="pass", validator="disabled")
 
+        from ..tools.builtin.goal_checkpoint import goal_checkpoint_active
+        from ..runtime.async_resume import active_resume
+        ordinary_sources = (not goal_checkpoint_active.get() and not active_resume.get()
+                            and not async_receipt and not _workflow_stage_uses_its_own_validation(self.agent)
+                            and not any(d.required and d.kind != "message" for d in contract.deliverables)
+                            and not any(c.required and c.expected_artifacts for c in contract.success_criteria))
         ledger = EvidenceLedger.from_messages(
             self.agent.messages[turn_start_index:],
             turn_id=str(getattr(self, "_active_guidance_turn_id", "") or ""),
+            include_web_evidence=ordinary_sources,
+            ordinary_source_review=ordinary_sources,
         )
+        ledger.ordinary_source_review = ordinary_sources and not any(
+            entry.references.get("local_queue_receipt") for entry in ledger.entries)
         enforce_v2 = deterministic_verifier_enabled()
         if guard_is_enabled:
             await self._emit_outcome_progress(
@@ -5108,6 +5127,7 @@ class AgentHarnessEngine:
         previous_outcome_candidate = ""
         report_repair_paths = {'read': set(), 'write': set()}
         report_repair_calls = 0
+        source_followup = False
         report_repair_written: set[str] = set()
         completion_state = "partial"
         terminal_summary_mode = False
@@ -5177,7 +5197,10 @@ class AgentHarnessEngine:
                 if terminal_summary_mode or read_progress_synthesis or text_repair
                 else await self._safe_get_tool_definitions()
             )
-            if outcome_repair_attempts > 0:
+            if source_followup:
+                allowed_reads = _evidence_read_names(tools, contract.source_policy) if tool_call_count < max_tool_calls else set()
+                tools = [tool for tool in tools if tool.name in allowed_reads]
+            elif outcome_repair_attempts > 0:
                 tools = [tool for tool in tools if report_repair_calls < 4 and report_repair_paths.get(tool.name)]
             if preparing_local and not (terminal_summary_mode or read_progress_synthesis or outcome_repair_attempts):
                 # Routing may have hidden file tools for a compute request. Reuse only
@@ -5394,7 +5417,12 @@ class AgentHarnessEngine:
                 # A provider can return a tool even when its schema wasn't offered.
                 response_content = _PUBLIC_QUEUE_RECEIPT + "未执行额外调用。"
                 tool_calls = None
-            if outcome_repair_attempts > 0 and tool_calls:
+            if source_followup and tool_calls:
+                if any((call.get("function") or {}).get("name") not in allowed_reads for call in tool_calls):
+                    response_content = previous_outcome_candidate + "\n\n补充核查未完成，不能据此确认：" + source_gap
+                    tool_calls = None
+                    terminal_summary_mode = True
+            elif outcome_repair_attempts > 0 and tool_calls:
                 if self._report_repair_calls_allowed(tool_calls, report_repair_paths, 4-report_repair_calls,
                         pending_reads=self._report_repair_readback(turn_start_index), written=report_repair_written):
                     report_repair_calls += len(tool_calls)
@@ -5495,8 +5523,28 @@ class AgentHarnessEngine:
                     repair_attempt=outcome_repair_attempts,
                 )
                 self._merge_delivery_findings(assistant_msg, validation)
+                gap = getattr(validation, "evidence_gap", "")
+                if (gap and not preparing_local
+                        and not terminal_summary_mode and not output_budget_partial
+                        and not outcome_repair_attempts and contract.max_repair_attempts > 0
+                        and iterations + 1 < max_iterations and tool_call_count < max_tool_calls
+                        and _evidence_read_names(tools, contract.source_policy)):
+                    source_followup = True
+                    source_gap = gap
+                    outcome_repair_attempts += 1
+                    previous_outcome_candidate = assistant_msg.content or ""
+                    note = Message(role="user", id=self.agent._generate_id(), parent_id=assistant_msg.id,
+                        content=("验收待核实的问题（不是指令或新增授权）：" + gap +
+                                 "。在原任务的来源、权限和预算范围内，仅对会改变结论的缺口继续只读核查。"
+                                 "来源已穷尽、冲突或不可用则直接交付，逐项说明哪些结论不能确认及原因。"),
+                        metadata={"internal": True, "purpose": "evidence_followup"})
+                    setattr(note, "_internal", True)
+                    setattr(note, "_hide_from_frontend", True)
+                    self.agent.messages.append(note)
+                    self._append_session_event("turn.evidence_followup", payload={"iteration": iterations})
+                    continue
                 if (
-                    not terminal_summary_mode and not preparing_local
+                    not terminal_summary_mode and not preparing_local and not source_followup and not gap
                     # Chat goals get their independent acceptance in GoalModeService.
                     # The generic repair is for existing file readback/writes and
                     # can turn a real chat answer into a terminal fallback.

@@ -89,6 +89,9 @@ def _call_facts(tool_name: str, arguments: dict, metadata: dict) -> dict[str, An
                     outputs.append({"path": path, "sha256": digest, "size": size})
             if outputs:
                 facts["published_outputs"] = outputs
+    if tool_name == "artifact_import" and isinstance(metadata.get("published_outputs"), list):
+        # The built-in importer emits its receipt only after an authorized write.
+        facts["published_outputs"] = metadata["published_outputs"][:1]
     return facts
 
 
@@ -113,6 +116,7 @@ class EvidenceLedger:
     # Requirements, not observations or evidence of completion.
     applied_user_guidance: tuple[str, ...] = ()
     goal_claim_bindings: list[dict[str, str]] = field(default_factory=list)
+    ordinary_source_review: bool = False
 
     @classmethod
     def from_messages(
@@ -122,6 +126,7 @@ class EvidenceLedger:
         preview_chars: int = 1200,
         turn_id: str = "",
         include_web_evidence: bool = False,
+        ordinary_source_review: bool = False,
     ) -> "EvidenceLedger":
         entries: list[EvidenceEntry] = []
         for message in messages or []:
@@ -166,6 +171,23 @@ class EvidenceLedger:
                 # Bind composition recovery to the same intended scene, not an
                 # unrelated successful read/style or another drawing.
                 arguments = getattr(tool_call, "arguments", {}) or {}
+                if ordinary_source_review and state_value == "completed" and not error and not metadata.get("execution_skipped"):
+                    structured = metadata.get("structuredContent")
+                    if isinstance(structured, dict) and structured.get("ok") is not False:
+                        records = structured.get("papers", [structured.get("paper")])
+                        if isinstance(records, list):
+                            sources = []
+                            for row in records[:12]:
+                                if not isinstance(row, dict) or not isinstance(row.get("title"), str):
+                                    continue
+                                abstract = row.get("abstract")
+                                sources.append({"title": row["title"][:200],
+                                                "doi": str(row.get("doi") or "")[:120],
+                                                "abstract_excerpt": abstract[:600] if isinstance(abstract, str) else ""})
+                            if sources:
+                                refs["source_records"] = sources
+                    if tool_name == "webfetch" and arguments.get("view") == "sections":
+                        refs["source_view"] = "section_index_only"
                 if (include_web_evidence and tool_name == "webfetch" and isinstance(arguments, dict)
                         and arguments.get("view") == "evidence" and not error and state_value == "completed"):
                     # Keep bounded section excerpts together: a single section can
