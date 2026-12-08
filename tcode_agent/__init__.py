@@ -18,7 +18,7 @@ from .types import (
     PermissionRule,
 )
 
-__version__ = "0.0.3a2"
+__version__ = "0.0.4a1"
 
 __all__ = [
     "Agent",
