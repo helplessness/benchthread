@@ -2814,7 +2814,6 @@ async def _execute_workflow_stage_with_protein_worker(
             auto_revision_payload = workflow_runtime.declared_tool_revision_payload(
                 stage_template, clean_response,
                 allowed_stage_ids={stage.stage_id for stage in template.stages})
-        candidate_stage_ids = set()
         candidate_stage_ids = {
             str(item).strip()
             for item in (template.metadata or {}).get("candidate_stage_ids", []) or []
@@ -3057,7 +3056,8 @@ async def list_workflow_runs(
         workdir_path=workdir_path,
         context=workspace_context,
     )
-    runs = WorkflowRunManager.list_runs(
+    runs = await asyncio.to_thread(
+        WorkflowRunManager.list_runs,
         session_id=str(session_id or "").strip() or None,
         template_key=str(template_key or "").strip() or None,
         status=str(status or "").strip() or None,
@@ -3364,8 +3364,8 @@ async def get_workflow_run(
         workdir_path=workdir_path,
         context=workspace_context,
     )
-    run = _get_workflow_run_or_404(
-        run_id,
+    run = await asyncio.to_thread(
+        _get_workflow_run_or_404, run_id,
         workdir=target_workdir,
         session_id=session_id,
     )

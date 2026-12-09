@@ -95,7 +95,8 @@ def test_native_chat_describes_without_opening_files(tmp_path, monkeypatch):
 
     protocol = gateway.JobProtocol(tmp_path)
     entries = {}
-    monkeypatch.setattr(protocol, "published_entries", lambda: entries)
+    monkeypatch.setenv("TCODE_DESKTOP_MANAGED", "1")
+    monkeypatch.setattr(protocol, "configured_entries", lambda: entries)
     declaration = {"server":"fixture", "version":"v1", "tools":[{
         "name":"copy_file", "inputSchema":{"type":"object"}, "files":[],
         "output":{"contract":"json"}}]}
@@ -122,7 +123,10 @@ def test_native_chat_describes_without_opening_files(tmp_path, monkeypatch):
         assert not result.error, result.error
         return answers[-1]
     assert ask()["configured_servers"] == []
-    entries["fixture"] = {"personal_artifact_owner":["lab","alice"]}
+    entries["fixture"] = {
+        "invocation_mode": "async", "personal_artifact_id": "files",
+        "personal_artifact_owner": ["lab", "alice"],
+    }
     assert ask()["configured_servers"] == ["fixture"]
     assert ask(target_server="fixture",detail="connection")["tool_names"] == ["copy_file"]
     assert ask(target_server="fixture",target_tool="copy_file",detail="full")["input_schema"] == {"type":"object"}
@@ -135,9 +139,10 @@ def test_discovery_is_scoped_and_requires_live_tool_lookup(tmp_path, monkeypatch
         return asyncio.run(protocol.describe({**scope, **args}))
 
     assert describe()["configured_servers"] == []
-    private = {"personal_artifact_owner": ["test", "bob"]}
-    monkeypatch.setattr(protocol, "published_entries", lambda: {"private": private})
-    monkeypatch.setattr(protocol, "static_targets", lambda: {"fixture": {"version": "v1"}})
+    monkeypatch.setenv("TCODE_DESKTOP_MANAGED", "1")
+    fixture = {"invocation_mode": "async", "url": "http://127.0.0.1:30871/mcp"}
+    private = {**fixture, "personal_artifact_id": "files", "personal_artifact_owner": ["test", "bob"]}
+    monkeypatch.setattr(protocol, "configured_entries", lambda: {"fixture": fixture, "private": private})
     assert describe()["configured_servers"] == ["fixture"]
     assert describe(user_id="bob")["configured_servers"] == ["fixture", "private"]
 
@@ -151,6 +156,37 @@ def test_discovery_is_scoped_and_requires_live_tool_lookup(tmp_path, monkeypatch
     monkeypatch.setattr(gateway, "_client", client)
     assert describe(target_server="fixture", detail="connection")["tool_names"] == ["echo_fixture"]
     assert describe(target_server="absent", detail="connection")["ok"] is False
+
+
+def test_discovery_reads_each_config_once_and_reloads_after_change(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("TCODE_DESKTOP_MANAGED", "1")
+    base = tmp_path / "base.json"
+    extra = tmp_path / "extra.json"
+    fixture = {"invocation_mode": "async", "url": "http://127.0.0.1:30871/mcp"}
+    base.write_text(json.dumps({"fixture": fixture}))
+    private = {**fixture, "personal_artifact_id": "files", "personal_artifact_owner": ["test", "alice"]}
+    extra.write_text(json.dumps({"fixture": {**fixture, "enabled": False}, "private": private}))
+    protocol = gateway.JobProtocol(tmp_path, config_paths=(base, extra))
+    paths = []
+    read_config = gateway.read_config
+
+    def read(path):
+        paths.append(path)
+        return read_config(path)
+
+    monkeypatch.setattr(gateway, "read_config", read)
+    query = {"tenant_id": "test", "user_id": "alice", "workspace_id": "ws"}
+    result = asyncio.run(protocol.describe(query))
+    assert paths == [base, extra]
+    assert result["configured_servers"] == ["fixture", "private"]
+
+    extra.write_text(json.dumps({"private": {**private, "personal_artifact_owner": ["test", "bob"]}}))
+    paths.clear()
+    result = asyncio.run(protocol.describe(query))
+    assert paths == [base, extra]
+    assert result["configured_servers"] == ["fixture"]
 
 
 def test_normal_mcp_search_hides_disconnected_tool(monkeypatch):

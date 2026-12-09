@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 from ..learning import LearningManager
 from ..presentation import collect_presented_image_blocks, normalize_content_blocks
-from ..providers.base import ProviderRequestError
+from ..providers.base import ModelOutputBudgetError, ProviderConnectionError, ProviderRequestError
 from ..session.usage import normalize_usage
 from ..tools.capabilities import get_tool_capability
 from ..runtime.computer import computer_operation, is_computer_tool
@@ -41,6 +41,15 @@ TERMINAL_TURN_STATES = {
 
 _PREPARATION_TOOLS = frozenset({"read", "glob", "grep", "write", "edit"})
 _SOURCE_READS = frozenset({"read", "webfetch", "websearch", "knowledge_search"})
+_GOAL_EVIDENCE_MCP = frozenset({
+    "mcp_paper-search-mcp_search_papers",
+    "mcp_paper-search-mcp_resolve_paper",
+    "mcp_paper-download-mcp_download_paper",
+})
+_GOAL_LOCAL_METHODS = (
+    frozenset({"read", "glob", "grep", "inspect_file"}),
+    frozenset({"artifact_browse", "result_item_read"}),
+)
 
 
 def _evidence_read_names(tools, source_policy=None):
@@ -49,6 +58,54 @@ def _evidence_read_names(tools, source_policy=None):
         return set()  # Work from the material already present; do not introduce new sources.
     return {tool.name for tool in tools if tool.name in _SOURCE_READS
             and getattr(tool, "provider_id", "") == "tcode.builtin"}
+
+
+def _goal_alternative_tools(tools, attempted, source_policy):
+    if (source_policy or {}).get("scope") == "supplied_only":
+        return set()
+    return (_evidence_read_names(tools, source_policy) |
+            {tool.name for tool in tools if tool.name in _GOAL_EVIDENCE_MCP
+             and getattr(tool, "provider_id", "") == f"mcp:{tool.name.split('_', 2)[1]}"}) - attempted
+
+
+def _goal_method_family(tools, failed_name, source_policy):
+    """Offer related observations, not arbitrary alternatives to mutations or submissions."""
+    if (source_policy or {}).get("scope") == "supplied_only":
+        return set()
+    native = {tool.name for tool in tools if getattr(tool, "provider_id", "") == "tcode.builtin"}
+    for family in _GOAL_LOCAL_METHODS:
+        if failed_name in native & family:
+            return native & family
+    evidence = _goal_alternative_tools(tools, set(), source_policy)
+    return evidence if failed_name in evidence else set()
+
+
+def _goal_method_failed(result):
+    meta = result.metadata or {}
+    if any(meta.get(key) for key in (
+        "permission_denied", "biosafety_blocked", "human_review_required", "accepted_async",
+        "awaiting_input", "waiting_for_user", "execution_skipped", "synthetic", "goal_action_confirmation_required",
+        "submission_state_unknown",
+    )):
+        return False
+    structured = meta.get("structuredContent")
+    return bool(result.error or isinstance(structured, dict) and structured.get("ok") is False)
+
+
+def _goal_method_boundary(name):
+    return ("goal_method_recovery_boundary" if any(name in group for group in _GOAL_LOCAL_METHODS)
+            else "goal_tool_recovery_boundary")
+
+
+def _goal_allows_workspace_search(text):
+    """An explicit workspace reference is not permission to read other sources."""
+    return bool(re.search(r"工作区(?:里|中|内|的)|\b(?:in|inside|from|within) (?:this |the |my )?(?:current )?workspace\b", text, re.I)
+                and not re.search(r"(?:只|仅)(?:能|许|准)?(?:读|看|查|检查|查看|读取|使用)\s*(?:这[一份个]|指定|附件|我提供)|"
+                                  r"(?:不要|禁止|不得|别)[^。！？\n]{0,10}(?:搜索|查找|查阅其他文件)|"
+                                  r"\b(?:only (?:read|use|inspect) (?:this|the specified|the attached)|do not (?:search|read other files))\b",
+                                  text, re.I))
+
+
 _PUBLIC_QUEUE_RECEIPT = "远程任务已受理，结果等待后台回传。"
 _ACCEPTED_WORK_HINT = (
     "远程任务已有本地受理回执，不等于已经执行成功。根据用户原始需求判断：若有不依赖远程结果的本地"
@@ -2078,6 +2135,62 @@ class AgentHarnessEngine:
             completion_state="partial",
         )
 
+    def _can_deliver_interrupted_turn(self, contract: Any) -> bool:
+        from ..runtime.async_resume import active_resume
+        from ..tools.builtin.goal_checkpoint import goal_checkpoint_active
+
+        return (
+            not self.agent._abort_event.is_set()
+            and not goal_checkpoint_active.get()
+            and not getattr(self.agent, "_goal_queue_preparation", False)
+            and not active_resume.get()
+            and not getattr(self.agent, "_active_async_completion_receipt", None)
+            and not _workflow_stage_uses_its_own_validation(self.agent)
+            and contract is not None
+            and contract.partial_result_policy == "return_partial_with_warnings"
+            and not any(item.required and item.kind == "json" for item in contract.deliverables)
+        )
+
+    async def _deliver_interrupted_turn(
+        self, *, user_message: str, user_msg: Message, turn_id: str, turn_start_index: int,
+        contract: Any, reason: str, stage: str, draft: Message | None = None, skipped: int = 0,
+        error: BaseException | None = None, pending_check: str = "",
+    ) -> Message:
+        from ..guard.deterministic_verifiers import verified_publication_links
+        from ..runtime.evidence_ledger import EvidenceLedger
+        from ..runtime.partial_delivery import STOP_LABELS, interruption_summary
+
+        messages = self.agent.messages[turn_start_index:]
+        ledger = EvidenceLedger.from_messages(messages, ordinary_source_review=True)
+        links = verified_publication_links(contract, ledger, self.agent.workdir)
+        content, has_progress = interruption_summary(
+            messages, ledger, reason=reason, stage=stage, publication_links=links,
+            draft=draft.content if draft is not None else "", skipped=skipped, pending_check=pending_check,
+        )
+        final = draft if draft is not None else Message(role="assistant", content=content,
+                                                        id=self.agent._generate_id(), parent_id=user_msg.id)
+        if draft is None:
+            self.agent.messages.append(final)
+        final.content = content
+        final.metadata["partial_delivery"] = {"reason": reason, "stage": stage, "unexecuted": skipped}
+        self.agent._last_proof_pack = {}
+        self.agent._last_outcome_validation = {
+            "verdict": "partial", "verification_status": "PARTIAL" if has_progress else "UNVERIFIED",
+            "goal_status": "UNVERIFIED", "confidence": 0.0, "validator": "interrupted_delivery",
+            "findings": [{"status": "unverified", "title": "最终结果未完成", "reason": STOP_LABELS[reason]}],
+        }
+        # Only record exception types, never response content, URL credentials or raw stack traces.
+        cause = error.__cause__ if error else None
+        self._append_session_event("turn.interrupted_delivery", payload={
+            **final.metadata["partial_delivery"], "turn_id": turn_id,
+            "error_type": type(error).__name__ if error else "",
+            "transport_error_type": type(cause.__cause__ or cause).__name__ if cause else "",
+        })
+        return await self._finalize_turn(user_message=user_message, final_message=final,
+            turn_messages=self.agent.messages[turn_start_index:], turn_id=turn_id,
+            user_message_id=user_msg.id, completion_state=(
+                "failed" if not has_progress and reason in {"model_connection", "model_timeout"} else "partial"))
+
     def _max_tool_calls_per_turn(self) -> int:
         options = dict(getattr(self.agent.agent_info, "options", {}) or {})
         try:
@@ -2277,8 +2390,9 @@ class AgentHarnessEngine:
         self, report: Message, tool_call: ToolCall, result: ToolResult, *, user_message_id: str,
     ) -> Message | None:
         checkpoint = (result.metadata or {}).get('goal_checkpoint')
+        stage = checkpoint.get('state') if isinstance(checkpoint, dict) else None
         if (tool_call.tool_name != 'goal_checkpoint' or result.error
-                or not isinstance(checkpoint, dict) or checkpoint.get('state') != 'complete'
+                or stage not in {'complete', 'continue'}
                 or not getattr(report, '_goal_checkpoint_prose', False)
                 or report.metadata.get('output_budget_partial')):
             return None
@@ -2286,7 +2400,10 @@ class AgentHarnessEngine:
                         id=self.agent._generate_id(), parent_id=user_message_id,
                         metadata={key: report.metadata.pop(key) for key in ('goal_evidence', 'goal_evidence_malformed')
                                   if key in report.metadata})
-        final._goal_chat_candidate = True
+        if stage == 'complete':
+            final._goal_chat_candidate = True
+        else:
+            final.metadata['goal_stage_result'] = True
         # Keep the original tool call in history, but deliver its prose once.
         report.content = ''
         return final
@@ -2392,10 +2509,19 @@ class AgentHarnessEngine:
         result: ToolResult,
         *,
         parent_id: str,
+        try_alternative: bool = False,
     ) -> Message:
         """Ask the main model for one final, tool-free user-facing summary."""
 
+        goal_stop = (result.metadata or {}).get("goal_tool_recovery_boundary")
         diagnostic = self._build_terminal_turn_diagnostic(result)
+        guidance = (
+            "这是目标模式的部分汇报：从本轮成功读取的记录中说明已查到的线索并附可核验来源，"
+            "区分已读证据、未核对的题录和仍缺的原文。不要把工具故障说成需要用户补充信息。"
+            if goal_stop else "保留已完成的工作，说明哪一步受阻和还缺什么。不要把技术故障说成用户未提供需求。"
+            if (result.metadata or {}).get("goal_method_recovery_boundary") else
+            "遇到技术故障只需简短致歉并说明暂未完成；具体诊断仅供开发者使用。"
+        )
         message = Message(
             role="user",
             content=(
@@ -2406,15 +2532,20 @@ class AgentHarnessEngine:
                 "最合适的下一步。不要照抄内部诊断，不要使用“当前任务未完成 / 阻塞原因 / "
                 "最后错误 / 下一步建议”这套运行时模板，也不要声称未发生的成功。\n\n"
                 "不要展示工具名、错误次数、参数、Schema、英文异常或内部路径。"
-                "遇到技术故障只需简短致歉并说明暂未完成；具体诊断仅供开发者使用。\n\n"
+                f"{guidance}\n\n"
                 "如果已有已验收的阶段产物，仍须交付其中能回答用户的有效结果，"
                 "明确缺失部分；不要只返回错误或计划。未验收的推断不能当作已完成结果。\n"
                 "可用的部分结果：" + json.dumps((result.metadata or {}).get("partial_result") or {}, ensure_ascii=False)[:14000] + "\n\n"
                 f"内部诊断：\n{diagnostic[:2400]}"
+            ) if not try_alternative else (
+                "当前方法没有提供推进任务所需的结果。根据前面的实际回执，判断是对象没找到、"
+                "工具能力不适用，还是输入不完整。只从当前提供的工具中选一个相关的只读方法，"
+                "核对同一任务所需的对象或信息，不重复失败调用，不扩大权限。找到了新线索就用它推进原目标；"
+                "没有合适方法就说明已完成什么、还缺什么，不把技术受阻当成用户需要决定的选项。"
             ),
             id=self.agent._generate_id(),
             parent_id=parent_id,
-            metadata={"internal": True, "purpose": "terminal_summary"},
+            metadata={"internal": True, "purpose": "goal_evidence_replan" if try_alternative else "terminal_summary"},
         )
         setattr(message, "_internal", True)
         setattr(message, "_hide_from_frontend", True)
@@ -2424,6 +2555,10 @@ class AgentHarnessEngine:
     @staticmethod
     def _build_human_terminal_fallback(result: ToolResult) -> str:
         """Do not leak internal exceptions through the deterministic fallback."""
+        if (result.metadata or {}).get("goal_tool_recovery_boundary"):
+            return "证据读取连续失败，已停止本轮自动尝试。已有检索记录保留；关键来源尚未核实，目标未完成。"
+        if (result.metadata or {}).get("goal_method_recovery_boundary"):
+            return "当前步骤未能推进，在现有权限和预算内没有可继续尝试的方法。已有工作已保留，目标未完成。"
         partial = (result.metadata or {}).get("partial_result") or {}
         completed = partial.get("completed_stages") or []
         if completed:
@@ -4668,15 +4803,26 @@ class AgentHarnessEngine:
             next_user_metadata.get("async_completion_receipt") or {}
         )
         from ..server.auth import session_result_verification_settings
-        verification_settings = await session_result_verification_settings(await self._turn_session())
+        session = await self._turn_session()
+        verification_settings = await session_result_verification_settings(session)
+        from ..tools.builtin.goal_checkpoint import goal_checkpoint_active
+
+        planning_text = user_message
+        goal = ((getattr(session, 'metadata', None) or {}).get('goal_mode') or {})
+        if (goal_checkpoint_active.get() and next_user_metadata.get('goal_id')
+                and next_user_metadata['goal_id'] == goal.get('id') and goal.get('objective')):
+            # Supervisor prompts contain instructions about artifacts and evidence,
+            # but the user may have requested only a read or a chat deliverable.
+            planning_text = '\n'.join(str(item) for item in
+                [goal['objective'], goal.get('criteria'), *(goal.get('guidance') or [])] if item)
         outcome_plan = await OutcomeContractPlanner.plan_turn(
-            user_message,
+            planning_text,
             output_format=output_format,
             supplied=outcome_contract,
             workspace_root=str(getattr(self.agent, "workdir", "") or ""),
             provider=self.agent.provider if verification_settings["mode"] != "light" else None,
             verification_enabled=verification_settings["enabled"],
-            usage_session=await self._turn_session(),
+            usage_session=session,
         )
         contract = outcome_plan.contract
         contract.metadata["verification_mode"] = verification_settings["mode"]
@@ -4810,7 +4956,7 @@ class AgentHarnessEngine:
     async def _record_assistant_response(
         self, *, response_content: str, tool_calls: Any, model_response: Any,
         stream_message_id: str, streamed: bool, turn_id: str,
-        user_message_id: str, iteration: int, goal_chat: bool = False,
+        user_message_id: str, iteration: int, goal_chat: bool = False, host_tool_dispatch: bool = False,
     ) -> Message:
         """Project model output, advance usage counters and persist the message."""
         goal_metadata = {}
@@ -4881,6 +5027,7 @@ class AgentHarnessEngine:
             ),
             metadata={
                 **goal_metadata,
+                **({"host_tool_dispatch": True} if host_tool_dispatch and parsed_tool_calls else {}),
                 "stream_epoch": int(
                     getattr(self.agent, "_guidance_stream_epoch", 0) or 0
                 ),
@@ -5079,6 +5226,12 @@ class AgentHarnessEngine:
         """
 
         from ..runtime.guidance import GuidanceSafePoint
+        from ..browser.fallback import (
+            PublicBrowserRead, can_retry_public_page, desktop_public_read, goal_browser_targets, permits_automatic_browser,
+            public_browser_endpoint, public_browser_search, public_browser_task_args, public_page_links,
+        )
+        from ..runtime.public_web_lookup import candidate_url, needs_public_entry
+        from ..runtime.goal_source_followup import BROWSER_READ, followup_arguments, followup_call_allowed, followup_key, source_origin
 
         user_msg, turn_start_index, contract = await self._prepare_turn(
             user_message, output_format, outcome_contract,
@@ -5119,6 +5272,38 @@ class AgentHarnessEngine:
             max_iterations = 1
         iterations = 0
         tool_call_count = 0
+        desktop_read = desktop_public_read.get()
+        queued_browser_read: PublicBrowserRead | None = None
+        browser_fallback = None
+        goal_id = (user_msg.metadata or {}).get("goal_id")
+        public_lookup_text = user_message
+        browser_intent_text = user_message
+        if goal_id:
+            saved_goal = ((getattr(await self._turn_session(), "metadata", None) or {}).get("goal_mode") or {})
+            public_lookup_text = str(saved_goal.get("objective") or "") if saved_goal.get("id") == goal_id else ""
+            browser_intent_text = "\n".join([public_lookup_text, str(saved_goal.get("criteria") or ""),
+                                            *(saved_goal.get("guidance") or [])])
+        goal_supplied_pages = set(public_page_links(browser_intent_text)) if goal_id else set()
+        public_lookup = needs_public_entry(public_lookup_text)
+        automatic_browser = permits_automatic_browser(browser_intent_text)
+        goal_source_followup = (user_msg.metadata or {}).get("goal_source_followup") or []
+        followup_attempts: set[str] = set()
+        followup_stalled = True
+        failed_source_origins = set()
+        public_candidates: set[str] = set()
+        public_search_count = 0
+        last_public_query = ""
+        browser_search_unavailable = False
+        public_lookup_stage = ""
+        public_page_read = False
+        browser_fallback_used = bool(goal_id and any(
+            (msg.metadata or {}).get("browser_fallback_goal_id") == goal_id
+            for msg in self.agent.messages[:turn_start_index]
+        ))
+        browser_search_used = bool(goal_id and any(
+            (msg.metadata or {}).get("browser_search_goal_id") == goal_id
+            for msg in self.agent.messages[:turn_start_index]
+        ))
         last_completed_tool_name = ""
         consecutive_tool_failures = 0
         max_tool_calls = self._max_tool_calls_per_turn()
@@ -5132,11 +5317,66 @@ class AgentHarnessEngine:
         completion_state = "partial"
         terminal_summary_mode = False
         terminal_summary_result: Optional[ToolResult] = None
+        from ..runtime.async_resume import active_resume
+        from ..tools.builtin.goal_checkpoint import goal_checkpoint_active
+        goal_recovery_names: set[str] | None = None
+        goal_recovery_result: Optional[ToolResult] = None
+        goal_recovery_call: Optional[ToolCall] = None
+        goal_recovery_attempts = 0
+        recovery_workspace_only = False
+        last_method_failure: tuple[ToolResult, ToolCall, str] | None = None
+        consecutive_method_failures = 0
+        attempted_tools: set[str] = set()  # Keep the turn's attempts even if messages are compacted.
+
+        def method_definitions():
+            admitted = getattr(self.agent, "_discoverable_tool_definitions", lambda: [])()
+            return list({t.name: t for t in [*admitted, *tools]}.values())
+
+        def can_replan_method():
+            return (goal_checkpoint_active.get() and not _workflow_stage_uses_its_own_validation(self.agent)
+                    and not (preparing_local or text_repair or source_followup or goal_source_followup or active_resume.get()
+                             or getattr(self.agent, "_active_async_completion_receipt", None)))
+
+        def workspace_missing(result):
+            return bool(result.metadata.get('workspace_file_missing') and result.metadata.get('relative_path')
+                        and _goal_allows_workspace_search(browser_intent_text))
+
+        def workspace_search_empty(name, result):
+            return (recovering_method and recovery_workspace_only and name in {'glob', 'grep'}
+                    and not result.error and type(result.metadata.get('count')) is int and result.metadata['count'] == 0)
+
+        def recovery_family(name, result):
+            if (_goal_method_boundary(name) == "goal_tool_recovery_boundary"
+                    and not self._goal_has_chat_deliverable(contract)):
+                return set()
+            local_only = workspace_missing(result) or workspace_search_empty(name, result)
+            return _goal_method_family(method_definitions(), name, {} if local_only else contract.source_policy)
+
+        def try_method_alternative(result, failed_call, tool_parent):
+            nonlocal goal_recovery_names, goal_recovery_result, goal_recovery_call, goal_recovery_attempts, recovery_workspace_only
+            if (not can_replan_method() or goal_recovery_attempts >= 2 or iterations + 1 >= max_iterations
+                    or tool_call_count >= max_tool_calls):
+                return False
+            failed_name = failed_call.tool_name
+            alternatives = recovery_family(failed_name, result) - attempted_tools - {failed_name}
+            local_only = workspace_missing(result) or workspace_search_empty(failed_name, result)
+            if result.metadata.get('workspace_file_missing') or local_only:
+                alternatives &= {'glob', 'grep'}
+            if not alternatives:
+                return False
+            goal_recovery_attempts += 1
+            goal_recovery_names, goal_recovery_result = alternatives, result
+            goal_recovery_call = failed_call
+            recovery_workspace_only = local_only
+            self._queue_terminal_summary_request(result, parent_id=tool_parent, try_alternative=True)
+            return True
+
         seen_read_results: set[tuple[str, str]] = set()
         repeated_read_results = 0
         read_progress_synthesis = False
         computer_action_progress: dict[str, Any] = {}
         preparing_local = goal_preparation
+        ready_to_finalize = False
 
         while iterations < max_iterations and not self.agent._abort_event.is_set():
             if goal_preparation and iterations >= self.agent.agent_info.steps:
@@ -5211,6 +5451,82 @@ class AgentHarnessEngine:
                                  and getattr(t, "provider_id", None) == "tcode.builtin"}
             if preparing_local:
                 tools = [t for t in tools if t.name in preparation_names and t.provider_id == "tcode.builtin"]
+            browser_route = "browser" if desktop_read else "task" if queued_browser_read else ""
+            browser_request_block = ""
+            browser_request_reused = False
+            initially_offered = tools
+            if goal_source_followup and not browser_route:
+                candidates = getattr(self.agent, "_discoverable_tool_definitions", lambda: [])()
+                planned_names = {name for row in goal_source_followup for name in row["routes"]}
+                admitted_names = _goal_alternative_tools([*tools, *candidates], set(), contract.source_policy)
+                tools = list({t.name: t for t in [*tools, *candidates]
+                              if t.name in planned_names & admitted_names}.values()) if not (
+                                  terminal_summary_mode or read_progress_synthesis or text_repair) else []
+            followup_action = None
+            if (goal_source_followup and not browser_route and followup_stalled and len(followup_attempts) < 2
+                    and iterations < max_iterations and tool_call_count < max_tool_calls):
+                offered = {tool.name for tool in tools}
+                followup_action = next(((name, row) for row in goal_source_followup for name in row["routes"]
+                    if name in offered and followup_key(name, row) not in followup_attempts), None)
+                if (not followup_action and automatic_browser and not (goal_preparation or active_resume.get() or text_repair)
+                        and os.environ.get("TCODE_DESKTOP_MANAGED") == "1"
+                        and (contract.source_policy or {}).get("scope") != "supplied_only"
+                        and any(t.name == "task" and t.provider_id == "tcode.builtin" for t in [*initially_offered, *candidates])):
+                    browser_target = next((row for row in goal_source_followup if BROWSER_READ in row["routes"]
+                                           and followup_key(BROWSER_READ, row) not in followup_attempts), None)
+                    if browser_target:
+                        url = browser_target["browser_url"]
+                        followup_attempts.add(followup_key(BROWSER_READ, browser_target))
+                        if can_retry_public_page(url):
+                            queued_browser_read = PublicBrowserRead(url)
+                            browser_route = "task"
+            if browser_route:
+                admitted = getattr(self.agent, "_discoverable_tool_definitions", lambda: [])()
+                browser_route_tools = {t.name for t in [*tools, *admitted] if t.provider_id == "tcode.builtin"}
+                if browser_route not in browser_route_tools:
+                    browser_route = "unavailable"
+            recovering_method = bool(goal_recovery_names)
+            if recovering_method:
+                tools = [t for t in method_definitions() if t.name in goal_recovery_names] if not (
+                    terminal_summary_mode or read_progress_synthesis or text_repair
+                    or ((contract.source_policy or {}).get("scope") == "supplied_only" and not recovery_workspace_only)) else []
+                allowed_alternatives = {t.name for t in tools}
+            lookup_active = public_lookup and not (
+                preparing_local or browser_route or text_repair or source_followup or recovering_method or goal_source_followup
+                or terminal_summary_mode or read_progress_synthesis or outcome_repair_attempts
+                or active_resume.get() or getattr(self.agent, "_active_async_completion_receipt", None)
+                or (contract.source_policy or {}).get("scope") == "supplied_only"
+                or dict(getattr(self.agent, "_active_tool_trace_context", {}) or {}).get("workflow_run_id")
+            )
+            if lookup_active:
+                lookup_names = ({"websearch"} if public_search_count < 2 else set()) | (
+                    {"webfetch"} if public_candidates else set()
+                )
+                admitted = getattr(self.agent, "_discoverable_tool_definitions", lambda: [])()
+                tools = list({t.name: t for t in [*tools, *admitted] if t.name in lookup_names
+                              and getattr(t, "provider_id", None) == "tcode.builtin"}.values())
+                lookup_names = {t.name for t in tools}
+                stage = "read" if "webfetch" in lookup_names else "search" if "websearch" in lookup_names else "stop"
+                if stage != public_lookup_stage:
+                    public_lookup_stage = stage
+                    instruction = {
+                        "search": "当前请求需要公开来源但未提供网址。先用已准入的网页搜索按产品名和问题找入口；"
+                                  "只用任务所需的公开关键词，每批仅搜索一次。结果不足时根据返回内容改写关键词再搜一次；"
+                                  "不猜网址，不把搜索摘要当正文。",
+                        "read": "先从搜索工具实际返回的链接里选最能回答问题的页面，优先选可辨认的官方来源。"
+                                "调用网页读取核对正文；已有候选可直接读，不先开浏览器。"
+                                "如缺可信来源，而且本步仍提供搜索工具，可根据上一批结果再搜索一次。"
+                                "如果未提供搜索工具，停止搜索；找不到满足要求的链接就说明证据缺口。"
+                                "当前页面不完整时先核对还缺什么，再尝试另一个相关候选，不反复请求同一失败链接。"
+                                "如确实需要渲染，由运行时决定是否使用获准的浏览器兜底。引用实际读到的来源。",
+                        "stop": "没有可用的搜索入口或可读取的候选链接，不能启动浏览器或猜网址。"
+                                "如实说清缺口；运行时会在权限和预算允许时决定是否补一次浏览器搜索。"
+                                "不要把尚未核对的搜索摘要当作结论。",
+                    }[stage]
+                    self.agent.messages.append(Message(
+                        role="user", content=instruction, id=self.agent._generate_id(), parent_id=user_msg.id,
+                        metadata={"internal": True, "purpose": "public_web_lookup"}, presentation="async_hidden_prompt",
+                    ))
             read_progress_synthesis = False
             contract, guidance_messages = await self._apply_pending_guidance(
                 turn_id=turn_id,
@@ -5258,7 +5574,7 @@ class AgentHarnessEngine:
                 )
 
             goal_chat = self._goal_has_chat_deliverable(contract)
-            stream_to_frontend = not goal_chat and bool(
+            stream_to_frontend = not (goal_chat or lookup_active and not public_page_read) and bool(
                 getattr(self.agent, "_frontend_stream", False)
             ) and callable(getattr(self.agent, "_agent_event_emitter", None))
             if stream_to_frontend:
@@ -5275,12 +5591,34 @@ class AgentHarnessEngine:
                         mode=str(contract.metadata.get("verification_mode", "")))
                         if outcome_repair_attempts or role_name in {"critic", "verifier"} else nullcontext())
                     async with accounting as call:
-                        llm_result, claimed_during_model = await self._call_llm_with_guidance_race(
-                            tools,
-                            iteration=iterations,
-                            turn_id=turn_id,
-                            stream_message_id=stream_message_id,
-                        )
+                        if browser_route:
+                            from ..providers.base import ChatResponse
+                            action = ({"action": "open", "url": desktop_read.url} if browser_route == "browser"
+                                      else public_browser_task_args())
+                            text = (("正在用浏览器搜索公开来源。" if queued_browser_read.search_engine else
+                                     "正在用浏览器读取网页。") if browser_route == "task" else
+                                    "当前没有获准的浏览器读取入口，未切换。" if browser_route == "unavailable" else "")
+                            calls = None if browser_route == "unavailable" else [{
+                                "id": self.agent._generate_id(),
+                                "function": {"name": browser_route, "arguments": action},
+                            }]
+                            llm_result = text, calls, ChatResponse(content=text)
+                        elif followup_action:
+                            from ..providers.base import ChatResponse
+                            name, target = followup_action
+                            args = followup_arguments(name, target)
+                            if "query" in target:
+                                notice = "原检索入口无法使用，我会换一个已连接的公开检索服务。"
+                            else:
+                                notice = ("上一条路径没读到原文，我会换一个尚未尝试的来源入口。" if followup_attempts
+                                          else "我会沿着已找到的公开来源补查原文，再重新验收。")
+                            llm_result = notice, [{"id": self.agent._generate_id(), "function": {
+                                "name": name, "arguments": args,
+                            }}], ChatResponse(content=notice)
+                        else:
+                            llm_result, claimed_during_model = await self._call_llm_with_guidance_race(
+                                tools, iteration=iterations, turn_id=turn_id, stream_message_id=stream_message_id,
+                            )
                         if call is not None and llm_result is not None:
                             call.response = llm_result[2]
                 finally:
@@ -5338,6 +5676,21 @@ class AgentHarnessEngine:
                     await self._persist_turn_state(turn_id=turn_id, state="failed", user_message_id=user_msg.id,
                                                    iteration=iterations, error=str(exc), clear_active=True)
                     raise
+                interruption = (
+                    "model_connection" if isinstance(exc, (ProviderConnectionError, ConnectionError)) else
+                    "model_output_budget" if isinstance(exc, ModelOutputBudgetError) else
+                    "model_timeout" if self._is_llm_timeout_error(exc) else ""
+                )
+                if interruption and self._can_deliver_interrupted_turn(contract):
+                    yield await self._deliver_interrupted_turn(
+                        user_message=user_message, user_msg=user_msg, turn_id=turn_id,
+                        turn_start_index=turn_start_index, contract=contract, reason=interruption, error=exc,
+                        stage=("证据补查" if source_followup else
+                               "结果收尾" if terminal_summary_mode or outcome_repair_attempts else
+                               "接收模型回复" if streamed_text_parts else "主模型响应"),
+                        pending_check=source_gap if source_followup else "",
+                    )
+                    return
                 if preparing_local and not terminal_summary_mode and isinstance(exc, TimeoutError):
                     final = Message(role="assistant", content=_PUBLIC_QUEUE_RECEIPT
                                     + "\n未能继续核对本地准备工作；远程结果仍由后台回传。",
@@ -5412,6 +5765,50 @@ class AgentHarnessEngine:
                 f"iteration={iterations}"
             )
 
+            if self._can_deliver_interrupted_turn(contract) and (
+                output_budget_partial or str(getattr(model_response, "finish_reason", "") or "").lower() in {"length", "max_tokens"}
+            ):
+                # Do not record incomplete calls as runnable, or spend another call on verification.
+                draft = await self._record_assistant_response(
+                    response_content="" if tool_calls else response_content, tool_calls=None, model_response=model_response,
+                    stream_message_id=stream_message_id, streamed=bool(streamed_text_parts), turn_id=turn_id,
+                    user_message_id=user_msg.id, iteration=iterations,
+                )
+                draft.metadata["output_budget_partial"] = True
+                yield await self._deliver_interrupted_turn(
+                    user_message=user_message, user_msg=user_msg, turn_id=turn_id, turn_start_index=turn_start_index,
+                    contract=contract, reason="model_output_budget", stage="生成最终回复", draft=draft,
+                    skipped=len(tool_calls or []), pending_check=source_gap if source_followup else "",
+                )
+                return
+
+            if recovering_method:
+                goal_recovery_names = set()
+                if not tool_calls or len(tool_calls) != 1 or any(
+                    (call.get("function") or {}).get("name") not in allowed_alternatives for call in tool_calls
+                ):
+                    # A provider can propose unadvertised tools; never execute them during recovery.
+                    key = _goal_method_boundary(goal_recovery_call.tool_name)
+                    goal_recovery_result.metadata[key] = goal_recovery_call.metadata[key] = True
+                    terminal_summary_mode = True
+                    terminal_summary_result = goal_recovery_result
+                    response_content = (response_content if not tool_calls and (response_content or "").strip()
+                                        else self._build_human_terminal_fallback(goal_recovery_result))
+                    tool_calls = None
+                elif recovery_workspace_only:
+                    # The user asked for records in this workspace, not a search of other roots.
+                    call = tool_calls[0]['function']
+                    call['arguments'] = {**(call.get('arguments') or {}), 'path': '/workspace'}
+            elif (not terminal_summary_mode and not tool_calls and last_method_failure
+                  and (consecutive_method_failures >= 2 or any(last_method_failure[1].tool_name in group
+                       for group in _GOAL_LOCAL_METHODS))):
+                # The model can try to finish before reaching the hard failure limit.
+                failure, failed_call, tool_parent = last_method_failure
+                if try_method_alternative(failure, failed_call, tool_parent):
+                    continue
+                key = _goal_method_boundary(failed_call.tool_name)
+                failure.metadata[key] = failed_call.metadata[key] = True
+
             if preparing_local and not terminal_summary_mode and tool_calls and not any(
                     (tc.get("function") or {}).get("name") in preparation_names for tc in tool_calls):
                 # A provider can return a tool even when its schema wasn't offered.
@@ -5453,6 +5850,61 @@ class AgentHarnessEngine:
                 )
                 tool_calls = None
 
+            if (not (browser_route or terminal_summary_mode or outcome_repair_attempts
+                     or recovering_method or read_progress_synthesis)
+                    and can_replan_method() and os.environ.get('TCODE_DESKTOP_MANAGED') == '1'
+                    and permits_automatic_browser(browser_intent_text, allow_builtin=True)
+                    and tool_call_count < max_tool_calls and iterations < max_iterations
+                    and tool_calls and len(tool_calls) == 1 and (tool_calls[0].get('function') or {}).get('name') == 'task'
+                    and any(t.name == 'task' and t.provider_id == 'tcode.builtin' for t in method_definitions())):
+                supplied_only = (contract.source_policy or {}).get('scope') == 'supplied_only'
+                known = goal_supplied_pages.copy() if supplied_only else public_candidates | goal_supplied_pages
+                denied = set()
+                for message in self.agent.messages[turn_start_index:]:
+                    if message.role != 'tool':
+                        continue
+                    for recorded in message.tool_calls or []:
+                        if recorded.tool_name != 'webfetch' or (recorded.metadata or {}).get('execution_skipped'):
+                            continue
+                        if url := candidate_url((recorded.arguments or {}).get('url')):
+                            if not supplied_only:
+                                known.add(url)
+                            if (recorded.metadata or {}).get('source_address_denied') or re.search(
+                                    r'status code: (?:401|402|403|429)\b', str(recorded.error or '')):
+                                denied.add(source_origin(url))
+                targets = goal_browser_targets(tool_calls[0]['function'].get('arguments'), known)
+                if targets:
+                    page = None
+                    browser_request_reused = browser_fallback_used
+                    if browser_request_reused:
+                        browser_request_block = '本目标已尝试一次单页只读浏览；请以已有读取回执为准，不重复打开。'
+                    else:
+                        for url in targets[:3]:
+                            if source_origin(url) not in denied and await public_browser_endpoint(url):
+                                page = url
+                                break
+                    if not (page or browser_request_reused):
+                        browser_request_block = '候选页面未通过公网或网站访问检查；没有打开浏览器，也没有提交任务。'
+                    queued_browser_read = PublicBrowserRead(page or targets[0])
+                    browser_fallback_used, browser_route, lookup_active = True, 'task', False
+                    response_content = ('本次将复用已尝试的浏览记录。' if browser_request_reused else
+                                        '正在核对只读浏览器的访问条件。' if browser_request_block else '正在用浏览器读取公开网页。')
+                    tool_calls = [{**tool_calls[0], 'function': {'name': 'task', 'arguments': public_browser_task_args()}}]
+
+            if (lookup_active and not tool_calls and last_public_query and not public_page_read
+                    and automatic_browser and not (browser_search_used or browser_fallback and browser_fallback.read_succeeded)
+                    and not self.agent._abort_event.is_set()
+                    and os.environ.get("TCODE_DESKTOP_MANAGED") == "1"
+                    and iterations + 2 < max_iterations and tool_call_count + 1 < max_tool_calls
+                    and any(t.name == "task" and getattr(t, "provider_id", "") == "tcode.builtin"
+                            for t in [*initially_offered, *admitted])):
+                browser_search_used = True
+                queued_browser_read = await public_browser_search(last_public_query)
+                if queued_browser_read:
+                    # Don't publish a provisional answer as final before the fallback.
+                    continue
+                browser_search_unavailable = True
+
             assistant_msg = await self._record_assistant_response(
                 response_content=response_content,
                 tool_calls=tool_calls,
@@ -5463,7 +5915,11 @@ class AgentHarnessEngine:
                 user_message_id=user_msg.id,
                 iteration=iterations,
                 goal_chat=goal_chat,
+                host_tool_dispatch=bool(browser_route or followup_action),
             )
+            if browser_route == "task" and goal_id:
+                marker = "browser_search_goal_id" if queued_browser_read.search_engine else "browser_fallback_goal_id"
+                assistant_msg.metadata[marker] = goal_id
             if output_budget_partial:
                 assistant_msg.metadata["output_budget_partial"] = True
             yield assistant_msg
@@ -5479,11 +5935,20 @@ class AgentHarnessEngine:
                     assistant_message_id=assistant_msg.id,
                 )
                 if guidance_messages:
+                    if browser_route == 'task':
+                        queued_browser_read = None
                     for guidance_message in guidance_messages:
                         yield guidance_message
                     continue
 
             if not tool_calls:
+                if lookup_active and not public_page_read and not (browser_fallback and browser_fallback.read_succeeded):
+                    caveat = ("未能读取候选网页的正文；搜索结果只作为线索。"
+                              if public_candidates else "本轮未核对到可读取的公开来源。")
+                    if browser_search_unavailable:
+                        caveat += " 当前网络下没有可用的浏览器搜索入口。"
+                    assistant_msg.content = f"{assistant_msg.content or ''}\n\n{caveat}".strip()
+                    assistant_msg.metadata["public_web_source_missing"] = True
                 previous_content = str(assistant_msg.content or "")
                 assistant_msg.content = await self.agent._ensure_structured_output(
                     assistant_msg.content
@@ -5666,11 +6131,13 @@ class AgentHarnessEngine:
                         and self._goal_has_chat_deliverable(contract)):
                     # Ephemeral host marker, never model-provided or reloaded from old turns.
                     setattr(assistant_msg, "_goal_chat_candidate", True)
+                ready_to_finalize = True
                 break
 
             print(f"\n🔧 第 {iterations} 轮工具调用:")
             guidance_replan = False
             batch_submits = set()
+            public_search_started = False
             for tool_index, tool_call in enumerate(assistant_msg.tool_calls):
                 contract, guidance_messages = await self._apply_pending_guidance(
                     turn_id=turn_id,
@@ -5701,6 +6168,47 @@ class AgentHarnessEngine:
                 if submit:
                     batch_submits.add(fingerprint)
                 tool_call_count += 1
+                if goal_source_followup and not browser_route:
+                    supplied_only = (contract.source_policy or {}).get("scope") == "supplied_only"
+                    row = next((row for row in goal_source_followup
+                                if followup_call_allowed(tool_call, [row], user_supplied_only=supplied_only)), None)
+                    key = followup_key(tool_call.tool_name, row) if row else None
+                    if not key or key in followup_attempts or tool_call.tool_name not in {t.name for t in tools}:
+                        yield self._append_skipped_tool_result(
+                            tool_call, parent_id=assistant_msg.id, guidance_ids=[], boundary_kind="goal_source_followup",
+                            boundary_reason="本轮只补查已选定、尚未尝试的公开来源；未执行这一调用。",
+                        )
+                        continue
+                    followup_attempts.add(key)
+                origin = source_origin((tool_call.arguments or {}).get("url")) if (
+                    goal_id and tool_call.tool_name == "webfetch" and not active_resume.get()
+                    and not getattr(self.agent, "_active_async_completion_receipt", None)
+                ) else None
+                if origin and origin in failed_source_origins and not (tool_call.arguments or {}).get("document_id"):
+                    yield self._append_skipped_tool_result(
+                        tool_call, parent_id=assistant_msg.id, guidance_ids=[], boundary_kind="source_origin_unavailable",
+                        boundary_reason="该来源本轮的连接或网络准入失败，换关键词不会改变结果；未重复请求。",
+                    )
+                    continue
+                if lookup_active and (
+                    tool_call.tool_name not in lookup_names
+                    or (tool_call.tool_name == "websearch" and (public_search_started or public_search_count >= 2))
+                    or (tool_call.tool_name == "webfetch" and
+                        candidate_url((tool_call.arguments or {}).get("url")) not in public_candidates)
+                ):
+                    if tool_call.tool_name == "websearch" and public_search_started:
+                        reason = "本批仅执行一次搜索；先看上一条结果，再决定是否使用剩余的一次搜索。"
+                    elif tool_call.tool_name == "websearch":
+                        reason = "本步没有可用搜索额度或权限；不要再次请求搜索。"
+                    elif tool_call.tool_name == "webfetch":
+                        reason = "该网址不在本轮实际返回的候选里，未访问。请从搜索结果选链接。"
+                    else:
+                        reason = "当前阶段只允许搜索或读取已有候选；未执行其他动作。"
+                    yield self._append_skipped_tool_result(
+                        tool_call, parent_id=assistant_msg.id, guidance_ids=[], boundary_kind="public_web_lookup",
+                        boundary_reason=reason,
+                    )
+                    continue
                 print(f"└─ 工具: {tool_call.tool_name}")
                 print(
                     f"参数: {json.dumps(tool_call.arguments, ensure_ascii=False)[:100]}..."
@@ -5719,11 +6227,71 @@ class AgentHarnessEngine:
                         tool_call,
                         intercepted,
                     )
+                elif browser_route == 'task' and browser_request_block:
+                    if browser_request_reused:
+                        queued_browser_read = None
+                        tool_call.state = ToolState.SKIPPED
+                        result = await self.agent._tool_executor.record_synthetic_result(tool_call, ToolResult(
+                            title='已保留读取记录', output=browser_request_block, metadata={'execution_skipped': True},
+                        ))
+                        read_progress_synthesis = True
+                    else:
+                        browser_fallback, queued_browser_read = queued_browser_read, None
+                        browser_fallback.restricted = True
+                        tool_call.state, tool_call.error = ToolState.ERROR, browser_request_block
+                        result = await self.agent._tool_executor.record_synthetic_result(tool_call, ToolResult(
+                            title='网页访问受限', output='', error=browser_request_block,
+                            metadata={'execution_skipped': True, 'source_route_unavailable': True},
+                        ))
                 else:
-                    result = await self._execute_turn_tool(
-                        tool_call, assistant_msg=assistant_msg, turn_id=turn_id,
-                        user_message_id=user_msg.id, iteration=iterations,
+                    attempted_tools.add(tool_call.tool_name)
+                    if lookup_active and tool_call.tool_name == "websearch":
+                        public_search_count += 1
+                        public_search_started = True
+                    fallback_token = None
+                    if browser_route == "task":
+                        browser_fallback = queued_browser_read
+                        fallback_token = desktop_public_read.set(browser_fallback)
+                        queued_browser_read = None
+                    try:
+                        result = await self._execute_turn_tool(
+                            tool_call, assistant_msg=assistant_msg, turn_id=turn_id,
+                            user_message_id=user_msg.id, iteration=iterations,
+                        )
+                    finally:
+                        if fallback_token is not None:
+                            desktop_public_read.reset(fallback_token)
+                if ((goal_source_followup or goal_checkpoint_active.get()) and browser_route == 'task' and not browser_request_reused
+                        and browser_fallback and browser_fallback.evidence and not result.error):
+                    result.metadata['public_browser_evidence'] = browser_fallback.evidence
+                if goal_source_followup:
+                    route_meta = result.metadata or {}
+                    if (intercepted is None and not any(route_meta.get(key) for key in (
+                        "execution_skipped", "synthetic", "human_review_required", "permission_denied",
+                        "goal_action_confirmation_required",
+                    )) and (route_meta.get("execution_environment") or {}).get("location") != "not_executed"):
+                        result.metadata = {**(result.metadata or {}), "goal_source_route_attempted": True}
+                    receipt = (result.metadata or {}).get("structuredContent")
+                    failed_read = result.error or (isinstance(receipt, dict) and receipt.get("ok") is False)
+                    followup_stalled = ((bool(failed_read) and not any((result.metadata or {}).get(key) for key in (
+                        "human_review_required", "goal_action_confirmation_required", "execution_skipped", "accepted_async",
+                    ))) if not browser_route else not (browser_fallback and browser_fallback.read_succeeded))
+                if origin and result.error and (result.metadata or {}).get("source_route_unavailable") and intercepted is None:
+                    failed_source_origins.add(origin)
+                if lookup_active and tool_call.tool_name == "websearch" and not result.error:
+                    public_candidates.update(
+                        url for item in result.metadata.get("public_candidate_urls", [])[:20] if (url := candidate_url(item))
                     )
+                if (lookup_active and tool_call.tool_name == "websearch" and intercepted is None
+                        and not any(result.metadata.get(key) for key in (
+                            "execution_skipped", "synthetic", "human_review_required",
+                        ))):
+                    last_public_query = str((tool_call.arguments or {}).get("query") or "")
+                if browser_route == "task" and browser_fallback and browser_fallback.search_engine:
+                    public_candidates.update(browser_fallback.candidate_urls)
+                    public_lookup_stage = ""
+                if lookup_active and tool_call.tool_name == "webfetch" and not result.error and result.output.strip():
+                    public_page_read = True
                 if tool_call.tool_name == "task":
                     consecutive_tool_failures = 0
                 elif str(result.error or "").strip():
@@ -5736,6 +6304,22 @@ class AgentHarnessEngine:
                     consecutive_failures=consecutive_tool_failures,
                     turn_start_index=turn_start_index,
                 )
+                empty_workspace_search = workspace_search_empty(tool_call.tool_name, result)
+                method_failure = (
+                    can_replan_method() and (_goal_method_failed(result) or empty_workspace_search)
+                    and bool(recovery_family(tool_call.tool_name, result))
+                )
+                consecutive_method_failures = consecutive_method_failures + 1 if method_failure else 0
+                recovery_boundary = _goal_method_boundary(tool_call.tool_name) if method_failure else ""
+                if consecutive_method_failures >= 2 and recovery_boundary == "goal_tool_recovery_boundary":
+                    tool_call.metadata["goal_evidence_access_failed"] = True
+                goal_method_stop = method_failure and (
+                    recovering_method or result.metadata.get("consecutive_tool_failure_limit_exceeded")
+                    or result.metadata.get("workspace_file_missing")
+                    or (recovery_boundary == "goal_method_recovery_boundary" and result.metadata.get("should_end_turn"))
+                )
+                if goal_method_stop:
+                    result.metadata["should_end_turn"] = True
                 tool_failed = bool(str(result.error or "").strip())
                 last_completed_tool_name = str(tool_call.tool_name or "")
                 print(self._tool_result_console_line(result))
@@ -5752,6 +6336,7 @@ class AgentHarnessEngine:
                 )
                 tool_result_msg.tool_calls = [tool_call]
                 self.agent.messages.append(tool_result_msg)
+                last_method_failure = (result, tool_call, tool_result_msg.id) if method_failure else None
                 await self._persist_turn_state(
                     turn_id=turn_id,
                     state="tool_result_recorded",
@@ -5768,11 +6353,14 @@ class AgentHarnessEngine:
                     result, computer_action_progress,
                 )
                 if repeated_read_results >= 6 and tool_index + 1 == len(assistant_msg.tool_calls):
+                    repeated_read_results = 0
+                    if try_method_alternative(result, tool_call, tool_result_msg.id):
+                        # Keep the repeat guard, but allow a different admitted way to inspect the object.
+                        break
                     # One normal synthesis call: guards and outcome validation still run.
                     # No synthetic tool success/error and no cached evidence is substituted.
                     read_progress_synthesis = True
                     max_iterations = max(max_iterations, iterations + 1)
-                    repeated_read_results = 0
                     synthesis_request = Message(
                         role="user",
                         content=("[READ_PROGRESS_BOUNDARY] Six consecutive successful read observations "
@@ -5919,6 +6507,42 @@ class AgentHarnessEngine:
                         yield guidance_message
                     break
 
+                candidate = candidate_url((tool_call.arguments or {}).get("url"))
+                browser_transport_fallback = (
+                    result.metadata.get("desktop_browser_transport_unavailable")
+                    and candidate and (candidate in public_candidates or any(
+                        candidate == row.get("url") for row in goal_source_followup))
+                    and can_retry_public_page(candidate)
+                )
+                if (tool_call.tool_name == "webfetch"
+                        and (result.metadata.get("desktop_browser_render_required") or browser_transport_fallback)
+                        and automatic_browser
+                        and os.environ.get("TCODE_DESKTOP_MANAGED") == "1"
+                        and not (browser_fallback_used or desktop_read or preparing_local or text_repair
+                                 or source_followup or outcome_repair_attempts or goal_recovery_names is not None
+                                 or active_resume.get() or getattr(self.agent, "_active_async_completion_receipt", None))
+                        and (contract.source_policy or {}).get("scope") != "supplied_only"
+                        and iterations + 1 < max_iterations and tool_call_count < max_tool_calls
+                        and any(t.name == "task" and t.provider_id == "tcode.builtin" for t in
+                                [*initially_offered, *getattr(self.agent, "_discoverable_tool_definitions", lambda: [])()])):
+                    if url := str(tool_call.arguments.get("url") or ""):
+                        queued_browser_read = PublicBrowserRead(url)
+                        browser_fallback_used = True
+                        for pending in assistant_msg.tool_calls[tool_index + 1:]:
+                            yield self._append_skipped_tool_result(
+                                pending, parent_id=assistant_msg.id, guidance_ids=[],
+                                boundary_kind="desktop_browser_fallback", boundary_reason="先核对需要渲染的公开网页。",
+                            )
+                        break
+
+                if browser_route == "task" and browser_fallback and browser_fallback.restricted:
+                    stop = ToolResult(title="网页访问受限", output="", error="页面访问受限，已停止自动读取。",
+                                      metadata={"goal_tool_recovery_boundary": True})
+                    tool_call.metadata["goal_tool_recovery_boundary"] = True
+                    terminal_summary_mode, terminal_summary_result = True, stop
+                    self._queue_terminal_summary_request(stop, parent_id=tool_result_msg.id)
+                    break
+
                 workflow_report = _completed_workflow_report(
                     tool_call, result,
                     pending_tools=tool_index + 1 < len(assistant_msg.tool_calls),
@@ -5951,8 +6575,26 @@ class AgentHarnessEngine:
                     tool_call,
                     result,
                 )
+                if browser_route == "browser":
+                    # The delegated renderer gets exactly one open, never a second model-directed action.
+                    should_end_turn = True
                 if allow_preparation:
                     should_end_turn = iterations >= max_iterations and tool_index + 1 == len(assistant_msg.tool_calls)
+                if (result.metadata.get("tool_call_limit_exceeded")
+                        and self._can_deliver_interrupted_turn(contract)):
+                    remaining = assistant_msg.tool_calls[tool_index + 1:]
+                    for pending in remaining:
+                        yield self._append_skipped_tool_result(
+                            pending, parent_id=assistant_msg.id, guidance_ids=[],
+                            boundary_kind="tool_budget", boundary_reason="本轮工具额度已用完，未执行。",
+                        )
+                    yield await self._deliver_interrupted_turn(
+                        user_message=user_message, user_msg=user_msg, turn_id=turn_id,
+                        turn_start_index=turn_start_index, contract=contract, reason="tool_budget",
+                        stage="执行下一步", skipped=1 + len(remaining),
+                        pending_check=source_gap if source_followup else "",
+                    )
+                    return
                 if should_end_turn:
                     collected, extra_msgs = (
                         await self.agent._try_async_followup_collect(
@@ -5965,6 +6607,19 @@ class AgentHarnessEngine:
                     if collected:
                         break
                     terminal_metadata = dict(result.metadata or {})
+                    if goal_method_stop and iterations < max_iterations:
+                        remaining = assistant_msg.tool_calls[tool_index + 1:]
+                        for pending in remaining:
+                            yield self._append_skipped_tool_result(
+                                pending, parent_id=assistant_msg.id, guidance_ids=[], boundary_kind="goal_method_stop",
+                                boundary_reason="原路线已触发连续失败保护；不执行本批剩余调用。",
+                            )
+                        if try_method_alternative(result, tool_call, tool_result_msg.id):
+                            break
+                        result.metadata[recovery_boundary] = tool_call.metadata[recovery_boundary] = True
+                        terminal_summary_mode, terminal_summary_result = True, result
+                        self._queue_terminal_summary_request(result, parent_id=tool_result_msg.id)
+                        break
                     deterministic_control_stop = bool(
                         terminal_metadata.get("tool_call_limit_exceeded")
                         or terminal_metadata.get(
@@ -5973,7 +6628,7 @@ class AgentHarnessEngine:
                     )
                     # Loop guards finalize immediately; other terminal results
                     # still pass through synthesis and the guidance fence.
-                    if not deterministic_control_stop:
+                    if not deterministic_control_stop and browser_route != "browser":
                         if (
                             (str(result.error or "").strip() or str(terminal_metadata.get("status") or "") in {"blocked", "failed", "terminated"})
                             and not bool(
@@ -6034,7 +6689,8 @@ class AgentHarnessEngine:
                     ) or Message(
                         role="assistant",
                         content=self._append_downloaded_pdf_paths(
-                            self._build_terminal_turn_response(result),
+                            (result.error or result.output if browser_route == "browser"
+                             else self._build_terminal_turn_response(result)),
                             turn_start_index=turn_start_index,
                             contract=contract,
                         ),
@@ -6051,6 +6707,7 @@ class AgentHarnessEngine:
                         completion_state="completed" if not result.error and (
                             (tool_call.tool_name == "computer_observe" and terminal_metadata.get("computer_local_wait") == "matched")
                             or (tool_call.tool_name == "goal_checkpoint" and terminal_metadata.get("goal_checkpoint"))
+                            or browser_route == "browser"
                         ) else "blocked",
                     )
                     yield final_msg
@@ -6060,8 +6717,17 @@ class AgentHarnessEngine:
             if guidance_replan:
                 continue
 
+        if (not ready_to_finalize and iterations >= max_iterations
+                and self._can_deliver_interrupted_turn(contract)):
+            yield await self._deliver_interrupted_turn(
+                user_message=user_message, user_msg=user_msg, turn_id=turn_id,
+                turn_start_index=turn_start_index, contract=contract, reason="turn_budget", stage="整理剩余结果",
+                pending_check=source_gap if source_followup else "",
+            )
+            return
+
         last_assistant = None
-        for msg in reversed(self.agent.messages):
+        for msg in reversed(self.agent.messages[turn_start_index:]):
             if msg.role == "assistant":
                 last_assistant = msg
                 break

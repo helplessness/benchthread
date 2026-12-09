@@ -34,12 +34,26 @@
     }
   }
 
-  document.addEventListener('benchthread:startup-ready', () => {
+  function settle() {
     calibration.dataset.ready = 'true';
     calibrationStatus.textContent = '已归零';
     calibration.querySelector('h1').textContent = '正在打开工作台';
     calibration.querySelector('p').textContent = '本地服务已就绪，正在加载本机工作区。';
     updateMotion();
+
+    const notify = () => document.dispatchEvent(new Event('benchthread:startup-settled'));
+    if (motion.matches) notify();
+    else setTimeout(notify, 160);
+  }
+
+  document.addEventListener('benchthread:startup-ready', () => {
+    if (motion.matches) {
+      settle();
+      return;
+    }
+    // A fast backend can be ready before the first animation frame.
+    const elapsed = performance.now() - (startedAt ?? performance.now());
+    setTimeout(settle, Math.max(0, 600 - elapsed));
   }, { once: true });
   motion.addEventListener('change', updateMotion);
   updateMotion();

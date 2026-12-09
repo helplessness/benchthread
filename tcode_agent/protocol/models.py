@@ -164,6 +164,7 @@ class SessionSummary(ProtocolModel):
     pending_permission_id: str = ""
     usage: TokenUsage
     task_runtime: SessionTaskRuntimeSummary
+    goal_terminal_status: Literal["completed", "blocked"] | None = None
     is_archived: bool = False
     archived_at: Optional[float] = None
     mode: str = "general"

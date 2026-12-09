@@ -20,10 +20,13 @@ export type BrowserLiveSession = {
 const normalizedText = (value: unknown) => String(value || '').trim();
 const terminalBrowserStatuses = new Set(['closed', 'idle_timeout', 'stopped']);
 const storageKey = 'tcode.browserLive.sessions.v1';
+const frameStorageIntervalMs = 1_000;
+
+export const isTerminalBrowserStatus = (status: unknown) => terminalBrowserStatuses.has(normalizedText(status).toLowerCase());
 
 const loadSessions = (): BrowserLiveSession[] => {
-  if (typeof sessionStorage === 'undefined') return [];
   try {
+    if (typeof sessionStorage === 'undefined') return [];
     const value = JSON.parse(sessionStorage.getItem(storageKey) || '[]');
     return Array.isArray(value) ? value.slice(-12) : [];
   } catch {
@@ -32,8 +35,8 @@ const loadSessions = (): BrowserLiveSession[] => {
 };
 
 const persistSessions = (sessions: BrowserLiveSession[]) => {
-  if (typeof sessionStorage === 'undefined') return;
   try {
+    if (typeof sessionStorage === 'undefined') return;
     const reconnectable = sessions.slice(-12).map((session) => ({
       ...session,
       url: '',
@@ -48,6 +51,18 @@ const persistSessions = (sessions: BrowserLiveSession[]) => {
 
 export const browserLiveStore = createRoot(() => {
   const [sessions, setSessions] = createSignal<BrowserLiveSession[]>(loadSessions());
+  let frameWrite: ReturnType<typeof setTimeout> | undefined;
+
+  const writeNow = (snapshot: BrowserLiveSession[]) => {
+    clearTimeout(frameWrite);
+    frameWrite = undefined;
+    persistSessions(snapshot);
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', () => {
+      if (frameWrite !== undefined) writeNow(sessions());
+    });
+  }
 
   const upsert = (input: Partial<BrowserLiveSession> & {
     parentSessionId: string;
@@ -61,7 +76,7 @@ export const browserLiveStore = createRoot(() => {
       const index = current.findIndex((item) => item.key === key);
       const previous = index >= 0 ? current[index] : undefined;
       const status = normalizedText(input.status || previous?.status || 'starting');
-      const terminal = terminalBrowserStatuses.has(status.toLowerCase());
+      const terminal = isTerminalBrowserStatus(status);
       const next: BrowserLiveSession = {
         key,
         parentSessionId,
@@ -78,14 +93,16 @@ export const browserLiveStore = createRoot(() => {
         hidden: input.hidden ?? previous?.hidden ?? current.find((item) => item.parentSessionId === parentSessionId)?.hidden ?? false,
         previousTurn: frameUpdate ? previous?.previousTurn : false,
       };
-      if (index < 0) {
-        const updated = [...current, next].slice(-12);
-        persistSessions(updated);
-        return updated;
+      const updated = index < 0 ? [...current, next].slice(-12) : [...current];
+      if (index >= 0) updated[index] = next;
+      // Save reconnect state immediately. Frame details share one pending write.
+      if (typeof window !== 'undefined' && frameUpdate && previous && previous.status === next.status
+          && previous.workspaceId === next.workspaceId && previous.agentSessionId === next.agentSessionId
+          && previous.hidden === next.hidden) {
+        frameWrite ??= setTimeout(() => writeNow(sessions()), frameStorageIntervalMs);
+      } else {
+        writeNow(updated);
       }
-      const updated = [...current];
-      updated[index] = next;
-      persistSessions(updated);
       return updated;
     });
   };
@@ -106,9 +123,13 @@ export const browserLiveStore = createRoot(() => {
 
   const activeForParent = (parentSessionId: string, matches?: (item: BrowserLiveSession) => boolean) => {
     const normalized = normalizedText(parentSessionId);
-    return sessions()
-      .filter((item) => item.parentSessionId === normalized && (!matches || matches(item)))
-      .sort((left, right) => right.updatedAt - left.updatedAt)[0] || null;
+    let latest: BrowserLiveSession | null = null;
+    for (const item of sessions()) {
+      if (item.parentSessionId === normalized && (!matches || matches(item)) && (!latest || item.updatedAt > latest.updatedAt)) {
+        latest = item;
+      }
+    }
+    return latest;
   };
 
   const setHidden = (key: string, hidden: boolean) => {
@@ -118,7 +139,7 @@ export const browserLiveStore = createRoot(() => {
       const updated = current.map((item) => (
         item.parentSessionId === selected.parentSessionId ? { ...item, hidden } : item
       ));
-      persistSessions(updated);
+      writeNow(updated);
       return updated;
     });
   };
@@ -130,13 +151,13 @@ export const browserLiveStore = createRoot(() => {
         const next = current.map((item) => item.parentSessionId === parentSessionId
           ? { ...item, previousTurn: true }
           : item);
-        persistSessions(next);
+        writeNow(next);
         return next;
       });
     },
     upsert,
     upsertFromAgentEvent,
-    clear() { setSessions([]); persistSessions([]); },
+    clear() { setSessions([]); writeNow([]); },
     activeForParent,
     setHidden,
   };

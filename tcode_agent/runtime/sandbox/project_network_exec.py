@@ -1,8 +1,8 @@
 """A reviewed foreground argv, never a network-enabled shell."""
 
 import asyncio
+from contextlib import ExitStack
 import inspect
-import ctypes
 import os
 from pathlib import Path
 import re
@@ -12,6 +12,7 @@ import shutil
 import tempfile
 from urllib.parse import urlsplit
 
+from ...atomic_storage import rename_exclusive
 from ...types import ToolResult
 from .macos_native import MAX_BYTES, _excluded
 from .network_proxy import authorized_https_proxy
@@ -193,7 +194,7 @@ async def _execute_transfer(
     parsed,
     cancelled,
 ):
-    from ...server import workdirs, project_files
+    from ...server import project_files
 
     port = network_proxy.port
     proxy = network_proxy.url
@@ -312,9 +313,8 @@ async def _execute_transfer(
         cancelled()
         payload = root / "payload"
         if kind == "curl":
-            project_files.publish_bound(
-                runtime, scope, grant, dest, payload.read_bytes()
-            )
+            with payload.open("rb") as source:
+                project_files.publish_bound(runtime, scope, grant, dest, source)
         else:
             # Check the actual checkout before the atomic directory publication.
             import configparser
@@ -329,26 +329,7 @@ async def _execute_transfer(
                 for p in payload.rglob("*")
             ):
                 raise ValueError("仓库包含指向项目外部的符号链接，未导入")
-            with workdirs._WORKSPACE_MUTATION_LOCK:
-                workdirs.assert_workspace_active(runtime, scope)
-                project_files.check_writable(runtime, scope, grant)
-                with project_files.opened(grant, "", directory=True) as fd:
-                    parent = os.dup(fd)
-                    try:
-                        for part in dest.split("/")[:-1]:
-                            try:
-                                os.mkdir(part, 0o700, dir_fd=parent)
-                            except FileExistsError:
-                                pass
-                            child = os.open(
-                                part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
-                            )
-                            os.close(parent)
-                            parent = child
-                        # Darwin RENAME_EXCL publishes the complete checkout without replacing an existing directory.
-                        _publish_checkout(payload, parent, dest.split("/")[-1], cancelled)
-                    finally:
-                        os.close(parent)
+            _publish_checkout(payload, runtime, scope, grant, dest, cancelled)
     ref = f"@roots/{grant['root_id']}/{dest}"
     published = Path(grant["path"]) / dest
     return ToolResult(
@@ -363,17 +344,40 @@ async def _execute_transfer(
     )
 
 
-def _publish_checkout(payload, parent, name, cancelled):
-    from contextlib import ExitStack
-    directory = os.fstat(parent)
-    with ExitStack() as stack:
-        if payload.stat().st_dev != directory.st_dev:
-            # Darwin's inode path pins the destination directory, not its spelling.
-            tmp = stack.enter_context(tempfile.TemporaryDirectory(
-                dir=f"/.vol/{directory.st_dev}/{directory.st_ino}", prefix=".tcode-clone-"))
-            payload = Path(shutil.copytree(payload, Path(tmp) / "payload", symlinks=True))
+def _publish_checkout(payload, runtime, scope, grant, relative, cancelled):
+    from ...server import project_files
+
+    parts = relative.split("/")
+    with project_files.publication_guard(runtime, scope, grant) as before_publish, ExitStack() as stack:
+        parent = stack.enter_context(project_files.opened(grant, "", directory=True))
+        existing = 0
+        for part in parts[:-1]:
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            except FileNotFoundError:
+                break
+            stack.callback(os.close, child)
+            parent = child
+            existing += 1
+        directory = os.fstat(parent)
+        cross_volume = payload.stat().st_dev != directory.st_dev
+        remaining = parts[existing:]
+        if cross_volume or len(remaining) > 1:
+            stage_dir = project_files.darwin_directory_path(directory) if cross_volume else payload.parent
+            tmp = stack.enter_context(tempfile.TemporaryDirectory(dir=stage_dir, prefix=".tcode-clone-"))
+            staged = landing = Path(tmp) / "payload"
+            # Publish missing parent directories together with the checkout.
+            for part in remaining[1:]:
+                landing.mkdir(mode=0o700)
+                landing /= part
+            if cross_volume:
+                shutil.copytree(payload, landing, symlinks=True)
+            else:
+                payload.rename(landing)
+            payload = staged
         cancelled()
-        if ctypes.CDLL(None, use_errno=True).renameatx_np(
-                -2, os.fsencode(payload), parent, os.fsencode(name), 4):
-            code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code))
+        before_publish()
+        fresh = stack.enter_context(project_files.opened(grant, "/".join(parts[:existing]), directory=True))
+        if not os.path.samestat(directory, os.fstat(fresh)):
+            raise ValueError("写回位置已变更，请重新选择")
+        rename_exclusive(payload, remaining[0], dst_dir_fd=fresh)

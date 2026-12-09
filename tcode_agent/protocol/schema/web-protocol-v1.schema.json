@@ -1084,6 +1084,22 @@
         "task_runtime": {
           "$ref": "#/$defs/SessionTaskRuntimeSummary"
         },
+        "goal_terminal_status": {
+          "anyOf": [
+            {
+              "enum": [
+                "completed",
+                "blocked"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Goal Terminal Status"
+        },
         "is_archived": {
           "default": false,
           "title": "Is Archived",

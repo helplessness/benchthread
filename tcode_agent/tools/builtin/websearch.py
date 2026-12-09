@@ -10,6 +10,7 @@ import aiohttp
 from ..base import Tool, ToolContext, ParameterSchema
 from ...types import ToolResult
 from ... import websearch_settings
+from ...runtime.public_web_lookup import candidate_url
 
 """
 
@@ -517,6 +518,9 @@ Use this when the task needs search engine retrieval by keywords."""
             metadata={
                 "query": query,
                 "count": len(selected),
+                "public_candidate_urls": list(dict.fromkeys(
+                    url for item in selected if (url := candidate_url(item.get("url")))
+                )),
                 "candidate_count": primary_candidate_count,
                 "category_plan": [{"category": name, "limit": limit} for name, limit in category_plan],
                 "primary_category": primary_category,

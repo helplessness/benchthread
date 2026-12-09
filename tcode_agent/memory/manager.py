@@ -111,21 +111,6 @@ class MemoryManager:
                 atomic_write_json(path, [])
 
     @classmethod
-    def _locked_load(cls, workdir: Optional[str]) -> list:
-        cls._ensure_store(workdir)
-        path = cls._memory_path(workdir)
-        with file_transaction(path):
-            with open(path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-            if not isinstance(raw, list):
-                raise ValueError("Memory store is damaged; refusing to overwrite existing data")
-            records = raw
-            if records_contain_embeddings(records):
-                records = [persistent_memory_record(item) for item in records]
-                atomic_write_json(path, records)
-            return records
-
-    @classmethod
     def _locked_save(cls, memories: list[MemoryEntry], workdir: Optional[str]):
         cls._ensure_store(workdir)
         path = cls._memory_path(workdir)

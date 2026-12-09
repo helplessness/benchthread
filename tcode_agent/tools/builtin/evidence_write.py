@@ -1,8 +1,10 @@
 """EvidenceWrite tool - persist cited evidence for workflows and reports."""
 
+import asyncio
 from typing import Any
 
-from ...evidence import EvidenceStore, build_evidence_record
+from ...evidence import EvidenceRecord, EvidenceStore, build_evidence_record
+from ...evidence.presentation import citation_metadata
 from ...types import ToolResult
 from ..base import ParameterSchema, Tool, ToolContext
 
@@ -47,47 +49,35 @@ workflow validation."""
     async def execute(self, args: dict[str, Any], context: ToolContext) -> ToolResult:
         parsed = EvidenceWriteParameters(**args)
         workdir = context.extra.get("workdir") if context.extra else None
-        record = build_evidence_record(
-            content=parsed.content,
-            kind=parsed.kind or "note",
-            title=parsed.title or "",
-            source_type=parsed.source_type or "",
-            source_id=parsed.source_id or "",
-            source_path=parsed.source_path or "",
-            locator=parsed.locator or "",
-            claims=parsed.claims or [],
-            entities=parsed.entities or [],
-            citations=parsed.citations or [],
-            tags=parsed.tags or [],
-            confidence=parsed.confidence or 0.0,
-            workflow_run_id=parsed.workflow_run_id or "",
-            stage_id=parsed.stage_id or "",
-            artifact_refs=parsed.artifact_refs or {},
-            source_agent=context.agent,
-            metadata=parsed.metadata or {},
-            workdir=workdir,
-        )
-        saved = EvidenceStore.add(record, workdir=workdir)
-        marker = f"[evidence:{saved.evidence_id}]"
+
+        def save() -> EvidenceRecord:
+            record = build_evidence_record(
+                content=parsed.content,
+                kind=parsed.kind or "note",
+                title=parsed.title or "",
+                source_type=parsed.source_type or "",
+                source_id=parsed.source_id or "",
+                source_path=parsed.source_path or "",
+                locator=parsed.locator or "",
+                claims=parsed.claims or [],
+                entities=parsed.entities or [],
+                citations=parsed.citations or [],
+                tags=parsed.tags or [],
+                confidence=parsed.confidence or 0.0,
+                workflow_run_id=parsed.workflow_run_id or "",
+                stage_id=parsed.stage_id or "",
+                artifact_refs=parsed.artifact_refs or {},
+                source_agent=context.agent,
+                metadata=parsed.metadata or {},
+                workdir=workdir,
+            )
+            return EvidenceStore.add(record, workdir=workdir)
+
+        saved = await asyncio.to_thread(save)
         return ToolResult(
             title="Evidence saved",
-            output=f"Saved evidence {saved.evidence_id}. Cite it as {marker}",
-            metadata={
-                "evidence_id": saved.evidence_id,
-                "citation_marker": marker,
-                "kind": saved.kind,
-                "title": saved.title,
-                "source_type": saved.source_type,
-                "source_id": saved.source_id,
-                "source_path": saved.source_path,
-                "locator": saved.locator,
-                "claims": saved.claims,
-                "entities": saved.entities,
-                "tags": saved.tags,
-                "confidence": saved.confidence,
-                "workflow_run_id": saved.workflow_run_id,
-                "stage_id": saved.stage_id,
-            },
+            output=f"Saved evidence {saved.evidence_id}. Cite it as {saved.citation_marker}",
+            metadata=citation_metadata(saved),
         )
 
     @classmethod

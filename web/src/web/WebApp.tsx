@@ -6,10 +6,9 @@ import { createAccountSession } from '../stores/accountSession';
 import AccountMenu from '../components/AccountMenu';
 import LoginForm from '../components/LoginForm';
 import { AppLoading, LazyPanelFallback } from '../components/WorkspaceLoading';
-import type { SettingsSection } from '../utils/settingsSections';
-import WebStudioShell from './WebStudioShell';
+import { createSettingsWindow } from '../components/SettingsWindow';
+import StudioShell from '../components/StudioShell';
 
-const SettingsWorkspace = lazy(() => import('../components/SettingsWorkspace'));
 const TenantManagementPanel = lazy(() => import('../components/TenantManagementPanel'));
 
 export default function WebApp() {
@@ -24,18 +23,17 @@ export default function WebApp() {
     setManageTenants(false);
     session.leave();
   }
-  function SettingsTab(props: {workspaceId?: string; section: SettingsSection; onSectionChange: (section: SettingsSection) => void}) {
-    return <SettingsWorkspace section={props.section} onSectionChange={props.onSectionChange} workspaceId={props.workspaceId}
-      account={session.user()?.password_mode ? session.user()! : undefined} onPasswordSaved={session.passwordSaved}/>;
-  }
+  const { openSettings, SettingsWindow } = createSettingsWindow(
+    () => session.user()?.password_mode ? session.user()! : undefined, session.passwordSaved,
+  );
   return <ClientPlatformContext.Provider value={webPlatform}><Show when={!session.checking()} fallback={<AppLoading label="正在确认登录状态…"/>}>
     <Show when={session.scope()} keyed fallback={<LoginForm initialEmail={email()} onSubmit={async (address, password) => session.enter(await login(address, password))}/>}>
       {_scope => <>
         <Show when={!inactive()}>
-          <App Shell={WebStudioShell} user={session.user()!}
+          <App Shell={StudioShell} user={session.user()!}
             accountMenu={<AccountMenu identity={session.user()!.email || session.user()!.user_id} managementLabel="账号与租户"
               onManage={() => setManageTenants(true)} onLogout={signOut}/>}
-            SettingsTab={SettingsTab}/>
+            openSettings={openSettings} SettingsWindow={SettingsWindow}/>
         </Show>
         <Show when={inactive() || manageTenants()}>
           <Suspense fallback={<LazyPanelFallback/>}><TenantManagementPanel currentUser={session.user()!}

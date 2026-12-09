@@ -1839,7 +1839,7 @@ function MessageItem(props: MessageItemProps) {
                       ? '任务进展与结果'
                     : isLiveProcess()
                       ? '实时过程'
-                      : props.displayMode === 'process'
+                      : props.displayMode === 'process' || props.message.metadata?.goal_stage_result === true
                       ? '阶段结果'
                       : '最终结果'}
                 </div>

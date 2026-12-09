@@ -41,7 +41,10 @@ dependencies = [
 [project.optional-dependencies]
 desktop = [
   "fastmcp==3.2.4",
+  # Older SSE transports can leave FastMCP HTTP sessions waiting for initialization.
+  "sse-starlette>=3.6.0,<4",
   "typer==0.21.2",
+  "pdfplumber>=0.11,<1",
 ]
 full = [
   "swarms>=6.8.1",

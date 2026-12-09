@@ -27,7 +27,7 @@ import PluginWorkspacePanel, {type PanelDescriptor} from './components/PluginWor
 import RunDirectory from './components/RunDirectory';
 import { presentChatTurns } from './utils/chatPresentation';
 import { isCollaborationPage, studioPageFromHash, studioPages, type StudioPage } from './utils/studioLayout';
-import { isSideChatView, parseCompanionState, restoreSideChatTabs, settingsOnlyCompanionState, type CompanionView } from './utils/companionState';
+import { isSideChatView, parseCompanionState, restoreSideChatTabs, type CompanionView } from './utils/companionState';
 import type { CollaborationTab } from './components/CollaborationPanel';
 import { composerDrafts, composerKey } from './stores/composer';
 import { readSideChatSelection, saveSideChatSelection, sideChatDraftKey } from './utils/sideChat';
@@ -91,7 +91,6 @@ type AppProps = {
   user: AuthUser;
   accountMenu: JSX.Element;
   openSettings?: (section?: SettingsSection) => void;
-  SettingsTab?: Component<{workspaceId?: string; section: SettingsSection; onSectionChange: (section: SettingsSection) => void}>;
   SettingsWindow?: Component<{workspaceId?: string}>;
 };
 
@@ -100,12 +99,11 @@ export default function App(props: AppProps) {
   const isDesktop = surface === 'desktop';
   onMount(() => onCleanup(installButtonFeedback()));
   const StudioShell = props.Shell;
-  const { SettingsTab, SettingsWindow } = props;
-  const [settingsSection, setSettingsSection] = createSignal<SettingsSection>('general', {equals: false});
+  const { SettingsWindow } = props;
   let sessionInfoDetails!: HTMLDetailsElement;
   onMount(() => onCleanup(dismissDetailsOnOutsideClick(() => sessionInfoDetails)));
   const initialPage = studioPageFromHash(window.location.hash);
-  let startupSettingsPage = SettingsTab && (initialPage === 'mcp' || initialPage === 'settings') ? initialPage : undefined;
+  let startupSettingsPage = (initialPage === 'mcp' || initialPage === 'settings') ? initialPage : undefined;
   const [mainSection, setMainSection] = createSignal<StudioPage>(startupSettingsPage ? 'console' : initialPage);
   const [researchSessionTab, setResearchSessionTab] = createSignal<'task' | ResearchSessionTab>('task');
   const [showHistoryModal, setShowHistoryModal] = createSignal(false);
@@ -284,17 +282,14 @@ export default function App(props: AppProps) {
   const companionStorageKey = () => {
     const owner = identity();
     const workspace = currentWorkspaceId();
-    // Wait for session hydration before treating the Web session as workspace-less.
-    if (!owner || (!workspace && (!SettingsTab || workspaceInitState() !== 'ready'))) return '';
+    if (!owner || !workspace) return '';
     return `tcode-companion-tabs-v1:${owner}:${workspace}`;
   };
   createEffect(on(companionStorageKey, key => {
     if (!key || key === restoredCompanionScope) return;
-    const noWorkspace = !currentWorkspaceId();
-    const saved = parseCompanionState(localStorage.getItem(key), page => page !== 'settings' || Boolean(SettingsTab));
-    const unrelated = noWorkspace ? settingsOnlyCompanionState(saved) : restoreSideChatTabs(saved, []);
+    const saved = parseCompanionState(localStorage.getItem(key), page => page !== 'settings');
+    const unrelated = restoreSideChatTabs(saved, []);
     restoredCompanionScope = key;
-    setSettingsSection(unrelated.settingsSection ?? 'general');
     setCompanionTabs(unrelated.tabs); setCompanionView(unrelated.active); setClosedCompanionTabs(unrelated.closed);
   }));
   createEffect(() => {
@@ -304,9 +299,8 @@ export default function App(props: AppProps) {
     // from this workspace-wide preference (which would leak tabs across chats).
     const state = {
       tabs: companionTabs(), active: companionView(), closed: closedCompanionTabs(),
-      settingsSection: SettingsTab ? settingsSection() : undefined,
     };
-    const stored = currentWorkspaceId() ? restoreSideChatTabs(state, []) : settingsOnlyCompanionState(state);
+    const stored = restoreSideChatTabs(state, []);
     localStorage.setItem(key, JSON.stringify(stored));
   });
   const [workflowAlertRuns, setWorkflowAlertRuns] = createSignal<WorkflowRun[] | null>(null);
@@ -499,6 +493,7 @@ export default function App(props: AppProps) {
         workdir: session.workdir,
         workdir_name: session.workdir_name,
         task_runtime: session.task_runtime,
+        goal_terminal_status: session.goal_terminal_status,
         async_completion_unread_count: Number(session.async_completion_unread_count || 0),
         pending_question_ids: session.pending_question_ids,
         pending_permission_id: session.pending_permission_id,
@@ -670,11 +665,8 @@ export default function App(props: AppProps) {
   const navigate = (page: StudioPage, section?: SettingsSection) => {
     if (page === 'mcp' || page === 'settings') {
       const next = section ?? (page === 'mcp' ? 'mcp' : undefined);
-      if (SettingsTab) {
-        setSettingsSection(next ?? 'general');
-        openCompanion('page:settings');
-        navigate('console');
-      } else props.openSettings?.(next);
+      props.openSettings?.(next);
+      if (window.location.hash === `#/${page}`) window.history.replaceState(null, '', '#/console');
       return;
     }
     if (page === 'assets' || page === 'changes') {
@@ -1342,12 +1334,6 @@ export default function App(props: AppProps) {
                 <WorkspaceSlot active={companionView()===tab && page()==='library'}><Suspense fallback={<LazyPanelFallback/>}><ResourceLibraryWorkspace workspaceId={currentWorkspaceId() || undefined} active={companionView()===tab}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='wiki'}><Suspense fallback={<LazyPanelFallback/>}><PaperWikiWorkspace workspaceId={currentWorkspaceId() || undefined} active={companionView()===tab}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='ontology'}><Suspense fallback={<LazyPanelFallback/>}><OntologyWorkspace workspaceId={currentWorkspaceId() || undefined} currentModelRef={sessionStore.currentSession()?.model || undefined}/></Suspense></WorkspaceSlot>
-                <Show when={SettingsTab && page()==='settings'}>
-                  <WorkspaceSlot active={companionView()===tab}><Suspense fallback={<LazyPanelFallback/>}>
-                    {SettingsTab && <SettingsTab workspaceId={currentWorkspaceId() || undefined}
-                      section={settingsSection()} onSectionChange={setSettingsSection}/>}
-                  </Suspense></WorkspaceSlot>
-                </Show>
                 <WorkspaceSlot active={companionView()===tab && page()==='plugins'}><Suspense fallback={<LazyPanelFallback/>}><PluginPanel embedded width={360} workdir={currentSession()?.workdir} onHide={()=>closeCompanion(tab)}/></Suspense></WorkspaceSlot>
               </>;
             }}</For>

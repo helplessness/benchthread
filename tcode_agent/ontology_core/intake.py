@@ -331,10 +331,16 @@ class DraftIntake:
         folder = Path(tempfile.mkdtemp(dir=self.root / 'staging'))
         try:
             output = folder / 'spans.jsonl'
-            env = dict(os.environ)
-            env['PYTHONPATH'] = str(Path(__file__).resolve().parents[2])
-            result = subprocess.run([sys.executable, '-m', 'tcode_agent.ontology_core.document_parser', str(source), str(output), item['media']],
-                                    env=env, capture_output=True, text=True, timeout=60)
+            if getattr(sys, 'frozen', False):
+                command = [sys.executable, '--tcode-sidecar', 'document-parser']
+                env = None
+            else:
+                command = [sys.executable, '-m', 'tcode_agent.ontology_core.document_parser']
+                env = {**os.environ, 'PYTHONPATH': str(Path(__file__).resolve().parents[2])}
+            result = subprocess.run(
+                [*command, str(source), str(output), item['media']],
+                env=env, capture_output=True, text=True, timeout=60,
+            )
             if result.returncode:
                 # Parser messages are controlled and never include document contents.
                 raise ValueError('parse_failed:' + result.stderr.strip()[-160:])

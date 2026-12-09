@@ -11,6 +11,7 @@ import re
 import shlex
 import shutil
 import sys
+import tempfile
 import unicodedata
 import urllib.parse
 import uuid
@@ -29,6 +30,7 @@ from tcode_agent.plugin_sdk import (
 )
 from tcode_agent.presentation import inspect_image_file
 from tcode_agent.runtime import RuntimeArtifactManager
+from tcode_agent.runtime.local_process import start_local_process, stop_local_process
 from tcode_agent.runtime.pdf_validation import paper_pdf_validator
 from tcode_agent.runtime.sandbox import (
     SandboxMount,
@@ -64,6 +66,8 @@ except Exception:
 
 if __package__:
     from .wiki import PaperWikiCompiler, PaperWikiStore
+    from .wiki.entity_links import LINK, linked_pages
+    from .wiki.store import WikiNotFoundError
 else:
     # PluginManager loads plugin.py as a standalone module. Load the sibling
     # wiki directory as a temporary package so its own relative imports work
@@ -85,6 +89,9 @@ else:
         raise
     PaperWikiCompiler = _WIKI_MODULE.PaperWikiCompiler
     PaperWikiStore = _WIKI_MODULE.PaperWikiStore
+    linked_pages = sys.modules[f"{_WIKI_SPEC.name}.entity_links"].linked_pages
+    LINK = sys.modules[f"{_WIKI_SPEC.name}.entity_links"].LINK
+    WikiNotFoundError = sys.modules[f"{_WIKI_SPEC.name}.store"].WikiNotFoundError
 
 
 ALLOWED_RESEARCH_AGENTS = {
@@ -362,6 +369,9 @@ class PaperWikiGetPageParameters(ParameterSchema):
     level: str = "claims"
     include_history: bool = False
     max_claims: int = 12
+    linked_page_id: str = pydantic.Field(
+        default="", description="Optional single linked page to read when the original page cannot answer the question."
+    )
 
 
 class PaperWikiProposalParameters(ParameterSchema):
@@ -1463,19 +1473,6 @@ def _compact_table_payload(
     }
 
 
-def _merge_unique_strings(*groups: Any) -> list[str]:
-    values: list[str] = []
-    seen: set[str] = set()
-    for group in groups:
-        for item in _normalize_list(group):
-            key = item.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            values.append(item)
-    return values
-
-
 def _safe_slug(value: str, fallback: str) -> str:
     text = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(value or "")).strip("._")
     return text or fallback
@@ -1612,270 +1609,6 @@ def _coerce_mcp_payload(payload: Any) -> Any:
         if text_items:
             return {"items": [_parse_jsonish(text) for text in text_items]}
     return payload
-
-
-def _extract_arxiv_url(item: dict[str, Any]) -> str:
-    direct = str(item.get("url") or item.get("abstract_url") or item.get("id") or "").strip()
-    if direct:
-        return direct
-    links = item.get("links")
-    if isinstance(links, list):
-        for link in links:
-            if not isinstance(link, dict):
-                continue
-            href = str(link.get("href") or "").strip()
-            title = str(link.get("title") or "").lower()
-            rel = str(link.get("rel") or "").lower()
-            if href and ("abs" in title or "alternate" in rel):
-                return href
-        for link in links:
-            if isinstance(link, dict) and str(link.get("href") or "").strip():
-                return str(link.get("href") or "").strip()
-    return ""
-
-
-def _normalize_arxiv_results(payload: Any) -> list[dict[str, Any]]:
-    data = _coerce_mcp_payload(payload)
-    papers = []
-    if isinstance(data, dict):
-        papers = data.get("papers") or data.get("results") or []
-    if not isinstance(papers, list):
-        return []
-
-    normalized: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for paper in papers:
-        if not isinstance(paper, dict):
-            continue
-        arxiv_id = str(paper.get("arxiv_id") or paper.get("id") or "").strip()
-        title = str(paper.get("title") or "").strip()
-        url = _extract_arxiv_url(paper)
-        pdf_url = str(paper.get("pdf_url") or "").strip()
-        doi = str(paper.get("doi") or "").strip()
-        if not url and arxiv_id:
-            url = f"https://arxiv.org/abs/{arxiv_id}"
-        if not title and not url:
-            continue
-        raw_authors = paper.get("authors") or []
-        authors = [str(author or "").strip() for author in raw_authors if str(author or "").strip()] if isinstance(raw_authors, list) else []
-        year = _guess_year(
-            str(paper.get("published") or ""),
-            str(paper.get("updated") or ""),
-            title,
-            url,
-        )
-        snippet = str(paper.get("summary") or paper.get("abstract") or "").strip()
-        candidate = {
-            "title": title or url,
-            "year": year,
-            "source": "arxiv",
-            "authors": authors,
-            "url": url,
-            "snippet": snippet,
-            "arxiv_id": arxiv_id,
-            "doi": doi,
-            "pdf_url": pdf_url,
-        }
-        key = candidate["url"] or candidate["title"]
-        if key in seen:
-            continue
-        seen.add(str(key))
-        normalized.append(candidate)
-    return normalized
-
-
-def _normalize_pubmed_results(payload: Any) -> list[dict[str, Any]]:
-    data = _coerce_mcp_payload(payload)
-    articles = []
-    if isinstance(data, dict):
-        articles = data.get("articles") or []
-    if not isinstance(articles, list):
-        return []
-
-    normalized: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for article in articles:
-        if not isinstance(article, dict):
-            continue
-        pmid = str(article.get("pubmed_id") or article.get("pmid") or "").strip()
-        title = str(article.get("title") or "").strip()
-        url = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else ""
-        raw_authors = article.get("authors") or []
-        if isinstance(raw_authors, list):
-            authors = [str(part or "").strip() for part in raw_authors if str(part or "").strip()]
-        else:
-            author_text = str(raw_authors or "").strip()
-            authors = [part.strip() for part in author_text.split(",") if part.strip()] if author_text else []
-        journal = str(article.get("journal") or "").strip()
-        publication_date = str(article.get("publication_date") or article.get("publicationDate") or article.get("pub_date") or article.get("pubdate") or "").strip()
-        doi = str(article.get("doi") or "").strip()
-        pmc_id = str(article.get("pmc_id") or article.get("pmcId") or "").strip()
-        snippet_parts = [part for part in [journal, publication_date, doi] if part]
-        candidate = {
-            "title": title or pmid or url,
-            "year": _guess_year(publication_date, title, url),
-            "source": "pubmed",
-            "authors": authors,
-            "url": url or (f"https://doi.org/{doi}" if doi and doi.startswith("10.") else ""),
-            "snippet": " | ".join(snippet_parts),
-            "pubmed_id": pmid,
-            "pmc_id": pmc_id,
-            "doi": doi,
-        }
-        key = candidate["url"] or pmid or candidate["title"]
-        if not key or key in seen:
-            continue
-        seen.add(str(key))
-        normalized.append(candidate)
-    return normalized
-
-
-def _normalize_crossref_author(author: Any) -> str:
-    if isinstance(author, dict):
-        name = str(author.get("name") or "").strip()
-        if name:
-            return name
-        given = str(author.get("given") or "").strip()
-        family = str(author.get("family") or "").strip()
-        return " ".join(part for part in [given, family] if part).strip()
-    return str(author or "").strip()
-
-
-def _normalize_crossref_results(payload: Any) -> list[dict[str, Any]]:
-    data = _coerce_mcp_payload(payload)
-    works = []
-    if isinstance(data, dict):
-        if isinstance(data.get("items"), list):
-            works = data.get("items") or []
-        elif isinstance(data.get("results"), list):
-            works = data.get("results") or []
-        elif isinstance(data.get("result"), dict):
-            works = [data.get("result")]
-    if not isinstance(works, list):
-        return []
-
-    normalized: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for work in works:
-        if not isinstance(work, dict):
-            continue
-        raw_title = work.get("title")
-        title = str(raw_title[0] or "").strip() if isinstance(raw_title, list) and raw_title else str(raw_title or "").strip()
-        doi = str(work.get("DOI") or work.get("doi") or "").strip()
-        url = str(work.get("URL") or work.get("url") or "").strip() or (f"https://doi.org/{doi}" if doi else "")
-        raw_authors = work.get("author") or work.get("authors") or []
-        authors = [name for name in (_normalize_crossref_author(author) for author in raw_authors) if name] if isinstance(raw_authors, list) else []
-        container = work.get("container-title") or work.get("containerTitle") or work.get("journal") or []
-        journal = str(container[0] or "").strip() if isinstance(container, list) and container else str(container or "").strip()
-        published = work.get("published") or {}
-        date_parts = published.get("date-parts") if isinstance(published, dict) else None
-        year = None
-        if isinstance(date_parts, list) and date_parts and isinstance(date_parts[0], list) and date_parts[0]:
-            try:
-                year = int(date_parts[0][0])
-            except Exception:
-                year = None
-        if year is None:
-            year = _guess_year(
-                str(work.get("pub_date") or ""),
-                str(work.get("published-print") or ""),
-                str(work.get("published-online") or ""),
-                title,
-                url,
-            )
-        snippet = str(work.get("abstract") or journal or "").strip()
-        candidate = {
-            "title": title or doi or url,
-            "year": year,
-            "source": "crossref",
-            "authors": authors,
-            "url": url,
-            "snippet": snippet,
-            "doi": doi,
-        }
-        key = candidate["url"] or candidate["title"]
-        if not key or key in seen:
-            continue
-        seen.add(str(key))
-        normalized.append(candidate)
-    return normalized
-
-
-def _normalize_semanticscholar_results(payload: Any) -> list[dict[str, Any]]:
-    data = _coerce_mcp_payload(payload)
-    papers = []
-    if isinstance(data, dict):
-        papers = data.get("papers") or data.get("data") or data.get("results") or []
-    if not isinstance(papers, list):
-        return []
-
-    normalized: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for paper in papers:
-        if not isinstance(paper, dict):
-            continue
-        paper_id = str(paper.get("paperId") or paper.get("paper_id") or "").strip()
-        title = str(paper.get("title") or "").strip()
-        url = str(paper.get("url") or "").strip() or (
-            f"https://www.semanticscholar.org/paper/{paper_id}" if paper_id else ""
-        )
-        if not title and not url:
-            continue
-        raw_authors = paper.get("authors") or []
-        authors: list[str] = []
-        if isinstance(raw_authors, list):
-            for author in raw_authors:
-                if isinstance(author, dict):
-                    name = str(author.get("name") or "").strip()
-                else:
-                    name = str(author or "").strip()
-                if name:
-                    authors.append(name)
-        external_ids = paper.get("external_ids") if isinstance(paper.get("external_ids"), dict) else {}
-        if not external_ids and isinstance(paper.get("externalIds"), dict):
-            external_ids = paper.get("externalIds")
-        doi = str(external_ids.get("DOI") or paper.get("doi") or "").strip() if isinstance(external_ids, dict) else str(paper.get("doi") or "").strip()
-        arxiv_id = str(external_ids.get("ArXiv") or external_ids.get("Arxiv") or paper.get("arxiv_id") or "").strip() if isinstance(external_ids, dict) else str(paper.get("arxiv_id") or "").strip()
-        pdf_url = str(paper.get("open_access_pdf_url") or paper.get("pdf_url") or "").strip()
-        if not pdf_url and arxiv_id:
-            pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
-        venue = str(paper.get("venue") or paper.get("journal") or "").strip()
-        snippet = str(paper.get("abstract") or "").strip() or " | ".join(
-            [part for part in [venue, doi] if part]
-        )
-        year = paper.get("year")
-        if not isinstance(year, int):
-            year = _guess_year(str(paper.get("publication_date") or paper.get("publicationDate") or ""), title, url)
-        candidate = {
-            "title": title or paper_id or url,
-            "year": year,
-            "source": "semanticscholar",
-            "authors": authors,
-            "url": url,
-            "snippet": snippet,
-            "paper_id": paper_id,
-            "doi": doi,
-            "arxiv_id": arxiv_id,
-            "pdf_url": pdf_url,
-        }
-        key = candidate["url"] or candidate["title"]
-        if not key or key in seen:
-            continue
-        seen.add(str(key))
-        normalized.append(candidate)
-    return normalized
-
-
-def _normalize_protocol_results(source: str, payload: Any) -> list[dict[str, Any]]:
-    if source == "arxiv":
-        return _normalize_arxiv_results(payload)
-    if source == "pubmed":
-        return _normalize_pubmed_results(payload)
-    if source == "crossref":
-        return _normalize_crossref_results(payload)
-    if source == "semanticscholar":
-        return _normalize_semanticscholar_results(payload)
-    return []
 
 
 def _normalize_candidate(item: dict[str, Any], fallback_source: str = "web") -> Optional[dict[str, Any]]:
@@ -2099,28 +1832,6 @@ def _paper_pdf_resolution_arguments(candidate: dict[str, Any]) -> dict[str, Any]
     return {key: value for key, value in values.items() if value not in (None, "")}
 
 
-def _extract_doi_from_value(value: Any) -> str:
-    text = urllib.parse.unquote(str(value or "").strip())
-    if not text:
-        return ""
-    match = re.search(r"(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)", text, flags=re.IGNORECASE)
-    if not match:
-        return ""
-    return match.group(1).rstrip(").,;]")
-
-
-def _extract_arxiv_id_from_value(value: Any) -> str:
-    text = urllib.parse.unquote(str(value or "").strip())
-    if not text:
-        return ""
-    match = re.search(r"arxiv\.org/(?:abs|pdf)/([^/?#]+)", text, flags=re.IGNORECASE)
-    raw = match.group(1) if match else text
-    raw = raw.removesuffix(".pdf")
-    if re.fullmatch(r"(?:[a-z.-]+/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?", raw, flags=re.IGNORECASE):
-        return raw
-    return ""
-
-
 def _extract_pubmed_id_from_value(value: Any) -> str:
     text = str(value or "").strip()
     if not text:
@@ -2147,55 +1858,6 @@ def _looks_like_pdf_download_request(text: str) -> bool:
             flags=re.IGNORECASE,
         )
     )
-
-
-def _extract_semanticscholar_id_from_value(value: Any) -> str:
-    text = urllib.parse.unquote(str(value or "").strip())
-    if not text:
-        return ""
-    if ":" in text and not text.startswith("http"):
-        return text
-    parsed = urllib.parse.urlparse(text)
-    segments = [part for part in parsed.path.split("/") if part]
-    if segments and segments[0].lower() == "paper" and len(segments) >= 2:
-        return segments[-1]
-    return text if text and " " not in text else ""
-
-
-def _extract_pdf_lookup_value(source: str, candidate: dict[str, Any]) -> str:
-    if source == "arxiv":
-        return str(candidate.get("arxiv_id") or "").strip() or _extract_arxiv_id_from_value(candidate.get("url"))
-    if source == "pubmed":
-        return str(candidate.get("pubmed_id") or "").strip() or _extract_pubmed_id_from_value(candidate.get("url"))
-    if source == "crossref":
-        return str(candidate.get("doi") or "").strip() or _extract_doi_from_value(candidate.get("url"))
-    if source == "semanticscholar":
-        paper_id = str(candidate.get("paper_id") or "").strip()
-        if paper_id:
-            return paper_id
-        doi = str(candidate.get("doi") or "").strip() or _extract_doi_from_value(candidate.get("url"))
-        if doi:
-            return f"DOI:{doi}"
-        arxiv_id = str(candidate.get("arxiv_id") or "").strip() or _extract_arxiv_id_from_value(candidate.get("url"))
-        if arxiv_id:
-            return f"ARXIV:{arxiv_id}"
-        return _extract_semanticscholar_id_from_value(candidate.get("url"))
-    return ""
-
-
-def _build_pdf_tool_args(source: str, candidate: dict[str, Any]) -> Optional[dict[str, Any]]:
-    value = _extract_pdf_lookup_value(source, candidate)
-    if not value:
-        return None
-    if source == "arxiv":
-        return {"arxiv_id": value}
-    if source == "pubmed":
-        return {"pubmed_id": value}
-    if source == "crossref":
-        return {"doi": value}
-    if source == "semanticscholar":
-        return {"paper_id": value}
-    return None
 
 
 def _safe_file_size(path: Path) -> int:
@@ -2270,25 +1932,33 @@ def _copy_pdf_to_current_dir(
     candidate: dict[str, Any],
     source_path: Path,
     current_dir: Path,
-) -> tuple[Path, bool, str]:
-    target_dir = Path(current_dir).expanduser().resolve()
+) -> tuple[dict[str, Any], bool]:
+    target_dir = current_dir.expanduser().resolve()
+    target_path = target_dir / f"{_candidate_pdf_basename(candidate, source_path)}.pdf"
+    if source_path == target_path:
+        return _validate_downloaded_pdf_path(source_path), False
+
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".paper-pdf-", dir=target_dir) as directory:
+            staged = Path(directory) / target_path.name
+            shutil.copy2(source_path, staged)
+            validation = _validate_downloaded_pdf_path(staged)
+            if not validation["ok"]:
+                validation["path"] = str(source_path)
+                return validation, False
+            staged.replace(target_path)
     except OSError as exc:
-        return source_path, False, f"copy_target_dir_unavailable:{exc}"
-
-    target_path = target_dir / f"{_candidate_pdf_basename(candidate, source_path)}.pdf"
-    try:
-        if source_path.resolve() == target_path.resolve():
-            return target_path, False, ""
-    except OSError:
-        pass
-
-    try:
-        shutil.copy2(source_path, target_path)
-    except OSError as exc:
-        return source_path, False, f"copy_to_current_dir_failed:{exc}"
-    return target_path, True, ""
+        return {
+            "ok": False,
+            "path": str(source_path),
+            "exists": source_path.is_file(),
+            "size": _safe_file_size(source_path),
+            "errors": ["copy_to_current_dir_failed"],
+            "error": str(exc),
+        }, False
+    validation["path"] = str(target_path)
+    return validation, True
 
 
 def _summarize_pdf_validation_errors(validation: dict[str, Any]) -> str:
@@ -2697,6 +2367,9 @@ class PaperResearchWorkflowPlugin:
             "用户明确指定只查询 Paper Library 时也可直接进入证据层。\n"
             "- 禁止把整个 Wiki 塞入上下文。先 `paper_wiki_search` 获取有界摘要，再仅对少量命中页调用 "
             "`paper_wiki_get_page(level=\"claims\")`；精确数字、页码、表格和原文句子继续回到文献库证据层核验。\n"
+            "- 当前页不能回答问题且正文链接能补齐所缺信息时，用相同 page_id/source_id 再调用 "
+            "`paper_wiki_get_page`，以 linked_page_id 指定一个正文链接。每次回答最多沿链接补读一篇，"
+            "当前页足够时不补读。正文链接只是阅读线索，引用目标页的实际证据。\n"
         )
         if agent_name == "paper_auto_coordinator":
             return shared + (
@@ -2894,58 +2567,22 @@ class PaperResearchWorkflowPlugin:
         existing_error: str = "",
     ) -> tuple[str, str, dict[str, Any]]:
         source_path = Path(os.path.expanduser(str(output_path or "").strip())).resolve()
-        validation_path = source_path
-        copied_to_current_dir = False
-
         if current_dir:
-            staged_path, copied_to_current_dir, copy_error = _copy_pdf_to_current_dir(
-                candidate,
-                source_path,
-                Path(current_dir),
-            )
-            if copy_error:
-                validation = {
-                    "ok": False,
-                    "path": str(staged_path),
-                    "exists": staged_path.exists(),
-                    "size": _safe_file_size(staged_path),
-                    "errors": ["copy_to_current_dir_failed"],
-                    "error": copy_error,
-                }
-                candidate["pdf_validation"] = validation
-                candidate["pdf_validation_ok"] = False
-                candidate["pdf_invalid_download_path"] = str(staged_path)
-                candidate.pop("pdf_download_path", None)
-                validation_message = (
-                    "Downloaded file failed PDF validation: "
-                    + _summarize_pdf_validation_errors(validation)
-                )
-                candidate["pdf_validation_error"] = validation_message
-                merged_error = validation_message if not existing_error else f"{existing_error}; {validation_message}"
-                return "", merged_error, validation
-            validation_path = staged_path
-
-        validation = _validate_downloaded_pdf_path(validation_path)
-        normalized_path = str(validation.get("path") or validation_path).strip() or str(validation_path).strip()
+            validation, copied_to_current_dir = _copy_pdf_to_current_dir(candidate, source_path, Path(current_dir))
+            candidate["pdf_current_dir"] = str(Path(current_dir).expanduser().resolve())
+        else:
+            validation = _validate_downloaded_pdf_path(source_path)
+            copied_to_current_dir = False
+        normalized_path = validation["path"]
         candidate["pdf_validation"] = validation
         candidate["pdf_validation_ok"] = bool(validation.get("ok"))
         candidate["pdf_copied_to_current_dir"] = copied_to_current_dir
-        if current_dir:
-            candidate["pdf_current_dir"] = str(Path(current_dir).expanduser().resolve())
 
         if validation.get("ok"):
             candidate["pdf_download_path"] = normalized_path
             candidate.pop("pdf_invalid_download_path", None)
             candidate.pop("pdf_validation_error", None)
             return normalized_path, existing_error, validation
-
-        if copied_to_current_dir:
-            staged_path = Path(normalized_path)
-            try:
-                if staged_path.exists() and staged_path.is_file():
-                    staged_path.unlink()
-            except OSError:
-                pass
 
         candidate["pdf_invalid_download_path"] = normalized_path
         candidate.pop("pdf_download_path", None)
@@ -3077,14 +2714,7 @@ class PaperResearchWorkflowPlugin:
         task_dir: Path,
     ) -> dict[str, Any]:
         target_dir = task_dir.resolve(strict=False)
-        target_dir.mkdir(parents=True, exist_ok=True)
-        filename = f"{_candidate_pdf_basename(candidate, Path('paper.pdf'))}.pdf"
-        destination = target_dir / filename
-        for index in range(2, 1000):
-            if not destination.exists():
-                break
-            destination = target_dir / f"{Path(filename).stem}-{index}.pdf"
-        temp_path = destination.with_suffix(".pdf.part")
+        basename = _candidate_pdf_basename(candidate, Path("paper.pdf"))
         headers = {
             "Accept": "application/pdf,application/octet-stream;q=0.9,*/*;q=0.1",
             "Accept-Encoding": "identity",
@@ -3092,44 +2722,51 @@ class PaperResearchWorkflowPlugin:
         }
         final_url = str(pdf_url or "").strip()
         try:
-            async with aiohttp.ClientSession(headers=headers) as session:
-                async with session.get(
-                    final_url,
-                    allow_redirects=True,
-                    timeout=aiohttp.ClientTimeout(total=120),
-                ) as response:
-                    final_url = str(response.url)
-                    if response.status >= 400:
-                        return {
-                            "ok": False,
-                            "error": f"HTTP {response.status}",
-                            "pdf_url": final_url,
-                            "output_path": "",
-                        }
-                    with temp_path.open("wb") as handle:
-                        async for chunk in response.content.iter_chunked(65536):
-                            if chunk:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".paper-pdf-", dir=target_dir) as directory:
+                staged = Path(directory) / f"{basename}.pdf"
+                async with aiohttp.ClientSession(headers=headers) as session:
+                    async with session.get(
+                        final_url,
+                        allow_redirects=True,
+                        timeout=aiohttp.ClientTimeout(total=120),
+                    ) as response:
+                        final_url = str(response.url)
+                        if response.status >= 400:
+                            return {
+                                "ok": False,
+                                "error": f"HTTP {response.status}",
+                                "pdf_url": final_url,
+                                "output_path": "",
+                            }
+                        with staged.open("wb") as handle:
+                            async for chunk in response.content.iter_chunked(65536):
                                 handle.write(chunk)
-            temp_path.replace(destination)
-        except Exception as exc:
-            temp_path.unlink(missing_ok=True)
+                validation = _validate_downloaded_pdf_path(staged)
+                if not validation["ok"]:
+                    validation["path"] = str(target_dir / staged.name)
+                    return {
+                        "ok": False,
+                        "error": "Downloaded file failed PDF validation: "
+                        + _summarize_pdf_validation_errors(validation),
+                        "pdf_url": final_url,
+                        "output_path": "",
+                        "pdf_validation": validation,
+                    }
+                for index in range(1, 1000):
+                    filename = f"{basename}-{index}.pdf" if index > 1 else staged.name
+                    destination = target_dir / filename
+                    if not destination.exists():
+                        staged.replace(destination)
+                        break
+                else:
+                    raise FileExistsError("could not choose an unused PDF filename")
+        except (OSError, aiohttp.ClientError, ValueError) as exc:
             return {
                 "ok": False,
                 "error": str(exc),
                 "pdf_url": final_url,
                 "output_path": "",
-            }
-
-        validation = _validate_downloaded_pdf_path(destination)
-        if not validation.get("ok"):
-            destination.unlink(missing_ok=True)
-            return {
-                "ok": False,
-                "error": "Downloaded file failed PDF validation: "
-                + _summarize_pdf_validation_errors(validation),
-                "pdf_url": final_url,
-                "output_path": "",
-                "pdf_validation": validation,
             }
         return {
             "ok": True,
@@ -3137,7 +2774,7 @@ class PaperResearchWorkflowPlugin:
             "pdf_url": final_url,
             "output_path": destination.as_posix(),
             "filename": destination.name,
-            "file_size": destination.stat().st_size,
+            "file_size": validation["size"],
             "error": "",
         }
 
@@ -5057,48 +4694,31 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
         }
 
     @staticmethod
-    def _ingest_registry_snapshot(store: PaperLibraryStore, pdf_path: str) -> dict[str, Any]:
+    def _read_ingest_worker_payload(output_path: Path) -> dict[str, Any]:
         try:
-            lookup = store.lookup_pdf(pdf_path)
-            sha256 = str(lookup.get("sha256") or "")
-            entry = store._find_registry_entry(sha256=sha256) if sha256 else None
-            return {
-                "existing": bool(lookup.get("existing")),
-                "version_id": str((entry or {}).get("version_id") or ""),
-            }
-        except Exception:
-            return {"existing": False, "version_id": ""}
+            payload = json.loads(output_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return payload if isinstance(payload, dict) else {}
 
-    def _recover_committed_ingest(
-        self,
-        *,
-        store: PaperLibraryStore,
-        pdf_path: str,
-        before: dict[str, Any],
-        force_reindex: bool,
+    @staticmethod
+    def _published_ingest_result(
+        store: PaperLibraryStore, pdf_path: str, *, attempt_id: str = "",
     ) -> dict[str, Any] | None:
         try:
             lookup = store.lookup_pdf(pdf_path)
-            if not lookup.get("existing"):
+            if not lookup.get("existing") or lookup.get("needs_reindex"):
                 return None
-            entry = store._find_registry_entry(sha256=str(lookup.get("sha256") or "")) or {}
-            before_existing = bool(before.get("existing"))
-            version_changed = str(entry.get("version_id") or "") != str(before.get("version_id") or "")
-            if force_reindex and before_existing and not version_changed:
-                return None
-            record = store.get_record(str(lookup.get("doc_id") or ""), sync_evidence=False)
-            result = store._reused_ingest_result(
-                path=Path(pdf_path).expanduser().resolve(),
-                lookup=lookup,
-                record=record,
-            )
-            if not before_existing or version_changed:
-                result["existing"] = False
-                result["reused"] = False
-            result["worker_timeout_recovered"] = True
-            return result
-        except Exception:
+            record = store.get_record(lookup["doc_id"], sync_evidence=False)
+        except (OSError, ValueError):
             return None
+        metadata = record.get("metadata") or {}
+        if attempt_id and metadata.get("ingest_attempt_id") != attempt_id:
+            return None
+        result = store._reused_ingest_result(path=Path(pdf_path), lookup=lookup, record=record)
+        if attempt_id:
+            result.update(existing=False, reused=False, version_id=metadata.get("library_version_id", ""))
+        return result
 
     async def _execute_in_sandbox(
         self,
@@ -5113,14 +4733,8 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
     ) -> ToolResult:
         workspace = Path(workdir).expanduser().resolve(strict=False)
         store = self.plugin.library_store(workdir)
-        before_snapshot = self._ingest_registry_snapshot(store, pdf_path)
-        if before_snapshot.get("existing") and not parsed.force_reindex:
-            reused = self._recover_committed_ingest(
-                store=store,
-                pdf_path=pdf_path,
-                before={"existing": False, "version_id": ""},
-                force_reindex=False,
-            )
+        if not parsed.force_reindex:
+            reused = await asyncio.to_thread(self._published_ingest_result, store, pdf_path)
             if reused is not None:
                 reused["sandbox"] = {
                     "enabled": True,
@@ -5227,24 +4841,6 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
             shutil.rmtree(job_dir, ignore_errors=True)
             raise
         except Exception as exc:
-            recovered = self._recover_committed_ingest(
-                store=store,
-                pdf_path=pdf_path,
-                before=before_snapshot,
-                force_reindex=bool(parsed.force_reindex),
-            )
-            if recovered is not None:
-                recovered["sandbox"] = {
-                    "enabled": True,
-                    **sandbox_runtime_meta,
-                    "status": "committed_result_recovered",
-                }
-                tool_result = await asyncio.to_thread(self._format_result, recovered, path_metadata)
-                self._schedule_background_evidence_sync(str(recovered.get("doc_id") or ""), workdir)
-                if not recovered.get("reused") or parsed.force_reindex:
-                    self._schedule_background_wiki_compile(str(recovered.get("doc_id") or ""), workdir)
-                shutil.rmtree(job_dir, ignore_errors=True)
-                return tool_result
             error = f"{type(exc).__name__}: {exc}"
             public_input_path = _workspace_relative_path(input_path, workdir)
             public_output_path = _workspace_relative_path(output_path, workdir)
@@ -5268,47 +4864,9 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
             )
             shutil.rmtree(job_dir, ignore_errors=True)
             return tool_result
-        worker_payload: dict[str, Any] = {}
-        if output_path.is_file():
-            try:
-                loaded = json.loads(output_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    worker_payload = loaded
-            except Exception:
-                worker_payload = {}
-        if sandbox_result.exit_code != 0 or not worker_payload.get("ok"):
-            recovered = self._recover_committed_ingest(
-                store=store,
-                pdf_path=pdf_path,
-                before=before_snapshot,
-                force_reindex=bool(parsed.force_reindex),
-            )
-            if recovered is not None:
-                recovered["sandbox"] = {
-                    "enabled": True,
-                    **sandbox_runtime_meta,
-                    "status": "committed_result_recovered",
-                    "exit_code": sandbox_result.exit_code,
-                    "sandbox_job_id": sandbox_result.sandbox_job_id,
-                    "container_id": sandbox_result.container_id,
-                }
-                try:
-                    chunk_index = await asyncio.to_thread(store._rebuild_chunk_index)
-                    recovered["chunk_index_count"] = int(chunk_index.get("count") or 0)
-                    await asyncio.to_thread(
-                        store.update_post_commit_stage,
-                        str(recovered.get("doc_id") or ""),
-                        "global_chunk_index",
-                        "completed",
-                    )
-                except Exception:
-                    pass
-                tool_result = await asyncio.to_thread(self._format_result, recovered, path_metadata)
-                self._schedule_background_evidence_sync(str(recovered.get("doc_id") or ""), workdir)
-                if not recovered.get("reused") or parsed.force_reindex:
-                    self._schedule_background_wiki_compile(str(recovered.get("doc_id") or ""), workdir)
-                shutil.rmtree(job_dir, ignore_errors=True)
-                return tool_result
+        worker_payload = self._read_ingest_worker_payload(output_path)
+        worker_result = worker_payload.get("result")
+        if sandbox_result.exit_code != 0 or not worker_payload.get("ok") or not isinstance(worker_result, dict):
             error = str(worker_payload.get("error") or sandbox_result.stderr or sandbox_result.stdout or "sandbox ingest failed")
             public_output_path = _workspace_relative_path(output_path, workdir)
             tool_result = ToolResult(
@@ -5343,12 +4901,11 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
             )
             shutil.rmtree(job_dir, ignore_errors=True)
             return tool_result
-        result = dict(worker_payload.get("result") or {})
         try:
             result = await asyncio.to_thread(
                 store.commit_prepared_ingest,
                 staging_library_root=staged_library_root,
-                result=result,
+                result=worker_result,
                 source_path=Path(pdf_path),
                 force_reindex=bool(parsed.force_reindex),
             )
@@ -5414,7 +4971,6 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
         """Run the mutating ingest in a killable process instead of a thread."""
 
         store = self.plugin.library_store(workdir)
-        before_snapshot = self._ingest_registry_snapshot(store, pdf_path)
         job_id = uuid.uuid4().hex
         job_dir = self.plugin._workspace_root(workdir) / "paper_ingest_jobs" / job_id
         input_path = job_dir / "input.json"
@@ -5436,79 +4992,39 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
             "config": self._sandbox_config_payload(),
             "path_rewrites": [],
         }
-        input_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         worker_path = Path(__file__).resolve().parent / "scripts" / "paper_library_ingest_worker.py"
         process: asyncio.subprocess.Process | None = None
 
-        async def stop_process() -> None:
-            if process is None or process.returncode is not None:
-                return
-            process.terminate()
-            try:
-                await asyncio.wait_for(process.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
-
         try:
-            process = await asyncio.create_subprocess_exec(
-                sys.executable,
-                worker_path.as_posix(),
-                "--input",
-                input_path.as_posix(),
-                "--output",
-                output_path.as_posix(),
+            input_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            process = await start_local_process(
+                [sys.executable, str(worker_path), "--input", str(input_path), "--output", str(output_path)],
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+            timed_out = False
             try:
                 stdout_bytes, stderr_bytes = await asyncio.wait_for(
                     process.communicate(),
                     timeout=_paper_library_worker_timeout_seconds(),
                 )
             except asyncio.TimeoutError:
-                await stop_process()
-                shutil.rmtree(store.staging_root / job_id, ignore_errors=True)
-                result = self._recover_committed_ingest(
-                    store=store,
-                    pdf_path=pdf_path,
-                    before=before_snapshot,
-                    force_reindex=bool(parsed.force_reindex),
-                )
-                if result is not None:
-                    tool_result = await asyncio.to_thread(self._format_result, result, path_metadata)
-                    self._schedule_background_evidence_sync(str(result.get("doc_id") or ""), workdir)
-                    if not result.get("reused") or parsed.force_reindex:
-                        self._schedule_background_wiki_compile(str(result.get("doc_id") or ""), workdir)
-                    return tool_result
-                error = "paper library ingest worker timed out; transaction was not published"
-                return ToolResult(
-                    title="paper library ingest",
-                    output=(
-                        "本地文献库入库超时，本次事务未发布。\n"
-                        f"- error: {error}\n"
-                        "- retryable: true"
-                    ),
-                    error=error,
-                    metadata={
-                        "ingest_transaction": {
-                            "attempt_id": job_id,
-                            "status": "rolled_back",
-                            "published": False,
-                        },
-                        "path_resolution": _workspace_relative_payload(path_metadata, workdir),
-                    },
-                )
+                timed_out = True
+                if not await stop_local_process(process, discard_output=True):
+                    raise RuntimeError("could not confirm paper library ingest worker exit")
+                stdout_bytes = stderr_bytes = b""
             stdout = stdout_bytes.decode("utf-8", errors="replace")
             stderr = stderr_bytes.decode("utf-8", errors="replace")
-            worker_payload: dict[str, Any] = {}
-            if output_path.is_file():
-                loaded = json.loads(output_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    worker_payload = loaded
-            if process.returncode != 0 or not worker_payload.get("ok"):
-                shutil.rmtree(store.staging_root / job_id, ignore_errors=True)
-                error = str(worker_payload.get("error") or stderr or stdout or "local ingest worker failed")
+            worker_payload = self._read_ingest_worker_payload(output_path)
+            result = worker_payload.get("result")
+            if process.returncode != 0 or not worker_payload.get("ok") or not isinstance(result, dict):
+                result = await asyncio.to_thread(self._published_ingest_result, store, pdf_path, attempt_id=job_id)
+                if result is not None and timed_out:
+                    result["worker_timeout_recovered"] = True
+            if result is None:
+                fallback = "local ingest worker timed out" if timed_out else "local ingest worker failed"
+                error = str(worker_payload.get("error") or stderr or stdout or fallback)
                 return ToolResult(
                     title="paper library ingest",
                     output=(
@@ -5527,7 +5043,6 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
                         "path_resolution": _workspace_relative_payload(path_metadata, workdir),
                     },
                 )
-            result = dict(worker_payload.get("result") or {})
             result["plugin_tool_id"] = self.id
             result["worker"] = {
                 "mode": "local_process",
@@ -5539,12 +5054,10 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
             if not result.get("reused") or parsed.force_reindex:
                 self._schedule_background_wiki_compile(str(result.get("doc_id") or ""), workdir)
             return tool_result
-        except asyncio.CancelledError:
-            await stop_process()
-            shutil.rmtree(store.staging_root / job_id, ignore_errors=True)
-            raise
         finally:
-            shutil.rmtree(job_dir, ignore_errors=True)
+            if process is None or process.returncode is not None or await stop_local_process(process, discard_output=True):
+                shutil.rmtree(store.staging_root / job_id, ignore_errors=True)
+                shutil.rmtree(job_dir, ignore_errors=True)
 
     async def execute(self, args: dict[str, Any], context: ToolContext) -> ToolResult:
         guard = _ensure_research_agent(context)
@@ -6717,6 +6230,7 @@ class PaperWikiGetPageTool(_PaperWikiTool):
             "Owner pages may include a separate user_notes field; treat it as user-authored, "
             "unverified context rather than paper evidence. "
             "Pass source_id from paper_wiki_search when the hit came from a shared Wiki."
+            " Use linked_page_id once per answer only when a listed link can fill an information gap."
         )
 
     @property
@@ -6744,8 +6258,9 @@ class PaperWikiGetPageTool(_PaperWikiTool):
                     output="该共享 Wiki 来源不存在、已撤销，或当前用户无权访问。",
                     error="shared Wiki source is not accessible",
                 )
+            store = self._shared_store(scope)
             page = await asyncio.to_thread(
-                self._shared_store(scope).get_page,
+                store.get_page,
                 parsed.page_id,
                 include_history=bool(parsed.include_history),
             )
@@ -6756,7 +6271,7 @@ class PaperWikiGetPageTool(_PaperWikiTool):
                     error="Wiki page is outside the shared scope",
                 )
         else:
-            owner_store = self.plugin.wiki_store(_context_workdir(context))
+            store = owner_store = self.plugin.wiki_store(_context_workdir(context))
             page = await asyncio.to_thread(
                 owner_store.get_page,
                 parsed.page_id,
@@ -6765,6 +6280,29 @@ class PaperWikiGetPageTool(_PaperWikiTool):
             page.update(
                 await asyncio.to_thread(owner_store.get_page_user_notes, parsed.page_id)
             )
+        related = list({item["page_id"]: item for item in linked_pages(page.get("content") or "")}.values())[:20]
+        if parsed.linked_page_id:
+            for message in reversed(context.messages):
+                if message.role == "user":
+                    break
+                if any(
+                    call.tool_name == self.id
+                    and call.call_id != context.call_id
+                    and call.arguments.get("linked_page_id")
+                    and call.metadata.get("linked_wiki_read")
+                    for call in message.tool_calls
+                ):
+                    return ToolResult(title="paper wiki page", output="本轮已沿正文链接补读一篇 Wiki。")
+            if not any(item["page_id"] == parsed.linked_page_id for item in related):
+                return ToolResult(title="paper wiki page", output="目标不在当前条目的正文链接中。")
+            try:
+                target = await asyncio.to_thread(store.get_page, parsed.linked_page_id)
+            except WikiNotFoundError:
+                target = None
+            if not target or target.get("status") == "archived" or (scope and not scope.permits_page(target)):
+                return ToolResult(title="paper wiki page", output="目标 Wiki 条目不可用。")
+            page = target
+            related = []
         level = str(parsed.level or "claims").strip().lower()
         max_claims = max(1, min(int(parsed.max_claims or 12), 50))
         public = dict(page)
@@ -6799,6 +6337,14 @@ class PaperWikiGetPageTool(_PaperWikiTool):
             f"- sources: {', '.join(page.get('source_doc_ids') or []) or 'NA'}",
             f"- summary: {page.get('summary') or 'NA'}",
         ]
+        if related:
+            public["entity_links"] = related
+            lines.append("正文链接（仅在当前页信息不足时补读一篇）：")
+            lines.extend(f"- {item['label']} (linked_page_id={item['page_id']})" for item in related)
+        if parsed.linked_page_id:
+            public["linked_wiki_read"] = True
+            public["content"] = LINK.sub(r"\1", str(page.get("content") or ""))[:4000]
+            lines.extend(["", public["content"]])
         if level != "summary":
             lines.append(f"- claims returned: {len(public.get('claims') or [])}")
             topic_sources = {}
@@ -6814,6 +6360,8 @@ class PaperWikiGetPageTool(_PaperWikiTool):
                     f"  - [{claim.get('support_status')}] {claim.get('statement')} "
                     f"(claim_id={claim.get('claim_id')})"
                 )
+                if parsed.linked_page_id and claim.get("evidence_ids"):
+                    lines.append("    Evidence IDs: " + ", ".join(claim["evidence_ids"][:6]))
                 for eid in claim.get("evidence_ids") or []:
                     if source := topic_sources.get(eid):
                         lines.append(f"    原始证据：{source.get('title')}，{source.get('locator')}；"
@@ -6830,7 +6378,7 @@ class PaperWikiGetPageTool(_PaperWikiTool):
                             public["topic_sources"].append(ref)
             if any(ref.get("path") for ref in public.get("topic_sources", [])):
                 lines.append("需要核对原文件时，用 read 读取上述相对路径；委派时原样传递路径，不能只传文献编号。")
-        if level == "full":
+        if level == "full" and not parsed.linked_page_id:
             lines.extend(["", str(page.get("content") or "")])
         if (
             level != "summary"

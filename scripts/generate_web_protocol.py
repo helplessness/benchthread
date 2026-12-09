@@ -14,6 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.dshlib.common import atomic_write_text
 from tcode_agent.protocol.models import protocol_schema_document
 from tcode_agent.protocol.v2 import protocol_schema_document as protocol_v2_schema_document
 
@@ -148,8 +149,7 @@ def generate(*, check: bool = False) -> bool:
             continue
         stale.append(path)
         if not check:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
+            atomic_write_text(path, content)
 
     if stale and check:
         print("协议生成文件已过期: " + ", ".join(str(path.relative_to(REPO_ROOT)) for path in stale))

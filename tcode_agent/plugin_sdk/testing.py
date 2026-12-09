@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -101,7 +102,7 @@ def _plugin_workflow_paths(
 ) -> list[Path]:
     """发现插件声明的 Workflow JSON，并限制路径和模板数量。"""
 
-    if not isinstance(entries, list):
+    if not isinstance(entries, (list, tuple)):
         return []
     discovered: dict[str, Path] = {}
     for index, entry in enumerate(entries):
@@ -156,7 +157,10 @@ def _validate_workflow_graph(
 ) -> None:
     """校验阶段唯一性、依赖存在性和 DAG 无环约束。"""
 
-    stages = [item for item in document.get("stages", []) if isinstance(item, dict)]
+    raw_stages = document.get("stages")
+    if not isinstance(raw_stages, list):
+        return
+    stages = [item for item in raw_stages if isinstance(item, dict)]
     stage_ids = [str(item.get("stage_id") or "") for item in stages]
     if len(stage_ids) != len(set(stage_ids)):
         errors.append(f"{label}: duplicate workflow stage_id")
@@ -245,18 +249,28 @@ def _validate_workflow_graph(
 
 def _validate_plugin_workflows(
     root: Path,
-    document: dict[str, Any],
+    plugin_name: str,
+    entries: Any,
     *,
     errors: list[str],
 ) -> None:
+    for _ in _iter_validated_plugin_workflows(root, plugin_name, entries, errors=errors):
+        pass
+
+
+def _iter_validated_plugin_workflows(
+    root: Path,
+    plugin_name: str,
+    entries: Any,
+    *,
+    errors: list[str],
+) -> Iterator[tuple[Path, dict[str, Any]]]:
     """静态校验插件 Workflow Schema、命名空间和 Prompt 文件边界。"""
 
-    entries = document.get("workflows") or []
     paths = _plugin_workflow_paths(root, entries, errors=errors)
     if not paths:
         return
-    schema = load_workflow_template_schema()
-    plugin_name = str(document.get("name") or "")
+    validator = Draft202012Validator(load_workflow_template_schema())
     local_keys: set[str] = set()
     for path in paths:
         label = path.relative_to(root).as_posix()
@@ -271,7 +285,7 @@ def _validate_plugin_workflows(
         if not isinstance(payload, dict):
             errors.append(f"{label}: workflow root must be an object")
             continue
-        validator = Draft202012Validator(schema)
+        errors_before = len(errors)
         for error in sorted(
             validator.iter_errors(payload),
             key=lambda item: list(item.absolute_path),
@@ -317,6 +331,21 @@ def _validate_plugin_workflows(
                 errors.append(f"{label}: prompt_file does not exist: {raw_prompt}")
             elif prompt_path.stat().st_size > 120_000:
                 errors.append(f"{label}: prompt_file exceeds 120000 bytes: {raw_prompt}")
+        if len(errors) == errors_before:
+            yield path, payload
+
+
+def _async_target_validator() -> Draft202012Validator:
+    schema_path = Path(__file__).with_name("schema") / "plugin-async-targets-v1.schema.json"
+    return Draft202012Validator(json.loads(schema_path.read_text(encoding="utf-8")))
+
+
+def _read_async_target_declaration(path: Path, validator: Draft202012Validator) -> dict[str, Any]:
+    if path.stat().st_size > 256_000:
+        raise ValueError("declaration exceeds 256 KB")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    validator.validate(document)
+    return document
 
 
 def validate_plugin_package(plugin_root: str | Path) -> list[str]:
@@ -328,6 +357,10 @@ def validate_plugin_package(plugin_root: str | Path) -> list[str]:
         document = json.loads(manifest_path.read_text(encoding="utf-8"))
     except Exception as exc:
         return [f"plugin.json: {type(exc).__name__}: {exc}"]
+    return _validate_plugin_manifest(root, document)
+
+
+def _validate_plugin_manifest(root: Path, document: Any) -> list[str]:
     validator = Draft202012Validator(load_manifest_schema())
     errors = [
         f"{'.'.join(str(item) for item in error.absolute_path) or '<root>'}: {error.message}"
@@ -336,6 +369,8 @@ def validate_plugin_package(plugin_root: str | Path) -> list[str]:
             key=lambda item: list(item.absolute_path),
         )
     ]
+    if not isinstance(document, dict):
+        return errors
     entry = str(document.get("entry") or "").split(":", 1)[0]
     if entry:
         entry_path = _checked_package_path(
@@ -346,7 +381,7 @@ def validate_plugin_package(plugin_root: str | Path) -> list[str]:
         )
         if entry_path is not None and not entry_path.is_file():
             errors.append(f"entry: must reference a file: {entry}")
-    for field_name in ("commands", "skills", "agents", "mcpServers", "asyncTargets", "workflows"):
+    for field_name in ("commands", "skills", "agents", "mcpServers"):
         values = document.get(field_name) or []
         if isinstance(values, list):
             for index, value in enumerate(values):
@@ -387,19 +422,37 @@ def validate_plugin_package(plugin_root: str | Path) -> list[str]:
                     "configSchema: invalid Draft 2020-12 schema: "
                     f"{type(exc).__name__}: {exc}"
                 )
-    _validate_plugin_workflows(root, document, errors=errors)
-    schema = json.loads((Path(__file__).with_name('schema') / 'plugin-async-targets-v1.schema.json').read_text())
-    for name in document.get('asyncTargets') or []:
-        path = _checked_package_path(root, name, field_name='asyncTargets', errors=errors)
+    _validate_plugin_workflows(root, str(document.get("name") or ""), document.get("workflows"), errors=errors)
+    targets = document.get("asyncTargets")
+    if not isinstance(targets, list) or not targets:
+        return errors
+    target_validator = _async_target_validator()
+    for index, name in enumerate(targets):
+        if not isinstance(name, str):
+            continue
+        path = _checked_package_path(root, name, field_name=f"asyncTargets[{index}]", errors=errors)
         if path is None:
             continue
         try:
-            if path.stat().st_size > 256_000:
-                raise ValueError('declaration exceeds 256 KB')
-            Draft202012Validator(schema).validate(json.loads(path.read_text()))
+            _read_async_target_declaration(path, target_validator)
         except Exception as exc:
-            errors.append(f'asyncTargets: {exc}')
+            errors.append(f"asyncTargets: {exc}")
     return errors
+
+
+def _private_runtime_modules(node: ast.AST) -> list[str]:
+    if isinstance(node, ast.Import):
+        names = [alias.name for alias in node.names]
+    elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+        names = [node.module]
+    else:
+        return []
+    return [
+        name for name in names
+        if (name == "tcode_agent" or name.startswith("tcode_agent."))
+        and name != "tcode_agent.plugin_sdk"
+        and not name.startswith("tcode_agent.plugin_sdk.")
+    ]
 
 
 def find_private_runtime_imports(python_file: str | Path) -> list[str]:
@@ -407,62 +460,63 @@ def find_private_runtime_imports(python_file: str | Path) -> list[str]:
 
     path = Path(python_file)
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    violations: list[str] = []
-    for node in ast.walk(tree):
-        names: list[str] = []
-        if isinstance(node, ast.Import):
-            names.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            names.append(node.module)
-        for name in names:
-            if name == "tcode_agent" or (
-                name.startswith("tcode_agent.")
-                and not name.startswith("tcode_agent.plugin_sdk")
-            ):
-                violations.append(f"line {node.lineno}: {name}")
-    return violations
+    return _private_runtime_imports(tree)
+
+
+def _private_runtime_imports(tree: ast.AST) -> list[str]:
+    return [
+        f"line {node.lineno}: {name}"
+        for node in ast.walk(tree)
+        for name in _private_runtime_modules(node)
+    ]
 
 
 def contract_test_plugin(plugin_root: str | Path) -> list[PluginDiagnostic]:
     """运行 SDK v1 静态合同、语法和私有导入门禁。"""
 
     root = Path(plugin_root).resolve()
-    diagnostics = [
-        PluginDiagnostic("error", "package.invalid", message, str(root))
-        for message in validate_plugin_package(root)
-    ]
     try:
         manifest = json.loads((root / "plugin.json").read_text(encoding="utf-8"))
-        if manifest.get("runtime") == "declarative":
-            return diagnostics
+    except Exception as exc:
+        message = f"plugin.json: {type(exc).__name__}: {exc}"
+        return [PluginDiagnostic("error", "package.invalid", message, str(root))]
+    diagnostics = [
+        PluginDiagnostic("error", "package.invalid", message, str(root))
+        for message in _validate_plugin_manifest(root, manifest)
+    ]
+    if isinstance(manifest, dict) and manifest.get("runtime") != "declarative":
         entry = str(manifest.get("entry") or "").split(":", 1)[0]
+        diagnostics.extend(_contract_test_entry(root, entry))
+    return diagnostics
+
+
+def _contract_test_entry(root: Path, entry: str) -> list[PluginDiagnostic]:
+    """校验 Python 入口的语法和私有导入，不执行插件代码。"""
+
+    try:
         entry_path = (root / entry).resolve()
         entry_path.relative_to(root)
-        compile(
-            entry_path.read_text(encoding="utf-8"),
-            str(entry_path),
-            "exec",
-            dont_inherit=True,
-        )
-        diagnostics.extend(
+        source = entry_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(entry_path))
+        compile(tree, str(entry_path), "exec", dont_inherit=True)
+        return [
             PluginDiagnostic(
                 "error",
                 "import.private_runtime",
                 violation,
                 str(entry_path),
             )
-            for violation in find_private_runtime_imports(entry_path)
-        )
+            for violation in _private_runtime_imports(tree)
+        ]
     except Exception as exc:
-        diagnostics.append(
+        return [
             PluginDiagnostic(
                 "error",
                 "entry.compile",
                 f"{type(exc).__name__}: {exc}",
                 str(root),
             )
-        )
-    return diagnostics
+        ]
 
 
 def doctor_plugin(plugin_root: str | Path) -> dict[str, Any]:

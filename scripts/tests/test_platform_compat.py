@@ -212,7 +212,7 @@ class PlatformCompatTests(unittest.TestCase):
 
         env = {}
         with patch.object(preview, "os", SimpleNamespace(name="nt", environ=env)), \
-             patch.object(api, "_get_job_workspace_for_request", return_value={"preview_ports": [8888]}):
+             patch.object(api, "_load_job_for_request", return_value=({}, {"preview_ports": [8888]})):
             result = asyncio.run(api.create_job_preview_ticket("job-a", api.JobPreviewTicketRequest(port=8888), None))
             expiry = datetime.fromisoformat(result["expires_at"]).astimezone(timezone.utc).timestamp()
             self.assertAlmostEqual(expiry - time.time(), api._PREVIEW_TICKET_TTL_SECONDS, delta=5)
@@ -515,6 +515,28 @@ else:
                 with self.assertRaises(file_lock.StateLockBusy):
                     await SessionManager._save_to_disk_async(["fixture"])
         asyncio.run(scenario())
+
+    @unittest.skipIf(os.name == "nt", "POSIX attachment resource limits")
+    def test_feishu_download_rejects_success_reported_after_short_write(self):
+        from shlex import quote
+
+        from tcode_agent.server.feishu_runtime import LarkCLI, media
+
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / "lark-cli-fixture"
+            fixture = (
+                'import sys; from pathlib import Path; '
+                'destination = sys.argv[sys.argv.index("--output") + 1]; '
+                'size = 128 if "file_large" in sys.argv else 64; '
+                'Path(destination).open("wb", buffering=0).write(b"x" * size)'
+            )
+            executable.write_text(f'#!/bin/sh\nexec {quote(sys.executable)} -I -c {quote(fixture)} "$@"\n')
+            executable.chmod(0o700)
+            client = LarkCLI(str(executable))
+            with patch.object(media, "MAX_BYTES", 64):
+                self.assertEqual(asyncio.run(client.download("om_fixture", "file_small", "file")), b"x" * 64)
+                with self.assertRaisesRegex(ValueError, "超过"):
+                    asyncio.run(client.download("om_fixture", "file_large", "file"))
 
     def test_busy_http_response(self):
         from fastapi import FastAPI

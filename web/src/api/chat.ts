@@ -846,6 +846,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
             const heartbeatStatus = streamHeartbeatStatusText(
               data,
               Boolean(targetSessionId && contextCompactingSessions.has(targetSessionId)),
+              targetSessionId ? sessionStore.getSessionRuntimeState(targetSessionId) : undefined,
             );
             if (targetSessionId) {
               sessionStore.setSessionStatus(targetSessionId, heartbeatStatus);

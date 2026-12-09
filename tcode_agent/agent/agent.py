@@ -1917,23 +1917,20 @@ class Agent:
         workspace = metadata.get("agent_workspace") or {}
         workdir = str(workspace.get("control_workdir") or metadata.get("control_workdir")
                       or getattr(self, "workdir", "") or "")
-        # Avoid creating runtime directories just to inspect absent state.
-        runtime_root = Path(workdir or os.environ.get("TCODE_WORKDIR") or os.getcwd())
-        if (runtime_root / ".tcode/runtime/task_runtime/runtimes.json").is_file():
-            for item in TaskRuntimeStore.list(session_id=session.id, workdir=str(runtime_root)):
-                if item.get("status") not in {"queued", "running", "waiting_external", "waiting_review"}:
-                    continue
-                kind = item.get("runtime_kind")
-                if kind in {"subagent", "subagent_task"}:
-                    selected.add("task_wait")
-                elif kind in {"process", "sandbox_job"}:
-                    selected.add("process")
-                elif kind == "mcp_job":
-                    selected.update(tool.id for tool in getattr(self, "_mcp_discovery_tools", [])
-                                    if tool.server_name == "job-protocol-mcp"
-                                    and any(word in tool._tool_name.lower() for word in ("status", "result", "cancel", "get_job")))
-                elif kind == "agent_tool" and item.get("tool_name") in {"task", "process", "exec"}:
-                    selected.add("task_wait" if item.get("tool_name") == "task" else "process")
+        for item in TaskRuntimeStore.list(session_id=session.id, workdir=workdir or None):
+            if item.get("status") not in {"queued", "running", "waiting_external", "waiting_review"}:
+                continue
+            kind = item.get("runtime_kind")
+            if kind in {"subagent", "subagent_task"}:
+                selected.add("task_wait")
+            elif kind in {"process", "sandbox_job"}:
+                selected.add("process")
+            elif kind == "mcp_job":
+                selected.update(tool.id for tool in getattr(self, "_mcp_discovery_tools", [])
+                                if tool.server_name == "job-protocol-mcp"
+                                and any(word in tool._tool_name.lower() for word in ("status", "result", "cancel", "get_job")))
+            elif kind == "agent_tool" and item.get("tool_name") in {"task", "process", "exec"}:
+                selected.add("task_wait" if item.get("tool_name") == "task" else "process")
         return sorted(selected)
 
     async def _get_core_tool_definitions(self) -> list[ToolDefinition]:
@@ -2963,11 +2960,10 @@ class Agent:
                                     "The runtime requests approval for an exact local command or file operation "
                                     "that needs additional filesystem or network access."]
         if os.environ.get("TCODE_DESKTOP_MANAGED") == "1" and self._existing_session:
-            from ..server import project_files, project_roots
+            from ..server import project_files
             session = self._existing_session
-            owner = project_files.tool_owner({"workdir": workdir, **{
+            project = project_files.tool_inventory({"workdir": workdir, **{
                 k: getattr(session, k, "") for k in ("workspace_id", "tenant_id", "user_id")}})
-            project = project_roots.inventory(os.environ["TCODE_WORKDIR"], owner) if owner else None
             if project and project["roots"] and (len(project["roots"]) > 1 or project["default_id"] != "primary"):
                 shell_hint = (
                     "Host commands and file tools use the project's default folder for relative paths."

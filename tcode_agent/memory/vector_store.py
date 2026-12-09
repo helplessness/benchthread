@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-import json
+import errno
 import hashlib
+import json
 import os
-import tempfile
+import shutil
 import threading
 from collections import OrderedDict
+from contextlib import ExitStack, contextmanager
 from heapq import nlargest
 from pathlib import Path
 from typing import Any
+
+from ..atomic_storage import file_transaction
 
 
 def _import_faiss():
@@ -21,7 +25,7 @@ def _import_faiss():
 
 
 class FaissVectorStore:
-    _cache: "OrderedDict[str, tuple[tuple[int, int, int, int], Any, list[str], dict[str, Any]]]" = OrderedDict()
+    _cache: "OrderedDict[str, tuple[tuple[int, ...], Any, list[str], dict[str, Any]]]" = OrderedDict()
     _cache_lock = threading.RLock()
 
     @classmethod
@@ -31,6 +35,58 @@ class FaissVectorStore:
     @classmethod
     def _meta_path(cls, base_path: Path) -> Path:
         return base_path.with_suffix(base_path.suffix + ".faiss.meta.json")
+
+    @staticmethod
+    def _pending_path(index_path: Path) -> Path:
+        return index_path.with_name(f".{index_path.name}.publish")
+
+    @staticmethod
+    def _link_or_copy(source: Path, target: Path) -> None:
+        try:
+            os.link(source, target)
+        except OSError as exc:
+            if exc.errno not in {errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.ENOSYS, errno.EXDEV, errno.EMLINK}:
+                raise
+            shutil.copy2(source, target)
+
+    @classmethod
+    def _recover_publication(cls, index_path: Path) -> None:
+        pending = cls._pending_path(index_path)
+        if not pending.is_dir():
+            return
+        staged_meta = pending / "metadata"
+        if staged_meta.exists() and not (pending / "index").exists():
+            # The index was replaced without committing its matching metadata.
+            previous = pending / "previous"
+            if previous.exists():
+                restored = pending / "restore"
+                restored.unlink(missing_ok=True)
+                cls._link_or_copy(previous, restored)
+                os.replace(restored, index_path)
+            else:
+                index_path.unlink(missing_ok=True)
+        # Clear the rollback marker before removing its backup.
+        staged_meta.unlink(missing_ok=True)
+        shutil.rmtree(pending)
+
+    @classmethod
+    @contextmanager
+    def _pair_transaction(cls, base_path: Path, *, write: bool = False):
+        index_path = cls._index_path(base_path)
+        if not write and not index_path.parent.is_dir():
+            yield
+            return
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(file_transaction(index_path.parent / ".faiss"))
+            except OSError as exc:
+                if (write or exc.errno not in {errno.EACCES, errno.EPERM, errno.EROFS}
+                        or cls._pending_path(index_path).exists()):
+                    raise
+                # An existing pair can also be used from a read-only directory.
+            else:
+                cls._recover_publication(index_path)
+            yield
 
     @classmethod
     def write(
@@ -99,45 +155,37 @@ class FaissVectorStore:
             record_digests.extend(digests)
         if len(ids) != count or index is None:
             raise ValueError('FAISS batch count does not match the snapshot')
-        cls._persist(base_path, index, {
-            "schema_version": 4, "ids": ids, "dim": dim, "index_type": index_type,
-            "embedding_version": str(embedding_version or ""),
-            "configured_embedding_version": configured_embedding_version,
-            "content_digest": str(content_digest or ""), "record_digests": list(record_digests or []),
-        })
+        with cls._pair_transaction(base_path, write=True):
+            cls._persist(base_path, index, {
+                "schema_version": 4, "ids": ids, "dim": dim, "index_type": index_type,
+                "embedding_version": str(embedding_version or ""),
+                "configured_embedding_version": configured_embedding_version,
+                "content_digest": str(content_digest or ""), "record_digests": record_digests,
+            })
 
     @classmethod
     def _persist(cls, base_path: Path, index, metadata: dict[str, Any]) -> None:
+        """Publish a pair while holding its file transaction."""
         faiss, _ = _import_faiss()
+        index_path = cls._index_path(base_path)
+        pending = cls._pending_path(index_path)
+        pending.mkdir(mode=0o700)
+        staged_index = pending / "index"
+        staged_meta = pending / "metadata"
+        try:
+            staged_index.touch(mode=0o600)
+            faiss.write_index(index, str(staged_index))
+            metadata = {**metadata, "index_sha256": cls._file_digest(staged_index)}
+            staged_meta.touch(mode=0o600)
+            with staged_meta.open("w", encoding="utf-8") as stream:
+                json.dump(metadata, stream, ensure_ascii=False, indent=2)
+            if index_path.exists():
+                cls._link_or_copy(index_path, pending / "previous")
+            os.replace(staged_index, index_path)
+            os.replace(staged_meta, cls._meta_path(base_path))
+        finally:
+            cls._recover_publication(index_path)
         with cls._cache_lock:
-            index_path = cls._index_path(base_path)
-            meta_path = cls._meta_path(base_path)
-            index_path.parent.mkdir(parents=True, exist_ok=True)
-            descriptor, temporary_index = tempfile.mkstemp(
-                prefix=f".{index_path.name}.", dir=index_path.parent
-            )
-            os.close(descriptor)
-            descriptor, temporary_meta = tempfile.mkstemp(
-                prefix=f".{meta_path.name}.", dir=meta_path.parent
-            )
-            os.close(descriptor)
-            try:
-                faiss.write_index(index, temporary_index)
-                metadata = {**metadata, "index_sha256": cls._file_digest(Path(temporary_index))}
-                Path(temporary_meta).write_text(
-                    json.dumps(
-                        metadata,
-                        ensure_ascii=False,
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-                os.replace(temporary_index, index_path)
-                os.replace(temporary_meta, meta_path)
-            finally:
-                for temporary in (temporary_index, temporary_meta):
-                    if os.path.exists(temporary):
-                        os.unlink(temporary)
             cls._cache.pop(base_path.expanduser().resolve(strict=False).as_posix(), None)
 
     @staticmethod
@@ -154,15 +202,14 @@ class FaissVectorStore:
         """复用未变化索引；Flat 支持删除/替换，HNSW 支持纯追加。"""
         if len(set(ids)) != len(ids):
             raise ValueError("FAISS ids must be unique")
-        with cls._cache_lock:
-            metadata = cls.metadata(base_path)
-            if not cls.exists(base_path) or metadata.get("embedding_version") != embedding_version:
+        with cls._pair_transaction(base_path, write=True):
+            if not cls.exists(base_path):
                 return "rebuild_required"
             try:
-                index, current_ids = cls._load_cached(base_path)
+                index, current_ids, metadata = cls._load_cached(base_path, embedding_version)
             except (OSError, ValueError, RuntimeError):
                 return "rebuild_required"
-            if index is None:
+            if index is None or metadata.get("embedding_version") != embedding_version:
                 return "rebuild_required"
             wanted, current = set(ids), set(current_ids)
             changed = wanted.intersection(changed_vectors)
@@ -199,30 +246,40 @@ class FaissVectorStore:
             })
             return "incremental"
 
+    @staticmethod
+    def _signature(*paths: Path) -> tuple[int, ...]:
+        signature: list[int] = []
+        for path in paths:
+            info = path.stat()
+            signature.extend((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+        return tuple(signature)
+
     @classmethod
-    def _load_cached(cls, base_path: Path):
+    def _load_cached(cls, base_path: Path, expected_embedding_version: str = ""):
+        """Read both artifacts and metadata together under a file transaction."""
         index_path = cls._index_path(base_path)
         meta_path = cls._meta_path(base_path)
         cache_key = base_path.expanduser().resolve(strict=False).as_posix()
         with cls._cache_lock:
-            signature = (
-                index_path.stat().st_mtime_ns,
-                index_path.stat().st_size,
-                meta_path.stat().st_mtime_ns,
-                meta_path.stat().st_size,
-            )
+            signature = cls._signature(index_path, meta_path)
             cached = cls._cache.get(cache_key)
             if cached is not None and cached[0] == signature:
                 cls._cache.move_to_end(cache_key)
-                return cached[1], cached[2]
-            faiss, _ = _import_faiss()
+                return cached[1], cached[2], cached[3]
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict):
+                return None, [], {}
+            if expected_embedding_version and meta.get("embedding_version") != expected_embedding_version:
+                return None, [], meta
             ids = meta.get("ids", [])
             if not isinstance(ids, list) or not ids:
-                return None, []
+                return None, [], meta
             if meta.get("index_sha256") and cls._file_digest(index_path) != meta["index_sha256"]:
                 raise ValueError("FAISS index and ID metadata belong to different generations")
+            faiss, _ = _import_faiss()
             index = faiss.read_index(str(index_path))
+            if cls._signature(index_path, meta_path) != signature:
+                raise ValueError("FAISS files changed during load")
             if index.ntotal != len(ids) or len(set(ids)) != len(ids) or index.d != int(meta.get("dim") or 0):
                 raise ValueError("FAISS index and ID metadata mismatch")
             try:
@@ -239,12 +296,13 @@ class FaissVectorStore:
                 )
             except Exception:
                 max_cache_entries = 2
-            if max_cache_entries and index_path.stat().st_size <= max_cache_bytes:
-                cls._cache[cache_key] = (signature, index, [str(value) for value in ids], meta)
+            identifiers = [str(value) for value in ids]
+            if max_cache_entries and signature[2] <= max_cache_bytes:
+                cls._cache[cache_key] = (signature, index, identifiers, meta)
                 cls._cache.move_to_end(cache_key)
                 while len(cls._cache) > max_cache_entries:
                     cls._cache.popitem(last=False)
-            return index, [str(value) for value in ids]
+            return index, identifiers, meta
 
     @classmethod
     def search(
@@ -257,22 +315,16 @@ class FaissVectorStore:
         allowed_ids: set[str] | None = None,
         expected_digests: dict[str, str] | None = None,
     ) -> list[tuple[str, float]]:
-        index_path = cls._index_path(base_path)
-        meta_path = cls._meta_path(base_path)
-        if not index_path.exists() or not meta_path.exists():
-            return []
-        if expected_embedding_version:
-            metadata = cls.metadata(base_path)
-            if (
-                str(metadata.get("embedding_version") or "")
-                != str(expected_embedding_version)
-            ):
+        expected_version = str(expected_embedding_version or "")
+        with cls._pair_transaction(base_path):
+            if not cls.exists(base_path):
                 return []
-
-        faiss, np = _import_faiss()
-        index, ids = cls._load_cached(base_path)
+            index, ids, metadata = cls._load_cached(base_path, expected_version)
+        if expected_version and metadata.get("embedding_version") != expected_version:
+            return []
         if index is None or not ids:
             return []
+        faiss, np = _import_faiss()
         q = np.array([query_vector], dtype="float32")
         if q.shape[1] != index.d:
             return []
@@ -280,7 +332,7 @@ class FaissVectorStore:
             raise ValueError('FAISS query vector must be finite')
         faiss.normalize_L2(q)
         if allowed_ids is not None or expected_digests is not None:
-            digests = cls.metadata(base_path).get("record_digests", [])
+            digests = metadata.get("record_digests", [])
             positions = [i for i, identifier in enumerate(ids) if
                          (allowed_ids is None or identifier in allowed_ids) and
                          (expected_digests is None or i < len(digests) and expected_digests.get(identifier) == digests[i])]
@@ -319,7 +371,8 @@ class FaissVectorStore:
     def read_vectors(cls, base_path: Path) -> tuple[list[str], list[list[float]]]:
         """Reconstruct stored vectors so unchanged records can be reused."""
 
-        index, ids = cls._load_cached(base_path)
+        with cls._pair_transaction(base_path):
+            index, ids, _ = cls._load_cached(base_path)
         if index is None or not ids:
             return [], []
         vectors: list[list[float]] = []
@@ -336,15 +389,15 @@ class FaissVectorStore:
         if not path.exists():
             return {}
         key = base_path.expanduser().resolve(strict=False).as_posix()
-        with cls._cache_lock:
-            cached = cls._cache.get(key)
-            index_path = cls._index_path(base_path)
-            if cached and index_path.exists() and cached[0] == (index_path.stat().st_mtime_ns, index_path.stat().st_size, path.stat().st_mtime_ns, path.stat().st_size):
-                return cached[3]
-        try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
+        with cls._pair_transaction(base_path):
+            with cls._cache_lock:
+                cached = cls._cache.get(key)
+                if cached and cls.exists(base_path) and cached[0] == cls._signature(cls._index_path(base_path), path):
+                    return cached[3]
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                return {}
         return dict(value) if isinstance(value, dict) else {}
 
     @classmethod
@@ -359,17 +412,45 @@ class FaissVectorStore:
         return cls._index_path(base_path).exists() and cls._meta_path(base_path).exists()
 
     @classmethod
-    def remove(cls, base_path: Path) -> None:
+    def remove(cls, base_path: Path, *, legacy: bool = False) -> list[str]:
         """Remove one index and invalidate its in-process cache."""
 
-        for path in (cls._index_path(base_path), cls._meta_path(base_path)):
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
-        key = base_path.expanduser().resolve(strict=False).as_posix()
+        removed = []
+        bases = dict.fromkeys((base_path, base_path.with_suffix("")) if legacy else (base_path,))
+        if cls._index_path(base_path).parent.is_dir():
+            with cls._pair_transaction(base_path, write=True):
+                for base in bases:
+                    if base != base_path:
+                        cls._recover_publication(cls._index_path(base))
+                    for path in (cls._index_path(base), cls._meta_path(base)):
+                        try:
+                            path.unlink()
+                        except FileNotFoundError:
+                            continue
+                        removed.append(path.name)
         with cls._cache_lock:
-            cls._cache.pop(key, None)
+            for base in bases:
+                cls._cache.pop(base.expanduser().resolve(strict=False).as_posix(), None)
+        return removed
+
+    @classmethod
+    def prune_generations(cls, directory: Path, *, keep: str, older_than: float) -> None:
+        """Prune old immutable snapshots while preserving the directory lock."""
+        if not directory.is_dir():
+            return
+        with file_transaction(directory / ".faiss"):
+            for path in directory.iterdir():
+                pending = path.name.startswith(".") and path.name.endswith(".faiss.publish")
+                if not pending and not path.name.endswith((".faiss", ".faiss.meta.json")):
+                    continue
+                base_name = (path.name.removeprefix(".").removesuffix(".faiss.publish") if pending
+                             else path.name.removesuffix(".meta.json").removesuffix(".faiss"))
+                if str(directory / base_name) == keep or path.stat().st_mtime >= older_than:
+                    continue
+                if pending and path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink(missing_ok=True)
 
     @classmethod
     def available(cls) -> bool:

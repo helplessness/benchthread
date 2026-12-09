@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { getLegacyJobDetails, getRuntimeJob, recoverJobArtifacts } from './jobs';
+import { getLegacyJobDetails, getRuntimeJob, recoverJobArtifacts, resumeJob, retryJob } from './jobs';
 import { readFileSync } from 'node:fs';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -15,15 +15,24 @@ it('does not request either legacy endpoint for built-in jobs', async () => {
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it('preserves workspace and timeline requests for external TMCP', async () => {
+it.each([{ timeline: [] }, { timeline: [{ title: 'Done' }] }])(
+  'uses the workspace timeline in a single request (%j)', async ({ timeline }) => {
+    const workspace = { workdir: '/workspace/remote', lifecycle_status: 'completed', timeline };
+    respond(200, { workspace });
+    expect(await getLegacyJobDetails('external', {})).toEqual(workspace);
+    expect(fetch).toHaveBeenCalledExactlyOnceWith('/api/jobs/external/workspace', { signal: undefined });
+  },
+);
+
+it('requests a timeline after a successful workspace response from an older service', async () => {
   vi.stubGlobal('fetch', vi.fn(async (url: string) => new Response(JSON.stringify(url.endsWith('/timeline')
     ? { lifecycle_status: 'completed', timeline: [{ title: 'Done' }] }
     : { workspace: { workdir: '/workspace/remote', artifacts: ['echo.dat'] } }))));
   expect(await getLegacyJobDetails('external', {})).toEqual({
     workdir: '/workspace/remote', artifacts: ['echo.dat'], lifecycle_status: 'completed', timeline: [{ title: 'Done' }],
   });
-  expect(fetch).toHaveBeenCalledWith('/api/jobs/external/workspace');
-  expect(fetch).toHaveBeenCalledWith('/api/jobs/external/timeline');
+  expect(fetch).toHaveBeenNthCalledWith(1, '/api/jobs/external/workspace', { signal: undefined });
+  expect(fetch).toHaveBeenNthCalledWith(2, '/api/jobs/external/timeline', { signal: undefined });
 });
 
 it.each([[404, 'workspace'], [403, 'timeline'], [503, 'timeline']])(
@@ -34,9 +43,31 @@ it.each([[404, 'workspace'], [403, 'timeline'], [503, 'timeline']])(
     await expect(getLegacyJobDetails('external', {})).rejects.toThrow(
       /^无法读取任务详情，请检查访问权限或服务状态$/,
     );
-    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch).toHaveBeenCalledTimes(path === 'workspace' ? 1 : 2);
   },
 );
+
+it('does not request a compatibility timeline after the job view is cancelled', async () => {
+  const controller = new AbortController();
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    controller.abort();
+    return new Response(JSON.stringify({ workspace: {} }));
+  }));
+  await expect(getLegacyJobDetails('external', {}, controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  expect(fetch).toHaveBeenCalledExactlyOnceWith('/api/jobs/external/workspace', { signal: controller.signal });
+});
+
+it('retains an accepted job ID when the Tracker update conflicts', async () => {
+  respond(200, { job_id: 'replacement', tracker_update: 'conflict' });
+  expect(await retryJob('previous/job', { reuse_issue: false })).toMatchObject({
+    job_id: 'replacement', tracker_update: 'conflict',
+  });
+  expect(fetch).toHaveBeenCalledExactlyOnceWith('/api/jobs/previous%2Fjob/retry', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"reuse_issue":false}',
+  });
+  respond(503, {});
+  await expect(resumeJob('previous')).rejects.toThrow('恢复任务失败');
+});
 
 it('allows tracker-only jobs to omit the optional runtime projection', async () => {
   respond(200, { job: null, projection_state: 'tracker_only' });

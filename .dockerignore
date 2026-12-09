@@ -16,5 +16,7 @@ upload
 workdirs
 web/node_modules
 web/dist
+# The runtime image uses the Web build from the web-builder stage.
+tcode_agent/server/static
 config/sandbox_production.env
 docs_my

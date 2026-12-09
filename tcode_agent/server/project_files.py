@@ -8,15 +8,14 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
+from ..atomic_storage import rename_exclusive
 from . import workdirs, project_roots
 
 PREFIX = "@project"
 
 
 def binding(runtime, context):
-    if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
-        return None
-    return next((row for row in project_roots.list_roots(runtime, context) if row["root_id"] == "primary"), None)
+    return project_roots.find_root(runtime, context, "primary")
 
 
 def project_names(runtime, context):
@@ -65,6 +64,11 @@ def available(row):
             return True
     except HTTPException:
         return False
+
+
+def darwin_directory_path(info):
+    """Address an open directory by its device and inode on macOS."""
+    return Path(f"/.vol/{info.st_dev}/{info.st_ino}")
 
 
 def snapshot(row, rel, workspace):
@@ -118,15 +122,7 @@ def managed_input_snapshot(workspace, relative):
     return snapshot({"path": workspace, "device": info.st_dev, "inode": info.st_ino}, relative, workspace)
 
 
-def tool_input_binding(decision, extra):
-    """Only the authenticated owner's exact managed workspace may use its grant."""
-    if os.environ.get("TCODE_DESKTOP_MANAGED") != "1" or decision.blocked or not decision.relative_path:
-        return None
-    owner = tool_owner(extra)
-    return binding(os.environ["TCODE_WORKDIR"], owner) if owner else None
-
-
-def tool_owner(extra):
+def _tool_workspace(extra):
     if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
         return None
     runtime = os.environ.get("TCODE_WORKDIR", "")
@@ -139,8 +135,27 @@ def tool_owner(extra):
     expected = workdirs.resolve_user_workdir_path(runtime, owner.workspace_id, tenant_id=owner.tenant_id, user_id=owner.user_id)
     if Path(workspace).resolve() != expected:
         return None
-    workdirs.assert_workspace_active(runtime, owner)
-    return owner
+    return runtime, owner
+
+
+def tool_owner(extra):
+    if workspace := _tool_workspace(extra):
+        runtime, owner = workspace
+        workdirs.assert_workspace_active(runtime, owner)
+        return owner
+    return None
+
+
+def tool_inventory(extra):
+    if workspace := _tool_workspace(extra):
+        return project_roots.inventory(*workspace)
+    return None
+
+
+def _tool_root(extra, root_id):
+    if workspace := _tool_workspace(extra):
+        return project_roots.find_root(*workspace, root_id, require_active=True)
+    return None
 
 
 def selected_tool_grant(decision, extra):
@@ -148,44 +163,84 @@ def selected_tool_grant(decision, extra):
     root_id = decision.metadata.get("desktop_root_id")
     if not root_id:
         return None
-    owner = tool_owner(extra)
-    if owner:
-        for row in project_roots.list_roots(os.environ["TCODE_WORKDIR"], owner):
-            if row["root_id"] == root_id and row["grant_id"] == decision.metadata.get("desktop_grant_id"):
-                return row
+    if isinstance(root_id, str):
+        row = _tool_root(extra, root_id)
+        if row and row["grant_id"] == decision.metadata.get("desktop_grant_id"):
+            return row
     raise HTTPException(409, "项目目录授权已变更，请重新选择")
 
 
-def publish_bound(runtime, owner, row, relative, data, *, expected=None):
+def publish_bound(runtime, owner, row, relative, data, *, expected=None, source_sha256=None, hash_source=False):
     """Publish only while the same workspace generation still owns this directory."""
+    return _publish_authorized(
+        runtime, owner, row, relative, data, expected=expected, source_sha256=source_sha256, hash_source=hash_source,
+    )
+
+
+def _publish_authorized(runtime, owner, grant, relative, data, *, expected, optional=False, source_sha256=None, hash_source=False):
     from ..runtime.sandbox.macos_native import publish_file
-    with workdirs._WORKSPACE_MUTATION_LOCK:
-        workdirs.assert_workspace_active(runtime, owner)
-        check_writable(runtime, owner, row)
-        with opened(row, "", directory=True) as fd:
-            publish_file(fd, relative, data, expected=expected)
+
+    with publication_guard(runtime, owner, grant, optional=optional) as before_publish:
+        if before_publish is not None:
+            with opened(grant, "", directory=True) as fd:
+                return publish_file(
+                    fd, relative, data, expected=expected, before_publish=before_publish, source_sha256=source_sha256,
+                    hash_source=hash_source,
+                )
 
 
-def check_writable(runtime, owner, grant):
-    current = next((r for r in project_roots.list_roots(runtime, owner) if r["root_id"] == grant["root_id"]), None)
-    if current != dict(grant) or current["access"] != "rw":
+@contextmanager
+def publication_guard(runtime, owner, grant, *, optional=False):
+    """Check a bound grant and yield the final authorization check to call after staging."""
+    if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
+        if optional:
+            yield None
+            return
         raise HTTPException(409, "项目关联或写入权限已变更")
+    with project_roots.database(runtime) as db:
+        with db:
+            db.execute("BEGIN")
+            current = project_roots._read_root(db, owner, grant["root_id"], require_active=not optional)
+        if not _same_writable_grant(current, grant):
+            if optional:
+                yield None
+                return
+            raise HTTPException(409, "项目关联或写入权限已变更")
+
+        def before_publish():
+            # Keep the write lock through the final filesystem operation, after the bytes are staged.
+            db.execute("BEGIN IMMEDIATE")
+            current = project_roots._read_root(db, owner, grant["root_id"], require_active=not optional)
+            if not _same_writable_grant(current, grant):
+                raise HTTPException(409, "项目关联或写入权限已变更")
+
+        yield before_publish
+
+
+def _same_writable_grant(current, grant):
+    return current is not None and current["access"] == "rw" and current == dict(grant)
 
 
 def mirror_upload(runtime, owner, grant, relative, temporary):
     """A change to the optional project copy must not redirect or discard the chat attachment."""
-    with workdirs._WORKSPACE_MUTATION_LOCK:
-        workdirs.assert_workspace_active(runtime, owner)
-        if grant["access"] == "rw" and binding(runtime, owner) == grant:
-            with temporary.open("rb") as source:
-                publish_bound(runtime, owner, grant, relative, source)
+    if grant["root_id"] == "primary" and grant["access"] == "rw":
+        with temporary.open("rb") as source:
+            _publish_authorized(runtime, owner, grant, relative, source, expected=None, optional=True)
 
 
 def rename_bound(runtime, owner, grant, relative, name):
-    with workdirs._WORKSPACE_MUTATION_LOCK:
-        workdirs.assert_workspace_active(runtime, owner)
-        check_writable(runtime, owner, grant)
-        change_entry(grant, relative, name)
+    if any(not part or part.startswith(".") for part in relative.split("/")):
+        raise HTTPException(403, "项目路径不可访问")
+    parent, _, old = relative.rpartition("/")
+    with publication_guard(runtime, owner, grant) as before_publish:
+        before_publish()
+        with opened(grant, parent, directory=True) as fd:
+            if not stat.S_ISREG(os.stat(old, dir_fd=fd, follow_symlinks=False).st_mode):
+                raise HTTPException(400, "只能操作普通项目文件")
+            try:
+                rename_exclusive(old, name, src_dir_fd=fd, dst_dir_fd=fd)
+            except FileExistsError as exc:
+                raise HTTPException(409, "目标名称已存在") from exc
 
 
 def entries(row, rel):
@@ -202,40 +257,27 @@ def entries(row, rel):
         return sorted(result, key=lambda item: (item["type"] != "directory", item["name"].casefold()))
 
 
-def change_entry(row, rel, new_name=None):
-    if any(not part or part.startswith(".") for part in rel.split("/")):
-        raise HTTPException(403, "项目路径不可访问")
-    parent, _, name = rel.rpartition("/")
-    with opened(row, parent, directory=True) as fd:
-        if not name or name.startswith(".") or not stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
-            raise HTTPException(400, "只能操作普通项目文件")
-        if new_name is not None:
-            try:
-                os.link(name, new_name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-            except FileExistsError:
-                raise HTTPException(409, "目标名称已存在")
-        os.unlink(name, dir_fd=fd)
-
-
-def trash_bound(runtime, scope, grant, rel):
+def trash_bound(runtime, scope, grant, rel, *, expected=None):
     """Use the macOS Trash (including Put Back); never fall back to unlink."""
     import subprocess
     import sys
     if sys.platform != "darwin" or any(not p or p.startswith(".") or p == "node_modules" for p in rel.split("/")):
         raise HTTPException(400, "只能将已关联项目内的普通文件或文件夹移到废纸篓")
     parent, _, name = rel.rpartition("/")
-    with workdirs._WORKSPACE_MUTATION_LOCK:
-        workdirs.assert_workspace_active(runtime, scope)
-        check_writable(runtime, scope, grant)
+    with publication_guard(runtime, scope, grant) as before_publish:
+        before_publish()
         with opened(grant, parent, directory=True) as src:
             mode = os.stat(name, dir_fd=src, follow_symlinks=False).st_mode
             if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
                 raise HTTPException(400, "不支持移动符号链接或特殊文件")
+            if expected is not None:
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                with os.fdopen(os.open(name, flags, dir_fd=src), "rb") as current:
+                    info = os.fstat(current.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or current.read(len(expected) + 1) != expected:
+                        raise HTTPException(409, "文件已变化，未执行撤销")
             try:
-                directory = os.fstat(src)
-                # Darwin's device/inode namespace addresses the directory we validated,
-                # even if a path component is renamed while the command starts.
-                subprocess.run(["/usr/bin/trash", "./" + name], cwd=f"/.vol/{directory.st_dev}/{directory.st_ino}",
+                subprocess.run(["/usr/bin/trash", "./" + name], cwd=darwin_directory_path(os.fstat(src)),
                                stdin=subprocess.DEVNULL, capture_output=True,
                                check=True, timeout=15)
             except (OSError, subprocess.SubprocessError) as exc:

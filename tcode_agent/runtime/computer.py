@@ -259,3 +259,22 @@ async def end_computer_task(task_id: str, terminal_id: str) -> bool:
             str(task_id), type(exc).__name__,
         )
         return False
+
+
+async def finalize_computer_task(task_id: str, terminal_id: str) -> bool:
+    """Run bounded cleanup without letting cleanup faults replace turn outcome."""
+    cleanup = asyncio.create_task(end_computer_task(task_id, terminal_id))
+    try:
+        return await asyncio.wait_for(asyncio.shield(cleanup), timeout=6)
+    except asyncio.CancelledError:
+        try:
+            await asyncio.wait_for(asyncio.shield(cleanup), timeout=6)
+        except (asyncio.CancelledError, Exception):
+            pass
+        raise
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "Computer terminal finalizer failed for %s: %s",
+            task_id, type(exc).__name__,
+        )
+        return False

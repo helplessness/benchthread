@@ -587,132 +587,133 @@ def copy_template_to_workdir(server_workdir: str, target: Path) -> str:
     return warning
 
 
-def ensure_default_user_workdirs(
+def list_user_workdir_entries(
     server_workdir: str,
-    default_names: tuple[str, ...] = DEFAULT_USER_WORKDIRS,
     *,
-    tenant_id: str = "",
-    user_id: str = "",
-) -> None:
-    with _WORKSPACE_MUTATION_LOCK:
-        root = user_workdirs_root(
-            server_workdir,
-            tenant_id=tenant_id,
-            user_id=user_id,
-        )
+    tenant_id: str,
+    user_id: str,
+    include_hidden: bool = False,
+) -> list[tuple[Path, dict[str, Any]]]:
+    """List visible directories first, followed by other registered paths for recovery."""
+
+    root = user_workdirs_root(server_workdir, tenant_id=tenant_id, user_id=user_id)
+    if not include_hidden:
         root.mkdir(parents=True, exist_ok=True)
-        existing_dirs = [item for item in root.iterdir() if item.is_dir()]
-        if existing_dirs:
-            return
-        for name in default_names:
-            context = WorkspaceContext(
-                tenant_id=sanitize_owner_id(tenant_id, default_tenant_id()),
-                user_id=sanitize_owner_id(user_id, default_user_id()),
-                workspace_id=sanitize_workdir_name(name),
-            )
-            if workspace_is_hidden(server_workdir, context):
+    try:
+        directories = sorted(
+            (entry for entry in root.iterdir() if entry.is_dir()), key=lambda path: path.name.lower(),
+        )
+    except OSError:
+        if not include_hidden:
+            raise
+        directories = []
+    if not directories and not include_hidden:
+        return []
+
+    states = list_workspace_states(server_workdir, tenant_id=tenant_id, user_id=user_id)
+    states_by_name = {row["workspace_id"]: row for row in states}
+    entries = []
+    for directory in directories:
+        state = states_by_name.get(directory.name, {})
+        if state.get("status") not in _HIDDEN_WORKSPACE_STATUSES:
+            entries.append((directory, state))
+
+    if include_hidden:
+        visible = {directory.name for directory, _ in entries}
+        for state in states:
+            name = str(state["workspace_id"] or "").strip()
+            if not name or name in visible:
                 continue
-            target = resolve_user_workdir_path(
-                server_workdir,
-                name,
-                tenant_id=tenant_id,
-                user_id=user_id,
-            )
-            target.mkdir(parents=True, exist_ok=True)
-            copy_template_to_workdir(server_workdir, target)
+            try:
+                directory = resolve_user_workdir_path(
+                    server_workdir, name, tenant_id=tenant_id, user_id=user_id,
+                )
+            except (HTTPException, OSError, RuntimeError, ValueError):
+                continue
+            # A configured Tracker database can outlive its workspace directory.
+            entries.append((directory, state))
+    return entries
 
 
 def list_user_workdirs(
     server_workdir: str,
-    default_names: tuple[str, ...] = DEFAULT_USER_WORKDIRS,
     *,
     tenant_id: str = "",
     user_id: str = "",
 ) -> list[dict[str, Any]]:
     safe_tenant_id = sanitize_owner_id(tenant_id, default_tenant_id())
     safe_user_id = sanitize_owner_id(user_id, default_user_id())
-    root = user_workdirs_root(
-        server_workdir,
-        tenant_id=safe_tenant_id,
-        user_id=safe_user_id,
-    )
-    root.mkdir(parents=True, exist_ok=True)
     rows: list[dict[str, Any]] = []
-    for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-        if not entry.is_dir():
-            continue
-        context = WorkspaceContext(
-            tenant_id=safe_tenant_id,
-            user_id=safe_user_id,
-            workspace_id=entry.name,
-        )
-        state = workspace_state(server_workdir, context) or {}
-        if state.get("status") in _HIDDEN_WORKSPACE_STATUSES:
-            continue
+    entries = list_user_workdir_entries(server_workdir, tenant_id=safe_tenant_id, user_id=safe_user_id)
+    for entry, state in entries:
         try:
             stat = entry.stat()
-            rows.append(
-                {
-                    "name": entry.name,
-                    "workspace_id": entry.name,
-                    "tenant_id": safe_tenant_id,
-                    "owner_user_id": safe_user_id,
-                    "path": entry.as_posix(),
-                    "created_at": float(stat.st_ctime),
-                    "updated_at": float(stat.st_mtime),
-                }
-            )
-        except Exception:
-            rows.append(
-                {
-                    "name": entry.name,
-                    "workspace_id": entry.name,
-                    "tenant_id": safe_tenant_id,
-                    "owner_user_id": safe_user_id,
-                    "path": entry.as_posix(),
-                    "created_at": 0.0,
-                    "updated_at": 0.0,
-                }
-            )
-        rows[-1]["display_name"] = state.get("display_name") or entry.name
+            created_at, updated_at = float(stat.st_ctime), float(stat.st_mtime)
+        except OSError:
+            created_at = updated_at = 0.0
+        rows.append({
+            "name": entry.name,
+            "workspace_id": entry.name,
+            "display_name": state.get("display_name") or entry.name,
+            "tenant_id": safe_tenant_id,
+            "owner_user_id": safe_user_id,
+            "path": entry.as_posix(),
+            "created_at": created_at,
+            "updated_at": updated_at,
+        })
     return rows
+
+
+@contextmanager
+def locked_workspace_creation_path(server_workdir: str, context: WorkspaceContext) -> Iterator[Path]:
+    """Serialize Web and desktop publication of the same managed directory."""
+    safe_name = sanitize_workdir_name(context.workspace_id)
+    if not safe_name:
+        raise HTTPException(400, "invalid workdir name")
+    root = user_workdirs_root(server_workdir, tenant_id=context.tenant_id, user_id=context.user_id)
+    target = root / safe_name
+    database = workspace_state_db_path(server_workdir)
+    # Fold case for filesystems where spellings like Project and project share a directory.
+    lock_key = hashlib.sha256(os.fsencode(str(target).casefold())).hexdigest()
+    lock = database.with_name(f"{database.name}.creation-locks") / lock_key
+    try:
+        with _WORKSPACE_MUTATION_LOCK, file_transaction(lock):
+            if target.is_symlink():
+                raise HTTPException(403, "workdir is a symbolic link")
+            yield target
+    except StateLockBusy as exc:
+        raise HTTPException(409, "workdir creation is already in progress") from exc
+
+
+def workspace_directory_matches(path: Path, identity: os.stat_result) -> bool:
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISDIR(current.st_mode) and os.path.samestat(current, identity)
 
 
 def create_user_workdir(
     server_workdir: str,
     name: str,
-    default_names: tuple[str, ...] = DEFAULT_USER_WORKDIRS,
     *,
     tenant_id: str = "",
     user_id: str = "",
 ) -> dict[str, Any]:
-    safe_tenant_id = sanitize_owner_id(tenant_id, default_tenant_id())
-    safe_user_id = sanitize_owner_id(user_id, default_user_id())
-    with _WORKSPACE_MUTATION_LOCK:
-        user_workdirs_root(
-            server_workdir,
-            tenant_id=safe_tenant_id,
-            user_id=safe_user_id,
-        ).mkdir(parents=True, exist_ok=True)
-        safe_name = sanitize_workdir_name(name)
-        label = name.strip()
-        if not label.isascii():
-            if len(label) > 100 or any(not (c.isalnum() or c in " ._-（）()") for c in label):
-                raise HTTPException(400, "工作区名称最多 100 字，可使用中文、字母、数字、空格、括号、点、下划线或短横线")
-            safe_name = "ws-" + hashlib.sha256(label.encode()).hexdigest()[:24]
-        if not safe_name:
-            raise HTTPException(400, "workdir name is required")
-        target = resolve_user_workdir_path(
-            server_workdir,
-            safe_name,
-            tenant_id=safe_tenant_id,
-            user_id=safe_user_id,
-        )
-        context = WorkspaceContext(
-            tenant_id=safe_tenant_id,
-            user_id=safe_user_id,
-            workspace_id=safe_name,
-        )
+    safe_name = sanitize_workdir_name(name)
+    label = name.strip()
+    if not label.isascii():
+        if len(label) > 100 or any(not (c.isalnum() or c in " ._-（）()") for c in label):
+            raise HTTPException(400, "工作区名称最多 100 字，可使用中文、字母、数字、空格、括号、点、下划线或短横线")
+        safe_name = "ws-" + hashlib.sha256(label.encode()).hexdigest()[:24]
+    if not safe_name:
+        raise HTTPException(400, "workdir name is required")
+    context = WorkspaceContext(
+        tenant_id=sanitize_owner_id(tenant_id, default_tenant_id()),
+        user_id=sanitize_owner_id(user_id, default_user_id()),
+        workspace_id=safe_name,
+    )
+    with locked_workspace_creation_path(server_workdir, context) as target:
         state = workspace_state(server_workdir, context) or {}
         status = str(state.get("status") or "active")
         recovery_target: Path | None = None
@@ -730,66 +731,57 @@ def create_user_workdir(
             raise HTTPException(409, "workdir already exists")
 
         if target.exists() and status == "purged":
-            # A purged workspace id is explicitly reusable.  If a crashed
-            # create attempt or a workspace-scoped service recreated the
-            # directory after purge, never adopt those residual files as
-            # the new workspace.  Park them outside the user-visible root,
-            # build a clean workspace, and restore them only if creation
-            # fails before activation.
-            recovery_root = (
-                workspace_storage_root(server_workdir)
-                / ".tcode-recreate"
-                / safe_tenant_id
-                / safe_user_id
-            ).resolve(strict=False)
-            storage_root = workspace_storage_root(server_workdir).resolve(strict=False)
-            try:
-                recovery_root.relative_to(storage_root)
-            except ValueError as exc:
-                raise HTTPException(500, "invalid workspace recovery path") from exc
+            storage_root = workspace_storage_root(server_workdir)
+            recovery_root = (storage_root / ".tcode-recreate" / context.tenant_id / context.user_id).resolve()
+            if not recovery_root.is_relative_to(storage_root):
+                raise HTTPException(500, "invalid workspace recovery path")
             recovery_root.mkdir(parents=True, exist_ok=True)
-            recovery_target = (
-                recovery_root / f"{safe_name}-{time.time_ns()}"
-            ).resolve(strict=False)
+            recovery_directory = Path(tempfile.mkdtemp(prefix=f"{safe_name}-", dir=recovery_root))
+            recovery_target = recovery_directory / "workspace"
             try:
-                recovery_target.relative_to(recovery_root)
-            except ValueError as exc:
-                raise HTTPException(500, "invalid workspace recovery target") from exc
-            os.replace(target, recovery_target)
+                target.rename(recovery_target)
+            except OSError:
+                recovery_directory.rmdir()
+                raise
 
+        identity = None
         try:
-            target.mkdir(parents=True, exist_ok=False)
-            warning = copy_template_to_workdir(server_workdir, target)
-            set_workspace_state(server_workdir, context, "active", display_name=label if not label.isascii() else "")
-            stat = target.stat()
-        except Exception:
-            # Do not leave a directory with a hidden/purged state: the next
-            # create would otherwise report the misleading soft-delete error.
-            if target.is_dir():
-                shutil.rmtree(target)
-            elif target.exists():
-                target.unlink()
-            if recovery_target is not None and recovery_target.exists():
-                os.replace(recovery_target, target)
-            raise
-        if recovery_target is not None and recovery_target.exists():
             try:
-                if recovery_target.is_dir():
-                    shutil.rmtree(recovery_target)
-                else:
-                    recovery_target.unlink()
-            except Exception as exc:
+                target.mkdir(parents=True, exist_ok=False)
+            except FileExistsError as exc:
+                raise HTTPException(409, "workdir already exists") from exc
+            identity = target.lstat()
+            warning = copy_template_to_workdir(server_workdir, target)
+            metadata = target.lstat()
+            if not stat.S_ISDIR(metadata.st_mode) or not os.path.samestat(metadata, identity):
+                raise HTTPException(409, "workdir changed during creation")
+            set_workspace_state(
+                server_workdir, context, "active", display_name=label if not label.isascii() else "", expected_state=state,
+            )
+        except Exception as exc:
+            if identity is not None and workspace_directory_matches(target, identity):
+                shutil.rmtree(target)
+            if isinstance(exc, WorkspaceStateConflict):
+                raise HTTPException(409, "workspace state changed; retry the request") from exc
+            if recovery_target is not None and not os.path.lexists(target):
+                recovery_target.rename(target)
+                recovery_target.parent.rmdir()
+            raise
+        if recovery_target is not None:
+            try:
+                shutil.rmtree(recovery_target.parent)
+            except OSError as exc:
                 cleanup_warning = f"purged workspace residual cleanup failed: {exc}"
                 warning = f"{warning}; {cleanup_warning}" if warning else cleanup_warning
     return {
         "name": target.name,
         "display_name": label if not label.isascii() else target.name,
         "workspace_id": target.name,
-        "tenant_id": safe_tenant_id,
-        "owner_user_id": safe_user_id,
+        "tenant_id": context.tenant_id,
+        "owner_user_id": context.user_id,
         "path": target.as_posix(),
-        "created_at": float(stat.st_ctime),
-        "updated_at": float(stat.st_mtime),
+        "created_at": float(metadata.st_ctime),
+        "updated_at": float(metadata.st_mtime),
         "warning": warning,
     }
 
@@ -799,7 +791,6 @@ def resolve_workdir_from_name_or_path(
     *,
     workdir_name: str = "",
     workdir_path: str = "",
-    default_names: tuple[str, ...] = DEFAULT_USER_WORKDIRS,
     tenant_id: str = "",
     user_id: str = "",
 ) -> str:
@@ -878,7 +869,6 @@ def resolve_requested_workdir_for_session(
     workdir_name: str = "",
     workdir_path: str = "",
     existing_workdir: str = "",
-    default_names: tuple[str, ...] = DEFAULT_USER_WORKDIRS,
     tenant_id: str = "",
     user_id: str = "",
 ) -> str:
@@ -914,55 +904,6 @@ def resolve_requested_workdir_for_session(
         server_workdir,
         workdir_name=name_text,
         workdir_path=path_text,
-        default_names=default_names,
         tenant_id=tenant_id,
         user_id=user_id,
     )
-
-
-def list_user_workdir_entries(
-    server_workdir: str,
-    *,
-    tenant_id: str,
-    user_id: str,
-    include_hidden: bool = False,
-) -> list[tuple[Path, dict[str, Any]]]:
-    """List visible directories first, followed by other registered paths for recovery."""
-
-    root = user_workdirs_root(server_workdir, tenant_id=tenant_id, user_id=user_id)
-    if not include_hidden:
-        root.mkdir(parents=True, exist_ok=True)
-    try:
-        directories = sorted(
-            (entry for entry in root.iterdir() if entry.is_dir()), key=lambda path: path.name.lower(),
-        )
-    except OSError:
-        if not include_hidden:
-            raise
-        directories = []
-    if not directories and not include_hidden:
-        return []
-
-    states = list_workspace_states(server_workdir, tenant_id=tenant_id, user_id=user_id)
-    states_by_name = {row["workspace_id"]: row for row in states}
-    entries = []
-    for directory in directories:
-        state = states_by_name.get(directory.name, {})
-        if state.get("status") not in _HIDDEN_WORKSPACE_STATUSES:
-            entries.append((directory, state))
-
-    if include_hidden:
-        visible = {directory.name for directory, _ in entries}
-        for state in states:
-            name = str(state["workspace_id"] or "").strip()
-            if not name or name in visible:
-                continue
-            try:
-                directory = resolve_user_workdir_path(
-                    server_workdir, name, tenant_id=tenant_id, user_id=user_id,
-                )
-            except (HTTPException, OSError, RuntimeError, ValueError):
-                continue
-            # A configured Tracker database can outlive its workspace directory.
-            entries.append((directory, state))
-    return entries

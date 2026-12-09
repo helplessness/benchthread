@@ -47,6 +47,7 @@ class AgentRunResult:
     stderr: str = ""
     returncode: int = 0
     error: str = ""
+    approval_trace: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -60,4 +61,5 @@ class AgentRunResult:
             "stderr": self.stderr,
             "returncode": self.returncode,
             "error": self.error,
+            **({"approval_trace": self.approval_trace} if self.approval_trace else {}),
         }

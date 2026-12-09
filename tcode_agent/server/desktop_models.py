@@ -4,13 +4,13 @@ import json
 import math
 import os
 import re
-import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiohttp
 from fastapi import HTTPException
 
+from ..atomic_storage import atomic_write_json, file_transaction
 from ..config.manager import ConfigManager
 from ..config.options import resolve_option_value
 from ..providers.opencode_go import opencode_go_headers
@@ -179,10 +179,9 @@ async def probe(service, key, model):
 async def model_settings(payload):
     async with LOCK:
         workdir = ServerState.get_workdir()
-        config = _load_tcode_config(workdir)
         action = payload.get('action')
         if action == 'list':
-            return settings_view(config)
+            return settings_view(_load_tcode_config(workdir))
         service = validate_service(payload)
         key = payload.get('api_key')
         if key is not None and (not isinstance(key, str) or len(key) > 8192 or '\n' in key or '\r' in key):
@@ -190,7 +189,7 @@ async def model_settings(payload):
         if action == 'test':
             # Never use another saved service's key for an edited endpoint.
             if key is None:
-                old = config.get('desktop_model_services', {}).get(service['id'])
+                old = _load_tcode_config(workdir).get('desktop_model_services', {}).get(service['id'])
                 if not old or old['base_url'] != service['base_url'] or old['protocol'] != service['protocol']:
                     raise HTTPException(400, '地址或协议已改变，请重新填写密钥再测试')
                 key = os.environ.get(secret_name(service['id']), '')
@@ -200,43 +199,40 @@ async def model_settings(payload):
         # Only write the desktop config root, never merge and persist workspace
         # overrides or credentials from developer/production configuration.
         path = Path(ConfigManager.resolve_config_root(workdir)) / 'tcode.json'
-        stored = json.loads(path.read_text()) if path.exists() else {}
-        services = stored.setdefault('desktop_model_services', {})
-        prior = services.get(service['id'])
-        if action == 'default':
-            if not prior or prior != service:
-                raise HTTPException(400, '请先保存此服务，再设置默认模型')
-        elif prior and (prior['base_url'] != service['base_url'] or prior['protocol'] != service['protocol']) and key is None:
-            raise HTTPException(400, '地址或协议已改变，请重新填写密钥（本地无密钥服务可留空并选择清除密钥）')
-        services[service['id']] = service
-        if service['kind'] == 'chat':
-            current = str(stored.get('model', ''))
-            prefix = 'desktop-' + service['id'] + '/'
-            if current.startswith(prefix) and current[len(prefix):] not in service['models']:
-                raise HTTPException(400, '该模型当前为默认模型，请先切换默认模型再移除')
-            stored.setdefault('provider', {})['desktop-' + service['id']] = provider(service)
-        model = payload.get('model_id') or service['models'][0]
-        if model not in service['models']:
-            raise HTTPException(400, '默认模型不在此服务中')
-        if action == 'default':
+        with file_transaction(path):
+            try:
+                stored = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+            except (OSError, ValueError) as exc:
+                raise HTTPException(409, '无法读取现有模型配置，未覆盖原文件') from exc
+            if not isinstance(stored, dict) or not isinstance(stored.get('desktop_model_services', {}), dict):
+                raise HTTPException(409, '现有模型配置格式无效，未覆盖原文件')
+            services = stored.setdefault('desktop_model_services', {})
+            prior = services.get(service['id'])
+            if action == 'default':
+                if not prior or prior != service:
+                    raise HTTPException(400, '请先保存此服务，再设置默认模型')
+            elif prior and (prior['base_url'] != service['base_url'] or prior['protocol'] != service['protocol']) and key is None:
+                raise HTTPException(400, '地址或协议已改变，请重新填写密钥（本地无密钥服务可留空并选择清除密钥）')
+            services[service['id']] = service
             if service['kind'] == 'chat':
-                stored['model'] = 'desktop-' + service['id'] + '/' + model
-            else:
-                stored['desktop_embedding_default'] = service['id'] + '/' + model
-                stored['embeddings'] = {'enabled': True, 'provider': 'ollama' if service['protocol'] == 'ollama' else 'openai_compatible',
-                                        'model': model, 'options': {'baseURL': service['base_url'], 'apiKeyEnv': secret_name(service['id'])}}
-        elif service['kind'] == 'embedding' and prior != service and str(stored.get('desktop_embedding_default', '')).startswith(service['id'] + '/'):
-            raise HTTPException(400, '请添加新服务并切换默认模型；当前默认嵌入服务保持不变，以免静默改变索引来源')
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, temp = tempfile.mkstemp(dir=path.parent, prefix='.models-')
-        try:
-            with os.fdopen(fd, 'w') as file:
-                json.dump(stored, file, ensure_ascii=False, indent=2)
-            os.replace(temp, path)
-        finally:
-            if os.path.exists(temp):
-                os.unlink(temp)
+                current = str(stored.get('model', ''))
+                prefix = 'desktop-' + service['id'] + '/'
+                if current.startswith(prefix) and current[len(prefix):] not in service['models']:
+                    raise HTTPException(400, '该模型当前为默认模型，请先切换默认模型再移除')
+                stored.setdefault('provider', {})['desktop-' + service['id']] = provider(service)
+            model = payload.get('model_id') or service['models'][0]
+            if model not in service['models']:
+                raise HTTPException(400, '默认模型不在此服务中')
+            if action == 'default':
+                if service['kind'] == 'chat':
+                    stored['model'] = 'desktop-' + service['id'] + '/' + model
+                else:
+                    stored['desktop_embedding_default'] = service['id'] + '/' + model
+                    stored['embeddings'] = {'enabled': True, 'provider': 'ollama' if service['protocol'] == 'ollama' else 'openai_compatible',
+                                            'model': model, 'options': {'baseURL': service['base_url'], 'apiKeyEnv': secret_name(service['id'])}}
+            elif service['kind'] == 'embedding' and prior != service and str(stored.get('desktop_embedding_default', '')).startswith(service['id'] + '/'):
+                raise HTTPException(400, '请添加新服务并切换默认模型；当前默认嵌入服务保持不变，以免静默改变索引来源')
+            atomic_write_json(path, stored)
         if key is not None:
             os.environ[secret_name(service['id'])] = key
-        ConfigManager.reload(workdir)
         return {**settings_view(_load_tcode_config(workdir)), 'message': '已保存。更换嵌入模型后请重建相关向量索引；不会自动删除或重建已有数据。' if service['kind'] == 'embedding' and action == 'default' else '已保存，后续新任务使用新配置；进行中的任务不受影响。'}

@@ -1,7 +1,6 @@
 /** Native snapshots keep card geometry continuous without delaying data loading. */
 export function openCardDetail(source: HTMLElement, destination: string, open: () => void): void {
-  if (document.documentElement.dataset.desktop !== 'true'
-    || document.documentElement.dataset.reduceMotion === 'true'
+  if (document.documentElement.dataset.reduceMotion === 'true'
     || window.matchMedia('(prefers-reduced-motion: reduce)').matches
     || !document.startViewTransition) {
     open();

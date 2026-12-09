@@ -5,6 +5,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const specialIPv6 = new net.BlockList();
+// Match the backend's default-deny treatment of the special-purpose block;
+// in particular `2001:2::/48` is not a public browser destination.
+specialIPv6.addSubnet('2001::', 23, 'ipv6');
+specialIPv6.addSubnet('3fff::', 20, 'ipv6');
 
 function publicAddress(address) {
   if (net.isIP(address) === 4) {
@@ -15,7 +20,7 @@ function publicAddress(address) {
       || a === 203 && b === 0);
   }
   return net.isIP(address) === 6 && /^[23][0-9a-f]{3}:/i.test(address)
-    && !/^2001:(db8|0):/i.test(address);
+    && !specialIPv6.check(address, 'ipv6') && !/^2001:db8:/i.test(address);
 }
 async function allowedURL(value) {
   const url = new URL(value);
@@ -34,6 +39,27 @@ function looksLikeLogin(value) {
     if (hostname === 'x.com' && pathname.startsWith('/i/jf/onboarding/') && searchParams.get('mode') === 'login') return true;
     return /^(login|signin|passport|sso)\./i.test(hostname) || /\/(login|sign[-_]?in|log[-_]?in|authwall|sso)(\/|$)/i.test(pathname);
   } catch { return false; }
+}
+
+const PUBLIC_SEARCH = {
+  bing: { origin:'https://www.bing.com', path:'/search', selector:'#b_results > li.b_algo h2 a' },
+  duckduckgo: { origin:'https://duckduckgo.com', path:'/', selector:'a[data-testid="result-title-a"]' },
+};
+
+function publicSearchResult(row, engine, pageURL) {
+  try {
+    let url = new URL(row.href, pageURL);
+    if (engine === 'bing' && url.origin === PUBLIC_SEARCH.bing.origin && url.pathname === '/ck/a') {
+      const encoded = url.searchParams.get('u') || '';
+      if (!/^a1[A-Za-z0-9_-]+={0,2}$/.test(encoded)) return null;
+      url = new URL(Buffer.from(encoded.slice(2), 'base64url').toString('utf8'));
+    } else if (engine === 'duckduckgo' && url.origin === PUBLIC_SEARCH.duckduckgo.origin && url.pathname === '/l/') {
+      url = new URL(url.searchParams.get('uddg'));
+    }
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+        url.origin === PUBLIC_SEARCH[engine].origin || !row.title || url.href.length > 512) return null;
+    return {url:url.href, title:row.title};
+  } catch { return null; }
 }
 
 class DesktopBrowser {
@@ -215,6 +241,12 @@ class DesktopBrowser {
       item.once('done', (_event, state) => { record.state = state; record.path = item.getSavePath(); });
     });
     isolated.webRequest.onBeforeRequest((details, callback) => {
+      if (args.public_read_fallback && (!['GET', 'HEAD'].includes(details.method)
+          || (details.resourceType === 'mainFrame' && (new URL(details.url).origin !== new URL(args.url).origin
+              || looksLikeLogin(details.url))))) {
+        if (details.resourceType === 'mainFrame') page.publicReadBlocked = true;
+        return callback({cancel:true});
+      }
       // Data/blob resources remain inside the sandbox; never allow them as a document.
       if (['image', 'font', 'stylesheet'].includes(details.resourceType) && /^(data|blob):/.test(details.url)) return callback({});
       allowedURL(details.url).then(() => callback({})).catch(() => callback({ cancel: true }));
@@ -320,9 +352,10 @@ class DesktopBrowser {
       const [width, height] = host.getContentSize();
       const x = Math.min(width, Math.round(bounds.x * scale)); const y = Math.min(height, Math.round(bounds.y * scale));
       const nextBounds = { x, y, width: Math.max(0, Math.min(width - x, Math.round(bounds.width * scale))), height: Math.max(0, Math.min(height - y, Math.round(bounds.height * scale))) };
-      const changed = Object.keys(nextBounds).some(key => page.view.getBounds()[key] !== nextBounds[key]);
+      const currentBounds = page.view.getBounds();
+      const changed = Object.keys(nextBounds).some(key => currentBounds[key] !== nextBounds[key]);
       if (changed) page.view.setBounds(nextBounds);
-      page.view.setVisible(true);
+      if (!page.view.getVisible()) page.view.setVisible(true);
       if (page.fitWidth && changed) await this.fit(page);
     } else if (action === 'detach') this.detach(page);
     else if (action === 'navigate') { page.navigationError = ''; await this.navigate(wc, payload.url); }
@@ -350,7 +383,7 @@ class DesktopBrowser {
     } else if (action === 'clear-data') {
       await wc.session.clearStorageData(); await wc.session.clearCache(); page.history = []; wc.reload();
     } else if (action !== 'state') throw new Error('invalid_browser_panel_action');
-    return { url: wc.getURL(), title: wc.getTitle(), loading: wc.isLoading() || page.navigationPending, error: page.navigationError, canGoBack: wc.navigationHistory.canGoBack(), canGoForward: wc.navigationHistory.canGoForward(), zoom: wc.getZoomFactor(), fitWidth: page.fitWidth, history: page.history, downloads: page.downloads.map(({ path, ...item }) => item), downloadsEnabled: page.downloadsEnabled };
+    return { url: wc.getURL(), title: wc.getTitle(), loading: wc.isLoading() || page.navigationPending, error: page.navigationError, canGoBack: wc.navigationHistory.canGoBack(), canGoForward: wc.navigationHistory.canGoForward(), zoom: wc.getZoomFactor(), fitWidth: page.fitWidth, history: page.history, downloads: page.downloads.map(({ path, ...item }) => item), downloadsEnabled: page.downloadsEnabled, attached: page.host === host };
   }
   async evaluate(page, expression) {
     if (!page.context) {
@@ -419,6 +452,29 @@ class DesktopBrowser {
     if (typeof owner !== 'string' || !owner || owner.length > 512 || typeof args.session !== 'string' || !/^[\w.-]{1,160}$/.test(args.session)) throw new Error('invalid_browser_scope');
     if (profile && ((!args.channel_read && args.action !== 'close') || !/^[a-f0-9]{64}$/.test(profile) || this.accountBusy.has(profile))) throw new Error('invalid_browser_account');
     const key = crypto.createHash('sha256').update(owner + ':' + args.session + (profile ? ':' + profile : '')).digest('hex');
+    if (args.public_read_fallback) {
+      if (args.action !== 'open' || profile || args.channel || this.pages.has(key)) return {error:'browser_public_access_restricted'};
+      if (args.public_search_engine) {
+        const search = PUBLIC_SEARCH[args.public_search_engine];
+        const target = new URL(args.url);
+        if (!search || target.origin !== search.origin || target.pathname !== search.path ||
+            [...target.searchParams.keys()].join(',') !== 'q' || !target.searchParams.get('q') || target.hash)
+          return {error:'browser_public_access_restricted'};
+      }
+      await allowedURL(args.url);
+      const isolated = await this.create(key, args, '');
+      isolated.contents.setWindowOpenHandler(() => ({action:'deny'}));
+      try {
+        if (signal?.aborted) return {error:'browser_connection_lost'};
+        try { return await this.action(isolated, args); }
+        catch (error) {
+          if (isolated.publicReadBlocked) return {error:'browser_public_access_restricted'};
+          throw error;
+        }
+      } finally {
+        await this.action(isolated, {action:'close'});
+      }
+    }
     let page = this.pages.get(key);
     if (!page) {
       if (!['open', 'navigate'].includes(args.action)) throw new Error('browser_session_missing: open first');
@@ -544,6 +600,32 @@ class DesktopBrowser {
     if ((verifyTarget || looksLikeLogin(wc.getURL())) && await this.evaluate(page, LOGIN_FORM)) {
       const url = new URL(wc.getURL());
       return {login_required:true, login_page:url.origin + url.pathname, error:'browser_login_required'};
+    }
+    if (args.public_read_fallback) {
+      if ([401, 402, 403, 429].includes(page.httpStatus))
+        return {error:'browser_public_access_restricted'};
+      if (!page.httpStatus || page.httpStatus < 200 || page.httpStatus >= 300)
+        return {error:'browser_document_http_error'};
+      if (new URL(wc.getURL()).origin !== new URL(args.url).origin || looksLikeLogin(wc.getURL()))
+        return {error:'browser_public_access_restricted'};
+      const data = await this.evaluate(page, `(()=>({
+        restricted: (${LOGIN_FORM}) || Boolean(document.querySelector('iframe[src*="captcha" i], [data-paywall], meta[content="paywalled"]')),
+        text: (document.body?.innerText || '').trim().slice(0, 4000)
+      }))()`);
+      if (data.restricted || /verify (?:you are|that you are) human|captcha|subscribe to (?:read|continue)|(?:sign|log) in to (?:read|continue)|验证码|付费墙|登录后(?:阅读|继续)/i.test(data.text))
+        return {error:'browser_public_access_restricted'};
+      if (args.public_search_engine) {
+        const engine = args.public_search_engine;
+        const search = PUBLIC_SEARCH[engine];
+        const rows = await this.evaluate(page, `Array.from(document.querySelectorAll(${JSON.stringify(search.selector)}))
+          .filter(el=>el.getClientRects().length).slice(0,20)
+          .map(el=>({title:(el.innerText||'').trim().slice(0,160),href:el.href.slice(0,4096)}))`);
+        const results = [...new Map(rows.map(row=>publicSearchResult(row, engine, wc.getURL()))
+          .filter(Boolean).map(row=>[row.url,row])).values()].slice(0,10);
+        return {url:wc.getURL(), title:wc.getTitle(), public_search_results:results, page_revision:page.revision};
+      }
+      if (!data.text) return {error:'browser_document_empty'};
+      return {url:wc.getURL(), title:wc.getTitle(), text:data.text, page_revision:page.revision};
     }
     if (args.channel_read?.json_kind && wc.getURL() === new URL(args.url).href) {
       const rule = args.channel_read;

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+from io import StringIO
 from pathlib import Path
 from typing import Any, Iterable
 
-from .common import atomic_write_text, repo_root, stable_json
+from .common import atomic_write_text, repo_root
 
 
 SCHEMA = "tcode.transcript-fixture.v1"
@@ -84,11 +86,11 @@ def _fixture_paths(root: Path) -> list[Path]:
     return sorted(path for path in root.glob("*.jsonl") if path.is_file())
 
 
-def load_fixture_file(path: Path) -> list[dict[str, Any]]:
-    """读取一个 JSONL Fixture，并对行号和最小 Schema 给出明确错误。"""
+def _parse_fixture_file(path: Path, contents: bytes) -> list[dict[str, Any]]:
+    """解析同一份 JSONL 快照，原样保留 JSON 字符串中的 Unicode 分隔符。"""
 
     cases: list[dict[str, Any]] = []
-    for line_number, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for line_number, raw_line in enumerate(StringIO(contents.decode("utf-8"), newline=None), 1):
         if not raw_line.strip():
             continue
         try:
@@ -108,21 +110,27 @@ def load_fixture_file(path: Path) -> list[dict[str, Any]]:
     return cases
 
 
-def load_fixtures(root: Path) -> list[tuple[Path, dict[str, Any]]]:
-    """读取目录中的全部 Fixture，并拒绝跨文件重复场景标识。"""
-
-    loaded: list[tuple[Path, dict[str, Any]]] = []
+def _iter_fixture_files(
+    root: Path, *, allow_missing: bool = False,
+) -> Iterator[tuple[Path, bytes, list[dict[str, Any]]]]:
+    """逐文件读取字节和场景，并拒绝跨文件重复场景标识。"""
     identifiers: set[str] = set()
-    for path in _fixture_paths(root):
-        for case in load_fixture_file(path):
+    paths = _fixture_paths(root)
+    for path in paths:
+        contents = path.read_bytes()
+        cases = _parse_fixture_file(path, contents)
+        for case in cases:
             case_id = str(case["case_id"])
             if case_id in identifiers:
                 raise ValueError(f"Transcript case_id 重复：{case_id}")
             identifiers.add(case_id)
-            loaded.append((path, case))
-    if not loaded:
+        yield path, contents, cases
+    if not identifiers and (paths or not allow_missing):
         raise ValueError(f"没有找到 Transcript Fixture：{root}")
-    return loaded
+
+
+def load_fixtures(root: Path, *, allow_missing: bool = False) -> list[tuple[Path, dict[str, Any]]]:
+    return [(path, case) for path, _, cases in _iter_fixture_files(root, allow_missing=allow_missing) for case in cases]
 
 
 def replay_case(case: dict[str, Any]) -> list[dict[str, Any]]:
@@ -135,21 +143,21 @@ def replay_case(case: dict[str, Any]) -> list[dict[str, Any]]:
     return replayed
 
 
-def check_fixtures(root: Path) -> tuple[bool, list[str]]:
-    """只读检查全部场景的期望投影和 JSONL 字节格式。"""
+def check_fixtures(root: Path) -> tuple[list[str], int, int]:
+    """只读检查场景投影和 JSONL 格式，同时返回场景数及事件数。"""
 
     errors: list[str] = []
-    by_path: dict[Path, list[dict[str, Any]]] = {}
-    for path, case in load_fixtures(root):
-        replayed = replay_case(case)
-        if replayed != case["expected"]:
-            errors.append(f"{case['case_id']} 的回放结果与 expected 不一致")
-        by_path.setdefault(path, []).append(case)
-    for path, cases in by_path.items():
-        expected_text = render_fixture_file(cases)
-        if path.read_text(encoding="utf-8") != expected_text:
+    case_count = event_count = 0
+    for path, contents, cases in _iter_fixture_files(root):
+        case_count += len(cases)
+        for case in cases:
+            replayed = replay_case(case)
+            event_count += len(replayed)
+            if replayed != case["expected"]:
+                errors.append(f"{case['case_id']} 的回放结果与 expected 不一致")
+        if cases and contents != render_fixture_file(cases).encode("utf-8"):
             errors.append(f"{path} 不是规范 JSONL 字节格式")
-    return not errors, errors
+    return errors, case_count, event_count
 
 
 def render_fixture_file(cases: Iterable[dict[str, Any]]) -> str:
@@ -164,40 +172,49 @@ def render_fixture_file(cases: Iterable[dict[str, Any]]) -> str:
 def update_fixtures(root: Path) -> int:
     """重新计算并原子写入全部 Fixture 的 expected 投影。"""
 
-    by_path: dict[Path, list[dict[str, Any]]] = {}
-    for path, case in load_fixtures(root):
-        updated = dict(case)
-        updated["expected"] = replay_case(case)
-        by_path.setdefault(path, []).append(updated)
-    for path, cases in by_path.items():
-        atomic_write_text(path, render_fixture_file(cases))
-    return sum(len(cases) for cases in by_path.values())
+    changes: dict[Path, str] = {}
+    count = 0
+    for path, contents, cases in _iter_fixture_files(root):
+        count += len(cases)
+        if cases:
+            updated = render_fixture_file({**case, "expected": replay_case(case)} for case in cases)
+            if contents != updated.encode("utf-8"):
+                changes[path] = updated
+    for path, text in changes.items():
+        atomic_write_text(path, text)
+    return count
 
 
-def fixture_summary(root: Path) -> dict[str, Any]:
+def fixture_summary(
+    root: Path, *, project_root: Path | None = None, allow_missing: bool = False,
+) -> dict[str, Any]:
     """返回场景数量、事件数量、结果分布和 Fixture 内容摘要。"""
 
-    loaded = load_fixtures(root)
+    source_root = (project_root or repo_root()).resolve()
     outcomes = {"success": 0, "denied": 0, "timeout": 0, "other": 0}
     digest = hashlib.sha256()
     files: list[str] = []
-    event_count = 0
-    for path in _fixture_paths(root):
+    case_count = event_count = 0
+    for path, contents, cases in _iter_fixture_files(root, allow_missing=allow_missing):
+        case_count += len(cases)
         digest.update(path.name.encode("utf-8"))
         digest.update(b"\0")
-        digest.update(path.read_bytes())
-        files.append(path.relative_to(repo_root()).as_posix())
-    for _path, case in loaded:
-        events = replay_case(case)
-        event_count += len(events)
-        for event in events:
-            if event.get("kind") != "tool.result":
-                continue
-            status = str(event.get("payload", {}).get("status") or "other")
-            outcomes[status if status in outcomes else "other"] += 1
+        digest.update(contents)
+        resolved = path.resolve()
+        files.append(resolved.relative_to(source_root).as_posix() if resolved.is_relative_to(source_root) else path.name)
+        for case in cases:
+            events = replay_case(case)
+            event_count += len(events)
+            for event in events:
+                if event.get("kind") != "tool.result":
+                    continue
+                payload = event.get("payload")
+                status = payload.get("status") if isinstance(payload, dict) else None
+                key = str(status or "other")
+                outcomes[key if key in outcomes else "other"] += 1
     return {
         "schema": SCHEMA,
-        "case_count": len(loaded),
+        "case_count": case_count,
         "event_count": event_count,
         "tool_outcomes": outcomes,
         "source_digest": digest.hexdigest(),
@@ -209,9 +226,3 @@ def default_fixture_root(root: Path | None = None) -> Path:
     """返回指定仓库下的默认 Transcript Fixture 目录。"""
 
     return (root or repo_root()) / DEFAULT_FIXTURE_ROOT
-
-
-def render_summary(summary: dict[str, Any]) -> str:
-    """渲染便于调试 Transcript 摘要的稳定 JSON。"""
-
-    return stable_json(summary)

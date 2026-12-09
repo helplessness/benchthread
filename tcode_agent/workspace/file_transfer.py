@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 from .manager import AgentWorkspaceManager
+from ..atomic_storage import apply_reviewed_file
 from ..workspace_lifecycle import workspace_mutation_lock
 
 
@@ -32,38 +33,6 @@ def _read(path):
         if len(data) != info.st_size or os.fstat(stream.fileno()).st_ino != info.st_ino:
             raise ValueError("文件正在变化，请重新预览")
     return data, f"{info.st_mode & 0o111}:{hashlib.sha256(data).hexdigest()}", stat.S_IMODE(info.st_mode) & 0o777
-
-
-def apply_reviewed_file(path, matches, replacement=None):
-    """Verify the displaced version; never overwrite a concurrent save at path."""
-    if not matches(path):
-        raise ValueError("文件已变化，未更改")
-    with tempfile.NamedTemporaryFile(prefix=".tcode-recover-", dir=path.parent, delete=False) as stream:
-        staged = Path(stream.name)
-    try:
-        os.replace(path, staged)
-    except OSError:
-        staged.unlink()
-        raise
-    try:
-        accepted = matches(staged)
-        if accepted and replacement is not None:
-            os.link(replacement, path)
-            # An editor may have saved through an open descriptor while we
-            # published. Keep the displaced bytes if that write won the race.
-            accepted = matches(staged)
-    except (OSError, ValueError):
-        accepted = False
-    if accepted:
-        staged.unlink()
-        return
-    # Do not overwrite another file created at the original name.
-    try:
-        os.link(staged, path, follow_symlinks=False)
-    except OSError as exc:
-        raise ValueError(f"原位置未再覆盖；已保留发生冲突的版本，请从 {staged.name} 找回") from exc
-    staged.unlink()
-    raise ValueError("文件已变化，已保留原文件")
 
 
 def fork_file(workspace, name: str, confirmation: str | None = None):

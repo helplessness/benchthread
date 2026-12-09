@@ -4,12 +4,12 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON_BIN="${PYTHON_BIN:-python3.12}"
 VENV_DIR="${TCODE_VENV_DIR:-$PROJECT_ROOT/.venv}"
-INSTALL_TARGET="."
+INSTALL_EXTRAS=""
 LOCK_FILE="$PROJECT_ROOT/requirements.lock"
 NPM_REGISTRY="${TCODE_NPM_REGISTRY:-https://registry.npmjs.org}"
 
 if [[ "${1:-}" == "--full" ]]; then
-  INSTALL_TARGET=".[full]"
+  INSTALL_EXTRAS="[full]"
   LOCK_FILE="$PROJECT_ROOT/requirements-full.lock"
 elif [[ -n "${1:-}" ]]; then
   echo "用法: $0 [--full]" >&2
@@ -30,20 +30,37 @@ cd "$PROJECT_ROOT"
 "$VENV_DIR/bin/python" -m pip install --upgrade pip
 npm --prefix web --registry="$NPM_REGISTRY" ci
 npm --prefix web run build
-"$VENV_DIR/bin/python" - "$PROJECT_ROOT/web/dist" "$PROJECT_ROOT/tcode_agent/server/static" <<'PY'
+"$VENV_DIR/bin/python" -m pip install --require-hashes -r "$LOCK_FILE"
+"$VENV_DIR/bin/python" - "$PROJECT_ROOT" "$INSTALL_EXTRAS" <<'PY'
 from pathlib import Path
 import shutil
+import subprocess
 import sys
+import tempfile
 
-source = Path(sys.argv[1])
-target = Path(sys.argv[2])
-if not source.is_dir():
-    raise SystemExit(f"前端构建目录不存在: {source}")
-shutil.rmtree(target, ignore_errors=True)
-shutil.copytree(source, target)
+root = Path(sys.argv[1])
+extras = sys.argv[2]
+dist = root / "web" / "dist"
+if not all((dist / entry).is_file() for entry in ("index.html", "desktop.html")):
+    raise SystemExit(f"前端构建缺少入口文件: {dist}")
+
+package = root / "tcode_agent"
+ignore_generated = shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store")
+
+def ignore(directory, names):
+    ignored = ignore_generated(directory, names)
+    if Path(directory) == package / "server":
+        ignored.add("static")
+    return ignored
+
+with tempfile.TemporaryDirectory(prefix="tcode-install-") as temporary:
+    stage = Path(temporary)
+    for filename in ("LICENSE", "MANIFEST.in", "README.md", "VERSION", "pyproject.toml"):
+        shutil.copy2(root / filename, stage)
+    shutil.copytree(package, stage / "tcode_agent", ignore=ignore)
+    shutil.copytree(dist, stage / "tcode_agent" / "server" / "static", ignore=ignore_generated)
+    subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", str(stage) + extras], check=True)
 PY
-"$VENV_DIR/bin/python" -m pip install --require-hashes -r "$LOCK_FILE"
-"$VENV_DIR/bin/python" -m pip install --no-deps "$INSTALL_TARGET"
 "$PROJECT_ROOT/scripts/init_local_config.sh"
 
 cat <<EOF

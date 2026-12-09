@@ -33,9 +33,13 @@ if (testInstance) {
   app.setPath('sessionData', testInstance.root);
   console.log(`独立测试实例目录：${testInstance.root}（数据与正式实例独立）`);
 }
-if (smoke) app.setPath('userData', app.isPackaged
-  ? path.join(app.getPath('temp'), 'tcode-desktop-smoke')
-  : path.join(projectRoot, 'tmp/desktop-smoke'));
+if (smoke && !testInstance) {
+  const smokeRoot = app.isPackaged
+    ? fs.mkdtempSync(path.join(app.getPath('temp'), 'tcode-desktop-smoke-'))
+    : path.join(projectRoot, 'tmp/desktop-smoke');
+  app.setPath('userData', smokeRoot);
+  app.setPath('sessionData', smokeRoot);
+}
 const dataRoot = app.getPath('userData');
 const secrets = modelSecrets(dataRoot, safeStorage);
 let modelConfigPending = false;
@@ -260,17 +264,6 @@ function installNativeHandlers() {
         identity:[String(info.dev),String(info.ino)], access: response === 0 ? 'ro' : 'rw'});
     return path.basename(folder);
     } finally { await pinned.close(); }
-  });
-  ipcMain.handle('desktop:export-project-file', async (event, workspaceId, source) => {
-    assertSender(event, window, origin);
-    const request = await projectRequests(true);
-    const binding = await request('/api/desktop/project-root?' + new URLSearchParams({workspace_id:workspaceId}));
-    if (!binding.path) throw new Error('工作区未关联项目');
-    const selected = await dialog.showSaveDialog(window, { title: '写回项目文件', defaultPath: path.join(binding.path, path.basename(source)) });
-    if (selected.canceled) return;
-    const destination = path.relative(binding.path, path.join(await fs.promises.realpath(path.dirname(selected.filePath)), path.basename(selected.filePath)));
-    if (!destination || destination.startsWith('..') || path.isAbsolute(destination)) throw new Error('请选择项目目录内的位置');
-    await request('/api/desktop/project-export','POST',{workspace_id:workspaceId,source,destination});
   });
   ipcMain.handle('desktop:project-input', async (event, workspaceId) => {
     assertSender(event, window, origin);
@@ -501,8 +494,6 @@ function showStatus(title, detail, { calibration = false } = {}) {
     const hash = createHash('sha256').update(animation).digest('base64');
     scriptPolicy = `; script-src 'sha256-${hash}'`;
     script = `<script>${animation}</script>`;
-  } else if (title.startsWith('正在')) {
-    visual = '<div class="startup-orb-wrapper" aria-hidden="true"><span>T</span><span>c</span><span>o</span><span>d</span><span>e</span><div class="startup-orb"></div></div>';
   }
   const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'${scriptPolicy}"><title>TCode Desktop</title><style>${startupCss}</style><main role="status"${calibration ? ' class="startup-calibration"' : ''}>${visual}<h1>${escape(title)}</h1><p>${escape(detail)}</p></main>${script}</html>`;
   return window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
@@ -521,10 +512,14 @@ async function start({ coldStart = false } = {}) {
   if (starting || quitting) return false;
   starting = true;
   try {
-    if (backend) { computer?.rotateSession('backend_restart'); await backend.stop(); await browser?.reset(); }
     origin = undefined;
     await showStatus(coldStart ? '正在启动本地服务' : '正在启动 TCode',
-      '正在加载本地运行环境与工作台。首次启动可能需要一些时间。', { calibration: coldStart });
+      '正在加载本地运行环境与工作台。首次启动可能需要一些时间。', { calibration: true });
+    if (backend) {
+      computer?.rotateSession('backend_restart');
+      await backend.stop();
+      await browser?.reset();
+    }
     const runtimeEntry = backendExecutable || python;
     if (!fs.existsSync(runtimeEntry)) throw new Error(app.isPackaged
       ? '安装包中的 TCode 后端缺失，请重新安装应用。'
@@ -534,7 +529,7 @@ async function start({ coldStart = false } = {}) {
       recordLifecycle('backend_exit', { expected: quitting, code, signal });
       if (!starting && !quitting) {
         origin = undefined;
-        void showStatus('正在恢复 TCode', '本地服务意外停止，正在自动恢复任务与工作台。\n远程 MCP 任务会沿用原任务编号，不会重复提交。');
+        void showStatus('正在恢复 TCode', '本地服务意外停止，正在自动恢复任务与工作台。\n远程 MCP 任务会沿用原任务编号，不会重复提交。', { calibration: true });
         recovery?.schedule('backend-exit');
       }
     } });
@@ -543,9 +538,13 @@ async function start({ coldStart = false } = {}) {
       url: origin, name: 'tcode_desktop_gate', value: backend.token,
       httpOnly: true, sameSite: 'strict', path: '/', secure: false,
     });
-    if (coldStart && window.isVisible() && !window.isMinimized() &&
+    if (window.isVisible() && !window.isMinimized() &&
         window.webContents.getURL().startsWith('data:text/html;charset=utf-8,')) {
-      void window.webContents.executeJavaScript("document.dispatchEvent(new Event('benchthread:startup-ready'))").catch(() => {});
+      await window.webContents.executeJavaScript(`new Promise(resolve => {
+        document.addEventListener('benchthread:startup-settled', resolve, { once: true });
+        document.dispatchEvent(new Event('benchthread:startup-ready'));
+        setTimeout(resolve, 1100);
+      })`).catch(() => {});
     }
     await window.loadURL(`${origin}/desktop.html`);
     // Startup may finish while the window is occluded by another app. Present
@@ -601,9 +600,9 @@ async function start({ coldStart = false } = {}) {
         if (forbidden.status !== 403) throw new Error('Renderer could resolve native paths without the main-process credential');
         const resolved = await fetch(nativeUrl, { headers: { Cookie: cookie, 'X-TCode-Desktop-Native': backend.token } });
         if (!resolved.ok) throw new Error(`Native workspace resolution failed: ${resolved.status}`);
-        const directory = (await resolved.json()).path;
-        const relative = path.relative(runtimeRoot, directory);
-        if (relative.startsWith('..') || path.isAbsolute(relative) || !fs.statSync(directory).isDirectory()) throw new Error('Native workspace escaped the disposable runtime');
+        const directory = fs.realpathSync((await resolved.json()).path);
+        const relative = path.relative(fs.realpathSync(runtimeRoot), directory);
+        if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) || !fs.statSync(directory).isDirectory()) throw new Error('Native workspace escaped the disposable runtime');
         await window.loadURL(`${origin}/desktop.html`);
       }
       // Allow the existing SPA to finish its initial auth render.

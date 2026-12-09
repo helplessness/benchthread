@@ -5,15 +5,14 @@ from __future__ import annotations
 import json
 import re
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional
 
 from ..runtime.registrations import RegistrationDisposer, RegistrationToken
+from ..runtime.workspace_registry import WorkspaceRegistryMeta
 from .models import WorkflowTemplate
 from .input_bindings import request_binding_field
-
-
-from ..runtime.workspace_registry import WorkspaceRegistryMeta
 
 
 class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
@@ -21,18 +20,12 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
     """统一管理内建模板和带插件实例所有权的声明式模板。"""
     _workspace_fields = ('_plugin_templates', '_plugin_registrations')
 
-    _cache: dict[str, WorkflowTemplate] = {}
     _plugin_templates: dict[str, WorkflowTemplate] = {}
     _plugin_registrations: dict[str, RegistrationToken] = {}
     _TEMPLATE_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
-    _PLUGIN_LOCAL_KEY_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
     _WORKFLOW_JSON_NAME = "workflow.json"
     _DEFAULT_PROMPT_DIR = "prompts"
     _PROMPT_FILE_MAX_CHARS = 120_000
-    _PLUGIN_WORKFLOW_JSON_MAX_BYTES = 512 * 1024
-    _PLUGIN_WORKFLOW_MAX_COUNT = 32
-    _PLUGIN_WORKFLOW_MAX_STAGES = 32
-    _PLUGIN_WORKFLOW_CALL_TYPES = frozenset({"agent", "subagent"})
 
     @classmethod
     def template_root(cls) -> Path:
@@ -69,12 +62,6 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
         if cls._is_folder_template_path(path):
             return path.parent.name
         return path.stem
-
-    @classmethod
-    def reload(cls) -> None:
-        """清除内建文件缓存，但保留仍处于活动生命周期的插件模板。"""
-
-        cls._cache = {}
 
     @classmethod
     def clear_plugin_templates(cls) -> None:
@@ -159,7 +146,6 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
             if matched.enabled or include_disabled:
                 return matched
             return None
-        cls._cache.pop(normalized, None)
         return None
 
     @classmethod
@@ -167,11 +153,9 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
         """宽容加载一个内建模板，格式错误时返回空值。"""
 
         try:
-            template = cls.load_from_path_strict(path)
+            return cls.load_from_path_strict(path)
         except (OSError, ValueError, json.JSONDecodeError):
             return None
-        cls._cache[template.template_key] = template
-        return template
 
     @classmethod
     def load_from_path_strict(cls, path: Path) -> WorkflowTemplate:
@@ -185,56 +169,6 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
         return cls.validate_payload(payload)
 
     @classmethod
-    def _plugin_workflow_paths(
-        cls,
-        plugin_root: Path,
-        entries: tuple[str, ...],
-    ) -> list[Path]:
-        """发现 Manifest 声明目录中的模板文件并阻止路径逃逸。"""
-
-        root = plugin_root.resolve()
-        discovered: dict[str, Path] = {}
-        for index, entry in enumerate(entries):
-            declared = (root / entry).resolve()
-            try:
-                declared.relative_to(root)
-            except ValueError as exc:
-                raise ValueError(f"workflows[{index}] escapes plugin package") from exc
-            candidates: list[Path]
-            if declared.is_file():
-                candidates = [declared]
-            elif declared.is_dir():
-                candidates = [
-                    path
-                    for path in declared.rglob(cls._WORKFLOW_JSON_NAME)
-                    if path.is_file()
-                ]
-                candidates.extend(
-                    path
-                    for path in declared.glob("*.json")
-                    if path.is_file() and path.name != cls._WORKFLOW_JSON_NAME
-                )
-            else:
-                raise ValueError(f"workflows[{index}] does not exist: {entry}")
-            for candidate in candidates:
-                resolved = candidate.resolve()
-                try:
-                    relative = resolved.relative_to(root).as_posix()
-                except ValueError as exc:
-                    raise ValueError(
-                        f"plugin workflow path escapes package: {candidate}"
-                    ) from exc
-                discovered[relative] = resolved
-        paths = [discovered[key] for key in sorted(discovered)]
-        if not paths:
-            raise ValueError("plugin workflows declaration contains no workflow templates")
-        if len(paths) > cls._PLUGIN_WORKFLOW_MAX_COUNT:
-            raise ValueError(
-                f"plugin workflow count exceeds {cls._PLUGIN_WORKFLOW_MAX_COUNT}"
-            )
-        return paths
-
-    @classmethod
     def load_plugin_templates(
         cls,
         plugin_root: Path,
@@ -246,47 +180,27 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
 
         if not entries:
             return ()
+        from ..plugin_sdk.testing import _iter_validated_plugin_workflows
+
         templates: list[WorkflowTemplate] = []
         local_keys: set[str] = set()
         root = plugin_root.resolve()
-        for path in cls._plugin_workflow_paths(root, entries):
-            if path.stat().st_size > cls._PLUGIN_WORKFLOW_JSON_MAX_BYTES:
-                raise ValueError(f"plugin workflow JSON is too large: {path.name}")
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict):
-                raise ValueError("plugin workflow payload must be a JSON object")
+        errors: list[str] = []
+        for path, payload in _iter_validated_plugin_workflows(root, source, entries, errors=errors):
             payload = cls._apply_folder_prompt_files(payload, path.parent)
             template = cls.validate_payload(payload)
-            local_key = str(template.template_key or "").strip()
-            if not cls._PLUGIN_LOCAL_KEY_PATTERN.fullmatch(local_key):
-                raise ValueError(
-                    "plugin workflow template_key must use lowercase letters, "
-                    "digits, '_' or '-' and be at most 64 characters"
-                )
+            local_key = template.template_key
             if local_key in local_keys:
                 raise ValueError(f"duplicate plugin workflow template_key: {local_key}")
             local_keys.add(local_key)
-            namespaced_key = f"{source}.{local_key}"
-            cls._normalize_template_key(namespaced_key)
-            if len(template.stages) > cls._PLUGIN_WORKFLOW_MAX_STAGES:
-                raise ValueError(
-                    f"plugin workflow stage count exceeds {cls._PLUGIN_WORKFLOW_MAX_STAGES}: "
-                    f"{local_key}"
-                )
+            namespaced_key = cls._normalize_template_key(f"{source}.{local_key}")
             for stage in template.stages:
-                call_type = str(stage.call_type or "").strip().lower()
-                if call_type not in cls._PLUGIN_WORKFLOW_CALL_TYPES:
-                    raise ValueError(
-                        f"plugin workflow call_type is not allowed: "
-                        f"{local_key}.{stage.stage_id} -> {call_type or '(empty)'}"
-                    )
                 if bool((stage.metadata or {}).get("prompt_truncated")):
                     raise ValueError(
                         f"plugin workflow prompt exceeds size limit: "
                         f"{local_key}.{stage.stage_id}"
                     )
-            payload = template.to_dict(include_prompt_content=True)
-            metadata = dict(payload.get("metadata") or {})
+            metadata = dict(template.metadata)
             routing = dict(metadata.get("routing") or {})
             routing["auto_start"] = False
             metadata.update(
@@ -298,9 +212,9 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
                     "requires_explicit_confirmation": True,
                 }
             )
-            payload["template_key"] = namespaced_key
-            payload["metadata"] = metadata
-            templates.append(cls.validate_payload(payload))
+            templates.append(replace(template, template_key=namespaced_key, metadata=metadata))
+        if errors:
+            raise ValueError("; ".join(errors))
         return tuple(templates)
 
     @classmethod
@@ -731,7 +645,6 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
             json.dumps(template.to_dict(), ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-        cls._cache[template.template_key] = template
         return template
 
     @classmethod
@@ -755,5 +668,4 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
             else:
                 path.unlink()
             deleted = True
-        cls._cache.pop(normalized, None)
         return deleted

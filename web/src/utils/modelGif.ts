@@ -1,5 +1,5 @@
-import { GIFEncoder, quantize, applyPalette } from 'gifenc';
 import type { ModelSection, VectorNode } from '../api/intelligentPage';
+import { createGifFrameEncoder } from './gifEncoder';
 import { animationValues } from './pageAnimation';
 import { evaluateModel, modelNumber } from './pageModel';
 import { modelDiagramMarkup, xml, type DiagramPalette } from './modelDiagram';
@@ -58,41 +58,51 @@ export async function encodeSvgGif(duration: number, frameSvg: (progress: number
   signal: AbortSignal, onProgress: (fraction: number) => void, render = renderGifRgba, width = GIF_WIDTH, height = GIF_HEIGHT) {
   if (!Number.isInteger(width)||!Number.isInteger(height)||width<1||height<1||width*height>960*960) throw Error('GIF尺寸超出限制');
   signal.throwIfAborted();
-  const worker = typeof Worker !== 'undefined' ? new Worker(new URL('./gifWorker.ts',import.meta.url),{type:'module'}) : undefined;
-  const request = (payload: unknown, transfer: Transferable[] = []) => new Promise<any>((resolve,reject)=>{
+  const plan = gifPlan(duration);
+  const worker = typeof Worker !== 'undefined'
+    ? new Worker(new URL('./gifWorker.ts', import.meta.url), { type: 'module' })
+    : undefined;
+  const request = (payload: unknown, transfer: Transferable[] = []) => new Promise<{ bytes?: ArrayBuffer }>((resolve, reject) => {
     signal.throwIfAborted();
-    const finish=(error?:unknown,result?:unknown)=>{clearTimeout(timer);worker!.removeEventListener('message',message);worker!.removeEventListener('error',failed);signal.removeEventListener('abort',abort);error?reject(error):resolve(result);};
-    const message=(event:MessageEvent)=>finish(event.data.error?Error(event.data.error):undefined,event.data);
-    const failed=()=>finish(Error('GIF编码器无法运行，请重试'));
-    const abort=()=>{worker!.terminate();finish(signal.reason||Error('已取消'));};
-    const timer=setTimeout(()=>finish(Error('GIF单帧编码超时')),10000);
-    worker!.addEventListener('message',message);worker!.addEventListener('error',failed);signal.addEventListener('abort',abort,{once:true});worker!.postMessage(payload,transfer);
+    const finish = (error?: unknown, result: { bytes?: ArrayBuffer } = {}) => {
+      clearTimeout(timer);
+      worker!.removeEventListener('message', message);
+      worker!.removeEventListener('error', failed);
+      signal.removeEventListener('abort', abort);
+      if (error) reject(error);
+      else resolve(result);
+    };
+    const message = (event: MessageEvent) => finish(event.data.error ? Error(event.data.error) : undefined, event.data);
+    const failed = () => finish(Error('GIF编码器无法运行，请重试'));
+    const abort = () => finish(signal.reason || Error('已取消'));
+    const timer = setTimeout(() => finish(Error('GIF单帧编码超时')), 10000);
+    worker!.addEventListener('message', message);
+    worker!.addEventListener('error', failed);
+    signal.addEventListener('abort', abort, { once: true });
+    worker!.postMessage(payload, transfer);
   });
   try {
-  const plan = gifPlan(duration), encoder = GIFEncoder();
-  if(worker)await request({type:'init',width,height});
-  let bytes = 0;
-  for (let i = 0; i < plan.length; i++) {
-    signal.throwIfAborted();
-    const frame = plan[i];
-    const rgba = await render(frameSvg(frame.progress), signal, width, height);
-    signal.throwIfAborted();
-    if (rgba.length !== width * height * 4) throw Error('导出帧尺寸不一致');
-    if (worker) {
-      const buffer = rgba.buffer.slice(rgba.byteOffset,rgba.byteOffset+rgba.byteLength) as ArrayBuffer;
-      await request({type:'frame',rgba:buffer,delay:frame.delay},[buffer]);
-    } else {
-    const colors = quantize(rgba, 256), indexed = applyPalette(rgba, colors);
-    encoder.writeFrame(indexed, width, height, { palette: colors, delay: frame.delay, repeat: -1, dispose: 2 });
-    bytes = encoder.bytesView().length;
-    if (bytes > 24 * 1024 * 1024) throw Error('GIF超过24MB，请缩短动画或简化图形');
+    const encoder = worker ? undefined : createGifFrameEncoder(width, height);
+    if (worker) await request({ type: 'init', width, height });
+    for (let i = 0; i < plan.length; i++) {
+      signal.throwIfAborted();
+      const frame = plan[i];
+      const rgba = await render(frameSvg(frame.progress), signal, width, height);
+      signal.throwIfAborted();
+      if (worker) {
+        if (rgba.length !== width * height * 4) throw Error('导出帧尺寸不一致');
+        const buffer = rgba.slice().buffer;
+        await request({ type: 'frame', rgba: buffer, delay: frame.delay }, [buffer]);
+      } else {
+        encoder!.writeFrame(rgba, frame.delay);
+      }
+      onProgress((i + 1) / plan.length);
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
     }
-    onProgress((i + 1) / plan.length);
-    await new Promise<void>(resolve => setTimeout(resolve, 0));
-  }
-  signal.throwIfAborted();
-  if(worker){const result=await request({type:'finish'});signal.throwIfAborted();return new Blob([result.bytes],{type:'image/gif'});}
-  encoder.finish();
-  return new Blob([new Uint8Array(encoder.bytes())], { type: 'image/gif' });
+    signal.throwIfAborted();
+    const bytes = worker ? (await request({ type: 'finish' })).bytes : encoder!.finish();
+    signal.throwIfAborted();
+    if (!bytes) throw Error('GIF编码器未返回数据');
+    return new Blob([bytes], { type: 'image/gif' });
   } finally { worker?.terminate(); }
 }

@@ -17,22 +17,11 @@ on:
       - "tcode_agent/runtime/run_coordinator.py"
       - "tcode_agent/runtime/model_policy.py"
       - "tcode_agent/server/**"
-      - "tcode_agent/server/agui_api.py"
-      - "tcode_agent/server/mcp_apps_api.py"
-      - "tcode_agent/server/chat_event_presenter.py"
-      - "tcode_agent/server/static/**"
       - "tcode_agent/session/events.py"
       - "scripts/generate_web_protocol.py"
       - "scripts/verify_release_artifacts.py"
       - "scripts/validate_agui_release.sh"
-      - "web/src/protocol/**"
-      - "web/src/api/**"
-      - "web/src/components/McpAppHost.tsx"
-      - "web/src/components/StructuredContentBlocks.tsx"
-      - "web/src/utils/contentBlocks*"
-      - "web/package.json"
-      - "web/package-lock.json"
-      - "web/scripts/prepare-molstar.mjs"
+      - "web/**"
       - "packages/tcode-agui-client/**"
       - "examples/agui-copilotkit/**"
       - "examples/agui-http-agent/**"
@@ -64,22 +53,11 @@ on:
       - "tcode_agent/runtime/run_coordinator.py"
       - "tcode_agent/runtime/model_policy.py"
       - "tcode_agent/server/**"
-      - "tcode_agent/server/agui_api.py"
-      - "tcode_agent/server/mcp_apps_api.py"
-      - "tcode_agent/server/chat_event_presenter.py"
-      - "tcode_agent/server/static/**"
       - "tcode_agent/session/events.py"
       - "scripts/generate_web_protocol.py"
       - "scripts/verify_release_artifacts.py"
       - "scripts/validate_agui_release.sh"
-      - "web/src/protocol/**"
-      - "web/src/api/**"
-      - "web/src/components/McpAppHost.tsx"
-      - "web/src/components/StructuredContentBlocks.tsx"
-      - "web/src/utils/contentBlocks*"
-      - "web/package.json"
-      - "web/package-lock.json"
-      - "web/scripts/prepare-molstar.mjs"
+      - "web/**"
       - "packages/tcode-agui-client/**"
       - "examples/agui-copilotkit/**"
       - "examples/agui-http-agent/**"
@@ -148,12 +126,10 @@ jobs:
           cache: pip
       - run: python -m pip install -e ..
       - run: npm ci
-      - run: npm run check:protocol
-      - run: npm run typecheck
+      - run: npm run check:stage4
       - run: npm test
       - run: npm run build
-      # Mol* vendor assets are generated from the locked npm package, not tracked.
-      - run: diff -qr -x vendor dist ../tcode_agent/server/static
+      - run: diff -qr -x .DS_Store dist ../tcode_agent/server/static
 
   examples:
     runs-on: ubuntu-latest
@@ -181,6 +157,7 @@ jobs:
         working-directory: examples/agui-http-agent
 
   python-package:
+    needs: web
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -192,16 +169,6 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - run: npm --prefix web ci
-      - name: Prepare Mol* viewer assets for Python packages
-        run: |
-          npm --prefix web run prebuild
-          cp -R web/public/vendor tcode_agent/server/static/
       - run: python -m pip install build twine
       - run: python -m build --outdir build/release-dist
       - run: >-

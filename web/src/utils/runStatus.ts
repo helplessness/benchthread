@@ -44,17 +44,18 @@ export function runtimeActivityLabel(value: unknown): string {
   const kind = String(value || '').trim().toLowerCase();
   if (!kind) return '';
   if (kind === 'turn_started' || kind === 'agent_stream_started') return '本轮执行已启动';
-  if (kind === 'stream_item') return '模型返回了新消息';
+  if (kind === 'stream_item') return '收到新的运行消息';
   if (kind.startsWith('subagent:completed')) return '子 Agent 已完成';
   if (kind.startsWith('subagent:running')) return '子 Agent 正在执行';
   if (kind.startsWith('subagent:failed')) return '子 Agent 执行失败';
-  if (kind.startsWith('tool_progress:')) return '工具状态已更新';
+  if (kind.startsWith('tool_progress:') || kind.startsWith('tool_runtime_progress:')) return '工具状态已更新';
   if (kind.startsWith('llm_progress:running')) return '主模型正在生成回答';
   if (kind.startsWith('llm_progress:completed')) return '主模型已返回回答';
   if (kind.startsWith('llm_progress:timeout')) return '主模型响应超时';
+  if (kind.startsWith('llm_progress:error')) return '主模型响应失败';
   if (kind.startsWith('process_note:')) return '执行过程已更新';
   if (kind.startsWith('context_compaction:')) return '上下文压缩状态已更新';
-  return kind;
+  return '';
 }
 
 function streamPhaseLabel(value: unknown): string {
@@ -67,6 +68,11 @@ function streamPhaseLabel(value: unknown): string {
 export function streamHeartbeatStatusText(
   event: Record<string, any>,
   contextCompacting = false,
+  runtime?: {
+    permissionRequest?: unknown;
+    questionRequest?: unknown;
+    runningTool?: { tool_name?: string } | null;
+  },
 ): string {
   const seconds = Math.round(finiteNumber(event.stalled_for_seconds));
   const turnSeconds = Math.round(finiteNumber(event.turn_elapsed_seconds));
@@ -77,11 +83,23 @@ export function streamHeartbeatStatusText(
     lastActivity ? `最近活动：${lastActivity}` : '',
   ].filter(Boolean).join('，');
   const suffix = details ? `（${details}）` : '';
+  if (runtime?.permissionRequest) return '等待你确认工具权限';
+  if (runtime?.questionRequest) return '等待你回答问题';
   if (contextCompacting) return `正在压缩上下文${suffix}`;
-
-  const phase = String(event.phase || '').trim().toLowerCase();
-  if (phase === 'first-item') return `等待模型首次响应${suffix}`;
-  return `等待模型继续响应${suffix}`;
+  const activity = String(event.last_activity_kind || '').trim().toLowerCase();
+  if (activity === 'llm_progress:running') return `等待主模型响应${suffix}`;
+  if (activity === 'llm_progress:preparing_tools') return `正在检查可用工具和权限${suffix}`;
+  if (activity === 'llm_progress:loading_skills') return `正在加载功能目录${suffix}`;
+  if (activity === 'llm_progress:matching_skills') return `正在选择本次任务需要的功能${suffix}`;
+  if (runtime?.runningTool || /^(tool_progress|tool_runtime_progress):running$/.test(activity)) {
+    const tool = runtime?.runningTool?.tool_name;
+    const label = tool ? toolDisplayLabel(tool) : '工具';
+    return label === '工具' || label === '执行任务'
+      ? `等待工具返回${suffix}`
+      : `等待${label}返回${suffix}`;
+  }
+  // first-item/next-item describe the chat iterator, not a model response.
+  return `等待运行进展${suffix}`;
 }
 
 export function agentEventStatusText(

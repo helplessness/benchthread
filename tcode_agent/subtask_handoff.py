@@ -13,6 +13,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from .runtime.source_receipts import DELEGATED_SOURCE_TOOLS, observed_source_records
+
 
 _SUCCESS_STATES = {"completed", "complete", "success", "succeeded"}
 _FAILED_STATES = {"error", "failed", "failure", "blocked", "cancelled", "canceled"}
@@ -357,6 +359,10 @@ def build_subtask_tool_trace(
                     entry["source_read_total_chars"] = len(output)
             if error:
                 entry["error_preview"] = trim_handoff_text(error, 900)
+            if tool_name not in DELEGATED_SOURCE_TOOLS and getattr(message, "role", None) == "tool":
+                records = observed_source_records(tool_call)
+                if records:
+                    entry["observed_source_records"] = records
             trace.append(entry)
 
             # Delegating tools expose the child's bounded trace in metadata.
@@ -375,6 +381,8 @@ def build_subtask_tool_trace(
                 nested = json_safe_handoff_value(nested_raw)
                 if not isinstance(nested, dict):
                     continue
+                if tool_name not in DELEGATED_SOURCE_TOOLS:
+                    nested.pop("observed_source_records", None)
                 nested_tool = str(nested.get("tool_name") or "").strip()
                 nested_call_id = str(nested.get("call_id") or "").strip()
                 nested_key = (message_id, nested_call_id, nested_tool)

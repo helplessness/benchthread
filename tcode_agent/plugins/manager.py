@@ -8,8 +8,8 @@ import importlib.util
 import inspect
 import json
 import os
-import re
 import shutil
+import subprocess
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,9 +38,9 @@ from ..types import AgentInfo, AgentMode
 from ..tools.base import Tool
 from ..tools.registry import ToolRegistry
 from ..workflow import WorkflowTemplate, WorkflowTemplateRegistry
-from ..plugin_sdk.testing import validate_plugin_package
-from .base import PluginBase, PluginContext as LegacyPluginContext, PluginInfo, PluginType
+from .base import PluginContext as LegacyPluginContext, PluginInfo, PluginType
 from .command_registry import PluginCommandRegistry, load_commands_from_directory
+from .configuration import read_plugin_config, read_plugin_sources, safe_plugin_name, select_plugins
 from .context import (
     PUBLIC_PLUGIN_SERVICE_KEYS,
     PluginContext as ControlledPluginContext,
@@ -49,7 +49,7 @@ from .context import (
 )
 from .contributions import ContributionBuffer, PluginContributionError
 from .hooks import HookDispatchMode, HookRegistry
-from .isolation import IsolatedPluginWorker, isolation_backend
+from .isolation import IsolatedPluginWorker, isolation_backend, plugin_python_version
 from .lifecycle import (
     PluginHealth,
     PluginHealthStatus,
@@ -59,6 +59,7 @@ from .lifecycle import (
 )
 from .manifest import (
     PluginManifest,
+    PluginManifestApiVersionError,
     PluginManifestEntryError,
     PluginManifestError,
     PluginManifestPermissionError,
@@ -75,14 +76,14 @@ from .permissions import (
 from .registry import LoadedPlugin, PluginRegistry
 
 
-def _safe_name(text: str) -> str:
-    return re.sub(r"[^a-zA-Z0-9_]+", "_", text).strip("_") or "plugin"
-
-
 async def _maybe_await(value: Any) -> Any:
     if inspect.isawaitable(value):
         return await value
     return value
+
+
+async def _invoke_sync_health(handler: Any) -> Any:
+    return await _maybe_await(await asyncio.to_thread(handler))
 
 
 @dataclass(frozen=True)
@@ -107,12 +108,6 @@ class PluginManager:
 
     def __init__(self, workdir: str, config_path: Optional[str] = None):
         self.workdir = str(Path(workdir).resolve())
-        default_config_path = ConfigManager.get_config_root_file_path(
-            "plugins.json",
-            self.workdir,
-            prefer_effective=True,
-        )
-        self._inherited_config_path = Path(default_config_path)
         self.config_path = Path(config_path) if config_path else Path(self.workdir) / ".tcode" / "plugins.json"
         self._shared_state: dict[str, Any] = {}
         self._initialized = False
@@ -121,6 +116,7 @@ class PluginManager:
         self._load_errors: dict[str, str] = {}
         self._load_diagnostics: dict[str, dict[str, str]] = {}
         self._instance_statuses: dict[str, PluginInstanceStatus] = {}
+        self._sync_health_checks: dict[str | int, asyncio.Task[Any]] = {}
 
     @classmethod
     async def get_global(
@@ -172,14 +168,6 @@ class PluginManager:
         for key in keys:
             cls._instances.pop(key, None)
 
-    def _read_json_file(self, path: Path) -> dict[str, Any]:
-        if not path.is_file():
-            return {}
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-
     def _write_json_file(self, path: Path, payload: dict[str, Any]) -> None:
         from ..atomic_storage import atomic_write_json
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -206,9 +194,7 @@ class PluginManager:
         path: Optional[str] = None, config: Optional[dict[str, Any]] = None, panel_grants: Optional[list[str]] = None,
         permissions: Optional[dict] = None,
     ) -> dict[str, Any]:
-        raw = self._read_json_file(self.config_path)
-        if not isinstance(raw, dict):
-            raw = {}
+        raw = read_plugin_config(self.config_path)
 
         plugins = raw.get("plugins")
         if not isinstance(plugins, list):
@@ -354,17 +340,34 @@ class PluginManager:
             return _shutdown
         return None
 
-    async def _check_health_handler(self, handler: Optional[Any]) -> PluginHealth:
+    async def _check_health_handler(
+        self, handler: Optional[Any], *, instance_key: str | int,
+    ) -> PluginHealth:
         if handler is None:
             return PluginHealth(
                 PluginHealthStatus.NOT_DECLARED,
                 "plugin does not declare a health callback",
             )
         try:
-            result = await asyncio.wait_for(
-                _maybe_await(handler()),
-                timeout=self.HEALTH_TIMEOUT_SECONDS,
-            )
+            async with asyncio.timeout(self.HEALTH_TIMEOUT_SECONDS):
+                if inspect.iscoroutinefunction(handler) or inspect.iscoroutinefunction(
+                    getattr(handler, "__call__", None)
+                ):
+                    result = await handler()
+                else:
+                    check = self._sync_health_checks.get(instance_key)
+                    if check is None or check.done():
+                        check = asyncio.create_task(_invoke_sync_health(handler))
+                        self._sync_health_checks[instance_key] = check
+
+                        def finished(task: asyncio.Task[Any]) -> None:
+                            if self._sync_health_checks.get(instance_key) is task:
+                                self._sync_health_checks.pop(instance_key)
+                            if not task.cancelled():
+                                task.exception()
+
+                        check.add_done_callback(finished)
+                    result = await asyncio.shield(check)
             return normalize_plugin_health(result)
         except asyncio.TimeoutError:
             return PluginHealth(
@@ -377,6 +380,23 @@ class PluginManager:
                 f"health check failed: {type(exc).__name__}: {exc}",
             )
 
+    async def _drain_sync_health_check(self, instance_key: str | int) -> None:
+        """Let a running synchronous callback finish before closing its plugin."""
+        check = self._sync_health_checks.get(instance_key)
+        if check is None:
+            return
+        cancellation = None
+        while not check.done():
+            try:
+                await asyncio.shield(check)
+            except asyncio.CancelledError as exc:
+                if not check.cancelled():
+                    cancellation = exc
+            except Exception:
+                break  # The health check already owns its error result.
+        if cancellation is not None:
+            raise cancellation
+
     def _validate_runtime_service_requirements(self, manifest: PluginManifest) -> None:
         available = {key.name for key in PUBLIC_PLUGIN_SERVICE_KEYS}
         missing = sorted(set(manifest.requires) - available)
@@ -386,188 +406,24 @@ class PluginManager:
                 + ", ".join(missing)
             )
 
-    def _iter_auto_discovered_plugins(self) -> list[dict[str, Any]]:
-        discovered: list[dict[str, Any]] = []
-        config_root = Path(ConfigManager.get_effective_config_root(self.workdir))
-        plugins_root = config_root / "plugins"
-        if plugins_root.is_dir():
-            for child in sorted(plugins_root.iterdir()):
-                if child.name.startswith((".", "_")):
-                    continue
-                if (
-                    child.is_dir()
-                    and (child / "plugin.py").is_file()
-                    and (child / "plugin.json").is_file()
-                ):
-                    discovered.append(
-                        {
-                            "name": child.name.replace("_", "-"),
-                            "path": f"./plugins/{child.name}",
-                            "enabled": True,
-                            "config": {},
-                            "source": "auto_discover",
-                        }
-                    )
-        return discovered
-
-    def _plugin_config_paths(self) -> list[Path]:
-        paths: list[Path] = [self.config_path]
-        for config_path in ConfigManager.get_config_paths(self.workdir):
-            sibling_plugins = Path(config_path).parent / "plugins.json"
-            if sibling_plugins not in paths:
-                paths.append(sibling_plugins)
-        if self.config_path not in paths:
-            paths.append(self.config_path)
-        if self._inherited_config_path not in paths:
-            paths.append(self._inherited_config_path)
-        return paths
-
-    def _load_configured_plugins(self) -> list[dict[str, Any]]:
-        tcode_cfg = ConfigManager.reload(self.workdir, emit=False)
-
-        configured: list[dict[str, Any]] = []
-        seen: set[str] = set()
-
-        def add(item: dict[str, Any], *, source_root: Optional[Path] = None):
-            name = str(item.get("name") or "").strip()
-            path = str(item.get("path") or item.get("module") or "").strip()
-            if not name and path:
-                name = Path(path).stem if path.endswith(".py") else Path(path).name or path
-            if not name:
-                return
-            key = name.lower()
-            if key in seen:
-                return
-            seen.add(key)
-            configured.append(
-                {
-                    "name": name,
-                    "path": path,
-                    "enabled": bool(item.get("enabled", True)),
-                    "config": dict(item.get("config") or {}),
-                    "permissions": dict(item.get("permissions") or {}),
-                    "panel_grants": list(item.get("panel_grants") or []),
-                    "source": str(item.get("source") or "config"),
-                    "_source_root": str(source_root or Path(self.workdir)),
-                }
+    def _load_configured_plugins(self, *, include_unconfigured: bool = False) -> list[dict[str, Any]]:
+        config = ConfigManager.reload(self.workdir, emit=False)
+        if ConfigManager.get_active_snapshot_id():
+            sources = config.get("__task_snapshot_plugins__")
+            if not isinstance(sources, dict):
+                sources = {}
+        else:
+            sources = read_plugin_sources(
+                self.workdir, config_path=self.config_path, include_unconfigured=include_unconfigured,
             )
-
-        task_snapshot = tcode_cfg.get("__task_snapshot_plugins__", {})
-        if ConfigManager.get_active_snapshot_id() and isinstance(task_snapshot, dict):
-            snapshot_source_root = Path(
-                str(task_snapshot.get("config_root") or self.workdir)
-            )
-            for item in [
-                *list(task_snapshot.get("configured") or []),
-                *list(task_snapshot.get("discovered") or []),
-            ]:
-                if not isinstance(item, dict):
-                    continue
-                source_root = str(item.get("_source_root") or self.workdir)
-                add(item, source_root=Path(source_root))
-            # tcode.json may also declare plugins; it is already frozen by
-            # ConfigManager and therefore safe to add after the plugins.json set.
-            for item in tcode_cfg.get("plugins", []):
-                if isinstance(item, dict):
-                    add(item, source_root=snapshot_source_root)
-            for item in tcode_cfg.get("plugin", []):
-                if isinstance(item, str):
-                    add(
-                        {
-                            "name": _safe_name(Path(item).stem or item),
-                            "path": item,
-                            "enabled": True,
-                            "source": "tcode.json:plugin:snapshot",
-                        },
-                        source_root=snapshot_source_root,
-                    )
-            return configured
-
-        auto_discover = True
-        for config_path in self._plugin_config_paths():
-            plugins_cfg = self._read_json_file(config_path)
-            if not isinstance(plugins_cfg, dict):
-                continue
-            auto_discover = bool(plugins_cfg.get("auto_discover", auto_discover))
-            source_root = config_path.parent
-            configured_root = Path(ConfigManager.resolve_config_root(self.workdir)).resolve()
-            project_root_value = str(os.environ.get("TCODE_PROJECT_ROOT", "") or "").strip()
-            if project_root_value and config_path.parent.resolve() == configured_root:
-                # Private runtime configuration commonly lives in
-                # ``<project>/.tcode-local``.  Plugin paths and permission
-                # patterns remain project-relative so moving secrets out of the
-                # repository root does not silently revoke access to a plugin's
-                # own packaged resources.
-                source_root = Path(project_root_value).expanduser().resolve()
-            elif (
-                config_path.parent.resolve() == configured_root
-                and configured_root.name == ".tcode-local"
-            ):
-                # The standard private configuration directory lives directly
-                # below the project root.  Keep project-relative plugin paths
-                # usable even when a manual server restart forgot to export
-                # TCODE_PROJECT_ROOT, but only when at least one configured
-                # relative plugin path really exists below that parent.
-                inferred_project_root = configured_root.parent.resolve()
-                configured_items = [
-                    item for item in plugins_cfg.get("plugins", [])
-                    if isinstance(item, dict)
-                ]
-                has_project_relative_plugin = any(
-                    bool(plugin_path := str(item.get("path") or item.get("module") or "").strip())
-                    and not Path(plugin_path).expanduser().is_absolute()
-                    and (inferred_project_root / plugin_path).resolve().exists()
-                    for item in configured_items
-                )
-                if has_project_relative_plugin:
-                    source_root = inferred_project_root
-            for item in plugins_cfg.get("plugins", []):
-                if isinstance(item, dict):
-                    add(item, source_root=source_root)
-
-        for item in tcode_cfg.get("plugins", []):
-            if isinstance(item, dict):
-                item = dict(item)
-                item.setdefault("source", "tcode.json:plugins")
-                add(item, source_root=Path(ConfigManager.get_effective_config_path(self.workdir) or self.workdir).parent)
-
-        for item in tcode_cfg.get("plugin", []):
-            if isinstance(item, str):
-                add(
-                    {"name": _safe_name(Path(item).stem or item), "path": item, "enabled": True, "source": "tcode.json:plugin"},
-                    source_root=Path(ConfigManager.get_effective_config_path(self.workdir) or self.workdir).parent,
-                )
-
-        if auto_discover:
-            for item in self._iter_auto_discovered_plugins():
-                add(item, source_root=Path(self.workdir))
-
-        return configured
+        return select_plugins(self.workdir, config, sources)
 
     @in_manager_workspace
     def list_available_plugins(self) -> list[dict[str, Any]]:
         loaded_names = {plugin.name for plugin in PluginRegistry.list_all()}
-        available_map: dict[str, dict[str, Any]] = {}
-
-        def resolve_description(item: dict[str, Any]) -> str:
-            name = str(item.get("name") or "").strip() or "plugin"
-            plugin_root = self._resolve_plugin_root(item)
-            try:
-                manifest = load_manifest(plugin_root)
-            except PluginManifestError:
-                manifest = None
-            if manifest is not None and str(manifest.description or "").strip():
-                return str(manifest.description).strip()
-            source = str(item.get("source") or "config").strip()
-            return f"Plugin from {source}."
-
-        # Include configured plugins (including disabled) so the UI can re-load
-        # entries that were previously unloaded from plugins.json.
-        for item in self._load_configured_plugins():
-            name = str(item.get("name") or "").strip()
-            if not name:
-                continue
-            key = name.lower()
+        available = []
+        for item in self._load_configured_plugins(include_unconfigured=True):
+            name = item["name"]
             manifest = None
             desktop_delivery = "local"
             try:
@@ -583,13 +439,15 @@ class PluginManager:
                     desktop_delivery = "remote"
             except (PluginManifestError, OSError, ValueError, TypeError):
                 pass
+            description = manifest.description.strip() if manifest else ""
+            source = str(item.get("source") or "config").strip()
             remote_state = os.environ.get("TCODE_DESKTOP_REMOTE_STATE", "unconfigured")
-            available_map[key] = {
+            available.append({
                 "name": name,
                 "path": str(item.get("path") or "").strip(),
                 "enabled": bool(item.get("enabled", True)),
                 "source": str(item.get("source") or "config"),
-                "description": resolve_description(item),
+                "description": description or f"Plugin from {source}.",
                 "loaded": name in loaded_names,
                 "loadable": desktop_delivery == "local",
                 "desktop_delivery": desktop_delivery,
@@ -604,24 +462,9 @@ class PluginManager:
                     if desktop_delivery == "remote"
                     else ""
                 ),
-            }
+            })
 
-        # Keep auto-discovered plugins visible as fallback discovery entries.
-        for item in self._iter_auto_discovered_plugins():
-            name = str(item.get("name") or "").strip()
-            if not name:
-                continue
-            key = name.lower()
-            if key in available_map:
-                continue
-            available_map[key] = {
-                **item,
-                "enabled": bool(item.get("enabled", True)),
-                "description": resolve_description(item),
-                "loaded": name in loaded_names,
-            }
-
-        return sorted(available_map.values(), key=lambda entry: str(entry.get("name") or "").lower())
+        return sorted(available, key=lambda entry: entry["name"].lower())
 
     def _resolve_source_path(self, source: str) -> Optional[Path]:
         return self._resolve_source_path_with_root(source, base_root=None)
@@ -708,7 +551,7 @@ class PluginManager:
         if not module_path.is_file():
             raise FileNotFoundError(f"plugin entry not found: {source}")
 
-        module_name = f"tcode_plugin_{_safe_name(module_path.stem)}_{uuid.uuid4().hex[:8]}"
+        module_name = f"tcode_plugin_{safe_plugin_name(module_path.stem)}_{uuid.uuid4().hex[:8]}"
         spec = importlib.util.spec_from_file_location(module_name, module_path)
         if spec is None or spec.loader is None:
             raise ImportError(f"cannot load plugin module: {source}")
@@ -1229,25 +1072,27 @@ class PluginManager:
             execution_mode = "isolated-worker"
             if manifest.contributes or manifest.permissions or manifest.async_targets:
                 raise PluginManifestPermissionError("declarative plugins cannot register executable capabilities", path=manifest.manifest_path)
+        else:
+            try:
+                python_version = plugin_python_version(execution_mode)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise PluginManifestApiVersionError(
+                    "could not determine the plugin worker Python version",
+                    path=manifest.manifest_path,
+                ) from exc
+            manifest.validate_python_runtime(python_version)
         validated_config = manifest.validate_config(
             dict(plugin_config.get("config") or {})
         )
         workflow_templates: tuple[WorkflowTemplate, ...] = ()
         if manifest.workflows:
-            package_errors = validate_plugin_package(plugin_root)
-            if package_errors:
-                raise PluginManifestSchemaError(
-                    "plugin package validation failed before entry import: "
-                    + "; ".join(package_errors),
-                    path=manifest.manifest_path,
-                )
             try:
                 workflow_templates = WorkflowTemplateRegistry.load_plugin_templates(
                     plugin_root,
                     manifest.workflows,
                     source=manifest.name,
                 )
-            except (OSError, ValueError, json.JSONDecodeError) as exc:
+            except (OSError, ValueError) as exc:
                 raise PluginManifestSchemaError(
                     f"invalid declarative workflow contribution: {exc}",
                     path=manifest.manifest_path,
@@ -1641,7 +1486,7 @@ class PluginManager:
                     info.plugin_type.append(plugin_type)
 
             self._transition(status, PluginInstanceState.WARMING)
-            initial_health = await self._check_health_handler(health_handler)
+            initial_health = await self._check_health_handler(health_handler, instance_key=instance_id)
             status.set_health(initial_health)
             if initial_health.status is PluginHealthStatus.UNHEALTHY:
                 raise RuntimeError(initial_health.summary or "plugin health check failed")
@@ -1942,6 +1787,10 @@ class PluginManager:
             )
             cleanup_errors: list[BaseException] = []
             try:
+                await self._drain_sync_health_check(instance_id)
+            except asyncio.CancelledError as exc:
+                cleanup_errors.append(exc)
+            try:
                 await runtime_context.close()
             except BaseException as exc:
                 cleanup_errors.append(exc)
@@ -2039,7 +1888,9 @@ class PluginManager:
             agent_paths = self._resolve_component_paths(
                 prepared.plugin_root, list(manifest.agents)
             )
-            if manifest.runtime == "declarative" or (prepared.execution_mode == "isolated-worker" and manifest.panels):
+            if manifest.runtime == "declarative":
+                loaded_agents, component_errors = list(manifest.declarative_agents), []
+            elif prepared.execution_mode == "isolated-worker" and manifest.panels:
                 from .declarative_agents import read_agents
                 loaded_agents, component_errors = read_agents(prepared.plugin_root, manifest), []
             else:
@@ -2089,7 +1940,9 @@ class PluginManager:
             contribution_buffer.seal()
             tools = contribution_buffer.tool_adapters()
             self._transition(status, PluginInstanceState.WARMING)
-            initial_health = await self._check_health_handler(worker.health if worker else None)
+            initial_health = await self._check_health_handler(
+                worker.health if worker else None, instance_key=status.instance_id,
+            )
             status.set_health(initial_health)
             if initial_health.status is PluginHealthStatus.UNHEALTHY:
                 raise RuntimeError(
@@ -2533,6 +2386,10 @@ class PluginManager:
         loaded = PluginRegistry.unregister(name)
         assert loaded is not None
         cleanup_errors: list[BaseException] = []
+        try:
+            await self._drain_sync_health_check(loaded.instance_id or id(loaded))
+        except asyncio.CancelledError as exc:
+            cleanup_errors.append(exc)
 
         if loaded.effect_scope is None:
             try:
@@ -2645,7 +2502,9 @@ class PluginManager:
             status = self._begin_instance(name)
             status.instance_id = loaded.instance_id
             loaded.instance_status = status
-        health = await self._check_health_handler(loaded.health_handler)
+        health = await self._check_health_handler(
+            loaded.health_handler, instance_key=loaded.instance_id or id(loaded),
+        )
         # Ignore a late health result after concurrent unload/replacement.
         if PluginRegistry.get(name) is not loaded:
             return status.to_dict()

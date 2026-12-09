@@ -1529,7 +1529,6 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
 
   return (
     <div data-composer ref={element => {
-      if (!desktop) return;
       onMount(() => {
         const body = element.closest<HTMLElement>('.studio-chat-body');
         const timeline = body?.querySelector<HTMLElement>('[data-chat-timeline]');
@@ -1908,7 +1907,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               onKeyDown={handleKeyDown}
               onClick={handleTextareaClick}
               aria-label="消息输入"
-              placeholder={desktop ? '输入消息，@ 引用文件，/ 打开命令' : '下达新指令，输入 / 选择命令、$ 选择 Skill、@ 引用文件…'}
+              placeholder="输入消息，@ 引用文件，/ 打开命令"
               rows={1}
               class={`w-full resize-none border-0 bg-transparent px-1 outline-none placeholder:text-[var(--tcode-text-muted)] ${isMinimalComposer() ? 'py-1 text-[14px] leading-6' : 'py-1.5 text-[15px] leading-6'}`}
               style={{ resize: 'none', 'overflow-y': 'auto', color: 'var(--tcode-text)' }}

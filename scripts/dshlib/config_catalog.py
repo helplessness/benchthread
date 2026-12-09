@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import ast
-import hashlib
 import json
 import re
 from pathlib import Path
 from typing import Any, Iterable
 
-from .common import source_digest, stable_json
+from .common import (
+    attribute_name,
+    expression_text,
+    iter_python_files,
+    literal_value,
+    parse_python_source,
+    relative_path,
+    source_digest,
+)
 
 
 SCHEMA = "tcode.config-env-catalog.v1"
@@ -30,47 +37,6 @@ _ASSIGNMENT_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)
 _BRACED_DEFAULT_RE = re.compile(
     r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}"
 )
-
-
-def _relative(path: Path, root: Path) -> str:
-    """把文件路径转换为仓库相对 POSIX 路径。"""
-
-    return path.resolve().relative_to(root.resolve()).as_posix()
-
-
-def _attribute_name(node: ast.AST) -> str:
-    """把名称和属性 AST 节点渲染为点分名称。"""
-
-    parts: list[str] = []
-    current = node
-    while isinstance(current, ast.Attribute):
-        parts.append(current.attr)
-        current = current.value
-    if isinstance(current, ast.Name):
-        parts.append(current.id)
-    return ".".join(reversed(parts))
-
-
-def _literal(node: ast.AST | None) -> Any:
-    """读取安全 Python 字面量，动态表达式返回空值。"""
-
-    if node is None:
-        return None
-    try:
-        return ast.literal_eval(node)
-    except (TypeError, ValueError, SyntaxError):
-        return None
-
-
-def _expression(node: ast.AST | None) -> str:
-    """返回不执行表达式即可得到的有界诊断文本。"""
-
-    if node is None:
-        return "<unset>"
-    try:
-        return ast.unparse(node)[:160]
-    except Exception:
-        return type(node).__name__
 
 
 def _is_secret(name: str) -> bool:
@@ -137,7 +103,7 @@ class PythonEnvVisitor(ast.NodeVisitor):
     def visit_Assign(self, node: ast.Assign) -> None:
         """记录静态字符串常量，并继续扫描赋值表达式中的环境读取。"""
 
-        value = _literal(node.value)
+        value = literal_value(node.value)
         if isinstance(value, str):
             for target in node.targets:
                 if isinstance(target, ast.Name):
@@ -147,13 +113,13 @@ class PythonEnvVisitor(ast.NodeVisitor):
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         """记录带类型标注的静态字符串常量。"""
 
-        value = _literal(node.value)
+        value = literal_value(node.value)
         if isinstance(node.target, ast.Name) and isinstance(value, str):
             self.constants[node.target.id] = value
         self.generic_visit(node)
 
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        """在同步函数作用域内扫描读取，并保留函数名作为重载诊断。"""
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        """在函数作用域内扫描读取，并保留函数名作为重载诊断。"""
 
         self.scope.append(node.name)
         try:
@@ -161,19 +127,12 @@ class PythonEnvVisitor(ast.NodeVisitor):
         finally:
             self.scope.pop()
 
-    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-        """在异步函数作用域内扫描读取，并保留函数名作为重载诊断。"""
-
-        self.scope.append(node.name)
-        try:
-            self.generic_visit(node)
-        finally:
-            self.scope.pop()
+    visit_AsyncFunctionDef = visit_FunctionDef
 
     def _resolve_name(self, node: ast.AST | None) -> str | None:
         """把字符串字面量或同文件字符串常量解析为环境变量名称。"""
 
-        value = _literal(node)
+        value = literal_value(node)
         if isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value):
             return value
         if isinstance(node, ast.Name):
@@ -185,12 +144,12 @@ class PythonEnvVisitor(ast.NodeVisitor):
     def _value_type(self, default: Any, call: ast.Call | None = None) -> str:
         """结合默认值、帮助函数和外层转换函数推断环境值类型。"""
 
-        call_name = _attribute_name(call.func) if call is not None else ""
+        call_name = attribute_name(call.func) if call is not None else ""
         if any(marker in call_name.lower() for marker in ("truthy", "bool")):
             return "boolean"
         for parent in reversed(self.parents[:-1][-3:]):
             if isinstance(parent, ast.Call):
-                wrapper = _attribute_name(parent.func).split(".")[-1]
+                wrapper = attribute_name(parent.func).split(".")[-1]
                 if wrapper in {"int", "float", "str", "bool"}:
                     return {
                         "int": "integer",
@@ -221,7 +180,8 @@ class PythonEnvVisitor(ast.NodeVisitor):
     ) -> None:
         """追加一条不含实际环境值的静态引用记录。"""
 
-        default = _literal(default_node)
+        default = literal_value(default_node)
+        expression = expression_text(default_node)[:160] if default_node is not None else "<unset>"
         self.references.append(
             {
                 "name": name,
@@ -230,7 +190,7 @@ class PythonEnvVisitor(ast.NodeVisitor):
                 "scope": ".".join(self.scope) or "<module>",
                 "access": access,
                 "type": self._value_type(default, call),
-                "default": _safe_default(name, default, _expression(default_node)),
+                "default": _safe_default(name, default, expression),
                 "secret": _is_secret(name),
                 "reloadability": self._reloadability(),
             }
@@ -239,7 +199,7 @@ class PythonEnvVisitor(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         """识别 getenv、environ.get 及常见 env 帮助函数的静态调用。"""
 
-        call_name = _attribute_name(node.func)
+        call_name = attribute_name(node.func)
         direct = call_name in {"os.getenv", "getenv", "os.environ.get", "environ.get"}
         helper = call_name.split(".")[-1] in {"_truthy_env", "_first_env"}
         if direct and node.args:
@@ -271,7 +231,7 @@ class PythonEnvVisitor(ast.NodeVisitor):
     def visit_Subscript(self, node: ast.Subscript) -> None:
         """识别必须存在的 ``os.environ[NAME]`` 静态读取。"""
 
-        if _attribute_name(node.value) in {"os.environ", "environ"}:
+        if attribute_name(node.value) in {"os.environ", "environ"}:
             name = self._resolve_name(node.slice)
             if name:
                 self._record(
@@ -283,27 +243,14 @@ class PythonEnvVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def _iter_python_files(root: Path) -> Iterable[Path]:
-    """稳定枚举 DSH 目录范围内的 Python 源文件。"""
-
-    for relative_root in PYTHON_ROOTS:
-        source_root = root / relative_root
-        if not source_root.is_dir():
-            continue
-        for path in sorted(source_root.rglob("*.py")):
-            if "__pycache__" not in path.parts:
-                yield path
-
-
 def _python_references(root: Path) -> tuple[list[dict[str, Any]], list[Path]]:
     """解析 Python 源码并返回环境引用与实际参与目录的文件。"""
 
     references: list[dict[str, Any]] = []
     sources: list[Path] = []
-    for path in _iter_python_files(root):
-        source = path.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=str(path))
-        visitor = PythonEnvVisitor(relative_file=_relative(path, root))
+    for path in iter_python_files(root, PYTHON_ROOTS):
+        _, tree = parse_python_source(path)
+        visitor = PythonEnvVisitor(relative_file=relative_path(path, root))
         visitor.visit(tree)
         if visitor.references:
             references.extend(visitor.references)
@@ -320,7 +267,6 @@ def _iter_env_files(root: Path) -> Iterable[Path]:
     candidates = {
         *config_root.rglob("*.env"),
         *config_root.rglob("*.env.example"),
-        *config_root.rglob("*.example.env"),
     }
     for path in sorted(candidates):
         if path.is_file():
@@ -333,7 +279,7 @@ def _env_file_references(root: Path) -> tuple[list[dict[str, Any]], list[Path]]:
     references: list[dict[str, Any]] = []
     sources: list[Path] = []
     for path in _iter_env_files(root):
-        relative = _relative(path, root)
+        relative = relative_path(path, root)
         matched = False
         for line_number, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             line = raw_line.strip()
@@ -341,7 +287,7 @@ def _env_file_references(root: Path) -> tuple[list[dict[str, Any]], list[Path]]:
                 continue
             assignment = _ASSIGNMENT_RE.match(line)
             if assignment:
-                name, expression = assignment.groups()
+                name = assignment.group(1)
                 references.append(
                     {
                         "name": name,
@@ -386,19 +332,21 @@ def _walk_config_keys(
     prefix: str,
     file: str,
     from_schema: bool,
+    private_ancestor: bool = False,
 ) -> Iterable[dict[str, Any]]:
     """递归投影 JSON 配置键或 JSON Schema 属性，不输出实际配置值。"""
 
     if not isinstance(value, dict):
         return
     if from_schema:
+        private_ancestor = private_ancestor or bool(value.get("writeOnly"))
         properties = value.get("properties")
         if isinstance(properties, dict):
             required = set(value.get("required") or [])
             for key, schema in sorted(properties.items()):
                 path = f"{prefix}.{key}" if prefix else str(key)
                 schema = schema if isinstance(schema, dict) else {}
-                secret = _is_secret(path) or bool(schema.get("writeOnly"))
+                secret = private_ancestor or _is_secret(path) or bool(schema.get("writeOnly"))
                 default = schema.get("default")
                 yield {
                     "path": path,
@@ -406,7 +354,7 @@ def _walk_config_keys(
                     "type": str(schema.get("type") or "unknown"),
                     "required": key in required,
                     "secret": secret,
-                    "default": _safe_default(path, default, "<unset>"),
+                    "default": "<redacted>" if secret else _safe_default(path, default, "<unset>"),
                     "reloadability": "plugin-reload",
                 }
                 yield from _walk_config_keys(
@@ -414,6 +362,7 @@ def _walk_config_keys(
                     prefix=path,
                     file=file,
                     from_schema=True,
+                    private_ancestor=secret,
                 )
         items = value.get("items")
         if isinstance(items, dict):
@@ -422,6 +371,7 @@ def _walk_config_keys(
                 prefix=f"{prefix}[]",
                 file=file,
                 from_schema=True,
+                private_ancestor=private_ancestor,
             )
         return
     for key, nested in sorted(value.items()):
@@ -459,7 +409,7 @@ def _config_key_records(root: Path) -> tuple[list[dict[str, Any]], list[Path]]:
             document = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        relative = _relative(path, root)
+        relative = relative_path(path, root)
         records.extend(
             _walk_config_keys(
                 document,
@@ -536,51 +486,3 @@ def build_catalog(root: Path) -> dict[str, Any]:
         "environment": environment,
         "config_keys": config_keys,
     }
-
-
-def render_json(catalog: dict[str, Any]) -> str:
-    """渲染键排序且不会泄漏进程环境值的 JSON 目录。"""
-
-    return stable_json(catalog)
-
-
-def render_markdown(catalog: dict[str, Any]) -> str:
-    """渲染 Config/Env Catalog 的紧凑人工审计摘要。"""
-
-    summary = catalog["summary"]
-    lines = [
-        "# Config / Env Catalog",
-        "",
-        "> 由 `python scripts/dsh.py catalog` 静态生成；不读取当前环境变量值。",
-        f"> Source digest：`{catalog['source_digest']}`。",
-        "",
-        "## 摘要",
-        "",
-        "| 指标 | 数量 |",
-        "| --- | ---: |",
-        f"| 环境变量键 | {summary['environment_key_count']} |",
-        f"| Secret 环境变量键 | {summary['secret_environment_key_count']} |",
-        f"| JSON/Schema 配置键 | {summary['config_key_count']} |",
-        f"| Secret 配置键 | {summary['secret_config_key_count']} |",
-        f"| 来源文件 | {summary['source_file_count']} |",
-        "",
-        "## 环境变量",
-        "",
-        "| 名称 | 类型 | Secret | 生效方式 | 来源数 |",
-        "| --- | --- | --- | --- | ---: |",
-    ]
-    for item in catalog["environment"]:
-        lines.append(
-            f"| `{item['name']}` | {', '.join(item['types'])} | "
-            f"{'是' if item['secret'] else '否'} | {', '.join(item['reloadability'])} | "
-            f"{len(item['sources'])} |"
-        )
-    lines.extend(
-        [
-            "",
-            "Secret 的默认值和实际值均不会出现在本目录中。",
-            "目录只描述静态读取点，不代表配置已在生产环境启用。",
-            "",
-        ]
-    )
-    return "\n".join(lines)

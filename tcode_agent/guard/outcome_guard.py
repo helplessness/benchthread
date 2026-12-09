@@ -688,14 +688,6 @@ def apply_user_outcome_confirmation(
     return adjudicated
 
 
-def _validator_timeout_seconds() -> float:
-    try:
-        raw = float(os.environ.get("TCODE_OUTCOME_VALIDATOR_TIMEOUT_SECONDS", "90"))
-    except Exception:
-        raw = 90.0
-    return max(5.0, min(raw, 300.0))
-
-
 def _validator_max_tokens() -> int:
     try:
         raw = int(os.environ.get("TCODE_OUTCOME_VALIDATOR_MAX_TOKENS", "2048"))
@@ -1203,6 +1195,25 @@ async def validate_outcome(
             raise
         result = OutcomeValidationResult(verdict="partial", validator="semantic_unavailable",
             failed_criteria=["结果验证暂不可用，当前置信度无法充分评估"], verification_status="PARTIAL")
+    if ledger.ordinary_source_review:
+        from ..runtime.source_receipts import LABELS, checked_citations
+
+        records = [row for entry in ledger.entries for row in entry.references.get("source_records", [])]
+        mismatches = list(dict.fromkeys(
+            (url, level, status) for url, level, status in (checked_citations(candidate, records) if records else [])
+            if status != "observed"))
+        if mismatches:
+            # Model agreement cannot turn the wrong receipt depth into a verified conclusion.
+            if result.verdict == "pass":
+                result.verdict = "partial"
+                result.goal_status = "UNVERIFIED"
+                result.verification_status = "PARTIAL"
+            result.confidence = min(result.confidence, 0.69)
+            checks = "；".join(
+                (f"该回执未返回所标注的{LABELS[level]}" if status == "mismatch"
+                 else f"本轮未找到与所标{LABELS[level]}相符的回执") + (f"：{url}" if url else "")
+                for url, level, status in mismatches[:3])
+            result.findings.insert(0, {"status": "unverified", "title": "来源层级与回执不一致", "reason": checks})
     return advisory_outcome_validation(result, verification_mode) if verification_mode else result
 
 

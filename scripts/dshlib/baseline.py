@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from .common import atomic_write_text, percentile, repo_root, stable_json
+from .common import atomic_write_text, iter_python_files, percentile, repo_root, stable_json
 from .transcript import default_fixture_root, fixture_summary, load_fixtures, replay_case
 
 
@@ -27,21 +27,6 @@ CORE_ROOTS = (
     Path("tcode_agent/session"),
     Path("tcode_agent/tools"),
 )
-
-
-def _python_files(root: Path) -> list[Path]:
-    """返回核心运行时目录中的稳定 Python 文件清单。"""
-
-    files: list[Path] = []
-    for relative_root in CORE_ROOTS:
-        source_root = root / relative_root
-        if source_root.is_dir():
-            files.extend(
-                path
-                for path in sorted(source_root.rglob("*.py"))
-                if "__pycache__" not in path.parts
-            )
-    return sorted(set(files))
 
 
 def _module_name(path: Path, root: Path) -> str:
@@ -57,7 +42,7 @@ def _module_name(path: Path, root: Path) -> str:
 def collect_static_metrics(root: Path) -> dict[str, Any]:
     """统计核心模块行数并建立仅含仓库内部边的静态 import graph。"""
 
-    files = _python_files(root)
+    files = sorted(set(iter_python_files(root, CORE_ROOTS)))
     module_lines: dict[str, int] = {}
     edges: set[tuple[str, str]] = set()
     parse_errors: list[str] = []
@@ -71,13 +56,14 @@ def collect_static_metrics(root: Path) -> dict[str, Any]:
             parse_errors.append(f"{relative}:{exc.lineno}")
             continue
         source_module = _module_name(path, root)
+        module_parts = source_module.split(".")
+        package = module_parts if path.name == "__init__.py" else module_parts[:-1]
         for node in ast.walk(tree):
             targets: list[str] = []
             if isinstance(node, ast.Import):
                 targets = [alias.name for alias in node.names]
             elif isinstance(node, ast.ImportFrom):
                 if node.level:
-                    package = source_module.split(".")[:-1]
                     keep = max(0, len(package) - (node.level - 1))
                     suffix = node.module.split(".") if node.module else []
                     resolved = ".".join([*package[:keep], *suffix])
@@ -256,7 +242,7 @@ def collect_baseline(
 ) -> dict[str, Any]:
     """汇总静态规模、隔离性能、真实入口和测试结果为单个基线报告。"""
 
-    fixture = fixture_summary(default_fixture_root(root))
+    fixture = fixture_summary(default_fixture_root(root), project_root=root)
     smoke = _load_report(smoke_report, "tcode.real-entry-smoke-report.v1")
     tests = _load_report(test_report, "tcode.bounded-unittest-report.v1")
     return {

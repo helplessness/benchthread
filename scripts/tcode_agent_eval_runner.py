@@ -76,6 +76,9 @@ def _message_to_dict(message: Any) -> dict[str, Any]:
     if isinstance(message, dict):
         return _json_safe(message)
     usage = _usage_to_dict(getattr(message, "usage", None))
+    metadata = getattr(message, "metadata", None)
+    partial = metadata.get("partial_delivery") if isinstance(metadata, dict) else None
+    verification = getattr(message, "verification", None)
     return {
         "role": str(getattr(message, "role", "") or ""),
         "content": str(getattr(message, "content", "") or ""),
@@ -87,6 +90,11 @@ def _message_to_dict(message: Any) -> dict[str, Any]:
         "summary": bool(getattr(message, "summary", False)),
         "compacted_at": getattr(message, "compacted_at", None),
         "usage": usage or None,
+        **({"partial_delivery": {
+            key: partial[key] for key in ("reason", "stage", "unexecuted") if key in partial
+        }} if isinstance(partial, dict) else {}),
+        **({"verification_status": verification["verification_status"]}
+           if isinstance(verification, dict) and "verification_status" in verification else {}),
         "tool_calls": [
             _tool_call_to_dict(tool_call)
             for tool_call in (getattr(message, "tool_calls", []) or [])
@@ -94,26 +102,15 @@ def _message_to_dict(message: Any) -> dict[str, Any]:
     }
 
 
-def _flatten_tool_calls(messages: list[Any]) -> list[dict[str, Any]]:
+def _flatten_tool_calls(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Return one record per native tool call, deduplicated by call id."""
     calls: list[dict[str, Any]] = []
     positions: dict[str, int] = {}
     for message in messages or []:
-        message_id = str(
-            message.get("id", "") if isinstance(message, dict) else getattr(message, "id", "")
-        )
-        message_role = str(
-            message.get("role", "")
-            if isinstance(message, dict)
-            else getattr(message, "role", "")
-        )
-        raw_calls = (
-            message.get("tool_calls", [])
-            if isinstance(message, dict)
-            else getattr(message, "tool_calls", [])
-        )
-        for raw_call in raw_calls or []:
-            call = _tool_call_to_dict(raw_call)
+        message_id = str(message.get("id", ""))
+        message_role = str(message.get("role", ""))
+        for raw_call in message.get("tool_calls") or []:
+            call = dict(raw_call) if isinstance(raw_call, dict) else _tool_call_to_dict(raw_call)
             call.setdefault("message_id", message_id)
             call.setdefault("message_role", message_role)
             call_id = str(call.get("call_id") or "").strip()
@@ -163,7 +160,7 @@ def _collect_artifact_value(value: Any, found: list[str], seen: set[str]) -> Non
             _collect_artifact_value(item, found, seen)
 
 
-def _collect_artifact_paths(messages: list[Any]) -> list[str]:
+def _collect_artifact_paths(tool_calls: list[dict[str, Any]]) -> list[str]:
     """Collect explicit artifact paths from tool metadata without guessing from text."""
     found: list[str] = []
     seen: set[str] = set()
@@ -185,7 +182,7 @@ def _collect_artifact_paths(messages: list[Any]) -> list[str]:
             for item in value:
                 visit(item)
 
-    for call in _flatten_tool_calls(messages):
+    for call in tool_calls:
         visit(call.get("metadata") or {})
     return found
 
@@ -339,10 +336,10 @@ async def _run_once(
 
     messages = trace_messages
     tool_calls = _flatten_tool_calls(messages)
-    artifacts = _collect_artifact_paths(messages)
-    for path in _runtime_artifact_paths(session_id, cwd):
-        if path not in artifacts:
-            artifacts.append(path)
+    artifacts = list(dict.fromkeys([
+        *_collect_artifact_paths(tool_calls),
+        *_runtime_artifact_paths(session_id, cwd),
+    ]))
 
     return {
         "final_output": str(getattr(final_message, "content", "") or ""),

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from itertools import islice
 from pathlib import Path
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
+
+if TYPE_CHECKING:
+    from .store import EvidenceRecord
 
 
 IMAGE_SUFFIXES = {".gif", ".jpeg", ".jpg", ".png", ".webp"}
@@ -36,6 +40,26 @@ IMAGE_KIND_LABELS = {
     "figure": "论文图（Figure）",
     "image": "图片（Image）",
 }
+
+
+def citation_metadata(record: EvidenceRecord) -> dict[str, Any]:
+    """Fields exposed by the evidence write and search tools."""
+    return {
+        "evidence_id": record.evidence_id,
+        "citation_marker": record.citation_marker,
+        "kind": record.kind,
+        "title": record.title,
+        "source_type": record.source_type,
+        "source_id": record.source_id,
+        "source_path": record.source_path,
+        "locator": record.locator,
+        "claims": record.claims,
+        "entities": record.entities,
+        "tags": record.tags,
+        "confidence": record.confidence,
+        "workflow_run_id": record.workflow_run_id,
+        "stage_id": record.stage_id,
+    }
 
 
 def _payload(record: Any) -> dict[str, Any]:
@@ -171,3 +195,25 @@ def present_evidence_graph(graph: dict[str, Any]) -> dict[str, Any]:
         nodes.append(node)
     presented["nodes"] = nodes
     return presented
+
+
+def filter_evidence_graph(
+    graph: dict[str, Any], query: str, *, limit: int, include_neighbors: bool = False,
+) -> dict[str, Any]:
+    nodes = graph.get("nodes") or []
+    edges = graph.get("edges") or []
+    limit = max(1, min(100, int(limit or 60)))
+    matching_nodes = list(islice((
+        node for node in nodes
+        if query in str(node.get("label") or "").lower() or query in str(node.get("type") or "").lower()
+    ), limit))
+    node_ids = {str(node.get("node_id") or "") for node in matching_nodes}
+    matching_edges = list(islice((
+        edge for edge in edges
+        if str(edge.get("source") or "") in node_ids or str(edge.get("target") or "") in node_ids
+    ), limit))
+    if include_neighbors:
+        node_ids.update(str(edge.get(key) or "") for edge in matching_edges for key in ("source", "target"))
+        matching_nodes = [node for node in nodes if str(node.get("node_id") or "") in node_ids]
+    return {**graph, "nodes": matching_nodes, "edges": matching_edges,
+            "node_count": len(matching_nodes), "edge_count": len(matching_edges)}

@@ -9,12 +9,35 @@ import pytest
 
 from tcode_agent.server import native_project, project_roots, workdirs
 from tcode_agent.tools.base import ToolContext
+from tcode_agent.tools.builtin.edit import EditTool
 from tcode_agent.tools.builtin.exec import ExecTool
 from tcode_agent.tools.builtin.environment_prepare import EnvironmentPrepareTool
 from tcode_agent.tools.builtin.process import ProcessTool
 from tcode_agent.tools.builtin.read import ReadTool
 from tcode_agent.tools.builtin.write import WriteTool
 from tcode_agent.workspace.manager import AgentWorkspaceManager
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires real macOS Seatbelt")
+def test_native_python_can_read_config_through_venv_alias(tmp_path, monkeypatch):
+    from tcode_agent.runtime.sandbox import macos_native
+
+    venv = tmp_path / "native-venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    alias = tmp_path / "venv-alias"
+    alias.symlink_to(venv, target_is_directory=True)
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setattr(macos_native, "native_python_prefix", lambda: alias)
+    python = alias / "bin/python"
+    monkeypatch.setattr(macos_native, "native_python_executable", lambda: python)
+
+    result = subprocess.run(
+        ["/usr/bin/sandbox-exec", "-p", macos_native.profile(work), python, "-I", "-c", "print('ready')"],
+        cwd=work, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ready"
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires real macOS Seatbelt")
@@ -94,8 +117,19 @@ printf ready > setup-ran
             assert (managed / relative.removeprefix("/workspace/")).read_text().strip() == "NATIVE SETUP READY"
             assert not (source / "result.txt").exists()
             assert "NATIVE SETUP READY" in (await ReadTool().execute({"filePath": "result.txt"}, context)).output
+            artifact = relative.removeprefix("/workspace/")
+            worktree_result = first.execution_path / artifact
+            worktree_result.parent.mkdir(parents=True)
+            worktree_result.write_text("project result")
+            for reference, expected in (("@project/" + artifact, "project result"), (relative, "NATIVE SETUP READY")):
+                result = await ReadTool().execute({"filePath": reference}, context)
+                assert not result.error and expected in result.output, result
             assert not (await WriteTool().execute({"filePath": "extra.txt", "content": "only worktree"}, context)).error
-            assert (first.execution_path / "extra.txt").read_text() == "only worktree"
+            extra = first.execution_path / "extra.txt"
+            original_inode = extra.stat().st_ino
+            assert not (await EditTool().execute({"filePath": "extra.txt", "oldString": "only", "newString": "edited"}, context)).error
+            assert extra.read_text() == "edited worktree"
+            assert extra.stat().st_ino == original_inode
             assert not (source / "extra.txt").exists()
         finally:
             AgentWorkspaceManager.cleanup(first, force=True)

@@ -1,8 +1,9 @@
-import { useClientPlatform } from '../clientPlatform';
 import { confirmAction } from './FeedbackDialog';
 import { installWikiNavigationGuard } from '../utils/wikiNavigationGuard';
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
 import TabIndicator from './TabIndicator';
+import WikiEntityLinks from './WikiEntityLinks';
+import { addWikiEntityLinks, getProposalLinkOptions, getWikiLinkOptions, type WikiLinkChoice } from '../api/paperWiki';
 import { Portal } from 'solid-js/web';
 import {
   approveWikiProposal,
@@ -164,9 +165,6 @@ const HighlightedText = (props: { text: unknown; query: string; class?: string }
 );
 
 export default function PaperWikiWorkspace(props: Props) {
-  const platform = useClientPlatform();
-  const desktopSurface = () => platform.surface === 'desktop';
-  const [directoryHidden, setDirectoryHidden] = createSignal(false);
   const [viewMode, setViewMode] = createSignal<ViewMode>('pages');
   const [stats, setStats] = createSignal<WikiStats>(emptyStats);
   const [pages, setPages] = createSignal<WikiPage[]>([]);
@@ -308,10 +306,21 @@ export default function PaperWikiWorkspace(props: Props) {
   let listRequest = 0, pageRequest = 0;
   let evidenceHeading: HTMLHeadingElement | undefined;
   let readingBody: HTMLDivElement | undefined;
+  let readingScroll: HTMLElement | undefined;
+  let directoryScroll: HTMLDivElement | undefined;
+  const [readingTrail, setReadingTrail] = createSignal<{ pageId: string; scroll: number }[]>([]);
+  let resultsScroll = 0;
+  const [linkEdit, setLinkEdit] = createSignal<{ page: WikiPage; mention: string }>();
+  const [linkChoices, setLinkChoices] = createSignal<WikiLinkChoice[]>([]);
+  const [proposalLinks, setProposalLinks] = createSignal<{ id: string; links: Record<number, WikiLinkChoice[]> }>();
   const [filteredList, setFilteredList] = createSignal(false);
   const [moreOffset, setMoreOffset] = createSignal(0);
   const [appending, setAppending] = createSignal(false);
   const loadPages = async (preserveSelection = true, offset = 0) => {
+    if (!preserveSelection && !offset) {
+      setReadingTrail([]);
+      resultsScroll = 0;
+    }
     if (!offset) setMoreOffset(0);
     const request = ++listRequest, scope = sourceId(), workspace = workspaceId();
     const type = pageType(), term = query().trim();
@@ -319,7 +328,7 @@ export default function PaperWikiWorkspace(props: Props) {
     const includeArchived = statusFilter !== 'active';
     const status = statusFilter === 'archived' ? 'archived' : '';
     const result = query().trim()
-      ? await searchWikiPages(query().trim(), workspaceId(), includeArchived, sourceId(), status)
+      ? await searchWikiPages(query().trim(), workspaceId(), includeArchived, sourceId(), status, type)
       : await listWikiPages({
           workspaceId: workspaceId(),
           pageType: pageType(),
@@ -339,7 +348,7 @@ export default function PaperWikiWorkspace(props: Props) {
     setFilteredList(Boolean(term || type || statusFilter !== 'active'));
     const nextPages = 'hits' in result ? result.hits : result.pages;
     setSearchMode('hits' in result ? String(result.search_mode || 'fts') : '');
-    setPages(type && term ? nextPages.filter((item) => item.page_type === type) : nextPages);
+    setPages(nextPages);
     const currentId = preserveSelection ? selectedPage()?.page_id : '';
     if (currentId && pages().some((item) => item.page_id === currentId)) {
       await selectPage(currentId);
@@ -478,14 +487,20 @@ export default function PaperWikiWorkspace(props: Props) {
     onCleanup(() => window.clearInterval(timer));
   });
 
-  const selectPage = async (pageId: string, hit?: WikiPage, chunkIndex = 0) => {
+  const selectPage = async (pageId: string, hit?: WikiPage, chunkIndex = 0, fromLink = false) => {
     const request = ++pageRequest, scope = sourceId(), workspace = workspaceId();
     const current = () => request === pageRequest && scope === sourceId() && workspace === workspaceId();
     setError('');
     try {
       const page = await getWikiPage(pageId, workspaceId(), true, sourceId());
       if (!current()) return;
+      if (fromLink && page.status === 'archived') {
+        setError('目标 Wiki 条目不可用。');
+        return;
+      }
       setSelectedPage(page);
+      setLinkEdit(undefined);
+      if (readingScroll) readingScroll.scrollTop = 0;
       setClaimQuery('');
       setClaimPage(1);
       setEditing(false);
@@ -500,8 +515,65 @@ export default function PaperWikiWorkspace(props: Props) {
         block.scrollIntoView({block: 'center', behavior: 'instant'});
         block.animate?.([{outline: '2px solid var(--tcode-accent, #38bdf8)'}, {outline: '2px solid transparent'}], {duration: 2400});
       });
+      return true;
     } catch (e) {
-      if (current()) setError(e instanceof Error ? e.message : '加载 Wiki 页面失败');
+      if (current()) setError(fromLink ? '目标 Wiki 条目不可用。' : e instanceof Error ? e.message : '加载 Wiki 页面失败');
+    }
+  };
+
+  const openReadingPage = (pageId: string, hit?: WikiPage, chunkIndex = 0) => {
+    resultsScroll = directoryScroll?.scrollTop || directoryScroll?.parentElement?.scrollTop || 0;
+    setReadingTrail([]);
+    void selectPage(pageId, hit, chunkIndex);
+  };
+  const followWikiLink = async (pageId: string) => {
+    const current = selectedPage();
+    if (!current || current.page_id === pageId) return;
+    const previous = { pageId: current.page_id, scroll: readingScroll?.scrollTop || 0 };
+    if (await selectPage(pageId, undefined, 0, true)) {
+      setReadingTrail(items => [...items, previous]);
+      readingScroll?.focus({ preventScroll: true });
+    }
+  };
+  const backToWiki = async () => {
+    const trail = readingTrail();
+    const previous = trail[trail.length - 1];
+    if (previous) {
+      if (await selectPage(previous.pageId)) {
+        setReadingTrail(trail.slice(0, -1));
+        if (readingScroll) readingScroll.scrollTop = previous.scroll;
+        readingScroll?.focus({ preventScroll: true });
+      }
+    } else {
+      ++pageRequest;
+      setSelectedPage(null);
+      setLinkEdit(undefined);
+      requestAnimationFrame(() => {
+        if (directoryScroll) {
+          directoryScroll.scrollTop = resultsScroll;
+          if (directoryScroll.parentElement) directoryScroll.parentElement.scrollTop = resultsScroll;
+        }
+        directoryScroll?.focus({ preventScroll: true });
+      });
+    }
+  };
+  const savePageLinks = async () => {
+    const editor = linkEdit();
+    if (!editor || !linkChoices().length) return;
+    const ws = workspaceId();
+    setSaving(true);
+    setError('');
+    try {
+      const page = await addWikiEntityLinks(editor.page, ws, linkChoices());
+      if (workspaceId() === ws && selectedPage()?.page_id === page.page_id && !isReadOnly()) {
+        setSelectedPage({ ...selectedPage()!, ...page });
+        setLinkEdit(undefined);
+        setNotice('已保存实体链接');
+      }
+    } catch (error) {
+      setError(error instanceof Error ? error.message : '无法保存实体链接');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -787,11 +859,13 @@ export default function PaperWikiWorkspace(props: Props) {
     if (isReadOnly()) return;
     const proposal = selectedProposal();
     if (!proposal) return;
+    const scope = detailScope();
     if (selectedReviewCount() <= 0) {
       setError('请至少勾选一项页面或结论修改');
       return;
     }
     if (!await confirmAction(`确认批准并应用已勾选的 ${selectedReviewCount()} 项 Wiki 修改？未勾选内容不会写入正式页面。`)) return;
+    if (scope !== detailScope() || selectedProposal()?.proposal_id !== proposal.proposal_id) return;
     setSaving(true);
     setError('');
     try {
@@ -800,10 +874,12 @@ export default function PaperWikiWorkspace(props: Props) {
         workspaceId(),
         reviewComment(),
         currentReviewSelection(),
+        proposalLinks()?.id === proposal.proposal_id ? proposalLinks()?.links : undefined,
       );
+      if (scope !== detailScope()) return;
       setNotice('已应用选中的修改。');
-      setSelectedProposal(null);
       await Promise.all([loadStats(), loadPages(false), loadProposals()]);
+      if (selectedProposal()?.proposal_id === proposal.proposal_id) setSelectedProposal(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : '批准并应用失败');
     } finally {
@@ -974,14 +1050,9 @@ export default function PaperWikiWorkspace(props: Props) {
           <button data-active={viewMode() === 'pages'} class={`rounded-md px-2.5 py-1 text-[11px] font-semibold ${viewMode() === 'pages' ? 'bg-[#38bdf8]/14 text-[#8ed5ff]' : 'text-[#8b949e] hover:text-[#dee3e8]'}`} onClick={() => setViewMode('pages')}>知识页面</button>
           <button data-active={viewMode() === 'review'} class={`rounded-md px-2.5 py-1 text-[11px] font-semibold ${viewMode() === 'review' ? 'bg-[#f1a02b]/14 text-[#ffc176]' : 'text-[#8b949e] hover:text-[#dee3e8]'}`} onClick={() => setViewMode('review')}>变更审核 {reviewProposals().length || ''}</button>
           <Show when={!isReadOnly()}><button data-active={viewMode() === 'types'} class="rounded-md px-3 py-2 text-xs text-[#c4b5fd]" onClick={() => setViewMode('types')}>实体类型管理</button></Show>
-          <Show when={desktopSurface() && stats().enabled && viewMode() === 'pages'}>
-            <button type="button" class="wiki-directory-toggle" aria-expanded={!directoryHidden() && !editing()} aria-controls="wiki-page-directory" disabled={editing()} onClick={() => setDirectoryHidden(value => !value)}>
-              {editing() ? '目录已收起' : directoryHidden() ? '展开目录' : '收起目录'}
-            </button>
-          </Show>
           <span class="wiki-summary">{stats().active_page_count} 页 · {stats().claim_count} 条结论</span>
         </div>
-        <form
+        <Show when={viewMode() !== 'pages' || selectedPage()}><form
           class="mt-1.5 flex flex-col gap-1.5 rounded-lg border border-[#a78bfa]/22 bg-[#a78bfa]/6 p-1.5 lg:flex-row lg:items-center"
           onSubmit={(event) => {
             event.preventDefault();
@@ -996,7 +1067,7 @@ export default function PaperWikiWorkspace(props: Props) {
             placeholder={selectedPage() ? `询问或操作「${selectedPage()!.title}」` : '例如：当前有几个 Wiki？'}
           />
             <button type="submit" class="rounded-md border border-[#a78bfa]/35 bg-[#a78bfa]/12 px-2.5 py-1 text-[10px] font-semibold text-[#ddd3ff] disabled:opacity-50" disabled={!agentPrompt().trim()}>转到聊天</button>
-        </form>
+        </form></Show>
       </header>
 
       <Show when={isReadOnly()}>
@@ -1036,15 +1107,15 @@ export default function PaperWikiWorkspace(props: Props) {
 
       <Show when={stats().enabled && viewMode() === 'types' && !isReadOnly()}><WikiEntityTypes workspaceId={workspaceId()} onUpdated={() => { void listWikiEntityTypes(workspaceId()).then(result => setEntityTypes(result.types)); }} /></Show>
       <Show when={stats().enabled && viewMode() === 'pages'}>
-        <div class="paper-wiki-body flex min-h-0 flex-1 overflow-hidden" data-directory-hidden={desktopSurface() && (directoryHidden() || editing())} data-editing={editing()}>
-          <aside id="wiki-page-directory" hidden={desktopSurface() && (directoryHidden() || editing())} class="flex min-h-0 w-[300px] shrink-0 flex-col border-r border-[#2a3136] bg-[#11171b]/88">
+        <div class="paper-wiki-body flex min-h-0 flex-1 overflow-hidden" data-wiki-reader={Boolean(selectedPage())} data-directory-hidden={Boolean(selectedPage())} data-editing={editing()}>
+          <aside id="wiki-page-directory" hidden={Boolean(selectedPage())} class="flex min-h-0 flex-1 flex-col bg-[#11171b]/88">
             <div class="space-y-2 border-b border-[#2a3136] p-3">
               <div class="flex gap-2">
-                <input class="min-w-0 flex-1 rounded-lg border border-[#303539] bg-[#0f1418] px-3 py-2 text-xs outline-none focus:border-[#7bd0ff]/50" value={query()} onInput={(event) => setQuery(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === 'Enter') void loadPages(false); }} placeholder="搜索主题、实体或结论" />
+                <input aria-label="搜索 Wiki 条目" class="min-w-0 flex-1 rounded-lg border border-[#303539] bg-[#0f1418] px-3 py-2 text-xs outline-none focus:border-[#7bd0ff]/50" value={query()} onInput={(event) => setQuery(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === 'Enter') void loadPages(false); }} placeholder="搜索主题、实体或结论" />
                 <button class="rounded-lg border border-[#303539] bg-[#171c20] px-3 text-xs text-[#8ed5ff]" onClick={() => void loadPages(false)}>搜索</button>
               </div>
               <div class="flex gap-2">
-                <select class="min-w-0 flex-1 rounded-lg border border-[#303539] bg-[#0f1418] px-2 py-1.5 text-xs" value={pageType()} onChange={(event) => { setPageType(event.currentTarget.value); void loadPages(false); }}>
+                <select aria-label="实体类型" class="min-w-0 flex-1 rounded-lg border border-[#303539] bg-[#0f1418] px-2 py-1.5 text-xs" value={pageType()} onChange={(event) => { setPageType(event.currentTarget.value); void loadPages(false); }}>
                   <option value="">全部类型</option>
                   <For each={pageTypes()}>{([type, count]) => <option value={type}>{type} ({count})</option>}</For>
                 </select>
@@ -1055,12 +1126,11 @@ export default function PaperWikiWorkspace(props: Props) {
                 </select>
               </div>
               <Show when={!isReadOnly() && pageType()}><button class="w-full rounded-lg border border-[#a78bfa]/30 bg-[#a78bfa]/10 px-3 py-2 text-xs font-semibold text-[#c4b5fd] hover:bg-[#a78bfa]/15" onClick={() => openShare({ type: 'entity_type', id: pageType(), label: pageType() })}>共享“{pageType()}”实体类型</button></Show>
-              <div class="rounded-lg border border-[#303539] bg-[#0f1418]/70 px-3 py-2 text-[10px] leading-4 text-[#6f7d87]">Wiki 页面由 Agent 根据论文与 Evidence 生成；选择页面后可添加自己的笔记。</div>
             </div>
-            <div class="tcode-scrollbar min-h-0 flex-1 overflow-y-auto p-2">
+            <div ref={directoryScroll} tabIndex={-1} class="tcode-scrollbar min-h-0 flex-1 overflow-y-auto p-2">
               <Show when={pages().length > 0} fallback={<div class="p-4 text-center text-xs leading-5 text-[#6f7d87]"><Show when={filteredList()} fallback={isReadOnly() ? '当前共享范围内暂无可见页面。' : '当前没有可见页面。导入论文并审核生成的修改后，页面会出现在这里。'}>没有匹配的页面。 <button type="button" class="underline" onClick={() => { setQuery(''); setPageType(''); setPageStatusFilter('active'); void loadPages(false); }}>清除筛选</button></Show></div>}>
                 <For each={pages()}>{(page) => (
-                  <><button class={`mb-1 w-full rounded-xl border px-3 py-2.5 text-left transition-colors ${selectedPage()?.page_id === page.page_id ? 'border-[#38bdf8]/32 bg-[#38bdf8]/10' : 'border-transparent hover:border-[#303539] hover:bg-[#171c20]'}`} onClick={() => void selectPage(page.page_id, page)}>
+                  <><button class={`mb-1 w-full rounded-xl border px-3 py-2.5 text-left transition-colors ${selectedPage()?.page_id === page.page_id ? 'border-[#38bdf8]/32 bg-[#38bdf8]/10' : 'border-transparent hover:border-[#303539] hover:bg-[#171c20]'}`} onClick={() => openReadingPage(page.page_id, page)}>
                     <div class="flex items-start justify-between gap-2">
                       <div class="line-clamp-1 text-sm font-semibold text-[#e6edf3]">{page.title}</div>
                       <span class={`shrink-0 rounded-full border px-1.5 py-0.5 text-[9px] ${statusClass(page.status)}`}>{statusLabel(page.status)}</span>
@@ -1075,7 +1145,7 @@ export default function PaperWikiWorkspace(props: Props) {
                         </div>
                       )}
                     </Show>
-                  </button><Show when={(page.matched_chunks?.length || 0) > 1}><details class="px-3 text-xs"><summary>另有 {(page.matched_chunks?.length || 1)-1} 处命中</summary><For each={page.matched_chunks?.slice(1)}>{(c,i) => <button class="block p-2 text-left" onClick={() => void selectPage(page.page_id,page,i()+1)}>第 {c.line_start} 行 · {c.content.slice(0,90)}</button>}</For></details></Show></>
+                  </button><Show when={(page.matched_chunks?.length || 0) > 1}><details class="px-3 text-xs"><summary>另有 {(page.matched_chunks?.length || 1)-1} 处命中</summary><For each={page.matched_chunks?.slice(1)}>{(c,i) => <button class="block p-2 text-left" onClick={() => openReadingPage(page.page_id,page,i()+1)}>第 {c.line_start} 行 · {c.content.slice(0,90)}</button>}</For></details></Show></>
                 )}</For>
               </Show>
               <Show when={moreOffset() && !query().trim()}><button disabled={appending()} onClick={async () => {
@@ -1084,11 +1154,12 @@ export default function PaperWikiWorkspace(props: Props) {
             </div>
           </aside>
 
-          <main class="tcode-scrollbar min-w-0 flex-1 overflow-y-auto bg-[#0f1418]/72">
+          <main ref={readingScroll} tabIndex={-1} hidden={!selectedPage()} class="tcode-scrollbar min-w-0 flex-1 overflow-y-auto bg-[#0f1418]/72">
             <Show when={editing()} fallback={
               <Show when={selectedPage()} fallback={<div class="flex h-full items-center justify-center p-8 text-center text-sm text-[#6f7d87]">{pages().length ? '从页面目录选择要阅读的内容。' : '尚未选择页面。'}</div>}>
                 {(selected) => (
                   <article class="wiki-reading-page mx-auto max-w-5xl p-5 md:p-8">
+                    <button type="button" class="mb-3 min-h-9 text-sm underline underline-offset-2" onClick={() => void backToWiki()}>{readingTrail().length ? '返回上一篇' : '返回搜索结果'}</button>
                     <div class="flex flex-wrap items-start justify-between gap-3 border-b border-[#2a3136] pb-5">
                       <div class="min-w-0">
                         <h2 class="mt-2 text-2xl font-semibold text-[#f7fafc]">{selected().title}</h2>
@@ -1106,7 +1177,26 @@ export default function PaperWikiWorkspace(props: Props) {
                     </div>
                     <section class="mt-6">
                       <div class="mb-2 flex items-center justify-between gap-3"><h3 class="text-sm font-semibold text-[#f7fafc]">Agent 整理内容</h3><span class="rounded-full border border-[#3e484f] px-2 py-0.5 text-[9px] text-[#8b949e]">只读 · 来源于论文 Evidence</span></div>
-                      <div ref={readingBody} class="rounded-2xl border border-[#2a3136] bg-[#11171b]/75 p-5"><MarkdownContent content={selectedAgentContent()} role="assistant" renderKey={`${selected().page_id}:${selected().revision}`} onEvidenceClick={openAgentContentEvidence} /></div>
+                      <div ref={readingBody} class="rounded-2xl border border-[#2a3136] bg-[#11171b]/75 p-5"><MarkdownContent content={selectedAgentContent()} role="assistant" renderKey={`${selected().page_id}:${selected().revision}`} onEvidenceClick={openAgentContentEvidence} onWikiLink={id => void followWikiLink(id)} /></div>
+                      <Show when={!isReadOnly()}>
+                        <button type="button" class="mt-2 min-h-9 rounded border px-3 text-xs" onClick={() => {
+                          const selection = window.getSelection();
+                          const mention = selection?.anchorNode && readingBody?.contains(selection.anchorNode) ? selection.toString().trim() : '';
+                          setLinkChoices([]);
+                          setLinkEdit({ page: selected(), mention });
+                        }}>补充实体链接</button>
+                        <Show when={linkEdit()?.page.page_id === selected().page_id && linkEdit()} keyed>{editor => <div>
+                          <WikiEntityLinks workspaceId={workspaceId()} initialMention={editor.mention} choices={linkChoices()} onChange={setLinkChoices} load={async text => {
+                            const result = await getWikiLinkOptions(`pages/${encodeURIComponent(editor.page.page_id)}`, workspaceId(), text);
+                            if (result.revision !== editor.page.revision) throw new Error('正文已更新，请重新打开该条目再补链接。');
+                            return result;
+                          }} />
+                          <div class="flex flex-wrap gap-2">
+                            <button type="button" class="min-h-9 rounded border px-3 text-xs" disabled={saving()} onClick={() => setLinkEdit(undefined)}>取消</button>
+                            <button type="button" class="min-h-9 rounded border px-3 text-xs disabled:opacity-50" disabled={saving() || !linkChoices().length} onClick={() => void savePageLinks()}>保存所选链接</button>
+                          </div>
+                        </div>}</Show>
+                      </Show>
                     </section>
                     <Show when={!isReadOnly()}>
                       <section class="mt-6 rounded-2xl border border-[#a78bfa]/25 bg-[#a78bfa]/7 p-5">
@@ -1202,7 +1292,7 @@ export default function PaperWikiWorkspace(props: Props) {
                 }
               }}>
               <div style={{ height: 'min(860px, 92vh)' }} class="wiki-notes-editor tcode-scrollbar max-h-[92vh] w-full max-w-[1200px] overflow-auto rounded-xl border border-[#43414e] bg-[#11171b] p-4 shadow-2xl md:p-6">
-                <div class="flex items-center justify-between border-b border-[#2a3136] pb-2"><div class="min-w-0"><div class="text-[9px] uppercase tracking-[0.12em] text-[#a78bfa]">Personal notes · v{selectedPage()?.user_notes_revision || 0}</div><h2 class="mt-0.5 text-base font-semibold text-[#f7fafc]">{desktopSurface() ? '编辑笔记' : `编辑“${selectedPage()?.title}”的用户笔记`}</h2><Show when={desktopSurface()}><p class="wiki-notes-page-title" title={selectedPage()?.title}>{selectedPage()?.title}</p></Show></div><button disabled={saving()} class="shrink-0 text-[11px] text-[#8b949e] hover:text-[#dee3e8]" onClick={() => void closeNotes()}>关闭编辑</button></div>
+                <div class="flex items-center justify-between border-b border-[#2a3136] pb-2"><div class="min-w-0"><div class="text-[9px] uppercase tracking-[0.12em] text-[#a78bfa]">Personal notes · v{selectedPage()?.user_notes_revision || 0}</div><h2 class="mt-0.5 text-base font-semibold text-[#f7fafc]">编辑笔记</h2><p class="wiki-notes-page-title" title={selectedPage()?.title}>{selectedPage()?.title}</p></div><button disabled={saving()} class="shrink-0 text-[11px] text-[#8b949e] hover:text-[#dee3e8]" onClick={() => void closeNotes()}>关闭编辑</button></div>
                 <div class="mt-2 rounded-lg border border-[#a78bfa]/25 bg-[#a78bfa]/7 px-3 py-2 text-[11px] leading-4 text-[#b7aacd]">仅保存个人笔记，不修改页面正文、结论或证据。</div>
                 <div class="wiki-notes-editor-field mt-3">
                   <p role="status" class="mb-2 text-xs text-[#c4b5fd]">{draftStatus()}</p>
@@ -1239,8 +1329,10 @@ export default function PaperWikiWorkspace(props: Props) {
             </div>
           </aside>
           <main class="tcode-scrollbar min-w-0 flex-1 overflow-y-auto p-5 md:p-8">
-            <Show when={selectedProposal()} fallback={<div class="flex h-full items-center justify-center text-sm text-[#6f7d87]">选择一个 Proposal 查看页面级和 Claim 级差异。</div>}>
-              {(selected) => (
+            <Show when={selectedProposal()} keyed fallback={<div class="flex h-full items-center justify-center text-sm text-[#6f7d87]">选择一个 Proposal 查看页面级和 Claim 级差异。</div>}>
+              {(proposal) => {
+                const selected = () => proposal;
+                return (
                 <div class="mx-auto max-w-5xl">
                   <div class="flex flex-wrap items-start justify-between gap-3 border-b border-[#2a3136] pb-5"><div><div class="text-[10px] uppercase tracking-[0.16em] text-[#ffc176]">人工审核</div><h2 class="mt-1 text-xl font-semibold text-[#f7fafc]">Wiki 变更审核</h2><details class="mt-2 text-xs"><summary>审核记录编号</summary><code class="select-all">{selected().proposal_id}</code></details></div><div class="text-right text-[11px] text-[#8b949e]"><div>来源：{selected().trigger_kind === 'paper_ingest' ? '论文入库' : selected().trigger_kind === 'llm_regeneration' ? '按审核意见重新生成' : '知识库变更'}</div><div class="mt-1">来源论文：{selected().trigger_doc_ids.length} 篇</div></div></div>
                   <Show when={(selected().validation?.warnings || []).length > 0}><div class="mt-4 rounded-xl border border-[#f1a02b]/25 bg-[#f1a02b]/8 p-3 text-xs text-[#ffc176]"><For each={selected().validation.warnings || []}>{(warning) => <div>• {warning}</div>}</For></div></Show>
@@ -1254,6 +1346,24 @@ export default function PaperWikiWorkspace(props: Props) {
                           <span class="text-[#6f7d87]">可在下方逐条选择结论</span>
                         </div>}</Show>
                         <Show when={(operation as any).before}><div class="mt-3 grid gap-3 md:grid-cols-2"><div class="rounded-xl border border-[#da3633]/18 bg-[#da3633]/5 p-3"><div class="text-[10px] font-semibold uppercase tracking-[0.12em] text-[#ff9c96]">修改前 · r{(operation as any).before?.revision}</div><div class="mt-2 text-xs leading-5 text-[#9faeb7]">{(operation as any).before?.summary || '无摘要'}</div></div><div class="rounded-xl border border-[#38b46a]/18 bg-[#38b46a]/5 p-3"><div class="text-[10px] font-semibold uppercase tracking-[0.12em] text-[#9ee6bb]">修改后</div><div class="mt-2 text-xs leading-5 text-[#bdc8d1]">{operation.page?.summary || '无摘要'}</div></div></div></Show>
+                        <Show when={!isReadOnly() && selected().status === 'pending_review' && operation.page}>
+                          <details class="mt-3">
+                            <summary class="cursor-pointer text-sm">审核正文实体链接</summary>
+                            <MarkdownContent content={operation.page?.content || ''} role="assistant" />
+                            <WikiEntityLinks workspaceId={workspaceId()}
+                              choices={proposalLinks()?.id === selected().proposal_id ? proposalLinks()?.links[index()] || [] : []}
+                              onChange={choices => setProposalLinks(previous => ({
+                                id: selected().proposal_id,
+                                links: { ...(previous?.id === selected().proposal_id ? previous?.links : {}), [index()]: choices },
+                              }))}
+                              load={async text => {
+                                const result = await getProposalLinkOptions(selected().proposal_id, index(), workspaceId(), text);
+                                if (result.proposal_hash !== selected().proposal_hash) throw new Error('Proposal 已更新，请重新打开。');
+                                return result;
+                              }}
+                            />
+                          </details>
+                        </Show>
                         <Show when={(reviewOperation(index())?.claim_changes || []).length > 0}>
                           <div class="mt-3 space-y-2">
                             <For each={reviewOperation(index())?.claim_changes || []}>{(change) => {
@@ -1279,7 +1389,8 @@ export default function PaperWikiWorkspace(props: Props) {
                     <div class="mt-4 flex flex-wrap items-center justify-between gap-2"><div class="text-[11px] text-[#8b949e]">已选择 {selectedReviewCount()} 项；未勾选的页面字段和 Claim 不会应用。</div><div class="flex flex-wrap gap-2"><Show when={stats().features?.regeneration_enabled}><button class="rounded-lg border border-[#38bdf8]/30 bg-[#38bdf8]/10 px-4 py-2 text-xs font-semibold text-[#8ed5ff] disabled:opacity-50" disabled={saving()} onClick={() => void regenerateProposal()}>让 LLM 重新生成</button></Show><button class="rounded-lg border border-[#da3633]/30 bg-[#da3633]/10 px-4 py-2 text-xs font-semibold text-[#ffb6b0] disabled:opacity-50" disabled={saving()} onClick={() => void rejectProposal()}>驳回</button><button class="rounded-lg border border-[#38b46a]/30 bg-[#38b46a]/12 px-4 py-2 text-xs font-semibold text-[#9ee6bb] disabled:opacity-50" disabled={saving()} onClick={() => void approveProposal()}>{saving() ? '处理中…' : '批准所选并应用'}</button></div></div>
                   </Show>
                 </div>
-              )}
+                );
+              }}
             </Show>
           </main>
         </div>

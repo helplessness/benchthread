@@ -25,7 +25,7 @@ _SECRET_MARKERS = (
     "AUTHORIZATION",
     "COOKIE",
 )
-_RUNTIME_ENV_RE = re.compile(r"^(?:TCODE|TCODE|TMCP|SYMPHONY)_")
+_RUNTIME_ENV_RE = re.compile(r"^(?:TCODE|TMCP|SYMPHONY)_")
 
 
 def is_sensitive_config_key(name: str) -> bool:
@@ -165,9 +165,18 @@ class EffectiveConfigResolver:
         """解析当前工作目录的有效配置、来源和 Reloadability。"""
 
         normalized_workdir = ConfigManager._normalize_dir(workdir, fallback=os.getcwd())
-        ConfigManager.load(normalized_workdir)
+        effective = ConfigManager.load(normalized_workdir)
         paths = ConfigManager.get_config_paths(normalized_workdir)
         values, sources = cls._source_maps(paths)
+        overrides = ConfigManager._load_workspace_overrides(normalized_workdir, paths)
+        if "model" not in effective:
+            overrides.pop("model", None)
+        if overrides:
+            local_path = Path(ConfigManager.get_local_config_path(normalized_workdir)).resolve().as_posix()
+            for key, value in cls._flatten(overrides).items():
+                values[key] = value
+                sources[key] = local_path
+            paths.append(local_path)
         entries: list[EffectiveConfigEntry] = []
         for key in sorted(values):
             sensitive = is_sensitive_config_key(key)

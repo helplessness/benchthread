@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import asyncio
+import json
 import tempfile
 import zipfile
 from uuid import UUID
@@ -21,7 +22,6 @@ from ..prompt.sections import prompt_section_contract_document
 from ..runtime.plugin_admission import plugin_admission_policy, public_workspace_id
 from ..runtime.permission_guard import permission_contract_document
 from ..runtime.provider_api import provider_api_catalog_document
-from ..runtime.sdk_readiness import plugin_sdk_v1_readiness_document
 from ..runtime.tool_pipeline import tool_pipeline_contract_document
 from .command_registry import PluginCommandRegistry
 from .hooks import HookRegistry
@@ -303,7 +303,7 @@ async def load_plugin(request: PluginLoadRequest):
     configured = next(
         (
             item
-            for item in manager._load_configured_plugins()
+            for item in manager._load_configured_plugins(include_unconfigured=True)
             if str(item.get("name") or "").strip().lower()
             == str(request.name or "").strip().lower()
         ),
@@ -328,18 +328,18 @@ async def load_plugin(request: PluginLoadRequest):
         bundled = (Path(__file__).resolve().parents[2] / "plugins").resolve()
         if not plugin_root.is_relative_to(Path(manager.workdir).resolve()) and not plugin_root.is_relative_to(bundled):
             raise HTTPException(403, "Plugin package must belong to this workspace or the bundled catalog")
-    if request.approved_permissions is not None:
+    if request.approved_permissions is not None or request.panel_grants is not None:
         manifest = load_manifest(plugin_root)
-        declared_permissions = {item.scope:set(item.patterns) for item in manifest.permissions}
-        for scope, patterns in request.approved_permissions.items():
-            if scope not in declared_permissions or not set(patterns) <= declared_permissions[scope]:
-                raise HTTPException(422, "授权超出插件声明")
-        plugin_config["permissions"] = {scope: request.approved_permissions.get(scope, False) for scope in declared_permissions}
-    if request.panel_grants is not None:
-        manifest = load_manifest(plugin_root)
-        declared = {cap for panel in manifest.panels for cap in panel.get("capabilities", [])}
-        if not set(request.panel_grants) <= declared:
-            raise HTTPException(422, "权限超出插件声明")
+        if request.approved_permissions is not None:
+            declared_permissions = {item.scope:set(item.patterns) for item in manifest.permissions}
+            for scope, patterns in request.approved_permissions.items():
+                if scope not in declared_permissions or not set(patterns) <= declared_permissions[scope]:
+                    raise HTTPException(422, "授权超出插件声明")
+            plugin_config["permissions"] = {scope: request.approved_permissions.get(scope, False) for scope in declared_permissions}
+        if request.panel_grants is not None:
+            declared = {cap for panel in manifest.panels for cap in panel.get("capabilities", [])}
+            if not set(request.panel_grants) <= declared:
+                raise HTTPException(422, "权限超出插件声明")
     try:
         plugin = await manager.load_plugin(plugin_config)
     except Exception as exc:
@@ -572,10 +572,17 @@ async def provider_preview_catalog():
 
 
 @router.get("/sdk-readiness")
-async def plugin_sdk_readiness():
+def plugin_sdk_readiness():
+    snapshot = Path(__file__).with_name("contracts") / "plugin_sdk_v1_readiness.json"
+    try:
+        readiness = json.loads(snapshot.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise HTTPException(503, "SDK readiness snapshot unavailable") from exc
+    if not isinstance(readiness, dict):
+        raise HTTPException(503, "SDK readiness snapshot unavailable")
     return {
         "success": True,
-        "readiness": plugin_sdk_v1_readiness_document(),
+        "readiness": readiness,
     }
 
 

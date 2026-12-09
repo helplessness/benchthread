@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import json
 import re
-import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, Optional
 
 from jsonschema import Draft202012Validator
-from jsonschema.exceptions import SchemaError, best_match
+from jsonschema.exceptions import SchemaError, ValidationError, best_match
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import Version
 
 from ..plugin_sdk.contracts import PLUGIN_API_VERSION, PLUGIN_SDK_VERSION
+from ..plugin_sdk.testing import load_manifest_schema
 from .permissions import PluginPermission, PluginPermissionScope
+
+if TYPE_CHECKING:
+    from ..types import AgentInfo
 
 
 PLUGIN_MANIFEST_FILENAME = "plugin.json"
@@ -265,15 +268,8 @@ def _parse_permissions(
 
 
 def _validate_release_schema(data: dict[str, Any], *, path: Optional[Path]) -> None:
-    schema_path = (
-        Path(__file__).resolve().parents[1]
-        / "plugin_sdk"
-        / "schema"
-        / "plugin-manifest-v2.schema.json"
-    )
     try:
-        release_schema = json.loads(schema_path.read_text(encoding="utf-8"))
-        release_errors = list(Draft202012Validator(release_schema).iter_errors(data))
+        release_errors = list(Draft202012Validator(load_manifest_schema()).iter_errors(data))
     except Exception as exc:
         raise PluginManifestSchemaError(
             f"release Manifest schema is unavailable: {exc}", path=path
@@ -369,6 +365,7 @@ class PluginManifest:
         repr=False,
         compare=False,
     )
+    declarative_agents: tuple[AgentInfo, ...] = field(default=(), repr=False, compare=False)
 
     @property
     def entry_module(self) -> str:
@@ -395,6 +392,13 @@ class PluginManifest:
             manifest_path=self.manifest_path,
             must_be_file=True,
         )
+
+    def validate_python_runtime(self, version: str) -> None:
+        if self.runtime == "python" and Version(version) not in SpecifierSet(self.python):
+            raise PluginManifestApiVersionError(
+                f"python range {self.python!r} does not include runtime {version}",
+                path=self.manifest_path,
+            )
 
     def validate_config(self, value: Any) -> dict[str, Any]:
         """使用 Manifest 绑定的 Schema 校验插件配置。"""
@@ -518,24 +522,17 @@ class PluginManifest:
         python = _strict_string(
             data.get("python", ">=3.11"), field_name="python", path=manifest_path
         )
-        for field_name, specifier, current_version in (
-            ("sdk", sdk, PLUGIN_SDK_VERSION),
-            (
-                "python",
-                python,
-                f"{sys.version_info.major}.{sys.version_info.minor}.0",
-            ),
-        ):
+        for field_name, specifier in (("sdk", sdk), ("python", python)):
             try:
-                accepted = Version(current_version) in SpecifierSet(specifier)
-            except (InvalidSpecifier, ValueError) as exc:
+                versions = SpecifierSet(specifier)
+            except InvalidSpecifier as exc:
                 raise PluginManifestApiVersionError(
                     f"{field_name} must be a valid PEP 440 version range",
                     path=manifest_path,
                 ) from exc
-            if not accepted:
+            if field_name == "sdk" and Version(PLUGIN_SDK_VERSION) not in versions:
                 raise PluginManifestApiVersionError(
-                    f"{field_name} range {specifier!r} does not include runtime {current_version}",
+                    f"sdk range {specifier!r} does not include runtime {PLUGIN_SDK_VERSION}",
                     path=manifest_path,
                 )
         runtime = _strict_string(
@@ -734,18 +731,11 @@ class PluginManifest:
         for panel in self.panels:
             _relative_package_path(self.package_root, panel["entry"], field_name="panels.entry",
                                    manifest_path=self.manifest_path, must_be_file=True)
-        if self.runtime == "declarative":
-            from .declarative_agents import read_agents
-            read_agents(self.package_root, self)
-        if self.async_targets:
-            from .async_targets import declarations
-            declarations(self.package_root, self.async_targets)
         for field_name, entries in (
             ("commands", self.commands),
             ("skills", self.skills),
             ("agents", self.agents),
             ("mcpServers", self.mcp_servers),
-            ("asyncTargets", self.async_targets),
             ("workflows", self.workflows),
         ):
             for index, entry in enumerate(entries):
@@ -755,6 +745,17 @@ class PluginManifest:
                     field_name=f"{field_name}[{index}]",
                     manifest_path=self.manifest_path,
                 )
+
+        declarative_agents: tuple[AgentInfo, ...] = ()
+        if self.runtime == "declarative":
+            from .declarative_agents import read_agents
+            declarative_agents = tuple(read_agents(self.package_root, self))
+        if self.async_targets:
+            from .async_targets import declarations
+            try:
+                declarations(self.package_root, self.async_targets)
+            except (OSError, ValueError, ValidationError) as exc:
+                raise PluginManifestSchemaError(f"asyncTargets: {exc}", path=self.manifest_path) from exc
 
         schema_document: Optional[dict[str, Any]] = None
         if self.config_schema is not None:
@@ -786,11 +787,10 @@ class PluginManifest:
                 ) from exc
             schema_document = raw_schema
 
-        return PluginManifest(
-            **{
-                **self.__dict__,
-                "config_schema_document": schema_document,
-            }
+        return replace(
+            self,
+            config_schema_document=schema_document,
+            declarative_agents=declarative_agents,
         )
 
 

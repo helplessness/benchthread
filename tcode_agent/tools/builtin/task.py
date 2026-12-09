@@ -25,7 +25,7 @@ from ..base import Tool, ToolContext, ParameterSchema
 from ...types import ToolResult
 from ...agent.agents import BuiltinAgents
 from ...governance.biosafety import biosafety_scope_hash, evaluate_worker_dispatch
-from ...mcp.route_permissions import _agents_allowed_to_route_server
+from ...mcp.route_permissions import agents_allowed_to_route_server
 from ...runtime import RuntimeArtifactManager
 from ...runtime.question_broker import build_parent_question_bridge
 from ...session.manager import SessionManager
@@ -1415,7 +1415,7 @@ class TaskTool(Tool):
 
         workdir = self._control_workdir(context)
         allowed_sets = [
-            set(_agents_allowed_to_route_server(target, workdir))
+            set(agents_allowed_to_route_server(target, workdir))
             for target in targets
         ]
         common = set.intersection(*allowed_sets) if allowed_sets else set()
@@ -1423,7 +1423,7 @@ class TaskTool(Tool):
         if authorized_requested:
             return authorized_requested, targets, False
 
-        ordered = _agents_allowed_to_route_server(targets[0], workdir)
+        ordered = agents_allowed_to_route_server(targets[0], workdir)
         authorized_fallback = [name for name in ordered if name in common]
         return authorized_fallback[:1], targets, bool(authorized_fallback)
 
@@ -4893,6 +4893,7 @@ class TaskWaitTool(Tool):
 
         snapshots: list[dict[str, Any]] = []
         output_blocks: list[str] = []
+        source_trace: list[dict[str, Any]] = []
         for record in records:
             task_id = str(record.get("task_id") or "")
             task: asyncio.Task = record["task"]
@@ -4927,6 +4928,13 @@ class TaskWaitTool(Tool):
             }
             snapshots.append(snapshot)
             if result is not None:
+                child_trace = (result.metadata or {}).get("tool_trace")
+                if isinstance(child_trace, list):
+                    source_trace.extend(
+                        {key: row[key] for key in ("tool_name", "call_id", "state", "error_preview", "observed_source_records")
+                         if key in row}
+                        for row in child_trace[-40:] if isinstance(row, dict) and row.get("observed_source_records")
+                    )
                 output_blocks.append(
                     f'<task_result task_id="{task_id}" session_id="{session_id}">\n'
                     f"{result.output}\n</task_result>"
@@ -4943,6 +4951,7 @@ class TaskWaitTool(Tool):
             metadata={
                 "tasks": snapshots,
                 "all_done": all(item["done"] for item in snapshots),
+                **({"tool_trace": source_trace[-40:]} if source_trace else {}),
                 "should_end_turn": False,
             },
         )

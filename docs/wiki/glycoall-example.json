@@ -1,0 +1,10 @@
+{
+  "source": {"file": "糖基1.pdf", "doi": "10.1042/BJ20041593", "pdf_page": 1, "locator": "Abstract", "sha256": "511362d0dce4689289b1f35d7e3a0603f991544df41df561a17cfed403fb525c"},
+  "operations": [
+    {"type": "upsert_page", "page": {"page_type": "paper", "title": "Schwarz 等，2005：CcStP 的 His-334", "canonical_key": "paper:doi:10.1042/bj20041593", "content": "这篇论文研究 CcStP 的 His-334。论文摘要见 PDF 第 1 页（DOI 10.1042/BJ20041593）。"}},
+    {"type": "upsert_page", "page": {"page_type": "protein", "title": "CcStP", "canonical_key": "protein:corynebacterium-callunae:ccstp", "aliases": ["Corynebacterium callunae starch phosphorylase"], "content": "CcStP 是 Corynebacterium callunae 的淀粉磷酸化酶。论文分别描述淀粉磷酸解和 α-葡聚糖合成方向。样例比较野生型与 H334A、H334N、H334Q。来源：Schwarz 等，2005，PDF 第 1 页摘要。"}},
+    {"type": "upsert_page", "page": {"page_type": "mutation", "title": "CcStP H334A", "canonical_key": "mutation:ccstp:mature:h334a", "aliases": ["H334A"], "content": "H334A 属于 CcStP。论文摘要报告，相对野生型，淀粉磷酸解的催化效率在 30 °C、pH 7.0 下未发生变化。来源：DOI 10.1042/BJ20041593，PDF 第 1 页摘要。"}},
+    {"type": "upsert_page", "page": {"page_type": "mutation", "title": "CcStP H334N", "canonical_key": "mutation:ccstp:mature:h334n", "aliases": ["H334N"], "content": "H334N 属于 CcStP。论文摘要报告，相对野生型，淀粉磷酸解的催化效率在 30 °C、pH 7.0 下约下降 50 倍。来源：DOI 10.1042/BJ20041593，PDF 第 1 页摘要。"}},
+    {"type": "upsert_page", "page": {"page_type": "mutation", "title": "CcStP H334Q", "canonical_key": "mutation:ccstp:mature:h334q", "aliases": ["H334Q"], "content": "H334Q 属于 CcStP。论文摘要报告，相对野生型，淀粉磷酸解的催化效率在 30 °C、pH 7.0 下约下降 150 倍。来源：DOI 10.1042/BJ20041593，PDF 第 1 页摘要。"}}
+  ]
+}

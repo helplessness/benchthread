@@ -1,5 +1,5 @@
 """User-approved plugin targets, scoped to the authenticated workspace."""
-import os
+import asyncio
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 
@@ -26,22 +26,27 @@ async def scope(request):
 @router.get('/async-targets')
 async def list_targets(request: Request):
     workdir, owner = await scope(request)
-    rows = []
     with registry_workspace(workdir):
-        for plugin in PluginRegistry.list_all():
-            for target in targets.plugin_targets(plugin):
-                state = targets.binding(workdir, owner, plugin.name, target['id'])
-                connection = target['connection']
-                config = state.get('draft_config', state.get('config', {}))
-                rows.append({'plugin': plugin.name, 'target': target['id'], 'execution': target['execution'],
-                             'tools': [t['name'] for t in target['tools']], 'active': state.get('active', False),
-                             'server': state.get('server', targets.registration_id(workdir, owner, plugin.name, target['id'])),
-                             'version': state.get('version', ''), 'error': state.get('error', ''),
-                             'url': config.get(connection.get('urlConfig', 'compute_url'), ''),
-                             'token_env': config.get(connection.get('bearerTokenConfig', 'compute_token_env'), ''),
-                             'dynamic_headers': config.get('dynamic_headers', target.get('dynamic_headers', {})),
-                             'has_draft': 'draft_config' in state,
-                             'declaration_files': (plugin.manifest or {}).get('asyncTargets', [])})
+        declarations = {
+            (plugin.name, target['id']): (plugin, target)
+            for plugin in PluginRegistry.list_all()
+            for target in targets.plugin_targets(plugin)
+        }
+    bindings = await asyncio.to_thread(targets.bindings_for_targets, workdir, owner, list(declarations))
+    rows = []
+    for key, (plugin, target) in declarations.items():
+        state = bindings.get(key, {})
+        connection = target['connection']
+        config = state.get('draft_config', state.get('config', {}))
+        server = state['server'] if 'server' in state else targets.registration_id(workdir, owner, *key)
+        rows.append({'plugin': plugin.name, 'target': target['id'], 'execution': target['execution'],
+                     'tools': [t['name'] for t in target['tools']], 'active': state.get('active', False),
+                     'server': server, 'version': state.get('version', ''), 'error': state.get('error', ''),
+                     'url': config.get(connection.get('urlConfig', 'compute_url'), ''),
+                     'token_env': config.get(connection.get('bearerTokenConfig', 'compute_token_env'), ''),
+                     'dynamic_headers': config.get('dynamic_headers', target.get('dynamic_headers', {})),
+                     'has_draft': 'draft_config' in state,
+                     'declaration_files': (plugin.manifest or {}).get('asyncTargets', [])})
     return {'targets': rows, 'gateway_url': targets.gateway_url(),
             'config_file': str(Path(workdir) / '.tcode/plugin-async-targets.sqlite'),
             'management_configured': bool(targets.registry_token())}

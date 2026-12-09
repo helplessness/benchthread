@@ -1,10 +1,8 @@
 """Model selection and agent-mode transition preparation.
 """
 
-import json
 import os
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import HTTPException
@@ -17,8 +15,8 @@ from ..session.manager import SessionManager
 from ..skill.manager import SkillManager
 from ..team.catalog import TeamCatalog
 from .config_files import (
+    _edit_tcode_config,
     _load_tcode_config,
-    _save_tcode_config,
 )
 from .state import ServerState
 
@@ -52,21 +50,10 @@ def _persist_model_selection_for_workdir(
         raise HTTPException(404, f"Model not found: {normalized}")
 
     if prefer_local:
-        local_config_path = Path(ConfigManager.get_local_config_path(target_workdir))
-        local_config: dict[str, Any] = {}
-        if local_config_path.exists():
-            try:
-                with open(local_config_path, "r", encoding="utf-8") as f:
-                    loaded_local = json.load(f)
-                if isinstance(loaded_local, dict):
-                    local_config = loaded_local
-            except Exception:
-                local_config = {}
-        local_config["model"] = normalized
-        _save_tcode_config(local_config, workdir=target_workdir, prefer_local=True)
+        with _edit_tcode_config(target_workdir, prefer_local=True) as local_config:
+            local_config["model"] = normalized
     else:
-        # Do not copy the instance Web overlay into the original file when
-        # the legacy selector saves a default. Desktop retains its old path.
+        # The legacy selector edits the same file that owns the active default.
         from ..web_model_settings import PREFIX, read_settings, update_settings
         try:
             web_settings = {} if os.environ.get("TCODE_DESKTOP_MANAGED") == "1" else read_settings()
@@ -74,15 +61,9 @@ def _persist_model_selection_for_workdir(
             web_settings = {}
         if web_settings and (provider_id.startswith(PREFIX) or web_settings.get("model")):
             update_settings(lambda settings: settings.update(model=normalized))
-        elif not web_settings:
-            config["model"] = normalized
-            _save_tcode_config(config, workdir=target_workdir, prefer_local=False)
         else:
-            from .config_files import _tcode_config_path_for_workdir
-            path = _tcode_config_path_for_workdir(target_workdir)
-            raw = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-            raw["model"] = normalized
-            _save_tcode_config(raw, workdir=target_workdir, prefer_local=False)
+            with _edit_tcode_config(target_workdir, prefer_local=False) as raw:
+                raw["model"] = normalized
 
     ConfigManager.reload(target_workdir)
     return normalized

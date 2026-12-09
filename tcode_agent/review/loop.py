@@ -118,23 +118,6 @@ def _review_agent_info(agent_info):
     )
 
 
-def _safe_parse_json(text: str) -> dict[str, Any]:
-    try:
-        value = json.loads(text)
-        if isinstance(value, dict):
-            return value
-    except Exception:
-        pass
-    return {
-        "verdict": "REVISE",
-        "summary": text.strip()[:1000],
-        "issues": [],
-        "missing_evidence": [],
-        "confidence": 0.3,
-        "recommended_next_step": "补充证据并重新审查",
-    }
-
-
 def _normalize_tool_retry_decision(value: Any) -> str:
     normalized = str(value or "").strip().lower()
     return normalized if normalized in {"retry", "delegate", "revise", "stop"} else ""

@@ -197,6 +197,11 @@ class ToolPolicyEngine:
             # Observation of an owned existing process does not launch execution.
             if normalized_tool == "process" and str((tool_arguments or {}).get("action") or "").strip().lower() in {"list", "status", "output", "wait"}:
                 execution = False
+            if execution and normalized_tool in {"task", "browser"}:
+                from ..browser.fallback import is_scoped_public_read
+
+                # All other policy checks still apply to this host-issued read.
+                execution = not is_scoped_public_read(normalized_tool, tool_arguments or {})
             if submission and server == "job-protocol-mcp" and operation == "submit_job":
                 # This entry only stages a mandatory, one-shot human review in
                 # the proxy. It cannot enqueue a computation in a goal round.

@@ -248,6 +248,7 @@ export interface Session {
   workdir?: string;
   workdir_name?: string;
   task_runtime?: SessionTaskRuntimeSummary;
+  goal_terminal_status?: 'completed' | 'blocked' | null;
   is_archived?: boolean;
   archived_at?: number;
   async_completion_unread_count?: number;

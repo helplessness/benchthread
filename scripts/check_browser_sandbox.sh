@@ -4,26 +4,16 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
-if [ -n "${TCODE_ENV_FILE:-}" ]; then
-    ENV_FILE="$TCODE_ENV_FILE"
-elif [ -f "$PROJECT_DIR/.tcode-local/local.env" ]; then
-    ENV_FILE="$PROJECT_DIR/.tcode-local/local.env"
-else
-    echo "未找到本机运行配置。请先执行：$PROJECT_DIR/scripts/init_local_config.sh" >&2
-    exit 1
+
+# Preserve relative paths from invocations outside the repository.
+if [[ -n "${TCODE_ENV_FILE:-}" && "$TCODE_ENV_FILE" != /* ]]; then
+    export TCODE_ENV_FILE="$PWD/$TCODE_ENV_FILE"
 fi
+source "$SCRIPT_DIR/load_tcode_env.sh"
+load_tcode_env "$PROJECT_DIR"
+
 WORKSPACE="${1:-${TCODE_WORKDIR:-}}"
 TEST_URL="${2:-https://example.com}"
-
-if [ ! -f "$ENV_FILE" ]; then
-    echo "Sandbox env file not found: $ENV_FILE" >&2
-    exit 1
-fi
-
-set -a
-# shellcheck disable=SC1090
-source "$ENV_FILE"
-set +a
 
 if [ -z "$WORKSPACE" ] || [ ! -d "$WORKSPACE" ]; then
     echo "Usage: $0 /absolute/path/to/workspace [https://allowed.example]" >&2

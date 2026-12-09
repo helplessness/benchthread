@@ -195,7 +195,6 @@ def _list_user_workdirs(
 ) -> list[dict[str, Any]]:
     return workdir_utils.list_user_workdirs(
         ServerState.get_workdir(),
-        _DEFAULT_USER_WORKDIRS,
         tenant_id=(context.tenant_id if context else ""),
         user_id=(context.user_id if context else ""),
     )
@@ -208,7 +207,6 @@ def _create_user_workdir(
     return workdir_utils.create_user_workdir(
         ServerState.get_workdir(),
         name,
-        _DEFAULT_USER_WORKDIRS,
         tenant_id=(context.tenant_id if context else ""),
         user_id=(context.user_id if context else ""),
     )
@@ -303,7 +301,6 @@ def _resolve_workdir_from_name_or_path(
         ServerState.get_workdir(),
         workdir_name=workdir_name,
         workdir_path=workdir_path,
-        default_names=_DEFAULT_USER_WORKDIRS,
         tenant_id=(context.tenant_id if context else ""),
         user_id=(context.user_id if context else ""),
     )
@@ -321,7 +318,6 @@ def _resolve_requested_workdir_for_session(
         workdir_name=workdir_name,
         workdir_path=workdir_path,
         existing_workdir=existing_workdir,
-        default_names=_DEFAULT_USER_WORKDIRS,
         tenant_id=(context.tenant_id if context else ""),
         user_id=(context.user_id if context else ""),
     )

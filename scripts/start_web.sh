@@ -8,14 +8,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 cd "$PROJECT_DIR"
 
-# Web、后台 Server 和 Sandbox Runner 共用同一套配置文件选择规则。
+# Web 和 Sandbox Runner 共用同一套配置文件选择规则。
 # shellcheck source=scripts/load_tcode_env.sh
 source "$PROJECT_DIR/scripts/load_tcode_env.sh"
 load_tcode_env "$PROJECT_DIR" || exit 1
 
 "$PROJECT_DIR/scripts/check_web_sandbox_boundary.sh"
 
-# 显式 profile 优先于 local.env 的通用前台路径，与 start_server.sh 一致。
+# 显式 profile 优先于 local.env 的通用配置。
 select_tcode_mcp_profile "$PROJECT_DIR"
 
 PYTHON_BIN=${PYTHON_BIN:-python3}

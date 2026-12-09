@@ -19,6 +19,7 @@ agent_backend_registry.register(
     TCodeNativeBackend(interaction_store=interaction_store)
 )
 agent_backend_registry.register(DirectEchoBackend())
+_builtin_runtime_ids: set[str] = set()
 for _adapter_type in builtin_adapter_types():
     agent_backend_registry.register(
         _adapter_type(
@@ -26,10 +27,8 @@ for _adapter_type in builtin_adapter_types():
             interaction_store=interaction_store,
         )
     )
+    _builtin_runtime_ids.add(_adapter_type.RUNTIME_ID)
 
-_builtin_runtime_ids = {
-    adapter_type.RUNTIME_ID for adapter_type in builtin_adapter_types()
-}
 for _runtime_definition in runtime_registry.definitions():
     if _runtime_definition.id in _builtin_runtime_ids:
         continue

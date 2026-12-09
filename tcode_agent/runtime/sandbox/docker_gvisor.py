@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ...browser.live import cleanup_browser_live_workspace
-from ..output_budget import BoundedBytesBuffer
+from ..output_budget import BoundedBytesBuffer, read_log_tail
 from .base import (
     SandboxConfig,
     SandboxJob,
@@ -1115,6 +1115,7 @@ class DockerGvisorRuntime:
         name: str,
         lines: int,
     ) -> str:
+        limit = max(1, min(5000, int(lines or 200)))
         job_fd = self._open_job_dir(workspace, job_id, create=False)
         try:
             info = self._job_file_stat(job_fd, name)
@@ -1134,19 +1135,19 @@ class DockerGvisorRuntime:
                     or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
                 ):
                     raise RuntimeError(f"unsafe persistent job control file: {name}")
-                max_tail_bytes = self.config.job_output_response_max_bytes
-                offset = max(0, opened.st_size - max_tail_bytes)
-                os.lseek(file_fd, offset, os.SEEK_SET)
-                data = os.read(file_fd, min(opened.st_size, max_tail_bytes))
+                with os.fdopen(file_fd, "rb", buffering=0, closefd=False) as handle:
+                    tail, truncated = read_log_tail(
+                        handle,
+                        lines=limit,
+                        max_bytes=self.config.job_output_response_max_bytes,
+                    )
             finally:
                 os.close(file_fd)
         finally:
             os.close(job_fd)
-        text = data.decode("utf-8", errors="replace")
-        if offset:
-            text = "[job output tail truncated]\n" + text.split("\n", 1)[-1]
-        limit = max(1, min(5000, int(lines or 200)))
-        return "\n".join(text.splitlines()[-limit:])
+        if truncated:
+            tail.insert(0, "[job output tail truncated]")
+        return "\n".join(tail)
 
     def _replace_job_file(
         self,
@@ -1762,7 +1763,13 @@ class DockerGvisorRuntime:
             )
 
     async def run_once(self, spec: SandboxSpec) -> SandboxResult:
-        if self._persistent_requested(spec) and not spec.mounts:
+        persistent = self._persistent_requested(spec) and not spec.mounts
+        if "TCODE_FILE_IO_REQUEST" in spec.env:
+            limit = self.config.job_output_response_max_bytes
+            if persistent:
+                limit = min(limit, self.config.persistent_job_output_max_bytes)
+            spec = replace(spec, env={**spec.env, "TCODE_FILE_IO_RESPONSE_BYTES": str(limit)})
+        if persistent:
             return await self._run_persistent_once(spec)
         name = self._container_name("tcode-run")
         prepared_spec = spec
@@ -2771,28 +2778,15 @@ class DockerGvisorRuntime:
     def _tail_file(self, path: Path, lines: int) -> str:
         limit = max(1, min(5000, int(lines or 200)))
         try:
-            max_bytes = self.config.job_output_response_max_bytes
-            chunks: list[bytes] = []
-            bytes_read = 0
-            newline_count = 0
-            with path.open("rb") as handle:
-                handle.seek(0, 2)
-                position = handle.tell()
-                while position > 0 and bytes_read < max_bytes:
-                    size = min(64 * 1024, position, max_bytes - bytes_read)
-                    position -= size
-                    handle.seek(position)
-                    chunk = handle.read(size)
-                    chunks.append(chunk)
-                    bytes_read += len(chunk)
-                    newline_count += chunk.count(b"\n")
-                    if newline_count > limit:
-                        break
-            text = b"".join(reversed(chunks)).decode("utf-8", errors="replace")
-            output = "\n".join(text.splitlines()[-limit:])
-            if position > 0:
-                return f"[log tail truncated]\n{output}"
-            return output
+            with path.open("rb", buffering=0) as handle:
+                tail, truncated = read_log_tail(
+                    handle,
+                    lines=limit,
+                    max_bytes=self.config.job_output_response_max_bytes,
+                )
+            if truncated:
+                tail.insert(0, "[log tail truncated]")
+            return "\n".join(tail)
         except Exception as exc:
             return f"Unable to read persisted process log: {exc}"
 

@@ -15,6 +15,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -238,25 +239,16 @@ def _replace_path_prefix(payload: Any, old_root: Path, new_root: Path) -> Any:
     return rewrite(payload)
 
 
-def _normalize_row(row: list[Any]) -> list[str]:
-    return [("" if cell is None else str(cell).strip()) for cell in row]
-
-
-def _table_to_markdown(rows: list[list[str]]) -> str:
-    if not rows:
-        return ""
-    width = max((len(row) for row in rows), default=0)
-    normalized = [row + [""] * (width - len(row)) for row in rows]
-    header = normalized[0]
-    separator = ["---"] * width
-    body = normalized[1:] if len(normalized) > 1 else []
-    lines = [
-        "| " + " | ".join(header) + " |",
-        "| " + " | ".join(separator) + " |",
-    ]
-    for row in body:
-        lines.append("| " + " | ".join(row) + " |")
-    return "\n".join(lines)
+@lru_cache(maxsize=1)
+def _load_table_extractor():
+    # Both the SDK and the standalone ingest worker can load library.py by file.
+    path = Path(__file__).resolve().parent / "runtime" / "pdf" / "extract_pdf_tables.py"
+    spec = importlib.util.spec_from_file_location("paper_research_workflow_pdf_tables", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load paper library table extractor: {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.extract_tables
 
 
 def _top_keywords(text: str, limit: int = 8) -> list[str]:
@@ -1067,28 +1059,6 @@ class PaperLibraryStore:
         )
 
     def _extract_text_payload(self, pdf_path: Path) -> dict[str, Any]:
-        extractor_path = (
-            Path(__file__).resolve().parent
-            / "skills"
-            / "pdf"
-            / "scripts"
-            / "extract_pdf_text.py"
-        )
-        try:
-            spec = importlib.util.spec_from_file_location(
-                "paper_research_workflow_pdf_text_extractor",
-                extractor_path,
-            )
-            if spec is None or spec.loader is None:
-                raise RuntimeError(f"cannot load text extractor: {extractor_path}")
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            payload = module.extract_text(pdf_path)
-            if isinstance(payload, dict):
-                return payload
-        except Exception:
-            pass
-
         from pypdf import PdfReader
         reader = PdfReader(str(pdf_path))
         pages: list[dict[str, Any]] = []
@@ -1106,100 +1076,7 @@ class PaperLibraryStore:
         }
 
     def _extract_tables_payload(self, pdf_path: Path) -> dict[str, Any]:
-        plugin_root = Path(__file__).resolve().parent
-        extractor_candidates = [
-            plugin_root / "runtime" / "pdf" / "extract_pdf_tables.py",
-            # Compatibility for deployments that still package the legacy plugin copy.
-            plugin_root / "skills" / "pdf" / "scripts" / "extract_pdf_tables.py",
-        ]
-        extractor_path = next(
-            (candidate for candidate in extractor_candidates if candidate.is_file()),
-            extractor_candidates[0],
-        )
-        try:
-            spec = importlib.util.spec_from_file_location(
-                "paper_research_workflow_pdf_table_extractor",
-                extractor_path,
-            )
-            if spec is None or spec.loader is None:
-                raise RuntimeError(f"cannot load table extractor: {extractor_path}")
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            payload = module.extract_tables(pdf_path)
-            if isinstance(payload, dict):
-                return payload
-        except Exception:
-            # Keep the original extraction path as a compatibility fallback.
-            pass
-
-        import pdfplumber
-        tables: list[dict[str, Any]] = []
-        with pdfplumber.open(str(pdf_path)) as pdf:
-            for page_index, page in enumerate(pdf.pages, start=1):
-                found_tables: list[Any] = []
-                try:
-                    found_tables = list(page.find_tables() or [])
-                except Exception:
-                    found_tables = []
-
-                for table_index, table in enumerate(page.extract_tables() or [], start=1):
-                    table_obj = found_tables[table_index - 1] if table_index <= len(found_tables) else None
-                    self._append_table_payload(
-                        tables=tables,
-                        page_index=page_index,
-                        table_index=table_index,
-                        table=table,
-                        page_width=float(page.width or 0),
-                        page_height=float(page.height or 0),
-                        bbox=list(getattr(table_obj, "bbox", []) or []) if table_obj is not None else [],
-                    )
-        return {
-            "pdf_path": pdf_path.as_posix(),
-            "table_count": len(tables),
-            "tables": tables,
-        }
-
-    def _append_table_payload(
-        self,
-        *,
-        tables: list[dict[str, Any]],
-        page_index: int,
-        table_index: int,
-        table: Any,
-        page_width: float,
-        page_height: float,
-        bbox: list[Any],
-    ) -> None:
-        if not table:
-            return
-        normalized_rows = [_normalize_row(row or []) for row in table]
-        rows = [row for row in normalized_rows if any(str(cell or "").strip() for cell in row)]
-        if not rows:
-            return
-        clean_bbox: list[float] = []
-        if len(bbox or []) == 4:
-            try:
-                clean_bbox = [float(value) for value in bbox[:4]]
-            except Exception:
-                clean_bbox = []
-        tables.append(
-            {
-                "table_id": f"page_{page_index}_table_{table_index}",
-                "page": page_index,
-                "page_span": [page_index, page_index],
-                "table_index": table_index,
-                "row_count": len(rows),
-                "column_count": max((len(row) for row in rows), default=0),
-                "header": rows[0],
-                "rows": rows[1:] if len(rows) > 1 else [],
-                "matrix": rows,
-                "markdown": _table_to_markdown(rows),
-                "bbox": clean_bbox,
-                "bbox_coordinate_system": "pdfplumber_top_left_points" if clean_bbox else "",
-                "page_width": page_width,
-                "page_height": page_height,
-            }
-        )
+        return _load_table_extractor()(pdf_path)
 
     def _resize_image_for_visual_manifest(self, image: Any) -> Any:
         max_dim = max(256, int(self.config.visual_image_max_dim or 1600))

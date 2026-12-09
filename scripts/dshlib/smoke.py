@@ -26,8 +26,13 @@ from urllib.request import Request, urlopen
 
 import aiohttp
 
+if __package__:
+    from .common import atomic_write_text, repo_root
+else:
+    from common import atomic_write_text, repo_root
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+PROJECT_ROOT = repo_root()
 REPORT_SCHEMA = "tcode.real-entry-smoke-report.v1"
 SMOKE_RESPONSE = "tcode-real-entry-smoke-ok"
 SCENARIO_IDS = (
@@ -925,22 +930,9 @@ def _run_scenario(
         )
 
 
-def _write_report(path: Path, payload: dict[str, Any]) -> None:
-    """通过同目录临时文件原子替换最终 Smoke JSON 报告。"""
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    """登记场景选择、单场景硬时限、总窗口和报告路径。"""
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(f"{path.suffix}.{uuid.uuid4().hex}.tmp")
-    temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(temporary, path)
-
-
-def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """解析场景选择、单场景硬时限、总窗口和报告路径。"""
-
-    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--scenario",
         action="append",
@@ -954,13 +946,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--report",
         default="build/test-reports/real-entry-smoke.json",
     )
-    return parser.parse_args(argv)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def run(args: argparse.Namespace) -> int:
     """执行所选真实入口、清理隔离运行态并写出统一机器结论。"""
 
-    args = _parse_args(argv)
     selected = list(dict.fromkeys(args.scenario or SCENARIO_IDS))
     scenario_timeout = max(5.0, min(float(args.scenario_timeout_seconds), 180.0))
     total_timeout = max(scenario_timeout, min(float(args.total_timeout_seconds), 600.0))
@@ -1025,13 +1015,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         },
         "records": [record.to_dict() for record in records],
     }
-    _write_report(report_path, report)
+    atomic_write_text(report_path, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     print(
         "[real-entry-smoke] "
         f"success={success} passed={counts['passed']} failed={counts['failed']} "
         f"timeout={counts['timeout']} report={report_path}"
     )
     return 0 if success else 1
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_arguments(parser)
+    return run(parser.parse_args(argv))
 
 
 if __name__ == "__main__":

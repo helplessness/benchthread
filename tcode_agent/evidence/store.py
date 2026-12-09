@@ -314,6 +314,31 @@ class EvidenceRecord:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    @property
+    def citation_marker(self) -> str:
+        return f"[evidence:{self.evidence_id}]"
+
+
+def _record_search_text(record: EvidenceRecord) -> str:
+    return build_search_text(
+        content="\n".join(filter(None, (
+            record.title,
+            record.content,
+            "\n".join(record.claims),
+            " ".join(record.entities),
+            record.source_id,
+            record.source_path,
+            record.locator,
+        ))),
+        tags=record.tags,
+        fields={
+            "kind": record.kind,
+            "source_type": record.source_type,
+            "workflow_run_id": record.workflow_run_id,
+            "stage_id": record.stage_id,
+        },
+    )
+
 
 def build_evidence_record(
     *,
@@ -371,28 +396,7 @@ def build_evidence_record(
         status="active",
         schema_version=EVIDENCE_SCHEMA_VERSION,
     )
-    record.search_text = build_search_text(
-        content="\n".join(
-            part
-            for part in [
-                record.title,
-                record.content,
-                "\n".join(record.claims),
-                " ".join(record.entities),
-                record.source_id,
-                record.source_path,
-                record.locator,
-            ]
-            if part
-        ),
-        tags=record.tags,
-        fields={
-            "kind": record.kind,
-            "source_type": record.source_type,
-            "workflow_run_id": record.workflow_run_id,
-            "stage_id": record.stage_id,
-        },
-    )
+    record.search_text = _record_search_text(record)
     if not defer_embedding:
         record.embedding, record.embedding_version = build_embedding_with_version(
             record.search_text,
@@ -408,11 +412,6 @@ def extract_evidence_ids(text: str) -> list[str]:
         if value and value not in ids:
             ids.append(value)
     return ids
-
-
-def _matches_all(record_values: list[str], required: Iterable[str]) -> bool:
-    lower_values = {value.lower() for value in record_values}
-    return all(str(item or "").strip().lower() in lower_values for item in required)
 
 
 def _claim_observations(records: Iterable[EvidenceRecord]) -> list[dict[str, Any]]:
@@ -525,14 +524,6 @@ class EvidenceStore:
     @classmethod
     def doctor_path(cls, workdir: Optional[str] = None) -> Path:
         return Path(cls._resolve_workdir(workdir)) / ".tcode" / "evidence" / "doctor_report.json"
-
-    @classmethod
-    def _ensure_store(cls, workdir: Optional[str] = None) -> Path:
-        path = cls.evidence_path(workdir)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with cls._open(workdir):
-            pass
-        return path
 
     @classmethod
     @contextmanager
@@ -930,28 +921,7 @@ class EvidenceStore:
         record.schema_version = EVIDENCE_SCHEMA_VERSION
         record.content_hash = hashlib.sha256(record.content.encode("utf-8")).hexdigest()
         if not record.search_text:
-            record.search_text = build_search_text(
-                content="\n".join(
-                    part
-                    for part in [
-                        record.title,
-                        record.content,
-                        "\n".join(record.claims),
-                        " ".join(record.entities),
-                        record.source_id,
-                        record.source_path,
-                        record.locator,
-                    ]
-                    if part
-                ),
-                tags=record.tags,
-                fields={
-                    "kind": record.kind,
-                    "source_type": record.source_type,
-                    "workflow_run_id": record.workflow_run_id,
-                    "stage_id": record.stage_id,
-                },
-            )
+            record.search_text = _record_search_text(record)
         return record
 
     @classmethod
@@ -1025,8 +995,8 @@ class EvidenceStore:
             rows = connection.execute(
                 "SELECT evidence_id, payload_json FROM evidence_records "
                 "ORDER BY created_at, evidence_id"
-            ).fetchall()
-        return [cls._record_from_row(row) for row in rows]
+            )
+            return [cls._record_from_row(row) for row in rows]
 
     @classmethod
     def save(cls, records: list[EvidenceRecord], workdir: Optional[str] = None) -> None:
@@ -1158,7 +1128,7 @@ class EvidenceStore:
                     f"SELECT evidence_id,payload_json FROM evidence_records "
                     f"WHERE evidence_id IN ({placeholders})",
                     batch,
-                ).fetchall()
+                )
                 for row in rows:
                     record = cls._record_from_row(row)
                     result[record.evidence_id] = record
@@ -1793,89 +1763,90 @@ class EvidenceStore:
                 f"Evidence id does not exist: {target_id}",
             )
 
+        from .assets import asset_checker
+
         asset_counts = {'file_count': 0, 'checked_file_count': 0, 'verified_file_count': 0}
         assets_truncated = False
-        verified_paths: set[str] = set()
-        for record in target_records:
-            from .assets import check_assets
-            asset_report = check_assets(record, workdir=cls._resolve_workdir(workdir), verify=verify_assets, verified_paths=verified_paths)
-            for key in asset_counts:
-                asset_counts[key] += asset_report[key]
-            issues.extend(asset_report['issues'])
-            if asset_report['truncated']:
-                assets_truncated = True
-                add_issue('warn', 'asset_checks_truncated', 'Only a bounded subset of source files was checked.', record=record)
-            if not (record.source_id or record.source_path):
-                add_issue(
-                    "warn",
-                    "missing_source",
-                    "Evidence has neither source_id nor source_path.",
-                    record=record,
-                )
-            if record.source_type.lower() == "paper" and not _has_citation_locator(record):
-                add_issue(
-                    "warn",
-                    "missing_locator",
-                    "Paper evidence has no page/table/chunk locator.",
-                    record=record,
-                )
-            if record.source_type.lower() == "paper" and not record.citations and not record.metadata.get("paper_anchor"):
-                add_issue(
-                    "warn",
-                    "missing_anchor",
-                    "Paper evidence has no citation anchor metadata.",
-                    record=record,
-                )
-            if include_semantic_hints and not record.claims:
-                add_issue(
-                    "warn",
-                    "missing_claims",
-                    "Evidence has no normalized claims.",
-                    record=record,
-                )
-            if include_semantic_hints and not record.entities:
-                add_issue(
-                    "info",
-                    "missing_entities",
-                    "Evidence has no extracted entities.",
-                    record=record,
-                )
-            if not record.search_text:
-                add_issue(
-                    "warn",
-                    "missing_search_text",
-                    "Evidence search_text is missing and should be rebuilt.",
-                    record=record,
-                )
-            if not record.embedding:
-                add_issue(
-                    "info",
-                    "missing_embedding",
-                    "Evidence embedding is missing; search may fall back to lexical matching.",
-                    record=record,
-                )
-            if record.embedding and not record.embedding_version:
-                add_issue(
-                    "info",
-                    "unknown_embedding_version",
-                    "Evidence embedding has no version and will use lexical ranking.",
-                    record=record,
-                )
-            expected_hash = hashlib.sha256(record.content.encode("utf-8")).hexdigest()
-            if not record.content_hash or record.content_hash != expected_hash:
-                add_issue(
-                    "error",
-                    "content_hash_mismatch",
-                    "Evidence content hash is missing or does not match its payload.",
-                    record=record,
-                )
-            if record.status != "active":
-                add_issue(
-                    "warn",
-                    f"evidence_{record.status}",
-                    f"Evidence lifecycle status is {record.status}.",
-                    record=record,
-                )
+        with asset_checker(cls._resolve_workdir(workdir), verify=verify_assets, verified_paths=set()) as check_assets:
+            for record in target_records:
+                asset_report = check_assets(record)
+                for key in asset_counts:
+                    asset_counts[key] += asset_report[key]
+                issues.extend(asset_report['issues'])
+                if asset_report['truncated']:
+                    assets_truncated = True
+                    add_issue('warn', 'asset_checks_truncated', 'Only a bounded subset of source files was checked.', record=record)
+                if not (record.source_id or record.source_path):
+                    add_issue(
+                        "warn",
+                        "missing_source",
+                        "Evidence has neither source_id nor source_path.",
+                        record=record,
+                    )
+                if record.source_type.lower() == "paper" and not _has_citation_locator(record):
+                    add_issue(
+                        "warn",
+                        "missing_locator",
+                        "Paper evidence has no page/table/chunk locator.",
+                        record=record,
+                    )
+                if record.source_type.lower() == "paper" and not record.citations and not record.metadata.get("paper_anchor"):
+                    add_issue(
+                        "warn",
+                        "missing_anchor",
+                        "Paper evidence has no citation anchor metadata.",
+                        record=record,
+                    )
+                if include_semantic_hints and not record.claims:
+                    add_issue(
+                        "warn",
+                        "missing_claims",
+                        "Evidence has no normalized claims.",
+                        record=record,
+                    )
+                if include_semantic_hints and not record.entities:
+                    add_issue(
+                        "info",
+                        "missing_entities",
+                        "Evidence has no extracted entities.",
+                        record=record,
+                    )
+                if not record.search_text:
+                    add_issue(
+                        "warn",
+                        "missing_search_text",
+                        "Evidence search_text is missing and should be rebuilt.",
+                        record=record,
+                    )
+                if not record.embedding:
+                    add_issue(
+                        "info",
+                        "missing_embedding",
+                        "Evidence embedding is missing; search may fall back to lexical matching.",
+                        record=record,
+                    )
+                if record.embedding and not record.embedding_version:
+                    add_issue(
+                        "info",
+                        "unknown_embedding_version",
+                        "Evidence embedding has no version and will use lexical ranking.",
+                        record=record,
+                    )
+                expected_hash = hashlib.sha256(record.content.encode("utf-8")).hexdigest()
+                if not record.content_hash or record.content_hash != expected_hash:
+                    add_issue(
+                        "error",
+                        "content_hash_mismatch",
+                        "Evidence content hash is missing or does not match its payload.",
+                        record=record,
+                    )
+                if record.status != "active":
+                    add_issue(
+                        "warn",
+                        f"evidence_{record.status}",
+                        f"Evidence lifecycle status is {record.status}.",
+                        record=record,
+                    )
 
         content_signatures: dict[str, list[str]] = {}
         for record in target_records:
@@ -2017,9 +1988,10 @@ class EvidenceStore:
                 where.append("EXISTS(SELECT 1 FROM _FACETS_ f WHERE f.evidence_id=e.evidence_id AND f.facet=? AND f.value=?)")
                 parameters.extend([facet, value])
         with cls._open(workdir) as connection:
-            from .maintenance import active_tables, meta
+            from .maintenance import meta_values, tables
             connection.execute('BEGIN')
-            fts, facets, _ = active_tables(connection)
+            index = meta_values(connection, "active_generation", "vector_path", "vector_version")
+            fts, facets, _ = tables(index.get("active_generation", ""))
             where = [clause.replace('_FACETS_', facets) for clause in where]
             if allowed_ids is not None:
                 allowed = _clean_list(list(allowed_ids))
@@ -2031,8 +2003,8 @@ class EvidenceStore:
                 where.append("e.evidence_id IN (SELECT id FROM allowed_evidence)")
             eligible_where = list(where)
             eligible_parameters = list(parameters)
-            vector_path = meta(connection, 'vector_path')
-            vector_version = meta(connection, 'vector_version')
+            vector_path = index.get("vector_path", "")
+            vector_version = index.get("vector_version", "")
             join = ""
             order = "e.created_at,e.evidence_id"
             candidate_limit = safe_limit
@@ -2047,12 +2019,12 @@ class EvidenceStore:
                 "SELECT e.evidence_id,e.payload_json FROM evidence_records e" + join
                 + " WHERE " + predicate + " ORDER BY " + order + " LIMIT ?",
                 [*parameters, candidate_limit],
-            ).fetchall()
+            )
+            filtered = [cls._record_from_row(row) for row in rows]
             selective = bool(required_tags or required_entities or kind or source_type or stage_id or workflow_run_id or allowed_ids is not None)
             eligible = None
             if selective and query_text and vector_path and os.getenv('TCODE_EVIDENCE_SEMANTIC_SEARCH', '1') != '0':
                 eligible = connection.execute("SELECT e.evidence_id,e.updated_at,e.content_hash FROM evidence_records e WHERE " + (' AND '.join(eligible_where) or '1'), eligible_parameters).fetchall()
-        filtered = [cls._record_from_row(row) for row in rows]
         if not query_text:
             return filtered
         semantic_ids: list[str] = []
@@ -2112,10 +2084,12 @@ class EvidenceStore:
                         from .maintenance import put_meta
                         put_meta(connection, 'semantic_query_error_until', time.time() + 60)
         if semantic_ids:
-            candidates = cls.get_many([*[r.evidence_id for r in filtered], *semantic_ids], workdir=workdir)
+            lexical_ids = [record.evidence_id for record in filtered]
+            filtered.clear()
+            candidates = cls.get_many([*lexical_ids, *semantic_ids], workdir=workdir)
             # Reciprocal rank fusion avoids comparing BM25 with cosine scales.
             scores: dict[str, float] = {}
-            for ranking in ([r.evidence_id for r in filtered], semantic_ids):
+            for ranking in (lexical_ids, semantic_ids):
                 for position, identifier in enumerate(ranking, 1):
                     scores[identifier] = scores.get(identifier, 0) + 1 / (60 + position)
             # Revalidate mutable lifecycle after vector search, before returning records.
@@ -2146,7 +2120,7 @@ class EvidenceStore:
 def format_evidence_records(records: Iterable[EvidenceRecord], *, content_chars: int = 300) -> str:
     lines: list[str] = []
     for index, record in enumerate(records, 1):
-        marker = f"[evidence:{record.evidence_id}]"
+        marker = record.citation_marker
         title = f" {record.title}" if record.title else ""
         source = " / ".join(
             part

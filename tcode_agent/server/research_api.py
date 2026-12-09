@@ -831,7 +831,8 @@ async def replay_research_dead_letter(
     settings = load_research_settings()
     if not settings.journal_active:
         raise HTTPException(409, "Research Journal is not active")
-    report = ResearchDeadLetterReplayer.replay(
+    report = await asyncio.to_thread(
+        ResearchDeadLetterReplayer.replay,
         tenant_id=context.tenant_id,
         user_id=context.user_id,
         workspace_id=context.workspace_id,

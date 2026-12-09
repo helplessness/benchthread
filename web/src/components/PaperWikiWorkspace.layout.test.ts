@@ -14,11 +14,11 @@ it('keeps Wiki controls unclipped and adapts to inspector width, not window widt
   expect(css).toContain('form>input{flex-basis:180px}');
 });
 
-it('reserves desktop note editing space without changing the web editor', () => {
+it('reserves note editing space in the shared workspace layout', () => {
   const source = readFileSync(new URL('./PaperWikiWorkspace.tsx', import.meta.url), 'utf8');
-  const css = readFileSync(new URL('../desktop-app/layout.css', import.meta.url), 'utf8');
-  expect(source).toContain('aria-controls="wiki-page-directory"');
-  expect(source).toContain('hidden={desktopSurface() && (directoryHidden() || editing())}');
+  const css = readFileSync(new URL('./StudioShell.css', import.meta.url), 'utf8');
+  expect(source).toContain('hidden={Boolean(selectedPage())}');
+  expect(source).toContain('hidden={!selectedPage()}');
   expect(source).toContain('minHeight={320}');
   expect(source).toContain('aria-label="编辑 Wiki 用户笔记"');
   expect(source).toContain("height: 'min(860px, 92vh)'");

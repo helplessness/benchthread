@@ -26,5 +26,4 @@ document.getElementById('quit').addEventListener('click', () => bridge.action('q
 document.addEventListener('keydown', event => { if (event.key === 'Escape') bridge.action('hide'); });
 bridge.onState(render);
 bridge.onHide(() => { showPreview(false); hasImage = false; row.disabled = true; frame.removeAttribute('src'); });
-bridge.state().then(render);
 new ResizeObserver(() => bridge.height(Math.ceil(document.getElementById('content').getBoundingClientRect().height + 16))).observe(document.getElementById('content'));

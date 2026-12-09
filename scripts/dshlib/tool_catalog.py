@@ -1,22 +1,28 @@
-#!/usr/bin/env python3
 """仅通过静态源码生成 Tool Catalog，不导入任何应用模块。"""
 
 from __future__ import annotations
 
-import argparse
 import ast
-import hashlib
 import json
-import sys
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
+
+from .common import (
+    attribute_name,
+    call_argument,
+    expression_text,
+    iter_python_files,
+    keyword_argument,
+    literal_value as _literal,
+    parse_python_source,
+    relative_path,
+    source_digest,
+)
 
 
 SCHEMA = "tcode.tool-catalog.v1"
 SCHEMA_VERSION = 1
 GENERATOR_VERSION = 2
-DEFAULT_JSON_PATH = Path("build/dsh/tool-catalog.json")
-DEFAULT_MARKDOWN_PATH = Path("build/dsh/tool-catalog.md")
 STATIC_SOURCE_ROOTS = (Path("tcode_agent"), Path("plugins"))
 
 CAPABILITY_DEFAULTS: dict[str, Any] = {
@@ -60,53 +66,6 @@ CAPABILITY_ONLY_CLASSIFICATIONS: dict[str, dict[str, Any]] = {
 }
 
 
-def _repo_root() -> Path:
-    """返回当前脚本所属仓库的绝对根目录。"""
-
-    return Path(__file__).resolve().parents[2]
-
-
-def _relative(path: Path, root: Path) -> str:
-    """把源码路径规范化为仓库相对 POSIX 路径。"""
-
-    return path.resolve().relative_to(root.resolve()).as_posix()
-
-
-def _attribute_name(node: ast.AST) -> str:
-    """将名称或属性访问转换为稳定的点分表达式。"""
-
-    parts: list[str] = []
-    current = node
-    while isinstance(current, ast.Attribute):
-        parts.append(current.attr)
-        current = current.value
-    if isinstance(current, ast.Name):
-        parts.append(current.id)
-    return ".".join(reversed(parts))
-
-
-def _expression_text(node: ast.AST | None) -> str:
-    """返回只用于诊断的稳定 AST 表达式文本。"""
-
-    if node is None:
-        return "<missing>"
-    try:
-        return ast.unparse(node)
-    except Exception:
-        return type(node).__name__
-
-
-def _literal(node: ast.AST | None, default: Any = None) -> Any:
-    """安全读取 Python 字面量，动态表达式返回指定默认值。"""
-
-    if node is None:
-        return default
-    try:
-        return ast.literal_eval(node)
-    except (TypeError, ValueError, SyntaxError):
-        return default
-
-
 def _literal_text(node: ast.AST | None) -> str | None:
     """读取非空静态字符串并保留原始大小写。"""
 
@@ -115,48 +74,6 @@ def _literal_text(node: ast.AST | None) -> str | None:
         return None
     normalized = value.strip()
     return normalized or None
-
-
-def _keyword(call: ast.Call, name: str) -> ast.AST | None:
-    """读取调用中指定名称的关键字参数。"""
-
-    for item in call.keywords:
-        if item.arg == name:
-            return item.value
-    return None
-
-
-def _call_argument(call: ast.Call, position: int, keyword: str) -> ast.AST | None:
-    """按关键字优先、位置参数兜底读取调用参数。"""
-
-    keyword_value = _keyword(call, keyword)
-    if keyword_value is not None:
-        return keyword_value
-    if len(call.args) > position:
-        return call.args[position]
-    return None
-
-
-def _iter_python_files(root: Path, roots: Sequence[Path]) -> Iterable[Path]:
-    """按稳定顺序枚举指定源码根中的 Python 文件。"""
-
-    for relative_root in roots:
-        source_root = root / relative_root
-        if not source_root.is_dir():
-            continue
-        for path in sorted(source_root.rglob("*.py")):
-            if "__pycache__" not in path.parts:
-                yield path
-
-
-def _parse_source(path: Path) -> tuple[str, ast.Module]:
-    """读取并解析源码，语法错误转为带路径的确定性失败。"""
-
-    source = path.read_text(encoding="utf-8")
-    try:
-        return source, ast.parse(source, filename=str(path))
-    except SyntaxError as exc:
-        raise RuntimeError(f"cannot parse {path}: {exc}") from exc
 
 
 def _find_assignment(tree: ast.Module | ast.ClassDef, name: str) -> ast.AST:
@@ -214,7 +131,7 @@ def _find_inherited_member(
         return None
     seen.add(class_node.name)
     for base in class_node.bases:
-        base_name = _attribute_name(base).split(".")[-1]
+        base_name = attribute_name(base).split(".")[-1]
         if not base_name or base_name in seen:
             continue
         try:
@@ -295,11 +212,11 @@ def _return_expression(method: ast.AST | None) -> str:
     """返回单一返回表达式的文本，多个分支时标记为动态。"""
 
     if method is not None and not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        return _expression_text(method)
+        return expression_text(method)
     returns = _method_returns(method)
     if len(returns) != 1:
         return "<dynamic>"
-    return _expression_text(returns[0])
+    return expression_text(returns[0])
 
 
 def _tool_member(tree: ast.Module, class_node: ast.ClassDef, name: str, *, visited: frozenset[str] = frozenset()) -> ast.AST | None:
@@ -349,7 +266,7 @@ def _name_list(node: ast.AST) -> list[str]:
 def _aggregate_tool_classes(path: Path) -> list[tuple[str, Path, bool]]:
     """解析 builtin/team 聚合模块的固定工具类和可选工具标记。"""
 
-    _, tree = _parse_source(path)
+    _, tree = parse_python_source(path)
     imports = _resolve_imports(path, tree)
     fixed_names = _name_list(_find_assignment(tree, "_TOOLS"))
     optional_names: list[str] = []
@@ -357,7 +274,7 @@ def _aggregate_tool_classes(path: Path) -> list[tuple[str, Path, bool]]:
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
             continue
         if (
-            _attribute_name(node.func.value) == "_OPTIONAL_TOOLS"
+            attribute_name(node.func.value) == "_OPTIONAL_TOOLS"
             and node.func.attr == "append"
             and node.args
             and isinstance(node.args[0], ast.Name)
@@ -389,7 +306,7 @@ def _parse_registry_policies(root: Path) -> dict[str, set[str]]:
     """从 ToolRegistry 静态集合读取模型可见性和安全分组。"""
 
     path = root / "tcode_agent/tools/registry.py"
-    _, tree = _parse_source(path)
+    _, tree = parse_python_source(path)
     registry = _find_class(tree, "ToolRegistry")
     return {
         policy: _parse_string_set(registry, source_name)
@@ -436,7 +353,7 @@ def _parse_capability_map(root: Path) -> dict[str, dict[str, Any]]:
     """从 `_CAPABILITY_MAP` 读取显式工具能力元数据。"""
 
     path = root / "tcode_agent/tools/capabilities.py"
-    _, tree = _parse_source(path)
+    _, tree = parse_python_source(path)
     mapping = _find_assignment(tree, "_CAPABILITY_MAP")
     if not isinstance(mapping, ast.Dict):
         raise RuntimeError("_CAPABILITY_MAP must remain a static dict")
@@ -445,7 +362,7 @@ def _parse_capability_map(root: Path) -> dict[str, dict[str, Any]]:
         tool_id = _literal_text(key_node)
         if not tool_id or not isinstance(value_node, ast.Call):
             raise RuntimeError("_CAPABILITY_MAP contains a non-static entry")
-        if _attribute_name(value_node.func).split(".")[-1] != "ToolCapability":
+        if attribute_name(value_node.func).split(".")[-1] != "ToolCapability":
             raise RuntimeError(f"unsupported capability entry: {tool_id}")
         if tool_id in result:
             raise RuntimeError(f"duplicate capability entry: {tool_id}")
@@ -485,7 +402,7 @@ def _class_tool_record(
 ) -> dict[str, Any]:
     """从一个静态 Tool 类构造不执行应用代码的目录记录。"""
 
-    _, tree = _parse_source(path)
+    _, tree = parse_python_source(path)
     class_node = _find_class(tree, class_name)
     tool_id = _single_static_return(_tool_member(tree, class_node, "id"))
     if not isinstance(tool_id, str) or not tool_id.strip():
@@ -515,7 +432,7 @@ def _class_tool_record(
         "optional": bool(optional),
         "class_name": class_name,
         "source": {
-            "file": _relative(path, root),
+            "file": relative_path(path, root),
             "line": class_node.lineno,
         },
         "description": {
@@ -546,7 +463,7 @@ def _manifest_metadata(path: Path, root: Path) -> dict[str, Any]:
         "version": str(payload.get("version") or "").strip(),
         "api_version": str(payload.get("apiVersion") or "").strip(),
         "requested_trust": str(payload.get("requestedTrust") or "").strip(),
-        "manifest": _relative(path, root),
+        "manifest": relative_path(path, root),
     }
 
 
@@ -560,7 +477,7 @@ def _returned_tool_classes(method: ast.FunctionDef | ast.AsyncFunctionDef) -> li
     for item in returns[0].elts:
         if not isinstance(item, ast.Call):
             return []
-        name = _attribute_name(item.func).split(".")[-1]
+        name = attribute_name(item.func).split(".")[-1]
         if not name:
             return []
         names.append(name)
@@ -580,7 +497,7 @@ def _legacy_plugin_records(
         plugin_path = manifest_path.parent / "plugin.py"
         if not plugin_path.is_file():
             continue
-        _, tree = _parse_source(plugin_path)
+        _, tree = parse_python_source(plugin_path)
         plugin_meta = _manifest_metadata(manifest_path, root)
         for class_node in tree.body:
             if not isinstance(class_node, ast.ClassDef):
@@ -613,7 +530,7 @@ def _legacy_plugin_records(
 def _sdk_definition_call(node: ast.Call) -> ast.Call | None:
     """识别直接或先聚合后注册的静态 ``ToolDefinition`` 声明。"""
 
-    if _attribute_name(node.func).split(".")[-1] == "ToolDefinition":
+    if attribute_name(node.func).split(".")[-1] == "ToolDefinition":
         return node
     return None
 
@@ -659,7 +576,7 @@ def _sdk_plugin_records(
         plugin_path = manifest_path.parent / "plugin.py"
         if not plugin_path.is_file():
             continue
-        _, tree = _parse_source(plugin_path)
+        _, tree = parse_python_source(plugin_path)
         plugin_meta = _manifest_metadata(manifest_path, root)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
@@ -667,25 +584,25 @@ def _sdk_plugin_records(
             definition = _sdk_definition_call(node)
             if definition is None:
                 continue
-            name_node = _call_argument(definition, 0, "name")
-            description_node = _call_argument(definition, 1, "description")
+            name_node = call_argument(definition, 0, "name")
+            description_node = call_argument(definition, 1, "description")
             tool_id = _literal_text(name_node)
             description = _literal_text(description_node)
             sources.update({manifest_path, plugin_path})
             if not tool_id or description is None:
                 # 不导入插件求值，也不把无法解析的工具伪装成静态契约。
                 dynamic_sites.append({
-                    "api": _attribute_name(definition.func),
-                    "expression": _expression_text(name_node if not tool_id else description_node),
-                    "file": _relative(plugin_path, root),
+                    "api": attribute_name(definition.func),
+                    "expression": expression_text(name_node if not tool_id else description_node),
+                    "file": relative_path(plugin_path, root),
                     "line": node.lineno,
                 })
                 continue
-            version = _literal_text(_keyword(definition, "version")) or "1.0.0"
+            version = _literal_text(keyword_argument(definition, "version")) or "1.0.0"
             declared_side_effect = (
-                _literal_text(_keyword(definition, "side_effect_level")) or "none"
+                _literal_text(keyword_argument(definition, "side_effect_level")) or "none"
             )
-            result_budget = _literal(_keyword(definition, "result_budget_tokens"), 2048)
+            result_budget = _literal(keyword_argument(definition, "result_budget_tokens"), 2048)
             effective_capability = _sdk_capability(
                 tool_id,
                 declared_side_effect,
@@ -700,7 +617,7 @@ def _sdk_plugin_records(
                     "optional": True,
                     "class_name": "ToolDefinition",
                     "source": {
-                        "file": _relative(plugin_path, root),
+                        "file": relative_path(plugin_path, root),
                         "line": node.lineno,
                     },
                     "description": {"mode": "static", "text": description},
@@ -726,20 +643,20 @@ def _dynamic_registration_sites(root: Path) -> list[dict[str, Any]]:
     """记录无法静态枚举具体 Tool ID 的运行时注册调用点。"""
 
     sites: list[dict[str, Any]] = []
-    for path in _iter_python_files(root, STATIC_SOURCE_ROOTS):
-        _, tree = _parse_source(path)
+    for path in iter_python_files(root, STATIC_SOURCE_ROOTS):
+        _, tree = parse_python_source(path)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
-            api = _attribute_name(node.func)
+            api = attribute_name(node.func)
             if not api.endswith("ToolRegistry.register_custom"):
                 continue
-            expression = _expression_text(node.args[0] if node.args else None)
+            expression = expression_text(node.args[0] if node.args else None)
             sites.append(
                 {
                     "api": api,
                     "expression": expression,
-                    "file": _relative(path, root),
+                    "file": relative_path(path, root),
                     "line": node.lineno,
                 }
             )
@@ -747,22 +664,6 @@ def _dynamic_registration_sites(root: Path) -> list[dict[str, Any]]:
         sites,
         key=lambda item: (item["file"], item["line"], item["api"]),
     )
-
-
-def _source_digest(root: Path, paths: Iterable[Path]) -> tuple[str, list[str]]:
-    """计算参与目录构建的仓库相对文件清单和内容摘要。"""
-
-    unique_paths = sorted({path.resolve() for path in paths})
-    digest = hashlib.sha256()
-    relative_paths: list[str] = []
-    for path in unique_paths:
-        relative = _relative(path, root)
-        relative_paths.append(relative)
-        digest.update(relative.encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(path.read_bytes())
-        digest.update(b"\0")
-    return digest.hexdigest(), relative_paths
 
 
 def _catalog_warnings(
@@ -906,7 +807,7 @@ def build_catalog(root: Path) -> dict[str, Any]:
     )
     for site in dynamic_sites:
         source_paths.add(root / site["file"])
-    digest, source_files = _source_digest(root, source_paths)
+    digest, source_files = source_digest(root, source_paths)
     warnings = _catalog_warnings(records, capability_map)
     provider_counts: dict[str, int] = {}
     for record in records:
@@ -1003,201 +904,3 @@ def build_catalog(root: Path) -> dict[str, Any]:
         "warnings": warnings,
         "tools": records,
     }
-
-
-def render_json(catalog: dict[str, Any]) -> str:
-    """以固定 UTF-8 格式渲染机器 JSON。"""
-
-    return json.dumps(catalog, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-
-
-def _markdown_cell(value: Any) -> str:
-    """转义适合 Markdown 表格单元格的短文本。"""
-
-    text = str(value or "").replace("\n", " ").replace("|", "\\|")
-    return text
-
-
-def render_markdown(catalog: dict[str, Any]) -> str:
-    """渲染便于人工审计的 Tool Catalog Markdown。"""
-
-    summary = catalog["summary"]
-    lines = [
-        "# Tool Catalog",
-        "",
-        "> 自动生成，请勿手工编辑。",
-        "> 生成命令：`python scripts/dsh.py catalog`",
-        f"> Schema：`{catalog['schema']}`；Generator：`v{catalog['generator_version']}`。",
-        f"> Source digest：`{catalog['source_digest']}`。",
-        "",
-        "## 摘要",
-        "",
-        "| 指标 | 数量 |",
-        "| --- | ---: |",
-        f"| 静态工具 | {summary['static_tool_count']} |",
-        f"| 核心工具 | {summary['core_tool_count']} |",
-        f"| 仓库插件工具 | {summary['repository_plugin_tool_count']} |",
-        f"| 显式 Capability | {summary['explicit_capability_count']} |",
-        f"| 默认 Capability 回退 | {summary['default_capability_count']} |",
-        f"| 动态注册点 | {summary['dynamic_registration_site_count']} |",
-        f"| 已分类非 Tool Capability | {summary['classified_capability_only_count']} |",
-        f"| 源文件 | {summary['source_file_count']} |",
-        "",
-        "本目录只描述仓库静态事实，不代表工具已对任意 Agent、Workspace 或生产环境启用。",
-        "MCP 和外部插件的具体工具名必须在运行时目录中观察，不能由本文件推定。",
-        "",
-        "## 静态工具",
-        "",
-        "| Tool ID | Provider | 类型 | 注册方式 | 可见性 | Capability | 副作用 | 参数 Schema | 来源 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
-    ]
-    for tool in catalog["tools"]:
-        source = tool["source"]
-        lines.append(
-            "| "
-            + " | ".join(
-                [
-                    f"`{_markdown_cell(tool['tool_id'])}`",
-                    f"`{_markdown_cell(tool['provider_id'])}`",
-                    _markdown_cell(tool["provider_kind"]),
-                    _markdown_cell(tool["registration"]),
-                    _markdown_cell(tool["visibility"]["mode"]),
-                    _markdown_cell(tool["capability"]["source"]),
-                    _markdown_cell(tool["capability"]["side_effect_level"]),
-                    f"`{_markdown_cell(tool['parameters']['schema_expression'])}`",
-                    f"`{source['file']}:{source['line']}`",
-                ]
-            )
-            + " |"
-        )
-    lines.extend(
-        [
-            "",
-            "## 动态工具族",
-            "",
-            "| 工具族 | Identity | 模式 | Capability 策略 | 本目录是否授权生产 |",
-            "| --- | --- | --- | --- | --- |",
-        ]
-    )
-    for family in catalog["dynamic_families"]:
-        lines.append(
-            "| "
-            + " | ".join(
-                [
-                    _markdown_cell(family["family"]),
-                    _markdown_cell(family["identity"]),
-                    "、".join(f"`{item}`" for item in family["patterns"]),
-                    _markdown_cell(family["capability_policy"]),
-                    "否",
-                ]
-            )
-            + " |"
-        )
-    lines.extend(
-        [
-            "",
-            "## 只读诊断",
-            "",
-            "诊断不会修改 ToolRegistry、Capability、Permission、Sandbox 或生产 Consumer。",
-            "",
-            "| 代码 | Tool ID | Provider/明细 |",
-            "| --- | --- | --- |",
-        ]
-    )
-    for warning in catalog["warnings"]:
-        details = warning.get("provider_id") or ", ".join(warning.get("providers") or [])
-        if warning["code"] == "sdk-effective-capability-mismatch":
-            details = f"declared={warning['declared']}, effective={warning['effective']}"
-        lines.append(
-            f"| `{warning['code']}` | `{_markdown_cell(warning.get('tool_id'))}` | {_markdown_cell(details)} |"
-        )
-    lines.extend(
-        [
-            "",
-            "## 动态注册点",
-            "",
-            "| API | 表达式 | 来源 |",
-            "| --- | --- | --- |",
-        ]
-    )
-    for site in catalog["dynamic_registration_sites"]:
-        lines.append(
-            f"| `{site['api']}` | `{_markdown_cell(site['expression'])}` | `{site['file']}:{site['line']}` |"
-        )
-    lines.extend(["", "## Source Files", ""])
-    lines.extend(f"- `{path}`" for path in catalog["source_files"])
-    return "\n".join(lines) + "\n"
-
-
-def _write_if_changed(path: Path, content: str) -> bool:
-    """仅在字节变化时写入生成文件并返回是否发生修改。"""
-
-    if path.is_file() and path.read_text(encoding="utf-8") == content:
-        return False
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-    return True
-
-
-def _check_current(path: Path, expected: str) -> bool:
-    """检查生成文件是否存在且与期望字节完全一致。"""
-
-    return path.is_file() and path.read_text(encoding="utf-8") == expected
-
-
-def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """解析生成、输出路径和只读漂移检查参数。"""
-
-    parser = argparse.ArgumentParser(
-        description="静态生成 Tool Catalog，不导入应用模块或启动外部 MCP。"
-    )
-    parser.add_argument("--root", default=str(_repo_root()))
-    parser.add_argument("--json-output", default=str(DEFAULT_JSON_PATH))
-    parser.add_argument("--markdown-output", default=str(DEFAULT_MARKDOWN_PATH))
-    parser.add_argument("--check", action="store_true")
-    return parser.parse_args(argv)
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """生成目录，或在 `--check` 模式下只报告字节漂移。"""
-
-    args = _parse_args(argv)
-    root = Path(args.root).resolve()
-    json_path = Path(args.json_output)
-    markdown_path = Path(args.markdown_output)
-    if not json_path.is_absolute():
-        json_path = root / json_path
-    if not markdown_path.is_absolute():
-        markdown_path = root / markdown_path
-    catalog = build_catalog(root)
-    rendered_json = render_json(catalog)
-    rendered_markdown = render_markdown(catalog)
-    if args.check:
-        stale = [
-            path
-            for path, expected in (
-                (json_path, rendered_json),
-                (markdown_path, rendered_markdown),
-            )
-            if not _check_current(path, expected)
-        ]
-        for path in stale:
-            print(f"generated file is stale: {path}", file=sys.stderr)
-        return 1 if stale else 0
-    changed = [
-        path
-        for path, content in (
-            (json_path, rendered_json),
-            (markdown_path, rendered_markdown),
-        )
-        if _write_if_changed(path, content)
-    ]
-    print(
-        f"[tool-catalog] tools={catalog['summary']['static_tool_count']} "
-        f"warnings={len(catalog['warnings'])} changed={len(changed)}"
-    )
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

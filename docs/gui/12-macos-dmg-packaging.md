@@ -12,7 +12,7 @@ npm --prefix desktop run package:mac
 npm --prefix desktop run smoke:backend:mac
 ```
 
-后端位于 `build/release/backend/`，安装镜像位于 `desktop/release/`。PyInstaller 明确排除 `tmcp`，只内置 TCode 的通用 Job Protocol。安装包自带 Electron Chromium、冻结 Python 后端，以及用于 Computer Use 的 Cua CLI 和 Node SDK；收件人不需要另装 Python、Node.js、Docker 或驱动。电脑控制默认关闭，开启后仍须按 macOS 提示授权。
+后端位于 `build/release/backend/`，安装镜像位于 `desktop/release/`。PyInstaller 明确排除 `tmcp`，只内置 TCode 的通用 Job Protocol。安装包自带 Electron Chromium、冻结后端、供 Seatbelt 任务使用的 CPython 3.12.14，以及用于 Computer Use 的 Cua CLI 和 Node SDK。首次构建时 `uv` 会准备锁定版本的任务解释器，收件人无需另外安装。电脑控制默认关闭，开启后仍须按 macOS 提示授权。
 
 打包会先校验 Cua 归档和 CLI。用 `hdiutil verify` 检查镜像后，挂载或复制到独立目录，确认 `TCode.app/Contents/Resources/computer/` 下有可执行的 `cua-driver`、`LICENSE`、`THIRD_PARTY_NOTICES.md` 和 `MPL-2.0.txt`，且 `Resources/app.asar.unpacked/node_modules/@trycua/` 有 SDK 和 darwin-arm64 原生运行库。再分别验证应用启动/退出、内置网页浏览器和授权后的电脑控制；镜像校验及后端 smoke 都不替代真实桌面验收。
 

@@ -12,6 +12,7 @@ import base64
 import json
 import math
 import re
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -78,14 +79,12 @@ def derive_experience_items(
         for kind, values in groups:
             for position, value in enumerate(values):
                 if isinstance(value, dict):
-                    content = next(
-                        (
-                            _clean_text(value.get(key), 2000)
-                            for key in ("value", "summary", "name", "reason", "error", "tool")
-                            if _clean_text(value.get(key), 2000)
-                        ),
-                        _clean_text(canonical_json(value), 2000),
-                    )
+                    for key in ("value", "summary", "name", "reason", "error", "tool"):
+                        content = _clean_text(value.get(key), 2000)
+                        if content:
+                            break
+                    else:
+                        content = _clean_text(canonical_json(value), 2000)
                 else:
                     content = _clean_text(value, 2000)
                 if not content:
@@ -171,46 +170,42 @@ class ResearchReadService:
         ResearchEventStore.ensure_initialized(self.workdir.as_posix(), settings=self.settings)
         return ResearchEventStore._connect(self.workdir.as_posix(), settings=self.settings)
 
-    def _linked_object_scope(
-        self,
-        research_id: str,
-        object_type: str,
-        *,
-        limit: int | None = None,
-    ) -> dict[str, Any]:
-        """Return a bounded project-to-knowledge scope without silent truncation."""
-
-        safe_limit = max(1, min(int(limit or self.MAX_SEARCH_SCOPE_IDS), self.MAX_SEARCH_SCOPE_IDS))
-        params = [*self.owner.values(), research_id, str(object_type or "").strip()]
+    def _linked_search_scopes(self, research_id: str) -> dict[str, dict[str, Any]]:
+        """Read linked search IDs and counts from the same project snapshot."""
+        limits = {
+            "evidence": self.MAX_SEARCH_SCOPE_IDS,
+            # Keep the Wiki search's IN clause within SQLite's older parameter limit.
+            "wiki_page": min(800, self.MAX_SEARCH_SCOPE_IDS),
+            "paper": self.MAX_SEARCH_SCOPE_IDS,
+        }
+        params = [*self.owner.values(), research_id]
         where = (
             "tenant_id=? AND user_id=? AND workspace_id=? AND research_id=? "
-            "AND object_type=? AND superseded_by='' AND state!='removed'"
+            "AND superseded_by='' AND state!='removed' "
+            "AND (object_type!='evidence' OR object_id NOT LIKE 'event:%')"
         )
-        if object_type == "evidence":
-            where += " AND object_id NOT LIKE 'event:%'"
-        connection = self._connect()
-        try:
-            total = int(
-                connection.execute(
-                    f"SELECT COUNT(DISTINCT object_id) FROM research_knowledge_links WHERE {where}",
-                    params,
-                ).fetchone()[0]
-            )
-            rows = connection.execute(
-                f"SELECT DISTINCT object_id FROM research_knowledge_links WHERE {where} "
-                "ORDER BY object_id LIMIT ?",
-                [*params, safe_limit],
-            ).fetchall()
-        finally:
-            connection.close()
-        ids = [str(row["object_id"] or "") for row in rows if str(row["object_id"] or "")]
-        return {
-            "object_type": object_type,
-            "total_count": total,
-            "loaded_count": len(ids),
-            "complete": len(ids) == total,
-            "ids": ids,
-        }
+        scopes = {}
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN")
+            totals = dict(connection.execute(
+                f"SELECT object_type, COUNT(DISTINCT object_id) FROM research_knowledge_links WHERE {where} "
+                "AND object_type IN (?, ?, ?) GROUP BY object_type",
+                [*params, *limits],
+            ))
+            for object_type, limit in limits.items():
+                total = totals.get(object_type, 0)
+                ids = []
+                if total:
+                    ids = [str(row[0]) for row in connection.execute(
+                        f"SELECT DISTINCT object_id FROM research_knowledge_links WHERE {where} "
+                        "AND object_type=? ORDER BY object_id LIMIT ?",
+                        [*params, object_type, limit],
+                    ) if row[0]]
+                scopes[object_type] = {
+                    "object_type": object_type, "total_count": total, "loaded_count": len(ids),
+                    "complete": len(ids) == total, "ids": ids,
+                }
+        return scopes
 
     def _require_linked_object(
         self,
@@ -642,27 +637,36 @@ class ResearchReadService:
         self._project(research_id)
         safe_limit = self._page_limit(limit)
         cursor_data = _cursor_decode(cursor, "experience")
-        query_hash = sha256_text(_clean_text(query, 1000))
+        query_display = _clean_text(query, 1000)
+        query_hash = sha256_text(query_display)
         if cursor_data and str(cursor_data.get("query_hash") or "") != query_hash:
             raise ValueError("research experience cursor does not match query")
-        persistent = ResearchExperienceStore.list_items(
+        query_terms = _terms(query)
+        offset = max(0, int(cursor_data.get("offset") or 0))
+
+        def matches(title: str, summary: str, kind: str) -> set[str]:
+            return query_terms & _terms(f"{title} {summary} {kind}") if query_terms else set()
+
+        def relevance(title: str, summary: str, kind: str, durability: str) -> float | None:
+            matched = matches(title, summary, kind)
+            if query_terms and not matched:
+                return None
+            return len(matched) * 2.0 + (1.0 if durability == "durable" else 0.25)
+
+        persistent = ResearchExperienceStore.rank_project_page(
             **self.owner,
             research_id=research_id,
-            include_history=False,
-            limit=5000,
+            score=relevance,
+            offset=offset,
+            limit=safe_limit,
             workdir=self.workdir.as_posix(),
             settings=self.settings,
         )
-        if persistent:
-            query_terms = _terms(query)
+        if persistent is not None:
+            page, has_more = persistent
             items: list[dict[str, Any]] = []
-            for stored in persistent:
-                content = _clean_text(stored.summary or stored.title, 12000)
-                matched = query_terms & _terms(
-                    " ".join([stored.title, stored.summary, stored.kind])
-                )
-                if query_terms and not matched:
-                    continue
+            for stored, score in page:
+                matched = matches(stored.title, stored.summary, stored.kind)
                 item = stored.to_dict()
                 item.update(
                     {
@@ -672,7 +676,7 @@ class ResearchReadService:
                             else ""
                         ),
                         "type": stored.kind,
-                        "content": content,
+                        "content": _clean_text(stored.summary or stored.title, 12000),
                         "source_episode_id": (
                             stored.source_episode_ids[0]
                             if stored.source_episode_ids
@@ -689,27 +693,13 @@ class ResearchReadService:
                                 matched,
                                 key=lambda value: (-len(value), value),
                             )[:20],
-                            "score": round(
-                                len(matched) * 2.0
-                                + (1.0 if stored.durability == "durable" else 0.25),
-                                4,
-                            ),
+                            "score": score,
                         },
                     }
                 )
                 items.append(item)
-            items.sort(
-                key=lambda item: (
-                    float((item.get("retrieval") or {}).get("score") or 0),
-                    str(item.get("occurred_at") or ""),
-                    str(item.get("experience_id") or ""),
-                ),
-                reverse=True,
-            )
-            offset = max(0, int(cursor_data.get("offset") or 0))
-            selected = items[offset : offset + safe_limit]
             next_cursor = ""
-            if offset + safe_limit < len(items):
+            if has_more:
                 next_cursor = _cursor_encode(
                     "experience",
                     {
@@ -720,23 +710,21 @@ class ResearchReadService:
                 )
             return {
                 "object_type": "experience",
-                "query": _clean_text(query, 1000),
-                "loaded_count": len(selected),
+                "query": query_display,
+                "loaded_count": len(items),
                 "complete": not cursor and not next_cursor,
                 "page_complete": not next_cursor,
                 "next_cursor": next_cursor,
                 "storage": "persistent",
-                "items": selected,
+                "items": items,
             }
         episode_cursor = str(cursor_data.get("episode_cursor") or "")
-        offset = max(0, int(cursor_data.get("offset") or 0))
         episode_page = self.list_episodes(
             research_id,
             query=query,
             limit=50,
             cursor=episode_cursor,
         )
-        query_terms = _terms(query)
         items: list[dict[str, Any]] = []
         episode_by_id = {
             str(episode.get("episode_id") or ""): episode
@@ -785,7 +773,7 @@ class ResearchReadService:
             )
         return {
             "object_type": "experience",
-            "query": _clean_text(query, 1000),
+            "query": query_display,
             "loaded_count": len(selected),
             "complete": not cursor and not next_cursor,
             "page_complete": not next_cursor,
@@ -1569,10 +1557,10 @@ class ResearchReadService:
         )
         episodes = self.list_episodes(research_id, query=text, limit=safe_limit)
         experience = self.list_experience(research_id, query=text, limit=safe_limit)
-        evidence_scope = self._linked_object_scope(research_id, "evidence")
-        # Keep one SQLite IN clause below conservative host-variable limits.
-        wiki_scope = self._linked_object_scope(research_id, "wiki_page", limit=800)
-        paper_scope = self._linked_object_scope(research_id, "paper")
+        scopes = self._linked_search_scopes(research_id)
+        evidence_scope = scopes["evidence"]
+        wiki_scope = scopes["wiki_page"]
+        paper_scope = scopes["paper"]
         evidence_records = EvidenceStore.search(
             query=text,
             workdir=self.workdir.as_posix(),
@@ -1639,13 +1627,9 @@ class ResearchReadService:
             "wiki": wiki,
             "papers": papers,
             "scope": {
-                "evidence": {key: value for key, value in evidence_scope.items() if key != "ids"},
-                "wiki_page": {key: value for key, value in wiki_scope.items() if key != "ids"},
-                "paper": {key: value for key, value in paper_scope.items() if key != "ids"},
-                "complete": all(
-                    scope["complete"]
-                    for scope in (evidence_scope, wiki_scope, paper_scope)
-                ),
+                **{kind: {key: value for key, value in scope.items() if key != "ids"}
+                   for kind, scope in scopes.items()},
+                "complete": all(scope["complete"] for scope in scopes.values()),
             },
         }
 

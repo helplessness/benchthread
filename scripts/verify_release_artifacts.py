@@ -9,12 +9,18 @@ import json
 import tarfile
 import tomllib
 import zipfile
+from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PLUGIN_CONTRACT_FILES = {
+    "tcode_agent/plugins/contracts/plugin_api_v1.json",
+    "tcode_agent/plugins/contracts/plugin_sdk_v1_readiness.json",
+    "tcode_agent/plugins/contracts/provider_api_internal_v1.json",
+}
 
 
 def _molstar_files() -> set[str]:
@@ -45,6 +51,14 @@ def _package_version() -> str:
     raise ReleaseArtifactError("tcode_agent.__version__ is not a static string")
 
 
+def _check_python_version(label: str, actual: str, expected: str) -> None:
+    try:
+        matches = Version(actual) == Version(expected)
+    except InvalidVersion:
+        matches = False
+    _require(matches, f"{label} version {actual!r} does not match {expected!r}")
+
+
 def verify_metadata() -> dict[str, str]:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     npm = json.loads((ROOT / "packages" / "tcode-agui-client" / "package.json").read_text(encoding="utf-8"))
@@ -53,13 +67,17 @@ def verify_metadata() -> dict[str, str]:
     import_version = _package_version()
     npm_version = str(npm["version"])
 
-    expected = Version(release_version)
     for label, value in (
         ("pyproject.toml", python_version),
         ("tcode_agent.__version__", import_version),
-        ("npm package", npm_version),
     ):
-        _require(Version(value) == expected, f"{label} version {value!r} does not match VERSION {release_version!r}")
+        _check_python_version(label, value, release_version)
+    for label, value in (
+        ("npm package", npm_version),
+        ("web/package.json", json.loads((ROOT / "web" / "package.json").read_text(encoding="utf-8"))["version"]),
+        ("desktop/package.json", json.loads((ROOT / "desktop" / "package.json").read_text(encoding="utf-8"))["version"]),
+    ):
+        _require(value == release_version, f"{label} version {value!r} does not match VERSION {release_version!r}")
 
     project = pyproject["project"]
     _require(project.get("license") == "MIT", "Python package license must be MIT")
@@ -119,11 +137,14 @@ def _safe_names(names: set[str], *, label: str) -> None:
         )
 
 
-def verify_wheel(path: Path) -> dict[str, object]:
+def verify_wheel(path: Path, expected_version: str) -> dict[str, object]:
     _require(path.is_file() and path.suffix == ".whl", f"wheel does not exist: {path}")
     with zipfile.ZipFile(path) as archive:
         names = {name.rstrip("/") for name in archive.namelist() if name and not name.endswith("/")}
-    _safe_names(names, label="wheel")
+        _safe_names(names, label="wheel")
+        metadata = [name for name in names if name.endswith(".dist-info/METADATA")]
+        _require(len(metadata) == 1, "wheel must contain one METADATA file")
+        _check_python_version("wheel", BytesParser().parsebytes(archive.read(metadata[0])).get("Version", ""), expected_version)
 
     required = {
         "tcode_agent/__init__.py",
@@ -138,18 +159,16 @@ def verify_wheel(path: Path) -> dict[str, object]:
         "tcode_agent/external_harness/schema/harness-runtime-v2.schema.json",
         "tcode_agent/external_harness/provider.py",
         "tcode_agent/external_harness/conformance/runner.py",
-    } | _molstar_files()
+    } | _molstar_files() | PLUGIN_CONTRACT_FILES
     missing = sorted(required - names)
     _require(not missing, f"wheel is missing required files: {missing}")
     _require(any(name.startswith("tcode_agent/server/static/assets/") for name in names), "wheel has no built Web assets")
-    _require(any(name.endswith(".dist-info/METADATA") for name in names), "wheel METADATA is missing")
     _require(any(".dist-info/licenses/LICENSE" in name for name in names), "wheel license is missing")
     return {"path": str(path), "files": len(names)}
 
 
-def _tar_names(path: Path) -> set[str]:
-    with tarfile.open(path, mode="r:*") as archive:
-        return {member.name.rstrip("/") for member in archive.getmembers() if member.isfile()}
+def _tar_names(archive: tarfile.TarFile) -> set[str]:
+    return {member.name.rstrip("/") for member in archive.getmembers() if member.isfile()}
 
 
 def _strip_archive_root(names: set[str]) -> set[str]:
@@ -161,10 +180,15 @@ def _strip_archive_root(names: set[str]) -> set[str]:
     return stripped
 
 
-def verify_sdist(path: Path) -> dict[str, object]:
+def verify_sdist(path: Path, expected_version: str) -> dict[str, object]:
     _require(path.is_file() and path.name.endswith(".tar.gz"), f"sdist does not exist: {path}")
-    raw_names = _tar_names(path)
-    _safe_names(raw_names, label="sdist")
+    with tarfile.open(path, mode="r:*") as archive:
+        raw_names = _tar_names(archive)
+        _safe_names(raw_names, label="sdist")
+        metadata = [name for name in raw_names if name.endswith("/PKG-INFO") and name.count("/") == 1]
+        _require(len(metadata) == 1, "sdist must contain one top-level PKG-INFO file")
+        with archive.extractfile(metadata[0]) as stream:
+            _check_python_version("sdist", BytesParser().parse(stream).get("Version", ""), expected_version)
     names = _strip_archive_root(raw_names)
     required = {
         "LICENSE",
@@ -174,16 +198,14 @@ def verify_sdist(path: Path) -> dict[str, object]:
         "tcode_agent/runtime/pdf_validation.py",
         "tcode_agent/protocol/v2/schema/protocol.schema.json",
         "tcode_agent/server/static/index.html",
-    } | _molstar_files()
+    } | _molstar_files() | PLUGIN_CONTRACT_FILES
     missing = sorted(required - names)
     _require(not missing, f"sdist is missing required files: {missing}")
     return {"path": str(path), "files": len(raw_names)}
 
 
-def verify_npm_tarball(path: Path) -> dict[str, object]:
+def verify_npm_tarball(path: Path, expected_version: str) -> dict[str, object]:
     _require(path.is_file() and path.suffix == ".tgz", f"npm tarball does not exist: {path}")
-    names = _tar_names(path)
-    _safe_names(names, label="npm tarball")
     required = {
         "package/package.json",
         "package/README.md",
@@ -191,8 +213,14 @@ def verify_npm_tarball(path: Path) -> dict[str, object]:
         "package/dist/index.js",
         "package/dist/index.d.ts",
     }
-    missing = sorted(required - names)
-    _require(not missing, f"npm tarball is missing required files: {missing}")
+    with tarfile.open(path, mode="r:*") as archive:
+        names = _tar_names(archive)
+        _safe_names(names, label="npm tarball")
+        missing = sorted(required - names)
+        _require(not missing, f"npm tarball is missing required files: {missing}")
+        with archive.extractfile("package/package.json") as stream:
+            version = json.load(stream).get("version")
+    _require(version == expected_version, f"npm archive version {version!r} does not match {expected_version!r}")
     allowed_files = {"package/package.json", "package/README.md", "package/LICENSE"}
     unexpected = sorted(name for name in names if name not in allowed_files and not name.startswith("package/dist/"))
     _require(not unexpected, f"npm tarball contains files outside the public allowlist: {unexpected}")
@@ -205,16 +233,18 @@ def main() -> int:
     parser.add_argument("--wheel", type=Path)
     parser.add_argument("--sdist", type=Path)
     parser.add_argument("--npm-tarball", type=Path)
+    parser.add_argument("--print-version", action="store_true", help="only print the validated release version")
     args = parser.parse_args()
 
-    report: dict[str, object] = {"schema": "tcode.release-artifacts.v1", "metadata": verify_metadata()}
+    metadata = verify_metadata()
+    report: dict[str, object] = {"schema": "tcode.release-artifacts.v1", "metadata": metadata}
     if args.wheel:
-        report["wheel"] = verify_wheel(args.wheel.resolve())
+        report["wheel"] = verify_wheel(args.wheel.resolve(), metadata["python"])
     if args.sdist:
-        report["sdist"] = verify_sdist(args.sdist.resolve())
+        report["sdist"] = verify_sdist(args.sdist.resolve(), metadata["python"])
     if args.npm_tarball:
-        report["npm"] = verify_npm_tarball(args.npm_tarball.resolve())
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+        report["npm"] = verify_npm_tarball(args.npm_tarball.resolve(), metadata["npm"])
+    print(metadata["release"] if args.print_version else json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 
 

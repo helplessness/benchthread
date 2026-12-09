@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import io
 import os
 from pathlib import Path
@@ -38,9 +39,10 @@ class ReadTool(Tool):
     DISCARD_CHUNK_CHARS = 64 * 1024
     SMALL_PAGE_LIMIT_LINES = 5
     MAX_CONSECUTIVE_SMALL_PAGES = 8
+    PAGINATION_STATE_LIMIT = 1024
 
     def __init__(self) -> None:
-        self._pagination_state: dict[tuple[str, str], dict[str, Any]] = {}
+        self._pagination_state: OrderedDict[tuple[str, str], tuple[int, int | None, int]] = OrderedDict()
 
     @property
     def id(self) -> str:
@@ -139,7 +141,6 @@ Examples:
         partial_line_truncated = False
         next_offset: int | None = None
         next_column_offset: int | None = None
-        target_line_positioned = False
 
         while True:
             next_line_number = line_number + 1
@@ -159,10 +160,8 @@ Examples:
                 continue
 
             active_column_offset = column_offset if next_line_number == offset else 0
-            if not target_line_positioned and next_line_number == offset:
-                if active_column_offset:
-                    cls._skip_line_columns(stream, active_column_offset)
-                target_line_positioned = True
+            if active_column_offset:
+                cls._skip_line_columns(stream, active_column_offset)
 
             # One-character lookahead is sufficient to tell whether another
             # page exists. Do not scan the remainder of the file.
@@ -216,8 +215,8 @@ Examples:
                 continue
 
             # A short non-newline read means EOF. A full-budget read needs a
-            # non-consuming lookahead to distinguish exact EOF/newline from a
-            # continuation of the same logical line.
+            # lookahead to distinguish exact EOF/newline from a continuation.
+            # The next request positions its own stream from the returned cursor.
             if len(chunk) < remaining:
                 output_chars = cls._append_rendered_line(
                     output_lines,
@@ -227,7 +226,6 @@ Examples:
                 eof_reached = True
                 break
 
-            position = stream.tell()
             lookahead = stream.read(1)
             if lookahead == "":
                 output_chars = cls._append_rendered_line(
@@ -244,8 +242,6 @@ Examples:
                     output_chars,
                 )
                 continue
-            stream.seek(position)
-
             output_chars = cls._append_rendered_line(
                 output_lines,
                 prefix + chunk,
@@ -348,31 +344,6 @@ Examples:
         finally:
             os.close(file_fd)
 
-    @classmethod
-    def _inspect_file(cls, filepath: Path, *, large_file_bytes: int) -> FileInspection:
-        return inspect_file_bounded(
-            filepath,
-            head_bytes=cls._env_int(
-                "TCODE_FILE_PREFLIGHT_HEAD_BYTES",
-                16 * 1024,
-                minimum=512,
-                maximum=256 * 1024,
-            ),
-            tail_bytes=cls._env_int(
-                "TCODE_FILE_PREFLIGHT_TAIL_BYTES",
-                4 * 1024,
-                minimum=0,
-                maximum=64 * 1024,
-            ),
-            preview_chars=cls._env_int(
-                "TCODE_FILE_PREFLIGHT_PREVIEW_CHARS",
-                4 * 1024,
-                minimum=256,
-                maximum=32 * 1024,
-            ),
-            large_file_bytes=large_file_bytes,
-        )
-
     def _pagination_guard_result(
         self,
         *,
@@ -441,17 +412,11 @@ Examples:
             self._pagination_state.pop(key, None)
             return 0
 
-        previous = self._pagination_state.get(key) or {}
-        follows_previous_cursor = (
-            previous.get("next_offset") == offset
-            and previous.get("next_column_offset", 0) == column_offset
-        )
-        count = int(previous.get("count", 0) or 0) + 1 if follows_previous_cursor else 1
-        self._pagination_state[key] = {
-            "count": count,
-            "next_offset": window.get("next_offset"),
-            "next_column_offset": window.get("next_column_offset") or 0,
-        }
+        previous = self._pagination_state.pop(key, None)
+        count = previous[0] + 1 if previous and previous[1:] == (offset, column_offset) else 1
+        self._pagination_state[key] = (count, window.get("next_offset"), window.get("next_column_offset") or 0)
+        if len(self._pagination_state) > self.PAGINATION_STATE_LIMIT:
+            self._pagination_state.popitem(last=False)
         return count if count > max_small_pages else 0
 
     async def execute(self, args: dict[str, Any], context: ToolContext) -> ToolResult:
@@ -536,7 +501,7 @@ Examples:
         if initial_default_read and self._env_bool("TCODE_FILE_PREFLIGHT_ENABLED", True):
             try:
                 inspection = await asyncio.to_thread(
-                    self._inspect_file,
+                    inspect_file_bounded,
                     filepath,
                     large_file_bytes=preflight_large_file_bytes,
                 )

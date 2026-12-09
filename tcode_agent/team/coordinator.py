@@ -1193,53 +1193,6 @@ def _infer_task_type(task_prompt: str) -> str:
     return "general"
 
 
-def _infer_review_level(task_prompt: str) -> str:
-    text = str(task_prompt or "").strip().lower()
-    if not text:
-        return "medium"
-
-    high_markers = [
-        "执行",
-        "运行",
-        "修改代码",
-        "改代码",
-        "写文件",
-        "删除",
-        "部署",
-        "搜索",
-        "联网",
-        "实验",
-        "合规",
-        "风险",
-        "蛋白",
-        "结构",
-        "代码",
-        "implement",
-        "fix",
-        "edit",
-        "write file",
-        "websearch",
-        "search",
-        "execute",
-        "run command",
-        "compliance",
-        "safety",
-        "protein",
-    ]
-    if any(marker in text for marker in high_markers):
-        return "high"
-
-    # Brevity is an output preference, not evidence of a low-risk task.
-    simple_request = text.strip(" 。.!！?？").removeprefix("请")
-    if simple_request in {
-        "打个招呼", "问好", "打招呼", "hello world", "hello word",
-        "输出一个hello", "输出 hello", "say hello", "greet",
-    }:
-        return "low"
-
-    return "medium"
-
-
 def _infer_constraints(task_prompt: str) -> list[str]:
     parts = re.split(r"[;；\n]", str(task_prompt or ""))
     return [part.strip() for part in parts if part.strip()][:6]

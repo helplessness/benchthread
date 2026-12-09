@@ -434,6 +434,7 @@ async def paper_wiki_search(
     workspace_id: str = "",
     limit: int = 8,
     status: str = "",
+    page_type: str = "",
     include_archived: bool = False,
     source_id: str = "",
 ):
@@ -465,6 +466,7 @@ async def paper_wiki_search(
             q,
             limit=limit,
             status=status,
+            page_type=page_type,
             include_archived=include_archived,
             **_paper_wiki_scope_kwargs(access.scope),
         )
@@ -515,6 +517,42 @@ async def paper_wiki_update_page(page_id: str, payload: dict[str, Any], request:
         403,
         "Agent-derived Wiki fields are read-only; use the user-notes endpoint",
     )
+
+
+@router.get("/api/paper-wiki/pages/{page_id}/entity-links")
+async def paper_wiki_entity_links(page_id: str, request: Request, workspace_id: str = "", q: str = ""):
+    try:
+        store, _ = _paper_wiki_store_for_request(request, workspace_id)
+        return await asyncio.to_thread(store.entity_link_options, page_id=page_id, query=q[:500])
+    except Exception as exc:
+        raise _paper_wiki_http_error(exc) from exc
+
+
+@router.post("/api/paper-wiki/pages/{page_id}/entity-links")
+async def paper_wiki_add_entity_links(page_id: str, payload: dict[str, Any], request: Request):
+    try:
+        store, context = _paper_wiki_store_for_request(request, str(payload.get("workspace_id") or ""))
+        result = await asyncio.to_thread(
+            store.add_entity_links, page_id, actor=context.user_id,
+            expected_revision=payload.get("revision"), choices=payload.get("links"),
+        )
+        _schedule_paper_wiki_vector_rebuild(store, actor=context.user_id)
+        return result
+    except Exception as exc:
+        raise _paper_wiki_http_error(exc) from exc
+
+
+@router.get("/api/paper-wiki/proposals/{proposal_id}/entity-links")
+async def paper_wiki_proposal_entity_links(
+    proposal_id: str, request: Request, workspace_id: str = "", operation_index: int = 0, q: str = "",
+):
+    try:
+        store, _ = _paper_wiki_store_for_request(request, workspace_id)
+        return await asyncio.to_thread(
+            store.entity_link_options, proposal_id=proposal_id, operation_index=operation_index, query=q[:500],
+        )
+    except Exception as exc:
+        raise _paper_wiki_http_error(exc) from exc
 
 
 @router.put("/api/paper-wiki/pages/{page_id}/user-notes")
@@ -860,6 +898,7 @@ async def paper_wiki_approve_proposal(
             expected_hash=proposal_hash,
             comment=str(payload.get("comment") or ""),
             selection=(payload.get("selection") if isinstance(payload.get("selection"), dict) else None),
+            entity_links=payload.get("entity_links"),
         )
         config = _paper_wiki_plugin_config(store.workdir)
         if bool(config.get("library_wiki_lint_after_apply", True)):

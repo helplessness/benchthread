@@ -162,6 +162,8 @@ export function MainProcessGroup(props: {
 }
 
 export function MainChatTurn(props: { turn: PresentedChatTurn; latestAssistantMessageId: string }) {
+  const stageResults = () => props.turn.processMessages.filter(message => message.metadata?.goal_stage_result === true);
+  const processMessages = () => props.turn.processMessages.filter(message => message.metadata?.goal_stage_result !== true);
   const turnTools = createMemo(() => collectProcessTools([
     ...props.turn.processMessages, ...(props.turn.result ? [props.turn.result] : []),
   ]).map(({tool}) => tool));
@@ -202,12 +204,16 @@ export function MainChatTurn(props: { turn: PresentedChatTurn; latestAssistantMe
         <MessageItem message={message()} latestAssistantMessageId={props.latestAssistantMessageId}/>
       </div>}
     </Show>
-    <Show when={props.turn.processMessages.some(message => message.content?.trim() || message.tool_calls?.length || message.content_blocks?.length)}>
+    <Show when={processMessages().some(message => message.content?.trim() || message.tool_calls?.length || message.content_blocks?.length)}>
       <div class="main-chat-row main-chat-row--agent main-chat-row--process">
-        <MainProcessGroup messages={props.turn.processMessages.map(cleanDirectoryEcho)} running={props.turn.running}
+        <MainProcessGroup messages={processMessages().map(cleanDirectoryEcho)} running={props.turn.running}
           hasFinalResult={Boolean(props.turn.result)} preferenceId={props.turn.key}/>
       </div>
     </Show>
+    <For each={stageResults()}>{message => <div class="main-chat-row main-chat-row--agent">
+      <MessageItem message={cleanDirectoryEcho(message)} latestAssistantMessageId={props.latestAssistantMessageId}
+        fileAliases={fileAliases()} />
+    </div>}</For>
     <Show when={props.turn.result}>
       {message => <div class="main-chat-row main-chat-row--agent">
         <MessageItem message={cleanDirectoryEcho(message())} latestAssistantMessageId={props.latestAssistantMessageId}
@@ -669,7 +675,6 @@ export default function ChatView(props: ChatViewProps) {
       </Show>
       <Show when={sessionStore.isRunning() && !sessionStore.questionRequest()}>
         <div class="chat-running-dock sticky bottom-0 z-10 pb-3 pt-4" ref={element => {
-          if (document.documentElement.dataset.desktop !== 'true') return;
           onMount(() => {
             const body = element.closest<HTMLElement>('.studio-chat-body');
             if (!body) return;

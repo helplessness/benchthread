@@ -102,8 +102,3 @@ def agents_allowed_to_route_server(
     for priority, name in allowed:
         deduplicated[name] = min(priority, deduplicated.get(name, priority))
     return sorted(deduplicated, key=lambda name: (deduplicated[name], name))
-
-
-_normalize_allowed_routed_servers = normalize_allowed_routed_servers
-_get_agent_allowed_routed_servers = get_agent_allowed_routed_servers
-_agents_allowed_to_route_server = agents_allowed_to_route_server

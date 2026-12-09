@@ -67,6 +67,10 @@ def _cleanup_error_message(error: object) -> str:
     return text
 
 
+def _workspace_changed() -> HTTPException:
+    return HTTPException(409, "workspace state changed; retry the request")
+
+
 @router.get("/api/workdirs")
 async def list_workdirs(request: Request):
     workspace_context = _workspace_context_from_request(request)
@@ -457,6 +461,8 @@ async def _terminate_workspace_tracker_jobs(
 
 async def _purge_workspace_data(
     workspace_context: workdir_utils.WorkspaceContext,
+    *,
+    expected_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     server_workdir = ServerState.get_workdir()
     owner = _session_owner_kwargs(workspace_context, include_workspace=True)
@@ -469,25 +475,32 @@ async def _purge_workspace_data(
     )
     quarantine = workdir_utils.workspace_purge_path(server_workdir, workspace_context)
     lock = _WORKSPACE_DELETE_LOCKS.setdefault(key, asyncio.Lock())
+
+    def observed_state() -> dict[str, Any]:
+        latest = workdir_utils.workspace_state(server_workdir, workspace_context) or {}
+        return {"status": latest.get("status", "active"), "workspace_state": latest}
+
     async with lock:
-        workdir_utils.set_workspace_state(
-            server_workdir,
-            workspace_context,
-            "purging",
-            purge_stage="fencing",
-        )
+        current = workdir_utils.workspace_state(server_workdir, workspace_context) or {}
+        if current.get("status") != "purging" or (expected_state is not None and current != expected_state):
+            return {"status": current.get("status", "active"), "workspace_state": current}
+
+        def checkpoint(stage: str, *, status: str = "purging", last_error: str = "") -> dict[str, Any]:
+            nonlocal current
+            current = workdir_utils.set_workspace_state(
+                server_workdir, workspace_context, status, purge_stage=stage, last_error=last_error,
+                expected_state=current,
+            )
+            return current
+
         try:
+            checkpoint("fencing")
             tracker_job_cleanup = await _terminate_workspace_tracker_jobs(
                 workspace_context,
                 target=target,
                 quarantine=quarantine,
             )
-            workdir_utils.set_workspace_state(
-                server_workdir,
-                workspace_context,
-                "purging",
-                purge_stage="quiescing_sessions",
-            )
+            checkpoint("quiescing_sessions")
             session_rows = [
                 session
                 for session in await SessionManager.list()
@@ -501,12 +514,7 @@ async def _purge_workspace_data(
             for session in session_rows:
                 await _cancel_symphony_issues_for_session(session.id)
 
-            workdir_utils.set_workspace_state(
-                server_workdir,
-                workspace_context,
-                "purging",
-                purge_stage="sandbox_cleanup",
-            )
+            checkpoint("sandbox_cleanup")
             sandbox_cleanup: dict[str, Any] = {"status": "disabled"}
             if sandbox_enabled():
                 sandbox_config = load_sandbox_config()
@@ -547,12 +555,7 @@ async def _purge_workspace_data(
                     )
                 )
 
-            workdir_utils.set_workspace_state(
-                server_workdir,
-                workspace_context,
-                "purging",
-                purge_stage="workspace_data_cleanup",
-            )
+            checkpoint("workspace_data_cleanup")
             from ..workspace.write_receipt import purge_workspace_receipts
             await asyncio.to_thread(purge_workspace_receipts, workspace_context)
             research_deleted: dict[str, Any] = {
@@ -587,24 +590,14 @@ async def _purge_workspace_data(
                     settings=research_settings,
                 )
 
-            workdir_utils.set_workspace_state(
-                server_workdir,
-                workspace_context,
-                "purging",
-                purge_stage="quarantine",
-            )
+            checkpoint("quarantine")
             files_quarantined = await asyncio.to_thread(
                 _move_workspace_to_purge_quarantine,
                 target,
                 quarantine,
             )
 
-            workdir_utils.set_workspace_state(
-                server_workdir,
-                workspace_context,
-                "purging",
-                purge_stage="metadata_cleanup",
-            )
+            checkpoint("metadata_cleanup")
             for session in session_rows:
                 await WorkerRegistry.delete(session.id)
             # 必须为每条根/子 Session 的 canonical event log 写入墓碑。
@@ -641,12 +634,7 @@ async def _purge_workspace_data(
                 workspace_id=workspace_context.workspace_id,
             )
 
-            workdir_utils.set_workspace_state(
-                server_workdir,
-                workspace_context,
-                "purging",
-                purge_stage="delete_files",
-            )
+            checkpoint("delete_files")
             # Delete both the atomic quarantine and any visible workspace
             # recreated by a late background writer.  This also makes retrying
             # a partially completed purge idempotent.
@@ -667,12 +655,7 @@ async def _purge_workspace_data(
                 raise RuntimeError(
                     "workspace purge left residual paths: " + ", ".join(remaining)
                 )
-            state = workdir_utils.set_workspace_state(
-                server_workdir,
-                workspace_context,
-                "purged",
-                purge_stage="complete",
-            )
+            state = checkpoint("complete", status="purged")
             result = {
                 "status": "purged",
                 "tenant_id": workspace_context.tenant_id,
@@ -699,23 +682,20 @@ async def _purge_workspace_data(
             }
             _WORKSPACE_PURGE_RESULTS[key] = result
             return result
+        except workdir_utils.WorkspaceStateConflict:
+            return observed_state()
         except Exception as exc:
-            failed_state = workdir_utils.workspace_state(
-                server_workdir, workspace_context
-            ) or {}
-            state = workdir_utils.set_workspace_state(
-                server_workdir,
-                workspace_context,
-                "purge_failed",
-                last_error=_cleanup_error_message(exc),
-                purge_stage=str(failed_state.get("purge_stage") or "failed"),
-            )
+            detail = _cleanup_error_message(exc)
+            try:
+                state = checkpoint(str(current.get("purge_stage") or "failed"), status="purge_failed", last_error=detail)
+            except workdir_utils.WorkspaceStateConflict:
+                return observed_state()
             _WORKSPACE_PURGE_RESULTS[key] = {
                 "status": "purge_failed",
                 "tenant_id": workspace_context.tenant_id,
                 "user_id": workspace_context.user_id,
                 "workspace_id": workspace_context.workspace_id,
-                "error": _cleanup_error_message(exc),
+                "error": detail,
                 "workspace_state": state,
             }
             return _WORKSPACE_PURGE_RESULTS[key]
@@ -760,7 +740,7 @@ def _resume_interrupted_workspace_purges() -> int:
         if existing is not None and not existing.done():
             continue
         task = asyncio.create_task(
-            _purge_workspace_data(context),
+            _purge_workspace_data(context, expected_state=row),
             name=(
                 "workspace-purge-recovery:"
                 f"{context.tenant_id}:{context.user_id}:{context.workspace_id}"
@@ -779,27 +759,27 @@ async def delete_workdir(workdir_name: str, request: Request):
         workspace_id=workdir_name,
         workdir_name=workdir_name,
     )
+    server_workdir = ServerState.get_workdir()
     target = workdir_utils.resolve_user_workdir_path(
-        ServerState.get_workdir(),
+        server_workdir,
         workdir_name,
         tenant_id=workspace_context.tenant_id,
         user_id=workspace_context.user_id,
     )
-    if not target.is_dir():
-        raise HTTPException(404, "workdir not found")
-
-    key = (
-        workspace_context.tenant_id,
-        workspace_context.user_id,
-        workspace_context.workspace_id,
-    )
+    key = _workspace_owner_key(workspace_context)
     lock = _WORKSPACE_DELETE_LOCKS.setdefault(key, asyncio.Lock())
     async with lock:
-        workdir_utils.set_workspace_state(
-            ServerState.get_workdir(),
-            workspace_context,
-            "deleting",
-        )
+        if not target.is_dir():
+            raise HTTPException(404, "workdir not found")
+        current = workdir_utils.workspace_state(server_workdir, workspace_context) or {}
+        if current.get("status") in {"purging", "purge_failed", "purged"}:
+            raise HTTPException(409, f"workspace is {current['status']}; retry permanent deletion")
+        try:
+            deleting = workdir_utils.set_workspace_state(
+                server_workdir, workspace_context, "deleting", expected_state=current,
+            )
+        except workdir_utils.WorkspaceStateConflict as exc:
+            raise _workspace_changed() from exc
         try:
             sessions = await _quiesce_workspace_sessions(workspace_context)
             sandbox_cleanup: dict[str, Any] = {"status": "disabled"}
@@ -835,11 +815,13 @@ async def delete_workdir(workdir_name: str, request: Request):
                     )
                 )
             state = workdir_utils.set_workspace_state(
-                ServerState.get_workdir(),
-                workspace_context,
-                "deleted",
+                server_workdir, workspace_context, "deleted", expected_state=deleting,
             )
+        except workdir_utils.WorkspaceStateConflict as exc:
+            raise _workspace_changed() from exc
         except Exception as exc:
+            if workdir_utils.workspace_state(server_workdir, workspace_context) != deleting:
+                raise _workspace_changed() from exc
             rollback_error = ""
             if sandbox_enabled():
                 try:
@@ -853,12 +835,13 @@ async def delete_workdir(workdir_name: str, request: Request):
             detail = str(exc)
             if rollback_error:
                 detail = f"{detail}; sandbox rollback failed: {rollback_error}"
-            workdir_utils.set_workspace_state(
-                ServerState.get_workdir(),
-                workspace_context,
-                "deleting" if rollback_error else "active",
-                last_error=detail,
-            )
+            try:
+                workdir_utils.set_workspace_state(
+                    server_workdir, workspace_context, "deleting" if rollback_error else "active",
+                    last_error=detail, expected_state=deleting,
+                )
+            except workdir_utils.WorkspaceStateConflict as state_exc:
+                raise _workspace_changed() from state_exc
             raise HTTPException(409, f"workspace cleanup failed: {detail}") from exc
 
     return {
@@ -940,9 +923,8 @@ async def purge_workdir(
             400,
             "confirm_workspace_id must exactly match workspace_id",
         )
-    state = workdir_utils.workspace_state(
-        ServerState.get_workdir(), workspace_context
-    ) or {}
+    server_workdir = ServerState.get_workdir()
+    state = workdir_utils.workspace_state(server_workdir, workspace_context) or {}
     status = str(state.get("status") or "active")
     if status == "active":
         raise HTTPException(409, "soft-delete workspace before permanent deletion")
@@ -950,14 +932,12 @@ async def purge_workdir(
         raise HTTPException(409, f"workspace is {status}; retry after it becomes deleted")
     if status == "purged":
         target = workdir_utils.resolve_user_workdir_path(
-            ServerState.get_workdir(),
+            server_workdir,
             workspace_context.workspace_id,
             tenant_id=workspace_context.tenant_id,
             user_id=workspace_context.user_id,
         )
-        quarantine = workdir_utils.workspace_purge_path(
-            ServerState.get_workdir(), workspace_context
-        )
+        quarantine = workdir_utils.workspace_purge_path(server_workdir, workspace_context)
         if not target.exists() and not quarantine.exists():
             return {
                 "status": "purged",
@@ -975,8 +955,18 @@ async def purge_workdir(
             "workspace_id": workspace_context.workspace_id,
             "workspace_state": state,
         }
+    lock = _WORKSPACE_DELETE_LOCKS.get(key)
+    if lock is not None and lock.locked():
+        raise _workspace_changed()
+    if status != "purging":
+        try:
+            state = workdir_utils.set_workspace_state(
+                server_workdir, workspace_context, "purging", expected_state=state,
+            )
+        except workdir_utils.WorkspaceStateConflict as exc:
+            raise _workspace_changed() from exc
     task = asyncio.create_task(
-        _purge_workspace_data(workspace_context),
+        _purge_workspace_data(workspace_context, expected_state=state),
         name=(
             "workspace-purge:"
             f"{workspace_context.tenant_id}:"
@@ -989,9 +979,7 @@ async def purge_workdir(
     return {
         "status": "purging",
         "workspace_id": workspace_context.workspace_id,
-        "workspace_state": workdir_utils.set_workspace_state(
-            ServerState.get_workdir(), workspace_context, "purging"
-        ),
+        "workspace_state": state,
     }
 
 
@@ -1026,38 +1014,44 @@ async def restore_workdir(workdir_name: str, request: Request):
         workspace_id=workdir_name,
         workdir_name=workdir_name,
     )
+    server_workdir = ServerState.get_workdir()
     target = workdir_utils.resolve_user_workdir_path(
-        ServerState.get_workdir(),
+        server_workdir,
         workdir_name,
         tenant_id=workspace_context.tenant_id,
         user_id=workspace_context.user_id,
     )
-    current_state = workdir_utils.workspace_state(
-        ServerState.get_workdir(), workspace_context
-    ) or {}
-    current_status = str(current_state.get("status") or "active")
-    if current_status == "purging":
+    key = _workspace_owner_key(workspace_context)
+    pending = _WORKSPACE_PURGE_TASKS.get(key)
+    if pending is not None and not pending.done():
         raise HTTPException(409, "workspace permanent deletion is running")
-    if current_status == "purge_failed":
-        raise HTTPException(409, "workspace permanent deletion failed; retry purge")
-    if current_status == "purged":
-        raise HTTPException(410, "workspace files were permanently deleted")
-    if not target.is_dir():
-        raise HTTPException(404, "workdir files not found")
-    if sandbox_enabled():
+    lock = _WORKSPACE_DELETE_LOCKS.setdefault(key, asyncio.Lock())
+    async with lock:
+        current_state = workdir_utils.workspace_state(server_workdir, workspace_context) or {}
+        current_status = str(current_state.get("status") or "active")
+        if current_status == "purging":
+            raise HTTPException(409, "workspace permanent deletion is running")
+        if current_status == "purge_failed":
+            raise HTTPException(409, "workspace permanent deletion failed; retry purge")
+        if current_status == "purged":
+            raise HTTPException(410, "workspace files were permanently deleted")
+        if not target.is_dir():
+            raise HTTPException(404, "workdir files not found")
+        if sandbox_enabled():
+            try:
+                await get_sandbox_runtime().restore_workspace(
+                    tenant_id=workspace_context.tenant_id,
+                    user_id=workspace_context.user_id,
+                    workspace_id=workspace_context.workspace_id,
+                )
+            except Exception as exc:
+                raise HTTPException(409, f"sandbox restore failed: {exc}") from exc
         try:
-            await get_sandbox_runtime().restore_workspace(
-                tenant_id=workspace_context.tenant_id,
-                user_id=workspace_context.user_id,
-                workspace_id=workspace_context.workspace_id,
+            state = workdir_utils.set_workspace_state(
+                server_workdir, workspace_context, "active", expected_state=current_state,
             )
-        except Exception as exc:
-            raise HTTPException(409, f"sandbox restore failed: {exc}") from exc
-    state = workdir_utils.set_workspace_state(
-        ServerState.get_workdir(),
-        workspace_context,
-        "active",
-    )
+        except workdir_utils.WorkspaceStateConflict as exc:
+            raise _workspace_changed() from exc
     return {
         "status": "restored",
         "tenant_id": workspace_context.tenant_id,

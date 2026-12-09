@@ -28,7 +28,7 @@ from ..research import (
 )
 from ..runtime.agent_backend import NormalizedMessage, NormalizedRunInput, RunContext
 from ..runtime.capacity import CapacityRejected, ExecutionCapacityController
-from ..runtime.computer import end_computer_task
+from ..runtime.computer import finalize_computer_task
 from ..runtime.gateway import agent_backend_registry, run_coordinator, runtime_registry
 from ..runtime.model_policy import ModelPolicyError, resolve_runtime_model
 from ..runtime.run_coordinator import RunConflictError, RunUnavailableError
@@ -132,25 +132,6 @@ def _websocket_is_disconnected(websocket: WebSocket) -> bool:
     )
 
 
-async def _finalize_computer_task(task_id: str, terminal_id: str) -> bool:
-    """Run bounded cleanup without letting cleanup faults replace turn outcome."""
-    cleanup = asyncio.create_task(end_computer_task(task_id, terminal_id))
-    try:
-        return await asyncio.wait_for(asyncio.shield(cleanup), timeout=6)
-    except asyncio.CancelledError:
-        try:
-            await asyncio.wait_for(asyncio.shield(cleanup), timeout=6)
-        except (asyncio.CancelledError, Exception):
-            pass
-        raise
-    except Exception as exc:
-        logging.getLogger(__name__).warning(
-            "Computer terminal finalizer failed for %s: %s",
-            task_id, type(exc).__name__,
-        )
-        return False
-
-
 _TURN_TERMINAL_OUTCOMES = frozenset({
     "completed", "cancelled", "error", "maximum-duration", "stalled",
     "delegated-cancelled", "workflow-completed", "native-dispatch-failed",
@@ -189,7 +170,7 @@ class _ComputerTurnFinalizer:
         if self.finished or self.preserve_for_transport or self.committed_outcome is None:
             return False
         self.finished = True
-        return await _finalize_computer_task(
+        return await finalize_computer_task(
             self.task_id, f"{self.request_id}:{self.committed_outcome}"
         )
 
@@ -1840,7 +1821,7 @@ async def websocket_chat(websocket: WebSocket):
                     user_message_metadata['research_round'] = selected_round
                 if async_receipt:
                     user_message_metadata["async_completion_receipt"] = async_receipt
-                # Only this direct human ingress supplies computer task intent.
+                # Bind the current direct user message to the computer task.
                 # Async wakeups/tool messages must never replace it.
                 agent._next_computer_task_text = message if not async_receipt else ""
                 agent.set_next_user_message_context(

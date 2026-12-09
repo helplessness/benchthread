@@ -356,8 +356,7 @@ def resolve_workspace_io_path(
     if os.environ.get("TCODE_DESKTOP_MANAGED") == "1" and tool_id in {"read","write","edit","glob","grep","artifact_import","artifact_upload","environment_prepare"}:
         from ..server import project_files, project_roots
         from fastapi import HTTPException
-        owner = project_files.tool_owner(getattr(context, "extra", None) or {})
-        project = project_roots.inventory(os.environ["TCODE_WORKDIR"], owner) if owner else None
+        project = project_files.tool_inventory(getattr(context, "extra", None) or {})
         raw = str(raw_path or ".")
         if project:
             managed = project_roots.managed_input_relative(raw, workdir)

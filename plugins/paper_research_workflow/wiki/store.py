@@ -9,7 +9,7 @@ import sqlite3
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -26,6 +26,7 @@ from .markdown_sync import (
     semantic_projection,
 )
 from .review import approval_hash, build_review_model, derive_selected_operations
+from .entity_links import LINK, insert_links, mentions
 from .vector_index import PaperWikiVectorIndex
 
 
@@ -1182,6 +1183,109 @@ class PaperWikiStore:
         self._mark_vector_dirty(connection)
         return page_id
 
+    def _entity_link_candidates(self, connection, content, *, page_id="", drafts=(), query=""):
+        targets = {}
+        pages = [
+            (row["page_id"], row["title"], row["page_type"], _loads(row["aliases_json"], []))
+            for row in connection.execute(
+                "SELECT page_id,title,page_type,aliases_json FROM pages WHERE status!='archived' AND page_id!=?",
+                (page_id,),
+            )
+        ]
+        pages.extend(drafts)
+        for target, title, page_type, aliases in pages:
+            entry = {"page_id": target, "title": title, "page_type": page_type}
+            for name in set([title, *aliases]):
+                if name:
+                    matches = targets.setdefault(name.casefold(), [])
+                    if entry not in matches:
+                        matches.append(entry)
+        found = mentions(content, [query] if query else targets, exact=bool(query))
+        for mention in found:
+            mention["targets"] = targets.get(mention["label"].casefold(), [])[:20]
+        return found
+
+    def entity_link_options(self, *, page_id="", proposal_id="", operation_index=0, query=""):
+        with closing(self._connect()) as connection:
+            if not proposal_id:
+                page = self._page_in_connection(connection, page_id)
+                if not page:
+                    raise WikiNotFoundError("Wiki 页面不存在")
+                return {
+                    "revision": page["revision"],
+                    "mentions": self._entity_link_candidates(
+                        connection, page["content"], page_id=page_id, query=query,
+                    ),
+                }
+            proposal = self._row_proposal(connection.execute(
+                "SELECT * FROM proposals WHERE proposal_id=?", (proposal_id,)
+            ).fetchone())
+            if not proposal or proposal["status"] != "pending_review":
+                raise WikiNotFoundError("待审核 Proposal 不存在")
+            operations = proposal["operations"]
+            if not 0 <= operation_index < len(operations):
+                raise WikiValidationError("Proposal 操作编号无效")
+            page = operations[operation_index].get("page") or {}
+            drafts = [
+                (f"@{index}", target["title"], target.get("page_type", "concept"), target.get("aliases") or [])
+                for index, operation in enumerate(operations)
+                if index != operation_index and (target := operation.get("page"))
+                and not target.get("page_id") and target.get("title")
+            ]
+            content = page.get("content") or ""
+            if proposal["trigger_kind"] == "topic_synthesis":
+                content = self._default_content("", page.get("claims") or [])
+            return {
+                "proposal_hash": proposal["proposal_hash"],
+                "mentions": self._entity_link_candidates(
+                    connection, content, page_id=page.get("page_id", ""), drafts=drafts, query=query,
+                ),
+            }
+
+    def _insert_entity_links(self, connection, content, choices, *, source_id="", drafts=None):
+        if not isinstance(choices, list) or len(choices) > 50:
+            raise WikiValidationError("每次最多确认 50 条实体链接")
+        validated = []
+        for item in choices:
+            if (not isinstance(item, dict) or type(item.get("start")) is not int
+                    or not isinstance(item.get("label"), str) or not 0 < len(item["label"]) <= 500
+                    or not isinstance(item.get("page_id"), str)):
+                raise WikiValidationError("实体链接选择无效")
+            target = item["page_id"]
+            if drafts is not None and target.startswith("@"):
+                target = drafts.get(target)
+                if target is None:
+                    continue
+            elif not SAFE_ID_RE.fullmatch(target) or connection.execute(
+                "SELECT 1 FROM pages WHERE page_id=? AND status!='archived'", (target,)
+            ).fetchone() is None:
+                raise WikiConflictError("目标 Wiki 页面不可用，请重新选择")
+            if target == source_id:
+                raise WikiValidationError("请选择其他 Wiki 页面")
+            validated.append({**item, "page_id": target})
+        try:
+            return insert_links(content, validated)
+        except ValueError as exc:
+            raise WikiConflictError(str(exc)) from exc
+
+    def add_entity_links(self, page_id, *, actor, expected_revision, choices):
+        with self._transaction() as connection:
+            page = self._page_in_connection(connection, page_id)
+            if not page:
+                raise WikiNotFoundError("Wiki 页面不存在")
+            if page["revision"] != expected_revision:
+                raise WikiConflictError("Wiki 正文已更新，请重新选择链接")
+            content = self._insert_entity_links(connection, page["content"], choices, source_id=page_id)
+            if content != page["content"]:
+                self._write_page_in_connection(
+                    connection, {"page_id": page_id, "content": content}, actor=actor,
+                    reason="entity_links", origin=page["origin"], expected_revision=expected_revision,
+                )
+        updated = self.get_page(page_id, include_history=True)
+        self._materialize_page(updated)
+        self._materialize_indexes()
+        return updated
+
     def save_page(
         self,
         payload: dict[str, Any],
@@ -1385,6 +1489,7 @@ class PaperWikiStore:
         *,
         limit: int = 8,
         status: str = "",
+        page_type: str = "",
         include_archived: bool = False,
         allowed_page_ids: Iterable[str] | None = None,
         allowed_page_types: Iterable[str] | None = None,
@@ -1394,6 +1499,7 @@ class PaperWikiStore:
         if not text:
             listed = self.list_pages(
                 status=normalized_status,
+                page_type=page_type,
                 include_archived=include_archived,
                 limit=limit,
                 allowed_page_ids=allowed_page_ids,
@@ -1426,6 +1532,9 @@ class PaperWikiStore:
                     alias="p",
                 )
                 scope_clause = f" AND {scope_condition}" if scope_condition else ""
+                if page_type:
+                    scope_clause += " AND p.page_type=?"
+                    scope_values.append(page_type)
                 try:
                     rows = connection.execute(
                         "SELECT p.*, bm25(page_fts) AS rank FROM page_fts "
@@ -1448,6 +1557,9 @@ class PaperWikiStore:
                     allowed_page_types,
                 )
                 scope_clause = f" AND {scope_condition}" if scope_condition else ""
+                if page_type:
+                    scope_clause += " AND page_type=?"
+                    scope_values.append(page_type)
                 rows = connection.execute(
                     "SELECT *, 0 AS rank FROM pages WHERE "
                     "(title LIKE ? OR summary LIKE ? OR content LIKE ? OR aliases_json LIKE ?)"
@@ -1515,6 +1627,9 @@ class PaperWikiStore:
                     allowed_page_types,
                 )
                 scope_clause = f" AND {scope_condition}" if scope_condition else ""
+                if page_type:
+                    scope_clause += " AND page_type=?"
+                    scope_values.append(page_type)
                 vector_rows = connection.execute(
                     f"SELECT * FROM pages WHERE page_id IN ({placeholders}){archived_clause}{scope_clause}",
                     [*missing_ids, *status_values, *scope_values],
@@ -2065,6 +2180,12 @@ class PaperWikiStore:
                             str(page_payload.get("summary") or ""),
                             prepared_claims,
                         )
+                    if isinstance(page_payload.get("content"), str):
+                        previous = set(LINK.findall((existing or {}).get("content") or ""))
+                        page_payload["content"] = LINK.sub(
+                            lambda match: match[0] if match.groups() in previous else match[1],
+                            page_payload["content"],
+                        )
                     operation["page"] = page_payload
                 else:
                     page_id = str(operation.get("page_id") or "").strip()
@@ -2182,6 +2303,102 @@ class PaperWikiStore:
         finally:
             connection.close()
 
+    def _apply_reviewed_entity_links(self, connection, proposal, applied, selection, links):
+        if not isinstance(links, dict):
+            raise WikiValidationError("实体链接审核格式无效")
+        selected = {}
+        remaining = iter(applied)
+        for item, original in zip(selection["operations"], proposal["operations"], strict=True):
+            index = item["operation_index"]
+            if original["type"] != "upsert_page" or not original.get("before"):
+                included = item["include_operation"]
+            else:
+                included = item["include_page_fields"] or item["accepted_claim_change_ids"]
+            if included:
+                selected[index] = next(remaining)
+
+        drafts = {}
+        draft_keys = set()
+        archived = {
+            op["page_id"] for op in applied if op["type"] == "archive_page"
+        }
+        for index, operation in selected.items():
+            page = operation.get("page")
+            if not page or page.get("page_id"):
+                continue
+            # A newly staged operation must not silently overwrite a page
+            # created after staging, including one with the default key.
+            page_type = _slug(page.get("page_type") or "concept", "concept")
+            slug = _slug(page.get("slug") or page.get("title"), "page")
+            key = page.get("canonical_key") or f"{page_type}:{slug}"
+            if key in draft_keys or connection.execute(
+                "SELECT 1 FROM pages WHERE canonical_key=?", (key,)
+            ).fetchone():
+                raise WikiConflictError("Proposal 中的新条目已存在，请重新生成 Proposal")
+            draft_keys.add(key)
+            drafts[f"@{index}"] = f"wiki-{uuid.uuid4().hex[:16]}"
+
+        for item in selection["operations"]:
+            index = item["operation_index"]
+            page = selected.get(index, {}).get("page")
+            if not page:
+                continue
+            choices = links.get(str(index), [])
+            if not isinstance(choices, list) or len(choices) > 50:
+                raise WikiValidationError("每次最多确认 50 条实体链接")
+            original = proposal["operations"][index]
+            draft_body = original["page"].get("content") or ""
+            if proposal["trigger_kind"] == "topic_synthesis":
+                draft_body = self._default_content("", original["page"].get("claims") or [])
+            content = page.get("content") or ""
+            if choices and (not original.get("before") or item["include_page_fields"]):
+                if proposal["trigger_kind"] == "topic_synthesis" and content != draft_body:
+                    # Topic publication rebuilds the body using only accepted
+                    # claims. Carry a choice over only on an unambiguous line.
+                    retained = []
+                    for choice in choices:
+                        if not isinstance(choice, dict) or type(choice.get("start")) is not int:
+                            raise WikiValidationError("实体链接选择无效")
+                        start = choice["start"]
+                        if not 0 <= start < len(draft_body):
+                            raise WikiValidationError("实体链接位置无效")
+                        line_start = draft_body.rfind("\n", 0, start) + 1
+                        line = draft_body[line_start:].split("\n", 1)[0]
+                        positions = [
+                            match.start() for match in re.finditer(
+                                r"(?m)^" + re.escape(line) + r"$", content,
+                            )
+                        ]
+                        if len(positions) == 1:
+                            retained.append({**choice, "start": positions[0] + start - line_start})
+                    choices = retained
+                elif content != draft_body:
+                    raise WikiConflictError("待应用正文已变化，请重新审核实体链接")
+                if any(isinstance(choice, dict) and isinstance(choice.get("page_id"), str)
+                       and choice["page_id"] in archived for choice in choices):
+                    raise WikiConflictError("目标 Wiki 页面将被归档，请重新选择")
+                rejected_statements = {
+                    str(claim.get("statement") or "") for claim in original["page"].get("claims", [])
+                } - {str(claim.get("statement") or "") for claim in page.get("claims", [])}
+                if rejected_statements:
+                    def in_rejected_claim(choice):
+                        if not isinstance(choice, dict) or type(choice.get("start")) is not int:
+                            return False
+                        start = choice["start"]
+                        return any(
+                            match.start() <= start < match.end()
+                            for statement in rejected_statements if statement
+                            for match in re.finditer(re.escape(statement), content)
+                        )
+
+                    choices = [choice for choice in choices if not in_rejected_claim(choice)]
+                page["content"] = self._insert_entity_links(
+                    connection, content, choices, source_id=page.get("page_id", ""), drafts=drafts,
+                )
+            # Keep original selection and revision checks keyed to existing IDs.
+            if (allocated := drafts.get(f"@{index}")):
+                selected[index]["allocated_page_id"] = allocated
+
     def approve_and_apply_proposal(
         self,
         proposal_id: str,
@@ -2191,6 +2408,7 @@ class PaperWikiStore:
         comment: str = "",
         selection: dict[str, Any] | None = None,
         require_new_pages_only: bool = False,
+        entity_links: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         touched: list[str] = []
         with self._transaction() as connection:
@@ -2252,6 +2470,10 @@ class PaperWikiStore:
                             for doc in (claim.get("scope") or {}).get("source_doc_ids", [])]
                     if docs:
                         page["source_doc_ids"] = list(dict.fromkeys(docs))
+            if entity_links and not require_new_pages_only:
+                self._apply_reviewed_entity_links(
+                    connection, proposal, applied_operations, normalized_selection, entity_links,
+                )
             approved_hash = approval_hash(
                 proposal_hash=str(proposal["proposal_hash"]),
                 selection=normalized_selection,
@@ -2293,6 +2515,8 @@ class PaperWikiStore:
                 op_type = str(operation.get("type") or "")
                 if op_type == "upsert_page":
                     page_payload = dict(operation.get("page") or {})
+                    if operation.get("allocated_page_id"):
+                        page_payload["page_id"] = operation["allocated_page_id"]
                     page_id = self._write_page_in_connection(
                         connection,
                         page_payload,

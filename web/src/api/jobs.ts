@@ -159,11 +159,11 @@ export type JobWorkspace = {
   resume_reason?: string;
 };
 
-export async function getJobWorkspace(jobId: string): Promise<{
+export async function getJobWorkspace(jobId: string, signal?: AbortSignal): Promise<{
   job_id: string;
   workspace: JobWorkspace;
 }> {
-  const resp = await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/workspace`);
+  const resp = await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/workspace`, { signal });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error(data.detail || '获取任务工作区失败');
@@ -174,12 +174,12 @@ export async function getJobWorkspace(jobId: string): Promise<{
   };
 }
 
-export async function getJobTimeline(jobId: string): Promise<{
+export async function getJobTimeline(jobId: string, signal?: AbortSignal): Promise<{
   job_id: string;
   lifecycle_status?: string;
   timeline: JobTimelineEntry[];
 }> {
-  const resp = await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/timeline`);
+  const resp = await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/timeline`, { signal });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error(data.detail || '获取任务时间线失败');
@@ -198,18 +198,28 @@ export function isBuiltInJob(jobId: string, workspace: JobWorkspace): boolean {
   return broker === 'tcode-local' || (!broker && jobId.startsWith('tcode-job-'));
 }
 
-export async function getLegacyJobDetails(jobId: string, workspace: JobWorkspace): Promise<JobWorkspace | null> {
+export async function getLegacyJobDetails(
+  jobId: string,
+  workspace: JobWorkspace,
+  signal?: AbortSignal,
+): Promise<JobWorkspace | null> {
   if (isBuiltInJob(jobId, workspace)) return null;
-  const [workspaceData, timelineData] = await Promise.all([getJobWorkspace(jobId), getJobTimeline(jobId)])
-    .catch(() => {
-      // The legacy registry uses 404 for both missing records and owner mismatch.
-      throw new Error('无法读取任务详情，请检查访问权限或服务状态');
-    });
-  return {
-    ...workspaceData.workspace,
-    lifecycle_status: timelineData.lifecycle_status || workspaceData.workspace.lifecycle_status,
-    timeline: timelineData.timeline,
-  };
+  try {
+    const { workspace: details } = await getJobWorkspace(jobId, signal);
+    signal?.throwIfAborted();
+    if (Array.isArray(details.timeline)) return details;
+    const timeline = await getJobTimeline(jobId, signal);
+    signal?.throwIfAborted();
+    return {
+      ...details,
+      lifecycle_status: timeline.lifecycle_status || details.lifecycle_status,
+      timeline: timeline.timeline,
+    };
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    // The legacy registry uses 404 for both missing records and owner mismatch.
+    throw new Error('无法读取任务详情，请检查访问权限或服务状态');
+  }
 }
 
 /** 按 Session 与 Workspace Owner 边界读取统一 Job Runtime 投影。 */
@@ -342,10 +352,12 @@ export async function getJobSubmission(jobId: string): Promise<{
   };
 }
 
-export async function retryJob(jobId: string, payload?: {
+type JobActionPayload = {
   reuse_issue?: boolean;
   reason?: string;
-}): Promise<{
+};
+
+type JobActionResult = {
   status?: string;
   action?: string;
   source_job_id?: string;
@@ -353,17 +365,24 @@ export async function retryJob(jobId: string, payload?: {
   snapshot_dir?: string;
   workspace?: JobWorkspace;
   issue?: SymphonyLocalIssue | null;
+  tracker_update?: 'recorded' | 'conflict' | 'failed';
   submit_input?: Record<string, any>;
   notified_session_ids?: string[];
-}> {
-  const resp = await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/retry`, {
+};
+
+async function submitJobAction(
+  jobId: string,
+  action: 'retry' | 'resume',
+  payload?: JobActionPayload,
+): Promise<JobActionResult> {
+  const resp = await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/${action}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload || {}),
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data.detail || '重试任务失败');
+    throw new Error(data.detail || (action === 'retry' ? '重试任务失败' : '恢复任务失败'));
   }
   return {
     status: typeof data.status === 'string' ? data.status : undefined,
@@ -373,45 +392,20 @@ export async function retryJob(jobId: string, payload?: {
     snapshot_dir: typeof data.snapshot_dir === 'string' ? data.snapshot_dir : undefined,
     workspace: data.workspace && typeof data.workspace === 'object' ? data.workspace : undefined,
     issue: data.issue && typeof data.issue === 'object' ? data.issue : null,
+    tracker_update: data.tracker_update === 'recorded' || data.tracker_update === 'conflict' || data.tracker_update === 'failed'
+      ? data.tracker_update
+      : undefined,
     submit_input: data.submit_input && typeof data.submit_input === 'object' ? data.submit_input : undefined,
     notified_session_ids: Array.isArray(data.notified_session_ids) ? data.notified_session_ids.map((item: any) => String(item || '')).filter(Boolean) : undefined,
   };
 }
 
-export async function resumeJob(jobId: string, payload?: {
-  reuse_issue?: boolean;
-  reason?: string;
-}): Promise<{
-  status?: string;
-  action?: string;
-  source_job_id?: string;
-  job_id: string;
-  snapshot_dir?: string;
-  workspace?: JobWorkspace;
-  issue?: SymphonyLocalIssue | null;
-  submit_input?: Record<string, any>;
-  notified_session_ids?: string[];
-}> {
-  const resp = await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/resume`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload || {}),
-  });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    throw new Error(data.detail || '恢复任务失败');
-  }
-  return {
-    status: typeof data.status === 'string' ? data.status : undefined,
-    action: typeof data.action === 'string' ? data.action : undefined,
-    source_job_id: typeof data.source_job_id === 'string' ? data.source_job_id : undefined,
-    job_id: String(data.job_id || ''),
-    snapshot_dir: typeof data.snapshot_dir === 'string' ? data.snapshot_dir : undefined,
-    workspace: data.workspace && typeof data.workspace === 'object' ? data.workspace : undefined,
-    issue: data.issue && typeof data.issue === 'object' ? data.issue : null,
-    submit_input: data.submit_input && typeof data.submit_input === 'object' ? data.submit_input : undefined,
-    notified_session_ids: Array.isArray(data.notified_session_ids) ? data.notified_session_ids.map((item: any) => String(item || '')).filter(Boolean) : undefined,
-  };
+export function retryJob(jobId: string, payload?: JobActionPayload): Promise<JobActionResult> {
+  return submitJobAction(jobId, 'retry', payload);
+}
+
+export function resumeJob(jobId: string, payload?: JobActionPayload): Promise<JobActionResult> {
+  return submitJobAction(jobId, 'resume', payload);
 }
 
 export async function listJobArtifacts(jobId: string, params?: {
@@ -451,6 +445,7 @@ export async function getJobArtifactContent(jobId: string, params: {
   root?: string;
   content?: string;
   size?: number;
+  truncated: boolean;
   content_type?: string;
   preview_type?: string;
   artifact_source?: JobWorkspaceArtifactSource;
@@ -468,6 +463,7 @@ export async function getJobArtifactContent(jobId: string, params: {
     root: typeof data.root === 'string' ? data.root : undefined,
     content: typeof data.content === 'string' ? data.content : undefined,
     size: typeof data.size === 'number' ? data.size : undefined,
+    truncated: data.truncated === true,
     content_type: typeof data.content_type === 'string' ? data.content_type : undefined,
     preview_type: typeof data.preview_type === 'string' ? data.preview_type : undefined,
     artifact_source: data.artifact_source && typeof data.artifact_source === 'object' ? data.artifact_source : undefined,

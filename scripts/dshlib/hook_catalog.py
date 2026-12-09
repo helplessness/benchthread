@@ -1,20 +1,26 @@
-#!/usr/bin/env python3
 """在不导入应用模块的前提下静态生成 Hook/Event 目录。"""
 
 from __future__ import annotations
 
-import argparse
 import ast
 import hashlib
 import json
-import sys
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from .common import (
+    attribute_name,
+    call_argument,
+    expression_text,
+    iter_python_files,
+    keyword_argument,
+    parse_python_source,
+    relative_path,
+    repo_root as default_repo_root,
+)
+
 
 GENERATOR_VERSION = 3
-DEFAULT_JSON_PATH = Path("build/dsh/hook-event-catalog.json")
-DEFAULT_MARKDOWN_PATH = Path("build/dsh/hook-event-catalog.md")
 DEFAULT_SOURCE_ROOTS = (Path("tcode_agent"), Path("plugins"))
 DIRECT_EMIT_METHODS = {
     "dispatch": "dynamic",
@@ -22,31 +28,6 @@ DIRECT_EMIT_METHODS = {
     "emit_parallel": "parallel",
     "emit_serial": "serial",
 }
-
-
-def _repo_root() -> Path:
-    """返回当前脚本所属仓库的绝对根目录。"""
-
-    return Path(__file__).resolve().parents[2]
-
-
-def _relative(path: Path, root: Path) -> str:
-    """把源码路径规范化为仓库相对 POSIX 路径。"""
-
-    return path.resolve().relative_to(root.resolve()).as_posix()
-
-
-def _attribute_name(node: ast.AST) -> str:
-    """把名称或属性访问 AST 转换为稳定点分表达式。"""
-
-    parts: list[str] = []
-    current = node
-    while isinstance(current, ast.Attribute):
-        parts.append(current.attr)
-        current = current.value
-    if isinstance(current, ast.Name):
-        parts.append(current.id)
-    return ".".join(reversed(parts))
 
 
 def _constant_string(node: ast.AST | None) -> str | None:
@@ -64,26 +45,6 @@ def _literal_text(node: ast.AST | None) -> str | None:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         value = node.value.strip()
         return value or None
-    return None
-
-
-def _keyword(call: ast.Call, name: str) -> ast.AST | None:
-    """从调用表达式中读取指定关键字参数节点。"""
-
-    for item in call.keywords:
-        if item.arg == name:
-            return item.value
-    return None
-
-
-def _call_argument(call: ast.Call, position: int, keyword: str) -> ast.AST | None:
-    """按关键字优先、位置参数兜底读取调用参数。"""
-
-    value = _keyword(call, keyword)
-    if value is not None:
-        return value
-    if len(call.args) > position:
-        return call.args[position]
     return None
 
 
@@ -124,40 +85,6 @@ def _event_value(node: ast.AST | None, enum_values: dict[str, str]) -> str | Non
         return literal
     member = _enum_member(node, "HookEvent")
     return enum_values.get(member or "")
-
-
-def _expression_text(node: ast.AST | None) -> str:
-    """返回只用于诊断且不执行代码的 AST 表达式文本。"""
-
-    if node is None:
-        return "<missing>"
-    try:
-        return ast.unparse(node)
-    except Exception:
-        return type(node).__name__
-
-
-def _iter_python_files(root: Path, source_roots: Sequence[Path]) -> Iterable[Path]:
-    """按稳定顺序枚举指定源码根中的 Python 文件。"""
-
-    for relative_root in source_roots:
-        source_root = root / relative_root
-        if not source_root.is_dir():
-            continue
-        for path in sorted(source_root.rglob("*.py")):
-            if "__pycache__" in path.parts:
-                continue
-            yield path
-
-
-def _parse_source(path: Path) -> tuple[str, ast.Module]:
-    """读取并解析 Python 源码，将语法错误转换为带路径异常。"""
-
-    source = path.read_text(encoding="utf-8")
-    try:
-        return source, ast.parse(source, filename=str(path))
-    except SyntaxError as exc:
-        raise RuntimeError(f"cannot parse {path}: {exc}") from exc
 
 
 def _find_named_node(tree: ast.Module, name: str) -> ast.AST:
@@ -237,42 +164,12 @@ def _parse_parallel_allowed_events(
         event = enum_values.get(member or "")
         if event is None:
             raise RuntimeError(
-                "unsupported _PARALLEL_ALLOWED_EVENTS member: " + _expression_text(item)
+                "unsupported _PARALLEL_ALLOWED_EVENTS member: " + expression_text(item)
             )
         if event in events:
             raise RuntimeError(f"duplicate parallel-allowed HookEvent: {event}")
         events.add(event)
     return events
-
-
-def _parse_static_string_collection(tree: ast.Module, name: str) -> set[str]:
-    """解析指定模块级字符串集合，并拒绝动态值和重复项。"""
-
-    value = _find_named_node(tree, name)
-    if not isinstance(value, (ast.Set, ast.List, ast.Tuple)):
-        raise RuntimeError(f"{name} must remain a static string collection")
-    values: set[str] = set()
-    for item in value.elts:
-        literal = _constant_string(item)
-        if literal is None:
-            raise RuntimeError(f"{name} contains a non-string value")
-        if literal in values:
-            raise RuntimeError(f"{name} contains duplicate value: {literal}")
-        values.add(literal)
-    return values
-
-
-def _named_source_digest(source: str, tree: ast.Module, names: Sequence[str]) -> str:
-    """对指定静态定义的原始源码片段计算稳定摘要。"""
-
-    segments: list[str] = []
-    for name in names:
-        node = _find_named_node(tree, name)
-        segment = ast.get_source_segment(source, node)
-        if segment is None:
-            raise RuntimeError(f"cannot extract static source for {name}")
-        segments.append(segment.strip())
-    return hashlib.sha256("\n".join(segments).encode("utf-8")).hexdigest()
 
 
 def _eval_static_expr(
@@ -352,7 +249,7 @@ def _eval_static_expr(
             return left != right
     raise RuntimeError(
         "unsupported _required_input expression; update the static catalog parser: "
-        + _expression_text(node)
+        + expression_text(node)
     )
 
 
@@ -433,7 +330,7 @@ def _location(root: Path, path: Path, node: ast.AST, **extra: Any) -> dict[str, 
     """构造包含相对文件、行号和附加静态事实的位置记录。"""
 
     return {
-        "file": _relative(path, root),
+        "file": relative_path(path, root),
         "line": int(getattr(node, "lineno", 0) or 0),
         **extra,
     }
@@ -443,7 +340,7 @@ def _handler_names(node: ast.AST) -> list[str]:
     """把单个或多个 Handler 表达式转换为稳定名称列表。"""
 
     values = node.elts if isinstance(node, (ast.List, ast.Tuple)) else [node]
-    return sorted({_expression_text(value) for value in values})
+    return sorted({expression_text(value) for value in values})
 
 
 class _ReferenceVisitor(ast.NodeVisitor):
@@ -455,14 +352,12 @@ class _ReferenceVisitor(ast.NodeVisitor):
         root: Path,
         path: Path,
         enum_values: dict[str, str],
-        parallel_canary_events: set[str],
     ) -> None:
         """初始化源码身份、事件映射、结果容器和访问栈。"""
 
         self.root = root
         self.path = path
         self.enum_values = enum_values
-        self.parallel_canary_events = parallel_canary_events
         self.registrations: list[dict[str, Any]] = []
         self.emissions: list[dict[str, Any]] = []
         self.dynamic_references: list[dict[str, Any]] = []
@@ -518,7 +413,7 @@ class _ReferenceVisitor(ast.NodeVisitor):
                         node,
                         kind="registration",
                         api="get_hooks",
-                        expression=_expression_text(node.value),
+                        expression=expression_text(node.value),
                     )
                 )
             return
@@ -534,7 +429,7 @@ class _ReferenceVisitor(ast.NodeVisitor):
                         key_node,
                         kind="registration",
                         api="get_hooks",
-                        expression=_expression_text(key_node),
+                        expression=expression_text(key_node),
                     )
                 )
                 continue
@@ -554,7 +449,7 @@ class _ReferenceVisitor(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> Any:
         """识别 Registry、trigger 和包装器调用并分派到专用收集逻辑。"""
 
-        qualified = _attribute_name(node.func)
+        qualified = attribute_name(node.func)
         method = node.func.attr if isinstance(node.func, ast.Attribute) else ""
 
         if qualified.endswith("HookRegistry.register"):
@@ -566,7 +461,7 @@ class _ReferenceVisitor(ast.NodeVisitor):
             self._collect_direct_emission(node, qualified, method)
         elif method == "trigger":
             self._collect_trigger(node, qualified)
-        elif self._is_hook_wrapper(method or _attribute_name(node.func)):
+        elif self._is_hook_wrapper(method or attribute_name(node.func)):
             self._collect_wrapper_emission(node, qualified or method)
 
         self.generic_visit(node)
@@ -581,7 +476,7 @@ class _ReferenceVisitor(ast.NodeVisitor):
     def _collect_direct_registration(self, call: ast.Call, api: str) -> None:
         """收集 HookRegistry.register 的静态事件、Handler 和优先级。"""
 
-        event_node = _call_argument(call, 0, "event")
+        event_node = call_argument(call, 0, "event")
         event = _event_value(event_node, self.enum_values)
         if event is None:
             self._record_dynamic(call, "registration", api, event_node)
@@ -593,16 +488,16 @@ class _ReferenceVisitor(ast.NodeVisitor):
                 call,
                 event=event,
                 api=api,
-                handlers=[_expression_text(_call_argument(call, 2, "handler"))],
-                source=str(_literal_scalar(_call_argument(call, 3, "source")) or "<dynamic>"),
-                priority=_literal_scalar(_call_argument(call, 4, "priority")),
+                handlers=[expression_text(call_argument(call, 2, "handler"))],
+                source=str(_literal_scalar(call_argument(call, 3, "source")) or "<dynamic>"),
+                priority=_literal_scalar(call_argument(call, 4, "priority")),
             )
         )
 
     def _collect_direct_emission(self, call: ast.Call, api: str, method: str) -> None:
         """收集 HookRegistry 直接分发调用的事件和执行模式。"""
 
-        event_node = _call_argument(call, 0, "event")
+        event_node = call_argument(call, 0, "event")
         event = _event_value(event_node, self.enum_values)
         if event is None:
             self._record_dynamic(call, "emission", api, event_node)
@@ -615,7 +510,7 @@ class _ReferenceVisitor(ast.NodeVisitor):
     def _collect_trigger(self, call: ast.Call, api: str) -> None:
         """收集兼容 trigger 调用，并在缺省时按串行模式记录。"""
 
-        event_node = _call_argument(call, 0, "event")
+        event_node = call_argument(call, 0, "event")
         event = _event_value(event_node, self.enum_values)
         if event is None:
             self._record_dynamic(call, "emission", api, event_node)
@@ -627,7 +522,7 @@ class _ReferenceVisitor(ast.NodeVisitor):
     def _collect_wrapper_emission(self, call: ast.Call, api: str) -> None:
         """收集 fire-and-forget 包装器触发的固定事件。"""
 
-        event_node = _call_argument(call, 0, "event")
+        event_node = call_argument(call, 0, "event")
         event = _event_value(event_node, self.enum_values)
         if event is None:
             self._record_dynamic(call, "emission", api, event_node)
@@ -639,13 +534,13 @@ class _ReferenceVisitor(ast.NodeVisitor):
     def _mode(self, call: ast.Call, default: str = "dynamic") -> str:
         """从字符串或 HookDispatchMode 成员解析调用的分发模式。"""
 
-        node = _keyword(call, "mode")
+        node = keyword_argument(call, "mode")
         if node is None:
             return default
         literal = _constant_string(node)
         if literal in {"serial", "parallel"}:
             return literal
-        name = _attribute_name(node)
+        name = attribute_name(node)
         if name.endswith("HookDispatchMode.SERIAL"):
             return "serial"
         if name.endswith("HookDispatchMode.PARALLEL"):
@@ -688,7 +583,7 @@ class _ReferenceVisitor(ast.NodeVisitor):
                 call,
                 kind=kind,
                 api=api,
-                expression=_expression_text(event_node),
+                expression=expression_text(event_node),
             )
         )
 
@@ -714,30 +609,25 @@ def build_catalog(
 ) -> dict[str, Any]:
     """扫描 Hook/Event 声明与引用，构建不导入应用模块的静态目录。"""
 
-    repo_root = (root or _repo_root()).resolve()
+    repo_root = (root or default_repo_root()).resolve()
     hooks_path = repo_root / "tcode_agent/plugins/hooks.py"
-    hooks_source, hooks_tree = _parse_source(hooks_path)
+    hooks_source, hooks_tree = parse_python_source(hooks_path)
     enum_values = _parse_enum_values(hooks_tree, "HookEvent")
     categories = set(_parse_enum_values(hooks_tree, "HookCategory").values())
     descriptions = _parse_descriptions(hooks_tree, enum_values)
     parallel_allowed_events = _parse_parallel_allowed_events(hooks_tree, enum_values)
-    # 第二批完成后不再维护独立 Event Canary；并行只由 EventSpec 与调用点的
-    # 显式 mode 共同决定，静态目录继续保留空集合字段以兼容目录消费者。
-    parallel_canary_events: set[str] = set()
-
     registrations: list[dict[str, Any]] = []
     emissions: list[dict[str, Any]] = []
     dynamic_references: list[dict[str, Any]] = []
     scanned_files: list[str] = []
 
-    for path in _iter_python_files(repo_root, source_roots):
-        _, tree = _parse_source(path)
-        scanned_files.append(_relative(path, repo_root))
+    for path in iter_python_files(repo_root, source_roots):
+        _, tree = parse_python_source(path)
+        scanned_files.append(relative_path(path, repo_root))
         visitor = _ReferenceVisitor(
             root=repo_root,
             path=path,
             enum_values=enum_values,
-            parallel_canary_events=parallel_canary_events,
         )
         visitor.visit(tree)
         registrations.extend(visitor.registrations)
@@ -798,11 +688,7 @@ def build_catalog(
                     else (["serial"] if declared else [])
                 ),
                 "recommended_mode": "serial" if declared else None,
-                "canary_status": (
-                    "gated-default-off"
-                    if event in parallel_canary_events
-                    else "not-selected"
-                ),
+                "canary_status": "not-selected",
                 "status": status,
                 "current_modes": sorted(
                     {str(item["mode"]) for item in event_emissions}
@@ -828,7 +714,7 @@ def build_catalog(
         "custom_event_count": sum(not item["declared"] for item in event_records),
         "dynamic_reference_count": len(dynamic_references),
         "parallel_allowed_event_count": len(parallel_allowed_events),
-        "parallel_canary_event_count": len(parallel_canary_events),
+        "parallel_canary_event_count": 0,
         "scanned_file_count": len(scanned_files),
     }
     return {
@@ -843,188 +729,3 @@ def build_catalog(
         "events": event_records,
         "dynamic_references": dynamic_references,
     }
-
-
-def render_json(catalog: dict[str, Any]) -> str:
-    """把 Hook/Event 目录渲染为键排序的稳定 JSON。"""
-
-    return json.dumps(catalog, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-
-
-def _markdown_cell(value: Any) -> str:
-    """转义适合 Markdown 表格单元格的短文本。"""
-
-    return str(value).replace("|", "\\|").replace("\n", " ")
-
-
-def render_markdown(catalog: dict[str, Any]) -> str:
-    """渲染 Hook/Event 摘要、活动事件和动态引用说明。"""
-
-    summary = catalog["summary"]
-    lines = [
-        "# Hook/Event Catalog",
-        "",
-        "状态：`Generated`",
-        "",
-        "> 本文件由 `python scripts/dsh.py catalog` 静态生成，禁止手工修改。",
-        "> Catalog 描述当前源码事实与 EventSpec 模式声明；生产事件不再经过独立 Canary。",
-        "",
-        "## Summary",
-        "",
-        "| Metric | Value |",
-        "| --- | ---: |",
-    ]
-    for key in sorted(summary):
-        lines.append(f"| `{key}` | {summary[key]} |")
-    lines.extend(
-        [
-            "",
-            "## Events",
-            "",
-            "| Event | Category | Status | Current | Allowed | Recommended | Canary | Required input | Registrations | Emissions |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- | ---: | ---: |",
-        ]
-    )
-    for item in catalog["events"]:
-        modes = ", ".join(item["current_modes"]) or "-"
-        allowed = ", ".join(item["allowed_modes"]) or "-"
-        recommended = item["recommended_mode"] or "-"
-        required = ", ".join(item["required_input"]) or "-"
-        lines.append(
-            "| `{event}` | {category} | `{status}` | {modes} | {allowed} | {recommended} | {canary} | {required} | {registrations} | {emissions} |".format(
-                event=_markdown_cell(item["event"]),
-                category=_markdown_cell(item["category"]),
-                status=_markdown_cell(item["status"]),
-                modes=_markdown_cell(modes),
-                allowed=_markdown_cell(allowed),
-                recommended=_markdown_cell(recommended),
-                canary=_markdown_cell(item["canary_status"]),
-                required=_markdown_cell(required),
-                registrations=len(item["registrations"]),
-                emissions=len(item["emissions"]),
-            )
-        )
-
-    active = [
-        item
-        for item in catalog["events"]
-        if item["registrations"] or item["emissions"]
-    ]
-    lines.extend(["", "## Active event details", ""])
-    for item in active:
-        lines.extend(
-            [
-                f"### `{item['event']}`",
-                "",
-                f"- Status: `{item['status']}`",
-                f"- Description: {item['description']}",
-                "- Required input: "
-                + (", ".join(f"`{key}`" for key in item["required_input"]) or "none"),
-                "- Current modes: "
-                + (", ".join(f"`{mode}`" for mode in item["current_modes"]) or "none"),
-                "- Allowed modes: "
-                + (", ".join(f"`{mode}`" for mode in item["allowed_modes"]) or "none"),
-                f"- Recommended mode: `{item['recommended_mode'] or 'none'}`",
-                f"- Parallel canary: `{item['canary_status']}`",
-            ]
-        )
-        if item["registrations"]:
-            lines.append("- Registrations:")
-            for reference in item["registrations"]:
-                handlers = ", ".join(reference.get("handlers", [])) or "<dynamic>"
-                lines.append(
-                    f"  - `{reference['file']}:{reference['line']}` via `{reference['api']}`; handlers: `{handlers}`"
-                )
-        if item["emissions"]:
-            lines.append("- Emissions:")
-            for reference in item["emissions"]:
-                lines.append(
-                    f"  - `{reference['file']}:{reference['line']}` via `{reference['api']}`; mode `{reference['mode']}`; delivery `{reference['delivery']}`"
-                )
-        lines.append("")
-
-    lines.extend(
-        [
-            "## Dynamic references",
-            "",
-            "这些调用的事件名无法通过静态分析确定。它们不会被猜测为某个固定事件。",
-            "",
-            "| Kind | API | Expression | Location |",
-            "| --- | --- | --- | --- |",
-        ]
-    )
-    for item in catalog["dynamic_references"]:
-        lines.append(
-            f"| {item['kind']} | `{_markdown_cell(item['api'])}` | `{_markdown_cell(item['expression'])}` | `{item['file']}:{item['line']}` |"
-        )
-    lines.extend(
-        [
-            "",
-            "## Status definitions",
-            "",
-            "- `emitted-and-registered`: 源码中同时发现触发点和静态注册点。",
-            "- `emitted`: 发现触发点，但当前仓库未发现静态插件注册。",
-            "- `registered-only`: 发现静态插件注册，但未发现固定事件触发点。",
-            "- `declared-only`: HookEvent 已声明，但没有发现固定注册或触发点。",
-            "- `custom`: 未在 HookEvent 中声明的静态自定义事件。",
-            "",
-        ]
-    )
-    return "\n".join(lines)
-
-
-def _check_file(path: Path, expected: str) -> bool:
-    """只读检查生成文件是否存在且与期望字节完全一致。"""
-
-    if not path.is_file():
-        print(f"missing generated file: {path}", file=sys.stderr)
-        return False
-    actual = path.read_text(encoding="utf-8")
-    if actual == expected:
-        return True
-    print(f"generated file is stale: {path}", file=sys.stderr)
-    return False
-
-
-def _write_file(path: Path, content: str) -> None:
-    """创建父目录并以 UTF-8 写入生成文本。"""
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """生成独立 Hook/Event 目录，或执行只读漂移检查。"""
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=_repo_root())
-    parser.add_argument("--json-output", type=Path, default=DEFAULT_JSON_PATH)
-    parser.add_argument("--markdown-output", type=Path, default=DEFAULT_MARKDOWN_PATH)
-    parser.add_argument("--check", action="store_true")
-    args = parser.parse_args(argv)
-
-    root = args.root.resolve()
-    json_path = args.json_output
-    markdown_path = args.markdown_output
-    if not json_path.is_absolute():
-        json_path = root / json_path
-    if not markdown_path.is_absolute():
-        markdown_path = root / markdown_path
-
-    catalog = build_catalog(root)
-    json_content = render_json(catalog)
-    markdown_content = render_markdown(catalog)
-    if args.check:
-        valid = _check_file(json_path, json_content)
-        valid = _check_file(markdown_path, markdown_content) and valid
-        return 0 if valid else 1
-
-    _write_file(json_path, json_content)
-    _write_file(markdown_path, markdown_content)
-    print(f"generated {json_path.relative_to(root)}")
-    print(f"generated {markdown_path.relative_to(root)}")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

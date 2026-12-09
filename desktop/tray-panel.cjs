@@ -19,6 +19,7 @@ function createTrayPanel({ BrowserWindow, ipcMain, screen, tray, nativeImage, ge
   panel.setAlwaysOnTop(true, 'pop-up-menu');
   panel.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   panel.webContents.on('will-navigate', event => event.preventDefault());
+  panel.webContents.on('did-finish-load', update);
   panel.on('blur', () => panel.hide());
   panel.on('hide', () => panel.webContents.send('tray:hidden'));
   let timer;
@@ -56,7 +57,6 @@ function createTrayPanel({ BrowserWindow, ipcMain, screen, tray, nativeImage, ge
     if (event.sender !== panel.webContents || event.senderFrame !== panel.webContents.mainFrame
       || event.senderFrame.url !== url) throw new Error('Untrusted tray sender');
   }
-  ipcMain.handle('tray:state', event => { assertSender(event); return trayActivity(getState(), getPreview()); });
   ipcMain.handle('tray:action', (event, action) => {
     assertSender(event);
     if (action === 'hide') panel.hide();
@@ -74,7 +74,7 @@ function createTrayPanel({ BrowserWindow, ipcMain, screen, tray, nativeImage, ge
   timer = setInterval(update, 1000); timer.unref(); update();
   return { update, toggle, isVisible: () => panel.isVisible(), destroy() {
     clearInterval(timer); tray.removeListener('click', toggle); tray.removeListener('right-click', toggle);
-    for (const channel of ['tray:state', 'tray:action', 'tray:height']) ipcMain.removeHandler(channel);
+    for (const channel of ['tray:action', 'tray:height']) ipcMain.removeHandler(channel);
     panel.destroy();
   } };
 }

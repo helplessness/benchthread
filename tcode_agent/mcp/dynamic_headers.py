@@ -82,16 +82,24 @@ def render(rules, values):
     return result
 
 
-def split(arguments):
-    result = deepcopy(arguments)
-    values = result.pop(CONTEXT, None)
-    for key in ('input_config', 'input', 'payload'):
-        nested = result.get(key)
-        if isinstance(nested, dict) and CONTEXT in nested:
+def _context_fields(arguments):
+    values = None
+    fields = []
+    for layer in (arguments, arguments.get('input_config'), arguments.get('input'), arguments.get('payload')):
+        if isinstance(layer, dict) and CONTEXT in layer and all(layer is not seen for seen in fields):
             if values is not None:
                 raise ValueError('调用上下文不能在多处重复声明')
-            values = nested.pop(CONTEXT)
-    return result, values if values is not None else {}
+            values = layer[CONTEXT]
+            fields.append(layer)
+    return values if values is not None else {}, fields
+
+
+def split(arguments):
+    result = deepcopy(arguments)
+    values, fields = _context_fields(result)
+    for layer in fields:
+        del layer[CONTEXT]
+    return result, values
 
 
 def rules_for(server, context=None):
@@ -111,32 +119,33 @@ def rules_for(server, context=None):
     return {}
 
 
+def _freeze_context(server, rules, values, context):
+    render(rules, values)
+    call_context = {'rules': rules, 'values': values}
+    if server.startswith('plugin-') and context is not None:
+        from ..plugins.async_targets import registered_target_version
+        from ._utils import _context_control_workdir, _context_workspace_claims
+        claims = _context_workspace_claims(context)
+        owner = f"{claims.get('tenant_id', '')}/{claims.get('user_id', '')}"
+        if version := registered_target_version(_context_control_workdir(context), owner, server):
+            call_context['target_version'] = version
+    return call_context
+
+
 def snapshot(server, arguments, context=None):
     rules = rules_for(server, context)
     if not rules:
         return deepcopy(arguments), {}  # No opt-in: preserve the existing remote argument contract.
     business, values = split(arguments)
-    render(rules, values)
-    call_context = {'rules': rules, 'values': values} if rules else {}
-    if rules and server.startswith('plugin-') and context is not None:
-        from ..plugins import async_targets as targets
-        from ._utils import _context_control_workdir, _context_workspace_claims
-        claims = _context_workspace_claims(context)
-        owner = f"{claims.get('tenant_id', '')}/{claims.get('user_id', '')}"
-        with targets.store(_context_control_workdir(context)) as db:
-            rows = db.execute('SELECT data FROM bindings WHERE owner=?', (owner,)).fetchall()
-        for (raw,) in rows:
-            state = json.loads(raw)
-            if state.get('server') == server and state.get('version'):
-                call_context['target_version'] = state['version']
-                break
-    return business, call_context
+    return business, _freeze_context(server, rules, values, context)
 
 
 def fingerprint_arguments(server, arguments, context=None, *, values_from=None):
-    _, frozen = snapshot(server, values_from if values_from is not None else arguments, context)
-    if not frozen:
+    rules = rules_for(server, context)
+    if not rules:
         return arguments
+    values, _ = _context_fields(values_from if values_from is not None else arguments)
+    frozen = _freeze_context(server, rules, values, context)
     digest = hashlib.sha256(json.dumps(frozen, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return {'arguments': arguments, 'call_context': 'sha256://' + digest}
 

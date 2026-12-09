@@ -21,6 +21,25 @@ app.whenReady().then(async () => {
     if (intercepted.has(partition)) return page;
     intercepted.add(partition);
     partition.protocol.handle('https', async request => {
+      if (request.url === 'https://www.bing.com/search?q=fixture') {
+        const wrapped = Buffer.from(origin + '/organic').toString('base64url');
+        return new Response(`<ul id="b_results"><li class="b_ad"><h2><a href="${origin}/ad">Advert</a></h2></li>
+          <li class="b_algo"><h2><a href="https://www.bing.com/ck/a?u=a1${wrapped}">Official documentation</a></h2></li></ul>`,
+          {headers:{'content-type':'text/html'}});
+      }
+      if (request.url === 'https://duckduckgo.com/?q=fixture') return new Response(
+        '<p>Verify that you are human</p>', {headers:{'content-type':'text/html'}});
+      if (request.url === origin + '/rendered') return new Response(
+        '<main></main><script>document.querySelector("main").textContent="Rendered public content"</script>',
+        {headers:{'content-type':'text/html'}});
+      if (request.url === origin + '/challenge') return new Response(
+        '<p>Verify that you are human</p>', {headers:{'content-type':'text/html'}});
+      if (request.url === origin + '/subscription') return new Response(
+        '<aside data-paywall>Subscribe to continue</aside>', {headers:{'content-type':'text/html'}});
+      if (request.url === origin + '/sign-required') return new Response(
+        '<form><input type=password></form>', {headers:{'content-type':'text/html'}});
+      if (request.url === origin + '/http-denial') return new Response(
+        'Denied', {status:403, headers:{'content-type':'text/html'}});
       if (request.url === origin + '/login') return new Response('<input type="password">', {headers:{'content-type':'text/html'}});
       if (request.url === origin + '/blank') return new Response('<html></html>', {headers:{'content-type':'text/html'}});
       if (request.url === origin + '/slow.png') return new Promise(resolve => pendingAssets.push(resolve));
@@ -34,6 +53,32 @@ app.whenReady().then(async () => {
     return page;
   };
   try {
+    const dns = require('node:dns').promises;
+    const realLookup = dns.lookup;
+    dns.lookup = (host, ...args) => ['www.bing.com','duckduckgo.com'].includes(host)
+      ? Promise.resolve([{address:'93.184.216.34', family:4}]) : realLookup(host, ...args);
+    try {
+      for (const [engine, url] of [['bing','https://www.bing.com/search?q=fixture'],
+                                   ['duckduckgo','https://duckduckgo.com/?q=fixture']]) {
+        const result = await browser.execute({owner:'fixture',call_id:engine,args:{
+          session:engine, action:'open', url, public_read_fallback:true, public_search_engine:engine,
+        }}, () => { throw new Error('search fallback must not ask for login'); });
+        if (engine === 'bing') assert.deepEqual(result.public_search_results,
+          [{url:origin+'/organic',title:'Official documentation'}]);
+        else assert.deepEqual(result, {error:'browser_public_access_restricted'});
+        assert.equal(browser.pages.size, 0);
+      }
+    } finally { dns.lookup = realLookup; }
+    for (const name of ['rendered', 'challenge', 'subscription', 'sign-required', 'http-denial']) {
+      let prompts = 0;
+      const result = await browser.execute({owner:'fixture',call_id:name,args:{
+        session:name, action:'open', url:origin + '/' + name, public_read_fallback:true,
+      }}, () => { prompts++; });
+      assert.equal(prompts, 0);
+      assert.equal(browser.pages.size, 0, 'temporary renderer must be disposed');
+      if (name === 'rendered') assert.equal(result.text, 'Rendered public content');
+      else assert.deepEqual(result, {error:'browser_public_access_restricted'});
+    }
     for (const [call, pageText] of [['bad', 'Access denied'], ['good', 'Protected fixture item']]) {
       content = pageText;
       let prompted;

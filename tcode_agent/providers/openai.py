@@ -6,9 +6,10 @@ import json
 from typing import Any, AsyncIterator, Optional
 
 import openai
+import httpx
 
 from . import openai_responses as responses_wire
-from .base import LLMProvider, ChatMessage, ChatResponse, ProviderRequestError, ToolDefinition
+from .base import LLMProvider, ChatMessage, ChatResponse, ProviderConnectionError, ProviderRequestError, ToolDefinition
 from .opencode_go import opencode_go_headers
 
 
@@ -778,14 +779,14 @@ class OpenAIProvider(LLMProvider):
             return responses_wire.response_to_chat_response(response)
         except asyncio.CancelledError:
             raise
-        except openai.APITimeoutError as e:
-            raise Exception(
+        except (openai.APITimeoutError, httpx.TimeoutException) as e:
+            raise TimeoutError(
                 f"LLM request timed out after {self._timeout_seconds}s (base_url={self._base_url}, model={model or self._model}): {e}"
-            )
-        except openai.APIConnectionError as e:
-            raise Exception(
+            ) from e
+        except (openai.APIConnectionError, httpx.TransportError) as e:
+            raise ProviderConnectionError(
                 f"LLM connection error (base_url={self._base_url}, model={model or self._model}): {e}"
-            )
+            ) from e
         except openai.APIStatusError as e:
             # Preserve the typed error so ``auto`` can detect a missing endpoint.
             if responses_wire.is_endpoint_unsupported(e):
@@ -830,16 +831,16 @@ class OpenAIProvider(LLMProvider):
             raise
         except responses_wire.ResponsesApiError:
             raise
-        except openai.APITimeoutError as e:
-            raise Exception(
+        except (openai.APITimeoutError, httpx.TimeoutException) as e:
+            raise TimeoutError(
                 f"LLM request timed out after {self._timeout_seconds}s "
                 f"(base_url={self._base_url}, model={model or self._model}): {e}"
-            )
-        except openai.APIConnectionError as e:
-            raise Exception(
+            ) from e
+        except (openai.APIConnectionError, httpx.TransportError) as e:
+            raise ProviderConnectionError(
                 f"LLM connection error (base_url={self._base_url}, "
                 f"model={model or self._model}): {e}"
-            )
+            ) from e
         except openai.APIStatusError as e:
             # Preserve the typed error so ``auto`` can detect a missing endpoint.
             if responses_wire.is_endpoint_unsupported(e):
@@ -926,14 +927,14 @@ class OpenAIProvider(LLMProvider):
             )
         except asyncio.CancelledError:
             raise
-        except openai.APITimeoutError as e:
-            raise Exception(
+        except (openai.APITimeoutError, httpx.TimeoutException) as e:
+            raise TimeoutError(
                 f"LLM request timed out after {self._timeout_seconds}s (base_url={self._base_url}, model={model or self._model}): {e}"
-            )
-        except openai.APIConnectionError as e:
-            raise Exception(
+            ) from e
+        except (openai.APIConnectionError, httpx.TransportError) as e:
+            raise ProviderConnectionError(
                 f"LLM connection error (base_url={self._base_url}, model={model or self._model}): {e}"
-            )
+            ) from e
         except openai.APIError as e:
             raise self._provider_error(e, model)
 
@@ -1026,16 +1027,16 @@ class OpenAIProvider(LLMProvider):
                 )
         except asyncio.CancelledError:
             raise
-        except openai.APITimeoutError as e:
-            raise Exception(
+        except (openai.APITimeoutError, httpx.TimeoutException) as e:
+            raise TimeoutError(
                 f"LLM request timed out after {self._timeout_seconds}s "
                 f"(base_url={self._base_url}, model={model or self._model}): {e}"
-            )
-        except openai.APIConnectionError as e:
-            raise Exception(
+            ) from e
+        except (openai.APIConnectionError, httpx.TransportError) as e:
+            raise ProviderConnectionError(
                 f"LLM connection error (base_url={self._base_url}, "
                 f"model={model or self._model}): {e}"
-            )
+            ) from e
         except openai.APIError as e:
             raise self._provider_error(e, model)
         finally:

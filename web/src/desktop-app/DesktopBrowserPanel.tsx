@@ -210,6 +210,7 @@ export default function DesktopBrowserPanel(props: BrowserLivePanelProps) {
       setBrowserState(previous => JSON.stringify(previous) === JSON.stringify(state) ? previous : state);
       window.dispatchEvent(new CustomEvent('tcode:browser-title', { detail: {session:item.browserSessionId, title:state.title || state.url || '浏览器'} }));
       setConnectionError(state.error ? '页面没有打开，请检查链接或网络后重试' : '');
+      return state;
     } catch { if (nativeSession() === item.browserSessionId) setConnectionError('无法打开该页面，请检查网址或连接后重试'); }
   };
 
@@ -273,14 +274,24 @@ export default function DesktopBrowserPanel(props: BrowserLivePanelProps) {
   createEffect(() => {
     const session = nativeSession();
     const host = nativeHost();
-    if (!session || !host || !sidePanelOpen() || !panelHuman() || !nativePanel() || !browser?.browserPanel) return;
+    const browserPanel = browser?.browserPanel;
+    if (!session || !host || !sidePanelOpen() || !panelHuman() || !nativePanel() || !browserPanel) return;
+    let layout: { key: string; visible: boolean } | undefined;
+    let disposed = false;
     const resize = () => {
+      if (disposed) return;
       const rect = host.getBoundingClientRect();
-      if (!host.isConnected || !host.getClientRects().length || rect.width < 1 || rect.height < 1) {
-        void browser?.browserPanel?.(session, { action: 'detach' }).catch(() => {});
-        return;
-      }
-      void panelCommand({ action: 'attach', bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } });
+      const visible = host.isConnected && host.getClientRects().length > 0 && rect.width >= 1 && rect.height >= 1;
+      const key = visible
+        ? [rect.x, rect.y, rect.width, rect.height, window.innerWidth, window.innerHeight, window.devicePixelRatio].join(',')
+        : 'hidden';
+      if (layout?.key === key) return;
+      const requested = { key, visible };
+      layout = requested;
+      const update = visible
+        ? panelCommand({ action: 'attach', bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } })
+        : browserPanel(session, { action: 'detach' }).catch(() => undefined);
+      void update.then(state => { if (!state && layout === requested) layout = undefined; });
     };
     const observer = new ResizeObserver(resize);
     observer.observe(host);
@@ -294,13 +305,20 @@ export default function DesktopBrowserPanel(props: BrowserLivePanelProps) {
     const stateTimer = window.setInterval(() => {
       if (polling || document.hidden) return;
       polling = true;
-      void panelCommand({ action: 'state' }).finally(() => { polling = false; });
+      const observed = layout;
+      void panelCommand({ action: 'state' }).then(state => {
+        if (state?.attached === false && observed?.visible && observed === layout) {
+          layout = undefined;
+          resize();
+        }
+      }).finally(() => { polling = false; });
     }, 250);
     const boundsTimer = window.setInterval(resize, 1000);
     onCleanup(() => {
+      disposed = true;
       observer.disconnect(); visibilityObserver.disconnect(); window.clearInterval(stateTimer); window.clearInterval(boundsTimer);
       window.removeEventListener('resize', resize);
-      void browser?.browserPanel?.(session, { action: 'detach' }).catch(() => {});
+      void browserPanel(session, { action: 'detach' }).catch(() => {});
     });
   });
 

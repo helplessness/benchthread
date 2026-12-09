@@ -24,6 +24,29 @@ _recording_errors: dict[tuple[str, str], int] = {}
 _log = logging.getLogger(__name__)
 
 
+def parse_verification_object(text: Any) -> dict[str, Any]:
+    """Read the first JSON object from a verification model reply."""
+    text = str(text or "").strip()
+    if text.startswith("```") and text.endswith("```"):
+        text = "\n".join(text.splitlines()[1:-1]).strip()
+    try:
+        value = json.loads(text)
+        return value if isinstance(value, dict) else {}
+    except (ValueError, RecursionError):
+        pass
+
+    decoder = json.JSONDecoder()
+    for index, char in enumerate(text):
+        if char != "{":
+            continue
+        try:
+            value, _ = decoder.raw_decode(text, index)
+        except (ValueError, RecursionError):
+            continue
+        return value
+    return {}
+
+
 def _call_rows(session: Any, payload: dict | None = None) -> list[dict]:
     """Keep billing records independent of transcript compaction and retention."""
     path = Path(session.workdir) / ".tcode" / "verification_usage.sqlite"

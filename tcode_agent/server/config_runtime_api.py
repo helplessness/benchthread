@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import os
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -17,7 +15,7 @@ from ..config.task_snapshot import TaskConfigSnapshotStore
 from ..runtime.command_policy import replay_command_policy
 from ..session.manager import SessionManager
 from .auth import require_current_user
-from .config_files import _save_tcode_config
+from .config_files import _edit_tcode_config
 from ..config.manager import ConfigManager
 
 
@@ -40,16 +38,11 @@ async def _owned_workdir(
 ) -> str:
     """只允许认证用户解析自己 Session 所绑定的工作目录。"""
 
-    user = require_current_user(request)
-    session = await SessionManager.get(
-        str(session_id or "").strip(),
-        tenant_id=str(user.tenant_id or ""),
-        user_id=str(user.user_id or ""),
-        workspace_id=str(workspace_id or "").strip(),
-    )
-    if session is None:
-        raise HTTPException(404, "session not found")
-    return str(session.workdir or "").strip()
+    session = await _owned_session(request, session_id=session_id, workspace_id=workspace_id)
+    workdir = str(session.workdir or "").strip()
+    if not workdir:
+        raise HTTPException(409, "会话尚未关联工作区目录")
+    return workdir
 
 
 async def _owned_session(
@@ -141,22 +134,11 @@ async def update_learning_setting(
         raise HTTPException(400, "enabled must be a boolean")
 
     workdir = await _owned_workdir(request, session_id=session_id, workspace_id=workspace_id)
-    local_path = Path(ConfigManager.get_local_config_path(workdir))
-    local_config: dict[str, Any] = {}
-    if local_path.exists():
-        try:
-            loaded = json.loads(local_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                local_config = loaded
-        except (OSError, json.JSONDecodeError) as exc:
-            raise HTTPException(400, f"工作区配置无法读取: {exc}") from exc
-
-    learning = local_config.get("learning", {})
-    learning = dict(learning) if isinstance(learning, dict) else {}
-    learning["enabled"] = payload["enabled"]
-    local_config["learning"] = learning
-    _save_tcode_config(local_config, workdir=workdir, prefer_local=True)
-    ConfigManager.reload(workdir)
+    with _edit_tcode_config(workdir, prefer_local=True) as local_config:
+        learning = local_config.get("learning", {})
+        if not isinstance(learning, dict):
+            raise HTTPException(409, "工作区学习配置格式无效，未覆盖原文件")
+        local_config["learning"] = {**learning, "enabled": payload["enabled"]}
     return {"success": True, "enabled": _learning_enabled(workdir), "editable": True}
 
 

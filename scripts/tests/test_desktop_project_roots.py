@@ -1,13 +1,308 @@
-from contextlib import closing
 import asyncio
 import sqlite3
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 
 from tcode_agent.server import project_files, project_roots, workdirs
+
+
+@pytest.fixture
+def desktop_project(tmp_path, monkeypatch):
+    runtime = str(tmp_path / "runtime")
+    monkeypatch.setenv("TCODE_DESKTOP_MANAGED", "1")
+    monkeypatch.setenv("TCODE_WORKSPACE_STATE_DB", str(tmp_path / "state.sqlite"))
+    monkeypatch.setenv("TCODE_USER_WORKDIRS_ROOT", str(tmp_path / "workdirs"))
+    owner = workdirs.WorkspaceContext("tenant", "owner", "project")
+    directory = tmp_path / "primary"
+    directory.mkdir()
+    info = directory.stat()
+    selection = SimpleNamespace(path=str(directory), identity=[str(info.st_dev), str(info.st_ino)], access="rw")
+    project_roots.create_project(runtime, owner, "资料项目", [selection])
+    return runtime, owner, directory
+
+
+def test_project_inventory_shares_the_lifecycle_and_grants_snapshot(desktop_project, monkeypatch):
+    runtime, owner, directory = desktop_project
+    sqlite_connect = workdirs.sqlite_connect
+    read_state = workdirs._read_workspace_state
+    statements = []
+    opened = []
+
+    def trace(*args, **kwargs):
+        db = sqlite_connect(*args, **kwargs)
+        opened.append(db)
+        db.set_trace_callback(statements.append)
+        return db
+
+    def read_during_purge(db, context):
+        state = read_state(db, context)
+        with closing(sqlite3.connect(workdirs.workspace_state_db_path(runtime))) as other, other:
+            other.execute("UPDATE workspace_states SET status='purging', generation=2 WHERE workspace_id=?", (owner.workspace_id,))
+            other.execute("DELETE FROM desktop_roots WHERE workspace=?", (owner.workspace_id,))
+        return state
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workdirs, "sqlite_connect", trace)
+        patch.setattr(workdirs, "_read_workspace_state", read_during_purge)
+        inventory, name = project_roots.inventory_with_display_name(runtime, owner)
+
+    assert name == "资料项目"
+    assert inventory["generation"] == 1
+    assert [row["path"] for row in inventory["roots"]] == [str(directory)]
+    assert len(opened) == 1
+    assert sum("FROM workspace_states" in stmt for stmt in statements) == 1
+    with pytest.raises(HTTPException, match="purging"):
+        project_roots.inventory(runtime, owner)
+    assert project_roots.list_roots(runtime, owner) == []
+
+
+def test_project_grants_are_hidden_until_a_soft_deleted_workspace_is_restored(desktop_project):
+    runtime, owner, directory = desktop_project
+    workdirs.set_workspace_state(runtime, owner, "deleted")
+    assert project_roots.list_roots(runtime, owner) == []
+    workdirs.set_workspace_state(runtime, owner, "active")
+    assert [row["path"] for row in project_roots.list_roots(runtime, owner)] == [str(directory)]
+    workdirs.set_workspace_state(runtime, owner, "purging")
+    workdirs.set_workspace_state(runtime, owner, "active")
+    assert project_roots.inventory(runtime, owner) is None
+
+
+@pytest.mark.parametrize("lookup", ["selected", "path-routing"])
+def test_tool_project_lookup_uses_one_workspace_snapshot(tmp_path, desktop_project, monkeypatch, lookup):
+    from tcode_agent.tools.base import ToolContext
+    from tcode_agent.tools.path_policy import resolve_workspace_io_path
+
+    runtime, owner, _ = desktop_project
+    monkeypatch.setenv("TCODE_WORKDIR", runtime)
+    workspace = workdirs.resolve_user_workdir_path(
+        runtime, owner.workspace_id, tenant_id=owner.tenant_id, user_id=owner.user_id,
+    )
+    secondary = tmp_path / "secondary"
+    secondary.mkdir()
+    selected = project_roots.attach(runtime, owner, str(secondary), "rw")
+    extra = {
+        "workdir": str(workspace), "tenant_id": owner.tenant_id,
+        "user_id": owner.user_id, "workspace_id": owner.workspace_id,
+    }
+    metadata = {"desktop_root_id": selected["root_id"], "desktop_grant_id": selected["grant_id"]}
+    connect = workdirs.sqlite_connect
+    connections = []
+    queries = []
+
+    def trace(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        connections.append(db)
+        db.set_trace_callback(queries.append)
+        return db
+
+    monkeypatch.setattr(workdirs, "sqlite_connect", trace)
+    if lookup == "selected":
+        assert project_files.selected_tool_grant(SimpleNamespace(metadata=metadata), extra) == selected
+    else:
+        context = ToolContext("session", "msg", "build", None, extra=extra)
+        decision = resolve_workspace_io_path(
+            f"@roots/{selected['root_id']}/report.txt", context, tool_id="read", operation="read",
+        )
+        assert not decision.blocked and decision.relative_path == "report.txt"
+        assert all(decision.metadata[key] == value for key, value in metadata.items())
+
+    assert len(connections) == 1
+    assert sum("FROM workspace_states" in query for query in queries) == 1
+    root_query = [query for query in queries if "FROM desktop_roots" in query]
+    assert len(root_query) == 1
+    assert ("AND root_id=" in root_query[0]) == (lookup != "path-routing")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires real Seatbelt file workers")
+@pytest.mark.parametrize("project_state", ["linked", "primary-removed", "unlinked"])
+def test_legacy_sandbox_reference_preserves_primary_directory(tmp_path, desktop_project, monkeypatch, project_state):
+    from tcode_agent.tools.base import ToolContext
+    from tcode_agent.tools.path_policy import WorkspacePathDecision
+    from tcode_agent.tools.sandbox_file_io import run_sandbox_file_io
+
+    runtime, owner, primary = desktop_project
+    monkeypatch.setenv("TCODE_WORKDIR", runtime)
+    monkeypatch.setenv("TCODE_DESKTOP_NATIVE_READY", "1")
+    secondary = tmp_path / "secondary"
+    secondary.mkdir()
+    (secondary / "report.txt").write_text("secondary")
+    (primary / "report.txt").write_text("primary")
+    grant = project_roots.attach(runtime, owner, str(secondary), "rw")
+    project_roots.update(runtime, owner, grant["root_id"], make_default=True)
+    if project_state == "primary-removed":
+        project_roots.unlink(runtime, owner, "primary")
+    elif project_state == "unlinked":
+        owner = workdirs.WorkspaceContext(owner.tenant_id, owner.user_id, "unlinked")
+        workdirs.create_user_workdir(runtime, owner.workspace_id, tenant_id=owner.tenant_id, user_id=owner.user_id)
+
+    managed = workdirs.resolve_user_workdir_path(
+        runtime, owner.workspace_id, tenant_id=owner.tenant_id, user_id=owner.user_id,
+    )
+    reference = "@project/report.txt"
+    (managed / reference).parent.mkdir()
+    (managed / reference).write_text("managed file")
+    context = ToolContext("session", "message", "build", None, extra={
+        "workdir": str(managed), "tenant_id": owner.tenant_id, "user_id": owner.user_id,
+        "workspace_id": owner.workspace_id,
+    })
+    legacy = WorkspacePathDecision(reference, managed / reference, reference, reference, "/workspace/" + reference, True)
+    list_roots = project_roots.list_roots
+    calls = []
+
+    def record_roots(*args, **kwargs):
+        calls.append(1)
+        return list_roots(*args, **kwargs)
+
+    monkeypatch.setattr(project_roots, "list_roots", record_roots)
+    result = asyncio.run(run_sandbox_file_io(operation="read", decision=legacy, context=context, arguments={}))
+    if project_state == "primary-removed":
+        assert result.error and not result.output
+        assert not calls
+    else:
+        assert not result.error, result.error
+        assert result.output == ("1: primary" if project_state == "linked" else "1: managed file")
+        assert len(calls) == 1
+
+
+def test_tool_grant_rejects_stale_identity_and_inactive_workspace(desktop_project, monkeypatch):
+    runtime, owner, _ = desktop_project
+    monkeypatch.setenv("TCODE_WORKDIR", runtime)
+    workspace = workdirs.resolve_user_workdir_path(
+        runtime, owner.workspace_id, tenant_id=owner.tenant_id, user_id=owner.user_id,
+    )
+    grant = project_roots.find_root(runtime, owner, "primary")
+    decision = SimpleNamespace(metadata={"desktop_root_id": "primary", "desktop_grant_id": grant["grant_id"]})
+    extra = {
+        "workdir": str(workspace), "tenant_id": owner.tenant_id,
+        "user_id": owner.user_id, "workspace_id": owner.workspace_id,
+    }
+
+    for forged in ({"workspace_id": "other"}, {"user_id": "other"}, {"workdir": str(workspace / "subdir")}):
+        with pytest.raises(HTTPException) as invalid:
+            project_files.selected_tool_grant(decision, {**extra, **forged})
+        assert invalid.value.status_code == 409
+
+    workdirs.set_workspace_state(runtime, owner, "deleted")
+    for lookup in (lambda: project_files.tool_owner(extra), lambda: project_files.selected_tool_grant(decision, extra)):
+        with pytest.raises(HTTPException) as inactive:
+            lookup()
+        assert inactive.value.status_code == 410
+    workdirs.set_workspace_state(runtime, owner, "active")
+    assert project_files.selected_tool_grant(decision, extra) == grant
+    project_roots.update(runtime, owner, "primary", access="ro")
+    with pytest.raises(HTTPException) as revoked:
+        project_files.selected_tool_grant(decision, extra)
+    assert revoked.value.status_code == 409
+
+
+@pytest.mark.parametrize("change", ["conflict", "read-only", None])
+def test_project_rename_preserves_existing_names_and_rechecks_grant(desktop_project, monkeypatch, change):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from tcode_agent.server import files_api
+
+    runtime, owner, directory = desktop_project
+    original = directory / "report.txt"
+    destination = directory / "renamed.txt"
+    original.write_text("source report")
+    if change == "conflict":
+        destination.write_text("destination report")
+
+    read_root = project_roots._read_root
+    revoked = False
+
+    def revoke_after_read(*args, **kwargs):
+        nonlocal revoked
+        grant = read_root(*args, **kwargs)
+        if not revoked:
+            with closing(sqlite3.connect(workdirs.workspace_state_db_path(runtime))) as db, db:
+                db.execute("UPDATE desktop_roots SET access='ro' WHERE root_id='primary'")
+            revoked = True
+        return grant
+
+    if change == "read-only":
+        monkeypatch.setattr(project_roots, "_read_root", revoke_after_read)
+    app = FastAPI()
+    app.include_router(files_api.router)
+    monkeypatch.setattr(files_api.ServerState, "get_workdir", lambda: runtime)
+    monkeypatch.setattr(files_api, "_workspace_context_from_request", lambda *_args, **_kwargs: owner)
+    with TestClient(app) as client:
+        response = client.patch("/api/files/entry", json={
+            "workspace_id": owner.workspace_id, "path": "@project/report.txt", "name": destination.name,
+        })
+
+    if change is None:
+        assert response.status_code == 200
+        assert response.json() == {"path": "@project/renamed.txt", "name": "renamed.txt"}
+        assert destination.read_text() == "source report"
+        assert not original.exists()
+    else:
+        assert response.status_code == 409, response.text
+        assert original.read_text() == "source report"
+        if change == "conflict":
+            assert destination.read_text() == "destination report"
+        else:
+            assert revoked and not destination.exists()
+
+
+@pytest.mark.parametrize("action", ["attach", "ro", "remove"])
+def test_project_endpoint_rechecks_confirmation_under_write_lock(tmp_path, desktop_project, monkeypatch, action):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from tcode_agent.server import desktop_api
+
+    runtime, owner, _ = desktop_project
+    inventory = project_roots.inventory(runtime, owner)
+    app = FastAPI()
+    app.include_router(desktop_api.desktop_router("fixture-native"))
+    monkeypatch.setattr(desktop_api.ServerState, "get_workdir", lambda: runtime)
+    monkeypatch.setattr(desktop_api, "require_current_user", lambda _request: owner)
+    monkeypatch.setattr(desktop_api, "_workspace_context_from_request", lambda *_args, **_kwargs: owner)
+    payload = {"workspace_id": owner.workspace_id, "generation": inventory["generation"], "revision": inventory["revision"]}
+    if action == "attach":
+        secondary = tmp_path / "secondary"
+        secondary.mkdir()
+        info = secondary.stat()
+        payload.update(path=str(secondary), identity=[str(info.st_dev), str(info.st_ino)])
+    else:
+        payload.update(root_id="primary", action=action)
+
+    waiting = Event()
+    connect = workdirs.sqlite_connect
+
+    def trace(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(lambda stmt: waiting.set() if stmt.startswith("BEGIN IMMEDIATE") else None)
+        return db
+
+    with (
+        TestClient(app) as client,
+        closing(sqlite3.connect(workdirs.workspace_state_db_path(runtime))) as other,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        other.execute("BEGIN IMMEDIATE")
+        other.execute("UPDATE desktop_root_sets SET revision=revision+1 WHERE workspace=?", (owner.workspace_id,))
+        monkeypatch.setattr(workdirs, "sqlite_connect", trace)
+        change = pool.submit(
+            client.request, "POST" if action == "attach" else "PATCH", "/api/desktop/project-roots",
+            json=payload, headers={"x-tcode-desktop-native": "fixture-native"},
+        )
+        try:
+            assert waiting.wait(5)
+        finally:
+            other.commit()
+        assert change.result(timeout=5).status_code == 409
+
+    latest = project_roots.inventory(runtime, owner)
+    assert latest["revision"] == inventory["revision"] + 1
+    assert latest["roots"] == inventory["roots"]
 
 
 @pytest.mark.parametrize("kind", ["curl", "git"])
@@ -202,7 +497,18 @@ def test_project_upload_mirror_and_snapshot_copy_without_reading_full_file(tmp_p
         return original_read(path)
 
     monkeypatch.setattr(Path, 'read_bytes', check_read)
-    project_files.mirror_upload(runtime, owner, grant, 'upload/file.txt', source)
+    connect = workdirs.sqlite_connect
+    connections = []
+
+    def track_connection(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        connections.append(db)
+        return db
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workdirs, "sqlite_connect", track_connection)
+        project_files.mirror_upload(runtime, owner, grant, 'upload/file.txt', source)
+    assert len(connections) == 1
     snapshot = project_files.snapshot(grant, 'upload/file.txt', workspace)
     assert snapshot.parent.name == hashlib.sha256(contents).hexdigest()
     assert snapshot.read_bytes() == contents
@@ -270,7 +576,7 @@ def test_project_membership_migration_and_revocation(tmp_path, monkeypatch):
     with closing(workdirs._workspace_state_connection(runtime)) as db:
         db.execute("CREATE TABLE desktop_projects (tenant,user,workspace,generation,path,device,inode)")
         db.execute("INSERT INTO desktop_projects VALUES (?,?,?,?,?,?,?)",
-                   (*project_roots.key(runtime,owner),str(legacy),legacy.stat().st_dev,legacy.stat().st_ino))
+                   (owner.tenant_id, owner.user_id, owner.workspace_id, 1, str(legacy), legacy.stat().st_dev, legacy.stat().st_ino))
         db.commit()
     # Simulate interruption after migration inserts but before old authority is cleared.
     with closing(workdirs._workspace_state_connection(runtime)) as db:
@@ -507,6 +813,9 @@ def test_literal_project_subfolder_is_not_stripped_twice(tmp_path, monkeypatch):
     def fake_trash(argv, *, cwd, **kwargs):
         assert argv==["/usr/bin/trash","./after.txt"] and Path(cwd).samefile(nested)
         assert (Path(cwd)/"after.txt").read_text()=="inner"
+        with closing(sqlite3.connect(workdirs.workspace_state_db_path(runtime), timeout=0)) as other:
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                other.execute("BEGIN IMMEDIATE")
         calls.append(1)
     calls = []
     monkeypatch.setattr("subprocess.run",fake_trash)

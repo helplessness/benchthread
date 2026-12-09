@@ -110,6 +110,30 @@ def serialize_runtime_messages(session: Session) -> list[dict[str, Any]]:
     return messages
 
 
+def _goal_terminal_status(session: Session, messages) -> str | None:
+    from .goal_mode import public_goal
+
+    goal = public_goal(session)
+    if not goal or goal["status"] not in {"completed", "blocked"}:
+        return None
+    last_round = (goal.get("run_ids") or [None])[-1]
+    # Attribute the display to the latest goal round, never to a later
+    # ordinary conversation (or a previous revision after the goal was edited).
+    for message in reversed(messages):
+        if message.role != "user":
+            continue
+        metadata = message.metadata or {}
+        if metadata.get("goal_round_id"):
+            if (metadata.get("goal_id") == goal["id"]
+                    and metadata["goal_round_id"] == last_round
+                    and metadata.get("goal_revision", 1) == goal.get("revision", 1)):
+                return goal["status"]
+            return None
+        if is_real_user_message(message):
+            return None
+    return None
+
+
 def serialize_session_summary(
     session: Session,
     *,
@@ -155,6 +179,7 @@ def serialize_session_summary(
         "message_preview": message_preview,
         "async_completion_unread_count": unread_completion_count(session),
         "usage": session_own_usage(session),
+        "goal_terminal_status": _goal_terminal_status(session, visible_messages),
         "task_runtime": {
             "session_id": task_runtime["session_id"],
             "session_outcome_status": task_runtime["session_outcome_status"],
@@ -207,6 +232,8 @@ def _public_frontend_message_metadata(message: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return {}
     public: dict[str, Any] = {}
+    if raw.get("goal_stage_result") is True and getattr(message, "role", None) == "assistant":
+        public["goal_stage_result"] = True
     if getattr(message, "presentation", None) == "async_completion" and getattr(message, "role", None) == "assistant":
         text = raw.get("tool_result_text")
         if not isinstance(text, str) or not text:

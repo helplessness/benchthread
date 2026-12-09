@@ -89,7 +89,7 @@ async def execute_desktop_browser(args: dict, context) -> ToolResult:
     login_id = uuid.uuid4().hex
     try:
         request = {"token": _config["secret"], "owner": owner, "call_id": str(getattr(context, "call_id", "") or uuid.uuid4()), "args": args,
-                   "login_confirmation": (bool(args.get("channel_read")) or os.environ.get("TCODE_DESKTOP_BROWSER_LOGIN_PREVIEW") == "1")
+                   "login_confirmation": not args.get("public_read_fallback") and (bool(args.get("channel_read")) or os.environ.get("TCODE_DESKTOP_BROWSER_LOGIN_PREVIEW") == "1")
                    and callable(extra.get("__agent_event_emit__"))}
         if args.get("channel") and (args.get("channel_read") or args["action"] == "close") and all(scope):
             request["profile"] = _account_profile(*scope, args["channel"])
@@ -187,6 +187,7 @@ async def execute_desktop_browser(args: dict, context) -> ToolResult:
         "browser_channel_no_evidence": "未提取到此次动作所需的内容，不能确认读取成功。",
         "browser_url_blocked": "内置浏览器已拦截非公网地址。若站点使用了代理的 Fake-IP，请让系统 DNS 返回该站点真实的公网地址后再试。",
         "browser_login_required": "网页需要人工登录，当前操作未完成。",
+        "browser_public_access_restricted": "页面访问受限（例如登录、验证码、订阅或限流），已停止自动读取。",
         "browser_human_control_active": "你正在接管浏览器。请点击“交还给 Agent”，再让任务继续；本次结果尚未验证。",
         "browser_observation_timeout": "页面读取超时，无法确认本次操作结果。请重新观察页面，不要把先前内容当作已验证结果。",
         "browser_navigation_timeout": "网页加载超时，请检查网络或换个网址重试。",
@@ -230,6 +231,10 @@ async def execute_desktop_browser(args: dict, context) -> ToolResult:
             "should_end_turn": terminal_error,
             "browser_live": True, "browser_live_frame_seq": state["frame_seq"],
             "page_revision": data.get("page_revision", 0), "url": data.get("url", ""), "title": data.get("title", ""),
+            **({"public_browser_search_results": data.get("public_search_results", [])}
+               if args.get("public_search_engine") and not error else {}),
+            **({"public_browser_evidence": {key: str(data.get(key) or "") for key in ("url", "title", "text")}}
+               if args.get("public_read_fallback") and not args.get("public_search_engine") and not error and data.get("text") else {}),
             "model_image_path": image_path, "model_image_mime": "image/jpeg" if image_path else "",
             "execution_environment": {"location": "desktop_browser", "label": "Tcode 内置浏览器", "sandboxed": True,
                 "isolation": "chromium_renderer", "container_isolation": False}})

@@ -282,6 +282,7 @@ def _start_side_chat_turn(session, parent_id, message, *, owner, output_format=N
             result = await _run_subagent_turn_background(
                 session.id, parent_id, message, integrate_to_parent=False,
                 output_format=output_format, outcome_contract=outcome_contract, owner_kwargs=owner,
+                direct_side_chat=True,
             )
             await ServerState.send_session_event(session.id, {"type": "side_chat_result", **result})
         except asyncio.CancelledError:
@@ -592,6 +593,7 @@ async def chat_with_subagent(payload: SubagentChatRequest, request: Request):
             outcome_contract=payload.outcome_contract,
             integrate_to_parent=bool(integrate_to_parent),
             owner_kwargs=sub_session_owner,
+            direct_side_chat=bool(metadata.get("side_question")),
         )
         if result.get("status") == "failed":
             raise HTTPException(500, str(result.get("error") or "Subagent chat failed"))
@@ -724,6 +726,7 @@ async def ask_side_question(payload: SideQuestionRequest, request: Request):
             outcome_contract=payload.outcome_contract,
             integrate_to_parent=False,
             owner_kwargs=child_owner,
+            direct_side_chat=True,
         )
         if result.get("status") == "failed":
             raise HTTPException(500, str(result.get("error") or "Side question failed"))

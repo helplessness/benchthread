@@ -17,9 +17,40 @@ from tcode_agent.session.manager import SessionManager
 from tcode_agent.types import AgentInfo, Message, ToolCall, ToolState
 
 
+@pytest.mark.parametrize(('objective', 'targets'), [
+    ('帮我打开工作区里的「会议记录.md」，核对记录并在聊天里回复。别改文件。', ()),
+    ('请创建文件 report.md，写入验收汇总。', ('report.md',)),
+])
+def test_goal_plans_deliverables_from_user_intent_not_supervisor_instructions(tmp_path, monkeypatch, objective, targets):
+    from tcode_agent.tools.builtin.goal_checkpoint import goal_checkpoint_active
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('TCODE_WORKDIR', str(tmp_path))
+    monkeypatch.setenv('TCODE_CONFIG_ROOT', str(tmp_path))
+    monkeypatch.setattr(SessionManager, '_sessions', {})
+    monkeypatch.setattr(SessionManager, '_lock', None)
+    monkeypatch.setattr('tcode_agent.server.auth.session_result_verification_settings', AsyncMock(
+        return_value={'enabled': True, 'mode': 'light'}))
+
+    async def run():
+        session = await SessionManager.create(workdir=str(tmp_path), agent_name='build', metadata={
+            'goal_mode': {'id': 'goal', 'objective': objective, 'criteria': '核对后交付。',
+                          'guidance': ['继续按原要求。']}})
+        agent = Agent(AgentInfo(name='build'), SimpleNamespace(name='fixture'), session.id, str(tmp_path))
+        agent.set_next_user_message_context(metadata={'goal_id': 'goal'})
+        token = goal_checkpoint_active.set(True)
+        try:
+            await agent._engine._prepare_turn('系统模板：创建文件 placeholder.md。\n' + objective, None, None)
+        finally:
+            goal_checkpoint_active.reset(token)
+        assert agent._active_outcome_plan.targets == targets
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('case', [
     'fixed', 'second_rejection', 'attempted_tool', 'pseudo_tool', 'missing_binding', 'foreign_source',
-    'missing_data', 'blocked', 'unavailable', 'last_round', 'light', 'pause', 'stop', 'interrupted',
+    'missing_data', 'missing_public_source', 'blocked', 'unavailable', 'last_round', 'light', 'pause', 'stop', 'interrupted',
     'deadline', 'disabled', 'guidance', 'strict', 'paraphrased_binding', 'fabricated_quote', 'edit_during_validation',
     'edit_then_error', 'edit_then_error_last_round', 'edit_then_error_open_tool', 'edit_then_error_external_and_open_tool',
 ])
@@ -45,7 +76,7 @@ def test_bounded_chat_revision(monkeypatch, tmp_path, case):
         if case == 'unavailable':
             return ChatResponse(content='not a verifier JSON response')
         verdict = ('blocked' if case == 'blocked' else 'repair') if len(reviews) == 1 or case == 'second_rejection' else 'pass'
-        if case in ('paraphrased_binding', 'fabricated_quote'):
+        if case in ('paraphrased_binding', 'fabricated_quote', 'missing_public_source'):
             verdict = 'pass'  # A semantic pass cannot override the host's private citation check.
         assessments = {}
         if case == 'strict':
@@ -109,6 +140,8 @@ def test_bounded_chat_revision(monkeypatch, tmp_path, case):
                 await engine.run(run_input.latest_user_text())
                 return
             draft = Message(id='draft' if len(turns) == 1 else 'revised-draft',role='assistant',content='Batch A finished the test.')
+            if case == 'missing_public_source':
+                draft.metadata['public_web_source_missing'] = True
             if case in ('paraphrased_binding','fabricated_quote'):
                 draft.metadata['goal_evidence'] = [dict(hint,claim='A paraphrase absent from the draft',
                     quote=quote if case=='paraphrased_binding' else 'No source returned this invented timing data.')]
@@ -151,6 +184,11 @@ def test_bounded_chat_revision(monkeypatch, tmp_path, case):
         if case in ('foreign_source','fabricated_quote','missing_data','blocked','unavailable','last_round','light'):
             assert first['status']=='needs_input' and not first.get('pending_text_repair'), first
             assert turns==[False] and len(reviews)==1
+            return
+        if case == 'missing_public_source':
+            assert first['status'] == 'blocked' and not first.get('pending_text_repair'), first
+            assert not first.get('waiting_questions')
+            assert turns == [False] and len(reviews) == 1
             return
         assert first['status']=='ready' and first['pending_text_repair']['sources']==[hint], first
         from tcode_agent.server.goal_api import goal_response

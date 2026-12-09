@@ -84,6 +84,7 @@ from ..context.router import route_context
 from ..runtime import RuntimeTaskManager, TaskRuntimeStore
 from ..runtime import RuntimeArtifactManager
 from ..runtime import SessionArchiveManager
+from ..runtime.computer import computer_broker_client, finalize_computer_task
 from ..runtime.guidance import GuidanceMode, GuidanceStaleTurn, GuidanceStatus, OwnerScope
 from ..runtime.guidance_store import GuidanceSQLiteStore
 from ..runtime.job_receipt import decode_job_receipt
@@ -194,7 +195,6 @@ from .config_files import (
     _tcode_config_path_for_workdir,
     _agent_mcp_config_path,
     _load_tcode_config,
-    _save_tcode_config,
     _load_agent_mcp_config,
 )
 from .schemas import (
@@ -5269,6 +5269,7 @@ async def _run_subagent_turn_background(
     public_progress_handler: Any = None,
     public_commentary_handler: Any = None,
     desktop_permissions: Any = None,
+    direct_side_chat: bool = False,
 ) -> dict[str, Any]:
     owner = dict(owner_kwargs or {})
     sub_session = await SessionManager.get(session_id, **owner)
@@ -5280,6 +5281,7 @@ async def _run_subagent_turn_background(
     parent_session = await SessionManager.get(parent_session_id, **owner)
     parent_metadata = dict(getattr(parent_session, "metadata", {}) or {}) if parent_session else {}
     side_chat = bool((sub_session.metadata or {}).get("side_question"))
+    computer_turn_id = uuid.uuid4().hex if direct_side_chat and side_chat and computer_broker_client() else ""
     parent_research_context = None if side_chat else parent_metadata.get("research_context")
     if isinstance(parent_research_context, dict):
         sub_metadata = dict(getattr(sub_session, "metadata", {}) or {})
@@ -5491,6 +5493,8 @@ async def _run_subagent_turn_background(
         await MCPManager.initialize(ServerState.get_workdir())
         await SkillManager.load(workdir=ServerState.get_workdir())
         agent.set_next_user_input_images(input_images)
+        # Only the authenticated side-chat API can pass a direct user request.
+        agent._next_computer_task_text = message if computer_turn_id else ""
         async for item in agent.run_stream(
             message,
             output_format=output_format,
@@ -5670,10 +5674,15 @@ async def _run_subagent_turn_background(
         agent.set_question_handler(None)
         agent.set_agent_event_emitter(None)
         agent._active_tool_trace_context = previous_trace_context
-        current_turn_task = ServerState.get_turn_task(session_id)
-        if current_turn_task is asyncio.current_task():
-            ServerState.set_turn_task(session_id, None)
-        ServerState.set_running(session_id, False)
+        agent._next_computer_task_text = ""
+        agent._computer_task_intent = None
+        try:
+            if computer_turn_id:
+                await finalize_computer_task(session_id, computer_turn_id)
+        finally:
+            if ServerState.get_turn_task(session_id) is asyncio.current_task():
+                ServerState.set_turn_task(session_id, None)
+            ServerState.set_running(session_id, False)
 
 
 async def _run_native_session_turn_background(

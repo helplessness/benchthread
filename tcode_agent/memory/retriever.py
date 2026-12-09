@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 from .embedding_provider import EmbeddingProvider
 
@@ -19,8 +19,8 @@ EMBEDDING_DIM = 256
 HASH_EMBEDDING_VERSION = f"hash-blake2b-v2:{EMBEDDING_DIM}"
 
 
-def _tokenize(text: str) -> list[str]:
-    return [match.group(0).lower() for match in TOKEN_RE.finditer(str(text or ""))]
+def _tokenize(text: str) -> Iterator[str]:
+    return (match.group(0).lower() for match in TOKEN_RE.finditer(str(text or "")))
 
 
 def build_search_text(*, content: str, tags: list[str], fields: dict[str, Any]) -> str:
@@ -35,27 +35,20 @@ def build_search_text(*, content: str, tags: list[str], fields: dict[str, Any]) 
     return "\n".join(part for part in parts if part)
 
 
-def _bigram_tokens(tokens: list[str]) -> list[str]:
-    """Build unigram + bigram + trigram tokens for better semantic discrimination.
-
-    Single tokens like 'protein' and 'engineering' are weak signals alone,
-    but the compound 'protein_engineering' captures a specific concept.
-    Unigrams are included to preserve single-keyword matching.
-    """
-    result = list(tokens)
-    for i in range(len(tokens) - 1):
-        result.append(f"{tokens[i]}_{tokens[i + 1]}")
-    for i in range(len(tokens) - 2):
-        result.append(f"{tokens[i]}_{tokens[i + 1]}_{tokens[i + 2]}")
-    return result
+def _ngram_tokens(tokens: Iterable[str]) -> Iterator[str]:
+    """Yield unigrams and neighboring bigrams and trigrams in one pass."""
+    earlier = previous = None
+    for token in tokens:
+        yield token
+        if previous is not None:
+            yield f"{previous}_{token}"
+        if earlier is not None:
+            yield f"{earlier}_{previous}_{token}"
+        earlier, previous = previous, token
 
 def _hashed_embedding(text: str, dim: int = EMBEDDING_DIM) -> list[float]:
     vec = [0.0] * dim
-    tokens = _tokenize(text)
-    if not tokens:
-        return vec
-
-    for token in _bigram_tokens(tokens):
+    for token in _ngram_tokens(_tokenize(text)):
         # Python's built-in hash is salted per process, so persisted vectors made
         # with it cannot be queried reliably after a server restart.  BLAKE2 is
         # stable across processes and platforms while remaining inexpensive.
@@ -163,8 +156,12 @@ def semantic_rank(
         embedding = embedding_getter(item) or generated_by_identity.get(id(item), [])
         token_overlap = 0.0
         if query_tokens:
-            item_tokens = set(_tokenize(text))
-            token_overlap = len(query_tokens & item_tokens) / max(1, len(query_tokens))
+            missing = query_tokens.copy()
+            for token in _tokenize(text):
+                missing.discard(token)
+                if not missing:
+                    break
+            token_overlap = (len(query_tokens) - len(missing)) / len(query_tokens)
         compatible = True
         if embedding_version_getter is not None:
             item_version = str(embedding_version_getter(item) or "").strip()

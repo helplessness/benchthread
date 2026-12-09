@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from typing import Any, Optional, Protocol, runtime_checkable
 
 from .task_runtime import TASK_RUNTIME_TERMINAL_STATUSES, TaskRuntimeStore
+from .task_runtime_db import owner_from_metadata
 
 
 class JobAccessError(PermissionError):
@@ -85,9 +87,7 @@ class JobRecord:
     def to_dict(self) -> dict[str, Any]:
         """返回包含 Owner、Cursor 和脱敏元数据的稳定 API 投影。"""
 
-        payload = asdict(self)
-        payload["owner"] = self.owner.to_dict()
-        return payload
+        return asdict(self)
 
 
 def redact_job_value(value: Any, *, key: str = "", depth: int = 0) -> Any:
@@ -159,11 +159,13 @@ class TaskRuntimeJobProvider:
         self,
         *,
         workdir: Optional[str] = None,
+        session_id: str = "",
         cancellers: Optional[dict[str, JobCanceller]] = None,
     ) -> None:
-        """绑定 TaskRuntime 存储根和经过审核的取消处理器。"""
+        """绑定 TaskRuntime 存储根、请求会话和经过审核的取消处理器。"""
 
         self.workdir = workdir
+        self._session_id = session_id
         self._cancellers = dict(cancellers or {})
 
     @property
@@ -178,56 +180,32 @@ class TaskRuntimeJobProvider:
         normalized = str(job_id or "").strip()
         if not normalized:
             raise JobAccessError("job_id is required")
-        direct = TaskRuntimeStore.get(normalized, workdir=self.workdir)
-        if direct is not None:
-            return dict(direct)
-        matches = [
-            record
-            for record in TaskRuntimeStore.list(workdir=self.workdir)
-            if normalized in TaskRuntimeStore._record_reference_values(record)
-        ]
+        matches = TaskRuntimeStore.find_by_reference(normalized, workdir=self.workdir)
         if not matches:
             raise JobNotFoundError("job not found")
         if len(matches) != 1:
             raise JobAccessError("job not found")
-        return dict(matches[0])
-
-    @staticmethod
-    def _owner_from_metadata(metadata: dict[str, Any]) -> dict[str, str]:
-        """从 TaskRuntime 的多种历史嵌套位置提取 Owner。"""
-
-        candidates = [metadata]
-        submit_input = metadata.get("submit_input")
-        if isinstance(submit_input, dict):
-            candidates.append(submit_input)
-            if isinstance(submit_input.get("workspace"), dict):
-                candidates.append(submit_input["workspace"])
-        if isinstance(metadata.get("owner"), dict):
-            candidates.append(metadata["owner"])
-        result = {"tenant_id": "", "user_id": "", "workspace_id": ""}
-        for candidate in candidates:
-            for field in result:
-                result[field] = result[field] or str(candidate.get(field) or "").strip()
-        return result
+        return matches[0]
 
     async def _assert_owner(self, record: dict[str, Any], owner: JobOwner) -> None:
-        """验证记录 Owner；旧记录缺字段时只允许从所属 Session 补齐。"""
+        """验证记录的会话和归属，允许旧记录从所属会话补齐归属。"""
 
+        session_id = str(record.get("session_id") or "").strip()
+        if self._session_id and session_id != self._session_id:
+            raise JobAccessError("job session mismatch")
         metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
-        actual = self._owner_from_metadata(metadata)
-        if not all(actual.values()):
-            session_id = str(record.get("session_id") or "").strip()
-            if session_id:
-                from ..session.manager import SessionManager
+        actual = owner_from_metadata(metadata)
+        if session_id and not all(actual.values()):
+            from ..session.manager import SessionManager
 
-                session = await SessionManager.get(
-                    session_id,
-                    tenant_id=owner.tenant_id,
-                    user_id=owner.user_id,
-                    workspace_id=owner.workspace_id,
-                )
-                if session is not None:
-                    actual = owner.to_dict()
+            session = await SessionManager.get(
+                session_id,
+                tenant_id=owner.tenant_id,
+                user_id=owner.user_id,
+                workspace_id=owner.workspace_id,
+            )
+            if session is not None:
+                actual = owner.to_dict()
         if actual != owner.to_dict():
             raise JobAccessError("job owner mismatch")
 
@@ -253,7 +231,7 @@ class TaskRuntimeJobProvider:
     async def read(self, job_id: str, owner: JobOwner) -> JobRecord:
         """读取一个 Owner 可见的统一 Job 投影。"""
 
-        record = self._resolve_record(job_id)
+        record = await asyncio.to_thread(self._resolve_record, job_id)
         await self._assert_owner(record, owner)
         return self._record_projection(record, owner)
 
@@ -267,29 +245,25 @@ class TaskRuntimeJobProvider:
     ) -> tuple[JobEvent, ...]:
         """为历史 TaskRuntime 事件附加确定性的单调 Cursor。"""
 
-        record = self._resolve_record(job_id)
+        record = await asyncio.to_thread(self._resolve_record, job_id)
         await self._assert_owner(record, owner)
         runtime_id = str(record.get("runtime_id") or "")
-        raw_events = TaskRuntimeStore.events(runtime_id=runtime_id, workdir=self.workdir)
         start = max(0, int(after_cursor))
         bounded_limit = max(1, min(int(limit), 500))
-        projected: list[JobEvent] = []
-        for cursor, event in enumerate(raw_events, start=1):
-            if cursor <= start:
-                continue
-            projected.append(
-                JobEvent(
-                    cursor=cursor,
-                    event_id=str(event.get("event_id") or ""),
-                    status=str(event.get("status") or ""),
-                    phase=str(event.get("phase") or ""),
-                    created_at=float(event.get("created_at", 0.0) or 0.0),
-                    metadata=redact_job_value(event.get("metadata") or {}),
-                )
+        return await asyncio.to_thread(self._read_event_page, runtime_id, start, bounded_limit)
+
+    def _read_event_page(self, runtime_id: str, start: int, limit: int) -> tuple[JobEvent, ...]:
+        return tuple(
+            JobEvent(
+                cursor=cursor,
+                event_id=str(event.get("event_id") or ""),
+                status=str(event.get("status") or ""),
+                phase=str(event.get("phase") or ""),
+                created_at=float(event.get("created_at", 0.0) or 0.0),
+                metadata=redact_job_value(event.get("metadata") or {}),
             )
-            if len(projected) >= bounded_limit:
-                break
-        return tuple(projected)
+            for cursor, event in TaskRuntimeStore.event_page(runtime_id, start, limit, workdir=self.workdir)
+        )
 
     async def cancel(
         self,
@@ -300,7 +274,7 @@ class TaskRuntimeJobProvider:
     ) -> JobRecord:
         """以 Cursor CAS 调用经过审核的后端 Canceller，并记录取消终态。"""
 
-        record = self._resolve_record(job_id)
+        record = await asyncio.to_thread(self._resolve_record, job_id)
         await self._assert_owner(record, owner)
         current_cursor = max(0, int(record.get("event_count", 0) or 0))
         if int(expected_cursor) != current_cursor:
@@ -317,7 +291,8 @@ class TaskRuntimeJobProvider:
                 f"job provider {runtime_kind!r} has no verified cancellation adapter"
             )
         await canceller(dict(record), owner)
-        updated = TaskRuntimeStore.record_event(
+        updated = await asyncio.to_thread(
+            TaskRuntimeStore.record_event,
             runtime_id=str(record.get("runtime_id") or ""),
             runtime_kind=runtime_kind,
             status="cancelled",

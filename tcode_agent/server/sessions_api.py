@@ -1370,6 +1370,7 @@ async def get_session(session_id: str, request: Request):
     )
     from .goal_mode import goal_message_verifications
     goal_verifications = goal_message_verifications(session, response_messages)
+    stage_message_ids = set(((session.metadata or {}).get("goal_mode") or {}).get("stage_message_ids") or [])
 
     response_agent_name = str(
         ((runtime or {}).get("agent_name") if use_runtime_messages else "")
@@ -1395,6 +1396,10 @@ async def get_session(session_id: str, request: Request):
     )
     archived_at = SessionManager.archived_at(session)
     response_metadata = dict(getattr(session, "metadata", {}) or {})
+    if isinstance(response_metadata.get("goal_mode"), dict):
+        response_metadata["goal_mode"] = {key: value for key, value in response_metadata["goal_mode"].items()
+                                           if key not in {"pending_source_followup", "source_followup_revision", "source_search_revision",
+                                                          "source_route_claims", "stage_message_ids"}}
     if isinstance(response_metadata.get("async_completion_events"), list):
         response_metadata["async_completion_events"] = [
             {key: value for key, value in event.items() if key != "task_context"}
@@ -1457,7 +1462,9 @@ async def get_session(session_id: str, request: Request):
                 )
                 if m.id in goal_verifications or getattr(m, "verification", None)
                 else None,
-                "metadata": _public_frontend_message_metadata(m) or None,
+                "metadata": ({**_public_frontend_message_metadata(m), "goal_stage_result": True}
+                             if m.id in stage_message_ids and m.role == "assistant" else
+                             _public_frontend_message_metadata(m) or None),
                 "tool_calls": [
                     _serialize_frontend_tool_call(tc)
                     for tc in (m.tool_calls or [])

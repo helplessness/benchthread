@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import os
 import time
+from contextlib import ExitStack, contextmanager
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -12,7 +14,7 @@ from .presentation import evidence_image_entries
 
 
 def asset_paths(record) -> list[str]:
-    payload = record.to_dict()
+    payload = {"artifact_refs": record.artifact_refs, "metadata": record.metadata, "citations": record.citations}
     paths = [entry['path'] for entry in evidence_image_entries(payload)]
     if record.source_path:
         paths.append(record.source_path)
@@ -35,10 +37,37 @@ def _expected_digest(record, raw: str) -> str:
     return ''
 
 
-def check_assets(record, *, workdir: str, verify: bool = False, verified_paths: set[str] | None = None) -> dict:
+@contextmanager
+def asset_checker(workdir: str, *, verify: bool = False, verified_paths: set[str] | None = None):
+    """Reuse one autocommit connection for a workspace's asset checks."""
     from .store import EvidenceStore
 
     root = Path(workdir).expanduser().resolve()
+    with ExitStack() as resources:
+        connection = None
+
+        def cache_connection():
+            nonlocal connection
+            if connection is None:
+                connection = resources.enter_context(EvidenceStore._open(workdir))
+            return connection
+
+        yield partial(_check_assets, root=root, verify=verify, verified_paths=verified_paths,
+                      cache_connection=cache_connection)
+
+
+def check_assets(record, *, workdir: str, verify: bool = False, verified_paths: set[str] | None = None) -> dict:
+    with asset_checker(workdir, verify=verify, verified_paths=verified_paths) as check:
+        return check(record)
+
+
+def _file_version(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _check_assets(record, *, root: Path, verify: bool, verified_paths: set[str] | None, cache_connection) -> dict:
+    from ..tools.file_inspection import open_regular_file_no_symlinks
+
     paths = asset_paths(record)
     try:
         limit = max(1, min(500, int(os.getenv('TCODE_EVIDENCE_ASSET_CHECK_LIMIT', '100'))))
@@ -62,40 +91,44 @@ def check_assets(record, *, workdir: str, verify: bool = False, verified_paths: 
             continue
         checked += 1
         try:
-            before = target.stat()
-            if not target.is_file():
+            try:
+                fd, before = open_regular_file_no_symlinks(target, canonical=True)
+            except ValueError:
                 issue('error', 'asset_missing')
                 continue
-            # Opening, not os.access, verifies readability for the current worker.
-            with target.open('rb') as stream:
-                stream.read(1)
-            with EvidenceStore._open(workdir) as connection:
-                cached = connection.execute('SELECT * FROM evidence_asset_checks WHERE path=?', (relative,)).fetchone()
-            current = bool(cached and cached['size'] == before.st_size and cached['mtime_ns'] == before.st_mtime_ns)
-            if verify and (not current or verified_paths is None or relative not in verified_paths):
-                digest = hashlib.sha256()
-                with target.open('rb') as stream:
-                    while block := stream.read(1024 * 1024):
-                        digest.update(block)
-                after = target.stat()
-                if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino):
-                    issue('warn', 'asset_changed_during_check')
-                    continue
-                observed = digest.hexdigest()
-                baseline = cached['baseline'] if cached else _expected_digest(record, raw) or observed
-                with EvidenceStore._open(workdir) as connection:
-                    connection.execute('INSERT OR REPLACE INTO evidence_asset_checks VALUES(?,?,?,?,?,?)', (relative, baseline, observed, before.st_size, before.st_mtime_ns, time.time()))
-                current = True
-                if verified_paths is not None:
-                    verified_paths.add(relative)
-            elif current:
-                observed, baseline = cached['observed'], cached['baseline']
-            else:
-                issue('info', 'asset_verification_pending' if cached or _expected_digest(record, raw) else 'asset_baseline_missing')
-                continue
+            expected = _expected_digest(record, raw)
+            with os.fdopen(fd, 'rb') as stream:
+                connection = cache_connection()
+                cached = connection.execute('SELECT baseline,observed,size,mtime_ns FROM evidence_asset_checks WHERE path=?', (relative,)).fetchone()
+                current = bool(cached and cached['size'] == before.st_size and cached['mtime_ns'] == before.st_mtime_ns)
+                if verify and (not current or verified_paths is None or relative not in verified_paths):
+                    observed = hashlib.file_digest(stream, 'sha256').hexdigest()
+                    checked_at = time.time()
+                    before_version = _file_version(before)
+                    if (before_version != _file_version(os.fstat(fd))
+                            or before_version != _file_version(target.stat(follow_symlinks=False))):
+                        issue('warn', 'asset_changed_during_check')
+                        continue
+                    connection.execute('''
+                        INSERT INTO evidence_asset_checks(path,baseline,observed,size,mtime_ns,checked_at)
+                        VALUES(?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET
+                            observed=excluded.observed, size=excluded.size,
+                            mtime_ns=excluded.mtime_ns, checked_at=excluded.checked_at
+                        WHERE evidence_asset_checks.checked_at <= excluded.checked_at
+                    ''', (relative, expected or observed, observed, before.st_size, before.st_mtime_ns, checked_at))
+                    baseline = cached['baseline'] if cached else connection.execute(
+                        'SELECT baseline FROM evidence_asset_checks WHERE path=?', (relative,),
+                    ).fetchone()[0]
+                    if verified_paths is not None:
+                        verified_paths.add(relative)
+                else:
+                    stream.read(1)
+                    if not current:
+                        issue('info', 'asset_verification_pending' if cached or expected else 'asset_baseline_missing')
+                        continue
+                    observed, baseline = cached['observed'], cached['baseline']
             verified += 1
-            expected = _expected_digest(record, raw) or baseline
-            if expected != observed:
+            if (expected or baseline) != observed:
                 issue('error', 'asset_hash_mismatch')
         except FileNotFoundError:
             issue('error', 'asset_missing')

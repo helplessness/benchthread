@@ -10,6 +10,23 @@ export type WikiEvidenceLink = {
 
 export type WikiEntityType = { type_id: string; display_name: string; status: string; schema: { requested_by?: string; reviewed_by?: string; review_reason?: string } };
 export type WikiNoteDraft = { content: string; base_revision: number; revision: number; updated_at: string };
+export type WikiLinkChoice = { start: number; label: string; page_id: string };
+export type WikiLinkTarget = Pick<WikiPage, 'page_id' | 'title' | 'page_type'>;
+export type WikiLinkOptions = {
+  revision?: number;
+  proposal_hash?: string;
+  mentions: (Omit<WikiLinkChoice, 'page_id'> & { excerpt: string; targets: WikiLinkTarget[] })[];
+};
+export const getWikiLinkOptions = (path: string, workspaceId: string, query: string) =>
+  requestJson<WikiLinkOptions>(`/api/paper-wiki/${path}/entity-links?${workspaceQuery(workspaceId)}&q=${encodeURIComponent(query)}`);
+export const getProposalLinkOptions = (proposalId: string, operation: number, workspaceId: string, query: string) =>
+  requestJson<WikiLinkOptions>(`/api/paper-wiki/proposals/${encodeURIComponent(proposalId)}/entity-links?${workspaceQuery(workspaceId)}&operation_index=${operation}&q=${encodeURIComponent(query)}`);
+export const addWikiEntityLinks = (page: WikiPage, workspaceId: string, links: WikiLinkChoice[]) =>
+  requestJson<WikiPage>(`/api/paper-wiki/pages/${encodeURIComponent(page.page_id)}/entity-links`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workspace_id: workspaceId, revision: page.revision, links }),
+  });
 export const getWikiNoteDraft = (pageId: string, workspaceId?: string) => requestJson<{ draft: WikiNoteDraft | null }>(`/api/paper-wiki/pages/${encodeURIComponent(pageId)}/note-draft?${workspaceQuery(workspaceId)}`);
 export const saveWikiNoteDraft = (pageId: string, workspaceId: string, draft: Partial<WikiNoteDraft> & { expected_revision: number; delete?: boolean }) => requestJson<{ draft: WikiNoteDraft | null }>(`/api/paper-wiki/pages/${encodeURIComponent(pageId)}/note-draft`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...draft, workspace_id: workspaceId }) });
 export const manageWikiEntityTypes = (workspaceId: string) => requestJson<{ types: WikiEntityType[] }>(`/api/paper-wiki/entity-types?${workspaceQuery(workspaceId)}&include_all=true`);
@@ -300,10 +317,11 @@ export async function listWikiPages(options: {
   return requestJson<{ total: number; pages: WikiPage[] }>(`/api/paper-wiki/pages?${params}`);
 }
 
-export async function searchWikiPages(query: string, workspaceId?: string, includeArchived = false, sourceId?: string, status = '') {
+export async function searchWikiPages(query: string, workspaceId?: string, includeArchived = false, sourceId?: string, status = '', pageType = '') {
   const params = wikiReadQuery(workspaceId, sourceId);
   params.set('q', query);
   params.set('limit', '50');
+  if (pageType) params.set('page_type', pageType);
   if (status) params.set('status', status);
   if (includeArchived) params.set('include_archived', 'true');
   return requestJson<{
@@ -451,6 +469,7 @@ export async function approveWikiProposal(
   workspaceId?: string,
   comment = '',
   selection?: WikiReviewSelection,
+  entityLinks?: Record<number, WikiLinkChoice[]>,
 ) {
   return requestJson<WikiProposal>(
     `/api/paper-wiki/proposals/${encodeURIComponent(proposal.proposal_id)}/approve`,
@@ -461,6 +480,7 @@ export async function approveWikiProposal(
         proposal_hash: proposal.proposal_hash,
         comment,
         selection,
+        entity_links: entityLinks,
         workspace_id: workspaceId || '',
       }),
     },

@@ -320,11 +320,15 @@ html[data-reduce-motion=true] .session-row.is-session-dragging{scale:1}
 .paper-wiki-workspace>header form>button{flex:none;white-space:nowrap}
 .paper-wiki-body>aside{width:clamp(200px,36%,300px)}
 .paper-wiki-body>main{min-height:0;overflow-wrap:anywhere}
+.paper-wiki-body[data-wiki-reader]{display:flex}
+.paper-wiki-body[data-wiki-reader]>aside{width:100%}
+.paper-wiki-body[data-wiki-reader]>[hidden]{display:none!important}
 @container (max-width:560px){
   .paper-wiki-body{display:grid;grid-template-rows:minmax(140px,40%) minmax(0,1fr)}
   .paper-wiki-body>aside{width:100%;min-height:0;overflow:auto;border-right:0;border-bottom:1px solid var(--tcode-border)}
   .paper-wiki-body>aside>div:last-child{flex:none;height:auto;overflow:visible}
   .paper-wiki-body>main>article{padding:12px}
+  .paper-wiki-body[data-wiki-reader]{display:flex}
 }
 .session-context-menu { overflow-y:auto;overscroll-behavior:contain; }
 @media(max-width:1050px) {

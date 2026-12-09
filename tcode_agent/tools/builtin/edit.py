@@ -2,8 +2,6 @@
 
 from typing import Any
 
-import pydantic
-
 from ..base import Tool, ToolContext, ParameterSchema
 from ..path_policy import authorize_workspace_io_path
 from ...types import ToolResult

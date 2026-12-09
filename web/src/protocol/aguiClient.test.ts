@@ -1,22 +1,22 @@
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { HttpAgent } from '@ag-ui/client';
 import {
   EventType,
   type BaseEvent,
   type RunAgentInput,
 } from '@ag-ui/core';
 import { EventSchemas, RunAgentInputSchema } from '@ag-ui/core/schemas';
-import { createTCodeAGUIAgent } from './aguiClient';
 
 const repoRoot = path.resolve(process.cwd(), '..');
 
-function mappedProtocolExamples(): unknown[] {
+function mappedProtocolExamples(): Record<string, unknown> {
   const program = [
     'import json',
     'from tcode_agent.protocol.v2 import protocol_event_examples, parse_runtime_event',
     'from tcode_agent.agui.mapper import runtime_event_to_agui',
-    'print(json.dumps([runtime_event_to_agui(parse_runtime_event(v)) for v in protocol_event_examples().values()]))',
+    'print(json.dumps({k: runtime_event_to_agui(parse_runtime_event(v)) for k, v in protocol_event_examples().items()}))',
   ].join(';');
   return JSON.parse(execFileSync('python', ['-c', program], {
     cwd: repoRoot,
@@ -25,8 +25,11 @@ function mappedProtocolExamples(): unknown[] {
 }
 
 describe('AG-UI client interoperability', () => {
+  let examples: Record<string, unknown>;
+  beforeAll(() => { examples = mappedProtocolExamples(); });
+
   it('validates every TCode v2 mapping with the official event schemas', () => {
-    const events = mappedProtocolExamples();
+    const events = Object.values(examples);
     expect(events.length).toBeGreaterThan(20);
     for (const event of events) expect(EventSchemas.safeParse(event).success).toBe(true);
   });
@@ -46,20 +49,14 @@ describe('AG-UI client interoperability', () => {
     expect(RunAgentInputSchema.safeParse(input).success).toBe(true);
   });
 
-  it('streams through the official HttpAgent implementation', async () => {
-    const source: BaseEvent[] = [
-      { type: EventType.RUN_STARTED, threadId: 'thread-1', runId: 'run-1' },
-      { type: EventType.TEXT_MESSAGE_START, messageId: 'assistant-1', role: 'assistant' },
-      { type: EventType.TEXT_MESSAGE_CONTENT, messageId: 'assistant-1', delta: '完成' },
-      { type: EventType.TEXT_MESSAGE_END, messageId: 'assistant-1' },
-      { type: EventType.RUN_FINISHED, threadId: 'thread-1', runId: 'run-1', outcome: { type: 'success' } },
-    ];
+  it('streams TCode protocol examples through the official HttpAgent', async () => {
+    const source = ['run.started', 'message.started', 'message.delta', 'message.finished', 'run.finished']
+      .map(name => EventSchemas.parse(examples[name]));
+    const [started] = source;
+    if (started.type !== EventType.RUN_STARTED) throw new Error('Expected a run.started example');
     let submitted: RunAgentInput | null = null;
-    const agent = createTCodeAGUIAgent({
-      baseUrl: 'http://tcode.local',
-      workspaceId: 'workspace-1',
-      runtimeId: 'opencode',
-      modelId: 'deepseek/deepseek-v4-flash',
+    const agent = new HttpAgent({
+      url: 'http://tcode.local/api/ag-ui/v1/agents/default/run',
       fetch: async (_url, init) => {
         submitted = JSON.parse(String(init.body || '{}'));
         return new Response(
@@ -69,13 +66,15 @@ describe('AG-UI client interoperability', () => {
       },
     });
     const input: RunAgentInput = {
-      threadId: 'thread-1',
-      runId: 'run-1',
+      threadId: started.threadId,
+      runId: started.runId,
       state: {},
       messages: [{ id: 'user-1', role: 'user', content: '测试' }],
       tools: [],
       context: [],
-      forwardedProps: {},
+      forwardedProps: {
+        tcode: { workspaceId: 'workspace-1', runtimeId: 'opencode', modelId: 'deepseek/deepseek-v4-flash' },
+      },
     };
     const received = await new Promise<BaseEvent[]>((resolve, reject) => {
       const values: BaseEvent[] = [];
@@ -85,14 +84,8 @@ describe('AG-UI client interoperability', () => {
         complete: () => resolve(values),
       });
     });
-    expect(received.map((event) => event.type)).toEqual(source.map((event) => event.type));
+    expect(received).toEqual(source);
     const posted = submitted as RunAgentInput | null;
-    expect(posted && posted.forwardedProps).toMatchObject({
-      tcode: {
-        workspaceId: 'workspace-1',
-        runtimeId: 'opencode',
-        modelId: 'deepseek/deepseek-v4-flash',
-      },
-    });
+    expect(posted?.forwardedProps).toEqual(input.forwardedProps);
   });
 });

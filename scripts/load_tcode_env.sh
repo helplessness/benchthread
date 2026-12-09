@@ -20,6 +20,8 @@ load_tcode_env() {
     local env_file=""
     local migrated_env_file=""
     local selected_by=""
+    local caller_flags="$-"
+    local source_status python_bin_available fallback_python
 
     if [ -n "${TCODE_ENV_FILE:-}" ]; then
         env_file="$TCODE_ENV_FILE"
@@ -78,7 +80,15 @@ load_tcode_env() {
     set -a
     # shellcheck disable=SC1090
     source "$env_file"
-    set +a
+    source_status=$?
+    if [[ "$caller_flags" == *a* ]]; then
+        set -a
+    else
+        set +a
+    fi
+    if [ "$source_status" -ne 0 ]; then
+        return "$source_status"
+    fi
 
     # 本机配置可能从另一台机器迁移过来，其中的 Python 绝对路径会失效。
     # 保留有效的显式配置；失效时使用当前服务器 PATH 中的解释器。

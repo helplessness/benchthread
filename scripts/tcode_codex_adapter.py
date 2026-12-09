@@ -34,22 +34,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-try:
-    from runtime_env import load_env_file, resolve_env_path
-    from job_timeout import job_wait_timeout_seconds, local_wait_timeout_error
-    from tracker_reporting import (
-        TrackerReportError,
-        extract_submit_input_from_prompt,
-        report_execution,
-    )
-except ImportError:  # pragma: no cover - package-style test imports
-    from scripts.runtime_env import load_env_file, resolve_env_path
-    from scripts.job_timeout import job_wait_timeout_seconds, local_wait_timeout_error
-    from scripts.tracker_reporting import (
-        TrackerReportError,
-        extract_submit_input_from_prompt,
-        report_execution,
-    )
+PROJECT_ROOT = str(Path(__file__).resolve().parents[1])
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from scripts.job_timeout import job_wait_timeout_seconds, local_wait_timeout_error
+from scripts.tracker_reporting import (
+    TrackerReportError,
+    extract_submit_input_from_prompt,
+    report_execution,
+)
+from tcode_agent.runtime.env_file import load_env_file, resolve_env_path
 
 
 class AdapterState:
@@ -271,10 +266,6 @@ def _adapter_timeout_seconds(job_input: dict[str, Any] | None = None) -> int | N
     return value
 
 
-def _extract_job_input_from_prompt(prompt: str) -> dict[str, Any]:
-    return extract_submit_input_from_prompt(prompt)
-
-
 def _artifact_paths(job_input: dict[str, Any]) -> list[Path]:
     workdir = str(job_input.get("workdir", "")).strip()
     expected = job_input.get("expected_artifacts", [])
@@ -418,7 +409,7 @@ def _run_turn(turn_id: str, prompt: str, cwd: str, issue_identifier: str) -> Non
 
     backend = "tcode"
     cmd = _build_tcode_cmd(cwd)
-    job_input = _extract_job_input_from_prompt(prompt)
+    job_input = extract_submit_input_from_prompt(prompt)
     try:
         timeout_seconds = _adapter_timeout_seconds(job_input)
     except ValueError as exc:

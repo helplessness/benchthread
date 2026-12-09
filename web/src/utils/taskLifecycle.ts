@@ -14,7 +14,7 @@ export type TaskLifecyclePhase =
   | 'cancelled';
 
 export type TaskLifecycleInput = {
-  session?: Pick<Session, 'messages' | 'task_runtime'> | null;
+  session?: Pick<Session, 'messages' | 'task_runtime' | 'goal_terminal_status'> | null;
   isRunning?: boolean;
   hasQuestion?: boolean;
   hasPermissionRequest?: boolean;
@@ -36,6 +36,9 @@ export function deriveTaskLifecyclePhase(input: TaskLifecycleInput): TaskLifecyc
   if (input.isRunning) return 'executing';
   if (Number(activeCounts.waiting_user || 0) > 0) return 'clarifying';
   if (Number(activeCounts.waiting_review || 0) > 0) return 'awaiting_review';
+  const goalStatus = input.session?.goal_terminal_status;
+  if (goalStatus && !['queued', 'running', 'waiting_external', 'collecting'].some(status => Number(activeCounts[status] || 0) > 0))
+    return goalStatus;
 
   const messages = input.session?.messages || [];
   const latest = latestDeliveredAssistant(messages);

@@ -22,6 +22,39 @@ _INITIALIZATION_CACHE_LOCK = threading.RLock()
 _INITIALIZED_DATABASES: dict[str, tuple[int, int, int, int]] = {}
 
 
+def _append_event_row(conn: sqlite3.Connection, event: ResearchEvent) -> tuple[sqlite3.Row, bool]:
+    owner = (event.tenant_id, event.user_id, event.workspace_id)
+    # Reuse legacy keys for their original owners. After a cross-owner collision,
+    # always check the scoped key, even if the original owner deletes their row.
+    scoped_key = "owner:" + sha256_text(canonical_json([*owner, event.idempotency_key]))
+    row = conn.execute(
+        "SELECT * FROM research_events WHERE idempotency_key IN (?, ?) "
+        "AND tenant_id=? AND user_id=? AND workspace_id=?",
+        (event.idempotency_key, scoped_key, *owner),
+    ).fetchone()
+    if row is not None:
+        return row, False
+
+    values = event.to_dict()
+    values["payload_json"] = canonical_json(values.pop("payload"))
+    columns = ", ".join(values)
+    placeholders = ", ".join("?" for _ in values)
+    insert_sql = f"INSERT OR IGNORE INTO research_events({columns}) VALUES({placeholders})"
+    cursor = conn.execute(insert_sql, tuple(values.values()))
+    if cursor.rowcount == 0:
+        values["idempotency_key"] = scoped_key
+        cursor = conn.execute(insert_sql, tuple(values.values()))
+    if cursor.rowcount == 0:
+        raise ValueError("research event identity conflicts with an existing row")
+    row = conn.execute(
+        "SELECT * FROM research_events WHERE event_id = ?",
+        (event.event_id,),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("research event append did not return a persisted row")
+    return row, True
+
+
 class _ResearchSQLiteConnection(SQLiteConnection):
     """Track file identity after connections owned by this process close.
 
@@ -309,7 +342,7 @@ class ResearchEventStore:
         settings: ResearchSettings | None = None,
         return_status: bool = False,
     ) -> ResearchEvent | tuple[ResearchEvent, bool]:
-        persisted, created = cls._append_with_status(
+        persisted, created = cls.append_with_status(
             event,
             workdir=workdir,
             settings=settings,
@@ -326,47 +359,35 @@ class ResearchEventStore:
     ) -> tuple[ResearchEvent, bool]:
         """Append one event and report whether this call inserted a new row."""
 
-        return cls._append_with_status(
-            event,
-            workdir=workdir,
-            settings=settings,
-        )
+        return cls.append_many([event], workdir=workdir, settings=settings)[0]
 
     @classmethod
-    def _append_with_status(
+    def append_many(
         cls,
-        event: ResearchEvent,
+        events: list[ResearchEvent],
         *,
         workdir: str | None = None,
         settings: ResearchSettings | None = None,
-    ) -> tuple[ResearchEvent, bool]:
+    ) -> list[tuple[ResearchEvent, bool]]:
+        """Write one batch and its routing outbox entries in one transaction."""
 
+        if not events:
+            return []
         resolved = settings or load_research_settings()
         cls.ensure_initialized(workdir, settings=resolved)
-        values = event.to_dict()
-        payload_json = canonical_json(values.pop("payload"))
-        columns = [*values.keys(), "payload_json"]
-        params = [*values.values(), payload_json]
-        placeholders = ", ".join("?" for _ in columns)
+        persisted: list[tuple[ResearchEvent, bool]] = []
         with _LOCK:
             conn = cls._connect(workdir, settings=resolved)
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                cursor = conn.execute(
-                    f"INSERT OR IGNORE INTO research_events({', '.join(columns)}) "
-                    f"VALUES({placeholders})",
-                    params,
-                )
-                created = int(cursor.rowcount or 0) > 0
-                row = conn.execute(
-                    "SELECT * FROM research_events WHERE idempotency_key = ?",
-                    (event.idempotency_key,),
-                ).fetchone()
-                if created and resolved.routing_active:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO research_routing_outbox(event_id) VALUES(?)",
-                        (event.event_id,),
-                    )
+                for event in events:
+                    row, created = _append_event_row(conn, event)
+                    if created and resolved.routing_active:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO research_routing_outbox(event_id) VALUES(?)",
+                            (event.event_id,),
+                        )
+                    persisted.append((ResearchEvent.from_row(row), created))
                 conn.execute("COMMIT")
             except Exception:
                 try:
@@ -376,9 +397,7 @@ class ResearchEventStore:
                 raise
             finally:
                 conn.close()
-        if row is None:
-            raise RuntimeError("research event append did not return a persisted row")
-        return ResearchEvent.from_row(row), created
+        return persisted
 
     @classmethod
     def list_events_for_attribution(

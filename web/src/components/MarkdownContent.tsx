@@ -39,6 +39,7 @@ type MarkdownContentProps = {
   renderKey?: string;
   fileAliases?: ReadonlyMap<string, string>;
   onEvidenceClick?: (evidenceId: string) => void;
+  onWikiLink?: (pageId: string) => void;
   allowSessionActions?: boolean;
 };
 
@@ -184,7 +185,7 @@ const highlightAssistantCallouts = (content: string) => {
 };
 
 const buildMarkdownRenderer = (workspaceId: string, role: MarkdownRole, managedPaths: boolean,
-  fileAliases?: ReadonlyMap<string, string>) => {
+  fileAliases?: ReadonlyMap<string, string>, wikiLinks = false) => {
   const renderer = new marked.Renderer();
   const displayLocalPath = (path: string) => path.startsWith('/') ? path : `/workspace/${path}`;
   const publishedPath = (path: string) => managedPaths && role === 'assistant'
@@ -206,6 +207,12 @@ const buildMarkdownRenderer = (workspaceId: string, role: MarkdownRole, managedP
     const rawTarget = publishedPath(String(href || '').trim());
     const body = this.parser.parseInline(tokens);
     if (!rawTarget) return body;
+    if (rawTarget.startsWith('wiki:')) {
+      const id = rawTarget.slice(5);
+      return wikiLinks && /^[A-Za-z0-9_.:-]{1,180}$/.test(id)
+        ? `<button type="button" class="inline text-[var(--tcode-accent,#7dd3fc)] underline decoration-current underline-offset-2 hover:opacity-75 focus-visible:outline-2" data-wiki-page="${id}">${body}</button>`
+        : body;
+    }
 
     const localPath = isLocalFileRef(rawTarget) ? normalizeInlineFilePath(rawTarget, managedPaths) : '';
     const safeHref = escapeHtml(toInlineHref(rawTarget, workspaceId, managedPaths));
@@ -526,13 +533,13 @@ const enhanceRenderedContent = async (
 };
 
 const renderMarkdown = (content: string, role: MarkdownRole, workspaceId: string, managedPaths: boolean,
-  fileAliases?: ReadonlyMap<string, string>) => {
+  fileAliases?: ReadonlyMap<string, string>, wikiLinks = false) => {
   const imageCompatibleContent = autoEmbedStandaloneImagePaths(content);
   const source = role === 'assistant' ? highlightAssistantCallouts(imageCompatibleContent) : imageCompatibleContent;
   const html = marked.parse(source, {
     gfm: true,
     breaks: true,
-    renderer: buildMarkdownRenderer(workspaceId, role, managedPaths, fileAliases),
+    renderer: buildMarkdownRenderer(workspaceId, role, managedPaths, fileAliases, wikiLinks),
   });
 
   return DOMPurify.sanitize(String(html || ''), {
@@ -697,7 +704,7 @@ export default function MarkdownContent(props: MarkdownContentProps) {
     const raw = String(props.content || '');
     if (!raw) return '';
     try {
-      const html = renderMarkdown(raw, role(), workspaceId(), surface === 'desktop', props.fileAliases);
+      const html = renderMarkdown(raw, role(), workspaceId(), surface === 'desktop', props.fileAliases, Boolean(props.onWikiLink));
       const output = html || escapeHtml(raw).replace(/\n/g, '<br>');
       if (role() !== 'assistant' && role() !== 'tool') return output;
       const container = document.createElement('div');
@@ -768,6 +775,12 @@ export default function MarkdownContent(props: MarkdownContentProps) {
         onClick={(event) => {
           const target = event.target;
           if (!(target instanceof Element)) return;
+          const wikiPage = target.closest<HTMLElement>('[data-wiki-page]')?.dataset.wikiPage;
+          if (wikiPage && props.onWikiLink) {
+            event.preventDefault();
+            props.onWikiLink(wikiPage);
+            return;
+          }
 
           const inlineImage = target.closest('img.markdown-inline-image');
           if (inlineImage instanceof HTMLImageElement && usesSingleTapImagePreview()) {

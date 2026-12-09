@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import sys
 import tempfile
 from urllib.parse import urlsplit
 import uuid
@@ -19,6 +18,7 @@ from weakref import WeakValueDictionary
 from .base import SandboxSpec, WorkspacePathMap
 from .desktop_container import configured_runtimes, container_command, desktop_image_id
 from .macos_native import MAX_BYTES, _SUPERVISOR
+from .native_python import native_python_executable
 from .network_proxy import authorized_https_proxy, download_https_file
 
 _NODE_ID = re.compile(r"node-[0-9a-f]{64}")
@@ -129,7 +129,7 @@ async def _restore(stage: Path, workspace: Path, runtime: str, image: str, asser
                        workspace, "/workspace", 120, "none")
     argv, cleanup = container_command(spec, stage, "tcode-env-" + uuid.uuid4().hex, runtime=runtime, image_id=image)
     process = await asyncio.create_subprocess_exec(
-        sys.executable, "-I", "-S", "-c", _SUPERVISOR,
+        native_python_executable(), "-I", "-S", "-B", "-c", _SUPERVISOR,
         env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"},
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
     )

@@ -3,7 +3,7 @@ import { For, Show, createSignal, onMount, onCleanup } from 'solid-js';
 import type { BrowserCommand, BrowserState } from './bridge';
 import './browser.css';
 
-export default function BrowserToolbar(props: { state: BrowserState; command: (command: BrowserCommand) => Promise<void> }) {
+export default function BrowserToolbar(props: { state: BrowserState; command: (command: BrowserCommand) => Promise<unknown> }) {
   const [section, setSection] = createSignal('');
   const [address, setAddress] = createSignal<string | null>(null);
   const [query, setQuery] = createSignal('');

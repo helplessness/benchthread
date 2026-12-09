@@ -1,6 +1,7 @@
 import { For, Show, createSignal, onMount } from 'solid-js';
 import { desktop, type DesktopModelService } from './bridge';
 import { confirmAction, SettingsFormDialog } from '../components/FeedbackDialog';
+import '../components/ModelSettings.css';
 
 const presets = [
   {name:'OpenAI 兼容',protocol:'openai_compatible',url:'https://api.openai.com/v1'},
@@ -76,7 +77,7 @@ export default function DesktopModelSettings(props:{onChanged:()=>void}) {
     catch(error){setMessage(error instanceof Error?error.message:'设置失败');}
     finally{setBusy(false);}
   };
-  return <div class="desktop-model-settings">
+  return <div class="model-settings">
     <p class="model-settings-security">密钥通过系统加密保存，不写入配置文件或浏览器存储。{ready()&&!secure()?'当前系统密钥存储不可用，请先解锁。':''}</p>
     <Show when={localOnly()}><p class="model-settings-feedback">启动环境启用了仅本地向量策略。嵌入服务可保存和测试，但检索不会向外部模型发送内容；需调整启动环境策略后启用。</p></Show>
     <Show when={message()&&!draft()}><p role="status" class="model-settings-feedback" data-success={success()}>{message()}</p></Show>

@@ -9,7 +9,30 @@ cd /path/to/tcode
 python evals/run_eval.py --dataset evals/datasets/lite.jsonl --adapter fixture --agent fixture --trials 1 --out evals/results/smoke.jsonl
 ```
 
-Then run the same dataset against a real TCode agent:
+To check source labels against actual tool receipt fields with offline fixtures:
+
+```bash
+python evals/run_eval.py --dataset evals/datasets/source_receipts_smoke.jsonl --adapter fixture --out evals/results/source-receipts.jsonl
+```
+
+`source_receipt_accuracy` checks that each explicit source label matches its own successful tool receipt, not a different record in the same batch. It does not judge whether a passage entails the surrounding claim. The legacy `evidence_rate` metric remains a text heuristic for older datasets.
+
+For interruption scenarios, add `interrupted_delivery` to `metrics` with an
+`expected_interruption_reason` such as `turn_budget`, and optionally
+`expected_unexecuted`. This metric requires the final delivery's structured
+host receipt and a partial or unverified verdict. A model saying “the budget
+ran out” is not evidence. Native eval reads the projected receipt; fixtures
+only exercise the grader and are not fault-injection or desktop tests.
+
+For a single approved async action, `approved_async_once` checks a scoped
+review receipt, exactly one completed queue record, a measured target
+invocation count of one, and exactly one completion in the originating session.
+The local Job Protocol echo regression scores actual observations with this
+grader. A chat response saying “executed once” or an unavailable host trace
+cannot pass. A no-service grader smoke run is available with
+`--dataset evals/datasets/approval_trace_smoke.jsonl --adapter fixture`.
+
+Then run the general smoke dataset against a real TCode agent:
 
 ```bash
 cd /path/to/tcode

@@ -12,8 +12,8 @@ from fastapi import HTTPException
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
+from ..atomic_storage import rename_exclusive
 from ..runtime.sandbox.workspace_snapshot import _parent_fd
-
 
 TEXT_PREVIEW_BYTES = 512 * 1024
 
@@ -97,12 +97,13 @@ def change(root, path, name=None):
     with parent(root, path) as (directory, old):
         if not stat.S_ISREG(os.stat(old, dir_fd=directory, follow_symlinks=False).st_mode):
             raise HTTPException(400, 'Expected a regular file')
-        if name is not None:
+        if name is None:
+            os.unlink(old, dir_fd=directory)
+        else:
             try:
-                os.link(old, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                rename_exclusive(old, name, src_dir_fd=directory, dst_dir_fd=directory)
             except FileExistsError as exc:
                 raise HTTPException(409, 'A file with that name already exists') from exc
-        os.unlink(old, dir_fd=directory)
 
 
 @contextmanager

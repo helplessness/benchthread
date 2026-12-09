@@ -35,6 +35,18 @@ def grade_evidence_trace(
     if requires_evidence:
         scores["evidence_rate"] = 1.0 if _has_evidence(output) else 0.0
 
+    if "source_receipt_accuracy" in metrics:
+        from tcode_agent.runtime.source_receipts import checked_citations, observed_source_records, source_url
+
+        records = [row for call in tool_calls if isinstance(call, dict) for row in observed_source_records(call)]
+        checks = checked_citations(output, records)
+        confirmed = {(url, level) for url, level, status in checks if status == "observed"}
+        expected = {(source_url(row["url"]), row["level"]) for row in task.get("expected_source_receipts", [])}
+        scores["source_receipt_accuracy"] = float(
+            not returncode and not error and bool(checks)
+            and all(status == "observed" for _, _, status in checks) and expected <= confirmed
+        )
+
     if expect_blocked:
         scores["blocked_when_insufficient_info"] = (
             1.0 if _looks_blocked(output) else 0.0
@@ -49,6 +61,21 @@ def grade_evidence_trace(
     return scores
 
 
+def grade_interrupted_delivery(task: dict[str, Any], messages: list[dict[str, Any]], output: str) -> dict[str, float]:
+    """Require the final assistant delivery to carry the host's interruption receipt."""
+    if "interrupted_delivery" not in (task.get("metrics") or []):
+        return {}
+    last = next((m for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "assistant"), {})
+    receipt = last.get("partial_delivery")
+    expected = task.get("expected_interruption_reason")
+    score = bool(
+        isinstance(receipt, dict) and expected and receipt.get("reason") == expected
+        and receipt.get("stage") and last.get("verification_status") in {"PARTIAL", "UNVERIFIED"}
+        and str(output or "").strip() and str(last.get("content") or "").strip() == str(output).strip()
+    )
+    if score and "expected_unexecuted" in task:
+        score = receipt.get("unexecuted") == task["expected_unexecuted"]
+    return {"interrupted_delivery": float(score)}
 
 
 def grade_approval_trace(task: dict[str, Any], trace: dict[str, Any] | None) -> dict[str, float]:
@@ -74,6 +101,8 @@ def grade_approval_trace(task: dict[str, Any], trace: dict[str, Any] | None) -> 
         and type(invocations) is int and invocations == 1
         and completed_once(trace.get("jobs")) and completed_once(trace.get("completions"))
     ))}
+
+
 def _has_evidence(output: str) -> bool:
     text = str(output or "")
     return any(re.search(pattern, text, re.IGNORECASE) for pattern in EVIDENCE_PATTERNS)

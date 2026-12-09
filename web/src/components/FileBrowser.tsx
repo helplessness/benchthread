@@ -204,6 +204,7 @@ export default function FileBrowser(props: FileBrowserProps) {
         });
         if (requestId !== latestPreviewRequest) return;
         setFileContent(data.content || '');
+        setPreviewTruncated(data.truncated);
       } else {
         const params = new URLSearchParams({ path });
         appendWorkspaceParams(params);
@@ -491,7 +492,7 @@ export default function FileBrowser(props: FileBrowserProps) {
             </button>
           </Show>
           <span class="file-browser-location text-sm font-medium text-[#e6edf3] truncate max-w-[200px]" title={displayPath(currentPath()) || '/'}>
-            {desktop && props.mode === 'changes' ? '任务改动' : desktop && currentPath().startsWith('@roots/') ? displayPath(currentPath()) : currentPath() || '/'}
+            {props.mode === 'changes' ? '任务改动' : desktop && currentPath().startsWith('@roots/') ? displayPath(currentPath()) : currentPath() || '/'}
           </span>
         </div>
         <div class="file-browser-actions flex flex-wrap items-center gap-2">
@@ -548,7 +549,7 @@ export default function FileBrowser(props: FileBrowserProps) {
           {id => ProjectFolders && <div class="max-h-64 overflow-y-auto"><ProjectFolders workspace={id} changed={() => loadFiles('')}/></div>}
         </Show>
         <Show when={folderPlan()}>{plan=><div class="mb-2 rounded border p-3" role="region" aria-label="确认文件夹导入"><p>将 {plan().files.length} 个文件（{formatSize(plan().bytes)}）复制到当前本地工作区，保留目录结构。跳过 {plan().skipped} 个隐藏或缓存文件；不会修改源目录，也不会在此步骤上传至远程 MCP。</p><div class="mt-2 flex gap-2"><button class="btn btn-sm" disabled={uploading()} onClick={()=>{const files=plan().files;setFolderPlan(undefined);void uploadFiles(files,true);}}>确认导入</button><button class="btn btn-sm" onClick={()=>setFolderPlan(undefined)}>取消</button></div></div>}</Show>
-        <span class="file-browser-upload-hint">{desktop && props.mode === 'changes' ? '选择任务记录，查看公开文件与产物的版本差异。' : props.jobId ? '任务产物只读；上传请使用工作区资产库。' : canUpload() ? `可拖入多个本地文件，保存到 ${props.workspaceId}/upload/（不随浏览目录改变）；单文件最多 100 MB，同名自动改名。` : '选择工作区后可拖入或选择本地文件上传。'}</span>
+        <span class="file-browser-upload-hint">{props.mode === 'changes' ? '选择任务记录，查看公开文件与产物的版本差异。' : props.jobId ? '任务产物只读；上传请使用工作区资产库。' : canUpload() ? `可拖入多个本地文件，保存到 ${props.workspaceId}/upload/（不随浏览目录改变）；单文件最多 100 MB，同名自动改名。` : '选择工作区后可拖入或选择本地文件上传。'}</span>
         <Show when={uploading()}><p class="mt-1">切换工作区会停止剩余上传；已完成的文件保留在原工作区。</p></Show>
         <Show when={uploadNotice()}><p role="status" class="mt-1 break-all">{uploadNotice()}</p></Show>
         <Show when={uploadErrors().length}><ul role="alert" class="mt-1 max-h-24 overflow-auto" style={{ color: 'var(--tcode-danger, #a13e36)' }}><For each={uploadErrors()}>{error => <li class="break-all">{error}</li>}</For></ul></Show>

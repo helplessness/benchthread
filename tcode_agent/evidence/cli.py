@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .presentation import filter_evidence_graph
 from .store import (
     EvidenceStore,
     format_evidence_doctor_report,
@@ -115,20 +116,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             query = str(args.query or "").strip().lower()
             if query:
-                nodes = [
-                    node
-                    for node in list(graph.get("nodes") or [])
-                    if query in str(node.get("label") or "").lower()
-                    or query in str(node.get("type") or "").lower()
-                ][: max(1, min(100, int(args.limit or 60)))]
-                node_ids = {str(node.get("node_id") or "") for node in nodes}
-                edges = [
-                    edge
-                    for edge in list(graph.get("edges") or [])
-                    if str(edge.get("source") or "") in node_ids
-                    or str(edge.get("target") or "") in node_ids
-                ][: max(1, min(100, int(args.limit or 60)))]
-                graph = {**graph, "nodes": nodes, "edges": edges, "node_count": len(nodes), "edge_count": len(edges)}
+                graph = filter_evidence_graph(graph, query, limit=args.limit)
         _print_json(graph) if args.json else print(format_evidence_graph(graph))
         return 0
 

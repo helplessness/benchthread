@@ -212,7 +212,15 @@ export function taskRuntimeNoticeGroups(summary?: SessionTaskRuntimeSummary | nu
 
 export function taskRuntimeSessionOutcomeBadge(
   summary?: SessionTaskRuntimeSummary | null,
+  goalTerminalStatus?: Session['goal_terminal_status'],
 ) {
+  if (goalTerminalStatus === 'completed' || goalTerminalStatus === 'blocked') {
+    return {
+      status: goalTerminalStatus,
+      label: goalTerminalStatus === 'completed' ? '已完成验收' : '证据获取受阻',
+      class: SESSION_OUTCOME_BADGES[goalTerminalStatus].class,
+    };
+  }
   const outcomeStatus = String(summary?.session_outcome_status || '').trim().toLowerCase();
   if (!outcomeStatus) return null;
   const badge = SESSION_OUTCOME_BADGES[outcomeStatus];

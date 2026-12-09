@@ -90,12 +90,22 @@ export default function GoalModePanel(props: {sessionId?: string; workspaceId: s
         if (readFailed) { setError(''); readFailed = false; }
         if (changed && state && ['completed', 'stopped'].includes(state.status)) setArmed(false);
         setLoaded(true);
-        if (state && (changed || ['ready','running','waiting_external','recovering'].includes(state.status)) && sessionStore.currentSessionId() === sid && !sessionStore.isRunning()) {
+        const stageId = state?.stage_message_id;
+        const stageMissing = Boolean(stageId && !sessionStore.messages().some(message =>
+          message.id === stageId && message.metadata?.goal_stage_result));
+        if (state && (changed || ['ready','running','waiting_external','recovering'].includes(state.status))
+            && sessionStore.currentSessionId() === sid && (!sessionStore.isRunning() || stageMissing)) {
           const previousMessages = sessionStore.messages();
           const detail = await getSession(sid);
-          if (current === generation && revision === updateRevision && detail && !sessionStore.isRunning() && sessionStore.messages() === previousMessages) {
-            const messages = mergeAndStabilizeVisibleMessages(previousMessages, detail.messages || []);
-            if (messages !== previousMessages) sessionStore.setMessages(messages);
+          if (current === generation && revision === updateRevision && detail && sessionStore.currentSessionId() === sid) {
+            if (!sessionStore.isRunning() && sessionStore.messages() === previousMessages) {
+              const messages = mergeAndStabilizeVisibleMessages(previousMessages, detail.messages || []);
+              if (messages !== previousMessages) sessionStore.setMessages(messages);
+            } else if (stageMissing && goal()?.stage_message_id === stageId) {
+              const stage = detail.messages.find(message => message.id === stageId && message.metadata?.goal_stage_result);
+              if (stage) sessionStore.setMessages(messages => messages.some(message => message.id === stage.id)
+                ? messages.map(message => message.id === stage.id ? stage : message) : [...messages, stage]);
+            }
           }
         }
       } catch (err) { if (current === generation && revision === updateRevision && !controller.signal.aborted) { readFailed = true; setError(err instanceof Error ? err.message : '目标状态读取失败'); } }

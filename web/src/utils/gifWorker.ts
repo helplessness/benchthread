@@ -1,21 +1,23 @@
-import { GIFEncoder, quantize, applyPalette } from 'gifenc';
+import { createGifFrameEncoder } from './gifEncoder';
 
 // Platform-owned encoder only. Generated content never runs in this worker.
-let encoder: ReturnType<typeof GIFEncoder>, width = 0, height = 0;
+let encoder: ReturnType<typeof createGifFrameEncoder> | undefined;
 self.onmessage = event => {
   try {
     const value = event.data;
-    if (value.type === 'init') { width=value.width; height=value.height; encoder=GIFEncoder(); }
-    else if (value.type === 'frame') {
-      const rgba = new Uint8ClampedArray(value.rgba);
-      if (!encoder || rgba.length !== width*height*4) throw Error('导出帧尺寸不一致');
-      const colors=quantize(rgba,256);
-      encoder.writeFrame(applyPalette(rgba,colors),width,height,{palette:colors,delay:value.delay,repeat:-1,dispose:2});
-      if (encoder.bytesView().length>24*1024*1024) throw Error('GIF超过24MB，请缩短动画或简化图形');
+    if (value.type === 'init') {
+      encoder = createGifFrameEncoder(value.width, value.height);
+    } else if (!encoder) {
+      throw Error('GIF编码器尚未初始化');
+    } else if (value.type === 'frame') {
+      encoder.writeFrame(new Uint8ClampedArray(value.rgba), value.delay);
     } else if (value.type === 'finish') {
-      encoder.finish(); const bytes=new Uint8Array(encoder.bytes());
-      self.postMessage({bytes:bytes.buffer}, {transfer:[bytes.buffer]}); return;
+      const bytes = encoder.finish().buffer;
+      self.postMessage({ bytes }, { transfer: [bytes] });
+      return;
     }
-    self.postMessage({ok:true});
-  } catch (error) { self.postMessage({error:error instanceof Error?error.message:'GIF编码失败'}); }
+    self.postMessage({ ok: true });
+  } catch (error) {
+    self.postMessage({ error: error instanceof Error ? error.message : 'GIF编码失败' });
+  }
 };

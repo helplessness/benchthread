@@ -45,7 +45,11 @@ def _append_research_workflow_snapshot(
 
     try:
         from ..research import ResearchEventInput, ResearchEventSink
+        from ..research.config import load_research_settings
 
+        settings = load_research_settings()
+        if not settings.journal_active:
+            return
         metadata = dict(getattr(run, "metadata", {}) or {})
         owner = {
             "tenant_id": str(metadata.get("tenant_id") or ""),
@@ -62,7 +66,7 @@ def _append_research_workflow_snapshot(
             "privacy_state": "private",
         }
         resolved_workdir = str(workdir or "").strip() or None
-        ResearchEventSink.append(
+        events = [
             ResearchEventInput(
                 event_type="workflow.started",
                 **common,
@@ -76,8 +80,7 @@ def _append_research_workflow_snapshot(
                 },
                 stable_state_version="workflow.started",
             ),
-            workdir=resolved_workdir,
-        )
+        ]
         for stage in list(getattr(run, "stage_states", []) or []):
             status = str(getattr(stage, "status", "") or "").strip().lower()
             event_type = {
@@ -100,7 +103,7 @@ def _append_research_workflow_snapshot(
                     or "workflow-stage"
                 ),
             }
-            ResearchEventSink.append(
+            events.append(
                 ResearchEventInput(
                     event_type=event_type,
                     **stage_common,
@@ -123,7 +126,6 @@ def _append_research_workflow_snapshot(
                     },
                     stable_state_version=f"{status}:{attempt}",
                 ),
-                workdir=resolved_workdir,
             )
         run_status = str(getattr(run, "status", "") or "").strip().lower()
         terminal_event = (
@@ -140,7 +142,7 @@ def _append_research_workflow_snapshot(
                 max(0, int(getattr(stage, "attempt", 0) or 0))
                 for stage in list(getattr(run, "stage_states", []) or [])
             )
-            ResearchEventSink.append(
+            events.append(
                 ResearchEventInput(
                     event_type=terminal_event,
                     **common,
@@ -155,8 +157,8 @@ def _append_research_workflow_snapshot(
                     },
                     stable_state_version=f"{run_status}:{generation}",
                 ),
-                workdir=resolved_workdir,
             )
+        ResearchEventSink.append_many(events, workdir=resolved_workdir, settings=settings)
     except Exception:
         pass
 
@@ -217,14 +219,8 @@ class WorkflowRunManager:
         return cls._normalize_workdir(workdir) / ".tcode" / "workflow" / "runs"
 
     @classmethod
-    def _ensure_storage(cls, workdir: Optional[str | Path] = None) -> Path:
-        root = cls._storage_root(workdir)
-        root.mkdir(parents=True, exist_ok=True)
-        return root
-
-    @classmethod
     def _run_path(cls, run_id: str, workdir: Optional[str | Path] = None) -> Path:
-        root = cls._ensure_storage(workdir).resolve()
+        root = cls._storage_root(workdir).resolve()
         normalized = cls._normalize_run_id(run_id)
         path = (root / f"{normalized}.json").resolve()
         try:
@@ -275,6 +271,7 @@ class WorkflowRunManager:
             run.touch()
             run.metadata["delivery_record"] = build_workflow_delivery_record(run)
             payload = json.dumps(run.to_dict(), ensure_ascii=False, indent=2)
+            path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
             tmp_path.write_text(payload, encoding="utf-8")
             os.replace(tmp_path, path)
@@ -914,7 +911,7 @@ class WorkflowRunManager:
     ) -> list[WorkflowRun]:
         """List workflow runs with optional filters."""
 
-        root = cls._ensure_storage(workdir)
+        root = cls._storage_root(workdir)
         items: list[WorkflowRun] = []
         for path in sorted(root.glob("*.json")):
             run = cls._load(path.stem, workdir)

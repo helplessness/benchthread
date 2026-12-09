@@ -1,36 +1,28 @@
 {
   "schema_version": 1,
   "contract_id": "tcode.plugin-sdk-v1.readiness",
-  "audit_date": "2026-08-21",
   "audit_scope": "repository-static-readiness",
-  "ready_to_freeze_v1": true,
-  "decision": "freeze-v1",
-  "status": "pass",
-  "production_behavior_changed": true,
+  "ready_to_freeze_v1": false,
+  "decision": "v1-freeze-not-verified",
+  "status": "blocked",
   "release_scope": "official-or-explicit-trusted-host;unknown-isolated-worker",
-  "unknown_community_plugin_policy": "container-worker-explicit-capability-grants",
+  "unknown_community_plugin_policy": "isolated-worker-explicit-capability-grants",
   "worker_protocol": "tcode.plugin-worker.v2",
-  "final_legacy_cleanup_ready": true,
-  "final_cleanup_execution": {
-    "status": "completed-early",
-    "authorization": "explicit-user-risk-acceptance",
-    "observation_requirement_overridden": true,
-    "stable_release_observation_completed": false
-  },
   "targets": {
     "official_reference_plugins": 1,
     "references_per_frozen_interface": 1,
     "public_surfaces": [
       "config",
+      "embeddings",
       "events",
       "logger",
       "memory",
       "process",
-      "provider",
       "prompt",
+      "provider",
       "tools",
-      "workspace",
-      "workflows"
+      "workflows",
+      "workspace"
     ]
   },
   "reference_plugins": {
@@ -44,15 +36,16 @@
     ],
     "surface_coverage": {
       "config": 4,
+      "embeddings": 0,
       "events": 1,
       "logger": 3,
       "memory": 1,
       "process": 0,
-      "provider": 1,
       "prompt": 1,
+      "provider": 1,
       "tools": 4,
-      "workspace": 0,
-      "workflows": 3
+      "workflows": 3,
+      "workspace": 0
     },
     "surface_deficits": {},
     "packages": [
@@ -133,22 +126,24 @@
           "workspace"
         ],
         "private_runtime_imports": [
-          "line 25: tcode_agent.agent.agents",
-          "line 26: tcode_agent.mcp.manager_auto",
-          "line 30: tcode_agent.presentation",
-          "line 31: tcode_agent.runtime",
-          "line 3270: tcode_agent.tools.builtin.task",
-          "line 32: tcode_agent.runtime.sandbox",
-          "line 40: tcode_agent.session.manager",
-          "line 41: tcode_agent.team.catalog",
-          "line 42: tcode_agent.team.fixed_workers",
-          "line 43: tcode_agent.team.registry",
-          "line 44: tcode_agent.tools.base",
-          "line 45: tcode_agent.tools.path_policy",
-          "line 46: tcode_agent.types",
-          "line 6507: tcode_agent.server.wiki_shares",
-          "line 6518: tcode_agent.server",
-          "line 6519: tcode_agent.server.auth"
+          "line 26: tcode_agent.agent.agents",
+          "line 27: tcode_agent.mcp.manager_auto",
+          "line 31: tcode_agent.presentation",
+          "line 32: tcode_agent.runtime",
+          "line 33: tcode_agent.runtime.local_process",
+          "line 34: tcode_agent.runtime.pdf_validation",
+          "line 35: tcode_agent.runtime.sandbox",
+          "line 43: tcode_agent.session.manager",
+          "line 44: tcode_agent.team.catalog",
+          "line 45: tcode_agent.team.fixed_workers",
+          "line 46: tcode_agent.team.registry",
+          "line 47: tcode_agent.tools.base",
+          "line 48: tcode_agent.tools.path_policy",
+          "line 49: tcode_agent.types",
+          "line 2841: tcode_agent.tools.builtin.task",
+          "line 5954: tcode_agent.server.wiki_shares",
+          "line 5965: tcode_agent.server",
+          "line 5966: tcode_agent.server.auth"
         ],
         "package_errors": [],
         "public_sdk_only": false,
@@ -173,261 +168,243 @@
     ]
   },
   "summary": {
-    "gate_count": 18,
-    "pass": 17,
-    "partial": 0,
-    "blocked": 1,
-    "not_started": 0,
-    "required_blocker_count": 0
+    "gate_count": 17,
+    "pass": 3,
+    "partial": 13,
+    "blocked": 0,
+    "not_started": 1,
+    "required_blocker_count": 10
   },
-  "required_blockers": [],
+  "required_blockers": [
+    "community_registry_supply_chain",
+    "isolated_community_worker",
+    "lifecycle_ownership",
+    "manifest_context_boundary",
+    "prompt_production_contract",
+    "provider_compatibility_matrix",
+    "public_api_stability",
+    "single_track_runtime",
+    "tool_pipeline_single_track",
+    "trusted_release_scope"
+  ],
   "gates": [
     {
       "id": "community_registry_supply_chain",
-      "title": "自有社区注册表与供应链",
-      "status": "pass",
-      "required_for_freeze": true,
-      "summary": "注册表已固定版本、SDK/Python 范围、SHA-256、Ed25519、权限与审核/撤销状态。",
+      "title": "社区注册表与供应链",
+      "summary": "有包摘要、签名和审核实现，真实注册表发布与撤销仍待验收。",
       "evidence": [
         "tcode_agent/plugin_sdk/community.py",
         "tcode_agent/plugin_sdk/package.py",
-        "tests/test_plugin_sdk_v1.py"
+        "docs/plugin-sdk/05-测试打包发布与安装.md"
       ],
+      "required_for_freeze": true,
+      "status": "partial",
       "blockers": []
     },
     {
       "id": "contract_test_and_doctor",
       "title": "Contract Test 与 Plugin Doctor",
-      "status": "pass",
-      "required_for_freeze": true,
-      "summary": "SDK v1 已提供 validate、test、doctor、脱敏诊断和独立合同 Fixture。",
+      "summary": "公开 CLI 提供 validate、test 和 doctor，并附独立插件夹具。",
       "evidence": [
-        "tcode_agent/plugin_sdk/testing.py",
-        "tcode_agent/plugins/api.py",
         "tcode_agent/plugin_sdk/cli.py",
-        "tests/test_plugin_sdk_v1.py"
+        "tcode_agent/plugin_sdk/testing.py",
+        "plugins/third_party_fixtures/community_smoke_plugin/test_contract.py"
       ],
-      "blockers": []
-    },
-    {
-      "id": "final_legacy_cleanup",
-      "title": "最终旧路径清理",
+      "required_for_freeze": true,
       "status": "pass",
-      "required_for_freeze": false,
-      "summary": "经用户明确接受提前执行风险，Legacy Service、Provider Preview 命名和 Tracker 旧 JSON 回灌已删除；运行时只保留当前原生路径。",
-      "evidence": [
-        "tcode_agent/runtime/service_providers.py",
-        "tcode_agent/runtime/provider_api.py",
-        "tcode_agent/runtime/shared_tracker.py",
-        "tests/test_stage4_protocol_contracts.py"
-      ],
       "blockers": []
     },
     {
       "id": "isolated_community_worker",
       "title": "未知社区插件隔离 Worker",
-      "status": "pass",
-      "required_for_freeze": true,
-      "summary": "未知代码默认进入独立容器，受控能力只能经 Host Broker 重新进入权限、Tool 与 Sandbox 管线。",
+      "summary": "有 Worker 及宿主能力代理，目标平台的隔离行为需要各自验收。",
       "evidence": [
         "tcode_agent/plugins/isolation.py",
         "tcode_agent/plugins/capability_broker.py",
         "tcode_agent/plugin_sdk/worker.py",
-        "tests/test_plugin_container_broker.py"
+        "docs/plugin-sdk/07-容器隔离与受控能力调用.md"
       ],
+      "required_for_freeze": true,
+      "status": "partial",
       "blockers": []
     },
     {
       "id": "job_owner_cursor",
       "title": "Job Owner、Cursor 与取消结算",
-      "status": "pass",
-      "required_for_freeze": false,
-      "summary": "TaskRuntime Job Provider 已统一 Owner、单调 Cursor、脱敏诊断和失败关闭的取消结算。",
+      "summary": "现有回归覆盖任务所有权和部分取消路径，Provider 的完整 Cursor 和结算契约仍待核对。",
       "evidence": [
         "tcode_agent/runtime/jobs.py",
         "tcode_agent/server/job_runtime_api.py",
-        "tests/test_stage4_protocol_contracts.py"
+        "scripts/tests/test_managed_job_protocol.py",
+        "scripts/tests/test_run_cancellation.py"
       ],
+      "required_for_freeze": false,
+      "status": "partial",
       "blockers": []
     },
     {
       "id": "lifecycle_ownership",
       "title": "生命周期、事务与精确所有权",
-      "status": "pass",
-      "required_for_freeze": true,
-      "summary": "实例 Scope、事务发布、失败回滚、精确 disposer 和循环测试已落地。",
+      "summary": "有实例 Scope、事务和面板撤销测试，仍需核对插件加载失败时全部注册项的回滚。",
       "evidence": [
         "tcode_agent/runtime/effects.py",
         "tcode_agent/plugins/manager.py",
-        "tests/test_plugin_load_transaction.py"
+        "tests/test_plugin_panels.py"
       ],
+      "required_for_freeze": true,
+      "status": "partial",
       "blockers": []
     },
     {
       "id": "manifest_context_boundary",
       "title": "Manifest、Context 与权限边界",
-      "status": "pass",
-      "required_for_freeze": true,
-      "summary": "Manifest v2 单轨、导入前校验、受控 Context 和 Host 授权边界已实现。",
+      "summary": "有 Manifest v2 校验和面板准入测试，完整 Context 权限覆盖仍待验证。",
       "evidence": [
         "tcode_agent/plugin_sdk/schema/plugin-manifest-v2.schema.json",
         "tcode_agent/plugins/context.py",
-        "tests/test_plugin_manifest_v2.py"
+        "tests/test_plugin_panels.py"
       ],
+      "required_for_freeze": true,
+      "status": "partial",
       "blockers": []
     },
     {
       "id": "official_reference_coverage",
       "title": "官方公共 SDK 参考插件覆盖",
-      "status": "pass",
-      "required_for_freeze": true,
-      "summary": "发现 4 个只使用公共 SDK 且声明 Contribution 的参考插件；目标至少 1 个，每个核心参考接口至少由 1 个参考插件使用。",
+      "summary": "静态扫描找到 4 个仅使用公共 SDK 且声明贡献的官方插件。",
       "evidence": [
         "plugins/enzyme_entity_discovery_demo/plugin.json",
         "plugins/enzyme_reaction_discovery/plugin.json",
         "plugins/example_plugin/plugin.json",
         "plugins/protein_research/plugin.json"
       ],
+      "required_for_freeze": true,
+      "status": "pass",
       "blockers": []
     },
     {
       "id": "prompt_production_contract",
       "title": "Prompt 生产契约",
-      "status": "pass",
-      "required_for_freeze": true,
-      "summary": "通过准入的 Prompt contribution 已进入有预算、稳定排序的唯一生产组装管线。",
+      "summary": "有 Prompt 贡献注册和组装实现，贡献排序与完整预算边界仍待回归。",
       "evidence": [
         "tcode_agent/prompt/registry.py",
         "tcode_agent/prompt/pipeline.py",
-        "tcode_agent/harness/prompt_builder.py",
-        "tests/test_prompt_builder_context_budget.py"
+        "tcode_agent/harness/prompt_builder.py"
       ],
+      "required_for_freeze": true,
+      "status": "partial",
       "blockers": []
     },
     {
       "id": "provider_compatibility_matrix",
       "title": "Provider 兼容与暴露矩阵",
-      "status": "pass",
-      "required_for_freeze": true,
-      "summary": "SDK v1 冻结窄 Provider DTO/Protocol，8 类内部 Provider 仍保持宿主策略边界。",
+      "summary": "公开 DTO 与宿主内部 Provider 分别声明，完整兼容与授权矩阵仍待回归。",
       "evidence": [
         "tcode_agent/plugins/contracts/plugin_api_v1.json",
         "tcode_agent/runtime/provider_api.py",
-        "tcode_agent/plugins/contracts/provider_api_internal_v1.json",
-        "tests/test_provider_api_internal.py"
+        "tcode_agent/plugins/contracts/provider_api_internal_v1.json"
       ],
+      "required_for_freeze": true,
+      "status": "partial",
       "blockers": []
     },
     {
       "id": "public_api_stability",
       "title": "公共 API 稳定性",
-      "status": "pass",
-      "required_for_freeze": true,
-      "summary": "SDK v1 export、Manifest、Tool/Prompt/Event/Provider DTO 和精确签名快照已冻结。",
+      "summary": "公开导出及 Context 成员可从当前定义生成，签名的长期兼容性仍待验证。",
       "evidence": [
         "tcode_agent/plugin_sdk/__init__.py",
         "tcode_agent/plugin_sdk/contracts.py",
-        "tcode_agent/plugins/contracts/plugin_api_v1.json",
-        "tests/test_plugin_sdk_v1.py"
+        "tcode_agent/plugins/contracts/plugin_api_v1.json"
       ],
+      "required_for_freeze": true,
+      "status": "partial",
       "blockers": []
     },
     {
       "id": "release_support_policy",
       "title": "发行、支持与弃用政策",
-      "status": "pass",
-      "required_for_freeze": true,
-      "summary": "已明确 v1.x 语义化版本、安全修复、弃用和两个稳定发布观察政策。",
+      "summary": "维护文档规定 SDK 1.x 版本、公开签名变更与弃用期限。",
       "evidence": [
         "docs/plugin-sdk/README.md",
-        "docs/plugin-sdk/05-测试打包发布与安装.md",
         "docs/plugin-sdk/06-故障排查与发布检查表.md"
       ],
+      "required_for_freeze": true,
+      "status": "pass",
       "blockers": []
     },
     {
       "id": "session_event_projection",
       "title": "Session Event 与 Projection",
-      "status": "pass",
-      "required_for_freeze": false,
-      "summary": "Session Event v1 已成为追加式权威来源，SQLite 作为可重建 Projection，并具备重放、恢复和保留审计链的 Compaction。",
+      "summary": "有事件与 SQLite 投影实现，完整回放、恢复和 Compaction 验收仍待核对。",
       "evidence": [
         "tcode_agent/session/events.py",
-        "tcode_agent/session/store_sqlite.py",
-        "tests/test_stage2_reliability.py"
+        "tcode_agent/session/store_sqlite.py"
       ],
+      "required_for_freeze": false,
+      "status": "partial",
       "blockers": []
     },
     {
       "id": "single_track_runtime",
-      "title": "Tool、Prompt、Event 单轨运行时",
-      "status": "pass",
-      "required_for_freeze": true,
-      "summary": "Tool、Prompt 与 Event 保持单轨，SDK v1 宿主准入在插件导入前完成。",
+      "title": "Tool、Prompt、Event 生产接入",
+      "summary": "源码中有宿主准入和三个消费入口，完整端到端覆盖仍待验证。",
       "evidence": [
         "tcode_agent/runtime/plugin_admission.py",
         "tcode_agent/runtime/tool_pipeline.py",
         "tcode_agent/prompt/pipeline.py",
         "tcode_agent/plugins/hooks.py",
-        "tests/test_plugin_context_v1.py"
+        "scripts/dshlib/smoke.py"
       ],
+      "required_for_freeze": true,
+      "status": "partial",
       "blockers": []
     },
     {
       "id": "stable_release_observation",
-      "title": "两个稳定发布观察窗口",
-      "status": "blocked",
+      "title": "发布后的稳定性观察",
+      "summary": "本报告记录仓库证据，线上稳定性需由发布观察记录验证。",
+      "evidence": [],
       "required_for_freeze": false,
-      "summary": "真实两个稳定发布周期仍需经过实际时间和线上观察；本门禁不再阻塞已获明确授权的提前清理。",
-      "evidence": [
-        "docs/plugin-sdk/05-测试打包发布与安装.md",
-        "docs/plugin-sdk/06-故障排查与发布检查表.md"
-      ],
-      "blockers": [
-        "尚未经历两个真实稳定发布窗口，线上稳定性仍需独立观察"
-      ]
+      "status": "not-started",
+      "blockers": []
     },
     {
       "id": "telemetry_redaction_backpressure",
       "title": "Telemetry 脱敏与反压",
-      "status": "pass",
-      "required_for_freeze": false,
-      "summary": "所有遥测在 exporter 前统一脱敏，并通过有界非阻塞队列批量导出；队列满时只丢遥测，不拖慢任务。",
+      "summary": "有脱敏和队列实现，出口覆盖和高负载行为仍待验证。",
       "evidence": [
         "tcode_agent/runtime/telemetry.py",
-        "tcode_agent/runtime/artifacts.py",
-        "tests/test_stage2_reliability.py",
         "tcode_agent/plugins/contracts/provider_api_internal_v1.json"
       ],
+      "required_for_freeze": false,
+      "status": "partial",
       "blockers": []
     },
     {
       "id": "tool_pipeline_single_track",
-      "title": "Tool Definition 与统一执行流水线",
-      "status": "pass",
-      "required_for_freeze": true,
-      "summary": "工具定义、参数验证、Policy、Permission、Sandbox、Body 与 Finalize 已收敛到唯一顺序管线。",
+      "title": "Tool Definition 与执行流水线",
+      "summary": "有统一执行管线与参数校验实现，所有插件工具分支的实际调用仍待核对。",
       "evidence": [
         "tcode_agent/runtime/tool_pipeline.py",
         "tcode_agent/runtime/tool_arguments.py",
         "tcode_agent/harness/tool_executor.py",
-        "tcode_agent/plugins/contributions.py",
-        "tests/test_plugin_sdk_v1.py",
-        "scripts/dsh.py"
+        "tcode_agent/plugins/contributions.py"
       ],
+      "required_for_freeze": true,
+      "status": "partial",
       "blockers": []
     },
     {
       "id": "trusted_release_scope",
-      "title": "Trusted 首发范围与未知插件拒绝",
-      "status": "pass",
-      "required_for_freeze": true,
-      "summary": "官方路径或宿主精确授权才能进入主进程，Manifest 不能自授信任。",
+      "title": "Trusted 首发范围",
+      "summary": "源码限定官方目录及宿主精确授权，部署场景的信任边界仍待验收。",
       "evidence": [
-        "tcode_agent/plugins/contracts/plugin_api_v1.json",
         "tcode_agent/runtime/plugin_admission.py",
-        "tests/test_plugin_container_broker.py"
+        "tcode_agent/plugins/contracts/plugin_api_v1.json"
       ],
+      "required_for_freeze": true,
+      "status": "partial",
       "blockers": []
     }
   ]

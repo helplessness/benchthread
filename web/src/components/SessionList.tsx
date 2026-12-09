@@ -113,7 +113,7 @@ export default function SessionList(props: SessionListProps) {
   const desktop = () => platform.surface === 'desktop';
   const workspacePreferenceKey=`${orderKey}:workspaces`;
   const [workspacePreferences,setWorkspacePreferences]=createSignal(parseWorkspaceList(readPreference(workspacePreferenceKey,'')));
-  const grouped=()=>desktop()&&workspacePreferences().grouped;
+  const grouped=()=>workspacePreferences().grouped;
   const [renamingWorkspace,setRenamingWorkspace]=createSignal<{id:string;name:string}|null>(null);
   const [editingProject, setEditingProject] = createSignal('');
   const [creatingProject, setCreatingProject] = createSignal(false);
@@ -175,7 +175,7 @@ export default function SessionList(props: SessionListProps) {
   let archiveCountsRevision = 0;
   const getSidebarSessions = async () => {
     const revision = ++sidebarListRequest;
-    const result = await getSessionList({ includeArchiveCounts: desktop() });
+    const result = await getSessionList({ includeArchiveCounts: true });
     if (!disposed && revision > archiveCountsRevision) {
       archiveCountsRevision = revision;
       setArchiveCounts(new Map(Object.entries(result.archiveCounts)));
@@ -201,6 +201,7 @@ export default function SessionList(props: SessionListProps) {
         workdir: s.workdir,
         workdir_name: s.workdir_name,
         task_runtime: s.task_runtime,
+        goal_terminal_status: s.goal_terminal_status,
         async_completion_unread_count: Number(s.async_completion_unread_count || 0),
         pending_question_ids: s.pending_question_ids,
         pending_permission_id: s.pending_permission_id,
@@ -293,6 +294,7 @@ export default function SessionList(props: SessionListProps) {
       const runtimeBySession = new Map(
         summaries.map(item => [item.session_id, {
           taskRuntime: item.task_runtime,
+          goalTerminalStatus: item.goal_terminal_status,
           unreadCount: Number(item.async_completion_unread_count || 0),
           questionIds: item.pending_question_ids,
           permissionId: item.pending_permission_id,
@@ -304,6 +306,7 @@ export default function SessionList(props: SessionListProps) {
         return update ? {
           ...session,
           task_runtime: update.taskRuntime,
+          goal_terminal_status: update.goalTerminalStatus,
           async_completion_unread_count: update.unreadCount,
           pending_question_ids: update.questionIds,
           pending_permission_id: update.permissionId,
@@ -891,13 +894,20 @@ export default function SessionList(props: SessionListProps) {
       if (query && ![session.title, props.workspaceLabel?.(session.workspace_id || session.workdir_name || ''), session.workdir_name, session.workdir, workspacePreferences().names[sessionWorkspaceKey(session)]].some(value => String(value || '').toLocaleLowerCase().includes(query))) return false;
       const runtime = sessionStore.getSessionRuntimeState(session.session_id);
       const active = Boolean(runtime.isRunning || runtime.runningTool);
-      const completed = ['completed', 'complete', 'succeeded', 'success'].includes(String(session.status || '').toLowerCase()) || taskRuntimeSessionOutcomeBadge(session.task_runtime)?.label === '已完成';
+      const outcome = taskRuntimeSessionOutcomeBadge(session.task_runtime, session.goal_terminal_status);
+      const completed = outcome?.status === 'completed' || (!session.goal_terminal_status
+        && ['completed', 'complete', 'succeeded', 'success'].includes(String(session.status || '').toLowerCase()));
       return filter === 'all' || (filter === 'active' && active) || (filter === 'attention' && attention(session.session_id)) || (filter === 'completed' && completed);
     });
   });
   const sortGroup = (id:string) => {
     const moving=visibleSessions().find(session=>session.session_id===id);
-    return visibleSessions().filter(session => desktop()?!!moving&&sessionWorkspaceKey(session)===sessionWorkspaceKey(moving):pinnedSessions().includes(session.session_id)===pinnedSessions().includes(id)).map(session=>session.session_id);
+    if (!moving) return [];
+    return visibleSessions().filter(session => sessionSortGroup(session) === sessionSortGroup(moving)).map(session=>session.session_id);
+  };
+  const sessionSortGroup = (session: ReturnType<typeof sessionStore.sessions>[number]) => {
+    const workspace = desktop() || grouped() ? sessionWorkspaceKey(session) : '';
+    return desktop() ? workspace : `${workspace}:${pinnedSessions().includes(session.session_id)}`;
   };
   function persistSessionOrder(id:string,target:string) {
     const order = reorderSessions(orderedSessions().map(session=>session.session_id),sortGroup(id),id,target);
@@ -974,7 +984,6 @@ export default function SessionList(props: SessionListProps) {
           <button
             type="button"
             aria-label="返回当前聊天"
-            title={desktop() ? undefined : '返回当前聊天'}
             class="flex w-full items-center gap-3 rounded-lg border border-[#38bdf8]/25 bg-[#38bdf8]/10 px-3 py-2 text-[#8ed5ff] transition-colors hover:bg-[#38bdf8]/16"
             onClick={() => props.onOpenHome?.()}
           >
@@ -982,12 +991,11 @@ export default function SessionList(props: SessionListProps) {
               <path d="M3 13h8V3H3v10Zm0 8h8v-6H3v6Zm10 0h8V11h-8v10Zm0-18v6h8V3h-8Z" />
             </svg>
             <span>主页</span>
-            <Show when={desktop()}><span class="studio-rail-label" role="tooltip">返回当前聊天</span></Show>
+            <span class="studio-rail-label" role="tooltip">返回当前聊天</span>
           </button>
           <button
             type="button"
             aria-label="历史记录"
-            title={desktop() ? undefined : '历史记录'}
             class="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-[#7f8b93] transition-colors hover:bg-[#171c20] hover:text-[#dee3e8]"
             onClick={() => props.onOpenHistory?.()}
           >
@@ -995,7 +1003,7 @@ export default function SessionList(props: SessionListProps) {
               <path d="M13 3a9 9 0 1 0 8.95 10H20a7 7 0 1 1-2.05-4.95l-3.95 3.95H21V5l-3.64 3.64A8.96 8.96 0 0 0 13 3Z" />
             </svg>
             <span>历史记录</span>
-            <Show when={desktop()}><span class="studio-rail-label" role="tooltip">查看历史记录</span></Show>
+            <span class="studio-rail-label" role="tooltip">查看历史记录</span>
           </button>
         </div>
       </div>
@@ -1009,7 +1017,7 @@ export default function SessionList(props: SessionListProps) {
             {visibleSessions().length}
           </div>
         </div>
-        <div class="session-list-tools" classList={{'session-list-tools--workspaces':desktop()}}>
+        <div class="session-list-tools session-list-tools--workspaces">
           <div class="session-search-morph" data-open={searchOpen()} onFocusOut={event => {
             if (!event.currentTarget.contains(event.relatedTarget as Node | null) && !sessionSearch()) setSearchOpen(false);
           }} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeSessionSearch(); } }}>
@@ -1023,10 +1031,10 @@ export default function SessionList(props: SessionListProps) {
           <select value={sessionFilter()} onChange={event=>setSessionFilter(event.currentTarget.value as 'all' | 'active' | 'attention' | 'completed')} aria-label="筛选任务状态">
             <option value="all">全部状态</option><option value="active">运行中</option><option value="attention">待处理</option><option value="completed">已完成</option>
           </select>
-          <Show when={desktop()}><button type="button" class="session-workspace-toggle" aria-label="按工作区分组" aria-pressed={grouped()} onClick={()=>{setContextMenu(null);saveWorkspaces({grouped:!grouped()});}}>
+          <button type="button" class="session-workspace-toggle" aria-label="按工作区分组" aria-pressed={grouped()} onClick={()=>{setContextMenu(null);saveWorkspaces({grouped:!grouped()});}}>
             <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7h7l2 2h9v11H3zM3 7V4h7l2 3M6 13h12M6 17h8"/></svg>
             <span class="studio-rail-label" role="tooltip">{grouped() ? '切换为平铺任务列表' : '按工作区分组显示任务'}</span>
-          </button></Show>
+          </button>
         </div>
       </div>
       <div class="sr-only" role="status" aria-live="polite">{sortAnnouncement()}</div>
@@ -1087,7 +1095,7 @@ export default function SessionList(props: SessionListProps) {
             <For each={group.sessions}>
               {(session) => {
                 const runtime = () => sessionStore.getSessionRuntimeState(session.session_id);
-                const outcomeBadge = () => taskRuntimeSessionOutcomeBadge(session.task_runtime);
+                const outcomeBadge = () => taskRuntimeSessionOutcomeBadge(session.task_runtime, session.goal_terminal_status);
                 const runtimeLabel = () => {
                   if (sessionFilter() === 'attention') return attention(session.session_id)?.label || '';
                   const runtimeStatus = String(runtime().status || '');
@@ -1122,7 +1130,7 @@ export default function SessionList(props: SessionListProps) {
                 };
                 const sessionTitle = () => session.title || session.messages[0]?.content || '新会话';
                 const isResearchSession = () => session.mode === 'research' || session.metadata?.mode === 'research';
-                const label = () => props.workspaceLabel?.(session.workspace_id || session.workdir_name || '') || session.workdir_name;
+                const label = () => grouped() ? '' : props.workspaceLabel?.(session.workspace_id || session.workdir_name || '') || session.workdir_name;
                 const sessionDescription = () => [sessionTitle(), isResearchSession() ? '已关联课题' : '', label(), formatTime(getSessionDisplayTimestamp(session)), runtimeLabel()].filter(Boolean).join(' · ');
 
                 return <div
@@ -1131,7 +1139,7 @@ export default function SessionList(props: SessionListProps) {
                   title={`${sessionDescription()} · 长按拖动排序；Alt + ↑/↓ 调整位置`}
                   data-session-id={session.session_id}
                   data-session-pinned={!desktop()&&pinnedSessions().includes(session.session_id)}
-                  data-sort-group={desktop()?sessionWorkspaceKey(session):undefined}
+                  data-sort-group={sessionSortGroup(session)}
                   aria-label={sessionDescription()}
                   aria-current={sessionStore.currentSessionId() === session.session_id ? 'true' : undefined}
                   data-research-session={isResearchSession() ? 'true' : undefined}

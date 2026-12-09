@@ -2,7 +2,7 @@ import type { DownloadResult } from '../clientPlatform';
 export type DesktopPermissionMode = 'ask' | 'review' | 'full';
 
 export type BrowserCommand = { action: 'attach' | 'detach' | 'close' | 'state' | 'menu' | 'navigate' | 'back' | 'forward' | 'reload' | 'zoom' | 'fit' | 'find' | 'print' | 'screenshot' | 'clear-data' | 'downloads-enabled' | 'reveal-download'; bounds?: { x: number; y: number; width: number; height: number }; url?: string; factor?: number; text?: string; forward?: boolean; enabled?: boolean; id?: string };
-export type BrowserState = { url: string; title: string; loading: boolean; error?: string; canGoBack: boolean; canGoForward: boolean; zoom: number; fitWidth?: boolean; history?: { url: string; title: string; time: number }[]; downloads?: { id: string; name: string; state: string; received: number; total: number }[]; downloadsEnabled?: boolean };
+export type BrowserState = { url: string; title: string; loading: boolean; error?: string; canGoBack: boolean; canGoForward: boolean; zoom: number; fitWidth?: boolean; history?: { url: string; title: string; time: number }[]; downloads?: { id: string; name: string; state: string; received: number; total: number }[]; downloadsEnabled?: boolean; attached?: boolean };
 
 interface BrowserBridge {
   panel?: (session: string, command: BrowserCommand) => Promise<BrowserState>;
@@ -29,7 +29,6 @@ type DesktopBridge = {
   discardProjectFolders?: (draftId: string) => Promise<void>;
   addProjectFolder?: (workspaceId: string) => Promise<string | null>;
   projectFolders?: (workspaceId: string, change?: {id: string; action: 'ro'|'rw'|'default'|'remove'; revision: number}) => Promise<ProjectFolderSet>;
-  exportProjectFile?: (workspaceId: string, source: string) => Promise<void>;
   projectInput?: (workspaceId: string) => Promise<string | null>;
   chatPermissions?: (sessionId: string, mode?: DesktopPermissionMode) => Promise<{
     mode: DesktopPermissionMode; active_mode: DesktopPermissionMode | null;

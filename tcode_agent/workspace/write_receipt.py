@@ -9,7 +9,8 @@ import stat
 import sys
 import tempfile
 import unicodedata
-from .file_transfer import preview_diff, apply_reviewed_file
+from .file_transfer import preview_diff
+from ..atomic_storage import apply_reviewed_file
 from ..workspace_lifecycle import workspace_mutation_lock
 
 LIMIT = 1024 * 1024
@@ -74,7 +75,7 @@ def version(path):
     return data
 
 
-def _restore(path, before, expected):
+def _restore(path, before, expected, *, before_apply=None):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
         tmp = Path(output.name)
         try:
@@ -83,6 +84,8 @@ def _restore(path, before, expected):
             os.fsync(output.fileno())
             output.close()
             tmp.chmod(stat.S_IMODE(path.stat().st_mode) & 0o777)
+            if before_apply is not None:
+                before_apply()
             apply_reviewed_file(path, lambda p: version(p) == expected, tmp)
         finally:
             tmp.unlink(missing_ok=True)
@@ -97,6 +100,10 @@ def capture(context, decision, content):
 @contextmanager
 def _capture(context, decision, content):
     """Never fail or repeat the business write if optional journaling is unavailable."""
+    # Each character takes at least one byte in UTF-8, including after newline conversion.
+    if len(content) > LIMIT:
+        yield
+        return
     extra = context.extra or {}
     owner = scope(extra, context.session_id)
     try:
@@ -216,7 +223,8 @@ def purge_workspace_receipts(context):
 
 @contextmanager
 def native_capture(context, state, relative, data, previous):
-    with workspace_mutation_lock, _native_capture(context, state, relative, data, previous):
+    receipt = _native_capture(context, state, relative, data, previous) if data is not None else nullcontext()
+    with workspace_mutation_lock, receipt:
         yield
 
 
@@ -233,7 +241,7 @@ def _native_capture(context, state, relative, data, previous):
         before = None
         if previous is not None:
             if grant:
-                with opened(grant, relative) as fd, os.fdopen(os.dup(fd), "rb") as stream:
+                with opened(grant, relative) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
                     before = stream.read(LIMIT + 1)
             else:
                 before = version(state["workspace"] / relative)
@@ -312,18 +320,23 @@ def direct_changes(owner, root, *, receipt=None, confirmation=None, desktop_scop
         if grant_id:
             grant = grants[grant_id]
             if before is None:
-                if read_current() != data:
-                    raise ValueError("文件已变化，未执行撤销")
-                project_files.trash_bound(runtime, desktop_scope, grant, name)
+                project_files.trash_bound(runtime, desktop_scope, grant, name, expected=data)
             else:
-                # Pin the authorized macOS directory, as trash_bound does.
-                from ..server.workdirs import assert_workspace_active
-                assert_workspace_active(runtime, desktop_scope)
-                project_files.check_writable(runtime, desktop_scope, grant)
                 parent, _, filename = name.rpartition("/")
-                with project_files.opened(grant, parent, directory=True) as fd:
+                with (
+                    project_files.publication_guard(runtime, desktop_scope, grant) as before_publish,
+                    project_files.opened(grant, parent, directory=True) as fd,
+                ):
                     directory = os.fstat(fd)
-                    _restore(Path(f"/.vol/{directory.st_dev}/{directory.st_ino}") / filename, before, data)
+
+                    def validate_destination():
+                        before_publish()
+                        with project_files.opened(grant, parent, directory=True) as fresh:
+                            if not os.path.samestat(directory, os.fstat(fresh)):
+                                raise ValueError("写回位置已变更，未执行撤销")
+
+                    path = project_files.darwin_directory_path(directory) / filename
+                    _restore(path, before, data, before_apply=validate_destination)
         elif before is None:
             apply_reviewed_file(path, lambda p: version(p) == data)
         else:

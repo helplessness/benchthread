@@ -7,8 +7,9 @@ from contextlib import suppress
 from typing import Any, AsyncIterator, Optional
 
 import anthropic
+import httpx
 
-from .base import LLMProvider, ChatMessage, ChatResponse, ToolDefinition
+from .base import LLMProvider, ChatMessage, ChatResponse, ProviderConnectionError, ToolDefinition
 
 
 class AnthropicProvider(LLMProvider):
@@ -393,6 +394,10 @@ class AnthropicProvider(LLMProvider):
             )
         except asyncio.CancelledError:
             raise
+        except (anthropic.APITimeoutError, httpx.TimeoutException) as e:
+            raise TimeoutError("Anthropic model request timed out") from e
+        except (anthropic.APIConnectionError, httpx.TransportError) as e:
+            raise ProviderConnectionError("Anthropic model connection failed") from e
         except anthropic.APIError as e:
             raise Exception(f"Anthropic API error: {e}")
 

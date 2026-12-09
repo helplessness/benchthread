@@ -139,7 +139,7 @@ def test_download_uses_private_snapshot_and_cleans_it(tmp_path):
     assert not copy.exists()
 
 
-def test_managed_upload_and_rename_preserve_existing_files(tmp_path):
+def test_managed_upload_and_rename_preserve_existing_files(tmp_path, monkeypatch):
     root=tmp_path.resolve(); source=root/'incoming'; source.write_text('new')
     path=root/'upload'/'nested'/'file.txt'
     with managed_files.publish(root,path,source) as first:
@@ -148,7 +148,17 @@ def test_managed_upload_and_rename_preserve_existing_files(tmp_path):
     with managed_files.publish(root,path,source) as second:
         assert second != first
     assert managed_files.read(root,first) == b'new'
-    managed_files.change(root,second,'renamed.txt')
+    for existing in (first.name, second.name):
+        with pytest.raises(HTTPException) as conflict:
+            managed_files.change(root, second, existing)
+        assert conflict.value.status_code == 409
+    assert managed_files.read(root, second) == b'second'
+    with monkeypatch.context() as native_rename:
+        def unexpected_unlink(*args, **kwargs):
+            pytest.fail("rename must not unlink the original in a second operation")
+
+        native_rename.setattr(managed_files.os, "unlink", unexpected_unlink)
+        managed_files.change(root, second, 'renamed.txt')
     assert not second.exists()
     renamed=second.with_name('renamed.txt')
     assert renamed.read_text() == 'second'
@@ -157,6 +167,8 @@ def test_managed_upload_and_rename_preserve_existing_files(tmp_path):
 
 
 def test_file_http_upload_download_preview_and_delete(tmp_path, monkeypatch):
+    import errno
+
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from tcode_agent.research import ResearchEventSink
@@ -170,6 +182,12 @@ def test_file_http_upload_download_preview_and_delete(tmp_path, monkeypatch):
     monkeypatch.setattr(files_api, '_workdir_name_from_path', lambda *a: 'w')
     monkeypatch.setattr(ResearchEventSink, 'append', lambda *a, **k: None)
     response_on_disk = managed_files.response
+    resolve_access = files_api._resolve_local_file_access
+
+    def resolve_in_worker(*args, **kwargs):
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        return resolve_access(*args, **kwargs)
 
     def snapshot_in_worker(*args, **kwargs):
         with pytest.raises(RuntimeError, match="no running event loop"):
@@ -177,6 +195,7 @@ def test_file_http_upload_download_preview_and_delete(tmp_path, monkeypatch):
         return response_on_disk(*args, **kwargs)
 
     monkeypatch.setattr(managed_files, 'response', snapshot_in_worker)
+    monkeypatch.setattr(files_api, '_resolve_local_file_access', resolve_in_worker)
     app = FastAPI(); app.include_router(files_api.router)
     with TestClient(app) as client:
         uploaded = client.post('/api/files/upload?workspace_id=w', files={'file':('note.txt',b'hello')})
@@ -198,6 +217,12 @@ def test_file_http_upload_download_preview_and_delete(tmp_path, monkeypatch):
         (root/'preview.html').write_text('<h1>Preview</h1>')
         preview=client.get('/api/files/html-preview',params={'path':'preview.html'})
         assert preview.status_code == 200 and 'sandbox' in preview.headers['content-security-policy']
+        with monkeypatch.context() as unsupported:
+            unsupported.setattr(managed_files, "rename_exclusive", Mock(side_effect=OSError(errno.ENOTSUP, "unsupported")))
+            rejected = client.patch('/api/files/entry', json={'path': path, 'name': 'renamed.txt'})
+            assert rejected.status_code == 409
+            assert (root / path).read_bytes() == b'hello'
+            assert not (root / 'upload/renamed.txt').exists()
         assert client.patch('/api/files/entry',json={'path':path,'name':'renamed.txt'}).status_code == 200
         assert client.delete('/api/files/entry',params={'path':'upload/renamed.txt'}).status_code == 200
         assert not (root/'upload/renamed.txt').exists()
@@ -222,6 +247,51 @@ def test_upload_mirror_collision_retries_without_overwriting(tmp_path, monkeypat
     assert Path(result['path']).read_bytes() == b'hello'
     assert not (root/'upload/note.txt').exists()
     assert mirror.call_count == 2
+
+
+def test_upload_retains_attachment_when_project_grant_is_revoked_before_publication(tmp_path, monkeypatch):
+    import shutil
+    import sqlite3
+    from contextlib import closing
+    from io import BytesIO
+
+    from starlette.datastructures import UploadFile
+    from tcode_agent.research import ResearchEventSink
+    from tcode_agent.server import project_roots
+
+    runtime = str(tmp_path / "runtime")
+    monkeypatch.setenv("TCODE_DESKTOP_MANAGED", "1")
+    monkeypatch.setenv("TCODE_USER_WORKDIRS_ROOT", str(tmp_path / "workdirs"))
+    monkeypatch.setenv("TCODE_WORKSPACE_STATE_DB", str(tmp_path / "state.sqlite"))
+    owner = workdirs.WorkspaceContext("tenant", "owner", "workspace")
+    managed = Path(workdirs.create_user_workdir(
+        runtime, owner.workspace_id, tenant_id=owner.tenant_id, user_id=owner.user_id,
+    )["path"])
+    project = tmp_path / "project"
+    project.mkdir()
+    project_roots.attach(runtime, owner, str(project), "rw", primary=True)
+    monkeypatch.setattr(files_api.ServerState, "get_workdir", lambda: runtime)
+    monkeypatch.setattr(files_api, "_workspace_context_from_request", lambda *_args, **_kwargs: owner)
+    monkeypatch.setattr(files_api, "_resolve_user_workdir_path", lambda *_args: managed)
+    monkeypatch.setattr(ResearchEventSink, "append", lambda *_args, **_kwargs: None)
+    copy = shutil.copyfileobj
+
+    def revoke_after_copy(source, target, length=0):
+        copy(source, target, length)
+        if length == 1024 * 1024:
+            with closing(sqlite3.connect(workdirs.workspace_state_db_path(runtime))) as other, other:
+                other.execute("UPDATE desktop_roots SET access='ro' WHERE root_id='primary'")
+
+    monkeypatch.setattr(shutil, "copyfileobj", revoke_after_copy)
+    uploaded = run(files_api.upload_file(
+        request(), UploadFile(BytesIO(b"keep this attachment"), filename="note.txt"),
+        session_id="", workdir_name="", workspace_id=owner.workspace_id, relative_path="",
+    ))
+
+    assert Path(uploaded["path"]).read_bytes() == b"keep this attachment"
+    assert project_roots.list_roots(runtime, owner)[0]["access"] == "ro"
+    assert not (project / "upload/note.txt").exists()
+    assert not list((project / "upload").glob(".native-*"))
 
 
 @pytest.mark.parametrize('mode', ['declared', 'chunked', 'within_overhead'])
@@ -302,6 +372,9 @@ def test_interrupted_download_removes_private_copy(tmp_path):
     copy=Path(response.path)
     async def broken_send(message):
         raise OSError('client disconnected')
+    async def receive():
+        # No incoming ASGI message while the response is being sent.
+        await asyncio.Event().wait()
     with pytest.raises(OSError):
-        run(response({'type':'http','method':'GET','headers':[]},AsyncMock(),broken_send))
+        run(response({'type':'http','method':'GET','headers':[]},receive,broken_send))
     assert not copy.exists()

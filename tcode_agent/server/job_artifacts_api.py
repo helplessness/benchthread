@@ -4,6 +4,7 @@ Routes retain their original paths and are registered by app.py.
 """
 
 import asyncio
+import json
 import mimetypes
 import os
 import time
@@ -51,12 +52,13 @@ from .schemas import JobActionRequest, JobPreviewTicketRequest
 
 workspace_router = APIRouter()
 router = APIRouter()
+# Bound JSON parsing. Escaping can expand a 512 KiB text preview up to six times.
+_ARTIFACT_JSON_BYTES = 4 * 1024 * 1024
 _ARTIFACT_DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=30, sock_read=60)
 _ARTIFACT_DOWNLOAD_HEADERS = (
     "Content-Type", "Content-Disposition", "Content-Length", "Content-Encoding",
     "Content-Range", "Accept-Ranges", "ETag", "Last-Modified",
 )
-
 
 
 async def _load_job_for_request(
@@ -194,34 +196,72 @@ async def resume_job(job_id: str, payload: JobActionRequest, request: Request):
     )
 
 
-async def _proxy_remote_artifact_json(
-    remote_base_url: str,
-    endpoint: str,
-    params: dict[str, Any],
-) -> dict[str, Any]:
-    if not remote_base_url:
-        raise HTTPException(502, "Remote artifact base URL is not configured")
-    filtered = {k: v for k, v in params.items() if v not in (None, "")}
-    url = f"{remote_base_url.rstrip('/')}{endpoint}"
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, params=filtered) as resp:
-                data = await resp.json(content_type=None)
-                if resp.status >= 400:
-                    detail = data.get("detail") if isinstance(data, dict) else None
-                    raise HTTPException(resp.status, str(detail or "Remote artifact request failed"))
-                return data if isinstance(data, dict) else {}
-    except HTTPException:
-        raise
-    except aiohttp.ClientError as exc:
-        raise HTTPException(502, f"Remote artifact request failed: {exc}")
-
-
 async def _read_upstream_prefix(upstream: aiohttp.ClientResponse, limit: int) -> bytes:
     try:
         return await upstream.content.readexactly(limit)
     except asyncio.IncompleteReadError as exc:
         return exc.partial
+
+
+async def _proxy_remote_artifact_json(
+    url: str, params: dict[str, str], *, allow_preview_fallback: bool = False
+) -> dict[str, Any] | None:
+    try:
+        async with aiohttp.ClientSession(auto_decompress=False) as session:
+            async with session.get(url, params=params, headers={"Accept-Encoding": "identity"}) as upstream:
+                if upstream.status >= 400:
+                    body = await _read_upstream_prefix(upstream, 4096)
+                else:
+                    encoding = upstream.headers.get("Content-Encoding", "identity").strip().lower()
+                    if encoding != "identity":
+                        if allow_preview_fallback:
+                            return None
+                        raise HTTPException(502, "Unexpected encoding in remote artifact listing")
+                    if (upstream.content_length or 0) > _ARTIFACT_JSON_BYTES:
+                        body = None
+                    else:
+                        body = await _read_upstream_prefix(upstream, _ARTIFACT_JSON_BYTES + 1)
+                    if body is None or len(body) > _ARTIFACT_JSON_BYTES:
+                        if allow_preview_fallback:
+                            return None
+                        raise HTTPException(502, "Remote artifact listing exceeds the response size limit")
+                try:
+                    data = json.loads(body) if body.strip() else {}
+                except ValueError as exc:
+                    if upstream.status < 400:
+                        raise HTTPException(502, "Invalid remote artifact response") from exc
+                    data = {}
+                if upstream.status >= 400:
+                    detail = data.get("detail") if isinstance(data, dict) else None
+                    raise HTTPException(upstream.status, str(detail or "Remote artifact request failed"))
+                return data if isinstance(data, dict) else {}
+    except (aiohttp.ClientError, TimeoutError) as exc:
+        raise HTTPException(502, "Remote artifact request failed") from exc
+
+
+async def _read_legacy_remote_artifact_preview(
+    url: str, params: dict[str, str]
+) -> tuple[str, int | None, bool]:
+    limit = managed_files.TEXT_PREVIEW_BYTES
+    headers = {"Range": f"bytes=0-{limit}", "Accept-Encoding": "identity"}
+    try:
+        async with aiohttp.ClientSession(auto_decompress=False) as session:
+            async with session.get(url, params=params, headers=headers) as upstream:
+                if upstream.status >= 400:
+                    raise HTTPException(upstream.status, "Remote artifact preview failed")
+                if upstream.headers.get("Content-Encoding", "identity").lower() != "identity":
+                    raise HTTPException(502, "Unexpected encoding in remote artifact preview")
+                data = await _read_upstream_prefix(upstream, limit + 1)
+                size = upstream.content_length
+                if upstream.status == 206:
+                    total = upstream.headers.get("Content-Range", "").rpartition("/")[2]
+                    size = int(total) if total.isascii() and total.isdigit() and len(total) <= 20 else None
+                truncated = len(data) > limit or (size is not None and size > len(data))
+                if size is None and not truncated:
+                    size = len(data)
+                return managed_files.decode_text_preview(data, truncated=truncated), size, truncated
+    except (aiohttp.ClientError, TimeoutError) as exc:
+        raise HTTPException(502, "Remote artifact preview failed") from exc
 
 
 class _UpstreamStream(StreamingResponse):
@@ -284,49 +324,53 @@ async def list_job_artifacts(
     root: str = Query(default=""),
 ):
     _, workspace = await _load_job_for_request(job_id, request)
-    artifact_source, target_path, normalized_root = _resolve_job_artifact_access(
-        workspace,
+    artifact_source, target_path, normalized_root = await asyncio.to_thread(
+        _resolve_job_artifact_access, workspace,
         root=root,
         path=path,
     )
-    remote_base_url = str(artifact_source.get("remote_base_url", "") or "").strip()
+    remote_base_url = str(artifact_source.get("remote_base_url") or "").strip().rstrip("/")
     if remote_base_url:
         data = await _proxy_remote_artifact_json(
-            remote_base_url,
-            f"/api/jobs/{job_id}/artifacts",
-            {"path": path, "root": root},
-        )
+            f"{remote_base_url}/api/jobs/{job_id}/artifacts",
+            {key: value for key, value in {"path": path, "root": root}.items() if value},
+        ) or {}
         data.setdefault("job_id", job_id)
         data.setdefault("artifact_source", artifact_source)
         return data
 
-    if target_path is None or not target_path.is_dir():
-        raise HTTPException(400, "Artifact path is not a directory")
-
-    items: list[dict[str, Any]] = []
-    for entry in os.scandir(target_path):
-        if entry.name in ["__pycache__", "node_modules", ".git", "venv", ".venv"]:
-            continue
-        item = {
-            "name": entry.name,
-            "path": _relative_artifact_path(entry.path, normalized_root),
-            "type": "directory" if entry.is_dir() else "file",
-        }
-        if not entry.is_dir():
-            try:
-                item["size"] = entry.stat().st_size
-            except Exception:
-                item["size"] = 0
-            item["preview_type"] = _preview_entry_kind_for_path(entry.path)
-        items.append(item)
-    items.sort(key=lambda item: (item["type"] != "directory", str(item["name"]).lower()))
     return {
         "job_id": job_id,
         "path": path,
         "root": normalized_root,
         "artifact_source": artifact_source,
-        "items": items,
+        "items": await asyncio.to_thread(_list_local_job_artifacts, target_path, normalized_root),
     }
+
+
+def _list_local_job_artifacts(target_path: Path | None, root: str) -> list[dict[str, Any]]:
+    if target_path is None or not target_path.is_dir():
+        raise HTTPException(400, "Artifact path is not a directory")
+    items: list[dict[str, Any]] = []
+    with os.scandir(target_path) as entries:
+        for entry in entries:
+            if entry.name in {"__pycache__", "node_modules", ".git", "venv", ".venv"}:
+                continue
+            directory = entry.is_dir()
+            item = {
+                "name": entry.name,
+                "path": _relative_artifact_path(entry.path, root),
+                "type": "directory" if directory else "file",
+            }
+            if not directory:
+                try:
+                    item["size"] = entry.stat().st_size
+                except OSError:
+                    item["size"] = 0
+                item["preview_type"] = _preview_entry_kind_for_path(entry.path)
+            items.append(item)
+    items.sort(key=lambda item: (item["type"] != "directory", str(item["name"]).lower()))
+    return items
 
 
 @router.get("/api/jobs/{job_id}/artifacts/content")
@@ -342,26 +386,38 @@ async def get_job_artifact_content(
         root=root,
         path=path,
     )
-    remote_base_url = str(artifact_source.get("remote_base_url", "") or "").strip()
-    if remote_base_url:
-        data = await _proxy_remote_artifact_json(
-            remote_base_url,
-            f"/api/jobs/{job_id}/artifacts/content",
-            {"path": path, "root": root},
-        )
-        data.setdefault("job_id", job_id)
-        data.setdefault("artifact_source", artifact_source)
-        return data
-
-    if target_path is None or not target_path.is_file():
-        raise HTTPException(404, "Artifact file not found")
+    remote_base_url = str(artifact_source.get("remote_base_url") or "").strip().rstrip("/")
     try:
-        content, size, truncated = await asyncio.to_thread(
-            managed_files.read_text_preview, Path(normalized_root), target_path
-        )
-    except UnicodeDecodeError as exc:
+        if remote_base_url:
+            url = f"{remote_base_url}/api/jobs/{job_id}/artifacts"
+            params = {key: value for key, value in {"path": path, "root": root}.items() if value}
+            data = await _proxy_remote_artifact_json(
+                f"{url}/content", params, allow_preview_fallback=True
+            )
+            if data is not None:
+                content = data.get("content")
+                if isinstance(content, str):
+                    raw = content.encode("utf-8")
+                    if len(raw) > managed_files.TEXT_PREVIEW_BYTES:
+                        data["content"] = managed_files.decode_text_preview(raw, truncated=True)
+                        data["truncated"] = True
+                data.setdefault("job_id", job_id)
+                data.setdefault("artifact_source", artifact_source)
+                data.setdefault("truncated", False)
+                return data
+            content, size, truncated = await _read_legacy_remote_artifact_preview(
+                f"{url}/download", params
+            )
+            filename = Path(path).name
+        else:
+            if target_path is None or not target_path.is_file():
+                raise HTTPException(404, "Artifact file not found")
+            content, size, truncated = await asyncio.to_thread(
+                managed_files.read_text_preview, Path(normalized_root), target_path
+            )
+            filename = target_path.name
+    except UnicodeError as exc:
         raise HTTPException(400, "Cannot read artifact file as text") from exc
-
     return {
         "job_id": job_id,
         "path": path,
@@ -369,8 +425,8 @@ async def get_job_artifact_content(
         "content": content.replace("\r\n", "\n").replace("\r", "\n"),
         "size": size,
         "truncated": truncated,
-        "content_type": mimetypes.guess_type(target_path.name)[0] or "text/plain",
-        "preview_type": _preview_entry_kind_for_path(target_path.as_posix()),
+        "content_type": mimetypes.guess_type(filename)[0] or "text/plain",
+        "preview_type": _preview_entry_kind_for_path(filename),
         "artifact_source": artifact_source,
     }
 
@@ -456,56 +512,52 @@ async def proxy_job_preview(
             filtered_params.append((key, value))
     query_string = urlencode(filtered_params, doseq=True)
 
-    if ticket:
-        clean_path = f"/api/job-preview/{job_id}/{port}"
-        if subpath:
-            clean_path = f"{clean_path}/{subpath}"
-        if query_string:
-            clean_path = f"{clean_path}?{query_string}"
-        response = RedirectResponse(url=clean_path, status_code=307)
-        response.set_cookie(
-            key=_PREVIEW_TICKET_COOKIE,
-            value=ticket_value,
-            max_age=_PREVIEW_TICKET_TTL_SECONDS,
-            httponly=True,
-            samesite="lax",
-            path=_preview_cookie_path(job_id, port),
-        )
-        return response
-
-    target_url = f"http://127.0.0.1:{int(port)}"
-    if subpath:
-        target_url = f"{target_url}/{subpath}"
+    cookie_path = _preview_cookie_path(job_id, port)
+    suffix = f"/{subpath}" if subpath else ""
     if query_string:
-        target_url = f"{target_url}?{query_string}"
+        suffix = f"{suffix}?{query_string}"
+    if ticket:
+        response = RedirectResponse(url=f"{cookie_path}{suffix}", status_code=307)
+        _set_preview_cookie(response, cookie_path, ticket_value)
+        return response
+    return await _stream_job_preview(
+        f"http://127.0.0.1:{int(port)}{suffix}", job_id, port,
+        request.headers.get("Accept-Encoding") or "identity", ticket_value,
+    )
 
+
+def _set_preview_cookie(response: Response, path: str, ticket_value: str) -> None:
+    response.set_cookie(
+        key=_PREVIEW_TICKET_COOKIE,
+        value=ticket_value,
+        max_age=_PREVIEW_TICKET_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        path=path,
+    )
+
+
+async def _stream_job_preview(
+    url: str, job_id: str, port: int, accept_encoding: str, ticket_value: str,
+) -> StreamingResponse:
+    session = aiohttp.ClientSession(auto_decompress=False)
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(target_url, allow_redirects=False) as upstream:
-                body = await upstream.read()
-                headers: dict[str, str] = {}
-                content_type = upstream.headers.get("Content-Type")
-                if content_type:
-                    headers["content-type"] = content_type
-                location = upstream.headers.get("Location")
-                if location:
-                    headers["location"] = _rewrite_preview_location(
-                        location, job_id, port
-                    )
-
-                response = Response(
-                    content=body,
-                    status_code=upstream.status,
-                    headers=headers,
-                )
-                response.set_cookie(
-                    key=_PREVIEW_TICKET_COOKIE,
-                    value=ticket_value,
-                    max_age=_PREVIEW_TICKET_TTL_SECONDS,
-                    httponly=True,
-                    samesite="lax",
-                    path=_preview_cookie_path(job_id, port),
-                )
-                return response
-    except aiohttp.ClientError as exc:
-        raise HTTPException(502, f"Preview upstream request failed: {exc}")
+        upstream = await session.get(url, headers={"Accept-Encoding": accept_encoding}, allow_redirects=False)
+        headers = {
+            name: upstream.headers[name]
+            for name in ("Content-Type", "Content-Encoding", "Content-Length")
+            if name in upstream.headers
+        }
+        if upstream.status < 200 or upstream.status in {204, 304}:
+            headers.pop("Content-Length", None)
+        if location := upstream.headers.get("Location"):
+            headers["Location"] = _rewrite_preview_location(location, job_id, port)
+        response = _UpstreamStream(session, upstream, headers)
+        _set_preview_cookie(response, _preview_cookie_path(job_id, port), ticket_value)
+        return response
+    except BaseException as exc:
+        with CancelScope(shield=True):
+            await session.close()
+        if isinstance(exc, (aiohttp.ClientError, TimeoutError)):
+            raise HTTPException(502, f"Preview upstream request failed: {exc}") from exc
+        raise

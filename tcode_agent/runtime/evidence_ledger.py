@@ -8,6 +8,8 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from .source_receipts import checked_citations, observed_source_records
+
 
 _EVIDENCE_TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+|[\u4e00-\u9fff]{2,}")
 
@@ -172,20 +174,8 @@ class EvidenceLedger:
                 # unrelated successful read/style or another drawing.
                 arguments = getattr(tool_call, "arguments", {}) or {}
                 if ordinary_source_review and state_value == "completed" and not error and not metadata.get("execution_skipped"):
-                    structured = metadata.get("structuredContent")
-                    if isinstance(structured, dict) and structured.get("ok") is not False:
-                        records = structured.get("papers", [structured.get("paper")])
-                        if isinstance(records, list):
-                            sources = []
-                            for row in records[:12]:
-                                if not isinstance(row, dict) or not isinstance(row.get("title"), str):
-                                    continue
-                                abstract = row.get("abstract")
-                                sources.append({"title": row["title"][:200],
-                                                "doi": str(row.get("doi") or "")[:120],
-                                                "abstract_excerpt": abstract[:600] if isinstance(abstract, str) else ""})
-                            if sources:
-                                refs["source_records"] = sources
+                    if sources := observed_source_records(tool_call):
+                        refs["source_records"] = sources
                     if tool_name == "webfetch" and arguments.get("view") == "sections":
                         refs["source_view"] = "section_index_only"
                 if (include_web_evidence and tool_name == "webfetch" and isinstance(arguments, dict)
@@ -194,6 +184,14 @@ class EvidenceLedger:
                     # contain adjacent experiments with different substrates.
                     limit = max(limit, 8500)
                     refs["web_evidence_section"] = True
+                public_browser = metadata.get("public_browser_evidence") if tool_name == "task" else None
+                if (include_web_evidence and state_value == "completed" and not error
+                        and isinstance(public_browser, dict) and str(public_browser.get("text") or "").strip()):
+                    refs["browser_page_read"] = True
+                    refs["browser_public_url"] = public_browser.get("url")
+                    refs["browser_public_title"] = str(public_browser.get("title") or "")[:240]
+                    content = str(public_browser["text"])[:4000]
+                    limit = max(limit, 4200)
                 refs["call_order"] = len(entries) + 1
                 if (state_value == "completed" and not error and metadata.get("tracker") == "sqlite"
                         and metadata.get("accepted_async") is True and metadata.get("identifier_kind") == "local_acceptance_id"
@@ -308,6 +306,7 @@ class EvidenceLedger:
                     expected_paths.add(str(artifact.get("path") or "").strip())
 
         bound_ids = {row['call_id'] for row in self.goal_claim_bindings}
+        cited_sources = {url for url, _, _ in checked_citations(candidate, [])} if self.ordinary_source_review else set()
         ranked: list[tuple[float, int, EvidenceEntry]] = []
         for index, entry in enumerate(self.entries):
             serialized_refs = json.dumps(
@@ -336,6 +335,8 @@ class EvidenceLedger:
                 score += 0.25
             if entry.call_id in bound_ids:
                 score += 10
+            if cited_sources.intersection(row["url"] for row in entry.references.get("source_records", [])):
+                score += 1
             if score > 0 or not query_tokens:
                 ranked.append((score, index, entry))
 

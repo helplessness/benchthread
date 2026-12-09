@@ -1,7 +1,7 @@
 import { renderToString } from 'solid-js/web';
 import { describe, expect, it } from 'vitest';
 import DesktopStudioShell from '../desktop-app/DesktopStudioShell';
-import WebStudioShell from '../web/WebStudioShell';
+import StudioShell from './StudioShell';
 import type { StudioShellProps } from './studioControls';
 
 const noop = () => {};
@@ -20,12 +20,12 @@ const props: StudioShellProps = {
 };
 
 describe('工作区布局', () => {
-  it.each([['desktop', DesktopStudioShell], ['web', WebStudioShell]] as const)('%s 组装自己的导航和分栏，使用同一份业务内容', (surface, Shell) => {
+  it.each([['desktop', DesktopStudioShell], ['web', StudioShell]] as const)('%s 共用工作区布局，按平台提供原生入口', (surface, Shell) => {
     const html = renderToString(() => <Shell {...props}/>);
     for (const text of ['共享会话内容', '共享预览内容', '侧边标签', '关闭任务改动标签', '布局与面板']) expect(html).toContain(text);
-    for (const text of ['studio-sidebar-split', 'studio-browser-host', 'studio-command-trigger']) {
+    for (const text of ['studio-browser-host', 'studio-command-trigger']) {
       expect(html.includes(text)).toBe(surface === 'desktop');
     }
-    expect(html.includes('管理和查看可用 Skills')).toBe(surface === 'web');
+    expect(html).not.toContain('管理和查看可用 Skills');
   });
 });

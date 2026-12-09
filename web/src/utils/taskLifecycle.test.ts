@@ -9,6 +9,15 @@ const session = (outcome = '', messages: any[] = []) => ({
 });
 
 describe('deriveTaskLifecyclePhase', () => {
+  it('uses goal acceptance without overriding active asynchronous work or user input', () => {
+    const goal = { ...session('partial'), goal_terminal_status: 'completed' as const };
+    expect(deriveTaskLifecyclePhase({ session: goal })).toBe('completed');
+    expect(deriveTaskLifecyclePhase({ session: { ...goal, goal_terminal_status: 'blocked' } })).toBe('blocked');
+    expect(deriveTaskLifecyclePhase({ session: goal, hasQuestion: true })).toBe('clarifying');
+    expect(deriveTaskLifecyclePhase({ session: {
+      ...goal, task_runtime: { ...goal.task_runtime!, active_counts: { waiting_external: 1 } },
+    } })).toBe('executing');
+  });
   it('prioritizes live user and execution signals over stale outcomes', () => {
     expect(deriveTaskLifecyclePhase({ session: session('completed'), hasQuestion: true })).toBe('clarifying');
     expect(deriveTaskLifecyclePhase({ session: session('completed'), hasPermissionRequest: true })).toBe('awaiting_authorization');

@@ -5,17 +5,16 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-import zipfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .package import (
-    inspect_package,
+    OpenPackage,
+    _sign_digest_with_public_key,
+    open_package,
     public_key_fingerprint,
-    public_key_pem,
-    sign_digest,
     verify_digest_signature,
 )
 
@@ -160,25 +159,23 @@ class CommunityRegistry:
     ) -> CommunityRelease:
         """校验包并提交一个默认为 community 的不可变版本。"""
 
-        package = inspect_package(package_path)
-        package_file = Path(package_path).resolve()
-        with zipfile.ZipFile(package_file) as archive:
-            manifest = json.loads(archive.read("plugin.json").decode("utf-8"))
+        with open_package(package_path) as opened:
+            package = opened.info
+            manifest = opened.manifest
         signature = ""
         public_key = ""
         fingerprint = ""
         if bool(signer.strip()) != bool(private_key_path):
             raise ValueError("signer and private signing key must be provided together")
         if private_key_path is not None:
-            public_key = public_key_pem(private_key_path)
-            signature = sign_digest(str(package["sha256"]), private_key_path)
+            signature, public_key = _sign_digest_with_public_key(str(package["sha256"]), private_key_path)
             fingerprint = public_key_fingerprint(public_key)
         release = CommunityRelease(
             name=str(package["name"]),
             version=str(package["version"]),
             sdk=str(manifest.get("sdk") or ""),
             python=str(manifest.get("python") or ""),
-            package=str(package_file),
+            package=str(package["path"]),
             sha256=str(package["sha256"]),
             size=int(package["size"]),
             permissions=tuple(
@@ -264,16 +261,23 @@ class CommunityRegistry:
         self._write(document)
         return selected
 
-    def verify_release(self, release: CommunityRelease) -> tuple[bool, list[str]]:
+    def verify_release(
+        self, release: CommunityRelease, *, package: OpenPackage | None = None,
+    ) -> tuple[bool, list[str]]:
         """验证包存在性、摘要和可选签名，但不自动授予权限。"""
 
+        if package is None:
+            path = Path(release.package)
+            if not path.is_file():
+                return False, ["package file is missing"]
+            with open_package(path) as opened:
+                return self.verify_release(release, package=opened)
+
         errors: list[str] = []
-        path = Path(release.package)
-        if not path.is_file():
-            return False, ["package file is missing"]
-        package = inspect_package(path)
-        if package["sha256"] != release.sha256:
+        if package.info["sha256"] != release.sha256:
             errors.append("package digest mismatch")
+        if (package.info["name"], package.info["version"]) != (release.name, release.version):
+            errors.append("package identity does not match registry release")
         if release.signature or release.public_key:
             if not release.signature or not release.public_key:
                 errors.append("signature metadata is incomplete")

@@ -24,7 +24,7 @@ def short_desktop_profile():
 
 @pytest.mark.skipif(os.environ.get("TCODE_RUN_DESKTOP_RESTART_E2E") != "1",
                     reason="opt-in real Electron restart")
-@pytest.mark.parametrize("scenario", ["restart", "settings"])
+@pytest.mark.parametrize("scenario", ["restart", "settings", "stream", "stage", "paper_browser"])
 def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, monkeypatch, scenario):
     repo = Path(__file__).resolve().parents[2]
     electron = repo / "desktop/node_modules/.bin/electron"
@@ -46,14 +46,31 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
     ordinary = "普通聊天隔离回归：只回复确认。"
     resumed_reply = "回显回执已读，等待确认。"
     ordinary_reply = "普通聊天已恢复。"
+    slow_prompt = "流式断线测试：请只回复确认。"
+    slow_reply = "断线前落库的原始回答。"
+    stage_objective = "把虚构展览公告分两步核对：先核对展厅名称，再核对开放时间，最后合并答复。"
+    stage_reply = "展厅名称已核对为松林厅，开放时间还没核对。"
+    stage_final = "松林厅每天上午九点开放，两项核对均已完成。"
+    paper_goal = "核对指定文献 PMID 555123 的公开原文，报告公告中的开放日期。只核对这篇文献。"
+    paper_page = "https://93.184.216.34/fixture-public-archive"
+    paper_excerpt = "The public archive register records an opening date of 4 May 1937."
+    paper_stage = "检索已找到指定文献，下载入口没拿到原文。"
+    paper_final = f"核对到指定文献的公开原文：{paper_excerpt}"
+    paper_doi = "10.5555/desktop-archive(1937)"
+    search_tool = "mcp_paper-search-mcp_search_papers"
+    download_tool = "mcp_paper-download-mcp_download_paper"
+    paper_calls = {"search": 0, "download": 0}
     observations = {"submitted": 0, "resumed": 0}
     probe_models = []
     model_errors = []
     requested = False
     activated = False
+    slow_calls = 0
+    slow_release = asyncio.Event()
+    continuation = asyncio.Event()
 
     async def model(request):
-        nonlocal requested, activated
+        nonlocal requested, activated, slow_calls
         body = await request.json()
         messages = body.get("messages", [])
         if messages == [{"role": "user", "content": "Reply OK"}]:
@@ -63,7 +80,52 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
         definitions = [item.get("function", {}).get("name", "") for item in body.get("tools", [])]
         answer = "等待既有任务，不再次提交。"
         call = None
-        if ordinary in latest:
+        if scenario == 'paper_browser' and 'independent outcome acceptance validator' in prompt and paper_goal in latest:
+            payload, _ = json.JSONDecoder().raw_decode(latest[latest.index('{"contract":'):])
+            passed = paper_excerpt in payload['candidate'] and paper_excerpt in json.dumps(payload['evidence_ledger'])
+            answer = json.dumps({"verdict": "pass" if passed else "partial", "confidence": 0.95 if passed else 0.2,
+                                 "unsupported_claims": [] if passed else ["未读原文"],
+                                 "criterion_assessments": {row['criterion_id']: "pass" if passed else "uncertain"
+                                                           for row in payload['contract']['success_criteria']}})
+        elif scenario == 'paper_browser' and paper_goal in prompt:
+            next_call = None
+            if paper_excerpt in prompt:
+                answer = paper_final
+            elif "本轮是有限补证" in prompt:
+                answer = paper_stage
+            elif not paper_calls['search'] and search_tool not in definitions and 'capability_catalog' in definitions:
+                next_call = ('capability_catalog', {"action": "activate", "tool_ids": [search_tool, download_tool]})
+            elif not paper_calls['search'] and search_tool in definitions:
+                next_call = (search_tool, {"query": "PMID 555123"})
+            elif not paper_calls['download'] and download_tool in definitions:
+                next_call = (download_tool, {"doi": paper_doi})
+            elif 'goal_checkpoint' in definitions:
+                next_call = ('goal_checkpoint', {"state": "blocked", "progress": paper_stage, "next_step": "补查公开原文"})
+            if next_call:
+                call = {"id": 'paper_' + next_call[0], "type": "function", "function": {
+                    "name": next_call[0], "arguments": json.dumps(next_call[1], ensure_ascii=False)}}
+        elif scenario == 'stage' and 'independent outcome acceptance validator' in prompt and stage_final in latest:
+            start = latest.index('{"contract":')
+            payload, _ = json.JSONDecoder().raw_decode(latest[start:])
+            assert payload['candidate'] == stage_final
+            answer = json.dumps({"verdict": "pass", "confidence": 0.95,
+                                 "criterion_assessments": {row['criterion_id']: "pass"
+                                                           for row in payload['contract']['success_criteria']}})
+        elif stage_objective in latest:
+            if continuation.is_set():
+                await asyncio.wait_for(slow_release.wait(), 25)
+                answer = stage_final
+            elif "goal_checkpoint" in definitions:
+                continuation.set()
+                answer = stage_reply
+                call = {"id": "call_stage", "type": "function", "function": {"name": "goal_checkpoint",
+                        "arguments": json.dumps({"state": "continue", "progress": "展厅名称已经核对",
+                                                 "next_step": "核对开放时间并合并答复"}, ensure_ascii=False)}}
+        elif slow_prompt in latest:
+            slow_calls += 1
+            await asyncio.wait_for(slow_release.wait(), 25)
+            answer = slow_reply
+        elif ordinary in latest:
             answer = ordinary_reply
         elif marker in prompt and objective in prompt and guidance in prompt:
             observations["resumed"] += 1
@@ -85,6 +147,8 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
         base = {"id": "chatcmpl-fixture", "created": 1, "model": "fixture"}
         if body.get("stream"):
             delta = {"role": "assistant", **({"tool_calls": [{"index": 0, **call}]} if call else {"content": answer})}
+            if call and call['id'] == 'call_stage':
+                delta['content'] = answer
             async def frames():
                 for value, reason in ((delta, None), ({}, finish)):
                     data = {**base, "object": "chat.completion.chunk", "choices": [
@@ -94,11 +158,16 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
             return StreamingResponse(frames(), media_type="text/event-stream")
         return JSONResponse({**base, "object": "chat.completion", "choices": [{
             "index": 0, "finish_reason": finish, "message": {"role": "assistant",
-                **({"content": None, "tool_calls": [call]} if call else {"content": answer})}
+                "content": answer if not call or call['id'] == 'call_stage' else None,
+                **({"tool_calls": [call]} if call else {})}
         }], "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}})
 
     async def probe(_):
         return JSONResponse(observations)
+
+    async def release_model(_):
+        slow_release.set()
+        return JSONResponse({"released": True})
 
     async def check():
         release = asyncio.Event()
@@ -109,6 +178,22 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
         def external_gateway(server, echo_text):
             # The server implements only the external Job Protocol shape used
             # by this desktop fixture. The remote task lives outside Electron.
+            if scenario == 'paper_browser':
+                @server.tool
+                def search_papers(query: str) -> dict:
+                    assert query == 'PMID 555123'
+                    paper_calls['search'] += 1
+                    return {'ok': True, 'papers': [
+                        {'title': 'Requested archive register', 'doi': paper_doi, 'pmid': '555123', 'url': paper_page},
+                        {'title': 'Unrelated archive index', 'doi': '10.5555/unrelated', 'pmid': '555222'},
+                    ]}
+
+                @server.tool
+                def download_paper(doi: str, workspace_root: str = "") -> dict:
+                    assert doi == paper_doi
+                    paper_calls['download'] += 1
+                    return {'ok': False, 'error_code': 'download_source_timeout'}
+
             @server.tool
             def describe_target_tool(input: dict) -> dict:
                 args = input.get("arguments", {})
@@ -141,7 +226,8 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
                 return {**ids, "status": "completed", "validated": True, "result_type": "generic",
                         "target_result": {"structuredContent": result}}
 
-        routes = [Route("/v1/chat/completions", model, methods=["POST"]), Route("/fixture-probe", probe)]
+        routes = [Route("/v1/chat/completions", model, methods=["POST"]), Route("/fixture-probe", probe),
+                  Route("/fixture-release-model", release_model, methods=["POST"])]
         async with echo_server(routes=routes, configure=external_gateway) as (endpoint, calls, _):
             base = endpoint.removesuffix("/mcp")
             service = dict(id="restart", name="Restart fixture", kind="chat", protocol="openai_compatible",
@@ -151,7 +237,8 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
                 "desktop_model_services": {"restart": service}, "embeddings": {"enabled": False},
             }))
             (config / "mcp_agent_config.json").write_text(json.dumps({"agents": {"build": {
-                "allowed_tools": ["job-protocol-mcp"], "allowed_routed_servers": ["simple-demo-mcp"],
+                "allowed_tools": ["job-protocol-mcp"] + (["paper-search-mcp", "paper-download-mcp"] if scenario == "paper_browser" else []),
+                "allowed_routed_servers": ["simple-demo-mcp"],
             }}}))
             (profile / "fixture.json").write_text(json.dumps(dict(
                 environment={**{key: os.environ[key] for key in ("PATH", "LANG", "TMPDIR") if key in os.environ},
@@ -160,9 +247,13 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
                     "TCODE_DESKTOP_DEV_LOCAL_SERVICES": "1", "TCODE_OUTCOME_GUARD": "0",
                     "TCODE_DESKTOP_MODEL_RESTART_KEY": "fixture-only", "TCODE_BRIDGE_POLL_SECONDS": "1",
                     "TCODE_BRIDGE_LEASE_SECONDS": "15", "TCODE_ASYNC_WATCHER_INTERVAL_SECONDS": "1",
+                    "TCODE_AGENT_STREAM_FIRST_ITEM_TIMEOUT_SECONDS": "5", "TCODE_AGENT_STREAM_NEXT_ITEM_TIMEOUT_SECONDS": "5",
                     "PYTHONDONTWRITEBYTECODE": "1", "NO_PROXY": "127.0.0.1,localhost"},
                 probe=base + "/fixture-probe", objective=objective, input=echo, guidance=guidance, ordinary=ordinary,
-                resumedReply=resumed_reply, ordinaryReply=ordinary_reply)))
+                resumedReply=resumed_reply, ordinaryReply=ordinary_reply, slowPrompt=slow_prompt, slowReply=slow_reply,
+                stageObjective=stage_objective, stageReply=stage_reply, stageFinal=stage_final,
+                paperGoal=paper_goal, paperPage=paper_page, paperExcerpt=paper_excerpt, paperStage=paper_stage, paperFinal=paper_final,
+                releaseModel=base + "/fixture-release-model")))
             env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "LANG", "USER", "LOGNAME") if key in os.environ}
             env.update(TCODE_DESKTOP_PYTHON=sys.executable, HOME=str(home))
             async def desktop(phase):
@@ -192,10 +283,32 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
             (config / "mcp_exec_only.json").write_text(json.dumps(target))
             (config / "desktop-mcp.json").write_text(json.dumps({
                 "job-protocol-mcp": {"url": endpoint},
+                **({name: {"url": endpoint} for name in ["paper-search-mcp", "paper-download-mcp"]} if scenario == "paper_browser" else {}),
                 **target,
             }))
             original_model_config = (config / 'tcode.json').read_bytes()
             try:
+                if scenario == "paper_browser":
+                    await desktop("paper_browser")
+                    assert paper_calls == {"search": 1, "download": 1}
+                    assert observations == {"submitted": 0, "resumed": 0} and not calls
+                    assert (config / 'tcode.json').read_bytes() == original_model_config
+                    return
+                if scenario == "stage":
+                    await desktop("stage")
+                    assert continuation.is_set() and slow_release.is_set()
+                    assert observations == {"submitted": 0, "resumed": 0} and not calls
+                    assert (config / 'tcode.json').read_bytes() == original_model_config
+                    return
+                if scenario == "stream":
+                    await desktop("stream")
+                    # One chat turn may make additional provider calls for its
+                    # own auxiliary work. Electron checks exact WS sends and
+                    # the persisted original message count.
+                    assert slow_calls >= 1
+                    assert observations == {"submitted": 0, "resumed": 0} and not calls
+                    assert (config / 'tcode.json').read_bytes() == original_model_config
+                    return
                 if scenario == "settings":
                     await desktop("settings")
                     assert probe_models == ['fixture-secondary']

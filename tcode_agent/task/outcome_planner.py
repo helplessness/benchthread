@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -23,7 +22,7 @@ from typing import Any, Optional
 
 from ..providers.base import ChatMessage
 from ..runtime.async_completion import async_continuation_identifier
-from ..runtime.verification import verification_chat
+from ..runtime.verification import parse_verification_object, verification_chat
 from .outcome_contract import OutcomeContract
 
 
@@ -414,7 +413,7 @@ class OutcomeContractPlanner:
             )
         except Exception:
             return {}
-        return cls._extract_json_object(str(getattr(response, "content", "") or ""))
+        return parse_verification_object(getattr(response, "content", ""))
 
     @staticmethod
     def _planner_timeout_seconds() -> float:
@@ -423,28 +422,6 @@ class OutcomeContractPlanner:
         except (TypeError, ValueError):
             value = 20.0
         return max(3.0, min(value, 60.0))
-
-    @staticmethod
-    def _extract_json_object(text: str) -> dict[str, Any]:
-        normalized = str(text or "").strip()
-        if normalized.startswith("```") and normalized.endswith("```"):
-            normalized = "\n".join(normalized.splitlines()[1:-1]).strip()
-        try:
-            value = json.loads(normalized)
-            return dict(value) if isinstance(value, dict) else {}
-        except Exception:
-            pass
-        decoder = json.JSONDecoder()
-        for index, char in enumerate(normalized):
-            if char != "{":
-                continue
-            try:
-                value, _ = decoder.raw_decode(normalized[index:])
-            except Exception:
-                continue
-            if isinstance(value, dict):
-                return dict(value)
-        return {}
 
     @classmethod
     def _compile_agent_decision(

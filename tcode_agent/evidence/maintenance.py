@@ -46,6 +46,13 @@ def meta(connection, key: str, default: str = "") -> str:
     return str(row[0]) if row else default
 
 
+def meta_values(connection, *keys: str) -> dict[str, str]:
+    placeholders = ",".join("?" for _ in keys)
+    return {key: str(value) for key, value in connection.execute(
+        f"SELECT key,value FROM evidence_meta WHERE key IN ({placeholders})", keys,
+    )}
+
+
 def put_meta(connection, key: str, value) -> None:
     connection.execute("INSERT OR REPLACE INTO evidence_meta VALUES(?,?)", (key, str(value)))
 
@@ -165,23 +172,30 @@ def public_status(workdir: str) -> dict:
     from .store import EvidenceStore
 
     with EvidenceStore._open(workdir) as connection:
-        job = state(connection)
-        version = meta(connection, "vector_version")
-        vector_ready = bool(meta(connection, "vector_path")) or version and meta(connection, 'vector_revision') == meta(connection, 'revision', '0')
-        semantic = "disabled" if os.getenv("TCODE_EVIDENCE_SEMANTIC_SEARCH", "1") == "0" else "unconfigured" if not EmbeddingProvider.is_enabled(workdir) else "ready" if vector_ready and version == EmbeddingProvider.version(workdir) else "pending"
-        if semantic not in {'disabled', 'unconfigured'} and not FaissVectorStore.available():
-            semantic = 'unavailable'
-        if semantic == "ready" and meta(connection, "vector_revision") != meta(connection, "revision", "0"):
-            semantic = "updating"
-        if job.get("vector_error") and semantic not in {'disabled', 'unconfigured'}:
+        values = meta_values(connection, "maintenance", "vector_version", "vector_path", "vector_revision",
+                             "revision", "semantic_query_error_until", "search_index_version")
+    job = json.loads(values.get("maintenance", "{}"))
+    version = values.get("vector_version", "")
+    up_to_date = values.get("vector_revision", "") == values.get("revision", "0")
+    if os.getenv("TCODE_EVIDENCE_SEMANTIC_SEARCH", "1") == "0":
+        semantic = "disabled"
+    elif not EmbeddingProvider.is_enabled(workdir):
+        semantic = "unconfigured"
+    else:
+        vector_ready = values.get("vector_path") or (version and up_to_date)
+        if not FaissVectorStore.available():
+            semantic = "unavailable"
+        elif vector_ready and version == EmbeddingProvider.version(workdir):
+            semantic = "ready" if up_to_date else "updating"
+        else:
+            semantic = "pending"
+        if job.get("vector_error") or float(values.get("semantic_query_error_until", "0")) > time.time():
             semantic = "degraded"
-        if semantic not in {'disabled', 'unconfigured'} and float(meta(connection, 'semantic_query_error_until', '0')) > time.time():
-            semantic = 'degraded'
-        return {"status": job.get("status", "idle"), "phase": job.get("phase", ""),
-                "processed": job.get("processed", 0), "total": job.get("total", 0),
-                "semantic": semantic, "retryable": job.get("status") == "failed",
-                "lexical_ready": bool(meta(connection, 'search_index_version')),
-                "updated_at": job.get("updated_at", 0)}
+    return {"status": job.get("status", "idle"), "phase": job.get("phase", ""),
+            "processed": job.get("processed", 0), "total": job.get("total", 0),
+            "semantic": semantic, "retryable": job.get("status") == "failed",
+            "lexical_ready": bool(values.get("search_index_version")),
+            "updated_at": job.get("updated_at", 0)}
 
 
 def run(*, workdir: str, max_batches: int | None = None, wait: bool = False) -> dict:
@@ -346,25 +360,25 @@ def _vectors(workdir: str) -> None:
 
 def _assets(workdir: str) -> None:
     from .store import EvidenceStore
-    from .assets import check_assets
+    from .assets import asset_checker
 
-    verified_paths: set[str] = set()
-    while True:
-        with EvidenceStore._open(workdir) as connection:
-            job = state(connection)
-            if not job.get("verify_assets"):
+    with asset_checker(workdir, verify=True, verified_paths=set()) as check_assets:
+        while True:
+            with EvidenceStore._open(workdir) as connection:
+                job = state(connection)
+                if not job.get("verify_assets"):
+                    return
+                rows = connection.execute("SELECT evidence_id,payload_json FROM evidence_records WHERE evidence_id>? ORDER BY evidence_id LIMIT ?", (job.get("asset_cursor", ""), batch_size())).fetchall()
+            if not rows:
                 return
-            rows = connection.execute("SELECT evidence_id,payload_json FROM evidence_records WHERE evidence_id>? ORDER BY evidence_id LIMIT ?", (job.get("asset_cursor", ""), batch_size())).fetchall()
-        if not rows:
-            return
-        for row in rows:
-            check_assets(EvidenceStore._record_from_row(row), workdir=workdir, verify=True, verified_paths=verified_paths)
-        with EvidenceStore._open(workdir) as connection:
-            job = state(connection)
-            job.update(phase="assets", asset_cursor=rows[-1]["evidence_id"], processed=job.get("asset_processed", 0) + len(rows))
-            job["asset_processed"] = job["processed"]
-            save_state(connection, job)
-        time.sleep(0.005)
+            for row in rows:
+                check_assets(EvidenceStore._record_from_row(row))
+            with EvidenceStore._open(workdir) as connection:
+                job = state(connection)
+                job.update(phase="assets", asset_cursor=rows[-1]["evidence_id"], processed=job.get("asset_processed", 0) + len(rows))
+                job["asset_processed"] = job["processed"]
+                save_state(connection, job)
+            time.sleep(0.005)
 
 
 def _cleanup(workdir: str) -> None:
@@ -384,7 +398,5 @@ def _cleanup(workdir: str) -> None:
         put_meta(connection, "previous_generation", active)
         current = meta(connection, "vector_path")
     # Previous vector files stay usable by in-flight searches; prune only old files.
-    for path in (EvidenceStore.evidence_path(workdir).parent / "vectors").glob("*"):
-        if current and str(path).startswith(current) or time.time() - path.stat().st_mtime < 86400:
-            continue
-        path.unlink(missing_ok=True)
+    FaissVectorStore.prune_generations(EvidenceStore.evidence_path(workdir).parent / "vectors",
+                                      keep=current, older_than=time.time() - 86400)

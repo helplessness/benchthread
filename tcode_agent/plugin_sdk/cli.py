@@ -12,9 +12,8 @@ from typing import Any, Sequence
 from .community import CommunityRegistry, REVIEW_STATUSES
 from .package import (
     generate_signing_key,
-    inspect_package,
+    open_package,
     pack_plugin,
-    unpack_package,
 )
 from .testing import contract_test_plugin, doctor_plugin, validate_plugin_package
 
@@ -166,22 +165,22 @@ def _install(args: argparse.Namespace) -> int:
         raise PermissionError(
             f"release cannot be installed with status={release.review_status}"
         )
-    valid, errors = registry.verify_release(release)
-    if not valid:
-        raise ValueError("; ".join(errors))
-    package = inspect_package(release.package)
-    if package["sha256"] != release.sha256:
-        raise ValueError("registry digest does not match package")
+    if not _PLUGIN_NAME_PATTERN.fullmatch(release.name):
+        raise ValueError("invalid plugin name in registry release")
     plugin_home = Path(args.plugin_home).resolve()
     target = plugin_home / release.name
-    unpack_package(release.package, target)
+    trusted = release.review_status in {"official", "verified"}
+    with open_package(release.package) as package:
+        valid, errors = registry.verify_release(release, package=package)
+        if not valid:
+            raise ValueError("; ".join(errors))
+        package.unpack(target)
+        manifest = package.manifest
     try:
-        manifest_path = target / "plugin.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if release.review_status not in {"official", "verified"}:
-            manifest["requestedTrust"] = "isolated"
-            manifest_path.write_text(
-                json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        if not trusted:
+            isolated_manifest = {**manifest, "requestedTrust": "isolated"}
+            (target / "plugin.json").write_text(
+                json.dumps(isolated_manifest, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
         registry.record_installation(release, path=target, enabled=False)
@@ -194,11 +193,7 @@ def _install(args: argparse.Namespace) -> int:
             "name": release.name,
             "version": release.version,
             "path": str(target),
-            "execution": (
-                "trusted-candidate"
-                if release.review_status in {"official", "verified"}
-                else "isolated-worker"
-            ),
+            "execution": "trusted-candidate" if trusted else "isolated-worker",
         }
     )
     return 0

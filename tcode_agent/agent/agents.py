@@ -44,7 +44,11 @@ class BuiltinAgents(metaclass=WorkspaceRegistryMeta):
 
 For interactive website operations (open, click, type, submit, download, or visually
 inspect a page), default to TCode's built-in browser through the task tool with
-subagent_type=agent-browser. Use computer_* only when the user explicitly asks to
+subagent_type=agent-browser. Choose it when the task requires page controls,
+rendered content, or visual confirmation even if the user never says "browser".
+Prefer search or direct retrieval for text that is already readable. Do not
+switch browsers to bypass login, a paywall, CAPTCHA, or a site denial.
+Use computer_* only when the user explicitly asks to
 operate a local/system browser or selects a named host browser such as Safari or
 Chrome as the application to use. A brand mentioned as search content is not a
 host-browser request. Respect explicit built-in choices and prohibitions against

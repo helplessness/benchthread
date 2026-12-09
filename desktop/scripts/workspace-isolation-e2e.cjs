@@ -41,7 +41,18 @@ app.on('browser-window-created',(_,win)=>win.webContents.on('did-finish-load',as
    picker=roots[i];const opened=await invoke('openProject');const id=opened.name;spaces.push(id);
    await upload(id,i?'FILE_B_PRIVATE':'FILE_A_PRIVATE');
    await upload(id,i?'ONLY_B':'ONLY_A',i?'only-b.txt':'only-a.txt');
-   await ui(`button('新建任务').click();(await wait(()=>[...document.querySelectorAll('label')].find(l=>l.textContent.trim()===${j(path.basename(roots[i]))}))).click();(await wait(()=>button('创建任务'))).click();await wait(()=>!document.querySelector('#new-task-heading'));const input=await wait(()=>[...document.querySelectorAll('textarea[placeholder*="下达新指令"]')].find(e=>e.offsetWidth));input.value=${j(i?'CHAT_B_PRIVATE':'CHAT_A_PRIVATE')};input.dispatchEvent(new Event('input',{bubbles:true}));(await wait(()=>[...input.closest('form').querySelectorAll('button[type=submit]')].find(b=>!b.disabled&&b.textContent.includes('发送')))).click();await wait(()=>[...document.querySelectorAll('[data-message-result-body]')].some(e=>e.textContent.includes(${j(i?'CHAT_B_PRIVATE':'CHAT_A_PRIVATE')})));`);
+   const marker = i ? 'CHAT_B_PRIVATE' : 'CHAT_A_PRIVATE';
+   await ui(`
+     button('新建任务').click();
+     (await wait(()=>[...document.querySelectorAll('label')].find(l=>l.textContent.trim()===${j(path.basename(roots[i]))}))).click();
+     (await wait(()=>button('创建任务'))).click();
+     await wait(()=>!document.querySelector('#new-task-heading'));
+     const input=await wait(()=>[...document.querySelectorAll('[data-composer] textarea[aria-label="消息输入"]')].find(e=>e.offsetWidth));
+     input.value=${j(marker)};
+     input.dispatchEvent(new Event('input',{bubbles:true}));
+     (await wait(()=>input.closest('form').querySelector('button[type=submit][aria-label="发送消息"]:enabled'))).click();
+     await wait(()=>[...document.querySelectorAll('[data-message-result-body]')].some(e=>e.textContent.includes(${j(marker)})));
+   `);
    await ui(`(await wait(()=>[...document.querySelectorAll('a[data-local-path]')].find(a=>a.textContent==='预览工作区文件'))).click();await wait(()=>[...document.querySelectorAll('.file-preview-panel')].some(e=>e.textContent.includes(${j(i?'FILE_B_PRIVATE':'FILE_A_PRIVATE')})));`);
    const messages=await run("[...document.querySelectorAll('[data-message-id]')].map(e=>e.innerText).join(' ')");
    assert(messages.includes(i?'CHAT_B_PRIVATE':'CHAT_A_PRIVATE'));
