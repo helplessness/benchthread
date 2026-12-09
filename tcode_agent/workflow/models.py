@@ -30,6 +30,7 @@ def _truthy(value: Any, *, default: bool = True) -> bool:
 _PROMPT_CONTENT_METADATA_KEYS = {"prompt", "prompt_markdown", "prompt_sections"}
 
 COMMITTED_STAGE_STATUSES = {"committed"}
+STAGE_RESULT_SUMMARY_MAX_CHARS = 1200
 
 
 def _without_prompt_content(metadata: dict[str, Any]) -> dict[str, Any]:
@@ -291,7 +292,7 @@ class WorkflowStageState:
         if self.started_at is None:
             self.started_at = _timestamp()
         if result_summary:
-            self.result_summary = str(result_summary or "")[:1200]
+            self.result_summary = str(result_summary or "")[:STAGE_RESULT_SUMMARY_MAX_CHARS]
         if artifact_refs:
             self.artifact_refs.update(dict(artifact_refs))
         if metadata:
@@ -324,7 +325,7 @@ class WorkflowStageState:
         self.finish_running_lease("committed")
         self.status = "committed"
         self.completed_at = _timestamp()
-        self.result_summary = str(result_summary or "")[:1200]
+        self.result_summary = str(result_summary or "")[:STAGE_RESULT_SUMMARY_MAX_CHARS]
         self.last_error = ""
         self.committed_result = dict(self.draft_result or {})
         if artifact_refs:

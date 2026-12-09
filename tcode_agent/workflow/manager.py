@@ -245,24 +245,28 @@ class WorkflowRunManager:
         with cls._LOCK:
             path = cls._run_path(run.run_id, workdir)
             was_existing = path.exists()
-            if was_existing and not allow_terminated_restart:
-                stored = json.loads(path.read_text(encoding="utf-8"))
-                if stored.get("metadata", {}).get("terminated") and (run.status != "terminated" or not run.metadata.get("terminated")):
-                    raise ValueError("workflow has been terminated; late results cannot restart it")
+            stored = None
+            if was_existing and (not allow_terminated_restart or expected_version is not None):
+                try:
+                    stored = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    if not allow_terminated_restart:
+                        raise
             if expected_version is not None:
-                actual_version = 0
-                if path.exists():
+                actual_version = 1 if was_existing else 0
+                if isinstance(stored, dict):
                     try:
-                        existing = json.loads(path.read_text(encoding="utf-8"))
-                        if isinstance(existing, dict):
-                            actual_version = max(1, int(existing.get("version", 1) or 1))
-                    except Exception:
-                        actual_version = 1
+                        actual_version = max(1, int(stored.get("version", 1) or 1))
+                    except (TypeError, ValueError, OverflowError):
+                        pass
                 if actual_version != int(expected_version):
                     raise WorkflowVersionConflictError(
                         expected_version=int(expected_version),
                         actual_version=actual_version,
                     )
+            if was_existing and not allow_terminated_restart:
+                if stored.get("metadata", {}).get("terminated") and (run.status != "terminated" or not run.metadata.get("terminated")):
+                    raise ValueError("workflow has been terminated; late results cannot restart it")
 
             run.version = max(1, int(getattr(run, "version", 1) or 1))
             if increment_version:
@@ -282,6 +286,8 @@ class WorkflowRunManager:
         cls,
         run_id: str,
         workdir: Optional[str | Path] = None,
+        *,
+        expected_version: Optional[int] = None,
     ) -> Optional[WorkflowRun]:
         with cls._LOCK:
             path = cls._run_path(run_id, workdir)
@@ -293,7 +299,10 @@ class WorkflowRunManager:
                 return None
             if not isinstance(payload, dict):
                 return None
-            return WorkflowRun.from_dict(payload)
+            run = WorkflowRun.from_dict(payload)
+            if expected_version is not None and int(run.version) != int(expected_version):
+                raise WorkflowVersionConflictError(expected_version=int(expected_version), actual_version=int(run.version))
+            return run
 
     @classmethod
     def _get_stage(cls, run: WorkflowRun, stage_id: str) -> WorkflowStageState:
@@ -1100,7 +1109,7 @@ class WorkflowRunManager:
     ) -> WorkflowRun:
         """Persist an uncommitted result before executable validation."""
 
-        run = cls._load(run_id, workdir)
+        run = cls._load(run_id, workdir, expected_version=expected_version)
         if run is None:
             raise KeyError(f"workflow run not found: {run_id}")
         stage = cls._get_stage(run, stage_id)
@@ -1128,7 +1137,7 @@ class WorkflowRunManager:
             summary=f"Stage validating: {stage.label or stage.stage_id}",
             payload={"attempt": stage.attempt},
         )
-        return cls._save(run, workdir, expected_version=expected_version)
+        return cls._save(run, workdir, expected_version=run.version)
 
     @classmethod
     def mark_stage_committed(
@@ -1147,7 +1156,7 @@ class WorkflowRunManager:
     ) -> WorkflowRun:
         """Commit a validated stage result and expose it to downstream stages."""
 
-        run = cls._load(run_id, workdir)
+        run = cls._load(run_id, workdir, expected_version=expected_version)
         if run is None:
             raise KeyError(f"workflow run not found: {run_id}")
         stage = cls._get_stage(run, stage_id)
@@ -1443,7 +1452,7 @@ class WorkflowRunManager:
         graceful degradation without manual intervention.
         """
 
-        run = cls._load(run_id, workdir)
+        run = cls._load(run_id, workdir, expected_version=expected_version)
         if run is None:
             raise KeyError(f"workflow run not found: {run_id}")
         stage = cls._get_stage(run, stage_id)
