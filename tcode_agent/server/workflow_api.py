@@ -44,15 +44,13 @@ from ..workflow import (
     WorkflowStageTemplate,
     WorkflowTemplateRegistry,
     WorkflowVersionConflictError,
-    parse_workflow_markers,
-    strip_workflow_markers,
 )
 from ..workflow.drafts import WorkflowDraftStore
 from ..workflow.applicability import (
     assess_workflow_applicability,
     workflow_original_request,
 )
-from ..workflow.markers import strip_retired_workflow_markers
+from ..workflow.markers import parse_workflow_response, strip_retired_workflow_markers
 from . import workflow_runtime
 from ._shared import (
     _append_message_to_session,
@@ -2789,8 +2787,7 @@ async def _execute_workflow_stage_with_protein_worker(
                 if normalized_path:
                     artifact_refs.setdefault(f"artifact_{index}", normalized_path)
         response = strip_retired_workflow_markers(response)
-        workflow_markers = parse_workflow_markers(response)
-        clean_response = strip_workflow_markers(response)
+        workflow_markers, clean_response = parse_workflow_response(response)
         template_metadata = dict(template.metadata or {})
         loop_enabled = bool(template_metadata.get("loop_enabled"))
         review_decision = _workflow_review_decision(clean_response)

@@ -13,6 +13,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Literal, Optional
 
+from .markers import MAX_RAW_MARKER_CHARS
 from .models import WorkflowCandidate, WorkflowProposal, WorkflowRun, WorkflowStageState, WorkflowTemplate
 from .registry import WorkflowTemplateRegistry
 from .input_bindings import request_binding_field
@@ -1228,7 +1229,7 @@ class WorkflowRunManager:
                 proposed_by=str(spec.get("proposed_by") or "workflow").strip() or "workflow",
                 payload=dict(spec.get("payload") or {}),
                 summary=str(spec.get("summary") or "").strip()[:1200],
-                raw_marker=str(spec.get("raw_marker") or "")[:8192],
+                raw_marker=str(spec.get("raw_marker") or "")[:MAX_RAW_MARKER_CHARS],
                 metadata=dict(spec.get("metadata") or {}),
             )
             run.proposals.append(proposal)
@@ -1798,7 +1799,7 @@ class WorkflowRunManager:
             proposed_by=str(proposed_by or "workflow").strip() or "workflow",
             payload=dict(payload or {}),
             summary=str(summary or "").strip()[:1200],
-            raw_marker=str(raw_marker or "")[:8192],
+            raw_marker=str(raw_marker or "")[:MAX_RAW_MARKER_CHARS],
             metadata=dict(metadata or {}),
         )
         run.proposals.append(proposal)
