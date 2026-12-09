@@ -49,7 +49,6 @@ type DesktopBridge = {
   browserControl?: BrowserBridge['control'];
   browserInput?: BrowserBridge['input'];
   onNotification: (callback: (id: string) => void) => () => void;
-  onRecovery: (callback: (event: { state: 'recovering' | 'ready'; reason: string }) => void) => () => void;
   computerPreview?: () => Promise<{ image: string; app: string; observed_at?: number } | null>;
   computerStatus?: () => Promise<ComputerState>;
   computerOpenPermission?: (permission: 'accessibility' | 'screen_recording') => Promise<{ success: boolean }>;

@@ -64,10 +64,5 @@ if (process.isMainFrame) {
       ipcRenderer.on('desktop:notification-click', listener);
       return () => ipcRenderer.removeListener('desktop:notification-click', listener);
     },
-    onRecovery: callback => {
-      const listener = (_event, payload) => callback(payload);
-      ipcRenderer.on('desktop:recovery', listener);
-      return () => ipcRenderer.removeListener('desktop:recovery', listener);
-    },
   }));
 }

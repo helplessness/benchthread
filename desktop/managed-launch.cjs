@@ -1,5 +1,5 @@
 const { spawn } = require('node:child_process');
-const { EventEmitter } = require('node:events');
+const readline = require('node:readline');
 
 const READY_PREFIX = 'TCODE_DESKTOP_READY ';
 
@@ -19,11 +19,9 @@ function launchManagedDesktop({ executable, args, cwd, env, spawnImpl = spawn, t
   // Keep terminal signals on the owning harness. The child observes owner death
   // through stdin EOF and performs its own Electron/backend/driver cleanup.
   const child = spawnImpl(executable, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+  const stdout = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
   let settled = false;
   let stopped = false;
-  let buffer = '';
-  let timer;
-  const events = new EventEmitter();
   const ready = new Promise((resolve, reject) => {
     const finish = (error, value) => {
       if (settled) return;
@@ -31,23 +29,17 @@ function launchManagedDesktop({ executable, args, cwd, env, spawnImpl = spawn, t
       clearTimeout(timer);
       if (error) reject(error); else resolve(value);
     };
-    timer = setTimeout(() => finish(new Error('desktop ready timeout')), timeoutMs);
-    child.stdout.on('data', chunk => {
-      buffer += chunk.toString('utf8');
-      const lines = buffer.split('\n');
-      buffer = lines.pop();
-      for (const line of lines) {
-        onEvent({ type: 'stdout', line });
-        if (!line.startsWith(READY_PREFIX)) continue;
-        try { finish(null, validateReadyPayload(JSON.parse(line.slice(READY_PREFIX.length)), { pid: child.pid, projectRoot: cwd })); }
-        catch (error) { finish(error); }
-      }
+    const timer = setTimeout(() => finish(new Error('desktop ready timeout')), timeoutMs);
+    stdout.on('line', line => {
+      onEvent({ type: 'stdout', line });
+      if (!line.startsWith(READY_PREFIX)) return;
+      try { finish(null, validateReadyPayload(JSON.parse(line.slice(READY_PREFIX.length)), { pid: child.pid, projectRoot: cwd })); }
+      catch (error) { finish(error); }
     });
-    child.stderr.on('data', chunk => onEvent({ type: 'stderr', line: chunk.toString('utf8') }));
+    child.stderr.setEncoding('utf8').on('data', line => onEvent({ type: 'stderr', line }));
     child.once('error', finish);
     child.once('exit', (code, signal) => {
-      const event = { type: 'exit', pid: child.pid, code, signal, expected: stopped };
-      onEvent(event); events.emit('exit', event);
+      onEvent({ type: 'exit', pid: child.pid, code, signal, expected: stopped });
       if (!settled) finish(new Error(`desktop exited before ready (${signal || code})`));
     });
   });
@@ -55,7 +47,7 @@ function launchManagedDesktop({ executable, args, cwd, env, spawnImpl = spawn, t
     if (stopped) return;
     stopped = true;
     onEvent({ type: 'cleanup', pid: child.pid, reason });
-    if (child.exitCode !== null || child.signalCode !== null) return;
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
     await new Promise(resolve => {
       const kill = setTimeout(() => {
         try { process.kill(-child.pid, 'SIGTERM'); }
@@ -65,7 +57,7 @@ function launchManagedDesktop({ executable, args, cwd, env, spawnImpl = spawn, t
       child.stdin.end();
     });
   };
-  return { child, ready, stop, events };
+  return { child, ready, stop };
 }
 
 module.exports = { READY_PREFIX, validateReadyPayload, launchManagedDesktop };

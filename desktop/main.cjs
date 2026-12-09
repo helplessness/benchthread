@@ -151,11 +151,6 @@ async function backendHealthy() {
   }
 }
 
-function emitRecoveryState(payload) {
-  if (!window || window.isDestroyed()) return;
-  window.webContents.send('desktop:recovery', payload);
-}
-
 function registerShortcut() {
   globalShortcut.unregisterAll();
   shortcutEnabled = globalShortcut.register('CommandOrControl+Shift+Space', () => {
@@ -805,10 +800,9 @@ if (!app.requestSingleInstanceLock()) {
       restart: async () => {
         if (!await start()) throw new Error('TCode backend restart failed');
       },
-      notify: payload => {
-        emitRecoveryState(payload);
-        if (payload.state === 'ready' && payload.reason === 'renderer-exit' && origin) {
-          void window.loadURL(`${origin}/desktop.html`);
+      onHealthy: async reason => {
+        if (reason === 'renderer-exit' && origin && !quitting && !window.isDestroyed()) {
+          await window.loadURL(`${origin}/desktop.html`);
         }
       },
     });
