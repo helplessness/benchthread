@@ -10,45 +10,62 @@ import logging
 import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 MAX_FILE = 8 * 1024 * 1024
 MAX_STORE = 512 * 1024 * 1024
 
 
-@contextmanager
-def connect(root: Path):
+def _database_path(root: Path) -> Path:
     directory = root / ".tcode-asset-history"
     if directory.is_symlink():
         raise ValueError("History directory must not be a symlink")
-    directory.mkdir(mode=0o700, exist_ok=True)
     database = directory / "history.sqlite3"
     if database.is_symlink():
         raise ValueError("History database must not be a symlink")
-    db = sqlite3.connect(database, timeout=30)
-    db.execute("CREATE TABLE IF NOT EXISTS blobs (hash TEXT PRIMARY KEY, content BLOB)")
-    db.execute("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, session TEXT, started REAL, ended REAL, before_json TEXT, after_json TEXT)")
-    db.execute("CREATE INDEX IF NOT EXISTS runs_started_idx ON runs(started DESC)")
-    try:
+    return database
+
+
+@contextmanager
+def connect(root: Path, *, write: bool = True):
+    database = _database_path(root)
+    if not write:
+        with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
+            yield db
+        return
+
+    database.parent.mkdir(mode=0o700, exist_ok=True)
+    with closing(sqlite3.connect(database, timeout=30)) as db:
         with db:
             db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS blobs (hash TEXT PRIMARY KEY, content BLOB)")
+            db.execute("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, session TEXT, started REAL, ended REAL, before_json TEXT, after_json TEXT)")
+            db.execute("CREATE INDEX IF NOT EXISTS runs_started_idx ON runs(started DESC)")
             yield db
-    finally:
-        db.close()
 
 
 def capture(root: Path, db) -> dict:
+    snapshot, _ = _capture_snapshot(root, db, save_blobs=True)
+    return snapshot
+
+
+def _capture_snapshot(
+    root: Path, db: sqlite3.Connection, *, save_blobs: bool, preview_path: str = "",
+) -> tuple[dict, bytes | None]:
     from ..server.workspace_files import collect_user_visible_workspace_files
     # Reuse the public asset allowlist; never archive runtime configuration.
     from ..server.state import ServerState
     files, _, truncated = collect_user_visible_workspace_files(root, server_workdir=ServerState.get_workdir())
     entries = {}
+    preview = None
+    captured_hashes = set()
+    resolved_root = root.resolve()
     used = db.execute("SELECT COALESCE(SUM(length(content)), 0) FROM blobs").fetchone()[0]
     for item in files:
         try:
             path = item.path
-            if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+            if path.is_symlink() or not path.resolve().is_relative_to(resolved_root):
                 continue
             info = path.stat()
             entry = {"size": info.st_size, "mtime_ns": info.st_mtime_ns, "hash": None}
@@ -59,16 +76,20 @@ def capture(root: Path, db) -> dict:
                 if len(data) <= MAX_FILE and (info.st_size, info.st_mtime_ns) == (after.st_size, after.st_mtime_ns):
                     digest = hashlib.sha256(data).hexdigest()
                     entry["hash"] = digest
-                    exists = db.execute("SELECT 1 FROM blobs WHERE hash=?", (digest,)).fetchone()
-                    if exists or used + len(data) <= MAX_STORE:
-                        db.execute("INSERT OR IGNORE INTO blobs VALUES (?, ?)", (digest, data))
-                        if not exists:
-                            used += len(data)
+                    exists = db.execute("SELECT 1 FROM blobs WHERE hash=?", (digest,)).fetchone() is not None
+                    if not exists and digest not in captured_hashes and used + len(data) <= MAX_STORE:
+                        if save_blobs:
+                            db.execute("INSERT OR IGNORE INTO blobs VALUES (?, ?)", (digest, data))
+                        captured_hashes.add(digest)
+                        used += len(data)
+                    if exists or (save_blobs and digest in captured_hashes):
                         entry["saved"] = True
+                    if item.relative_path == preview_path and (exists or digest in captured_hashes):
+                        preview = data
             entries[item.relative_path] = entry
         except OSError:
             truncated = True
-    return {"files": entries, "incomplete": truncated}
+    return {"files": entries, "incomplete": truncated}, preview
 
 
 def _changes(before: dict, after: dict) -> list[dict]:
@@ -93,7 +114,7 @@ def begin(root: Path, session: str, identifier: str = "") -> str:
 
 
 def finish(root: Path, identifier: str):
-    if not (root / ".tcode-asset-history" / "history.sqlite3").is_file():
+    if not _database_path(root).is_file():
         return
     with connect(root) as db:
         row = db.execute("SELECT ended, before_json FROM runs WHERE id=?", (identifier,)).fetchone()
@@ -119,6 +140,10 @@ async def record_async_job(workdir: str, identifier: str, *, session: str = "", 
         logging.getLogger(__name__).exception("Async asset history recording failed")
 
 
+def _has_runs(db: sqlite3.Connection) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs'").fetchone() is not None
+
+
 def list_runs(
     root: Path,
     query: str = "",
@@ -128,11 +153,15 @@ def list_runs(
     started_before: float | None = None,
 ) -> dict:
     """Return a bounded, searchable page without loading snapshot JSON."""
-    database = root / ".tcode-asset-history" / "history.sqlite3"
+    database = _database_path(root)
+    empty = {"runs": [], "total": 0, "offset": 0, "limit": limit}
     if not database.exists():
-        return {"runs": [], "total": 0, "offset": 0, "limit": limit}
+        return empty
     offset, limit = max(0, offset), min(max(1, limit), 100)
-    with connect(root) as db:
+    with connect(root, write=False) as db, db:
+        db.execute("BEGIN")
+        if not _has_runs(db):
+            return empty
         clauses, args = [], []
         if query.strip():
             clauses.append("(id LIKE ? OR session LIKE ?)")
@@ -171,9 +200,11 @@ def history(
     change_offset: int = 0,
     change_limit: int = 100,
 ) -> dict:
-    if not (root / ".tcode-asset-history" / "history.sqlite3").exists():
+    if not _database_path(root).exists():
         return {"runs": [], "changes": [], "change_total": 0, "notice": "尚无历史版本；新任务开始后自动记录。"}
-    with connect(root) as db:
+    with connect(root, write=False) as db:
+        if not _has_runs(db):
+            return {"runs": [], "changes": [], "change_total": 0}
         if not identifier:
             latest = db.execute("SELECT id FROM runs ORDER BY started DESC LIMIT 1").fetchone()
             if latest is None:
@@ -184,7 +215,12 @@ def history(
             raise ValueError("记录不存在")
         session, started, ended, before_json, after_json = row
         before = json.loads(before_json)
-        after = json.loads(after_json) if after_json else capture(root, db)
+        live = after_json is None
+        if live:
+            # Preview bytes are scoped to this response and never retained as snapshots.
+            after, preview = _capture_snapshot(root, db, save_blobs=False, preview_path=path)
+        else:
+            after, preview = json.loads(after_json), None
         all_changes = _changes(before, after)
         selected = next((item for item in all_changes if item["path"] == path), None) if path else None
         if path and selected is None:
@@ -207,22 +243,28 @@ def history(
             "change_offset": change_offset,
             "change_limit": change_limit,
             "incomplete": before["incomplete"] or after["incomplete"],
-            "live": after_json is None,
+            "live": live,
             "notice": "任务期间观测到的变化，来源未确认；可能包含手动或并发任务修改。",
         }
         if path:
             result["selected_change"] = selected
             texts = []
-            for snapshot in (before, after):
+            for is_after, snapshot in enumerate((before, after)):
                 entry = snapshot["files"].get(path)
-                blob = db.execute("SELECT content FROM blobs WHERE hash=?", (entry.get("hash"),)).fetchone() if entry else (b"",)
-                if blob is None:
+                if not entry:
+                    content = b""
+                elif is_after and live:
+                    content = preview
+                else:
+                    blob = db.execute("SELECT content FROM blobs WHERE hash=?", (entry.get("hash"),)).fetchone()
+                    content = blob[0] if blob else None
+                if content is None:
                     result["unavailable"] = "未保存完整内容（单文件超过 8 MiB、存储达到 512 MiB 或读取时发生变化），仅展示元数据。"
                     return result
                 try:
-                    if b"\0" in blob[0]:
+                    if b"\0" in content:
                         raise UnicodeError()
-                    texts.append(blob[0].decode("utf-8"))
+                    texts.append(content.decode("utf-8"))
                 except UnicodeError:
                     result["unavailable"] = "二进制文件：显示版本大小与哈希，不提供文本差异。"
                     return result
