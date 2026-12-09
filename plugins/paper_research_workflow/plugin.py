@@ -29,6 +29,7 @@ from tcode_agent.plugin_sdk import (
 )
 from tcode_agent.presentation import inspect_image_file
 from tcode_agent.runtime import RuntimeArtifactManager
+from tcode_agent.runtime.pdf_validation import paper_pdf_validator
 from tcode_agent.runtime.sandbox import (
     SandboxMount,
     build_tool_sandbox_spec,
@@ -103,14 +104,6 @@ RESEARCH_MANAGER_AGENTS = {
 }
 
 DEFAULT_SEARXNG_BASE = "http://127.0.0.1:8888"
-PDF_VALIDATION_SCRIPT_PATH = (
-    Path(__file__).resolve().parents[2]
-    / ".claude"
-    / "skills"
-    / "paper-literature-search"
-    / "scripts"
-    / "validate_downloaded_pdf.py"
-)
 PAPER_SEARCH_SERVER_NAMES = ("paper-search-mcp",)
 PAPER_DOWNLOAD_SERVER_NAMES = ("paper-download-mcp",)
 SUPPORTED_PAPER_SOURCES = ("pubmed", "crossref", "semanticscholar", "openalex", "arxiv")
@@ -2298,30 +2291,6 @@ def _copy_pdf_to_current_dir(
     return target_path, True, ""
 
 
-def _load_pdf_validation_func() -> tuple[Any, str]:
-    script_path = PDF_VALIDATION_SCRIPT_PATH
-    if not script_path.exists():
-        return None, f"validator_missing:{script_path.as_posix()}"
-
-    spec = importlib.util.spec_from_file_location(
-        "paper_download_validation",
-        script_path,
-    )
-    if spec is None or spec.loader is None:
-        return None, f"validator_import_failed:{script_path.as_posix()}"
-
-    module = importlib.util.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(module)
-    except Exception as exc:
-        return None, str(exc)
-
-    validate_func = getattr(module, "validate_pdf", None)
-    if not callable(validate_func):
-        return None, f"validator_missing_function:{script_path.as_posix()}"
-    return validate_func, ""
-
-
 def _summarize_pdf_validation_errors(validation: dict[str, Any]) -> str:
     errors = [
         str(item).strip()
@@ -2344,21 +2313,10 @@ def _validate_downloaded_pdf_path(path_value: Any) -> dict[str, Any]:
             "errors": ["empty_path"],
         }
 
-    resolved_path = Path(os.path.expanduser(raw_path)).resolve()
-    validate_func, load_error = _load_pdf_validation_func()
-    if validate_func is None:
-        return {
-            "ok": False,
-            "path": str(resolved_path),
-            "exists": resolved_path.exists(),
-            "size": _safe_file_size(resolved_path),
-            "errors": ["validator_unavailable"],
-            "error": load_error,
-        }
-
+    resolved_path = Path(raw_path).expanduser().resolve()
     try:
-        result = validate_func(resolved_path)
-    except Exception as exc:
+        return paper_pdf_validator()(resolved_path)
+    except OSError as exc:
         return {
             "ok": False,
             "path": str(resolved_path),
@@ -2367,30 +2325,6 @@ def _validate_downloaded_pdf_path(path_value: Any) -> dict[str, Any]:
             "errors": ["validator_exception"],
             "error": str(exc),
         }
-
-    if not isinstance(result, dict):
-        return {
-            "ok": False,
-            "path": str(resolved_path),
-            "exists": resolved_path.exists(),
-            "size": _safe_file_size(resolved_path),
-            "errors": ["validator_invalid_result"],
-            "error": str(result),
-        }
-
-    normalized = dict(result)
-    normalized["path"] = str(resolved_path)
-    normalized["exists"] = bool(normalized.get("exists", resolved_path.exists()))
-    normalized["size"] = int(normalized.get("size") or _safe_file_size(resolved_path))
-    errors = normalized.get("errors")
-    if isinstance(errors, list):
-        normalized["errors"] = [str(item).strip() for item in errors if str(item).strip()]
-    elif errors:
-        normalized["errors"] = [str(errors).strip()]
-    else:
-        normalized["errors"] = []
-    normalized["ok"] = bool(normalized.get("ok"))
-    return normalized
 
 
 def _normalize_browser_download_path(path_value: Any, workdir: Path) -> str:

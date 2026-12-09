@@ -23,14 +23,11 @@ HTML_MARKERS = (
 
 
 def _read_head_tail(path: Path) -> tuple[bytes, bytes, int]:
-    size = path.stat().st_size
     with path.open("rb") as handle:
+        size = os.fstat(handle.fileno()).st_size
         head = handle.read(8192)
-        if size <= 65536:
-            tail = head + handle.read()
-        else:
-            handle.seek(max(0, size - 65536))
-            tail = handle.read(65536)
+        handle.seek(max(0, size - 65536))
+        tail = handle.read(65536)
     return head, tail, size
 
 

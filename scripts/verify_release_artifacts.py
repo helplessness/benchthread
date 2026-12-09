@@ -127,6 +127,7 @@ def verify_wheel(path: Path) -> dict[str, object]:
 
     required = {
         "tcode_agent/__init__.py",
+        "tcode_agent/runtime/pdf_validation.py",
         "tcode_agent/protocol/schema/web-protocol-v1.schema.json",
         "tcode_agent/protocol/v2/schema/protocol.schema.json",
         "tcode_agent/plugin_sdk/schema/plugin-manifest-v2.schema.json",
@@ -170,6 +171,7 @@ def verify_sdist(path: Path) -> dict[str, object]:
         "README.md",
         "VERSION",
         "pyproject.toml",
+        "tcode_agent/runtime/pdf_validation.py",
         "tcode_agent/protocol/v2/schema/protocol.schema.json",
         "tcode_agent/server/static/index.html",
     } | _molstar_files()

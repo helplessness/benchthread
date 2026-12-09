@@ -220,6 +220,18 @@ jobs:
           python -m pip install --force-reinstall "$wheel"
           cd "$RUNNER_TEMP"
           python -c "import tcode_agent; print(tcode_agent.__version__)"
+          python -I - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          from tcode_agent.runtime.pdf_validation import paper_pdf_validator
+
+          with TemporaryDirectory() as directory:
+              document = Path(directory) / "fixture.pdf"
+              document.write_bytes(b"<html>Access denied</html>")
+              result = paper_pdf_validator()(document)
+              assert not result["ok"] and "html_markers_detected" in result["errors"], result
+          PY
           tcode --help
           tcode-server --help
 
