@@ -181,6 +181,28 @@ def public_goal(session):
     return deepcopy(raw)
 
 
+def goal_budget_clock(goal, now=None):
+    """Only a durable wait for human approval stops the execution clock."""
+    now = time.time() if now is None else now
+    return min(now, goal['review_wait_started_at']) if goal.get('review_wait_started_at') is not None else now
+
+
+def _pending_goal_review(session, goal):
+    from ..runtime.shared_tracker import SharedTracker
+    from .goal_tool_review import _owned
+    for review in SharedTracker.load_review_store(session.workdir, status='pending_review')['reviews']:
+        data = review.get('review_data') or {}
+        grant = data.get('goal_computation') or {}
+        if _owned(review, session, goal) or (
+            data.get('proxy_source') == 'job_protocol_submit' and data.get('session_id') == session.id
+            and all(data.get(key) == value for key, value in owner(session).items())
+            and grant.get('goal_id') == goal['id'] and grant.get('max_submissions') == 1
+            and data.get('origin_request_id') in goal.get('run_ids', [])
+        ):
+            return True
+    return False
+
+
 def goal_message_verifications(session, messages):
     """Project the durable goal verdict onto its final reply, without rewriting history."""
     goal = public_goal(session)
@@ -294,7 +316,7 @@ def record_goal_guidance(session, goal, note, *, acknowledge_questions=True):
         flush_goal_guidance(session)
 
 
-async def change_goal(session_id, scope, goal_id, *, expected_updated_at=None, expected_status=None, round_revision=None, round_failed=False, consumed_guidance_version=None, resume_on_guidance=False, guidance_note='', guidance_acknowledges_questions=True, **changes):
+async def change_goal(session_id, scope, goal_id, *, expected_updated_at=None, expected_status=None, round_revision=None, round_failed=False, consumed_guidance_version=None, resume_on_guidance=False, guidance_note='', guidance_acknowledges_questions=True, review_wait_finished=False, **changes):
     def mutate(session):
         goal = (session.metadata or {}).get('goal_mode')
         if not goal or goal['id'] != goal_id:
@@ -338,7 +360,18 @@ async def change_goal(session_id, scope, goal_id, *, expected_updated_at=None, e
                 and goal.get('guidance_version', 0) != consumed_guidance_version):
             changes.update(status='ready', validation=None, reason='收到新指导，将在下一轮处理后重新验收')
             acknowledge_goal_questions(session, goal)
-        goal.update(changes, updated_at=time.time())
+        now = time.time()
+        status = changes.get('status')
+        if review_wait_finished or (status is not None and status != 'needs_input'):
+            # Settle once, including Pause/Stop. Time spent paused still follows
+            # the original budget rules and never grants permission to execute.
+            started = goal.pop('review_wait_started_at', None)
+            if started is not None:
+                goal['deadline'] += max(0, now - started)
+        elif (status == 'needs_input' and goal.get('review_wait_started_at') is None
+              and now < goal['deadline'] and _pending_goal_review(session, goal)):
+            goal['review_wait_started_at'] = now
+        goal.update(changes, updated_at=now)
         session.metadata['goal_mode'] = goal
         if guidance_note:
             record_goal_guidance(session, goal, guidance_note, acknowledge_questions=guidance_acknowledges_questions)
@@ -502,6 +535,12 @@ class GoalModeService:
                 goal = public_goal(session)
                 if target and (not goal or goal['id'] != target[1]):
                     continue
+                if (goal and goal.get('review_wait_started_at') is not None
+                        and not _pending_goal_review(session, goal)):
+                    # Also settle a decision made just before restart (or a
+                    # deleted request), even if there is no callback to run.
+                    goal = await change_goal(session.id, owner(session), goal['id'],
+                                             expected_updated_at=goal['updated_at'], review_wait_finished=True)
             if goal and goal.get('questions'):
                 from .goal_questions import expire_questions
                 await expire_questions(session, goal)
@@ -872,7 +911,11 @@ class GoalModeService:
                                 state, validation_reason = 'ready', '将用已读原文补交一次聊天答复，不执行工具'
                     elif not state:
                         routed_workflow = any('workflow' in str(row.get('runtime_kind')) for row in TaskRuntimeStore.list(session_id=session.id, workdir=session.workdir))
-                        state = 'ready' if not repair and (checkpoint.get('state') == 'continue' or (not checkpoint and routed_workflow)) else 'needs_input'
+                        if checkpoint.get('state') == 'continue' and not str(checkpoint.get('next_step') or '').strip():
+                            state = 'blocked'
+                            blocked.append('已保留阶段结果，但没有明确可执行的下一步，已停止自动续跑。')
+                        else:
+                            state = 'ready' if not repair and (checkpoint.get('state') == 'continue' or (not checkpoint and routed_workflow)) else 'needs_input'
                     progress = str(checkpoint.get('progress') or (goal.get('progress') if preparation else '') or '')
                     next_step = str(checkpoint.get('next_step') or (goal.get('next_step') if preparation else '') or '')
                     # When compaction has removed live tool messages, recover this

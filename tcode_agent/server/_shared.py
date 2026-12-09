@@ -16,15 +16,13 @@ import mimetypes
 import uuid
 import os
 import re
-import signal
 import socket
 import subprocess
 import weakref
 import zipfile
 import aiohttp
 from datetime import datetime
-from contextlib import nullcontext
-from functools import lru_cache
+from contextlib import asynccontextmanager, nullcontext
 from typing import Awaitable, Callable, Dict, Optional, Any
 from pathlib import Path
 from urllib.parse import urlencode
@@ -88,7 +86,14 @@ from ..runtime import RuntimeArtifactManager
 from ..runtime import SessionArchiveManager
 from ..runtime.guidance import GuidanceMode, GuidanceStaleTurn, GuidanceStatus, OwnerScope
 from ..runtime.guidance_store import GuidanceSQLiteStore
-from ..runtime.shared_tracker import SharedTracker
+from ..runtime.job_receipt import decode_job_receipt
+from ..runtime.job_input import first_json_object as _extract_first_json_object
+from ..runtime.job_input import tagged_json_object
+from ..runtime.job_result import read_job_result
+from ..runtime.output_budget import read_log_tail
+from ..runtime.shared_tracker import (
+    IssueResultObservation, SharedTracker, TrackerIssueConflict, issue_state_to_tracker_status,
+)
 from tcode_agent.runtime.tracker_token import read_tracker_token
 from ..runtime.resource_import import (
     attachment_kind as _attachment_kind,
@@ -127,6 +132,7 @@ from ..workflow.clarifications import (
 from ..tools.base import ToolContext
 from ..tools.builtin.question import QuestionTool
 from ..tools.builtin.process_runtime import ProcessRuntime
+from ..workspace_lifecycle import workspace_mutation_lock
 from . import workdirs as workdir_utils
 from .workspace_files import is_user_visible_workspace_file
 from .auth import (
@@ -234,39 +240,26 @@ from .schemas import (
 )
 
 from .job_workspace import (
-    _hydrate_workspace_from_job_files as _hydrate_workspace_from_job_files_impl,
-    _build_job_workspace_summary,
+    TrackerIssue,
     _build_issue_workspace_summary,
+    _existing_workspace_tracker_workdir,
     _normalize_review_workspace,
-    _reconcile_human_review_queue,
-    _sign_preview_ticket,
-    _verify_preview_ticket,
-    _rewrite_preview_location,
-    _get_job_workspace_or_404,
+    _load_job_workspace,
     _find_related_symphony_issue,
+    _job_issue_scope,
+    _job_workspace_context,
     _human_review_config_path,
     _load_human_review_config,
-    _human_review_store_path,
     _candidate_human_review_store_workdirs,
-    _load_human_review_queue,
     _load_human_review_queue_for_workdir,
     _load_aggregated_human_review_queue,
     _find_human_review_store_for_update,
-    _save_human_review_queue,
-    _save_human_review_queue_for_workdir,
-    _canonicalize_json,
-    _tool_args_match,
     _has_approved_review_for_call,
     _find_matching_reviews_for_workspace,
-    _latest_review_lineage_for_workspace,
-    _extract_mcp_payload_dict,
     _build_submit_input_from_job_and_issue,
     _snapshot_job_state,
     _build_resubmission_input,
     _normalize_lifecycle_status,
-    _append_timeline_event,
-    _build_job_timeline,
-    _get_job_workspace_or_404,
 )
 
 
@@ -285,8 +278,6 @@ from .message_resources import (
 )
 
 from .issue_records import (
-    _extract_issue_session_candidates as _extract_issue_session_candidates,
-    _extract_submit_input_from_description as _extract_submit_input_from_description,
     _is_terminal_issue_state as _is_terminal_issue_state,
     _issue_lookup_key as _issue_lookup_key,
     _issue_matches_session as _issue_matches_session,
@@ -294,7 +285,6 @@ from .issue_records import (
     _issue_timestamp_value as _issue_timestamp_value,
     _issue_workspace_id as _issue_workspace_id,
     _normalize_issue_state_text as _normalize_issue_state_text,
-    _path_is_same_or_descendant as _path_is_same_or_descendant,
     _same_resolved_workdir as _same_resolved_workdir,
 )
 
@@ -317,28 +307,9 @@ from .session_presenter import (
 )
 
 from .job_workspace import (
-    _artifact_entry_from_raw_path as _artifact_entry_from_raw_path,
-    _artifact_source_root as _artifact_source_root,
-    _build_workspace_artifact_source as _build_workspace_artifact_source,
-    _build_workspace_preview_entries as _build_workspace_preview_entries,
-    _extract_first_json_object as _extract_first_json_object,
-    _extract_original_tool_args_from_description as _extract_original_tool_args_from_description,
-    _extract_result_output_paths_from_payload as _extract_result_output_paths_from_payload,
-    _extract_submit_job_input_from_description as _extract_submit_job_input_from_description,
-    _file_mtime_iso as _file_mtime_iso,
-    _iter_result_output_path_values as _iter_result_output_path_values,
-    _normalize_preview_ports_local as _normalize_preview_ports_local,
-    _path_within_root as _path_within_root,
-    _preview_base_urls as _preview_base_urls,
-    _preview_cookie_path as _preview_cookie_path,
-    _preview_entry_kind_for_path as _preview_entry_kind_for_path,
-    _preview_ticket_secret as _preview_ticket_secret,
-    _proxy_remote_artifact_json as _proxy_remote_artifact_json,
-    _read_json_file as _read_json_file,
-    _relative_artifact_path as _relative_artifact_path,
-    _resolve_workspace_artifact_entries as _resolve_workspace_artifact_entries,
-    _resolve_workspace_artifacts as _resolve_workspace_artifacts,
-    _result_output_artifact_entries as _result_output_artifact_entries,
+    _build_workspace_artifact_source,
+    _normalize_preview_ports_local,
+    _path_within_root,
     _utc_now_iso as _utc_now_iso,
 )
 
@@ -3230,12 +3201,6 @@ async def _notify_parent_sessions_of_subagent_interrupt(
     }
 
 
-def _load_job_registry() -> dict[str, Any]:
-    from .tmcp_paths import load_tmcp_job_registry
-
-    return load_tmcp_job_registry()
-
-
 def _read_job_exitcode(job: dict[str, Any]) -> Optional[int]:
     path = Path(str(job.get("exitcode_file", "") or ""))
     if not path.is_file():
@@ -3351,13 +3316,6 @@ def _build_workspace_from_submit_input(
     }
 
 
-def _hydrate_workspace_from_job_files(
-    workspace: dict[str, Any]
-) -> dict[str, Any]:
-    # 兼容旧调用点，实际逻辑委托给 job_workspace 实现。
-    return _hydrate_workspace_from_job_files_impl(workspace)
-
-
 def _resolve_job_artifact_access(
     workspace: dict[str, Any],
     *,
@@ -3418,34 +3376,6 @@ def _resolve_job_artifact_access(
     return artifact_source, target_path, root_path.as_posix()
 
 
-async def _proxy_remote_artifact_download(
-    remote_base_url: str,
-    endpoint: str,
-    params: dict[str, Any],
-) -> Response:
-    if not remote_base_url:
-        raise HTTPException(502, "Remote artifact base URL is not configured")
-    filtered = {k: v for k, v in params.items() if v not in (None, "")}
-    url = f"{remote_base_url.rstrip('/')}{endpoint}"
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, params=filtered) as resp:
-                body = await resp.read()
-                headers: dict[str, str] = {}
-                for header_name in ("Content-Type", "Content-Disposition"):
-                    value = resp.headers.get(header_name)
-                    if value:
-                        headers[header_name.lower()] = value
-                if resp.status >= 400:
-                    detail = body.decode("utf-8", errors="replace")[:400]
-                    raise HTTPException(resp.status, detail or "Remote artifact download failed")
-                return Response(content=body, status_code=resp.status, headers=headers)
-    except HTTPException:
-        raise
-    except aiohttp.ClientError as exc:
-        raise HTTPException(502, f"Remote artifact download failed: {exc}")
-
-
 async def _submit_job_action(
     *,
     job_id: str,
@@ -3454,14 +3384,23 @@ async def _submit_job_action(
     reason: str = "",
     expected_protein_run_id: str = "",
     expected_control_workdir: str = "",
+    source: tuple[dict[str, Any], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    registry = _load_job_registry()
-    job = registry.get(job_id)
-    if not isinstance(job, dict):
-        raise HTTPException(404, f"job not found: {job_id}")
-
-    workspace = _build_job_workspace_summary(job_id, job)
-    issue = _find_related_symphony_issue(workspace)
+    if source is None:
+        source = await _load_job_workspace(job_id)
+    job, workspace = source
+    server_workdir = ServerState.get_workdir()
+    context = _job_workspace_context(workspace)
+    generation = None
+    if context is not None:
+        workdir_utils.assert_workspace_active(server_workdir, context)
+        generation = workdir_utils.workspace_generation(server_workdir, context)
+    related = _find_related_symphony_issue(workspace)
+    issue = related.issue if related else None
+    if generation is not None:
+        tracked_generation = (issue or {}).get("workspace", {}).get("workspace_generation")
+        if tracked_generation and str(tracked_generation) != str(generation):
+            raise HTTPException(409, "Tracker 任务属于旧的工作区版本")
     if expected_protein_run_id:
         try:
             from ..workspace.async_protein_run import extract_link
@@ -3545,13 +3484,14 @@ async def _submit_job_action(
         if resume_command:
             payload["command"] = resume_command
 
-    await MCPManager.initialize(ServerState.get_workdir())
+    await MCPManager.initialize(server_workdir)
     try:
         raw_result = await MCPManager.call_tool(
             "job-protocol-mcp",
             "submit_job",
             {"input": payload},
         )
+        result = decode_job_receipt(raw_result, legacy_wrappers=True)
     except Exception as exc:
         text = str(exc)
         if "MCP server 'job-protocol-mcp' not found" in text:
@@ -3565,74 +3505,33 @@ async def _submit_job_action(
                 "当前环境禁止直接调用 job-protocol-mcp，暂时不能直接重试。需要调整直连策略或改成经 Symphony 重新提交。",
             )
         raise HTTPException(502, f"重试提交失败: {text}")
-    result = _extract_mcp_payload_dict(raw_result)
     new_job_id = str(result.get("job_id", "") or "").strip()
     if not new_job_id:
-        raise HTTPException(502, "Resubmission succeeded but no new job_id was returned")
+        raise HTTPException(502, "Job Protocol 未返回可确认的新任务 ID")
 
-    new_workspace = _get_job_workspace_or_404(new_job_id)
+    _, new_workspace = await _load_job_workspace(new_job_id)
     now = _utc_now_iso()
     updated_issue: Optional[dict[str, Any]] = None
     refresh_ok = False
     notified_session_ids: list[str] = []
 
-    if issue and reuse_issue:
-        store = _load_symphony_memory_issue_store()
-        issues = store.get("issues", [])
-        if isinstance(issues, list):
-            for idx, candidate in enumerate(issues):
-                if not isinstance(candidate, dict):
-                    continue
-                same_id = str(candidate.get("id", "") or "") == str(issue.get("id", "") or "")
-                same_identifier = str(candidate.get("identifier", "") or "") == str(issue.get("identifier", "") or "")
-                if not (same_id or same_identifier):
-                    continue
-                history = candidate.get("job_history")
-                if not isinstance(history, list):
-                    history = []
-                history.append(
-                    {
-                        "job_id": job_id,
-                        "action": action,
-                        "snapshot_dir": snapshot_dir,
-                        "updated_at": now,
-                        "status": lifecycle_status,
-                    }
-                )
-                candidate["job_history"] = history
-                candidate["workspace"] = {
-                    **new_workspace,
-                    "issue_identifier": str(candidate.get("identifier", "") or new_workspace.get("issue_identifier", "") or ""),
-                }
-                candidate["state"] = "In Progress"
-                candidate["updated_at"] = now
-                candidate["execution_started_at"] = str(
-                    new_workspace.get("submitted_at") or new_workspace.get("started_at") or now
-                )
-                candidate["cancelled_at"] = ""
-                candidate["execution_pid"] = None
-                candidate["cancel_actions"] = []
-                candidate["error_summary"] = ""
-                candidate["result_summary"] = f"已{ '恢复' if action == 'resume' else '重试' }并提交新任务: {new_job_id}"
-                issues[idx] = candidate
-                updated_issue = candidate
-                break
-            store["issues"] = issues
-            _save_symphony_memory_issue_store(store)
-            refresh_ok = await _trigger_symphony_refresh()
-    elif issue and not reuse_issue:
-        store = _load_symphony_memory_issue_store()
-        issues = store.get("issues", [])
-        if not isinstance(issues, list):
-            issues = []
-        identifier = f"LOCAL-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
-        updated_issue = {
+    tracker_update = None
+    if any(
+        expected and actual and expected != actual
+        for expected, actual in zip(_job_issue_scope(workspace), _job_issue_scope(new_workspace))
+    ):
+        new_workspace = {"job_id": new_job_id}
+        tracker_update = "conflict"
+    if related and issue and tracker_update is None:
+        attempt_key = uuid.uuid4().hex[:10]
+        identifier = issue["identifier"] if reuse_issue else f"LOCAL-{attempt_key.upper()}"
+        action_name = "恢复" if action == "resume" else "重试"
+        replacement = {
             **issue,
-            "id": f"local-{uuid.uuid4().hex[:10]}",
+            "id": issue["id"] if reuse_issue else f"local-{attempt_key}",
             "identifier": identifier,
-            "title": str(issue.get("title", "") or f"{workspace.get('tool', 'job')} {action}").strip(),
             "state": "In Progress",
-            "created_at": now,
+            "created_at": issue["created_at"] if reuse_issue else now,
             "updated_at": now,
             "workspace": {
                 **new_workspace,
@@ -3642,24 +3541,47 @@ async def _submit_job_action(
                 new_workspace.get("submitted_at") or new_workspace.get("started_at") or now
             ),
             "cancelled_at": "",
-            "execution_pid": None,
-            "cancel_actions": [],
             "error_summary": "",
-            "result_summary": f"已创建新的{ '恢复' if action == 'resume' else '重试' }任务: {new_job_id}",
-            "job_history": [
-                {
-                    "job_id": job_id,
-                    "action": action,
-                    "snapshot_dir": snapshot_dir,
-                    "updated_at": now,
-                    "status": lifecycle_status,
-                }
-            ],
+            "claim_owner": "",
+            "claim_expires_at": "",
+            "result_summary": f"已{action_name}并提交新任务: {new_job_id}",
         }
-        issues.append(updated_issue)
-        store["issues"] = issues
-        _save_symphony_memory_issue_store(store)
-        refresh_ok = await _trigger_symphony_refresh()
+        try:
+            with workspace_mutation_lock:
+                if context is not None:
+                    workdir_utils.assert_workspace_active(server_workdir, context)
+                    if workdir_utils.workspace_generation(server_workdir, context) != generation:
+                        raise HTTPException(409, "提交期间工作区版本已变更")
+                    replacement = SharedTracker.bind_workspace_owner(
+                        replacement,
+                        tenant_id=context.tenant_id,
+                        user_id=context.user_id,
+                        workspace_id=context.workspace_id,
+                        workspace_generation=generation,
+                    )
+                updated_issue = SharedTracker.record_job_resubmission(
+                    issue,
+                    replacement,
+                    event_kind="retry_scheduled" if action == "retry" else "resume_scheduled",
+                    event_payload={
+                        "source_job_id": job_id,
+                        "new_job_id": new_job_id,
+                        "new_task_id": replacement["id"],
+                        "snapshot_dir": snapshot_dir,
+                        "reason": reason,
+                        "reuse_issue": reuse_issue,
+                    },
+                    workdir=related.workdir,
+                )
+            tracker_update = "recorded" if updated_issue else "conflict"
+        except HTTPException:
+            tracker_update = "conflict"
+        except Exception as exc:
+            tracker_update = "failed"
+            print(f"[symphony-issues] resubmission tracking failed: {exc}")
+        if updated_issue is not None:
+            new_workspace = updated_issue["workspace"]
+            refresh_ok = await _trigger_symphony_refresh()
 
     try:
         notified_session_ids = await _append_manual_job_action_session_note(
@@ -3680,29 +3602,6 @@ async def _submit_job_action(
     except Exception:
         notified_session_ids = []
 
-    source_task_id = str(
-        workspace.get("task_id")
-        or (issue.get("id") if isinstance(issue, dict) else "")
-        or ""
-    ).strip()
-    if source_task_id:
-        try:
-            SharedTracker.append_event(
-                task_id=source_task_id,
-                kind="retry_scheduled" if action == "retry" else "resume_scheduled",
-                source="app",
-                payload={
-                    "source_job_id": job_id,
-                    "new_job_id": new_job_id,
-                    "snapshot_dir": snapshot_dir,
-                    "reason": reason,
-                    "reuse_issue": reuse_issue,
-                },
-                workdir=ServerState.get_workdir(),
-            )
-        except Exception:
-            pass
-
     return {
         "status": "ok",
         "action": action,
@@ -3712,6 +3611,7 @@ async def _submit_job_action(
         "workspace": new_workspace,
         "refresh_triggered": refresh_ok,
         "issue": updated_issue,
+        "tracker_update": tracker_update,
         "submit_input": payload,
         "notified_session_ids": notified_session_ids,
     }
@@ -3719,10 +3619,12 @@ async def _submit_job_action(
 
 async def _job_action_diagnostics(
     job_id: str,
+    job: dict[str, Any],
     workspace: dict[str, Any],
     issue: Optional[dict[str, Any]] = None,
+    *,
+    lifecycle_status: str,
 ) -> dict[str, Any]:
-    lifecycle_status = _normalize_lifecycle_status(workspace, issue)
     if not str(job_id or "").strip():
         missing_reason = "当前任务还没有真正生成 job_id，通常仍停留在 Todo 或人工审核阶段。"
         action_policy = build_action_policy(
@@ -3751,44 +3653,31 @@ async def _job_action_diagnostics(
             f"当前任务状态是 {lifecycle_status}，只有终态任务才能重试。"
         )
 
-    registry = _load_job_registry()
-    job = registry.get(job_id)
-    submit_input = (
-        _build_submit_input_from_job_and_issue(job_id, job, issue)
-        if isinstance(job, dict)
-        else {}
-    )
+    submit_input = _build_submit_input_from_job_and_issue(job_id, job, issue)
     submit_reason = ""
     if not submit_input:
         submit_reason = "当前任务缺少原始 submit_job 输入，通常是旧任务记录不完整，无法自动重试。"
 
-    direct_reason = ""
-    try:
-        await MCPManager.initialize(ServerState.get_workdir())
-        statuses = await MCPManager.get_status()
-        job_protocol_status = statuses.get("job-protocol-mcp")
-        if job_protocol_status is None:
-            direct_reason = "当前 tcode 后端没有连接到 job-protocol-mcp，无法直接重试。"
-        elif str(job_protocol_status.status or "").strip().lower() != "connected":
-            direct_reason = (
-                "当前 tcode 后端连接 job-protocol-mcp 失败"
-                + (
-                    f": {job_protocol_status.error}"
-                    if str(job_protocol_status.error or "").strip()
-                    else ""
-                )
-            )
-    except Exception as exc:
-        direct_reason = f"当前无法检查 job-protocol-mcp 连接状态: {exc}"
-
-    retry_reason = active_reason or submit_reason or direct_reason
+    retry_reason = active_reason or submit_reason
+    if not retry_reason:
+        try:
+            await MCPManager.initialize(ServerState.get_workdir())
+            statuses = await MCPManager.get_status()
+            job_protocol_status = statuses.get("job-protocol-mcp")
+            if job_protocol_status is None:
+                retry_reason = "当前 tcode 后端没有连接到 job-protocol-mcp，无法直接重试。"
+            elif str(job_protocol_status.status or "").strip().lower() != "connected":
+                detail = str(job_protocol_status.error or "").strip()
+                retry_reason = "当前 tcode 后端连接 job-protocol-mcp 失败"
+                if detail:
+                    retry_reason += f": {detail}"
+        except Exception as exc:
+            retry_reason = f"当前无法检查 job-protocol-mcp 连接状态: {exc}"
     resume_supported = bool(workspace.get("resume_supported", False)) or bool(
         str(workspace.get("resume_command", "") or "").strip()
     )
     resume_reason = (
-        active_reason
-        or submit_reason
-        or direct_reason
+        retry_reason
         or (
             ""
             if resume_supported
@@ -4021,6 +3910,42 @@ def _build_review_resume_message(
     return "\n\n".join(sections)
 
 
+def _approved_proxy_access_denial(context: ToolContext, server_name: str, tool_name: str) -> tuple[str, str] | None:
+    from ..agent.agents import BuiltinAgents
+    from ..mcp.custom_targets import configured_alias
+    from ..mcp.route_permissions import get_agent_allowed_routed_servers
+
+    submit_tool = "mcp_job-protocol-mcp_submit_job"
+    agent = ServerState.get_or_create_agent(context.session_id, hydrate=False)
+    workdir = str(context.extra.get("workdir") or ServerState.get_workdir())
+    name = context.agent
+    try:
+        current = ConfigManager.read_current_agent_config(name, workdir)
+    except (OSError, ValueError):
+        return "permission_unavailable", "无法核对当前工具权限，未提交"
+    mcp = BuiltinAgents.get_agent_mcp_config(name, workdir)
+    rules = (mcp or {}).get("permission", (current or {}).get("permission"))
+    # A new deny must take effect without unpinning the running Agent or granting
+    # anything its existing execution policy already refuses.
+    if (agent._resolve_permission_action(submit_tool) == "deny"
+            or (isinstance(rules, dict) and Agent._configured_permission_action(submit_tool, rules) == "deny")):
+        return "permission_denied", "当前工具权限明确拒绝提交，审核不能绕过该拒绝"
+    alias = configured_alias(server_name, context)
+    targets = {f"mcp_{name}_{tool_name}" for name in (server_name, alias)}
+    for source in (rules, getattr(getattr(agent, "agent_info", None), "permission", None)):
+        if not isinstance(source, dict):
+            continue
+        # A direct-tool default deny does not disable an admitted queue route.
+        # Rules explicitly matching the target, including its configured alias, do.
+        explicit = {pattern: action for pattern, action in source.items() if pattern != "*"}
+        if any(Agent._configured_permission_action(target, explicit) == "deny" for target in targets):
+            return "target_tool_permission_denied", "当前权限明确拒绝该目标工具，未提交"
+    allowed = get_agent_allowed_routed_servers(context)
+    if allowed is not None and alias.lower() not in allowed:
+        return "target_server_not_allowed", "当前 Agent 已无权执行该计算，未提交"
+    return None
+
+
 async def _enqueue_approved_proxy_review(
     review: dict[str, Any],
     *,
@@ -4109,12 +4034,39 @@ async def _enqueue_approved_proxy_review(
         },
     )
 
+    confirmed_receipt: dict[str, Any] = {}
     try:
         from ..mcp.artifact_boundary import prepare_mcp_artifact_arguments
         from ..mcp._symphony import (
             enqueue_symphony_local_issue,
             validate_routed_request,
         )
+        # Goal computation has already performed this preflight under its
+        # own durable authorization and budget checks. Ordinary review also
+        # needs to recheck present-day policy before restoring or uploading inputs.
+        ordinary_review = not review_data.get("goal_computation")
+        if ordinary_review:
+            from ..governance.biosafety import evaluate_tool_call
+            def ensure_routed_access():
+                denial = _approved_proxy_access_denial(context, server_name, tool_name)
+                if denial:
+                    raise PermissionError(denial[1])
+
+            ensure_routed_access()
+            existing_admission = admission
+
+            @asynccontextmanager
+            async def checked_admission():
+                async with existing_admission() if existing_admission is not None else nullcontext():
+                    ensure_routed_access()
+                    yield
+
+            admission = checked_admission
+            safety = evaluate_tool_call(
+                tool_name=f"mcp_{server_name}_{tool_name}", arguments=tool_args, context=context,
+            )
+            if not safety.allowed:
+                return {"status": "failed", "error": safety.reason or "安全检查未通过，未提交"}
         if isinstance(review_data.get("boltz_research"), dict):
             context.extra["boltz_research"] = review_data["boltz_research"]
 
@@ -4125,6 +4077,14 @@ async def _enqueue_approved_proxy_review(
         if "input_file_contract" in review_data:
             from ..workspace.input_resources import pin_input_file_contract
             pin_input_file_contract(context, server_name, tool_name, review_data["input_file_contract"])
+        if ordinary_review:
+            from ..mcp._proxy import _validate_target_args_contract
+            invalid = await _validate_target_args_contract(
+                target_server=server_name, target_tool=tool_name, tool_args=tool_args, context=context,
+            )
+            if invalid is not None:
+                return {"status": "failed", "error": invalid.error or "获批参数不符合当前工具契约，未提交"}
+            ensure_routed_access()
         tool_args, upload_bindings = await prepare_mcp_artifact_arguments(
             server_name, tool_name, tool_args, context,
         )
@@ -4148,12 +4108,21 @@ async def _enqueue_approved_proxy_review(
                 tool_name=tool_name,
                 normalized_args=tool_args,
                 context=context,
+                on_acceptance=confirmed_receipt.update,
                 **({'admission': admission} if admission is not None else {}),
             )
         finally:
             active_origin.reset(origin_token)
-        queued_identifier = str(queued.get("identifier", "") or "").strip()
-        if queued_identifier:
+    except asyncio.CancelledError:
+        if confirmed_receipt:
+            return {**confirmed_receipt, "interrupted_after_acceptance": True}
+        return {"status": "submission_unknown", "error": "审批执行已中断，未取得受理回执；不会自动重投"}
+    except Exception as exc:
+        return {"status": "failed", "error": str(exc)}
+
+    queued_identifier = str(queued.get("identifier", "") or "").strip()
+    if queued_identifier:
+        try:
             from ..runtime.async_watcher import (
                 register as register_async_watcher,
                 start_watcher,
@@ -4169,9 +4138,17 @@ async def _enqueue_approved_proxy_review(
                 origin_turn_id=str(task_context.get('message_id') or ''),
             )
             await start_watcher(workdir=workdir)
-        return queued
-    except Exception as exc:
-        return {"status": "failed", "error": str(exc)}
+        except asyncio.CancelledError:
+            # Only bookkeeping may continue; the original task is already durable.
+            return {**queued, "interrupted_after_acceptance": True}
+        except Exception as exc:
+            # The tracker already accepted the job. Its existing recovery scan
+            # can reattach the listener without submitting the task again.
+            logging.getLogger(__name__).warning(
+                "Async watcher setup failed after queue acceptance (%s); preserving the receipt",
+                type(exc).__name__,
+            )
+    return queued
 
 
 def _extract_async_issue_resume_data(issue: dict[str, Any]) -> dict[str, str]:
@@ -4513,6 +4490,13 @@ async def _process_async_issue_auto_resumes(
     terminal_states = {"done", "closed", "completed", "failed", "cancelled", "canceled"}
     skip_statuses = {"completed", "failed", "skipped", "notified"}
 
+    async def persist(issue: dict[str, Any], **fields: Any) -> bool:
+        patch = {**fields, "auto_resume_updated_at": _utc_now_iso()}
+        if not await asyncio.to_thread(SharedTracker.record_issue_resume, issue, patch, workdir):
+            return False
+        issue.update(patch)
+        return True
+
     for issue in issues:
         if not isinstance(issue, dict):
             continue
@@ -4528,21 +4512,8 @@ async def _process_async_issue_auto_resumes(
         # 旧版本 token 包含 result_summary/updated_at。升级时只迁移已处理记录，
         # 不因 token 算法变化重新唤醒历史会话。
         if auto_status in skip_statuses and not saved_token.startswith("v2:"):
-            issue["auto_resume_token"] = current_token
-            issue["auto_resume_updated_at"] = _utc_now_iso()
-            _save_symphony_memory_issue_store(store, workdir)
-            changed = True
+            changed = await persist(issue, auto_resume_token=current_token) or changed
             continue
-
-        if saved_token != current_token:
-            issue["auto_resume_status"] = "pending"
-            issue["auto_resume_result"] = {}
-            issue["auto_resume_token"] = current_token
-            issue["auto_resume_note_token"] = ""
-            issue["auto_resume_updated_at"] = datetime.utcnow().isoformat() + "Z"
-            auto_status = "pending"
-            _save_symphony_memory_issue_store(store, workdir)
-            changed = True
 
         if auto_status in skip_statuses and saved_token == current_token:
             continue
@@ -4564,23 +4535,22 @@ async def _process_async_issue_auto_resumes(
             # The AsyncResultWatcher owns collection and the durable completion
             # card. Conversation-level jobs only notify; they never start a new
             # Agent turn from this polling loop.
-            issue["auto_resume_status"] = "notified"
-            issue["auto_resume_result"] = {
+            result = {
                 "started": False,
                 "status": "notified",
                 "reason": "awaiting_explicit_continuation",
                 "continuation_policy": continuation_policy,
             }
-            issue["auto_resume_token"] = current_token
-            issue["auto_resume_updated_at"] = datetime.utcnow().isoformat() + "Z"
-            _save_symphony_memory_issue_store(store, workdir)
-            changed = True
+            changed = await persist(
+                issue, auto_resume_status="notified", auto_resume_result=result, auto_resume_token=current_token,
+            ) or changed
             continue
 
-        issue["auto_resume_status"] = "running"
-        issue["auto_resume_token"] = current_token
-        issue["auto_resume_updated_at"] = datetime.utcnow().isoformat() + "Z"
-        _save_symphony_memory_issue_store(store, workdir)
+        existing_result = issue.get("auto_resume_result", {}) if saved_token == current_token else {}
+        if not await persist(
+            issue, auto_resume_status="running", auto_resume_result=existing_result, auto_resume_token=current_token,
+        ):
+            continue
         changed = True
 
         result = await _resume_session_after_async_issue(issue, workdir=workdir)
@@ -4588,13 +4558,8 @@ async def _process_async_issue_auto_resumes(
         if result_status == "skipped" and str(result.get("reason", "") or "") == "session_already_running":
             # Retry after the foreground turn releases the session. Do not
             # mutate the running Agent's message list from the watcher.
-            issue["auto_resume_status"] = "pending"
-        else:
-            issue["auto_resume_status"] = result_status
-        issue["auto_resume_result"] = result
-        issue["auto_resume_token"] = current_token
-        issue["auto_resume_updated_at"] = datetime.utcnow().isoformat() + "Z"
-        _save_symphony_memory_issue_store(store, workdir)
+            result_status = "pending"
+        await persist(issue, auto_resume_status=result_status, auto_resume_result=result, auto_resume_token=current_token)
 
     return changed
 
@@ -4607,8 +4572,9 @@ async def _run_async_issue_auto_resume_once() -> bool:
         return False
     async with _ASYNC_ISSUE_AUTO_RESUME_LOCK:
         changed = False
-        for workdir in _discover_local_issue_store_workdirs():
-            store = _load_symphony_memory_issue_store(workdir)
+        workdirs = await asyncio.to_thread(_discover_local_issue_store_workdirs)
+        for workdir in workdirs:
+            store = await asyncio.to_thread(_load_symphony_memory_issue_store, workdir)
             if await _process_async_issue_auto_resumes(store, workdir=workdir):
                 changed = True
         return changed
@@ -4773,13 +4739,22 @@ async def _resume_session_after_human_review(
 
     approved_action_result: Optional[dict[str, Any]] = None
     if str(decision or "").strip().lower() == "approved":
-        approved_action_result = await _enqueue_approved_proxy_review(
-            review,
-            session_id=session_id,
-            agent_name=preferred_agent or runtime_session.get("agent_name", "build"),
-            workdir=resume_workdir,
-            owner=owner_payload,
-        )
+        from ..runtime.workspace_registry import registry_workspace
+        with registry_workspace(resume_workdir):
+            approved_action_result = await _enqueue_approved_proxy_review(
+                review,
+                session_id=session_id,
+                agent_name=preferred_agent or runtime_session.get("agent_name", "build"),
+                workdir=resume_workdir,
+                owner=owner_payload,
+            )
+
+    if approved_action_result is not None and approved_action_result.get("interrupted_after_acceptance"):
+        return {"started": True, "status": "completed", "session_id": session_id,
+                "approved_action": approved_action_result}
+    if approved_action_result is not None and approved_action_result.get("status") == "submission_unknown":
+        return {"started": False, "status": "skipped", "reason": "review_resume_outcome_unknown",
+                "session_id": session_id, "approved_action": approved_action_result}
 
     from .goal_mode import owns_async_result
     if (getattr(persisted_root, 'metadata', {}) or {}).get('transport') == 'feishu' and approved_action_result is not None:
@@ -4838,6 +4813,12 @@ async def _resume_session_after_human_review(
             "owner": owner_payload,
             "approved_action": approved_action_result,
         }
+    except asyncio.CancelledError:
+        if (approved_action_result and approved_action_result.get("status") in {"queued", "deduped"}
+                and approved_action_result.get("identifier")):
+            return {"started": True, "status": "completed", "session_id": session_id,
+                    "approved_action": {**approved_action_result, "interrupted_after_acceptance": True}}
+        raise
     except Exception as e:
         return {
             "started": True,
@@ -6428,34 +6409,26 @@ def _ensure_session_guidance_drain_v2(session_id: str) -> bool:
     return True
 
 
-def _symphony_memory_issues_path() -> Path:
-    configured = os.environ.get("SYMPHONY_MEMORY_ISSUES_FILE", "").strip()
-    if configured:
-        return Path(configured)
-    return Path(ServerState.get_workdir()) / "tmp" / "symphony_memory_issues.json"
-
-
 def _discover_local_issue_store_workdirs() -> list[str]:
-    candidates: list[str] = []
+    server_workdir = ServerState.get_workdir()
+    server_root = Path(server_workdir).expanduser().resolve()
+    candidates = [str(server_root)]
+    seen = {server_root}
 
-    def _append(path: Path | str) -> None:
-        text = str(path or "").strip()
-        if not text:
-            return
-        if any(_same_resolved_workdir(existing, text) for existing in candidates):
-            return
-        candidates.append(text)
-
-    server_root = Path(ServerState.get_workdir()).expanduser().resolve(strict=False)
-    _append(server_root)
-
-    workdirs_root = workdir_utils.workspace_storage_root(ServerState.get_workdir())
+    workdirs_root = workdir_utils.workspace_storage_root(server_workdir)
     if workdirs_root.is_dir():
         for tenant_dir in sorted(item for item in workdirs_root.iterdir() if item.is_dir()):
             for user_dir in sorted(item for item in tenant_dir.iterdir() if item.is_dir()):
                 for workspace in sorted(item for item in user_dir.iterdir() if item.is_dir()):
-                    if (workspace / "tmp" / "shared_tracker.sqlite").is_file():
-                        _append(workspace)
+                    if not (workspace / "tmp" / "shared_tracker.sqlite").is_file():
+                        continue
+                    try:
+                        resolved = workspace.resolve()
+                    except (OSError, RuntimeError):
+                        resolved = workspace
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        candidates.append(str(workspace))
 
     return candidates
 
@@ -6587,32 +6560,6 @@ async def _issue_matches_owner_context(
     return False
 
 
-def _issue_reference_matches(
-    issue: dict[str, Any],
-    *,
-    issue_id: str = "",
-    issue_identifier: str = "",
-) -> bool:
-    """Match all supplied stable references, avoiding identifier collisions."""
-
-    normalized_id = str(issue_id or "").strip()
-    normalized_identifier = str(issue_identifier or "").strip()
-    if not normalized_id and not normalized_identifier:
-        return False
-    if (
-        normalized_id
-        and str(issue.get("id") or issue.get("task_id") or "").strip()
-        != normalized_id
-    ):
-        return False
-    if (
-        normalized_identifier
-        and str(issue.get("identifier") or "").strip() != normalized_identifier
-    ):
-        return False
-    return True
-
-
 def _owner_local_issue_store_workdirs(
     context: workdir_utils.WorkspaceContext,
 ) -> list[str]:
@@ -6623,70 +6570,29 @@ def _owner_local_issue_store_workdirs(
     from it still have to pass ``_issue_matches_owner_context``.
     """
 
-    candidates: list[str] = []
-    tracker_paths: set[str] = set()
-
-    def _append(workdir: str | Path, *, require_tracker: bool = True) -> None:
-        text = str(workdir or "").strip()
-        if not text:
-            return
-        try:
-            tracker_path = SharedTracker.db_path(text).resolve(strict=False)
-        except Exception:
-            return
-        if require_tracker and not tracker_path.is_file():
-            return
-        tracker_key = tracker_path.as_posix()
-        if tracker_key in tracker_paths:
-            return
-        tracker_paths.add(tracker_key)
-        candidates.append(text)
-
+    server_workdir = ServerState.get_workdir()
     try:
-        workdirs = workdir_utils.list_user_workdirs(
-            ServerState.get_workdir(),
+        # Mutation recovery must still find tasks in hidden workspaces.
+        entries = workdir_utils.list_user_workdir_entries(
+            server_workdir,
             tenant_id=context.tenant_id,
             user_id=context.user_id,
+            include_hidden=True,
         )
     except Exception:
-        workdirs = []
-    for item in workdirs:
-        if isinstance(item, dict):
-            _append(str(item.get("path") or ""))
+        entries = []
 
-    # ``list_user_workdirs`` intentionally hides deleting/deleted workspaces
-    # from normal navigation.  Mutation recovery still has to find their
-    # tracker rows so it can distinguish "workspace is deleting" from a
-    # genuinely missing issue and can operate again after a restore.  Only
-    # lifecycle rows belonging to the authenticated tenant/user are expanded;
-    # every issue is still checked by ``_issue_matches_owner_context`` below.
-    try:
-        lifecycle_rows = workdir_utils.list_workspace_states(
-            ServerState.get_workdir(),
-            tenant_id=context.tenant_id,
-            user_id=context.user_id,
-        )
-    except Exception:
-        lifecycle_rows = []
-    for row in lifecycle_rows:
-        workspace_id = str(row.get("workspace_id") or "").strip()
-        if not workspace_id:
-            continue
+    workdirs = [str(directory) for directory, _ in entries]
+    workdirs.append(server_workdir)
+    candidates: dict[Path, str] = {}
+    for workdir in workdirs:
         try:
-            hidden_workdir = workdir_utils.resolve_user_workdir_path(
-                ServerState.get_workdir(),
-                workspace_id,
-                tenant_id=context.tenant_id,
-                user_id=context.user_id,
-            )
+            tracker_path = SharedTracker.db_path(workdir).resolve(strict=False)
+            if tracker_path.is_file():
+                candidates.setdefault(tracker_path, workdir)
         except Exception:
             continue
-        _append(hidden_workdir)
-
-    # Old routed jobs may live in the server-root tracker.  Owner verification
-    # below prevents this compatibility fallback from crossing tenants/users.
-    _append(ServerState.get_workdir())
-    return candidates
+    return list(candidates.values())
 
 
 def _issue_managed_workspace_context(
@@ -6797,17 +6703,31 @@ async def _load_visible_symphony_issues(
     limit: int = 50,
     query: str = "",
     context: Optional[workdir_utils.WorkspaceContext] = None,
-) -> tuple[list[dict[str, Any]], int, list[str]]:
-    safe_limit = max(1, min(500, int(limit)))
+) -> tuple[list[TrackerIssue], int]:
     normalized_session = str(session_id or "").strip()
     candidate_workdirs = await _candidate_local_issue_store_workdirs(
         normalized_session,
         context,
     )
-    workspace_roots = list(candidate_workdirs)
+    return await asyncio.to_thread(
+        _read_visible_symphony_issues, candidate_workdirs,
+        normalized_session=normalized_session, filter_session_ids=filter_session_ids,
+        workspace_id=workspace_id, limit=limit, query=query, context=context,
+    )
 
-    merged: dict[str, dict[str, Any]] = {}
-    used_paths: list[str] = []
+
+def _read_visible_symphony_issues(
+    candidate_workdirs: list[str],
+    *,
+    normalized_session: str,
+    filter_session_ids: list[str] | None,
+    workspace_id: str,
+    limit: int,
+    query: str,
+    context: workdir_utils.WorkspaceContext | None,
+) -> tuple[list[TrackerIssue], int]:
+    safe_limit = max(1, min(500, int(limit)))
+    visible: list[TrackerIssue] = []
 
     for index, workdir in enumerate(candidate_workdirs):
         store = _load_symphony_memory_issue_store(workdir)
@@ -6822,13 +6742,12 @@ async def _load_visible_symphony_issues(
                 if isinstance(issue, dict)
                 and (
                     _issue_matches_session(issue, normalized_session)
-                    or _issue_matches_workspace(issue, workspace_roots)
+                    or _issue_matches_workspace(issue, candidate_workdirs)
                 )
             ]
             if not issues:
                 continue
 
-        used_paths.append(_shared_tracker_db_path_text(workdir))
         for issue in issues:
             if not isinstance(issue, dict):
                 continue
@@ -6838,18 +6757,41 @@ async def _load_visible_symphony_issues(
                 store_workdir=workdir,
             ):
                 continue
-            key = _issue_lookup_key(issue)
-            if not key:
-                continue
-            current = merged.get(key)
-            if current is None or _issue_timestamp_value(issue) >= _issue_timestamp_value(current):
-                merged[key] = dict(issue)
+            visible.append(TrackerIssue(issue, workdir))
+
+    scoped_workdir = None
+    scoped_task_ids: set[str] = set()
+    if context is not None:
+        try:
+            scoped = _existing_workspace_tracker_workdir(context, ServerState.get_workdir())
+            if scoped:
+                scoped_workdir = next(
+                    (workdir for workdir in candidate_workdirs if _same_resolved_workdir(workdir, scoped)),
+                    None,
+                )
+                scoped_task_ids = {item.task_id for item in visible if item.workdir == scoped_workdir}
+                fallback_ids = {item.task_id for item in visible if item.workdir != scoped_workdir and item.task_id}
+                # A scoped row, including a tombstone, supersedes the legacy copy.
+                scoped_task_ids.update(SharedTracker.task_ids_present(fallback_ids - scoped_task_ids, scoped))
+        except Exception as exc:
+            print(f"[symphony-issues] scoped lookup failed: {exc}")
+
+    merged: dict[str, TrackerIssue] = {}
+    for item in visible:
+        if item.workdir != scoped_workdir and item.task_id in scoped_task_ids:
+            continue
+        key = _issue_lookup_key(item.issue)
+        if not key:
+            continue
+        current = merged.get(key)
+        if current is None or _issue_timestamp_value(item.issue) >= _issue_timestamp_value(current.issue):
+            merged[key] = item
 
     ordered = sorted(
         merged.values(),
-        key=lambda issue: (
-            _issue_timestamp_value(issue),
-            str(issue.get("identifier", "") or issue.get("id", "") or ""),
+        key=lambda item: (
+            _issue_timestamp_value(item.issue),
+            str(item.issue.get("identifier") or item.issue.get("id") or ""),
         ),
         reverse=True,
     )
@@ -6860,10 +6802,10 @@ async def _load_visible_symphony_issues(
     }
     if normalized_filter_sessions:
         ordered = [
-            issue
-            for issue in ordered
+            item
+            for item in ordered
             if any(
-                _issue_matches_session(issue, candidate)
+                _issue_matches_session(item.issue, candidate)
                 for candidate in normalized_filter_sessions
             )
         ]
@@ -6871,19 +6813,42 @@ async def _load_visible_symphony_issues(
     normalized_workspace_id = str(workspace_id or "").strip()
     if normalized_workspace_id:
         ordered = [
-            issue
-            for issue in ordered
-            if _issue_workspace_id(issue) == normalized_workspace_id
+            item
+            for item in ordered
+            if _issue_workspace_id(item.issue) == normalized_workspace_id
         ]
 
     tokens = str(query or "")[:200].casefold().split()
     if tokens:
-        ordered = [issue for issue in ordered if all(token in " ".join(
-            str(issue.get(key) or "") for key in ("id", "identifier", "title", "state", "result_summary")
-        ).casefold() for token in tokens)]
-    if not used_paths:
-        used_paths = [_shared_tracker_db_path_text(workdir) for workdir in candidate_workdirs]
-    return ordered[:safe_limit], len(ordered), used_paths
+        fields = ("id", "identifier", "title", "state", "result_summary")
+        filtered = []
+        for item in ordered:
+            text = " ".join(str(item.issue.get(field) or "") for field in fields).casefold()
+            if all(token in text for token in tokens):
+                filtered.append(item)
+        ordered = filtered
+    return ordered[:safe_limit], len(ordered)
+
+
+def _read_symphony_issue_candidates(
+    workdirs: list[str], *, issue_id: str, issue_identifier: str, deleted: bool = False,
+) -> list[tuple[str, dict[str, Any]]]:
+    candidates = []
+    for workdir in workdirs:
+        try:
+            if not SharedTracker.db_path(workdir).is_file():
+                continue
+            issue = SharedTracker.find_symphony_issue(
+                issue_identifier, workdir, task_id=issue_id, deleted=deleted,
+            )
+        except Exception as exc:
+            print(f"[symphony-issues] lookup failed: {exc}")
+            continue
+        if issue is not None:
+            if not deleted:
+                _hydrate_symphony_issue_view(issue)
+            candidates.append((workdir, issue))
+    return candidates
 
 
 async def _locate_symphony_issue_store_entry(
@@ -6893,50 +6858,31 @@ async def _locate_symphony_issue_store_entry(
     session_id: str = "",
     context: Optional[workdir_utils.WorkspaceContext] = None,
     owner_wide: bool = False,
-) -> Optional[tuple[str, dict[str, Any], list[dict[str, Any]], int, dict[str, Any]]]:
-    candidates = (
-        _owner_local_issue_store_workdirs(context)
+) -> Optional[tuple[str, dict[str, Any]]]:
+    workdirs = (
+        await asyncio.to_thread(_owner_local_issue_store_workdirs, context)
         if owner_wide and context is not None
         else await _candidate_local_issue_store_workdirs(session_id, context)
     )
-    matches: list[tuple[str, dict[str, Any], list[dict[str, Any]], int, dict[str, Any]]] = []
+    candidates = await asyncio.to_thread(
+        _read_symphony_issue_candidates, workdirs, issue_id=issue_id, issue_identifier=issue_identifier,
+    )
+    matches: list[tuple[str, dict[str, Any]]] = []
 
-    for workdir in candidates:
-        store = _load_symphony_memory_issue_store(workdir)
-        issues = store.get("issues", [])
-        if not isinstance(issues, list):
-            continue
-        for index, issue in enumerate(issues):
-            if not isinstance(issue, dict):
-                continue
-            allowed = (
-                await _issue_matches_owner_context(
-                    issue,
-                    context,
-                    store_workdir=workdir,
-                )
-                if owner_wide
-                else _issue_matches_workspace_context(
-                    issue,
-                    context,
-                    store_workdir=workdir,
-                )
-            )
-            if not allowed:
-                continue
-            if _issue_reference_matches(
-                issue,
-                issue_id=issue_id,
-                issue_identifier=issue_identifier,
-            ):
-                matches.append((workdir, store, issues, index, issue))
-                break
+    for workdir, issue in candidates:
+        allowed = (
+            await _issue_matches_owner_context(issue, context, store_workdir=workdir)
+            if owner_wide else _issue_matches_workspace_context(issue, context, store_workdir=workdir)
+        )
+        if allowed:
+            matches.append((workdir, issue))
 
     if not matches:
         return None
 
-    matches.sort(key=lambda item: _issue_timestamp_value(item[4]), reverse=True)
-    return matches[0]
+    workdir, issue = max(matches, key=lambda item: _issue_timestamp_value(item[1]))
+    refreshed = await asyncio.to_thread(_reconcile_symphony_artifact_results, [issue], workdir)
+    return (workdir, refreshed[0]) if refreshed else None
 
 
 async def _locate_deleted_symphony_issue(
@@ -6947,39 +6893,16 @@ async def _locate_deleted_symphony_issue(
 ) -> Optional[dict[str, Any]]:
     """Find an owner-scoped deletion tombstone for idempotent DELETE calls."""
 
-    matches: list[dict[str, Any]] = []
-    for workdir in _owner_local_issue_store_workdirs(context):
-        try:
-            tasks = SharedTracker.list_tasks(
-                workdir,
-                kind="symphony_local_issue",
-                include_deleted=True,
-            )
-        except Exception:
-            continue
-        for task in tasks:
-            if (
-                not isinstance(task, dict)
-                or not str(task.get("deleted_at") or "").strip()
-            ):
-                continue
-            if not _issue_reference_matches(
-                task,
-                issue_id=issue_id,
-                issue_identifier=issue_identifier,
-            ):
-                continue
-            if not await _issue_matches_owner_context(
-                task,
-                context,
-                store_workdir=workdir,
-            ):
-                continue
-            matches.append(task)
-    if not matches:
-        return None
-    matches.sort(key=_issue_timestamp_value, reverse=True)
-    return matches[0]
+    workdirs = await asyncio.to_thread(_owner_local_issue_store_workdirs, context)
+    candidates = await asyncio.to_thread(
+        _read_symphony_issue_candidates, workdirs,
+        issue_id=issue_id, issue_identifier=issue_identifier, deleted=True,
+    )
+    matches = [
+        issue for workdir, issue in candidates
+        if await _issue_matches_owner_context(issue, context, store_workdir=workdir)
+    ]
+    return max(matches, key=_issue_timestamp_value, default=None)
 
 
 def _pid_running_local(pid: int) -> bool:
@@ -7008,112 +6931,27 @@ def _pid_running_local(pid: int) -> bool:
     return True
 
 
-def _terminate_pid_group_local(
-    pid: int, wait_seconds: float = 5.0, force: bool = True
-) -> tuple[bool, str]:
-    """Best-effort terminate a process group started with start_new_session=True."""
-    if pid <= 0:
-        return False, "invalid_pid"
-    if not _pid_running_local(pid):
-        return False, "not_running"
-
-    def _send_signal(sig: int, label: str) -> tuple[bool, str]:
-        direct_errors: list[str] = []
-        try:
-            os.kill(pid, sig)
-            return True, f"{label}_pid"
-        except ProcessLookupError:
-            return False, "not_running"
-        except PermissionError:
-            direct_errors.append("permission_denied_pid")
-        except Exception as exc:
-            direct_errors.append(f"{label}_pid_failed:{type(exc).__name__}")
-
-        try:
-            pgid = os.getpgid(pid)
-        except ProcessLookupError:
-            return False, "not_running"
-        except PermissionError:
-            pgid = None
-        except Exception:
-            pgid = None
-
-        group_errors: list[str] = []
-        if pgid and pgid > 0:
-            try:
-                os.killpg(pgid, sig)
-                return True, f"{label}_group"
-            except ProcessLookupError:
-                return False, "not_running"
-            except PermissionError:
-                group_errors.append("permission_denied_group")
-            except Exception as exc:
-                group_errors.append(f"{label}_group_failed:{type(exc).__name__}")
-        if direct_errors or group_errors:
-            return False, ",".join(direct_errors + group_errors)
-        return False, f"{label}_unknown_failure"
-
-    sent, reason = _send_signal(signal.SIGTERM, "sigterm")
-    if not sent:
-        return False, reason
-
-    deadline = datetime.utcnow().timestamp() + max(0.2, float(wait_seconds))
-    while datetime.utcnow().timestamp() < deadline:
-        if not _pid_running_local(pid):
-            return True, "terminated"
-        import time
-
-        time.sleep(0.1)
-
-    if not force:
-        return False, "sigterm_timeout"
-
-    sent, reason = _send_signal(signal.SIGKILL, "sigkill")
-    if not sent:
-        return False, reason
-
-    deadline = datetime.utcnow().timestamp() + 2.0
-    while datetime.utcnow().timestamp() < deadline:
-        if not _pid_running_local(pid):
-            return True, "killed"
-        import time
-
-        time.sleep(0.1)
-    return False, "sigkill_timeout"
-
-
-def _extract_issue_job_manifest(issue: dict[str, Any]) -> dict[str, Any]:
-    submit_input = _extract_submit_input_from_description(
-        str(issue.get("description", "") or "")
-    )
-    workdir = str(submit_input.get("workdir", "") or "").strip()
-    if not workdir:
-        return {}
-    manifest_path = Path(workdir) / "job_manifest.json"
-    if not manifest_path.is_file():
-        return {}
-    try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return data
-    except Exception:
-        return {}
-    return {}
-
-
-async def _cancel_active_issue(issue: dict[str, Any], *, workdir: str = "") -> dict[str, Any]:
+async def _cancel_active_issue(
+    issue: dict[str, Any], *, workdir: str = "", reject_terminal: bool = False,
+) -> dict[str, Any]:
     """Persist intent first; background reconciliation owns retries after disconnect."""
     from ..runtime.remote_recovery import reconcile_task
 
     tracker_workdir = workdir or ServerState.get_workdir()
     task_id = str(issue.get("id") or "").strip()
     try:
-        SharedTracker.request_cancellation(task_id=task_id, workdir=tracker_workdir)
+        await asyncio.to_thread(
+            SharedTracker.request_cancellation,
+            task_id=task_id, workdir=tracker_workdir, reject_terminal=reject_terminal,
+        )
+    except TrackerIssueConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(404, "task not found") from exc
     await reconcile_task(task_id, tracker_workdir)
-    latest = SharedTracker.get_issue(task_id=task_id, workdir=tracker_workdir)
+    latest = await asyncio.to_thread(SharedTracker.get_issue, task_id=task_id, workdir=tracker_workdir)
     if latest:
+        await asyncio.to_thread(_hydrate_symphony_issue_view, latest)
         issue.update(latest)
     cancellation = (issue.get("workspace") or {}).get("cancellation") or {}
     return {"cancelled": issue.get("state") == "Cancelled",
@@ -7138,7 +6976,7 @@ async def _cancel_symphony_issue_by_identifier(
     )
     if located is None:
         raise HTTPException(404, f"local issue not found: {normalized}")
-    issue_store_workdir, store, issues, _, issue = located
+    issue_store_workdir, issue = located
     if expected_protein_run_id:
         try:
             from ..workspace.async_protein_run import extract_link
@@ -7172,9 +7010,7 @@ async def _cancel_symphony_issue_by_identifier(
             409,
             f"任务已经处于终态 {current_state or 'unknown'}，取消请求未生效。",
         )
-    cancellation = await _cancel_active_issue(issue, workdir=issue_store_workdir)
-    store["issues"] = issues
-    _save_symphony_memory_issue_store(store, issue_store_workdir)
+    cancellation = await _cancel_active_issue(issue, workdir=issue_store_workdir, reject_terminal=True)
     refresh_ok = await _trigger_symphony_refresh()
     return {
         "status": "cancel_requested",
@@ -7199,7 +7035,6 @@ async def _cancel_symphony_issues_for_session(
         if not isinstance(issues, list):
             continue
 
-        store_changed = False
         for issue in issues:
             if not isinstance(issue, dict):
                 continue
@@ -7214,163 +7049,53 @@ async def _cancel_symphony_issues_for_session(
                 continue
             await _cancel_active_issue(issue, workdir=workdir)
             identifiers.append(str(issue.get("identifier", "") or ""))
-            store_changed = True
             changed = True
             if issue_key:
                 seen_keys.add(issue_key)
-
-        if store_changed:
-            store["issues"] = issues
-            _save_symphony_memory_issue_store(store, workdir)
 
     if changed:
         await _trigger_symphony_refresh()
     return {"count": len(identifiers), "identifiers": identifiers}
 
 
-def _extract_result_summary_from_mcp_result(data: dict[str, Any]) -> tuple[str, str]:
-    """Return (state, summary) from mcp_result.json payload."""
-    is_error = bool(data.get("isError"))
-    structured = data.get("structuredContent")
-
-    def _extract_business_failure_reason(payload: Any) -> Optional[str]:
-        if not isinstance(payload, dict):
-            return None
-
-        for key in ("status", "state", "result_status"):
-            value = payload.get(key)
-            text = str(value or "").strip().lower()
-            if text in {"failed", "error", "cancelled", "canceled", "terminated", "timed_out"}:
-                return f"{key}={value}"
-
-        for key in ("result_code", "validated", "success", "ok"):
-            if key in payload and payload.get(key) is False:
-                return f"{key}=false"
-
-        for nested_key in ("structuredContent", "result", "data"):
-            nested = payload.get(nested_key)
-            reason = _extract_business_failure_reason(nested)
-            if reason:
-                return reason
-
-        return None
-
-    def _shorten(text: str, limit: int = 220) -> str:
-        line = str(text or "").strip().replace("\r", "").split("\n", 1)[0].strip()
-        if len(line) <= limit:
-            return line
-        return line[: limit - 3] + "..."
-
-    def _compact_error_reason() -> str:
-        candidates: list[str] = []
-        if isinstance(structured, dict):
-            for key in ("error", "message", "detail", "reason", "stderr", "traceback"):
-                value = structured.get(key)
-                if isinstance(value, str) and value.strip():
-                    candidates.append(value)
-                elif isinstance(value, dict):
-                    nested = value.get("message") if isinstance(value, dict) else None
-                    if isinstance(nested, str) and nested.strip():
-                        candidates.append(nested)
-
-        content = data.get("content")
-        if isinstance(content, list):
-            for item in content:
-                if isinstance(item, dict):
-                    text = item.get("text")
-                    if isinstance(text, str) and text.strip():
-                        candidates.append(text)
-                elif isinstance(item, str) and item.strip():
-                    candidates.append(item)
-
-        for raw in candidates:
-            text = _shorten(raw)
-            lower = text.lower()
-            if "json parse failed" in lower or "submit_job.input" in lower:
-                return "submit_job.input JSON 解析失败（常见于命令引号/转义问题）"
-            if "missing required argument" in lower:
-                return "参数缺失（请检查 input_config 与必填字段）"
-            if "module not found" in lower or "modulenotfounderror" in lower:
-                return "运行环境缺少依赖或 PYTHONPATH 配置异常"
-            return text
-
-        return "任务执行失败（未返回明确错误细节）"
-
-    summary = ""
-    if is_error:
-        summary = _compact_error_reason()
-    elif isinstance(structured, (dict, list)):
-        summary = json.dumps(structured, ensure_ascii=False)
-    else:
-        content = data.get("content")
-        if isinstance(content, list) and content:
-            first = content[0]
-            if isinstance(first, dict):
-                summary = str(first.get("text", ""))
-            else:
-                summary = str(first)
-        else:
-            summary = json.dumps(data, ensure_ascii=False)
-
-    business_failure_reason = _extract_business_failure_reason(structured)
-    if not business_failure_reason:
-        business_failure_reason = _extract_business_failure_reason(data.get("result"))
-
-    max_len = 260 if (is_error or business_failure_reason) else 500
-    state = "Failed" if (is_error or business_failure_reason) else "Done"
-    if business_failure_reason and summary:
-        summary = f"{summary}\n[detected_failure] {business_failure_reason}"
-    return (state, summary[:max_len])
-
-
-@lru_cache(maxsize=128)
-def _read_job_result_summary(
-    path: Path, signature: tuple[int, ...],
-) -> Optional[tuple[str, str]]:
-    # Cache only the small derived summary; changed artifacts are parsed again.
-    data = json.loads(path.read_text(encoding="utf-8"))
-    return _extract_result_summary_from_mcp_result(data) if isinstance(data, dict) else None
-
-
 def _extract_result_summary_from_job_artifacts(workdir: Path) -> Optional[tuple[str, str]]:
     result_file = workdir / "mcp_result.json"
     if result_file.exists():
-        try:
-            result_file = result_file.resolve()
-            stat = result_file.stat()
-            summary = _read_job_result_summary(result_file, (
-                stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns,
-            ))
-            if summary is not None:
-                return summary
-        except Exception:
+        projection = read_job_result(result_file, include_paths=False)
+        if projection is None:
             return None
+        if projection.summary is not None:
+            return projection.summary
 
-    exitcode_files = sorted(workdir.glob("*.exitcode"))
-    if not exitcode_files:
+    exitcode_file = min(workdir.glob("*.exitcode"), default=None)
+    if exitcode_file is None:
         return None
 
     try:
-        exit_code = int(exitcode_files[0].read_text(encoding="utf-8").strip() or "0")
-    except Exception:
-        exit_code = None
-
-    if exit_code is None:
+        with exitcode_file.open("rb", buffering=0) as handle:
+            raw_exitcode = handle.read(129)
+        if len(raw_exitcode) > 128:
+            return None
+        exit_code = int(raw_exitcode.decode("utf-8").strip() or "0")
+    except (OSError, ValueError):
         return None
 
     if exit_code == 0:
         return ("Done", "任务进程退出码为 0，但未生成 mcp_result.json")
 
     log_excerpt = ""
-    log_files = sorted(workdir.glob("*.log"))
-    if log_files:
+    log_file = min(workdir.glob("*.log"), default=None)
+    if log_file is not None:
         try:
-            log_lines = log_files[0].read_text(encoding="utf-8", errors="replace").splitlines()
-            tail = [line.strip() for line in log_lines[-20:] if line.strip()]
-            if tail:
-                log_excerpt = tail[-1]
-        except Exception:
-            log_excerpt = ""
+            with log_file.open("rb", buffering=0) as handle:
+                tail, truncated = read_log_tail(handle, lines=20, max_bytes=64 * 1024)
+            for index in range(len(tail) - 1, -1, -1):
+                if log_excerpt := tail[index].strip():
+                    if truncated and index == 0:
+                        log_excerpt = "…" + log_excerpt
+                    break
+        except OSError:
+            pass
 
     summary = f"任务进程退出码为 {exit_code}，且未生成 mcp_result.json"
     if log_excerpt:
@@ -7378,69 +7103,102 @@ def _extract_result_summary_from_job_artifacts(workdir: Path) -> Optional[tuple[
     return ("Failed", summary[:260])
 
 
-def _reconcile_symphony_memory_issue_store(issues: list[dict[str, Any]]) -> bool:
-    """Best-effort reconciliation for artifact-backed local issues.
-    If artifact exists, derive terminal state from mcp_result.json."""
-    changed = False
-    now = datetime.utcnow().isoformat() + "Z"
+def _refresh_symphony_issue_artifact_state(issue: dict[str, Any], now: str) -> bool:
+    state = str(issue.get("state", "")).strip()
+    if state not in {"In Progress", "Done", "Failed"}:
+        return False
+    workspace = issue.get("workspace") or {}
+    workdir = str(workspace.get("workdir") or "").strip()
+    if not workdir:
+        description = str(issue.get("description") or "")
+        submit_input = tagged_json_object(description, "submit_job.input:")
+        if submit_input is None and "submit_job.input:" not in description:
+            submit_input = _extract_first_json_object(description)
+            if submit_input and "workdir" not in submit_input and isinstance(submit_input.get("input"), dict):
+                submit_input = submit_input["input"]
+        recorded_workdir = (submit_input or {}).get("workdir")
+        if isinstance(recorded_workdir, str):
+            workdir = recorded_workdir.strip()
+    if not workdir:
+        return False
+    try:
+        artifact_state = _extract_result_summary_from_job_artifacts(Path(workdir))
+    except Exception:
+        return False
+    if artifact_state is None or artifact_state == (state, str(issue.get("result_summary") or "").strip()):
+        return False
+    issue["state"], issue["result_summary"] = artifact_state
+    issue["updated_at"] = now
+    return True
 
+
+def _hydrate_symphony_issue_view(issue: dict[str, Any]) -> None:
+    try:
+        workspace = issue.get("workspace") or {}
+        hydrated = _build_issue_workspace_summary(issue)
+        for key in ("tenant_id", "user_id", "workspace_id", "workspace_generation"):
+            if key in workspace:
+                hydrated[key] = workspace[key]
+        issue["workspace"] = hydrated
+    except Exception as exc:
+        print(f"[symphony-issues] workspace summary failed: {exc}")
+
+
+def _reconcile_symphony_artifact_results(
+    issues: list[dict[str, Any]], workdir: str,
+) -> list[dict[str, Any]]:
+    observations: dict[str, IssueResultObservation] = {}
+    now = _utc_now_iso()
     for issue in issues:
-        if not isinstance(issue, dict):
-            continue
-        workspace = _build_issue_workspace_summary(issue)
-        if issue.get("workspace") != workspace:
-            issue["workspace"] = workspace
-            changed = True
-        state = str(issue.get("state", "")).strip()
-        if state not in {"In Progress", "Done", "Failed"}:
-            continue
+        observed = dict(issue)
+        if _refresh_symphony_issue_artifact_state(observed, now):
+            observations[issue["id"]] = IssueResultObservation(
+                task_id=issue["id"], expected_updated_at=issue["updated_at"], state=observed["state"],
+                result_summary=observed["result_summary"], updated_at=now,
+            )
+    if not observations:
+        return issues
+    try:
+        accepted = SharedTracker.reconcile_issue_results(observations.values(), workdir)
+    except Exception as exc:
+        print(f"[symphony-issues] artifact reconciliation failed: {exc}")
+        return issues
 
-        description = str(issue.get("description", ""))
-        m = re.search(r'"workdir"\s*:\s*"([^"]+)"', description)
-        if not m:
-            continue
-
-        workdir = Path(m.group(1))
-        try:
-            artifact_state = _extract_result_summary_from_job_artifacts(workdir)
-            if artifact_state is None:
-                continue
-            new_state, summary = artifact_state
-            if (
-                str(issue.get("state", "")).strip() != new_state
-                or str(issue.get("result_summary", "") or "").strip() != summary
-            ):
-                issue["state"] = new_state
-                issue["result_summary"] = summary
-                issue["updated_at"] = now
-                changed = True
-        except Exception:
-            continue
-
-    return changed
+    refreshed = []
+    for issue in issues:
+        observation = observations.get(issue["id"])
+        if observation:
+            if issue["id"] in accepted:
+                issue.update(
+                    state=observation["state"], tracker_status=issue_state_to_tracker_status(observation["state"]),
+                    result_summary=observation["result_summary"], updated_at=observation["updated_at"],
+                )
+                issue["workspace"]["tracker_status"] = issue["tracker_status"]
+            else:
+                latest = SharedTracker.get_issue(task_id=issue["id"], workdir=workdir)
+                if latest is None:
+                    continue
+                issue = latest
+            _hydrate_symphony_issue_view(issue)
+        refreshed.append(issue)
+    return refreshed
 
 
 def _load_symphony_memory_issue_store(workdir: Optional[str] = None) -> dict[str, Any]:
     resolved_workdir = str(workdir or ServerState.get_workdir()).strip() or ServerState.get_workdir()
     try:
+        if not SharedTracker.db_path(resolved_workdir).is_file():
+            return {"issues": []}
         data = SharedTracker.load_issue_store(resolved_workdir)
         issues = data.get("issues", []) if isinstance(data, dict) else []
         if not isinstance(issues, list):
             issues = []
-        try:
-            if _reconcile_symphony_memory_issue_store(issues):
-                SharedTracker.sync_issue_store({"issues": issues}, resolved_workdir)
-        except Exception as sync_error:
-            print(f"[symphony-issues] reconcile/sync failed: {sync_error}")
-        return {"issues": issues}
+        for issue in issues:
+            _hydrate_symphony_issue_view(issue)
+        return {"issues": _reconcile_symphony_artifact_results(issues, resolved_workdir)}
     except Exception as load_error:
         print(f"[symphony-issues] load failed: {load_error}")
         return {"issues": []}
-
-
-def _save_symphony_memory_issue_store(store: dict[str, Any], workdir: Optional[str] = None):
-    resolved_workdir = str(workdir or ServerState.get_workdir()).strip() or ServerState.get_workdir()
-    SharedTracker.sync_issue_store(store, resolved_workdir)
 
 
 def _symphony_refresh_timeout_seconds() -> float:
@@ -7495,7 +7253,8 @@ async def _resolve_local_issue_store_workdir(
     normalized = str(session_id or "").strip()
     if not normalized:
         if context is not None:
-            return _resolve_user_workdir_path(context.workspace_id, context).as_posix()
+            workdir = await asyncio.to_thread(_resolve_user_workdir_path, context.workspace_id, context)
+            return workdir.as_posix()
         return ServerState.get_workdir()
     try:
         resolved = await _resolve_session_workdir(normalized, context)

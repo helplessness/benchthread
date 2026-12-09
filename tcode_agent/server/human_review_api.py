@@ -27,15 +27,16 @@ from .workspace_scope import (
     _workspace_context_from_request,
 )
 from .auth import auth_required, current_user_from_request
+from .state import ServerState
 from .workdirs import same_resolved_path
 from .job_workspace import (
+    _existing_workspace_tracker_workdir,
     _find_human_review_store_for_update,
     _has_approved_review_for_call,
+    _hydrate_review_view,
     _load_aggregated_human_review_queue,
     _load_human_review_config,
-    _load_human_review_queue_for_workdir,
     _normalize_review_workspace,
-    _save_human_review_queue_for_workdir,
 )
 from .schemas import (
     HumanReviewApproveRequest,
@@ -103,18 +104,22 @@ def _human_review_visible_for_request(
     return True
 
 
-def _require_human_review_access(
-    review: dict[str, Any],
-    request: Request,
-    *,
-    fallback_workdir: str = "",
-) -> None:
-    if not _human_review_visible_for_request(
-        review,
-        request,
-        fallback_workdir=fallback_workdir,
-    ):
-        raise HTTPException(404, "review not found")
+def _find_review_for_request(
+    issue_id: str, issue_identifier: str, request: Request,
+) -> tuple[str, dict[str, Any]]:
+    context = _workspace_context_from_request(request)
+    preferred = _existing_workspace_tracker_workdir(context, ServerState.get_workdir())
+    found = _find_human_review_store_for_update(
+        issue_id=issue_id,
+        issue_identifier=issue_identifier,
+        preferred_workdir=preferred or "",
+        visible=lambda review, workdir: _human_review_visible_for_request(
+            review, request, fallback_workdir=workdir,
+        ),
+    )
+    if found is None:
+        raise HTTPException(404, f"review not found: {issue_id or issue_identifier}")
+    return found
 
 
 @router.get("/api/human-review/queue")
@@ -227,8 +232,9 @@ async def _submit_scoped_review(request: HumanReviewSubmitRequest, context):
     review_data.update(owner, workdir=workdir, store_workdir=workdir)
     if workspace:
         review_data["workspace"] = {**workspace, **owner, "workdir": workdir}
-    if (request.issue_id or request.issue_identifier) and _find_human_review_store_for_update(
-        issue_id=issue_id, issue_identifier=issue_identifier,
+    if (
+        (request.issue_id and _find_human_review_store_for_update(issue_id=issue_id))
+        or (request.issue_identifier and _find_human_review_store_for_update(issue_identifier=issue_identifier))
     ):
         raise HTTPException(409, "审核标识已存在，请使用唯一标识")
 
@@ -267,7 +273,9 @@ async def _submit_scoped_review(request: HumanReviewSubmitRequest, context):
         if task_id:
             review_record["task_id"] = task_id
 
-    SharedTracker.upsert_review(review_record, workdir)
+    _, created = SharedTracker.create_review(review_record, workdir)
+    if not created:
+        raise HTTPException(409, "审核标识已存在，请使用唯一标识")
 
     task_id = str(review_record.get("task_id", "") or "").strip()
     if task_id:
@@ -366,6 +374,86 @@ def _reconcile_resolved_human_review_runtimes(reviews: list[Any]) -> None:
         )
 
 
+async def _resume_review_once(saved: dict[str, Any], *, decision: str, workdir: str) -> None:
+    if saved.get("status") != decision or saved.get("resume_status") != "queued" or saved.get("resume_result"):
+        return
+    # Claim before any await or effect; two callbacks may observe the same approval.
+    claimed = SharedTracker.patch_review(
+        saved["id"], {"resume_status": "running"},
+        expected_updated_at=saved["updated_at"], workdir=workdir,
+    )
+    if claimed is None:
+        return
+    cancelled = None
+    try:
+        result = await _resume_session_after_human_review(_hydrate_review_view(claimed), decision=decision)
+    except asyncio.CancelledError as exc:
+        # No confirmed receipt reached this layer. Resolve the display state
+        # without treating cancellation as authority to rerun the approval.
+        cancelled = exc
+        result = {"started": False, "status": "skipped", "reason": "review_resume_outcome_unknown"}
+    except Exception:
+        # The execution state may be unknown. Report a failure, never release the claim for replay.
+        result = {"status": "failed", "reason": "review_resume_outcome_unknown"}
+    updated = SharedTracker.patch_review(
+        claimed["id"], {"resume_status": str(result.get("status", "unknown")), "resume_result": result},
+        expected_updated_at=claimed["updated_at"], workdir=workdir,
+    )
+    if cancelled is not None:
+        raise cancelled
+    if updated is not None:
+        view = _hydrate_review_view(updated)
+        view["resume_updated_at"] = view["updated_at"]
+        await _sync_workflow_human_review_decision(view, decision=decision, workdir=workdir)
+
+
+async def _apply_review_decision(
+    review: dict[str, Any], workdir: str, *, decision: str,
+    changes: dict[str, Any], resume_requested: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    workflow = workflow_runtime.is_workflow_confirmation_review(review)
+    should_resume = workflow or resume_requested
+    saved = SharedTracker.patch_review(
+        review["id"], {
+            **changes, "status": decision, "reviewer": "human",
+            "resume_status": "queued" if should_resume else "not_requested",
+        },
+        expected_updated_at=review["updated_at"], workdir=workdir,
+    )
+    if saved is None:
+        raise HTTPException(409, "审核记录已变化，请刷新后重试")
+    saved = _hydrate_review_view(saved)
+    saved["resume_updated_at"] = saved["updated_at"]
+    _transition_human_review_runtime(
+        saved, status="completed" if decision == "approved" else "cancelled", phase=decision, workdir=workdir,
+    )
+
+    def record_resume(result: dict[str, Any]) -> dict[str, Any] | None:
+        updated = SharedTracker.patch_review(
+            saved["id"], {"resume_status": str(result.get("status", "unknown")), "resume_result": result},
+            expected_updated_at=saved["updated_at"], workdir=workdir,
+        )
+        if updated is not None:
+            updated = _hydrate_review_view(updated)
+            updated["resume_updated_at"] = updated["updated_at"]
+        return updated
+
+    if workflow:
+        run = await _sync_workflow_human_review_decision(saved, decision=decision, workdir=workdir)
+        saved = record_resume({
+            "status": "completed" if run else "failed",
+            "workflow_run_id": str(getattr(run, "run_id", "") or ""),
+            "workflow_status": str(getattr(run, "status", "") or ""),
+        }) or saved
+    elif should_resume:
+        asyncio.create_task(_resume_review_once(saved, decision=decision, workdir=workdir))
+
+    resume: dict[str, Any] = {"requested": should_resume, "status": saved["resume_status"]}
+    if should_resume:
+        resume["session_id"] = str((saved.get("review_data") or {}).get("session_id") or "")
+    return saved, resume
+
+
 @router.post("/api/human-review/approve")
 async def approve_human_review(
     payload: HumanReviewApproveRequest,
@@ -376,19 +464,7 @@ async def approve_human_review(
     if not issue_id and not issue_identifier:
         raise HTTPException(400, "id or identifier is required")
 
-    found = _find_human_review_store_for_update(
-        issue_id=issue_id,
-        issue_identifier=issue_identifier,
-    )
-    if found is None:
-        not_found_key = issue_id or issue_identifier
-        raise HTTPException(404, f"review not found: {not_found_key}")
-    review_store_workdir, store, reviews, target_review = found
-    _require_human_review_access(
-        target_review,
-        request,
-        fallback_workdir=review_store_workdir,
-    )
+    review_store_workdir, target_review = _find_review_for_request(issue_id, issue_identifier, request)
 
     current_status = str(target_review.get("status", "")).lower()
     if current_status != "pending_review":
@@ -418,94 +494,17 @@ async def approve_human_review(
     else:
         execution_disposition = "execute_original"
 
-    target_review["status"] = "approved"
-    target_review["reviewed_at"] = now
-    target_review["updated_at"] = now
-    target_review["comments"] = payload.comments
-    target_review["approved_tool_args_override"] = approved_override
-    target_review["resume_instruction"] = payload.resume_instruction
-    target_review["execution_disposition"] = execution_disposition
-    target_review["reviewer"] = "human"
-
-    store["reviews"] = reviews
-    _save_human_review_queue_for_workdir(store, review_store_workdir)
-    _transition_human_review_runtime(
-        target_review,
-        status="completed",
-        phase="approved",
-        workdir=review_store_workdir,
-    )
-
     resume_requested = payload.resume_after_approval is not False
-    resume_state: dict[str, Any] = {
-        "requested": resume_requested,
-        "status": "not_requested",
-    }
-    if workflow_runtime.is_workflow_confirmation_review(target_review):
-        synced_run = await _sync_workflow_human_review_decision(
-            target_review,
-            decision="approved",
-            workdir=review_store_workdir,
-        )
-        target_review["resume_status"] = "completed" if synced_run else "failed"
-        target_review["resume_updated_at"] = datetime.utcnow().isoformat() + "Z"
-        target_review["resume_result"] = {
-            "status": target_review["resume_status"],
-            "workflow_run_id": str(getattr(synced_run, "run_id", "") or ""),
-            "workflow_status": str(getattr(synced_run, "status", "") or ""),
-        }
-        _save_human_review_queue_for_workdir(store, review_store_workdir)
-        resume_state = {
-            "requested": True,
-            "status": target_review["resume_status"],
-            "session_id": str(
-                (target_review.get("review_data") or {}).get("session_id", "")
-            ),
-        }
-    elif resume_requested:
-        target_review["resume_status"] = "queued"
-        target_review["resume_updated_at"] = datetime.utcnow().isoformat() + "Z"
-        _save_human_review_queue_for_workdir(store, review_store_workdir)
-
-        review_id = str(target_review.get("id", "")).strip()
-
-        async def _runner():
-            result = await _resume_session_after_human_review(target_review)
-            latest = _load_human_review_queue_for_workdir(review_store_workdir)
-            latest_reviews = latest.get("reviews", [])
-            now2 = datetime.utcnow().isoformat() + "Z"
-            synced_review: Optional[dict[str, Any]] = None
-            for item in latest_reviews:
-                if not isinstance(item, dict):
-                    continue
-                if str(item.get("id", "")).strip() != review_id:
-                    continue
-                item["resume_status"] = str(result.get("status", "unknown"))
-                item["resume_result"] = result
-                item["resume_updated_at"] = now2
-                synced_review = dict(item)
-                break
-            latest["reviews"] = latest_reviews
-            _save_human_review_queue_for_workdir(latest, review_store_workdir)
-            if synced_review is not None:
-                await _sync_workflow_human_review_decision(
-                    synced_review,
-                    decision="approved",
-                    workdir=review_store_workdir,
-                )
-
-        asyncio.create_task(_runner())
-        resume_state = {
-            "requested": True,
-            "status": "queued",
-            "session_id": str(
-                (target_review.get("review_data") or {}).get("session_id", "")
-            ),
-        }
-    else:
-        target_review["resume_status"] = "not_requested"
-        target_review["resume_updated_at"] = datetime.utcnow().isoformat() + "Z"
-        _save_human_review_queue_for_workdir(store, review_store_workdir)
+    target_review, resume_state = await _apply_review_decision(
+        target_review, review_store_workdir, decision="approved", resume_requested=resume_requested,
+        changes={
+            "reviewed_at": now,
+            "comments": payload.comments,
+            "approved_tool_args_override": approved_override,
+            "resume_instruction": payload.resume_instruction,
+            "execution_disposition": execution_disposition,
+        },
+    )
 
     review_workspace = (
         (target_review.get("review_data") or {}).get("workspace")
@@ -580,114 +579,23 @@ async def reject_human_review(
     if not payload.reason:
         raise HTTPException(400, "rejection reason is required")
 
-    found = _find_human_review_store_for_update(
-        issue_id=issue_id,
-        issue_identifier=issue_identifier,
-    )
-    if found is None:
-        not_found_key = issue_id or issue_identifier
-        raise HTTPException(404, f"review not found: {not_found_key}")
-    review_store_workdir, store, reviews, target_review = found
-    _require_human_review_access(
-        target_review,
-        request,
-        fallback_workdir=review_store_workdir,
-    )
+    review_store_workdir, target_review = _find_review_for_request(issue_id, issue_identifier, request)
 
     current_status = str(target_review.get("status", "")).lower()
     if current_status != "pending_review":
         raise HTTPException(400, f"review is not pending (current: {current_status})")
 
     now = datetime.utcnow().isoformat() + "Z"
-    target_review["status"] = "rejected"
-    target_review["reviewed_at"] = now
-    target_review["updated_at"] = now
-    target_review["rejection_reason"] = payload.reason
-    target_review["comments"] = payload.comments
-    target_review["resume_instruction"] = payload.resume_instruction
-    target_review["reviewer"] = "human"
-
-    store["reviews"] = reviews
-    _save_human_review_queue_for_workdir(store, review_store_workdir)
-    _transition_human_review_runtime(
-        target_review,
-        status="cancelled",
-        phase="rejected",
-        workdir=review_store_workdir,
-    )
-
     resume_requested = payload.resume_after_rejection is not False
-    resume_state: dict[str, Any] = {
-        "requested": resume_requested,
-        "status": "not_requested",
-    }
-    if workflow_runtime.is_workflow_confirmation_review(target_review):
-        synced_run = await _sync_workflow_human_review_decision(
-            target_review,
-            decision="rejected",
-            workdir=review_store_workdir,
-        )
-        target_review["resume_status"] = "completed" if synced_run else "failed"
-        target_review["resume_updated_at"] = datetime.utcnow().isoformat() + "Z"
-        target_review["resume_result"] = {
-            "status": target_review["resume_status"],
-            "workflow_run_id": str(getattr(synced_run, "run_id", "") or ""),
-            "workflow_status": str(getattr(synced_run, "status", "") or ""),
-        }
-        _save_human_review_queue_for_workdir(store, review_store_workdir)
-        resume_state = {
-            "requested": True,
-            "status": target_review["resume_status"],
-            "session_id": str(
-                (target_review.get("review_data") or {}).get("session_id", "")
-            ),
-        }
-    elif resume_requested:
-        target_review["resume_status"] = "queued"
-        target_review["resume_updated_at"] = datetime.utcnow().isoformat() + "Z"
-        _save_human_review_queue_for_workdir(store, review_store_workdir)
-
-        review_id = str(target_review.get("id", "")).strip()
-
-        async def _runner():
-            result = await _resume_session_after_human_review(
-                target_review, decision="rejected"
-            )
-            latest = _load_human_review_queue_for_workdir(review_store_workdir)
-            latest_reviews = latest.get("reviews", [])
-            now2 = datetime.utcnow().isoformat() + "Z"
-            synced_review: Optional[dict[str, Any]] = None
-            for item in latest_reviews:
-                if not isinstance(item, dict):
-                    continue
-                if str(item.get("id", "")).strip() != review_id:
-                    continue
-                item["resume_status"] = str(result.get("status", "unknown"))
-                item["resume_result"] = result
-                item["resume_updated_at"] = now2
-                synced_review = dict(item)
-                break
-            latest["reviews"] = latest_reviews
-            _save_human_review_queue_for_workdir(latest, review_store_workdir)
-            if synced_review is not None:
-                await _sync_workflow_human_review_decision(
-                    synced_review,
-                    decision="rejected",
-                    workdir=review_store_workdir,
-                )
-
-        asyncio.create_task(_runner())
-        resume_state = {
-            "requested": True,
-            "status": "queued",
-            "session_id": str(
-                (target_review.get("review_data") or {}).get("session_id", "")
-            ),
-        }
-    else:
-        target_review["resume_status"] = "not_requested"
-        target_review["resume_updated_at"] = datetime.utcnow().isoformat() + "Z"
-        _save_human_review_queue_for_workdir(store, review_store_workdir)
+    target_review, resume_state = await _apply_review_decision(
+        target_review, review_store_workdir, decision="rejected", resume_requested=resume_requested,
+        changes={
+            "reviewed_at": now,
+            "comments": payload.comments,
+            "rejection_reason": payload.reason,
+            "resume_instruction": payload.resume_instruction,
+        },
+    )
 
     review_workspace = (
         (target_review.get("review_data") or {}).get("workspace")
@@ -760,46 +668,14 @@ async def delete_human_review(
     if not issue_id and not issue_identifier:
         raise HTTPException(400, "id or identifier is required")
 
-    found = _find_human_review_store_for_update(
-        issue_id=issue_id,
-        issue_identifier=issue_identifier,
+    review_store_workdir, found_review = _find_review_for_request(issue_id, issue_identifier, request)
+    removed = SharedTracker.delete_review(
+        review_id=found_review["id"], workdir=review_store_workdir,
+        expected_updated_at=found_review["updated_at"],
     )
-    if found is None:
-        not_found_key = issue_id or issue_identifier
-        raise HTTPException(404, f"review not found: {not_found_key}")
-    review_store_workdir, store, reviews, found_review = found
-    _require_human_review_access(
-        found_review,
-        request,
-        fallback_workdir=review_store_workdir,
-    )
-    if not isinstance(reviews, list):
-        reviews = []
-
-    removed: Optional[dict[str, Any]] = None
-    kept: list[dict[str, Any]] = []
-    for review in reviews:
-        if not isinstance(review, dict):
-            continue
-        matched = False
-        if issue_id and str(review.get("id", "")).strip() == issue_id:
-            matched = True
-        if (
-            issue_identifier
-            and str(review.get("identifier", "")).strip() == issue_identifier
-        ):
-            matched = True
-
-        if matched and removed is None:
-            removed = review
-            continue
-        kept.append(review)
-
     if removed is None:
-        removed = found_review
-
-    store["reviews"] = kept
-    _save_human_review_queue_for_workdir(store, review_store_workdir)
+        raise HTTPException(409, "审核记录已变化，请刷新后重试")
+    removed = _hydrate_review_view(removed)
     _transition_human_review_runtime(
         removed,
         status="cancelled",

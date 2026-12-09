@@ -6,12 +6,13 @@ must pass the normal policy again and match the durable approved arguments.
 from __future__ import annotations
 
 import json
+import os
 import time
 
 from ..runtime.shared_tracker import SharedTracker
 from ..session.manager import SessionManager
 from ..types import ToolResult
-from .goal_mode import change_goal, owner, public_goal
+from .goal_mode import change_goal, goal_budget_clock, owner, public_goal
 
 
 def _arguments(review):
@@ -20,6 +21,31 @@ def _arguments(review):
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def _workspace_read(arguments, context):
+    """Only normalize workspace paths or paths mapped through a project grant."""
+    from ..tools.path_policy import resolve_workspace_io_path
+
+    path = arguments.get('filePath')
+    if os.environ.get('TCODE_DESKTOP_MANAGED') != '1' or not isinstance(path, str) or not path.strip():
+        return None
+    try:
+        decision = resolve_workspace_io_path(path, context, tool_id='read', operation='read')
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if (decision.blocked or decision.needs_approval or not decision.relative_path or decision.relative_path == '.'
+            or not decision.container_path or decision.metadata.get('external_mount')):
+        return None
+    return decision
+
+
+def _same_read(args, expected, resolved, context):
+    other = _workspace_read(expected, context) if resolved else None
+    return bool(other and other.host_path == resolved.host_path
+                and all(other.metadata.get(key) == resolved.metadata.get(key)
+                        for key in ('desktop_root_id', 'desktop_grant_id'))
+                and _json({**expected, 'filePath': None}) == _json({**args, 'filePath': None}))
 
 
 def _owned(review, session, goal):
@@ -59,7 +85,7 @@ async def resume_review(review, *, decision='approved'):
             return {'status': 'skipped', 'reason': 'stale_goal_review', 'started': False}
         if goal['status'] in {'paused', 'stopped', 'completed', 'budget_exhausted'}:
             return {'status': 'skipped', 'reason': 'goal_not_active', 'started': False}
-        if time.time() >= goal['deadline'] or goal['rounds_used'] >= goal['max_rounds']:
+        if goal_budget_clock(goal) >= goal['deadline'] or goal['rounds_used'] >= goal['max_rounds']:
             await change_goal(session_id, owner(session), goal['id'], status='budget_exhausted', reason='目标预算耗尽，已审核操作尚未执行')
             return {'status': 'skipped', 'reason': 'goal_budget_exhausted', 'started': False}
         if ServerState.is_running(session_id):
@@ -67,7 +93,8 @@ async def resume_review(review, *, decision='approved'):
         if saved['id'] in goal.get('tool_review_executions', {}):
             return {'status': 'skipped', 'reason': 'approval_already_consumed', 'started': False}
         if decision != 'approved' or saved.get('status') != 'approved':
-            await change_goal(session_id, owner(session), goal['id'], status='needs_input', reason='用户未批准此操作，未执行；请调整研究计划')
+            await change_goal(session_id, owner(session), goal['id'], status='needs_input',
+                              review_wait_finished=True, reason='用户未批准此操作，未执行；请调整研究计划')
             return {'status': 'skipped', 'reason': 'not_approved', 'started': False}
         revision = saved.get('execution_disposition') == 'revise_before_execute'
         changes = {}
@@ -90,6 +117,18 @@ async def dispatch_reviews(session):
             break
 
 
+def mark_review_started(review_id, context):
+    """Record execution, not the earlier approval/resume claim."""
+    extra = context.extra or {}
+    workdir = extra.get('control_workdir') or extra.get('workdir')
+    row = SharedTracker.get_review(review_id=review_id, workdir=workdir)
+    if (row and row.get('status') == 'approved'
+            and (row.get('review_data') or {}).get('session_id') == context.session_id):
+        SharedTracker.patch_review(review_id, {
+            'resume_status': 'running', 'resume_result': {'native_tool_status': 'running', 'started': True},
+        }, expected_updated_at=row['updated_at'], workdir=workdir)
+
+
 async def finish_review(call, result, context):
     """Reflect execution truth without unclaiming failures or reviving a goal."""
     from ._shared import _delegated_session_lock
@@ -106,7 +145,8 @@ async def finish_review(call, result, context):
         claims = {**goal['tool_review_executions'], key: {**claim, 'status': status}}
         await change_goal(session.id, owner(session), goal['id'], tool_review_executions=claims)
         row.update(resume_status='failed' if status == 'failed' else 'completed',
-                   resume_result={'status': status, 'native_tool_status': status, 'started': True})
+                   resume_result={'status': status, 'native_tool_status': status,
+                                  'started': bool((row.get('resume_result') or {}).get('started'))})
         SharedTracker.upsert_review(row, session.workdir)
 
 
@@ -129,8 +169,25 @@ async def review_tool_call(call, context, policy, *, native_sandbox_tools):
                 or not extra.get('request_id') or extra['request_id'] != (goal.get('run_ids') or [None])[-1]
                 or time.time() >= goal['deadline'] or goal['rounds_used'] > goal['max_rounds']):
             return policy  # Fail closed; never resurrect a stopped/expired goal.
+        resolved = _workspace_read(call.arguments, context) if call.tool_name == 'read' else None
+        if resolved and not resolved.metadata.get('desktop_root_id'):
+            try:
+                resolved.host_path.stat()  # Metadata only; never read file contents before approval.
+            except (FileNotFoundError, NotADirectoryError):
+                return ToolResult(title='未找到工作区文件', output='',
+                                  error='工作区中找不到此文件。请按文件名或内容查找，不要改写同一路径后重新申请。',
+                                  metadata={'workspace_file_missing': True, 'relative_path': resolved.relative_path, 'retryable': False})
+            except OSError:
+                pass  # Unknown or inaccessible is not the same as absent.
         for row in approved_actions(session, goal):
-            if row.get('tool_name') != call.tool_name or _json(_arguments(row)) != _json(call.arguments):
+            if row.get('tool_name') != call.tool_name:
+                continue
+            expected_args = _arguments(row)
+            if _json(expected_args) != _json(call.arguments):
+                if _same_read(call.arguments, expected_args, resolved, context):
+                    return ToolResult(title='已有读取审批', output='',
+                                      error='同一个文件已有一次读取审批。请沿用已获批的原始参数；未重复申请。',
+                                      metadata={'execution_skipped': True})
                 continue
             claims = dict(goal.get('tool_review_executions', {}))
             # Claim before entering any tool body. Unknown outcomes cannot replay.
@@ -144,10 +201,21 @@ async def review_tool_call(call, context, policy, *, native_sandbox_tools):
                                       capability=policy.capability, sandbox_decision=sandbox,
                                       metadata={**policy.metadata, 'goal_action_confirmation_required': False,
                                                 'goal_review_id': row['id']})
-        # Reuse a pending request, but never an already consumed approval.
+        # Reuse pending requests by target; never use an alias to spend a grant.
         pending = next((row for row in SharedTracker.load_review_store(session.workdir, status='pending_review')['reviews']
                         if _owned(row, session, goal) and row.get('tool_name') == call.tool_name
-                        and _json(row.get('tool_args') or {}) == _json(call.arguments)), None)
+                        and (_json(row.get('tool_args') or {}) == _json(call.arguments)
+                             or _same_read(call.arguments, row.get('tool_args') or {}, resolved, context))), None)
+        if resolved and not pending:
+            for row in SharedTracker.load_review_store(session.workdir, status='approved')['reviews']:
+                expected = _arguments(row)
+                if (row.get('tool_name') == 'read' and _owned(row, session, goal)
+                        and row['id'] in goal.get('tool_review_executions', {})
+                        and expected.get('filePath') != call.arguments.get('filePath')
+                        and _same_read(call.arguments, expected, resolved, context)):
+                    return ToolResult(title='同一文件已处理', output='',
+                                      error='换成另一种路径写法仍是同一次读取；请复用原结果或改用其他查找方法。未重复申请。',
+                                      metadata={'execution_skipped': True})
     if pending:
         issue = {key: pending[key] for key in ('id', 'identifier', 'status')}
     else:

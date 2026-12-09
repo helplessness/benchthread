@@ -249,6 +249,20 @@ def _upsert_event_list(
         ),
         -1,
     )
+    if existing_index < 0:
+        # A retry can fill in a remote ID that the first completion did not
+        # carry. Retain its original event/continuation identity, but never
+        # coalesce different, known attempts.
+        identity_keys = ("job_id", "process_id", "run_id", "origin_request_id")
+        compatible = [
+            index for index, item in enumerate(events)
+            if item.get("identifier") == incoming.get("identifier")
+            and item.get("session_id") == incoming.get("session_id")
+            and all(not item.get(key) or not incoming.get(key) or item[key] == incoming[key]
+                    for key in identity_keys)
+        ]
+        if len(compatible) == 1:
+            existing_index = compatible[0]
     now = _utc_now_iso()
     if existing_index >= 0:
         existing = dict(events[existing_index])
@@ -268,6 +282,17 @@ def _upsert_event_list(
             )
             if existing.get(key) not in (None, "")
         }
+        preserved["id"] = existing.get("id") or event_id
+        for key in ("job_id", "process_id", "run_id", "origin_request_id", "origin_turn_id"):
+            if not incoming.get(key) and existing.get(key):
+                preserved[key] = existing[key]
+        if existing.get("status") == incoming.get("status"):
+            for key in ("message", "content_blocks", "workspace_files", "result_summary", "result_receipt",
+                        "output_path", "output_abs_path", "artifacts"):
+                if not incoming.get(key) and existing.get(key):
+                    preserved[key] = existing[key]
+            if existing.get("result_receipt") and not incoming.get("result_receipt") and existing.get("can_continue"):
+                preserved["can_continue"] = True
         merged = {**existing, **incoming, **preserved, "updated_at": now}
         events[existing_index] = merged
         return merged

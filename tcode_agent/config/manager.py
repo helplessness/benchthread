@@ -233,6 +233,23 @@ class ConfigManager:
         return copy.deepcopy(cls._config_view())
 
     @classmethod
+    def _read_config_files(cls, config_paths: list[str], *, strict: bool = False) -> dict[str, Any]:
+        merged: dict[str, Any] = {}
+        for path in config_paths:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    merged = cls._deep_merge(merged, data)
+                elif strict:
+                    raise ValueError("Invalid config object")
+            except Exception as e:
+                if strict:
+                    raise
+                print(f"Failed to load config {path}: {e}")
+        return merged
+
+    @classmethod
     def load(cls, workdir: str = None) -> dict[str, Any]:
         """Load merged configuration from all tcode.json files on the path chain."""
         binding = cls._active_binding.get()
@@ -251,15 +268,7 @@ class ConfigManager:
             return cls._config
 
         config_paths = cls._collect_config_paths(normalized_workdir)
-        merged_config: dict[str, Any] = {}
-        for config_path in config_paths:
-            try:
-                with open(config_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, dict):
-                    merged_config = cls._deep_merge(merged_config, data)
-            except Exception as e:
-                print(f"Failed to load config {config_path}: {e}")
+        merged_config = cls._read_config_files(config_paths)
 
         from ..web_model_settings import apply_settings
         apply_settings(merged_config)
@@ -286,7 +295,15 @@ class ConfigManager:
         if not cls._loaded:
             cls.load()
 
-        config = cls._config_view()
+        return cls._agent_config(cls._config_view(), name)
+
+    @classmethod
+    def read_current_agent_config(cls, name: str, workdir: str) -> Optional[dict[str, Any]]:
+        """Read live agent rules without mutating the session snapshot or the global cache."""
+        return cls._agent_config(cls._read_config_files(cls._collect_config_paths(workdir), strict=True), name)
+
+    @staticmethod
+    def _agent_config(config: dict[str, Any], name: str) -> Optional[dict[str, Any]]:
         agents = config.get("agent", {})
         if isinstance(agents, dict) and name in agents:
             return agents.get(name)

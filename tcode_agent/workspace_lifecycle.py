@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from .sqlite_runtime import connect as sqlite_connect
@@ -78,10 +79,8 @@ def managed_workspace_owner_from_path(
     return tuple(str(value) for value in relative.parts[:3])
 
 
-def _workspace_state_db_path(server_workdir: str | Path | None = None) -> Path | None:
-    server_root = _server_workdir(server_workdir)
-    if server_root is None:
-        return None
+def workspace_state_db_path(server_workdir: str | Path) -> Path:
+    server_root = Path(server_workdir)
     configured = str(os.environ.get("TCODE_WORKSPACE_STATE_DB", "") or "").strip()
     path = (
         Path(configured).expanduser()
@@ -104,33 +103,28 @@ def managed_workspace_lifecycle_for_path(
         path_value,
         server_workdir=server_workdir,
     )
-    state_path = _workspace_state_db_path(server_workdir)
-    if owner is None or state_path is None or not state_path.is_file():
+    server_root = _server_workdir(server_workdir)
+    if owner is None or server_root is None:
         return None
+    state_path = workspace_state_db_path(server_root)
+    if not state_path.is_file():
+        return None
+    query = """
+        SELECT status, {generation} FROM workspace_states
+        WHERE tenant_id = ? AND user_id = ? AND workspace_id = ?
+    """
     try:
-        connection = sqlite_connect(
+        with closing(sqlite_connect(
             f"{state_path.as_uri()}?mode=ro",
             uri=True,
             timeout=5,
-        )
-        try:
-            columns = {
-                str(item[1] or "")
-                for item in connection.execute(
-                    "PRAGMA table_info(workspace_states)"
-                ).fetchall()
-            }
-            generation_column = "generation" if "generation" in columns else "1"
-            row = connection.execute(
-                f"""
-                SELECT status, {generation_column} AS generation
-                FROM workspace_states
-                WHERE tenant_id = ? AND user_id = ? AND workspace_id = ?
-                """,
-                owner,
-            ).fetchone()
-        finally:
-            connection.close()
+        )) as connection:
+            try:
+                row = connection.execute(query.format(generation="generation"), owner).fetchone()
+            except sqlite3.OperationalError as exc:
+                if str(exc) != "no such column: generation":
+                    raise
+                row = connection.execute(query.format(generation="1"), owner).fetchone()
     except (OSError, sqlite3.Error):
         return None
     if not row:

@@ -5,17 +5,26 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
+import tempfile
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
-from ..sqlite_runtime import connect as sqlite_connect
+from typing import Any, Iterator
+from ..sqlite_runtime import connect as sqlite_connect, enable_wal
 
 from fastapi import HTTPException
 
-from ..workspace_lifecycle import managed_workspace_owner_from_path, workspace_mutation_lock as _WORKSPACE_MUTATION_LOCK
+from ..atomic_storage import file_transaction
+from ..file_lock import StateLockBusy
+from ..workspace_lifecycle import (
+    HIDDEN_WORKSPACE_STATUSES as _HIDDEN_WORKSPACE_STATUSES,
+    managed_workspace_owner_from_path,
+    workspace_mutation_lock as _WORKSPACE_MUTATION_LOCK,
+    workspace_state_db_path,
+)
 
 
 DEFAULT_USER_WORKDIRS = ("workspace-1", "workspace-2", "workspace-3")
@@ -23,14 +32,9 @@ DEFAULT_TENANT_ID = "admin_tenant"
 DEFAULT_USER_ID = "local-user"
 DEFAULT_WORKSPACE_ID = "workspace-1"
 _WORKSPACE_STATE_LOCK = threading.RLock()
-_HIDDEN_WORKSPACE_STATUSES = {
-    "deleting",
-    "deleted",
-    "purging",
-    "purge_failed",
-    "purged",
-}
 _WORKSPACE_STATUSES = {"active", *_HIDDEN_WORKSPACE_STATUSES}
+_SQLITE_TIMEOUT = 30
+_WORKSPACE_SCHEMA_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -40,25 +44,58 @@ class WorkspaceContext:
     workspace_id: str
 
 
-def workspace_state_db_path(server_workdir: str) -> Path:
-    configured = str(os.environ.get("TCODE_WORKSPACE_STATE_DB", "") or "").strip()
-    path = (
-        Path(configured).expanduser()
-        if configured
-        else Path(server_workdir) / ".tcode" / "workspaces.sqlite3"
-    )
-    if not path.is_absolute():
-        path = Path(server_workdir) / path
-    return path.resolve(strict=False)
+class WorkspaceStateConflict(RuntimeError):
+    """The workspace changed after a caller checked its lifecycle state."""
 
 
 def _workspace_state_connection(server_workdir: str) -> sqlite3.Connection:
     path = workspace_state_db_path(server_workdir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite_connect(path, timeout=30)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute("PRAGMA busy_timeout=30000")
+    connection = sqlite_connect(path, timeout=_SQLITE_TIMEOUT)
+    try:
+        connection.row_factory = sqlite3.Row
+        enable_wal(connection, timeout=_SQLITE_TIMEOUT)
+        _ensure_workspace_schema(connection)
+        return connection
+    except BaseException:
+        connection.close()
+        raise
+
+
+def _workspace_schema_version(connection: sqlite3.Connection) -> int:
+    exists = connection.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'tcode_schema_versions'"
+    ).fetchone()
+    if not exists:
+        return 0
+    row = connection.execute(
+        "SELECT version FROM tcode_schema_versions WHERE component = 'workspace_lifecycle'"
+    ).fetchone()
+    return row["version"] if row else 0
+
+
+def _ensure_workspace_schema(connection: sqlite3.Connection) -> None:
+    if _workspace_schema_version(connection) >= _WORKSPACE_SCHEMA_VERSION:
+        return
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if _workspace_schema_version(connection) >= _WORKSPACE_SCHEMA_VERSION:
+            return
+        _migrate_workspace_states(connection)
+        # Project grants and permission settings also store data in this file.
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS tcode_schema_versions (component TEXT PRIMARY KEY, version INTEGER NOT NULL)"
+        )
+        connection.execute(
+            """
+            INSERT INTO tcode_schema_versions (component, version) VALUES ('workspace_lifecycle', ?)
+            ON CONFLICT (component) DO UPDATE SET version = excluded.version
+            """,
+            (_WORKSPACE_SCHEMA_VERSION,),
+        )
+
+
+def _migrate_workspace_states(connection: sqlite3.Connection) -> None:
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS workspace_states (
@@ -86,39 +123,33 @@ def _workspace_state_connection(server_workdir: str) -> sqlite3.Connection:
         "purge_stage": "TEXT NOT NULL DEFAULT ''",
         "display_name": "TEXT NOT NULL DEFAULT ''",
     }
-    def columns():
-        return {row["name"] for row in connection.execute("PRAGMA table_info(workspace_states)")}
-
-    if migrations.keys() - columns():
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            # A concurrent process may have upgraded the database while we waited.
-            missing = migrations.keys() - columns()
-            for name, definition in migrations.items():
-                if name in missing:
-                    connection.execute(f"ALTER TABLE workspace_states ADD COLUMN {name} {definition}")
-    return connection
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(workspace_states)")}
+    for name, definition in migrations.items():
+        if name not in columns:
+            connection.execute(f"ALTER TABLE workspace_states ADD COLUMN {name} {definition}")
 
 
-def workspace_state(
-    server_workdir: str,
+def _read_workspace_state(
+    connection: sqlite3.Connection,
     context: WorkspaceContext,
 ) -> dict[str, Any] | None:
-    with _WORKSPACE_STATE_LOCK, closing(
-        _workspace_state_connection(server_workdir)
-    ) as connection:
-        row = connection.execute(
-            """
-            SELECT tenant_id, user_id, workspace_id, display_name, status, generation,
-                   purge_stage, last_error,
-                   delete_started_at, deleted_at, purge_started_at,
-                   purged_at, updated_at
-            FROM workspace_states
-            WHERE tenant_id = ? AND user_id = ? AND workspace_id = ?
-            """,
-            (context.tenant_id, context.user_id, context.workspace_id),
-        ).fetchone()
+    row = connection.execute(
+        """
+        SELECT tenant_id, user_id, workspace_id, display_name, status, generation,
+               purge_stage, last_error,
+               delete_started_at, deleted_at, purge_started_at,
+               purged_at, updated_at
+        FROM workspace_states
+        WHERE tenant_id = ? AND user_id = ? AND workspace_id = ?
+        """,
+        (context.tenant_id, context.user_id, context.workspace_id),
+    ).fetchone()
     return dict(row) if row is not None else None
+
+
+def workspace_state(server_workdir: str, context: WorkspaceContext) -> dict[str, Any] | None:
+    with _WORKSPACE_STATE_LOCK, closing(_workspace_state_connection(server_workdir)) as connection:
+        return _read_workspace_state(connection, context)
 
 
 def set_workspace_state(
@@ -129,59 +160,56 @@ def set_workspace_state(
     last_error: str = "",
     purge_stage: str | None = None,
     display_name: str | None = None,
+    expected_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     normalized = str(status or "").strip().lower()
     if normalized not in _WORKSPACE_STATUSES:
         raise ValueError("invalid workspace status")
-    now = time.time()
-    existing = workspace_state(server_workdir, context) or {}
-    previous_status = str(existing.get("status") or "").strip().lower()
-    generation = max(1, int(existing.get("generation") or 1))
-    if normalized == "purging" and previous_status != "purging":
-        generation += 1
-    next_purge_stage = (
-        str(purge_stage or "").strip()
-        if purge_stage is not None
-        else ""
-        if normalized == "active"
-        else str(existing.get("purge_stage") or "").strip()
-    )
-    delete_started_at = (
-        now if normalized == "deleting" else float(existing.get("delete_started_at") or 0)
-    )
-    deleted_at = (
-        0.0
-        if normalized == "active"
-        else now
-        if normalized == "deleted"
-        else float(existing.get("deleted_at") or 0)
-    )
-    purge_started_at = (
-        0.0
-        if normalized == "active"
-        else now
-        if normalized == "purging"
-        and str(existing.get("status") or "") != "purging"
-        else float(existing.get("purge_started_at") or 0)
-    )
-    purged_at = (
-        0.0
-        if normalized == "active"
-        else now
-        if normalized == "purged"
-        else float(existing.get("purged_at") or 0)
-    )
-    with _WORKSPACE_STATE_LOCK, closing(
-        _workspace_state_connection(server_workdir)
-    ) as connection:
+    with (
+        _WORKSPACE_STATE_LOCK,
+        closing(_workspace_state_connection(server_workdir)) as connection,
+        connection,
+    ):
+        connection.execute("BEGIN IMMEDIATE")
+        existing = _read_workspace_state(connection, context) or {}
+        if expected_state is not None and existing != expected_state:
+            raise WorkspaceStateConflict("workspace state changed")
+
+        now = time.time()
+        previous_status = str(existing.get("status") or "").strip().lower()
+        starting_purge = normalized == "purging" and previous_status != "purging"
+        generation = max(1, int(existing.get("generation") or 1)) + int(starting_purge)
+        next_purge_stage = str(existing.get("purge_stage") or "").strip()
+        if purge_stage is not None:
+            next_purge_stage = str(purge_stage or "").strip()
+        elif normalized == "active":
+            next_purge_stage = ""
+
+        delete_started_at = float(existing.get("delete_started_at") or 0)
+        deleted_at = float(existing.get("deleted_at") or 0)
+        purge_started_at = float(existing.get("purge_started_at") or 0)
+        purged_at = float(existing.get("purged_at") or 0)
+        if normalized == "active":
+            deleted_at = purge_started_at = purged_at = 0.0
+        elif normalized == "deleting":
+            delete_started_at = now
+        elif normalized == "deleted":
+            deleted_at = now
+        elif starting_purge:
+            purge_started_at = now
+        elif normalized == "purged":
+            purged_at = now
+        if display_name is None:
+            display_name = existing.get("display_name", "")
+
         connection.execute(
             """
             INSERT INTO workspace_states (
                 tenant_id, user_id, workspace_id, status, generation,
                 purge_stage, last_error,
                 delete_started_at, deleted_at, purge_started_at,
-                purged_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                purged_at, updated_at, display_name
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(tenant_id, user_id, workspace_id) DO UPDATE SET
                 status = excluded.status,
                 generation = excluded.generation,
@@ -191,7 +219,8 @@ def set_workspace_state(
                 deleted_at = excluded.deleted_at,
                 purge_started_at = excluded.purge_started_at,
                 purged_at = excluded.purged_at,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                display_name = excluded.display_name
             """,
             (
                 context.tenant_id,
@@ -206,13 +235,10 @@ def set_workspace_state(
                 purge_started_at,
                 purged_at,
                 now,
+                display_name,
             ),
         )
-        if display_name is not None:
-            connection.execute("UPDATE workspace_states SET display_name=? WHERE tenant_id=? AND user_id=? AND workspace_id=?",
-                               (display_name, context.tenant_id, context.user_id, context.workspace_id))
-        connection.commit()
-    return workspace_state(server_workdir, context) or {}
+        return _read_workspace_state(connection, context) or {}
 
 
 def list_workspace_states(
@@ -281,7 +307,7 @@ def list_all_workspace_states(
     ) as connection:
         rows = connection.execute(
             f"""
-            SELECT tenant_id, user_id, workspace_id, status, generation,
+            SELECT tenant_id, user_id, workspace_id, display_name, status, generation,
                    purge_stage, last_error, delete_started_at, deleted_at,
                    purge_started_at, purged_at, updated_at
             FROM workspace_states
@@ -299,15 +325,20 @@ def workspace_generation(server_workdir: str, context: WorkspaceContext) -> int:
 
 
 def workspace_is_hidden(server_workdir: str, context: WorkspaceContext) -> bool:
-    state = workspace_state(server_workdir, context)
+    return workspace_state_is_hidden(workspace_state(server_workdir, context))
+
+
+def workspace_state_is_hidden(state: dict[str, Any] | None) -> bool:
     return str((state or {}).get("status") or "active") in _HIDDEN_WORKSPACE_STATUSES
 
 
 def assert_workspace_active(server_workdir: str, context: WorkspaceContext) -> None:
-    state = workspace_state(server_workdir, context)
-    status = str((state or {}).get("status") or "active")
-    if status in _HIDDEN_WORKSPACE_STATUSES:
-        raise HTTPException(410, f"workspace is {status}")
+    assert_workspace_state_active(workspace_state(server_workdir, context))
+
+
+def assert_workspace_state_active(state: dict[str, Any] | None) -> None:
+    if state and workspace_state_is_hidden(state):
+        raise HTTPException(410, f"workspace is {state['status']}")
 
 
 def sanitize_owner_id(raw_value: Any, default: str) -> str:
@@ -887,3 +918,51 @@ def resolve_requested_workdir_for_session(
         tenant_id=tenant_id,
         user_id=user_id,
     )
+
+
+def list_user_workdir_entries(
+    server_workdir: str,
+    *,
+    tenant_id: str,
+    user_id: str,
+    include_hidden: bool = False,
+) -> list[tuple[Path, dict[str, Any]]]:
+    """List visible directories first, followed by other registered paths for recovery."""
+
+    root = user_workdirs_root(server_workdir, tenant_id=tenant_id, user_id=user_id)
+    if not include_hidden:
+        root.mkdir(parents=True, exist_ok=True)
+    try:
+        directories = sorted(
+            (entry for entry in root.iterdir() if entry.is_dir()), key=lambda path: path.name.lower(),
+        )
+    except OSError:
+        if not include_hidden:
+            raise
+        directories = []
+    if not directories and not include_hidden:
+        return []
+
+    states = list_workspace_states(server_workdir, tenant_id=tenant_id, user_id=user_id)
+    states_by_name = {row["workspace_id"]: row for row in states}
+    entries = []
+    for directory in directories:
+        state = states_by_name.get(directory.name, {})
+        if state.get("status") not in _HIDDEN_WORKSPACE_STATUSES:
+            entries.append((directory, state))
+
+    if include_hidden:
+        visible = {directory.name for directory, _ in entries}
+        for state in states:
+            name = str(state["workspace_id"] or "").strip()
+            if not name or name in visible:
+                continue
+            try:
+                directory = resolve_user_workdir_path(
+                    server_workdir, name, tenant_id=tenant_id, user_id=user_id,
+                )
+            except (HTTPException, OSError, RuntimeError, ValueError):
+                continue
+            # A configured Tracker database can outlive its workspace directory.
+            entries.append((directory, state))
+    return entries

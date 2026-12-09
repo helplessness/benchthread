@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -9,15 +10,24 @@ import os
 import sqlite3
 import threading
 import uuid
+from collections.abc import Iterable, Iterator
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path
-from typing import Any, Optional
-from ..sqlite_runtime import connect as sqlite_connect
+from typing import Any, Optional, TypedDict
+from ..sqlite_runtime import connect as sqlite_connect, enable_wal
 
+from ..file_lock import StateLockBusy
 from ..workspace_lifecycle import assert_managed_workspace_creation_allowed
+from . import task_runtime_db
+from .job_input import submit_input_from_description
+from .symphony_projection import issue_projection_lock, read_issue_projection, write_issue_projection
 
 
 _LOCK = threading.RLock()
+_SCHEMA_VERSION = 5
+_BUSY_TIMEOUT = 30
 
 _TASK_TERMINAL_STATUSES = {"completed", "failed", "cancelled", "duplicate"}
 _TASK_STATUSES = {
@@ -31,12 +41,164 @@ _TASK_STATUSES = {
     "duplicate",
     "retrying",
 }
-_WORKSPACE_OWNER_KEYS = (
-    "tenant_id",
-    "user_id",
-    "workspace_id",
-    "workspace_generation",
+_WORKSPACE_SCOPE_KEYS = ("tenant_id", "user_id", "workspace_id")
+_WORKSPACE_OWNER_KEYS = (*_WORKSPACE_SCOPE_KEYS, "workspace_generation")
+_AUTO_RESUME_FIELDS = ("auto_resume_status", "auto_resume_result", "auto_resume_token", "auto_resume_updated_at")
+_PREVIOUS_ATTEMPT_FIELDS = (*_AUTO_RESUME_FIELDS, "execution_pid", "cancel_actions")
+_VISIBLE_ISSUE = "deleted_at = '' AND kind = 'symphony_local_issue'"
+_ISSUE_IDENTIFIER = "trim(identifier, char(32, 9, 10, 13))"
+_ISSUE_FINGERPRINT = "trim(fingerprint, char(32, 9, 10, 13))"
+_ISSUE_COLUMNS = ", ".join(
+    f"tracker_tasks.{column}" for column in (
+        "task_id", "identifier", "title", "description", "status", "labels_json",
+        "created_at", "updated_at", "workspace_json", "result_summary", "error_summary",
+        "execution_channel", "claim_owner", "claim_expires_at", "claim_heartbeat_at",
+        "job_ref_json", "resume_data_json", "fingerprint", "metadata_json",
+    )
 )
+_REVIEW_PATCH_COLUMNS = {
+    "status": "status", "reviewed_at": "reviewed_at", "reviewer": "reviewer",
+    "comments": "comments", "rejection_reason": "rejection_reason",
+    "resume_instruction": "resume_instruction", "execution_disposition": "execution_disposition",
+    "approved_tool_args_override": "approved_override_json",
+    "resume_status": "resume_status", "resume_result": "resume_result_json",
+}
+
+
+class IssueResultObservation(TypedDict):
+    task_id: str
+    expected_updated_at: str
+    state: str
+    result_summary: str
+    updated_at: str
+
+
+class TrackerIssueConflict(ValueError):
+    """The requested operation no longer matches the current issue state."""
+
+
+def _indexed_json_text(column: str, path: str) -> str:
+    return (
+        f"CASE WHEN json_valid({column}) "
+        f"THEN trim(json_extract({column}, '{path}'), char(32, 9, 10, 13)) END"
+    )
+
+
+def _json_value(column: str, path: str) -> str:
+    return f"CASE WHEN json_valid({column}) THEN json_extract({column}, '{path}') END"
+
+
+def _json_reference_candidate(column: str, path: str, requested: str) -> str:
+    # Let the caller verify legacy non-text references using Python's original conversion.
+    return f"""
+        CASE WHEN json_valid({column}) THEN CASE json_type({column}, '{path}')
+            WHEN 'text' THEN json_extract({column}, '{path}') IN (SELECT value FROM {requested})
+            WHEN 'null' THEN 0
+            ELSE json_type({column}, '{path}') IS NOT NULL
+        END END
+    """
+
+
+_REMOTE_RECEIPT = f"COALESCE(({_json_value('job_ref_json', '$.job_id')}), '') <> ''"
+_WATCHER_SYNC_STATE = _json_value("metadata_json", "$.async_watcher.sync_status")
+_WATCHER_RUN_LINK = " OR ".join(
+    f"({_json_value(column, '$.protein_run.control_workdir')}) IS NOT NULL"
+    for column in ("workspace_json", "resume_data_json", "metadata_json")
+)
+_TERMINAL_STATUS_SQL = ", ".join(f"'{status}'" for status in sorted(_TASK_TERMINAL_STATUSES))
+_WATCHER_RECOVERY_CANDIDATE = f"""
+    ({_WATCHER_SYNC_STATE}) IS NOT 'discarded'
+    AND (status NOT IN ({_TERMINAL_STATUS_SQL})
+         OR COALESCE(({_WATCHER_SYNC_STATE}), '') NOT IN ('', 'succeeded')
+         OR (({_WATCHER_SYNC_STATE}) IS NOT 'succeeded' AND {_REMOTE_RECEIPT})
+         OR {_WATCHER_RUN_LINK})
+"""
+# These states can need recovery even while a worker still holds its lease.
+_REMOTE_RECOVERY_WITHOUT_LEASE_CHECK = f"""
+    ({_json_value('workspace_json', '$.cancellation.state')}) = 'pending'
+    OR (status = 'queued' AND (
+        {_REMOTE_RECEIPT}
+        OR COALESCE(({_json_value('workspace_json', '$.job_id')}), '') <> ''
+        OR COALESCE(({_json_value('workspace_json', '$.local_submission')}), '') <> ''
+    ))
+    OR (status IN ('completed', 'failed') AND {_REMOTE_RECEIPT}
+        AND ({_json_value('workspace_json', '$.transfer_state')}) IS NOT 'ready')
+"""
+_REMOTE_RECOVERY_CANDIDATE = f"""
+    ({_REMOTE_RECOVERY_WITHOUT_LEASE_CHECK})
+    OR status IN ('claimed', 'running', 'retrying')
+"""
+
+
+_ISSUE_JOB_ID = "COALESCE(" + ", ".join(
+    f"NULLIF({_indexed_json_text(column, path)}, '')"
+    for column, path in (
+        ("workspace_json", "$.job_id"),
+        ("job_ref_json", "$.job_id"),
+        ("submit_input_json", "$.workspace.job_id"),
+    )
+) + ", '')"
+
+
+def _task_lookup_key(column: str, path: str, prefix: str) -> str:
+    value = f"json_extract({column}, '{path}')"
+    # Match the whitespace stripped by Python's str.strip().
+    whitespace = (
+        "char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, "
+        "8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288)"
+    )
+    return f"""
+        CASE WHEN json_valid({column}) THEN CASE json_type({column}, '{path}')
+            WHEN 'text' THEN '{prefix}:' || NULLIF(trim({value}, {whitespace}), '')
+            WHEN 'integer' THEN CASE WHEN typeof({value}) = 'integer'
+                THEN '{prefix}:' || CAST(NULLIF({value}, 0) AS TEXT) ELSE 'legacy' END
+            WHEN 'true' THEN '{prefix}:True'
+            WHEN 'false' THEN NULL
+            WHEN 'null' THEN NULL
+            ELSE CASE WHEN {value} IS NOT NULL THEN 'legacy' END
+        END END
+    """
+
+
+_TASK_JOB_INDEXES = (
+    ("idx_tracker_task_workspace_job", _task_lookup_key("workspace_json", "$.job_id", "job")),
+    ("idx_tracker_task_receipt_job", _task_lookup_key("job_ref_json", "$.job_id", "job")),
+)
+_TASK_PLAN_KEY = f"""
+    CASE WHEN (
+        CASE WHEN json_valid(metadata_json) THEN
+            CASE WHEN json_type(metadata_json, '$.orchestration') = 'object'
+                 THEN json(json_extract(metadata_json, '$.orchestration')) <> '{{}}' END
+        END
+    ) THEN ({_task_lookup_key('metadata_json', '$.orchestration.plan_id', 'plan')})
+    ELSE ({_task_lookup_key('workspace_json', '$.orchestration.plan_id', 'plan')})
+    END
+"""
+_ISSUE_WORKDIR = (
+    "CASE WHEN json_type(CASE WHEN json_valid(workspace_json) THEN workspace_json END, "
+    f"'$.workdir') IS NOT NULL THEN COALESCE({_indexed_json_text('workspace_json', '$.workdir')}, '') "
+    f"ELSE COALESCE({_indexed_json_text('submit_input_json', '$.workdir')}, '') END"
+)
+
+
+def task_lease_expired(value: str | None, now: float) -> bool:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp() <= now
+    except (ValueError, TypeError):
+        return True
+
+
+def remote_task_needs_recovery(task: dict[str, Any], now: float) -> bool:
+    workspace = task.get("workspace") or {}
+    if (workspace.get("cancellation") or {}).get("state") == "pending":
+        return True
+    job_id = (task.get("job_ref") or {}).get("job_id")
+    status = task.get("status")
+    if status == "queued" and (job_id or workspace.get("job_id") or workspace.get("local_submission")):
+        return True
+    if status in {"completed", "failed"} and job_id and workspace.get("transfer_state") != "ready":
+        return True
+    return status in {"claimed", "running", "retrying"} and task_lease_expired(task.get("claim_expires_at"), now)
 
 
 def _utc_now_iso() -> str:
@@ -64,26 +226,6 @@ def _parse_json_text(value: Any, default: Any) -> Any:
         return parsed
     except Exception:
         return default
-
-
-def _atomic_write_json(path: Path, payload: Any) -> None:
-    """Atomically replace a disposable JSON projection."""
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(
-        f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-    )
-    try:
-        temporary.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(temporary, path)
-    finally:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def _merge_workspace(
@@ -152,23 +294,32 @@ def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any]:
     return {key: row[key] for key in row.keys()}
 
 
+def task_orchestration(task: dict[str, Any]) -> dict[str, Any]:
+    for key in ("metadata", "workspace"):
+        source = task.get(key)
+        payload = source.get("orchestration") if isinstance(source, dict) else None
+        if isinstance(payload, dict) and payload:
+            return payload
+    return {}
+
+
 def _reconcile_orchestration_task(task: dict[str, Any], workdir: Optional[str]) -> None:
+    plan_id = str(task_orchestration(task).get("plan_id") or "").strip()
+    if not plan_id:
+        return
     try:
-        metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
-        workspace = task.get("workspace") if isinstance(task.get("workspace"), dict) else {}
-        orchestration = (
-            metadata.get("orchestration")
-            if isinstance(metadata.get("orchestration"), dict)
-            else workspace.get("orchestration")
-            if isinstance(workspace.get("orchestration"), dict)
-            else {}
-        )
-        plan_id = str(orchestration.get("plan_id", "") or "").strip() if isinstance(orchestration, dict) else ""
-        if not plan_id:
-            return
         from ..task.orchestration import OrchestrationManager
 
         OrchestrationManager.reconcile_plan(plan_id, workdir)
+    except StateLockBusy:
+        # The task is already committed. Retry a contended plan read/write off
+        # the event loop, where the state lock can wait.
+        try:
+            asyncio.get_running_loop().run_in_executor(
+                None, _reconcile_orchestration_task, task, workdir,
+            )
+        except RuntimeError:
+            return
     except Exception:
         pass
 
@@ -248,30 +399,44 @@ class SharedTracker:
         path = cls.db_path(workdir)
         if not path.exists():
             assert_managed_workspace_creation_allowed(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite_connect(
             path.as_posix(),
-            timeout=30,
+            timeout=_BUSY_TIMEOUT,
             isolation_level=None,
             check_same_thread=False,
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA busy_timeout=30000")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            enable_wal(conn, timeout=_BUSY_TIMEOUT)
+            conn.execute("PRAGMA foreign_keys=ON")
+            cls._ensure_schema(conn)
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     @classmethod
     def ensure_initialized(cls, workdir: Optional[str] = None) -> Path:
         """初始化唯一 SQLite 权威存储，不再读取旧 JSON 数据。"""
 
-        with _LOCK:
-            conn = cls._connect(workdir)
-            try:
+        with _LOCK, closing(cls._connect(workdir)):
+            return cls.db_path(workdir)
+
+    @classmethod
+    def _ensure_schema(cls, conn: sqlite3.Connection) -> None:
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # A different process might have upgraded the database while we waited.
+            if conn.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
                 cls._create_schema(conn)
-            finally:
-                conn.close()
-        return cls.db_path(workdir)
+                conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
 
     @classmethod
     def delete_tenant_data(
@@ -288,7 +453,6 @@ class SharedTracker:
         with _LOCK:
             conn = cls._connect(workdir)
             try:
-                cls._create_schema(conn)
                 task_rows = conn.execute(
                     "SELECT task_id, workspace_json FROM tracker_tasks"
                 ).fetchall()
@@ -340,6 +504,9 @@ class SharedTracker:
                         tuple(task_ids),
                     )
                     deleted_tasks = int(cursor.rowcount or 0)
+                task_runtime_db.import_legacy(conn, task_runtime_db.workspace_path(workdir))
+                conn.execute("DELETE FROM task_runtime_records WHERE tenant_id = ?",
+                             (normalized_tenant,))
                 conn.commit()
                 return {
                     "tracker_tasks": deleted_tasks,
@@ -381,7 +548,6 @@ class SharedTracker:
         with _LOCK:
             conn = cls._connect(workdir)
             try:
-                cls._create_schema(conn)
                 task_rows = conn.execute(
                     "SELECT task_id, workspace_json FROM tracker_tasks"
                 ).fetchall()
@@ -418,6 +584,9 @@ class SharedTracker:
                         tuple(task_ids),
                     )
                     deleted_tasks = int(cursor.rowcount or 0)
+                task_runtime_db.import_legacy(conn, task_runtime_db.workspace_path(workdir))
+                conn.execute("DELETE FROM task_runtime_records WHERE tenant_id = ? AND user_id = ? AND workspace_id = ?",
+                             (owner["tenant_id"], owner["user_id"], owner["workspace_id"]))
                 conn.commit()
                 return {
                     "tracker_tasks": deleted_tasks,
@@ -431,7 +600,7 @@ class SharedTracker:
 
     @classmethod
     def _create_schema(cls, conn: sqlite3.Connection) -> None:
-        conn.executescript(
+        statements = (
             """
             CREATE TABLE IF NOT EXISTS tracker_tasks (
                 task_id TEXT PRIMARY KEY,
@@ -505,14 +674,47 @@ class SharedTracker:
 
             CREATE INDEX IF NOT EXISTS idx_tracker_tasks_status ON tracker_tasks(status);
             CREATE INDEX IF NOT EXISTS idx_tracker_tasks_channel_status ON tracker_tasks(execution_channel, status);
-            CREATE INDEX IF NOT EXISTS idx_tracker_tasks_identifier ON tracker_tasks(identifier);
-            CREATE INDEX IF NOT EXISTS idx_tracker_tasks_jobref ON tracker_tasks(task_id);
-            CREATE INDEX IF NOT EXISTS idx_tracker_tasks_kind ON tracker_tasks(kind);
+            DROP INDEX IF EXISTS idx_tracker_tasks_identifier;
+            DROP INDEX IF EXISTS idx_tracker_tasks_jobref;
+            CREATE INDEX IF NOT EXISTS idx_tracker_tasks_kind_active_created
+                ON tracker_tasks(kind, deleted_at, created_at);
+            DROP INDEX IF EXISTS idx_tracker_tasks_kind;
             CREATE INDEX IF NOT EXISTS idx_tracker_events_task ON tracker_task_events(task_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_tracker_reviews_status ON tracker_reviews(status);
             CREATE INDEX IF NOT EXISTS idx_tracker_reviews_task_id ON tracker_reviews(task_id);
+            CREATE INDEX IF NOT EXISTS idx_tracker_reviews_tool
+                ON tracker_reviews(LOWER(trim(tool_server)), trim(tool_name));
+            """
+            f"""
+            CREATE INDEX IF NOT EXISTS idx_tracker_issues_job
+                ON tracker_tasks(({_ISSUE_JOB_ID}), created_at DESC) WHERE {_VISIBLE_ISSUE};
+            CREATE INDEX IF NOT EXISTS idx_tracker_issues_workdir
+                ON tracker_tasks(({_ISSUE_WORKDIR}), created_at DESC) WHERE {_VISIBLE_ISSUE};
+            CREATE INDEX IF NOT EXISTS idx_tracker_issues_fingerprint
+                ON tracker_tasks(({_ISSUE_FINGERPRINT}), created_at ASC) WHERE {_VISIBLE_ISSUE};
+            CREATE INDEX IF NOT EXISTS idx_tracker_issues_identifier
+                ON tracker_tasks(({_ISSUE_IDENTIFIER}), created_at DESC) WHERE {_VISIBLE_ISSUE};
+            CREATE INDEX IF NOT EXISTS idx_tracker_watcher_recovery
+                ON tracker_tasks(created_at)
+                WHERE {_VISIBLE_ISSUE} AND ({_WATCHER_RECOVERY_CANDIDATE});
+            CREATE INDEX IF NOT EXISTS idx_tracker_remote_recovery
+                ON tracker_tasks(created_at)
+                WHERE {_VISIBLE_ISSUE} AND ({_REMOTE_RECOVERY_CANDIDATE});
+            CREATE INDEX IF NOT EXISTS idx_tracker_task_plan
+                ON tracker_tasks(({_TASK_PLAN_KEY}), created_at)
+                WHERE deleted_at = '' AND ({_TASK_PLAN_KEY}) IS NOT NULL;
             """
         )
+        statements += "".join(
+            f"CREATE INDEX IF NOT EXISTS {index} ON tracker_tasks(({key})) "
+            f"WHERE deleted_at = '' AND ({key}) IS NOT NULL;"
+            for index, key in _TASK_JOB_INDEXES
+        )
+        # Execute simple DDL inside the migration transaction. executescript commits first.
+        for statement in statements.split(";"):
+            if statement.strip():
+                conn.execute(statement)
+        task_runtime_db.create_schema(conn)
         review_columns = {
             str(row["name"] or "")
             for row in conn.execute("PRAGMA table_info(tracker_reviews)").fetchall()
@@ -536,41 +738,14 @@ class SharedTracker:
             "reviews": base / "tmp" / "human_review_queue.json",
         }
 
-    @classmethod
-    def _extract_submit_input_from_description(cls, description: str) -> dict[str, Any]:
-        marker = "submit_job.input:"
-        idx = str(description or "").find(marker)
-        if idx < 0:
-            return {}
-        text = str(description or "")[idx + len(marker) :]
-        start = text.find("{")
-        if start < 0:
-            return {}
-        text = text[start:]
-        try:
-            decoder = json.JSONDecoder()
-            obj, _ = decoder.raw_decode(text)
-            if isinstance(obj, dict):
-                return obj
-        except Exception:
-            return {}
-        return {}
-
-    @classmethod
-    def _derive_issue_fields(cls, issue: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
-        """从当前 Issue 描述和工作区字段推导工具与提交参数。"""
-
-        tool_server = ""
-        tool_name = ""
-        submit_input = cls._extract_submit_input_from_description(str(issue.get("description", "") or ""))
-        if isinstance(submit_input, dict):
-            tool_server = str(submit_input.get("tool") or submit_input.get("target_server") or "").strip()
-            tool_name = str(submit_input.get("task_type") or submit_input.get("target_tool") or "").strip()
-        workspace = issue.get("workspace")
+    @staticmethod
+    def _derive_issue_tools(submit_input: dict[str, Any], workspace: Any) -> tuple[str, str]:
+        tool_server = str(submit_input.get("tool") or submit_input.get("target_server") or "").strip()
+        tool_name = str(submit_input.get("task_type") or submit_input.get("target_tool") or "").strip()
         if isinstance(workspace, dict):
             tool_server = tool_server or str(workspace.get("tool", "") or "").strip()
             tool_name = tool_name or str(workspace.get("task_type", "") or "").strip()
-        return tool_server, tool_name, submit_input
+        return tool_server, tool_name
 
     @classmethod
     def _materialize_issue_store_conn(
@@ -583,30 +758,67 @@ class SharedTracker:
         """从 SQLite 生成供 Symphony 消费的单向、可重建 Issue 投影。"""
 
         path = cls._projection_paths(workdir)["issues"]
-        rows = conn.execute(
-            """
-            SELECT * FROM tracker_tasks
-            WHERE deleted_at = '' AND kind = ?
-            ORDER BY created_at ASC
-            """,
-            (kind,),
-        ).fetchall()
-        issues = [cls._task_row_to_issue(_row_to_dict(row)) for row in rows]
-        _atomic_write_json(
-            path,
-            {
-                "_projection": {
-                    "source": "shared_tracker.sqlite",
-                    "version": 1,
-                    "generated_at": _utc_now_iso(),
-                    "authoritative": False,
-                },
-                "issues": issues,
-            },
-        )
+        retained_ids: set[str] = set()
+        with (
+            issue_projection_lock(path),
+            closing(cls._retain_sidecar_issues(conn, path, kind, retained_ids)) as retained,
+        ):
+            first = next(retained, None)
+            sidecar = chain((first,), retained) if first is not None else ()
+            with closing(conn.execute(
+                f"""
+                SELECT {_ISSUE_COLUMNS} FROM tracker_tasks
+                WHERE deleted_at = '' AND kind = ?
+                ORDER BY created_at ASC
+                """,
+                (kind,),
+            )) as rows:
+                canonical = (
+                    cls._task_row_to_issue(_row_to_dict(row), include_continuation=False)
+                    for row in rows if row["task_id"] not in retained_ids
+                )
+                write_issue_projection(
+                    path, chain(sidecar, canonical), sidecar_issues=first is not None,
+                )
 
     @classmethod
-    def _task_row_to_issue(cls, row: dict[str, Any]) -> dict[str, Any]:
+    def _retain_sidecar_issues(
+        cls, conn: sqlite3.Connection, path: Path, kind: str, retained_ids: set[str],
+    ) -> Iterator[dict[str, Any]]:
+        for issue in read_issue_projection(path, sidecar_only=True):
+            task_id = str(issue.get("id") or "")
+            state = str(issue.get("state") or "")
+            projection = issue.get("_tracker_projection")
+            if not task_id or not state or not isinstance(projection, dict):
+                continue
+            row = cls._get_task_row(conn, task_id)
+            if row and row["kind"] == kind:
+                current = cls._task_row_to_issue(row, include_continuation=False)
+                owner = issue.get("workspace") if isinstance(issue.get("workspace"), dict) else {}
+                workspace = current["workspace"]
+                if all(owner.get(key, "") == workspace.get(key, "") for key in _WORKSPACE_SCOPE_KEYS):
+                    handoff_generation = str(projection.get("workspace_generation") or 1)
+                    current_generation = str(workspace.get("workspace_generation") or 1)
+                    # Renewal does not acknowledge delivery. The adapter reports when execution starts.
+                    if (
+                        row["deleted_at"] or row["status"] not in {"claimed", "running"}
+                        or owner.get("claim_owner", "") != row["claim_owner"]
+                        or handoff_generation != current_generation
+                        or (state == "Todo" and current.get("execution_started_at"))
+                    ):
+                        continue
+                    current["state"] = state
+                    current["_tracker_projection"] = projection
+                    if state in {"Failed", "Cancelled"} and issue.get("error_summary"):
+                        current["error_summary"] = issue["error_summary"]
+                    issue = current
+            retained_ids.add(task_id)
+            yield issue
+
+    @classmethod
+    def _task_row_to_issue(
+        cls, row: dict[str, Any], *, include_continuation: bool = True,
+    ) -> dict[str, Any]:
         workspace = _parse_json_text(row.get("workspace_json"), {})
         if not isinstance(workspace, dict):
             workspace = {}
@@ -640,14 +852,12 @@ class SharedTracker:
             "fingerprint": str(row.get("fingerprint", "") or ""),
         }
         if isinstance(metadata, dict):
+            continuation_fields = _AUTO_RESUME_FIELDS if include_continuation else ()
             for key in (
                 "execution_pid",
                 "cancel_actions",
                 "last_turn_id",
-                "auto_resume_status",
-                "auto_resume_result",
-                "auto_resume_token",
-                "auto_resume_updated_at",
+                *continuation_fields,
                 "execution_started_at",
             ):
                 if key in metadata:
@@ -766,25 +976,21 @@ class SharedTracker:
             "execution_pid",
             "cancel_actions",
             "last_turn_id",
-            "auto_resume_status",
-            "auto_resume_result",
-            "auto_resume_token",
-            "auto_resume_updated_at",
+            *_AUTO_RESUME_FIELDS,
             "execution_started_at",
         ):
             if key in issue:
                 metadata[key] = issue.get(key)
-        submit_input = cls._extract_submit_input_from_description(str(issue.get("description", "") or ""))
-        if not submit_input and isinstance(existing.get("submit_input"), dict):
+        parsed_input = submit_input_from_description(str(issue.get("description", "") or ""))
+        submit_input = parsed_input
+        if not parsed_input and isinstance(existing.get("submit_input"), dict):
             submit_input = existing["submit_input"]
         tool_server = str(issue.get("tool_server", "") or existing.get("tool_server", "") or "").strip()
         tool_name = str(issue.get("tool_name", "") or existing.get("tool_name", "") or "").strip()
         if not tool_server or not tool_name:
-            derived_server, derived_tool, derived_submit = cls._derive_issue_fields(issue)
+            derived_server, derived_tool = cls._derive_issue_tools(parsed_input, incoming_workspace)
             tool_server = tool_server or derived_server
             tool_name = tool_name or derived_tool
-            if not submit_input:
-                submit_input = derived_submit
         state_status = issue_state_to_tracker_status(issue.get("state"))
         status = str(issue.get("tracker_status") or issue.get("status") or "").strip().lower()
         if status not in _TASK_STATUSES:
@@ -874,13 +1080,17 @@ class SharedTracker:
         }
 
     @classmethod
-    def _get_existing_task(cls, conn: sqlite3.Connection, task_id: str = "", identifier: str = "") -> dict[str, Any]:
+    def _get_task_row(cls, conn: sqlite3.Connection, task_id: str, identifier: str = "") -> dict[str, Any]:
         row = None
         if task_id:
             row = conn.execute("SELECT * FROM tracker_tasks WHERE task_id = ? LIMIT 1", (task_id,)).fetchone()
         if row is None and identifier:
             row = conn.execute("SELECT * FROM tracker_tasks WHERE identifier = ? LIMIT 1", (identifier,)).fetchone()
-        payload = _row_to_dict(row)
+        return _row_to_dict(row)
+
+    @classmethod
+    def _get_existing_task(cls, conn: sqlite3.Connection, task_id: str = "", identifier: str = "") -> dict[str, Any]:
+        payload = cls._get_task_row(conn, task_id, identifier)
         if not payload:
             return {}
         payload["labels"] = _parse_json_text(payload.get("labels_json"), [])
@@ -893,13 +1103,17 @@ class SharedTracker:
         return payload
 
     @classmethod
-    def _get_existing_review(cls, conn: sqlite3.Connection, review_id: str = "", identifier: str = "") -> dict[str, Any]:
+    def _get_review_row(cls, conn: sqlite3.Connection, review_id: str = "", identifier: str = "") -> dict[str, Any]:
         row = None
         if review_id:
             row = conn.execute("SELECT * FROM tracker_reviews WHERE review_id = ? LIMIT 1", (review_id,)).fetchone()
         if row is None and identifier:
             row = conn.execute("SELECT * FROM tracker_reviews WHERE identifier = ? LIMIT 1", (identifier,)).fetchone()
-        payload = _row_to_dict(row)
+        return _row_to_dict(row)
+
+    @classmethod
+    def _get_existing_review(cls, conn: sqlite3.Connection, review_id: str = "", identifier: str = "") -> dict[str, Any]:
+        payload = cls._get_review_row(conn, review_id, identifier)
         if not payload:
             return {}
         payload["tool_args"] = _parse_json_text(payload.get("tool_args_json"), {})
@@ -1013,7 +1227,8 @@ class SharedTracker:
     @classmethod
     def _upsert_review(cls, conn: sqlite3.Connection, review: dict[str, Any]) -> dict[str, Any]:
         existing = cls._get_existing_review(
-            conn, review_id=str(review.get("review_id", "") or ""), identifier=str(review.get("identifier", "") or "")
+            conn, review_id=str(review.get("id") or review.get("review_id") or ""),
+            identifier=str(review.get("identifier") or ""),
         )
         record = cls._review_to_record(review, existing=existing)
         conn.execute(
@@ -1113,96 +1328,18 @@ class SharedTracker:
         *,
         kinds: Optional[list[str]] = None,
     ) -> dict[str, Any]:
-        cls.ensure_initialized(workdir)
-        with _LOCK:
-            conn = cls._connect(workdir)
-            try:
-                where = ["deleted_at = ''"]
-                params: list[Any] = []
-                kind_list = kinds or ["symphony_local_issue"]
-                if kind_list:
-                    placeholders = ",".join("?" for _ in kind_list)
-                    where.append(f"kind IN ({placeholders})")
-                    params.extend(kind_list)
-                rows = conn.execute(
-                    f"""
-                    SELECT * FROM tracker_tasks
-                    WHERE {' AND '.join(where)}
-                    ORDER BY created_at ASC
-                    """,
-                    params,
-                ).fetchall()
-                issues = [cls._task_row_to_issue(_row_to_dict(row)) for row in rows]
-                return {"issues": issues}
-            finally:
-                conn.close()
-
-    @classmethod
-    def sync_issue_store(
-        cls,
-        store: dict[str, Any],
-        workdir: Optional[str] = None,
-        *,
-        kind: str = "symphony_local_issue",
-    ) -> None:
-        cls.ensure_initialized(workdir)
-        issues = store.get("issues", [])
-        if not isinstance(issues, list):
-            issues = []
-        with _LOCK:
-            conn = cls._connect(workdir)
-            try:
-                current_rows = conn.execute(
-                    "SELECT task_id, identifier, status FROM tracker_tasks WHERE deleted_at = '' AND kind = ?",
-                    (kind,),
-                ).fetchall()
-                current_tasks = {
-                    str(row["task_id"] or ""): str(row["status"] or "").strip().lower()
-                    for row in current_rows
-                }
-                current_ids = set(current_tasks)
-                keep_ids: set[str] = set()
-                for issue in issues:
-                    if not isinstance(issue, dict):
-                        continue
-                    issue["kind"] = kind
-                    existing = cls._get_existing_task(
-                        conn,
-                        task_id=str(issue.get("id", "") or ""),
-                        identifier=str(issue.get("identifier", "") or ""),
-                    )
-                    if str(existing.get("deleted_at", "") or "").strip():
-                        keep_ids.add(str(existing.get("task_id", "") or ""))
-                        continue
-                    task = cls._issue_to_task_record(issue, existing=existing)
-                    task["kind"] = kind
-                    cls._upsert_task(conn, task, source="sync_issue_store", append_event=False)
-                    keep_ids.add(task["task_id"])
-                for task_id in current_ids - keep_ids:
-                    if current_tasks.get(task_id) in _TASK_TERMINAL_STATUSES:
-                        continue
-                    now_iso = _utc_now_iso()
-                    conn.execute(
-                        """
-                        UPDATE tracker_tasks
-                        SET status = 'cancelled', claim_owner = '', claim_token = '',
-                            claim_expires_at = '', claim_heartbeat_at = '',
-                            updated_at = ?, deleted_at = ?
-                        WHERE task_id = ? AND kind = ? AND deleted_at = ''
-                        """,
-                        (now_iso, now_iso, task_id, kind),
-                    )
-                    cls._append_event_conn(
-                        conn,
-                        task_id=task_id,
-                        kind="deleted",
-                        source="sync_issue_store",
-                        payload={"reason": "missing from issue store sync"},
-                    )
-                cls._materialize_issue_store_conn(conn, workdir, kind=kind)
-                conn.commit()
-            finally:
-                conn.close()
+        kind_list = kinds or ["symphony_local_issue"]
+        placeholders = ",".join("?" for _ in kind_list)
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {_ISSUE_COLUMNS} FROM tracker_tasks
+                WHERE deleted_at = '' AND kind IN ({placeholders})
+                ORDER BY created_at ASC
+                """,
+                kind_list,
+            )
+            return {"issues": [cls._task_row_to_issue(_row_to_dict(row)) for row in rows]}
 
     @classmethod
     def get_issue(
@@ -1212,19 +1349,264 @@ class SharedTracker:
         identifier: str = "",
         workdir: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
-        cls.ensure_initialized(workdir)
         with _LOCK:
             conn = cls._connect(workdir)
             try:
-                existing = cls._get_existing_task(conn, task_id=task_id, identifier=identifier)
-                if not existing or str(existing.get("deleted_at", "") or "").strip():
+                row = cls._get_task_row(conn, task_id, identifier)
+                if not row or str(row["deleted_at"] or "").strip():
                     return None
+                return cls._task_row_to_issue(row)
+            finally:
+                conn.close()
+
+    @classmethod
+    def issues_by_identifiers(
+        cls, identifiers: Iterable[str], workdir: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        keys = tuple(dict.fromkeys(identifiers))
+        if not keys:
+            return []
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {_ISSUE_COLUMNS} FROM json_each(?) AS requested
+                CROSS JOIN tracker_tasks INDEXED BY idx_tracker_issues_identifier
+                WHERE {_VISIBLE_ISSUE} AND {_ISSUE_IDENTIFIER} = requested.value
+                ORDER BY created_at ASC, tracker_tasks.rowid ASC
+                """,
+                (_normalize_json_text(keys),),
+            )
+            return [cls._task_row_to_issue(_row_to_dict(row)) for row in rows]
+
+    @classmethod
+    def find_symphony_issue(
+        cls, identifier: str, workdir: Optional[str] = None, *, task_id: str = "", deleted: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        if not task_id and not identifier:
+            return None
+        where = ["kind = 'symphony_local_issue' AND deleted_at != ''" if deleted else _VISIBLE_ISSUE]
+        params = []
+        if task_id:
+            where.append("task_id = ?")
+            params.append(task_id)
+        if identifier:
+            where.append(f"{_ISSUE_IDENTIFIER} = ?")
+            params.append(identifier)
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            row = conn.execute(
+                f"""
+                SELECT {_ISSUE_COLUMNS}, deleted_at FROM tracker_tasks
+                WHERE {' AND '.join(where)}
+                ORDER BY created_at DESC, rowid DESC LIMIT 1
+                """,
+                params,
+            ).fetchone()
+            if row is None:
+                return None
+            issue = cls._task_row_to_issue(_row_to_dict(row))
+            if deleted:
+                issue["deleted_at"] = row["deleted_at"]
+            return issue
+
+    @classmethod
+    def issues_with_fingerprint(
+        cls, fingerprint: str, workdir: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {_ISSUE_COLUMNS} FROM tracker_tasks
+                WHERE {_VISIBLE_ISSUE} AND {_ISSUE_FINGERPRINT} = ?
+                ORDER BY created_at ASC
+                """,
+                (fingerprint,),
+            )
+            return [cls._task_row_to_issue(_row_to_dict(row)) for row in rows]
+
+    @classmethod
+    def related_job_issues(
+        cls, *, job_id: str = "", job_workdir: str = "", workdir: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        if not (job_id or job_workdir):
+            return []
+        with _LOCK:
+            conn = cls._connect(workdir)
+            try:
+                issues = []
+                for field, value in ((_ISSUE_JOB_ID, job_id), (_ISSUE_WORKDIR, job_workdir)):
+                    if not value:
+                        continue
+                    # A directory can be reused by a later attempt.
+                    without_job = (
+                        f"AND ({_ISSUE_JOB_ID}) = ''" if field == _ISSUE_WORKDIR and job_id else ""
+                    )
+                    rows = conn.execute(
+                        f"""
+                        SELECT {_ISSUE_COLUMNS} FROM tracker_tasks WHERE {_VISIBLE_ISSUE} AND ({field}) = ?
+                        {without_job}
+                        ORDER BY created_at DESC, rowid DESC
+                        """,
+                        (value,),
+                    )
+                    issues.extend(cls._task_row_to_issue(_row_to_dict(row)) for row in rows)
+                return issues
+            finally:
+                conn.close()
+
+    @classmethod
+    def contains_task_id(cls, task_id: str, workdir: str) -> bool:
+        """Check identity in a Tracker store, including deleted tasks."""
+        return task_id in cls.task_ids_present([task_id], workdir)
+
+    @classmethod
+    def task_ids_present(cls, task_ids: Iterable[str], workdir: str) -> set[str]:
+        ids = tuple(dict.fromkeys(task_ids))
+        if not ids:
+            return set()
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            rows = conn.execute(
+                "SELECT task.task_id FROM json_each(?) AS requested "
+                "JOIN tracker_tasks AS task ON task.task_id = requested.value",
+                (_normalize_json_text(ids),),
+            )
+            return {row["task_id"] for row in rows}
+
+    @classmethod
+    def legacy_job_issue_refs(cls, workdir: Optional[str] = None) -> list[dict[str, Any]]:
+        """Read only the fields needed to locate issues with file-derived job IDs."""
+        with _LOCK:
+            conn = cls._connect(workdir)
+            try:
+                rows = conn.execute(
+                    f"""
+                    SELECT task_id, workspace_json, description FROM tracker_tasks
+                    WHERE {_VISIBLE_ISSUE} AND ({_ISSUE_JOB_ID}) = ''
+                      AND (({_ISSUE_WORKDIR}) != '' OR instr(description, 'submit_job.input:') > 0)
+                    ORDER BY created_at DESC, rowid DESC
+                    """
+                )
+                return [
+                    {
+                        "id": row["task_id"],
+                        "workspace": _parse_json_text(row["workspace_json"], {}),
+                        "description": row["description"],
+                    }
+                    for row in rows
+                ]
+            finally:
+                conn.close()
+
+    @classmethod
+    def reconcile_issue_result(
+        cls,
+        *,
+        task_id: str,
+        expected_updated_at: str,
+        state: str,
+        result_summary: str,
+        updated_at: str,
+        workdir: Optional[str] = None,
+    ) -> bool:
+        observation = IssueResultObservation(
+            task_id=task_id, expected_updated_at=expected_updated_at, state=state,
+            result_summary=result_summary, updated_at=updated_at,
+        )
+        return task_id in cls.reconcile_issue_results([observation], workdir)
+
+    @classmethod
+    def reconcile_issue_results(
+        cls, observations: Iterable[IssueResultObservation], workdir: Optional[str] = None,
+    ) -> set[str]:
+        """Persist only artifact observations whose task revisions are still current."""
+        updated: set[str] = set()
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for observation in observations:
                 row = conn.execute(
-                    "SELECT * FROM tracker_tasks WHERE task_id = ? LIMIT 1",
-                    (existing["task_id"],),
-                ).fetchone()
-                if row is None:
+                    f"""
+                    UPDATE tracker_tasks SET status = :status, result_summary = :result_summary, updated_at = :updated_at
+                    WHERE {_VISIBLE_ISSUE} AND task_id = :task_id AND updated_at = :expected_updated_at
+                      AND status IN ('claimed', 'running', 'retrying', 'completed', 'failed')
+                    """,
+                    {**observation, "status": issue_state_to_tracker_status(observation["state"])},
+                )
+                if row.rowcount:
+                    updated.add(observation["task_id"])
+            if updated:
+                cls._materialize_issue_store_conn(conn, workdir)
+            conn.commit()
+        return updated
+
+    @classmethod
+    def record_job_resubmission(
+        cls,
+        source_issue: dict[str, Any],
+        replacement: dict[str, Any],
+        *,
+        event_kind: str,
+        event_payload: dict[str, Any],
+        workdir: str,
+    ) -> Optional[dict[str, Any]]:
+        """Attach an accepted Broker job without replacing unrelated Tracker rows."""
+        source_id = source_issue["id"]
+        replacement_id = replacement["id"]
+        with _LOCK:
+            conn = cls._connect(workdir)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                current = cls._get_existing_task(conn, task_id=source_id)
+                if (
+                    not current
+                    or current["deleted_at"]
+                    or current["kind"] != "symphony_local_issue"
+                    or current["updated_at"] != source_issue["updated_at"]
+                ):
                     return None
+
+                workspace = {
+                    **replacement["workspace"],
+                    **{key: current["workspace"][key] for key in _WORKSPACE_OWNER_KEYS
+                       if key in current["workspace"]},
+                    "task_id": replacement_id,
+                }
+                job_ref = workspace.get("job_ref")
+                if not isinstance(job_ref, dict) or job_ref.get("job_id") != workspace["job_id"]:
+                    job_ref = {}
+                workspace["job_ref"] = job_ref
+                record = {key: value for key, value in replacement.items() if key not in _PREVIOUS_ATTEMPT_FIELDS}
+                record.update(workspace=workspace, tracker_status="running")
+                if replacement_id == source_id:
+                    metadata = dict(current["metadata"])
+                    for key in _PREVIOUS_ATTEMPT_FIELDS:
+                        metadata.pop(key, None)
+                    metadata["execution_started_at"] = replacement["execution_started_at"]
+                    conn.execute(
+                        """
+                        UPDATE tracker_tasks
+                        SET status = 'running', workspace_json = ?, job_ref_json = ?,
+                            metadata_json = ?, result_summary = ?, error_summary = '',
+                            claim_owner = '', claim_token = '', claim_expires_at = '',
+                            claim_heartbeat_at = '', updated_at = ?
+                        WHERE task_id = ?
+                        """,
+                        (
+                            _normalize_json_text(workspace), _normalize_json_text(job_ref),
+                            _normalize_json_text(metadata), replacement["result_summary"],
+                            replacement["updated_at"], source_id,
+                        ),
+                    )
+                else:
+                    if cls._get_existing_task(conn, task_id=replacement_id, identifier=replacement["identifier"]):
+                        return None
+                    cls._upsert_task(conn, record)
+                cls._append_event_conn(
+                    conn, task_id=source_id, kind=event_kind, source="app", payload=event_payload,
+                )
+                cls._materialize_issue_store_conn(conn, workdir)
+                conn.commit()
+                row = conn.execute(
+                    f"SELECT {_ISSUE_COLUMNS} FROM tracker_tasks WHERE task_id = ?", (replacement_id,)
+                ).fetchone()
                 return cls._task_row_to_issue(_row_to_dict(row))
             finally:
                 conn.close()
@@ -1241,7 +1623,6 @@ class SharedTracker:
         limit: Optional[int] = None,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        cls.ensure_initialized(workdir)
         with _LOCK:
             conn = cls._connect(workdir)
             try:
@@ -1272,6 +1653,134 @@ class SharedTracker:
                 conn.close()
 
     @classmethod
+    def watcher_recovery_tasks(
+        cls, workdir: Optional[str] = None, *, registered: Iterable[str],
+    ) -> list[dict[str, Any]]:
+        """Load candidates for chat/Run recovery in creation order."""
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT task_id, identifier, status, tool_server, tool_name, session_id, parent_session_id,
+                       workspace_json, resume_data_json, metadata_json, job_ref_json
+                FROM tracker_tasks INDEXED BY idx_tracker_watcher_recovery
+                WHERE {_VISIBLE_ISSUE} AND ({_WATCHER_RECOVERY_CANDIDATE})
+                  AND {_ISSUE_IDENTIFIER} NOT IN (SELECT value FROM json_each(?))
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (_normalize_json_text(tuple(registered)),),
+            )
+            return [cls._task_row_to_task(_row_to_dict(row)) for row in rows]
+
+    @classmethod
+    def remote_recovery_task_leases(
+        cls, workdir: Optional[str] = None,
+    ) -> list[tuple[str, str]]:
+        """List candidate IDs and any execution lease that must expire first."""
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT task_id, CASE WHEN ({_REMOTE_RECOVERY_WITHOUT_LEASE_CHECK})
+                    THEN '' ELSE claim_expires_at END
+                FROM tracker_tasks INDEXED BY idx_tracker_remote_recovery
+                WHERE {_VISIBLE_ISSUE} AND ({_REMOTE_RECOVERY_CANDIDATE})
+                ORDER BY created_at ASC, rowid ASC
+                """,
+            )
+            return [(task_id, lease) for task_id, lease in rows]
+
+    @classmethod
+    def workflow_termination_candidates(
+        cls, workdir: Optional[str] = None, *, refs: set[str], worker_ids: set[str],
+    ) -> list[dict[str, Any]]:
+        """Read only the task fields needed to match and authorize workflow cleanup."""
+        filters = []
+        if refs:
+            filters.extend((
+                "task_id IN (SELECT value FROM refs)",
+                "identifier IN (SELECT value FROM refs)",
+                _json_reference_candidate("job_ref_json", "$.job_id", "refs"),
+            ))
+        if worker_ids:
+            filters.extend((
+                "session_id IN (SELECT value FROM workers)",
+                "parent_session_id IN (SELECT value FROM workers)",
+                _json_reference_candidate("workspace_json", "$.session_id", "workers"),
+            ))
+        if not filters:
+            return []
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            rows = conn.execute(
+                f"""
+                WITH refs AS (SELECT value FROM json_each(?)),
+                     workers AS (SELECT value FROM json_each(?))
+                SELECT task_id, identifier, status, session_id, parent_session_id,
+                       workspace_json, job_ref_json
+                FROM tracker_tasks
+                WHERE {_VISIBLE_ISSUE} AND ({" OR ".join(filters)})
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (_normalize_json_text(sorted(refs)), _normalize_json_text(sorted(worker_ids))),
+            )
+            return [cls._task_row_to_task(_row_to_dict(row)) for row in rows]
+
+    @classmethod
+    def find_task_by_job_id(
+        cls, job_id: str, workdir: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Return the newest active record for a workspace or receipt job reference."""
+        if not job_id:
+            return None
+        branches = " UNION ".join(
+            f"SELECT rowid FROM tracker_tasks INDEXED BY {index} "
+            f"WHERE deleted_at = '' AND ({key}) IS NOT NULL AND ({key}) IN (?, 'legacy')"
+            for index, key in _TASK_JOB_INDEXES
+        )
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            rows = conn.execute(
+                f"""
+                WITH matching_rows AS ({branches})
+                SELECT tasks.* FROM matching_rows JOIN tracker_tasks AS tasks
+                      ON tasks.rowid = matching_rows.rowid
+                ORDER BY tasks.created_at DESC, tasks.rowid DESC
+                """,
+                tuple(f"job:{job_id}" for _ in _TASK_JOB_INDEXES),
+            )
+            for row in rows:
+                workspace = _parse_json_text(row["workspace_json"], {})
+                receipt = _parse_json_text(row["job_ref_json"], {})
+                if job_id in {str(workspace.get("job_id") or "").strip(), str(receipt.get("job_id") or "").strip()}:
+                    return cls._task_row_to_task(_row_to_dict(row))
+        return None
+
+    @classmethod
+    def tasks_for_plan(
+        cls, plan_id: str, workdir: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        """Read undeleted tasks linked to a plan, in creation order."""
+        if not plan_id:
+            return []
+        # This read runs with the plan file locked. Its dedicated SQLite
+        # connection avoids taking the Tracker lock in reverse order.
+        with closing(cls._connect(workdir)) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT task_id, identifier, session_id, status, workspace_json, metadata_json, job_ref_json,
+                       result_summary, error_summary
+                FROM tracker_tasks INDEXED BY idx_tracker_task_plan
+                WHERE deleted_at = '' AND ({_TASK_PLAN_KEY}) IS NOT NULL
+                  AND ({_TASK_PLAN_KEY}) IN (?, 'legacy')
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (f"plan:{plan_id}",),
+            )
+            related = []
+            for row in rows:
+                task = cls._task_row_to_task(_row_to_dict(row))
+                if str(task_orchestration(task).get("plan_id") or "").strip() == plan_id:
+                    related.append(task)
+            return related
+
+    @classmethod
     def get_task(
         cls,
         *,
@@ -1279,20 +1788,13 @@ class SharedTracker:
         identifier: str = "",
         workdir: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
-        cls.ensure_initialized(workdir)
         with _LOCK:
             conn = cls._connect(workdir)
             try:
-                existing = cls._get_existing_task(conn, task_id=task_id, identifier=identifier)
-                if not existing or str(existing.get("deleted_at", "") or "").strip():
+                row = cls._get_task_row(conn, task_id, identifier)
+                if not row or str(row.get("deleted_at", "") or "").strip():
                     return None
-                row = conn.execute(
-                    "SELECT * FROM tracker_tasks WHERE task_id = ? LIMIT 1",
-                    (existing["task_id"],),
-                ).fetchone()
-                if row is None:
-                    return None
-                return cls._task_row_to_task(_row_to_dict(row))
+                return cls._task_row_to_task(row)
             finally:
                 conn.close()
 
@@ -1305,17 +1807,104 @@ class SharedTracker:
         source: str = "app",
         append_event: bool = True,
     ) -> dict[str, Any]:
-        cls.ensure_initialized(workdir)
         with _LOCK:
             conn = cls._connect(workdir)
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 task = cls._upsert_task(conn, issue, source=source, append_event=append_event)
                 cls._materialize_issue_store_conn(conn, workdir, kind=str(task.get("kind", "") or "symphony_local_issue"))
                 conn.commit()
-                row = conn.execute("SELECT * FROM tracker_tasks WHERE task_id = ?", (task["task_id"],)).fetchone()
+                row = conn.execute(
+                    f"SELECT {_ISSUE_COLUMNS} FROM tracker_tasks WHERE task_id = ?", (task["task_id"],)
+                ).fetchone()
                 return cls._task_row_to_issue(_row_to_dict(row))
             finally:
                 conn.close()
+
+    @classmethod
+    def edit_issue(
+        cls, task_id: str, *, title: str | None = None, description: str | None = None,
+        labels: list[str] | None = None, state: str | None = None, expected_updated_at: str = "",
+        workdir: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = cls._get_task_row(conn, task_id)
+            if not row or row["deleted_at"] or row["kind"] != "symphony_local_issue":
+                return None
+            status = row["status"]
+            if state is not None:
+                if row["updated_at"] != expected_updated_at:
+                    raise TrackerIssueConflict("任务状态已变化，请刷新后重试。")
+                requested_status = issue_state_to_tracker_status(state)
+                if requested_status != "queued" or state.lower() in {"todo", "queued"}:
+                    status = _preserve_terminal_status(status, requested_status, requested_status)
+
+            fields = {
+                "title": title if title is not None else row["title"],
+                "description": description if description is not None else row["description"],
+                "labels_json": _normalize_json_text(labels) if labels is not None else row["labels_json"],
+                "submit_input_json": row["submit_input_json"],
+                "tool_server": row["tool_server"],
+                "tool_name": row["tool_name"],
+                "status": status,
+                "updated_at": _utc_now_iso(),
+            }
+            if description is not None:
+                submit_input = submit_input_from_description(description)
+                server, tool = cls._derive_issue_tools(submit_input, _parse_json_text(row["workspace_json"], {}))
+                fields["tool_server"] = row["tool_server"] or server
+                fields["tool_name"] = row["tool_name"] or tool
+                if submit_input:
+                    fields["submit_input_json"] = _normalize_json_text(submit_input)
+            conn.execute(
+                """
+                UPDATE tracker_tasks SET title = :title, description = :description, labels_json = :labels_json,
+                    submit_input_json = :submit_input_json, tool_server = :tool_server, tool_name = :tool_name,
+                    status = :status, updated_at = :updated_at
+                WHERE task_id = :task_id
+                """,
+                {**fields, "task_id": task_id},
+            )
+            if status != row["status"]:
+                cls._append_event_conn(
+                    conn, task_id=task_id, kind={"queued": "queued", "running": "started"}.get(status, status),
+                    source="app", payload={
+                        "identifier": row["identifier"],
+                        "previous_state": tracker_status_to_issue_state(row["status"]),
+                        "next_state": tracker_status_to_issue_state(status),
+                    },
+                )
+            cls._materialize_issue_store_conn(conn, workdir)
+            conn.commit()
+            return cls._task_row_to_issue({**row, **fields})
+
+    @classmethod
+    def record_issue_resume(
+        cls, issue: dict[str, Any], metadata_patch: dict[str, Any], workdir: Optional[str] = None,
+    ) -> bool:
+        """Record continuation metadata in SQLite while the observed issue is current."""
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                f"""
+                SELECT status, metadata_json FROM tracker_tasks
+                WHERE task_id = ? AND {_VISIBLE_ISSUE} AND updated_at = ?
+                """,
+                (issue["id"], issue["updated_at"]),
+            ).fetchone()
+            if row is None or row["status"] not in _TASK_TERMINAL_STATUSES:
+                return False
+            metadata = _parse_json_text(row["metadata_json"], {})
+            if any(metadata.get(key) != issue.get(key) for key in _AUTO_RESUME_FIELDS):
+                return False
+            metadata.update(metadata_patch)
+            conn.execute(
+                "UPDATE tracker_tasks SET metadata_json = ? WHERE task_id = ?",
+                (_normalize_json_text(metadata), issue["id"]),
+            )
+            conn.commit()
+            return True
 
     @classmethod
     def delete_issue(
@@ -1325,32 +1914,27 @@ class SharedTracker:
         identifier: str = "",
         workdir: Optional[str] = None,
         forget_unresolved_submission: bool = False,
+        require_terminal: bool = False,
     ) -> Optional[dict[str, Any]]:
-        cls.ensure_initialized(workdir)
         with _LOCK:
             conn = cls._connect(workdir)
             try:
-                if forget_unresolved_submission:
-                    conn.execute("BEGIN IMMEDIATE")
-                existing = cls._get_existing_task(conn, task_id=task_id, identifier=identifier)
-                if not existing:
+                conn.execute("BEGIN IMMEDIATE")
+                row = cls._get_task_row(conn, task_id, identifier)
+                if not row:
                     return None
-                row = conn.execute(
-                    "SELECT * FROM tracker_tasks WHERE task_id = ? LIMIT 1",
-                    (existing["task_id"],),
-                ).fetchone()
-                issue = cls._task_row_to_issue(_row_to_dict(row)) if row is not None else None
-                if issue is None:
-                    return None
-                if str(existing.get("deleted_at", "") or "").strip():
+                issue = cls._task_row_to_issue(row)
+                if str(row["deleted_at"] or "").strip():
                     return issue
+                if require_terminal and row["status"] not in _TASK_TERMINAL_STATUSES:
+                    raise TrackerIssueConflict("任务已不处于终态，请刷新后重试。")
                 if forget_unresolved_submission:
-                    workspace = existing.get("workspace") or {}
-                    references = [existing.get("job_ref") or {}, workspace.get("job_ref") or {}, workspace]
+                    workspace = _parse_json_text(row["workspace_json"], {})
+                    references = [_parse_json_text(row["job_ref_json"], {}), workspace.get("job_ref") or {}, workspace]
                     if (workspace.get("recovery", {}).get("state") != "submission_unknown"
                             or any(str(ref.get("job_id") or ref.get("process_id") or "").strip() for ref in references)):
                         raise ValueError("任务状态已变化或已有远程编号，请刷新后使用正常停止／删除流程。")
-                    expires = str(existing.get("claim_expires_at") or "").strip()
+                    expires = str(row["claim_expires_at"] or "").strip()
                     if expires:
                         try:
                             expiry = datetime.fromisoformat(expires.replace("Z", "+00:00"))
@@ -1368,7 +1952,7 @@ class SharedTracker:
                         updated_at = ?, deleted_at = ?
                     WHERE task_id = ?
                     """,
-                    (existing["status"] if forget_unresolved_submission else "cancelled", now_iso, now_iso, issue["id"]),
+                    (row["status"] if forget_unresolved_submission else "cancelled", now_iso, now_iso, issue["id"]),
                 )
                 cls._append_event_conn(
                     conn,
@@ -1390,8 +1974,10 @@ class SharedTracker:
         workdir: Optional[str] = None,
         *,
         status: Optional[str] = None,
+        task_id: str = "",
+        tool_server: str = "",
+        tool_name: str = "",
     ) -> dict[str, Any]:
-        cls.ensure_initialized(workdir)
         with _LOCK:
             conn = cls._connect(workdir)
             try:
@@ -1400,6 +1986,15 @@ class SharedTracker:
                 if status:
                     where.append("LOWER(status) = ?")
                     params.append(str(status).strip().lower())
+                links = []
+                if task_id:
+                    links.append("task_id = ?")
+                    params.append(task_id)
+                if tool_server and tool_name:
+                    links.append("(LOWER(trim(tool_server)) = ? AND trim(tool_name) = ?)")
+                    params.extend((tool_server.lower(), tool_name))
+                if links:
+                    where.append(f"({' OR '.join(links)})")
                 sql = "SELECT * FROM tracker_reviews"
                 if where:
                     sql += " WHERE " + " AND ".join(where)
@@ -1411,50 +2006,58 @@ class SharedTracker:
                 conn.close()
 
     @classmethod
-    def sync_review_store(cls, store: dict[str, Any], workdir: Optional[str] = None) -> None:
-        cls.ensure_initialized(workdir)
-        reviews = store.get("reviews", [])
-        if not isinstance(reviews, list):
-            reviews = []
-        with _LOCK:
-            conn = cls._connect(workdir)
-            try:
-                current_rows = conn.execute("SELECT review_id FROM tracker_reviews").fetchall()
-                current_ids = {str(row["review_id"] or "") for row in current_rows}
-                keep_ids: set[str] = set()
-                for review in reviews:
-                    if not isinstance(review, dict):
-                        continue
-                    record = cls._upsert_review(conn, review)
-                    keep_ids.add(record["review_id"])
-                for review_id in current_ids - keep_ids:
-                    conn.execute("DELETE FROM tracker_reviews WHERE review_id = ?", (review_id,))
-                conn.commit()
-            finally:
-                conn.close()
-
-    @classmethod
     def get_review(
         cls,
         *,
         review_id: str = "",
         identifier: str = "",
         workdir: Optional[str] = None,
+        match_all: bool = False,
     ) -> Optional[dict[str, Any]]:
-        cls.ensure_initialized(workdir)
-        with _LOCK:
-            conn = cls._connect(workdir)
-            try:
-                existing = cls._get_existing_review(conn, review_id=review_id, identifier=identifier)
-                if not existing:
-                    return None
-                row = conn.execute(
-                    "SELECT * FROM tracker_reviews WHERE review_id = ? LIMIT 1",
-                    (existing["review_id"],),
-                ).fetchone()
-                return cls._review_row_to_review(_row_to_dict(row)) if row else None
-            finally:
-                conn.close()
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            row = cls._get_review_row(conn, review_id, identifier)
+            if not row or (match_all and (
+                (review_id and row["review_id"] != review_id) or (identifier and row["identifier"] != identifier)
+            )):
+                return None
+            return cls._review_row_to_review(row)
+
+    @classmethod
+    def create_review(
+        cls, review: dict[str, Any], workdir: Optional[str] = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Create a review once, preserving any decision already recorded for its identity."""
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = cls._get_review_row(conn, str(review.get("id") or ""), str(review.get("identifier") or ""))
+            if row:
+                return cls._review_row_to_review(row), False
+            record = cls._upsert_review(conn, review)
+            row = cls._get_review_row(conn, record["review_id"])
+            conn.commit()
+            return cls._review_row_to_review(row), True
+
+    @classmethod
+    def patch_review(
+        cls, review_id: str, changes: dict[str, Any], *, expected_updated_at: str, workdir: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Apply a decision or continuation update while the observed review is current."""
+        values = {}
+        for key, value in changes.items():
+            column = _REVIEW_PATCH_COLUMNS[key]
+            values[column] = _normalize_json_text(value or {}) if column.endswith("_json") else str(value or "")
+        values["updated_at"] = _utc_now_iso()
+        assignments = ", ".join(f"{column} = :{column}" for column in values)
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            updated = conn.execute(
+                f"UPDATE tracker_reviews SET {assignments} "
+                "WHERE review_id = :review_id AND updated_at = :expected_updated_at",
+                {**values, "review_id": review_id, "expected_updated_at": expected_updated_at},
+            ).rowcount
+            row = cls._get_review_row(conn, review_id) if updated else None
+            conn.commit()
+            return cls._review_row_to_review(row) if row else None
 
     @classmethod
     def upsert_review(
@@ -1462,14 +2065,14 @@ class SharedTracker:
         review: dict[str, Any],
         workdir: Optional[str] = None,
     ) -> dict[str, Any]:
-        cls.ensure_initialized(workdir)
         with _LOCK:
             conn = cls._connect(workdir)
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 record = cls._upsert_review(conn, review)
+                row = cls._get_review_row(conn, record["review_id"])
                 conn.commit()
-                row = conn.execute("SELECT * FROM tracker_reviews WHERE review_id = ?", (record["review_id"],)).fetchone()
-                return cls._review_row_to_review(_row_to_dict(row))
+                return cls._review_row_to_review(row)
             finally:
                 conn.close()
 
@@ -1480,47 +2083,49 @@ class SharedTracker:
         review_id: str = "",
         identifier: str = "",
         workdir: Optional[str] = None,
+        expected_updated_at: str | None = None,
     ) -> Optional[dict[str, Any]]:
-        cls.ensure_initialized(workdir)
-        with _LOCK:
-            conn = cls._connect(workdir)
-            try:
-                review = cls.get_review(review_id=review_id, identifier=identifier, workdir=workdir)
-                if review is None:
-                    return None
-                conn.execute("DELETE FROM tracker_reviews WHERE review_id = ?", (review["id"],))
-                conn.commit()
-                return review
-            finally:
-                conn.close()
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = cls._get_review_row(conn, review_id, identifier)
+            if not row or (expected_updated_at is not None and row["updated_at"] != expected_updated_at):
+                return None
+            conn.execute("DELETE FROM tracker_reviews WHERE review_id = ?", (row["review_id"],))
+            conn.commit()
+            return cls._review_row_to_review(row)
 
     @classmethod
     def list_task_events(cls, task_id: str, workdir: Optional[str] = None) -> list[dict[str, Any]]:
-        cls.ensure_initialized(workdir)
-        with _LOCK:
-            conn = cls._connect(workdir)
-            try:
-                rows = conn.execute(
-                    "SELECT * FROM tracker_task_events WHERE task_id = ? ORDER BY created_at ASC",
-                    (task_id,),
-                ).fetchall()
-                events: list[dict[str, Any]] = []
-                for row in rows:
-                    payload = _row_to_dict(row)
-                    payload["payload"] = _parse_json_text(payload.get("payload_json"), {})
-                    events.append(
-                        {
-                            "event_id": str(payload.get("event_id", "") or ""),
-                            "task_id": str(payload.get("task_id", "") or ""),
-                            "kind": str(payload.get("kind", "") or ""),
-                            "source": str(payload.get("source", "") or ""),
-                            "payload": payload.get("payload", {}),
-                            "created_at": str(payload.get("created_at", "") or ""),
-                        }
-                    )
-                return events
-            finally:
-                conn.close()
+        return cls.list_task_events_by_id([task_id], workdir).get(task_id, [])
+
+    @classmethod
+    def list_task_events_by_id(
+        cls, task_ids: Iterable[str], workdir: Optional[str] = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        ids = tuple(dict.fromkeys(task_ids))
+        if not ids:
+            return {}
+        events: dict[str, list[dict[str, Any]]] = {}
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            rows = conn.execute(
+                """
+                SELECT event.* FROM json_each(?) AS requested
+                JOIN tracker_task_events AS event ON event.task_id = requested.value
+                ORDER BY event.task_id, event.created_at, event.rowid
+                """,
+                (_normalize_json_text(ids),),
+            )
+            for row in rows:
+                task_id = str(row["task_id"] or "")
+                events.setdefault(task_id, []).append({
+                    "event_id": str(row["event_id"] or ""),
+                    "task_id": task_id,
+                    "kind": str(row["kind"] or ""),
+                    "source": str(row["source"] or ""),
+                    "payload": _parse_json_text(row["payload_json"], {}),
+                    "created_at": str(row["created_at"] or ""),
+                })
+        return events
 
     @classmethod
     def append_event(
@@ -1532,7 +2137,6 @@ class SharedTracker:
         payload: Optional[dict[str, Any]] = None,
         workdir: Optional[str] = None,
     ) -> dict[str, Any]:
-        cls.ensure_initialized(workdir)
         with _LOCK:
             conn = cls._connect(workdir)
             try:
@@ -1543,9 +2147,11 @@ class SharedTracker:
                 conn.close()
 
     @classmethod
-    def request_cancellation(cls, *, task_id: str, workdir: Optional[str] = None) -> dict[str, Any]:
+    def request_cancellation(
+        cls, *, task_id: str, workdir: Optional[str] = None, reject_terminal: bool = False,
+        expected_owner: Optional[dict[str, str]] = None,
+    ) -> dict[str, Any]:
         """Persist intent before I/O, atomically fencing a never-claimed submission."""
-        cls.ensure_initialized(workdir)
         with _LOCK:
             conn = cls._connect(workdir)
             try:
@@ -1554,8 +2160,16 @@ class SharedTracker:
                 if not task or task.get("deleted_at"):
                     raise ValueError("task not found")
                 workspace = task["workspace"]
+                if expected_owner is not None and any(
+                    str(workspace.get(key) or "") != expected_owner[key] for key in _WORKSPACE_SCOPE_KEYS
+                ):
+                    raise TrackerIssueConflict("关联任务所有权尚待核对")
                 cancellation = dict(workspace.get("cancellation") or {})
                 status = task["status"]
+                if reject_terminal and status in _TASK_TERMINAL_STATUSES:
+                    raise TrackerIssueConflict(
+                        f"任务已经处于终态 {tracker_status_to_issue_state(status)}，取消请求未生效。"
+                    )
                 if status not in _TASK_TERMINAL_STATUSES:
                     cancellation.setdefault("request_id", uuid.uuid4().hex)
                     cancellation.setdefault("requested_at", _utc_now_iso())
@@ -1580,33 +2194,34 @@ class SharedTracker:
     @classmethod
     def claim_recovery(cls, *, task_id: str, now: float, workdir: Optional[str] = None) -> Optional[dict[str, Any]]:
         """Short SQLite lease shared by HTTP cancellation and background recovery."""
-        cls.ensure_initialized(workdir)
-        with _LOCK:
-            conn = cls._connect(workdir)
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                task = cls._get_existing_task(conn, task_id=task_id)
-                if not task or task.get("deleted_at"):
-                    conn.commit()
-                    return None
-                workspace = task["workspace"]
-                recovery = dict(workspace.get("recovery") or {})
-                if max(float(recovery.get("lease_until") or 0), float(recovery.get("next_retry_at") or 0)) > now:
-                    conn.commit()
-                    return None
-                recovery.update(lease_until=now + 90, attempt=int(recovery.get("attempt") or 0) + 1)
-                workspace["recovery"] = recovery
-                conn.execute("UPDATE tracker_tasks SET workspace_json=? WHERE task_id=?", (_normalize_json_text(workspace), task_id))
-                conn.commit()
-                row = conn.execute("SELECT * FROM tracker_tasks WHERE task_id=?", (task_id,)).fetchone()
-                return cls._task_row_to_task(_row_to_dict(row))
-            finally:
-                conn.close()
+        with _LOCK, closing(cls._connect(workdir)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = cls._get_task_row(conn, task_id=task_id)
+            if not row or row.get("deleted_at"):
+                return None
+            workspace = _parse_json_text(row["workspace_json"], {})
+            job_ref = _parse_json_text(row["job_ref_json"], {})
+            if not isinstance(workspace, dict):
+                workspace = {}
+            candidate = {
+                "workspace": workspace, "job_ref": job_ref if isinstance(job_ref, dict) else {},
+                "status": row["status"], "claim_expires_at": row["claim_expires_at"],
+            }
+            if not remote_task_needs_recovery(candidate, now):
+                return None
+            recovery = dict(workspace.get("recovery") or {})
+            if max(float(recovery.get("lease_until") or 0), float(recovery.get("next_retry_at") or 0)) > now:
+                return None
+            recovery.update(lease_until=now + 90, attempt=int(recovery.get("attempt") or 0) + 1)
+            workspace["recovery"] = recovery
+            row["workspace_json"] = _normalize_json_text(workspace)
+            conn.execute("UPDATE tracker_tasks SET workspace_json=? WHERE task_id=?", (row["workspace_json"], task_id))
+            conn.commit()
+            return cls._task_row_to_task(row)
 
     @classmethod
     def cancel_unclaimed(cls, *, task_id: str, workdir: Optional[str] = None) -> bool:
         """Serialize cancellation with claiming: only never-claimed jobs are safe locally."""
-        cls.ensure_initialized(workdir)
         with _LOCK:
             conn = cls._connect(workdir)
             try:
@@ -1646,7 +2261,6 @@ class SharedTracker:
         if normalized_status and normalized_status not in _TASK_STATUSES:
             raise ValueError("invalid task status")
 
-        cls.ensure_initialized(workdir)
         now_iso = _utc_now_iso()
         with _LOCK:
             conn = cls._connect(workdir)
@@ -1726,10 +2340,10 @@ class SharedTracker:
                     (str(existing.get("task_id", "") or ""),),
                 ).fetchone()
                 updated = cls._task_row_to_task(_row_to_dict(row))
-                _reconcile_orchestration_task(updated, workdir)
-                return updated
             finally:
                 conn.close()
+        _reconcile_orchestration_task(updated, workdir)
+        return updated
 
     @classmethod
     def record_result(
@@ -1758,7 +2372,6 @@ class SharedTracker:
         if normalized_status not in _TASK_STATUSES:
             raise ValueError("invalid result status")
 
-        cls.ensure_initialized(workdir)
         now_iso = _utc_now_iso()
         with _LOCK:
             conn = cls._connect(workdir)
@@ -1880,10 +2493,10 @@ class SharedTracker:
                     (str(existing.get("task_id", "") or ""),),
                 ).fetchone()
                 updated = cls._task_row_to_task(_row_to_dict(row))
-                _reconcile_orchestration_task(updated, workdir)
-                return updated
             finally:
                 conn.close()
+        _reconcile_orchestration_task(updated, workdir)
+        return updated
 
     @classmethod
     def claim_next(
@@ -1896,7 +2509,6 @@ class SharedTracker:
         workdir: Optional[str] = None,
         local_job_protocol: bool = False,
     ) -> Optional[dict[str, Any]]:
-        cls.ensure_initialized(workdir)
         normalized_channel = str(channel or "").strip().lower()
         if normalized_channel not in {"bridge", "symphony"}:
             raise ValueError("channel must be bridge or symphony")
@@ -1979,7 +2591,6 @@ class SharedTracker:
         error_summary: str = "",
         workdir: Optional[str] = None,
     ) -> dict[str, Any]:
-        cls.ensure_initialized(workdir)
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat()
         lease_until = (now + timedelta(seconds=max(10, int(lease_seconds or 30)))).isoformat()
@@ -1990,45 +2601,47 @@ class SharedTracker:
             conn = cls._connect(workdir)
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute("SELECT * FROM tracker_tasks WHERE task_id = ? LIMIT 1", (task_id,)).fetchone()
-                if row is None:
+                task = cls._get_task_row(conn, task_id)
+                if not task:
                     raise ValueError(f"task not found: {task_id}")
-                task = _row_to_dict(row)
                 if str(task.get("status", "") or "").strip().lower() in _TASK_TERMINAL_STATUSES:
                     conn.commit()
-                    issue = cls._task_row_to_issue(task)
-                    issue["claim_token"] = ""
-                    return issue
+                    return cls._task_row_to_task(task)
                 cls._require_matching_claim_token(task, claim_token)
-                workspace = _parse_json_text(task.get("workspace_json"), {})
+                workspace_json = task["workspace_json"]
                 if isinstance(workspace_patch, dict) and workspace_patch:
-                    workspace = _merge_workspace(workspace, workspace_patch)
-                next_status = normalized_status or str(task.get("status", "") or "")
+                    workspace = _parse_json_text(workspace_json, {})
+                    workspace_json = _normalize_json_text(_merge_workspace(workspace, workspace_patch))
+                issue_fields = {
+                    "status": normalized_status or task["status"],
+                    "claim_owner": worker_id or task["claim_owner"],
+                    "workspace_json": workspace_json,
+                    "result_summary": result_summary or task["result_summary"],
+                    "error_summary": error_summary or task["error_summary"],
+                }
+                updates = {
+                    **issue_fields,
+                    "claim_expires_at": lease_until,
+                    "claim_heartbeat_at": now_iso,
+                    "updated_at": now_iso,
+                }
                 conn.execute(
                     """
                     UPDATE tracker_tasks
-                    SET status = ?, claim_owner = ?, claim_expires_at = ?, claim_heartbeat_at = ?,
-                        workspace_json = ?, result_summary = ?, error_summary = ?, updated_at = ?
-                    WHERE task_id = ?
+                    SET status = :status, claim_owner = :claim_owner,
+                        claim_expires_at = :claim_expires_at, claim_heartbeat_at = :claim_heartbeat_at,
+                        workspace_json = :workspace_json, result_summary = :result_summary,
+                        error_summary = :error_summary, updated_at = :updated_at
+                    WHERE task_id = :task_id
                     """,
-                    (
-                        next_status,
-                        worker_id or str(task.get("claim_owner", "") or ""),
-                        lease_until,
-                        now_iso,
-                        _normalize_json_text(workspace),
-                        result_summary or str(task.get("result_summary", "") or ""),
-                        error_summary or str(task.get("error_summary", "") or ""),
-                        now_iso,
-                        task_id,
-                    ),
+                    {**updates, "task_id": task_id},
                 )
-                cls._materialize_issue_store_conn(conn, workdir)
+                # Lease timestamps stay current in SQLite without rescanning the issue store.
+                if any(task[key] != value for key, value in issue_fields.items()):
+                    cls._materialize_issue_store_conn(conn, workdir)
                 conn.commit()
-                row = conn.execute("SELECT * FROM tracker_tasks WHERE task_id = ?", (task_id,)).fetchone()
-                issue = cls._task_row_to_issue(_row_to_dict(row))
-                issue["claim_token"] = claim_token
-                return issue
+                task.update(updates)
+                return cls._task_row_to_task(task)
             finally:
                 conn.close()
 
@@ -2043,7 +2656,6 @@ class SharedTracker:
         worker_id: str = "",
         workdir: Optional[str] = None,
     ) -> dict[str, Any]:
-        cls.ensure_initialized(workdir)
         now_iso = _utc_now_iso()
         with _LOCK:
             conn = cls._connect(workdir)
@@ -2091,7 +2703,9 @@ class SharedTracker:
                 )
                 cls._materialize_issue_store_conn(conn, workdir)
                 conn.commit()
-                row = conn.execute("SELECT * FROM tracker_tasks WHERE task_id = ?", (task_id,)).fetchone()
+                row = conn.execute(
+                    f"SELECT {_ISSUE_COLUMNS} FROM tracker_tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
                 issue = cls._task_row_to_issue(_row_to_dict(row))
                 issue["claim_token"] = claim_token
                 return issue
@@ -2112,7 +2726,6 @@ class SharedTracker:
         job_ref: Optional[dict[str, Any]] = None,
         workdir: Optional[str] = None,
     ) -> dict[str, Any]:
-        cls.ensure_initialized(workdir)
         normalized_status = str(final_status or "").strip().lower()
         if normalized_status not in _TASK_STATUSES:
             raise ValueError("invalid final status")
@@ -2190,10 +2803,10 @@ class SharedTracker:
                 conn.commit()
                 row = conn.execute("SELECT * FROM tracker_tasks WHERE task_id = ?", (task_id,)).fetchone()
                 row_data = _row_to_dict(row)
-                _reconcile_orchestration_task(cls._task_row_to_task(row_data), workdir)
-                return cls._task_row_to_issue(row_data)
             finally:
                 conn.close()
+        _reconcile_orchestration_task(cls._task_row_to_task(row_data), workdir)
+        return cls._task_row_to_issue(row_data)
 
     @classmethod
     def complete_task(

@@ -14,7 +14,9 @@ import httpx
 
 from ..artifact_services import ArtifactBindingError
 
-from .shared_tracker import SharedTracker
+from .shared_tracker import SharedTracker, TrackerIssueConflict
+from .shared_tracker import remote_task_needs_recovery as needs_recovery
+from .shared_tracker import task_lease_expired as lease_expired
 from .remote_cancel import call_job_tool, cancel_remote_job, job_payload
 from .workspace_registry import registry_workspace
 
@@ -95,24 +97,6 @@ def tracker_roots(server_root: str) -> list[str]:
     return list(dict.fromkeys(roots))
 
 
-def lease_expired(value: str, now: float) -> bool:
-    try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp() <= now
-    except (ValueError, TypeError):
-        return True
-
-
-def needs_recovery(task: dict, now: float) -> bool:
-    workspace = task.get("workspace") or {}
-    if (workspace.get("cancellation") or {}).get("state") == "pending":
-        return True
-    if task.get("status") == "queued" and ((task.get("job_ref") or {}).get("job_id") or workspace.get("job_id") or workspace.get("local_submission")):
-        return True
-    if task.get("status") in {"completed", "failed"} and (task.get("job_ref") or {}).get("job_id") and workspace.get("transfer_state") != "ready":
-        return True
-    return task.get("status") in {"claimed", "running", "retrying"} and lease_expired(task.get("claim_expires_at"), now)
-
-
 def submission_unknown(now):
     return {"state": "submission_unknown", "next_retry_at": now + 60,
             "error": "未取得远端受理回执，提交状态待核对；不会自动重新提交。"}
@@ -141,12 +125,44 @@ async def _lookup_local_submission(key):
             }}
 
 
+def _materialize_recovery_outputs(raw: dict, task: dict, workdir: str) -> dict:
+    from ..artifact_transport import find_output_bundle, materialize_output_bundle
+    from ..mcp.custom_targets import owner_alias
+    from ..server.workdirs import assert_workspace_active, resolve_user_workdir_path, resolve_workspace_context
+
+    if not find_output_bundle(raw):
+        return {}
+    workspace = task.get("workspace") or {}
+    owner = {key: workspace.get(key) for key in ("tenant_id", "user_id", "workspace_id")}
+    if not all(owner.values()):
+        raise ValueError("缺少产物所属工作区信息，暂停保存")
+    server_root = os.environ.get("TCODE_WORKDIR") or workdir
+    assert_workspace_active(server_root, resolve_workspace_context(**owner))
+    local_root = resolve_user_workdir_path(
+        server_root, owner["workspace_id"], tenant_id=owner["tenant_id"], user_id=owner["user_id"],
+    )
+    destination = local_root / "artifacts" / "jobs" / hashlib.sha256(task["task_id"].encode()).hexdigest()[:20]
+    target = task.get("tool_server") or (task.get("submit_input") or {}).get("target_server") or ""
+    saved = materialize_output_bundle(
+        raw, destination, preserve_existing=True, automatic=True,
+        target_server=owner_alias(target, workdir, workspace), control_workdir=str(local_root),
+    )
+    patch = {
+        "output_root": saved["root"],
+        "artifacts": [item["path"] for item in saved["files"]],
+        "returned_file_preview": [
+            Path(item["path"]).relative_to(local_root).as_posix() for item in saved["files"][:5]
+            if Path(item["path"]).is_relative_to(local_root)
+        ],
+    }
+    if saved.get("remote_catalog"):
+        patch["artifact_catalog"] = saved["remote_catalog"]
+    return patch
+
+
 async def reconcile_task(task_id: str, workdir: str) -> None:
-    task = SharedTracker.get_task(task_id=task_id, workdir=workdir)
     now = time.time()
-    if not task or not needs_recovery(task, now):
-        return
-    task = SharedTracker.claim_recovery(task_id=task_id, now=now, workdir=workdir)
+    task = await asyncio.to_thread(SharedTracker.claim_recovery, task_id=task_id, now=now, workdir=workdir)
     if not task:
         return
     workspace = task.get("workspace") or {}
@@ -167,9 +183,11 @@ async def reconcile_task(task_id: str, workdir: str) -> None:
                 if (approved.get("workspace") or {}).get("job_protocol_backend") == "tcode-local":
                     job_ref = await _lookup_local_submission(key)
             if job_ref:
-                SharedTracker.record_result(task_id=task_id, status=status, job_ref=job_ref,
+                await asyncio.to_thread(
+                    SharedTracker.record_result, task_id=task_id, status=status, job_ref=job_ref,
                     workspace_patch={key: job_ref[key] for key in ("job_id", "process_id")},
-                    workdir=workdir, source="recovery")
+                    workdir=workdir, source="recovery",
+                )
         if not job_ref.get("job_id"):
             recovery.update(state="submission_unknown", next_retry_at=now + 60)
             recovery.setdefault("error", "远程引用尚未落盘，需核对原提交；不会自动重新提交。")
@@ -199,8 +217,14 @@ async def reconcile_task(task_id: str, workdir: str) -> None:
                 # A failed computation may still return diagnostics. Collection
                 # is read-only, tied to its accepted job, and never changes failure to success.
                 patch["transfer_state"] = "downloading"
-                SharedTracker.record_result(task_id=task_id, status=status, workspace_patch=patch, workdir=workdir, source="recovery")
-                raw = json.loads(task.get("result_summary") or "{}") if recovery.get("collected") else await call_job_tool(job_ref, "collect_job_result")
+                await asyncio.to_thread(
+                    SharedTracker.record_result, task_id=task_id, status=status, workspace_patch=patch,
+                    workdir=workdir, source="recovery",
+                )
+                if recovery.get("collected"):
+                    raw = await asyncio.to_thread(json.loads, task.get("result_summary") or "{}")
+                else:
+                    raw = await call_job_tool(job_ref, "collect_job_result")
                 collected = job_payload(raw)
                 if ((status == "failed" or collected.get("job_id"))
                         and str(collected.get("job_id") or "") != str(job_ref["job_id"])):
@@ -213,32 +237,13 @@ async def reconcile_task(task_id: str, workdir: str) -> None:
                             "original_error_summary", task.get("error_summary") or ""),
                         "error": diagnostic_error,
                     }
-                summary = json.dumps(raw, ensure_ascii=False)
+                summary = await asyncio.to_thread(json.dumps, raw, ensure_ascii=False)
                 recovery["collected"] = True
-                SharedTracker.record_result(task_id=task_id, status=status, result_summary=summary,
-                    workspace_patch={**patch, "recovery": recovery}, workdir=workdir, source="recovery")
-                from ..artifact_transport import find_output_bundle, materialize_output_bundle
-                if find_output_bundle(raw):
-                    from ..server.workdirs import resolve_user_workdir_path, resolve_workspace_context, assert_workspace_active
-                    if not all(workspace.get(key) for key in ("tenant_id", "user_id", "workspace_id")):
-                        raise ValueError("缺少产物所属工作区信息，暂停保存")
-                    server_root = os.environ.get("TCODE_WORKDIR") or workdir
-                    assert_workspace_active(server_root, resolve_workspace_context(**{key: workspace[key] for key in ("tenant_id", "user_id", "workspace_id")}))
-                    local_root = resolve_user_workdir_path(server_root, workspace["workspace_id"], tenant_id=workspace["tenant_id"], user_id=workspace["user_id"])
-                    destination = local_root / "artifacts" / "jobs" / hashlib.sha256(task_id.encode()).hexdigest()[:20]
-                    from ..mcp.custom_targets import owner_alias
-                    target = task.get("tool_server") or (task.get("submit_input") or {}).get("target_server") or ""
-                    target = owner_alias(target, workdir, workspace)
-                    saved = await asyncio.to_thread(materialize_output_bundle, raw, destination, preserve_existing=True,
-                                                    automatic=True, target_server=target, control_workdir=str(local_root))
-                    patch.update(output_root=saved["root"], artifacts=[item["path"] for item in saved["files"]])
-                    # Card preview comes from actual materialized files, not the remote manifest.
-                    patch["returned_file_preview"] = [
-                        Path(item["path"]).relative_to(local_root).as_posix() for item in saved["files"][:5]
-                        if Path(item["path"]).is_relative_to(local_root)
-                    ]
-                    if saved.get("remote_catalog"):
-                        patch["artifact_catalog"] = saved["remote_catalog"]
+                await asyncio.to_thread(
+                    SharedTracker.record_result, task_id=task_id, status=status, result_summary=summary,
+                    workspace_patch={**patch, "recovery": recovery}, workdir=workdir, source="recovery",
+                )
+                patch.update(await asyncio.to_thread(_materialize_recovery_outputs, raw, task, workdir))
                 patch["transfer_state"] = "ready"
             if status in TERMINAL and ((task.get('metadata') or {}).get('async_watcher') or {}).get('sync_status') != 'discarded':
                 metadata = {"async_watcher": {**dict((task.get("metadata") or {}).get("async_watcher") or {}), "sync_status": "retry_wait", "retry_count": 0}}
@@ -264,41 +269,44 @@ async def reconcile_task(task_id: str, workdir: str) -> None:
         if not interrupted:
             recovery["lease_until"] = 0
             patch["recovery"] = recovery
-            SharedTracker.record_result(task_id=task_id, status=status, workspace_patch=patch, result_summary=summary,
-                error_summary=diagnostic_error, metadata_patch=metadata, workdir=workdir, source="recovery")
+            await asyncio.to_thread(
+                SharedTracker.record_result, task_id=task_id, status=status, workspace_patch=patch,
+                result_summary=summary, error_summary=diagnostic_error, metadata_patch=metadata,
+                workdir=workdir, source="recovery",
+            )
 
 
 async def reconcile_roots(server_root: str) -> list[str]:
-    roots = tracker_roots(server_root)
+    roots = await asyncio.to_thread(tracker_roots, server_root)
     semaphore = asyncio.Semaphore(4)
     async def one(task_id: str, root: str):
         async with semaphore:
             await reconcile_task(task_id, root)
     async def scan(root: str):
         from ..workflow.manager import WorkflowRunManager
-        for run in WorkflowRunManager.list_runs(status="terminated", workdir=root):
-            if run.metadata.get("termination_cleanup_pending"):
-                try:
-                    await reconcile_workflow_termination(run, root)
-                except Exception:
-                    pass
-        task_ids = []
-        offset = 0
-        while True:
-            tasks = SharedTracker.list_tasks(root, kind="symphony_local_issue", limit=500, offset=offset)
-            task_ids.extend(task["task_id"] for task in tasks if needs_recovery(task, time.time()))
-            if len(tasks) < 500:
-                break
-            offset += len(tasks)
-        await asyncio.gather(*(one(task_id, root) for task_id in task_ids), return_exceptions=True)
+        termination_runs = await asyncio.to_thread(
+            WorkflowRunManager.list_recovery_runs, "termination", workdir=root,
+        )
+        for run in termination_runs:
+            try:
+                await reconcile_workflow_termination(run, root)
+            except Exception:
+                pass
+        leases = await asyncio.to_thread(SharedTracker.remote_recovery_task_leases, root)
+        now = time.time()
+        await asyncio.gather(*(
+            one(task_id, root) for task_id, expires_at in leases
+            if not expires_at or lease_expired(expires_at, now)
+        ), return_exceptions=True)
         # Existing workflow executor owns checkpoints and stage CAS.
         from ..server.workflow_api import _sync_workflow_async_waiting_run, _schedule_workflow_auto_continue_for_run
-        for run in WorkflowRunManager.list_runs(workdir=root):
-            if run.metadata.get("terminated") or run.status not in {"queued", "running", "waiting_external_job", "collecting", "validating"}:
-                continue
+        continuation_runs = await asyncio.to_thread(
+            WorkflowRunManager.list_recovery_runs, "continuation", workdir=root,
+        )
+        for run in continuation_runs:
             try:
                 with registry_workspace(root):
-                    current = _sync_workflow_async_waiting_run(run, root)
+                    current = await asyncio.to_thread(_sync_workflow_async_waiting_run, run, root)
                     _schedule_workflow_auto_continue_for_run(current, workdir=root)
             except Exception:
                 # Version conflict or missing input remains visible; retry next scan.
@@ -315,45 +323,66 @@ async def reconcile_workflow_termination(run, workdir: str) -> None:
 
     if not run.metadata.get("terminated"):
         return
-    worker_ids = {str(stage.metadata.get("worker_session_id") or "") for stage in run.stage_states} - {"", run.session_id}
-    refs = {str(ref.get(key) or "") for stage in run.stage_states for ref in stage.metadata.get("async_tool_refs", []) if isinstance(ref, dict) for key in ("identifier", "issue_identifier", "issue_id", "job_id", "id")} - {""}
+    worker_ids = {
+        str(stage.metadata.get("worker_session_id") or "") for stage in run.stage_states
+    } - {"", run.session_id}
+    refs = {
+        str(ref.get(key) or "")
+        for stage in run.stage_states
+        for ref in stage.metadata.get("async_tool_refs", [])
+        if isinstance(ref, dict)
+        for key in ("identifier", "issue_identifier", "issue_id", "job_id", "id")
+    } - {""}
     parent = await SessionManager.get(run.session_id)
-    errors = []
+    owner = {
+        key: str(getattr(parent, key, "") or "") for key in ("tenant_id", "user_id", "workspace_id")
+    }
+    errors = set()
     for session_id in worker_ids:
         try:
             await ServerState.cancel_session(session_id)
         except Exception:
-            errors.append("本地执行尚未停止")
-    matches = []
+            errors.add("本地执行尚未停止")
+    pending_jobs = 0
     found_refs = set()
     for root in dict.fromkeys([workdir, os.environ.get("TCODE_WORKDIR") or workdir]):
-        offset = 0
-        while True:
-            tasks = SharedTracker.list_tasks(root, kind="symphony_local_issue", limit=500, offset=offset)
-            for task in tasks:
-                workspace = task.get("workspace") or {}
-                values = {str(task.get("task_id") or ""), str(task.get("identifier") or ""), str((task.get("job_ref") or {}).get("job_id") or "")}
-                session_ids = {str(task.get("session_id") or ""), str(task.get("parent_session_id") or ""), str(workspace.get("session_id") or "")}
-                if not (values & refs or session_ids & worker_ids):
+        tasks = await asyncio.to_thread(
+            SharedTracker.workflow_termination_candidates, root, refs=refs, worker_ids=worker_ids,
+        )
+        for task in tasks:
+            workspace = task["workspace"]
+            values = {task["task_id"], task["identifier"], str(task["job_ref"].get("job_id") or "")}
+            session_ids = {task["session_id"], task["parent_session_id"], str(workspace.get("session_id") or "")}
+            matched_refs = values & refs
+            if not matched_refs and not session_ids & worker_ids:
+                continue
+            if parent is None or any(str(workspace.get(key) or "") != value for key, value in owner.items()):
+                errors.add("关联任务所有权尚待核对")
+                continue
+            cancellation_pending = (workspace.get("cancellation") or {}).get("state") == "pending"
+            if task["status"] not in TERMINAL and not cancellation_pending:
+                try:
+                    updated = await asyncio.to_thread(
+                        SharedTracker.request_cancellation,
+                        task_id=task["task_id"], workdir=root, expected_owner=owner,
+                    )
+                except TrackerIssueConflict as exc:
+                    errors.add(str(exc))
                     continue
-                # Root trackers can contain several owners. Never use a supplied
-                # external reference as authorization to cancel someone else's job.
-                if parent is None or any(str(workspace.get(key) or "") != str(getattr(parent, key, "") or "") for key in ("tenant_id", "user_id", "workspace_id")):
-                    errors.append("关联任务所有权尚待核对")
-                    continue
-                found_refs.update(values & refs)
-                if task["status"] not in TERMINAL or (workspace.get("cancellation") or {}).get("state") == "pending":
-                    if (workspace.get("cancellation") or {}).get("state") != "pending":
-                        SharedTracker.request_cancellation(task_id=task["task_id"], workdir=root)
-                    matches.append((task["task_id"], root))
-            if len(tasks) < 500:
-                break
-            offset += len(tasks)
+                cancellation_pending = (updated["workspace"].get("cancellation") or {}).get("state") == "pending"
+            found_refs.update(matched_refs)
+            pending_jobs += int(cancellation_pending)
     # Persisted intents are handled by the recovery loop; no serial 30s waits here.
-    pending = bool(matches or errors or (refs - found_refs))
-    latest = WorkflowRunManager.get(run.run_id, workdir=workdir)
+    pending = bool(pending_jobs or errors or (refs - found_refs))
+    latest = await asyncio.to_thread(WorkflowRunManager.get, run.run_id, workdir=workdir)
     if latest and latest.metadata.get("terminated"):
-        metadata = {"termination_cleanup_pending": pending, "termination_pending_jobs": len(matches),
-                    "termination_cleanup_error": "; ".join(sorted(set(errors))) or ("部分任务引用尚未核对" if refs - found_refs else "")}
+        metadata = {
+            "termination_cleanup_pending": pending,
+            "termination_pending_jobs": pending_jobs,
+            "termination_cleanup_error": "; ".join(sorted(errors)) or ("部分任务引用尚未核对" if refs - found_refs else ""),
+        }
         if any(latest.metadata.get(key) != value for key, value in metadata.items()):
-            WorkflowRunManager.update_status(run.run_id, status="terminated", metadata=metadata, workdir=workdir, expected_version=latest.version)
+            await asyncio.to_thread(
+                WorkflowRunManager.update_status, run.run_id, status="terminated", metadata=metadata,
+                workdir=workdir, expected_version=latest.version,
+            )

@@ -49,6 +49,31 @@ def grade_evidence_trace(
     return scores
 
 
+
+
+def grade_approval_trace(task: dict[str, Any], trace: dict[str, Any] | None) -> dict[str, float]:
+    """Score a scoped, host-observed approval from admission through delivery."""
+    if "approved_async_once" not in (task.get("metrics") or []):
+        return {}
+    trace = trace if isinstance(trace, dict) else {}
+    review = trace.get("review")
+    review = review if isinstance(review, dict) else {}
+    session = review.get("session_id")
+    identifier = review.get("queued_identifier")
+    invocations = trace.get("target_invocations")
+
+    def completed_once(rows: Any) -> bool:
+        return bool(
+            isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict)
+            and rows[0].get("identifier") == identifier and rows[0].get("session_id") == session
+            and rows[0].get("status") == "completed"
+        )
+
+    return {"approved_async_once": float(bool(
+        review.get("id") and session and identifier and review.get("status") == "approved"
+        and type(invocations) is int and invocations == 1
+        and completed_once(trace.get("jobs")) and completed_once(trace.get("completions"))
+    ))}
 def _has_evidence(output: str) -> bool:
     text = str(output or "")
     return any(re.search(pattern, text, re.IGNORECASE) for pattern in EVIDENCE_PATTERNS)

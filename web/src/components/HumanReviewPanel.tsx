@@ -112,7 +112,7 @@ function reviewFlowStatus(review: HumanReviewItem): ReviewFlowStatus {
 }
 
 function reviewFlowLabel(review: HumanReviewItem) {
-  if (review.review_data?.goal_computation) return reviewPhase(review);
+  if (review.review_data?.goal_computation || review.review_data?.goal_tool_execution) return reviewPhase(review);
   const flow = reviewFlowStatus(review);
   if (flow === 'todo') return '待处理';
   if (flow === 'process') return '恢复中';
@@ -303,7 +303,7 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
     return [
       { label: '工具', value: `${review.tool_server}.${review.tool_name}` },
       { label: '状态', value: String(review.status || '').trim() },
-      { label: '恢复状态', value: review.resume_status ? resumeStatusLabel(review.resume_status) : '' },
+      { label: '恢复状态', value: review.resume_status ? (review.status === 'approved' ? reviewPhase(review) : resumeStatusLabel(review.resume_status)) : '' },
       { label: '创建时间', value: formatReviewTimestamp(review.created_at) },
       { label: '更新时间', value: formatReviewTimestamp(review.updated_at) },
       { label: '会话 ID', value: String(data.session_id || '').trim() },
@@ -405,6 +405,7 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
     const reviewId = String(review.id || '').trim();
     const reviewIdentifier = String(review.identifier || '').trim();
     const reviewSessionId = String((review.review_data || {}).session_id || '').trim();
+    let last = review;
 
     for (let attempt = 0; attempt < RESUME_POLL_ATTEMPTS; attempt += 1) {
       await sleep(RESUME_POLL_INTERVAL_MS);
@@ -420,6 +421,9 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
 
       if (!latest) continue;
 
+      const phase = reviewPhase(latest);
+      if (phase !== reviewPhase(last) && latest.status === 'approved') sessionStore.setStatus(phase);
+      last = latest;
       const resumeStatus = String(latest.resume_status || '').trim().toLowerCase();
       if (!resumeStatus || resumeStatus === 'queued' || resumeStatus === 'running') {
         continue;
@@ -432,8 +436,7 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
         const errorText = String((latest.resume_result || {}).error || '').trim();
         sessionStore.setStatus(errorText ? `审核后恢复失败: ${errorText}` : '审核后恢复失败');
       } else if (resumeStatus === 'skipped') {
-        const reason = String((latest.resume_result || {}).reason || '').trim();
-        sessionStore.setStatus(reason ? `审核后恢复未执行: ${reason}` : '审核后恢复未执行');
+        sessionStore.setStatus(phase);
       } else {
         sessionStore.setStatus(`审核恢复状态: ${resumeStatusLabel(resumeStatus)}`);
       }
@@ -445,7 +448,7 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
     if (reviewSessionId) {
       await syncSessionMessages(reviewSessionId);
     }
-    sessionStore.setStatus('审核已通过，任务已在后台恢复；如结果未显示，请稍后刷新当前会话');
+    if (last.status === 'approved') sessionStore.setStatus(reviewPhase(last));
     await loadReviews();
   };
 
@@ -473,7 +476,7 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
     try {
       const hasRevisionGuidance = Boolean(reviewFeedback().trim() || resumeInstruction().trim());
       const executesOverrideImmediately = Boolean(parsedOverride && Object.keys(parsedOverride).length > 0);
-      await approveHumanReview({
+      const response = await approveHumanReview({
         issue_id: current.id,
         issue_identifier: current.identifier,
         comments: reviewFeedback().trim() || undefined,
@@ -485,11 +488,11 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
       sessionStore.setStatus(
         hasRevisionGuidance && !executesOverrideImmediately
           ? '审核已通过，原调用未提交；代理正在根据反馈修正'
-          : '审核已通过，正在等待自动恢复结果'
+          : '已批准，等待恢复'
       );
       closeReview();
       await loadReviews();
-      void waitForResumeCompletion(current);
+      void waitForResumeCompletion(response.review || current);
     } catch (e) {
       console.error('Approve review failed:', e);
       sessionStore.setStatus(e instanceof Error ? e.message : '审核通过失败');
@@ -766,8 +769,8 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
                                       <span class="truncate" title={reviewWorkspaceLabel(review)}>Workspace: {reviewWorkspaceLabel(review)}</span>
                                       <span>{formatReviewTimestamp(review.updated_at || review.created_at)}</span>
                                     </div>
-                                    <Show when={review.resume_status}>
-                                      <div class="mt-2 text-[10px] text-[#8b949e]">恢复: {resumeStatusLabel(String(review.resume_status || ''))}</div>
+                                    <Show when={review.resume_status && !review.review_data?.goal_computation && !review.review_data?.goal_tool_execution}>
+                                      <div class="mt-2 text-[10px] text-[#8b949e]">{review.status === 'approved' ? reviewPhase(review) : `恢复: ${resumeStatusLabel(String(review.resume_status || ''))}`}</div>
                                     </Show>
                                     <div class="mt-2 flex items-center gap-1.5 text-[10px] text-[#8b949e]">
                                       <svg xmlns="http://www.w3.org/2000/svg" class={`h-3 w-3 transition-transform ${expandedReviewKey() === reviewKey(review) ? 'rotate-90' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">

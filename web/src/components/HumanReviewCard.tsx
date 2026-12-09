@@ -23,12 +23,21 @@ export function reviewPhase(review: HumanReviewItem): string {
   if (review.status === 'rejected') return '已拒绝';
   if (['deleted', 'cancelled', 'canceled'].includes(review.status)) return '已取消';
   const nativeStatus = review.resume_result?.native_tool_status;
+  if (nativeStatus === 'running') return '已批准，操作已实际开始';
   if (nativeStatus === 'completed') return '已批准，操作已完成';
   if (nativeStatus === 'failed') return '已批准，但操作执行失败';
   if (['cancelled', 'canceled', 'terminated'].includes(nativeStatus)) return '已批准，操作已取消';
   if (review.resume_status === 'failed') return '已批准，但提交或恢复失败';
   const result = review.resume_result || {};
   if (result.started === true && ['queued', 'deduped'].includes(result.approved_action?.status)) return '审核已通过，任务已受理';
+  if (review.status === 'approved' && ['queued', 'running'].includes(review.resume_status || '')) return '已批准，等待恢复';
+  if (review.status === 'approved' && review.resume_status === 'skipped') {
+    if (result.reason === 'goal_budget_exhausted') return '已批准，目标预算已耗尽，未执行';
+    if (result.reason === 'goal_not_active') return '已批准，目标已暂停或结束，未执行';
+    if (result.reason === 'revision_requested') return '已批准，正在按意见修订原申请';
+    if (result.reason === 'review_resume_outcome_unknown') return '已批准，执行状态待核对，请勿重复提交';
+    return '已批准，本次未自动恢复';
+  }
   if (review.status === 'approved') return '已批准，执行状态待确认';
   return '审核状态待确认';
 }

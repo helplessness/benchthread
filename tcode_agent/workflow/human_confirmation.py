@@ -74,24 +74,6 @@ def ensure_workflow_confirmation_review(
     if not review_id or not review_identifier:
         raise ValueError("workflow human confirmation is missing a stable review id")
 
-    store = SharedTracker.load_review_store(workdir or None)
-    reviews = [
-        item
-        for item in (store.get("reviews") or [])
-        if isinstance(item, dict)
-    ]
-    existing = next(
-        (
-            item
-            for item in reviews
-            if str(item.get("id") or "").strip() == review_id
-            or str(item.get("identifier") or "").strip() == review_identifier
-        ),
-        None,
-    )
-    if existing is not None:
-        return dict(existing)
-
     config = (
         dict(state.get("config") or {})
         if isinstance(state.get("config"), dict)
@@ -166,12 +148,10 @@ def ensure_workflow_confirmation_review(
         "reviewed_at": None,
         "comments": None,
     }
-    reviews.append(review_record)
-    SharedTracker.sync_review_store(
-        {"reviews": reviews, "history": list(store.get("history") or [])},
-        workdir or None,
-    )
-    return dict(review_record)
+    stored, _ = SharedTracker.create_review(review_record, workdir or None)
+    if stored["id"] != review_id or stored["identifier"] != review_identifier:
+        raise ValueError("workflow confirmation review identity conflicts with an existing review")
+    return stored
 
 
 __all__ = [

@@ -36,6 +36,14 @@ it('allows resume only with remaining round and time budgets', () => {
   expect(goalBudgetExhausted({...goal, status:'budget_exhausted'}, 100)).toBe(true);
 });
 
+it('only suspends the clock, not round limits, while waiting for review', () => {
+  const waiting = {...goal, status:'needs_input', review_wait_started_at:150};
+  expect(goalBudgetExhausted(waiting, 86400)).toBe(false);
+  expect(goalBudgetExhausted({...waiting, rounds_used:4}, 86400)).toBe(true);
+  expect(goalControlNotice(waiting, 86400)).toContain('不扣执行时间');
+  expect(goalBudgetExhausted({...waiting, review_wait_started_at:undefined}, 86400)).toBe(true);
+});
+
 it('does not turn absent or stale local records into live remote claims', () => {
   expect(externalRuntimeNotice(undefined)).toContain('远端状态未知');
   expect(externalRuntimeNotice({source:'unavailable'})).toContain('不能据此判断远端已停止');

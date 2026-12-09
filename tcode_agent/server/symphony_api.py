@@ -3,6 +3,7 @@
 Routes retain their original paths and are registered by app.py.
 """
 
+import asyncio
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -10,17 +11,15 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from ..runtime import TaskRuntimeStore
-from ..runtime.shared_tracker import SharedTracker
+from ..runtime.shared_tracker import SharedTracker, TrackerIssueConflict
 from . import workdirs as workdir_utils
 from ._shared import (
     _cancel_active_issue,
     _issue_managed_workspace_context,
-    _load_symphony_memory_issue_store,
     _load_visible_symphony_issues,
     _locate_deleted_symphony_issue,
     _locate_symphony_issue_store_entry,
     _resolve_local_issue_store_workdir,
-    _save_symphony_memory_issue_store,
     _trigger_symphony_refresh,
 )
 from .workspace_scope import (
@@ -37,9 +36,10 @@ from .linear_client import (
     _linear_project_slug,
 )
 from .job_workspace import (
+    TrackerIssue,
     _build_issue_workspace_summary,
     _build_job_timeline,
-    _normalize_lifecycle_status,
+    _load_tracker_events,
 )
 from .schemas import (
     SymphonyIssueRequest,
@@ -54,15 +54,16 @@ from .state import ServerState
 router = APIRouter()
 
 
-@router.post("/api/symphony/issue")
-async def create_symphony_issue(request: SymphonyIssueRequest):
-    description = request.description.strip()
+def _normalize_issue_text(title: str | None, description: str) -> tuple[str, str]:
+    description = description.strip()
     if not description:
         raise HTTPException(400, "description is required")
+    return (title or "").strip() or description[:120].splitlines()[0], description
 
-    title = (request.title or "").strip()
-    if not title:
-        title = description.splitlines()[0][:120]
+
+@router.post("/api/symphony/issue")
+async def create_symphony_issue(request: SymphonyIssueRequest):
+    title, description = _normalize_issue_text(request.title, request.description)
 
     slug = (request.project_slug or _linear_project_slug() or "").strip()
     if not slug:
@@ -92,13 +93,7 @@ async def create_symphony_local_issue(
     session_id: str = Query(default=""),
 ):
     context = _workspace_context_from_request(request)
-    description = payload.description.strip()
-    if not description:
-        raise HTTPException(400, "description is required")
-
-    title = (payload.title or "").strip()
-    if not title:
-        title = description.splitlines()[0][:120]
+    title, description = _normalize_issue_text(payload.title, payload.description)
 
     issue_id = f"local-{uuid.uuid4().hex[:10]}"
     created_at = datetime.now(timezone.utc)
@@ -135,13 +130,7 @@ async def create_symphony_local_issue(
         user_id=context.user_id,
         workspace_id=context.workspace_id,
     )
-    store = _load_symphony_memory_issue_store(issue_store_workdir)
-    issues = store.get("issues", [])
-    if not isinstance(issues, list):
-        issues = []
-    issues.append(issue_record)
-    store["issues"] = issues
-    _save_symphony_memory_issue_store(store, issue_store_workdir)
+    await asyncio.to_thread(SharedTracker.upsert_issue, issue_record, issue_store_workdir, source="app")
 
     refresh_ok = await _trigger_symphony_refresh()
 
@@ -210,7 +199,8 @@ async def _reconcile_terminal_symphony_runtimes(
         group["states"].add(state)
 
     for (runtime_workdir, session_id, status), group in groups.items():
-        TaskRuntimeStore.transition_linked_open(
+        await asyncio.to_thread(
+            TaskRuntimeStore.transition_linked_open,
             group["references"],
             status=status,
             phase="terminal_issue_observed",
@@ -219,8 +209,6 @@ async def _reconcile_terminal_symphony_runtimes(
             workdir=runtime_workdir or None,
             metadata={"issue_states": sorted(group["states"])},
         )
-
-
 
 
 @router.get("/api/symphony/local-issues")
@@ -238,7 +226,7 @@ async def list_symphony_local_issues(
         for item in str(filter_session_ids or "").split(",")
         if item.strip()
     ]
-    selected, total_count, _issue_store_paths = await _load_visible_symphony_issues(
+    selected, total_count = await _load_visible_symphony_issues(
         session_id=session_id,
         filter_session_ids=session_filters,
         workspace_id=workspace_id,
@@ -246,11 +234,25 @@ async def list_symphony_local_issues(
         context=context,
         **({"query": q} if q else {}),
     )
+    enriched = await asyncio.to_thread(_enrich_issue_timelines, selected)
+    await _reconcile_terminal_symphony_runtimes(enriched)
+
+    return {
+        "count": len(enriched),
+        "total": total_count,
+        "filters": {
+            "session_ids": session_filters,
+            "workspace_id": str(workspace_id or "").strip(),
+        },
+        "issues": enriched,
+    }
+
+
+def _enrich_issue_timelines(selected: list[TrackerIssue]) -> list[dict[str, Any]]:
     enriched: list[dict[str, Any]] = []
-    for issue in selected:
-        if not isinstance(issue, dict):
-            continue
-        issue_obj = dict(issue)
+    timeline_jobs: list[tuple[TrackerIssue, str, bool]] = []
+    for item in selected:
+        issue_obj = item.issue
         workspace = issue_obj.get("workspace")
         if not isinstance(workspace, dict):
             workspace = _build_issue_workspace_summary(issue_obj)
@@ -264,26 +266,24 @@ async def list_symphony_local_issues(
         if built_in and candidate_id:
             job_id = workspace["job_id"] = candidate_id
         if job_id:
-            workspace["lifecycle_status"] = _normalize_lifecycle_status(workspace, issue_obj)
-            issue_obj["timeline"] = _build_job_timeline(job_id, workspace, issue_obj)
-            if built_in:
-                workspace["issue_identifier"] = issue_obj.get("identifier", "")
-                workspace["timeline"] = issue_obj["timeline"]
+            timeline_jobs.append((item, job_id, built_in))
         else:
             issue_obj["timeline"] = []
         enriched.append(issue_obj)
 
-    await _reconcile_terminal_symphony_runtimes(enriched)
+    events_by_issue = _load_tracker_events(item for item, _, _ in timeline_jobs)
+    for item, job_id, built_in in timeline_jobs:
+        issue = item.issue
+        workspace = issue["workspace"]
+        workspace["lifecycle_status"], issue["timeline"] = _build_job_timeline(
+            job_id, workspace, issue, tracker_events=events_by_issue.get((item.workdir, item.task_id), ()),
+            tracker_workdir=item.workdir,
+        )
+        if built_in:
+            workspace["issue_identifier"] = issue.get("identifier", "")
+            workspace["timeline"] = issue["timeline"]
 
-    return {
-        "count": len(enriched),
-        "total": total_count,
-        "filters": {
-            "session_ids": session_filters,
-            "workspace_id": str(workspace_id or "").strip(),
-        },
-        "issues": enriched,
-    }
+    return enriched
 
 
 @router.patch("/api/symphony/local-issue")
@@ -306,85 +306,39 @@ async def update_symphony_local_issue(
     if located is None:
         not_found_key = issue_id or issue_identifier
         raise HTTPException(404, f"local issue not found: {not_found_key}")
-    issue_store_workdir, store, issues, _, target_issue = located
-
-    current_state = str(target_issue.get("state", "")).strip()
-    next_state = current_state
-    changed = False
-    cancellation_result: Optional[dict[str, Any]] = None
-    if payload.title is not None:
-        title = payload.title.strip()
-        if not title:
-            raise HTTPException(400, "title cannot be empty")
-        target_issue["title"] = title
-        changed = True
-
-    if payload.description is not None:
-        description = payload.description.strip()
-        if not description:
-            raise HTTPException(400, "description cannot be empty")
-        target_issue["description"] = description
-        changed = True
-
-    if payload.state is not None:
-        state = payload.state.strip()
-        if not state:
-            raise HTTPException(400, "state cannot be empty")
-        cancelling = _normalize_issue_state_text(state) in {"cancelled", "canceled"}
-        if cancelling and _is_terminal_issue_state(current_state):
-            raise HTTPException(
-                409,
-                f"任务已经处于终态 {current_state or 'unknown'}，取消请求未生效。",
-            )
-        if (
-            cancelling
-            and not _is_terminal_issue_state(current_state)
-        ):
-            cancellation_result = await _cancel_active_issue(target_issue, workdir=issue_store_workdir)
-        else:
-            target_issue["state"] = state
-        next_state = str(target_issue["state"])
-        changed = True
-
+    issue_store_workdir, target_issue = located
+    patch: dict[str, Any] = {}
+    for key in ("title", "description", "state"):
+        field = getattr(payload, key)
+        if field is not None:
+            value = field.strip()
+            if not value:
+                raise HTTPException(400, f"{key} cannot be empty")
+            patch[key] = value
     if payload.labels is not None:
-        labels = [str(label).strip() for label in payload.labels if str(label).strip()]
-        target_issue["labels"] = labels
-        changed = True
-
-    if not changed:
+        patch["labels"] = [str(label).strip() for label in payload.labels if str(label).strip()]
+    if not patch:
         raise HTTPException(400, "no updatable fields provided")
 
-    now = datetime.utcnow().isoformat() + "Z"
-    target_issue["updated_at"] = now
-
-    store["issues"] = issues
-    _save_symphony_memory_issue_store(store, issue_store_workdir)
-
-    task_id = str(target_issue.get("id", "") or "").strip()
-    if task_id and payload.state is not None and str(current_state).strip() != str(next_state).strip():
-        event_kind = {
-            "todo": "queued",
-            "in progress": "started",
-            "done": "completed",
-            "closed": "completed",
-            "failed": "failed",
-            "cancelled": "cancelled",
-            "canceled": "cancelled",
-        }.get(str(next_state).strip().lower(), "updated")
+    cancellation_result: Optional[dict[str, Any]] = None
+    if _normalize_issue_state_text(patch.get("state", "")) in {"cancelled", "canceled"}:
+        cancellation_result = await _cancel_active_issue(
+            target_issue, workdir=issue_store_workdir, reject_terminal=True,
+        )
+        patch.pop("state")
+    if patch:
         try:
-            SharedTracker.append_event(
-                task_id=task_id,
-                kind=event_kind,
-                source="app",
-                payload={
-                    "previous_state": current_state,
-                    "next_state": next_state,
-                    "identifier": str(target_issue.get("identifier", "") or ""),
-                },
-                workdir=issue_store_workdir,
+            updated = await asyncio.to_thread(
+                SharedTracker.edit_issue,
+                target_issue["id"], expected_updated_at=target_issue["updated_at"],
+                workdir=issue_store_workdir, **patch,
             )
-        except Exception:
-            pass
+        except TrackerIssueConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if updated is None:
+            raise HTTPException(404, "task not found")
+        updated["workspace"] = await asyncio.to_thread(_build_issue_workspace_summary, updated)
+        target_issue = updated
 
     refresh_ok = await _trigger_symphony_refresh()
 
@@ -433,14 +387,15 @@ async def _delete_symphony_local_issue_for_owner(
             }
         not_found_key = issue_id or issue_identifier
         raise HTTPException(404, f"local issue not found: {not_found_key}")
-    issue_store_workdir, store, issues, target_index, target_issue = located
+    issue_store_workdir, target_issue = located
 
     issue_workspace_context = _issue_managed_workspace_context(
         target_issue,
         store_workdir=issue_store_workdir,
     )
     if issue_workspace_context is not None:
-        workspace_state = workdir_utils.workspace_state(
+        workspace_state = await asyncio.to_thread(
+            workdir_utils.workspace_state,
             ServerState.get_workdir(),
             issue_workspace_context,
         ) or {}
@@ -460,10 +415,9 @@ async def _delete_symphony_local_issue_for_owner(
     current_state = str(target_issue.get("state", "")).strip().lower()
     cancellation_result: Optional[dict[str, Any]] = None
     if payload.forget_unresolved_submission:
-        # Validate and tombstone atomically before touching the materialized
-        # store: removing from that store would itself mark the task deleted.
         try:
-            removed = SharedTracker.delete_issue(
+            removed = await asyncio.to_thread(
+                SharedTracker.delete_issue,
                 task_id=str(target_issue.get("id") or ""),
                 identifier=str(target_issue.get("identifier") or ""),
                 workdir=issue_store_workdir,
@@ -482,26 +436,19 @@ async def _delete_symphony_local_issue_for_owner(
         if cancellation_result.get("pending"):
             raise HTTPException(409, "取消请求已保存，后台正在确认远程停止；确认前不能删除任务记录。")
 
-    removed = issues.pop(target_index)
-    store["issues"] = issues
-    _save_symphony_memory_issue_store(store, issue_store_workdir)
     try:
-        SharedTracker.delete_issue(
-            task_id=str(removed.get("id", "") or ""),
-            identifier=str(removed.get("identifier", "") or ""),
+        removed = await asyncio.to_thread(
+            SharedTracker.delete_issue,
+            task_id=target_issue["id"], require_terminal=True,
             workdir=issue_store_workdir,
         )
+    except TrackerIssueConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     except Exception as exc:
-        # Tracker is the authoritative projection source. Restore the visible
-        # record when tombstoning fails so a successful response cannot be
-        # followed by the supposedly deleted task reappearing on the next poll.
-        issues.insert(target_index, removed)
-        store["issues"] = issues
-        try:
-            _save_symphony_memory_issue_store(store, issue_store_workdir)
-        except Exception:
-            pass
         raise HTTPException(500, f"failed to persist issue deletion: {exc}") from exc
+    if removed is None:
+        raise HTTPException(404, "task not found")
+    removed["workspace"] = await asyncio.to_thread(_build_issue_workspace_summary, removed)
 
     return {
         "status": "deleted",
@@ -642,7 +589,7 @@ async def symphony_job_callback(payload: SymphonyJobCallbackRequest):
     # Force an immediate check for this specific job
     await force_check(
         workdir=ServerState.get_workdir(),
-        agent_event_emitter=None,
+        job_identifier=identifier,
     )
 
     injected = is_injected(identifier)

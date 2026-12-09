@@ -9,7 +9,7 @@ export function formatKnownCost(value: number | null | undefined, status?: strin
 }
 
 export function goalBudgetExhausted(goal: GoalState, now = Date.now() / 1000): boolean {
-  return goal.status === 'budget_exhausted' || goal.deadline <= now || goal.rounds_used >= goal.max_rounds;
+  return goal.status === 'budget_exhausted' || goal.deadline <= (goal.review_wait_started_at ?? now) || goal.rounds_used >= goal.max_rounds;
 }
 
 export function goalAnswerNotice(goal: GoalState, now = Date.now() / 1000): string {
@@ -28,7 +28,8 @@ export function goalAnswerNotice(goal: GoalState, now = Date.now() / 1000): stri
 export function goalControlNotice(goal: GoalState, now = Date.now() / 1000): string {
   if (goal.status === 'paused') return '本地目标推进已暂停，禁止该目标新提交计算；暂停不会取消已提交的远端作业。';
   if (['stopped', 'completed'].includes(goal.status)) return '本地目标已结束，禁止该目标新提交计算；已提交的远端作业需要单独确认或取消。';
-  if (goal.status === 'budget_exhausted' || goal.deadline <= now || goal.rounds_used > goal.max_rounds) return '目标预算已耗尽，禁止该目标新提交计算；增加预算后才可继续。远端已有作业不会因此取消。';
+  if (goal.status === 'budget_exhausted' || goal.deadline <= (goal.review_wait_started_at ?? now) || goal.rounds_used > goal.max_rounds) return '目标预算已耗尽，禁止该目标新提交计算；增加预算后才可继续。远端已有作业不会因此取消。';
+  if (goal.review_wait_started_at != null) return '等待人工审核，不扣执行时间。通过后会自动安排恢复；已提交的远端作业不受影响。';
   if (goal.rounds_used >= goal.max_rounds) return '轮次已用满，不再启动下一轮；当前轮内已授权的计算仍受时间、权限与提交上限检查。';
   if (goal.status === 'waiting_external') return '本地正在等待已有计算结果；无需重复提交。远端状态以作业记录为准。';
   return '本地可按授权推进；每次计算提交仍需通过权限、预算和一次性授权检查。';

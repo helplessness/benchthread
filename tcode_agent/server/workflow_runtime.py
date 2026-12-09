@@ -4,7 +4,8 @@ import json
 import os
 import re
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cache
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -340,7 +341,6 @@ WORKFLOW_STAGE_CONTEXT_HARD_CAP_CHARS_DEFAULT = 80_000
 class WorkflowAsyncDeps:
     load_job_registry: Callable[[], dict[str, Any]]
     map_job_runtime_status: Callable[[dict[str, Any]], str]
-    get_job_workspace: Callable[[str], dict[str, Any]]
     build_job_workspace_summary: Callable[[str, dict[str, Any]], dict[str, Any]]
     hydrate_workspace_from_job_files: Callable[[dict[str, Any]], dict[str, Any]]
     utc_now_iso: Callable[[], str]
@@ -1183,36 +1183,19 @@ def workflow_async_stage_summary(status: str, async_refs: list[dict[str, Any]]) 
 
 
 def workflow_async_ref_task(ref: dict[str, Any], workdir: str) -> Optional[dict[str, Any]]:
-    import os
-    from pathlib import Path
+    metadata = ref.get("metadata") if isinstance(ref.get("metadata"), dict) else {}
+    issue_store = str(ref.get("issue_store") or metadata.get("issue_store") or "").strip()
+    db_path = Path(issue_store)
+    hinted_workdir = str(db_path.parent.parent) if db_path.name == "shared_tracker.sqlite" else ""
+    main_workdir = str(os.environ.get("TCODE_WORKDIR", "") or "").strip()
+    candidates = dict.fromkeys(
+        str(Path(scope)) for scope in (
+            str(workdir or "").strip(),
+            hinted_workdir,
+            main_workdir if main_workdir and Path(main_workdir).is_dir() else "",
+        ) if scope
+    )
 
-    def _append_workdir(candidates: list[str], value: Any) -> None:
-        text = str(value or "").strip()
-        if not text:
-            return
-        normalized = str(Path(text))
-        if normalized not in candidates:
-            candidates.append(normalized)
-
-    def _infer_issue_store_workdir(ref_item: dict[str, Any]) -> str:
-        # 优先使用 submit_job 返回中的 issue_store，避免依赖 TCODE_WORKDIR。
-        metadata = ref_item.get("metadata") if isinstance(ref_item.get("metadata"), dict) else {}
-        issue_store = str(
-            ref_item.get("issue_store")
-            or metadata.get("issue_store")
-            or ""
-        ).strip()
-        if not issue_store:
-            return ""
-        db_path = Path(issue_store)
-        if db_path.name != "shared_tracker.sqlite":
-            return ""
-        return str(db_path.parent.parent)
-
-    candidate_workdirs: list[str] = []
-    _append_workdir(candidate_workdirs, workdir)
-    _append_workdir(candidate_workdirs, _infer_issue_store_workdir(ref))
-    
     identifier = str(
         ref.get("identifier")
         or ref.get("issue_identifier")
@@ -1221,67 +1204,16 @@ def workflow_async_ref_task(ref: dict[str, Any], workdir: str) -> Optional[dict[
     ).strip()
     task_id = str(ref.get("issue_id") or ref.get("id") or "").strip()
     if identifier or task_id:
-        for candidate in candidate_workdirs:
-            task = SharedTracker.get_task(
-                task_id=task_id,
-                identifier=identifier,
-                workdir=candidate,
-            )
+        for candidate in candidates:
+            task = SharedTracker.get_task(task_id=task_id, identifier=identifier, workdir=candidate)
             if task:
                 return task
-        
-        # Fallback: 如果在工作区 workdir 里没找到，尝试主 TCODE_WORKDIR
-        # （e.g. workflow 的 workspace-2 DB 是空的，但 issue 写入了 tcode 主 workdir）
-        main_workdir = str(os.environ.get("TCODE_WORKDIR", "") or "").strip()
-        if main_workdir and Path(main_workdir).is_dir() and main_workdir != workdir:
-            normalized_main = str(Path(main_workdir))
-            if normalized_main not in candidate_workdirs:
-                task = SharedTracker.get_task(
-                    task_id=task_id,
-                    identifier=identifier,
-                    workdir=normalized_main,
-                )
-                if task:
-                    return task
 
     job_id = str(ref.get("job_id") or "").strip()
-    if not job_id:
-        return None
-    for candidate in candidate_workdirs:
-        for task in reversed(SharedTracker.list_tasks(workdir=candidate, limit=200)):
-            workspace = task.get("workspace") if isinstance(task.get("workspace"), dict) else {}
-            job_ref = task.get("job_ref") if isinstance(task.get("job_ref"), dict) else {}
-            workspace_job_ref = (
-                workspace.get("job_ref")
-                if isinstance(workspace.get("job_ref"), dict)
-                else {}
-            )
-            if job_id in {
-                str(workspace.get("job_id") or "").strip(),
-                str(job_ref.get("job_id") or "").strip(),
-                str(workspace_job_ref.get("job_id") or "").strip(),
-            }:
-                return task
-    
-    # Fallback for job_id: 同样尝试主 TCODE_WORKDIR
-    main_workdir = str(os.environ.get("TCODE_WORKDIR", "") or "").strip()
-    if main_workdir and Path(main_workdir).is_dir() and main_workdir != workdir:
-        normalized_main = str(Path(main_workdir))
-        if normalized_main in candidate_workdirs:
-            return None
-        for task in reversed(SharedTracker.list_tasks(workdir=normalized_main, limit=200)):
-            workspace = task.get("workspace") if isinstance(task.get("workspace"), dict) else {}
-            job_ref = task.get("job_ref") if isinstance(task.get("job_ref"), dict) else {}
-            workspace_job_ref = (
-                workspace.get("job_ref")
-                if isinstance(workspace.get("job_ref"), dict)
-                else {}
-            )
-            if job_id in {
-                str(workspace.get("job_id") or "").strip(),
-                str(job_ref.get("job_id") or "").strip(),
-                str(workspace_job_ref.get("job_id") or "").strip(),
-            }:
+    if job_id:
+        for candidate in candidates:
+            task = SharedTracker.find_task_by_job_id(job_id, workdir=candidate)
+            if task:
                 return task
     return None
 
@@ -1334,7 +1266,7 @@ def workflow_async_artifact_refs(
 ) -> dict[str, Any]:
     task = details.get("task") if isinstance(details.get("task"), dict) else {}
     workspace = task.get("workspace") if isinstance(task.get("workspace"), dict) else {}
-    job = details.get("job") if isinstance(details.get("job"), dict) else {}
+    job = details.get("job")
     job_id = str(
         ref.get("job_id")
         or workspace.get("job_id")
@@ -1344,13 +1276,15 @@ def workflow_async_artifact_refs(
         or ""
     ).strip()
     hydrated_workspace: dict[str, Any] = {}
-    if job_id:
+    if job_id and isinstance(job, dict):
+        hydrated_workspace = deps.build_job_workspace_summary(job_id, job)
+    elif job_id:
         try:
-            hydrated_workspace = deps.get_job_workspace(job_id)
+            record = deps.load_job_registry().get(job_id)
+            if isinstance(record, dict):
+                hydrated_workspace = deps.build_job_workspace_summary(job_id, record)
         except Exception:
             hydrated_workspace = {}
-    if not hydrated_workspace and job:
-        hydrated_workspace = deps.build_job_workspace_summary(job_id, job) if job_id else {}
     if not hydrated_workspace and workspace:
         hydrated_workspace = deps.hydrate_workspace_from_job_files(dict(workspace))
 
@@ -1511,6 +1445,8 @@ def sync_workflow_async_waiting_run(
     *,
     deps: WorkflowAsyncDeps,
 ) -> WorkflowRun:
+    # One lazy snapshot per reconciliation pass, including artifact hydration.
+    deps = replace(deps, load_job_registry=cache(deps.load_job_registry))
     ensure_workflow_confirmation_review(run, workdir=workdir)
     current = run
     for stage in list(current.stage_states):

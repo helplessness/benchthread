@@ -8,25 +8,21 @@ import argparse
 import asyncio
 import json
 import os
+import sys
 import time
 import copy
 from pathlib import Path
 
+PROJECT_ROOT = str(Path(__file__).resolve().parents[1])
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from tcode_agent.atomic_storage import atomic_write_json
+from tcode_agent.file_lock import FileLockTimeout, lock_file, unlock_file
 from tcode_agent.mcp.executor_config import ensure_executor_mcp_env
 from tcode_agent.mcp.manager_auto import MCPManager
-
-
-def _maybe_json_object(value):
-    if isinstance(value, str):
-        text = value.strip()
-        if text.startswith("{") and text.endswith("}"):
-            try:
-                decoded = json.loads(text)
-                if isinstance(decoded, dict):
-                    return decoded
-            except Exception:
-                return value
-    return value
+from tcode_agent.runtime.job_input import decode_json_object
+from tcode_agent.runtime.job_result import job_failure_reason
 
 
 def _normalize_args(payload: dict, tool_name: str) -> dict:
@@ -41,7 +37,7 @@ def _normalize_args(payload: dict, tool_name: str) -> dict:
 
     for key in ("input", "input_config", "payload"):
         if key in normalized:
-            normalized[key] = _maybe_json_object(normalized[key])
+            normalized[key] = decode_json_object(normalized[key])
 
     # Some MCP tools (e.g. *_mcp_server wrappers) expect a single input_config object.
     keep_input_config_wrapper = str(tool_name or "").endswith("_mcp_server")
@@ -58,10 +54,6 @@ def _normalize_args(payload: dict, tool_name: str) -> dict:
     return normalized
 
 
-def _lock_path_for_output(output_path: Path) -> Path:
-    return output_path.with_suffix(output_path.suffix + ".lock")
-
-
 def _extract_error_text(result: dict) -> str:
     content = result.get("content", []) if isinstance(result, dict) else []
     if isinstance(content, list):
@@ -75,51 +67,6 @@ def _extract_error_text(result: dict) -> str:
                 parts.append(str(item))
         return "\n".join(parts).strip()
     return str(content or "").strip()
-
-
-def _business_result_state(value) -> tuple[bool | None, str]:
-    """Return explicit business success/failure from nested MCP payloads."""
-    if isinstance(value, list):
-        saw_success = False
-        for item in value:
-            state, reason = _business_result_state(item)
-            if state is False:
-                return False, reason
-            saw_success = saw_success or state is True
-        return (True, "nested_success") if saw_success else (None, "")
-
-    if not isinstance(value, dict):
-        if isinstance(value, str):
-            parsed = _maybe_json_object(value)
-            if isinstance(parsed, dict):
-                return _business_result_state(parsed)
-        return None, ""
-
-    if bool(value.get("isError")):
-        return False, "mcp_is_error"
-    for key in ("result_code", "success", "ok", "validated"):
-        if key in value and value.get(key) is False:
-            return False, f"{key}=false"
-    for key in ("status", "state", "result_status"):
-        status = str(value.get(key, "") or "").strip().lower()
-        if status in {"failed", "error", "cancelled", "canceled", "terminated", "timed_out"}:
-            return False, f"{key}={status}"
-
-    saw_success = any(
-        value.get(key) is True for key in ("result_code", "success", "ok", "validated")
-    )
-    if str(value.get("status", "") or "").strip().lower() in {"completed", "success", "done"}:
-        saw_success = True
-
-    for key in ("structuredContent", "result", "data", "summary", "content", "text"):
-        if key not in value:
-            continue
-        state, reason = _business_result_state(value.get(key))
-        if state is False:
-            return False, reason
-        saw_success = saw_success or state is True
-
-    return (True, "explicit_success") if saw_success else (None, "")
 
 
 def _is_gnina_autobox_type_error(server: str, tool: str, error_text: str) -> bool:
@@ -164,83 +111,31 @@ def _try_fix_gnina_autobox(payload: dict) -> tuple[dict, bool, str]:
     return payload, False, "autobox_not_boolean"
 
 
-def _output_is_success(output_path: Path) -> bool:
-    if not output_path.is_file():
-        return False
+def _read_result(path: Path) -> dict | None:
     try:
-        data = json.loads(output_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return False
-        if data.get("isError"):
-            return False
-        business_state, _ = _business_result_state(data)
-        if business_state is not None:
-            return business_state
-        return True
-    except Exception:
-        return False
+        result = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return result if isinstance(result, dict) else None
 
 
-def _try_acquire_lock(lock_path: Path) -> bool:
-    try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(f"pid={os.getpid()} ts={time.time()}\n")
-        return True
-    except FileExistsError:
-        return False
+def _result_outcome(result) -> tuple[bool, object]:
+    if isinstance(result, dict) and result.get("isError"):
+        return False, result.get("content")
+    reason = job_failure_reason(result)
+    return not reason, reason
 
 
-def _release_lock(lock_path: Path) -> None:
-    try:
-        lock_path.unlink(missing_ok=True)
-    except Exception:
-        pass
-
-
-def _acquire_or_wait_for_existing_result(output_path: Path) -> tuple[bool, str]:
-    """Return (owned_lock, reason).
-
-    - owned_lock=True: caller should execute MCP call and later release lock.
-    - owned_lock=False and reason='reuse': existing runner already produced output.
-    - owned_lock=False and reason='timeout': lock persisted too long without result.
-    """
-    lock_path = _lock_path_for_output(output_path)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-
-    wait_seconds = int(os.environ.get("MCP_TOOL_RUNNER_DUP_WAIT_SECONDS", "900"))
-    stale_seconds = int(os.environ.get("MCP_TOOL_RUNNER_LOCK_STALE_SECONDS", "1800"))
-    deadline = time.time() + max(1, wait_seconds)
-
-    while True:
-        # Hard idempotency: once success exists, never re-execute expensive tool.
-        if _output_is_success(output_path):
-            return False, "reuse_success"
-
-        if _try_acquire_lock(lock_path):
-            # Re-check after lock acquisition in case another runner finished just now.
-            if _output_is_success(output_path):
-                _release_lock(lock_path)
-                return False, "reuse_success"
-            return True, "acquired"
-
-        if output_path.is_file() and output_path.stat().st_size > 0:
-            return False, "reuse"
-
-        try:
-            age = time.time() - lock_path.stat().st_mtime
-            if age > max(30, stale_seconds):
-                _release_lock(lock_path)
-                continue
-        except FileNotFoundError:
-            continue
-        except Exception:
-            pass
-
-        if time.time() >= deadline:
-            return False, "timeout"
-
-        time.sleep(1)
+def _report_result(output_path: Path, ok: bool, error: object, *, reuse_reason: str = "") -> int:
+    receipt = {"ok": ok}
+    if ok or reuse_reason:
+        receipt["output_file"] = str(output_path)
+    if not ok:
+        receipt["error"] = error
+    if reuse_reason:
+        receipt.update(deduped=True, reason=reuse_reason)
+    print(json.dumps(receipt, ensure_ascii=False))
+    return 0 if ok else 1
 
 
 async def _run(server: str, tool: str, args_obj: dict) -> dict:
@@ -306,7 +201,7 @@ async def _run_with_retries(server: str, tool: str, payload: dict, max_retries: 
 
             if attempt > max_retries:
                 break
-            time.sleep(1)
+            await asyncio.sleep(1)
 
         if isinstance(result, dict):
             # Attach lightweight provenance for debugging duplicate-trigger incidents.
@@ -319,6 +214,10 @@ async def _run_with_retries(server: str, tool: str, payload: dict, max_retries: 
                     "max_retries": max_retries,
                     "auto_fix_applied": fix_applied,
                     "auto_fix_reason": fix_reason,
+                    "pid": os.getpid(),
+                    "ts": time.time(),
+                    "server": server,
+                    "tool": tool,
                 }
             )
         return result or {}
@@ -353,79 +252,54 @@ def main() -> int:
         return 2
 
     output_path = Path(args.output_file)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_lock = Path(str(output_path) + ".lock")
+    runner_lock = Path(str(output_path) + ".runner.lock")
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        # Keep the sidecar inode. Closing the handle releases the OS lock even
+        # if the runner exits before publishing a result.
+        with runner_lock.open("a+b") as lock:
+            waited = False
+            try:
+                lock_file(lock, blocking=False)
+            except BlockingIOError:
+                waited = True
+                wait_seconds = max(1, int(os.environ.get("MCP_TOOL_RUNNER_DUP_WAIT_SECONDS", "900")))
+                lock_file(lock, timeout=wait_seconds)
+            try:
+                # An older Runner uses an existence lock and removes it on exit.
+                # Give it ownership while that marker remains.
+                legacy_owner = legacy_lock.exists()
+                previous = _read_result(output_path)
+                if previous is not None:
+                    ok, error = _result_outcome(previous)
+                    if ok or waited or legacy_owner:
+                        reason = "reuse_success" if ok else "reuse"
+                        return _report_result(output_path, ok, error, reuse_reason=reason)
+                if legacy_owner:
+                    print("legacy runner lock present: remote outcome not confirmed")
+                    return 1
+                if waited:
+                    print("duplicate runner exited without a result: remote outcome not confirmed")
+                    return 1
 
-    owned_lock, lock_reason = _acquire_or_wait_for_existing_result(output_path)
-    if not owned_lock:
-        if lock_reason in {"reuse", "reuse_success"}:
-            print(
-                json.dumps(
-                    {
-                        "ok": True,
-                        "output_file": str(output_path),
-                        "deduped": True,
-                        "reason": lock_reason,
-                    },
-                    ensure_ascii=False,
-                )
-            )
-            return 0
+                max_retries = max(0, int(os.environ.get("MCP_TOOL_RUNNER_MAX_RETRIES", "3")))
+                resolved_config = ensure_executor_mcp_env(args.server)
+                if resolved_config:
+                    print(f"using executor MCP config for target server: {args.server} -> {resolved_config}")
+                result = asyncio.run(_run_with_retries(args.server, args.tool, payload, max_retries))
+                atomic_write_json(output_path, result, trailing_newline=True)
+            finally:
+                unlock_file(lock)
+    except FileLockTimeout:
         print("duplicate runner wait timeout: output not ready")
         return 1
-
-    lock_path = _lock_path_for_output(output_path)
-    max_retries = int(os.environ.get("MCP_TOOL_RUNNER_MAX_RETRIES", "3"))
-    max_retries = max(0, max_retries)
-    try:
-        resolved_config = ensure_executor_mcp_env(args.server)
-        if resolved_config:
-            print(
-                "using executor MCP config for target server: "
-                f"{args.server} -> {resolved_config}"
-            )
-        result = asyncio.run(_run_with_retries(args.server, args.tool, payload, max_retries))
-
-        if isinstance(result, dict):
-            # Attach lightweight provenance for debugging duplicate-trigger incidents.
-            result.setdefault("runner_meta", {})
-            if not isinstance(result.get("runner_meta"), dict):
-                result["runner_meta"] = {}
-            result["runner_meta"].update(
-                {
-                    "pid": os.getpid(),
-                    "ts": time.time(),
-                    "server": args.server,
-                    "tool": args.tool,
-                }
-            )
-
-        output_path.write_text(
-            json.dumps(result, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
     except Exception as exc:
         print(f"mcp call failed: {exc}")
         return 1
-    finally:
-        _release_lock(lock_path)
 
-    # Mirror a concise message for job log tail.
-    if isinstance(result, dict) and result.get("isError"):
-        print(json.dumps({"ok": False, "error": result.get("content")}, ensure_ascii=False))
-        return 1
-
-    business_state, business_reason = _business_result_state(result)
-    if business_state is False:
-        print(
-            json.dumps(
-                {"ok": False, "error": business_reason or "business_result_failed"},
-                ensure_ascii=False,
-            )
-        )
-        return 1
-
-    print(json.dumps({"ok": True, "output_file": str(output_path)}, ensure_ascii=False))
-    return 0
+    ok, error = _result_outcome(result)
+    return _report_result(output_path, ok, error)
 
 
 if __name__ == "__main__":

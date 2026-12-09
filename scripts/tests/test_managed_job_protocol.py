@@ -16,6 +16,75 @@ from tcode_agent.server.managed_job_protocol import (
 )
 
 
+def test_job_query_reuses_uncontended_read_and_refreshes_after_wait(tmp_path, monkeypatch):
+    from tcode_agent.server.job_protocol import JobProtocol
+
+    protocol = JobProtocol(tmp_path)
+    job = {
+        "job_id": "job", "job_token": "fixture", "process_id": "job",
+        "scope": ["tenant", "owner", "workspace"], "status": "running",
+    }
+    with protocol.db() as db:
+        protocol.save(db, job)
+
+    reads = []
+    load = protocol.load
+
+    def track_load(db, identifier):
+        record = load(db, identifier)
+        reads.append(record["status"])
+        return record
+
+    monkeypatch.setattr(protocol, "load", track_load)
+
+    async def run():
+        entered = asyncio.Event()
+        waiting = asyncio.Event()
+
+        async def query(record, action):
+            if action == "result":
+                entered.set()
+                await waiting.wait()
+                record["status"] = "completed"
+                with protocol.db() as db:
+                    protocol.save(db, record)
+            return record["status"]
+
+        monkeypatch.setattr(protocol, "_query", query)
+        request = {"job_id": "job", "job_token": "fixture"}
+        assert await protocol.query(request, "status") == "running"
+        assert reads == ["running"]
+        first = asyncio.create_task(protocol.query(request, "result"))
+        await entered.wait()
+        second = asyncio.create_task(protocol.query(request, "status"))
+        await asyncio.sleep(0)
+        assert reads == ["running", "running", "running"]
+        with pytest.raises(ValueError):
+            await protocol.query({**request, "job_token": "wrong"}, "status")
+        waiting.set()
+        assert await asyncio.gather(first, second) == ["completed", "completed"]
+        assert reads[-1] == "completed"
+        assert not protocol.operations
+
+    asyncio.run(run())
+
+
+def test_job_input_parser_keeps_runner_and_legacy_adapter_formats_separate():
+    from scripts.tracker_reporting import extract_submit_input_from_prompt
+    from tcode_agent.runtime.job_input import submit_input_from_description
+
+    canonical = 'submit_job.input:\n```json\n{"workspace":{"workspace_id":"w"}}\n```'
+    legacy = '参数：{"input":{"workspace":{"workspace_id":"old"}}}'
+    assert submit_input_from_description(canonical) == {'workspace': {'workspace_id': 'w'}}
+    assert submit_input_from_description(legacy) == {}
+    assert extract_submit_input_from_prompt(legacy) == {'workspace': {'workspace_id': 'old'}}
+    assert extract_submit_input_from_prompt('submit_job.input: {}\n' + legacy) == {}
+    assert submit_input_from_description('submit_job.input: {broken}') == {}
+    prefix = '{"earlier": true}\n' + 'long preamble\n' * 1000
+    assert submit_input_from_description(prefix + canonical + legacy) == {'workspace': {'workspace_id': 'w'}}
+    assert submit_input_from_description(prefix + 'submit_job.input: {broken}\n' + canonical) == {}
+
+
 @pytest.mark.parametrize("receipt", [
     {"job_id": "tcode-job-fixture", "job_ref": {"broker": "tcode-local"}},
     {"job_ref": {"broker": "tcode-local", "job_id": "tcode-job-fixture"}},
@@ -26,6 +95,7 @@ def test_built_in_issue_carries_tracker_details_before_runtime_projection(monkey
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from tcode_agent.server import symphony_api
+    from tcode_agent.server.job_workspace import TrackerIssue
 
     issues = [
         {"identifier": "LOCAL-BUILTIN", "state": "In Progress", "created_at": "2026-01-01T00:00:00Z",
@@ -35,9 +105,10 @@ def test_built_in_issue_carries_tracker_details_before_runtime_projection(monkey
         {"identifier": "LOCAL-EXTERNAL-REF", "state": "Done",
          "workspace": {"job_ref": {"job_id": "external-ref-only"}}},
     ]
-    monkeypatch.setattr(symphony_api, "_load_visible_symphony_issues", AsyncMock(return_value=(issues, len(issues), [])))
+    selected = [TrackerIssue(issue, "") for issue in issues]
+    monkeypatch.setattr(symphony_api, "_load_visible_symphony_issues", AsyncMock(return_value=(selected, len(issues))))
     monkeypatch.setattr(symphony_api, "_reconcile_terminal_symphony_runtimes", AsyncMock())
-    monkeypatch.setattr("tcode_agent.server.job_workspace._find_matching_reviews_for_workspace", lambda _: [])
+    monkeypatch.setattr("tcode_agent.server.job_workspace._find_matching_reviews_for_workspace", lambda *args, **kwargs: [])
     app = FastAPI()
     app.include_router(symphony_api.router)
     with TestClient(app) as client:
@@ -508,6 +579,27 @@ def test_approved_goal_prepares_once_then_resumes_on_echo(tmp_path, monkeypatch,
                             resumed = await until('needs_input',3)
                             assert phases==[True,False] and resumed['progress']=='已收到并核对回显', resumed
                         assert not (await resume_approved_computation(review))['started'] and calls=={'goal echo':1}
+                        # Feed the persisted queue + callback and real loopback
+                        # invocation count to the same evaluator as the fixture.
+                        from evals.graders.evidence_trace import grade_approval_trace
+                        stored = await SessionManager.get(session.id)
+                        recorded = SharedTracker.get_review(review_id=review["id"], workdir=root)
+                        jobs = [job for job in SharedTracker.list_tasks(root) if job["session_id"] == session.id]
+                        trace = {
+                            "review": {"id": recorded["id"], "status": recorded["status"],
+                                       "session_id": recorded["review_data"]["session_id"],
+                                       "queued_identifier": receipt["identifier"]},
+                            "jobs": jobs,
+                            "target_invocations": sum(calls.values()),
+                            "completions": stored.metadata["async_completion_events"],
+                        }
+                        task = {"metrics": ["approved_async_once"]}
+                        assert grade_approval_trace(task, trace) == {"approved_async_once": 1}
+                        for change in (
+                            {"target_invocations": 2}, {"jobs": jobs + jobs}, {"completions": []},
+                            {"completions": [{**trace["completions"][0], "session_id": "another-session"}]},
+                        ):
+                            assert grade_approval_trace(task, {**trace, **change}) == {"approved_async_once": 0}
                     finally:
                         release.set()
                         await service.stop()

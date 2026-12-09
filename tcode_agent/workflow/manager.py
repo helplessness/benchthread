@@ -9,13 +9,31 @@ import re
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from .models import WorkflowCandidate, WorkflowProposal, WorkflowRun, WorkflowStageState, WorkflowTemplate
 from .registry import WorkflowTemplateRegistry
 from .input_bindings import request_binding_field
 from .delivery import build_workflow_delivery_record
+
+
+_RecoveryPhase = Literal["termination", "continuation"]
+_RECOVERY_CONTINUATION_STATUSES = {"queued", "running", "waiting_external_job", "collecting", "validating"}
+_RECOVERY_FILE_CACHE_LIMIT = 4096
+
+
+def _file_signature(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _recovery_phase(run: WorkflowRun) -> _RecoveryPhase | None:
+    if run.status == "terminated" and run.metadata.get("termination_cleanup_pending"):
+        return "termination"
+    if run.status in _RECOVERY_CONTINUATION_STATUSES and not run.metadata.get("terminated"):
+        return "continuation"
+    return None
 
 
 def _append_research_workflow_snapshot(
@@ -158,6 +176,7 @@ class WorkflowRunManager:
 
     _RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
     _LOCK = threading.RLock()
+    _recovery_file_cache: OrderedDict[Path, tuple[tuple[int, ...], _RecoveryPhase | None]] = OrderedDict()
     _DEFAULT_RUNNING_LEASE_SECONDS = 30 * 60
     _ACTIVE_RUN_STATUSES = {
         "pending",
@@ -898,6 +917,45 @@ class WorkflowRunManager:
             if status and run.status != str(status):
                 continue
             items.append(run)
+        return sorted(items, key=lambda item: item.updated_at, reverse=True)
+
+    @classmethod
+    def list_recovery_runs(
+        cls, phase: _RecoveryPhase, *, workdir: Optional[str | Path] = None,
+    ) -> list[WorkflowRun]:
+        """Use file signatures to skip unchanged runs outside the requested recovery phase."""
+        root = cls._storage_root(workdir).resolve()
+        paths = sorted(root.glob("*.json"))
+        # Keep this scan's cache hits available even if earlier files cause eviction.
+        with cls._LOCK:
+            known = {
+                path: entry
+                for path in paths
+                if (entry := cls._recovery_file_cache.get(path)) is not None
+            }
+        items: list[WorkflowRun] = []
+        for path in paths:
+            with cls._LOCK:
+                try:
+                    signature = _file_signature(path.stat())
+                    cached = known.get(path)
+                    if cached is not None and cached[0] == signature and cached[1] != phase:
+                        if path in cls._recovery_file_cache:
+                            cls._recovery_file_cache.move_to_end(path)
+                        continue
+                    run = cls._load(path.stem, workdir)
+                    if run is None:
+                        continue
+                    current_phase = _recovery_phase(run)
+                    if _file_signature(path.stat()) == signature:
+                        cls._recovery_file_cache[path] = (signature, current_phase)
+                        cls._recovery_file_cache.move_to_end(path)
+                        if len(cls._recovery_file_cache) > _RECOVERY_FILE_CACHE_LIMIT:
+                            cls._recovery_file_cache.popitem(last=False)
+                except (OSError, TypeError, ValueError):
+                    continue
+            if current_phase == phase:
+                items.append(run)
         return sorted(items, key=lambda item: item.updated_at, reverse=True)
 
     @classmethod

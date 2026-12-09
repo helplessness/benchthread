@@ -4,8 +4,6 @@ injects results back into the originating agent session as synthetic tool result
 Lifecycle:
 1. When a Symphony-routed MCP job is submitted (LOCAL-xxx accepted), register it.
 2. A background asyncio task polls SharedTracker (SQLite) every few seconds.
-   Legacy JSON is imported once when a new Tracker database is empty; it is
-   never used as a live fallback or authority.
 3. When a LOCAL issue transitions to Done/Closed, call `collect_job_result` via MCP.
 4. Persist an owner-scoped async completion event without replacing the transcript.
 5. Append or queue a standalone user-visible completion card.
@@ -25,9 +23,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..presentation.job_results import async_tool_text, tmcp_content_blocks, tmcp_summary_text
+from .job_result import job_failure_reason
 
 _registry: dict[str, dict[str, Any]] = {}
 _injected: set[str] = set()
+_observing: set[str] = set()
 _pending_session_ids: set[str] = set()
 _lock = asyncio.Lock()
 _watcher_task: Optional[asyncio.Task] = None
@@ -42,6 +42,7 @@ _health: dict[str, Any] = {
 }
 
 _PENDING_CONTINUATIONS_METADATA_KEY = "pending_continuations"
+_TERMINAL_ISSUE_STATES = {"done", "closed", "cancelled", "canceled", "completed", "failed", "error"}
 
 
 def _record_async_runtime(
@@ -54,7 +55,9 @@ def _record_async_runtime(
     target_server: str = "",
     target_tool: str = "",
     workdir: str = "",
+    tracker_task_id: str = "",
     metadata: Optional[dict[str, Any]] = None,
+    only_if_missing: bool = False,
 ) -> None:
     try:
         from .task_runtime import (
@@ -72,6 +75,7 @@ def _record_async_runtime(
             title=f"{target_server}.{target_tool}".strip("."),
             external_id=identifier,
             tool_name=target_tool,
+            tracker_task_id=tracker_task_id,
             metadata={
                 "identifier": identifier,
                 "target_server": target_server,
@@ -81,6 +85,7 @@ def _record_async_runtime(
                 **dict(metadata or {}),
             },
             workdir=workdir or None,
+            only_if_missing=only_if_missing,
         )
         normalized_status = str(status or "").strip().lower()
         if normalized_status in {"collecting", "completed", "failed", "cancelled"}:
@@ -179,6 +184,7 @@ def register(
     origin_request_id: str = "",
     continuation_policy: str = "notify",
     task_context: Optional[dict[str, Any]] = None,
+    _pending_runtime_events: Optional[list[dict[str, Any]]] = None,
 ) -> None:
     """Register a LOCAL job for completion watching.
 
@@ -228,15 +234,15 @@ def register(
         ).strip().lower(),
     }
     _injected.discard(key)
-    _record_async_runtime(
-        key,
-        status="waiting_external" if str(job_id or '').strip() else "queued",
-        phase="registered",
-        session_id=str(session_id).strip(),
-        target_server=str(target_server or "").strip(),
-        target_tool=str(target_tool or "").strip(),
-        workdir=str(workdir or "").strip(),
-        metadata={
+    runtime_event = {
+        "identifier": key,
+        "status": "waiting_external" if str(job_id or "").strip() else "queued",
+        "phase": "registered",
+        "session_id": str(session_id).strip(),
+        "target_server": str(target_server or "").strip(),
+        "target_tool": str(target_tool or "").strip(),
+        "workdir": str(workdir or "").strip(),
+        "metadata": {
             "job_id": str(job_id or "").strip(),
             "protein_run": dict(protein_run or {}),
             "origin_turn_id": str(origin_turn_id or "").strip(),
@@ -244,7 +250,11 @@ def register(
             "origin_request_id": str(origin_request_id or "").strip(),
             "continuation_policy": str(continuation_policy or "notify").strip().lower(),
         },
-    )
+    }
+    if _pending_runtime_events is None:
+        _record_async_runtime(**runtime_event)
+    else:
+        _pending_runtime_events.append(runtime_event)
 
 
 def unregister(job_identifier: str) -> bool:
@@ -256,44 +266,25 @@ def unregister(job_identifier: str) -> bool:
     return _registry.pop(identifier, None) is not None
 
 
-def recover_pending_from_tracker(workdir: str = "", *, limit: int = 500) -> int:
-    """Re-register in-flight LOCAL jobs from SharedTracker after process restart."""
-    if not _enabled():
-        return 0
+def _load_pending_registrations(
+    workdir: str, registered: frozenset[str],
+) -> list[tuple[str, str, dict[str, Any]]]:
     try:
         from .shared_tracker import SharedTracker
 
-        page_size = max(1, min(1000, int(limit or 500)))
-        tasks: list[dict[str, Any]] = []
-        offset = 0
-        while True:
-            page = SharedTracker.list_tasks(
-                workdir or None,
-                kind="symphony_local_issue",
-                limit=page_size,
-                offset=offset,
-            )
-            tasks.extend(item for item in page if isinstance(item, dict))
-            if len(page) < page_size:
-                break
-            offset += len(page)
+        tasks = SharedTracker.watcher_recovery_tasks(workdir or None, registered=registered)
     except Exception:
         tasks = []
 
     terminal_statuses = {"completed", "failed", "cancelled", "duplicate"}
-    recovered = 0
+    registrations = []
     for task in tasks:
-        if not isinstance(task, dict):
-            continue
         status = str(task.get("status", "") or "").strip().lower()
         identifier = str(task.get("identifier", "") or "").strip()
-        if not identifier or identifier in _registry:
+        if not identifier or identifier in registered:
             continue
         try:
-            from ..workspace.async_protein_run import (
-                extract_link,
-                needs_terminal_recovery,
-            )
+            from ..workspace.async_protein_run import extract_link, needs_terminal_recovery
 
             protein_run = extract_link(task)
         except Exception:
@@ -332,26 +323,23 @@ def recover_pending_from_tracker(workdir: str = "", *, limit: int = 500) -> int:
             if isinstance(task.get("workspace"), dict)
             else {}
         )
-        register(
+        registrations.append((
             identifier,
             session_id,
-            job_id=str(job_ref.get("job_id") or ""),
-            target_server=str(task.get("tool_server", "") or ""),
-            target_tool=str(task.get("tool_name", "") or ""),
-            workdir=workdir,
-            protein_run=protein_run,
-            watcher_state=watcher_state,
-            workspace_generation=int(
-                task_workspace.get("workspace_generation") or 0
-            ),
-            origin_turn_id=str(resume_data.get("origin_turn_id") or ""),
-            task_context=dict(resume_data.get("task_context") or {}),
-            origin_request_id=str(resume_data.get("origin_request_id") or ""),
-            continuation_policy=str(
-                resume_data.get("continuation_policy") or "notify"
-            ),
-        )
-        recovered += 1
+            {
+                "job_id": str(job_ref.get("job_id") or ""),
+                "target_server": str(task.get("tool_server") or ""),
+                "target_tool": str(task.get("tool_name") or ""),
+                "workdir": workdir,
+                "protein_run": protein_run,
+                "watcher_state": watcher_state,
+                "workspace_generation": int(task_workspace.get("workspace_generation") or 0),
+                "origin_turn_id": str(resume_data.get("origin_turn_id") or ""),
+                "task_context": dict(resume_data.get("task_context") or {}),
+                "origin_request_id": str(resume_data.get("origin_request_id") or ""),
+                "continuation_policy": str(resume_data.get("continuation_policy") or "notify"),
+            },
+        ))
     try:
         from ..workspace.async_protein_run import discover_pending_runs
 
@@ -363,25 +351,62 @@ def recover_pending_from_tracker(workdir: str = "", *, limit: int = 500) -> int:
         discovered = []
     for item in discovered:
         identifier = str(item.get("identifier") or "").strip()
-        if not identifier or identifier in _registry:
+        if not identifier or identifier in registered:
             continue
-        register(
+        protein_run = item.get("protein_run")
+        registrations.append((
             identifier,
             str(item.get("session_id") or "").strip(),
-            target_server=str(item.get("target_server") or "").strip(),
-            target_tool=str(item.get("target_tool") or "").strip(),
-            workdir=str(item.get("workdir") or workdir or "").strip(),
-            protein_run=(
-                dict(item.get("protein_run") or {})
-                if isinstance(item.get("protein_run"), dict)
-                else {}
-            ),
-            origin_turn_id=str(item.get("origin_turn_id") or ""),
-            origin_request_id=str(item.get("origin_request_id") or ""),
-            continuation_policy=str(item.get("continuation_policy") or "notify"),
-        )
+            {
+                "target_server": str(item.get("target_server") or "").strip(),
+                "target_tool": str(item.get("target_tool") or "").strip(),
+                "workdir": str(item.get("workdir") or workdir or "").strip(),
+                "protein_run": dict(protein_run) if isinstance(protein_run, dict) else {},
+                "origin_turn_id": str(item.get("origin_turn_id") or ""),
+                "origin_request_id": str(item.get("origin_request_id") or ""),
+                "continuation_policy": str(item.get("continuation_policy") or "notify"),
+            },
+        ))
+    return registrations
+
+
+def _apply_pending_registrations(
+    registrations: list[tuple[str, str, dict[str, Any]]],
+    *, runtime_events: Optional[list[dict[str, Any]]] = None,
+) -> int:
+    recovered = 0
+    for identifier, session_id, options in registrations:
+        if identifier in _registry:
+            continue
+        if runtime_events is None:
+            register(identifier, session_id, **options)
+        else:
+            register(identifier, session_id, _pending_runtime_events=runtime_events, **options)
         recovered += 1
     return recovered
+
+
+def recover_pending_from_tracker(workdir: str = "") -> int:
+    """Re-register in-flight LOCAL jobs from SharedTracker after process restart."""
+    if not _enabled():
+        return 0
+    return _apply_pending_registrations(_load_pending_registrations(workdir, frozenset(_registry)))
+
+
+async def _recover_pending_from_tracker_async(workdir: str) -> int:
+    if not _enabled():
+        return 0
+    registrations = await asyncio.to_thread(_load_pending_registrations, workdir, frozenset(_registry))
+    runtime_events: list[dict[str, Any]] = []
+    recovered = _apply_pending_registrations(registrations, runtime_events=runtime_events)
+    if runtime_events:
+        await asyncio.to_thread(_record_recovered_registrations, runtime_events)
+    return recovered
+
+
+def _record_recovered_registrations(runtime_events: list[dict[str, Any]]) -> None:
+    for event in runtime_events:
+        _record_async_runtime(only_if_missing=True, **event)
 
 
 def is_injected(job_identifier: str) -> bool:
@@ -425,7 +450,7 @@ async def start_watcher(
         return
 
     async with _lock:
-        recover_pending_from_tracker(workdir)
+        await _recover_pending_from_tracker_async(workdir)
         if _watcher_task is not None and not _watcher_task.done():
             return
         _health["started_at"] = _health.get("started_at") or _utc_now_iso()
@@ -480,8 +505,9 @@ async def _poll_loop(
         _health["last_poll_at"] = _utc_now_iso()
         try:
             from .remote_recovery import tracker_roots
-            for root in tracker_roots(workdir or os.environ.get("TCODE_WORKDIR") or os.getcwd()):
-                recover_pending_from_tracker(root)
+            roots = await asyncio.to_thread(tracker_roots, workdir or os.environ.get("TCODE_WORKDIR") or os.getcwd())
+            for root in roots:
+                await _recover_pending_from_tracker_async(root)
             await _check_completed_jobs(
                 workdir=workdir,
                 agent_event_emitter=agent_event_emitter,
@@ -504,140 +530,104 @@ async def _check_completed_jobs(
     *,
     workdir: str = "",
     agent_event_emitter: Optional[Any] = None,
+    job_identifier: str = "",
 ) -> None:
-    """Scan canonical Tracker tasks for completed LOCAL jobs and inject results."""
-    if not _registry:
+    """Read registered LOCAL jobs from Tracker and deliver completed results."""
+    if job_identifier:
+        reg = _registry.get(job_identifier)
+        registrations = {job_identifier: reg} if reg is not None else {}
+    else:
+        registrations = dict(_registry)
+    if not registrations:
         return
 
-    issues = _load_registry_issues(workdir)
-    if not issues:
-        return
-
-    terminal_states = {
-        "done",
-        "closed",
-        "cancelled",
-        "canceled",
-        "completed",
-        "failed",
-        "error",
-    }
-
+    issues = await asyncio.to_thread(_read_registry_issues, tuple(registrations), _registry_issue_scopes(workdir))
     for issue in issues:
-        if (issue.get("workspace") or {}).get("transfer_state") in {"pending", "downloading", "retry_wait"}:
+        identifier = str(issue.get("identifier") or "").strip()
+        reg = registrations.get(identifier)
+        if reg is None or _registry.get(identifier) is not reg or identifier in _observing:
             continue
-        workspace = issue.get("workspace") or {}
-        # Remote failures also collect diagnostics before terminal delivery.
-        # Local/pre-submission failures and cancellations keep their old path.
-        if str(issue.get("state") or "").strip().lower() in {"done", "completed", "closed", "failed", "error"} and (workspace.get("job_ref") or {}).get("job_id") and workspace.get("transfer_state") != "ready":
-            continue
-        identifier = str(issue.get("identifier", "") or "").strip()
-        if not identifier:
-            continue
-
-        state = str(issue.get("state", "") or "").strip().lower()
-        if state not in terminal_states:
-            # Update in-flight status but don't inject yet
-            if identifier in _registry:
-                previous = str(_registry[identifier].get("status", "") or "")
-                previous_job_id = str(_registry[identifier].get('job_id') or '')
-                job_id = str((workspace.get('job_ref') or {}).get('job_id') or workspace.get('job_id') or previous_job_id).strip()
-                _registry[identifier]['job_id'] = job_id
-                runtime_status = _issue_state_to_runtime_status(state)
-                if not job_id and str(issue.get('execution_channel') or workspace.get('execution_channel') or '') == 'bridge':
-                    runtime_status = 'queued'
-                heartbeat_at = str(issue.get("claim_heartbeat_at") or "").strip()
-                previous_heartbeat = str(
-                    _registry[identifier].get("last_heartbeat_at") or ""
-                ).strip()
-                _registry[identifier]["status"] = state
-                _registry[identifier]["last_heartbeat_at"] = heartbeat_at
-                if previous != state or heartbeat_at != previous_heartbeat or previous_job_id != job_id:
-                    try:
-                        from ..workspace.async_protein_run import extract_link, update_status
-
-                        update_status(
-                            extract_link(_registry[identifier], issue),
-                            identifier=identifier,
-                            status=runtime_status,
-                            phase="poll",
-                            target_server=str(_registry[identifier].get("target_server", "") or ""),
-                            target_tool=str(_registry[identifier].get("target_tool", "") or ""),
-                            metadata={
-                                "issue_state": state,
-                                "job_id": _resolved_job_id(
-                                    identifier,
-                                    _registry[identifier],
-                                    issue,
-                                ),
-                                "last_heartbeat_at": heartbeat_at,
-                            },
-                        )
-                    except Exception:
-                        pass
-                    _record_async_runtime(
-                        identifier,
-                        status=runtime_status,
-                        phase="poll",
-                        session_id=str(_registry[identifier].get("session_id", "") or ""),
-                        target_server=str(_registry[identifier].get("target_server", "") or ""),
-                        target_tool=str(_registry[identifier].get("target_tool", "") or ""),
-                        workdir=str(_registry[identifier].get("workdir", "") or workdir or ""),
-                        metadata={"issue_state": state, "job_id": job_id},
-                    )
-            continue
-
-        # Already injected — skip
-        if identifier in _injected:
-            continue
-
-        # Not in our registry — skip
-        reg = _registry.get(identifier)
-        if reg is None:
-            continue
-
-        if str(reg.get("sync_status") or "") == "sync_failed":
-            continue
-        next_retry_at = float(reg.get("next_retry_at") or 0)
-        if next_retry_at > time.time():
-            continue
-
-        _record_async_runtime(
-            identifier,
-            status="collecting",
-            phase="terminal_detected",
-            session_id=str(reg.get("session_id", "") or ""),
-            target_server=str(reg.get("target_server", "") or ""),
-            target_tool=str(reg.get("target_tool", "") or ""),
-            workdir=str(reg.get("workdir", "") or workdir or ""),
-            metadata={"issue_state": state},
-        )
+        _observing.add(identifier)
         try:
-            from ..workspace.async_protein_run import extract_link, update_status
+            await _observe_registered_issue(identifier, reg, issue, workdir, agent_event_emitter)
+        finally:
+            _observing.discard(identifier)
 
-            update_status(
-                extract_link(reg, issue),
-                identifier=identifier,
-                status="collecting",
-                phase="terminal_detected",
-                target_server=str(reg.get("target_server", "") or ""),
-                target_tool=str(reg.get("target_tool", "") or ""),
-                metadata={
-                    "issue_state": state,
-                    "job_id": _resolved_job_id(identifier, reg, issue),
-                },
-            )
-        except Exception:
-            pass
 
-        # Transition to done — collect and inject
-        await _inject_result(
-            identifier=identifier,
-            reg=reg,
-            issue=issue,
-            agent_event_emitter=agent_event_emitter,
-            workdir=workdir,
+async def _observe_registered_issue(
+    identifier: str, reg: dict[str, Any], issue: dict[str, Any], workdir: str,
+    agent_event_emitter: Optional[Any],
+) -> None:
+    workspace = issue.get("workspace") or {}
+    transfer_state = workspace.get("transfer_state")
+    if transfer_state in {"pending", "downloading", "retry_wait"}:
+        return
+    state = str(issue.get("state") or "").strip().lower()
+    # A remote failure can have diagnostics that must be collected before delivery.
+    if (state in {"done", "completed", "closed", "failed", "error"}
+            and (workspace.get("job_ref") or {}).get("job_id") and transfer_state != "ready"):
+        return
+
+    target_server = str(reg.get("target_server") or "")
+    target_tool = str(reg.get("target_tool") or "")
+    runtime_workdir = str(reg.get("workdir") or workdir or "")
+    session_id = str(reg.get("session_id") or "")
+    tracker_task_id = str(issue.get("id") or "")
+    if state not in _TERMINAL_ISSUE_STATES:
+        previous = str(reg.get("status") or "")
+        previous_job_id = str(reg.get("job_id") or "")
+        job_id = str((workspace.get("job_ref") or {}).get("job_id") or workspace.get("job_id") or previous_job_id).strip()
+        heartbeat_at = str(issue.get("claim_heartbeat_at") or "").strip()
+        previous_heartbeat = str(reg.get("last_heartbeat_at") or "").strip()
+        reg.update(job_id=job_id, status=state, last_heartbeat_at=heartbeat_at)
+        if (previous, previous_heartbeat, previous_job_id) == (state, heartbeat_at, job_id):
+            return
+        runtime_status = _issue_state_to_runtime_status(state)
+        if not job_id and str(issue.get("execution_channel") or workspace.get("execution_channel") or "") == "bridge":
+            runtime_status = "queued"
+        await asyncio.to_thread(
+            _update_observed_run, dict(reg), issue, identifier=identifier, status=runtime_status, phase="poll",
+            target_server=target_server, target_tool=target_tool,
+            metadata={"issue_state": state, "job_id": _resolved_job_id(identifier, reg, issue),
+                      "last_heartbeat_at": heartbeat_at},
         )
+        if _registry.get(identifier) is reg:
+            await asyncio.to_thread(
+                _record_async_runtime, identifier, status=runtime_status, tracker_task_id=tracker_task_id,
+                phase="poll", session_id=session_id, target_server=target_server, target_tool=target_tool,
+                workdir=runtime_workdir, metadata={"issue_state": state, "job_id": job_id},
+            )
+        return
+
+    if identifier in _injected or str(reg.get("sync_status") or "") == "sync_failed":
+        return
+    if float(reg.get("next_retry_at") or 0) > time.time():
+        return
+    await asyncio.to_thread(
+        _record_async_runtime, identifier, status="collecting", tracker_task_id=tracker_task_id,
+        phase="terminal_detected", session_id=session_id, target_server=target_server,
+        target_tool=target_tool, workdir=runtime_workdir, metadata={"issue_state": state},
+    )
+    if _registry.get(identifier) is not reg:
+        return
+    await asyncio.to_thread(
+        _update_observed_run, dict(reg), issue, identifier=identifier, status="collecting", phase="terminal_detected",
+        target_server=target_server, target_tool=target_tool,
+        metadata={"issue_state": state, "job_id": _resolved_job_id(identifier, reg, issue)},
+    )
+    if _registry.get(identifier) is reg and identifier not in _injected:
+        await _inject_result(
+            identifier=identifier, reg=reg, issue=issue, agent_event_emitter=agent_event_emitter, workdir=workdir,
+        )
+
+
+def _update_observed_run(reg: dict[str, Any], issue: dict[str, Any], **fields: Any) -> None:
+    try:
+        from ..workspace.async_protein_run import extract_link, update_status
+
+        update_status(extract_link(reg, issue), **fields)
+    except Exception:
+        pass
 
 
 def _patch_tracker_sync_state(
@@ -723,7 +713,18 @@ def _update_run_sync_state(
         print(f"[async-watcher] failed to persist Run sync state for {identifier}: {exc}")
 
 
-def _mark_sync_failure(
+def _persist_sync_outcome(
+    *, identifier: str, reg: dict[str, Any], issue: dict[str, Any], workdir: str,
+    status: str, phase: str, error: str = "", continuation: Optional[dict[str, Any]] = None,
+) -> None:
+    _patch_tracker_sync_state(identifier=identifier, reg=reg, issue=issue, workdir=workdir)
+    _update_run_sync_state(
+        identifier=identifier, reg=reg, issue=issue, status=status, phase=phase,
+        error=error, continuation=continuation,
+    )
+
+
+async def _mark_sync_failure(
     *,
     identifier: str,
     reg: dict[str, Any],
@@ -739,24 +740,17 @@ def _mark_sync_failure(
     reg["last_error"] = str(error)[:2000]
     reg["last_error_at"] = _utc_now_iso()
     reg["next_retry_at"] = 0.0 if exhausted else time.time() + _retry_delay_seconds(retry_count)
-    _patch_tracker_sync_state(
-        identifier=identifier,
-        reg=reg,
-        issue=issue,
-        workdir=workdir,
+    phase = "sync_failed" if exhausted else "sync_retry_wait"
+    await asyncio.to_thread(
+        _persist_sync_outcome, identifier=identifier, reg=dict(reg), issue=issue, workdir=workdir,
+        status="collecting", phase=phase, error=str(error),
     )
-    _update_run_sync_state(
-        identifier=identifier,
-        reg=reg,
-        issue=issue,
-        status="collecting",
-        phase="sync_failed" if exhausted else "sync_retry_wait",
-        error=str(error),
-    )
-    _record_async_runtime(
+    await asyncio.to_thread(
+        _record_async_runtime,
         identifier,
         status="failed" if exhausted else "collecting",
-        phase="sync_failed" if exhausted else "sync_retry_wait",
+        phase=phase,
+        tracker_task_id=str(issue.get("id") or ""),
         session_id=str(reg.get("session_id") or ""),
         target_server=str(reg.get("target_server") or ""),
         target_tool=str(reg.get("target_tool") or ""),
@@ -769,7 +763,7 @@ def _mark_sync_failure(
     )
 
 
-def _mark_sync_success(
+async def _mark_sync_success(
     *,
     identifier: str,
     reg: dict[str, Any],
@@ -782,24 +776,20 @@ def _mark_sync_success(
     reg["next_retry_at"] = 0.0
     reg["last_error"] = ""
     reg["injected_at"] = time.time()
-    _patch_tracker_sync_state(
-        identifier=identifier,
-        reg=reg,
-        issue=issue,
-        workdir=workdir,
+    await asyncio.to_thread(
+        _persist_sync_outcome, identifier=identifier, reg=dict(reg), issue=issue, workdir=workdir,
+        status=str(continuation.get("status") or "completed"), phase="result_delivered", continuation=continuation,
     )
-    _update_run_sync_state(
-        identifier=identifier,
-        reg=reg,
-        issue=issue,
-        status=str(continuation.get("status") or "completed"),
-        phase="result_delivered",
-        continuation=continuation,
-    )
+    _finish_watch_registration(identifier, reg)
+
+
+def _finish_watch_registration(identifier: str, reg: dict[str, Any]) -> None:
+    if _registry.get(identifier) is not reg:
+        return
+    _registry.pop(identifier, None)
     _injected.add(identifier)
     while len(_injected) > 4096:
         _injected.pop()
-    _registry.pop(identifier, None)
 
 
 async def _inject_result(
@@ -812,15 +802,15 @@ async def _inject_result(
 ) -> bool:
     """Collect job result and inject into the agent session."""
     session_id = str(reg.get("session_id", "") or "").strip()
-    allowed, fence_reason = _workspace_lifecycle_allows_write(
+    allowed, fence_reason = await asyncio.to_thread(
+        _workspace_lifecycle_allows_write,
         reg=reg,
         issue=issue,
         workdir=workdir,
     )
     if not allowed:
         print(f"[async-watcher] Discarded {identifier}: {fence_reason}")
-        _registry.pop(identifier, None)
-        _injected.add(identifier)
+        _finish_watch_registration(identifier, reg)
         return False
     from ..session.manager import SessionManager
     from ..server.session_lifecycle import _SESSION_DELETE_PENDING
@@ -834,14 +824,15 @@ async def _inject_result(
         # A late result must not resurrect a deleted session or retry delivery
         # forever. Keep calculation state/evidence, revoke only its chat sink.
         reg.update(sync_status='discarded', status='done', last_error='originating session deleted')
-        _patch_tracker_sync_state(identifier=identifier, reg=reg, issue=issue, workdir=workdir)
-        _registry.pop(identifier, None)
-        _injected.add(identifier)
+        await asyncio.to_thread(_patch_tracker_sync_state, identifier=identifier, reg=dict(reg), issue=issue, workdir=workdir)
+        _finish_watch_registration(identifier, reg)
         return False
     reg["sync_status"] = "syncing"
     reg["status"] = "collecting"
     reg["next_retry_at"] = 0.0
-    _patch_tracker_sync_state(identifier=identifier, reg=reg, issue=issue, workdir=workdir)
+    await asyncio.to_thread(_patch_tracker_sync_state, identifier=identifier, reg=dict(reg), issue=issue, workdir=workdir)
+    if _registry.get(identifier) is not reg:
+        return False
     try:
         result_output = await _collect_job_result(identifier, reg, issue)
         if str(result_output or "").startswith("[async-watcher] collect_job_result failed:"):
@@ -849,7 +840,8 @@ async def _inject_result(
         result_content = result_output or _build_fallback_result(identifier, issue)
         if ((issue.get("workspace") or {}).get("cancellation") or {}).get("request_id"):
             reg["continuation_policy"] = "notify"
-        continuation = _build_continuation_payload(
+        continuation = await asyncio.to_thread(
+            _build_continuation_payload,
             identifier=identifier,
             reg=reg,
             issue=issue,
@@ -857,15 +849,15 @@ async def _inject_result(
             additional_artifacts=list((issue.get("workspace") or {}).get("artifacts") or []) if (issue.get("workspace") or {}).get("transfer_state") == "ready" else None,
             materialized_output_path=str((issue.get("workspace") or {}).get("output_root") or "") if (issue.get("workspace") or {}).get("transfer_state") == "ready" else "",
         )
-        allowed, fence_reason = _workspace_lifecycle_allows_write(
+        allowed, fence_reason = await asyncio.to_thread(
+            _workspace_lifecycle_allows_write,
             reg=reg,
             issue=issue,
             workdir=workdir,
         )
         if not allowed:
             print(f"[async-watcher] Discarded {identifier}: {fence_reason}")
-            _registry.pop(identifier, None)
-            _injected.add(identifier)
+            _finish_watch_registration(identifier, reg)
             return False
         from ..workspace.async_protein_run import extract_link, settle_result
 
@@ -879,10 +871,8 @@ async def _inject_result(
             issue_workspace = _workspace_from_issue(issue)
             result_sources = [
                 path.as_posix()
-                for path in _candidate_result_files(
-                    reg,
-                    issue,
-                    _parse_json_object(result_content),
+                for path in await asyncio.to_thread(
+                    _candidate_result_files, reg, issue, _parse_json_object(result_content),
                 )
             ]
             result_sources.extend(list(continuation.get("artifacts") or []))
@@ -936,7 +926,8 @@ async def _inject_result(
                         'agent_output_root': materialized.parent.as_posix(),
                     }
         if settlement_details.get("agent_artifacts"):
-            continuation = _build_continuation_payload(
+            continuation = await asyncio.to_thread(
+                _build_continuation_payload,
                 identifier=identifier,
                 reg=reg,
                 issue=issue,
@@ -949,7 +940,10 @@ async def _inject_result(
                 ),
             )
 
-        _record_tracker_result(
+        if _registry.get(identifier) is not reg:
+            return False
+        await asyncio.to_thread(
+            _record_tracker_result,
             identifier=identifier,
             reg=reg,
             issue=issue,
@@ -958,7 +952,8 @@ async def _inject_result(
             workdir=workdir,
         )
 
-        allowed, fence_reason = _workspace_lifecycle_allows_write(
+        allowed, fence_reason = await asyncio.to_thread(
+            _workspace_lifecycle_allows_write,
             reg=reg,
             issue=issue,
             workdir=workdir,
@@ -968,8 +963,9 @@ async def _inject_result(
                 f"[async-watcher] Suppressed delivery for {identifier}: "
                 f"{fence_reason}"
             )
-            _registry.pop(identifier, None)
-            _injected.add(identifier)
+            _finish_watch_registration(identifier, reg)
+            return False
+        if _registry.get(identifier) is not reg:
             return False
 
         if not session_id:
@@ -1030,16 +1026,18 @@ async def _inject_result(
         if delivery_status not in {"delivered", "already_delivered", "stored"}:
             _pending_session_ids.add(session_id)
 
-        _mark_sync_success(
+        await _mark_sync_success(
             identifier=identifier,
             reg=reg,
             issue=issue,
             workdir=workdir,
             continuation=continuation,
         )
-        _record_async_runtime(
+        await asyncio.to_thread(
+            _record_async_runtime,
             identifier,
             status="completed",
+            tracker_task_id=str(issue.get("id") or ""),
             phase="injected",
             session_id=session_id,
             target_server=str(reg.get("target_server", "") or ""),
@@ -1080,13 +1078,14 @@ async def _inject_result(
         return True
     except Exception as exc:
         print(f"[async-watcher] Failed to synchronize result for {identifier}: {exc}")
-        _mark_sync_failure(
-            identifier=identifier,
-            reg=reg,
-            issue=issue,
-            workdir=workdir,
-            error=exc,
-        )
+        if _registry.get(identifier) is reg:
+            await _mark_sync_failure(
+                identifier=identifier,
+                reg=reg,
+                issue=issue,
+                workdir=workdir,
+                error=exc,
+            )
         return False
 
 
@@ -1106,78 +1105,77 @@ async def reconcile_job(
     identifier = str(job_identifier or "").strip()
     if not identifier:
         return {"status": "invalid", "error": "job identifier is required"}
-    previous_reg = dict(_registry.get(identifier) or {})
-    register(
-        identifier,
-        session_id,
-        job_id=job_id,
-        target_server=target_server,
-        target_tool=target_tool,
-        workdir=workdir,
-        protein_run=protein_run,
-    )
-    reg = _registry.get(identifier)
-    if reg is None:
+    if identifier in _observing:
+        return {"status": "syncing", "error": "后台结果正在同步，请稍后查看。"}
+    if not _enabled():
         return {"status": "disabled", "error": "async watcher is disabled"}
-    reg.update(
-        {
-            "sync_status": "pending",
-            "retry_count": 0,
-            "next_retry_at": 0.0,
-            "last_error": "",
-            "last_error_at": "",
-        }
-    )
-    _injected.discard(identifier)
-    issues = _load_registry_issues(workdir)
-    try:
-        from ..server.state import ServerState
 
-        server_workdir = str(ServerState.get_workdir() or "").strip()
-    except Exception:
-        server_workdir = ""
-    if server_workdir and server_workdir != str(workdir or "").strip():
-        issues = _dedupe_issues([*issues, *_load_issues(server_workdir)])
-    issue = next(
-        (
-            item
-            for item in issues
-            if str(item.get("identifier") or "").strip() == identifier
-        ),
-        None,
-    )
-    if issue is None:
-        if previous_reg:
-            _registry[identifier] = previous_reg
-        else:
-            _registry.pop(identifier, None)
-        return {"status": "not_found", "error": "tracker issue not found"}
-    persisted_sync = (
-        (issue.get("workspace") or {}).get("async_watcher")
-        if isinstance(issue.get("workspace"), dict)
-        and isinstance((issue.get("workspace") or {}).get("async_watcher"), dict)
-        else {}
-    )
-    if persisted_sync:
-        reg["run_settled"] = bool(persisted_sync.get("run_settled", False))
-    state = str(issue.get("state") or "").strip().lower()
-    if state not in {"done", "closed", "cancelled", "canceled", "completed", "failed", "error"}:
-        reg["status"] = state or "queued"
-        return {"status": "not_terminal", "issue_state": state or "unknown"}
-    synchronized = await _inject_result(
-        identifier=identifier,
-        reg=reg,
-        issue=issue,
-        agent_event_emitter=agent_event_emitter,
-        workdir=workdir,
-    )
-    latest = _registry.get(identifier, reg)
-    return {
-        "status": "succeeded" if synchronized else str(latest.get("sync_status") or "sync_failed"),
-        "issue_state": state,
-        "retry_count": max(0, int(latest.get("retry_count") or 0)),
-        "error": str(latest.get("last_error") or ""),
-    }
+    _observing.add(identifier)
+    try:
+        previous_reg = _registry.get(identifier)
+        was_injected = identifier in _injected
+        runtime_events: list[dict[str, Any]] = []
+        register(
+            identifier, session_id, job_id=job_id, target_server=target_server, target_tool=target_tool,
+            workdir=workdir, protein_run=protein_run, _pending_runtime_events=runtime_events,
+        )
+        reg = _registry.get(identifier)
+        if reg is None or reg is previous_reg:
+            return {"status": "disabled", "error": "async watcher is disabled"}
+        try:
+            from ..server.state import ServerState
+
+            server_workdir = str(ServerState.get_workdir() or "").strip()
+        except Exception:
+            server_workdir = ""
+        scopes = _registry_issue_scopes(workdir, server_workdir=server_workdir)
+        try:
+            issues = await asyncio.to_thread(_read_registry_issues, (identifier,), scopes)
+        except (Exception, asyncio.CancelledError):
+            _restore_watch_registration(identifier, reg, previous_reg, was_injected)
+            raise
+        if _registry.get(identifier) is not reg:
+            return {"status": "syncing", "error": "任务的同步登记已更新。"}
+        if not issues:
+            _restore_watch_registration(identifier, reg, previous_reg, was_injected)
+            return {"status": "not_found", "error": "tracker issue not found"}
+        if runtime_events:
+            await asyncio.to_thread(_record_recovered_registrations, runtime_events)
+        if _registry.get(identifier) is not reg:
+            return {"status": "syncing", "error": "任务的同步登记已更新。"}
+        issue = issues[0]
+        workspace = issue.get("workspace") or {}
+        persisted_sync = workspace.get("async_watcher")
+        if isinstance(persisted_sync, dict):
+            reg["run_settled"] = bool(persisted_sync.get("run_settled", False))
+        state = str(issue.get("state") or "").strip().lower()
+        if state not in _TERMINAL_ISSUE_STATES:
+            reg["status"] = state or "queued"
+            return {"status": "not_terminal", "issue_state": state or "unknown"}
+        synchronized = await _inject_result(
+            identifier=identifier, reg=reg, issue=issue, agent_event_emitter=agent_event_emitter, workdir=workdir,
+        )
+        return {
+            "status": "succeeded" if synchronized else str(reg.get("sync_status") or "sync_failed"),
+            "issue_state": state,
+            "retry_count": max(0, int(reg.get("retry_count") or 0)),
+            "error": str(reg.get("last_error") or ""),
+        }
+    finally:
+        _observing.discard(identifier)
+
+
+def _restore_watch_registration(
+    identifier: str, reg: dict[str, Any], previous_reg: Optional[dict[str, Any]], was_injected: bool,
+) -> None:
+    if _registry.get(identifier) is not reg:
+        return
+    if previous_reg is not None:
+        _registry[identifier] = previous_reg
+    else:
+        _registry.pop(identifier, None)
+    if was_injected:
+        _injected.add(identifier)
 
 
 def _collect_job_id_candidates(
@@ -1392,26 +1390,6 @@ def _nested_get(payload: Any, keys: tuple[str, ...]) -> Any:
         if value not in (None, ""):
             return value
     return None
-
-
-def _business_failure_reason(payload: Any) -> str:
-    if not isinstance(payload, dict):
-        return ""
-    if bool(payload.get("isError")):
-        return "tool_result_is_error"
-    for key in ("status", "state", "result_status"):
-        value = payload.get(key)
-        text = str(value or "").strip().lower()
-        if text in {"failed", "error", "cancelled", "canceled", "terminated", "timed_out"}:
-            return f"{key}={value}"
-    for key in ("result_code", "validated", "success", "ok"):
-        if key in payload and payload.get(key) is False:
-            return f"{key}=false"
-    for nested_key in ("structuredContent", "result", "data", "summary"):
-        reason = _business_failure_reason(payload.get(nested_key))
-        if reason:
-            return reason
-    return ""
 
 
 def _extract_error_summary(payload: Any) -> str:
@@ -1763,10 +1741,11 @@ def _result_payload_for_summary(
     if isinstance(collect_payload, dict) and not collect_payload.get('isError'):
         # The tracker persists the MCP envelope, while Job Protocol's receipt
         # and actual result live in its structured response.
-        for candidate in (collect_payload.get('structuredContent'), _parse_json_object(_content_text(collect_payload))):
-            if isinstance(candidate, dict) and candidate.get('job_id') and 'status' in candidate:
-                collect_payload = candidate
-                break
+        candidate = collect_payload.get('structuredContent')
+        if not (isinstance(candidate, dict) and candidate.get('job_id') and 'status' in candidate):
+            candidate = _parse_json_object(_content_text(collect_payload))
+        if isinstance(candidate, dict) and candidate.get('job_id') and 'status' in candidate:
+            collect_payload = candidate
     result_payload = None
     for path in _candidate_result_files(reg, issue, collect_payload):
         loaded = _read_json_file(path)
@@ -1787,7 +1766,7 @@ def _continuation_status(issue: dict[str, Any], result_payload: Any) -> tuple[st
     result_state = str(_nested_get(result_payload, ("status", "state", "result_status")) or "").strip().lower()
     if normalized not in {"failed", "error"} and result_state in {"cancelled", "canceled", "terminated"}:
         return "cancelled", f"result_status={result_state}"
-    reason = _business_failure_reason(result_payload)
+    reason = job_failure_reason(result_payload)
     if normalized in {"failed", "error"} or reason:
         return "failed", reason or f"issue_state={state}"
     return "completed", ""
@@ -1993,8 +1972,14 @@ def _session_is_running(session_id: str) -> bool:
 
 def _continuation_message_exists(messages: list[Any], identifier: str) -> bool:
     marker = f"[Symphony:{identifier}]"
+    message_id = f"msg-async-continuation-{identifier}"
     for msg in messages:
-        if marker in str(getattr(msg, "content", "") or ""):
+        if getattr(msg, "role", None) != "assistant":
+            continue
+        if getattr(msg, "id", None) == message_id:
+            return True
+        # Older completion cards used the marker rather than the canonical ID.
+        if str(getattr(msg, "content", "") or "").lstrip().startswith(marker):
             return True
     return False
 
@@ -2112,50 +2097,33 @@ async def _flush_pending_continuations() -> None:
             _pending_session_ids.discard(session_id)
 
 
-def _dedupe_issues(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    by_key: dict[str, dict[str, Any]] = {}
-    order: list[str] = []
-    for issue in issues:
-        if not isinstance(issue, dict):
+def _registry_issue_scopes(workdir: str, *, server_workdir: str = "") -> tuple[str, ...]:
+    base = str(workdir or "").strip()
+    scopes = dict.fromkeys([base])
+    for reg in _registry.values():
+        scope = str(reg.get("workdir") or "").strip()
+        if scope:
+            scopes[scope] = None
+    if server_workdir and server_workdir != base:
+        scopes.pop(server_workdir, None)
+        scopes[server_workdir] = None
+    return tuple(scopes)
+
+
+def _read_registry_issues(identifiers: tuple[str, ...], scopes: tuple[str, ...]) -> list[dict[str, Any]]:
+    from .shared_tracker import SharedTracker
+
+    # Keep the first occurrence's order and the last scope's copy of each issue.
+    by_identifier = {}
+    for scope in scopes:
+        try:
+            issues = SharedTracker.issues_by_identifiers(identifiers, workdir=scope or None)
+        except Exception:
             continue
-        key = str(issue.get("identifier") or issue.get("id") or "").strip()
-        if not key:
-            continue
-        if key not in by_key:
-            order.append(key)
-        by_key[key] = issue
-    return [by_key[key] for key in order if key in by_key]
-
-
-def _load_registry_issues(workdir: str = "") -> list[dict[str, Any]]:
-    issues = list(_load_issues(workdir))
-    loaded_workdirs = {str(workdir or "").strip()}
-    for reg in list(_registry.values()):
-        reg_workdir = str(reg.get("workdir", "") or "").strip()
-        if not reg_workdir or reg_workdir in loaded_workdirs:
-            continue
-        loaded_workdirs.add(reg_workdir)
-        issues.extend(_load_issues(reg_workdir))
-    return _dedupe_issues(issues)
-
-
-def _load_issues(workdir: str = "") -> list[dict[str, Any]]:
-    try:
-        from .shared_tracker import SharedTracker
-
-        store = SharedTracker.load_issue_store(workdir or None)
-        issues = store.get("issues", []) if isinstance(store, dict) else []
-        if isinstance(issues, list):
-            loaded: list[dict[str, Any]] = []
-            for item in issues:
-                if not isinstance(item, dict):
-                    continue
-                copied = dict(item)
-                copied["_tracker_workdir"] = str(workdir or "").strip()
-                loaded.append(copied)
-            return loaded
-    except Exception:
-        return []
+        for issue in issues:
+            issue["_tracker_workdir"] = scope
+            by_identifier[issue["identifier"].strip()] = issue
+    return list(by_identifier.values())
 
 
 def _workspace_lifecycle_allows_write(

@@ -3,6 +3,7 @@
 Routes retain their original paths and are registered by app.py.
 """
 
+import asyncio
 import mimetypes
 import os
 import time
@@ -18,8 +19,6 @@ from ._shared import (
     _PREVIEW_TICKET_COOKIE,
     _PREVIEW_TICKET_TTL_SECONDS,
     _job_action_diagnostics,
-    _load_job_registry,
-    _proxy_remote_artifact_download,
     _resolve_job_artifact_access,
     _submit_job_action,
 )
@@ -30,19 +29,17 @@ from .job_workspace import (
     _normalize_preview_ports_local,
     _preview_cookie_path,
     _preview_entry_kind_for_path,
-    _proxy_remote_artifact_json,
     _relative_artifact_path,
 )
 from .auth import auth_required
 from .files_api import _is_unsafe_inline_file
 from .job_workspace import (
     _build_job_timeline,
-    _build_job_workspace_summary,
     _build_resubmission_input,
     _build_submit_input_from_job_and_issue,
     _find_related_symphony_issue,
-    _get_job_workspace_or_404,
-    _normalize_lifecycle_status,
+    _load_job_workspace,
+    _load_tracker_events,
     _rewrite_preview_location,
     _sign_preview_ticket,
     _verify_preview_ticket,
@@ -53,10 +50,12 @@ workspace_router = APIRouter()
 router = APIRouter()
 
 
-def _get_job_workspace_for_request(job_id: str, request: Request) -> dict[str, Any]:
-    workspace = _get_job_workspace_or_404(job_id)
+async def _load_job_for_request(
+    job_id: str, request: Request
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    job, workspace = await _load_job_workspace(job_id)
     if not auth_required():
-        return workspace
+        return job, workspace
     workspace_context = _workspace_context_from_request(request)
     owner = workspace.get("owner") if isinstance(workspace.get("owner"), dict) else {}
     owner_tenant = str(owner.get("tenant_id") or "").strip()
@@ -70,13 +69,12 @@ def _get_job_workspace_for_request(job_id: str, request: Request) -> dict[str, A
         or owner_workspace != workspace_context.workspace_id
     ):
         raise HTTPException(404, f"job not found: {job_id}")
-    return workspace
+    return job, workspace
 
 
-@workspace_router.get("/api/jobs/{job_id}/workspace")
-async def get_job_workspace(job_id: str, request: Request):
-    workspace = _get_job_workspace_for_request(job_id, request)
-    related_issue = _find_related_symphony_issue(workspace)
+def _hydrate_job_timeline(job_id: str, workspace: dict[str, Any]) -> dict[str, Any] | None:
+    related = _find_related_symphony_issue(workspace)
+    related_issue = related.issue if related else None
     if related_issue:
         workspace["issue_identifier"] = str(
             workspace.get("issue_identifier") or related_issue.get("identifier") or ""
@@ -94,9 +92,21 @@ async def get_job_workspace(job_id: str, request: Request):
         workspace.setdefault("cancel_actions", [])
         workspace.setdefault("issue_state", "")
         workspace.setdefault("result_summary", "")
-    workspace["lifecycle_status"] = _normalize_lifecycle_status(workspace, related_issue)
-    workspace["timeline"] = _build_job_timeline(job_id, workspace, related_issue)
-    workspace.update(await _job_action_diagnostics(job_id, workspace, related_issue))
+    tracker_events = _load_tracker_events([related]).get((related.workdir, related.task_id), ()) if related else ()
+    workspace["lifecycle_status"], workspace["timeline"] = _build_job_timeline(
+        job_id, workspace, related_issue, tracker_events=tracker_events,
+        tracker_workdir=related.workdir if related else None,
+    )
+    return related_issue
+
+
+@workspace_router.get("/api/jobs/{job_id}/workspace")
+async def get_job_workspace(job_id: str, request: Request):
+    job, workspace = await _load_job_for_request(job_id, request)
+    related_issue = await asyncio.to_thread(_hydrate_job_timeline, job_id, workspace)
+    workspace.update(await _job_action_diagnostics(
+        job_id, job, workspace, related_issue, lifecycle_status=workspace["lifecycle_status"],
+    ))
 
     return {
         "job_id": job_id,
@@ -106,34 +116,20 @@ async def get_job_workspace(job_id: str, request: Request):
 
 @router.get("/api/jobs/{job_id}/timeline")
 async def get_job_timeline(job_id: str, request: Request):
-    workspace = _get_job_workspace_for_request(job_id, request)
-    related_issue = _find_related_symphony_issue(workspace)
-    if related_issue:
-        workspace["cancel_actions"] = (
-            related_issue.get("cancel_actions")
-            if isinstance(related_issue.get("cancel_actions"), list)
-            else []
-        )
-        workspace["issue_state"] = str(related_issue.get("state", "") or "")
-        workspace["result_summary"] = str(related_issue.get("result_summary", "") or "")
-    timeline = _build_job_timeline(job_id, workspace, related_issue)
+    _, workspace = await _load_job_for_request(job_id, request)
+    await asyncio.to_thread(_hydrate_job_timeline, job_id, workspace)
     return {
         "job_id": job_id,
-        "lifecycle_status": _normalize_lifecycle_status(workspace, related_issue),
-        "timeline": timeline,
+        "lifecycle_status": workspace["lifecycle_status"],
+        "timeline": workspace["timeline"],
     }
 
 
 @router.get("/api/jobs/{job_id}/submission")
 async def get_job_submission(job_id: str, request: Request):
-    _get_job_workspace_for_request(job_id, request)
-    registry = _load_job_registry()
-    job = registry.get(job_id)
-    if not isinstance(job, dict):
-        raise HTTPException(404, f"job not found: {job_id}")
-
-    workspace = _build_job_workspace_summary(job_id, job)
-    issue = _find_related_symphony_issue(workspace)
+    job, workspace = await _load_job_for_request(job_id, request)
+    related = await asyncio.to_thread(_find_related_symphony_issue, workspace)
+    issue = related.issue if related else None
     submit_input = _build_submit_input_from_job_and_issue(job_id, job, issue)
     if not submit_input:
         raise HTTPException(404, "submit payload is not available for this job")
@@ -167,24 +163,77 @@ async def get_job_submission(job_id: str, request: Request):
 
 @router.post("/api/jobs/{job_id}/retry")
 async def retry_job(job_id: str, payload: JobActionRequest, request: Request):
-    _get_job_workspace_for_request(job_id, request)
+    source = await _load_job_for_request(job_id, request)
     return await _submit_job_action(
         job_id=job_id,
         action="retry",
         reuse_issue=bool(payload.reuse_issue if payload.reuse_issue is not None else True),
         reason=str(payload.reason or "").strip(),
+        source=source,
     )
 
 
 @router.post("/api/jobs/{job_id}/resume")
 async def resume_job(job_id: str, payload: JobActionRequest, request: Request):
-    _get_job_workspace_for_request(job_id, request)
+    source = await _load_job_for_request(job_id, request)
     return await _submit_job_action(
         job_id=job_id,
         action="resume",
         reuse_issue=bool(payload.reuse_issue if payload.reuse_issue is not None else True),
         reason=str(payload.reason or "").strip(),
+        source=source,
     )
+
+
+async def _proxy_remote_artifact_json(
+    remote_base_url: str,
+    endpoint: str,
+    params: dict[str, Any],
+) -> dict[str, Any]:
+    if not remote_base_url:
+        raise HTTPException(502, "Remote artifact base URL is not configured")
+    filtered = {k: v for k, v in params.items() if v not in (None, "")}
+    url = f"{remote_base_url.rstrip('/')}{endpoint}"
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, params=filtered) as resp:
+                data = await resp.json(content_type=None)
+                if resp.status >= 400:
+                    detail = data.get("detail") if isinstance(data, dict) else None
+                    raise HTTPException(resp.status, str(detail or "Remote artifact request failed"))
+                return data if isinstance(data, dict) else {}
+    except HTTPException:
+        raise
+    except aiohttp.ClientError as exc:
+        raise HTTPException(502, f"Remote artifact request failed: {exc}")
+
+
+async def _proxy_remote_artifact_download(
+    remote_base_url: str,
+    endpoint: str,
+    params: dict[str, Any],
+) -> Response:
+    if not remote_base_url:
+        raise HTTPException(502, "Remote artifact base URL is not configured")
+    filtered = {k: v for k, v in params.items() if v not in (None, "")}
+    url = f"{remote_base_url.rstrip('/')}{endpoint}"
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, params=filtered) as resp:
+                body = await resp.read()
+                headers: dict[str, str] = {}
+                for header_name in ("Content-Type", "Content-Disposition"):
+                    value = resp.headers.get(header_name)
+                    if value:
+                        headers[header_name.lower()] = value
+                if resp.status >= 400:
+                    detail = body.decode("utf-8", errors="replace")[:400]
+                    raise HTTPException(resp.status, detail or "Remote artifact download failed")
+                return Response(content=body, status_code=resp.status, headers=headers)
+    except HTTPException:
+        raise
+    except aiohttp.ClientError as exc:
+        raise HTTPException(502, f"Remote artifact download failed: {exc}")
 
 
 @router.get("/api/jobs/{job_id}/artifacts")
@@ -194,7 +243,7 @@ async def list_job_artifacts(
     path: str = Query(default=""),
     root: str = Query(default=""),
 ):
-    workspace = _get_job_workspace_for_request(job_id, request)
+    _, workspace = await _load_job_for_request(job_id, request)
     artifact_source, target_path, normalized_root = _resolve_job_artifact_access(
         workspace,
         root=root,
@@ -247,7 +296,7 @@ async def get_job_artifact_content(
     path: str = Query(...),
     root: str = Query(default=""),
 ):
-    workspace = _get_job_workspace_for_request(job_id, request)
+    _, workspace = await _load_job_for_request(job_id, request)
     artifact_source, target_path, normalized_root = _resolve_job_artifact_access(
         workspace,
         root=root,
@@ -294,7 +343,7 @@ async def download_job_artifact(
     root: str = Query(default=""),
     inline: Optional[bool] = Query(default=False),
 ):
-    workspace = _get_job_workspace_for_request(job_id, request)
+    _, workspace = await _load_job_for_request(job_id, request)
     artifact_source, target_path, normalized_root = _resolve_job_artifact_access(
         workspace,
         root=root,
@@ -324,7 +373,7 @@ async def download_job_artifact(
 
 @router.post("/api/jobs/{job_id}/preview-ticket")
 async def create_job_preview_ticket(job_id: str, payload: JobPreviewTicketRequest, request: Request):
-    workspace = _get_job_workspace_for_request(job_id, request)
+    _, workspace = await _load_job_for_request(job_id, request)
     preview_ports = _normalize_preview_ports_local(workspace.get("preview_ports"))
     if int(payload.port) not in preview_ports:
         raise HTTPException(400, f"preview port is not enabled for job: {payload.port}")
@@ -349,7 +398,7 @@ async def proxy_job_preview(
     subpath: str = "",
     ticket: Optional[str] = Query(default=None),
 ):
-    workspace = _get_job_workspace_or_404(job_id)
+    _, workspace = await _load_job_workspace(job_id)
     preview_ports = _normalize_preview_ports_local(workspace.get("preview_ports"))
     if int(port) not in preview_ports:
         raise HTTPException(403, "Preview port is not allowed")

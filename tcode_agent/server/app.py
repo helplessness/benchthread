@@ -285,14 +285,8 @@ from .chat_setup import (
 from .guidance_runtime import (
     guidance_runtime as guidance_runtime,
 )
-from .issue_records import (
-    _extract_submit_input_from_description as _extract_submit_input_from_description,
-)
 from .job_artifacts_api import (
     get_job_workspace as get_job_workspace,
-)
-from .job_workspace import (
-    _read_json_file as _read_json_file,
 )
 from .kanban import (
     KanbanHiddenStore as KanbanHiddenStore,

@@ -15,6 +15,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
+from ..atomic_storage import file_transaction
+from ..runtime.shared_tracker import SharedTracker, task_orchestration
 from .plan_schema import Plan, PlanStatus, PlanStep, StepCategory, StepStatus
 
 
@@ -22,7 +24,6 @@ ORCHESTRATION_SCHEMA_VERSION = "orchestration.plan/v1"
 TASK_SPEC_VERSION = "task.spec/v1"
 MCP_TOOL_CONTRACT_VERSION = "mcp.tool/v1"
 _PLAN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-_TASK_TERMINAL_STATUSES = {"completed", "failed", "cancelled", "duplicate"}
 
 
 def _utc_path_workdir(workdir: Optional[str | Path] = None) -> Path:
@@ -85,18 +86,6 @@ def _task_status_to_step_status(status: Any) -> StepStatus:
     if text in {"claimed", "running", "retrying", "review_pending"}:
         return StepStatus.IN_PROGRESS
     return StepStatus.PENDING
-
-
-
-
-def _task_orchestration(task: dict[str, Any]) -> dict[str, Any]:
-    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
-    workspace = task.get("workspace") if isinstance(task.get("workspace"), dict) else {}
-    for source in (metadata, workspace):
-        payload = source.get("orchestration") if isinstance(source, dict) else {}
-        if isinstance(payload, dict) and payload:
-            return dict(payload)
-    return {}
 
 
 def build_mcp_tool_contract(
@@ -295,6 +284,50 @@ def _plan_dag(plan: Plan) -> dict[str, Any]:
     }
 
 
+def _prepare_plan(plan: Plan) -> None:
+    plan.validate()
+    plan.metadata["schema_version"] = ORCHESTRATION_SCHEMA_VERSION
+    plan.metadata["dag"] = _plan_dag(plan)
+
+
+def _plan_payload(plan: Plan) -> dict[str, Any]:
+    return {
+        "schema_version": ORCHESTRATION_SCHEMA_VERSION,
+        "plan": plan.to_dict(),
+        "dag": plan.metadata["dag"],
+        "progress": plan.progress(),
+    }
+
+
+def _reconciliation_state(plan: Plan) -> tuple[Any, ...]:
+    return (
+        plan.status,
+        plan.validation_errors,
+        plan.metadata.get("schema_version"),
+        plan.metadata.get("dag"),
+        plan.metadata.get("related_task_count"),
+        tuple((step.status, step.notes, step.artifact_refs) for step in plan.steps),
+    )
+
+
+def _registered_step(task: dict[str, Any]) -> PlanStep | None:
+    link = task_orchestration(task)
+    spec = link.get("task_spec")
+    step_id = str(link.get("step_id") or "").strip()
+    if not step_id or not isinstance(spec, dict) or spec.get("task_spec_version") != TASK_SPEC_VERSION:
+        return None
+    executor = spec.get("executor") if isinstance(spec.get("executor"), dict) else {}
+    return PlanStep(
+        step_id=step_id,
+        content=str(spec.get("title") or task.get("title") or "Orchestration task"),
+        category=StepCategory.IMPLEMENT,
+        depends_on=_normalize_list(spec.get("depends_on")),
+        acceptance_criteria=["Task reaches completed, failed, or cancelled with a recorded result contract."],
+        assigned_to=str(executor.get("execution_channel") or "orchestrator"),
+        metadata={"task_spec": spec, "tool_contract": spec.get("contract") or {}},
+    )
+
+
 class OrchestrationManager:
     """Persist structured plans and reconcile DAG state from SharedTracker."""
 
@@ -305,7 +338,6 @@ class OrchestrationManager:
     @classmethod
     def _plan_path(cls, plan_id: str, workdir: Optional[str | Path] = None) -> Path:
         root = cls._storage_root(workdir).resolve()
-        root.mkdir(parents=True, exist_ok=True)
         normalized = _normalize_plan_id(plan_id)
         path = (root / f"{normalized}.json").resolve()
         try:
@@ -316,9 +348,10 @@ class OrchestrationManager:
 
     @classmethod
     def load_plan(cls, plan_id: str, workdir: Optional[str | Path] = None) -> Optional[Plan]:
-        path = cls._plan_path(plan_id, workdir)
-        if not path.exists():
-            return None
+        return cls._read_plan(cls._plan_path(plan_id, workdir))
+
+    @staticmethod
+    def _read_plan(path: Path) -> Optional[Plan]:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
@@ -333,20 +366,25 @@ class OrchestrationManager:
 
     @classmethod
     def save_plan(cls, plan: Plan, workdir: Optional[str | Path] = None) -> dict[str, Any]:
-        plan.validate()
-        plan.metadata["schema_version"] = ORCHESTRATION_SCHEMA_VERSION
-        plan.metadata["dag"] = _plan_dag(plan)
-        plan.touch()
-        payload = {
-            "schema_version": ORCHESTRATION_SCHEMA_VERSION,
-            "plan": plan.to_dict(),
-            "dag": plan.metadata["dag"],
-            "progress": plan.progress(),
-        }
         path = cls._plan_path(plan.plan_id, workdir)
+        with file_transaction(path):
+            return cls._save_plan(plan, path)
+
+    @classmethod
+    def _save_plan(cls, plan: Plan, path: Path) -> dict[str, Any]:
+        _prepare_plan(plan)
+        return cls._write_plan(plan, path)
+
+    @staticmethod
+    def _write_plan(plan: Plan, path: Path) -> dict[str, Any]:
+        plan.touch()
+        payload = _plan_payload(plan)
         tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        try:
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
         return payload
 
     @classmethod
@@ -365,7 +403,7 @@ class OrchestrationManager:
         return plans
 
     @classmethod
-    def ensure_mcp_task_plan(
+    def prepare_mcp_task_plan(
         cls,
         *,
         identifier: str,
@@ -376,12 +414,11 @@ class OrchestrationManager:
         tool_args: dict[str, Any],
         execution_channel: str,
         submit_input: dict[str, Any],
-        session_id: str = "",
         workdir: Optional[str | Path] = None,
         plan_id: str = "",
         depends_on: Optional[list[str]] = None,
     ) -> dict[str, Any]:
-        """Create or update a structured plan for an async MCP task."""
+        """Prepare the plan link that will be stored with an accepted task."""
 
         resolved_plan_id = _safe_plan_id(plan_id or f"orch-{identifier.lower()}")
         step_id = _safe_plan_id(f"step-{issue_id or identifier}")[:64]
@@ -406,71 +443,18 @@ class OrchestrationManager:
             contract=contract,
         )
 
-        plan = cls.load_plan(resolved_plan_id, workdir) or Plan.create(
-            goal=title or f"Run {server_name}.{tool_name}",
-            session_id=session_id,
-            steps=[],
-            acceptance_criteria=["All orchestration task specs reach a terminal state."],
-            context_summary=f"Structured orchestration plan for {server_name}.{tool_name}.",
-        )
-        plan.plan_id = resolved_plan_id
-        plan.session_id = session_id or plan.session_id
-        plan.status = PlanStatus.EXECUTING
-
-        existing_index = next(
-            (idx for idx, item in enumerate(plan.steps) if item.step_id == step_id),
-            -1,
-        )
-        step = PlanStep(
-            step_id=step_id,
-            content=title or f"{server_name}.{tool_name}",
-            category=StepCategory.IMPLEMENT,
-            status=StepStatus.PENDING,
-            depends_on=list(depends_on or []),
-            acceptance_criteria=["Task reaches completed, failed, or cancelled with a recorded result contract."],
-            assigned_to=str(execution_channel or "orchestrator"),
-            metadata={
-                "task_spec": task_spec,
-                "tool_contract": contract,
-            },
-        )
-        if existing_index >= 0:
-            plan.steps[existing_index] = step
-        else:
-            plan.steps.append(step)
-        plan.log_event(
-            "task_spec_registered",
-            summary=_short_text(title or f"{server_name}.{tool_name}"),
-            payload={"step_id": step_id, "task_id": issue_id, "identifier": identifier},
-        )
-        saved = cls.save_plan(plan, workdir)
+        path = cls._plan_path(resolved_plan_id, workdir)
         orchestration = {
             "schema_version": ORCHESTRATION_SCHEMA_VERSION,
-            "plan_id": plan.plan_id,
+            "plan_id": resolved_plan_id,
             "step_id": step_id,
             "task_id": issue_id,
             "identifier": identifier,
             "dependencies": list(depends_on or []),
             "task_spec": task_spec,
-            "plan_path": cls._plan_path(plan.plan_id, workdir).as_posix(),
+            "plan_path": path.as_posix(),
         }
-        return {
-            "orchestration": orchestration,
-            "tool_contract": contract,
-            "plan": saved,
-        }
-
-    @classmethod
-    def _related_tasks(cls, plan_id: str, workdir: Optional[str | Path]) -> list[dict[str, Any]]:
-        from ..runtime.shared_tracker import SharedTracker
-
-        tasks = SharedTracker.list_tasks(str(workdir) if workdir is not None else None, limit=5000)
-        related = []
-        for task in tasks:
-            orchestration = _task_orchestration(task)
-            if str(orchestration.get("plan_id", "") or "").strip() == plan_id:
-                related.append(task)
-        return related
+        return {"orchestration": orchestration, "tool_contract": contract}
 
     @classmethod
     def reconcile_plan(
@@ -480,15 +464,23 @@ class OrchestrationManager:
     ) -> dict[str, Any]:
         """Recompute plan DAG state from SharedTracker task statuses."""
 
-        plan = cls.load_plan(plan_id, workdir)
-        if plan is None:
+        path = cls._plan_path(plan_id, workdir)
+        tracker_workdir = str(workdir) if workdir is not None else None
+        if not path.is_file() and not SharedTracker.db_path(tracker_workdir).is_file():
             return {}
+        with file_transaction(path):
+            return cls._reconcile_plan(path, tracker_workdir)
 
-        related_tasks = cls._related_tasks(plan.plan_id, workdir)
+    @classmethod
+    def _reconcile_plan(cls, path: Path, workdir: Optional[str]) -> dict[str, Any]:
+        plan = cls._read_plan(path)
+        previous_state = _reconciliation_state(plan) if plan is not None else None
+
+        related_tasks = SharedTracker.tasks_for_plan(plan.plan_id if plan is not None else path.stem, workdir)
         by_step: dict[str, dict[str, Any]] = {}
         by_task_id: dict[str, dict[str, Any]] = {}
         for task in related_tasks:
-            orchestration = _task_orchestration(task)
+            orchestration = task_orchestration(task)
             step_id = str(orchestration.get("step_id", "") or "").strip()
             task_id = str(orchestration.get("task_id", "") or task.get("task_id", "") or "").strip()
             if step_id:
@@ -496,6 +488,32 @@ class OrchestrationManager:
             if task_id:
                 by_task_id[task_id] = task
 
+        existing_steps = {step.step_id for step in plan.steps} if plan is not None else set()
+        for step_id, task in by_step.items():
+            if step_id in existing_steps or (step := _registered_step(task)) is None:
+                continue
+            if plan is None:
+                executor = step.metadata["task_spec"].get("executor")
+                executor = executor if isinstance(executor, dict) else {}
+                plan = Plan(
+                    plan_id=path.stem,
+                    goal=step.content,
+                    status=PlanStatus.EXECUTING,
+                    acceptance_criteria=["All orchestration task specs reach a terminal state."],
+                    context_summary=(
+                        f"Structured orchestration plan for {executor.get('server', '')}.{executor.get('tool', '')}."
+                    ),
+                )
+            plan.session_id = task["session_id"] or plan.session_id
+            plan.steps.append(step)
+            plan.log_event(
+                "task_spec_registered",
+                summary=_short_text(step.content),
+                payload={"step_id": step_id, "task_id": task["task_id"], "identifier": task["identifier"]},
+            )
+
+        if plan is None:
+            return {}
         for step in plan.steps:
             task_spec = (
                 step.metadata.get("task_spec")
@@ -516,7 +534,6 @@ class OrchestrationManager:
                 step.notes = _short_text(task.get("result_summary"), 1200)
             if task.get("error_summary"):
                 step.notes = _short_text(task.get("error_summary"), 1200)
-            workspace = task.get("workspace") if isinstance(task.get("workspace"), dict) else {}
             artifacts = workspace.get("artifacts") if isinstance(workspace.get("artifacts"), list) else []
             if artifacts:
                 step.artifact_refs = [str(item or "").strip() for item in artifacts if str(item or "").strip()]
@@ -531,9 +548,12 @@ class OrchestrationManager:
         elif plan.status == PlanStatus.DRAFT:
             plan.status = PlanStatus.APPROVED
 
-        dag = _plan_dag(plan)
-        plan.metadata["dag"] = dag
         plan.metadata["related_task_count"] = len(related_tasks)
+        _prepare_plan(plan)
+        if _reconciliation_state(plan) == previous_state:
+            return _plan_payload(plan)
+
+        dag = plan.metadata["dag"]
         plan.log_event(
             "dag_reconciled",
             summary=f"Ready={len(dag['ready_step_ids'])}, blocked={len(dag['blocked_step_ids'])}",
@@ -543,7 +563,7 @@ class OrchestrationManager:
                 "progress": plan.progress(),
             },
         )
-        return cls.save_plan(plan, workdir)
+        return cls._write_plan(plan, path)
 
     @classmethod
     def reconcile_from_task(
@@ -551,7 +571,7 @@ class OrchestrationManager:
         task: dict[str, Any],
         workdir: Optional[str | Path] = None,
     ) -> dict[str, Any]:
-        orchestration = _task_orchestration(task)
+        orchestration = task_orchestration(task)
         plan_id = str(orchestration.get("plan_id", "") or "").strip()
         if not plan_id:
             return {}

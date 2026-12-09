@@ -92,6 +92,10 @@ mcp.*.local.json
 /.tcode-local copy/
 /tests/*
 !/tests/test_plugin_panels.py
+!/tests/test_async_resume.py
+!/tests/test_goal_mode.py
+!/tests/test_goal_tool_review.py
+!/tests/test_tool_execution_safety.py
 # 生产运行配置可能包含密码、Token 和代理凭据，只提交 examples 下的模板。
 config/sandbox_production.env
 

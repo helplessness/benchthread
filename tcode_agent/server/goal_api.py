@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..session.manager import SessionManager
 from .workspace_scope import _workspace_context_from_request, _session_owner_kwargs
 from .state import ServerState
-from .goal_mode import ACTIVE, public_goal, change_goal, goal_service, flush_goal_guidance, record_goal_guidance, received_goal_results
+from .goal_mode import ACTIVE, public_goal, change_goal, goal_service, flush_goal_guidance, record_goal_guidance, received_goal_results, goal_budget_clock
 
 router = APIRouter()
 
@@ -62,8 +62,15 @@ def goal_response(session, goal):
     # Observation belongs to every response, never to persisted goal metadata.
     if goal:
         goal = dict(goal)
+        if goal['status'] not in {'ready', 'running', 'recovering'}:
+            goal.pop('stage_message_id', None)
         goal.pop('progress_observations', None)
         goal.pop('pending_text_repair', None)  # Private verifier/source handoff.
+        goal.pop('pending_source_followup', None)
+        goal.pop('source_followup_revision', None)
+        goal.pop('source_search_revision', None)
+        goal.pop('source_route_claims', None)
+        goal.pop('stage_message_ids', None)
         goal.pop('text_repair_run_id', None)
         goal.pop('text_repair_revision', None)
         if 'edit_history' in goal:
@@ -165,7 +172,7 @@ async def _apply_goal_action(session_id, body, request):
             prior = {k: latest[k] for k in ('objective', 'criteria', 'progress', 'next_step', 'validation',
                                             'validation_message_id') if k in latest}
             latest.setdefault('edit_history', []).append(dict(prior, revision=body.revision, edited_at=time.time()))
-            for key in ('validation', 'validation_message_id', 'pending_text_repair',
+            for key in ('validation', 'validation_message_id', 'stage_message_id', 'pending_text_repair', 'pending_source_followup', 'source_route_claims',
                         'progress_observations', 'no_progress_rounds'):
                 latest.pop(key, None)
             latest.update(objective=objective, criteria=criteria, revision=body.revision + 1,
@@ -229,7 +236,7 @@ async def _apply_goal_action(session_id, body, request):
                 latest['desktop_permission_mode'] = body.desktop_permission_mode
             resume_after_questions(latest, session_id, allow_completed=True)
             if latest['status'] == 'needs_input':
-                if latest['deadline'] <= time.time() or latest['rounds_used'] >= latest['max_rounds']:
+                if latest['deadline'] <= goal_budget_clock(latest) or latest['rounds_used'] >= latest['max_rounds']:
                     latest['reason'] = '回答已保存；轮次或时间预算已耗尽，请增加预算后继续'
                 elif latest.get('waiting_questions') and any(q['status'] == 'pending' for q in latest.get('questions', [])):
                     latest['reason'] = '回答已保存；仍有未回答的问题，全部回答后继续'
@@ -246,13 +253,13 @@ async def _apply_goal_action(session_id, body, request):
         live = goal_service.tasks.get(session_id)
         if (ServerState.is_running(session_id) or _is_chat_session_busy(session_id)) and not (live and not live.done() and goal['status'] == 'running'):
             raise HTTPException(409, '请等待当前普通聊天结束后补充目标指导')
-        if goal['deadline'] <= time.time() or goal['rounds_used'] >= goal['max_rounds']:
+        if goal['deadline'] <= goal_budget_clock(goal) or goal['rounds_used'] >= goal['max_rounds']:
             raise HTTPException(409, '预算已耗尽，请明确增加预算后继续；补充指导不会自动增加预算')
         def guide(current):
             latest = public_goal(current)
             if not latest or latest['id'] != body.goal_id or latest['status'] in {'completed', 'stopped'}:
                 raise HTTPException(409, '目标状态已变化，请刷新后重试')
-            if latest['status'] == 'needs_input':
+            if latest['status'] in {'needs_input', 'blocked'} and latest.get('review_wait_started_at') is None:
                 latest.update(status='ready', reason='')
             latest['updated_at'] = time.time()
             record_goal_guidance(current, latest, body.note.strip())
@@ -273,6 +280,8 @@ async def _apply_goal_action(session_id, body, request):
             raise HTTPException(409, '请等待当前普通聊天运行结束后继续目标')
         if goal['status'] in ACTIVE and goal['status'] != 'recovering':
             raise HTTPException(409, '目标仍在运行或等待已有计算，不需要重复继续')
+        if goal.get('review_wait_started_at') is not None:
+            raise HTTPException(409, '目标在等待人工审核，请先处理审核；不需要手动继续')
         rounds = min(100, goal['max_rounds'] + body.extra_rounds)
         deadline = max(time.time(), goal['deadline']) + body.extra_minutes * 60 if body.extra_minutes else goal['deadline']
         if rounds <= goal['rounds_used'] or deadline <= time.time():

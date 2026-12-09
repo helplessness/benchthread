@@ -2539,15 +2539,14 @@ class Agent:
         根据代理权限规则解析工具操作
         返回：allow, deny, 或 ask
         """
-        rules = self.agent_info.permission or {}
-
         mode_override = self._mode_tool_override(tool_name)
-        if mode_override == "deny":
+        if mode_override in {"allow", "deny"}:
             return mode_override
-        if mode_override == "allow":
-            return mode_override
+        return self._configured_permission_action(tool_name, self.agent_info.permission or {}, patterns, mode_override)
 
-        alias_candidates = self._permission_alias_candidates(tool_name)
+    @classmethod
+    def _configured_permission_action(cls, tool_name, rules, patterns=None, fallback=None) -> str:
+        alias_candidates = cls._permission_alias_candidates(tool_name)
 
         # Safe presentation tools are globally available even for narrowly
         # scoped agents that use `"*": "deny"`. A specific tool/wildcard rule
@@ -2558,7 +2557,7 @@ class Agent:
                 if str(pattern) == "*" or not isinstance(action, str):
                     continue
                 if any(
-                    self._matches_permission_pattern(str(pattern), candidate)
+                    cls._matches_permission_pattern(str(pattern), candidate)
                     for candidate in alias_candidates
                 ):
                     explicit_action = action
@@ -2572,10 +2571,10 @@ class Agent:
         matched_action = None
         for pattern, action in rules.items():
             for candidate in alias_candidates:
-                if not self._matches_permission_pattern(str(pattern), candidate):
+                if not cls._matches_permission_pattern(str(pattern), candidate):
                     continue
                 if isinstance(action, dict) and patterns is not None:
-                    matched_action = self._resolve_nested_permission_action(
+                    matched_action = cls._resolve_nested_permission_action(
                         action,
                         patterns,
                     )
@@ -2584,7 +2583,7 @@ class Agent:
                     matched_action = action
                     break
 
-        resolved = str(matched_action or mode_override or "allow").strip().lower()
+        resolved = str(matched_action or fallback or "allow").strip().lower()
         return resolved if resolved in {"allow", "deny", "ask"} else "allow"
 
     # 用途：在工具上下文中执行权限检查，并处理单次或永久授权结果。

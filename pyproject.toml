@@ -81,4 +81,11 @@ include-package-data = true
 "tcode_agent.prompt" = ["templates/*.md"]
 
 [tool.pytest.ini_options]
-testpaths = ["scripts/tests"]
+testpaths = [
+  "scripts/tests",
+  "tests/test_async_resume.py",
+  "tests/test_goal_mode.py",
+  "tests/test_goal_tool_review.py",
+  "tests/test_plugin_panels.py",
+  "tests/test_tool_execution_safety.py",
+]

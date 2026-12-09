@@ -12,30 +12,30 @@ import difflib
 import json
 import copy
 import os
+import sqlite3
 from pathlib import Path
 from typing import Any, Optional
 
+from ..runtime.job_input import decode_json_object
+from ..runtime.shared_tracker import SharedTracker
 from ..tools.base import ToolContext
 from ..types import ToolResult
 from ..delegation import build_permission_delegation_metadata
 from ._utils import (
-    _agents_allowed_to_route_server,
     _async_submit_should_end_turn,
     _check_human_review_required,
     _context_control_workdir,
+    _context_workspace_claims,
     _extract_local_identifier_from_job_protocol_args,
-    _find_issue_by_identifier,
-    _get_agent_allowed_routed_servers,
     _get_turn_guard,
+    _issue_matches_workspace_claims,
     _list_server_tool_names,
-    _load_issue_store,
     _map_issue_state_to_job_status,
-    _maybe_parse_json_object,
     _normalize_routed_tool_args,
     _set_turn_guard,
-    _symphony_memory_issues_path,
     _turn_guard_submission_lock,
 )
+from .route_permissions import agents_allowed_to_route_server, get_agent_allowed_routed_servers
 
 
 class _ProxyTool:
@@ -132,7 +132,7 @@ def _extract_contract_payload(result: Any) -> dict[str, Any]:
         for item in content:
             if not isinstance(item, dict):
                 continue
-            parsed = _maybe_parse_json_object(str(item.get("text") or ""))
+            parsed = decode_json_object(str(item.get("text") or ""))
             if isinstance(parsed, dict):
                 return parsed
     return result
@@ -314,26 +314,20 @@ def _candidate_local_issue_workdirs(context: ToolContext) -> list[str]:
     if not isinstance(extra, dict):
         extra = {}
 
-    _append(extra.get("control_workdir"))
-    workspace = extra.get("agent_workspace")
-    if isinstance(workspace, dict):
-        _append(workspace.get("control_workdir"))
+    workdir = _context_control_workdir(context)
+    _append(workdir)
     _append(extra.get("workspace_root"))
     _append(extra.get("workdir"))
 
     server_workdir = str(os.environ.get("TCODE_WORKDIR") or "").strip()
-    tenant_id = str(extra.get("tenant_id", "") or "").strip()
-    user_id = str(extra.get("user_id", "") or "").strip()
-    workspace_id = str(extra.get("workspace_id", "") or "").strip()
+    claims = _context_workspace_claims(context)
+    tenant_id, user_id, workspace_id = (claims[key] for key in ("tenant_id", "user_id", "workspace_id"))
     if server_workdir and tenant_id and user_id and workspace_id:
         configured_root = str(os.environ.get("TCODE_USER_WORKDIRS_ROOT", "") or "").strip()
         workspace_root = Path(configured_root) if configured_root else Path(server_workdir) / "workdirs"
         if not workspace_root.is_absolute():
             workspace_root = Path(server_workdir) / workspace_root
         _append(workspace_root / tenant_id / user_id / workspace_id)
-
-    workdir = _context_control_workdir(context)
-    _append(workdir)
 
     # Workspace-scoped tracker DBs are often under
     # <server-workdir>/workdirs/<tenant>/<user>/<workspace>. Also check the server
@@ -361,15 +355,22 @@ def _find_local_issue_for_job_query(
     context: ToolContext,
 ) -> tuple[Optional[dict[str, Any]], list[str]]:
     checked: list[str] = []
+    claims = _context_workspace_claims(context)
+    control_workdir = _context_control_workdir(context)
     for workdir in _candidate_local_issue_workdirs(context):
-        issue_path = _symphony_memory_issues_path(workdir)
-        checked.append(str(issue_path))
-        store = _load_issue_store(issue_path)
-        issues = store.get("issues", [])
-        if not isinstance(issues, list):
+        db_path = SharedTracker.db_path(workdir)
+        if str(db_path) in checked:
             continue
-        issue = _find_issue_by_identifier(issues, identifier)
-        if issue is not None:
+        checked.append(str(db_path))
+        try:
+            if not db_path.is_file():
+                continue
+            issue = SharedTracker.find_symphony_issue(identifier, workdir)
+        except (OSError, sqlite3.Error):
+            continue
+        if issue and _issue_matches_workspace_claims(
+            issue, claims, trusted_store=bool(control_workdir) and _same_path(workdir, control_workdir),
+        ):
             return issue, checked
     return None, checked
 
@@ -391,7 +392,7 @@ def _simplified_submit_args(args: dict) -> tuple[Optional[dict], Optional[ToolRe
             raw_args = envelope
     for key in ("input", "input_config", "payload"):
         if key in raw_args:
-            raw_args[key] = _maybe_parse_json_object(raw_args[key])
+            raw_args[key] = decode_json_object(raw_args[key])
 
     raw = (
         raw_args.get("input")
@@ -400,7 +401,7 @@ def _simplified_submit_args(args: dict) -> tuple[Optional[dict], Optional[ToolRe
         or raw_args
     )
     if isinstance(raw, str):
-        raw = _maybe_parse_json_object(raw)
+        raw = decode_json_object(raw)
     if not isinstance(raw, dict):
         return None, None
 
@@ -514,7 +515,7 @@ def _simplified_submit_args(args: dict) -> tuple[Optional[dict], Optional[ToolRe
     # These built-in demo tools have no business parameter named arguments.
     demo_envelope = target_server == 'simple-demo-mcp' and target_tool in {'echo_text', 'sleep_then_echo'}
     if demo_envelope and 'arguments' in work and set(work) <= {'arguments', 'workspace_id'}:
-        envelope = _maybe_parse_json_object(work['arguments'])
+        envelope = decode_json_object(work['arguments'])
         siblings = {key: value for key, value in work.items() if key != 'arguments'}
         if isinstance(envelope, dict) and not siblings.keys() & envelope.keys():
             work = {**envelope, **siblings}
@@ -693,10 +694,10 @@ async def _proxy_submit_job(
     context_extra["async_continuation_policy"] = continuation_policy
     context.extra = context_extra
 
-    allowed_servers = _get_agent_allowed_routed_servers(context)
+    allowed_servers = get_agent_allowed_routed_servers(context)
     if allowed_servers is not None and target_server_key not in allowed_servers:
         allowed_text = ", ".join(sorted(allowed_servers)) if allowed_servers else "none"
-        route_agents = _agents_allowed_to_route_server(
+        route_agents = agents_allowed_to_route_server(
             target_server,
             _context_control_workdir(context),
         )
@@ -906,7 +907,6 @@ async def _submit_authorized_job(self, context, target_server, target_tool, targ
             },
         )
         if goal_review:
-            from ..runtime.shared_tracker import SharedTracker
             from ..server.goal_computation import auto_approve_computation
             saved = SharedTracker.get_review(review_id=review_issue.get('id', ''), workdir=session.workdir)
             if saved and await auto_approve_computation(saved, session):
@@ -1098,7 +1098,7 @@ def _proxy_local_issue_job_query(
             output=(
                 f"Async Symphony issue not found: {identifier}. "
                 "Refresh the SharedTracker-backed local issue list. "
-                f"Checked issue stores: {', '.join(checked_paths) or 'none'}"
+                f"Checked Tracker databases: {', '.join(checked_paths) or 'none'}"
             ),
             error="LOCAL issue not found",
         )

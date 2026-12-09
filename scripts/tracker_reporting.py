@@ -9,10 +9,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-try:
-    from tracker_token import read_tracker_token
-except ImportError:  # pragma: no cover - package-style test imports
-    from scripts.tracker_token import read_tracker_token
+from tcode_agent.runtime.job_input import tagged_json_object
+from tcode_agent.runtime.tracker_token import read_tracker_token
 
 
 class TrackerReportError(RuntimeError):
@@ -24,20 +22,9 @@ class TrackerReportError(RuntimeError):
 def extract_submit_input_from_prompt(prompt: str) -> dict[str, Any]:
     """Decode the first routed ``submit_job.input`` object from a prompt."""
 
-    text = str(prompt or "")
     for marker in ("submit_job.input:", "参数："):
-        marker_index = text.find(marker)
-        if marker_index < 0:
-            continue
-        payload = text[marker_index + len(marker) :]
-        object_index = payload.find("{")
-        if object_index < 0:
-            continue
-        try:
-            decoded, _ = json.JSONDecoder().raw_decode(payload[object_index:])
-        except (TypeError, ValueError, json.JSONDecodeError):
-            continue
-        if not isinstance(decoded, dict):
+        decoded = tagged_json_object(prompt, marker)
+        if decoded is None:
             continue
         nested = decoded.get("input")
         if marker == "参数：" and isinstance(nested, dict):

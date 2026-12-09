@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import aiohttp
 
+from ..runtime.job_input import decode_json_object
 from ..runtime.shared_tracker import SharedTracker
 if TYPE_CHECKING:
     from ..tools.base import ToolContext
@@ -192,6 +193,19 @@ def _context_workspace_claims(context: Optional[ToolContext]) -> dict[str, str]:
             claims["tenant_id"] = inferred_tenant
 
     return claims
+
+
+def _issue_matches_workspace_claims(
+    issue: dict[str, Any], claims: dict[str, str], *, trusted_store: bool,
+) -> bool:
+    workspace = issue.get("workspace") if isinstance(issue.get("workspace"), dict) else {}
+    recorded_workdir = workspace.get("control_workdir") or workspace.get("workdir") or ""
+    inferred = _workspace_owner_from_workdir(recorded_workdir)
+    for key, expected in claims.items():
+        actual = str(workspace.get(key) or inferred.get(key) or "").strip()
+        if expected and actual != expected and (actual or not trusted_store):
+            return False
+    return True
 
 
 def _inject_workspace_root_hint(payload: dict[str, Any], workspace_root: str) -> dict[str, Any]:
@@ -751,16 +765,6 @@ def _never_route_servers() -> set[str]:
     return {item.strip().lower() for item in raw.split(",") if item.strip()}
 
 
-# Keep the historical imports stable while the implementation lives in a
-# dependency-light module.  In particular, builtin TaskTool can import route
-# permissions without recursively importing this module through tools.base.
-from .route_permissions import (  # noqa: E402
-    agents_allowed_to_route_server as _agents_allowed_to_route_server,
-    get_agent_allowed_routed_servers as _get_agent_allowed_routed_servers,
-    normalize_allowed_routed_servers as _normalize_allowed_routed_servers,
-)
-
-
 async def _check_human_review_required(
     tool_server: str,
     tool_name: str,
@@ -901,19 +905,6 @@ def _enforce_direct_whitelist() -> bool:
     return _env_truthy("SYMPHONY_ENFORCE_DIRECT_WHITELIST", default=False)
 
 
-def _maybe_parse_json_object(value: Any) -> Any:
-    if isinstance(value, str):
-        text = value.strip()
-        if text.startswith("{") and text.endswith("}"):
-            try:
-                decoded = json.loads(text)
-                if isinstance(decoded, dict):
-                    return decoded
-            except Exception:
-                return value
-    return value
-
-
 def _normalize_routed_tool_args(args: dict, tool_name: str) -> dict:
     normalized = dict(args or {})
     call_values = normalized.pop('_tcode_context', None)
@@ -921,7 +912,7 @@ def _normalize_routed_tool_args(args: dict, tool_name: str) -> dict:
 
     for key in ("input", "input_config", "payload"):
         if key in normalized:
-            normalized[key] = _maybe_parse_json_object(normalized[key])
+            normalized[key] = decode_json_object(normalized[key])
 
     # For non-job-protocol tools, a single input_config wrapper usually means
     # the target tool expects direct named arguments.
@@ -991,25 +982,6 @@ async def _list_server_tool_names(server_name: str) -> set[str]:
     return names
 
 
-def _symphony_memory_issues_path(workdir: Optional[str]) -> Path:
-    configured = os.environ.get("SYMPHONY_MEMORY_ISSUES_FILE", "").strip()
-    if configured:
-        return Path(configured)
-    base = workdir or os.environ.get("TCODE_WORKDIR") or os.getcwd()
-    return Path(base) / "tmp" / "symphony_memory_issues.json"
-
-
-def _is_symphony_issue_store_path(path: Path) -> bool:
-    if path.name == "symphony_memory_issues.json" and path.parent.name == "tmp":
-        return True
-    try:
-        expected = _symphony_memory_issues_path(None).resolve(strict=False)
-        actual = path.resolve(strict=False)
-        return actual == expected
-    except Exception:
-        return path.name == "symphony_memory_issues.json"
-
-
 def _async_execution_mode() -> str:
     """返回进程级异步执行通道，并对旧值安全地收敛到 Symphony。
 
@@ -1049,7 +1021,7 @@ def _choose_async_execution_channel(
 def _extract_local_identifier_from_job_protocol_args(args: dict) -> str:
     raw = args.get("input") or args.get("input_config") or args
     if isinstance(raw, str):
-        raw = _maybe_parse_json_object(raw)
+        raw = decode_json_object(raw)
     if not isinstance(raw, dict):
         return ""
 
@@ -1068,21 +1040,6 @@ def _extract_local_identifier_from_job_protocol_args(args: dict) -> str:
     return ""
 
 
-def _find_issue_by_identifier(
-    issues: list[dict[str, Any]], identifier: str
-) -> Optional[dict[str, Any]]:
-    want = str(identifier or "").strip()
-    if not want:
-        return None
-    for issue in reversed(issues):
-        if not isinstance(issue, dict):
-            continue
-        got = str(issue.get("identifier", "")).strip()
-        if got == want:
-            return issue
-    return None
-
-
 def _map_issue_state_to_job_status(state: str) -> str:
     s = str(state or "").strip().lower()
     if s in {"todo", "queued"}:
@@ -1096,39 +1053,6 @@ def _map_issue_state_to_job_status(state: str) -> str:
     if s in {"cancelled", "canceled"}:
         return "cancelled"
     return "queued"
-
-
-def _load_issue_store(path: Path) -> dict[str, Any]:
-    if _is_symphony_issue_store_path(path):
-        try:
-            workdir = str(path.parent.parent)
-            return SharedTracker.load_issue_store(workdir)
-        except Exception:
-            return {"issues": []}
-    if not path.exists():
-        return {"issues": []}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            return {"issues": []}
-        issues = data.get("issues", [])
-        if not isinstance(issues, list):
-            issues = []
-        return {"issues": issues}
-    except Exception:
-        return {"issues": []}
-
-
-def _save_issue_store(path: Path, store: dict[str, Any]) -> None:
-    if _is_symphony_issue_store_path(path):
-        workdir = str(path.parent.parent)
-        SharedTracker.sync_issue_store(store, workdir)
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(store, f, ensure_ascii=False, indent=2)
-        f.write("\n")
 
 
 def _stable_json(data: Any) -> str:
@@ -1388,21 +1312,21 @@ async def _turn_guard_submission_lock(
 
 def _find_duplicate_issue(
     issues: list[dict[str, Any]],
-    fingerprint: str,
     failed_cooldown_seconds: int,
 ) -> Optional[dict[str, Any]]:
-    for issue in reversed(issues):
-        if not isinstance(issue, dict):
-            continue
-        if str(issue.get("fingerprint", "")).strip() != fingerprint:
-            continue
-        state = _issue_state_normalized(issue)
-        if _is_active_issue_state(state):
-            return issue
-        if state in {"failed", "error", "cancelled", "canceled"} and _is_recent_issue(
-            issue, failed_cooldown_seconds
-        ):
-            return issue
+    """Apply the queue's priority and cooldown to matching issues without mutating history."""
+    issue = max(
+        issues,
+        key=lambda item: (_issue_rank_for_keep(_issue_state_normalized(item)), _issue_time_for_sort(item)),
+        default=None,
+    )
+    if issue is None:
+        return None
+    state = _issue_state_normalized(issue)
+    if _is_active_issue_state(state):
+        return issue
+    if state in {"failed", "error", "cancelled", "canceled"} and _is_recent_issue(issue, failed_cooldown_seconds):
+        return issue
     return None
 
 
@@ -1421,72 +1345,6 @@ def _issue_time_for_sort(issue: dict[str, Any]) -> float:
     if dt is None:
         return 0.0
     return dt.timestamp()
-
-
-def _prune_redundant_issues_by_fingerprint(
-    issues: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], int]:
-    """Keep only one most valuable issue per fingerprint to reduce queue noise.
-
-    Keep priority:
-    1) active (Todo/Queued/In Progress)
-    2) Done/Closed
-    3) Failed/Cancelled
-    4) any other state
-    Tie-breaker: newer updated_at/created_at wins.
-    """
-    if not issues:
-        return issues, 0
-
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    passthrough: list[dict[str, Any]] = []
-
-    for issue in issues:
-        if not isinstance(issue, dict):
-            continue
-        fp = str(issue.get("fingerprint", "")).strip()
-        if not fp:
-            passthrough.append(issue)
-            continue
-        grouped.setdefault(fp, []).append(issue)
-
-    kept_ids: set[str] = set()
-    for fp, group in grouped.items():
-        if len(group) == 1:
-            iid = str(group[0].get("id", "")).strip()
-            if iid:
-                kept_ids.add(iid)
-            continue
-
-        scored = sorted(
-            group,
-            key=lambda x: (
-                _issue_rank_for_keep(_issue_state_normalized(x)),
-                _issue_time_for_sort(x),
-            ),
-            reverse=True,
-        )
-        keep = scored[0]
-        iid = str(keep.get("id", "")).strip()
-        if iid:
-            kept_ids.add(iid)
-
-    new_issues: list[dict[str, Any]] = []
-    removed = 0
-    for issue in issues:
-        if not isinstance(issue, dict):
-            continue
-        fp = str(issue.get("fingerprint", "")).strip()
-        if not fp:
-            new_issues.append(issue)
-            continue
-        iid = str(issue.get("id", "")).strip()
-        if iid in kept_ids:
-            new_issues.append(issue)
-        else:
-            removed += 1
-
-    return new_issues, removed
 
 
 async def _trigger_symphony_refresh() -> bool:

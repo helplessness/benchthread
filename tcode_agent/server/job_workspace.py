@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import aiohttp
 import base64
 import hashlib
 import hmac
@@ -12,15 +11,25 @@ import secrets
 import shutil
 import shlex
 import socket
+import sqlite3
+import stat
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
+from itertools import chain
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Iterable, Optional
 from urllib.parse import urlencode
 
 from fastapi import HTTPException
 
+from ..runtime.job_input import (
+    submit_input_from_description as _extract_submit_job_input_from_description,
+    tagged_json_object,
+)
+from ..runtime.job_result import read_job_result
 from ..runtime.shared_tracker import SharedTracker
 from ..task.orchestration import build_action_policy
 from . import workdirs as workdir_utils
@@ -110,126 +119,38 @@ def _normalize_preview_ports_local(value: Any) -> list[int]:
     return ports
 
 
-def _iter_result_output_path_values(value: Any) -> list[str]:
-    values: list[str] = []
-    if isinstance(value, str):
-        text = value.strip()
-        if text:
-            values.append(text)
-        return values
-    if isinstance(value, (list, tuple, set)):
-        for item in value:
-            values.extend(_iter_result_output_path_values(item))
-        return values
-    if isinstance(value, dict):
-        for item in value.values():
-            values.extend(_iter_result_output_path_values(item))
-    return values
-
-
-def _extract_result_output_paths_from_payload(payload: Any) -> list[str]:
-    collected: list[str] = []
-    seen: set[str] = set()
-
-    def _walk(node: Any) -> None:
-        if isinstance(node, dict):
-            for raw_key, value in node.items():
-                key = str(raw_key or "").strip().lower()
-                if key in {"output_path", "output_paths"}:
-                    for candidate in _iter_result_output_path_values(value):
-                        if candidate not in seen:
-                            seen.add(candidate)
-                            collected.append(candidate)
-                else:
-                    _walk(value)
-            return
-        if isinstance(node, (list, tuple, set)):
-            for item in node:
-                _walk(item)
-
-    _walk(payload)
-    return collected
-
-
-def _result_output_artifact_entries(workdir: str) -> list[dict[str, str]]:
-    result_file = Path(workdir) / "mcp_result.json"
-    if not result_file.is_file():
-        return []
-
-    try:
-        payload = json.loads(result_file.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-
-    entries: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for raw_path in _extract_result_output_paths_from_payload(payload):
-        entry = _artifact_entry_from_raw_path(raw_path, workdir)
-        if not entry:
-            continue
-        path = entry["path"]
-        if path in seen:
-            continue
-        seen.add(path)
-        entries.append(entry)
-    return entries
-
-
-def _artifact_entry_from_raw_path(raw: Any, workdir: str) -> Optional[dict[str, str]]:
-    text = str(raw or "").strip()
-    if not text:
-        return None
-
-    path = Path(text)
-    if not path.is_absolute():
-        path = Path(workdir) / path
-
-    try:
-        if not path.exists():
-            return None
-        if path.is_dir():
-            kind = "directory"
-        elif path.is_file():
-            kind = "file"
-        else:
-            return None
-    except Exception:
-        return None
-
-    return {"path": path.as_posix(), "type": kind}
-
-
 def _resolve_workspace_artifact_entries(
     expected_artifacts: list[Any],
     workdir: str,
-    extra_paths: Optional[list[Any]] = None,
+    extra_paths: Optional[Iterable[Any]] = None,
 ) -> list[dict[str, str]]:
     if not workdir:
         return []
 
     entries: list[dict[str, str]] = []
+    root = Path(workdir)
     seen: set[str] = set()
-    for raw in list(extra_paths or []) + list(expected_artifacts or []):
-        entry = _artifact_entry_from_raw_path(raw, workdir)
-        if not entry:
+    for raw in chain(extra_paths or (), expected_artifacts or ()):
+        text = str(raw or "").strip()
+        if not text:
             continue
-        path = entry["path"]
-        if path in seen:
+        path = root / text
+        path_text = path.as_posix()
+        if path_text in seen:
             continue
-        seen.add(path)
-        entries.append(entry)
+        seen.add(path_text)
+        try:
+            mode = path.stat().st_mode
+        except (OSError, ValueError):
+            continue
+        if stat.S_ISDIR(mode):
+            kind = "directory"
+        elif stat.S_ISREG(mode):
+            kind = "file"
+        else:
+            continue
+        entries.append({"path": path_text, "type": kind})
     return entries
-
-
-def _resolve_workspace_artifacts(
-    expected_artifacts: list[Any], workdir: str, extra_paths: Optional[list[Any]] = None
-) -> list[str]:
-    return [
-        entry["path"]
-        for entry in _resolve_workspace_artifact_entries(
-            expected_artifacts, workdir, extra_paths=extra_paths
-        )
-    ]
 
 
 def _path_within_root(path: str, root: str) -> bool:
@@ -391,39 +312,8 @@ def _preview_base_urls(job_id: str, preview_ports: list[int]) -> list[str]:
     return [f"/api/job-preview/{job_id}/{port}" for port in preview_ports]
 
 
-def _extract_submit_job_input_from_description(description: str) -> dict[str, Any]:
-    marker = "submit_job.input:"
-    idx = str(description or "").find(marker)
-    if idx < 0:
-        return {}
-    payload = _extract_first_json_object(description[idx + len(marker) :])
-    return payload if isinstance(payload, dict) else {}
-
-
 def _extract_original_tool_args_from_description(description: str) -> dict[str, Any]:
-    marker = "original_tool_arguments:"
-    idx = str(description or "").find(marker)
-    if idx < 0:
-        return {}
-    payload = _extract_first_json_object(description[idx + len(marker) :])
-    return payload if isinstance(payload, dict) else {}
-
-
-def _extract_first_json_object(text: str) -> Optional[dict[str, Any]]:
-    raw = str(text or "").strip()
-    if not raw:
-        return None
-    start = raw.find("{")
-    if start < 0:
-        return None
-    try:
-        decoder = json.JSONDecoder()
-        payload, _ = decoder.raw_decode(raw[start:])
-        if isinstance(payload, dict):
-            return payload
-    except Exception:
-        return None
-    return None
+    return tagged_json_object(description, "original_tool_arguments:") or {}
 
 
 def _build_workspace_from_submit_input(
@@ -513,8 +403,20 @@ def _build_workspace_from_submit_input(
     }
 
 
+def _read_job_control_files(
+    workdir: str,
+    context_file: str,
+    read_json: Callable[[Path], dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    root = Path(workdir)
+    context_path = Path(context_file) if context_file.strip() else root / "job_context.json"
+    return read_json(root / "job_manifest.json"), read_json(context_path)
+
+
 def _hydrate_workspace_from_job_files(
-    workspace: dict[str, Any]
+    workspace: dict[str, Any],
+    *,
+    read_json: Callable[[Path], dict[str, Any]] = _read_json_file,
 ) -> dict[str, Any]:
     hydrated = dict(workspace)
     workdir = str(hydrated.get("workdir", "") or "").strip()
@@ -528,11 +430,9 @@ def _hydrate_workspace_from_job_files(
         hydrated.setdefault("artifact_source", {})
         return hydrated
 
-    manifest = _read_json_file(Path(workdir) / "job_manifest.json")
-    context_path = Path(str(hydrated.get("context_file", "") or ""))
-    if not context_path:
-        context_path = Path(workdir) / "job_context.json"
-    context_data = _read_json_file(context_path)
+    manifest, context_data = _read_job_control_files(
+        workdir, str(hydrated.get("context_file") or ""), read_json
+    )
 
     manifest_workspace = manifest.get("workspace")
     if isinstance(manifest_workspace, dict):
@@ -656,11 +556,11 @@ def _hydrate_workspace_from_job_files(
     hydrated["preview_urls"] = _preview_base_urls(
         str(hydrated.get("job_id", "") or ""), hydrated["preview_ports"]
     ) if str(hydrated.get("job_id", "") or "").strip() else []
-    result_output_entries = _result_output_artifact_entries(workdir)
+    result = read_job_result(Path(workdir) / "mcp_result.json")
     artifact_entries = _resolve_workspace_artifact_entries(
         hydrated.get("expected_artifacts", []),
         workdir,
-        extra_paths=[entry["path"] for entry in result_output_entries],
+        extra_paths=result.output_paths if result else None,
     )
     hydrated["artifact_entries"] = artifact_entries
     hydrated["artifacts"] = [entry["path"] for entry in artifact_entries]
@@ -690,15 +590,6 @@ def _map_job_runtime_status(job: dict[str, Any]) -> str:
     from ._shared import _map_job_runtime_status as _shared_map_job_runtime_status
 
     return _shared_map_job_runtime_status(job)
-
-
-def _load_symphony_memory_issue_store(workdir: Optional[str] = None) -> dict[str, Any]:
-    # Import lazily because _shared imports this module at import time.
-    from ._shared import (
-        _load_symphony_memory_issue_store as _shared_load_symphony_memory_issue_store,
-    )
-
-    return _shared_load_symphony_memory_issue_store(workdir)
 
 
 def _build_job_workspace_summary(job_id: str, job: dict[str, Any]) -> dict[str, Any]:
@@ -746,7 +637,11 @@ def _build_job_workspace_summary(job_id: str, job: dict[str, Any]) -> dict[str, 
     return workspace
 
 
-def _build_issue_workspace_summary(issue: dict[str, Any]) -> dict[str, Any]:
+def _build_issue_workspace_summary(
+    issue: dict[str, Any],
+    *,
+    read_json: Callable[[Path], dict[str, Any]] = _read_json_file,
+) -> dict[str, Any]:
     existing = issue.get("workspace")
     workspace = dict(existing) if isinstance(existing, dict) else {}
     submit_input = _extract_submit_job_input_from_description(
@@ -773,7 +668,7 @@ def _build_issue_workspace_summary(issue: dict[str, Any]) -> dict[str, Any]:
         if original_args:
             workspace["input_snapshot"] = original_args
 
-    workspace = _hydrate_workspace_from_job_files(workspace)
+    workspace = _hydrate_workspace_from_job_files(workspace, read_json=read_json)
     if not workspace.get("issue_identifier"):
         workspace["issue_identifier"] = str(issue.get("identifier", "") or "")
     workspace["status"] = str(issue.get("state", "") or workspace.get("status", "") or "")
@@ -855,25 +750,15 @@ def _normalize_review_workspace(
     return workspace
 
 
-def _reconcile_human_review_queue(store: dict[str, Any]) -> bool:
-    reviews = store.get("reviews", [])
-    if not isinstance(reviews, list):
-        return False
-    changed = False
-    for review in reviews:
-        if not isinstance(review, dict):
-            continue
-        review_data = review.get("review_data")
-        if not isinstance(review_data, dict):
-            review_data = {}
-            review["review_data"] = review_data
-            changed = True
-        workspace = _normalize_review_workspace(review, review_data)
-        if review_data.get("workspace") != workspace:
-            review_data["workspace"] = workspace
-            review["review_data"] = review_data
-            changed = True
-    return changed
+def _hydrate_review_view(review: dict[str, Any]) -> dict[str, Any]:
+    data = review.get("review_data") or {}
+    recorded_workspace = data.get("workspace")
+    workspace = _normalize_review_workspace(review, data)
+    if isinstance(recorded_workspace, dict):
+        for key in ("tenant_id", "user_id", "workspace_id", "workspace_generation"):
+            if key in recorded_workspace:
+                workspace[key] = recorded_workspace[key]
+    return {**review, "review_data": {**data, "workspace": workspace}}
 
 
 def _human_review_config_path() -> Path:
@@ -897,11 +782,6 @@ def _load_human_review_config() -> dict[str, Any]:
         return config
     except Exception:
         return {"enabled": False, "mode": "disabled"}
-
-
-def _human_review_store_path() -> Path:
-    workdir = ServerState.get_workdir()
-    return Path(workdir) / "tmp" / "human_review_queue.json"
 
 
 def _candidate_human_review_store_workdirs() -> list[str]:
@@ -953,20 +833,34 @@ def _load_human_review_queue_for_workdir(workdir: str) -> dict[str, Any]:
             data = {"reviews": [], "history": []}
         data.setdefault("reviews", [])
         data.setdefault("history", [])
-        if _reconcile_human_review_queue(data):
-            SharedTracker.sync_review_store(data, workdir)
+        data["reviews"] = [_hydrate_review_view(review) for review in data["reviews"] if isinstance(review, dict)]
         return data
     except Exception:
         return {"reviews": [], "history": []}
 
 
-def _load_human_review_queue() -> dict[str, Any]:
-    return _load_human_review_queue_for_workdir(ServerState.get_workdir())
+def _recorded_review_workspace_context(
+    data: dict[str, Any], server_workdir: str,
+) -> workdir_utils.WorkspaceContext | None:
+    workspace = data.get("workspace")
+    if not isinstance(workspace, dict):
+        workspace = {}
+    claims = {
+        key: str(data.get(key) or workspace.get(key) or "").strip()
+        for key in ("tenant_id", "user_id", "workspace_id")
+    }
+    if all(claims.values()):
+        return workdir_utils.WorkspaceContext(**claims)
+    for path in (data.get("store_workdir"), data.get("workdir"), workspace.get("workdir")):
+        if scope := workdir_utils.workspace_context_from_managed_path(server_workdir, path):
+            return scope
+    return None
 
 
 def _load_aggregated_human_review_queue() -> dict[str, Any]:
-    reviews_by_key: dict[str, dict[str, Any]] = {}
+    reviews_by_key: dict[tuple[workdir_utils.WorkspaceContext | str, str], tuple[bool, dict[str, Any]]] = {}
     history: list[dict[str, Any]] = []
+    server_workdir = ServerState.get_workdir()
 
     for workdir in _candidate_human_review_store_workdirs():
         tracker_path = SharedTracker.db_path(workdir)
@@ -977,83 +871,64 @@ def _load_aggregated_human_review_queue() -> dict[str, Any]:
         reviews = store.get("reviews", [])
         if not isinstance(reviews, list):
             continue
+        store_scope = workdir_utils.workspace_context_from_managed_path(server_workdir, workdir)
         for raw_review in reviews:
             if not isinstance(raw_review, dict):
                 continue
             review = dict(raw_review)
-            review.setdefault("review_data", {})
-            if isinstance(review.get("review_data"), dict):
-                review["review_data"] = dict(review["review_data"])
-                review["review_data"].setdefault("store_workdir", workdir)
-            review_key = (
+            data = dict(review.get("review_data") or {})
+            scope = store_scope or _recorded_review_workspace_context(data, server_workdir)
+            if store_scope:
+                data["store_workdir"] = workdir
+            else:
+                data.setdefault("store_workdir", workdir)
+            review["review_data"] = data
+            review_id = (
                 str(review.get("id") or "").strip()
                 or str(review.get("identifier") or "").strip()
                 or f"{workdir}:{len(reviews_by_key)}"
             )
-            existing = reviews_by_key.get(review_key)
-            existing_ts = str(
-                (existing or {}).get("updated_at")
-                or (existing or {}).get("reviewed_at")
-                or (existing or {}).get("created_at")
-                or ""
-            )
-            review_ts = str(
-                review.get("updated_at")
-                or review.get("reviewed_at")
-                or review.get("created_at")
-                or ""
-            )
-            if existing is None or review_ts >= existing_ts:
-                reviews_by_key[review_key] = review
+            key = (scope or workdir, review_id)
+            owned_store = store_scope is not None
+            existing = reviews_by_key.get(key)
+            if existing is None or (owned_store, _review_timestamp(review)) >= (existing[0], _review_timestamp(existing[1])):
+                reviews_by_key[key] = (owned_store, review)
 
         raw_history = store.get("history", [])
         if isinstance(raw_history, list):
             history.extend(item for item in raw_history if isinstance(item, dict))
 
     ordered_reviews = sorted(
-        reviews_by_key.values(),
+        (review for _, review in reviews_by_key.values()),
         key=lambda item: str(item.get("created_at") or item.get("updated_at") or ""),
     )
     return {"reviews": ordered_reviews, "history": history}
-
-
-def _save_human_review_queue(store: dict[str, Any]):
-    SharedTracker.sync_review_store(store, ServerState.get_workdir())
-
-
-def _save_human_review_queue_for_workdir(store: dict[str, Any], workdir: str):
-    SharedTracker.sync_review_store(store, workdir or ServerState.get_workdir())
 
 
 def _find_human_review_store_for_update(
     *,
     issue_id: str = "",
     issue_identifier: str = "",
-) -> tuple[str, dict[str, Any], list[dict[str, Any]], dict[str, Any]] | None:
+    preferred_workdir: str = "",
+    visible: Callable[[dict[str, Any], str], bool] | None = None,
+) -> tuple[str, dict[str, Any]] | None:
     want_id = str(issue_id or "").strip()
     want_identifier = str(issue_identifier or "").strip()
     if not want_id and not want_identifier:
         return None
 
-    for workdir in _candidate_human_review_store_workdirs():
-        tracker_path = SharedTracker.db_path(workdir)
-        legacy_path = Path(workdir) / "tmp" / "human_review_queue.json"
-        if not tracker_path.is_file() and not legacy_path.is_file():
-            continue
-        store = _load_human_review_queue_for_workdir(workdir)
-        reviews = store.get("reviews", [])
-        if not isinstance(reviews, list):
-            continue
-        for review in reviews:
-            if not isinstance(review, dict):
+    workdirs = dict.fromkeys([preferred_workdir, *_candidate_human_review_store_workdirs()])
+    for workdir in workdirs:
+        try:
+            if not workdir or not SharedTracker.db_path(workdir).is_file():
                 continue
-            if want_id and str(review.get("id", "")).strip() == want_id:
-                return workdir, store, reviews, review
-            if (
-                want_identifier
-                and str(review.get("identifier", "")).strip() == want_identifier
-            ):
-                return workdir, store, reviews, review
+            review = SharedTracker.get_review(
+                review_id=want_id, identifier=want_identifier, workdir=workdir, match_all=True,
+            )
+        except (OSError, sqlite3.Error, ValueError):
+            continue
+        if review and (visible is None or visible(review, workdir)):
+            return workdir, _hydrate_review_view(review)
 
     return None
 
@@ -1176,42 +1051,91 @@ def _has_approved_review_for_call(
     return None
 
 
-def _find_matching_reviews_for_workspace(workspace: dict[str, Any]) -> list[dict[str, Any]]:
+def _review_matches_workspace(
+    review: dict[str, Any], workspace: dict[str, Any], context: workdir_utils.WorkspaceContext | None,
+    store: str, server_workdir: str,
+) -> bool:
+    data = review.get("review_data") or {}
+    review_workspace = data.get("workspace")
+    if not isinstance(review_workspace, dict):
+        review_workspace = {}
+    recorded_paths = (data.get("store_workdir"), data.get("workdir"), review_workspace.get("workdir"))
+    if context is None:
+        workdir = str(workspace.get("workdir") or "")
+        return bool(workdir) and any(
+            path and workdir_utils.same_resolved_path(workdir, path) for path in recorded_paths
+        )
+    expected = vars(context)
+    if any(source.get(key) and str(source[key]).strip() != value
+           for source in (data, review_workspace) for key, value in expected.items()):
+        return False
+    store_owner = workdir_utils.workspace_context_from_managed_path(server_workdir, store)
+    if store_owner is not None:
+        return store_owner == context
+    return all(data.get(key) or review_workspace.get(key) for key in expected) or any(
+        workdir_utils.workspace_context_from_managed_path(server_workdir, path) == context
+        for path in recorded_paths if path
+    )
+
+
+def _find_matching_reviews_for_workspace(
+    workspace: dict[str, Any], *, tracker_workdir: str | None = None,
+) -> list[dict[str, Any]]:
+    server_workdir = ServerState.get_workdir()
+    context = _job_workspace_context(workspace) or workdir_utils.workspace_context_from_managed_path(
+        server_workdir, tracker_workdir or workspace.get("workdir"),
+    )
+    scoped = _existing_workspace_tracker_workdir(context, server_workdir) if context else None
+    stores = [store for store in dict.fromkeys((scoped, tracker_workdir, server_workdir))
+              if store and SharedTracker.db_path(store).is_file()]
+    lineage = workspace.get("review_lineage")
+    decision = workspace.get("review_decision")
+    timeline = workspace.get("timeline_ref")
+    task_id = str(workspace.get("task_id") or "").strip()
+    refs = ((lineage, "identifier"), (decision, "review_identifier"), (timeline, "review_identifier"))
+    review_identifier = next(
+        (str(data[key]).strip() for data, key in refs if isinstance(data, dict) and data.get(key)), "",
+    )
     tool_server = str(workspace.get("tool", "") or "").strip().lower()
     tool_name = str(workspace.get("task_type", "") or "").strip()
     input_snapshot = workspace.get("input_snapshot")
-    if not tool_server or not tool_name or not isinstance(input_snapshot, dict):
+    match_args = bool(tool_server and tool_name and isinstance(input_snapshot, dict))
+    if not (review_identifier or task_id or match_args):
         return []
 
-    store = _load_human_review_queue()
-    candidates: list[dict[str, Any]] = []
-    for bucket_name in ("reviews", "history"):
-        bucket = store.get(bucket_name, [])
-        if not isinstance(bucket, list):
+    fallback = []
+    for store in stores:
+        try:
+            if review_identifier:
+                review = SharedTracker.get_review(identifier=review_identifier, workdir=store)
+                if review and _review_matches_workspace(review, workspace, context, store, server_workdir):
+                    return [review]
+                continue
+            rows = SharedTracker.load_review_store(
+                store, task_id=task_id, tool_server=tool_server if match_args else "",
+                tool_name=tool_name if match_args else "",
+            )["reviews"]
+        except (OSError, sqlite3.Error, ValueError):
             continue
-        for review in bucket:
-            if not isinstance(review, dict):
-                continue
-            server = str(review.get("tool_server", "") or "").strip().lower()
-            name = str(review.get("tool_name", "") or "").strip()
-            if server != tool_server or name != tool_name:
-                continue
-            tool_args = review.get("tool_args")
-            if not isinstance(tool_args, dict):
-                continue
-            if _tool_args_match(tool_args, input_snapshot):
-                candidates.append(review)
-    return candidates
+        owned = [review for review in rows if _review_matches_workspace(review, workspace, context, store, server_workdir)]
+        linked = [review for review in owned if task_id and review["task_id"] == task_id]
+        if linked:
+            return linked
+        if match_args and not fallback:
+            fallback = [
+                review for review in owned
+                if not (task_id and review["task_id"]) and _tool_args_match(review["tool_args"], input_snapshot)
+            ]
+            if fallback and not task_id:
+                break
+    return fallback
 
 
 def _latest_review_lineage_for_workspace(workspace: dict[str, Any]) -> dict[str, Any]:
     matches = _find_matching_reviews_for_workspace(workspace)
     if not matches:
         return {}
-    latest = sorted(
-        matches,
-        key=lambda item: str(item.get("updated_at") or item.get("reviewed_at") or item.get("created_at") or ""),
-    )[-1]
+    latest = max(reversed(matches), key=_review_timestamp)
     return {
         "identifier": str(latest.get("identifier", "") or ""),
         "status": str(latest.get("status", "") or ""),
@@ -1221,21 +1145,8 @@ def _latest_review_lineage_for_workspace(workspace: dict[str, Any]) -> dict[str,
     }
 
 
-def _extract_mcp_payload_dict(result: Any) -> dict[str, Any]:
-    if not isinstance(result, dict):
-        return {}
-    structured = result.get("structuredContent")
-    if isinstance(structured, dict):
-        return structured
-    nested = result.get("result")
-    if isinstance(nested, dict):
-        if isinstance(nested.get("structuredContent"), dict):
-            return nested.get("structuredContent")
-        if isinstance(nested.get("data"), dict):
-            return nested.get("data")
-        return nested
-    data = result.get("data")
-    return data if isinstance(data, dict) else {}
+def _review_timestamp(review: dict[str, Any]) -> str:
+    return str(review.get("updated_at") or review.get("reviewed_at") or review.get("created_at") or "")
 
 
 def _build_submit_input_from_job_and_issue(
@@ -1389,15 +1300,7 @@ def _normalize_lifecycle_status(
     review_items = reviews if isinstance(reviews, list) else _find_matching_reviews_for_workspace(workspace)
     latest_review_status = ""
     if review_items:
-        latest_review = sorted(
-            review_items,
-            key=lambda item: str(
-                item.get("updated_at")
-                or item.get("reviewed_at")
-                or item.get("created_at")
-                or ""
-            ),
-        )[-1]
+        latest_review = max(reversed(review_items), key=_review_timestamp)
         latest_review_status = str(latest_review.get("status", "") or "").strip().lower()
         if latest_review_status == "pending_review":
             return "review_pending"
@@ -1453,9 +1356,21 @@ def _build_job_timeline(
     job_id: str,
     workspace: dict[str, Any],
     issue: Optional[dict[str, Any]] = None,
-) -> list[dict[str, Any]]:
+    *,
+    tracker_events: Iterable[dict[str, Any]] = (),
+    tracker_workdir: str | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Build the timeline and its lifecycle status from the same review snapshot."""
     issue_obj = issue if isinstance(issue, dict) else None
-    reviews = _find_matching_reviews_for_workspace(workspace)
+    review_workspace = workspace
+    if issue_obj and issue_obj.get("id"):
+        review_workspace = {**workspace, "task_id": issue_obj["id"]}
+        issue_workspace = issue_obj.get("workspace")
+        if isinstance(issue_workspace, dict):
+            for key in ("review_lineage", "review_decision", "timeline_ref"):
+                if issue_workspace.get(key):
+                    review_workspace[key] = issue_workspace[key]
+    reviews = _find_matching_reviews_for_workspace(review_workspace, tracker_workdir=tracker_workdir)
     events: list[dict[str, Any]] = []
 
     submitted_at = str(
@@ -1628,61 +1543,39 @@ def _build_job_timeline(
             details=str(issue_obj.get("result_summary", "") or "")[:240],
         )
 
-    task_id = str(
-        workspace.get("task_id")
-        or (issue_obj.get("id") if issue_obj else "")
-        or ""
-    ).strip()
-    if task_id:
-        try:
-            tracker_events = SharedTracker.list_task_events(
-                task_id, ServerState.get_workdir()
-            )
-        except Exception:
-            tracker_events = []
-        title_map = {
-            "claimed": "任务已被执行器认领",
-            "started": "任务进入执行阶段",
-            "completed": "任务已完成",
-            "failed": "任务执行失败",
-            "cancelled": "任务已取消",
-            "duplicate": "任务被判定为重复",
-            "created": "任务已登记到 Shared Tracker",
-            "updated": "任务状态已更新",
-        }
-        for tracker_event in tracker_events:
-            if not isinstance(tracker_event, dict):
-                continue
-            kind = str(tracker_event.get("kind", "") or "").strip()
-            at = str(tracker_event.get("created_at", "") or "").strip()
-            if not kind or not at:
-                continue
-            payload = (
-                tracker_event.get("payload")
-                if isinstance(tracker_event.get("payload"), dict)
-                else {}
-            )
-            details = ""
-            if kind == "claimed":
-                details = str(payload.get("worker_id", "") or "")
-            elif kind in {"completed", "failed", "cancelled"}:
-                details = str(
-                    payload.get("result_summary")
-                    or payload.get("error_summary")
-                    or ""
-                )
-            _append_timeline_event(
-                events,
-                kind=kind,
-                at=at,
-                title=title_map.get(kind, f"Tracker 事件: {kind}"),
-                source=str(tracker_event.get("source", "") or "tracker"),
-                details=details,
-                metadata=payload,
-            )
+    title_map = {
+        "claimed": "任务已被执行器认领",
+        "started": "任务进入执行阶段",
+        "completed": "任务已完成",
+        "failed": "任务执行失败",
+        "cancelled": "任务已取消",
+        "duplicate": "任务被判定为重复",
+        "created": "任务已登记到 Shared Tracker",
+        "updated": "任务状态已更新",
+    }
+    for tracker_event in tracker_events:
+        kind = str(tracker_event.get("kind", "") or "").strip()
+        at = str(tracker_event.get("created_at", "") or "").strip()
+        if not kind or not at:
+            continue
+        payload = tracker_event["payload"]
+        details = ""
+        if kind == "claimed":
+            details = str(payload.get("worker_id", "") or "")
+        elif kind in {"completed", "failed", "cancelled"}:
+            details = str(payload.get("result_summary") or payload.get("error_summary") or "")
+        _append_timeline_event(
+            events,
+            kind=kind,
+            at=at,
+            title=title_map.get(kind, f"Tracker 事件: {kind}"),
+            source=str(tracker_event.get("source", "") or "tracker"),
+            details=details,
+            metadata=payload,
+        )
 
     events.sort(key=lambda item: (str(item.get("at", "") or ""), str(item.get("kind", "") or "")))
-    return events
+    return lifecycle_status, events
 
 
 def _preview_ticket_signature(payload: str) -> str:
@@ -1731,90 +1624,173 @@ def _rewrite_preview_location(location: str, job_id: str, port: int) -> str:
     return text
 
 
-def _get_job_workspace_or_404(job_id: str) -> dict[str, Any]:
-    registry = _load_job_registry()
-    job = registry.get(job_id)
-    if not isinstance(job, dict):
-        raise HTTPException(404, f"job not found: {job_id}")
-    return _build_job_workspace_summary(job_id, job)
+async def _load_job_workspace(job_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    def load() -> tuple[dict[str, Any], dict[str, Any]]:
+        job = load_tmcp_job_registry().get(job_id)
+        if not isinstance(job, dict):
+            raise HTTPException(404, f"job not found: {job_id}")
+        return job, _build_job_workspace_summary(job_id, job)
+
+    return await asyncio.to_thread(load)
 
 
-def _find_related_symphony_issue(workspace: dict[str, Any]) -> Optional[dict[str, Any]]:
+def _job_issue_scope(workspace: dict[str, Any]) -> tuple[str, str, str]:
+    owner = workspace.get("owner")
+    owner = owner if isinstance(owner, dict) else {}
+    return (
+        str(owner.get("tenant_id") or workspace.get("tenant_id") or "").strip(),
+        str(owner.get("subject") or owner.get("user_id") or workspace.get("user_id") or "").strip(),
+        str(workspace.get("workspace_id") or "").strip(),
+    )
+
+
+def _job_workspace_context(workspace: dict[str, Any]) -> workdir_utils.WorkspaceContext | None:
+    scope = _job_issue_scope(workspace)
+    return workdir_utils.WorkspaceContext(*scope) if all(scope) else None
+
+
+def _legacy_issue_ref_matches(
+    ref: dict[str, Any], job_id: str, workdir: str, read_json: Callable[[Path], dict[str, Any]],
+) -> bool:
+    workspace = ref["workspace"]
+    submit_input = _extract_submit_job_input_from_description(str(ref["description"] or ""))
+    legacy_workdir = str(workspace.get("workdir", submit_input.get("workdir")) or "").strip()
+    submitted_workspace = submit_input.get("workspace")
+    submitted_workspace = submitted_workspace if isinstance(submitted_workspace, dict) else {}
+    recorded_job_id = str(workspace.get("job_id") or submitted_workspace.get("job_id") or "").strip()
+    if recorded_job_id:
+        return recorded_job_id == job_id if job_id else bool(workdir and workdir == legacy_workdir)
+    if workdir and workdir == legacy_workdir:
+        return True
+    if not (job_id and legacy_workdir):
+        return False
+    manifest, context = _read_job_control_files(
+        legacy_workdir,
+        str(workspace.get("context_file", submitted_workspace.get("context_file")) or ""),
+        read_json,
+    )
+    from_files: dict[str, Any] = {}
+    for document in (manifest, context):
+        if isinstance(document.get("workspace"), dict):
+            from_files.update(document["workspace"])
+    file_job_id = from_files.get("job_id") or manifest.get("job_id") or context.get("job_id")
+    return str(file_job_id or "").strip() == job_id
+
+
+def _select_related_symphony_issue(
+    workspace: dict[str, Any], tracker_workdir: str
+) -> Optional[dict[str, Any]]:
     job_id = str(workspace.get("job_id", "") or "").strip()
     workdir = str(workspace.get("workdir", "") or "").strip()
-    store = _load_symphony_memory_issue_store()
-    issues = store.get("issues", [])
-    if not isinstance(issues, list):
+    if not (job_id or workdir):
         return None
-    for issue in reversed(issues):
-        if not isinstance(issue, dict):
-            continue
-        issue_workspace = issue.get("workspace")
-        if isinstance(issue_workspace, dict):
-            if job_id and str(issue_workspace.get("job_id", "") or "").strip() == job_id:
-                return issue
-            if workdir and str(issue_workspace.get("workdir", "") or "").strip() == workdir:
-                return issue
-        desc_workspace = _build_issue_workspace_summary(issue)
-        if job_id and str(desc_workspace.get("job_id", "") or "").strip() == job_id:
-            return issue
-        if workdir and str(desc_workspace.get("workdir", "") or "").strip() == workdir:
-            return issue
+    scope = _job_issue_scope(workspace)
+    # A legacy match and the selected issue's hydration can share the same file pair.
+    read_json = lru_cache(maxsize=2)(_read_json_file)
+
+    def in_scope(issue_workspace: dict[str, Any]) -> bool:
+        recorded_scope = _job_issue_scope(issue_workspace)
+        flat_scope = tuple(str(issue_workspace.get(key) or "").strip() for key in (
+            "tenant_id", "user_id", "workspace_id",
+        ))
+        return all(
+            not expected or not actual or expected == actual
+            for candidate in (recorded_scope, flat_scope)
+            for expected, actual in zip(scope, candidate)
+        )
+
+    def hydrate(issue: dict[str, Any]) -> Optional[dict[str, Any]]:
+        if in_scope(issue["workspace"]):
+            hydrated = _build_issue_workspace_summary(issue, read_json=read_json)
+            if in_scope(hydrated):
+                return {**issue, "workspace": hydrated}
+        return None
+
+    for issue in SharedTracker.related_job_issues(job_id=job_id, job_workdir=workdir, workdir=tracker_workdir):
+        if selected := hydrate(issue):
+            return selected
+    for ref in SharedTracker.legacy_job_issue_refs(tracker_workdir):
+        if in_scope(ref["workspace"]) and _legacy_issue_ref_matches(ref, job_id, workdir, read_json):
+            issue = SharedTracker.get_issue(task_id=ref["id"], workdir=tracker_workdir)
+            if issue and (selected := hydrate(issue)):
+                return selected
     return None
 
 
-def _load_job_registry() -> dict[str, Any]:
-    return load_tmcp_job_registry()
+@dataclass(frozen=True)
+class TrackerIssue:
+    issue: dict[str, Any]
+    workdir: str
+
+    @property
+    def task_id(self) -> str:
+        return str(self.issue.get("id") or "")
 
 
-async def _proxy_remote_artifact_json(
-    remote_base_url: str,
-    endpoint: str,
-    params: dict[str, Any],
-) -> dict[str, Any]:
-    if not remote_base_url:
-        raise HTTPException(502, "Remote artifact base URL is not configured")
-    filtered = {k: v for k, v in params.items() if v not in (None, "")}
-    url = f"{remote_base_url.rstrip('/')}{endpoint}"
+def _existing_workspace_tracker_workdir(
+    context: workdir_utils.WorkspaceContext, server_workdir: str,
+) -> str | None:
+    scoped = workdir_utils.resolve_user_workdir_path(
+        server_workdir, context.workspace_id, tenant_id=context.tenant_id, user_id=context.user_id,
+    )
+    if (
+        workdir_utils.workspace_context_from_managed_path(server_workdir, scoped) == context
+        and SharedTracker.db_path(str(scoped)).is_file()
+    ):
+        return str(scoped)
+    return None
+
+
+def _load_tracker_events(issues: Iterable[TrackerIssue]) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    ids_by_workdir: dict[str, set[str]] = {}
+    for issue in issues:
+        if task_id := issue.task_id:
+            ids_by_workdir.setdefault(issue.workdir, set()).add(task_id)
+    events: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for workdir, task_ids in ids_by_workdir.items():
+        try:
+            batch = SharedTracker.list_task_events_by_id(task_ids, workdir)
+        except Exception:
+            continue
+        events.update({(workdir, task_id): rows for task_id, rows in batch.items()})
+    return events
+
+
+def _find_related_symphony_issue(workspace: dict[str, Any]) -> TrackerIssue | None:
+    from ._shared import _refresh_symphony_issue_artifact_state
+
+    server_workdir = ServerState.get_workdir()
+    context = _job_workspace_context(workspace)
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, params=filtered) as resp:
-                data = await resp.json(content_type=None)
-                if resp.status >= 400:
-                    detail = data.get("detail") if isinstance(data, dict) else None
-                    raise HTTPException(resp.status, str(detail or "Remote artifact request failed"))
-                return data if isinstance(data, dict) else {}
-    except HTTPException:
-        raise
-    except aiohttp.ClientError as exc:
-        raise HTTPException(502, f"Remote artifact request failed: {exc}")
-
-
-async def _proxy_remote_artifact_download(
-    remote_base_url: str,
-    endpoint: str,
-    params: dict[str, Any],
-) -> Any:
-    if not remote_base_url:
-        raise HTTPException(502, "Remote artifact base URL is not configured")
-    filtered = {k: v for k, v in params.items() if v not in (None, "")}
-    url = f"{remote_base_url.rstrip('/')}{endpoint}"
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, params=filtered) as resp:
-                body = await resp.read()
-                headers: dict[str, str] = {}
-                for header_name in ("Content-Type", "Content-Disposition"):
-                    value = resp.headers.get(header_name)
-                    if value:
-                        headers[header_name.lower()] = value
-                if resp.status >= 400:
-                    detail = body.decode("utf-8", errors="replace")[:400]
-                    raise HTTPException(resp.status, detail or "Remote artifact download failed")
-                from fastapi import Response
-
-                return Response(content=body, status_code=resp.status, headers=headers)
-    except HTTPException:
-        raise
-    except aiohttp.ClientError as exc:
-        raise HTTPException(502, f"Remote artifact download failed: {exc}")
+        tracker_workdir = server_workdir
+        scoped_workdir = _existing_workspace_tracker_workdir(context, server_workdir) if context else None
+        issue = None
+        if scoped_workdir:
+            issue = _select_related_symphony_issue(workspace, scoped_workdir)
+            if issue is not None:
+                tracker_workdir = scoped_workdir
+        if issue is None:
+            issue = _select_related_symphony_issue(workspace, server_workdir)
+            if issue and scoped_workdir and SharedTracker.contains_task_id(issue["id"], scoped_workdir):
+                return None
+    except Exception as exc:
+        print(f"[symphony-issues] lookup failed: {exc}")
+        return None
+    if issue is None:
+        return None
+    previous_update = issue["updated_at"]
+    if _refresh_symphony_issue_artifact_state(issue, _utc_now_iso()):
+        try:
+            if not SharedTracker.reconcile_issue_result(
+                task_id=issue["id"],
+                expected_updated_at=previous_update,
+                state=issue["state"],
+                result_summary=issue["result_summary"],
+                updated_at=issue["updated_at"],
+                workdir=tracker_workdir,
+            ):
+                latest = _select_related_symphony_issue(workspace, tracker_workdir)
+                return TrackerIssue(latest, tracker_workdir) if latest is not None else None
+        except Exception as exc:
+            print(f"[symphony-issues] reconcile/sync failed: {exc}")
+    return TrackerIssue(issue, tracker_workdir)

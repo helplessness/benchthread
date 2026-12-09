@@ -60,8 +60,6 @@ from ._shared import (
     _chat_runtime_status_payload,
     _descendant_session_active,
     _frontend_outcome_validation_enabled,
-    _hydrate_workspace_from_job_files,
-    _load_job_registry,
     _map_job_runtime_status,
     _merge_resource_context,
     _run_subagent_turn_background,
@@ -72,10 +70,12 @@ from .workspace_scope import (
     _workspace_context_from_request,
 )
 from .job_workspace import (
+    _build_job_workspace_summary,
+    _hydrate_workspace_from_job_files,
     _utc_now_iso,
 )
 from .auth_api import _require_tenant_admin
-from .job_workspace import _build_job_workspace_summary, _get_job_workspace_or_404
+from .tmcp_paths import load_tmcp_job_registry
 from .schemas import (
     WorkflowCandidateUpsertRequest,
     WorkflowProposalActionRequest,
@@ -779,9 +779,8 @@ async def _ensure_workflow_protein_workers(
 
 def _workflow_async_deps() -> workflow_runtime.WorkflowAsyncDeps:
     return workflow_runtime.WorkflowAsyncDeps(
-        load_job_registry=_load_job_registry,
+        load_job_registry=load_tmcp_job_registry,
         map_job_runtime_status=_map_job_runtime_status,
-        get_job_workspace=_get_job_workspace_or_404,
         build_job_workspace_summary=_build_job_workspace_summary,
         hydrate_workspace_from_job_files=_hydrate_workspace_from_job_files,
         utc_now_iso=_utc_now_iso,

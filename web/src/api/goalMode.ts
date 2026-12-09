@@ -14,6 +14,7 @@ export type GoalState = {
   revision?: number;
   edit_history?: {revision: number; objective: string; criteria: string; edited_at: number}[];
   progress: string; next_step: string; rounds_used: number; max_rounds: number; deadline: number;
+  review_wait_started_at?: number;
   questions?: GoalQuestion[];
   received_result_identifier?: string | null;
   auto_approve_reviews?: boolean; max_auto_computations?: number; auto_approved_review_ids?: string[];

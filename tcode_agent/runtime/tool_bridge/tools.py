@@ -471,10 +471,7 @@ class BridgeTools:
                 separators=(",", ":"),
             ).encode()
         ).hexdigest()
-        submissions = record.context.platform_tool_state.setdefault("job_submissions", {})
-        if digest in submissions:
-            return {**submissions[digest], "deduplicated": True}
-        from ...mcp._proxy import proxy_submit_job
+        from ...mcp._proxy import _simplified_submit_args, proxy_submit_job
 
         flattened = {
             "target_server": target_server,
@@ -484,13 +481,28 @@ class BridgeTools:
         continuation = str(args.get("continuation_policy") or "notify").strip()
         if continuation:
             flattened["continuation_policy"] = continuation
+        # Use the queue's own normalization to verify that the call still
+        # addresses the exact route admitted by the host policy above.
+        routed, invalid = _simplified_submit_args(flattened)
+        if invalid or not routed or (routed["target_server"], routed["target_tool"]) != (target_server, target_tool):
+            raise BridgeToolError("计算参数与已准入的执行目标不一致，未提交", code="job_route_mismatch")
+        context = self._tool_context(record)
+        from ...governance.biosafety import evaluate_tool_call
+        safety = evaluate_tool_call(
+            tool_name=f"mcp_{target_server}_{target_tool}", arguments=routed["target_args"], context=context,
+        )
+        if not safety.allowed:
+            raise BridgeToolError(safety.reason or "安全检查未通过，未提交", code="job_safety_denied")
+        submissions = record.context.platform_tool_state.setdefault("job_submissions", {})
+        if digest in submissions:
+            return {**submissions[digest], "deduplicated": True}
         result = await proxy_submit_job(
             server_name="job-protocol-mcp",
             tool_name="submit_job",
             description="Submit an asynchronous Job Protocol task",
             input_schema={},
             args=flattened,
-            context=self._tool_context(record),
+            context=context,
         )
         if result is None:
             raise BridgeToolError("Job Protocol rejected the submit shape", code="job_submit_invalid")
@@ -499,10 +511,23 @@ class BridgeTools:
         result_metadata = result.metadata or {}
         local_acceptance_id = str(
             result_metadata.get("identifier")
-            or result_metadata.get("request_id")
+            or result_metadata.get("acceptance_id")
             or result_metadata.get("symphony_identifier")
             or ""
         ).strip()
+        review_receipt = local_acceptance_id.startswith("REVIEW-")
+        awaiting_review = (
+            bool(result_metadata.get("human_review_required"))
+            or result_metadata.get("status") == "pending_review"
+        )
+        queued = result_metadata.get("submit_proxy") == "queued" or (
+            result_metadata.get("route_mode") == "turn-guard-deduped"
+            and result_metadata.get("status") in {"queued", "deduped"}
+        )
+        accepted = bool(
+            local_acceptance_id and not review_receipt and not awaiting_review
+            and result_metadata.get("accepted_async", queued) is True
+        )
         # The local issue record can contain artifact manifests and original
         # arguments. Returning that whole object to a stdio Harness can exceed
         # JSON-RPC line limits and needlessly discloses platform internals.
@@ -517,13 +542,21 @@ class BridgeTools:
                 "continuation_policy",
                 "should_end_turn",
                 "refresh_triggered",
+                "human_review_required",
             )
             if key in result_metadata
         }
+        if review_receipt:
+            compact_metadata["review_identifier"] = local_acceptance_id
+        message = str(result.output or "")[:4_000]
+        if not (accepted or awaiting_review or review_receipt):
+            compact_metadata["status"] = "submission_unknown"
+            compact_metadata.pop("submit_proxy", None)
+            message = "未取得可核验的队列受理回执，提交状态待核对；不要重复提交。"
         payload = {
-            "accepted": bool((result.metadata or {}).get("accepted_async", True)),
-            "local_acceptance_id": local_acceptance_id,
-            "message": str(result.output or "")[:4_000],
+            "accepted": accepted,
+            "local_acceptance_id": local_acceptance_id if accepted else "",
+            "message": message,
             "metadata": compact_metadata,
             "request_digest": "sha256:" + digest,
         }
