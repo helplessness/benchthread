@@ -538,6 +538,7 @@ def _minify_candidate_for_context(candidate: dict[str, Any]) -> dict[str, Any]:
         "rank": candidate.get("rank"),
         "summary": _shorten_text(candidate.get("summary", ""), limit=1000),
         "score_card": _trim_for_workflow_context(candidate.get("score_card", {}), depth=0),
+        "artifact_refs": dict(candidate["artifact_refs"]) if isinstance(candidate.get("artifact_refs"), dict) else {},
     }
 
 
@@ -547,6 +548,7 @@ def _minify_prior_stage_summary(item: dict[str, Any]) -> dict[str, Any]:
         "label": _shorten_text(item.get("label", ""), limit=120),
         "status": str(item.get("status", "") or "").strip(),
         "summary": _shorten_text(item.get("summary", ""), limit=1000),
+        "artifact_refs": dict(item["artifact_refs"]) if isinstance(item.get("artifact_refs"), dict) else {},
     }
 
 
@@ -576,8 +578,15 @@ def _workflow_context_json_with_budget(
     if len(context_json) <= max_chars:
         return context_json, shrunk
 
-    shrunk["current_candidates"] = shrunk.get("current_candidates", [])[:6]
-    shrunk["prior_stage_summaries"] = shrunk.get("prior_stage_summaries", [])[:6]
+    candidates = shrunk["current_candidates"]
+
+    def candidate_artifacts_after(keep: int) -> list[dict[str, Any]]:
+        return candidates[:keep] + [
+            {key: item[key] for key in ("candidate_id", "artifact_refs")}
+            for item in candidates[keep:] if item["artifact_refs"]
+        ]
+
+    shrunk["current_candidates"] = candidate_artifacts_after(6)
     context_json = json.dumps(shrunk, ensure_ascii=False, indent=2)
     if len(context_json) <= max_chars:
         return context_json, shrunk
@@ -590,17 +599,22 @@ def _workflow_context_json_with_budget(
         "_truncated": True,
         "keys": sorted(str(k) for k in (payload.get("input_payload", {}) or {}).keys())[:40],
     }
-    shrunk["current_candidates"] = shrunk.get("current_candidates", [])[:3]
-    shrunk["prior_stage_summaries"] = shrunk.get("prior_stage_summaries", [])[:4]
+    shrunk["current_candidates"] = candidate_artifacts_after(3)
+    # Trade narrative for space, not the artifact handles the next stage needs.
+    upstream_artifacts = [
+        {key: item[key] for key in ("stage_id", "artifact_refs")}
+        for item in shrunk["prior_stage_summaries"] if item["artifact_refs"]
+    ]
+    shrunk["prior_stage_summaries"] = upstream_artifacts
     context_json = json.dumps(shrunk, ensure_ascii=False, indent=2)
     if len(context_json) <= max_chars:
         return context_json, shrunk
 
-    shrunk["current_candidates"] = []
-    shrunk["prior_stage_summaries"] = []
+    candidate_artifacts = candidate_artifacts_after(0)
+    shrunk["current_candidates"] = candidate_artifacts
     shrunk["context_note"] = (
         "Workflow context was heavily truncated to satisfy LLM input budget. "
-        "Use available summaries and request explicit artifacts when needed."
+        "Use the committed artifact references with the existing read permissions."
     )
     context_json = json.dumps(shrunk, ensure_ascii=False, indent=2)
     if len(context_json) <= max_chars:
@@ -615,9 +629,26 @@ def _workflow_context_json_with_budget(
             "owner": str((payload.get("stage") or {}).get("owner", "") or ""),
             "call_type": str((payload.get("stage") or {}).get("call_type", "") or ""),
         },
-        "context_note": "Minimal context due to strict prompt budget.",
+        "context_note": "Minimal context due to strict prompt budget. Only included artifact references are available here.",
+        "prior_stage_summaries": [],
+        "current_candidates": [],
+        "omitted_artifact_references": sum(len(item["artifact_refs"]) for item in (*upstream_artifacts, *candidate_artifacts)),
     }
-    return json.dumps(hard, ensure_ascii=False, indent=2), hard
+    # Keep whole references under the cap; a chopped path is not a usable handle.
+    for field, identity, entries in (("prior_stage_summaries", "stage_id", upstream_artifacts),
+                                     ("current_candidates", "candidate_id", candidate_artifacts)):
+        for item in entries:
+            refs: dict[str, Any] = {}
+            hard[field].append({identity: item[identity], "artifact_refs": refs})
+            for name, value in item["artifact_refs"].items():
+                refs[name] = value
+                hard["omitted_artifact_references"] -= 1
+                if len(json.dumps(hard, ensure_ascii=False, separators=(",", ":"))) > max_chars:
+                    refs.pop(name)
+                    hard["omitted_artifact_references"] += 1
+            if not refs:
+                hard[field].pop()
+    return json.dumps(hard, ensure_ascii=False, separators=(",", ":")), hard
 
 
 def build_workflow_stage_worker_message(
@@ -660,12 +691,6 @@ def build_workflow_stage_worker_message(
             "idempotency_key": f"{run.run_id}:{normalized_stage_id}:attempt:{next_attempt}",
         },
         "input_payload": dict(run.input_payload or {}),
-        "prior_stage_summaries": prior_stage_summaries,
-        "current_candidates": [
-            item.to_dict()
-            for item in run.candidates
-            if item.source_stage_id in upstream_stage_ids
-        ],
         "output_contract": dict(stage.output_contract or {}),
         "goal_contract": {
             "original_user_request": str(
@@ -679,6 +704,21 @@ def build_workflow_stage_worker_message(
         },
     }
     context_payload = _trim_for_workflow_context(context_payload, depth=0)
+
+    # Only the context budget may omit committed handles. Generic trimming
+    # would silently drop later stages and rewrite paths and structured refs.
+    def trim_summary(row):
+        return {
+            **_trim_for_workflow_context({key: value for key, value in row.items() if key != "artifact_refs"}, depth=2),
+            "artifact_refs": row["artifact_refs"],
+        }
+
+    context_payload["prior_stage_summaries"] = [trim_summary(row) for row in prior_stage_summaries]
+    candidates = [item for item in run.candidates if item.source_stage_id in upstream_stage_ids]
+    context_payload["current_candidates"] = [
+        trim_summary(item.to_dict()) for index, item in enumerate(candidates)
+        if index < WORKFLOW_STAGE_LIST_MAX_ITEMS or item.artifact_refs
+    ]
     context_budget = _bounded_stage_context_budget(stage)
     context_json, context_payload = _workflow_context_json_with_budget(
         payload=context_payload,
