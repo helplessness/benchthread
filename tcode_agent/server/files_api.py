@@ -5,7 +5,6 @@ This module never imports the application entry point.
 """
 
 import asyncio
-import codecs
 import hashlib
 import mimetypes
 import os
@@ -39,7 +38,6 @@ from ..presentation import find_presented_image_block, inspect_image_file
 from .workspace_files import collect_user_visible_workspace_files
 
 router = APIRouter()
-_TEXT_PREVIEW_BYTES = 512 * 1024
 _DEFAULT_UPLOAD_BYTES = 100 * 1024 * 1024
 _MULTIPART_OVERHEAD_BYTES = 64 * 1024
 
@@ -358,22 +356,10 @@ async def get_file_content(
     if not full_path.is_file():
         raise HTTPException(404, "File not found")
     try:
-        content, size, truncated = await asyncio.to_thread(_read_text_preview, _base_dir, full_path)
+        content, size, truncated = await asyncio.to_thread(managed_files.read_text_preview, _base_dir, full_path)
         return {"path": path, "content": content, "size": size, "truncated": truncated}
     except UnicodeDecodeError:
         raise HTTPException(400, "Cannot read file")
-
-
-def _read_text_preview(root: Path, path: Path) -> tuple[str, int, bool]:
-    with managed_files.opened(root, path) as stream:
-        data = stream.read(_TEXT_PREVIEW_BYTES + 1)
-        size = os.fstat(stream.fileno()).st_size
-    truncated = len(data) > _TEXT_PREVIEW_BYTES
-    decoder = codecs.getincrementaldecoder("utf-8")()
-    content = decoder.decode(data[:_TEXT_PREVIEW_BYTES], final=not truncated)
-    if "\x00" in content[:8192]:
-        raise HTTPException(400, "Binary file")
-    return content, size, truncated
 
 
 def _resolve_local_file_access(

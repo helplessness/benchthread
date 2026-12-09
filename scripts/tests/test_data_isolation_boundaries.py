@@ -186,7 +186,7 @@ def test_file_http_upload_download_preview_and_delete(tmp_path, monkeypatch):
         assert duplicate.status_code == 200
         assert duplicate.json()['relative_path'] != path
         assert client.get('/api/files/content',params={'path':path}).json()['content'] == 'hello'
-        monkeypatch.setattr(files_api, '_TEXT_PREVIEW_BYTES', 6)
+        monkeypatch.setattr(managed_files, 'TEXT_PREVIEW_BYTES', 6)
         large = 'hello你好'.encode()
         (root/'upload/large.txt').write_bytes(large)
         preview = client.get('/api/files/content', params={'path': 'upload/large.txt'}).json()

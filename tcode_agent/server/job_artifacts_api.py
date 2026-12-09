@@ -8,13 +8,16 @@ import mimetypes
 import os
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlencode
 
 import aiohttp
+from anyio import CancelScope
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
 
+from . import managed_files
 from ._shared import (
     _PREVIEW_TICKET_COOKIE,
     _PREVIEW_TICKET_TTL_SECONDS,
@@ -48,6 +51,12 @@ from .schemas import JobActionRequest, JobPreviewTicketRequest
 
 workspace_router = APIRouter()
 router = APIRouter()
+_ARTIFACT_DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=30, sock_read=60)
+_ARTIFACT_DOWNLOAD_HEADERS = (
+    "Content-Type", "Content-Disposition", "Content-Length", "Content-Encoding",
+    "Content-Range", "Accept-Ranges", "ETag", "Last-Modified",
+)
+
 
 
 async def _load_job_for_request(
@@ -208,32 +217,63 @@ async def _proxy_remote_artifact_json(
         raise HTTPException(502, f"Remote artifact request failed: {exc}")
 
 
-async def _proxy_remote_artifact_download(
-    remote_base_url: str,
-    endpoint: str,
-    params: dict[str, Any],
-) -> Response:
-    if not remote_base_url:
-        raise HTTPException(502, "Remote artifact base URL is not configured")
-    filtered = {k: v for k, v in params.items() if v not in (None, "")}
-    url = f"{remote_base_url.rstrip('/')}{endpoint}"
+async def _read_upstream_prefix(upstream: aiohttp.ClientResponse, limit: int) -> bytes:
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, params=filtered) as resp:
-                body = await resp.read()
-                headers: dict[str, str] = {}
-                for header_name in ("Content-Type", "Content-Disposition"):
-                    value = resp.headers.get(header_name)
-                    if value:
-                        headers[header_name.lower()] = value
-                if resp.status >= 400:
-                    detail = body.decode("utf-8", errors="replace")[:400]
-                    raise HTTPException(resp.status, detail or "Remote artifact download failed")
-                return Response(content=body, status_code=resp.status, headers=headers)
-    except HTTPException:
+        return await upstream.content.readexactly(limit)
+    except asyncio.IncompleteReadError as exc:
+        return exc.partial
+
+
+class _UpstreamStream(StreamingResponse):
+    def __init__(
+        self, session: aiohttp.ClientSession, upstream: aiohttp.ClientResponse, headers: dict[str, str],
+    ):
+        self.session = session
+        self.upstream = upstream
+        super().__init__(
+            upstream.content.iter_chunked(64 * 1024),
+            status_code=upstream.status,
+            headers=headers,
+        )
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.upstream.close()
+            with CancelScope(shield=True):
+                await self.session.close()
+
+
+async def _proxy_remote_artifact_download(
+    url: str, params: dict[str, str], request: Request
+) -> StreamingResponse:
+    headers = {"Accept-Encoding": "identity"}
+    for name in ("Range", "If-Range"):
+        if name in request.headers:
+            headers[name] = request.headers[name]
+    session = aiohttp.ClientSession(auto_decompress=False, timeout=_ARTIFACT_DOWNLOAD_TIMEOUT)
+    try:
+        upstream = await session.get(url, params=params, headers=headers)
+        if upstream.status >= 400:
+            body = await _read_upstream_prefix(upstream, 1600)
+            detail = body.decode("utf-8", errors="replace")[:400]
+            content_range = upstream.headers.get("Content-Range")
+            raise HTTPException(
+                upstream.status,
+                detail or "Remote artifact download failed",
+                headers={"Content-Range": content_range} if content_range else None,
+            )
+        response_headers = {
+            name: upstream.headers[name] for name in _ARTIFACT_DOWNLOAD_HEADERS if name in upstream.headers
+        }
+        return _UpstreamStream(session, upstream, response_headers)
+    except BaseException as exc:
+        with CancelScope(shield=True):
+            await session.close()
+        if isinstance(exc, (aiohttp.ClientError, TimeoutError)):
+            raise HTTPException(502, "Remote artifact download failed") from exc
         raise
-    except aiohttp.ClientError as exc:
-        raise HTTPException(502, f"Remote artifact download failed: {exc}")
 
 
 @router.get("/api/jobs/{job_id}/artifacts")
@@ -297,8 +337,8 @@ async def get_job_artifact_content(
     root: str = Query(default=""),
 ):
     _, workspace = await _load_job_for_request(job_id, request)
-    artifact_source, target_path, normalized_root = _resolve_job_artifact_access(
-        workspace,
+    artifact_source, target_path, normalized_root = await asyncio.to_thread(
+        _resolve_job_artifact_access, workspace,
         root=root,
         path=path,
     )
@@ -316,19 +356,19 @@ async def get_job_artifact_content(
     if target_path is None or not target_path.is_file():
         raise HTTPException(404, "Artifact file not found")
     try:
-        content = target_path.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        raise HTTPException(400, "Cannot read artifact file as text")
-
-    if "\x00" in content[:8192]:
-        raise HTTPException(400, "Binary artifact file")
+        content, size, truncated = await asyncio.to_thread(
+            managed_files.read_text_preview, Path(normalized_root), target_path
+        )
+    except UnicodeDecodeError as exc:
+        raise HTTPException(400, "Cannot read artifact file as text") from exc
 
     return {
         "job_id": job_id,
         "path": path,
         "root": normalized_root,
-        "content": content,
-        "size": target_path.stat().st_size,
+        "content": content.replace("\r\n", "\n").replace("\r", "\n"),
+        "size": size,
+        "truncated": truncated,
         "content_type": mimetypes.guess_type(target_path.name)[0] or "text/plain",
         "preview_type": _preview_entry_kind_for_path(target_path.as_posix()),
         "artifact_source": artifact_source,
@@ -344,17 +384,20 @@ async def download_job_artifact(
     inline: Optional[bool] = Query(default=False),
 ):
     _, workspace = await _load_job_for_request(job_id, request)
-    artifact_source, target_path, normalized_root = _resolve_job_artifact_access(
-        workspace,
+    artifact_source, target_path, normalized_root = await asyncio.to_thread(
+        _resolve_job_artifact_access, workspace,
         root=root,
         path=path,
     )
-    remote_base_url = str(artifact_source.get("remote_base_url", "") or "").strip()
+    remote_base_url = str(artifact_source.get("remote_base_url") or "").strip().rstrip("/")
     if remote_base_url:
         return await _proxy_remote_artifact_download(
-            remote_base_url,
-            f"/api/jobs/{job_id}/artifacts/download",
-            {"path": path, "root": root, "inline": "1" if inline else "0"},
+            f"{remote_base_url}/api/jobs/{job_id}/artifacts/download",
+            {
+                **{key: value for key, value in {"path": path, "root": root}.items() if value},
+                "inline": "1" if inline else "0",
+            },
+            request,
         )
 
     if target_path is None or not target_path.is_file():

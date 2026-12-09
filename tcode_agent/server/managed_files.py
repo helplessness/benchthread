@@ -1,4 +1,5 @@
 """Descriptor-relative access to managed workspace files, including HTTP snapshots."""
+import codecs
 import os
 import shutil
 import stat
@@ -12,6 +13,9 @@ from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
 from ..runtime.sandbox.workspace_snapshot import _parent_fd
+
+
+TEXT_PREVIEW_BYTES = 512 * 1024
 
 
 @contextmanager
@@ -45,6 +49,22 @@ def opened(root, path):
 def read(root, path):
     with opened(root, path) as stream:
         return stream.read()
+
+
+def decode_text_preview(data: bytes, *, truncated: bool) -> str:
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    content = decoder.decode(data[:TEXT_PREVIEW_BYTES], final=not truncated)
+    if "\x00" in content[:8192]:
+        raise HTTPException(400, "Binary file")
+    return content
+
+
+def read_text_preview(root: Path, path: Path) -> tuple[str, int, bool]:
+    with opened(root, path) as stream:
+        data = stream.read(TEXT_PREVIEW_BYTES + 1)
+        size = os.fstat(stream.fileno()).st_size
+    truncated = len(data) > TEXT_PREVIEW_BYTES
+    return decode_text_preview(data, truncated=truncated), size, truncated
 
 
 def snapshot(root, path):
