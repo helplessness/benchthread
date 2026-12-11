@@ -28,6 +28,18 @@ export const resetSessionRequestCache = resetShortLivedGetCache;
 
 const API_BASE = '';
 
+export async function predictNextMessage(sessionId: string, messageId: string, signal: AbortSignal): Promise<string> {
+  const response = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}/composer-prediction`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message_id: messageId }),
+    signal,
+  });
+  if (!response.ok) return '';
+  const data = await response.json();
+  return typeof data?.suggestion === 'string' ? data.suggestion : '';
+}
+
 export async function compactSession(sessionId: string): Promise<{ status: string; tokens_saved: number; original_tokens: number; compressed_tokens: number }> {
   const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/compact`, { method: 'POST' });
   const data = await response.json().catch(() => ({}));

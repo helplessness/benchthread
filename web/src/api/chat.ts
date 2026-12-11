@@ -324,6 +324,7 @@ function markLastAssistantErrorForSession(targetSessionId: string, errorText: st
 }
 
 export type SendMessageOptions = {
+  onNativeReplyCompleted?: (sessionId: string, assistantMessageId: string) => void;
   async_continuation_id?: string;
   selected_skills?: string[];
   request_id?: string;
@@ -1524,8 +1525,19 @@ export async function sendMessage(message: string, options: SendMessageOptions =
               );
             }
           }
+          const terminal = adaptedFrame.runtimeEvent;
+          const assistantMessageId = typeof data.message_id === 'string' ? data.message_id : '';
+          const completedNativeReply = !settled && requestSent && currentSessionId() === targetSessionId
+            && selectedRuntimeId === 'tcode-native' && !options.async_continuation_id
+            && terminal?.type === 'run.finished'
+            && terminal.run_id === clientRequestId && terminal.session_id === targetSessionId
+            && data.role === 'assistant' && assistantMessageId && String(data.content || '').trim()
+            && !backgroundActive && !data.background_running && !data.child_session_active
+            && remainingGuidance === 0 && !Number(data.pending_guidance_count || 0)
+            && !data.guidance_worker_active && !data.question_request;
           ws.close();
           settleResolved();
+          if (completedNativeReply) options.onNativeReplyCompleted?.(targetSessionId, assistantMessageId);
         }
       } catch (e) {
         console.error('Parse error:', e);

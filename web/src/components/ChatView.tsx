@@ -3,7 +3,7 @@ import {researchActionReceipts,researchActionDisplayKey} from '../utils/research
 import {hypothesisMapLinks} from '../api/hypothesisMap';
 import {HypothesisEvidenceSummary} from './HypothesisEvidenceMap';
 import { publicNarrationText, toolDisplayLabel } from '../utils/userFacingLabels';
-import { For, Index, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX } from 'solid-js';
+import { For, Index, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack } from 'solid-js';
 import { sessionStore, type Message } from '../stores/session';
 import MessageItem, { ToolCallItem } from './MessageItem';
 import HumanReviewCard, { reviewReferences } from './HumanReviewCard';
@@ -36,10 +36,8 @@ export function MainProcessGroup(props: {
   hasFinalResult?: boolean;
   preferenceId: string;
   allowSessionActions?: boolean;
-  narrationTitle?: string;
   defaultToolsCollapsed?: boolean;
   includeOrphanOutputs?: boolean;
-  renderTool?: (entry: ReturnType<typeof collectProcessTools>[number]) => JSX.Element;
 }) {
   const commentaryText = (message: Message) => publicNarrationText(message.content,
     props.messages.flatMap(entry => (entry.tool_calls || []).map(tool => tool.tool_name)),
@@ -117,9 +115,8 @@ export function MainProcessGroup(props: {
             <div class="process-scroll max-h-[min(36rem,60vh)] overflow-y-auto overscroll-x-contain overscroll-y-auto space-y-2 border-t border-[#2a3136] px-3 py-3"
               role="region" aria-label="工具调用记录" tabIndex={0}>
               <For each={tools()}>
-                {(entry) => props.renderTool
-                  ? props.renderTool(entry)
-                  : <ToolCallItem messageId={entry.messageId} tool={entry.tool} index={entry.index} />}
+                {entry => <ToolCallItem messageId={entry.messageId} tool={entry.tool} index={entry.index}
+                  allowSessionActions={props.allowSessionActions} />}
               </For>
             </div>
           </Show>
@@ -128,7 +125,7 @@ export function MainProcessGroup(props: {
       <Show when={commentary().length > 0}>
         <section class="overflow-hidden rounded-2xl border border-[#31536a] bg-[#0e1820]">
           {sectionHeader(
-            props.narrationTitle || (props.running ? '实时行动说明' : '行动说明'),
+            props.running ? '实时行动说明' : '行动说明',
             narrationCollapsed,
             () => sessionStore.setMessageToolsCollapsed(narrationKey(), !narrationCollapsed()),
             props.running,

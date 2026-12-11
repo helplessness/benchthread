@@ -47,6 +47,7 @@ from ._shared import (
 )
 from .session_presenter import (
     _extract_subagent_details,
+    _public_frontend_message_metadata,
 )
 from .workspace_scope import (
     _resolve_session_workdir,
@@ -228,6 +229,7 @@ def _side_chat_snapshot(session, *, public=True):
             "input_images": getattr(m, "input_images", []) or [],
             "research_grounding": getattr(m, "research_grounding", {}) or {},
             "process_notes": getattr(m, "process_notes", []) or [],
+            **({"metadata": _public_frontend_message_metadata(m)} if public else {}),
             "tool_calls": [_serialize_frontend_tool_call(tc) for tc in (m.tool_calls or [])],
         } for m in session.messages if not (m.metadata or {}).get("side_chat_context")
             and (not public or not _is_internal_frontend_message(m))],
@@ -273,22 +275,25 @@ async def side_chat_events(session_id: str, request: Request):
     return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-def _start_side_chat_turn(session, parent_id, message, *, owner, output_format=None, outcome_contract=None):
+def _start_side_chat_turn(session, parent_id, message, *, owner, output_format=None, outcome_contract=None, request_id=""):
     """Reserve only this tab before yielding; hiding the inspector keeps it running."""
     ServerState.set_running(session.id, True)
     ServerState.clear_session_cancelled(session.id)
+    async def publish_result(result):
+        await ServerState.send_session_event(session.id, {"type": "side_chat_result", "request_id": request_id, **result})
+
     async def run():
         try:
             result = await _run_subagent_turn_background(
                 session.id, parent_id, message, integrate_to_parent=False,
                 output_format=output_format, outcome_contract=outcome_contract, owner_kwargs=owner,
-                direct_side_chat=True,
+                direct_side_chat=True, side_chat_request_id=request_id,
             )
-            await ServerState.send_session_event(session.id, {"type": "side_chat_result", **result})
+            await publish_result(result)
         except asyncio.CancelledError:
-            await ServerState.send_session_event(session.id, {"type": "side_chat_result", "status": "cancelled", "session_id": session.id})
+            await publish_result({"status": "cancelled", "session_id": session.id})
         except Exception as exc:
-            await ServerState.send_session_event(session.id, {"type": "side_chat_result", "status": "failed", "session_id": session.id, "error": str(exc)})
+            await publish_result({"status": "failed", "session_id": session.id, "error": str(exc)})
         finally:
             ServerState.set_running(session.id, False)
             if ServerState.get_turn_task(session.id) is asyncio.current_task():
@@ -578,7 +583,7 @@ async def chat_with_subagent(payload: SubagentChatRequest, request: Request):
             raise HTTPException(400, "Background side chat requires a side-question session")
         return _start_side_chat_turn(
             sub_session, execution_parent_session_id, message, owner=sub_session_owner,
-            output_format=payload.output_format, outcome_contract=payload.outcome_contract,
+            output_format=payload.output_format, outcome_contract=payload.outcome_contract, request_id=payload.request_id.strip(),
         )
     integrate_to_parent = payload.integrate_to_parent
     if integrate_to_parent is None:

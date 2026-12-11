@@ -22,10 +22,12 @@ export type ComposerDraft = { roundRef?: RoundRef; text: string; files: Attached
 export type FailedSubmission = ComposerDraft & { id: string; error: string };
 export type StagedGuidance = ComposerDraft & { id: string; mode: 'steer' | 'queue' };
 type GuidanceSubmission = ComposerDraft & { id: string; mode: 'steer' | 'queue' };
+type ComposerPrediction = { messageId: string; text: string };
 type Entry = ComposerDraft & {
   failed?: FailedSubmission;
   guidance?: GuidanceSubmission;
   stagedGuidance?: StagedGuidance[];
+  prediction?: ComposerPrediction;
 };
 const [entries, setEntries] = createSignal<Record<string, Entry>>({});
 const prefix = 'tcode-composer-v1:';
@@ -90,6 +92,8 @@ export const composerDrafts = {
           && ['steer', 'queue'].includes(value.guidance.mode)
           ? { ...value.guidance, files: sanitizeFiles(value.guidance.files, key), structureRefs: sanitizeStructureRefs(value.guidance.structureRefs, key) } : undefined,
         stagedGuidance: sanitizeStagedGuidance(value.stagedGuidance, key),
+        prediction: typeof value.prediction?.messageId === 'string' && typeof value.prediction?.text === 'string'
+          ? { messageId: value.prediction.messageId, text: value.prediction.text } : undefined,
       };
     } catch { return { text: '', files: [], structureRefs: [] }; }
   },

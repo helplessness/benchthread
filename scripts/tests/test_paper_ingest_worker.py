@@ -1,5 +1,6 @@
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pypdf import PdfWriter
@@ -44,6 +45,7 @@ def test_source_ingest_entry_uses_the_worker_and_reuses_the_committed_record(tmp
     async def ingest():
         context = papers.ToolContext("fixture-chat", "fixture-message", "paper_library_manager", None,
                                      extra={"workdir": str(tmp_path)})
+        context.messages = [SimpleNamespace(role="user", content="请将这份 PDF 入库。")]
         arguments = {
             "pdf_path": source.name,
             "confirmed_by_user": True,

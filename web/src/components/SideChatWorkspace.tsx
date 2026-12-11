@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, untrack } from 'solid-js';
 import {
   askSideQuestion,
   cancelSessionRun,
@@ -16,6 +16,9 @@ import { sessionStore, type Message, type QuestionRequest, type ToolCall } from 
 import { composerDrafts, type AttachedFile } from '../stores/composer';
 import FileUpload from './FileUpload';
 import { buildFinalMessage } from './composer/messagePayload';
+import { ComposerAttachmentButton, ComposerInputCard, ComposerSendButton, ComposerTextArea } from './composer/ComposerInput';
+import { composerTextareaHeight } from './composer/createComposerLayout';
+import { createComposerPrediction, useComposerPredictionsEnabled } from './composer/createComposerPrediction';
 import { applySideChatText, readSideChatSelection, saveSideChatSelection, sideChatDraftKey } from '../utils/sideChat';
 import { createPageVisibleSignal } from '../utils/pageVisibility';
 import { sanitizeMessageContentBlocks } from '../utils/contentBlocks';
@@ -29,6 +32,7 @@ import { agentDisplayLabel } from './composer/executionLabels';
 import QuestionCard from './QuestionCard';
 import InteractionPanel from './composer/InteractionPanel';
 import { isWorkflowExecutionSession } from '../utils/collaborationTasks';
+import { generateId } from '../utils/id';
 
 type SideChatWorkspaceProps = {
   active?: boolean;
@@ -400,6 +404,7 @@ function SideChatMessage(props: { message: Message; index: number; isolated?: bo
 
 export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
   let chatContainer: HTMLDivElement | undefined;
+  let sideTextarea: HTMLTextAreaElement | undefined;
   let contentResizeObserver: ResizeObserver | undefined;
   let pendingScrollFrame: number | undefined;
   let messageLoadRequestId = 0;
@@ -413,9 +418,11 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
   const [loadingMessages, setLoadingMessages] = createSignal(false);
   const [sending, setSending] = createSignal(false);
   const [draft, setDraft] = createSignal('');
+  const [composing, setComposing] = createSignal(false);
   const [attachedFiles, setAttachedFiles] = createSignal<AttachedFile[]>([]);
   const [showUpload, setShowUpload] = createSignal(false);
   const [uploading, setUploading] = createSignal(false);
+  const uploadPanelId = createUniqueId();
   const [error, setError] = createSignal('');
   const [runtime, setRuntime] = createSignal<RuntimeSnapshot | null>(null);
   const [question, setQuestion] = createSignal<QuestionRequest | null>(null);
@@ -441,6 +448,7 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
   };
   createEffect(on(draftKey, key => {
     setAttachedFiles(composerDrafts.get(key).files); setShowUpload(false);
+    setComposing(false);
     setDraft(composerDrafts.get(key).text); setRuntime(null); setMessages([]); setError(''); setQuestion(null); setInjectionFeedback(''); liveTextIds.clear(); messageLoadRequestId++;
   }));
   const orderedItems = createMemo(() =>
@@ -459,6 +467,40 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
     if (currentRuntime) return Boolean(currentRuntime.running || currentRuntime.guidance_worker_active);
     const status = String(selectedItem()?.status || '').trim().toLowerCase();
     return status === 'running' || status === 'busy';
+  });
+  const resizeSideTextarea = (element: HTMLTextAreaElement) => {
+    element.style.height = 'auto';
+    element.style.height = `${composerTextareaHeight(element.scrollHeight, 44, 160)}px`;
+  };
+  createEffect(() => {
+    draft();
+    if (sideTextarea) resizeSideTextarea(sideTextarea);
+  });
+
+  const latestReply = createMemo(() => {
+    const history = messages();
+    for (let index = history.length - 1; index >= 0; index--) {
+      const message = history[index];
+      if (message.role === 'user') return;
+      if (message.role === 'assistant') return message;
+    }
+  });
+  const predictionsEnabled = useComposerPredictionsEnabled();
+  const prediction = createComposerPrediction(draftKey, predictionsEnabled, () =>
+    props.sideOnly && isActive() && requestedSelectedId()
+      && !selectedRunning() && !sending() && !question() && !composing()
+      && !draft() && !attachedFiles().length && !showUpload()
+      && !sessionStore.getSessionRuntimeState(requestedSelectedId()).permissionRequest
+      ? latestReply()?.id : undefined,
+  );
+  createEffect(() => {
+    const id = requestedSelectedId();
+    if (!props.sideOnly || !isActive() || !id || selectedRunning() || sending()) return;
+    const reply = latestReply();
+    const requestId = reply?.metadata?.native_chat_request_id;
+    if (reply && typeof requestId === 'string') {
+      untrack(() => prediction.offer(id, reply.id, requestId));
+    }
   });
 
   const scrollToBottom = () => {
@@ -510,6 +552,8 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
           presentation: message?.presentation || undefined,
           created_at: message?.created_at,
           usage: message?.usage || undefined,
+          metadata: message?.metadata,
+          process_notes: message?.process_notes,
         };
       });
 
@@ -526,6 +570,8 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
         message.presentation === previous.presentation &&
         JSON.stringify(message.content_blocks || []) === JSON.stringify(previous.content_blocks || []) &&
         JSON.stringify(message.tool_calls || []) === JSON.stringify(previous.tool_calls || []) &&
+        JSON.stringify(message.metadata || null) === JSON.stringify(previous.metadata || null) &&
+        JSON.stringify(message.process_notes || []) === JSON.stringify(previous.process_notes || []) &&
         JSON.stringify(message.usage || null) === JSON.stringify(previous.usage || null);
       return unchanged ? previous : message;
     });
@@ -682,6 +728,7 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
 
     if (props.sideOnly) {
       const originalKey = draftKey();
+      const requestId = predictionsEnabled() ? generateId() : '';
       setSending(true); setError(''); setLastFailedText(''); setInjectionFeedback('');
       try {
         if (!subSessionId) {
@@ -694,15 +741,19 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
           selectSession(subSessionId, false);
           setItems(current=>[...current,{session_id:subSessionId,parent_session_id:parentId,agent_name:created.agent_name,title:`侧边聊天 · ${text.slice(0,36)}`,status:'idle',created_at:Date.now()/1000,message_count:0,last_message:text,side_question:true}]);
         }
-        await chatWithSubagent(parentId, subSessionId, text, {integrateToParent:false, background:true});
+        if (requestId) prediction.beginTurn(requestId, sideChatDraftKey(parentId, subSessionId));
+        if (subSessionId === requestedSelectedId()) setRuntime({running:true});
+        await chatWithSubagent(parentId, subSessionId, text, {integrateToParent:false, background:true, requestId});
         composerDrafts.update(originalKey, {text:'', files:[]});
         composerDrafts.update(sideChatDraftKey(parentId, subSessionId), {text:'', files:[]});
         if (disposed || parentId !== parentSessionId() || subSessionId !== requestedSelectedId()) return;
-        setDraft(''); setAttachedFiles([]); setShowUpload(false); setRuntime({running:true});
-        setMessages(current => current.some(m=>m.role==='user' && m.content===text) ? current : [...current,{id:`local-side-user-${Date.now()}`,role:'user',content:text}]);
+        setDraft(''); setAttachedFiles([]); setShowUpload(false);
+        setMessages(current => latestReply()?.metadata?.native_chat_request_id === requestId || current.some(m=>m.role==='user' && m.content===text)
+          ? current : [...current,{id:`local-side-user-${Date.now()}`,role:'user',content:text}]);
         setUserScrolledUp(false); scheduleScrollToBottom();
         sessionStore.refreshSubagents();
       } catch (err) {
+        if (requestId) prediction.forgetTurn(requestId, sideChatDraftKey(parentId, subSessionId));
         composerDrafts.update(sideChatDraftKey(parentId, subSessionId), {text:originalDraft, files});
         if (!disposed && parentId === parentSessionId() && subSessionId === requestedSelectedId()) {
           setDraft(originalDraft); setAttachedFiles(files); setRuntime({running:false}); setLastFailedText(originalDraft);
@@ -788,6 +839,7 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
   const stopSideChat = async () => {
     const id=requestedSelectedId(); if (!id || stopping()) return;
     setStopping(true);
+    prediction.cancelCurrent(sideChatDraftKey(parentSessionId(), id));
     try { await cancelSessionRun(id, {clear_guidance:true}); await loadRuntime(id); await loadSessionMessages(id,true); }
     catch (err) { setError(err instanceof Error ? err.message : '停止失败'); }
     finally { setStopping(false); }
@@ -833,6 +885,9 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
         else if (payload.type==='side_chat_result') {
           setRuntime({running:false,status:payload.status}); setQuestion(null);
           sessionStore.setSessionPermissionRequest(id, null);
+          if ((payload.status === 'failed' || payload.status === 'cancelled') && payload.request_id) {
+            prediction.forgetTurn(payload.request_id, sideChatDraftKey(parentSessionId(), id));
+          }
           if(payload.status==='failed') {setError(payload.error || '侧聊运行失败');setLastFailedText([...messages()].reverse().find(m=>m.role==='user')?.content || '');}
           void loadItems();
         }
@@ -1134,9 +1189,8 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
         <div ref={chatContainer} class="side-chat-messages tcode-scrollbar" role="log" aria-label="侧聊消息">
           <Show when={error()}><div class="side-chat-error" role="alert">{error()}<Show when={lastFailedText()}><button disabled={selectedRunning() || sending()} onClick={()=>{updateDraft(lastFailedText());void sendSideMessage();}}>重试</button></Show></div></Show>
           <Show when={messages().length} fallback={<div class="side-chat-empty"><b>想单独聊哪一点？</b><p>可以追问主会话里的一条结论，也可以在这里试一个不同的思路。</p></div>}>
-            <div ref={setMessageListElement} class="side-chat-transcript">
-              <SideChatTranscript messages={messages()} running={selectedRunning()} sessionId={requestedSelectedId()}
-                renderTool={entry=><SideToolCall messageId={`side:${requestedSelectedId()}:${entry.messageId}`} tool={entry.tool} index={entry.index}/>}/>
+            <div ref={setMessageListElement} class="side-chat-transcript main-chat-transcript mx-auto flex w-full flex-col">
+              <SideChatTranscript messages={messages()} running={selectedRunning()} sessionId={requestedSelectedId()} />
             </div>
           </Show>
           <Show when={selectedRunning()}><p class="side-chat-progress" role="status">{question() ? '等待你的回答' : '正在回复…'}</p></Show>
@@ -1146,30 +1200,43 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
           }</Show>
         </div>
         <form class="side-chat-composer" onSubmit={event=>{event.preventDefault();void sendSideMessage();}}>
-          <Show when={attachedFiles().length}><ul class="side-chat-attachments" aria-label="侧聊附件">
-            <For each={attachedFiles()}>{file=><li><span title={file.path}>{file.name}</span><button type="button" aria-label={`移除附件 ${file.name}`} disabled={sending() || uploading() || selectedRunning()} onClick={()=>updateFiles(attachedFiles().filter(item=>item.id!==file.id))}>×</button></li>}</For>
-          </ul></Show>
-          <Show when={showUpload() && requestedSelectedId()}><div class="side-chat-upload">
-            <FileUpload sessionId={requestedSelectedId()} allowFolders={false} disabled={sending() || selectedRunning()} onUploadingChange={setUploading}
-              onUpload={files=>updateFiles([...attachedFiles(), ...files.map(file=>({id:crypto.randomUUID(),name:file.filename,path:file.path,file:file.file,mode:'path' as const,source:'upload' as const,sessionId:file.sessionId}))])}/>
-          </div></Show>
-          <label for={`side-chat-input-${requestedSelectedId()}`}>侧聊问题</label>
-          <textarea id={`side-chat-input-${requestedSelectedId()}`} aria-label="侧聊问题" placeholder="讨论思路、解释结果，或提出追问…" value={draft()} disabled={!parentSessionId() || sending() || selectedRunning()}
-            onInput={event=>updateDraft(event.currentTarget.value)} onKeyDown={event=>{if(event.key==='Enter' && !event.shiftKey && !event.isComposing){event.preventDefault();void sendSideMessage();}}}/>
-          <div class="side-chat-composer-actions">
-            <button type="button" aria-label="添加侧聊附件" title="上传文件到当前侧聊" aria-expanded={showUpload()} disabled={sending() || uploading() || selectedRunning() || !parentSessionId()} onClick={()=>void toggleSideUpload()}
-              class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[#3e484f] bg-[#171c20] text-[#bdc8d1] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff] disabled:opacity-50">
-              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="h-4 w-4"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>
-            </button>
-            <small>{selectedRunning() ? '正在运行 · 可中止当前回复' : 'Enter 发送 · Shift+Enter 换行'}</small>
-            <Show when={selectedRunning()} fallback={<button type="submit" disabled={(!draft().trim() && !attachedFiles().length) || uploading() || sending() || !parentSessionId()}
-              class="inline-flex shrink-0 items-center justify-center gap-2 rounded-full border border-[#38b46a]/28 bg-[#38b46a]/12 px-3 py-2 text-xs font-semibold text-[#9ee6bb] disabled:opacity-50">
-              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="h-3.5 w-3.5"><path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z"/></svg>{sending() ? '发送中…' : '发送'}</button>}>
-              <button type="button" disabled={stopping()} aria-busy={stopping()} title="中止当前回合及其执行中的工作" onClick={()=>void stopSideChat()}
-                class="inline-flex shrink-0 items-center justify-center gap-2 rounded-full border border-[#ff9c96]/28 bg-[#ff9c96]/12 px-3 py-2 text-xs font-semibold text-[#ffd0cb] disabled:opacity-50">
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="h-3.5 w-3.5"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm5 11H7v-2h10v2z"/></svg>{stopping() ? '正在中止…' : '中止'}</button>
-            </Show>
-          </div>
+          <ComposerInputCard compact>
+            <Show when={attachedFiles().length}><ul class="side-chat-attachments" aria-label="侧聊附件">
+              <For each={attachedFiles()}>{file=><li><span title={file.path}>{file.name}</span><button type="button" aria-label={`移除附件 ${file.name}`} disabled={sending() || uploading() || selectedRunning()} onClick={()=>updateFiles(attachedFiles().filter(item=>item.id!==file.id))}>×</button></li>}</For>
+            </ul></Show>
+            <Show when={showUpload() && requestedSelectedId()}><div id={uploadPanelId} class="side-chat-upload">
+              <FileUpload sessionId={requestedSelectedId()} allowFolders={false} disabled={sending() || selectedRunning()} onUploadingChange={setUploading}
+                onUpload={files=>updateFiles([...attachedFiles(), ...files.map(file=>({id:crypto.randomUUID(),name:file.filename,path:file.path,file:file.file,mode:'path' as const,source:'upload' as const,sessionId:file.sessionId}))])}/>
+            </div></Show>
+            <div class="relative">
+              <ComposerTextArea compact label="侧聊问题" placeholder={selectedRunning() ? '正在回复，可以先写下一条消息…' : '输入消息…'}
+                value={draft()} disabled={!parentSessionId() || sending()}
+                ref={element => { sideTextarea = element; queueMicrotask(() => resizeSideTextarea(element)); }}
+                prediction={prediction} onComposition={setComposing}
+                onInput={event => updateDraft(event.currentTarget.value)}
+                onAccept={updateDraft}
+                onKeyDown={event => {
+                  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && !composing()) {
+                    event.preventDefault();
+                    void sendSideMessage();
+                  }
+                }} />
+            </div>
+            <div class="composer-toolbar">
+              <div class="composer-tools-left">
+                <ComposerAttachmentButton open={showUpload()} controls={uploadPanelId} label="添加侧聊附件"
+                  disabled={sending() || uploading() || selectedRunning() || !parentSessionId()} onClick={() => void toggleSideUpload()} />
+              </div>
+              <div class="composer-tools-right">
+                <Show when={selectedRunning()} fallback={<ComposerSendButton compact sending={sending()}
+                  disabled={(!draft().trim() && !attachedFiles().length) || uploading() || sending() || !parentSessionId()} />}>
+                  <button type="button" disabled={stopping()} aria-busy={stopping()} title="中止当前回合及其执行中的工作" onClick={()=>void stopSideChat()}
+                    class="inline-flex shrink-0 items-center justify-center gap-2 rounded-full border border-[#ff9c96]/28 bg-[#ff9c96]/12 px-3 py-2 text-xs font-semibold text-[#ffd0cb] disabled:opacity-50">
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor" class="h-3.5 w-3.5"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm5 11H7v-2h10v2z"/></svg>{stopping() ? '正在中止…' : '停止'}</button>
+                </Show>
+              </div>
+            </div>
+          </ComposerInputCard>
         </form>
       </section>
     </Show>

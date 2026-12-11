@@ -267,6 +267,9 @@ def _public_frontend_message_metadata(message: Any) -> dict[str, Any]:
     completed_at = raw.get("completed_at")
     if isinstance(completed_at, (int, float)) and completed_at > 0:
         public["completed_at"] = completed_at
+    native_chat_request_id = raw.get("native_chat_request_id")
+    if isinstance(native_chat_request_id, str) and native_chat_request_id:
+        public["native_chat_request_id"] = native_chat_request_id[:160]
     source_runtime_id = str(raw.get("source_runtime_id") or "").strip()
     if source_runtime_id:
         public["source_runtime_id"] = source_runtime_id[:200]

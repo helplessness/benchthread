@@ -50,6 +50,8 @@ import {
 interface MessageItemProps {
   message: Message;
   latestAssistantMessageId?: string;
+  running?: boolean;
+  allowSessionActions?: boolean;
   displayMode?: 'default' | 'process' | 'commentary';
   renderResultContent?: () => JSX.Element;
   fileAliases?: ReadonlyMap<string, string>;
@@ -1066,6 +1068,7 @@ export function ToolCallItem(props: {
   tool: ToolCall;
   index: number;
   showResearchAction?: boolean;
+  allowSessionActions?: boolean;
 }) {
   const detailKey = createMemo(() => getToolDetailKey(props.tool, props.index));
   const isCollapsed = createMemo(() =>
@@ -1088,9 +1091,9 @@ export function ToolCallItem(props: {
     ? `操作已发送；此条记录不代表任务完成，实际效果请查看后续观察。\n${props.tool.output || ''}`.trim()
     : props.tool.error || props.tool.output || '（无返回内容）');
   const resultStats = createMemo(() => getToolTextDisplayStats(resultText()));
-  const workflowProposal = createMemo(() => workflowProposalFromTool(props.tool));
+  const workflowProposal = createMemo(() => props.allowSessionActions === false ? null : workflowProposalFromTool(props.tool));
   const researchAction = createMemo(() =>
-    props.showResearchAction === false ? null : researchActionFromTool(props.tool)
+    props.allowSessionActions === false || props.showResearchAction === false ? null : researchActionFromTool(props.tool)
   );
   const detailLabel = createMemo(() => {
     if (getToolVerificationLabel(props.tool)) return '动作回执';
@@ -1133,7 +1136,7 @@ export function ToolCallItem(props: {
         <span class="flex-shrink-0 rounded-full border border-[#3e484f] bg-[#171c20] px-2 py-1 text-[10px] text-[#9faeb7]">{getToolVerificationLabel(props.tool) || formatToolState(props.tool.state)}</span>
       </button>
 
-      <Show when={props.tool.tool_name === 'task'}>
+      <Show when={props.allowSessionActions !== false && props.tool.tool_name === 'task'}>
         <SwarmRunSummary metadata={props.tool.metadata} />
       </Show>
 
@@ -1207,6 +1210,7 @@ export function ToolCallItem(props: {
 function MessageItem(props: MessageItemProps) {
   const platform = useClientPlatform();
   const desktop = platform.surface === 'desktop';
+  const allowSessionActions = () => props.allowSessionActions !== false;
   const [recoveredReport, setRecoveredReport] = createSignal('');
   const [fullReportOpen, setFullReportOpen] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
@@ -1246,8 +1250,9 @@ function MessageItem(props: MessageItemProps) {
   const displayContent = createMemo(() => props.message.content);
   createEffect(() => {
     const message = props.message;
-    const sessionId = sessionStore.currentSessionId();
     setRecoveredReport('');
+    if (!allowSessionActions()) return;
+    const sessionId = sessionStore.currentSessionId();
     if (!sessionId || !needsWorkflowReportRecovery(message)) return;
     let cancelled = false;
     void getWorkflowRun(completedWorkflowRunId(message), { session_id: sessionId })
@@ -1287,7 +1292,7 @@ function MessageItem(props: MessageItemProps) {
   const isLiveProcess = createMemo(() =>
     (isAssistantToolProgress() || props.displayMode === 'commentary') &&
     isLatestAssistantMessage() &&
-    sessionStore.isRunning()
+    (props.running ?? sessionStore.isRunning())
   );
   const showResponseActions = createMemo(() =>
     props.message.role === 'assistant'
@@ -1378,12 +1383,12 @@ function MessageItem(props: MessageItemProps) {
     return true;
   });
   const humanReviewAlert = createMemo(() =>
-    props.message.role === 'assistant'
+    allowSessionActions() && props.message.role === 'assistant'
       ? parseHumanReviewAlert(String(props.message.content || ''))
       : null
   );
   const asyncCompletionAlert = createMemo(() =>
-    props.message.role === 'assistant'
+    allowSessionActions() && props.message.role === 'assistant'
       ? parseAsyncJobCompletionAlert(String(props.message.content || ''))
       : null
   );
@@ -1484,7 +1489,7 @@ function MessageItem(props: MessageItemProps) {
     (props.message.verification?.needs_user_confirmation ? 'pending' : '')
   ));
   const canConfirmOutcome = createMemo(() => (
-    props.message.role === 'assistant' &&
+    allowSessionActions() && props.message.role === 'assistant' &&
     (!props.message.verification?.advisory || (() => {
       const messages = sessionStore.messages();
       const latest = latestDeliveredAssistant(messages);
@@ -1857,13 +1862,14 @@ function MessageItem(props: MessageItemProps) {
                             when={isJsonText(String(displayContent() || ''))}
                             fallback={
                               <Show
-                                when={isWorkflowNarration() && String(props.message.id || '').startsWith('workflow-run:')}
+                                 when={allowSessionActions() && isWorkflowNarration() && String(props.message.id || '').startsWith('workflow-run:')}
                                 fallback={<MarkdownContent
                                 content={desktop && props.message.role === 'user' ? String(displayContent() || '').replace(
                                   /^(### File: [^\n]+\n)Path: (@roots\/[^\n]+)/gm,
                                   (_, heading, path) => heading + '项目文件：' + displayWorkspacePath(path, desktop),
                                 ) : String(displayContent() || '')}
-                                role={props.message.role}
+                                 role={props.message.role}
+                                 allowSessionActions={allowSessionActions()}
                                 fileAliases={props.fileAliases}
                                 renderKey={String(props.message.id || 'message')}
                                 class="text-sm text-[#dee3e8]"
@@ -1890,6 +1896,7 @@ function MessageItem(props: MessageItemProps) {
               </Show>
               <StructuredContentBlocks
                 blocks={props.message.content_blocks}
+                allowSessionActions={allowSessionActions()}
                 class={props.message.content ? 'mt-3' : ''}
               />
               {props.renderResultContent?.()}
@@ -1943,7 +1950,7 @@ function MessageItem(props: MessageItemProps) {
             </details>
           </Show>
 
-          <Show when={props.message.role === 'assistant' && wikiActions().length > 0}>
+           <Show when={allowSessionActions() && props.message.role === 'assistant' && wikiActions().length > 0}>
             <div class="space-y-3">
               <For each={wikiActions()}>
                 {(action) => <WikiActionCard action={action} />}
@@ -1984,6 +1991,7 @@ function MessageItem(props: MessageItemProps) {
                           messageId={props.message.id}
                           tool={tool}
                           index={index()}
+                          allowSessionActions={allowSessionActions()}
                           showResearchAction={visibleResearchActionIndexes().has(index())}
                         />
                       )}
@@ -1999,7 +2007,9 @@ function MessageItem(props: MessageItemProps) {
               <Show when={copied()}><span role="status" class="text-xs">已复制</span></Show>
               <time>{responseTime()}</time>
               <button type="button" aria-label={copied() ? '已复制消息' : '复制消息'} title="复制" onClick={() => void copyResponse()}><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="8" y="8" width="12" height="12" rx="3"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg></button>
-              <button type="button" aria-label="编辑消息" title={sessionStore.isRunning() ? '任务结束后可编辑' : '再次编辑'} disabled={sessionStore.isRunning()} onClick={() => { setEditText(props.message.content); setEditError(''); setEditing(true); }}><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m15 4 5 5M4 20l5-1L20 8a2 2 0 0 0-5-5L4 14z"/></svg></button>
+              <Show when={allowSessionActions()}>
+                <button type="button" aria-label="编辑消息" title={sessionStore.isRunning() ? '任务结束后可编辑' : '再次编辑'} disabled={sessionStore.isRunning()} onClick={() => { setEditText(props.message.content); setEditError(''); setEditing(true); }}><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m15 4 5 5M4 20l5-1L20 8a2 2 0 0 0-5-5L4 14z"/></svg></button>
+              </Show>
             </div>
           </Show>
           <Show when={editError()}><p role="alert" class="user-message-edit-error">{editError()}</p></Show>
@@ -2039,6 +2049,7 @@ function MessageItem(props: MessageItemProps) {
                   {copied() ? '已复制' : '复制回答'}
                 </span>
               </span>
+              <Show when={allowSessionActions()}>
               <span class="group relative inline-flex">
                 <button
                   type="button"
@@ -2067,6 +2078,7 @@ function MessageItem(props: MessageItemProps) {
               </span>
               <button type="button" class="side-chat-response-trigger" aria-label="针对这条回复打开侧聊"
                 onClick={()=>window.dispatchEvent(new CustomEvent('tcode-open-side-chat',{detail:{parentSessionId:sessionStore.currentSessionId(),sourceMessageId:props.message.id}}))}>侧聊</button>
+              </Show>
               <Show when={responseTime()}>
                 <span class="ml-1 text-[11px] opacity-0 transition-opacity group-hover/response-actions:opacity-100 group-focus-within/response-actions:opacity-100">
                   {responseTime()}

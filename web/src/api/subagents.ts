@@ -198,6 +198,7 @@ export async function chatWithSubagent(
     output_format?: Record<string, any>;
     outcome_contract?: Record<string, any>;
     background?: boolean;
+    requestId?: string;
   } = {},
 ): Promise<{
   status?: string;
@@ -243,6 +244,7 @@ export async function chatWithSubagent(
       output_format: options.output_format,
       outcome_contract: options.outcome_contract,
       background: options.background,
+      request_id: options.requestId,
     }),
   });
 

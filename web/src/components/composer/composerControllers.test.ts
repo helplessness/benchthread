@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, createSignal } from 'solid-js';
 import type { AttachedFile } from '../../stores/composer';
+import { createComposerPrediction } from './createComposerPrediction';
 import { createFileMentions } from './createFileMentions';
 import { createGuidanceQueue } from './createGuidanceQueue';
 
@@ -83,6 +84,131 @@ describe('composer file mentions', () => {
     menu.dispose();
     await vi.advanceTimersByTimeAsync(200);
     expect(api.searchWorkspaceFiles).not.toHaveBeenCalled();
+  });
+});
+
+describe('composer predictions', () => {
+  it('requests once for a completed turn and discards a response after predictions are disabled', async () => {
+    let finish!: (response: Response) => void;
+    const fetch = vi.fn((_url: string, _options: RequestInit) => new Promise<Response>(resolve => { finish = resolve; }));
+    vi.stubGlobal('fetch', fetch);
+    const state = createRoot(dispose => {
+      disposers.push(dispose);
+      const [enabled, setEnabled] = createSignal(true);
+      return { ...createComposerPrediction(() => 'account-a:disabled-chat', enabled, () => 'message-1'), setEnabled };
+    });
+    const complete = state.beginTurn('request-1');
+    expect(state.isGenerating()).toBe(false);
+    complete('chat-a', 'message-1');
+    complete('chat-a', 'message-1');
+    expect(state.isGenerating()).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][0]).toBe('/api/sessions/chat-a/composer-prediction');
+    expect(JSON.parse(String(fetch.mock.calls[0][1].body))).toEqual({ message_id: 'message-1' });
+    const signal = fetch.mock.calls[0][1].signal;
+
+    state.setEnabled(false);
+    expect(signal?.aborted).toBe(true);
+    expect(state.isGenerating()).toBe(false);
+    const completeWhileDisabled = state.beginTurn('request-2');
+    completeWhileDisabled('chat-a', 'message-2');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    state.setEnabled(true);
+    finish(new Response(JSON.stringify({ suggestion: '这条建议已经过期' })));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(state.text()).toBe('');
+  });
+
+  it.each([
+    new Response(JSON.stringify({ suggestion: null })),
+    new Response('Unavailable', { status: 503 }),
+  ])('clears the progress indicator when no suggestion arrives', async response => {
+    vi.stubGlobal('fetch', vi.fn(async () => response));
+    const state = createRoot(dispose => {
+      disposers.push(dispose);
+      return createComposerPrediction(() => 'account-a:no-suggestion', () => true, () => 'message-1');
+    });
+    state.beginTurn('request-1')('chat-a', 'message-1');
+    expect(state.isGenerating()).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(state.isGenerating()).toBe(false);
+    expect(state.text()).toBe('');
+  });
+
+  it('keeps the suggestion when a draft hides it and when the conversation is reopened', async () => {
+    let finish!: (response: Response) => void;
+    const fetch = vi.fn(() => new Promise<Response>(resolve => { finish = resolve; }));
+    vi.stubGlobal('fetch', fetch);
+    const state = createRoot(dispose => {
+      disposers.push(dispose);
+      const [scope, setScope] = createSignal('account-a:chat-a');
+      const [draft, setDraft] = createSignal('');
+      const [reply, setReply] = createSignal('message-1');
+      return {
+        ...createComposerPrediction(scope, () => true, () => draft() ? undefined : reply()),
+        setScope, setDraft, setReply,
+      };
+    });
+    const complete = state.beginTurn('request-1');
+    state.setDraft('用户已经开始输入');
+    complete('chat-a', 'message-1');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(state.isGenerating()).toBe(false);
+    state.setDraft('');
+    expect(state.isGenerating()).toBe(true);
+    state.setScope('account-a:chat-b');
+    expect(state.isGenerating()).toBe(false);
+    finish(new Response(JSON.stringify({ suggestion: '列出要验证的场景。' })));
+    await vi.advanceTimersByTimeAsync(0);
+    state.setDraft('');
+    expect(state.text()).toBe('');
+    state.setScope('account-a:chat-a');
+    expect(state.text()).toBe('列出要验证的场景。');
+    expect(state.isGenerating()).toBe(false);
+    state.setDraft('另一条草稿');
+    expect(state.text()).toBe('');
+    state.setDraft('');
+    expect(state.text()).toBe('列出要验证的场景。');
+    state.setReply('message-2');
+    expect(state.text()).toBe('');
+    state.setReply('message-1');
+    state.dismiss();
+    expect(state.text()).toBe('');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers only the locally submitted reply after a renderer reload, even with a stale busy status', async () => {
+    const stored = new Map<string, string>();
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value),
+      removeItem: (key: string) => stored.delete(key),
+    });
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ suggestion: '继续验收。' })));
+    vi.stubGlobal('fetch', fetch);
+    createRoot(dispose => {
+      createComposerPrediction(() => 'account-a:reload-chat', () => true, () => 'new-reply').beginTurn('before-reload');
+      dispose();
+    });
+    const state = createRoot(dispose => {
+      disposers.push(dispose);
+      const [idle, setIdle] = createSignal(true);
+      return {
+        ...createComposerPrediction(() => 'account-a:reload-chat', () => true, () => idle() ? 'new-reply' : undefined),
+        setIdle,
+      };
+    });
+    state.offer('chat-a', 'old-reply', 'older-request');
+    expect(fetch).not.toHaveBeenCalled();
+    state.offer('chat-a', 'new-reply', 'before-reload');
+    state.setIdle(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(state.text()).toBe('');
+    state.setIdle(true);
+    expect(state.text()).toBe('继续验收。');
+    state.offer('chat-a', 'new-reply', 'before-reload');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(stored.size).toBe(0);
   });
 });
 

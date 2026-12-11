@@ -55,6 +55,7 @@ export default function SettingsWorkspace(props: {
   const [notify, setNotify] = createSignal(localStorage.getItem('tcode.settings.notify') !== '0');
   const [inAppNotify, setInAppNotify] = createSignal(localStorage.getItem('tcode.settings.inAppNotify') !== '0');
   const [reduceMotion, setReduceMotion] = createSignal(localStorage.getItem('tcode.settings.reduceMotion') === '1');
+  const [composerPredictions, setComposerPredictions] = createSignal(readBooleanPreference(preferenceKeys.composerPredictions, true));
   const [generateIntelligentUI, setGenerateIntelligentUI] = createSignal(true);
   const [canvasStyle, setCanvasStyle] = createSignal<CanvasStyle | 'default'>('default');
   const [canvasDefault, setCanvasDefault] = createSignal<CanvasStyle>('clay');
@@ -232,6 +233,15 @@ export default function SettingsWorkspace(props: {
     announcePreferenceChange();
     } catch (error) { setStatus(error instanceof Error ? error.message : '常规偏好保存失败'); }
     finally { setBusy(false); }
+  };
+  const saveComposerPredictions = (enabled: boolean) => {
+    try {
+      savePreference(preferenceKeys.composerPredictions, enabled);
+      setComposerPredictions(enabled);
+      announcePreferenceChange();
+    } catch {
+      setStatus('下一条消息建议设置保存失败');
+    }
   };
   const saveNotifications = () => {
     localStorage.setItem('tcode.settings.notify', notify() ? '1' : '0');
@@ -476,7 +486,27 @@ export default function SettingsWorkspace(props: {
       <Show when={section() === 'account' && props.account}>{user =>
         <AccountSecuritySettings user={user()} onPasswordSaved={() => props.onPasswordSaved?.()} />
       }</Show>
-      <Show when={section()==='general'}><div class="settings-page"><h2>常规</h2><div class="settings-section"><h3>外观</h3><section class="settings-group">{toggle('生成智能 UI','关闭后，新请求以普通方式回答，已有图解和交互页面仍可查看。',generateIntelligentUI(),setGenerateIntelligentUI,!canvasPreferenceReady() || busy())}{selectRow('智能 UI 风格','应用于图解和交互页面；不会重写已有图的配色或几何。',<select aria-label="智能 UI 风格" value={canvasStyle()} disabled={!canvasPreferenceReady() || busy()} onChange={event => setCanvasStyle(event.currentTarget.value as CanvasStyle | 'default')}><option value="default">跟随默认（{canvasDefault() === 'clay' ? '粘土拟态' : '清爽说明书'}）</option><option value="clay">粘土拟态</option><option value="manual">清爽说明书</option></select>)}{toggle('紧凑布局','缩小导航、列表与面板的间距，在同一屏显示更多内容。',compact(),setCompact)}{toggle('减少界面动效','关闭非必要的过渡与动画，状态反馈仍会保留。',reduceMotion(),setReduceMotion,false,'同时影响办公室人物动画、侧边栏悬停放大和页面过渡，不会隐藏任务运行状态。')}</section></div><button class="settings-save" disabled={busy() || !canvasPreferenceReady()} onClick={saveLocal}>保存更改</button></div></Show>
+      <Show when={section()==='general'}>
+        <div class="settings-page">
+          <h2>常规</h2>
+          <div class="settings-section">
+            <h3>外观</h3>
+            <section class="settings-group">
+              {toggle('生成智能 UI','关闭后，新请求以普通方式回答，已有图解和交互页面仍可查看。',generateIntelligentUI(),setGenerateIntelligentUI,!canvasPreferenceReady() || busy())}
+              {selectRow('智能 UI 风格','应用于图解和交互页面；不会重写已有图的配色或几何。',<select aria-label="智能 UI 风格" value={canvasStyle()} disabled={!canvasPreferenceReady() || busy()} onChange={event => setCanvasStyle(event.currentTarget.value as CanvasStyle | 'default')}><option value="default">跟随默认（{canvasDefault() === 'clay' ? '粘土拟态' : '清爽说明书'}）</option><option value="clay">粘土拟态</option><option value="manual">清爽说明书</option></select>)}
+              {toggle('紧凑布局','缩小导航、列表与面板的间距，在同一屏显示更多内容。',compact(),setCompact)}
+              {toggle('减少界面动效','关闭非必要的过渡与动画，状态反馈仍会保留。',reduceMotion(),setReduceMotion,false,'同时影响办公室人物动画、侧边栏悬停放大和页面过渡，不会隐藏任务运行状态。')}
+            </section>
+            <button class="settings-save" disabled={busy() || !canvasPreferenceReady()} onClick={saveLocal}>保存更改</button>
+          </div>
+          <div class="settings-section">
+            <h3>聊天输入</h3>
+            <section class="settings-group">
+              {toggle('显示下一条消息建议','普通聊天回复后，当前模型可生成一条建议。按 Tab 填入草稿。此开关立即生效。',composerPredictions(),saveComposerPredictions)}
+            </section>
+          </div>
+        </div>
+      </Show>
       <Show when={section()==='notifications'}><div class="settings-page"><h2>通知</h2><div class="settings-section"><h3>任务提醒</h3><section class="settings-group"><Show when={desktop}>{toggle('系统通知','异步任务完成、失败或取消时发送桌面系统通知。',notify(),setNotify,false,'需要操作系统授予 TCode 通知权限，仅桌面端可用。')}</Show>{toggle('应用内提醒','在窗口右下角显示最多三条任务完成卡片。',inAppNotify(),setInAppNotify)}</section></div><button class="settings-save" onClick={saveNotifications}>保存更改</button></div></Show>
       <Show when={section()==='models'}><div class="settings-page"><h2>模型与执行</h2><p>设置当前任务和后续新任务的默认模型与运行方式。</p>
         <div class="settings-section"><h3>模型</h3><section class="settings-group">

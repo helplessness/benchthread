@@ -5270,6 +5270,7 @@ async def _run_subagent_turn_background(
     public_commentary_handler: Any = None,
     desktop_permissions: Any = None,
     direct_side_chat: bool = False,
+    side_chat_request_id: str = "",
 ) -> dict[str, Any]:
     owner = dict(owner_kwargs or {})
     sub_session = await SessionManager.get(session_id, **owner)
@@ -5526,6 +5527,16 @@ async def _run_subagent_turn_background(
                 result = item
             await _persist_current_messages()
 
+        if (
+            direct_side_chat and side_chat and side_chat_request_id
+            and result is not None and result.content and not ServerState.session_cancelled(session_id)
+        ):
+            result.metadata = {
+                **(result.metadata or {}),
+                "source_runtime_id": "tcode-native",
+                "completed_at": int(datetime.now().timestamp() * 1000),
+                "native_chat_request_id": side_chat_request_id,
+            }
         await _persist_current_messages()
         details = _extract_subagent_details(sub_session)
         from .workflow_runtime import collect_workflow_tool_receipts

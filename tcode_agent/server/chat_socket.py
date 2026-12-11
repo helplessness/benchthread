@@ -2270,6 +2270,15 @@ async def websocket_chat(websocket: WebSocket):
                     session_id,
                     direct_running_override=False,
                 )
+                if use_protocol_v2 and resume_scope is None and not any(
+                    message_runtime.get(key) for key in (
+                        "chat_running", "background_running", "pending_guidance_count",
+                        "guidance_worker_active", "question_request",
+                    )
+                ):
+                    # The renderer may reconnect before receiving run.finished.
+                    # Bind the stored reply to the browser's exact chat request.
+                    result.metadata = {**(result.metadata or {}), "native_chat_request_id": client_request_id}
                 message_data = {
                     "type": "message",
                     **message_runtime,

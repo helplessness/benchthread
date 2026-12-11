@@ -11,6 +11,8 @@ import ExecutionSettings from './composer/ExecutionSettings';
 import GoalModePanel from './GoalModePanel';
 import HarnessSwitchNotice from './HarnessSwitchNotice';
 import { createComposerLayout } from './composer/createComposerLayout';
+import { createComposerPrediction, useComposerPredictionsEnabled } from './composer/createComposerPrediction';
+import { ComposerAttachmentButton, ComposerInputCard, ComposerSendButton, ComposerTextArea } from './composer/ComposerInput';
 import InteractionPanel from './composer/InteractionPanel';
 import { modelDisplayLabel, nativeModelTurnBlock, resolveActiveModel } from './composer/modelSelection';
 import type { ModelOption } from '../api/catalog';
@@ -19,7 +21,7 @@ import SlashCommandMenu from './composer/SlashCommandMenu';
 import { builtinCommands, filterCommands, findCommandTrigger, parseBuiltinCommand, skillCommandItems, type CommandItem } from './composer/slashCommands';
 import { compactSession, getSkillCatalog, type SkillCatalogItem } from '../api/client';
 import { createSignal, createUniqueId, Show, For, onMount, createEffect, onCleanup, createMemo, on, untrack } from 'solid-js';
-import { sendMessage, isDesktopPermissionPending, cancelMessage, getAgents, getModels, getChatRuntimes, selectModel, getPluginCommands, bootstrapSession, closeSessionSubagents, guideRunningSession, askSideQuestion, chatWithSubagent, getTeamCatalog, type ChatRuntimeOption, type PluginCommand } from '../api/client';
+import { sendMessage, hasActiveChatSocket, isDesktopPermissionPending, cancelMessage, getAgents, getModels, getChatRuntimes, selectModel, getPluginCommands, bootstrapSession, closeSessionSubagents, guideRunningSession, askSideQuestion, chatWithSubagent, getTeamCatalog, type ChatRuntimeOption, type PluginCommand } from '../api/client';
 import { getHarnessState, HarnessSwitchApiError, switchHarness, type HarnessStateProjection } from '../api/harness';
 import { sessionStore } from '../stores/session';
 import { composerDrafts, composerKey, composerIdentity, type AttachedFile, type ComposerDraft, type StagedGuidance, type StructureRef } from '../stores/composer';
@@ -452,6 +454,34 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   };
 
   const stagedGuidanceItems = () => composerDrafts.get(draftKey()).stagedGuidance || [];
+  const [composing, setComposing] = createSignal(false);
+  const predictionsEnabled = useComposerPredictionsEnabled();
+  const latestReply = createMemo(() => {
+    const dialogue = sessionStore.messages().filter(message => message.role === 'user' || message.role === 'assistant');
+    const latest = dialogue[dialogue.length - 1];
+    return latest?.role === 'assistant' ? latest : undefined;
+  });
+  const canShowPrediction = () =>
+    Boolean(sessionStore.currentSessionId()) && !sessionStore.isRunning()
+    && !goalMode() && currentHarnessState().runtime_id === 'tcode-native'
+    && !runtimeChangePending() && !modelChangePending()
+    && !sessionStore.questionRequest() && !sessionStore.permissionRequest()
+    && !input() && !attachedFiles().length && !structureRefs().length && !roundRef()
+    && !selectedSkills().length && !stagedGuidanceItems().length
+    && !isFileMentionMenuOpen() && !isCommandMenuOpen() && !showUpload() && !composing();
+  const prediction = createComposerPrediction(draftKey, predictionsEnabled, () =>
+    canShowPrediction() ? latestReply()?.id : undefined,
+  );
+  createEffect(() => {
+    const sessionId = sessionStore.currentSessionId();
+    if (!sessionId || sessionStore.isRunning() || hasActiveChatSocket(sessionId)) return;
+    // Reconcile a locally submitted turn completed while the renderer was reloading.
+    const reply = latestReply();
+    const requestId = reply?.metadata?.native_chat_request_id;
+    if (reply && typeof requestId === 'string') {
+      untrack(() => prediction.offer(sessionId, reply.id, requestId));
+    }
+  });
 
   const handleGuideSubmit = async (
     mode: 'steer' | 'queue' = 'steer',
@@ -1360,12 +1390,18 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     resetComposer();
     setSelectedSkills([]);
 
+    const runtimeId = currentHarnessState().runtime_id;
+    const requestId = predictionsEnabled() && runtimeId === 'tcode-native' ? generateId() : '';
+    const onNativeReplyCompleted = requestId ? prediction.beginTurn(requestId) : undefined;
+    if (!onNativeReplyCompleted) prediction.cancelCurrent();
     void sendMessage(finalMessage, {
+      request_id: requestId || undefined,
+      onNativeReplyCompleted,
       agent_name: sessionStore.selectedAgentName(),
       selected_skills: submittedSkills,
       round_ref: submittedRound,
       model: activeModel(),
-      runtime_id: currentHarnessState().runtime_id,
+      runtime_id: runtimeId,
       reasoning_effort: sessionStore.selectedReasoningEffort(),
       route_symphony_on_mcp_tool: sessionStore.selectedRouteSymphonyOnMcpTool(),
       scheduler_mode: sessionStore.selectedSchedulerMode(),
@@ -1389,6 +1425,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       },
       file_refs: fileRefs,
     }).catch((error) => {
+      prediction.forgetTurn(requestId, submittedKey);
       console.error('Failed to send message:', error);
       if (submittedSessionId && submittedIdentity === composerIdentity()) {
         if (roundDraft) composerDrafts.update(submittedKey, { failed: {
@@ -1520,6 +1557,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     if (cancelling()) return;
     setCancelling(true);
     try {
+      prediction.cancelCurrent();
       await cancelMessage();
       void refreshGuidanceQueue(false);
     } finally {
@@ -1898,19 +1936,24 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
           </div>
         </Show>
 
-        <div class={`composer-input-card rounded-xl border shadow-[0_12px_30px_rgba(0,0,0,0.16)] backdrop-blur-xl ${isMinimalComposer() ? 'p-2' : 'p-2.5 md:p-3'}`} style={{ background: 'var(--composer-card-background, color-mix(in srgb, var(--tcode-surface) 82%, transparent))', 'border-color': 'var(--composer-card-border, var(--tcode-border))' }}>
+        <ComposerInputCard compact={isMinimalComposer()}>
           <div class="relative">
-            <textarea
-              ref={textareaRef}
+            <ComposerTextArea
+              ref={element => { textareaRef = element; }}
               value={input()}
               onInput={handleInput}
               onKeyDown={handleKeyDown}
               onClick={handleTextareaClick}
-              aria-label="消息输入"
+              onComposition={setComposing}
+              label="消息输入"
               placeholder="输入消息，@ 引用文件，/ 打开命令"
-              rows={1}
-              class={`w-full resize-none border-0 bg-transparent px-1 outline-none placeholder:text-[var(--tcode-text-muted)] ${isMinimalComposer() ? 'py-1 text-[14px] leading-6' : 'py-1.5 text-[15px] leading-6'}`}
-              style={{ resize: 'none', 'overflow-y': 'auto', color: 'var(--tcode-text)' }}
+              compact={isMinimalComposer()}
+              prediction={prediction}
+              onAccept={(text, element) => {
+                inputHistoryState = { index: -1, draft: '' };
+                setInput(text);
+                autoSizeTextarea(element);
+              }}
             />
 
             <Show when={isFileMentionMenuOpen()}>
@@ -2031,21 +2074,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
           </Show>
           <div class="composer-toolbar">
             <div class="composer-tools-left">
-              <button
-                type="button"
-                onClick={() => setShowUpload(!showUpload())}
-                class="composer-upload-toggle inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[#3e484f] bg-[#171c20] text-[#bdc8d1] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff]"
-                title={showUpload() ? '收起上传区域' : '添加附件'}
-                aria-label={showUpload() ? '收起上传区域' : '添加附件'}
-                aria-expanded={showUpload()}
-                aria-controls={uploadPanelId}
-              >
-                <Show when={showUpload()} fallback={
-                <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="h-6 w-6">
-                  <path d="M16.5 6v11.5c0 2.21-1.79 4-4 4s-4-1.79-4-4V5a2.5 2.5 0 0 1 5 0v10.5c0 .55-.45 1-1 1s-1-.45-1-1V6H10v9.5a2.5 2.5 0 0 0 5 0V5c0-2.21-1.79-4-4-4S7 2.79 7 5v12.5c0 3.04 2.46 5.5 5.5 5.5s5.5-2.46 5.5-5.5V6H16.5z" />
-                </svg>
-                }><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" class="h-6 w-6"><path d="m6 6 12 12M18 6 6 18" /></svg></Show>
-              </button>
+              <ComposerAttachmentButton open={showUpload()} controls={uploadPanelId} onClick={() => setShowUpload(!showUpload())} />
               <button
                 type="button"
                 onClick={() => setSketchSessionId(sessionStore.currentSessionId() || '')}
@@ -2092,10 +2121,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
             <Show
               when={sessionStore.isRunning()}
               fallback={
-                <button
-                  type="submit"
-                  aria-label="发送消息"
-                  title="发送消息（回车）"
+                <ComposerSendButton compact={isMinimalComposer()}
                   disabled={
                     Boolean(modelTurnBlock())
                     || permissionPending()
@@ -2103,13 +2129,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                     || modelChangePending()
                     || (!input().trim() && attachedFiles().length === 0)
                   }
-                  class={`inline-flex items-center justify-center gap-2 rounded-full border border-[#38b46a]/28 bg-[#38b46a]/12 font-semibold text-[#9ee6bb] disabled:opacity-50 ${isMinimalComposer() ? 'px-3 py-2 text-xs' : 'px-5 py-3 text-sm'}`}
-                >
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class={isMinimalComposer() ? 'h-3.5 w-3.5' : 'h-4 w-4'}>
-                    <path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z" />
-                  </svg>
-                  <span class="composer-send-label">{isMinimalComposer() ? '发送' : '发送指令'}</span>
-                </button>
+                />
               }
             >
               <div class="flex flex-wrap items-center gap-2">
@@ -2172,7 +2192,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
             </Show>
             </div>
           </div>
-        </div>
+        </ComposerInputCard>
 
         <Show when={!composerCollapsed()}>
           <div class="composer-footer-hint mt-3 hidden text-center text-xs text-[#8b949e] sm:block">

@@ -64,6 +64,21 @@ it('defaults to folded explanations, with optional acceptance and modification c
   expect(html).not.toContain('证明等级');
 });
 
+it('keeps side-chat messages copyable without offering actions against the main session', () => {
+  const html = renderToString(() => <>
+    <MessageItem allowSessionActions={false} message={{id:'side-user', role:'user', content:'侧聊提问'}} />
+    <MessageItem allowSessionActions={false} latestAssistantMessageId="side-assistant"
+      message={{id:'side-assistant', role:'assistant', content:'侧聊回复', verification}} />
+  </>);
+  expect(html).toContain('侧聊提问');
+  expect(html).toContain('侧聊回复');
+  expect(html).toContain('复制消息');
+  expect(html).toContain('复制回答');
+  for (const action of ['编辑消息', '接受当前结果并完成', '要求修改', '从此回答分支到新聊天', '针对这条回复打开侧聊']) {
+    expect(html).not.toContain(action);
+  }
+});
+
 it('keeps the delivered answer actionable after progress notices and during background calculation', () => {
   const message = {id:'result', role:'assistant' as const,content:'已交付',verification};
   state.messages = [message, {id:'notice',role:'assistant',presentation:'async_completion',content:'任务进度'}];

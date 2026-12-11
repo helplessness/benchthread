@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class PermissionReplyRequest(BaseModel):
@@ -58,6 +58,7 @@ class SubagentChatRequest(BaseModel):
     output_format: Optional[dict[str, Any]] = None
     outcome_contract: Optional[dict[str, Any]] = None
     background: bool = False
+    request_id: str = Field(default="", max_length=160)
 
 
 class SideQuestionRequest(BaseModel):

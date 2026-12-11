@@ -460,6 +460,18 @@ class AssignTaskTool(Tool):
         event_emitter = (context.extra or {}).get("__agent_event_emit__")
         parent_question_ask = (context.extra or {}).get("__question_ask__")
         parent_question_resolve = (context.extra or {}).get("__question_resolve__")
+        if not str(context.agent or "").startswith("worker_"):
+            from ...runtime.paper_ingest_intent import SAVE, SKIP, current_paper_ingest_intent
+
+            original_resolver = parent_question_resolve
+
+            def resolve_question(payload):
+                if (payload.get("metadata") or {}).get("confirmation_kind") == "paper_library_ingest":
+                    decision = current_paper_ingest_intent(context.messages)
+                    return {"save": SAVE, "skip": SKIP}.get(decision)
+                return original_resolver(payload) if callable(original_resolver) else None
+
+            parent_question_resolve = resolve_question
         worker_name = parsed.worker_name.strip().lower()
         task_prompt = parsed.task.strip()
         owner_kwargs = {

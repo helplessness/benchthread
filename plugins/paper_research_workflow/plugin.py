@@ -31,6 +31,12 @@ from tcode_agent.plugin_sdk import (
 from tcode_agent.presentation import inspect_image_file
 from tcode_agent.runtime import RuntimeArtifactManager
 from tcode_agent.runtime.local_process import start_local_process, stop_local_process
+from tcode_agent.runtime.paper_ingest_intent import (
+    SAVE as PAPER_LIBRARY_INGEST_SAVE_OPTION,
+    SKIP as PAPER_LIBRARY_INGEST_SKIP_OPTION,
+    answer_allows_save,
+    current_paper_ingest_intent,
+)
 from tcode_agent.runtime.pdf_validation import paper_pdf_validator
 from tcode_agent.runtime.sandbox import (
     SandboxMount,
@@ -476,110 +482,6 @@ def _context_workdir(context: Optional[ToolContext]) -> str:
     return str(context.extra.get("workdir") or "").strip()
 
 
-PAPER_LIBRARY_INGEST_SAVE_OPTION = "保存到本地文献库"
-PAPER_LIBRARY_INGEST_SKIP_OPTION = "不保存，只临时分析"
-
-_PAPER_LIBRARY_INGEST_SKIP_PATTERNS = (
-    "不要入库",
-    "不入库",
-    "无需入库",
-    "不需要入库",
-    "别入库",
-    "不要保存到本地",
-    "不要保存到库",
-    "不保存到本地",
-    "不保存到库",
-    "不要保存数据库",
-    "不保存数据库",
-    "不要保存",
-    "不保存",
-    "只分析",
-    "临时分析",
-    "只是分析",
-    "不希望保存",
-    "don't save",
-    "do not save",
-    "no save",
-    "skip ingest",
-    "without ingest",
-    "just analyze",
-    "only analyze",
-)
-
-_PAPER_LIBRARY_INGEST_SAVE_PATTERNS = (
-    "force_reindex",
-    "force reindex",
-    "重新入库",
-    "强制入库",
-    "入库",
-    "写入库",
-    "存入库",
-    "加入库",
-    "保存到本地文献库",
-    "保存进本地文献库",
-    "保存到本地数据库",
-    "保存进本地数据库",
-    "保存到本地库",
-    "保存进本地库",
-    "本地文献库",
-    "本地数据库",
-    "重建索引",
-    "重新索引",
-    "ingest",
-    "add to library",
-    "save to local database",
-    "save into local database",
-    "save to local library",
-    "local paper library",
-)
-
-
-def _recent_user_text_for_tool_context(context: Optional[ToolContext]) -> str:
-    if not context:
-        return ""
-    values: list[str] = []
-    for message in reversed(list(getattr(context, "messages", []) or [])):
-        role = str(getattr(message, "role", "") or "").strip().lower()
-        if role != "user":
-            continue
-        content = str(getattr(message, "content", "") or "").strip()
-        if content:
-            values.append(content)
-        if len(values) >= 3:
-            break
-    return "\n".join(reversed(values))
-
-
-def _paper_library_ingest_user_intent(
-    parsed: PaperLibraryIngestPdfParameters,
-    context: Optional[ToolContext],
-) -> str:
-    if bool(parsed.confirmed_by_user) or bool(parsed.force_reindex):
-        return "save"
-    # Document titles, identifiers and URLs are evidence metadata, not consent.
-    text = _recent_user_text_for_tool_context(context).lower()
-    if any(pattern in text for pattern in _PAPER_LIBRARY_INGEST_SKIP_PATTERNS):
-        return "skip"
-    if any(pattern in text for pattern in _PAPER_LIBRARY_INGEST_SAVE_PATTERNS):
-        return "save"
-    return "ask"
-
-
-def _paper_library_ingest_answer_allows_save(answer: Any) -> bool:
-    text = str(answer or "").strip().lower()
-    if not text:
-        return False
-    save_option = PAPER_LIBRARY_INGEST_SAVE_OPTION.lower()
-    skip_option = PAPER_LIBRARY_INGEST_SKIP_OPTION.lower()
-    if text in {"1", "yes", "y", "true", "ok", "确认", "是", "保存", "入库"}:
-        return True
-    if text in {"2", "no", "n", "false", "取消", "否", "不", "不保存"}:
-        return False
-    if skip_option in text or any(pattern in text for pattern in _PAPER_LIBRARY_INGEST_SKIP_PATTERNS):
-        return False
-    return save_option in text or any(pattern in text for pattern in _PAPER_LIBRARY_INGEST_SAVE_PATTERNS)
-
-
 def _paper_library_ingest_cancel_result(
     *,
     pdf_path: str,
@@ -610,7 +512,8 @@ async def _confirm_paper_library_ingest_if_needed(
     *,
     pdf_path: str,
 ) -> Optional[ToolResult]:
-    intent = _paper_library_ingest_user_intent(parsed, context)
+    is_worker = str(context.agent or "").startswith("worker_")
+    intent = current_paper_ingest_intent(context.messages, trust_request=not is_worker)
     if intent == "save":
         return None
     if intent == "skip":
@@ -621,8 +524,7 @@ async def _confirm_paper_library_ingest_if_needed(
 
     payload = {
         "question": (
-            "是否要把这篇 PDF 保存到本地文献库？如果你只是想临时分析这篇文献，"
-            "请选择“不保存，只临时分析”。"
+            "是否要把这篇 PDF 保存到当前工作区的文献库？保存后可用于生成 Wiki 审核提案。"
         ),
         "type": "single",
         "options": [
@@ -650,22 +552,22 @@ async def _confirm_paper_library_ingest_if_needed(
     }
     answer = ""
     extra = context.extra if isinstance(context.extra, dict) else {}
-    resolver = extra.get("__question_resolve__")
-    if resolver:
-        resolved = resolver(payload)
-        if hasattr(resolved, "__await__"):
-            resolved = await resolved
-        if resolved is not None:
-            answer = str(resolved).strip()
     callback = extra.get("__question_ask__")
-    if callback and not answer:
+    if callback:
         asked = callback(payload)
         if hasattr(asked, "__await__"):
             asked = await asked
         answer = "" if asked is None else str(asked).strip()
-    if _paper_library_ingest_answer_allows_save(answer):
+    if answer_allows_save(answer):
         parsed.confirmed_by_user = True
         return None
+    if not answer and is_worker:
+        return ToolResult(
+            title="等待确认文献入库",
+            output="请由父会话询问是否保存当前 PDF；尚未写入文献库。",
+            metadata={"type": "question_waiting", "awaiting_input": True, "waiting_for_user": True,
+                      "question_payload": payload, "should_end_turn": True, "termination_scope": "agent"},
+        )
     return _paper_library_ingest_cancel_result(
         pdf_path=pdf_path,
         reason="未获得保存到本地文献库的确认",
