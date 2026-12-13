@@ -326,7 +326,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   );
   const FeatureList = () => (
     <nav class="studio-resource-nav" aria-label="功能导航"><details open><summary>功能与工作区</summary>
-      <For each={[activity()]}>{group=><div class="studio-nav-group"><For each={pages.filter(item=>item.group===group)}>{item=>{
+      <For each={[activity()]}>{group=><div class="studio-nav-group" data-group={group}><For each={pages.filter(item=>item.group===group)}>{item=>{
         const count=()=>props.noticeCounts[item.id as keyof StudioShellProps['noticeCounts']] || 0;
         return <button aria-current={selectedFeature()===item.id?'page':undefined} aria-label={`${item.label}${count()?`，${count()} 项提醒`:''}`} onClick={()=>{setSelectedFeature(item.id);props.onNavigate(item.id);}}><span>{item.mark}</span>{item.label}<Show when={count()>0}><strong class="studio-nav-count">{count()}</strong></Show></button>;
       }}</For><Show when={group==='扩展'}>{props.pluginNavigation}<button data-testid="skill-center-trigger" aria-label={`Skill Center，${props.skillCount} 个 Skill`} onClick={props.onOpenSkillCenter}><span>技</span>Skill Center<strong class="studio-nav-count">{props.skillCount}</strong></button></Show></div>}</For>

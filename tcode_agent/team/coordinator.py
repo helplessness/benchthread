@@ -1961,6 +1961,7 @@ async def _build_worker_agent(
         existing_session=session,
         question_policy=question_policy,
     )
+    agent._paper_ingest_decision = getattr(parent_question_resolve, "paper_ingest_decision", "ask")
     agent.set_session_resource_context(handoff_payload.get("resources") if handoff_payload else {})
     agent.set_execution_profile(handoff_payload.get("execution_profile") if handoff_payload else None)
     if callable(parent_question_ask) or callable(parent_question_resolve):

@@ -852,7 +852,9 @@ async def _submit_authorized_job(self, context, target_server, target_tool, targ
         invalid = await _validate_target_args_contract(target_server=target_server, target_tool=target_tool, tool_args=tool_args, context=context)
         if invalid is not None:
             return invalid
-        goal_review = {"goal_id": goal['id'], "max_submissions": 1}
+        from ..server.goal_research import input_revision
+        goal_review = {"goal_id": goal['id'], "max_submissions": 1,
+                       "input_revision": goal.get("round_input_revision") or input_revision(goal)}
 
     review_check = ({"requires_review": True, "reason": "目标模式计算申请：仅批准所列参数的一次提交；重跑或变更参数须重新审核，资源成本未知时请先核对。", "trigger": "goal_computation_request"} if goal_review else await _check_human_review_required(
         target_server_key,

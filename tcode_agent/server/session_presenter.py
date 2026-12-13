@@ -110,8 +110,28 @@ def serialize_runtime_messages(session: Session) -> list[dict[str, Any]]:
     return messages
 
 
+def _current_goal_status(session: Session, messages) -> str | None:
+    from .goal_mode import goal_display_status
+
+    goal = (session.metadata or {}).get("goal_mode")
+    if not isinstance(goal, dict) or goal.get("status") not in {
+        "ready", "running", "recovering", "waiting_data", "waiting_external", "needs_input",
+        "budget_exhausted", "paused", "stopped",
+    }:
+        return None
+    if goal["status"] in {"stopped", "paused"}:
+        for message in reversed(messages):
+            if message.role != "user":
+                continue
+            if (message.metadata or {}).get("goal_id") == goal.get("id"):
+                break
+            if is_real_user_message(message):
+                return None
+    return goal_display_status(goal)
+
+
 def _goal_terminal_status(session: Session, messages) -> str | None:
-    from .goal_mode import public_goal
+    from .goal_mode import goal_completion_verified, public_goal
 
     goal = public_goal(session)
     if not goal or goal["status"] not in {"completed", "blocked"}:
@@ -127,6 +147,8 @@ def _goal_terminal_status(session: Session, messages) -> str | None:
             if (metadata.get("goal_id") == goal["id"]
                     and metadata["goal_round_id"] == last_round
                     and metadata.get("goal_revision", 1) == goal.get("revision", 1)):
+                if goal["status"] == "completed" and not goal_completion_verified(goal):
+                    return "completed_unverified"
                 return goal["status"]
             return None
         if is_real_user_message(message):
@@ -180,6 +202,7 @@ def serialize_session_summary(
         "async_completion_unread_count": unread_completion_count(session),
         "usage": session_own_usage(session),
         "goal_terminal_status": _goal_terminal_status(session, visible_messages),
+        "goal_status": _current_goal_status(session, visible_messages),
         "task_runtime": {
             "session_id": task_runtime["session_id"],
             "session_outcome_status": task_runtime["session_outcome_status"],

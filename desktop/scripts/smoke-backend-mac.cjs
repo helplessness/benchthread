@@ -21,6 +21,12 @@ async function main() {
   const logPath = path.join(runtimeRoot, 'backend.log');
   let backend;
   try {
+    const config = path.join(runtimeRoot, 'config');
+    fs.mkdirSync(config);
+    fs.writeFileSync(path.join(config, 'plugins.json'), JSON.stringify({ plugins: [{
+      name: 'paper-research-workflow', enabled: true,
+      config: { library_wiki_enabled: true, library_wiki_vector_search_enabled: false, library_wiki_markdown_sync_enabled: false },
+    }] }), { flag: 'wx' });
     backend = startBackend({
       projectRoot: root,
       runtimeRoot,
@@ -58,7 +64,23 @@ async function main() {
       throw new Error(`Packaged frontend entry script is unavailable: ${script.status}`);
     }
     await script.body.cancel();
-    console.log(JSON.stringify({ status: 'passed', architecture: process.arch }));
+    // Dynamic plugin imports can fail even if the host and HTML start successfully.
+    const scope = await get('/api/workdirs');
+    if (!scope.ok) throw new Error(`Cannot inspect packaged workspaces: ${scope.status}`);
+    const { workspace_id: workspace, workdirs } = await scope.json();
+    if (!workdirs.some(item => item.name === workspace)) {
+      const created = await fetch(new URL('/api/workdirs', origin), {
+        method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: workspace }), signal: AbortSignal.timeout(10_000),
+      });
+      if (!created.ok) throw new Error(`Cannot prepare packaged workspace: ${created.status}`);
+      await created.body?.cancel();
+    }
+    const types = await get('/api/paper-wiki/entity-types');
+    if (!types.ok) throw new Error(`Packaged Wiki unavailable: ${types.status}`);
+    const wiki = await types.json();
+    if (!wiki.types?.some(item => item.type_id === 'paper')) throw new Error('Missing packaged Wiki defaults');
+    console.log(JSON.stringify({ status: 'passed', architecture: process.arch, wikiTypes: wiki.types.length }));
   } catch (error) {
     if (fs.existsSync(logPath)) console.error(fs.readFileSync(logPath, 'utf8'));
     throw error;

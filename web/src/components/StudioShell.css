@@ -200,7 +200,6 @@ html.studio-theme .paper-wiki-body>aside{width:clamp(170px,26%,230px)}
 html.studio-theme .paper-wiki-body[data-wiki-reader]>aside{width:100%}
 html.studio-theme .paper-wiki-body[data-directory-hidden=true]{display:flex}
 html.studio-theme .paper-wiki-body>aside[hidden]{display:none!important}
-html.studio-theme .wiki-directory-toggle{padding:4px 8px;border:1px solid var(--tcode-border);border-radius:6px;background:var(--tcode-surface);white-space:nowrap}
 html.studio-theme .paper-wiki-body[data-editing=true]>main{overflow:hidden}
 html.studio-theme .wiki-notes-editor{display:flex;flex-direction:column;gap:10px;height:100%;min-height:0;padding:14px}
 html.studio-theme .wiki-notes-editor>div:not(.wiki-notes-editor-field){flex-shrink:0}
@@ -222,8 +221,6 @@ html.studio-theme .wiki-notes-editor .cm-editor{height:100%!important;min-height
 html.studio-theme .wiki-notes-editor .cm-scroller{overflow:auto}
 html.studio-theme .wiki-notes-editor-actions{position:sticky;bottom:0;margin-top:0;padding-block:8px;background:var(--tcode-surface);border-top:1px solid var(--tcode-border);z-index:1}
 html.studio-theme .wiki-notes-editor-actions button{min-height:32px;font-size:12px}
-html.studio-theme .wiki-reading-page>div:first-child{padding-bottom:12px;gap:10px}
-html.studio-theme .wiki-reading-page>div:first-child p{margin-top:6px;font-size:13px;line-height:1.6}
 html.studio-theme .wiki-reading-page .markdown-content{font-size:14px;line-height:1.75}
 html.studio-theme .wiki-reading-page .markdown-content h2{font-size:18px}
 html.studio-theme .wiki-reading-page{padding:18px 22px;max-width:900px}
@@ -282,12 +279,10 @@ html.studio-theme .file-browser-list>div{min-height:44px}
 html.studio-theme .settings-page section{padding:20px;border-radius:12px}
 html.studio-theme .paper-wiki-workspace>header :is(input,button,select){min-height:30px}
 html.studio-theme .paper-wiki-workspace>header form{margin-top:8px;padding:4px}
-html.studio-theme .paper-wiki-workspace>header .wiki-tools-menu>button{font-size:13px;min-height:34px}
 html.studio-theme ::-webkit-scrollbar-track{background:var(--tcode-surface-soft)}
 html.studio-theme ::-webkit-scrollbar-thumb{background:var(--tcode-border-strong);border-radius:8px}
 @media(prefers-reduced-motion:no-preference){
   html.studio-theme :is(.studio-layout-menu[open]>div,.studio-notices-menu,.companion-new-menu){animation:studio-navigation-enter 140ms ease-out}
-  html.studio-theme .wiki-tools[open] .wiki-tools-menu{animation:wiki-menu-enter 160ms ease-out}
   html.studio-theme .studio-welcome .group{transition:transform 160ms ease,box-shadow 160ms ease,border-color 140ms ease}
   html.studio-theme .studio-welcome .group:hover{transform:translateY(-2px)}
 }
@@ -425,4 +420,19 @@ html.studio-theme .composer-tools-right > select {
   html.studio-theme [data-composer][data-running=true] .composer-toolbar { flex-wrap: wrap; }
   html.studio-theme .composer-tools-right { flex-wrap: wrap; }
   html.studio-theme .composer-tools-right > div { flex-wrap: wrap; justify-content: flex-end; }
+}
+
+/* The research shelf fits the default three-row navigation pane without
+   changing the user's saved divider position. */
+html.studio-theme .studio-resource-nav .studio-nav-group[data-group="研究库"] {
+  display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 4px
+}
+html.studio-theme .studio-resource-nav .studio-nav-group[data-group="研究库"] button:first-child {grid-column:1/-1}
+html.studio-theme .studio-resource-nav .studio-nav-group[data-group="研究库"] button {
+  min-width:0;gap:6px;padding:4px 5px;min-height:38px;font-size:13px;white-space:nowrap
+}
+html.studio-theme .studio-resource-nav .studio-nav-group[data-group="研究库"] button>span {width:22px;height:22px}
+@container studio-sidebar (max-width:242px) {
+  html.studio-theme .studio-resource-nav .studio-nav-group[data-group="研究库"] button:not(:first-child)>span {display:none}
+  html.studio-theme .studio-resource-nav .studio-nav-group[data-group="研究库"] button:not(:first-child) {justify-content:center}
 }

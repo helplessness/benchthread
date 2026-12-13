@@ -2,6 +2,7 @@ import asyncio
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -11,6 +12,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from tcode_agent.server import workdirs, workspaces_api
+from tcode_agent.skill.index import SkillVectorIndex
+from tcode_agent.skill.trace import SkillRoutingTraceStore
+from tcode_agent.workspace_lifecycle import ManagedWorkspaceUnavailableError
 
 
 @pytest.fixture
@@ -29,6 +33,65 @@ def workspace(tmp_path, monkeypatch):
     monkeypatch.setattr(workspaces_api, "_WORKSPACE_PURGE_TASKS", {})
     monkeypatch.setattr(workspaces_api, "_WORKSPACE_PURGE_RESULTS", {})
     return root, context, path
+
+
+def test_late_skill_cache_does_not_recreate_purged_workspace(workspace, monkeypatch):
+    root, context, path = workspace
+    monkeypatch.setenv("TCODE_WORKDIR", root)
+    options = dict(workdir=str(path), config={"catalog": {"write_snapshot": True}, "trace": {"enabled": True}})
+    cache = path / ".tcode/skill-routing/index.json"
+
+    for status in ("deleted", "purging", "purged"):
+        workdirs.set_workspace_state(root, context, status)
+        if status == "purged":
+            path.rmdir()
+        assert SkillRoutingTraceStore.write_catalog_snapshot({}, **options) is None
+        assert SkillRoutingTraceStore.append_route_trace({}, **options) is None
+        with pytest.raises(ManagedWorkspaceUnavailableError):
+            SkillVectorIndex._save_cache(cache, {})
+        assert not cache.parent.exists()
+    assert not path.exists()
+    assert asyncio.run(workspaces_api.list_deleted_workdirs(None))["workdirs"] == []
+
+    path.mkdir()
+    (path / "report.md").write_text("retained")
+    item, = asyncio.run(workspaces_api.list_deleted_workdirs(None))["workdirs"]
+    assert item["residual_files"] is True
+    workdirs.set_workspace_state(root, context, "active")
+    assert SkillRoutingTraceStore.write_catalog_snapshot({}, **options)
+    assert SkillRoutingTraceStore.append_route_trace({}, **options)
+
+
+def test_skill_snapshot_cannot_recreate_root_lost_after_check(workspace, monkeypatch):
+    root, context, path = workspace
+    monkeypatch.setenv("TCODE_WORKDIR", root)
+    workdirs.set_workspace_state(root, context, "active")
+    mkdir = Path.mkdir
+
+    def purge_before_mkdir(directory, *args, **kwargs):
+        if directory == path / ".tcode" and path.exists():
+            path.rmdir()
+        return mkdir(directory, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", purge_before_mkdir)
+    assert SkillRoutingTraceStore.write_catalog_snapshot(
+        {}, workdir=str(path), config={"catalog": {"write_snapshot": True}},
+    ) is None
+    assert not path.exists()
+
+
+def test_stale_cleanup_cannot_purge_new_recycle_bin_entry(workspace):
+    root, context, path = workspace
+    before = workdirs.workspace_state(root, context)
+    app = FastAPI()
+    app.include_router(workspaces_api.router)
+    with TestClient(app) as client:
+        response = client.post("/api/workdirs/workspace/purge", json={
+            "confirm_workspace_id": "workspace", "expected_updated_at": before["updated_at"] - 1,
+        })
+    assert response.status_code == 409
+    assert workdirs.workspace_state(root, context) == before
+    assert path.is_dir()
 
 
 def test_workspace_state_write_reads_generation_after_taking_write_lock(workspace, monkeypatch):

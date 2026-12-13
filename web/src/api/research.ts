@@ -380,6 +380,7 @@ export type ResearchHypothesis = {
 };
 
 export type ResearchExperiment = {
+  goal_records?: import('./goalMode').GoalRecord[];
   protein_runs?: Array<{
     run_id: string;
     source_run_id: string;
@@ -1147,6 +1148,29 @@ export const listResearchExperiments = (researchId: string, workspaceId?: string
   requestJson<{ count: number; experiments: ResearchExperiment[] }>(
     `/api/research/projects/${encodeURIComponent(researchId)}/experiments?${workspaceQuery(workspaceId)}`,
   );
+
+export type ExperimentInput = {relative_path?:string; sha256?:string; size?:number; name?:string; reference?:string};
+
+export const previewExperimentInputs = (
+  researchId: string, source: {parent_experiment_id:string} | {paths:string[]}, workspaceId?: string,
+) => jsonPost<{inputs:ExperimentInput[]}>(
+  `/api/research/projects/${encodeURIComponent(researchId)}/experiment-inputs/preview`, source, workspaceId,
+);
+
+export async function downloadExperimentOutput(experiment: ResearchExperiment, index: number, workspaceId?: string) {
+  const artifact = experiment.output_artifacts[index];
+  const response = await fetch(`/api/research/experiments/${encodeURIComponent(experiment.experiment_id)}/outputs/${index}?${workspaceQuery(workspaceId)}`);
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.detail || '暂时无法获取冻结副本');
+  }
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = artifact?.relative_path?.split('/').pop() || 'experiment-output';
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 export const createResearchExperiment = (
   researchId: string,

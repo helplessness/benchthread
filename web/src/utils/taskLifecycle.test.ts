@@ -12,6 +12,7 @@ describe('deriveTaskLifecyclePhase', () => {
   it('uses goal acceptance without overriding active asynchronous work or user input', () => {
     const goal = { ...session('partial'), goal_terminal_status: 'completed' as const };
     expect(deriveTaskLifecyclePhase({ session: goal })).toBe('completed');
+    expect(deriveTaskLifecyclePhase({ session: { ...goal, goal_terminal_status: 'completed_unverified' } })).toBe('completed_unverified');
     expect(deriveTaskLifecyclePhase({ session: { ...goal, goal_terminal_status: 'blocked' } })).toBe('blocked');
     expect(deriveTaskLifecyclePhase({ session: goal, hasQuestion: true })).toBe('clarifying');
     expect(deriveTaskLifecyclePhase({ session: {

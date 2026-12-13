@@ -71,7 +71,7 @@ def test_chat_guidance_preserves_pause_and_budget_until_explicit_resume(env):
 def test_resume_note_uses_chat_guidance_and_unblocks_only_owned_question(env, monkeypatch, extra):
     session, _, client = env
     goal = create(client)
-    session.metadata['goal_mode'].update(status='needs_input', rounds_used=1)
+    session.metadata['goal_mode'].update(status='needs_input', rounds_used=1, next_step='核对材料')
     session.messages = [Message(role='user', content='goal', metadata={'goal_id':goal['id']}),
                         Message(role='assistant', content='', tool_calls=[ToolCall(tool_name='question', arguments={}, call_id='owned')])]
     rows = [dict(runtime_kind='agent_tool', status='waiting_user', tool_name='question', external_id='owned')]
@@ -82,6 +82,7 @@ def test_resume_note_uses_chat_guidance_and_unblocks_only_owned_question(env, mo
     updated = response.json()['goal']
     assert updated['status'] == 'ready' and updated['rounds_used'] == 1
     assert updated['guidance'] == ['起始序列为 ACDEFGHIK']
+    assert updated['next_step'] == '核对材料'
     assert updated['max_rounds'] == goal['max_rounds'] + extra.get('extra_rounds', 0)
     if not extra:
         assert updated['deadline'] == goal['deadline']
@@ -267,7 +268,7 @@ def test_delayed_goal_computation_uses_only_frozen_budget(computation, monkeypat
     monkeypatch.setattr(goal_mode, 'time', clock)
     monkeypatch.setattr(goal_computation, 'time', clock)
     monkeypatch.setattr(goal_mode.TaskRuntimeStore, 'list', lambda **_: [
-        {'runtime_kind':'mcp_job', 'status':'waiting_external'},
+        {'runtime_kind':'mcp_job', 'status':'waiting_external', 'session_id':session.id, 'external_id':'LOCAL-TEST'},
     ] if enqueue.await_count else [])
     review['review_data'].update(goal_mode.owner(session))
     SharedTracker.upsert_review({**review, 'status':'pending_review'}, session.workdir)
@@ -286,6 +287,7 @@ def test_delayed_goal_computation_uses_only_frozen_budget(computation, monkeypat
         enqueue.assert_awaited_once()
         assert final['deadline'] == t[0] + 25
         assert final['status'] == 'waiting_external'
+        assert final['mcp_wait_started_at'] == t[0]
     else:
         enqueue.assert_not_awaited()
         assert final['status'] == 'budget_exhausted'
@@ -452,21 +454,117 @@ def test_goal_control_during_contract_check_prevents_enqueue(computation, monkey
     assert review['id'] not in session.metadata['goal_mode'].get('computation_reviews', {})
 
 
-def test_last_round_can_auto_approve_and_submit_without_granting_another_round(computation):
+def test_last_round_keeps_approval_until_explicit_delivery_round_grant(computation, monkeypatch):
     from tcode_agent.server.goal_computation import auto_approve_computation, resume_approved_computation
     from tcode_agent.runtime.shared_tracker import SharedTracker
-    session, service, _, review, enqueue = computation
+    session, service, client, review, enqueue = computation
     session.metadata['goal_mode'].update(status='running', rounds_used=1, max_rounds=1, auto_approve_reviews=True)
     review['status'] = 'pending_review'
     SharedTracker.upsert_review(review, session.workdir)
     assert asyncio.run(auto_approve_computation(review, session))
     session.metadata['goal_mode']['status'] = 'needs_input'
-    assert asyncio.run(resume_approved_computation(review))['started']
-    enqueue.assert_awaited_once()
+    assert not asyncio.run(resume_approved_computation(review))['started']
     asyncio.run(service.tick())
-    assert session.metadata['goal_mode']['rounds_used'] == session.metadata['goal_mode']['max_rounds'] == 1
-    assert session.metadata['goal_mode']['status'] == 'budget_exhausted'
+    exhausted = session.metadata['goal_mode']
+    assert exhausted['rounds_used'] == exhausted['max_rounds'] == 1
+    assert exhausted['status'] == 'budget_exhausted' and '预留一轮' in exhausted['reason']
+    assert review['id'] not in exhausted.get('computation_reviews', {})
+    enqueue.assert_not_awaited()
     assert not service.tasks
+    response = client.post('/api/sessions/session/goal/action', json={
+        'workspace_id':'workspace', 'goal_id':exhausted['id'], 'action':'resume', 'extra_rounds':1})
+    assert response.status_code == 200
+    job = dict(runtime_kind='mcp_job', session_id=session.id, external_id='LOCAL-TEST', status='queued')
+    monkeypatch.setattr(goal_mode.TaskRuntimeStore, 'list', lambda **_: [job] if enqueue.await_count else [])
+    _, runner, _ = fake_agent(monkeypatch, session, state='blocked')
+    async def deliver():
+        await service.tick()
+        waiting = session.metadata['goal_mode']
+        assert waiting['status'] == 'waiting_external' and waiting['rounds_used'] == 1
+        assert waiting['max_rounds'] == 2 and not service.tasks
+        job['status'] = 'completed'
+        await service.tick()
+        await asyncio.gather(*service.tasks.values())
+    asyncio.run(deliver())
+    assert session.metadata['goal_mode']['rounds_used'] == 2
+    runner.assert_awaited_once()
+    enqueue.assert_awaited_once()
+
+
+@pytest.mark.parametrize('control', ['pause', 'stop', 'busy', 'deliver'])
+def test_goal_mcp_wait_settles_once_after_long_delay(computation, monkeypatch, control):
+    from tcode_agent.server import goal_computation
+    session, service, client, review, enqueue = computation
+    goal = session.metadata['goal_mode']
+    now = [goal['deadline'] - 45]
+    clock = SimpleNamespace(time=lambda: now[0])
+    monkeypatch.setattr(goal_mode, 'time', clock)
+    monkeypatch.setattr(goal_computation, 'time', clock)
+    job = dict(runtime_kind='mcp_job', session_id=session.id, external_id='LOCAL-TEST', status='queued')
+    monkeypatch.setattr(goal_mode.TaskRuntimeStore, 'list', lambda **_: [job])
+    _, runner, _ = fake_agent(monkeypatch, session, state='blocked')
+    assert asyncio.run(goal_computation.resume_approved_computation(review))['started']
+    start = now[0]
+    assert session.metadata['goal_mode']['mcp_wait_started_at'] == start
+    session.metadata = deepcopy(session.metadata)
+    for status in ['queued', 'running', 'waiting_external', 'collecting']:
+        now[0] += 3 * 3600
+        job['status'] = status
+        asyncio.run(service.tick())
+        waiting = session.metadata['goal_mode']
+        assert waiting['status'] == 'waiting_external' and not service.tasks
+        assert waiting['deadline'] == start + 45 and waiting['mcp_wait_started_at'] == start
+    if control in {'pause', 'stop'}:
+        response = client.post('/api/sessions/session/goal/action', json={
+            'workspace_id':'workspace', 'goal_id':goal['id'], 'action':control})
+        assert response.status_code == 200
+    elif control == 'busy':
+        monkeypatch.setattr(goal_mode.ServerState, 'is_running', lambda sid: True)
+    job['status'] = 'completed'
+    async def receive():
+        await service.tick()
+        await asyncio.gather(*service.tasks.values())
+        now[0] += 10
+        await service.tick()
+    asyncio.run(receive())
+    final = session.metadata['goal_mode']
+    assert final['deadline'] == now[0] + 35 and 'mcp_wait_started_at' not in final
+    assert final['status'] == {'pause':'paused', 'stop':'stopped', 'busy':'ready', 'deliver':'needs_input'}[control]
+    assert runner.await_count == int(control == 'deliver')
+    enqueue.assert_awaited_once()
+
+
+def test_wait_clock_only_covers_this_goals_overlapping_jobs(env, monkeypatch):
+    session, service, client = env
+    goal = create(client)
+    session.metadata['goal_mode'].update(run_ids=['ours'], computation_reviews={'r':{'status':'queued','identifier':'A'}})
+    now = [goal['deadline'] - 10]
+    monkeypatch.setattr(goal_mode, 'time', SimpleNamespace(time=lambda: now[0]))
+    first = dict(runtime_kind='mcp_job', session_id=session.id, external_id='A', status='queued')
+    second = dict(first, external_id='B', metadata={'origin_request_id':'ours'})
+    foreign = dict(first, external_id='C', metadata={'origin_request_id':'another-goal'})
+    monkeypatch.setattr(goal_mode.TaskRuntimeStore, 'list', lambda **_: [first, second, foreign])
+    asyncio.run(service.tick())
+    first['status'] = 'completed'
+    now[0] += 200
+    asyncio.run(service.tick())
+    assert session.metadata['goal_mode']['mcp_wait_started_at'] == goal['deadline'] - 10
+    second['status'] = 'completed'
+    now[0] += 100
+    # Only the unrelated job remains. Deliver without burning the remaining
+    # ten seconds waiting for another goal's work.
+    _, runner, _ = fake_agent(monkeypatch, session, state='blocked')
+    async def deliver():
+        await service.tick()
+        await asyncio.gather(*service.tasks.values())
+    asyncio.run(deliver())
+    final = session.metadata['goal_mode']
+    assert final['status'] == 'needs_input' and 'mcp_wait_started_at' not in final
+    assert final['deadline'] == now[0] + 10
+    runner.assert_awaited_once()
+    now[0] += 11
+    asyncio.run(service.tick())
+    assert runner.await_count == 1
 
 
 @pytest.mark.parametrize(('stage', 'control'), [
@@ -621,6 +719,109 @@ def test_budgets_require_explicit_extension(env):
     assert response.status_code == 200
     assert response.json()['goal']['max_rounds'] == 3
     assert response.json()['goal']['deadline'] > time.time()
+
+
+@pytest.mark.parametrize('case', ['answer_first', 'receipt_first', 'legacy', 'guide', 'pause_resume', 'review'])
+def test_pending_goal_question_never_spends_the_delivery_round(env, monkeypatch, case):
+    session, service, client = env
+    goal = create(client, max_rounds=2, objective='根据会场和回执起草通知')
+    agent, runner, _ = fake_agent(monkeypatch, session)
+    rows = []
+    monkeypatch.setattr(goal_mode.TaskRuntimeStore, 'list', lambda **_: rows)
+
+    async def ask(**_):
+        question = await agent._goal_question_callback(
+            {'question': '选择会场', 'type': 'single', 'options': ['东厅', '西厅'], 'required': True}, 'venue')
+        rows.extend([dict(runtime_kind='mcp_job', status='waiting_external', session_id=session.id,
+                          external_id='LOCAL-venue', metadata={'origin_request_id':session.metadata['goal_mode']['run_ids'][-1]}),
+                     dict(runtime_kind='agent_tool', tool_name='question', external_id='venue',
+                          status=goal_mode.task_runtime_status_for_tool_result(question))])
+        agent._goal_checkpoint_callback({'state': 'wait', 'progress': '等待会场和回执'})
+
+    runner.side_effect = ask
+    asyncio.run(service._round(session, goal))
+    saved = session.metadata['goal_mode']
+    assert saved['status'] == 'waiting_external' and saved['waiting_questions']
+    assert saved['mcp_wait_started_at'] < saved['deadline']
+    # Restore a snapshot from 12 hours ago with both inputs outstanding.
+    saved['mcp_wait_started_at'] -= 43200
+    saved['deadline'] -= 43200
+    assert saved['deadline'] < time.time()
+    question_id = saved['questions'][0]['id']
+
+    def action(name, **fields):
+        response = client.post('/api/sessions/session/goal/action', json={
+            'workspace_id': 'workspace', 'goal_id': goal['id'], 'action': name, **fields})
+        assert response.status_code == 200, response.text
+        return response.json()['goal']
+
+    def settle():
+        asyncio.run(service.tick((session.id, goal['id'])))
+        assert not service.tasks and runner.await_count == 1
+        assert session.metadata['goal_mode']['rounds_used'] == 1
+
+    if case == 'answer_first':
+        assert action('answer', answers={question_id: '1'})['status'] == 'waiting_external'
+        settle()
+        assert 'mcp_wait_started_at' in session.metadata['goal_mode']
+    if case == 'legacy':
+        saved['waiting_questions'] = False
+    if case == 'pause_resume':
+        action('pause')
+    rows[0]['status'] = 'completed'
+    if case == 'pause_resume':
+        settle()
+        assert session.metadata['goal_mode']['status'] == 'paused'
+        action('resume')
+    if case == 'review':
+        rows.append(dict(runtime_kind='human_review', status='waiting_review'))
+    if case != 'answer_first':
+        settle()
+        if case == 'guide':
+            action('guide', note='请写得简短')
+            settle()
+        assert session.metadata['goal_mode']['status'] == 'needs_input'
+        assert 'mcp_wait_started_at' not in session.metadata['goal_mode']
+        assert session.metadata['goal_mode']['deadline'] > time.time()
+        answered = action('answer', answers={question_id: '1'})
+        if case == 'review':
+            assert answered['status'] == 'needs_input'
+            settle()
+            return
+        assert answered['status'] == 'ready'
+
+    async def deliver(**kwargs):
+        assert '东厅' in kwargs['run_input'].latest_user_text()
+        agent._goal_checkpoint_callback({'state': 'continue', 'progress': '已收到两项输入', 'next_step': '检查通知'})
+
+    async def resume_once():
+        runner.side_effect = deliver
+        await service.tick((session.id, goal['id']))
+        await service.tick((session.id, goal['id']))
+        await asyncio.gather(*service.tasks.values())
+    asyncio.run(resume_once())
+    assert runner.await_count == 2
+    assert 'mcp_wait_started_at' not in session.metadata['goal_mode']
+    assert session.metadata['goal_mode']['deadline'] >= goal['deadline']
+    assert session.metadata['goal_mode']['rounds_used'] == 2
+
+
+@pytest.mark.parametrize('used', [98, 100])
+def test_explicit_extension_preserves_full_grant_and_first_receipt(env, monkeypatch, used):
+    session, service, client = env
+    goal = create(client, max_rounds=used)
+    ids = [f'round-{index}' for index in range(used)]
+    session.metadata['goal_mode'].update(status='budget_exhausted', rounds_used=used, run_ids=ids)
+    body = dict(workspace_id='workspace', goal_id=goal['id'], action='resume')
+    assert client.post('/api/sessions/session/goal/action', json={**body, 'extra_rounds': 101}).status_code == 422
+    assert client.post('/api/sessions/session/goal/action', json={**body, 'extra_minutes': 5}).status_code == 409
+    extended = client.post('/api/sessions/session/goal/action', json={**body, 'extra_rounds': 4}).json()['goal']
+    assert extended['max_rounds'] == used + 4 and extended['deadline'] == goal['deadline']
+    fake_agent(monkeypatch, session)
+    asyncio.run(service._round(session, extended))
+    latest = session.metadata['goal_mode']
+    assert latest['rounds_used'] == used + 1 and latest['run_ids'][:-1] == ids
+    assert goal_mode.owns_async_result(session, {'review_data': {'origin_request_id': ids[0]}})
 
 
 def test_tick_waits_for_existing_runtime_and_does_not_submit(env, monkeypatch):
@@ -1091,6 +1292,26 @@ def test_completion_skips_model_validation_when_account_switch_is_off(env, monke
     agent.provider.chat.assert_not_called()
     assert session.metadata['goal_mode']['status'] == 'completed'
     assert session.metadata['goal_mode']['validation']['validator'] == 'disabled'
+    assert session.metadata['goal_mode']['validation']['verdict'] == 'skipped'
+    response = client.get('/api/sessions/session/goal?workspace_id=workspace').json()['goal']
+    assert response['completion_verified'] is False
+    assert response['validation']['goal_status'] == 'UNVERIFIED'
+
+
+def test_goal_details_only_show_verified_success_and_readable_gaps(env):
+    session, _, client = env
+    create(client)
+    goal = session.metadata['goal_mode']
+    goal.update(status='needs_input', validation={'validator': 'semantic', 'verdict': 'partial',
+                'failed_criteria': ['缺少展厅开放时间', '缺少展厅开放时间']})
+    assert goal_api.goal_response(session, goal)['goal']['verification_gaps'] == ['缺少展厅开放时间']
+    goal.update(status='completed', validation=dict(validator='semantic', verdict='pass',
+                goal_status='SATISFIED', verification_status='VERIFIED'))
+    assert goal_api.goal_response(session, goal)['goal']['completion_verified']
+    goal['validation'].update(validator='disabled', verification_status='NOT_REQUIRED')
+    public = goal_api.goal_response(session, goal)['goal']
+    assert not public['completion_verified'] and public['validation']['verdict'] == 'skipped'
+    assert goal['validation']['verdict'] == 'pass'  # historical record untouched
 
 
 def test_goal_validator_checks_guidance_without_weakening_original_criteria(env, monkeypatch):

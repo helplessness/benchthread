@@ -58,6 +58,7 @@ describe('session runtime notices', () => {
   it('projects the final goal badge without changing ordinary turn badges', () => {
     const partial = { ...summary, session_outcome_status: 'partial' };
     expect(taskRuntimeSessionOutcomeBadge(partial, 'completed')).toMatchObject({ status: 'completed', label: '已完成验收' });
+    expect(taskRuntimeSessionOutcomeBadge(partial, 'completed_unverified')).toMatchObject({ status: 'completed', label: '已结束 · 未验收' });
     expect(taskRuntimeSessionOutcomeBadge(partial, 'blocked')).toMatchObject({ status: 'blocked', label: '证据获取受阻' });
     expect(taskRuntimeSessionOutcomeBadge(partial, null)?.label).toBe('待验收');
   });

@@ -1,6 +1,7 @@
 """Inline navigation between pages in the same Wiki."""
 
 import re
+import unicodedata
 from itertools import chain
 
 
@@ -65,3 +66,75 @@ def linked_pages(content):
     for protected in PROTECTED.finditer(content):
         if match := LINK.fullmatch(protected.group()):
             yield {"label": match[1], "page_id": match[2]}
+
+
+def _reading_text(page):
+    """Only index displayed prose, not evidence IDs, raw URLs or private notes."""
+    yield page.get("summary") or ""
+    start = 0
+    content = page.get("content") or ""
+    for protected in PROTECTED.finditer(content):
+        yield content[start:protected.start()]
+        start = protected.end()
+    yield content[start:]
+    for claim in page.get("claims") or []:
+        yield claim.get("statement") or ""
+        fields = (claim.get("scope") or {}).get("profile_fields")
+        if isinstance(fields, dict):
+            yield from (value for value in fields.values() if isinstance(value, str))
+    for reference in (page.get("article") or {}).get("references") or []:
+        yield reference.get("abstract") or ""
+
+
+def _fold(text):
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def _word(char):
+    return char.isascii() and (char.isalnum() or char in "_-")
+
+
+def reading_links(page, candidates):
+    """Resolve visible labels for this response only, without modifying the Wiki."""
+    text = "\n".join(_fold(part) for part in _reading_text(page))
+    explicit = {item["page_id"] for item in linked_pages(page.get("content") or "")}
+    readable = set()
+    # Filter by prefixes present in the article before constructing the trie.
+    # Avoid a workspace-sized regex or scanning all prose once per alias.
+    prefixes = {text[i:i + 2] for i in range(len(text) - 1)}
+    excluded = {_fold(term) for term in [page["title"], *page.get("aliases", [])]}
+    trie = {}
+    for pid, title, kind, aliases in candidates:
+        if pid in explicit:
+            readable.add(pid)
+        if pid == page["page_id"]:
+            continue
+        for label in (title, *aliases):
+            term = _fold(label)
+            if len(term) < 2 or term in excluded or term[:2] not in prefixes or len(term) > len(text):
+                continue
+            node = trie
+            for char in term:
+                node = node.setdefault(char, {})
+            # Keep ambiguity even when a third page claims the same alias.
+            prior = node.setdefault(None, (pid, title, kind, label))
+            if prior and prior[0] != pid:
+                node[None] = None
+
+    by_id = {}
+    for start, char in enumerate(text):
+        if char not in trie or (start and _word(text[start - 1])):
+            continue
+        node = trie[char]
+        pos = start + 1
+        while pos < len(text) and text[pos] in node:
+            node = node[text[pos]]
+            pos += 1
+            if node.get(None) and (pos == len(text) or not _word(text[pos])):
+                pid, title, kind, label = node[None]
+                entry = by_id.setdefault(pid, {
+                    "page_id": pid, "title": title, "page_type": kind, "labels": [],
+                })
+                if label not in entry["labels"]:
+                    entry["labels"].append(label)
+    return {"inline_entities": list(by_id.values()), "readable_link_ids": sorted(readable)}

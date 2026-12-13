@@ -1089,6 +1089,7 @@
             {
               "enum": [
                 "completed",
+                "completed_unverified",
                 "blocked"
               ],
               "type": "string"
@@ -1099,6 +1100,31 @@
           ],
           "default": null,
           "title": "Goal Terminal Status"
+        },
+        "goal_status": {
+          "anyOf": [
+            {
+              "enum": [
+                "ready",
+                "running",
+                "waiting_external",
+                "waiting_data",
+                "waiting_review",
+                "waiting_answer",
+                "needs_input",
+                "paused",
+                "stopped",
+                "budget_exhausted",
+                "recovering"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Goal Status"
         },
         "is_archived": {
           "default": false,

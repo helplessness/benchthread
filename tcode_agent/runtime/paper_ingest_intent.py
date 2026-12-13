@@ -36,7 +36,7 @@ _SAVE_OBJECT = re.compile(
     re.IGNORECASE,
 )
 _SAVE_REQUEST = re.compile(
-    r"(?:请|帮我|把|将|需要)[^\n。；;]{0,45}入库\b|^\s*(?:please\s+)?ingest\b",
+    r"(?:请|帮我|把|将|需要)[^\n。；;]{0,45}入库(?:\b|到|至)|^\s*(?:please\s+)?ingest\b",
     re.IGNORECASE,
 )
 _QUESTION = re.compile(
@@ -59,6 +59,14 @@ def _has_save_intent(text):
     )
 
 
+def _refuses_save(text):
+    # A missing file is not a refusal to store it.
+    text = text.replace("不存在", "")
+    return bool(_NEGATED_SAVE.search(text)) or any(
+        pattern in text for pattern in HARD_SKIP_PATTERNS
+    )
+
+
 def answer_allows_save(value):
     text = str(value or "").strip().lower()
     if not text:
@@ -67,7 +75,7 @@ def answer_allows_save(value):
         return True
     if text in {"2", "no", "n", "false", "取消", "否", "不", "不保存", "跳过", "skip"}:
         return False
-    if _NEGATED_SAVE.search(text) or any(pattern in text for pattern in HARD_SKIP_PATTERNS):
+    if _refuses_save(text):
         return False
     return _has_save_intent(text)
 
@@ -77,11 +85,12 @@ def current_paper_ingest_intent(messages, *, trust_request=True):
     current = next((i for i in range(len(messages) - 1, -1, -1)
                     if getattr(messages[i], "role", "") == "user"), -1)
     text = str(getattr(messages[current], "content", "") or "").lower() if current >= 0 else ""
+    # Duplicate prevention is not a refusal to ingest a missing document.
+    # It is not authorization either: require a separate explicit save request.
+    text = re.sub(r"(?:不要|无需|不必|别)重复(?:入库|保存)", "", text)
     save_intent = _has_save_intent(text)
     if trust_request:
-        hard_skip = bool(_NEGATED_SAVE.search(text)) or any(
-            pattern in text for pattern in HARD_SKIP_PATTERNS
-        )
+        hard_skip = _refuses_save(text)
         soft_skip = any(pattern in text for pattern in SOFT_SKIP_PATTERNS)
         if hard_skip:
             return "skip"

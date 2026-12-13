@@ -824,6 +824,11 @@ async def fork_session(
         "archive_cause",
         "archive_locked",
         "async_completion_events",
+        "goal_mode",
+        "goal_notebooks",
+        "past_goal_messages",
+        "stopped_goal_run_ids",
+        "answered_goal_question_calls",
     ):
         metadata.pop(key, None)
     new_session_id = str(uuid.uuid4())
@@ -1474,7 +1479,27 @@ async def get_session(session_id: str, request: Request):
     )
     from .goal_mode import goal_message_verifications
     goal_verifications = goal_message_verifications(session, response_messages)
-    stage_message_ids = set(((session.metadata or {}).get("goal_mode") or {}).get("stage_message_ids") or [])
+    from .goal_jobs import matching_events, owned_events, past_goal_ids
+    current_goal = (session.metadata or {}).get("goal_mode") or {}
+    past_runs, past_jobs, stage_message_ids = past_goal_ids(session)
+    stage_message_ids.update(current_goal.get("stage_message_ids") or [])
+    if current_goal.get("status") != "completed" and current_goal.get("validation_message_id"):
+        stage_message_ids.add(current_goal["validation_message_id"])
+    stage_message_ids.update(m.id for m in response_messages if (m.metadata or {}).get("goal_stage_result") is True)
+    goal_receipts = {"msg-async-continuation-" + event["identifier"] for event in owned_events(session, current_goal)}
+    past_receipts = {"msg-async-continuation-" + event["identifier"]
+                     for event in matching_events(session, past_runs, past_jobs)}
+
+    def message_metadata(message):
+        metadata = _public_frontend_message_metadata(message) or {}
+        if message.role == "assistant" and message.id in stage_message_ids:
+            return {**metadata, "goal_stage_result": True}
+        if getattr(message, "presentation", None) == "async_completion":
+            if message.id in goal_receipts:
+                return {**metadata, "goal_receipt": current_goal.get("id")}
+            if message.id in past_receipts:
+                return {**metadata, "goal_receipt": "previous"}
+        return metadata or None
 
     response_agent_name = str(
         ((runtime or {}).get("agent_name") if use_runtime_messages else "")
@@ -1500,10 +1525,13 @@ async def get_session(session_id: str, request: Request):
     )
     archived_at = SessionManager.archived_at(session)
     response_metadata = dict(getattr(session, "metadata", {}) or {})
+    response_metadata.pop("goal_notebooks", None)  # Read historical measurements only on demand.
+    response_metadata.pop("past_goal_messages", None)
     if isinstance(response_metadata.get("goal_mode"), dict):
         response_metadata["goal_mode"] = {key: value for key, value in response_metadata["goal_mode"].items()
                                            if key not in {"pending_source_followup", "source_followup_revision", "source_search_revision",
-                                                          "source_route_claims", "stage_message_ids"}}
+                                                          "source_route_claims", "stage_message_ids", "round_input_revision",
+                                                          "batches", "files", "batch_usage"}}
     if isinstance(response_metadata.get("async_completion_events"), list):
         response_metadata["async_completion_events"] = [
             {key: value for key, value in event.items() if key != "task_context"}
@@ -1564,11 +1592,9 @@ async def get_session(session_id: str, request: Request):
                 "verification": _public_outcome_validation(
                     goal_verifications.get(m.id, delivery_message_verification(m, session.metadata))
                 )
-                if m.id in goal_verifications or getattr(m, "verification", None)
+                if m.id not in stage_message_ids and (m.id in goal_verifications or getattr(m, "verification", None))
                 else None,
-                "metadata": ({**_public_frontend_message_metadata(m), "goal_stage_result": True}
-                             if m.id in stage_message_ids and m.role == "assistant" else
-                             _public_frontend_message_metadata(m) or None),
+                "metadata": message_metadata(m),
                 "tool_calls": [
                     _serialize_frontend_tool_call(tc)
                     for tc in (m.tool_calls or [])

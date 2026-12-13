@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from dataclasses import replace
 import sys
 from tempfile import TemporaryDirectory
 
@@ -24,7 +25,7 @@ def short_desktop_profile():
 
 @pytest.mark.skipif(os.environ.get("TCODE_RUN_DESKTOP_RESTART_E2E") != "1",
                     reason="opt-in real Electron restart")
-@pytest.mark.parametrize("scenario", ["restart", "settings", "stream", "stage", "paper_browser"])
+@pytest.mark.parametrize("scenario", ["auto_restart", "data_restart", "restart", "settings", "stream", "stage", "paper_browser"])
 def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, monkeypatch, scenario):
     repo = Path(__file__).resolve().parents[2]
     electron = repo / "desktop/node_modules/.bin/electron"
@@ -44,7 +45,8 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
     marker = "REMOTE-RECEIPT-ONCE"
     guidance = "恢复后检查原有回执，不申请新计算。"
     ordinary = "普通聊天隔离回归：只回复确认。"
-    resumed_reply = "回显回执已读，等待确认。"
+    resumed_reply = ("校准前【批次1】与校准后【批次2】的均值相差 0.03 mm。" if scenario == "data_restart"
+                     else "回显回执已读，等待确认。")
     ordinary_reply = "普通聊天已恢复。"
     slow_prompt = "流式断线测试：请只回复确认。"
     slow_reply = "断线前落库的原始回答。"
@@ -127,7 +129,13 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
             answer = slow_reply
         elif ordinary in latest:
             answer = ordinary_reply
-        elif marker in prompt and objective in prompt and guidance in prompt:
+        elif scenario == "data_restart" and marker in prompt and objective in prompt:
+            observations["resumed"] += 1
+            if all(token in prompt for token in ("校准前", "校准后", "drift.csv", "0.11", "仪器复测", "【批次1】", "【批次2】")):
+                answer = resumed_reply
+            else:
+                model_errors.append("继续分析前未收到原始作业、关联实验和两批数据")
+        elif marker in prompt and objective in prompt and (scenario == "auto_restart" or guidance in prompt):
             observations["resumed"] += 1
             answer = resumed_reply
         elif objective in latest and definitions and not requested:
@@ -244,12 +252,15 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
                 environment={**{key: os.environ[key] for key in ("PATH", "LANG", "TMPDIR") if key in os.environ},
                     "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "XDG_CACHE_HOME": str(home / ".cache"),
                     "TCODE_DESKTOP_TEST_INSTANCE": "1", "TCODE_CONFIG_ROOT": str(config),
+                    **({"TCODE_RESEARCH_STORE_ROOT": str(profile / "fixture-store"), "TCODE_RESEARCH_ENABLED": "1"}
+                       if scenario == "data_restart" else {}),
                     "TCODE_DESKTOP_DEV_LOCAL_SERVICES": "1", "TCODE_OUTCOME_GUARD": "0",
                     "TCODE_DESKTOP_MODEL_RESTART_KEY": "fixture-only", "TCODE_BRIDGE_POLL_SECONDS": "1",
                     "TCODE_BRIDGE_LEASE_SECONDS": "15", "TCODE_ASYNC_WATCHER_INTERVAL_SECONDS": "1",
                     "TCODE_AGENT_STREAM_FIRST_ITEM_TIMEOUT_SECONDS": "5", "TCODE_AGENT_STREAM_NEXT_ITEM_TIMEOUT_SECONDS": "5",
                     "PYTHONDONTWRITEBYTECODE": "1", "NO_PROXY": "127.0.0.1,localhost"},
                 probe=base + "/fixture-probe", objective=objective, input=echo, guidance=guidance, ordinary=ordinary,
+                autoRestart=scenario == "auto_restart", dataRestart=scenario == "data_restart",
                 resumedReply=resumed_reply, ordinaryReply=ordinary_reply, slowPrompt=slow_prompt, slowReply=slow_reply,
                 stageObjective=stage_objective, stageReply=stage_reply, stageFinal=stage_final,
                 paperGoal=paper_goal, paperPage=paper_page, paperExcerpt=paper_excerpt, paperStage=paper_stage, paperFinal=paper_final,
@@ -319,10 +330,23 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
                 assert not probe_models
                 assert (config / 'tcode.json').read_bytes() == original_model_config
                 assert observations == {"submitted": 1, "resumed": 0} and calls == {} and remote_task
+                if scenario == "data_restart":
+                    # Seed a project for this disposable desktop owner only. The
+                    # remaining experiment setup uses the running UI and HTTP API.
+                    from tcode_agent.research.config import load_research_settings
+                    from tcode_agent.research.topic_store import ResearchTopicStore
+                    checkpoint = profile / "restart-checkpoint.json"
+                    scope = json.loads(checkpoint.read_text())
+                    settings = replace(load_research_settings(), enabled=True, store_root=str(profile / "fixture-store"))
+                    project, _ = ResearchTopicStore.ensure_project(
+                        **scope["owner"], title="测试仪校准", workdir=str(profile), settings=settings)
+                    checkpoint.write_text(json.dumps({**scope, "project": project.research_id}))
                 release.set()
                 await asyncio.wait_for(remote_task, timeout=5)
                 await desktop("after")
                 assert calls == {echo: 1} and observations["submitted"] == 1
+                if scenario == "data_restart":
+                    assert observations["resumed"] >= 1 and not model_errors
             finally:
                 release.set()
                 if remote_task:

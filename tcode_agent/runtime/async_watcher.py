@@ -595,7 +595,8 @@ async def _observe_registered_issue(
             await asyncio.to_thread(
                 _record_async_runtime, identifier, status=runtime_status, tracker_task_id=tracker_task_id,
                 phase="poll", session_id=session_id, target_server=target_server, target_tool=target_tool,
-                workdir=runtime_workdir, metadata={"issue_state": state, "job_id": job_id},
+                workdir=runtime_workdir, metadata={"issue_state": state, "job_id": job_id,
+                                                   "last_heartbeat_at": heartbeat_at},
             )
         return
 

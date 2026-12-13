@@ -1,4 +1,5 @@
 import MarkdownContent from './MarkdownContent';
+import EvidenceBookmark from './EvidenceBookmark';
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup } from 'solid-js';
 import { openCitation, type CitationRef } from '../utils/citations';
 import { evidenceKindLabel, graphEdgeTypeLabel, graphNodeTypeLabel, readableSourceLabel, shortDisplayPath, stringifyEvidenceItem } from '../utils/evidenceDisplay';
@@ -135,6 +136,9 @@ export default function EvidencePanel(props: {
               <div class="evidence-notice" data-state={item().state} role="status">{stateCopy[item().state]}</div>
               <Show when={!['missing', 'forbidden'].includes(item().state)}>
                 <h3 class="evidence-title">{readableSourceLabel(item().title, evidenceKindLabel(item().kind) || '证据原文')}</h3>
+                <Show when={props.request?.ref.kind==='evidence' && item().evidence_id}>{id=>
+                  <EvidenceBookmark id={id()} workspace={props.workspaceId} origin="chat"/>
+                }</Show>
                 <Show when={location()}><p class="evidence-locator">{location()}</p></Show>
                 <Show when={item().source_path || item().source_id}><p class="evidence-source">来源：{readableSourceLabel(shortDisplayPath(item().source_path || item().source_id), '已关联的来源资料')}</p></Show>
                 <nav class="evidence-tabs" role="tablist" aria-label="证据详情">

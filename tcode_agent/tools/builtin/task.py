@@ -4654,6 +4654,12 @@ class TaskTool(Tool):
             if event_context and isinstance(getattr(event_context, "extra", None), dict):
                 parent_question_ask = event_context.extra.get("__question_ask__")
                 parent_question_resolve = event_context.extra.get("__question_resolve__")
+                # Delegate the turn decision, never infer consent from model-written task instructions.
+                from ...runtime.paper_ingest_intent import current_paper_ingest_intent
+                agent._paper_ingest_decision = event_context.extra.get("paper_ingest_decision") or (
+                    "ask" if event_context.extra.get("parent_session_id") else
+                    current_paper_ingest_intent(getattr(event_context, "messages", []))
+                )
             if callable(parent_question_ask) or callable(parent_question_resolve):
                 display_name = ""
                 if isinstance(event_payload, dict):

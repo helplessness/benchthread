@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 26
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS research_schema_meta (
@@ -1135,6 +1135,7 @@ CREATE TABLE IF NOT EXISTS research_experiments (
     input_artifacts_json TEXT NOT NULL DEFAULT '[]',
     output_artifacts_json TEXT NOT NULL DEFAULT '[]',
     metrics_json TEXT NOT NULL DEFAULT '{}',
+    goal_records_json TEXT NOT NULL DEFAULT '[]',
     base_commit TEXT NOT NULL DEFAULT '',
     result_commit TEXT NOT NULL DEFAULT '',
     created_by TEXT NOT NULL DEFAULT '',
@@ -1220,7 +1221,7 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
     for name, default in (
         ("execution_mode", "shared_workspace"), ("execution_workdir", ""),
         ("execution_manifest_json", "{}"), ("input_artifacts_json", "[]"),
-        ("output_artifacts_json", "[]"), ("metrics_json", "{}"),
+        ("output_artifacts_json", "[]"), ("metrics_json", "{}"), ("goal_records_json", "[]"),
         ("base_commit", ""), ("result_commit", ""),
     ):
         if name not in experiment_columns:

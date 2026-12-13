@@ -754,7 +754,7 @@ class ResearchWorkspaceService:
         right = ResearchExperimentStore.get_experiment(right_id, **owner)
         if left.research_id != right.research_id or left_id == right_id:
             raise ValueError("请选择同一课题下两个不同实验。")
-        fields = ("hypothesis_revision", "reason", "result_summary", "decision", "metrics", "input_artifacts", "output_artifacts", "run_snapshot")
+        from .experiment_store import COMPARISON_FIELDS as fields
         a, b = left.to_dict(), right.to_dict()
         return {"schema": RESEARCH_WORKSPACE_SCHEMA, "action": "compare_research_branches", "left": a, "right": b,
                 "differences": {f: {"left": a.get(f), "right": b.get(f)} for f in fields if a.get(f) != b.get(f)},

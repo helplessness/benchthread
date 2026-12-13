@@ -16,6 +16,12 @@ def user_message(text):
 
 @pytest.mark.parametrize("text, expected", [
     ("请把这篇 PDF 入库", "save"),
+    ("请将附件入库到当前工作区。不要误判为文件不存在。", "save"),
+    ("文件不存在。", "ask"),
+    ("如果已有记录不要重复入库，未命中则请入库。", "save"),
+    ("不要重复入库", "ask"),
+    ("不要重复入库，也不要保存", "skip"),
+    ("文件不存在也不要保存", "skip"),
     ("入库这篇 PDF", "save"),
     ("保存这份文献", "save"),
     ("只分析", "skip"),

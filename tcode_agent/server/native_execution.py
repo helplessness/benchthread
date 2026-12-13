@@ -7,6 +7,7 @@ run lifetime. No plugin-specific routing, prompts or tool policy are allowed.
 from __future__ import annotations
 
 import asyncio
+import copy
 import os
 from importlib import import_module
 from pathlib import Path
@@ -136,6 +137,14 @@ async def open_native_agent(run_input, context):
     if Path(persisted.workdir).resolve() != Path(context.workdir).resolve():
         raise ValueError("Native session workspace mismatch")
     metadata = dict(persisted.metadata or {})
+    goal = metadata.get("goal_mode") or {}
+    if run_input.run_id in goal.get("run_ids", []):
+        # The goal uses the selection it captured. Never replace the live chat's
+        # newer selection when the native entry isn't already snapshot-fenced.
+        persisted = copy.copy(persisted)
+        for key in ("research_context", "wiki_context"):
+            if key in goal:
+                metadata[key] = goal[key]
     options = dict(run_input.forwarded_props.get("tcode") or {})
     name = normalize_primary_agent_name(
         persisted.agent_name if run_input.agent_id == "default" else run_input.agent_id
@@ -164,9 +173,14 @@ async def open_native_agent(run_input, context):
             run_input.latest_user_text(), session_id=context.session_id, workdir=context.workdir,
         ),
     )
+    if run_input.run_id in goal.get("run_ids", []) and (goal.get("files") or goal.get("batches")):
+        from .goal_research import resource_context
+        linked = await asyncio.to_thread(resource_context, persisted, goal)
+        session["resource_context"] = runtime._merge_resource_context(session["resource_context"], linked)
     agent = ServerState.get_or_create_agent(context.session_id, hydrate=False)
     agent.messages = list(persisted.messages or [])
     agent._existing_session = persisted
+    persisted.metadata = metadata
     prepare_async_artifacts(persisted, session, agent, run_input)
     runtime._bind_guidance_v2_to_agent(agent, persisted)
     profile = configure_native_agent(agent, session)

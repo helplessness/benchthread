@@ -8,14 +8,23 @@ export type WikiEvidenceLink = {
   verified_at?: string;
 };
 
-export type WikiEntityType = { type_id: string; display_name: string; status: string; schema: { requested_by?: string; reviewed_by?: string; review_reason?: string } };
+export type WikiExtractionField = { name: string; type?: 'text' | 'number' | 'integer' | 'boolean' | 'term'; unit?: string; required?: boolean };
+export type WikiExtractionRule = {
+  enabled: boolean;
+  standalone: boolean;
+  description: string;
+  fields: Array<string | WikiExtractionField>;
+  relations?: Array<{ predicate: string; target_type: string }>;
+};
+export type WikiEntityType = { type_id: string; display_name: string; status: string; page_count?: number; delete_token?: string; schema: { requested_by?: string; reviewed_by?: string; review_reason?: string; extraction?: WikiExtractionRule } };
 export type WikiNoteDraft = { content: string; base_revision: number; revision: number; updated_at: string };
 export type WikiLinkChoice = { start: number; label: string; page_id: string };
 export type WikiLinkTarget = Pick<WikiPage, 'page_id' | 'title' | 'page_type'>;
+export type WikiLinkMention = Omit<WikiLinkChoice, 'page_id'> & { excerpt: string; targets: WikiLinkTarget[] };
 export type WikiLinkOptions = {
   revision?: number;
   proposal_hash?: string;
-  mentions: (Omit<WikiLinkChoice, 'page_id'> & { excerpt: string; targets: WikiLinkTarget[] })[];
+  mentions: WikiLinkMention[];
 };
 export const getWikiLinkOptions = (path: string, workspaceId: string, query: string) =>
   requestJson<WikiLinkOptions>(`/api/paper-wiki/${path}/entity-links?${workspaceQuery(workspaceId)}&q=${encodeURIComponent(query)}`);
@@ -32,8 +41,47 @@ export const saveWikiNoteDraft = (pageId: string, workspaceId: string, draft: Pa
 export const manageWikiEntityTypes = (workspaceId: string) => requestJson<{ types: WikiEntityType[] }>(`/api/paper-wiki/entity-types?${workspaceQuery(workspaceId)}&include_all=true`);
 export const requestWikiEntityType = (workspaceId: string, type_id: string, display_name: string) => requestJson<{ types: WikiEntityType[] }>('/api/paper-wiki/entity-types', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ workspace_id: workspaceId, type_id, display_name }) });
 export const reviewWikiEntityType = (workspaceId: string, item: WikiEntityType, status: string, reason: string) => requestJson<{ types: WikiEntityType[] }>(`/api/paper-wiki/entity-types/${encodeURIComponent(item.type_id)}/review`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ workspace_id: workspaceId, expected_status: item.status, status, reason }) });
+export type WikiEntityTypeDeleteResult = {
+  types?: WikiEntityType[];
+  status?: 'deleted' | 'partial';
+  type_id?: string;
+  deleted_pages?: number;
+  failed_pages?: Array<{ page_id: string; error: string }>;
+  type_deleted?: boolean;
+  cleanup_warnings?: string[];
+  message?: string;
+};
+export const deleteWikiEntityType = (
+  workspaceId: string, item: WikiEntityType, confirmation: string,
+) => {
+  const params = workspaceQuery(workspaceId);
+  if (!item.delete_token) throw new Error('缺少删除确认信息，请刷新后重试');
+  if (item.page_count) params.set('delete_pages', 'true');
+  params.set('confirmation', confirmation);
+  params.set('delete_token', item.delete_token);
+  return requestJson<WikiEntityTypeDeleteResult>(
+    `/api/paper-wiki/entity-types/${encodeURIComponent(item.type_id)}?${params}`,
+    { method: 'DELETE' },
+  );
+};
+export const generateWikiPageBackground = (workspaceId: string, pageId: string, confirmedRevision?: number) =>
+  requestJson<{ proposal_id: string | null; existing?: boolean; background_count?: number; record_count?: number }>(
+    `/api/paper-wiki/pages/${encodeURIComponent(pageId)}/background?${workspaceQuery(workspaceId)}` +
+      (confirmedRevision == null ? '' : `&confirmed_revision=${confirmedRevision}`), { method: 'POST' },
+  );
+export const saveWikiExtractionRule = (workspaceId: string, typeId: string, rule: WikiExtractionRule) =>
+  requestJson<{ types: WikiEntityType[] }>(`/api/paper-wiki/entity-types/${encodeURIComponent(typeId)}/extraction`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workspace_id: workspaceId, rule }),
+  });
 
-export type WikiEvidenceState = 'none' | 'complete' | 'partial' | 'missing';
+export type WikiEvidenceState = 'none' | 'complete' | 'partial' | 'missing' | 'inactive' | 'changed';
+export type EvidenceAnchor = {
+  precision: string; page: number; page_span?: number[]; table_id?: string; issue?: string;
+  row_index?: number; column_index?: number; header?: string; row?: string[]; headers?: string[];
+  cell?: string; quote_match?: boolean;
+};
 
 export type WikiEvidenceResult = {
   claim?: WikiClaim;
@@ -41,6 +89,9 @@ export type WikiEvidenceResult = {
   evidence_ids?: string[];
   requested_evidence_ids: string[];
   missing_evidence_ids: string[];
+  effective_support_status?: string;
+  inactive_evidence_ids?: string[];
+  changed_evidence_ids?: string[];
   evidence_state: WikiEvidenceState;
   evidence: Array<Record<string, any>>;
 };
@@ -53,11 +104,35 @@ export type WikiClaim = {
   evidence_ids: string[];
   evidence_links?: WikiEvidenceLink[];
   support_status: string;
+  effective_support_status?: string;
+  evidence_warnings?: string[];
+  verification_issue?: string;
+  source_anchors?: EvidenceAnchor[];
+  compare_claim_ids?: string[];
   confidence: number;
   origin: string;
 };
 
+export type WikiReference = {
+  doc_id: string;
+  page_id?: string | null;
+  title?: string | null;
+  authors?: string[];
+  journal?: string | null;
+  year?: number | string | null;
+  volume?: string;
+  printed_pages?: string;
+  doi?: string | null;
+  pmid?: string | null;
+  page_count?: number;
+  pdf_available?: boolean;
+  abstract?: string;
+  abstract_page?: number;
+};
+
 export type WikiPage = {
+  inline_entities?: (WikiLinkTarget & { labels: string[] })[];
+  readable_link_ids?: string[];
   page_id: string;
   canonical_key?: string;
   page_type: string;
@@ -67,6 +142,7 @@ export type WikiPage = {
   content: string;
   user_notes?: string;
   user_notes_revision?: number;
+  duplicates?: Array<{ page_id: string; revision: number; title: string; summary: string; matches: string[] }>;
   user_notes_updated_by?: string;
   user_notes_updated_at?: string;
   status: string;
@@ -81,6 +157,22 @@ export type WikiPage = {
   archived_at?: string | null;
   markdown_path?: string;
   claims?: WikiClaim[];
+  article?: {
+    references: WikiReference[];
+    tables?: { doc_id: string; title?: string; page?: number; label: string; rows: string[][]; truncated: boolean; ambiguous: boolean }[];
+    entities: { page_id: string; title: string; page_type: string }[];
+  };
+  pending_changes?: { proposal_id: string; record_count: number; background_count?: number }[];
+  relations?: Array<{
+    predicate: string;
+    page_id: string | null;
+    title: string;
+    page_type: string;
+    canonical_key?: string;
+    aliases?: string[];
+    available: boolean;
+    source_doc_id: string;
+  }>;
   matched_claims?: WikiClaim[];
   matched_chunks?: Array<{
     chunk_id: string;
@@ -118,6 +210,7 @@ export type WikiOperation = {
   page_id?: string;
   page?: Partial<WikiPage> & { claims?: WikiClaim[] };
   before?: Partial<WikiPage> & { claims?: WikiClaim[] };
+  link_candidates?: WikiLinkMention[];
 };
 
 export type WikiClaimChange = {
@@ -149,6 +242,10 @@ export type WikiReviewSelection = {
 };
 
 export type WikiProposal = {
+  display_title?: string;
+  undone?: boolean;
+  claim_count?: number;
+  remaining_proposal_id?: string;
   proposal_id: string;
   status: string;
   trigger_kind: string;
@@ -156,7 +253,7 @@ export type WikiProposal = {
   base_revisions: Record<string, number>;
   operations?: WikiOperation[];
   operation_count?: number;
-  validation: { valid?: boolean; errors?: string[]; warnings?: string[] };
+  validation: { valid?: boolean; errors?: string[]; warnings?: string[]; changes?: {id:string; before:string; after:string}[] };
   proposal_hash: string;
   compiler_version?: string;
   created_by?: string;
@@ -290,6 +387,57 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   }
   return payload as T;
 }
+
+export type WikiMeasurement = {
+  metric: string;
+  value: number;
+  unit: string;
+};
+
+export type WikiMeasurementScope = {
+  schema?: string;
+  page?: number;
+  row_object?: string;
+  table_id?: string;
+  source_doc_id: string;
+  assay: Record<string, unknown>;
+  measurement: Record<string, unknown>;
+  construct: Record<string, unknown>;
+  entity?: { canonical_key?: string; title?: string; kind?: string };
+  metrics: WikiMeasurement[];
+  provenance: { page: number; locator: string; quote?: string }[];
+};
+
+export const importExtraction = (workspaceId: string, extraction: File, pdf: File) => {
+  const body = new FormData();
+  body.set('workspace_id', workspaceId);
+  body.set('extraction', extraction);
+  body.set('pdf', pdf);
+  return requestJson<Pick<WikiProposal, 'proposal_id' | 'status'> & { measurements: number }>('/api/paper-wiki/extractions/import', { method: 'POST', body });
+};
+
+export const listWikiMeasurements = (pageId: string, workspaceId: string, sourceId: string) =>
+  requestJson<{ measurements: (WikiClaim & { scope: WikiMeasurementScope })[] }>(
+    `/api/paper-wiki/pages/${encodeURIComponent(pageId)}/measurements?${wikiReadQuery(workspaceId, sourceId)}`,
+  );
+
+export const exportWikiMeasurements = async (pageId: string, workspaceId: string, sourceId: string, claimIds: string[]) => {
+  const body = new FormData();
+  body.set('workspace_id', workspaceId);
+  body.set('source_id', sourceId);
+  claimIds.forEach(id => body.append('claim_ids', id));
+  const response = await fetch(`/api/paper-wiki/pages/${encodeURIComponent(pageId)}/measurements/export`, { method: 'POST', body });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.detail || `导出失败 (${response.status})`);
+  }
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'measurements.xlsx';
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
 
 export const getWikiStats = (workspaceId?: string, sourceId?: string) =>
   requestJson<WikiStats>(`/api/paper-wiki/stats?${wikiReadQuery(workspaceId, sourceId)}`);
@@ -432,22 +580,226 @@ export async function getClaimEvidence(claimId: string, workspaceId?: string, so
   );
 }
 
-export async function getWikiEvidence(evidenceIds: string[], workspaceId?: string, sourceId?: string) {
-  return requestJson<WikiEvidenceResult & { evidence_ids: string[] }>(
-    '/api/paper-wiki/evidence',
+export function repairClaimEvidence(claimId: string, workspaceId: string) {
+  return requestJson<WikiEvidenceResult & { claim: WikiClaim; links: WikiEvidenceLink[] }>(
+    `/api/paper-wiki/claims/${encodeURIComponent(claimId)}/repair-evidence`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ evidence_ids: evidenceIds, workspace_id: workspaceId || '', source_id: sourceId || '' }),
+      body: JSON.stringify({ workspace_id: workspaceId }),
     },
   );
 }
 
-export async function listWikiProposals(workspaceId?: string, status = '', sourceId?: string) {
+export async function getWikiEvidence(evidenceIds: string[], workspaceId?: string, sourceId?: string, claim?: WikiClaim) {
+  // Merge the IDs actually authorized by the server, not the original input.
+  const ids = [...new Set(evidenceIds)];
+  const result: WikiEvidenceResult & { evidence_ids: string[] } = {
+    evidence_ids: [], requested_evidence_ids: [], missing_evidence_ids: [], inactive_evidence_ids: [],
+    evidence: [], evidence_state:'none',
+  };
+  const metrics = claim?.scope?.metrics;
+  const preview = !sourceId && claim ? {
+    quote: claim.scope?.source_quote,
+    metric: Array.isArray(metrics) && metrics.length === 1 ? metrics[0] : undefined,
+  } : undefined;
+  for (let i=0; i<ids.length; i+=500) {
+    const part = await requestJson<WikiEvidenceResult>('/api/paper-wiki/evidence', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ evidence_ids: ids.slice(i,i+500), workspace_id: workspaceId || '', source_id: sourceId || '', preview }),
+    });
+    result.requested_evidence_ids.push(...(part.requested_evidence_ids || part.evidence_ids || []));
+    result.missing_evidence_ids.push(...part.missing_evidence_ids);
+    result.inactive_evidence_ids!.push(...(part.inactive_evidence_ids || []));
+    result.evidence.push(...part.evidence);
+  }
+  result.evidence_ids = result.requested_evidence_ids;
+  result.evidence_state = !result.evidence_ids.length ? 'none'
+    : result.missing_evidence_ids.length ? (result.evidence.length ? 'partial' : 'missing')
+    : result.inactive_evidence_ids?.length ? 'inactive' : 'complete';
+  return result;
+}
+
+export type WikiSourceRow = {
+  locator: string;
+  text: string;
+  sheet?: string;
+  line_start?: number;
+  line_end?: number;
+  headers?: string[];
+};
+
+export type WikiSourceUpload = {
+  path: string;
+  title: string;
+  sha256: string;
+  size: number;
+  suffix: string;
+  indexed_rows: number;
+  preview: {
+    kind: string;
+    sheets: string[];
+    rows: WikiSourceRow[];
+    truncated: boolean;
+    limit: number;
+  };
+};
+
+export type WikiSourceInference = {
+  matched: boolean;
+  row: (WikiSourceRow & { path: string; source_id: string; title: string }) | null;
+};
+
+export async function inferWikiSourceRow(workspaceId: string, statement: string, sourceId = '') {
+  return requestJson<WikiSourceInference>('/api/paper-wiki/sources/infer', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workspace_id: workspaceId, source_id: sourceId, statement }),
+  });
+}
+
+export async function suggestWikiSourceClaim(
+  workspaceId: string,
+  payload: {
+    page_id?: string;
+    path: string;
+    locator: string;
+    quote: string;
+    title?: string;
+    headers?: string[];
+    existing?: string;
+  },
+) {
+  return requestJson<{ statement: string; fallback: boolean }>(
+    '/api/paper-wiki/sources/suggest',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace_id: workspaceId, ...payload }),
+    },
+  );
+}
+
+export async function uploadWikiSourceFile(workspaceId: string, file: File) {
+  const body = new FormData();
+  body.append('file', file);
+  body.append('workspace_id', workspaceId);
+  return requestJson<WikiSourceUpload>('/api/paper-wiki/sources/files', {
+    method: 'POST',
+    body,
+  });
+}
+
+export async function searchWikiSourceRows(
+  workspaceId: string, sourceId: string, query: string,
+) {
+  const params = new URLSearchParams({ q: query, source_id: sourceId, workspace_id: workspaceId });
+  return requestJson<{ count: number; rows: WikiSourceRow[] }>(
+    `/api/paper-wiki/sources/search?${params}`,
+  );
+}
+
+export async function stageWikiSourceFile(
+  workspaceId: string,
+  payload: {
+    page_id: string;
+    revision: number;
+    statement: string;
+    path: string;
+    locator: string;
+    quote: string;
+    title?: string;
+    section?: string;
+    confidence?: number;
+    review_only?: boolean;
+  },
+) {
+  return requestJson<{
+    proposal_id: string; status: string; statement: string; page_title?: string; reason?: string;
+  }>(
+    '/api/paper-wiki/sources/stage',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace_id: workspaceId, ...payload }),
+    },
+  );
+}
+
+export type WikiStorageStats = {
+  file_evidence_count: number;
+  auto_captured_count: number;
+  unreferenced_auto_count: number;
+  file_bytes: number;
+  evidence_bytes: number;
+  quota_bytes: number;
+  ttl_days: number;
+  files?: Array<{
+    path: string;
+    title: string;
+    bytes: number;
+    evidence_count: number;
+    unreferenced_count: number;
+  }>;
+};
+
+export async function getWikiStorage(workspaceId?: string, sourceId?: string) {
+  const params = wikiReadQuery(workspaceId, sourceId);
+  return requestJson<WikiStorageStats>(`/api/paper-wiki/storage?${params}`);
+}
+
+export async function cleanupWikiStorage(
+  workspaceId: string,
+  options?: { ttlDays?: number; quotaBytes?: number },
+) {
+  return requestJson<{
+    deleted_evidence: number;
+    deleted_files: number;
+    freed_bytes: number;
+    storage: WikiStorageStats;
+  }>('/api/paper-wiki/storage/cleanup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      workspace_id: workspaceId,
+      ttl_days: options?.ttlDays || 30,
+      quota_bytes: options?.quotaBytes || 2 * 1024 * 1024 * 1024,
+    }),
+  });
+}
+
+export type WikiAutoUpdate = {
+  event_id: string;
+  page_id: string;
+  proposal_id?: string;
+  page_title: string;
+  statement: string;
+  source_title: string;
+  source_locator: string;
+  created_at: string;
+  can_undo: boolean;
+};
+
+export async function listWikiAutoUpdates(workspaceId?: string, sourceId?: string) {
+  const params = wikiReadQuery(workspaceId, sourceId);
+  return requestJson<{ count: number; updates: WikiAutoUpdate[] }>(`/api/paper-wiki/auto-updates?${params}`);
+}
+
+export async function undoWikiAutoUpdate(eventId: string, workspaceId?: string, sourceId?: string) {
+  return requestJson<WikiPage>(`/api/paper-wiki/auto-updates/${encodeURIComponent(eventId)}/undo`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workspace_id: workspaceId || '', source_id: sourceId || '' }),
+  });
+}
+
+export async function listWikiProposals(workspaceId?: string, status = '', sourceId?: string, offset = 0) {
   const params = wikiReadQuery(workspaceId, sourceId);
   if (status) params.set('status', status);
   params.set('limit', '100');
-  return requestJson<{ count: number; proposals: WikiProposal[] }>(`/api/paper-wiki/proposals?${params}`);
+  if(offset) params.set('offset',String(offset));
+  return requestJson<{ count: number; proposals: WikiProposal[]; has_more?:boolean }>(`/api/paper-wiki/proposals?${params}`);
 }
 
 export async function getWikiProposal(proposalId: string, workspaceId?: string, sourceId?: string) {
@@ -455,6 +807,38 @@ export async function getWikiProposal(proposalId: string, workspaceId?: string, 
   return requestJson<WikiProposal>(
     `/api/paper-wiki/proposals/${encodeURIComponent(proposalId)}?${params}`,
   );
+}
+
+export type ReviewPolicy = {mode:'manual'|'assist'|'auto'; types:string[]; auto_files?:boolean};
+export type ReviewState = {
+  policy: ReviewPolicy;
+  retry_count?:number;
+  draft?: {hash:string; selection:WikiReviewSelection; comment:string; reason:string; query:string;
+    type:string; risk:string; group?:string; entry:number; page:number; size:number; claimPage:number; claimSize:number};
+  review?: {hash:string; job_id:string; cached:number; model?:string; calls?:number; seconds?:number; tokens?:number; items:Record<string,{risk:string; reason:string; source:string}>};
+};
+export function reviewAction<T=ReviewState>(p: WikiProposal, workspace: string|undefined, action:string, args:Record<string,unknown>={}) {
+  return requestJson<T>(`/api/paper-wiki/proposals/${encodeURIComponent(p.proposal_id)}/review`, {
+    method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({workspace_id:workspace || '', hash:p.proposal_hash,action,...args}),
+  });
+}
+
+export function controlWikiCompile(workspaceId: string | undefined, target: { cancel: string } | { job_id: string } | { proposal_id: string; hash?:string; subset?:string; operation_index?:number; change_id?:string }) {
+  if ('cancel' in target) return requestJson<WikiJob>(
+    `/api/paper-wiki/jobs/${encodeURIComponent(target.cancel)}/cancel?${workspaceQuery(workspaceId)}`, { method: 'POST' });
+  return requestJson<WikiJob>('/api/paper-wiki/recompile', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...target, workspace_id: workspaceId || '' }),
+  });
+}
+
+export function mergeWikiEntities(target: WikiPage, source: {page_id: string; revision: number}, workspaceId?: string) {
+  return requestJson<{references: number}>(`/api/paper-wiki/pages/${encodeURIComponent(target.page_id)}/merge`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workspace_id: workspaceId, source_id: source.page_id,
+      revisions: { [target.page_id]: target.revision, [source.page_id]: source.revision } }),
+  });
 }
 
 export async function listWikiJobs(workspaceId?: string, status = '') {
@@ -470,6 +854,7 @@ export async function approveWikiProposal(
   comment = '',
   selection?: WikiReviewSelection,
   entityLinks?: Record<number, WikiLinkChoice[]>,
+  retainUnselected = false,
 ) {
   return requestJson<WikiProposal>(
     `/api/paper-wiki/proposals/${encodeURIComponent(proposal.proposal_id)}/approve`,
@@ -481,6 +866,7 @@ export async function approveWikiProposal(
         comment,
         selection,
         entity_links: entityLinks,
+        retain_unselected: retainUnselected,
         workspace_id: workspaceId || '',
       }),
     },
@@ -609,3 +995,90 @@ export const deleteWikiShareCollection = (collectionId: string, workspaceId?: st
     `/api/paper-wiki/share-collections/${encodeURIComponent(collectionId)}?${workspaceQuery(workspaceId)}`,
     { method: 'DELETE' },
   );
+
+
+export type EvidenceItem = {
+  saved?: boolean;
+  evidence_id: string; title: string; excerpt: string; source_id: string; source_type: string;
+  kind: string; doc_id?: string; locator: string; status: string; reference_count: number;
+};
+export type EvidenceInventory = {
+  saved_total: number;
+  items: EvidenceItem[]; total: number; counts: Record<string, number>;
+  documents: {doc_id: string; title: string; stage: string; visual_errors: number}[];
+  coverage?: {pages: number; expected_pages: number; tables: number; figures: number; errors: number;
+    synced_chunks: number; chunks: number; synced_facts: number; facts: number; truncated: boolean; inactive: number;
+    on_demand: boolean; unavailable?: boolean; reference_only?: boolean};
+};
+export type EvidenceRef = {title: string; page_id: string; claim_id: string; statement: string; status: string; relation: string};
+export type EvidenceDetail = {
+  saved: boolean; saved_at: string; changed_since_save: boolean;
+  record: EvidenceItem & {content: string; citations: {page?: number; doc_id?: string}[]};
+  revision: string; references: EvidenceRef[];
+  history: {version: number; actor: string; at: string; old_status: string; new_status: string;
+    old_source: string; new_source: string; reason: string; previous: {content: string; locator: string}}[];
+};
+export type EvidenceIssue = {
+  measurement?:boolean;
+  code: string; severity: 'info' | 'warning' | 'error'; title: string; page_id?: string;
+  claim_id?: string; statement?: string; evidence_id?: string; compare_claim_ids?: string[];
+  comparisons?: {claim_id: string; title: string; statement: string; doc_id: string}[];
+};
+export type EvidenceReport = {
+  measurements?:{pending:number;overlap:number;history:number};
+  counts: Record<string, number>; by_code: Record<string, number>; issues: EvidenceIssue[]; issue_count: number;
+};
+export type EvidenceBatch = {items: {claim_id: string; state: string; reason?: string}[]; complete: number};
+export type AnswerSource = {
+  truncated?:boolean;
+  id:string; title:string; locator:string; excerpt:string; kind:string; saved:boolean; version:string; can_cite:boolean;
+};
+export type AnswerPage = Pick<WikiPage,'page_id'|'page_type'|'title'|'revision'> & {type_label?:string};
+type EvidenceActions = {
+  'answer-sources': {items:AnswerSource[]; total:number; unavailable:number};
+  'answer-pages': {items:AnswerPage[]; more:boolean};
+  'save-sources': string[];
+  'propose-answer': {proposal_id:string; status:string; statement:string};
+  saved: string[]; bookmark: {evidence_id:string; saved:boolean};
+  capture: {evidence_id:string; saved:boolean};
+  list: EvidenceInventory; detail: EvidenceDetail; check: EvidenceReport;
+  status: EvidenceDetail; repair: EvidenceBatch; sync: WikiJob;
+};
+export const evidenceCenter = <K extends keyof EvidenceActions>(workspace: string, action: K,
+    params: Record<string, unknown> = {}, signal?: AbortSignal) =>
+  requestJson<EvidenceActions[K]>('/api/paper-wiki/evidence-center/' + action, {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({...params, workspace_id: workspace}), signal,
+  });
+export const evidenceJob = (workspace: string, id: string, signal: AbortSignal) =>
+  requestJson<WikiJob>('/api/paper-wiki/jobs/' + encodeURIComponent(id) + '?' + workspaceQuery(workspace), {signal});
+
+
+export type VerifyFields = Record<'metric'|'value'|'error'|'unit'|'condition'|'quote',string>;
+export type VerifyChoice = {title:string; page_type:string; type_label?:string; target:{page_id:string; revision:number}};
+export type VerifyRow = {
+  id:string; version:string; page_id:string; title:string; doc_id:string; statement:string;
+  label:string; entity_type:string; group:string; evidence_id:string; fields:VerifyFields;
+  pending:boolean; issue:string; must_edit?:boolean; blocked:string; choice?:VerifyChoice; legacy:boolean; direct:boolean; anchor:EvidenceAnchor;
+};
+export type VerifySuggestion = {
+  named_in_sources?:boolean;
+  context?:Array<{page?:number;caption?:string;notes?:string;headers?:string[];nearby?:string}>;
+  reason:string; option?:VerifyChoice; calls:number; cached?:boolean; tokens?:number;
+  corrections?:Record<string,VerifyFields>;
+};
+export type VerifyScan = {items:VerifyRow[]; checked:number; cursor:string;
+  options:Record<string,VerifyChoice[]>; policy:ReviewPolicy & {version?:string}};
+export type VerifyBatch = {proposal_id:string; approval_hash:string; page_ids:string[]; count:number};
+type VerifyActions = {scan:VerifyScan; suggest:VerifySuggestion; apply:VerifyBatch};
+export const verifyWiki = <K extends keyof VerifyActions>(workspace:string, action:K,
+    params:Record<string,unknown>, signal?:AbortSignal) =>
+  requestJson<VerifyActions[K]>('/api/paper-wiki/verification/'+action, {
+    method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({...params,workspace_id:workspace}),signal,
+  });
+export const undoVerification = (workspace:string, batch:VerifyBatch) =>
+  requestJson('/api/paper-wiki/proposals/'+encodeURIComponent(batch.proposal_id)+'/review', {
+    method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({action:'undo',workspace_id:workspace,approval_hash:batch.approval_hash}),
+  });

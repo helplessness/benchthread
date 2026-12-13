@@ -11,12 +11,17 @@
 
 ## 本地检查
 
+完整 Python 回归包含本地 FastMCP 集成测试，需要同时安装 `dev` 和 `desktop`（后者提供 FastMCP，不需要启动桌面应用）。在独立环境中执行；使用 uv 时，也可以用 `uv sync --locked --extra dev --extra desktop` 安装，再激活所生成的虚拟环境。
+
 ```bash
-python -m pip install '.[dev]'
+python -m pip install -e '.[dev,desktop]'
 python -m pytest -q
+npm --prefix web ci
 npm --prefix web test
 npm --prefix web run build
 ```
+
+只验证 Wiki、研究目标和打包契约时，安装 `.[dev]` 即可。对应命令见 [CI 的 Check Wiki 步骤](.github/workflows/protocol-v2.yml)，另有[离线导入及删除验收](docs/wiki/paper-extraction.md#离线验收)。
 
 涉及入口或跨模块集成时，运行快速开始中的 smoke 命令。工具、Hook 和插件定义变化时，更新生成目录：
 

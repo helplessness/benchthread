@@ -1,0 +1,30 @@
+{
+  "schema": "tcode.paper-extraction/v1",
+  "source": {"title": "Reading notes"},
+  "paper": {
+    "summary": "合成示例：比较两次读数，不代表真实研究结果。",
+    "sections": [{
+      "title": "读数记录",
+      "statement": "原始记录位于第二页。",
+      "evidence": [{"page": 1, "locator": "Introduction", "quote": "The reference is on page two."}]
+    }]
+  },
+  "entities": [{
+    "kind": "reading",
+    "id": "sample-a",
+    "name": "Alpha",
+    "summary": "合成样品 Alpha 的观测记录。",
+    "sections": [{
+      "title": "观测对象",
+      "statement": "表格同时列出样品 Alpha 的前后读数。",
+      "evidence": [{"page": 2, "locator": "Table, row 1", "quote": "Alpha 24 36"}]
+    }]
+  }],
+  "records": [{
+    "kind": "measurement",
+    "id": "M1",
+    "entity": "sample-a",
+    "metrics": [{"name": "Before", "value": 24}, {"name": "After", "value": 36}],
+    "evidence": [{"page": 2, "locator": "Table, row 1", "quote": "Alpha 24 36"}]
+  }]
+}

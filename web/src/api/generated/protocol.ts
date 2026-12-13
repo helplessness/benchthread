@@ -171,7 +171,8 @@ export interface SessionSummary {
   pending_permission_id?: string;
   usage: TokenUsage;
   task_runtime: SessionTaskRuntimeSummary;
-  goal_terminal_status?: "completed" | "blocked" | null;
+  goal_terminal_status?: "completed" | "completed_unverified" | "blocked" | null;
+  goal_status?: "ready" | "running" | "waiting_external" | "waiting_data" | "waiting_review" | "waiting_answer" | "needs_input" | "paused" | "stopped" | "budget_exhausted" | "recovering" | null;
   is_archived?: boolean;
   archived_at?: number | null;
   mode?: string;

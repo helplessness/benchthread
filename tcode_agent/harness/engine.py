@@ -5317,7 +5317,7 @@ class AgentHarnessEngine:
         completion_state = "partial"
         terminal_summary_mode = False
         terminal_summary_result: Optional[ToolResult] = None
-        from ..runtime.async_resume import active_resume
+        from ..runtime.async_resume import active_resume, before_next_model
         from ..tools.builtin.goal_checkpoint import goal_checkpoint_active
         goal_recovery_names: set[str] | None = None
         goal_recovery_result: Optional[ToolResult] = None
@@ -5539,6 +5539,15 @@ class AgentHarnessEngine:
                 for guidance_message in guidance_messages:
                     yield guidance_message
                 continue
+            # Wait outside the tool executor's timeout, after the entire tool
+            # batch has been recorded. Keep model access for other deliverables.
+            if iterations > 1 and (collect := before_next_model.get()):
+                report = await collect(self.agent)
+                if report:
+                    self.agent.messages.append(Message(
+                        role="user", content=report, id=self.agent._generate_id(), parent_id=user_msg.id,
+                        metadata={"internal": True, "purpose": "host_receipt"}, presentation="async_hidden_prompt",
+                    ))
             provider_name = str(
                 getattr(self.agent.provider, "name", "")
                 or self.agent.provider.__class__.__name__

@@ -1,4 +1,5 @@
 import DOMPurify from 'dompurify';
+import { linkWikiProse, type WikiMatcher } from '../utils/wikiInline';
 import { isZipFile } from '../utils/filePreview';
 import { useClientPlatform } from '../clientPlatform';
 import { isLiteralSmilesLink } from '../utils/smilesMarkdown';
@@ -39,7 +40,9 @@ type MarkdownContentProps = {
   renderKey?: string;
   fileAliases?: ReadonlyMap<string, string>;
   onEvidenceClick?: (evidenceId: string) => void;
-  onWikiLink?: (pageId: string) => void;
+  onWikiLink?: (pageId: string, trigger: HTMLElement) => void;
+  wikiMatcher?: WikiMatcher;
+  readableWikiIds?: string[];
   allowSessionActions?: boolean;
 };
 
@@ -710,6 +713,7 @@ export default function MarkdownContent(props: MarkdownContentProps) {
       const container = document.createElement('div');
       container.innerHTML = output;
       sanitizeEvidenceProse(container);
+      if (props.onWikiLink && props.wikiMatcher) linkWikiProse(container, props.wikiMatcher, props.readableWikiIds);
       return container.innerHTML;
     } catch (error) {
       console.error('Markdown render failed:', error);
@@ -775,10 +779,10 @@ export default function MarkdownContent(props: MarkdownContentProps) {
         onClick={(event) => {
           const target = event.target;
           if (!(target instanceof Element)) return;
-          const wikiPage = target.closest<HTMLElement>('[data-wiki-page]')?.dataset.wikiPage;
-          if (wikiPage && props.onWikiLink) {
+          const wikiLink = target.closest<HTMLElement>('[data-wiki-page]');
+          if (wikiLink?.dataset.wikiPage && props.onWikiLink) {
             event.preventDefault();
-            props.onWikiLink(wikiPage);
+            props.onWikiLink(wikiLink.dataset.wikiPage, wikiLink);
             return;
           }
 

@@ -302,10 +302,10 @@ function HumanReviewRequiredCard(props: { alert: HumanReviewAlert }) {
   );
 }
 
-function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolText?: string }) {
+function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolText?: string; goalReceipt?: string }) {
   const [submitting, setSubmitting] = createSignal(false);
   const [notice, setNotice] = createSignal('');
-  const continuationAvailable = createMemo(() => props.alert.status === 'completed');
+  const continuationAvailable = createMemo(() => !props.goalReceipt && props.alert.status === 'completed');
   const alreadyContinued = createMemo(() =>
     isAsyncJobAlreadyContinued(props.alert.identifier)
   );
@@ -475,6 +475,12 @@ function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolTex
           </Show>
         </div>
 
+        <Show when={props.goalReceipt}>
+          <button type="button" class="shrink-0 rounded-lg border px-3 py-2 text-sm"
+            onClick={() => window.dispatchEvent(new CustomEvent('tcode-open-goal-details', {detail:{
+              sessionId:sessionStore.currentSessionId(), goalId:props.goalReceipt, identifier:props.alert.identifier,
+            }}))}>{props.goalReceipt === 'previous' ? '查看原作业' : '查看目标进度'}</button>
+        </Show>
         <Show when={continuationAvailable()}>
           <button
             class={`inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-xl border px-3 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${tone().button}`}
@@ -1844,6 +1850,8 @@ function MessageItem(props: MessageItemProps) {
                       ? '任务进展与结果'
                     : isLiveProcess()
                       ? '实时过程'
+                      : props.message.presentation === 'async_completion' || asyncCompletionAlert()
+                      ? '异步作业回执'
                       : props.displayMode === 'process' || props.message.metadata?.goal_stage_result === true
                       ? '阶段结果'
                       : '最终结果'}
@@ -1885,7 +1893,7 @@ function MessageItem(props: MessageItemProps) {
                           </Show>
                         }
                       >
-                        {(alert) => <AsyncJobCompletionCard alert={alert()} toolText={props.message.metadata?.tool_result_text} />}
+                        {(alert) => <AsyncJobCompletionCard alert={alert()} toolText={props.message.metadata?.tool_result_text} goalReceipt={props.message.metadata?.goal_receipt} />}
                       </Show>
                     }
                   >
@@ -2023,7 +2031,7 @@ function MessageItem(props: MessageItemProps) {
           </Show>
 
           <Show when={showResponseActions()}>
-            <div class="group/response-actions mt-2 flex items-center gap-1 text-[#7f8b93]">
+            <div class="message-receipt-actions group/response-actions mt-2 flex flex-wrap items-center gap-1 text-[#7f8b93]">
               <span class="group relative inline-flex">
                 <button
                   type="button"
@@ -2049,6 +2057,34 @@ function MessageItem(props: MessageItemProps) {
                   {copied() ? '已复制' : '复制回答'}
                 </span>
               </span>
+              <Show when={allowSessionActions()}>
+                <span class="group relative inline-flex">
+                  <button
+                    type="button"
+                    class="message-keeper inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-[#20282d] hover:text-[#dce5ea]"
+                    aria-label="收藏与整理"
+                    aria-haspopup="dialog"
+                    onClick={event => {
+                      const body = event.currentTarget.closest('[data-message-id]')?.querySelector('[data-message-result-body]');
+                      const citations = body?.querySelectorAll<HTMLButtonElement>(
+                        'button.evidence-source-btn[data-citation-kind="evidence"]');
+                      const ids = Array.from(citations || [], button => button.dataset.evidenceId || '').filter(Boolean);
+                      window.dispatchEvent(new CustomEvent('tcode-open-paper-wiki', {
+                        detail: {saveText:props.message.content || displayContent(), answerIds:[...new Set(ids)], origin:'chat'},
+                      }));
+                    }}
+                  >
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M5 4h11a2 2 0 0 1 2 2v14H7a2 2 0 0 1-2-2V4Z" />
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M8 8h7M8 12h7M8 16h4" />
+                    </svg>
+                    <span aria-hidden="true">收藏与整理</span>
+                  </button>
+                  <span role="tooltip" class="pointer-events-none absolute bottom-full left-1/2 z-30 mb-1.5 -translate-x-1/2 whitespace-nowrap rounded-md border border-[#3e484f] bg-[#11171b] px-2 py-1 text-[11px] text-[#dce5ea] opacity-0 shadow-lg transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                    收藏原文或整理到 Wiki
+                  </span>
+                </span>
+              </Show>
               <Show when={allowSessionActions()}>
               <span class="group relative inline-flex">
                 <button

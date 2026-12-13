@@ -926,6 +926,8 @@ async def purge_workdir(
     server_workdir = ServerState.get_workdir()
     state = workdir_utils.workspace_state(server_workdir, workspace_context) or {}
     status = str(state.get("status") or "active")
+    if "expected_updated_at" in payload and payload["expected_updated_at"] != state.get("updated_at"):
+        raise _workspace_changed()
     if status == "active":
         raise HTTPException(409, "soft-delete workspace before permanent deletion")
     if status in {"deleting"}:

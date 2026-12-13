@@ -83,7 +83,7 @@ async def resume_review(review, *, decision='approved'):
         saved = SharedTracker.get_review(review_id=review.get('id', ''), workdir=session.workdir) if session else None
         if not goal or not saved or not _owned(saved, session, goal):
             return {'status': 'skipped', 'reason': 'stale_goal_review', 'started': False}
-        if goal['status'] in {'paused', 'stopped', 'completed', 'budget_exhausted'}:
+        if goal['status'] in {'paused', 'stopped', 'completed', 'budget_exhausted', 'waiting_data'}:
             return {'status': 'skipped', 'reason': 'goal_not_active', 'started': False}
         if goal_budget_clock(goal) >= goal['deadline'] or goal['rounds_used'] >= goal['max_rounds']:
             await change_goal(session_id, owner(session), goal['id'], status='budget_exhausted', reason='目标预算耗尽，已审核操作尚未执行')

@@ -22,12 +22,13 @@ export type WikiActionPayload = {
   workspace_id?: string;
   operations: WikiActionOperation[];
   direct_confirm_allowed: boolean;
+  simple?: boolean;
 };
 
 const ACTION_STATUSES = new Set(['ready', 'blocked', 'completed']);
 
 export const wikiActionFromTool = (tool: ToolCall): WikiActionPayload | null => {
-  if (String(tool.tool_name || '').trim() !== 'paper_wiki_stage_changes') return null;
+  if (!['paper_wiki_stage_changes', 'paper_wiki_prepare_compile'].includes(String(tool.tool_name || '').trim())) return null;
   const raw = tool.metadata?.wiki_action as Record<string, any> | undefined;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   if (raw.schema !== 'tcode.wiki-action.v1' || raw.kind !== 'proposal_review') return null;

@@ -291,7 +291,6 @@ html[data-reduce-motion=true] :is(.session-workspace-group,.session-workspace-ch
   .studio-theme .settings-select-row select { flex-basis:auto; }
   .studio-theme .artifact-settings-list fieldset { grid-template-columns:minmax(0,1fr); }
 }
-.paper-wiki-workspace{container-type:inline-size}
 .session-row[data-session-id]{position:relative;translate:0 var(--session-drag-y,0px);transition:translate 460ms linear(0,.25,.6,.87,1.02,1.07,1.045,1.015,1),scale 160ms ease-out,box-shadow 160ms ease-out,background-color 160ms ease-out}
 .session-list-scroll.is-session-sorting{user-select:none;cursor:grabbing;overscroll-behavior:contain}
 .session-list-scroll.is-session-sorting .session-row{will-change:translate}
@@ -303,20 +302,6 @@ html[data-reduce-motion=true] .session-row.is-session-dragging{scale:1}
 .paper-wiki-workspace>header form>input{flex-basis:180px}
 .paper-wiki-workspace>header select{max-width:100%}
 .paper-wiki-workspace>header{position:relative;z-index:2}
-.wiki-heading{display:flex;align-items:center;gap:12px;flex:1;min-width:0}
-.wiki-heading h1{white-space:nowrap;letter-spacing:-.02em}
-.wiki-source{min-width:0;flex:1}
-.wiki-source select{width:100%;text-overflow:ellipsis}
-.wiki-tools{flex:none}
-.wiki-tools>summary{cursor:pointer;list-style:none;padding:6px 10px;border:1px solid var(--tcode-border);border-radius:8px;font-size:12px;color:var(--tcode-text)}
-.wiki-tools>summary::-webkit-details-marker{display:none}
-.wiki-tools>summary::after{content:'⌄';margin-left:6px}
-.wiki-tools-menu{position:absolute;right:12px;top:44px;z-index:10;display:grid;gap:4px;width:min(280px,calc(100% - 24px));max-height:min(60vh,420px);overflow:auto;padding:10px;border:1px solid var(--tcode-border);border-radius:12px;background:var(--tcode-surface);color:var(--tcode-text);box-shadow:0 12px 32px #28332c20}
-.wiki-tools-menu>button{width:100%;text-align:left;padding:7px 10px;border-radius:6px;font-size:13px}
-.wiki-tools-menu>button:hover:not(:disabled){background:var(--tcode-surface-hover)}
-.wiki-tools-menu>span{font-size:12px;padding:4px 10px}
-.wiki-view-tabs{align-items:center;flex-wrap:wrap}
-.wiki-summary{margin-left:auto;font-size:12px;color:var(--tcode-text-muted);font-variant-numeric:tabular-nums}
 .paper-wiki-workspace>header form>button{flex:none;white-space:nowrap}
 .paper-wiki-body>aside{width:clamp(200px,36%,300px)}
 .paper-wiki-body>main{min-height:0;overflow-wrap:anywhere}
@@ -554,7 +539,6 @@ html[data-reduce-motion=true] :is(.upload-drop-target,.upload-drop-target > svg,
 @media(prefers-reduced-motion:no-preference){
   @keyframes studio-marker-enter{from{opacity:0;transform:scaleY(.4)}to{opacity:1;transform:scaleY(1)}}
   @keyframes studio-navigation-enter{from{opacity:.4;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
-  @keyframes wiki-menu-enter{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
 }
 /* Native shared snapshots interpolate card bounds; the workbench recedes gently. */
 @media(prefers-reduced-motion:no-preference){
@@ -587,6 +571,8 @@ html[data-reduce-motion=true] :is(.upload-drop-target,.upload-drop-target > svg,
 .studio-theme .studio-chat-header .task-context-strip b { font-weight:500;min-width:0;overflow:hidden;text-overflow:ellipsis; }
 .studio-theme .studio-chat-header .task-context-strip span { color:var(--tcode-text-muted);font-size:11px; }
 .task-phase-menu { position:relative;flex-shrink:0; }
+.task-goal-summary { display:flex;align-items:center;gap:6px;flex-shrink:0;min-height:32px;padding:4px 9px;border:1px solid var(--tcode-border);border-radius:8px;color:var(--tcode-text);font-size:12px;cursor:pointer; }
+.task-goal-summary:hover,.task-goal-summary:focus-visible { background:var(--tcode-surface-muted);border-color:var(--tcode-primary); }
 .task-phase-menu>summary { display:flex;align-items:center;gap:6px;min-height:30px;padding:4px 8px;border:1px solid var(--tcode-border);border-radius:8px;color:var(--tcode-text);font-size:12px;cursor:pointer;list-style:none; }
 .task-phase-menu>summary::-webkit-details-marker { display:none; }
 .task-phase-menu>summary:hover,.task-phase-menu[open]>summary { background:var(--tcode-surface-muted); }

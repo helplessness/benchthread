@@ -1,3 +1,4 @@
+import { goalLabels } from './goalStatus';
 import type { SessionTaskRuntimeSummary, TaskRuntimeItem } from '../api/client';
 import type { ReviewNoticeItem, SymphonyLocalIssue, WorkflowRun } from '../api/client';
 import type { QuestionHistoryItem, Session } from '../stores/session';
@@ -210,10 +211,21 @@ export function taskRuntimeNoticeGroups(summary?: SessionTaskRuntimeSummary | nu
   }));
 }
 
+
 export function taskRuntimeSessionOutcomeBadge(
   summary?: SessionTaskRuntimeSummary | null,
   goalTerminalStatus?: Session['goal_terminal_status'],
+  currentGoal?: Session['goal_status'],
 ) {
+  if (currentGoal && goalLabels[currentGoal]) {
+    const tone = ['ready', 'running', 'recovering'].includes(currentGoal) ? 'running'
+      : currentGoal === 'waiting_external' ? 'waiting_external' : 'waiting_user';
+    return { status: currentGoal, label: goalLabels[currentGoal],
+      class: ['paused','stopped'].includes(currentGoal) ? SESSION_OUTCOME_BADGES.cancelled.class : STATUS_BADGE_CLASSES[tone] };
+  }
+  if (goalTerminalStatus === 'completed_unverified') {
+    return { status: 'completed', label: '已结束 · 未验收', class: SESSION_OUTCOME_BADGES.partial.class };
+  }
   if (goalTerminalStatus === 'completed' || goalTerminalStatus === 'blocked') {
     return {
       status: goalTerminalStatus,

@@ -1387,6 +1387,7 @@ class AgentToolExecutor:
                 ),
                 "__permission_resolve__": self.agent._resolve_permission_action,
                 "__question_ask__": self.agent._ask_question_from_context,
+                "paper_ingest_decision": getattr(self.agent, "_paper_ingest_decision", None),
                 "__question_resolve__": self.agent._resolve_question_from_context,
                 "__question_policy__": getattr(self.agent, "_question_policy", "ask"),
                 "__set_plan_mode__": self.agent._set_plan_mode,

@@ -12,11 +12,11 @@ from .store import ResearchEventStore
 FIELDS = {
     "project": ("research_projects", "research_id", ("title", "description", "status", "origin_candidate_ids_json")),
     "hypothesis": ("research_hypotheses", "hypothesis_id", ("statement", "rationale", "status", "test_plan", "falsification_condition", "evidence_refs_json", "counter_evidence_refs_json")),
-    "experiment": ("research_experiments", "experiment_id", ("title", "reason", "status", "decision", "result_summary", "hypothesis_id", "hypothesis_revision", "parent_experiment_id", "workflow_run_id", "run_snapshot_json", "metrics_json", "input_artifacts_json", "output_artifacts_json")),
+    "experiment": ("research_experiments", "experiment_id", ("title", "reason", "status", "decision", "result_summary", "hypothesis_id", "hypothesis_revision", "parent_experiment_id", "workflow_run_id", "run_snapshot_json", "metrics_json", "input_artifacts_json", "output_artifacts_json", "goal_records_json")),
     "finding": ("research_findings", "finding_id", ("statement", "status", "provenance", "scope_json", "evidence_ids_json", "source_event_ids_json", "current_revision")),
     "conflict": ("research_conflicts", "conflict_id", ("summary", "status", "conflict_type", "original_refs_json", "challenging_refs_json", "original_evidence_ids_json", "challenging_evidence_ids_json", "current_resolution_id")),
 }
-SOURCE_FIELDS = {"origin_candidate_ids", "evidence_refs", "counter_evidence_refs", "evidence_ids", "source_event_ids", "original_refs", "challenging_refs", "original_evidence_ids", "challenging_evidence_ids", "input_artifacts", "output_artifacts", "workflow_run_id", "run_snapshot", "evidence_relations"}
+SOURCE_FIELDS = {"origin_candidate_ids", "evidence_refs", "counter_evidence_refs", "evidence_ids", "source_event_ids", "original_refs", "challenging_refs", "original_evidence_ids", "challenging_evidence_ids", "input_artifacts", "output_artifacts", "workflow_run_id", "run_snapshot", "goal_records", "evidence_relations"}
 
 class ResearchSnapshotStore:
     def __init__(self, *, tenant_id: str, user_id: str, workspace_id: str, workdir: str | None = None):

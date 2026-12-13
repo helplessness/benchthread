@@ -1315,6 +1315,8 @@ def _looks_like_paper_team_orchestration_task(message: str) -> bool:
         return True
     if _looks_like_single_paper_task(text):
         return True
+    if "wiki" in text and any(verb in text for verb in ("纠正", "更正", "修正", "更新", "补充", "勘误", "correct", "update")):
+        return True
     # Route manager to paper team for paper-library meta queries (count/stats/listing)
     # so it won't repeatedly call restricted paper tools under plain manager.
     if _looks_like_paper_library_meta_query(text):
@@ -1543,7 +1545,7 @@ def _resolve_paper_workflow_agent(
 
     if (
         paper_team
-        and wants_team_orchestration
+        and (wants_team_orchestration or pdf_count > 0)
         and requested_lower in _PAPER_AUTO_ROUTE_FALLBACK_AGENTS
         and BuiltinAgents.get(paper_team.runtime_agent)
     ):

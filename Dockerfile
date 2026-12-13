@@ -36,6 +36,7 @@ RUN python -m pip install --no-cache-dir --require-hashes -r requirements.lock
 
 COPY pyproject.toml MANIFEST.in README.md LICENSE VERSION ./
 COPY tcode_agent/ ./tcode_agent/
+COPY plugins/paper_research_workflow/ ./plugins/paper_research_workflow/
 COPY --from=web-builder /src/web/dist/ ./tcode_agent/server/static/
 COPY --from=web-builder /opt/lark-cli/ /usr/local/bin/
 RUN python -m pip install --no-cache-dir --no-deps .

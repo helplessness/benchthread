@@ -21,25 +21,10 @@ from ..runtime.task_runtime import TaskRuntimeStore, task_runtime_status_for_too
 from ..runtime import goal_evidence
 from ..session.manager import SessionManager
 from .state import ServerState
+from .goal_jobs import LIVE, accepted_ids, awaiting_receipts, owned_job, past_goal_ids, received_goal_results, scoped_records
+from .goal_research import batch_usage, check_goal_sources, input_revision, research_prompt
 
 ACTIVE = {'ready', 'running', 'waiting_external', 'recovering'}
-
-
-def received_goal_results(session, goal):
-    """Yield only successful, validated receipts belonging to this goal in this session."""
-    for event in (session.metadata or {}).get('async_completion_events', []):
-        if not isinstance(event, dict) or event.get('session_id') != session.id or event.get('status') != 'completed':
-            continue
-        identifier = event.get('identifier')
-        origin = event.get('origin_request_id')
-        receipt = event.get('result_receipt') or {}
-        if (identifier and isinstance(receipt, dict) and receipt.get('validated') is True
-                and receipt.get('status') in ('completed', 'succeeded', 'success', 'done')
-                and not event.get('error_summary') and not receipt.get('target_is_error')
-                and receipt.get('rejected_artifact_count') == 0
-                and (origin in goal.get('run_ids', []) if origin else any(
-                    row.get('identifier') == identifier for row in goal.get('computation_reviews', {}).values()))):
-            yield identifier
 
 
 def _progress_observations(messages, validation, session, goal):
@@ -173,7 +158,7 @@ def _unread_literature_claims(candidate: str) -> list[str]:
     return list(dict.fromkeys(claims))[:5]
 
 
-def public_goal(session):
+def public_goal(session, *, copy_batches=True):
     raw = (session.metadata or {}).get('goal_mode') if session else None
     if not isinstance(raw, dict) or not all(key in raw for key in ('id','status','objective','criteria','deadline','updated_at','rounds_used','max_rounds','steps_per_round')):
         return None
@@ -181,13 +166,69 @@ def public_goal(session):
         return None
     if any(not isinstance(raw[key], (int, float)) or not math.isfinite(raw[key]) for key in ('deadline','updated_at','rounds_used','max_rounds','steps_per_round')):
         return None
+    if not copy_batches and raw.get('batches'):
+        # GET-only projection. Keep large immutable rows out of deepcopy.
+        return dict(deepcopy({k: v for k, v in raw.items() if k != 'batches'}), batches=raw['batches'])
     return deepcopy(raw)
 
 
 def goal_budget_clock(goal, now=None):
-    """Only a durable wait for human approval stops the execution clock."""
+    """The deadline is in wall time, with at most one durable wait in effect."""
     now = time.time() if now is None else now
-    return min(now, goal['review_wait_started_at']) if goal.get('review_wait_started_at') is not None else now
+    for key in ('review_wait_started_at', 'mcp_wait_started_at', 'data_wait_started_at'):
+        if goal.get(key) is not None:
+            return min(now, goal[key])
+    return now
+
+
+def settle_data_wait(goal, now):
+    """Release a human data hold once. Late or missing data never grants more budget."""
+    started = goal.pop('data_wait_started_at', None)
+    if started is not None:
+        goal['deadline'] += max(0, now - started)
+    goal.pop('data_due_at', None)
+    goal.pop('data_request', None)
+
+
+def _waiting_for_goal_mcp(session, goal):
+    """Match local runtime records to this goal, never to the session alone."""
+    records = TaskRuntimeStore.list(session_id=session.id, runtime_kind='mcp_job', workdir=session.workdir)
+    return (any(row.get('status') in LIVE and owned_job(session, goal, row) for row in records)
+            or bool(awaiting_receipts(session, goal, records)))
+
+
+def sync_goal_mcp_clock(session, goal, status, now, *, accepted_identifier=None):
+    """Called inside the session mutation. Settle once even on pause or stop."""
+    if (status == 'waiting_external' and goal['rounds_used'] < goal['max_rounds']
+            and goal_budget_clock(goal, now) < goal['deadline']
+            and (accepted_identifier or _waiting_for_goal_mcp(session, goal))):
+        goal.setdefault('mcp_wait_started_at', now)
+        return
+    started = goal.pop('mcp_wait_started_at', None)
+    if started is not None:
+        goal['deadline'] += max(0, now - started)
+
+
+def goal_completion_verified(goal):
+    """A closed goal can have skipped verification, including in older sessions."""
+    result = goal.get('validation') or {}
+    return (goal['status'] == 'completed' and isinstance(result, dict) and result.get('verdict') == 'pass'
+            and result.get('goal_status') == 'SATISFIED'
+            and result.get('validator') not in (None, 'disabled', 'semantic_unavailable')
+            and result.get('verification_status') == 'VERIFIED')
+
+
+def goal_display_status(goal):
+    """One projection for the goal panel, task lifecycle and session list."""
+    status = goal['status']
+    if status == 'completed' and not goal_completion_verified(goal):
+        return 'completed_unverified'
+    if status == 'needs_input':
+        if goal.get('review_wait_started_at') is not None:
+            return 'waiting_review'
+        if goal.get('waiting_questions') and any(q['status'] == 'pending' for q in goal.get('questions', [])):
+            return 'waiting_answer'
+    return status
 
 
 def _pending_goal_review(session, goal):
@@ -249,11 +290,20 @@ def owns_async_result(session, issue):
     metadata = (session.metadata or {}) if session else {}
     if origin and origin in metadata.get('stopped_goal_run_ids', []):
         return True
+    identifier = str(issue.get('identifier') or '').strip()
+    if metadata.get('past_goal_messages'):
+        prior_runs, prior_jobs, _ = past_goal_ids(session)
+        if (origin in prior_runs if origin else identifier in prior_jobs):
+            return True
     goal = public_goal(session)
-    if not goal or goal['status'] == 'completed':
+    if not goal:
         return False
     if origin:
         return origin in goal.get('run_ids', [])
+    if identifier and identifier in accepted_ids(goal):
+        return True
+    if goal['status'] == 'completed':
+        return False
     if goal['status'] in ACTIVE:
         return True
     # Old computations may finish after Stop, but must not restart the old goal.
@@ -330,6 +380,7 @@ async def change_goal(session_id, scope, goal_id, *, expected_updated_at=None, e
         if expected_status is not None and goal.get('status') != expected_status:
             return None
         revised = round_revision is not None and round_revision != goal.get('revision', 1)
+        reply = changes.get('stage_message_id') or changes.get('validation_message_id')
         if revised:
             # The old transcript/receipts remain history, not a verdict, draft
             # repair or next step for the replacement contract. Admission will
@@ -356,28 +407,40 @@ async def change_goal(session_id, scope, goal_id, *, expected_updated_at=None, e
             changes.clear()
             changes.update(status=status, waiting_questions=waiting_for_answer, reason=reason)
         elif changes.get('waiting_questions'):
-            changes['waiting_questions'] = not waiting_state(session, ignore_goal_questions=True)
+            # A pending review is independent of answers. An external job and
+            # a question can both be outstanding and can finish in either order.
+            changes['waiting_questions'] = waiting_state(session, ignore_goal_questions=True) != 'needs_input'
         if changes.get('pending_text_repair') and goal.get('guidance_version', 0) != consumed_guidance_version:
             changes.pop('pending_text_repair')
             changes.update(status='ready', validation=None, reason='收到新指导，将在下一轮处理后重新验收')
         if changes.get('pending_source_followup') and goal.get('guidance_version', 0) != consumed_guidance_version:
             changes.pop('pending_source_followup')
             changes.update(status='ready', validation=None, reason='收到新指导，将在下一轮处理')
-        if changes.get('status') == 'ready' and (stage_id := changes.get('stage_message_id')):
-            changes['stage_message_ids'] = [*(goal.get('stage_message_ids') or []), stage_id][-100:]
-        if (not revised and (changes.get('status') == 'completed' or (changes.get('status') in {'needs_input', 'blocked'} and resume_on_guidance)) and consumed_guidance_version is not None
+        if (not revised and (changes.get('status') == 'completed' or (changes.get('status') in {'needs_input', 'blocked', 'waiting_data'} and resume_on_guidance)) and consumed_guidance_version is not None
                 and goal.get('guidance_version', 0) != consumed_guidance_version):
             changes.update(status='ready', validation=None, reason='收到新指导，将在下一轮处理后重新验收')
+            changes.pop('data_request', None)
             acknowledge_goal_questions(session, goal)
         now = time.time()
         status = changes.get('status')
+        if status and status != 'completed' and reply:
+            # An unaccepted draft still has useful validation gaps in goal
+            # details. It cannot become a separately acceptable chat delivery.
+            changes['stage_message_id'] = reply
+            changes['stage_message_ids'] = list(dict.fromkeys([*(goal.get('stage_message_ids') or []), reply]))
+        if status is not None and status != 'waiting_data':
+            settle_data_wait(goal, now)
         if review_wait_finished or (status is not None and status != 'needs_input'):
             # Settle once, including Pause/Stop. Time spent paused still follows
             # the original budget rules and never grants permission to execute.
             started = goal.pop('review_wait_started_at', None)
             if started is not None:
                 goal['deadline'] += max(0, now - started)
-        elif (status == 'needs_input' and goal.get('review_wait_started_at') is None
+        if status is not None:
+            sync_goal_mcp_clock(session, goal, status, now)
+        if status == 'waiting_data' and now < goal['deadline'] and goal['rounds_used'] < goal['max_rounds']:
+            goal.setdefault('data_wait_started_at', now)
+        if (not review_wait_finished and status == 'needs_input' and goal.get('review_wait_started_at') is None
               and now < goal['deadline'] and _pending_goal_review(session, goal)):
             goal['review_wait_started_at'] = now
         goal.update(changes, updated_at=now)
@@ -399,7 +462,7 @@ def _interrupted_round_reason(session, goal):
 
 
 def waiting_state(session, *, ignore_goal_questions=False):
-    records = TaskRuntimeStore.list(session_id=session.id, workdir=session.workdir)
+    records = scoped_records(session, TaskRuntimeStore.list(session_id=session.id, workdir=session.workdir))
     # Compatibility with persisted query records written before terminal async
     # results took precedence over the historical accepted_async flag.
     from ..runtime.task_runtime import task_runtime_status_for_tool_result
@@ -423,7 +486,7 @@ def waiting_state(session, *, ignore_goal_questions=False):
                 and not (row.get('status') == 'waiting_user' and row.get('tool_name') == 'question' and row.get('external_id') in answered)}
     if statuses & {'waiting_user', 'waiting_review'}:
         return 'needs_input'
-    if statuses & {'queued', 'running', 'waiting_external', 'collecting'}:
+    if statuses & LIVE or awaiting_receipts(session, metadata.get('goal_mode') or {}, records):
         return 'waiting_external'
     return ''
 
@@ -432,14 +495,24 @@ def _can_prepare_while_waiting(session, goal, waiting):
     from ..runtime.task_runtime import task_runtime_id_for_external_job
     from .goal_questions import pending_questions
     identifier = goal.get('pending_preparation_job')
-    if (not identifier or waiting != 'waiting_external' or goal['status'] != 'waiting_external'
+    if (waiting != 'waiting_external' or goal['status'] != 'waiting_external'
             or goal['rounds_used'] + 1 >= goal['max_rounds'] or pending_questions(goal)):
+        return False
+    if _partial_results(session, goal) and _waiting_for_goal_mcp(session, goal):
+        return True
+    if not identifier:
         return False
     # Use the existing local record, never a network status query. Reserve the
     # last round for the real result; don't start prep while collecting it.
     row = TaskRuntimeStore.get(task_runtime_id_for_external_job(identifier), workdir=session.workdir) or {}
     return (row.get('session_id') == session.id and row.get('runtime_kind') == 'mcp_job'
             and row.get('status') in {'queued', 'running', 'waiting_external'})
+
+
+def _partial_results(session, goal):
+    """One bounded preparation per newly observed group, always reserve the final round."""
+    consumed = set(goal.get('prepared_receipts') or [])
+    return [key for key in dict.fromkeys(received_goal_results(session, goal)) if key not in consumed]
 
 
 class GoalModeService:
@@ -557,25 +630,37 @@ class GoalModeService:
                 goal = public_goal(session)
             if not goal or (target and goal['id'] != target[1]) or goal['status'] not in ACTIVE or session.id in self.tasks:
                 continue
-            if time.time() >= goal['deadline'] or goal['rounds_used'] >= goal['max_rounds']:
+            if goal_budget_clock(goal) >= goal['deadline'] or goal['rounds_used'] >= goal['max_rounds']:
                 await change_goal(session.id, owner(session), goal['id'], expected_updated_at=goal['updated_at'], status='budget_exhausted', reason='目标模式预算已耗尽')
                 continue
             # A receipt releases the external wait, not an unanswered question.
-            awaiting_answer = (goal['status'] == 'waiting_external' and goal.get('waiting_questions')
-                               and any(q['status'] == 'pending' for q in goal.get('questions', [])))
+            # Reconcile from the durable questions themselves, including older
+            # snapshots that lost waiting_questions and manual resume/guide.
+            awaiting_answer = any(q['status'] == 'pending' for q in goal.get('questions', []))
             waiting = waiting_state(session, ignore_goal_questions=bool(awaiting_answer))
-            if awaiting_answer and not waiting:
-                await change_goal(session.id, owner(session), goal['id'], expected_updated_at=goal['updated_at'],
-                                  status='needs_input', reason='等待回答目标问题后继续')
-                continue
             if waiting and not _can_prepare_while_waiting(session, goal, waiting):
+                if (waiting == 'waiting_external' and goal['status'] == waiting
+                        and (goal.get('mcp_wait_started_at') is not None) == _waiting_for_goal_mcp(session, goal)
+                        and (not awaiting_answer or goal.get('waiting_questions'))):
+                    continue  # Do not rewrite a stable multi-day wait on every fallback tick.
                 await change_goal(session.id, owner(session), goal['id'], expected_updated_at=goal['updated_at'], status=waiting,
-                                  **({'waiting_questions': False} if awaiting_answer and waiting == 'needs_input' else {}),
+                                  **({'waiting_questions': waiting == 'waiting_external'} if awaiting_answer else {}),
                                   reason='等待已有计算或用户审批，不重复提交')
                 continue
             if goal['status'] == 'recovering' and (reason := _interrupted_round_reason(session, goal)):
-                await change_goal(session.id, owner(session), goal['id'], expected_updated_at=goal['updated_at'], status='needs_input', reason=reason)
+                await change_goal(session.id, owner(session), goal['id'], expected_updated_at=goal['updated_at'], status='needs_input', waiting_questions=False, reason=reason)
                 continue
+            if awaiting_answer:
+                await change_goal(session.id, owner(session), goal['id'], expected_updated_at=goal['updated_at'],
+                                  status='needs_input', waiting_questions=True, reason='等待回答目标问题后继续')
+                continue
+            if not waiting and goal.get('mcp_wait_started_at') is not None:
+                # End the wait when the result is available, even if another
+                # chat turn or a busy supervisor delays the delivery round.
+                goal = await change_goal(session.id, owner(session), goal['id'], expected_updated_at=goal['updated_at'],
+                                         status='ready', reason='等待已结束，准备继续目标')
+                if not goal:
+                    continue
             if ServerState.is_running(session.id):
                 continue
             task = asyncio.create_task(self._round(session, goal), name=f'goal-round-{session.id}')
@@ -605,7 +690,14 @@ class GoalModeService:
             if ((fresh.metadata or {}).get('harness') or {}).get('runtime_id', 'tcode-native') != 'tcode-native':
                 await change_goal(session.id, scope, goal['id'], expected_updated_at=goal['updated_at'], status='needs_input', reason='运行时已切换，请切回 TCode 原生模式后继续目标')
                 return
-            remaining = goal['deadline'] - time.time()
+            if any(goal.get(k) for k in ('files', 'batches', 'experiment', 'wiki_context', 'research_context')):
+                try:
+                    await asyncio.to_thread(check_goal_sources, fresh, goal)
+                except (ValueError, LookupError, OSError) as exc:
+                    await change_goal(session.id, scope, goal['id'], expected_updated_at=goal['updated_at'],
+                                      status='needs_input', reason=f'关联数据需要复核，未开始新一轮。{exc}')
+                    return
+            remaining = goal['deadline'] - goal_budget_clock(goal)
             if remaining <= 0 or goal['rounds_used'] >= goal['max_rounds']:
                 await change_goal(session.id, scope, goal['id'], expected_updated_at=goal['updated_at'], status='budget_exhausted', reason='目标模式预算已耗尽')
                 return
@@ -631,13 +723,14 @@ class GoalModeService:
                     await change_goal(session.id, scope, goal['id'], expected_updated_at=goal['updated_at'],
                                       pending_text_repair=None, status='needs_input', reason='修订前目标条件已变化，请核对后继续')
                     return
-            if goal.get('pending_preparation_job'):
+            if goal['status'] == 'waiting_external' or goal.get('pending_preparation_job') or goal.get('mcp_wait_started_at') is not None:
                 waiting = waiting_state(fresh)
                 preparation = _can_prepare_while_waiting(fresh, goal, waiting)
                 if waiting and not preparation:
                     return
             if ServerState.claim_chat_turn(session.id, run_id, task) != 'accepted':
                 return
+            partial = _partial_results(fresh, goal)
             agent = None
             previous = None
             checkpoint_token = None
@@ -647,18 +740,25 @@ class GoalModeService:
             authorization_blocked = []
             try:
                 started = await change_goal(session.id, scope, goal['id'], expected_updated_at=goal['updated_at'], status='running', rounds_used=goal['rounds_used'] + 1,
+                                  round_input_revision=input_revision(goal),
+                                  **({'prepared_receipts': [*goal.get('prepared_receipts', []), *partial]} if partial else {}),
                                   **({'pending_text_repair': None, 'text_repair_run_id': run_id, 'text_repair_revision': goal.get('revision', 1)} if repair else {}),
                                   **({'pending_source_followup': None, 'source_route_claims': claimed, ('source_search_revision' if source_search_round else 'source_followup_revision'):
                                       goal.get('revision', 1)} if source_followup else {}),
                                   **({'pending_preparation_job': ''} if goal.get('pending_preparation_job') else {}),
-                                  run_ids=(goal.get('run_ids', []) + [run_id])[-100:])
+                                  run_ids=goal.get('run_ids', []) + [run_id])
                 if not started:
                     return
+                # Entering a preparation or delivery round debits execution time
+                # again. Use the settled deadline in the prompt, guard and timeout.
+                goal['deadline'] = started['deadline']
+                goal.pop('mcp_wait_started_at', None)
                 if repair and goal['deadline'] <= time.time():
                     await change_goal(session.id, scope, goal['id'], expected_status='running',
                                       status='budget_exhausted', reason='目标模式时间预算已耗尽，未启动聊天修订')
                     return
-                async with asyncio.timeout(goal['deadline'] - time.time() if repair else remaining):
+                remaining = goal['deadline'] - time.time()
+                async with asyncio.timeout(remaining / 2 if preparation else remaining):
                     from ..runtime.agent_backend import NormalizedRunInput, NormalizedMessage, RunContext
                     from .native_execution import open_native_agent, run_native_turn
                     from ..tools.builtin.goal_checkpoint import goal_checkpoint_active
@@ -668,6 +768,8 @@ class GoalModeService:
                     prompt = '\n'.join([
                         '这是用户显式开启的目标模式。仅推进当前目标，不自行扩大权限或降低验收标准。',
                         f"目标：{goal['objective']}", f"完成条件：{goal['criteria']}",
+                        '如需新增异步计算，请为结果回传后的处理保留至少一轮。等待本目标计算时执行计时暂停，收到结果后自动继续。'
+                        f"本轮之后还可执行 {goal['max_rounds'] - started['rounds_used']} 轮。",
                         *(['用户已编辑目标。上述目标与完成条件取代旧版；历史记录仅供参考，复用已有计算，不取消或重提。']
                           if goal.get('revision', 1) > 1 else []),
                         f"人工审核设置：{'工具 review 自动通过，不要重复请求人工确认' if goal.get('auto_approve_reviews') else '逐项人工审核，待审时等待用户处理'}；自动计算提交上限 {goal.get('max_auto_computations', 3)}，已自动批准 {len(goal.get('auto_approved_review_ids') or [])} 项。硬性安全拒绝与预算限制始终有效。",
@@ -695,7 +797,8 @@ class GoalModeService:
                         '有阶段成果但尚未达成目标时，把已完成、未完成和明确可执行的下一步简短汇报给用户，并调用 goal_checkpoint(state=continue) 接续；不要要求用户回复「继续」。没有可行下一步时，不得空转。等待或受阻时仍调用检查点报告实际原因。',
                         '工具故障不是用户缺少需求。先沿已获准且未尝试的路径继续；如果证据获取受阻，说明保留了什么、哪条路径被挡住，不把切换工具、接受未完成结果等当作必答问题。只有确实需要用户补充的信息或决策才提问。',
                         '遇到卡点，先根据实际回执区分找不到对象、方法不适用和权限或状态不明确。在原范围内换一种能核查同一问题的只读方法；查到新线索就继续原任务。不要重复失败参数，也不要重做结果未明的写入或提交。',
-                        '需要审批、无法取得实验数据或其他独立阻塞时报告 blocked；仅等待已保留问题的回答或已有异步任务时报告 wait。',
+                        '等待用户稍后提供实测文件或新批次时，用 goal_checkpoint(state=wait_data)，next_step 写明缺哪批数据、需要哪些字段、收到后做什么。等待期间停表，不代替用户确认，不用它等待计算、审批或要求重试。',
+                        '需要审批、已有数据无法读取或其他独立阻塞时报告 blocked。仅等待已保留问题的回答或已有异步任务时报告 wait。',
                         '只有所有完成条件已有证据时才报告 complete；预测不等于实验验证。',
                         '本轮完成后给用户简短汇报。不要创建定时任务或另一个持续目标。',
                     ])
@@ -710,6 +813,7 @@ class GoalModeService:
                         from ..harness.engine import _ACCEPTED_WORK_HINT
                         prompt = '\n'.join([f"目标：{goal['objective']}", f"完成条件：{goal['criteria']}",
                             f"已有进展：{goal.get('progress', '')}", f"下一步：{goal.get('next_step', '')}",
+                            *([f"本次已回传并核对的作业：{partial}。仅整理这些已返回的独立结果，其他作业继续等待。"] if partial else []),
                             '用户已有指导：', *goal.get('guidance', []), _ACCEPTED_WORK_HINT,
                             '本轮仅在原目标和权限内做准备，不请求新增计算、不验收目标；结果交由后续轮次处理。'])
                     if repair:
@@ -721,6 +825,11 @@ class GoalModeService:
                                 '上次答复': draft.content, '验收反馈': (goal.get('validation') or {}).get('repair_instructions'),
                                 '已核对的补正引文': repair['sources'],
                             }, ensure_ascii=False)])
+                    inventory = research_prompt(goal)
+                    if inventory:
+                        prompt += '\n' + inventory
+                    if not preparation and not repair and partial:
+                        prompt += f'\n本轮新增的 MCP 回执：{partial}。核对实际结果与原目标后继续，不重复提交。'
                     context = RunContext(**scope, workdir=session.workdir, session_id=session.id, run_id=run_id,
                                          request_id=run_id, agent_id=session.agent_name or 'build', runtime_id='tcode-native')
                     selected_model = str((fresh.metadata.get('harness') or {}).get('model_id') or fresh.metadata.get('model') or '')
@@ -778,6 +887,7 @@ class GoalModeService:
                     agent.set_agent_event_emitter(None)
                     agent.set_next_user_message_context(metadata={'internal': True, 'purpose': 'goal_continuation', 'goal_id': goal['id'], 'goal_round_id': run_id,
                                                                  'goal_revision': goal.get('revision', 1),
+                                                                 **({'research_round': goal['research_round']} if goal.get('research_round') else {}),
                                                                  **({'goal_source_followup': source_followup['sources']} if source_followup else {})})
                     # Compaction can shrink the live history during this round.
                     previous_messages = list(agent.messages)
@@ -848,6 +958,11 @@ class GoalModeService:
                         if getattr(message, '_goal_chat_candidate', False) and message.role == 'assistant'
                         and str(message.content or '').strip() and not message.tool_calls
                         and message.presentation != 'commentary'), None) if not checkpoint or checkpoint.get('state') == 'complete' else None
+                    usage = batch_usage(goal, round_messages, checkpoint)
+                    if (usage.get('missing') and not state and not preparation and
+                            (checkpoint.get('state') == 'complete' or chat_reply is not None)):
+                        blocked.append('答复引用了本轮未提供的批次（' + '、'.join(map(str, usage['missing'])) +
+                                       '），请核对批次编号，在指导中用【批次1】这样的格式指定后再分析。')
                     waiting_questions = bool(questions) and not blocked
                     if questions:
                         state = 'waiting_external' if state == 'waiting_external' and not blocked else 'needs_input'
@@ -858,6 +973,8 @@ class GoalModeService:
                         # A result can arrive during a write. Continue normally on
                         # the next tick; a preparation reply is never a deliverable.
                         state = state or 'ready'
+                    elif not state and checkpoint.get('state') == 'wait_data' and not (repair or source_followup):
+                        state = 'waiting_data'
                     elif not state and not checkpoint and chat_reply is None and method_boundary:
                         state = 'blocked'
                         blocked.append(method_blocked_reason)
@@ -871,6 +988,8 @@ class GoalModeService:
                         # Light review only sees the first criterion; keep the
                         # evidence rule with the original requirement.
                         criteria = [goal['criteria'] + '\n' + RESEARCH_EVIDENCE_RULE]
+                        if goal.get('batches'):
+                            criteria[0] += '\n核对原始批次、基线、条件和实测判据。不得把计算结果、校验通过或预测当作实测达标。\n' + inventory
                         if chat_reply is not None:
                             criteria[0] += '\n' + GOAL_DELIVERY_EVIDENCE_REVIEW
                         if goal.get('guidance'):
@@ -960,6 +1079,10 @@ class GoalModeService:
                             validation.update(verdict='partial', goal_status='UNVERIFIED', verification_status='PARTIAL')
                         source_blocked = (public_source_missing or source_route_unavailable or source_download_failed or source_followup
                                           or validation.get('unsupported_claims') and (evidence_boundary or evidence_access_failed))
+                        if passed and validation.get('validator') == 'disabled':
+                            # The shared guard's pass allows delivery. It is not a
+                            # verification receipt for this goal.
+                            validation.update(verdict='skipped', goal_status='UNVERIFIED')
                         state = ('completed' if passed else 'blocked' if validation.get('validator') != 'semantic_unavailable'
                                  and (source_blocked or method_boundary) else 'needs_input')
                         validation_failed = state != 'completed'
@@ -1077,7 +1200,10 @@ class GoalModeService:
                         state = 'needs_input'
                         blocked.append('连续多轮没有新进展，已停止自动重试')
                     stage_id = ''
-                    if state == 'ready' and not preparation:
+                    if state in {'waiting_external', 'waiting_data'} or preparation or (state in {'needs_input', 'blocked'} and not validation_message_id):
+                        stage_id = next((m.id for m in reversed(round_messages) if m.role == 'assistant'
+                            and m.content and not m.tool_calls and m.presentation != 'commentary'), '')
+                    elif state == 'ready':
                         if validation_message_id and (pending_source_followup or pending_repair):
                             stage_id = validation_message_id
                         elif pending_source_followup or checkpoint.get('state') == 'continue':
@@ -1085,6 +1211,8 @@ class GoalModeService:
                                 and m.content and not m.tool_calls and m.presentation != 'commentary'), '')
                     await change_goal(session.id, scope, goal['id'], expected_status='running', round_revision=goal.get('revision', 1), consumed_guidance_version=goal.get('guidance_version', 0), resume_on_guidance=not permission_blocked and not questions, status=state, progress=progress, next_step=next_step, waiting_questions=waiting_questions,
                                       progress_observations=history, no_progress_rounds=repeated, validation=validation, validation_message_id=validation_message_id, stage_message_id=stage_id,
+                                      **({'batch_usage': [*goal.get('batch_usage', []), usage]} if usage else {}),
+                                      **({'data_request': next_step.strip() or progress.strip() or '请补充实测数据'} if state == 'waiting_data' else {}),
                                       **({'pending_text_repair': pending_repair} if pending_repair else {}),
                                       **({'pending_source_followup': pending_source_followup} if pending_source_followup else {}),
                                       reason=blocked[0] if blocked else ('问题已保留，等待回答或非关键偏好超时；关键输入不会自动确认' if questions else (validation_reason if validation_failed else ('请检查结果或补充信息后继续' if state == 'needs_input' else ''))))

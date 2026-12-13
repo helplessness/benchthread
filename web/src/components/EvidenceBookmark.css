@@ -1,0 +1,12 @@
+.ev-pin {display:inline-flex; align-items:center; gap:4px; flex-wrap:wrap; color:var(--tcode-text-muted); font-size:13px}
+.ev-pin > button {min-height:36px; min-width:36px; display:inline-flex; justify-content:center; align-items:center; gap:6px; border-radius:6px; padding:5px 9px; font-weight:540; color:inherit; line-height:1.4}
+.ev-pin > button:hover {background:var(--tcode-surface-soft); color:var(--tcode-text)}
+.ev-pin > button[aria-pressed=true] {color:var(--wk-link,var(--tcode-accent,#5582cc))}
+.ev-pin > button:focus-visible {outline:2px solid currentColor;outline-offset:2px}
+.ev-pin > small[role=alert] {max-width:20em; overflow-wrap:anywhere; color:var(--tcode-danger,var(--tcode-text))}
+@media (prefers-reduced-motion:no-preference) {
+  .ev-pin > button {transition:background .16s,color .16s}
+  .ev-pin > button:active svg {transform:translateY(1px) scale(.9)}
+  .ev-pin svg {transition:transform .15s}
+}
+@media (pointer:coarse) {.ev-pin > button {min-height:44px; min-width:44px}}

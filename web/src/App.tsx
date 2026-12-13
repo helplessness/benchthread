@@ -27,11 +27,12 @@ import PluginWorkspacePanel, {type PanelDescriptor} from './components/PluginWor
 import RunDirectory from './components/RunDirectory';
 import { presentChatTurns } from './utils/chatPresentation';
 import { isCollaborationPage, studioPageFromHash, studioPages, type StudioPage } from './utils/studioLayout';
+import type { ResearchFocus } from './utils/wikiNavigation';
 import { isSideChatView, parseCompanionState, restoreSideChatTabs, type CompanionView } from './utils/companionState';
 import type { CollaborationTab } from './components/CollaborationPanel';
 import { composerDrafts, composerKey } from './stores/composer';
 import { readSideChatSelection, saveSideChatSelection, sideChatDraftKey } from './utils/sideChat';
-import { activeRuntimeNotices, sessionWorkspaceId, type RuntimeNotice } from './utils/sessionRuntimeNotices';
+import { activeRuntimeNotices, sessionWorkspaceId, taskRuntimeSessionOutcomeBadge, type RuntimeNotice } from './utils/sessionRuntimeNotices';
 import { workspaceDisplayLabel } from './utils/sessionWorkspaces';
 import { reviewDecisions } from './api/humanReview';
 import { mergeWithLocalSyntheticMessages } from './utils/messageSnapshots';
@@ -77,6 +78,7 @@ const StructureWorkspace = lazy(() => import('./components/StructureWorkspace'))
 const FilePreviewPanel = lazy(() => import('./components/FilePreviewPanel'));
 const OntologyWorkspace = lazy(() => import('./components/OntologyWorkspace'));
 const EvidencePanel = lazy(() => import('./components/EvidencePanel'));
+const WikiSaveAnswerDialog = lazy(() => import('./components/WikiSaveAnswerDialog'));
 
 function WorkspaceSlot(props: { active: boolean; children: JSX.Element; scroll?: boolean }) {
   const [visited, setVisited] = createSignal(false);
@@ -121,6 +123,7 @@ export default function App(props: AppProps) {
   const [inspectorCloseRequest, setInspectorCloseRequest] = createSignal(0);
   const [inspectorVisible, setInspectorVisible] = createSignal(true);
   const [citationRequest, setCitationRequest] = createSignal<{ ref: CitationRef; key: number }>();
+  const [answerToSave, setAnswerToSave] = createSignal<{text:string; ids:string[]; workspace:string}>();
   let citationTrigger: HTMLElement | null = null;
   const previewView = (path: string): CompanionView => `preview:${encodeURIComponent(path)}`;
   const paperPreviewView = (id: string, title: string): CompanionView => `paper:${encodeURIComponent(JSON.stringify({id,title}))}`;
@@ -326,6 +329,7 @@ export default function App(props: AppProps) {
       if (id && owner) void syncSideChats(id,true);
       setActiveDiscussionSessionId('');
       setCitationRequest(undefined);
+      setAnswerToSave(undefined);
     }
   });
   createEffect(on(() => sessionStore.subagentsVersion(), () => {
@@ -351,6 +355,8 @@ export default function App(props: AppProps) {
   const [workflowRequest,setWorkflowRequest] = createSignal<{sessionId?:string;runId?:string;templateKey?:string;draftId?:string}>();
   const [proteinRunRequest, setProteinRunRequest] = createSignal<{runId: string; key: number}>();
   const [searchMessageFocus, setSearchMessageFocus] = createSignal<{sessionId: string; messageId?: string; key: number}>();
+  const [wikiFocus, setWikiFocus] = createSignal<ResearchFocus>();
+  const [evidenceFocus, setEvidenceFocus] = createSignal<ResearchFocus>();
   const chatTurns = createMemo(() => presentChatTurns(sessionStore.messages(), sessionStore.isRunning()));
   const [searchSkill, setSearchSkill] = createSignal('');
   const [searchRecordFocus, setSearchRecordFocus] = createSignal<{kind: string; id: string; key: number; project?: SearchHit['project']; comparison?:ResearchChangeFocus;hypothesis?:HypothesisFocus}>();
@@ -494,6 +500,7 @@ export default function App(props: AppProps) {
         workdir_name: session.workdir_name,
         task_runtime: session.task_runtime,
         goal_terminal_status: session.goal_terminal_status,
+        goal_status: session.goal_status,
         async_completion_unread_count: Number(session.async_completion_unread_count || 0),
         pending_question_ids: session.pending_question_ids,
         pending_permission_id: session.pending_permission_id,
@@ -879,10 +886,25 @@ export default function App(props: AppProps) {
           window.dispatchEvent(new CustomEvent('tcode-set-wiki-context',{detail}));
         });
       },
+      'tcode-save-to-wiki': event => {
+        const text=(event as CustomEvent<{text?:string}>).detail?.text;
+        if (typeof text==='string' && text.trim()) setAnswerToSave({text, ids:[], workspace:currentWorkspaceId()||''});
+      },
       'tcode-open-paper-wiki': event => {
-        const detail = (event as CustomEvent).detail || {};
+        const detail = (event as CustomEvent<ResearchFocus>).detail || {};
+        if (detail.workspace && detail.workspace !== currentWorkspaceId()) return;
+        if (typeof detail.saveText==='string') {
+          setAnswerToSave({text:detail.saveText, ids:detail.answerIds || [], workspace:currentWorkspaceId() || ''});
+          return;
+        }
+        setWikiFocus({...detail, workspace:currentWorkspaceId() || ''});
         navigate('wiki');
-        void import('./components/PaperWikiWorkspace').then(()=>window.requestAnimationFrame(()=>window.dispatchEvent(new CustomEvent('tcode-focus-paper-wiki',{detail}))));
+      },
+      'tcode-open-evidence-library': event => {
+        const detail = (event as CustomEvent<ResearchFocus>).detail || {};
+        if (detail.workspace && detail.workspace !== currentWorkspaceId()) return;
+        setEvidenceFocus({...detail, workspace:currentWorkspaceId() || ''});
+        navigate('evidence-library');
       },
       'tcode-open-structure': event => {
         const detail = (event as CustomEvent<StructureRequest>).detail;
@@ -1084,6 +1106,10 @@ export default function App(props: AppProps) {
     if (session?.workdir_name) return session.workdir_name;
     return '欢迎来到 Tcode 编排工作台';
   });
+  const currentGoalLabel = createMemo(() => {
+    const session = currentSession();
+    return taskRuntimeSessionOutcomeBadge(null,session?.goal_terminal_status,session?.goal_status)?.label;
+  });
   const currentSessionSummary = createMemo(() => {
     const runtime = currentRuntime();
     const runtimeStatus = String(runtime?.status || '');
@@ -1126,6 +1152,7 @@ export default function App(props: AppProps) {
     if (runtimeStatus.includes('待执行追加指导（单步）')) return '待执行';
     if (runtimeStatus.includes('异步运行')) return '异步运行';
     if (sessionStore.isRunning()) return '运行中';
+    if (currentGoalLabel()) return currentGoalLabel()!;
     if (sessionStore.messages().length > 0) return '空闲';
     return '未开始';
   });
@@ -1332,7 +1359,14 @@ export default function App(props: AppProps) {
                 <WorkspaceSlot active={companionView()===tab && page()==='protein-runs'}><Suspense fallback={<LazyPanelFallback/>}><ProteinRunsWorkspace workspaceId={currentWorkspaceId() || undefined} active={companionView()===tab} focusRequest={proteinRunRequest()}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='research'}><Suspense fallback={<LazyPanelFallback/>}><ResearchWorkspace workspaceId={currentWorkspaceId() || undefined} active={companionView()===tab} focusRequest={searchRecordFocus()?.kind==='research'?searchRecordFocus():undefined}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='library'}><Suspense fallback={<LazyPanelFallback/>}><ResourceLibraryWorkspace workspaceId={currentWorkspaceId() || undefined} active={companionView()===tab}/></Suspense></WorkspaceSlot>
-                <WorkspaceSlot active={companionView()===tab && page()==='wiki'}><Suspense fallback={<LazyPanelFallback/>}><PaperWikiWorkspace workspaceId={currentWorkspaceId() || undefined} active={companionView()===tab}/></Suspense></WorkspaceSlot>
+                <WorkspaceSlot active={companionView()===tab && (page()==='wiki'||page()==='evidence-library')}>
+                  <Suspense fallback={<LazyPanelFallback/>}>
+                    <PaperWikiWorkspace workspaceId={currentWorkspaceId() || undefined} active={companionView()===tab}
+                      library={page()==='evidence-library'}
+                      focusRequest={page()==='evidence-library'?evidenceFocus():wikiFocus()}
+                      onFocused={()=>page()==='evidence-library'?setEvidenceFocus():setWikiFocus()} />
+                  </Suspense>
+                </WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='ontology'}><Suspense fallback={<LazyPanelFallback/>}><OntologyWorkspace workspaceId={currentWorkspaceId() || undefined} currentModelRef={sessionStore.currentSession()?.model || undefined}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='plugins'}><Suspense fallback={<LazyPanelFallback/>}><PluginPanel embedded width={360} workdir={currentSession()?.workdir} onHide={()=>closeCompanion(tab)}/></Suspense></WorkspaceSlot>
               </>;
@@ -1369,14 +1403,23 @@ export default function App(props: AppProps) {
                         setResearchSessionTab('task');
                         setSearchMessageFocus({sessionId, messageId, key: performance.now()});
                       }} />
-                      <TaskLifecycleStrip compact />
+                      <Show when={!currentSessionIsArchived() && currentGoalLabel()} fallback={<TaskLifecycleStrip compact />}>
+                        <button type="button" class="task-goal-summary" aria-haspopup="dialog"
+                          aria-label={`查看当前目标详情，${currentGoalLabel()}`}
+                          onClick={() => window.dispatchEvent(new CustomEvent('tcode-open-goal-details', {
+                            detail:{sessionId:sessionStore.currentSessionId(), current:true},
+                          }))}>
+                          <span class="task-phase-dot" aria-hidden="true" />{currentGoalLabel()}
+                          <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 6 6 6-6 6"/></svg>
+                        </button>
+                      </Show>
                       <div class="task-context-strip" aria-label="当前任务上下文">
                         <button type="button" data-ripple title={`打开研究空间：${workspaceLabel(currentWorkspaceId()) || '未选择'}`} onClick={()=>{openCompanion('assets');navigate('console');}}><span>研究空间</span><b>{workspaceLabel(currentWorkspaceId()) || '未选择'}</b></button>
                         <div class="task-context-agent" title="当前 Agent"><span>执行</span><b>{currentAgentLabel()}</b></div>
                         <button type="button" data-ripple title={`打开 MCP 服务设置 · ${mcpTooltip()}`} onClick={()=>navigate('mcp')}><span>MCP</span><b>{mcpStatusLabel()}</b></button>
                         <button type="button" data-ripple title="打开协作" onClick={()=>openCompanion('collaboration')}><span>协作</span><b>{sessionStore.subagentStates().length ? `${sessionStore.subagentStates().length} 个任务` : '未启动'}</b></button>
                       </div>
-                      <span class={`shrink-0 rounded-full border px-2 text-[10px] ${currentStatusClass()}`}>{currentStatusLabel()}</span>
+                      <Show when={!currentGoalLabel()}><span class={`shrink-0 rounded-full border px-2 text-[10px] ${currentStatusClass()}`}>{currentStatusLabel()}</span></Show>
                       <Show when={currentSessionIsArchived()}><span class="shrink-0 text-[10px]">已归档</span></Show>
                       <button class="side-chat-trigger" aria-label="打开侧边聊天" disabled={!sessionStore.currentSessionId()} onClick={()=>navigate('sidechat')}>侧边聊天</button>
                       <details ref={sessionInfoDetails} class="studio-chat-info">
@@ -1401,6 +1444,12 @@ export default function App(props: AppProps) {
                   </section>
         </StudioShell>
         {SettingsWindow && <SettingsWindow workspaceId={currentWorkspaceId() || undefined}/>}
+        <Show when={answerToSave()} keyed>{draft =>
+          <Suspense fallback={<LazyPanelFallback/>}>
+            <WikiSaveAnswerDialog workspaceId={draft.workspace} statement={draft.text}
+              ids={draft.ids} onClose={()=>setAnswerToSave(undefined)}/>
+          </Suspense>
+        }</Show>
         <Show when={showHistoryModal()}><Suspense fallback={<LazyPanelFallback/>}><ArchivedSessionsModal onClose={()=>setShowHistoryModal(false)}/></Suspense></Show>
         <Show when={showCommandPalette()}><Suspense fallback={null}><CommandPalette items={commandItems()} workspaceId={currentWorkspaceId()} onHit={openSearchHit} onClose={()=>setShowCommandPalette(false)}/></Suspense></Show>
         <Show when={showSkillLibrary()}><Suspense fallback={<LazyPanelFallback/>}><SkillLibrary workspaceId={currentWorkspaceId()} initialSkill={searchSkill()} initialAgent={currentSession()?.agent_name || sessionStore.selectedAgentName()} onClose={()=>{setShowSkillLibrary(false);void loadStatus();}}/></Suspense></Show>

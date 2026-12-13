@@ -550,6 +550,11 @@ def test_approved_goal_prepares_once_then_resumes_on_echo(tmp_path, monkeypatch,
                         if not return_during_round:
                             interim = await until('waiting_external',2)
                             assert phases==[True] and not interim.get('validation')
+                            assert interim.get('mcp_wait_started_at') is not None
+                            if not control:
+                                # Advance only the goal clock. Delivery still uses the real watcher.
+                                monkeypatch.setattr(goal_mode, 'time', SimpleNamespace(time=lambda: time.time() + 43200))
+                                assert interim['deadline'] < goal_mode.time.time()
                             if control == 'budget':
                                 # Exhaust the remaining round budget at the result barrier.
                                 await goal_mode.change_goal(session.id, goal_mode.owner(session),
@@ -578,6 +583,8 @@ def test_approved_goal_prepares_once_then_resumes_on_echo(tmp_path, monkeypatch,
                         else:
                             resumed = await until('needs_input',3)
                             assert phases==[True,False] and resumed['progress']=='已收到并核对回显', resumed
+                            assert 'mcp_wait_started_at' not in resumed
+                            assert resumed['deadline'] > goal_mode.time.time()
                         assert not (await resume_approved_computation(review))['started'] and calls=={'goal echo':1}
                         # Feed the persisted queue + callback and real loopback
                         # invocation count to the same evaluator as the fixture.

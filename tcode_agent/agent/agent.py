@@ -567,13 +567,14 @@ class Agent:
         })
 
     # 用途：关闭 MCP 与模型提供方连接，释放 Agent 占用的运行资源。
-    async def close(self):
+    async def close(self, *, close_shared_mcp: bool = True):
         """关闭代理，清理资源"""
         # Always attempt both cleanup steps
         mcp_error = None
         await self._cancel_plugin_hook_tasks()
         try:
-            await MCPManager.close()
+            if close_shared_mcp:
+                await MCPManager.close()
         except Exception as e:
             mcp_error = e
 

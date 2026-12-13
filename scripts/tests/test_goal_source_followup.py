@@ -174,7 +174,9 @@ def test_goal_preserves_partial_delivery_and_only_schedules_one_bounded_source_r
         assert second["status"] == ("completed" if case == "pass" else "blocked")
         assert second["rounds_used"] == 2 and second.get("pending_source_followup") is None
         assert second["source_followup_revision"] == 1
-        assert second["stage_message_ids"] == ["draft-1"]
+        # A blocked follow-up has not delivered an accepted conclusion. Keep
+        # its explanation visible as a stage without an ordinary chat verdict.
+        assert second["stage_message_ids"] == (["draft-1"] if case == "pass" else ["draft-1", "draft-2"])
 
     asyncio.run(run())
 

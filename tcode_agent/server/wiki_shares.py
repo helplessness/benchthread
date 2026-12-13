@@ -609,6 +609,20 @@ class WikiShareStore:
             )
             connection.commit()
 
+    def page_is_shared(self, page, *, tenant_id: str, owner_user_id: str, workspace_id: str) -> bool:
+        owner = dict(tenant_id=tenant_id, owner_user_id=owner_user_id, workspace_id=workspace_id)
+        if not all(owner.values()):
+            return True  # Unverifiable ownership must never authorize unattended changes.
+        for share in self.list_owner_shares(**owner, active_only=True):
+            kind, target = share["target_type"], share["target_id"]
+            if kind == "page" and target == page["page_id"]:
+                return True
+            if kind in {"entity_type", "type"} and target == page["page_type"]:
+                return True
+            if kind == "collection" and page["page_id"] in self.get_collection(**owner, collection_id=target)["page_ids"]:
+                return True
+        return False
+
     def list_owner_shares(
         self,
         *,
@@ -718,6 +732,54 @@ class WikiShareStore:
                 return scope
         # Deliberately do not reveal whether the source exists for another user.
         raise HTTPException(404, "Shared Wiki source not found or no longer accessible")
+
+    def purge_type_references(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        type_id: str,
+        actor_user_id: str,
+    ) -> dict[str, int]:
+        """Revoke direct grants for an entity type that is being deleted."""
+        tenant_id, owner_user_id, workspace_id = self._identity(
+            tenant_id, owner_user_id, workspace_id
+        )
+        if actor_user_id != owner_user_id:
+            raise HTTPException(403, "Only the Wiki workspace owner can purge type access")
+        normalized_type = _safe_identifier(type_id, "type_id")
+        now = _now()
+        revoked: list[str] = []
+        with _LOCK, closing(self._connect()) as connection:
+            rows = connection.execute(
+                "SELECT share_id,grantee_user_id FROM wiki_shares "
+                "WHERE tenant_id=? AND owner_user_id=? AND workspace_id=? "
+                "AND target_type='entity_type' AND target_id=? AND status='active'",
+                (tenant_id, owner_user_id, workspace_id, normalized_type),
+            ).fetchall()
+            revoked = [str(row["share_id"]) for row in rows]
+            connection.execute(
+                "UPDATE wiki_shares SET status='revoked',revoked_at=?,updated_at=? "
+                "WHERE tenant_id=? AND owner_user_id=? AND workspace_id=? "
+                "AND target_type='entity_type' AND target_id=? AND status='active'",
+                (now, now, tenant_id, owner_user_id, workspace_id, normalized_type),
+            )
+            for row in rows:
+                self._event(
+                    connection,
+                    tenant_id=tenant_id,
+                    owner_user_id=owner_user_id,
+                    workspace_id=workspace_id,
+                    event_type="share_revoked",
+                    actor_user_id=actor_user_id,
+                    share_id=str(row["share_id"]),
+                    target_type="entity_type",
+                    target_id=normalized_type,
+                    grantee_user_id=str(row["grantee_user_id"]),
+                    payload={"reason": "entity_type_deleted"},
+                )
+        return {"revoked_share_ids": revoked, "revoked_count": len(revoked)}
 
     def purge_page_references(
         self,

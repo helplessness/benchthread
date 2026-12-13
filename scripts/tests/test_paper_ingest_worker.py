@@ -7,6 +7,8 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from plugins.paper_research_workflow import plugin as papers
+from plugins.paper_research_workflow.library import PaperLibraryStore
+from plugins.paper_research_workflow.runtime.pdf.extract_pdf_tables import _cluster_horizontal_rule_regions
 
 
 @pytest.fixture
@@ -21,6 +23,37 @@ def paper_tool(monkeypatch):
     monkeypatch.setattr(tool, "_schedule_background_evidence_sync", lambda *_: None)
     monkeypatch.setattr(tool, "_schedule_background_wiki_compile", lambda *_: None)
     return tool
+
+
+def test_pdf_metadata_title_wins_over_upload_filename(tmp_path):
+    pdf = tmp_path / "upload.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.add_metadata({"/Title": "A controlled study of document layout"})
+    writer.write(pdf)
+    assert PaperLibraryStore._resolve_title(None, pdf, {}, pdf.name) == "A controlled study of document layout"
+
+
+def test_layout_keeps_subscripts_and_repeated_error_pairs():
+    from plugins.paper_research_workflow.runtime.pdf.extract_pdf_tables import _split_layout_header
+    header, body, _ = _split_layout_header([
+        ["", "V (m)", "V (m)"], ["", "1", "2"],
+        ["Sample", "2 + 1 (5 + 2)", "3 + 1"], ["", "− −", "−"],
+    ])
+    assert header == ["", "V1 (m)", "V2 (m)"]
+    assert body == [["Sample", "2 ± 1 (5 ± 2)", "3 ± 1"]]
+
+
+def test_table_fallback_reads_rectangle_rules():
+    page = SimpleNamespace(
+        width=300, bbox=(0, 0, 300, 300), lines=[],
+        horizontal_edges=[
+            {"x0": 20, "x1": 260, "top": top, "bottom": top, "object_type": "rect_edge"}
+            for top in (65, 155)
+        ],
+        crop=lambda _: SimpleNamespace(extract_text=lambda **_: "Table 1 Example"),
+    )
+    assert _cluster_horizontal_rule_regions(page) == [(19, 65, 261, 156)]
 
 
 def test_source_ingest_entry_uses_the_worker_and_reuses_the_committed_record(tmp_path, monkeypatch, paper_tool):
@@ -49,7 +82,7 @@ def test_source_ingest_entry_uses_the_worker_and_reuses_the_committed_record(tmp
         arguments = {
             "pdf_path": source.name,
             "confirmed_by_user": True,
-            "table_payload": '{"schema_version": 2, "tables": []}',
+            "table_payload": '{"schema_version": 4, "tables": []}',
         }
         return await paper_tool.execute(arguments, context), await paper_tool.execute(arguments, context)
 

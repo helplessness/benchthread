@@ -50,7 +50,7 @@ export default function TopicWikiActions(props: {project: string; workspace: str
     })}>问这个课题</button></div>
     <Show when={open()}><fieldset disabled={running()||busy()||progressError()} class="space-y-2">
       <legend class="text-xs">选择本次要比较的 2 至 8 篇已发布论文</legend>
-      <div class="max-h-48 overflow-auto"><For each={papers()} fallback={<p class="text-xs">{busy()?'正在读取论文…':'没有可选论文。请先在文献 Wiki 发布论文页面。'}</p>}>{p=>
+      <div class="max-h-48 overflow-auto"><For each={papers()} fallback={<p class="text-xs">{busy()?'正在读取论文…':'没有可选论文。请先在研究 Wiki 发布论文页面。'}</p>}>{p=>
         <label class="flex items-baseline gap-2 py-1 text-sm"><input type="checkbox" checked={ids().includes(p.page_id)}
           disabled={!ids().includes(p.page_id)&&ids().length>=8} onChange={e=>{
             requestId='';setJob(undefined);setIds(e.currentTarget.checked?[...ids(),p.page_id]:ids().filter(id=>id!==p.page_id));

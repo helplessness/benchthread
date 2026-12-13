@@ -168,6 +168,18 @@ class ResearchContinuationStore:
                         return None
             existing=conn.execute("SELECT workflow_run_id FROM research_experiments WHERE parent_experiment_id=? AND workflow_run_id!='' LIMIT 1",(parent['experiment_id'],)).fetchone()
             if existing: return WorkflowRunManager.get(existing['workflow_run_id'],workdir=workdir)
+            # A pending freeze or stale output must not allocate a new workflow run.
+            if not parent["frozen_at"]:
+                return None
+            from .versions import check_input_versions
+            try:
+                check_input_versions(json.loads(parent["output_artifacts_json"] or "[]"), parent["execution_workdir"])
+            except (ValueError, OSError):
+                conn.execute("UPDATE research_continuations SET status='paused',stop_reason='input_version_changed',"
+                             "updated_at=? WHERE research_id=? AND tenant_id=? AND user_id=? AND workspace_id=?",
+                             (utc_now_iso(), research_id, tenant_id, user_id, workspace_id))
+                conn.commit()
+                return None
             hypothesis=conn.execute("SELECT h.*,COUNT(e.experiment_id) AS uses FROM research_hypotheses h LEFT JOIN research_experiments e ON e.hypothesis_id=h.hypothesis_id WHERE h.research_id=? AND h.status IN ('approved','testing') GROUP BY h.hypothesis_id ORDER BY uses,h.updated_at LIMIT 1",(research_id,)).fetchone()
             if hypothesis is None: return None
         finally: conn.close()

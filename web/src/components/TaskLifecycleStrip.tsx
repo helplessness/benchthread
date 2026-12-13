@@ -18,12 +18,12 @@ export default function TaskLifecycleStrip(props:{compact?:boolean}={}) {
   });
   const activeIndex = createMemo(() => {
     if (phase() === 'awaiting_authorization') return 1;
-    if (phase() === 'revision_requested') return 3;
-    if (['blocked', 'failed', 'cancelled'].includes(phase())) return 2;
+    if (phase() === 'revision_requested' || phase() === 'completed_unverified') return 3;
+    if (['blocked', 'failed', 'cancelled'].includes(phase()) || !stages.includes(phase())) return 2;
     return Math.max(0, stages.indexOf(phase()));
   });
   const strip=()=><div class="task-lifecycle" aria-label={`任务阶段：${taskLifecycleLabels[phase()]}`} data-phase={phase()}>
-    <For each={stages}>{(stage, index) => <span data-state={index() < activeIndex() ? 'done' : index() === activeIndex() ? 'active' : 'future'}>
+    <For each={phase() === 'completed_unverified' ? stages.slice(0, -1) : stages}>{(stage, index) => <span data-state={index() < activeIndex() ? 'done' : index() === activeIndex() ? 'active' : 'future'}>
       <i aria-hidden="true">{index() < activeIndex() ? '✓' : index() + 1}</i>{index() === activeIndex() ? taskLifecycleLabels[phase()] : taskLifecycleLabels[stage]}
     </span>}</For>
   </div>;

@@ -1134,6 +1134,9 @@ class SessionManager:
                         # The supervisor, not the agent's turn snapshot, owns
                         # the goal. An edit can commit while that snapshot waits.
                         metadata["goal_mode"] = live.metadata["goal_mode"]
+                        for selection in ("research_context", "wiki_context", "goal_notebooks", "past_goal_messages"):
+                            if selection in live.metadata:
+                                metadata[selection] = live.metadata[selection]
                     if guarded and metadata_keys is not None:
                         # A detached turn only owns its fields; a watcher may
                         # have delivered a result since the agent opened it.

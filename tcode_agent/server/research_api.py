@@ -11,7 +11,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..research import (
     AttributionCorrectionInput,
@@ -185,17 +185,25 @@ class HypothesisGenerateRequest(BaseModel):
     limit: int = Field(default=3, ge=1, le=8)
 
 
+class ExperimentInputsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    parent_experiment_id: str | None = Field(default=None, min_length=1, max_length=160)
+    paths: list[str] | None = Field(default=None, max_length=50)
+
+
 class ExperimentCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     hypothesis_id: str = Field(min_length=1, max_length=160)
     title: str = Field(min_length=1, max_length=240)
     reason: str = Field(default="", max_length=4000)
     workflow_run_id: str = Field(default="", max_length=240)
     parent_experiment_id: str | None = Field(default=None, max_length=160)
     execution_mode: str = Field(default="shared_workspace", max_length=40)
-    input_artifacts: list[dict[str, object]] = Field(default_factory=list, max_length=1000)
+    input_artifacts: list[dict[str, object]] | None = Field(default=None, max_length=1000)
 
 
 class ExperimentUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     status: str = Field(min_length=1, max_length=40)
     decision: str = Field(default="", max_length=40)
     result_summary: str = Field(default="", max_length=8000)
@@ -2509,6 +2517,36 @@ async def list_research_experiment_runs(research_id: str, request: Request, page
     return await asyncio.to_thread(service.experiment_runs, page=page, page_size=10)
 
 
+@router.post("/projects/{research_id}/experiment-inputs/preview")
+async def preview_experiment_inputs(research_id: str, payload: ExperimentInputsRequest, request: Request):
+    """Inspect versions before deciding to inherit or explicitly replace the input set."""
+    from ..research.versions import check_input_versions
+    from ..research.workspace_service import ResearchWorkspaceService
+    context = _workspace_context(request)
+    owner = _experiment_owner(context)
+
+    def inspect():
+        ResearchWorkspaceService(**owner)._project(research_id)
+        if payload.paths is not None:
+            if any(not item.strip() or len(item) > 2048 for item in payload.paths):
+                raise ValueError("请选择工作区中的有效文件")
+            items = [{"relative_path": path} for path in dict.fromkeys(payload.paths)]
+            return check_input_versions(items, owner["workdir"], selected=True)
+        if not payload.parent_experiment_id:
+            raise ValueError("请选择要继承的实验或提供新输入")
+        parent = ResearchExperimentStore.get_experiment(payload.parent_experiment_id, **owner)
+        if parent.research_id != research_id or not parent.frozen_at:
+            raise ValueError("只能继承本课题已冻结的实验")
+        return check_input_versions(parent.output_artifacts, parent.execution_workdir)
+
+    try:
+        return {"inputs": await asyncio.to_thread(inspect)}
+    except LookupError as exc:
+        raise HTTPException(404, "未找到当前课题或实验") from exc
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @router.post("/projects/{research_id}/experiments")
 async def create_research_experiment(research_id: str, payload: ExperimentCreateRequest, request: Request):
     context = _workspace_context(request)
@@ -2553,6 +2591,18 @@ async def update_research_experiment(experiment_id: str, payload: ExperimentUpda
     return {"experiment": item.to_dict()}
 
 
+@router.get("/experiments/{experiment_id}/outputs/{index}")
+async def get_frozen_output(experiment_id: str, index: int, request: Request):
+    from ..research.versions import version_response, version_root
+    context = _workspace_context(request)
+    experiment = await _snapshot_call(ResearchExperimentStore.get_experiment, experiment_id, **_experiment_owner(context))
+    if not experiment.frozen_at or not 0 <= index < len(experiment.output_artifacts):
+        raise HTTPException(404, "找不到冻结产物")
+    scope = (context.tenant_id, context.user_id, context.workspace_id)
+    root = version_root(_workspace_path(context), scope, experiment.research_id)
+    return await asyncio.to_thread(version_response, root, experiment.output_artifacts[index])
+
+
 @router.get("/experiments/{experiment_id}/compare/{other_experiment_id}")
 async def compare_research_experiments(experiment_id: str, other_experiment_id: str, request: Request):
     context = _workspace_context(request)
@@ -2566,7 +2616,7 @@ async def compare_research_experiments(experiment_id: str, other_experiment_id: 
     if left.research_id != right.research_id:
         raise HTTPException(404, "experiments not found in the same project")
     left_value, right_value = left.to_dict(), right.to_dict()
-    fields = ("hypothesis_id", "hypothesis_revision", "status", "decision", "result_summary", "run_snapshot")
+    from ..research.experiment_store import COMPARISON_FIELDS as fields
     return {
         "left": left_value,
         "right": right_value,

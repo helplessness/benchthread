@@ -29,7 +29,7 @@ export function buildFinalMessage(text: string, files: AttachedFile[], refs: Str
     const fileContents = files
       .map(f => {
         if (f.mode === 'content' && f.content) {
-          return `### File: ${f.name}\n\n${f.content}`;
+          return `### File: ${f.name}${f.path ? `\nPath: ${f.path}` : ''}\n\n${f.content}`;
         }
         if (f.path) {
           if (f.portableRef) {

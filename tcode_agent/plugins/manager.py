@@ -2208,7 +2208,8 @@ class PluginManager:
         if self._load_task is current_task or self._ensure_task is current_task:
             return
         if self._ensure_task is not None and not self._ensure_task.done():
-            await self._ensure_task
+            # Each model call owns its wait, not the workspace-wide load.
+            await asyncio.shield(self._ensure_task)
             return
 
         async def _ensure() -> None:
@@ -2275,7 +2276,7 @@ class PluginManager:
             self._repair_plugin_team_catalog_from_registered_agents()
 
         self._ensure_task = asyncio.create_task(_ensure())
-        await self._ensure_task
+        await asyncio.shield(self._ensure_task)
 
     def _cleanup_plugin_registry_fallbacks(
         self,

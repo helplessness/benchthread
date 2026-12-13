@@ -24,6 +24,7 @@ import aiohttp
 import pydantic
 
 from tcode_agent.agent.agents import BuiltinAgents
+from tcode_agent.evidence import EvidenceStore, build_evidence_record
 from tcode_agent.mcp.manager_auto import MCPManager
 from tcode_agent.plugin_sdk import (
     PluginContext, PluginMetadata, PromptContribution, PublicEvent, ToolDefinition, ToolOutput,
@@ -34,6 +35,7 @@ from tcode_agent.runtime.local_process import start_local_process, stop_local_pr
 from tcode_agent.runtime.paper_ingest_intent import (
     SAVE as PAPER_LIBRARY_INGEST_SAVE_OPTION,
     SKIP as PAPER_LIBRARY_INGEST_SKIP_OPTION,
+    SKIP_PATTERNS as _PAPER_LIBRARY_INGEST_SKIP_PATTERNS,
     answer_allows_save,
     current_paper_ingest_intent,
 )
@@ -71,8 +73,21 @@ except Exception:
     PaperLibraryStore = _LIBRARY_MODULE.PaperLibraryStore
 
 if __package__:
+    from .wiki import external_sources as _external_sources
     from .wiki import PaperWikiCompiler, PaperWikiStore
     from .wiki.entity_links import LINK, linked_pages
+    from .wiki.external_sources import (
+        LARGE_FILE_BYTES,
+        LARGE_PREINDEX_UNITS,
+        MAX_PREINDEX_UNITS,
+        has_save_prompt,
+        has_write_intent,
+        is_short_confirmation,
+        normalize_source,
+        now_iso,
+        preindex_file_source,
+        quote_message,
+    )
     from .wiki.store import WikiNotFoundError
 else:
     # PluginManager loads plugin.py as a standalone module. Load the sibling
@@ -98,6 +113,17 @@ else:
     linked_pages = sys.modules[f"{_WIKI_SPEC.name}.entity_links"].linked_pages
     LINK = sys.modules[f"{_WIKI_SPEC.name}.entity_links"].LINK
     WikiNotFoundError = sys.modules[f"{_WIKI_SPEC.name}.store"].WikiNotFoundError
+    _external_sources = importlib.import_module(f"{_WIKI_SPEC.name}.external_sources")
+    has_save_prompt = _external_sources.has_save_prompt
+    has_write_intent = _external_sources.has_write_intent
+    is_short_confirmation = _external_sources.is_short_confirmation
+    normalize_source = _external_sources.normalize_source
+    now_iso = _external_sources.now_iso
+    preindex_file_source = _external_sources.preindex_file_source
+    quote_message = _external_sources.quote_message
+    LARGE_FILE_BYTES = _external_sources.LARGE_FILE_BYTES
+    LARGE_PREINDEX_UNITS = _external_sources.LARGE_PREINDEX_UNITS
+    MAX_PREINDEX_UNITS = _external_sources.MAX_PREINDEX_UNITS
 
 
 ALLOWED_RESEARCH_AGENTS = {
@@ -384,6 +410,8 @@ class PaperWikiProposalParameters(ParameterSchema):
     proposal_id: str = ""
     status: str = ""
     limit: int = 30
+    offset: int = pydantic.Field(default=0, ge=0, description="Offset in proposals, pages or claims.")
+    operation_index: int = pydantic.Field(default=-1, ge=-1, description="For one proposal: -1 lists pages; otherwise read claims for this page index.")
 
 
 class PaperWikiStageChangesParameters(ParameterSchema):
@@ -394,14 +422,25 @@ class PaperWikiStageChangesParameters(ParameterSchema):
             '[{"type":"archive_page","page_id":"wiki-..."}]. '
             "Restore example: "
             '[{"type":"restore_page","page_id":"wiki-..."}]. '
-            "Do not use archive_page or restore_page as JSON object keys."
+            "For a conversation_correction, use exactly one "
+            '{"type":"correct_claim","page_id":"wiki-...","revision":3,"claim_id":"claim-...",'
+            '"statement":"corrected statement","evidence_ids":["paper:..."]}. Leave claim_id empty to add a finding. '
+            "Paper evidence is not required when the statement comes from an explicit user confirmation or a source "
+            "the Agent actually read: use source={kind:\"user_confirmation\",quote:<verbatim user text>} or "
+            "source={kind:\"web\",url:<http(s) URL>,title:<title>,quote:<read excerpt>,accessed_at:<ISO time>} "
+            "(database uses kind:\"database\" with identifier/title). "
+            "For a workspace text/CSV/Excel file use source={kind:\"file\",path:<relative path>,"
+            "locator:\"L12-L20\" or \"Sheet1!A2:D2\",quote:<verbatim excerpt>} and set confidence "
+            "(0–1) on the operation; use trigger_kind=\"conversation_correction\". "
+            "Automatic file additions require explicit Wiki write intent and workspace opt-in for this type. "
+            "Optionally add section and fields."
         )
     )
     trigger_kind: str = pydantic.Field(
         default="agent_synthesis",
         description=(
             "Reason for staging. Use user_natural_language for an explicit "
-            "user-requested archive or restore action."
+            "user-requested archive or restore action. Use conversation_correction for a sourced correction or addition to an existing page."
         ),
     )
     trigger_doc_ids: list[str] | str | None = None
@@ -482,6 +521,10 @@ def _context_workdir(context: Optional[ToolContext]) -> str:
     return str(context.extra.get("workdir") or "").strip()
 
 
+def _normalized_wiki_text(value: object) -> str:
+    return unicodedata.normalize("NFKC", " ".join(str(value or "").split())).casefold()
+
+
 def _paper_library_ingest_cancel_result(
     *,
     pdf_path: str,
@@ -513,7 +556,9 @@ async def _confirm_paper_library_ingest_if_needed(
     pdf_path: str,
 ) -> Optional[ToolResult]:
     is_worker = str(context.agent or "").startswith("worker_")
-    intent = current_paper_ingest_intent(context.messages, trust_request=not is_worker)
+    intent = (context.extra or {}).get("paper_ingest_decision") or current_paper_ingest_intent(
+        context.messages, trust_request=not is_worker,
+    )
     if intent == "save":
         return None
     if intent == "skip":
@@ -2260,6 +2305,7 @@ class PaperResearchWorkflowPlugin:
             "`paper_library_query`’描述；当 Wiki 启用时，以本节为准。\n"
             "- Wiki 是当前 Workspace 内可编辑、可追溯的知识投影，论文原文和 EvidenceStore 才是最终可信来源；"
             "两者冲突时以原文为准。\n"
+            "- 标注「模型常识」的基础知识只用于解释背景，不得作为论文证据或用于补齐缺失的实验结果。\n"
             "- 询问实体、突变、蛋白或概念的特点、属性、作用、影响、差异、关系、概述或跨论文共识时，"
             "必须先调用 `paper_wiki_search`；命中后再仅对少量相关页面调用 "
             "`paper_wiki_get_page(level=\"claims\")`。这类请求不能因为看起来简单就直接从 "
@@ -2290,8 +2336,36 @@ class PaperResearchWorkflowPlugin:
                 "不得把 `archive_page` / `restore_page` 当作 JSON key。"
                 "trigger_kind 使用 `user_natural_language`。这一步不会修改正式页面，必须等待用户在操作卡片中确认。\n"
                 "- 永久删除不能通过 Agent 或 Proposal 执行；必须让用户进入 Wiki 界面，先归档，再输入小写 `yes`。\n"
-                "- 普通知识问答只读，不自动沉淀。除上面的单页归档/恢复外，需要写入时委派 "
-                "`paper_synthesis` 提交建议。Agent 无权批准或应用建议。\n"
+                "- 区分原始来源和整理后的结论。普通问答只引用原文；不要顺带改 Wiki。用户只想收藏原文时，"
+                "如可用，调用 evidence_write(bookmark_ids=[已核实的当前工作区证据编号])，不要重复保存内容，"
+                "也不要把你的回答写成证据。不可用时指引用户点回答下的「收藏与整理 → 收藏原文」。"
+                "未说明要收藏来源还是整理结论时，先问清楚。\n"
+                "- 仅当用户要求修正或补充自有 Wiki 时，才可调用 "
+                "`paper_wiki_stage_changes(trigger_kind=\"conversation_correction\")` 提交一条修正或补充。"
+                "先读当前页的版本、结论 ID 和旧来源，再回 Paper Library 核验新证据；不同实验条件、新旧结论可同时成立时应补充而非覆盖。"
+                "用户猜测、未入库附件或模型推断本身不能作为证据，用户要求只读或不保存时不要提交。"
+                "说明已待审核，正式页面还未更新。需新建条目或综合多条证据时沿用 `paper_synthesis`。\n"
+                "- 用户在本轮对话中明确确认一条内容，并且明确要求写入 Wiki 时，可以提交 "
+                "`correct_claim` 并设置 `source={\"kind\":\"user_confirmation\",\"quote\":\"<用户消息逐字片段>\"}`，"
+                "同时给出 `section` 和可选的 `fields`。quote 必须逐字出现在用户消息中；不得替用户补全，"
+                "不得把普通聊天、模型推断或未获写入许可的内容当作确认。\n"
+                "- 只有你实际读取了网页或数据库内容后，才可以提交 `source={\"kind\":\"web\",\"url\":\"https://...\","
+                "\"title\":\"...\",\"quote\":\"<读到的摘录>\",\"accessed_at\":\"...\"}`（数据库用 kind=database 和 "
+                "identifier/title）。搜索摘要、仅看到链接或未核对的二手转述不能作为来源。外部资料与论文冲突时保留分歧，"
+                "交由审核人判断。以上来源都只生成待审 Proposal，不能直接发布。\n"
+                "- 只有你实际读取了工作区文件内容后，才可以提交 `source={\"kind\":\"file\",\"path\":\"<相对路径>\","
+                "\"locator\":\"L12-L20 或 Sheet1!A2:D2\",\"quote\":\"<逐字摘录>\"}`。文件来源必须给出你真正读过的位置，"
+                "不能根据文件名或摘要猜测。提交前先用 Wiki 搜索确认唯一相关页面，不要猜 page_id；"
+                "从文件回答不构成写入授权。仅在用户明确要求写入时，提交与当前问题直接相关、且你实际引用过的范围；"
+                "不要因为文件里还有其他行就顺便写入。拿不准或没有唯一页面时不要提交，改为告诉用户。"
+                "仅工作区明确授权的类型，新增且证据充分、置信度 >= 0.85 的文件结论才可自动写入；修改已有结论、"
+                "冲突、证据不足或共享页面会进入人工审核。\n"
+            )
+        if agent_name in {"paper_auto_coordinator", "paper_library_manager", "paper_synthesis"}:
+            shared += (
+                "- 本轮目标是从论文生成待审 Wiki 时，工具或下属返回 pending_review 与 proposal_id 后立即交付并结束。"
+                "不要重复编译、轮询或继续委派。未能对齐的原表标为待人工核对，不猜数值或反应类型；"
+                "同一文档的表格识别回退最多尝试一次，失败不阻塞已有待审提案的交付。\n"
             )
         if agent_name == "paper_library_retriever":
             return shared + (
@@ -2311,8 +2385,8 @@ class PaperResearchWorkflowPlugin:
             )
         if agent_name == "paper_synthesis":
             return shared + (
-                "- 只有用户或 manager 明确要求沉淀时，才在比对现有页面后调用 `paper_wiki_stage_changes`；"
-                "建议必须携带 source_doc_ids、Claims 和 evidence_ids。普通问答不自动写 Wiki。\n"
+                "- 整理多条知识时，只有用户或 manager 明确要求才提交。核验出自有条目有误时，"
+                "可以按 `conversation_correction` 合同提交带原始论文证据的单条修正；不拿聊天猜测当来源。\n"
                 "- 你只能提交 pending proposal，不能批准或应用自己的建议。\n"
             )
         if agent_name == "paper_review":
@@ -4372,9 +4446,9 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
                         progress=0.15,
                         message="正在读取论文记录并按 Claim 核验 Evidence",
                     )
-                proposal = await asyncio.to_thread(
-                    self.plugin.wiki_compiler(workdir).compile_document,
+                proposal = await self.plugin.wiki_compiler(workdir).compile_ingested_document(
                     doc_id,
+                    job_id=job_id,
                     created_by="paper_library_manager",
                     max_pages=self.plugin.library_wiki_max_pages_per_compile,
                     auto_approve_new_pages=self.plugin.library_wiki_auto_approve_new_pages,
@@ -4393,7 +4467,7 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
                     if auto_approved:
                         job_message = "已自动批准并创建新的 Wiki 页面"
                     elif proposal_status == "pending_review":
-                        job_message = "已生成涉及现有页面的 Wiki Proposal，等待人工审核"
+                        job_message = "已生成 Wiki Proposal，等待人工审核"
                     else:
                         job_message = "已生成 Wiki 草稿，请检查校验问题"
                     await asyncio.to_thread(
@@ -4406,6 +4480,7 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
                             "doc_id": doc_id,
                             "proposal_id": proposal.get("proposal_id"),
                             "proposal_status": proposal_status,
+                            "coverage": proposal.get("coverage", {}),
                             "auto_approved": auto_approved,
                             "applied_page_ids": list(proposal.get("applied_page_ids") or []),
                             "evidence_ensure": dict(proposal.get("evidence_ensure") or {}),
@@ -5853,11 +5928,13 @@ class _PaperWikiTool(_ResearchTool):
         tenant_id, user_id, _ = self._shared_identity(context)
         if not tenant_id or not user_id:
             return []
-        from tcode_agent.server.wiki_shares import WikiShareStore
-
         server_workdir = str(os.environ.get("TCODE_WORKDIR") or "").strip()
         if not server_workdir:
             return []
+        # An isolated local-only worker has no server root or home directory.
+        # Do not bootstrap the server package just to return an empty scope.
+        from tcode_agent.server.wiki_shares import WikiShareStore
+
         return WikiShareStore(server_workdir).list_accessible_sources(
             tenant_id=tenant_id,
             grantee_user_id=user_id,
@@ -6243,28 +6320,66 @@ class PaperWikiGetPageTool(_PaperWikiTool):
             public["entity_links"] = related
             lines.append("正文链接（仅在当前页信息不足时补读一篇）：")
             lines.extend(f"- {item['label']} (linked_page_id={item['page_id']})" for item in related)
+        relations = await asyncio.to_thread(
+            store.page_relations, str(page.get("page_id") or ""),
+            **({"allowed_page_ids": scope.page_ids, "allowed_page_types": scope.page_types} if scope else {}),
+        )
+        if relations:
+            public["relations"] = relations
+            lines.append("相关实体（经审核的结构化关系；仅在需要时按目标页读取）：")
+            lines.extend(
+                f"- {item['predicate']}：{item['title']}"
+                + (f" (page_id={item['page_id']})" if item.get("available") and item.get("page_id") else "（目标页不可用）")
+                for item in relations[:30]
+            )
         if parsed.linked_page_id:
             public["linked_wiki_read"] = True
             public["content"] = LINK.sub(r"\1", str(page.get("content") or ""))[:4000]
             lines.extend(["", public["content"]])
-        if level != "summary":
+        if level == "summary":
+            lines.append("摘要仅供定位，请读取 claims 核对逐条结论的有效支持和原文来源。")
+        else:
+            projected = await asyncio.to_thread(store.live_claims, page.get("claims") or [])
+            public["claims"] = projected[:max_claims]
+            for claim in public["claims"]:
+                claim["support_status"] = claim["effective_support_status"]
+            if any(c["evidence_warnings"] for c in projected):
+                lines.append("证据提示：仅背景、待核对、未归属或失效的来源不能当作已证实结论；"
+                             "跨论文差异需分别列明条件和出处，精确数值请对照原文。")
             lines.append(f"- claims returned: {len(public.get('claims') or [])}")
             topic_sources = {}
             if scope is None and str(page.get("canonical_key", "")).startswith("research-topic:"):
                 ids = list(dict.fromkeys(eid for c in public["claims"] for eid in c.get("evidence_ids", [])))
-                records = await asyncio.to_thread(owner_store.evidence_records, ids, limit=100)
+                records = await asyncio.to_thread(owner_store.evidence_records, ids)
                 topic_sources = {r["evidence_id"]: r for r in records if r.get("status") == "active"}
                 public["topic_sources"] = []
                 lines.append("本页是课题已发布结论。页面来源列表是整理范围，不是逐条引用；"
                              "只用各条结论下的原始证据作答，不从全工作区补充未审核结论。")
             for claim in list(public.get("claims") or [])[:max_claims]:
+                source_kind = (claim.get("scope") or {}).get("source_kind")
+                source_label = {
+                    "user_confirmation": " · 用户确认", "web": " · 网页来源", "database": " · 数据库来源",
+                    "file": " · 本地文件", "model_knowledge": " · 模型常识",
+                }.get(str(source_kind or ""), "")
                 lines.append(
                     f"  - [{claim.get('support_status')}] {claim.get('statement')} "
-                    f"(claim_id={claim.get('claim_id')})"
+                    f"(claim_id={claim.get('claim_id')}{source_label})"
                 )
-                if parsed.linked_page_id and claim.get("evidence_ids"):
+                if claim.get("evidence_warnings"):
+                    lines.append("    来源核验：" + "、".join(claim["source_warnings"]))
+                for anchor in claim.get("source_anchors", []):
+                    if anchor.get("page"):
+                        pos = f"第 {anchor['page']} 页"
+                        if anchor.get("row_index"):
+                            pos += f" · 表 {anchor.get('table_id', '')} 第 {anchor['row_index']} 行"
+                        if anchor.get("column_index"):
+                            pos += f" 第 {anchor['column_index']} 列"
+                        lines.append("    原文定位：" + pos)
+                if claim.get("evidence_ids"):
                     lines.append("    Evidence IDs: " + ", ".join(claim["evidence_ids"][:6]))
                 for eid in claim.get("evidence_ids") or []:
+                    if eid in claim.get("changed_evidence_ids", []):
+                        continue
                     if source := topic_sources.get(eid):
                         lines.append(f"    原始证据：{source.get('title')}，{source.get('locator')}；"
                                      f"摘录：{str(source.get('content') or '')[:500]}")
@@ -6302,6 +6417,29 @@ class PaperWikiGetPageTool(_PaperWikiTool):
         )
 
 
+def _proposal_slice(proposal, parsed):
+    rows = proposal.get("operations") or []
+    result = {k: proposal.get(k) for k in ("proposal_id","proposal_hash","status","trigger_kind","trigger_doc_ids")}
+    result["operation_count"] = len(rows)
+    result["claim_count"] = sum(len((op.get("page") or {}).get("claims") or []) for op in rows)
+    result["warnings"] = [str(w)[:240] for w in (proposal.get("validation") or {}).get("warnings", [])[:10]]
+    start = parsed.offset
+    stop = start + max(1, min(parsed.limit, 30))
+    if parsed.operation_index < 0:
+        result["pages"] = [
+            {"index": i, "title": str(page.get("title") or op.get("page_id") or "")[:240],
+             "claims": len(page.get("claims") or [])}
+            for i, op in enumerate(rows[start:stop], start) for page in [op.get("page") or {}]]
+    else:
+        if parsed.operation_index >= len(rows):
+            raise ValueError("无效的页面序号")
+        rows = (rows[parsed.operation_index].get("page") or {}).get("claims") or []
+        result["claims"] = [{"statement": str(c.get("statement") or "")[:600],
+                             "evidence_ids": (c.get("evidence_ids") or [])[:5]} for c in rows[start:stop]]
+    result["next_offset"] = stop if stop < len(rows) else None
+    return result
+
+
 class PaperWikiProposalTool(_PaperWikiTool):
     @property
     def id(self) -> str:
@@ -6322,24 +6460,23 @@ class PaperWikiProposalTool(_PaperWikiTool):
         parsed = PaperWikiProposalParameters(**args)
         store = self.plugin.wiki_store(_context_workdir(context))
         if str(parsed.proposal_id or "").strip():
-            result = await asyncio.to_thread(store.get_proposal, parsed.proposal_id)
-            output = (
-                f"Wiki Proposal {result.get('proposal_id')}\n"
-                f"- status: {result.get('status')}\n"
-                f"- trigger: {result.get('trigger_kind')}\n"
-                f"- operations: {len(result.get('operations') or [])}\n"
-                f"- hash: {result.get('proposal_hash')}"
-            )
+            result = _proposal_slice(await asyncio.to_thread(store.get_proposal, parsed.proposal_id), parsed)
+            output = "Wiki Proposal " + json.dumps(result, ensure_ascii=False)
         else:
             result = await asyncio.to_thread(
                 store.list_proposals,
                 status=parsed.status,
+                offset=parsed.offset,
                 limit=max(1, min(int(parsed.limit or 30), 100)),
             )
+            result["proposals"] = [{k: row.get(k) for k in (
+                "proposal_id","status","trigger_kind","operation_count","claim_count","proposal_hash")}
+                for row in result["proposals"]]
             output = "\n".join(
                 [f"Wiki Proposals: {result.get('count', 0)}"]
                 + [
-                    f"- {item.get('proposal_id')} · {item.get('status')} · {item.get('trigger_kind')}"
+                    f"- {item.get('proposal_id')} · {item.get('status')} · {item.get('trigger_kind')} · "
+                    f"{item.get('operation_count')} pages · {item.get('claim_count')} claims"
                     for item in result.get("proposals") or []
                 ]
             )
@@ -6364,12 +6501,25 @@ class PaperWikiCompileDocumentTool(_PaperWikiTool):
         if guard:
             return guard
         parsed = PaperWikiCompileDocumentParameters(**args)
-        proposal = await asyncio.to_thread(
-            self.plugin.wiki_compiler(_context_workdir(context)).compile_document,
+        if (context.extra or {}).get("isolated_plugin_worker"):
+            # No provider credentials in the isolated process. Host checks workspace and document.
+            return ToolResult(title="Wiki 编译", output="需要宿主服务执行文献抽取",
+                              metadata={"request_host_compile": parsed.doc_id})
+        proposal = await self.plugin.wiki_compiler(_context_workdir(context)).compile_ingested_document(
             parsed.doc_id,
             created_by=str(context.agent or "paper_synthesis"),
             max_pages=self.plugin.library_wiki_max_pages_per_compile,
         )
+        operations = [{"type": item["type"], "page_id": item.get("page_id") or "",
+                       "title": (item.get("page") or {}).get("title") or "待审核页面"}
+                      for item in proposal.get("operations") or []]
+        action = {
+            "schema": "tcode.wiki-action.v1", "kind": "proposal_review", "status": "ready",
+            "title": "论文 Wiki 提案待审核", "proposal_status": proposal.get("status"),
+            "proposal_id": proposal.get("proposal_id"), "proposal_hash": proposal.get("proposal_hash"),
+            "operations": operations, "direct_confirm_allowed": False,
+            "message": "正式 Wiki 尚未更新；请逐项核对原文和提案中的警告。",
+        }
         return ToolResult(
             title="paper wiki compile proposal",
             output=(
@@ -6379,7 +6529,7 @@ class PaperWikiCompileDocumentTool(_PaperWikiTool):
                 f"- operations: {len(proposal.get('operations') or [])}\n"
                 "- next_step: 由用户在文献 Wiki 的待审核页面查看证据后批准或驳回。"
             ),
-            metadata=proposal,
+            metadata={**proposal, "wiki_action": action} if proposal.get("status") == "pending_review" else proposal,
         )
 
 
@@ -6391,8 +6541,10 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
     @property
     def description(self) -> str:
         return (
-            "Stage evidence-linked Wiki page operations as a human-review proposal. "
-            "This tool cannot approve or apply its own changes."
+            "Stage Wiki page operations as a human-review proposal. Evidence can come from a paper, "
+            "an explicit user confirmation in this conversation, a web/database source the Agent "
+            "actually read, or a text/CSV/Excel file in the workspace. Only use for requested Wiki changes; "
+            "never use to bookmark a source or routinely after answering. File auto-apply requires opt-in."
         )
 
     @property
@@ -6420,6 +6572,10 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
                 error="invalid operations",
             )
         normalized_agent = str(context.agent or "").strip().removeprefix("worker_")
+        correction = parsed.trigger_kind == "conversation_correction"
+        if correction and (len(operations) != 1 or not isinstance(operations[0], dict)
+                           or operations[0].get("type") != "correct_claim"):
+            return ToolResult(title="Wiki 修正格式错误", output="请提交一条有来源的 correct_claim 操作。", error="invalid correction operation")
         if normalized_agent == "paper_auto_coordinator" and any(
             not isinstance(item, dict) for item in operations
         ):
@@ -6428,7 +6584,7 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
                 output="自然语言 Wiki 操作必须是一个结构化页面操作对象。",
                 error="coordinator natural-language action must be an object",
             )
-        if normalized_agent == "paper_auto_coordinator" and any(
+        if normalized_agent == "paper_auto_coordinator" and not correction and any(
             str(item.get("type") or "").strip() not in {"archive_page", "restore_page"}
             for item in operations
             if isinstance(item, dict)
@@ -6447,7 +6603,7 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
                     "use an explicit type field and page_id"
                 ),
             )
-        if normalized_agent == "paper_auto_coordinator" and len(operations) != 1:
+        if normalized_agent == "paper_auto_coordinator" and not correction and len(operations) != 1:
             return ToolResult(
                 title="paper wiki proposal ambiguous",
                 output="自然语言归档/恢复一次只能提交一个已唯一确认的 Wiki 页面。",
@@ -6471,7 +6627,7 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
             else ""
         )
         if (
-            normalized_agent == "paper_auto_coordinator"
+            (normalized_agent == "paper_auto_coordinator" or correction)
             and selected_page_id
             and requested_page_id == selected_page_id
             and str(selected_wiki_page.get("access") or "").strip() == "shared_read_only"
@@ -6482,7 +6638,7 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
                 error="selected shared Wiki page is read-only",
             )
         store = self.plugin.wiki_store(_context_workdir(context))
-        if normalized_agent == "paper_auto_coordinator":
+        if normalized_agent == "paper_auto_coordinator" and not correction:
             requested_operation = dict(operations[0])
             requested_type = str(requested_operation.get("type") or "").strip()
             requested_page_id = str(requested_operation.get("page_id") or "").strip()
@@ -6512,14 +6668,185 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
             if isinstance(parsed.trigger_doc_ids, str)
             else list(parsed.trigger_doc_ids or [])
         )
-        proposal = await asyncio.to_thread(
-            store.stage_proposal,
-            operations=[dict(item) for item in operations if isinstance(item, dict)],
-            trigger_kind=parsed.trigger_kind,
-            trigger_doc_ids=trigger_docs,
-            created_by=str(context.agent or "paper_synthesis"),
-            require_evidence=self.plugin.library_wiki_require_evidence,
-        )
+        actor = str(context.agent or "paper_synthesis")
+        file_pending_reason = ""
+        if correction:
+            item = operations[0]
+            user_text = next((str(message.content or "").lower() for message in reversed(context.messages or [])
+                              if message.role == "user"), "")
+            if any(pattern in user_text
+                   for pattern in (*_PAPER_LIBRARY_INGEST_SKIP_PATTERNS, "只读", "不要修改", "不要更新", "别改", "不改 wiki")):
+                return ToolResult(title="Wiki 只读", output="用户要求不保存或不改写，未生成提案。")
+            statement = str(item.get("statement") or "").strip()
+            source = item.get("source") if isinstance(item.get("source"), dict) else {}
+            source_kind = str(source.get("kind") or item.get("source_kind") or "paper").strip().lower()
+            if source_kind == "file" and not (has_write_intent(user_text) or
+                     (has_save_prompt(context.messages) and is_short_confirmation(user_text))):
+                return ToolResult(title="文件未写入 Wiki", output=(
+                    "未收到明确的 Wiki 写入要求。普通问答请仅引用来源；收藏原文请使用证据库。"
+                ), error="wiki write not requested")
+            evidence_ids = item.get("evidence_ids")
+            source_meta = None
+            if source_kind != "paper":
+                quote = str(source.get("quote") or source.get("excerpt") or "").strip()
+                latest_user = next(
+                    (message for message in reversed(context.messages or [])
+                     if getattr(message, "role", "") == "user"),
+                    None,
+                )
+                matched = None
+                if source_kind == "user_confirmation":
+                    matched = quote_message(context.messages, quote)
+                    if matched is None:
+                        return ToolResult(
+                            title="用户确认未通过校验",
+                            output="用户确认必须逐字出现在本轮用户消息中；未找到对应原文，未生成 Proposal。",
+                            error="user confirmation quote was not found in the conversation",
+                        )
+                    latest_text = str(getattr(latest_user, "content", "") or "")
+                    allowed = (
+                        has_write_intent(latest_text)
+                        or (has_save_prompt(context.messages) and is_short_confirmation(latest_text))
+                    )
+                    if not allowed:
+                        return ToolResult(
+                            title="等待用户确认写入",
+                            output=(
+                                "用户尚未明确要求把这条内容写入 Wiki。请先询问“是否写入 Wiki？”，"
+                                "得到明确确认后再提交；本次未生成 Proposal。"
+                            ),
+                            error="user confirmation is not explicit",
+                        )
+                try:
+                    source_meta = normalize_source(
+                        source, actor=actor, session_id=context.session_id,
+                        workdir=_context_workdir(context),
+                        message_id=(
+                            str(getattr(matched, "id", "") or context.message_id or context.call_id or "")
+                            if source_kind == "user_confirmation" else ""
+                        ),
+                    )
+                except ValueError as exc:
+                    return ToolResult(title="Wiki 来源无效", output=str(exc), error="invalid wiki source")
+                tenant_id, user_id, workspace_id = self._shared_identity(context)
+                current_page: dict[str, Any] = {}
+                if source_kind == "file":
+                    try:
+                        current_page = await asyncio.to_thread(store.get_page, requested_page_id)
+                    except Exception:
+                        current_page = {}
+                    if current_page and any(
+                        _normalized_wiki_text(claim.get("statement")) == _normalized_wiki_text(statement)
+                        for claim in current_page.get("claims") or []
+                        if isinstance(claim, dict)
+                    ):
+                        return ToolResult(
+                            title="已有相同结论",
+                            output="这条结论已经在页面中，没有重复写入。",
+                            metadata={
+                                "status": "duplicate",
+                                "page_id": requested_page_id,
+                                "page_title": str(current_page.get("title") or ""),
+                                "statement": statement,
+                            },
+                        )
+                source_evidence_id = "wiki-source-" + hashlib.sha256(
+                    f"{source_kind}\0{requested_page_id}\0{source_meta['quote']}\0"
+                    f"{source_meta.get('message_id', '')}\0{source_meta.get('url', '')}\0"
+                    f"{source_meta.get('path', '')}\0{source_meta.get('locator', '')}\0"
+                    f"{source_meta.get('sha256', '')}".encode("utf-8")
+                ).hexdigest()[:32]
+                if source_kind == "file":
+                    await asyncio.to_thread(
+                        self._materialize_file_units, store, source_meta, actor=actor,
+                    )
+                    record = await asyncio.to_thread(
+                        _external_sources.file_evidence, source_meta, statement,
+                        workdir=str(store.workdir), actor=actor,
+                        context={"tenant_id": tenant_id, "user_id": user_id,
+                                 "workspace_id": workspace_id, "session_id": context.session_id},
+                    )
+                else:
+                    record = build_evidence_record(
+                        evidence_id=source_evidence_id,
+                        kind="user_confirmed_note" if source_kind == "user_confirmation" else "external_source",
+                        title=source_meta["title"],
+                        content=source_meta["quote"],
+                        source_type="conversation" if source_kind == "user_confirmation" else source_kind,
+                        source_id=(
+                            source_meta.get("message_id") or context.session_id
+                            if source_kind == "user_confirmation"
+                            else source_meta.get("url") or source_meta.get("identifier") or ""
+                        ),
+                        locator=(
+                            f"用户确认 · {source_meta['confirmed_at']}"
+                            if source_kind == "user_confirmation" else source_meta["locator"]
+                        ),
+                        claims=[statement] if statement else [],
+                        confidence=0.9 if source_kind == "user_confirmation" else 0.65,
+                        tags=["wiki_source", source_kind],
+                        metadata={
+                            "external_source": source_meta,
+                            "tenant_id": tenant_id,
+                            "user_id": user_id,
+                            "workspace_id": workspace_id,
+                            "session_id": context.session_id,
+                            "message_id": source_meta.get("message_id", ""),
+                        },
+                        source_agent=actor,
+                        workdir=str(store.workdir),
+                    )
+                saved = await asyncio.to_thread(EvidenceStore.upsert, record, workdir=str(store.workdir))
+                evidence_ids = [saved.evidence_id]
+            try:
+                proposal = await asyncio.to_thread(
+                    store.stage_conversation_claim, page_id=requested_page_id,
+                    revision=item.get("revision"), claim_id=str(item.get("claim_id") or "").strip(),
+                    statement=statement, evidence_ids=evidence_ids,
+                    actor=actor, source_kind=source_kind, source_meta=source_meta,
+                    entity_section=str(item.get("section") or "").strip(),
+                    profile_fields=item.get("fields") if isinstance(item.get("fields"), dict) else None,
+                )
+            except Exception as exc:
+                return ToolResult(title="Wiki 修正未暂存", output=str(exc), error="correction not staged")
+            if source_kind == "file":
+                auto, reason = await asyncio.to_thread(
+                    _external_sources.auto_append_file, store, current_page, proposal, item, source_meta,
+                    actor=actor, owner=user_id, shared=lambda page: self._page_is_shared(context, page),
+                    requested=has_write_intent(user_text),
+                )
+                if auto:
+                    updated = dict(auto.get("page") or {})
+                    return ToolResult(
+                        title="已自动更新 Wiki",
+                        output=(
+                            f"已自动更新「{updated.get('title') or current_page.get('title') or 'Wiki 页面'}」："
+                            f"{statement}"
+                        ),
+                        metadata={
+                            "status": "auto_applied",
+                            "page_id": str(updated.get("page_id") or ""),
+                            "page_title": str(updated.get("title") or ""),
+                            "statement": statement,
+                            "proposal_id": str(proposal.get("proposal_id") or ""),
+                            "event_id": str(auto.get("event_id") or ""),
+                            "previous_revision": int(auto.get("previous_revision") or 0),
+                            "revision": int(updated.get("revision") or 0),
+                        },
+                    )
+                file_pending_reason = reason or "需要你确认"
+                await asyncio.to_thread(
+                    store.add_proposal_warning, proposal["proposal_id"], file_pending_reason,
+                )
+        else:
+            proposal = await asyncio.to_thread(
+                store.stage_proposal,
+                operations=[dict(item) for item in operations if isinstance(item, dict)],
+                trigger_kind=parsed.trigger_kind,
+                trigger_doc_ids=trigger_docs,
+                created_by=actor,
+                require_evidence=self.plugin.library_wiki_require_evidence,
+            )
         action_operations: list[dict[str, Any]] = []
         direct_confirm_allowed = True
         for operation in list(proposal.get("operations") or []):
@@ -6575,6 +6902,7 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
             "proposal_status": str(proposal.get("status") or ""),
             "workspace_id": self._shared_identity(context)[2],
             "operations": action_operations,
+            "simple": bool(file_pending_reason),
             "direct_confirm_allowed": bool(
                 direct_confirm_allowed
                 and action_operations
@@ -6582,18 +6910,108 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
                 and str(proposal.get("status") or "") == "pending_review"
             ),
         }
+        if file_pending_reason:
+            wiki_action["title"] = f"确认这条结论：{statement}"
+            wiki_action["message"] = (
+                f"{source_meta.get('title') or '本地文件'} · {source_meta.get('range') or ''}；"
+                f"{file_pending_reason}"
+            )
+        staged_output = (
+            f"已记录来源，等待你确认：{file_pending_reason}\n正式 Wiki 还没有改变。"
+            if file_pending_reason else
+            "Wiki 修改建议已进入人工审核，未修改正式页面。\n"
+            f"- proposal_id: {proposal.get('proposal_id')}\n"
+            f"- status: {proposal.get('status')}\n"
+            f"- proposal_hash: {proposal.get('proposal_hash')}\n"
+            f"- warnings: {len((proposal.get('validation') or {}).get('warnings') or [])}"
+        )
         return ToolResult(
             title="paper wiki changes staged",
-            output=(
-                "Wiki 修改建议已进入人工审核，未修改正式页面。\n"
-                f"- proposal_id: {proposal.get('proposal_id')}\n"
-                f"- status: {proposal.get('status')}\n"
-                f"- proposal_hash: {proposal.get('proposal_hash')}\n"
-                f"- warnings: {len((proposal.get('validation') or {}).get('warnings') or [])}"
-            ),
-            metadata={**proposal, "wiki_action": wiki_action},
+            output=staged_output,
+            metadata={
+                **proposal,
+                "wiki_action": wiki_action,
+                **({"file_pending_reason": file_pending_reason} if file_pending_reason else {}),
+            },
         )
 
+    def _page_is_shared(self, context: ToolContext, page: dict[str, Any]) -> bool:
+        tenant_id, user_id, workspace_id = self._shared_identity(context)
+        if not tenant_id or not user_id or not workspace_id:
+            return True
+        server_workdir = str(os.environ.get("TCODE_WORKDIR") or "").strip()
+        if not server_workdir:
+            return True
+        try:
+            from tcode_agent.server.wiki_shares import WikiShareStore
+
+            return WikiShareStore(server_workdir).page_is_shared(
+                page, tenant_id=tenant_id, owner_user_id=user_id, workspace_id=workspace_id,
+            )
+        except Exception:
+            return True
+
+    def _materialize_file_units(
+        self,
+        store: Any,
+        source_meta: dict[str, Any],
+        *,
+        actor: str,
+    ) -> None:
+        try:
+            size = int(source_meta.get("size") or 0)
+            limit = LARGE_PREINDEX_UNITS if size > LARGE_FILE_BYTES else MAX_PREINDEX_UNITS
+            units = preindex_file_source(source_meta, workdir=str(store.workdir), limit=limit)
+        except Exception:
+            return
+        records = []
+        for unit in units:
+            range_text = str(unit.get("range") or "")
+            if not range_text or (range_text == source_meta.get("range")
+                                  and unit.get("quote") == source_meta["quote"]):
+                continue
+            citation = {
+                "path": source_meta.get("path", ""),
+                "original_path": source_meta.get("original_path", ""),
+                "locator": range_text,
+                "sheet": unit.get("sheet", ""),
+                "line_start": unit.get("line_start"),
+                "line_end": unit.get("line_end"),
+                "sha256": source_meta.get("sha256", ""),
+                "text": unit.get("quote", ""),
+            }
+            if unit.get("headers"):
+                citation["headers"] = list(unit["headers"])
+            records.append(build_evidence_record(
+                evidence_id=_external_sources.file_evidence_id({**source_meta, **unit}, indexed=True),
+                kind="file_source",
+                title=str(source_meta.get("title") or ""),
+                content=str(unit.get("quote") or ""),
+                source_type="file",
+                source_id=f"file:{source_meta.get('sha256', '')}",
+                source_path=source_meta.get("original_path") or source_meta.get("path", ""),
+                locator=str(unit.get("locator") or range_text),
+                citations=[citation],
+                claims=[],
+                confidence=0.55,
+                tags=["wiki_source", "file", "auto_captured"],
+                metadata={
+                    "external_source": {
+                        **source_meta,
+                        "quote": str(unit.get("quote") or ""),
+                        "range": range_text,
+                        "locator": str(unit.get("locator") or range_text),
+                        "auto_captured": True,
+                    },
+                    "file_sha256": source_meta.get("sha256", ""),
+                    "auto_captured": True,
+                },
+                source_agent=actor,
+                workdir=str(store.workdir),
+                defer_embedding=True,
+            ))
+        if records:
+            EvidenceStore.upsert_many(records, workdir=str(store.workdir), embed=False)
 
 class PaperWikiLintTool(_PaperWikiTool):
     @property

@@ -21,6 +21,14 @@ PLUGIN_CONTRACT_FILES = {
     "tcode_agent/plugins/contracts/plugin_sdk_v1_readiness.json",
     "tcode_agent/plugins/contracts/provider_api_internal_v1.json",
 }
+PAPER_PLUGIN_FILES = {
+    f"plugins/paper_research_workflow/{name}" for name in (
+        "library.py", "text_safety.py", "plugin.py", "plugin.json", "config.schema.json",
+        "mcp/paper_sources.json", "wiki/__init__.py", "wiki/store.py", "wiki/external_sources.py",
+        "wiki/entity_extraction.py", "wiki/measurements.py", "runtime/pdf/extract_pdf_tables.py",
+        "scripts/paper_library_ingest_worker.py",
+    )
+}
 
 
 def _molstar_files() -> set[str]:
@@ -159,7 +167,7 @@ def verify_wheel(path: Path, expected_version: str) -> dict[str, object]:
         "tcode_agent/external_harness/schema/harness-runtime-v2.schema.json",
         "tcode_agent/external_harness/provider.py",
         "tcode_agent/external_harness/conformance/runner.py",
-    } | _molstar_files() | PLUGIN_CONTRACT_FILES
+    } | _molstar_files() | PLUGIN_CONTRACT_FILES | PAPER_PLUGIN_FILES
     missing = sorted(required - names)
     _require(not missing, f"wheel is missing required files: {missing}")
     _require(any(name.startswith("tcode_agent/server/static/assets/") for name in names), "wheel has no built Web assets")
@@ -198,7 +206,7 @@ def verify_sdist(path: Path, expected_version: str) -> dict[str, object]:
         "tcode_agent/runtime/pdf_validation.py",
         "tcode_agent/protocol/v2/schema/protocol.schema.json",
         "tcode_agent/server/static/index.html",
-    } | _molstar_files() | PLUGIN_CONTRACT_FILES
+    } | _molstar_files() | PLUGIN_CONTRACT_FILES | PAPER_PLUGIN_FILES
     missing = sorted(required - names)
     _require(not missing, f"sdist is missing required files: {missing}")
     return {"path": str(path), "files": len(raw_names)}

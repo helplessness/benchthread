@@ -159,6 +159,8 @@ def _short_path(value: Any) -> Any:
 
 def abbreviate_storage_paths(value: Any, *, key: str = "") -> Any:
     normalized_key = key.lower()
+    if normalized_key == "asset_sha256" and isinstance(value, dict):
+        return {Path(path).name: digest for path, digest in value.items()}
     if (
         normalized_key in PATH_KEYS
         or normalized_key.endswith("_path")
@@ -181,6 +183,17 @@ def present_evidence_record(record: Any) -> dict[str, Any]:
     payload.pop("search_text", None)
     presented = abbreviate_storage_paths(payload)
     presented["images"] = evidence_image_manifest(payload)
+    anchor = payload.get("wiki_anchor") or {}
+    if anchor.get("page"):
+        # Keep original manifest indexes: image URLs are resolved against the
+        # unfiltered record, never against the viewer's display order.
+        page = f"page_{anchor['page']}.png"
+        presented["images"] = [item for item in presented["images"]
+            if (item["kind"] != "page" or item["name"] == page or not item["name"].startswith("page_"))
+            and (item["kind"] != "figure" or item["name"].startswith(f"page_{anchor['page']}_"))]
+        if anchor.get("table_id"):
+            presented["images"].sort(key=lambda item: item["kind"] != "table")
+            presented["images"] = [item for item in presented["images"] if item["kind"] != "figure"]
     return presented
 
 

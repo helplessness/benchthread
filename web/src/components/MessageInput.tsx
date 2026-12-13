@@ -8,6 +8,7 @@ import {
   isImageAttachment,
 } from './composer/messagePayload';
 import ExecutionSettings from './composer/ExecutionSettings';
+import type { SubmitGoal } from '../api/goalMode';
 import GoalModePanel from './GoalModePanel';
 import HarnessSwitchNotice from './HarnessSwitchNotice';
 import { createComposerLayout } from './composer/createComposerLayout';
@@ -73,7 +74,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   const desktop = platform.surface === 'desktop';
   const [goalMode, setGoalMode] = createSignal(false);
   const [guidingExistingGoal, setGuidingExistingGoal] = createSignal(false);
-  let submitGoalMessage: ((text: string) => Promise<boolean>) | undefined;
+  const [goalStatus, setGoalStatus] = createSignal('');
+  let submitGoalMessage: SubmitGoal | undefined;
   const [goalControlMount, setGoalControlMount] = createSignal<HTMLDivElement>();
   const [desktopPermissionMode, setDesktopPermissionMode] = createSignal<DesktopPermissionMode>();
   const [permissionModeLoading, setPermissionModeLoading] = createSignal(false);
@@ -153,7 +155,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   const [skillsLoading, setSkillsLoading] = createSignal(false);
   const [skillsError, setSkillsError] = createSignal('');
   const roundRef = () => composerDrafts.get(draftKey()).roundRef;
-  const roundSendHint = '已关联实验运行，请在空闲的普通原生会话中发送，或先移除运行引用。';
+  const roundSendHint = '已关联实验运行，请在原生会话中发送目标或等待当前对话结束，或先移除运行引用。';
   const selectedSkills = () => composerDrafts.get(draftKey()).selectedSkills || [];
   const setSelectedSkills = (names: string[]) => composerDrafts.update(draftKey(), { selectedSkills: names });
   const attachedFiles = () => composerDrafts.get(draftKey()).files;
@@ -1330,7 +1332,35 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       if (sessionStore.currentSessionId() !== modelNoticeSession || composerIdentity() !== modelNoticeIdentity || activeModel() !== requestedModel || sessionStore.isRunning() || modelTurnBlock() || permissionPending()) return;
     }
     const submittedRound = roundRef();
-    if (submittedRound && (goalMode() || sessionStore.isRunning() || selectedRuntimeId() !== 'tcode-native')) { setCommandFeedback(roundSendHint); return; }
+    if (submittedRound && ((!goalMode() && sessionStore.isRunning()) || selectedRuntimeId() !== 'tcode-native')) { setCommandFeedback(roundSendHint); return; }
+    // Capture sticky context before sendMessage updates the session's running
+    // state. That update can synchronously rerun the session metadata effects;
+    // on a newly selected Wiki page the persisted context is not available yet,
+    // so reading the signals later would incorrectly send `page: null`.
+    const selectedResearchAssets = activeResearchAssets();
+    const selectedWikiPage = activeWikiPage();
+    const fileRefs = buildFileRefs();
+    const sources = {
+      research_context: {
+        schema: 'tcode.research-chat-context.v1' as const,
+        mode: 'sticky' as const,
+        assets: selectedResearchAssets.map((item) => ({
+          asset_id: item.asset_id,
+          ...(item.source_research_id ? { source_research_id: item.source_research_id } : {}),
+        })),
+      },
+      wiki_context: {
+        schema: 'tcode.wiki-chat-context.v1' as const,
+        mode: 'sticky' as const,
+        page: selectedWikiPage
+          ? {
+              page_id: selectedWikiPage.page_id,
+              ...(selectedWikiPage.source_id ? { source_id: selectedWikiPage.source_id } : {}),
+            }
+          : null,
+      },
+      file_refs: fileRefs,
+    };
     if (goalMode()) {
       if (selectedSkills().length) { setCommandFeedback('目标模式暂不支持指定 Skill，请让 Agent 按需加载技能。'); return; }
       if (attachedFiles().filter(isImageAttachment).length > 2) { setCommandFeedback('每轮最多上传 2 张图片供 Agent 视觉处理。'); return; }
@@ -1338,7 +1368,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       const identity = composerIdentity();
       const sessionId = sessionStore.currentSessionId();
       const isGuidance = guidingExistingGoal();
-      if (await submitGoalMessage(finalMessage)) {
+      if (await submitGoalMessage(finalMessage, {...sources, round_ref: submittedRound})) {
         if (identity !== composerIdentity() || !sessionId) return;
         if (sessionId === sessionStore.currentSessionId() && buildFinalMessage() === finalMessage) resetComposer();
         const receipt = isGuidance ? '目标指导已保存，进入下一轮时读取' : '目标已提交';
@@ -1348,13 +1378,6 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       return;
     }
 
-    // Capture sticky context before sendMessage updates the session's running
-    // state. That update can synchronously rerun the session metadata effects;
-    // on a newly selected Wiki page the persisted context is not available yet,
-    // so reading the signals later would incorrectly send `page: null`.
-    const selectedResearchAssets = activeResearchAssets();
-    const selectedWikiPage = activeWikiPage();
-    const fileRefs = buildFileRefs();
     const submittedSessionId = sessionStore.currentSessionId();
     const submittedIdentity = composerIdentity();
 
@@ -1405,25 +1428,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       reasoning_effort: sessionStore.selectedReasoningEffort(),
       route_symphony_on_mcp_tool: sessionStore.selectedRouteSymphonyOnMcpTool(),
       scheduler_mode: sessionStore.selectedSchedulerMode(),
-      research_context: {
-        schema: 'tcode.research-chat-context.v1',
-        mode: 'sticky',
-        assets: selectedResearchAssets.map((item) => ({
-          asset_id: item.asset_id,
-          ...(item.source_research_id ? { source_research_id: item.source_research_id } : {}),
-        })),
-      },
-      wiki_context: {
-        schema: 'tcode.wiki-chat-context.v1',
-        mode: 'sticky',
-        page: selectedWikiPage
-          ? {
-              page_id: selectedWikiPage.page_id,
-              ...(selectedWikiPage.source_id ? { source_id: selectedWikiPage.source_id } : {}),
-            }
-          : null,
-      },
-      file_refs: fileRefs,
+      ...sources,
     }).catch((error) => {
       prediction.forgetTurn(requestId, submittedKey);
       console.error('Failed to send message:', error);
@@ -1583,7 +1588,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         });
       });
     }} data-running={sessionStore.isRunning()} class="shrink-0 border-t px-3 pb-2 pt-0 backdrop-blur-xl md:px-4" style={{ background: 'var(--composer-background, color-mix(in srgb, var(--tcode-bg) 72%, transparent))', 'border-color': 'var(--tcode-border)' }}>
-      <GoalModePanel desktopPermissionMode={desktopPermissionMode()} permissionPending={permissionPending()} controlMount={goalControlMount()} sessionId={sessionStore.currentSessionId() || undefined} workspaceId={currentWorkspaceId()} identityKey={composerIdentity()} native={currentHarnessState().runtime_id === 'tcode-native'} onMode={(enabled, guiding) => { setGoalMode(enabled); setGuidingExistingGoal(guiding); }} onSubmitReady={handler => {submitGoalMessage = handler;}} />
+      <GoalModePanel onStatus={setGoalStatus} desktopPermissionMode={desktopPermissionMode()} permissionPending={permissionPending()} controlMount={goalControlMount()} sessionId={sessionStore.currentSessionId() || undefined} workspaceId={currentWorkspaceId()} identityKey={composerIdentity()} native={currentHarnessState().runtime_id === 'tcode-native'} onMode={(enabled, guiding) => { setGoalMode(enabled); setGuidingExistingGoal(guiding); }} onSubmitReady={handler => {submitGoalMessage = handler;}} />
       <div class="composer-resize-row mx-auto flex max-w-6xl items-center gap-2">
         <div role="separator" tabindex="0" aria-label="调整输入区高度" aria-orientation="horizontal"
           aria-valuemin={getTextareaMinHeight()} aria-valuemax={getTextareaMaxHeight()}
@@ -2042,7 +2047,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                 element.removeEventListener('keydown', escape);
               });
             })}>
-              <summary aria-label="展开目标模式" title="目标模式">◎</summary>
+              <summary aria-label={goalStatus() ? `展开目标模式，${goalStatus()}` : "展开目标模式"} title="目标模式">{goalStatus() || (goalMode() ? "发送目标" : "目标")}</summary>
               <div ref={setGoalControlMount} class="composer-goal-control" />
             </details>
             <ExecutionSettings

@@ -58,6 +58,8 @@ with tempfile.TemporaryDirectory(prefix="tcode-install-") as temporary:
     for filename in ("LICENSE", "MANIFEST.in", "README.md", "VERSION", "pyproject.toml"):
         shutil.copy2(root / filename, stage)
     shutil.copytree(package, stage / "tcode_agent", ignore=ignore)
+    paper = Path("plugins/paper_research_workflow")
+    shutil.copytree(root / paper, stage / paper, ignore=ignore_generated)
     shutil.copytree(dist, stage / "tcode_agent" / "server" / "static", ignore=ignore_generated)
     subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", str(stage) + extras], check=True)
 PY

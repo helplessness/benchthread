@@ -1,3 +1,4 @@
+import EvidenceBookmark from './EvidenceBookmark';
 import { For, Show, createEffect, createSignal, on } from 'solid-js';
 import { getPaperLibraryDocument, paperLibraryPdfUrl, type PaperLibraryDocument } from '../api/paperLibrary';
 
@@ -6,11 +7,16 @@ export default function PaperLibraryPreviewPanel(props: {workspaceId: string; do
   const [error, setError] = createSignal('');
   const [loading, setLoading] = createSignal(true);
 
-  createEffect(on(() => `${props.workspaceId}:${props.docId}`, async () => {
+  let request=0;
+  createEffect(on(() => [props.workspaceId,props.docId] as const, async ([workspace,doc]) => {
+    const seq=++request;
     setLoading(true); setError(''); setDetail();
-    try { setDetail((await getPaperLibraryDocument(props.workspaceId, props.docId)).document); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : '文献预览加载失败'); }
-    finally { setLoading(false); }
+    try {
+      const data=await getPaperLibraryDocument(workspace,doc);
+      if(seq===request && data.document.doc_id===doc) setDetail(data.document);
+    } catch (reason) {
+      if(seq===request)setError(reason instanceof Error ? reason.message : '文献预览加载失败');
+    } finally { if(seq===request)setLoading(false); }
   }));
 
   const useInChat = () => window.dispatchEvent(new CustomEvent('tcode-use-library-item-in-chat', {detail: {
@@ -27,8 +33,18 @@ export default function PaperLibraryPreviewPanel(props: {workspaceId: string; do
       <Show when={Object.keys(document.metadata?.identifiers || {}).length}><section><h2>文献标识</h2><div class="resource-library-tags"><For each={Object.entries(document.metadata.identifiers)}>{([key,value])=><span>{key.toUpperCase()} · {String(value)}</span>}</For></div></section></Show>
       <Show when={String(document.summary?.summary_text || '')}><section><h2>摘要</h2><p>{String(document.summary.summary_text)}</p></section></Show>
       <Show when={(document.summary?.keywords || []).length}><section><h2>关键词</h2><div class="resource-library-tags"><For each={document.summary.keywords}>{(word:string)=><span>{word}</span>}</For></div></section></Show>
-      <Show when={document.passages.length}><section><h2>段落索引</h2><div class="resource-library-passages"><For each={document.passages.slice(0,20)}>{passage=><article><b>{String(passage.section_hint||passage.heading||'正文')}</b><small>{(passage.page_span||[]).length?`第 ${(passage.page_span||[]).join('–')} 页`:''}</small><p>{String(passage.summary_text||passage.text||'')}</p></article>}</For></div></section></Show>
-      <Show when={document.facts.length}><section><h2>结构化事实</h2><div class="resource-library-passages"><For each={document.facts.slice(0,40)}>{fact=><article><b>{String(fact.label||fact.fact_type||'事实')}</b><small>{fact.page?`第 ${String(fact.page)} 页`:''}</small><p>{String(fact.value||fact.normalized_value||fact.statement||fact.evidence_text||'')}</p></article>}</For></div></section></Show>
+      <Show when={document.passages.length}><section><h2>段落索引</h2><div class="resource-library-passages"><For each={document.passages.slice(0,20)}>{passage=><article><b>{String(passage.section_hint||passage.heading||'正文')}</b><small>{(passage.page_span||[]).length?`第 ${(passage.page_span||[]).join('–')} 页`:''}</small><p>{String(passage.summary_text||passage.text||'')}</p>
+        <Show when={passage.source_chunk_ids?.length===1 && passage.source_chunk_ids[0]}>{id=>
+          <EvidenceBookmark id={'paper:'+id()} workspace={props.workspaceId} origin="library"
+            capture={{doc_id:document.doc_id,kind:'chunk',ref:String(id())}}/>
+        }</Show>
+      </article>}</For></div></section></Show>
+      <Show when={document.facts.length}><section><h2>结构化事实</h2><div class="resource-library-passages"><For each={document.facts.slice(0,40)}>{fact=><article><b>{String(fact.label||fact.fact_type||'事实')}</b><small>{fact.page?`第 ${String(fact.page)} 页`:''}</small><p>{String(fact.value||fact.normalized_value||fact.statement||fact.evidence_text||'')}</p>
+        <Show when={fact.fact_id}>{id=>
+          <EvidenceBookmark id={'paper:'+id()} workspace={props.workspaceId} origin="library"
+            capture={{doc_id:document.doc_id,kind:'fact',ref:String(id())}}/>
+        }</Show>
+      </article>}</For></div></section></Show>
     </div>}</Show>
   </section>;
 }

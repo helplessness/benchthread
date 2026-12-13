@@ -83,7 +83,12 @@ class WikiService:
         normalized = KnowledgeAccessPolicy.bounded_text(
             page_id, maximum=200, field="page_id"
         )
-        return _strip_storage(self._store().get_page(normalized, include_history=False))
+        store = self._store()
+        page = store.get_page(normalized, include_history=False)
+        page["claims"] = store.live_claims(page.get("claims") or [])
+        for claim in page["claims"]:
+            claim["support_status"] = claim["effective_support_status"]
+        return _strip_storage(page)
 
     def propose(self, operations: list[dict[str, Any]]) -> dict[str, Any]:
         if not isinstance(operations, list) or not operations or len(operations) > 20:

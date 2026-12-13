@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 from typing import Any
@@ -11,6 +12,8 @@ from .text_safety_bridge import (
 )
 
 from .store import PaperWikiStore, _slug
+from .provenance import ensure_references
+from .entity_extraction import add_entity_findings, extract_entity_operations
 
 
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?;。！？])\s+")
@@ -57,15 +60,6 @@ class PaperWikiCompiler:
     def __init__(self, *, wiki_store: PaperWikiStore, library_store: Any):
         self.wiki_store = wiki_store
         self.library_store = library_store
-
-    def _summary(self, record: dict[str, Any]) -> str:
-        l0 = dict(record.get("l0_summary") or {})
-        return str(
-            l0.get("summary_text")
-            or l0.get("abstract_like_summary")
-            or l0.get("summary")
-            or ""
-        ).strip()
 
     def _fact_claim(self, fact: dict[str, Any]) -> dict[str, Any] | None:
         """把单条事实转换为 Claim，并拒绝列语义未经确认的表格指标。"""
@@ -317,14 +311,7 @@ class PaperWikiCompiler:
                     chunk_ids.append(chunk_id)
 
         try:
-            result = dict(
-                ensure(
-                    doc_id,
-                    fact_ids=fact_ids,
-                    chunk_ids=chunk_ids,
-                )
-                or {}
-            )
+            result = ensure_references(ensure, doc_id, fact_ids=fact_ids, chunk_ids=chunk_ids)
         except Exception as exc:
             result = {
                 "enabled": False,
@@ -357,6 +344,8 @@ class PaperWikiCompiler:
                 chunk_id = str(scope.get("source_chunk_id") or "").strip()
                 if not fact_id and not chunk_id:
                     continue
+                scope["source_doc_id"] = doc_id
+                claim["scope"] = scope
                 evidence_id = (
                     fact_evidence_ids.get(fact_id)
                     if fact_id
@@ -396,15 +385,6 @@ class PaperWikiCompiler:
             )
         return result
 
-    @staticmethod
-    def _mutation_summary(mutation: str, claims: list[dict[str, Any]]) -> str:
-        if not claims:
-            return f"论文提及变异 {mutation}，但尚未提取到可独立归因的性能结果。"
-        statement = str(claims[0].get("statement") or "").strip()
-        if len(statement) > 260:
-            statement = statement[:257].rstrip() + "..."
-        return f"{mutation}：{statement}"
-
     def _claim_for_page(self, claim: dict[str, Any], canonical_key: str) -> dict[str, Any]:
         copied = dict(claim)
         copied["scope"] = dict(claim.get("scope") or {})
@@ -422,6 +402,60 @@ class PaperWikiCompiler:
         )
         return copied
 
+    async def compile_ingested_document(self, doc_id: str, *, job_id="", **options) -> dict[str, Any]:
+        coverage = {}
+
+        async def report(fraction, message):
+            if fraction < .9:
+                coverage["batches"] = message
+            if job_id:
+                job = await asyncio.to_thread(
+                    self.wiki_store.update_job, job_id, status="running",
+                    progress=.15 + .81 * fraction, message=message, only_if_running=True,
+                )
+                if job["status"] != "running":
+                    raise RuntimeError("Wiki 抽取已停止")
+
+        subset = options.pop("subset", None)
+        failed_chunks = set()
+        task = asyncio.create_task(extract_entity_operations(
+            self.wiki_store, self.library_store, doc_id, progress=report, subset=subset, failed_chunks=failed_chunks,
+        ))
+        try:
+            while job_id and not (await asyncio.wait([task], timeout=2))[0]:
+                job = await asyncio.to_thread(self.wiki_store.get_job, job_id)
+                if job["status"] != "running":
+                    raise RuntimeError("Wiki 抽取已停止")
+            extracted = await task
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        await report(1, "正在保存审核提案")
+        if subset:
+            pages, claims, warnings = extracted
+            if claims:
+                pages.insert(0, {"type":"upsert_page","page":{
+                    "canonical_key":"paper:"+doc_id, "page_type":"paper", "title":subset["title"],
+                    "claims":claims, "origin":"compiler", "source_doc_ids":[doc_id]}})
+            if not pages:
+                raise ValueError("局部补抽未生成有效候选")
+            for op in pages:
+                page = op["page"]
+                page["evidence_ids"] = list(dict.fromkeys(e for c in page["claims"] for e in c["evidence_ids"]))
+            proposal = await asyncio.to_thread(
+                self.wiki_store.stage_proposal, operations=pages, trigger_kind="paper_ingest",
+                trigger_doc_ids=[doc_id], created_by=options["created_by"], parent_proposal_id=subset["parent"],
+                warnings=["局部补抽：仅覆盖所选来源片段，请对照原提案核对，不代表完整论文。",*warnings])
+        else:
+            proposal = await asyncio.to_thread(self.compile_document, doc_id, extracted=extracted, **options)
+        coverage.update(entity_pages=len(extracted[0]), warnings=proposal.get("validation", {}).get("warnings", extracted[2]))
+        if failed_chunks:
+            import json
+            self.wiki_store._set_meta_value("retry:"+proposal["proposal_id"], json.dumps(sorted(failed_chunks)))
+        proposal["coverage"] = coverage
+        return proposal
+
     def compile_document(
         self,
         doc_id: str,
@@ -429,14 +463,18 @@ class PaperWikiCompiler:
         created_by: str = "paper_library_manager",
         max_pages: int = 12,
         auto_approve_new_pages: bool = False,
+        extracted: tuple | None = None,
     ) -> dict[str, Any]:
         """为单篇论文编译受证据约束的 Paper 与 Mutation 页面提案。"""
 
-        record_result = self.library_store.get_record(doc_id, sync_evidence=True)
+        # _ensure_operation_evidence resolves only the references actually staged.
+        # Do not block publication on embedding every unrelated fact and visual.
+        record_result = self.library_store.get_record(
+            doc_id, sync_evidence=not callable(getattr(self.library_store, "ensure_evidence_for_references", None)),
+        )
         record = dict(record_result.get("record") or record_result)
         metadata = dict(record.get("metadata") or {})
         title = str(metadata.get("title") or doc_id).strip()
-        summary = self._summary(record)
         facts = [dict(item) for item in record.get("l2_facts") or [] if isinstance(item, dict)]
         fact_claims = [
             (fact, claim)
@@ -448,6 +486,8 @@ class PaperWikiCompiler:
         chunks = [dict(item) for item in record.get("l2_chunks") or [] if isinstance(item, dict)]
         paper_key = f"paper:{doc_id}"
         claims = [self._claim_for_page(claim, paper_key) for claim in base_claims]
+        for claim in claims:
+            claim["scope"]["source_doc_id"] = doc_id
         evidence_ids = [
             evidence_id
             for claim in claims
@@ -459,13 +499,14 @@ class PaperWikiCompiler:
             "canonical_key": paper_key,
             "slug": _slug(title, doc_id),
             "title": title,
-            "summary": summary,
+            "summary": "",
             "status": "canonical",
             "source_doc_ids": [doc_id],
             "evidence_ids": list(dict.fromkeys(evidence_ids)),
             "claims": claims,
             "origin": "compiler",
             "_refresh_generated_content": True,
+            "_replace_compiler_claims_for_source_doc_ids": [doc_id],
         }
         operations: list[dict[str, Any]] = [{"type": "upsert_page", "page": paper_page}]
 
@@ -483,7 +524,9 @@ class PaperWikiCompiler:
                 if not self._is_entity_only_fact(fact)
                 and self._fact_relates_to_mutation(fact, mutation)
             ]
-            mutation_key = f"mutation:{mutation.casefold()}"
+            mutation_key = self.wiki_store.document_entity_key(
+                "mutation", mutation, doc_id, legacy_keys=[f"mutation:{mutation.casefold()}"],
+            )
             mutation_claims = self._mutation_context_claims(
                 mutation=mutation,
                 chunks=chunks,
@@ -558,7 +601,7 @@ class PaperWikiCompiler:
                         "canonical_key": mutation_key,
                         "slug": mutation.casefold(),
                         "title": mutation,
-                        "summary": self._mutation_summary(mutation, mutation_claims),
+                        "summary": f"该文献记载的变体：{mutation}。",
                         "status": "canonical",
                         "source_doc_ids": [doc_id],
                         "_replace_compiler_claims_for_source_doc_ids": [doc_id],
@@ -580,6 +623,19 @@ class PaperWikiCompiler:
             doc_id=doc_id,
             operations=staged_operations,
         )
+        skipped = len(operations) - len(staged_operations)
+        warnings = add_entity_findings(staged_operations, extracted) if extracted is not None else []
+        for key, label in (("inactive_evidence_ids", "已停用"), ("mismatched_evidence_ids", "与论文不匹配")):
+            if evidence_ensure.get(key):
+                warnings.append(f"{len(evidence_ensure[key])} 条证据{label}，未作为有效依据。")
+        if evidence_ensure.get("missing_count") or evidence_ensure.get("error") or evidence_ensure.get("capped"):
+            warnings.append("部分来源未完成同步，请在证据库中检查原论文。")
+        if skipped:
+            warnings.append(f"基础页面预算不足，另有 {skipped} 项未进入首轮暂存。")
+        if metadata.get("table_count") == 0 and any(
+            re.search(r"\btable\s+\d+\b", str(chunk.get("text") or ""), re.IGNORECASE) for chunk in chunks
+        ):
+            warnings.append("正文提到表格，但未提取到结构化表格。请对照原文核对行列、数值与反应类型后再批准测量。")
         proposal = self.wiki_store.stage_proposal(
             operations=staged_operations,
             trigger_kind="paper_ingest",
@@ -587,9 +643,11 @@ class PaperWikiCompiler:
             created_by=created_by,
             compiler_version=self.VERSION,
             require_evidence=True,
+            warnings=warnings,
         )
         proposal["evidence_ensure"] = evidence_ensure
-        if auto_approve_new_pages and self._creates_only_new_pages(proposal):
+        if (auto_approve_new_pages and not warnings and not any(extracted or ())
+                and not proposal["validation"].get("warnings") and self._creates_only_new_pages(proposal)):
             applied = self.wiki_store.approve_and_apply_proposal(
                 str(proposal["proposal_id"]),
                 actor=created_by,

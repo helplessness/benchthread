@@ -15,7 +15,20 @@
 .goal-mode-status-dot { width:6px; height:6px; border-radius:50%; background:#34b981; }
 .goal-mode-status:is([data-status=paused],[data-status=stopped]) .goal-mode-status-dot { background:var(--tcode-text-muted); }
 .goal-mode-status[data-attention=true] .goal-mode-status-dot { background:#e6a23c; }
-.goal-mode-overlay .research-dialog { width:min(480px,calc(100vw - 24px)); height:fit-content; max-height:calc(100dvh - 48px); margin:auto 24px auto auto; }
+.goal-mode-status[data-status=completed][data-unverified=true] .goal-mode-status-dot { background:var(--tcode-text-muted); }
+.goal-mode-remaining { font-variant-numeric:tabular-nums; }
+.goal-resume,.goal-extension form { display:grid; gap:10px; align-items:end; }
+.goal-resume { grid-template-columns:minmax(0,1fr) auto; }
+.goal-extension form { grid-template-columns:repeat(2,minmax(0,1fr)); margin-top:8px; }
+.goal-extension :is(small,button) { grid-column:1/-1; }
+.goal-resume label,.goal-extension label { font-size:13px; min-width:0; }
+.goal-resume input,.goal-extension input { display:block; width:100%; min-width:0; height:36px; margin-top:4px; padding:4px 8px; border-radius:6px; }
+.goal-mode-overlay .btn-primary { background:var(--tcode-accent,#38bdf8); color:var(--tcode-bg); font-weight:600; cursor:pointer; }
+.goal-mode-overlay .btn-primary:disabled { background:var(--tcode-border); color:var(--tcode-text); }
+.goal-mode-gaps { padding-inline-start:1.25rem; list-style:disc; }
+.goal-mode-gaps li + li { margin-top:6px; }
+.goal-mode-gaps li::marker { color:var(--tcode-accent,#38bdf8); }
+.goal-mode-overlay .research-dialog { width:min(568px,calc(100vw - 24px)); height:fit-content; max-height:calc(100dvh - 48px); margin:auto 24px auto auto; }
 .goal-mode-overlay .research-dialog::backdrop { background:#0003; backdrop-filter:none; }
 .goal-mode-overlay .research-dialog-header { padding:16px 20px; border-top:0; }
 .goal-mode-overlay .research-dialog-header h2 { font-size:18px; }
@@ -26,14 +39,20 @@
 .goal-mode-overlay .research-dialog-content button { min-height:36px; border-color:var(--tcode-border); border-radius:8px; }
 .goal-mode-overlay .research-dialog-content button:disabled { opacity:.5; cursor:not-allowed; }
 .goal-mode-overlay [role=alert] { color:var(--tcode-danger,#b42318); }
+.goal-mode-overlay .research-dialog-content > [role=alert] { position:sticky; bottom:0; padding:10px 12px; background:var(--tcode-surface); border:1px solid currentColor; border-radius:8px; }
 .goal-mode-intro { color:var(--tcode-text-muted); font-size:12px; }
-.goal-mode-metrics { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
-.goal-mode-metrics > div { display:flex; flex-direction:column; gap:6px; border-radius:12px; padding:12px; background:var(--tcode-bg); border:1px solid var(--tcode-border); }
+.goal-current > p { font-size:14px; color:var(--tcode-text-muted); text-overflow:ellipsis; white-space:nowrap; overflow:hidden; }
+.goal-current > .goal-heading strong { font-weight:650; font-size:18px; }
+.goal-mode-metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); margin-top:12px; font-variant-numeric:tabular-nums; }
+.goal-mode-metrics > div { display:flex; flex-direction:column; gap:2px; padding:2px 12px; border-left:1px solid var(--tcode-border); }
+.goal-mode-metrics > div:first-child { padding-left:0; border-left:0; }
+.goal-experiment-select { display:block; margin-top:6px; padding:8px; max-width:100%; width:100%; border:1px solid var(--tcode-border); border-radius:6px; background:var(--tcode-bg); color:var(--tcode-text); }
+.goal-mode-overlay .research-dialog-content .goal-experiment-select { font-size:14px!important; }
 .goal-mode-metrics span,.goal-mode-section h3 { color:var(--tcode-text-muted); font-size:12px; font-weight:500; }
 .goal-mode-metrics strong { font-size:16px; font-weight:600; }
 .goal-mode-metrics small { color:var(--tcode-text-muted); font-size:12px; }
 .goal-mode-section { overflow-wrap:anywhere; }
 .goal-mode-section h3 { margin-bottom:6px; }
 .goal-mode-section summary { cursor:pointer; }
-.goal-mode-notice { padding:10px 12px; border-left:2px solid #e6a23c; background:var(--tcode-bg); border-radius:4px; overflow-wrap:anywhere; }
+.goal-mode-notice { padding:10px 12px; border-left:2px solid var(--tcode-primary); background:var(--tcode-bg); border-radius:4px; overflow-wrap:anywhere; }
 @media(max-width:600px) { .goal-mode-overlay .research-dialog { margin:auto; max-height:calc(100dvh - 24px); } .goal-mode-status { padding:3px 5px; font-size:10px; } }

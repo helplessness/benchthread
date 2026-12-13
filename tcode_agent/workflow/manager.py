@@ -991,6 +991,9 @@ class WorkflowRunManager:
                 "workflow stage dependencies are not committed: "
                 + ", ".join(missing_dependencies)
             )
+        if (run.metadata or {}).get("experiment_id"):
+            from ..research.experiment_store import ResearchExperimentStore
+            ResearchExperimentStore.verify_run_inputs(run, workdir=str(workdir) if workdir else None)
         stage.mark_running()
         stage.idempotency_key = f"{run.run_id}:{stage.stage_id}:attempt:{stage.attempt}"
         running_metadata = dict(metadata or {})

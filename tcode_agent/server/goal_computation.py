@@ -9,7 +9,7 @@ from ..runtime.shared_tracker import SharedTracker
 from ..runtime.workspace_registry import registry_workspace
 from ..session.manager import SessionManager
 from ..tools.base import ToolContext
-from .goal_mode import public_goal, owner, change_goal, goal_budget_clock
+from .goal_mode import public_goal, owner, change_goal, goal_budget_clock, sync_goal_mcp_clock
 from .state import ServerState
 
 
@@ -81,17 +81,21 @@ async def resume_approved_computation(review, *, decision='approved'):
                     'identifier': consumed.get('identifier', ''), 'reason': 'approval_already_consumed'}
         if _resume_interrupted(review):
             return {'status': 'skipped', 'reason': 'review_resume_outcome_unknown', 'started': False}
-        if goal['status'] in {'paused', 'stopped', 'completed', 'budget_exhausted'}:
+        if goal['status'] in {'paused', 'stopped', 'completed', 'budget_exhausted', 'waiting_data'}:
             return {'status': 'skipped', 'reason': 'goal_not_active', 'started': False}
-        if goal_budget_clock(goal) >= goal['deadline'] or goal['rounds_used'] > goal['max_rounds']:
-            await change_goal(session_id, owner(session), goal['id'], expected_updated_at=goal['updated_at'], status='budget_exhausted', reason='目标预算耗尽，已批准的计算尚未提交')
-            return {'status': 'skipped', 'reason': 'goal_budget_exhausted', 'started': False}
         if ServerState.is_running(session_id):
             return {'status': 'queued', 'reason': 'waiting_for_goal_round', 'started': False}
+        if goal_budget_clock(goal) >= goal['deadline'] or goal['rounds_used'] >= goal['max_rounds']:
+            # Leave the grant unconsumed. An explicit extension can dispatch it
+            # once, with a delivery round available and all live checks repeated.
+            reason = ('需要预留一轮处理计算结果。已保留审批，增加轮次后再提交。'
+                      if goal['rounds_used'] >= goal['max_rounds'] else '目标预算耗尽，已批准的计算尚未提交')
+            await change_goal(session_id, owner(session), goal['id'], expected_updated_at=goal['updated_at'], status='budget_exhausted', reason=reason)
+            return {'status': 'skipped', 'reason': 'goal_budget_exhausted', 'started': False}
         if goal.get('review_wait_started_at') is not None:
             async with _delegated_session_lock(f'goal-control:{session_id}'):
                 latest = public_goal(await SessionManager.get(session_id, **owner(session)))
-                if not latest or latest['id'] != goal['id'] or latest['status'] in {'paused', 'stopped', 'completed', 'budget_exhausted'}:
+                if not latest or latest['id'] != goal['id'] or latest['status'] in {'paused', 'stopped', 'completed', 'budget_exhausted', 'waiting_data'}:
                     return {'status': 'skipped', 'reason': 'goal_not_active', 'started': False}
                 goal = await change_goal(session_id, owner(session), goal['id'], review_wait_finished=True)
                 if not goal:
@@ -99,7 +103,7 @@ async def resume_approved_computation(review, *, decision='approved'):
         if review.get('execution_disposition') == 'revise_before_execute':
             async with _delegated_session_lock(f'goal-control:{session_id}'):
                 latest = public_goal(await SessionManager.get(session_id, **owner(session)))
-                if not latest or latest['id'] != goal['id'] or latest['status'] in {'paused', 'stopped', 'completed', 'budget_exhausted'}:
+                if not latest or latest['id'] != goal['id'] or latest['status'] in {'paused', 'stopped', 'completed', 'budget_exhausted', 'waiting_data'}:
                     return {'status': 'skipped', 'reason': 'goal_not_active', 'started': False}
                 claims = dict(latest.get('computation_reviews') or {})
                 claims[key] = {'status': 'revision_requested', 'max_submissions': 0}
@@ -115,7 +119,7 @@ async def resume_approved_computation(review, *, decision='approved'):
             async with _delegated_session_lock(f'goal-control:{session_id}'):
                 latest = public_goal(await SessionManager.get(session_id, **owner(session)))
                 if latest and latest['id'] == goal['id']:
-                    active = latest['status'] not in {'paused', 'stopped', 'completed', 'budget_exhausted'}
+                    active = latest['status'] not in {'paused', 'stopped', 'completed', 'budget_exhausted', 'waiting_data'}
                     claims = dict(latest.get('computation_reviews') or {})
                     if (active or cancelled) and key not in claims:
                         claims[key] = {'status': 'cancelled' if cancelled else 'failed', 'max_submissions': 1}
@@ -134,6 +138,12 @@ async def resume_approved_computation(review, *, decision='approved'):
             return await reject(safety.reason, safety.reason)
         from ..mcp._proxy import _validate_target_args_contract
         try:
+            from .goal_research import check_goal_sources, input_revision
+            expected_revision = saved_data['goal_computation'].get('input_revision') or input_revision(goal)
+            try:
+                await asyncio.to_thread(check_goal_sources, session, goal, expected_revision=expected_revision)
+            except (ValueError, LookupError, OSError) as exc:
+                return await reject('research_input_changed', f'已阻止提交，实验数据需要复核。{exc}')
             invalid = await _validate_target_args_contract(target_server=server_name, target_tool=tool_name, tool_args=args, context=context)
             if invalid is None:
                 latest = public_goal(await SessionManager.get(session_id, **owner(session)))
@@ -144,9 +154,9 @@ async def resume_approved_computation(review, *, decision='approved'):
             raise
         if invalid is not None:
             return await reject(invalid.error or 'invalid_arguments', invalid.error or '获批参数不符合工具契约，未提交')
-        if not latest or latest['id'] != goal['id'] or latest['status'] in {'paused', 'stopped', 'completed', 'budget_exhausted'}:
+        if not latest or latest['id'] != goal['id'] or latest['status'] in {'paused', 'stopped', 'completed', 'budget_exhausted', 'waiting_data'}:
             return {'status': 'skipped', 'reason': 'goal_not_active', 'started': False}
-        if time.time() >= latest['deadline'] or latest['rounds_used'] > latest['max_rounds']:
+        if goal_budget_clock(latest, time.time()) >= latest['deadline'] or latest['rounds_used'] >= latest['max_rounds']:
             await change_goal(session_id, owner(session), goal['id'], expected_updated_at=latest['updated_at'], status='budget_exhausted', reason='参数核对期间目标预算耗尽，未提交计算')
             return {'status': 'skipped', 'reason': 'goal_budget_exhausted', 'started': False}
         denial = _approved_proxy_access_denial(context, server_name, tool_name)
@@ -158,15 +168,22 @@ async def resume_approved_computation(review, *, decision='approved'):
             # Only the durable queue write holds the control lock. Artifact
             # imports and service calls happen before it; refresh happens after.
             async with _delegated_session_lock(f'goal-control:{session_id}'):
-                current = public_goal(await SessionManager.get(session_id, **owner(session)))
-                if not current or current['id'] != goal['id'] or current['status'] in {'paused', 'stopped', 'completed', 'budget_exhausted'}:
+                snapshot = await SessionManager.get(session_id, **owner(session))
+                current = public_goal(snapshot)
+                if not current or current['id'] != goal['id'] or current['status'] in {'paused', 'stopped', 'completed', 'budget_exhausted', 'waiting_data'}:
                     raise RuntimeError('goal_not_active')
-                if time.time() >= current['deadline'] or current['rounds_used'] > current['max_rounds']:
+                if goal_budget_clock(current, time.time()) >= current['deadline'] or current['rounds_used'] >= current['max_rounds']:
                     await change_goal(session_id, owner(session), goal['id'], status='budget_exhausted', reason='提交前目标预算耗尽，未提交计算')
                     raise RuntimeError('goal_budget_exhausted')
                 claims = dict(current.get('computation_reviews') or {})
                 if key in claims:
                     raise RuntimeError('approval_already_consumed')
+                # Contract reads and file staging may have taken minutes.
+                # Recheck the exact approved inputs before consuming the grant.
+                try:
+                    await asyncio.to_thread(check_goal_sources, snapshot, current, expected_revision=expected_revision)
+                except (ValueError, LookupError, OSError) as exc:
+                    raise RuntimeError(f'已阻止提交，实验数据需要复核。{exc}') from exc
                 denial = _approved_proxy_access_denial(context, server_name, tool_name)
                 if denial:
                     raise PermissionError(denial[1])
@@ -177,7 +194,7 @@ async def resume_approved_computation(review, *, decision='approved'):
                 if denial:
                     raise PermissionError(denial[1])
                 # Check the deadline after persistence and the live policy read.
-                if time.time() >= current['deadline']:
+                if goal_budget_clock(current, time.time()) >= current['deadline']:
                     await change_goal(session_id, owner(session), goal['id'], status='budget_exhausted', reason='授权写盘期间目标预算耗尽，未提交计算')
                     raise RuntimeError('goal_budget_exhausted')
                 yield
@@ -185,26 +202,33 @@ async def resume_approved_computation(review, *, decision='approved'):
         result = await _enqueue_approved_proxy_review(review, session_id=session_id,
                     agent_name=session.agent_name or 'build', workdir=session.workdir, owner=owner(session), admission=admission)
         result = result or {'status': 'failed', 'error': 'invalid_goal_computation_review'}
-        accepted = result.get('status') in {'queued', 'deduped'}
+        accepted = result.get('status') in {'queued', 'deduped'} and bool(result.get('identifier'))
+        durable = (accepted and result.get('tracker') == 'sqlite'
+                   and result.get('identifier_kind') == 'local_acceptance_id'
+                   and str(result['identifier']).startswith('LOCAL-'))
         def finish(current):
             latest = public_goal(current)
             if not latest or latest['id'] != goal['id']:
                 return
             claims = dict(latest.get('computation_reviews') or {})
             if accepted or key in claims or result.get('error') not in {'goal_not_active', 'goal_budget_exhausted'}:
-                claims[key] = {'status': result.get('status', 'failed'), 'identifier': result.get('identifier', ''), 'max_submissions': 1}
+                claims[key] = {'status': result.get('status', 'failed'), 'identifier': result.get('identifier', ''),
+                               'max_submissions': 1, 'tool': tool_name, 'server': server_name,
+                               **({'accepted_at': time.time()} if accepted else {}),
+                               **({'await_receipt': True} if durable else {})}
             latest['computation_reviews'] = claims
             # Only a fresh durable admission arms preparation. Replayed approvals,
             # deduplication and legacy tasks must not schedule another attempt.
-            if (result.get('status') == 'queued' and not result.get('interrupted_after_acceptance')
-                    and result.get('tracker') == 'sqlite'
-                    and result.get('identifier_kind') == 'local_acceptance_id'
-                    and str(result.get('identifier') or '').startswith('LOCAL-')):
+            if durable and result.get('status') == 'queued' and not result.get('interrupted_after_acceptance'):
                 latest['pending_preparation_job'] = result['identifier']
-            if latest['status'] not in {'paused', 'stopped', 'completed', 'budget_exhausted'}:
+            if latest['status'] not in {'paused', 'stopped', 'completed', 'budget_exhausted', 'waiting_data'}:
                 latest.update(status='waiting_external' if accepted else 'needs_input',
                               reason='已批准的一次计算已受理，等待结果；不会重复提交' if accepted else str(result.get('error') or '计算未受理，请检查后重新申请'))
             latest['updated_at'] = time.time()
+            # Record acceptance without a second, fallible runtime-store read.
+            # The supervisor reconciles the live job(s) on its next tick.
+            sync_goal_mcp_clock(current, latest, latest['status'], latest['updated_at'],
+                                accepted_identifier=result.get('identifier') if accepted else None)
             current.metadata['goal_mode'] = latest
         try:
             await SessionManager.mutate(session_id, finish, **owner(session))

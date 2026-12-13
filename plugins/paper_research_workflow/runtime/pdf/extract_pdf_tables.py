@@ -50,7 +50,8 @@ def _cluster_horizontal_rule_regions(page: Any) -> list[tuple[float, float, floa
     """Find scientific tables that use horizontal rules without a full grid."""
     page_width = float(page.width or 0)
     candidates = []
-    for line in page.lines or []:
+    # Journals often draw rules as thin filled rectangles, not PDF line objects.
+    for line in page.horizontal_edges:
         x0 = float(line.get("x0") or 0)
         x1 = float(line.get("x1") or 0)
         top = float(line.get("top") or 0)
@@ -95,6 +96,16 @@ def _cluster_horizontal_rule_regions(page: Any) -> list[tuple[float, float, floa
         )
         if TABLE_LABEL_RE.search(caption_text):
             regions.append((x0, top, x1, bottom))
+            continue
+        # Some full-width tables have shorter rules around the column header.
+        # The caption is inside the outer rules, just above the inner rule.
+        for left, right, inner in sorted(candidates, key=lambda item: item[2]):
+            if not (top + 20 < inner < bottom - 18 and x0 < left < right < x1):
+                continue
+            above = page.crop((x0, max(top, inner - 60), x1, inner)).extract_text() or ""
+            if re.search(r"(?im)^\s*Table\s*\d+[A-Z]?\s+\S", above):
+                regions.append((x0, inner, x1, bottom))
+                break
     return regions
 
 
@@ -150,10 +161,16 @@ def _layout_rows(page: Any, bbox: tuple[float, float, float, float]) -> list[lis
     if not raw_rows:
         return []
 
-    anchor_row = max(raw_rows, key=len)
+    # Detached minus signs of ± are not column boundaries.
+    anchor_row = max(raw_rows, key=lambda row: sum(text not in {"−", "-"} for _, text in row))
     anchors = sorted(float(x0) for x0, _text in anchor_row)
     rows: list[list[str]] = []
-    for raw_row in raw_rows:
+    for index, raw_row in enumerate(raw_rows):
+        # Match detached bars to the preceding cell spans, not header starts.
+        if index and sum(text in {"−", "-"} for _, text in raw_row) >= 2:
+            previous = raw_rows[index - 1]
+            raw_row = [(max((left for left, _ in previous if left <= x), default=x)
+                        if text in {"−", "-"} else x, text) for x, text in raw_row]
         aligned = [""] * len(anchors)
         for cell_x0, text in raw_row:
             column_index = min(
@@ -189,7 +206,8 @@ def _split_layout_header(rows: list[list[str]]) -> tuple[list[str], list[list[st
         (
             index
             for index, row in enumerate(rows)
-            if sum(
+            if not (index and not row[0] and all(len(c) <= 2 for c in row)
+                    and any("(" in c for c in rows[index - 1])) and sum(
                 1
                 for cell in row
                 if re.match(r"^[+−-]?\d", str(cell or "").strip())
@@ -200,8 +218,17 @@ def _split_layout_header(rows: list[list[str]]) -> tuple[list[str], list[list[st
     )
     if body_start <= 0:
         body_start = 1
+    # A spanning group label just before the first numeric row belongs to
+    # the body, not to a column header.
+    while body_start > 1 and sum(bool(cell) for cell in rows[body_start - 1]) == 1:
+        body_start -= 1
     width = max((len(row) for row in rows), default=0)
     header_rows = [row + [""] * (width - len(row)) for row in rows[:body_start]]
+    if len(header_rows) == 2 and not header_rows[1][0] and all(len(c) <= 2 for c in header_rows[1]):
+        for i, suffix in enumerate(header_rows[1]):
+            if suffix and "(" in header_rows[0][i]:
+                header_rows[0][i] = header_rows[0][i].replace(" (", suffix + " (", 1)
+                header_rows[1][i] = ""
     header = [
         _normalize_header_cell(
             " ".join(
@@ -213,6 +240,35 @@ def _split_layout_header(rows: list[list[str]]) -> tuple[list[str], list[list[st
         for column_index in range(width)
     ]
     body = [row + [""] * (width - len(row)) for row in rows[body_start:]]
+    # Raised/lowered glyphs in numeric rows may form a separate visual line.
+    # Only join a fragment if every populated data cell is a detached minus
+    # and the preceding row has a plus/error pair in every matching column.
+    combined = []
+    for row in body:
+        signs = [i for i, value in enumerate(row) if i > 0 and re.fullmatch(r"[−-](?: [−-])*", value)]
+        if combined and len(signs) >= 2 and all(not value or i in signs for i, value in enumerate(row[1:], 1)) and all(
+            len(re.findall(r"\d\s*\+\s*\d", combined[-1][i])) == len(row[i].split()) for i in signs
+        ):
+            for i in signs:
+                combined[-1][i] = re.sub(r"(?<=\d)\s*\+\s*(?=\d)", " ± ", combined[-1][i])
+            label, space, rest = combined[-1][0].partition(" ")
+            combined[-1][0] = label + row[0] + space + rest
+        elif combined and re.fullmatch(r"[a-z]{1,4}", row[0]) and not any(row[1:]) and combined[-1][0].endswith("*"):
+            combined[-1][0] = combined[-1][0].rstrip("* ").strip() + row[0] + "*"
+        else:
+            combined.append(row)
+    body = combined
+    # Coordinate clustering can split a row label from its unit. Fold only
+    # a blank-header column made exclusively of parenthesized labels/units.
+    for column in range(1, width):
+        if not header[column] and (values := [row[column] for row in body if row[column]]) and all(
+            re.fullmatch(r"\([^()]+\)", value) for value in values
+        ):
+            for row in body:
+                row[column - 1] = " ".join(filter(None, (row[column - 1], row[column])))
+                row.pop(column)
+            header.pop(column)
+            break
     return header, body, body_start
 
 
@@ -236,7 +292,11 @@ def _extract_horizontal_rule_tables(page: Any, page_index: int) -> list[dict[str
         rows = _layout_rows(page, bbox)
         if not rows:
             continue
-        header, body, header_row_count = _split_layout_header(rows)
+        note_start = next((i for i, row in enumerate(rows) if i > 1
+                           and re.match(r"^[*†‡§]\s+\S", row[0]) and not any(
+                               re.match(r"^[+-]?\d", c) for c in row[1:])), len(rows))
+        notes = [" ".join(filter(None, row)) for row in rows[note_start:]]
+        header, body, header_row_count = _split_layout_header(rows[:note_start])
         matrix = [header, *body]
         table_id = (
             f"table_{label_match.group(1).lower()}_page_{page_index}"
@@ -248,6 +308,7 @@ def _extract_horizontal_rule_tables(page: Any, page_index: int) -> list[dict[str
                 "table_id": table_id,
                 "label": label,
                 "caption": caption,
+                "footnotes": notes,
                 "page": page_index,
                 "page_span": [page_index, page_index],
                 "table_index": fallback_index,
@@ -263,7 +324,9 @@ def _extract_horizontal_rule_tables(page: Any, page_index: int) -> list[dict[str
                 "page_height": float(page.height or 0),
                 "extraction_method": "horizontal_rule_layout",
                 "column_alignment": {
-                    "status": "aligned",
+                    "status": "ambiguous" if (not body or len(header) < 2 or any(not cell for cell in header[1:])
+                        or len(set(header[1:])) != len(header[1:])
+                        or any(not row[0] or any(c in {"−", "-"} for c in row[1:]) for row in body)) else "aligned",
                     "column_count": len(header),
                     "header_row_count": header_row_count,
                     "method": "nearest_x_anchor",
@@ -331,7 +394,7 @@ def extract_tables(pdf_path: Path) -> dict:
                 )
 
     return {
-        "schema_version": 2,
+        "schema_version": 4,
         "pdf_path": str(pdf_path),
         "table_count": len(tables),
         "tables": tables,

@@ -478,6 +478,12 @@ class ResearchProjectDeletionManager:
             )
             if index_path is not None:
                 target_paths.add(index_path)
+        from .versions import version_root
+        versions = version_root(self.workdir.as_posix(), self._owner, research_id, settings=self.settings)
+        if versions.parent.is_symlink():
+            raise ValueError("研究版本目录不能是链接")
+        if versions.exists():
+            target_paths.add(versions)
         return sorted(target_paths), sorted(set(preserved)), imported_objects, paper_pack_ids
 
     def _display_path(self, path: Path) -> str:

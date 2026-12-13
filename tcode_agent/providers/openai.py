@@ -507,6 +507,7 @@ class OpenAIProvider(LLMProvider):
         **kwargs,
     ) -> ChatResponse:
         call_mode = responses_wire.normalize_api_mode(kwargs.pop('api_mode', None))
+        allow_protocol_fallback = kwargs.pop("allow_protocol_fallback", True)
         if call_mode == responses_wire.API_MODE_CHAT or not self._use_responses_api():
             return await self._chat_completions_chat(
                 messages=messages,
@@ -529,7 +530,7 @@ class OpenAIProvider(LLMProvider):
             raise
         except Exception as exc:
             if (
-                self._configured_api_mode() == responses_wire.API_MODE_AUTO
+                allow_protocol_fallback and self._configured_api_mode() == responses_wire.API_MODE_AUTO
                 and responses_wire.is_endpoint_unsupported(exc)
             ):
                 self._auto_api_mode = responses_wire.API_MODE_CHAT

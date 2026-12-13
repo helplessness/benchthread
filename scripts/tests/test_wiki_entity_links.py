@@ -26,6 +26,91 @@ def stage(wiki):
     )
 
 
+def test_reading_links_cover_article_text_without_changing_the_record(wiki):
+    def entry(title, *aliases):
+        return wiki.save_page({"title": title, "aliases": list(aliases)}, actor="reviewer")
+
+    target = entry("Example protein", "EP", "EP-2", "示例蛋白", "Unused alias", "self alias", "shared", "X")
+    other = entry("Other", "SHARED")
+    paper = entry("Paper entry")
+    source = wiki.save_page({
+        "title": "Source", "aliases": ["Self Alias"],
+        "summary": "与EP有关, X, shared, SELF ALIAS.",
+        "claims": [{"statement": "示例蛋白", "scope": {"profile_fields": {"name": "ＥＰ-２"}}}],
+        "content": "Other. Example  protein. [EP](wiki:missing) `Unused alias`.",
+    }, actor="reviewer")
+    result = wiki.article_reading_links({
+        **source, "article": {"references": [{"abstract": "Paper entry."}]},
+    })
+    labels = {entry["page_id"]: entry["labels"] for entry in result["inline_entities"]}
+    assert labels[target["page_id"]] == ["EP", "Example protein", "示例蛋白", "EP-2"]
+    assert labels[other["page_id"]] == ["Other"]
+    assert labels[paper["page_id"]] == ["Paper entry"]
+    assert len(labels) == 3
+    assert result["readable_link_ids"] == []
+    assert wiki.get_page(source["page_id"]) == source
+    assert wiki.article_reading_links({
+        **source, "summary": "PEP, EP-T, EP2, EP_S", "content": "", "claims": [],
+    })["inline_entities"] == []
+
+
+def test_detail_links_obey_share_scope_and_current_status(wiki, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from tcode_agent.server import wiki_api
+    from tcode_agent.server.wiki_shares import WikiShareScope
+
+    visible = wiki.save_page({"title": "Visible", "page_type": "protein"}, actor="reviewer")
+    hidden = wiki.save_page({"title": "Hidden", "page_type": "gene"}, actor="reviewer")
+    visible_id, hidden_id = visible["page_id"], hidden["page_id"]
+    source = wiki.save_page({
+        "title": "Source", "summary": "Visible and Hidden",
+        "content": f"[first](wiki:{visible_id}) [second](wiki:{hidden_id})",
+    }, actor="reviewer")
+    access = SimpleNamespace(store=wiki, scope=None)
+    monkeypatch.setattr(wiki_api, "_paper_wiki_access_for_request", lambda *a, **kw: access)
+    app = FastAPI()
+    app.include_router(wiki_api.router)
+    client = TestClient(app)
+
+    def detail():
+        response = client.get(f"/api/paper-wiki/pages/{source['page_id']}")
+        assert response.status_code == 200
+        return response.json()
+
+    assert set(detail()["readable_link_ids"]) == {visible_id, hidden_id}
+    access.scope = WikiShareScope("shared", "tenant", "owner", "ws",
+                                  frozenset([source["page_id"]]), frozenset(["protein"]), ("share",))
+    scoped = detail()
+    assert scoped["readable_link_ids"] == [visible_id]
+    assert scoped["inline_entities"] == [{
+        "title": "Visible", "page_type": "protein", "page_id": visible_id, "labels": ["Visible"],
+    }]
+    wiki.archive_page(visible_id, actor="reviewer")
+    scoped = detail()
+    assert scoped["readable_link_ids"] == scoped["inline_entities"] == []
+
+
+def test_saved_manual_link_is_immediately_readable(wiki, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from tcode_agent.server import wiki_api
+
+    source = wiki.save_page({"title": "Source", "content": "Nonstandard label."}, actor="reader")
+    target = wiki.save_page({"title": "Destination"}, actor="reader")
+    monkeypatch.setattr(wiki_api, "_paper_wiki_store_for_request",
+                        lambda *args: (wiki, SimpleNamespace(user_id="reader")))
+    monkeypatch.setattr(wiki_api, "_schedule_paper_wiki_vector_rebuild", lambda *args, **kwargs: None)
+    app = FastAPI()
+    app.include_router(wiki_api.router)
+    response = TestClient(app).post(f"/api/paper-wiki/pages/{source['page_id']}/entity-links", json={
+        "revision": source["revision"],
+        "links": [{"start": 0, "label": "Nonstandard label", "page_id": target["page_id"]}],
+    })
+    assert response.status_code == 200
+    assert response.json()["readable_link_ids"] == [target["page_id"]]
+
+
 @pytest.mark.parametrize("approve_target", [True, False])
 def test_proposal_links_to_new_selected_page(wiki, approve_target):
     proposal = stage(wiki)
@@ -86,6 +171,39 @@ def test_proposal_omits_links_from_unselected_claims(wiki, trigger_kind):
         entity_links={"0": [{"start": where["start"], "label": where["label"], "page_id": target["page_id"]}]},
     )
     assert "(wiki:" not in wiki.get_page(applied["applied_page_ids"][0])["content"]
+
+
+def test_retain_unselected_rebases_and_can_finish(wiki):
+    proposal = wiki.stage_proposal(
+        operations=[{"type": "upsert_page", "page": {
+            "title": "Draft", "canonical_key": "research-topic:draft",
+            "claims": [{"statement": "First."}, {"statement": "Second."}],
+        }}, {"type": "upsert_page", "page": {"title": "Other"}}],
+        trigger_kind="manual", trigger_doc_ids=[], created_by="agent", require_evidence=False,
+    )
+    first = proposal["review_model"]["operations"][0]["claim_changes"][0]
+    applied = wiki.approve_and_apply_proposal(
+        proposal["proposal_id"], expected_hash=proposal["proposal_hash"], actor="reviewer",
+        retain_unselected=True, selection={"operations": [{
+            "operation_index": 0, "include_operation": True,
+            "accepted_claim_change_ids": [first["change_id"]],
+        }]},
+    )
+    pid, = applied["applied_page_ids"]
+    assert len(wiki.get_page(pid)["claims"]) == 1
+    child = wiki.get_proposal(applied["remaining_proposal_id"])
+    assert child["parent_proposal_id"] == proposal["proposal_id"]
+    updated, other = child["review_model"]["operations"]
+    assert not updated["is_new"] and other["is_new"]
+    assert [c["after"]["statement"] for c in updated["claim_changes"]] == ["Second."]
+    finished = wiki.approve_and_apply_proposal(
+        child["proposal_id"], expected_hash=child["proposal_hash"], actor="reviewer",
+        retain_unselected=True, selection={"operations": [
+            {"operation_index": 0, "accepted_claim_change_ids": [updated["claim_changes"][0]["change_id"]]},
+            {"operation_index": 1, "include_operation": True},
+        ]})
+    assert not finished.get("remaining_proposal_id")
+    assert len(wiki.get_page(pid)["claims"]) == 2
 
 
 def test_topic_proposal_relocates_link_when_earlier_claim_is_excluded(wiki):
@@ -149,6 +267,6 @@ def test_agent_reads_only_requested_link_and_respects_scope(wiki, monkeypatch):
 
 def test_search_filters_type_before_limiting(wiki):
     wiki.save_page({"title": "Example protein", "page_type": "protein"}, actor="reviewer")
-    wiki.save_page({"title": "Example concept", "page_type": "concept"}, actor="reviewer")
+    wiki.save_page({"title": "Example concept", "page_type": "reading"}, actor="reviewer")
     hits = wiki.search("Example", page_type="protein", limit=1)["hits"]
     assert [hit["title"] for hit in hits] == ["Example protein"]

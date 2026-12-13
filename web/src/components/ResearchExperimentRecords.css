@@ -1,0 +1,18 @@
+.experiment-records,.experiment-inputs,.experiment-differences { font-size:13px; line-height:1.6; overflow-wrap:anywhere; color:var(--tcode-text); }
+.experiment-inputs,.experiment-records:not(:empty),.experiment-differences { margin-top:10px; border-top:1px solid var(--tcode-border); padding-top:10px; }
+.experiment-inputs label,.experiment-inputs p,.experiment-records p { display:block; margin-block:6px; }
+.experiment-inputs p,.experiment-records p,.experiment-differences p { color:var(--tcode-text-muted); }
+.experiment-inputs :is(select,input[type=search]) { display:block; width:100%; min-width:0; margin-top:6px; padding:8px; background:var(--tcode-bg); border:1px solid var(--tcode-border); border-radius:6px; }
+.experiment-inputs .experiment-file-list { max-height:180px; overflow:auto; padding:6px; }
+.experiment-file-list label { display:flex; align-items:center; gap:8px; cursor:pointer; }
+.experiment-file-list input { flex-shrink:0; }
+.experiment-records details > details { margin-top:4px; padding:6px 12px; background:var(--tcode-bg); border-radius:8px; }
+.experiment-differences summary,.experiment-records summary { cursor:pointer; font-weight:550; padding-block:5px; }
+.experiment-records .experiment-version,.experiment-inputs .experiment-version { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
+.experiment-version code,.experiment-sides code { font-size:12px; user-select:all; overflow-wrap:anywhere; }
+.experiment-version button,.experiment-inputs button { text-decoration:underline; color:var(--tcode-primary); cursor:pointer; }
+.experiment-records [role=alert],.experiment-inputs [role=alert] { color:var(--tcode-danger); }
+.experiment-sides { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr)); gap:12px; }
+.experiment-sides > div { padding:10px; background:var(--tcode-bg); min-width:0; max-height:250px; overflow:auto; }
+.experiment-sides p { white-space:pre-wrap; margin-block:5px; }
+.experiment-comparison-record + .experiment-comparison-record { border-top:1px solid var(--tcode-border); margin-top:10px; padding-top:8px; }

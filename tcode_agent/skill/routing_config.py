@@ -253,5 +253,29 @@ def resolve_skill_routing_output_path(
     return (base / path).resolve()
 
 
+def prepare_skill_routing_output(path: Path) -> None:
+    """旧会话可以延迟写缓存，但不能为已删除的工作区重新建目录。"""
+    from ..workspace_lifecycle import (
+        assert_managed_workspace_creation_allowed,
+        managed_workspace_owner_from_path,
+        managed_workspace_storage_root,
+    )
+
+    owner = managed_workspace_owner_from_path(path)
+    if owner is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return
+
+    assert_managed_workspace_creation_allowed(path)
+    root = managed_workspace_storage_root()
+    if root is None:
+        raise FileNotFoundError(path)
+    # 清理可能恰好发生在状态检查之后。只逐层创建工作区内部的目录。
+    directory = root.joinpath(*owner)
+    for part in path.parent.relative_to(directory).parts:
+        directory /= part
+        directory.mkdir(exist_ok=True)
+
+
 def clear_skill_routing_config_cache() -> None:
     _CONFIG_CACHE.clear()

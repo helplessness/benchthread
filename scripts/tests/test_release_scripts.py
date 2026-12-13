@@ -28,6 +28,7 @@ def _executable(path, text):
 def test_install_stages_fresh_assets_and_preserves_checkout(tmp_path, fail_install):
     checkout = tmp_path / "checkout"
     _copy_files(checkout, "scripts/install_tcode.sh", "LICENSE", "MANIFEST.in", "README.md", "VERSION", "pyproject.toml")
+    _copy_files(checkout, "plugins/paper_research_workflow/wiki/__init__.py")
     bundled = checkout / "tcode_agent" / "server" / "static"
     bundled.mkdir(parents=True)
     (bundled / "index.html").write_text("checkout assets")
@@ -64,6 +65,7 @@ if "--no-deps" in sys.argv:
     static = stage / "tcode_agent/server/static"
     assert (static / "index.html").read_text() == "new build"
     assert (static / "desktop.html").is_file() and not (static / "obsolete.js").exists()
+    assert (stage / "plugins/paper_research_workflow/wiki/__init__.py").is_file()
     Path(os.environ["TCODE_TEST_STAGE"]).write_text(str(stage))
     sys.exit(int(os.environ["TCODE_TEST_FAIL_INSTALL"]))
 if "--require-hashes" in sys.argv:

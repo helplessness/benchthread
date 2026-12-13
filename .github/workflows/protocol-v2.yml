@@ -3,6 +3,13 @@ name: Protocol v2
 on:
   pull_request:
     paths:
+      - "plugins/paper_research_workflow/**"
+      - "tcode_agent/server/wiki*.py"
+      - "tcode_agent/server/goal*.py"
+      - "tcode_agent/evidence/**"
+      - "scripts/tests/test_wiki_*.py"
+      - "scripts/tests/test_topic_wiki_review.py"
+      - "tests/test_goal_research.py"
       - "tcode_agent/protocol/**"
       - "tcode_agent/adapters/**"
       - "tcode_agent/agui/**"
@@ -39,6 +46,13 @@ on:
   push:
     branches: [main]
     paths:
+      - "plugins/paper_research_workflow/**"
+      - "tcode_agent/server/wiki*.py"
+      - "tcode_agent/server/goal*.py"
+      - "tcode_agent/evidence/**"
+      - "scripts/tests/test_wiki_*.py"
+      - "scripts/tests/test_topic_wiki_review.py"
+      - "tests/test_goal_research.py"
       - "tcode_agent/protocol/**"
       - "tcode_agent/adapters/**"
       - "tcode_agent/agui/**"
@@ -89,6 +103,11 @@ jobs:
           cache: pip
       - run: python -m pip install -e '.[dev]' -e examples/harness-adapter
       - run: python scripts/generate_web_protocol.py --check
+      - name: Check Wiki, research goals and package contracts
+        run: >-
+          python -m pytest -q scripts/tests/test_wiki_*.py
+          scripts/tests/test_topic_wiki_review.py tests/test_goal_research.py
+          scripts/tests/test_release_scripts.py scripts/tests/test_sdk_readiness.py
       - run: >-
           PYTHONPATH=.:examples/agent-backend-adapter
           python examples/agent-backend-adapter/test_backend.py
@@ -192,8 +211,15 @@ jobs:
           from tempfile import TemporaryDirectory
 
           from tcode_agent.runtime.pdf_validation import paper_pdf_validator
+          from tcode_agent.server.paper_library_loader import paper_library_module
+          from tcode_agent.server.paper_wiki_loader import paper_wiki_module
 
           with TemporaryDirectory() as directory:
+              assert paper_library_module().PaperLibraryStore
+              wiki = paper_wiki_module().PaperWikiStore(
+                  library_root=Path(directory) / "library", workdir=directory, vector_search_enabled=False,
+              )
+              assert wiki.list_entity_types()["count"] > 0
               document = Path(directory) / "fixture.pdf"
               document.write_bytes(b"<html>Access denied</html>")
               result = paper_pdf_validator()(document)

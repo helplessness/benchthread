@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel, Field
 
 from ._shared import ServerState, workdir_utils
 from .wiki_service import _paper_wiki_plugin_config
@@ -48,6 +49,9 @@ class _PaperLibraryReader:
         )
         if entry is None:
             raise FileNotFoundError(doc_id)
+        return self.read_entry(doc_id, entry)
+
+    def read_entry(self, doc_id: str, entry: dict[str, Any]) -> dict[str, Any]:
         raw_path = str((entry.get("artifacts") or {}).get("record_path") or entry.get("record_path") or "")
         path = Path(raw_path).expanduser() if raw_path else self.library_root / "docs" / doc_id / "record.json"
         if not path.is_absolute():
@@ -99,7 +103,10 @@ def _list_documents(store: Any, workdir: Path, query: str, offset: int, limit: i
             continue
         doc_id = str(raw.get("doc_id") or "")
         try:
-            record = store.get_record(doc_id, sync_evidence=False) if doc_id else {}
+            if doc_id and isinstance(store, _PaperLibraryReader):
+                record = store.read_entry(doc_id, raw)
+            else:
+                record = store.get_record(doc_id, sync_evidence=False) if doc_id else {}
         except (FileNotFoundError, ValueError):
             record = {}
         metadata = dict(record.get("metadata") or {})
@@ -178,8 +185,7 @@ async def get_paper_library_document(doc_id: str, request: Request, workspace_id
     }
 
 
-@router.get("/api/paper-library/{doc_id}/pdf")
-async def get_paper_library_pdf(doc_id: str, request: Request, workspace_id: str = Query(default="")):
+async def _paper_pdf_path(doc_id: str, request: Request, workspace_id: str) -> Path:
     store, workdir, _enabled = _store_for_request(request, workspace_id)
     try:
         record = await asyncio.to_thread(store.get_record, _safe_doc_id(doc_id), sync_evidence=False)
@@ -196,4 +202,33 @@ async def get_paper_library_pdf(doc_id: str, request: Request, workspace_id: str
             raise HTTPException(403, "Paper PDF is outside the workspace") from exc
     if not path.is_file() or path.suffix.lower() != ".pdf":
         raise HTTPException(404, "Paper PDF is unavailable")
+    return path
+
+
+@router.get("/api/paper-library/{doc_id}/pdf")
+async def get_paper_library_pdf(doc_id: str, request: Request, workspace_id: str = Query(default="")):
+    path = await _paper_pdf_path(doc_id, request, workspace_id)
     return FileResponse(path, media_type="application/pdf", filename=path.name, content_disposition_type="inline")
+
+
+class _HighlightExcerpt(BaseModel):
+    page: int = Field(ge=1, le=10000, strict=True)
+    quote: str = Field(min_length=1, max_length=2000)
+    column: int | None = Field(default=None, ge=1, le=1000, strict=True)
+
+
+@router.post("/api/paper-library/{doc_id}/pdf/highlight")
+async def preview_paper_excerpt(
+    doc_id: str, payload: _HighlightExcerpt, request: Request, workspace_id: str = Query(default=""),
+):
+    """A transient annotated copy, with the exact same access check as the original."""
+    from .paper_pdf_preview import highlighted_pdf
+
+    path = await _paper_pdf_path(doc_id, request, workspace_id)
+    result = await asyncio.to_thread(highlighted_pdf, path, payload.page, payload.quote, payload.column)
+    if not result:
+        return Response(status_code=204)
+    return Response(result, media_type="application/pdf", headers={
+        "Cache-Control": "private, no-store",
+        "Content-Disposition": 'inline; filename="highlighted-preview.pdf"',
+    })

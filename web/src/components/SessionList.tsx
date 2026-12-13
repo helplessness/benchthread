@@ -1,5 +1,6 @@
 import { toolDisplayLabel } from '../utils/userFacingLabels';
 import FeedbackDialog, { confirmAction, showFeedback } from './FeedbackDialog';
+import WorkspaceBatchDialog from './WorkspaceBatchDialog';
 import FolderIcon from './FolderIcon';
 import { useClientPlatform } from '../clientPlatform';
 import { For, Show, createSignal, createEffect, createMemo, onMount, onCleanup } from 'solid-js';
@@ -73,6 +74,7 @@ export default function SessionList(props: SessionListProps) {
   const inFlight = new Set<string>();
   const [mcpServers, setMcpServers] = createSignal<MCPServerStatus[]>([]);
   const [showWorkdirModal, setShowWorkdirModal] = createSignal(false);
+  const [batchOpen, setBatchOpen] = createSignal(false);
   const [manageWorkdirs, setManageWorkdirs] = createSignal(false);
   const workdirs = () => props.workdirs();
   const [deletedWorkdirs, setDeletedWorkdirs] = createSignal<DeletedWorkdirItem[]>([]);
@@ -83,7 +85,8 @@ export default function SessionList(props: SessionListProps) {
   const [deletingWorkdirName, setDeletingWorkdirName] = createSignal('');
   const [purgingWorkdirName, setPurgingWorkdirName] = createSignal('');
   const [restoringWorkdirName, setRestoringWorkdirName] = createSignal('');
-  const [purgeConfirmation, setPurgeConfirmation] = createSignal<{ name: string; label: string; residual: boolean; typed: string } | null>(null);
+  const [purgeConfirmation, setPurgeConfirmation] = createSignal<{ name: string; label: string; residual: boolean; updatedAt?: number } | null>(null);
+  const [purgeTyped, setPurgeTyped] = createSignal('');
   const [showUsageDetail, setShowUsageDetail] = createSignal(false);
   const [deletingSessionIds, setDeletingSessionIds] = createSignal<Record<string, boolean>>({});
   const [clearingWorkspace, setClearingWorkspace] = createSignal('');
@@ -202,6 +205,7 @@ export default function SessionList(props: SessionListProps) {
         workdir_name: s.workdir_name,
         task_runtime: s.task_runtime,
         goal_terminal_status: s.goal_terminal_status,
+        goal_status: s.goal_status,
         async_completion_unread_count: Number(s.async_completion_unread_count || 0),
         pending_question_ids: s.pending_question_ids,
         pending_permission_id: s.pending_permission_id,
@@ -295,6 +299,7 @@ export default function SessionList(props: SessionListProps) {
         summaries.map(item => [item.session_id, {
           taskRuntime: item.task_runtime,
           goalTerminalStatus: item.goal_terminal_status,
+          goalStatus: item.goal_status,
           unreadCount: Number(item.async_completion_unread_count || 0),
           questionIds: item.pending_question_ids,
           permissionId: item.pending_permission_id,
@@ -307,6 +312,7 @@ export default function SessionList(props: SessionListProps) {
           ...session,
           task_runtime: update.taskRuntime,
           goal_terminal_status: update.goalTerminalStatus,
+          goal_status: update.goalStatus,
           async_completion_unread_count: update.unreadCount,
           pending_question_ids: update.questionIds,
           pending_permission_id: update.permissionId,
@@ -494,17 +500,17 @@ export default function SessionList(props: SessionListProps) {
   };
 
   const handlePurgeWorkdir = (name: string) => {
-    const isPurgedResidual = deletedWorkdirs().some(
-      (item) => item.workspace_id === name && item.status === 'purged',
-    );
+    const item = deletedWorkdirs().find(d => d.workspace_id === name);
+    if (!item) return;
     setWorkdirError('');
-    setPurgeConfirmation({ name, label: deletedWorkdirs().find(d=>d.workspace_id===name)?.display_name || name, residual: isPurgedResidual, typed: '' });
+    setPurgeTyped('');
+    setPurgeConfirmation({ name, label: item.display_name || name, residual: item.status === 'purged', updatedAt: item.updated_at });
   };
 
   const handleConfirmPurgeWorkdir = async () => {
     const confirmation = purgeConfirmation();
     if (!confirmation) return;
-    if (confirmation.typed !== confirmation.label) {
+    if (purgeTyped() !== confirmation.label) {
       setWorkdirError('输入的 Workspace 名称不匹配，未执行永久删除。');
       return;
     }
@@ -513,7 +519,7 @@ export default function SessionList(props: SessionListProps) {
     setPurgingWorkdirName(name);
     setWorkdirError('');
     try {
-      await purgeWorkdir(name);
+      await purgeWorkdir(name, confirmation.updatedAt);
       for (let attempt = 0; attempt < 600; attempt += 1) {
         await new Promise((resolve) => window.setTimeout(resolve, 1000));
         const status = await getWorkdirPurgeStatus(name);
@@ -522,9 +528,7 @@ export default function SessionList(props: SessionListProps) {
         if (status.status === 'purge_failed') {
           throw new Error(status.error || '永久删除失败，可以在回收站中重试。');
         }
-        if (status.status === 'purging' && !status.running) {
-          await purgeWorkdir(name);
-        }
+        if (status.status !== 'purging' || !status.running) throw new Error('清理未完成，请在回收站核对后重试。');
       }
       throw new Error('永久删除仍在后台运行，请稍后重新打开回收站查看。');
     } catch (e) {
@@ -893,11 +897,13 @@ export default function SessionList(props: SessionListProps) {
       if (session.is_archived) return false;
       if (query && ![session.title, props.workspaceLabel?.(session.workspace_id || session.workdir_name || ''), session.workdir_name, session.workdir, workspacePreferences().names[sessionWorkspaceKey(session)]].some(value => String(value || '').toLocaleLowerCase().includes(query))) return false;
       const runtime = sessionStore.getSessionRuntimeState(session.session_id);
-      const active = Boolean(runtime.isRunning || runtime.runningTool);
-      const outcome = taskRuntimeSessionOutcomeBadge(session.task_runtime, session.goal_terminal_status);
-      const completed = outcome?.status === 'completed' || (!session.goal_terminal_status
+      const active = Boolean(runtime.isRunning || runtime.runningTool || (session.goal_status
+        && ['ready', 'running', 'recovering', 'waiting_external'].includes(session.goal_status)));
+      const outcome = taskRuntimeSessionOutcomeBadge(session.task_runtime, session.goal_terminal_status, session.goal_status);
+      const completed = outcome?.status === 'completed' || (!session.goal_terminal_status && !session.goal_status
         && ['completed', 'complete', 'succeeded', 'success'].includes(String(session.status || '').toLowerCase()));
-      return filter === 'all' || (filter === 'active' && active) || (filter === 'attention' && attention(session.session_id)) || (filter === 'completed' && completed);
+      const pending = ['waiting_data', 'waiting_answer', 'waiting_review', 'needs_input', 'budget_exhausted'].includes(session.goal_status || '');
+      return filter === 'all' || (filter === 'active' && active) || (filter === 'attention' && (pending || attention(session.session_id))) || (filter === 'completed' && completed);
     });
   });
   const sortGroup = (id:string) => {
@@ -1095,12 +1101,13 @@ export default function SessionList(props: SessionListProps) {
             <For each={group.sessions}>
               {(session) => {
                 const runtime = () => sessionStore.getSessionRuntimeState(session.session_id);
-                const outcomeBadge = () => taskRuntimeSessionOutcomeBadge(session.task_runtime, session.goal_terminal_status);
+                const outcomeBadge = () => taskRuntimeSessionOutcomeBadge(session.task_runtime, session.goal_terminal_status, session.goal_status);
                 const runtimeLabel = () => {
-                  if (sessionFilter() === 'attention') return attention(session.session_id)?.label || '';
+                  if (sessionFilter() === 'attention') return attention(session.session_id)?.label || outcomeBadge()?.label || '';
                   const runtimeStatus = String(runtime().status || '');
                   if (runtime().permissionRequest) return '等待权限';
                   if (runtime().questionRequest) return '等待回答';
+                  if (session.goal_status && !runtime().isRunning) return outcomeBadge()?.label || '';
                   if (runtimeStatus.includes('待接入指导（单步）') || runtimeStatus.includes('待继续（单步）')) return '待接入';
                   if (runtimeStatus.includes('待执行追加指导（单步）')) return '待执行';
                   if (runtime().runningTool?.tool_name) {
@@ -1330,6 +1337,8 @@ export default function SessionList(props: SessionListProps) {
             <div class="min-h-0 space-y-4 overflow-y-auto px-5 py-5">
               <div class="flex flex-wrap items-center gap-3 text-sm">
                 <strong class="mr-auto">工作区 <span class="ml-1 text-xs font-normal">{workdirs().length}</span></strong>
+                <button class="btn btn-sm" type="button" disabled={creatingSession() || workspaceMutationActive()}
+                  onClick={() => { setWorkdirError(''); setBatchOpen(true); }}>批量管理</button>
                 <button class="btn btn-sm" type="button" aria-pressed={manageWorkdirs()} onClick={() => setManageWorkdirs(!manageWorkdirs())}>{manageWorkdirs() ? '完成管理' : '管理'}</button>
               </div>
               <Show when={CreateProject}>
@@ -1366,7 +1375,7 @@ export default function SessionList(props: SessionListProps) {
                         onClick={() => void handleDeleteWorkdir(dir.name)}
                         disabled={workspaceMutationActive() || creatingSession()}
                       >
-                        {deletingWorkdirName() === dir.name ? '删除中...' : '删除'}
+                        {deletingWorkdirName() === dir.name ? '移入中...' : '移入回收站'}
                       </button>
                       </Show>
                     </div>
@@ -1380,7 +1389,7 @@ export default function SessionList(props: SessionListProps) {
                 <div class="space-y-2">
                   <div class="flex items-center justify-between text-xs text-[#9faeb7]">
                     <span>回收站与残留</span>
-                    <span>{deletedWorkdirs().length} 个 Workspace</span>
+                    <span>{deletedWorkdirs().length} 个工作区</span>
                   </div>
                   <div class="max-h-40 overflow-y-auto rounded-lg border border-[#3a3030] bg-[#120f10]">
                     <For each={deletedWorkdirs()}>
@@ -1494,6 +1503,16 @@ export default function SessionList(props: SessionListProps) {
         </div>
       </Show>
 
+      <Show when={batchOpen()}>
+        <WorkspaceBatchDialog active={workdirs()} deleted={deletedWorkdirs()} onClose={() => setBatchOpen(false)}
+          onRefresh={async () => {
+            const remaining = await refreshWorkdirs();
+            if (!remaining.some(item => item.name === selectedWorkdirName())) {
+              setSelectedWorkdirName(remaining[0]?.name || '');
+            }
+            await loadSessions();
+          }}/>
+      </Show>
       <Show when={purgeConfirmation()} keyed>
         {(confirmation) => (
           <div class="fixed inset-0 z-[110] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
@@ -1527,8 +1546,8 @@ export default function SessionList(props: SessionListProps) {
                   id="purge-workspace-confirmation"
                   autofocus
                   class="w-full rounded-xl border border-[#3d3536] bg-[#0f1418] px-3 py-2 text-sm text-[#e6edf3] outline-none transition-colors placeholder:text-[#6f6668] focus:border-[#c95b55]"
-                  value={confirmation.typed}
-                  onInput={(event) => setPurgeConfirmation({ ...confirmation, typed: event.currentTarget.value })}
+                  value={purgeTyped()}
+                  onInput={(event) => setPurgeTyped(event.currentTarget.value)}
                   autocomplete="off"
                 />
                 <Show when={workdirError()}>
@@ -1548,7 +1567,7 @@ export default function SessionList(props: SessionListProps) {
                   <button
                     type="submit"
                     class="rounded-xl border border-[#7c3030] bg-[#6b2929] px-4 py-2 text-sm font-semibold text-[#ffd6d2] transition-colors hover:bg-[#813333] disabled:cursor-not-allowed disabled:opacity-50"
-                    disabled={confirmation.typed !== confirmation.label}
+                    disabled={purgeTyped() !== confirmation.label}
                   >
                     {confirmation.residual ? '确认清理' : '确认永久删除'}
                   </button>
