@@ -257,6 +257,33 @@ def _public_frontend_message_metadata(message: Any) -> dict[str, Any]:
     public: dict[str, Any] = {}
     if raw.get("goal_stage_result") is True and getattr(message, "role", None) == "assistant":
         public["goal_stage_result"] = True
+    # A Wiki receipt proves the state of its own jobs, not the quality of the
+    # whole answer. Keep job IDs and raw results out of the public projection.
+    jobs = raw.get("wiki_jobs")
+    if (getattr(message, "role", None) == "assistant" and isinstance(jobs, dict)
+            and jobs and not public.get("goal_stage_result")):
+        states = tuple(jobs.values())
+        public["wiki_execution"] = {
+            "total": len(states),
+            "completed": states.count("completed"),
+            "failed": states.count("failed"),
+            "cancelled": states.count("cancelled"),
+        }
+        # Deep-link only a unique host-validated pending proposal, never a
+        # model-supplied ID in the prose. Multiple targets use the inbox.
+        targets = raw.get("wiki_review_targets")
+        if isinstance(targets, dict):
+            pending = {pid for job, pid in targets.items()
+                       if jobs.get(job) == "completed" and isinstance(pid, str)
+                       and re.fullmatch(r"wiki-proposal-[a-f0-9]{16,32}(?:-[a-f0-9]{16})?", pid)}
+            if len(pending) == 1:
+                public["wiki_execution"]["proposal_id"] = next(iter(pending))
+    # Match only explicitly attributed final replies to the selected queue item.
+    # Replaying a session must not expose the remaining private continuation data.
+    if getattr(message, "presentation", None) == "async_final" and getattr(message, "role", None) == "assistant":
+        identifier = raw.get("async_completion_identifier")
+        if isinstance(identifier, str) and re.fullmatch(r"[\w.:@-]{1,200}", identifier):
+            public["async_completion_identifier"] = identifier
     if getattr(message, "presentation", None) == "async_completion" and getattr(message, "role", None) == "assistant":
         text = raw.get("tool_result_text")
         if not isinstance(text, str) or not text:

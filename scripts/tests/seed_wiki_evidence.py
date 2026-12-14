@@ -73,6 +73,27 @@ def ambiguous_reading(wiki):
     wiki.save_page(page, expected_revision=page["revision"], actor="fixture", origin="compiler")
 
 
+def pending_on_second_page(wiki):
+    """An existing article has one change, past the first 15 suggestions."""
+    hit = next(p for p in wiki.list_pages(page_type="reading")["pages"] if p["title"] == "阅读记录")
+    page = wiki.get_page(hit["page_id"])
+    ops = [{"type": "upsert_page", "page": {"page_type": "reading", "title": f"阅读材料 {n}",
+            "claims": [{"statement": f"档案 {n} 有一条新记录。"}]}} for n in range(1, 17)]
+    ops.append({"type": "upsert_page", "page": {
+        "page_id": page["page_id"], "page_type": page["page_type"], "title": page["title"],
+        "claims": [*page["claims"], {"statement": "单独定位的变更。" + "核对同一条档案中的来源和记录。"*28,
+                                     "claim_id": "e2e-deep-link"}],
+    }})
+    wiki.stage_proposal(operations=ops, trigger_kind="manual", trigger_doc_ids=[], created_by="fixture",
+                        require_evidence=False)
+    doc = page["source_doc_ids"][0]
+    wiki.stage_proposal(
+        operations=[{"type": "upsert_page", "page": {
+            "page_type": "paper", "title": "仅书目信息示例", "source_doc_ids": [doc], "claims": [],
+        }}], trigger_kind="paper_ingest", trigger_doc_ids=[doc], created_by="fixture", require_evidence=False,
+    )
+
+
 if __name__ == "__main__":
     root = Path(sys.argv[1]).resolve()
     marker = root / "test-instance.json"
@@ -81,7 +102,28 @@ if __name__ == "__main__":
             and json.loads(marker.read_text())["isolated"] is True
             and dest.is_relative_to(root / "runtime/workdirs") and dest.is_dir()):
         raise ValueError("Only isolated Desktop workspaces are accepted")
-    if sys.argv[3:] == ["--indirect"]:
+    if sys.argv[3:] in (["--running"], ["--failed"]):
+        wiki = PaperWikiStore(library_root=dest / ".tcode/plugins/paper_research_workflow/library",
+                              workdir=str(dest), vector_search_enabled=False)
+        job_id = "wiki-job-e2e"
+        failed = sys.argv[3] == "--failed"
+        if not failed:
+            wiki.create_job(job_id=job_id, job_type="compile_document", payload={"doc_id": "e2e-document"})
+        wiki.update_job(job_id, status="failed" if failed else "running", progress=.42,
+                        message="任务中断" if failed else "校对资料中")
+    elif sys.argv[3:] == ["--pending"]:
+        pending_on_second_page(PaperWikiStore(
+            library_root=dest / ".tcode/plugins/paper_research_workflow/library",
+            workdir=str(dest), vector_search_enabled=False,
+        ))
+    elif sys.argv[3:] == ["--later-proposals"]:
+        wiki = PaperWikiStore(library_root=dest / ".tcode/plugins/paper_research_workflow/library",
+                              workdir=str(dest), vector_search_enabled=False)
+        for n in range(101):
+            wiki.stage_proposal(operations=[{"type": "upsert_page", "page": {
+                "page_type": "reading", "title": f"后续提案 {n}", "claims": [{"statement": f"记录 {n}。"}],
+            }}], trigger_kind="manual", trigger_doc_ids=[], created_by="fixture", require_evidence=False)
+    elif sys.argv[3:] == ["--indirect"]:
         wiki = PaperWikiStore(library_root=dest / ".tcode/plugins/paper_research_workflow/library",
                               workdir=str(dest), vector_search_enabled=False)
         ambiguous_reading(wiki)

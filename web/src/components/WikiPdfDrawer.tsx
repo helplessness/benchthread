@@ -5,6 +5,7 @@ export type WikiPdfTarget = {
   docId: string;
   title?: string | null;
   pageNumber?: number;
+  pageRange?: readonly [number, number];
   quote?: string;
   column?: number;
 };
@@ -17,7 +18,8 @@ export default function WikiPdfPreview(props: { target: WikiPdfTarget; workspace
   const src = () => {
     const url = (showHighlight() && annotated()) || paperLibraryPdfUrl(props.workspaceId, props.target.docId);
     const view = new URLSearchParams({ pagemode: 'none', navpanes: '0', view: 'FitH' });
-    if (props.target.pageNumber) view.set('page', String(props.target.pageNumber));
+    const firstPage = props.target.pageNumber || props.target.pageRange?.[0];
+    if (firstPage) view.set('page', String(firstPage));
     return `${url}#${view}`;
   };
   createEffect(() => {
@@ -51,6 +53,9 @@ export default function WikiPdfPreview(props: { target: WikiPdfTarget; workspace
   return <section class="wiki-pdf-preview" aria-label="原文 PDF">
     <header class="wiki-pdf-preview-header">
       <Show when={props.target.title}><p title={props.target.title || undefined}>{props.target.title}</p></Show>
+      <Show when={!props.target.pageNumber && props.target.pageRange}>{range =>
+        <span class="wiki-pdf-preview-page" role="status">第 {range()[0]}–{range()[1]} 页 · 仅定位到范围</span>
+      }</Show>
       <Show when={props.target.pageNumber}>
         <span class="wiki-pdf-preview-page" role="status">
           第 {props.target.pageNumber} 页{pending() ? showHighlight() ? ' · 正在定位摘录…' : ' · 原始文件' :

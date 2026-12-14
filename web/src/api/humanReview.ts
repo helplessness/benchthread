@@ -78,7 +78,7 @@ export async function getHumanReviewConfig(): Promise<HumanReviewConfig> {
   }
 }
 
-export type ReviewNoticeItem = Pick<HumanReviewItem, 'id'|'identifier'|'status'|'tool_server'|'tool_name'|'review_data'>;
+export type ReviewNoticeItem = Pick<HumanReviewItem, 'id'|'identifier'|'status'|'tool_server'|'tool_name'|'review_data'|'reason'>;
 
 export function getPendingReviewNotices() {
   return fetchReviewQueue<ReviewNoticeItem>(new URLSearchParams({notices_only: 'true'}));

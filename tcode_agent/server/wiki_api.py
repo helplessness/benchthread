@@ -1771,14 +1771,14 @@ async def schedule_document_compile(store, doc_id, actor, cfg, *, subset=None):
                 raise HTTPException(409,"请等待当前论文抽取完成后再补抽")
             return current
         from .wiki_review import create_owned_job
-        job = create_owned_job(store,"compile_document",{"doc_id":doc_id,"subset":subset},"等待重新抽取")
+        job = create_owned_job(store,"compile_document",{"doc_id":doc_id,"subset":subset},"等待抽取")
         job_id = job["job_id"]
 
         async def run():
             from ..memory.embedding_provider import batch_fallback_budget
             token = batch_fallback_budget.set(8)
             try:
-                store.update_job(job_id, status="running", progress=.15, message="正在重新抽取论文")
+                store.update_job(job_id, status="running", progress=.15, message="正在抽取论文")
                 compiler = paper_wiki_module().PaperWikiCompiler(wiki_store=store, library_store=library)
                 proposal = await compiler.compile_ingested_document(
                     doc_id, job_id=job_id, created_by=actor, subset=subset,
@@ -1790,11 +1790,11 @@ async def schedule_document_compile(store, doc_id, actor, cfg, *, subset=None):
                         await wiki_evidence.schedule(store, library, doc_id, visuals=False, actor=actor, automatic=True)
                     except Exception:
                         proposal["coverage"].setdefault("warnings", []).append("后台证据同步未启动，请在证据库中重试。")
-                store.update_job(job_id, status="completed", progress=1, message="重新抽取完成，请审核",
+                store.update_job(job_id, status="completed", progress=1, message="抽取完成，请审核",
                                  result={"proposal_id": proposal["proposal_id"], "coverage": proposal["coverage"]})
             except (Exception, asyncio.CancelledError) as exc:
                 store.update_job(job_id, status="failed", progress=1,
-                                 message=f"重新抽取未完成（{type(exc).__name__}），请检查模型和原文")
+                                 message=f"抽取未完成（{type(exc).__name__}），请检查模型和原文")
             finally:
                 batch_fallback_budget.reset(token)
 

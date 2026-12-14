@@ -5,6 +5,7 @@ type Props = {
   anchor: HTMLElement;
   fontSize: ReadingSize;
   pdf: boolean;
+  library?: boolean;
   onClose: () => void;
   children: JSX.Element;
 };
@@ -96,7 +97,7 @@ export default function WikiSourcePane(props: Props) {
         onPointerUp={end} onPointerCancel={end} onLostPointerCapture={end} onDblClick={() => commit(0)} onKeyDown={keys} />
     </Show>
     <header class="wk-source-header">
-      <h2>{props.pdf ? '原文 PDF' : '结论证据'}</h2>
+      <h2>{props.pdf ? '原文 PDF' : props.library ? '证据详情' : '结论证据'}</h2>
       <Show when={layout().max > layout().min}>
         <select aria-label="预览宽度" title={'当前宽度 ' + width() + ' 像素'} onChange={event => {
           const control = event.currentTarget;

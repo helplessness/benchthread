@@ -49,10 +49,16 @@ export default function WikiMeasurementReview(props: {
   proposal: WikiProposal; workspace: string; disabled: boolean; hasSelection: boolean; allowAgent: boolean;
   focusId?: { id: string }; onTypes: () => void; onEvidence: (claim: WikiClaim) => void;
   onRevise: (args: Record<string, unknown>) => Promise<void>;
+  onModeChange?: (open: boolean) => void;
 }) {
   const rows = createMemo(() => props.proposal.review_model?.operations.flatMap(op => op.claim_changes.flatMap(toRows)) || []);
   const counts = createMemo(() => buckets.map(label => ({ label, n: rows().filter(r => r.status === label).length })));
-  const [open, setOpen] = createSignal(false);
+  const [open, setExpanded] = createSignal(false);
+  const setOpen = (next:boolean) => {
+    // Capture the article's scroll before inserting the measurement rows.
+    props.onModeChange?.(next);
+    setExpanded(next);
+  };
   const [filter, setFilter] = createSignal<Bucket>('待归属');
   const [page, setPage] = createSignal(0);
   const [size, setSize] = createSignal(5);
@@ -176,8 +182,8 @@ export default function WikiMeasurementReview(props: {
   return <Show when={rows().length}>
     <section ref={panel} class="wm-review" aria-label="测量审核">
       <button type="button" class="wm-toggle" aria-expanded={open()} onClick={() => setOpen(!open())}>
-        <strong>测量审核</strong>
-        <For each={counts().filter(b => b.n)}>{b => <span>{b.label} {b.n}</span>}</For>
+        <strong>{open() ? '‹ 返回结论审核' : '测量审核'}</strong>
+        <For each={counts().filter(b => b.n)}>{b => <span data-bucket={b.label}>{b.label} {b.n}</span>}</For>
       </button>
       <Show when={open()}>
         <div class="wm-options" role="group" aria-label="测量状态">
@@ -186,6 +192,8 @@ export default function WikiMeasurementReview(props: {
               onClick={() => switchBucket(b.label)}>{b.label} {b.n}</button>
           }</For>
         </div>
+        <div class="wm-workspace" data-editing={!!checked().length}>
+        <div class="wm-records">
         <div class="wm-list" aria-label={filter() + '测量'}>
           <For each={current()}>{row =>
             <div class="wm-line" data-chosen={checked().includes(row)}>
@@ -204,8 +212,9 @@ export default function WikiMeasurementReview(props: {
           }</For>
         </div>
         <WikiReviewPager label="测量" total={visible().length} page={page()} size={size()} move={setPage} resize={setSize} />
+        </div>
         <Show when={checked()[0]} keyed fallback={<p class="wm-help">
-          {filter() === '已匹配' ? '请在下方审核目录中选择要发布的测量。' : filter() === '待核实' ?
+          {filter() === '已匹配' ? '返回结论审核，选择要发布的测量。' : filter() === '待核实' ?
             '逐条对照原文核实，未核实的数值不会发布。' : '勾选一条测量，可一起处理同篇论文中的同名对象。'}
         </p>}>{row =>
           <form class="wm-editor" onSubmit={e => { e.preventDefault(); void submit(e.currentTarget); }}>
@@ -294,6 +303,7 @@ export default function WikiMeasurementReview(props: {
             </div>
           </form>
         }</Show>
+        </div>
       </Show>
     </section>
   </Show>;

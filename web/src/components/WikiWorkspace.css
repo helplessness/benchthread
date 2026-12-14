@@ -7,8 +7,28 @@
   --wk-gutter: clamp(14px,4cqi,40px);
   --wk-rule: 1px solid var(--tcode-border);
 }
-html.studio-theme .paper-wiki-workspace { --wk-link:#305fb5; --wk-visited:#684da8; }
+html.studio-theme:not(:has(.studio-shell[data-tone=dark])) .paper-wiki-workspace { --wk-link:#305fb5; --wk-visited:#684da8; }
 .paper-wiki-workspace { color:var(--tcode-text); background:var(--tcode-surface); }
+.wk-jobs { flex:none; max-height:23%; overflow:auto; background:var(--tcode-surface-soft); border-bottom:var(--wk-rule); }
+.wk-job {
+  display:flex; flex-wrap:wrap; align-items:center; column-gap:10px; row-gap:2px;
+  padding:6px var(--wk-gutter); color:var(--tcode-text-muted); font-size:var(--wk-caption);
+  font-variant-numeric:tabular-nums; line-height:1.6;
+}
+.wk-job strong { color:var(--tcode-text); font-weight:600; }
+.wk-job [role=status] { overflow-wrap:anywhere; }
+.wk-job progress { flex:1 1 60px; height:6px; min-width:40px; max-width:160px; accent-color:var(--tcode-primary); }
+.wk-job progress::-webkit-progress-bar { background:var(--tcode-border); border-radius:5px; }
+.wk-job progress::-webkit-progress-value { background:var(--tcode-primary); border-radius:5px; }
+.wk-job button { margin-left:auto; min-height:32px; }
+.wr-empty { padding:18px 10px; border-bottom:var(--wk-rule); text-align:center; color:var(--tcode-text-muted); line-height:1.7; }
+.wiki-notes-editor-actions button {
+  padding:6px 12px; border-radius:7px; border:var(--wk-rule); font-size:13px; min-height:36px;
+}
+.wiki-notes-editor-actions button:first-child { margin-right:auto; border-color:transparent; color:var(--tcode-text-muted); }
+.wiki-notes-editor-actions button:first-child:enabled:hover { color:var(--tcode-danger); }
+.wiki-notes-editor-actions button.wk-primary { background:var(--tcode-primary); color:var(--tcode-surface); font-weight:600; }
+.wiki-notes-editor-actions button.wk-primary:enabled:hover { background:var(--tcode-primary-strong); }
 /* The desktop shell can use a smaller root font. Preserve the reading sizes
    there, but respect a larger browser or system preference. */
 [data-wiki-size] {
@@ -141,7 +161,7 @@ html .paper-wiki-body #wiki-page-directory .wk-results { flex:1; min-height:0; o
   display:inline-block; color:var(--bright); background:color-mix(in srgb,currentColor 9%,transparent);
   font-weight:600; line-height:1.55; border-radius:4px; padding:2px 7px; overflow-wrap:anywhere;
 }
-html.studio-theme .wk-entity-type { color:var(--ink); }
+html.studio-theme:not(:has(.studio-shell[data-tone=dark])) .wk-entity-type { color:var(--ink); }
 .wk-result-heading + span { margin-top:4px; }
 .wk-results mark { background:transparent; color:var(--tcode-text); font-weight:700; }
 .wk-result:hover strong { text-decoration:underline; text-underline-offset:3px; }
@@ -285,11 +305,34 @@ html .wiki-reading-page.wiki-encyclopedia .wiki-prose .markdown-content { font-s
 .wiki-inbox .wr-secondary summary {color:var(--wk-link);line-height:28px}
 .wiki-inbox .wr-jump {display:none}
 .wiki-inbox .wr-footer[data-empty=true] {position:static}
-.wiki-inbox .wr-heading {gap:3px 12px;padding-bottom:5px}
-.wiki-inbox .wm-review {margin-top:5px;padding-block:0}
-.wiki-inbox .wm-list {max-height:min(280px,33dvh);overflow:auto;scroll-padding:4px}
-.wiki-inbox .wm-toggle {min-height:38px}
-.wiki-inbox .wr-split {margin-top:9px}
+.wiki-inbox[data-open=true]>aside, .wiki-inbox[data-open=false]>main {display:none}
+html .paper-wiki-workspace .paper-wiki-body.wiki-inbox>aside {width:100%;border:none}
+.paper-wiki-body.wiki-inbox>main {padding-bottom:0}
+.wiki-inbox .wr-workspace {max-width:1330px;margin-inline:auto}
+.wiki-inbox .wr-back {display:block}
+.wiki-inbox .wr-heading {gap:2px 12px;padding-bottom:3px}
+.wiki-inbox .wr-heading>.wr-tools {padding:0;gap:2px}
+.wiki-inbox .wr-heading>.wr-extra {margin:0}
+.wiki-inbox .wr-heading>.wr-tools>button {padding:4px 6px;min-height:32px}
+.wiki-inbox .wr-nav {display:flex;align-items:center;gap:10px;border-bottom:var(--wk-rule)}
+.wiki-inbox .wr-nav:not(:has(.wm-toggle,.wr-jump)) {display:none}
+.wiki-inbox .wm-review {margin:0;padding:0;border:0;min-width:0;flex:1}
+.wiki-inbox .wm-list {max-height:min(510px,55dvh);overflow:auto;scroll-padding:4px}
+@container (max-width: 829px) {
+  .wiki-inbox .wm-workspace[data-editing=true] .wm-records {max-height:min(320px,36dvh);display:flex;flex-direction:column}
+  .wiki-inbox .wm-workspace[data-editing=true] .wm-list {min-height:85px}
+}
+.wiki-inbox .wm-review .wm-toggle {min-height:36px;gap:9px}
+.wiki-inbox .wm-toggle strong {font-size:13px}
+.wiki-inbox .wr-workspace[data-measuring=true] :is(.wr-split,.wr-jump,.wr-note,.wr-footer,.wr-tools,.wr-risks) {display:none}
+.wiki-inbox .wm-toggle[aria-expanded=true] :is(strong,span) {color:var(--wk-link)}
+.wiki-inbox .wm-toggle[aria-expanded=true] span,.wiki-inbox .wm-toggle[aria-expanded=true]::after {display:none}
+.wiki-inbox .wr-split {margin-top:8px;grid-template-columns:clamp(234px,25%,294px) minmax(0,1fr);gap:14px}
+.wiki-inbox .wr-split[data-single=true] {display:block}
+.wiki-inbox .wr-split[data-single=true] .wr-detail {border:0;padding:0}
+.wiki-inbox .wr-paper-only {padding:14px 0;border-top:var(--wk-rule);line-height:1.7}
+.wiki-inbox .wr-paper-only p {color:var(--tcode-text-muted);margin-block:2px 8px}
+.wiki-inbox .wr-paper-only button {color:var(--wk-link);margin-right:10px}
 .wiki-inbox .wr-content[data-answer=true] .wr-split {display:block;margin-top:2px}
 .wiki-inbox .wr-content[data-answer=true] .wr-tools {padding-block:4px}
 .wiki-inbox .wr-content[data-answer=true] .wr-statement {font-size:15px;line-height:1.7}
@@ -303,23 +346,54 @@ html .wiki-reading-page.wiki-encyclopedia .wiki-prose .markdown-content { font-s
     border:solid currentColor;border-width:0 1.5px 1.5px 0}
   .wiki-inbox .wr-jump[aria-expanded=true]::after {transform:rotate(225deg)}
   .wiki-inbox .wr-detail {border:none;padding:5px 0 0}
-  .wiki-inbox main {padding:9px var(--wk-gutter)}
+  .wiki-inbox main {padding:4px var(--wk-gutter) 0}
   .wiki-inbox .wr-rows {max-height:min(38dvh,280px)}
   .wiki-inbox .wr-filters {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));margin-block-start:6px}
   .wiki-inbox .wr-filters input {grid-column:1/-1}
 }
 
 .wiki-inbox .wr-page-choice {color:var(--tcode-text-muted);font-size:12px;display:flex;flex-wrap:wrap;gap:8px}
-.wiki-inbox .wr-page-choice label {padding-block:6px;cursor:pointer}
+.wiki-inbox .wr-page-choice label {padding-block:4px;cursor:pointer}
 .wiki-inbox .wr-page-choice:not(:has(label)) {display:none}
 .wiki-inbox .wr-heading details[open] {max-height:32dvh;overflow:auto}
 .wiki-inbox .wr-article > div:first-child > div {display:flex;align-items:baseline;gap:8px}
 .wiki-inbox .wr-article > div:first-child > div span:first-child {flex:none}
-.wiki-inbox .wr-article > details {margin-top:6px}
-.wiki-inbox .wr-article > div:has(> .wr-claim) {margin-top:6px}
-.wiki-inbox .wr-claim {padding-block:8px 4px}
+.wiki-inbox .wr-claim {padding-block:8px 4px;margin-top:0}
 .wiki-inbox .wr-claim-label {gap:6px}
-.wiki-inbox .wr-claim:first-child {margin-top:0}
+.wiki-inbox .wr-article-actions {display:flex;align-items:center;gap:0 12px;flex-wrap:wrap;padding-block:3px}
+.wiki-inbox .wr-article-actions nav {margin-inline-start:auto;gap:3px;padding-block:0}
+.wiki-inbox .wr-article-actions .wr-links[open] {order:1;flex-basis:100%;min-width:0}
+.wiki-inbox .wr-article-actions .wr-links[open]>summary {font-weight:600}
+.wiki-inbox .wr-claim-label:has(>[data-change=added]:only-child) {float:inline-start;line-height:24px;margin-inline-end:8px}
+.wiki-inbox .wr-claim-label:has(>[data-change=added]:only-child)+.wr-statement {margin-top:0}
+.wiki-inbox .wr-article-actions .wr-links {margin:0;font-size:12px;color:var(--wk-link)}
+.wiki-inbox .wr-links summary {line-height:28px}
+.wiki-inbox .wr-article>div:has(>.wr-claim) {margin-top:0}
+.wiki-inbox nav[aria-label$="分页"] {padding-block:3px;gap:4px}
+.wiki-inbox .wr-heading>details[open] {order:1;width:100%;padding:6px 10px;background:var(--tcode-surface-muted)}
+.wiki-inbox .wr-footer {min-height:46px;padding-block:6px}
+@container (max-width:510px) {
+  .wiki-inbox .wr-heading {gap:2px 8px}
+  .wiki-inbox .wr-nav {gap:6px}
+  .wiki-inbox .wm-review .wm-toggle {gap:5px}
+}
+@container (max-width:405px) {
+  .wiki-inbox .wr-heading>.wr-back>span,.wiki-inbox .wr-heading>details>summary>span {display:none}
+  .wiki-inbox .wr-heading {gap:0 6px}
+  .wiki-inbox .wr-heading>.wr-tools>button {padding-inline:3px}
+  .wiki-inbox .wr-heading>.wr-tools .wk-trigger {width:26px}
+  .wiki-inbox .wm-review .wm-toggle {gap:4px}
+}
+/* Counts fit according to the toggle width, not the entire Wiki panel. */
+@container (max-width:300px) {
+  .wiki-inbox .wm-toggle[aria-expanded=false] [data-bucket="已匹配"]:not(:only-of-type) {display:none}
+}
+@container (max-width:225px) {
+  .wiki-inbox .wm-toggle[aria-expanded=false] span:not(:first-of-type) {display:none}
+}
+@container (max-width:159px) {
+  .wiki-inbox .wm-toggle[aria-expanded=false] span {display:none}
+}
 
 .wiki-data-appendix .wk-export {float:inline-end;margin-inline-start:8px}
 .wiki-data-appendix > details > summary {min-height:38px;padding-block:5px;font-weight:600}

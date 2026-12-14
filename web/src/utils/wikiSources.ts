@@ -12,20 +12,21 @@ export function sourceExcerpt(value: unknown) {
 }
 
 export function wikiLocator(raw: unknown) {
-  return text(raw).replace(/,\s*chunk\s+paper-\S+$/i, '')
+  return text(raw).replace(/,\s*chunk(?:\s+paper-\S+)?$/i, '')
     .replace(/(?:表格\s*|table\s+)?table_(\d+[a-z]?)_page_\d+\b/gi, '表 $1')
     .replace(/(?:图\s*|figure\s+)?figure_(\d+[a-z]?)_page_\d+\b/gi, '图 $1')
+    .replace(/^pages?\s+(\d+)\s*[-–]\s*(\d+)\b/i, '第 $1–$2 页')
     .replace(/^page\s+(\d+)\b/i, '第 $1 页')
     .replace(/,\s*row\s+(\d+)\b/i, ' · 第 $1 行')
     .replace(/,\s*(?=(表|图) \d)/, ' · ');
 }
 
-export function sourceTitle(evidence: Record<string, any>) {
+export function sourceTitle(evidence: Record<string, any>, fallback = '来源证据') {
   const title = text(evidence.metadata?.paper_chunk?.title) || text(evidence.title);
   const locator = text(evidence.locator);
   const suffix = ' - ' + locator;
   const name = locator && title.endsWith(suffix) ? title.slice(0, -suffix.length) : title;
-  return wikiLocator(readableSourceLabel(name, '来源证据'));
+  return wikiLocator(readableSourceLabel(name, fallback));
 }
 
 export function measurementConditions(scope: WikiMeasurementScope) {
@@ -73,6 +74,12 @@ export function paperSource(evidence: Record<string, any>, claim?: WikiClaim) {
   const docId = text(citation?.doc_id || evidence.artifact_refs?.doc_id || chunk?.doc_id);
   const page = Number(evidence.wiki_anchor?.page ?? (citation?.page || citation?.page_number || chunk?.page || evidence.metadata?.paper_anchor?.page));
   const pageNumber = Number.isSafeInteger(page) && page > 0 ? page : undefined;
+  // A multi-page source is a navigation hint, never an exact match. Do not
+  // send the quote to the highlighter for a page we cannot disambiguate.
+  const span = evidence.wiki_anchor?.page_span;
+  const pageRange = !pageNumber && Array.isArray(span) && span.length >= 2 &&
+    span.every((p, i) => Number.isSafeInteger(p) && p > 0 && (!i || p > span[i-1]))
+    ? [span[0], span[span.length - 1]] as const : undefined;
   const scope = claim?.scope;
   let quote = '';
   if (scope && (!scope.source_doc_id || scope.source_doc_id === docId)) {
@@ -92,7 +99,7 @@ export function paperSource(evidence: Record<string, any>, claim?: WikiClaim) {
   if (!quote && (evidence.metadata?.extraction_source || (excerpt.length <= 600 && !excerpt.includes('|')))) {
     quote = excerpt;
   }
-  return { docId, pageNumber, title: sourceTitle(evidence), quote, column: verifiedColumn(evidence.wiki_anchor, quote) };
+  return { docId, pageNumber, pageRange, title: sourceTitle(evidence), quote, column: verifiedColumn(evidence.wiki_anchor, quote) };
 }
 
 

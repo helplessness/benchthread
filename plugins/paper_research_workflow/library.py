@@ -287,6 +287,19 @@ def _sentence_units(text: str) -> list[str]:
     ]
 
 
+def _matched_excerpt(text: str, match: re.Match[str], limit: int = 260) -> str:
+    """Keep the trigger inside the original excerpt, even after a long PDF header."""
+    start = 0
+    for split in SENTENCE_SPLIT_RE.finditer(text, 0, match.start()):
+        start = split.end()
+    after = SENTENCE_SPLIT_RE.search(text, match.end())
+    end = after.start() if after else len(text)
+    if end - start > limit:
+        # Prefer some leading context, but never clip the actual match.
+        start = max(start, min(match.start() - limit // 3, end - limit))
+    return text[start:min(end, start + limit)].strip()
+
+
 def _question_types_from_text(text: str) -> list[str]:
     lower = str(text or "").lower()
     matches: list[str] = []
@@ -2157,35 +2170,36 @@ class PaperLibraryStore:
                             "source": "table" if chunk in table_chunks else "text",
                         },
                     )
-            if SUBSTRATE_RE.search(text):
+            if context_match := SUBSTRATE_RE.search(text):
                 self._append_fact(
                     facts,
                     fact_type="passage_observation",
                     label="Substrate context",
-                    value=text[:260],
+                    value=_matched_excerpt(text, context_match),
                     anchor_id=chunk_id,
                     attributes={"source": "text"},
                 )
-            if KINETIC_RE.search(text):
+            if context_match := KINETIC_RE.search(text):
+                excerpt = _matched_excerpt(text, context_match)
                 metrics = [
                     name
                     for name in ("km", "kcat", "kcat/km", "specific activity", "activity")
-                    if name in text.lower()
+                    if name in excerpt.lower()
                 ]
                 self._append_fact(
                     facts,
                     fact_type="passage_observation",
                     label="Kinetic context",
-                    value=text[:260],
+                    value=excerpt,
                     anchor_id=chunk_id,
                     attributes={"metrics": list(dict.fromkeys(metrics)), "source": "text"},
                 )
-            if EXPERIMENT_RE.search(text):
+            if context_match := EXPERIMENT_RE.search(text):
                 self._append_fact(
                     facts,
                     fact_type="experimental_condition",
                     label="Experimental condition",
-                    value=text[:260],
+                    value=_matched_excerpt(text, context_match),
                     anchor_id=chunk_id,
                     attributes={"source": "text"},
                 )

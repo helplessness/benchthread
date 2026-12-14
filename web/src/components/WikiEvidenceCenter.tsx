@@ -19,6 +19,7 @@ type Props = {
   onQueued: () => void;
   onPage: (pageId: string, claimId?: string) => void;
   onSource: (record: EvidenceDetail['record']) => void;
+  onCloseSource: () => void;
   onChanged: () => void;
 };
 
@@ -72,15 +73,17 @@ export default function WikiEvidenceCenter(props: Props) {
   };
   const clear = () => {
     ++detailRequest;
+    props.onCloseSource();
+    setPinned('');
     setDetail(undefined); setSelected(''); setLoadingDetail(false);
     setAction(''); setReason(''); setProblem(''); setMessage('');
   };
   const reset = () => {
-    clear(); setPage(0); setChecked([]); setPinned('');
+    clear(); setPage(0); setChecked([]);
     if (container) container.scrollTop = 0;
   };
   const open = async (id: string, more = false, refresh = false) => {
-    if (id === selected() && !more && !refresh) { clear(); return; }
+    if (id === selected() && !pinned() && !more && !refresh) { clear(); return; }
     if (!more && !refresh) clear();
     const current = ++detailRequest;
     setSelected(id);
@@ -100,12 +103,17 @@ export default function WikiEvidenceCenter(props: Props) {
     if(focus.restore || (focus.workspace && focus.workspace!==props.workspace)) return;
     reset(); setBack(focus.origin); setSavedOnly(false);setFilterOpen(false);
     setMode(focus.check?'check':'list'); setQuery(''); setStatus(''); setDoc(focus.docId||'');
-    if(focus.evidenceId) { setPinned(focus.evidenceId); void open(focus.evidenceId); }
+    if(focus.evidenceId) { setPinned(focus.evidenceId); void open(focus.evidenceId,false,true); }
   }));
   createEffect(on(()=>props.active,(active,prev)=>{
     if(active && prev===false && (!props.focus||props.focus.restore) && selected() && !action() && !busy())
       void open(selected(),false,true);
   }));
+  const reload = () => {
+    setProblem('');
+    update();
+    if (selected() && !action()) void open(selected(), false, true);
+  };
   const bookmarkChanged = (event:Event) => {
     const {workspace,evidence_id,saved}=(event as CustomEvent<BookmarkEvent>).detail;
     if (props.workspace!==workspace) return;
@@ -182,7 +190,7 @@ export default function WikiEvidenceCenter(props: Props) {
     onCleanup(() => clearTimeout(timer));
   });
   function clearDetailAfterSync() {
-    if (!action()) { setSelected(''); setDetail(undefined); }
+    if (!action()) { ++detailRequest; setSelected(''); setPinned(''); setDetail(undefined); setLoadingDetail(false); }
   }
   async function execute(fn: () => Promise<void>) {
     if (busy() || signal.aborted) return;
@@ -314,13 +322,8 @@ export default function WikiEvidenceCenter(props: Props) {
           <button aria-pressed={mode()==='check'} disabled={busy()} onClick={()=>{reset();setMode('check');}}>检查 Wiki</button>
         </div>
       </div>
-      <Show when={!!pinned() && detail()}>{data=><section class="we-pinned">
-        <div class="we-count"><strong>{label(data().record)}</strong>
-          <button class="we-link" onClick={reset}>收起定位</button></div>
-        <Detail info={data()}/>
-      </section>}</Show>
       <Show when={problem()}><div class="we-alert" ref={errorElement} tabindex="-1" role="alert">
-        {problem()} <button class="we-link" onClick={()=>{clear();update();}}>刷新</button></div></Show>
+        {problem()} <button class="we-link" disabled={busy()} onClick={reload}>刷新</button></div></Show>
       <Show when={message()||running()||busy()||pending()}>
         <p role="status" class="we-status">{busy() ? '正在处理…' : running() ? job()?.message : pending() ? '正在读取…' : message()}</p>
       </Show>
@@ -352,6 +355,13 @@ export default function WikiEvidenceCenter(props: Props) {
             <button class="we-link" disabled={busy()} onClick={()=>{reset();setStatus('');setDoc('');}}>清除筛选</button>
           </div>
         </Show>
+        <Show when={pinned()}>
+          <section class="we-pinned" aria-label="定位的证据" aria-busy={loadingDetail()}>
+            <div class="we-count"><strong>{detail() ? label(detail()!.record) : loadingDetail() ? '正在定位证据…' : '无法定位证据'}</strong>
+              <button class="we-link" disabled={busy()} onClick={reset}>收起定位</button></div>
+            <Show when={detail()}>{data=><Detail info={data()}/>}</Show>
+          </section>
+        </Show>
         <Show when={doc()===loadedDoc() && paper() && inventory()?.coverage}>{coverage =>
           <section class="we-paper">
             <strong>{paper()?.title}</strong>
@@ -371,13 +381,13 @@ export default function WikiEvidenceCenter(props: Props) {
           </section>
         }</Show>
 
-        <div class="we-count"><span>共 {total()} 条证据</span><button class="we-link" onClick={()=>{clear(); update();}}>刷新</button></div>
+        <div class="we-count"><span>共 {total()} 条证据</span><button class="we-link" disabled={busy()} onClick={reload}>刷新</button></div>
         <Show when={inventory() && !pending()}>
           <For each={inventory()?.items} fallback={<p class="we-empty">{savedOnly()?'当前筛选下没有收藏。在 Wiki 或聊天来源中点「收藏」，就能在这里找回。':'没有匹配的记录。请调整筛选条件或选择已入库的论文。'}</p>}>{item=>
             <article class="we-row">
               <div class="we-record">
               <button type="button" class="we-toggle" disabled={busy()} aria-expanded={!pinned() && selected()===item.evidence_id}
-                onClick={()=>{if(pinned()) {clear();setPinned('');} void open(item.evidence_id);}}>
+                onClick={()=>void open(item.evidence_id)}>
                 <span class="we-main">
                   <strong>{label(item)}</strong>
                   <Show when={pinned() || selected()!==item.evidence_id}><span class="we-clip">{sourceExcerpt(item.excerpt)}</span></Show>

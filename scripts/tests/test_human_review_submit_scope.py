@@ -63,6 +63,9 @@ async def test_all_pending_notices_are_compact_scoped_and_not_limited_to_500(mon
     records = [dict(id=str(n), tool_args={"private":"value"}, status="pending_review",
                     review_data={"session_id":str(n), "private":"value"}) for n in range(502)]
     records.append(dict(id="done",status="approved"))
+    records[0]["reason"] = "  核对章节数  \n不需要在列表展示的附注"
+    records[1]["reason"] = "文" * 240
+    records[2]["reason"] = {"private": "do not serialize"}
     monkeypatch.setattr(api, "_load_aggregated_human_review_queue", lambda: {"reviews":records})
     monkeypatch.setattr(api, "_human_review_visible_for_request", lambda r, request: r["id"] != "501")
     monkeypatch.setattr(api, "_reconcile_resolved_human_review_runtimes", lambda rows: None)
@@ -70,6 +73,10 @@ async def test_all_pending_notices_are_compact_scoped_and_not_limited_to_500(mon
     assert page["count"] == 500 and page["total"] == 501
     notices = await api.list_human_review_queue(None, notices_only=True)
     assert notices["count"] == notices["total"] == 501
+    reasons = {r["id"]: r["reason"] for r in notices["reviews"]}
+    assert reasons["0"] == "核对章节数"
+    assert reasons["1"] == "文" * 96
+    assert reasons["2"] == ""
     assert {r["id"] for r in notices["reviews"]} == {str(n) for n in range(501)}
     assert all("tool_args" not in r and "private" not in r["review_data"] for r in notices["reviews"])
 

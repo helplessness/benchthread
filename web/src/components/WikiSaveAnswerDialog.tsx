@@ -5,6 +5,7 @@ import {sourceTitle as title, wikiLocator} from '../utils/wikiSources';
 import WikiEvidenceExcerpt from './WikiEvidenceExcerpt';
 import {BOOKMARK} from './EvidenceBookmark';
 import WikiFileSourceDialog from './WikiFileSourceDialog';
+import {confirmAction} from './FeedbackDialog';
 import './WikiSaveAnswerDialog.css';
 
 type Props = {workspaceId:string; statement:string; ids:string[]; onClose:()=>void};
@@ -26,7 +27,10 @@ export default function WikiSaveAnswerDialog(props:Props) {
   const [pages, setPages] = createSignal<{items:AnswerPage[];more:boolean}>();
   const [sources, setSources] = createSignal<{items:AnswerSource[];total:number;unavailable:number}>();
   const [picks, setPicks] = createSignal<Selected[]>([]);
-  const [statement, setStatement] = createSignal(props.statement.replace(/\[(?:evidence|knowledge):[A-Za-z0-9_.:-]+\]/g,'').trim());
+  const initialStatement = props.statement.replace(/\[(?:evidence|knowledge):[A-Za-z0-9_.:-]+\]/g,'').trim();
+  const [statement, setStatement] = createSignal(initialStatement);
+  let wikiDraft: {picks: Selected[]; savedList:boolean; query:string; offset:number} | undefined;
+  let initialPickOffered = false;
   const [error,setError] = createSignal('');
   const [outcome,setOutcome] = createSignal('');
   const [busy,setBusy] = createSignal(false);
@@ -47,8 +51,27 @@ export default function WikiSaveAnswerDialog(props:Props) {
     setOutcome(''); setError(''); setOffset(0); setQuery(''); setPicks([]);
     body.scrollTop=0;
   }
-  function close() {if(!busy()) props.onClose();}
-  function jump(s?:AnswerSource) {
+  function switchMode(next:'save'|'wiki') {
+    if (next === mode()) return;
+    if (next === 'save') wikiDraft = {picks:picks(), savedList:savedList(), query:query(), offset:offset()};
+    reset();
+    setMode(next);
+    setSavedList(next === 'wiki' && (wikiDraft?.savedList ?? !ids.length));
+    if (next === 'wiki' && wikiDraft) {
+      setPicks(wikiDraft.picks);
+      setQuery(wikiDraft.query);
+      setOffset(wikiDraft.offset);
+    }
+  }
+  async function canLeave() {
+    if (busy()) return false;
+    if (statement() === initialStatement) return true;
+    return await confirmAction('关闭后，尚未提交的结论修改不会保留。已收藏的原文不受影响。',
+      {title:'放弃结论修改？', confirmLabel:'放弃修改', tone:'warning'}) && !stop.signal.aborted;
+  }
+  async function close() {if(await canLeave()) props.onClose();}
+  async function jump(s?:AnswerSource) {
+    if (!await canLeave()) return;
     props.onClose();
     openEvidenceLibrary({workspace, evidenceId:s?.id, origin:'chat'});
   }
@@ -67,7 +90,9 @@ export default function WikiSaveAnswerDialog(props:Props) {
         if(controller.signal.aborted) return;
         setSources(data);
         if(pin) setPicks(data.items.filter(s=>!s.saved));
-        else if(!saved && !pos && data.items.length===1 && data.items[0].can_cite) {
+        else if(!initialPickOffered && !saved && !pos && data.items.length===1 && data.items[0].can_cite) {
+          // Returning from the saved list must not undo a deliberate deselection.
+          initialPickOffered = true;
           setPicks(prev=>prev.length?prev:[data.items[0]]);
         }
       } catch(e) {if(!controller.signal.aborted) setError(reason(e));}
@@ -120,12 +145,8 @@ export default function WikiSaveAnswerDialog(props:Props) {
         <button aria-label="关闭收藏与整理" disabled={busy()} onClick={close}>×</button>
       </header>
       <nav aria-label="保存方式">
-        <button class="ak-mode" disabled={busy()} aria-pressed={saving()} onClick={()=>{
-          if(!saving()){reset();setSavedList(false);setMode('save');}
-        }}>收藏原文</button>
-        <button class="ak-mode" disabled={busy()} aria-pressed={!saving()} onClick={()=>{
-          if(saving()){reset();setSavedList(!ids.length);setMode('wiki');}
-        }}>整理到 Wiki</button>
+        <button class="ak-mode" disabled={busy()} aria-pressed={saving()} onClick={()=>switchMode('save')}>收藏原文</button>
+        <button class="ak-mode" disabled={busy()} aria-pressed={!saving()} onClick={()=>switchMode('wiki')}>整理到 Wiki</button>
       </nav>
       <div class="ak-body tcode-scrollbar" ref={body}>
         <Show when={!saving()}>

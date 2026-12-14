@@ -34,6 +34,19 @@ def test_pdf_metadata_title_wins_over_upload_filename(tmp_path):
     assert PaperLibraryStore._resolve_title(None, pdf, {}, pdf.name) == "A controlled study of document layout"
 
 
+def test_fact_excerpt_keeps_trigger_instead_of_unrelated_pdf_header(tmp_path):
+    store = PaperLibraryStore(library_root=tmp_path / "library", workdir=str(tmp_path))
+    source = "Journal heading " * 30 + ". Sample records include the temperature. " + "Appendix " * 60 + "activity marker."
+    facts = store._extract_l2_facts(title="Sample", text_payload={}, table_payload={},
+        text_chunks=[{"chunk_id": "part-1", "text": source}], table_chunks=[], anchor_map={}, doc_id="example")
+    by_label = {item["label"]: item for item in facts}
+    assert by_label["Experimental condition"]["value"] == "Sample records include the temperature."
+    assert "activity" in by_label["Kinetic context"]["value"]
+    for item in (by_label["Experimental condition"], by_label["Kinetic context"]):
+        assert item["anchor_ids"] == ["part-1"]
+        assert item["value"] in source and len(item["value"]) <= 260
+
+
 def test_layout_keeps_subscripts_and_repeated_error_pairs():
     from plugins.paper_research_workflow.runtime.pdf.extract_pdf_tables import _split_layout_header
     header, body, _ = _split_layout_header([

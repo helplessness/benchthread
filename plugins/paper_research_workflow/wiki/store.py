@@ -2957,6 +2957,13 @@ class PaperWikiStore:
                 pages = [op.get("page") or {} for op in proposal["operations"]]
                 proposal["display_title"] = next((p["title"] for p in pages if p.get("title")), "")
                 proposal["claim_count"] = sum(len(p.get("claims") or []) for p in pages)
+                # A rebased proposal includes the already-published baseline.
+                # Only diff existing pages; new pages have no baseline to diff.
+                proposal["claim_change_count"] = sum(
+                    build_review_model([op])["change_count"] if op.get("before")
+                    else len((op.get("page") or {}).get("claims") or [])
+                    for op in proposal["operations"]
+                )
                 if proposal["trigger_kind"] == "measurement_repair":
                     proposal["validation"].pop("changes", None)  # full diff is loaded only from history
                 proposal["operation_count"] = len(proposal.get("operations") or [])

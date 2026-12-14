@@ -57,7 +57,7 @@
 .we-ref {display:grid; gap:1px; padding:6px 10px}
 .we-form {max-width:620px; display:grid; gap:12px}
 .we-alert,.we-warning {color:#f2b767; font-weight:550}
-html.studio-theme :is(.we-alert,.we-warning) {color:#8b4508}
+html.studio-theme :is(.we-alert,.we-warning) {color:var(--tcode-warning-text,#8b4508)}
 .we-batch {border-block-start:var(--wk-rule); padding:6px 0; justify-content:space-between}
 .we-issue-filter {margin-bottom:16px}
 .we-issue-filter select {width:auto; max-width:100%; margin:0}
@@ -94,7 +94,11 @@ html.studio-theme :is(.we-alert,.we-warning) {color:#8b4508}
 .we-record {display:flex; gap:6px; align-items:center}
 .we-record .we-toggle {flex:1;min-width:0}
 .we-record .ev-pin {flex:none}
-.we-pinned {padding:12px 16px;border:var(--wk-rule);border-inline-start:3px solid var(--wk-link);margin-bottom:18px}
+.we-pinned {padding:8px 0 0;margin-block:8px 12px}
+.we-pinned>.we-count {flex-wrap:nowrap;align-items:baseline;gap:12px;margin-bottom:6px}
+.we-pinned>.we-count strong {min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.we-pinned>.we-count button {flex:none}
+.we-pinned .we-excerpt {max-height:clamp(130px,26dvh,320px)}
 .we-center .we-heading h2 {font-family:var(--wk-serif,Georgia,"Songti SC","STSong",serif);letter-spacing:.02em}
 .we-center .we-line:has(.ev-pin) {justify-content:space-between}
 @container (max-width:540px) {

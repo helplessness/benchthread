@@ -37,6 +37,7 @@ export default function WikiVerification(props:{
   workspace:string; onChanged:()=>void; onEvidence:(id:string)=>void;
   drafts:VerificationDrafts; active:boolean;
   focus?:string; onAll:()=>void; onBack?:()=>void;
+  onReviewPending?:()=>void;
 }) {
   const [report,setReport] = createSignal<VerifyScan>();
   const [filter,setFilter] = createSignal<'pending'|'history'>('pending');
@@ -315,6 +316,7 @@ export default function WikiVerification(props:{
       </div>
       <Show when={filter()==='history'}><p class="wv-lead">已归属的记录未通过新版检查，不代表原结论错误。</p></Show>
       <div class="wv-tools">
+        <Show when={!props.focus}><span class="wv-scope">已发布条目</span></Show>
         <span class="wv-total" title={'本地已检查 '+(report()?.checked||0)+' 条，不调用模型。按同篇、同表、同对象分组。'}>
           {groups().length} 组 · {matching().length} 条
         </span>
@@ -350,7 +352,18 @@ export default function WikiVerification(props:{
           <button class="we-link" disabled={!!busy()} onClick={()=>void commit(ready(),true)}>归属原文唯一匹配项 · {ready().length}</button>
         </div>
       </Show>
-      <For each={shown()} fallback={<Show when={!busy() && report()}><p class="we-empty">当前没有符合条件的测量。</p></Show>}>
+      <For each={shown()} fallback={<Show when={!busy() && report()}>
+        <div class="we-empty">
+          <Show when={!props.focus && !query().trim() && !rows().length && !report()?.cursor}
+            fallback="当前没有符合条件的测量。">
+            已发布条目中暂无需要核验的测量。
+            <Show when={props.onReviewPending}>
+              <p>未发布的测量请在提案中审核。</p>
+              <button class="we-link" onClick={()=>props.onReviewPending?.()}>查看待审核提案 →</button>
+            </Show>
+          </Show>
+        </div>
+      </Show>}>
         {group=><GroupView group={group}/>}
       </For>
       <WikiReviewPager total={groups().length} size={size()} label="测量组" page={page()}

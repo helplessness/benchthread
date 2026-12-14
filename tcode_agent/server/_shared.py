@@ -909,7 +909,9 @@ def _frontend_outcome_validation_enabled() -> bool:
 def _public_outcome_validation(value: Any) -> dict[str, Any]:
     """Return the intentionally small verification projection used by the UI."""
 
-    return public_outcome_projection(value)
+    # A missing check (including a delegated turn without a verdict) is not
+    # an UNVERIFIED check with confidence zero.
+    return public_outcome_projection(value) if isinstance(value, dict) and value else {}
 
 
 def _is_internal_frontend_message(message: Any) -> bool:

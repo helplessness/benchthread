@@ -48,7 +48,8 @@
 .wm-line label strong { grid-column: 2; }
 .wm-line label input { margin: 0; width: 16px; height: 16px; accent-color: var(--wk-link); }
 .wm-line span:last-child, .wm-review .wm-help { color: var(--tcode-text-muted); font-size: 12px; }
-.wm-review > .wm-help { margin-block: 10px; }
+.wm-workspace > .wm-help { margin-block: 10px; }
+.wm-records { min-width: 0; container-type: inline-size; }
 .wm-review .wm-editor {
   display: grid; grid-template-columns: minmax(0,1fr); gap: 10px;
   max-width: 740px; padding-block: 14px; overflow-wrap: anywhere;
@@ -68,6 +69,15 @@
   margin: 0; padding: 6px 12px; border-left: 2px solid var(--wk-link); background: var(--wk-hover);
 }
 .wm-editor details[open] { max-height: 160px; overflow-y: auto; }
+@container (min-width: 830px) {
+  .wm-workspace[data-editing=true] {
+    display: grid; grid-template-columns: minmax(0, 48fr) minmax(0, 52fr);
+    gap: 20px; align-items: start; padding-bottom: 12px;
+  }
+  .wm-review .wm-workspace .wm-editor {
+    min-width: 0; max-width: none; padding: 0 0 0 18px; border-left: var(--wk-rule);
+  }
+}
 @container (max-width: 510px) {
   .wm-line label { grid-template-columns: auto 1fr; gap: 2px 10px; }
   .wm-line label span { grid-column: 2; }

@@ -23,7 +23,7 @@
 .ak-sheet :is(button,textarea,input,select):focus-visible {outline:2px solid var(--tcode-primary);outline-offset:2px}
 .ak-sheet small,.ak-sheet .ak-empty {font-size:13px;color:var(--tcode-text-muted)}
 .ak-sheet .ak-link {color:var(--ak-link);font-size:13px}
-.ak-sheet .ak-main {background:var(--tcode-primary);color:white;min-height:38px;padding:6px 16px;font-weight:600}
+.ak-sheet .ak-main {background:var(--tcode-primary);color:var(--tcode-surface);min-height:38px;padding:6px 16px;font-weight:600}
 .ak-sheet .ak-main:not(:disabled):hover {background:var(--tcode-primary-strong)}
 .ak-sheet :is(textarea,input[type=search],select) {
   border:1px solid var(--tcode-border-strong);border-radius:7px;color:inherit;

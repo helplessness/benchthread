@@ -844,6 +844,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
           }
 
           case 'stream_heartbeat': {
+            if (data.phase === 'wiki') notifyWikiQueue(targetSessionId);
             const heartbeatStatus = streamHeartbeatStatusText(
               data,
               Boolean(targetSessionId && contextCompactingSessions.has(targetSessionId)),
@@ -859,6 +860,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
           
           case 'message':
             if (data.role === 'assistant' && targetSessionId) {
+              if (data.metadata?.wiki_execution) notifyWikiQueue(targetSessionId, true);
               updateSessionMessages(targetSessionId, (prev) => {
                 const updated = [...prev];
                 const incomingMessageId = String(data.message_id || '').trim();
@@ -1632,6 +1634,12 @@ export async function sendMessage(message: string, options: SendMessageOptions =
       settleResolved();
     };
   });
+}
+
+function notifyWikiQueue(sessionId?: string | null, settled = false) {
+  if (!sessionId || typeof window === 'undefined') return;
+  const workspace = sessionStore.sessions().find(s => s.session_id === sessionId)?.workspace_id;
+  if (workspace) window.dispatchEvent(new CustomEvent('tcode-wiki-progress', {detail: {workspace, settled}}));
 }
 
 export async function respondQuestion(requestId: string, answer: string, sessionId = sessionStore.currentSessionId()): Promise<void> {

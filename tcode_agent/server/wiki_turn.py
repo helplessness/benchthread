@@ -1,26 +1,67 @@
 """Collect only host-validated Wiki jobs submitted under one chat turn."""
 import asyncio
+import logging
 import uuid
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Awaitable, Callable
 
 from ..types import Message
 
 
-turn_jobs = ContextVar("wiki_turn_jobs", default=None)
+@dataclass
+class WikiTurn:
+    root: Path
+    jobs: dict
+    notify: Callable[[dict], Awaitable[None]]
+    document_jobs: dict[str, str] = field(default_factory=dict)
+    locks: dict[str, asyncio.Lock] = field(default_factory=dict)
 
 
-def register(store, job, *, requested=False):
+turn_jobs: ContextVar[WikiTurn | None] = ContextVar("wiki_turn_jobs", default=None)
+
+
+async def submit_document(store, doc_id, actor, config, *, requested=False):
+    """Coalesce auto-ingest and explicit compile within this chat turn only."""
+    from .wiki_api import schedule_document_compile
+
+    scope = turn_jobs.get()
+    if scope is None or Path(store.workdir).resolve() != scope.root:
+        return await schedule_document_compile(store, doc_id, actor, config)
+    async with scope.locks.setdefault(doc_id, asyncio.Lock()):
+        key = scope.document_jobs.get(doc_id)
+        if key:
+            job = await asyncio.to_thread(store.get_job, key)
+        else:
+            job = await schedule_document_compile(store, doc_id, actor, config)
+            scope.document_jobs[doc_id] = job["job_id"]
+        await register(store, job, requested=requested)
+        return job
+
+
+async def register(store, job, *, requested=False):
     scope = turn_jobs.get()
     from ..runtime.async_resume import active_origin
     request = str((active_origin.get() or {}).get("request", "")).casefold()
     if not requested and not any(word in request for word in ("wiki", "维基", "提案")):
         return
-    if scope is not None and Path(store.workdir).resolve() == scope[0]:
-        scope[1][job["job_id"]] = store
+    if scope is None or Path(store.workdir).resolve() != scope.root:
+        return
+    if job["job_id"] in scope.jobs:
+        return
+    scope.jobs[job["job_id"]] = store
+    # The delegated worker may spend minutes preparing its own response before
+    # the parent reaches receipt(). Let an open inbox discover the job now.
+    if job.get("status") in {"queued", "running"}:
+        try:
+            await scope.notify(job)
+        except Exception:
+            # A disconnect does not undo submission. Don't trigger a retry.
+            logging.getLogger(__name__).warning("Wiki progress notification failed", exc_info=True)
 
 
-async def receipt(jobs, notify, *, timeout=600, states=None):
+async def receipt(jobs, notify, *, timeout=600, states=None, review_targets=None, compact=False):
     pending = dict(jobs)
     lines = []
     deadline = asyncio.get_running_loop().time() + timeout
@@ -34,12 +75,26 @@ async def receipt(jobs, notify, *, timeout=600, states=None):
                 proposal = await asyncio.to_thread(store.get_proposal, pid)
                 if doc not in proposal["trigger_doc_ids"]:
                     raise ValueError("Wiki 提案来源不匹配")
+                if review_targets is not None and proposal["status"] == "pending_review":
+                    review_targets[key] = pid
                 pages = proposal["operations"]
-                count = sum(len((op.get("page") or {}).get("claims", [])) for op in pages)
+                review = (proposal.get("review_model") or {}).get("operations")
+                if review is not None and len(review) == len(pages):
+                    count = sum(len(op.get("claim_changes", [])) for op in review)
+                    label = "结论变更"
+                else:
+                    count = sum(len((op.get("page") or {}).get("claims", [])) for op in pages)
+                    label = "结论"
                 state = "待审核" if proposal["status"] == "pending_review" else proposal["status"]
-                lines.append(f"研究 Wiki · {state}：{len(pages)} 项页面修改，{count} 条结论。"
-                             f"\n\n论文 `{doc}` · 提案 `{pid}`。请在「研究 Wiki → 待审核」查看。")
-                lines.extend(f"- {w}" for w in (proposal.get("validation") or {}).get("warnings", []))
+                title = f"研究 Wiki · {state}：{len(pages)} 项页面修改，{count} 条{label}。"
+                warnings = (proposal.get("validation") or {}).get("warnings", [])
+                if compact and proposal["status"] == "pending_review":
+                    if warnings:
+                        title += f"请查看提案中的 {len(warnings)} 项审核提示。"
+                    lines.append(title)
+                else:
+                    lines.append(f"{title}\n\n论文 `{doc}` · 提案 `{pid}`。")
+                    lines.extend(f"- {w}" for w in warnings)
             elif status in {"failed", "cancelled"}:
                 lines.append(f"Wiki 任务 `{key}` 未完成：{job['message']}")
             elif asyncio.get_running_loop().time() >= deadline:
@@ -63,7 +118,7 @@ def outcome(states):
     return "partial"
 
 
-async def finish_turn(agent, result, *, user_message_id, summary, states):
+async def finish_turn(agent, result, *, user_message_id, summary, states, review_targets=None):
     """Append the verified receipt without promoting the rest of a mixed request."""
     user = next((m for m in reversed(agent.messages)
                  if m.role == "user" and m.id == user_message_id), None)
@@ -78,8 +133,14 @@ async def finish_turn(agent, result, *, user_message_id, summary, states):
         result.parent_id = user.id
     answer = (result.content or "").strip()
     if summary not in answer:
-        result.content = "\n\n".join(filter(None, (answer, summary)))
+        # The agent may have composed its response before the job finished.
+        # Preserve independent work but distinguish it from the final receipt.
+        heading = "**Wiki 最终回执**（任务状态以此为准）" if answer and summary else ""
+        result.content = "\n\n".join(filter(None, (answer, heading, summary)))
     result.metadata = {**(result.metadata or {}), "wiki_jobs": states}
+    result.metadata.pop("wiki_review_targets", None)
+    if review_targets:
+        result.metadata["wiki_review_targets"] = review_targets
     if not answer:
         result.metadata["completion_source"] = "wiki_receipt"
     if agent.messages and agent.messages[-1].id == result.id and agent.messages[-1].role == "assistant":

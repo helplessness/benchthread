@@ -172,6 +172,9 @@ async def list_human_review_queue(
         # full tool arguments, attachments or the review history in this view.
         selected = [{
             **{key: r.get(key) for key in ("id", "identifier", "status", "tool_server", "tool_name")},
+            # The same short, user-facing reason as the review queue. Do not
+            # serialize arbitrary metadata or a multiline report into the bell.
+            "reason": r["reason"].strip().partition("\n")[0].strip()[:96] if isinstance(r.get("reason"), str) else "",
             "review_data": {key: (r.get("review_data") or {}).get(key) for key in ("session_id", "parent_session_id")},
         } for r in ordered]
     else:

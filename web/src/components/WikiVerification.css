@@ -16,6 +16,8 @@
 .wv-lead,.wv-group small,.wv-changes small {color:var(--tcode-text-muted);font-size:var(--wk-caption);font-weight:400;display:block}
 .wv-tools {margin:6px 0 8px; font-size:var(--wk-caption)}
 .wv-total {color:var(--tcode-text-muted);margin-inline-end:auto;font-variant-numeric:tabular-nums}
+.wv-scope {font-weight:600}
+.wv-screen .we-empty .we-link {margin-top:6px}
 .wv-screen .wv-tools select,.wv-reading .we-line select {margin:0; width:auto; max-width:100%}
 .wv-screen .wk-primary {min-height:36px; padding:4px 12px;font-weight:600;font-size:var(--wk-detail)}
 .wv-group {border-top:var(--wk-rule); font-variant-numeric:tabular-nums}

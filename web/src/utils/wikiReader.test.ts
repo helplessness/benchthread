@@ -18,6 +18,8 @@ describe('Wiki 阅读侧栏', () => {
   it('分开论文名和定位，保留正常标题与图表编号', () => {
     const locator = 'page 4, table table_1_page_4, chunk paper-123:table:table_1_page_4';
     expect(wikiLocator(locator)).toBe('第 4 页 · 表 1');
+    expect(wikiLocator('page 4, table table_1_page_4, chunk')).toBe('第 4 页 · 表 1');
+    expect(wikiLocator('pages 3-5, chunk paper-123:chunk:1')).toBe('第 3–5 页');
     expect(wikiLocator('图 figure_2b_page_5')).toBe('图 2b');
     expect(wikiLocator('表格 table_1_page_4')).toBe('表 1');
     expect(sourceTitle({title: 'Review - part II - ' + locator, locator})).toBe('Review - part II');
@@ -46,6 +48,9 @@ describe('Wiki 原文定位', () => {
     expect(paperSource({...source, citations:[{doc_id:'other',chunk_id:'one'}]}, claim).quote).toBe('');
     expect(paperSource({...source, citations:[{doc_id:'doc',chunk_id:'other'}]}, claim).quote).toBe('');
     expect(paperSource({...source, wiki_anchor:{page:0, page_span:[2,3]}}, claim).pageNumber).toBeUndefined();
+    expect(paperSource({...source, wiki_anchor:{page:0, page_span:[2,3]}}, claim).pageRange).toEqual([2,3]);
+    expect(paperSource({...source, wiki_anchor:{page:3, page_span:[2,3]}}, claim).pageRange).toBeUndefined();
+    expect(paperSource({...source, wiki_anchor:{page:0, page_span:[4,2]}}, claim).pageRange).toBeUndefined();
   });
   it('只在完整行逐项吻合且可靠时限定高亮列', () => {
     const anchor = {page:2, precision:'cell', column_index:2, row:['Alpha','24','36']};

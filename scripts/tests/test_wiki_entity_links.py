@@ -196,6 +196,9 @@ def test_retain_unselected_rebases_and_can_finish(wiki):
     updated, other = child["review_model"]["operations"]
     assert not updated["is_new"] and other["is_new"]
     assert [c["after"]["statement"] for c in updated["claim_changes"]] == ["Second."]
+    pending = wiki.list_proposals(status="pending_review")["proposals"][0]
+    assert pending["claim_count"] == 2
+    assert pending["claim_change_count"] == child["review_model"]["change_count"] == 1
     finished = wiki.approve_and_apply_proposal(
         child["proposal_id"], expected_hash=child["proposal_hash"], actor="reviewer",
         retain_unselected=True, selection={"operations": [

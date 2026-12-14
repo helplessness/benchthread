@@ -3,6 +3,7 @@ export type ResearchFocus = {
   pageId?: string;
   claimId?: string;
   proposalId?: string;
+  review?: boolean;
   saveText?: string;
   answerIds?: string[];
   evidenceId?: string;

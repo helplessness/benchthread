@@ -245,6 +245,7 @@ export type WikiProposal = {
   display_title?: string;
   undone?: boolean;
   claim_count?: number;
+  claim_change_count?: number;
   remaining_proposal_id?: string;
   proposal_id: string;
   status: string;

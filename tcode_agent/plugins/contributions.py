@@ -443,7 +443,7 @@ class SDKToolAdapter(Tool):
                         and (raw_metadata.get("worker") or {}).get("mode") == "isolated_plugin_process")
             if requested or ingested:
                 try:
-                    from ..server.wiki_api import schedule_document_compile
+                    from ..server.wiki_turn import submit_document
                     from ..server.wiki_service import _paper_wiki_plugin_config, _paper_wiki_store_for_context, workdir_utils
                     extra = context.extra or {}
                     owner = workdir_utils.WorkspaceContext(**{k: extra[k] for k in ("tenant_id","user_id","workspace_id")})
@@ -455,13 +455,14 @@ class SDKToolAdapter(Tool):
                     if not re.fullmatch(r"paper-[a-f0-9]{16}", doc_id):
                         raise ValueError("Invalid document id")
                     if requested or cfg.get("library_wiki_compile_after_ingest", True):
-                        job = await schedule_document_compile(store, doc_id, owner.user_id, cfg)
-                        from ..server.wiki_turn import register
-                        register(store, job, requested=bool(requested))
+                        job = await submit_document(store, doc_id, owner.user_id, cfg, requested=bool(requested))
                         raw_metadata["wiki_job_id"] = job["job_id"]
+                        state = {"completed": "已完成", "cancelled": "已取消", "failed": "未完成"}.get(
+                            job["status"], "已提交"
+                        )
                         output = ("" if requested else output + "\n") + (
-                            f"Wiki 后台抽取已提交：{job['job_id']}。请在文献 Wiki 查看进度和审核结果。"
-                            "不要重复编译或轮询；提案尚未生成，不能报告已完成审核。"
+                            f"Wiki 后台抽取{state}：{job['job_id']}。请在研究 Wiki → 待审核查看进度和审核结果。"
+                            "本轮不要重复编译或轮询；等待宿主回执。抽取完成不等于已批准。"
                         )
                 except Exception as exc:
                     message = f"Wiki 后台抽取未提交（{type(exc).__name__}），请检查工作区和插件设置。"

@@ -184,6 +184,29 @@ const relationSummary = (claim: Partial<WikiClaim>) => {
   ].filter(Boolean).join(' · ');
 };
 
+function ReviewStatement(props: { text: string }) {
+  let statement!: HTMLDivElement;
+  const [expanded, setExpanded] = createSignal(false);
+  const [clipped, setClipped] = createSignal(false);
+  onMount(() => {
+    // Wrapping changes with the pane width, font size and writing system.
+    const observer = new ResizeObserver(() => {
+      if (!expanded() && statement.clientHeight) {
+        setClipped(statement.scrollHeight > statement.clientHeight + 1);
+      }
+    });
+    observer.observe(statement);
+    onCleanup(() => observer.disconnect());
+  });
+  return <>
+    <div ref={statement} class="wr-statement" classList={{'wr-excerpt': !expanded()}}>{props.text}</div>
+    <Show when={clipped()}>
+      <button type="button" class="wr-expand" aria-expanded={expanded()}
+        onClick={() => setExpanded(!expanded())}>{expanded() ? '收起' : '展开全文'}</button>
+    </Show>
+  </>;
+}
+
 export default function PaperWikiWorkspace(props: Props) {
   const [viewMode, setViewMode] = createSignal<ViewMode>(props.library ? 'evidence' : 'pages');
   const [fromEvidence, setFromEvidence] = createSignal(false);
@@ -440,6 +463,8 @@ export default function PaperWikiWorkspace(props: Props) {
     }).sort((a,b) => Number(['failed','cancelled'].includes(a.status)) - Number(['failed','cancelled'].includes(b.status))).slice(0,5);
   });
   const activeJobs = createMemo(() => jobs().some((item) => item.status === 'queued' || item.status === 'running'));
+  const compiling = createMemo(() => jobs().some(job => job.job_type === 'compile_document' &&
+    (job.status === 'queued' || job.status === 'running')));
   const vectorReady = createMemo(() => stats().vector?.state?.status === 'ready' && !stats().vector?.dirty);
   const vectorLabel = createMemo(() => {
     if (!stats().vector?.available || stats().vector?.state?.status === 'below_threshold') return '仅 FTS';
@@ -752,13 +777,28 @@ export default function PaperWikiWorkspace(props: Props) {
     const scope = detailScope(), version = ++proposalsListVersion;
     const result = await listWikiProposals(workspaceId(), '', sourceId());
     if (version !== proposalsListVersion || scope !== detailScope()) return;
+    const page = selectedPage();
+    const pendingIds = (list: WikiProposal[]) => list.filter(p => page && p.status === 'pending_review'
+      && p.base_revisions?.[page.page_id] === page.revision).map(p=>p.proposal_id).sort().join(',');
+    const changedForArticle = page && !isReadOnly() && pendingIds(result.proposals) !== pendingIds(proposals());
     setProposals(result.proposals || []);
     setMoreQueue(!!result.has_more);
+    if (changedForArticle) {
+      // Update only the article's review links, not its scroll, notes or active editor.
+      void getWikiPage(page.page_id, workspaceId(), false).then(latest => {
+        if (scope === detailScope() && version === proposalsListVersion && page === selectedPage()
+            && page.revision === latest.revision) {
+          setSelectedPage({...page, pending_changes:latest.pending_changes});
+        }
+      }).catch(()=>{});
+    }
     const currentId = selectedProposal()?.proposal_id;
     if (currentId) {
       const current = result.proposals.find((item) => item.proposal_id === currentId);
       if (!current) {
-        setSelectedProposal(null);
+        // Refresh fetches only the first batch. Absence from a partial list
+        // doesn't mean a deep-linked or older proposal was removed.
+        if (!result.has_more) setSelectedProposal(null);
       } else if (!isReadOnly() && current.status !== 'pending_review') {
         const replacement = result.proposals.find(
           (item) => item.proposal_id === current.superseded_by && item.status === 'pending_review',
@@ -861,6 +901,11 @@ export default function PaperWikiWorkspace(props: Props) {
 
   const [readyScope, setReadyScope] = createSignal('');
   const scopeKey = () => JSON.stringify([workspaceId(), sourceId()]);
+  const refreshQueue = async () => {
+    const scope = detailScope();
+    try { await loadJobs(); if (scope === detailScope()) await loadProposals(); }
+    catch { if (scope === detailScope()) setError('待审核列表暂时无法刷新，请重试。'); }
+  };
   let refreshSequence = 0;
   createEffect(on(() => [workspaceId(), sourceId(), isActive()] as const, ([,,active], previous) => {
     const seq = ++refreshSequence;
@@ -905,12 +950,24 @@ export default function PaperWikiWorkspace(props: Props) {
 
   createEffect(() => {
     if (props.library || !isActive() || !activeJobs()) return;
+    let reading = false;
+    const scope = detailScope();
     const timer = window.setInterval(async () => {
+      if (reading) return;
+      reading = true;
       try {
-        await Promise.all([loadJobs(), loadStats(), loadProposals()]);
+        const previous = jobs().filter(item => ['queued','running'].includes(item.status));
+        await loadJobs();
+        if (scope !== detailScope()) return;
+        // Fetch the heavier snapshots after a job settles, not on every tick
+        // or in parallel with the terminal status (which can race the commit).
+        if (previous.some(old => !jobs().some(item => item.job_id === old.job_id &&
+            ['queued','running'].includes(item.status)))) {
+          await Promise.all([loadStats(), loadProposals()]);
+        }
       } catch {
-        // The normal refresh/error surface will report persistent failures.
-      }
+        if (scope === detailScope() && !activeJobs()) setError('任务状态已更新，请刷新待审核列表。');
+      } finally { reading = false; }
     }, 2500);
     onCleanup(() => window.clearInterval(timer));
   });
@@ -1036,6 +1093,7 @@ export default function PaperWikiWorkspace(props: Props) {
     try {
       await draftQueue.catch(() => {});
       const { draft } = await getWikiNoteDraft(page.page_id, workspaceId());
+      if (!isActive() || selectedPage() !== page || viewMode() !== 'pages') return;
       const content = draft?.content ?? page.user_notes ?? '';
       setDraftRevision(draft?.revision || 0); setDraftBase(draft?.base_revision ?? page.user_notes_revision ?? 0);
       setDraftContent(content); setEditContent(content); setEditing(true);
@@ -1043,8 +1101,9 @@ export default function PaperWikiWorkspace(props: Props) {
     } catch (e) { setError(e instanceof Error ? e.message : '读取草稿失败'); }
   };
 
-  const closeNotes = async () => {
-    if (dirtyNotes() && !await confirmAction('笔记尚未发布。保存草稿并关闭编辑器吗？')) return;
+  const closeNotes = async (explicitSave = false) => {
+    if (!explicitSave && dirtyNotes() && !await confirmAction('笔记尚未发布。保存草稿并关闭编辑器吗？',
+      {title:'离开笔记编辑器？', confirmLabel:'保存草稿并关闭'})) return;
     setSaving(true);
     try { await flushDraft(); setEditing(false); }
     catch (e) { setError(e instanceof Error ? e.message : '草稿保存失败，请重试'); }
@@ -1075,7 +1134,12 @@ export default function PaperWikiWorkspace(props: Props) {
       const notes = await updateWikiPageUserNotes({ ...current, user_notes_revision: draftBase() }, editContent(), workspaceId());
       setSelectedPage({ ...current, ...notes });
       setEditing(false);
-      setNotice(`用户笔记已保存（笔记版本 ${notes.user_notes_revision}）；Wiki 事实与 Evidence 未被修改。`);
+      setNotice('个人笔记已保存，未修改结论和证据。');
+      if (notes.user_notes) requestAnimationFrame(() => {
+        if (selectedPage()?.page_id !== current.page_id || !isActive()) return;
+        const saved = readingScroll?.querySelector<HTMLDetailsElement>('#wiki-personal-notes');
+        if (saved) { saved.open = true; saved.scrollIntoView({block:'nearest'}); }
+      });
       try { await saveWikiNoteDraft(current.page_id, workspaceId(), { expected_revision: draftRevision(), delete: true }); }
       catch { setNotice('用户笔记已保存；旧草稿清理失败，下次打开时请核对并丢弃旧草稿。'); }
     } catch (e) {
@@ -1265,7 +1329,8 @@ export default function PaperWikiWorkspace(props: Props) {
     Boolean((change.after || change.before)?.scope?.source_kind)
   );
 
-  const selectProposal = async (proposal: Pick<WikiProposal, 'proposal_id'>) => {
+  const selectProposal = async (proposal: Pick<WikiProposal, 'proposal_id'>,
+    focus?: { fromReceipt: true } | { pageId: string }) => {
     setReviewData(undefined);setReviewDraftStatus('');setRisk('');
     const current = proposalReads.begin();
     setSelectedProposal(null);
@@ -1275,6 +1340,16 @@ export default function PaperWikiWorkspace(props: Props) {
     setRegenerationInstructions('');
     try {
       const detail = await getWikiProposal(proposal.proposal_id, workspaceId(), sourceId());
+      if (!current()) return;
+      if (focus && detail.status !== 'pending_review') {
+        setNotice('该提案已处理，请查看当前待审核列表或审核历史。');
+        await refreshQueue();
+        return;
+      }
+      // Closing the previous view flushes its debounced selection. Reopening
+      // it immediately must not restore an older copy of the user's picks.
+      await saveQueue;
+      if (!current()) return;
       const data = isReadOnly() ? undefined : await reviewAction(detail,workspaceId(),'read');
       if (!current()) return;
       setSelectedProposal(detail);
@@ -1309,6 +1384,16 @@ export default function PaperWikiWorkspace(props: Props) {
           setReviewGroup(d.group||'');setReviewComment(d.comment);setRejectReason(d.reason);setReviewQuery(d.query);setReviewType(d.type);
           setRisk(d.risk);setActiveEntry(d.entry);setDirectorySize(d.size);setDirectoryPage(d.page);
           setClaimSize(d.claimSize);setClaimPage(d.claimPage);setReviewDraftStatus('已恢复审核草稿');
+        }
+        // A page shortcut takes precedence over a saved filter or cursor.
+        // Keep the draft's actual selections, notes and page sizes intact.
+        if (focus && 'pageId' in focus) {
+          const index = reviewOperations.findIndex(op => op.page_id === focus.pageId);
+          if (index >= 0) {
+            setReviewGroup(''); setRisk(''); setReviewType(''); setReviewQuery('');
+            setDirectoryPage(Math.floor(index / directorySize()));
+            setActiveEntry(index); setClaimPage(0);
+          }
         }
         setReviewData(data);
       }
@@ -1444,12 +1529,22 @@ export default function PaperWikiWorkspace(props: Props) {
     }).catch(()=>setError('请重新打开提案以加载审核结果'));
   });
 
-  const selectedReviewCount = () => (
-    selectedChangeIds().size + selectedPageFields().size
-    + (selectedProposal()?.review_model?.operations || []).filter(
-      (item) => (item.type !== 'upsert_page' || item.is_new) && selectedOperations().has(item.operation_index),
-    ).length
-  );
+  const selectedReview = createMemo(() => {
+    let created = 0, actions = 0;
+    for (const item of selectedProposal()?.review_model?.operations || []) {
+      if (!selectedOperations().has(item.operation_index)) continue;
+      if (item.type !== 'upsert_page') actions++;
+      else if (item.is_new) created++;
+    }
+    const changes = selectedChangeIds().size;
+    const fields = selectedPageFields().size;
+    const label = [
+      created && `新建 ${created} 页`, fields && `更新 ${fields} 页属性`,
+      actions && `${actions} 项页面操作`, changes && `${changes} 条结论变更`,
+    ].filter(Boolean).join(' · ');
+    return { count:created + actions + changes + fields, label };
+  });
+  const selectedReviewCount = () => selectedReview().count;
 
   const reviseMeasurement = async (args: Record<string, unknown>) => {
     const p = selectedProposal(), scope = detailScope();
@@ -1474,7 +1569,7 @@ export default function PaperWikiWorkspace(props: Props) {
       setError('请至少勾选一项页面或结论修改');
       return;
     }
-    if (!await confirmAction(`确认批准并应用已勾选的 ${selectedReviewCount()} 项 Wiki 修改？未勾选内容不会写入正式页面。`)) return;
+    if (!await confirmAction(`确认应用：${selectedReview().label}？未勾选内容不会写入正式页面。`)) return;
     if (scope !== detailScope() || selectedProposal()?.proposal_id !== proposal.proposal_id) return;
     setSaving(true);
     setError('');
@@ -1753,7 +1848,12 @@ export default function PaperWikiWorkspace(props: Props) {
     if (detail.proposalId) {
       setViewMode('review');
       setLoading(true);
-      void selectProposal({proposal_id:detail.proposalId}).finally(()=>setLoading(false));
+      void selectProposal({proposal_id:detail.proposalId}, detail.review ? {fromReceipt:true} : undefined)
+        .finally(()=>setLoading(false));
+    } else if (detail.review) {
+      setViewMode('review');
+      setSelectedProposal(null);
+      void refreshQueue();
     } else if (detail.pageId) {
       void openReference(detail.pageId,detail.claimId);
     }
@@ -1776,6 +1876,15 @@ export default function PaperWikiWorkspace(props: Props) {
       if(id && !editing()) void selectPage(id);
     };
     window.addEventListener('tcode-evidence-sources-changed', sourcesChanged);
+    // An already open review tab has no poller until it knows a job exists.
+    const wikiProgress = (event: Event) => {
+      const detail = (event as CustomEvent).detail;
+      if (!isActive() || isReadOnly() || detail?.workspace !== workspaceId()) return;
+      if (detail.settled) void Promise.all([loadStats(), refreshQueue()]).catch(()=>{});
+      else if (!activeJobs()) void loadJobs().catch(()=>{});
+    };
+    window.addEventListener('tcode-wiki-progress', wikiProgress);
+    onCleanup(()=>window.removeEventListener('tcode-wiki-progress', wikiProgress));
     onCleanup(()=>window.removeEventListener('tcode-evidence-sources-changed', sourcesChanged));
     const focusPaperWiki = (event: Event) => focusWiki((event as CustomEvent<ResearchFocus>).detail || {});
     const refreshWiki = (event: Event) => {
@@ -1868,7 +1977,8 @@ export default function PaperWikiWorkspace(props: Props) {
                 <Show when={evidencePdf(evidence)}>{pdf =>
                   <button type="button" class="wiki-inline-link"
                     onClick={() => openPdfPreview(pdf())}>
-                    打开原文 PDF{pdf().pageNumber ? ` 第 ${pdf().pageNumber} 页` : ''}
+                    打开原文 PDF{pdf().pageNumber ? ` 第 ${pdf().pageNumber} 页` :
+                      pdf().pageRange ? ` 第 ${pdf().pageRange!.join('–')} 页` : ''}
                   </button>
                 }</Show>
                 </div>
@@ -1903,7 +2013,7 @@ export default function PaperWikiWorkspace(props: Props) {
         <nav class="wiki-view-tabs elastic-tabs" aria-label="研究 Wiki">
           <TabIndicator active={viewMode()} />
           <button data-active={viewMode()==='pages'} aria-current={viewMode()==='pages'?'page':undefined} onClick={()=>setViewMode('pages')}>知识条目</button>
-          <button data-active={viewMode()==='review'} aria-current={viewMode()==='review'?'page':undefined} onClick={()=>setViewMode('review')}>待审核<Show when={reviewProposals().length}> <span>{reviewProposals().length}</span></Show></button>
+          <button data-active={viewMode()==='review'} aria-current={viewMode()==='review'?'page':undefined} onClick={()=>{setViewMode('review');void refreshQueue();}}>待审核<Show when={reviewProposals().length}> <span>{reviewProposals().length}</span></Show></button>
           <Show when={!isReadOnly() && viewMode()!=='types'}>
             <button data-active={viewMode()==='verify'} aria-current={viewMode()==='verify'?'page':undefined}
               onClick={()=>{setReviewClaim('');setReturnPage('');setViewMode('verify');}}>测量核验</button>
@@ -1977,13 +2087,13 @@ export default function PaperWikiWorkspace(props: Props) {
         </div>
       </Show>
       <Show when={visibleJobs().length > 0}>
-        <div class="border-b border-[#2a3136] bg-[#11171b]/90 px-4 py-2">
+        <div class="wk-jobs" aria-label="Wiki 任务">
           <For each={visibleJobs()}>{(job) => (
-            <div class="flex flex-wrap items-center gap-2 text-xs">
-              <span>{job.job_type === 'compile_document' ? '论文抽取' : job.job_type === 'wiki_review' ? 'Agent 审核' : job.job_type === 'wiki_evidence_sync' ? '证据同步' : job.job_type}</span>
+            <div class="wk-job">
+              <strong>{job.job_type === 'compile_document' ? '论文抽取' : job.job_type === 'wiki_review' ? 'Agent 审核' : job.job_type === 'wiki_evidence_sync' ? '证据同步' : job.job_type}</strong>
               <span role="status">{job.message || job.status}</span>
               <Show when={['running','queued'].includes(job.status)}>
-                <progress aria-label="任务进度" value={job.progress} max={1} class="w-24" />
+                <progress aria-label="任务进度" value={job.progress} max={1} />
                 <span>{Math.round(job.progress * 100)}%</span>
               </Show>
               <Show when={!isReadOnly() && job.job_type === 'compile_document'}>
@@ -2007,6 +2117,7 @@ export default function PaperWikiWorkspace(props: Props) {
           onPage={(pageId,claimId)=>{openResearchWiki({pageId,claimId,workspace:workspaceId(),origin:'evidence'});}}
           activeJob={jobs().find(j=>j.job_type==='wiki_evidence_sync' && ['queued','running'].includes(j.status))}
           onQueued={()=>{void loadJobs().catch(()=>{});}}
+          onCloseSource={()=>setSourceRevision(v=>v+1)}
           onSource={record=>{
             startEvidence(); setEvidenceLoading(false);
             setEvidenceData({...emptyEvidencePanelData(), evidence:[record], evidence_state:record.status==='active'?'complete':'inactive'});
@@ -2020,6 +2131,11 @@ export default function PaperWikiWorkspace(props: Props) {
       }</Show>
       <Show when={stats().enabled && viewMode()==='verify' && !isReadOnly() && JSON.stringify([workspaceId(),reviewClaim(),sourceRevision()])} keyed>{_workspace=>
         <WikiVerification workspace={workspaceId()} active={isActive()} drafts={drafts()}
+          onReviewPending={reviewProposals().some(p=>['paper_ingest','paper_extraction'].includes(p.trigger_kind))
+            ? ()=>{
+              if (!['paper_ingest','paper_extraction'].includes(selectedProposal()?.trigger_kind || '')) setSelectedProposal(null);
+              setViewMode('review'); void refreshQueue();
+            } : undefined}
           focus={reviewClaim()} onAll={()=>setReviewClaim('')}
           onBack={returnPage()?()=>{void openReference(returnPage());setReturnPage('');setReviewClaim('');}:undefined}
           onEvidence={id=>void openEvidence(id)} onChanged={()=>{
@@ -2161,7 +2277,7 @@ export default function PaperWikiWorkspace(props: Props) {
                           <For each={selected().pending_changes?.filter(item => item.record_count !== item.background_count)}>{pending => (
                            <button type="button" class="wiki-inline-link" onClick={() => {
                              setViewMode('review');
-                             void selectProposal({ proposal_id: pending.proposal_id });
+                             void selectProposal({ proposal_id: pending.proposal_id }, {pageId:selected().page_id});
                             }}>{pending.record_count} 条待审核资料</button>
                          )}</For>
                        </div>
@@ -2259,7 +2375,7 @@ export default function PaperWikiWorkspace(props: Props) {
                              }</Show>
                            </>}>{pending =>
                              <button type="button" class="wk-action wk-background-action" onClick={() => {
-                               setViewMode('review'); void selectProposal({ proposal_id: pending().proposal_id });
+                               setViewMode('review'); void selectProposal({ proposal_id: pending().proposal_id }, {pageId:selected().page_id});
                              }}>查看待审核建议</button>
                            }</Show>
                          </Show>
@@ -2296,7 +2412,7 @@ export default function PaperWikiWorkspace(props: Props) {
                      </Show>
                      <WikiArticleReferences page={selected()} onOpenPage={followWikiLink} onOpenPdf={openPdfPreview} />
                      <Show when={!isReadOnly() && selected().user_notes}>
-                       <details class="wiki-more-fields">
+                       <details id="wiki-personal-notes" class="wiki-more-fields">
                          <summary>我的笔记</summary>
                          <MarkdownContent content={selected().user_notes || ''} role="user" renderKey={`${selected().page_id}:notes:${selected().user_notes_revision || 0}`} />
                        </details>
@@ -2351,7 +2467,11 @@ export default function PaperWikiWorkspace(props: Props) {
                     renderKey={`${selectedPage()?.page_id || 'notes'}:notes:${selectedPage()?.user_notes_revision || 0}`}
                   /></Show>
                 </div>
-                <div class="wiki-notes-editor-actions mt-3 flex flex-wrap justify-end gap-2"><button disabled={saving()} class="min-h-11 rounded-md border border-[#303539] px-3 text-xs" onClick={() => void discardDraft()}>丢弃草稿</button><button disabled={saving()} class="min-h-11 rounded-md border border-[#303539] px-3 text-xs" onClick={() => void closeNotes()}>保存草稿并关闭</button><button class="min-h-11 rounded-md border border-[#a78bfa]/35 bg-[#a78bfa]/12 px-3 text-xs font-semibold text-[#c4b5fd] disabled:opacity-50" disabled={saving()} onClick={() => void savePage()}>{saving() ? '保存中…' : '保存笔记'}</button></div>
+                <div class="wiki-notes-editor-actions mt-3 flex flex-wrap justify-end gap-2">
+                  <button disabled={saving()} onClick={() => void discardDraft()}>丢弃草稿</button>
+                  <button disabled={saving()} onClick={() => void closeNotes(true)}>保存草稿并关闭</button>
+                  <button class="wk-primary" disabled={saving()} onClick={() => void savePage()}>{saving() ? '保存中…' : '保存笔记'}</button>
+                </div>
               </div>
               </div></Portal>
             </Show>
@@ -2362,9 +2482,9 @@ export default function PaperWikiWorkspace(props: Props) {
       <Show when={stats().enabled && viewMode() === 'review'}>
         <div data-open={!!selectedProposal()} class="paper-wiki-body flex min-h-0 flex-1 overflow-hidden wiki-inbox">
           <aside class="w-[340px] shrink-0 border-r border-[#2a3136] bg-[#11171b]/88 p-3">
-            <div class="flex items-center justify-between mb-1"><strong>{isReadOnly()?'共享提案':'条目提案'} · {reviewProposals().length}</strong><button onClick={()=>void loadProposals()}>刷新</button></div>
+            <div class="flex items-center justify-between mb-1"><strong>{isReadOnly()?'共享提案':'条目提案'} · {reviewProposals().length}</strong><button onClick={()=>void refreshQueue()}>刷新</button></div>
             <div class="tcode-scrollbar h-[calc(100%-48px)] overflow-y-auto space-y-2">
-              <Show when={reviewProposals().length > 0} fallback={<div class="rounded-xl border border-dashed border-[#303539] p-6 text-center text-xs leading-5 text-[#6f7d87]">{isReadOnly() ? '该共享范围暂无关联 Proposal。' : '暂无待审核修改。新论文入库或 Agent 提交知识修改后会出现在这里。'}</div>}>
+              <Show when={reviewProposals().length > 0} fallback={<div class="wr-empty">{isReadOnly() ? '该共享范围暂无关联提案。' : compiling() ? '正在生成提案，完成后会自动显示在这里。' : loading() ? '正在读取提案…' : '暂无待审核修改。'}</div>}>
                 <Show when={reviewProposals().length>5||queueQuery()}><input type="search" class="min-h-9 w-full rounded border border-[#515b65] bg-transparent px-2 text-sm" aria-label="搜索待审论文" placeholder="搜索论文或提案编号" value={queueQuery()} onInput={e=>{setQueueQuery(e.currentTarget.value);setQueuePage(0);}}/></Show>
                 <WikiReviewPager label="提案" total={filteredQueue().length} size={queueSize()} page={queuePage()} move={setQueuePage} resize={setQueueSize}/>
                 <Show when={!isReadOnly() && (filteredQueue().length>1 || !!batchIds().size)}>
@@ -2379,7 +2499,7 @@ export default function PaperWikiWorkspace(props: Props) {
                   <Show when={!isReadOnly()}><input type="checkbox" aria-label={'选中提案 '+proposal.proposal_id} checked={batchIds().has(proposal.proposal_id)} onChange={e=>toggleSetValue(setBatchIds,proposal.proposal_id,e.currentTarget.checked)}/></Show>
                   <button class={`min-w-0 flex-1 rounded-xl border p-3 text-left ${selectedProposal()?.proposal_id === proposal.proposal_id ? 'border-[#f1a02b]/35 bg-[#f1a02b]/9' : 'border-[#2a3136] bg-[#171c20]/60 hover:border-[#f1a02b]/25'}`} onClick={() => selectProposal(proposal)}>
                     <div class="flex items-center justify-between gap-2"><span class="line-clamp-2 text-xs font-semibold text-[#e6edf3]">{proposal.display_title || proposal.operations?.[0]?.page?.title || (proposal.trigger_kind === 'paper_extraction' ? '论文抽取' : '页面修改建议')}</span><span class={`hidden rounded-full border px-2 py-0.5 text-[9px] ${statusClass(proposal.status)}`}>{statusLabel(proposal.status)}</span></div>
-                    <div class="mt-2 text-xs text-[#bdc8d1]">{proposal.operation_count ?? proposal.operations?.length ?? 0} 页 · {proposal.claim_count ?? '—'} 条</div>
+                    <div class="mt-2 text-xs text-[#bdc8d1]">{proposal.operation_count ?? proposal.operations?.length ?? 0} 页 · {proposal.trigger_kind==='paper_ingest' && proposal.claim_change_count===0 ? '仅页面信息' : (proposal.claim_change_count ?? proposal.claim_count ?? '—') + ' 条结论变更'}</div>
                   </button>
                   </div>
                 )}</For>
@@ -2436,11 +2556,31 @@ export default function PaperWikiWorkspace(props: Props) {
               {(proposal) => {
                 const selected = () => proposal;
                 const changes = proposal.review_model?.operations[0]?.claim_changes || [];
+                const paperOnly = proposal.trigger_kind==='paper_ingest' && proposal.operations?.length===1 &&
+                  proposal.operations[0].page?.page_type==='paper' && !changes.length;
+                const [measuring, setMeasuring] = createSignal(false);
+                let reviewRoot!: HTMLDivElement;
+                let claimScroll = 0;
+                let claimFocus: HTMLElement | null = null;
+                const switchReview = (active:boolean) => {
+                  if (active===measuring()) return;
+                  const main = reviewRoot.closest('main');
+                  if (active) {
+                    claimScroll = main?.scrollTop || 0;
+                    claimFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+                  }
+                  setMeasuring(active);
+                  requestAnimationFrame(()=>{
+                    if (!main?.isConnected || !reviewRoot.isConnected || active!==measuring()) return;
+                    main.scrollTop = active ? 0 : claimScroll;
+                    if (!active && claimFocus?.isConnected) claimFocus.focus({preventScroll:true});
+                  });
+                };
                 const singleAnswer = proposal.trigger_kind==='conversation_correction' &&
                   proposal.operations?.length===1 && changes.length===1 &&
                   changes[0].after?.scope?.source_kind==='answer_references';
                 return (
-                <div class="mx-auto max-w-5xl">
+                <div class="wr-workspace" ref={reviewRoot} data-measuring={measuring()}>
                   <Show when={fileProposalSummary(selected())}>
                     {summary => <section class="rounded-2xl border border-[#38bdf8]/25 bg-[#38bdf8]/5 p-5">
                       <div class="text-[10px] uppercase tracking-[0.16em] text-[#7bd0ff]">需要你确认</div>
@@ -2455,8 +2595,26 @@ export default function PaperWikiWorkspace(props: Props) {
                     </section>}
                   </Show>
                   <div class="wr-heading">
-                    <button class="wr-back" onClick={()=>setSelectedProposal(null)}>‹ 提案列表</button>
-                    <details><summary>提案详情</summary>
+                    <button class="wr-back" onClick={()=>setSelectedProposal(null)}>‹ <span>提案</span>列表</button>
+                    <Show when={!isReadOnly() && reviewData() && !paperOnly && !fileProposalSummary(selected())}>
+                      <div class="wr-tools">
+                        <Show when={!reviewRunning()} fallback={<button disabled={saving()} onClick={()=>void handleReview('cancel')}>停止审核</button>}>
+                          <Show when={reviewData()?.policy.mode!=='manual'} fallback={<span>人工审核</span>}>
+                            <button class="wk-action" disabled={saving()} onClick={()=>void handleReview('start')}>{reviewData()?.review?.job_id?'继续审核':'Agent 审核'}</button>
+                            <WikiMenu label="更多审核操作" compact>
+                              <button disabled={saving()||!currentEntry()} onClick={()=>void handleReview('start',{operation_index:currentEntry()?.i,force:true})}>审核当前项</button>
+                              <Show when={reviewData()?.review?.job_id}>
+                                <button disabled={saving()} onClick={()=>void handleReview('start',{force:true})}>重审全部</button>
+                              </Show>
+                              <Show when={reviewData()?.policy.mode==='auto' && selected().trigger_kind==='paper_ingest'}>
+                                <button disabled={saving()} onClick={async()=>{if(await confirmAction('审核后自动批准已授权类型中全部结论均为低风险的新页面？'))void handleReview('start',{auto:true});}}>审核并批准低风险新条目</button>
+                              </Show>
+                            </WikiMenu>
+                          </Show>
+                        </Show>
+                      </div>
+                    </Show>
+                    <details><summary><span>提案</span>详情</summary>
                       <p>{selected().operations?.[0]?.page?.title}</p>
                       <code class="select-all">{selected().proposal_id}</code>
                   <For each={jobs().filter(j => j.result?.proposal_id === selected().proposal_id && j.result.coverage)}>{job =>
@@ -2464,30 +2622,10 @@ export default function PaperWikiWorkspace(props: Props) {
                   </For>
                     </details>
                   <Show when={(selected().validation?.warnings || []).length > 0 && !fileProposalSummary(selected())}><details class="wr-warnings">
-                    <summary>审核提示（{selected().validation?.warnings?.length}）</summary>
+                    <summary><span>审核</span>提示（{selected().validation?.warnings?.length}）</summary>
                     <ul class="mt-2 list-disc space-y-1 pl-5"><For each={selected().validation?.warnings || []}>{warning => <li>{warning}</li>}</For></ul>
                   </details></Show>
-                  </div>
-                  <details class="wr-content" open={!fileProposalSummary(selected())} data-answer={singleAnswer}>
-                    <summary hidden={!fileProposalSummary(selected())} class="cursor-pointer">查看审核目录</summary>
-                    <Show when={!isReadOnly() && reviewData()}>
-                      <div class="wr-tools">
-                        <Show when={!reviewRunning()} fallback={<button disabled={saving()} onClick={()=>void handleReview('cancel')}>停止审核</button>}>
-                          <Show when={reviewData()?.policy.mode!=='manual'} fallback={<span>仅人工审核 · 可在下方设置中启用 Agent</span>}>
-                          <button class="wk-action" disabled={saving()}
-                            onClick={()=>void handleReview('start')}>{reviewData()?.review?.job_id?'继续审核':'Agent 审核'}</button>
-                          <WikiMenu label="更多审核操作" compact>
-                          <button disabled={saving()||!currentEntry()} onClick={()=>void handleReview('start',{operation_index:currentEntry()?.i,force:true})}>审核当前项</button>
-                          <Show when={reviewData()?.review?.job_id}>
-                            <button disabled={saving()} onClick={()=>void handleReview('start',{force:true})}>重审全部</button>
-                          </Show>
-                          <Show when={reviewData()?.policy.mode==='auto' && selected().trigger_kind==='paper_ingest'}>
-                            <button disabled={saving()} onClick={async()=>{if(await confirmAction('审核后自动批准已授权类型中全部结论均为低风险的新页面？'))void handleReview('start',{auto:true});}}>审核并批准低风险新条目</button>
-                          </Show>
-                          </WikiMenu>
-                          </Show>
-                        </Show>
-                      </div>
+                    <Show when={!isReadOnly() && reviewData() && !fileProposalSummary(selected())}>
                       <details class="wr-extra">
                         <summary>{selected().trigger_kind==='paper_ingest'?'设置与补抽':'审核设置'}</summary>
                         <Show when={reviewData()?.review?.job_id}>
@@ -2525,6 +2663,11 @@ export default function PaperWikiWorkspace(props: Props) {
                         </details>
                       </Show>
                       </details>
+                    </Show>
+                  </div>
+                  <details class="wr-content" open={!fileProposalSummary(selected())} data-answer={singleAnswer}>
+                    <summary hidden={!fileProposalSummary(selected())} class="cursor-pointer">查看审核目录</summary>
+                    <Show when={!isReadOnly() && reviewData()}>
                       <Show when={risk() || riskCounts()[''] > (riskCounts().unknown || 0)}>
                         <div class="wr-risks">
                           <For each={['', ...Object.keys(riskNames)].filter(level => !level || level === risk() || riskCounts()[level])}>{level =>
@@ -2536,18 +2679,22 @@ export default function PaperWikiWorkspace(props: Props) {
                         </div>
                       </Show>
                     </Show>
+                    <div class="wr-nav">
+                    <Show when={!singleAnswer && !paperOnly}>
+                      <button class="wr-jump" aria-expanded={showIndex()} onClick={()=>setShowIndex(!showIndex())}>
+                        {showIndex()?'收起目录':'切换条目'} · {matchingEntries().length}
+                      </button>
+                    </Show>
                     <Show when={!isReadOnly() && ['paper_ingest','paper_extraction'].includes(selected().trigger_kind)}>
-                      <WikiMeasurementReview proposal={selected()} workspace={workspaceId()}
+                      <WikiMeasurementReview proposal={selected()} workspace={workspaceId()} onModeChange={switchReview}
                         disabled={saving() || !!reviewRunning()} hasSelection={!!selectedReviewCount()}
                         allowAgent={!!reviewData() && reviewData()?.policy.mode !== 'manual'}
                         focusId={measurementFocus()} onEvidence={claim => void openProposalEvidence(claim)}
                         onTypes={() => setViewMode('types')} onRevise={reviseMeasurement} />
                     </Show>
-                    <div class="wr-split">
-                    <Show when={!singleAnswer}>
-                    <button class="wr-jump" aria-expanded={showIndex()} onClick={()=>setShowIndex(!showIndex())}>
-                      {showIndex()?'收起目录':'切换条目'} · {matchingEntries().length}
-                    </button>
+                    </div>
+                    <div class="wr-split" data-single={singleAnswer || paperOnly}>
+                    <Show when={!singleAnswer && !paperOnly}>
                     <div class="wr-index" data-expanded={showIndex()}>
                     <div class="wr-filters">
                       <input class="min-w-0 flex-1 rounded border border-[#515b65] bg-transparent px-2 py-1" aria-label="搜索审核实体" placeholder="查找实体名称"
@@ -2597,7 +2744,7 @@ export default function PaperWikiWorkspace(props: Props) {
                           <button class="flex min-h-10 min-w-0 flex-1 items-center justify-between gap-2 text-left" aria-pressed={currentEntry()?.i===row.i}
                             onClick={()=>{setActiveEntry(row.i);setClaimPage(0);setShowIndex(false);}}>
                             <span class="truncate" title={row.title}>{row.title}</span>
-                            <span class="text-xs tabular-nums">{changes().length?count()+'/'+changes().length:
+                            <span class="text-xs tabular-nums" title={changes().length ? `共 ${reviewRows(row.i).length} 条变更，可选 ${changes().length} 条，已选 ${count()} 条` : undefined}>{changes().length?(count() ? `已选 ${count()}/${changes().length}` : `可选 ${changes().length}`) :
                               onlyBlocked(reviewOperation(row.i))?'需核验':'页面'}</span>
                           </button>
                         </div>;
@@ -2608,21 +2755,30 @@ export default function PaperWikiWorkspace(props: Props) {
                     <div class="wr-detail">
                     <For each={currentEntry() ? [currentEntry()!] : []}>{row => {
                       const operation = row.op, index = () => row.i;
+                      const eligible = createMemo(()=>selectableRows(row.i));
+                      const checkedCount = () => eligible().filter(c=>selectedChangeIds().has(c.change_id)).length;
                       return (
                       <section class="wr-article">
                          <div class="flex items-center justify-between gap-3"><div><span class="rounded-full border border-[#7bd0ff]/25 bg-[#38bdf8]/8 px-2 py-0.5 text-[9px] text-[#8ed5ff]">{operationLabel(operation)}</span><span class="line-clamp-2 text-sm font-semibold text-[#f7fafc]">{operation.page?.title || (operation as any).before?.title || '未命名页面'}</span></div><span class="text-[10px] text-[#6f7d87]">#{index() + 1}</span></div>
                          <Show when={selected().trigger_kind === 'paper_extraction' && operation.page?.summary && !operation.before}>
                            <p class="mt-2 text-xs leading-5 text-[#d8dee4]">简介：{operation.page?.summary}</p>
                          </Show>
+                        <div class="wr-article-actions">
                         <Show when={reviewOperation(index())}>{(review) => <div class="wr-page-choice">
-                          <Show when={!onlyBlocked(review()) && (review().type !== 'upsert_page' || review().is_new)}><label class="flex items-center gap-2"><input type="checkbox" disabled={isReadOnly()} checked={selectedOperations().has(index())} onChange={(event) => toggleReviewOperation(index(), event.currentTarget.checked)} /><span>{review().is_new ? '创建这个页面' : '应用这个页面操作'}</span></label></Show>
+                          <Show when={!onlyBlocked(review()) && (review().type !== 'upsert_page' || review().is_new)}>
+                            <label class="flex items-center gap-2">
+                              <input type="checkbox" disabled={isReadOnly()} checked={selectedOperations().has(index()) && checkedCount()===eligible().length}
+                                ref={el=>createEffect(()=>{el.indeterminate=checkedCount()>0 && checkedCount()<eligible().length;})}
+                                onChange={event=>toggleReviewOperation(index(),event.currentTarget.checked)} />
+                              <span>{review().is_new ? eligible().length ? `全选可用 ${eligible().length} 条` : '创建这个页面' : '应用这个页面操作'}</span>
+                            </label>
+                          </Show>
                           <Show when={review().type === 'upsert_page' && !review().is_new && review().page_fields_changed}><label class="flex items-center gap-2"><input type="checkbox" disabled={isReadOnly()} checked={selectedPageFields().has(index())} onChange={(event) => toggleSetValue(setSelectedPageFields, index(), event.currentTarget.checked)} /><span>应用标题、摘要、正文和页面属性修改</span></label></Show>
 
                         </div>}</Show>
-                        <Show when={(operation as any).before && ((operation as any).before.summary || '') !== (operation.page?.summary || '')}><div class="mt-3 grid gap-3 md:grid-cols-2"><div class="rounded-xl border border-[#da3633]/18 bg-[#da3633]/5 p-3"><div class="text-[10px] font-semibold uppercase tracking-[0.12em] text-[#ff9c96]">修改前 · r{(operation as any).before?.revision}</div><div class="mt-2 text-xs leading-5 text-[#9faeb7]">{(operation as any).before?.summary || '无摘要'}</div></div><div class="rounded-xl border border-[#38b46a]/18 bg-[#38b46a]/5 p-3"><div class="text-[10px] font-semibold uppercase tracking-[0.12em] text-[#9ee6bb]">修改后</div><div class="mt-2 text-xs leading-5 text-[#bdc8d1]">{operation.page?.summary || '无摘要'}</div></div></div></Show>
-                        <Show when={!singleAnswer && !isReadOnly() && selected().status === 'pending_review' && operation.page}>
-                          <details class="mt-3">
-                            <summary class="cursor-pointer text-sm">审核正文实体链接{(operation as any).link_candidates?.length ? ` · ${(operation as any).link_candidates.length} 条导入建议` : ''}</summary>
+                        <Show when={!singleAnswer && !paperOnly && !isReadOnly() && selected().status === 'pending_review' && operation.page}>
+                          <details class="wr-links">
+                            <summary class="cursor-pointer text-sm"><span class="sr-only">审核正文</span>实体链接{operation.link_candidates?.length ? ` · ${operation.link_candidates.length} 条建议` : ''}</summary>
                             <MarkdownContent content={operation.page?.content || ''} role="assistant" />
                             <WikiEntityLinks workspaceId={workspaceId()}
                               initialMatches={(operation as any).link_candidates || []}
@@ -2639,12 +2795,23 @@ export default function PaperWikiWorkspace(props: Props) {
                             />
                           </details>
                         </Show>
+                        <WikiReviewPager label="结论" total={reviewRows(index()).length} page={claimPage()} size={claimSize()} move={setClaimPage} resize={setClaimSize}/>
+                        </div>
+                        <Show when={(operation as any).before && ((operation as any).before.summary || '') !== (operation.page?.summary || '')}><div class="mt-3 grid gap-3 md:grid-cols-2"><div class="rounded-xl border border-[#da3633]/18 bg-[#da3633]/5 p-3"><div class="text-[10px] font-semibold uppercase tracking-[0.12em] text-[#ff9c96]">修改前 · r{(operation as any).before?.revision}</div><div class="mt-2 text-xs leading-5 text-[#9faeb7]">{(operation as any).before?.summary || '无摘要'}</div></div><div class="rounded-xl border border-[#38b46a]/18 bg-[#38b46a]/5 p-3"><div class="text-[10px] font-semibold uppercase tracking-[0.12em] text-[#9ee6bb]">修改后</div><div class="mt-2 text-xs leading-5 text-[#bdc8d1]">{operation.page?.summary || '无摘要'}</div></div></div></Show>
+                        <Show when={paperOnly}>
+                          <div class="wr-paper-only">
+                            <strong>仅论文条目</strong>
+                            <p>这次没有提取到可审核的结论。批准只会写入页面信息。</p>
+                            <Show when={!isReadOnly() && proposal.trigger_doc_ids.length===1}>
+                              <button class="wk-action" onClick={()=>openPdfPreview({docId:proposal.trigger_doc_ids[0],title:operation.page?.title})}>查看原文 PDF</button>
+                              <button class="wk-action" disabled={saving() || compiling()} onClick={()=>void controlCompile({proposal_id:proposal.proposal_id})}>重新抽取</button>
+                            </Show>
+                          </div>
+                        </Show>
                         <Show when={(reviewOperation(index())?.claim_changes || []).length > 0}>
                           <div class="mt-3 space-y-2">
-                            <WikiReviewPager label="结论" total={reviewRows(index()).length} page={claimPage()} size={claimSize()} move={setClaimPage} resize={setClaimSize}/>
                             <For each={reviewRows(index()).slice(claimPage()*claimSize(), (claimPage()+1)*claimSize()) || []}>{(change) => {
                               const claim = () => change.after || change.before;
-                              const [expanded,setExpanded]=createSignal(false);
                               const sourceLabel = () => claim() ? claimSourceLabel(claim()!) : '';
                               const fields = Object.entries(claim()?.scope?.profile_fields || {});
                               const quote = String(claim()?.scope?.source_quote || '');
@@ -2674,10 +2841,7 @@ export default function PaperWikiWorkspace(props: Props) {
                                     }</Show>
                                   </div>
                                   <Show when={change.kind === 'modified'}><div class="mt-2 rounded-lg border border-[#da3633]/15 bg-[#da3633]/5 px-3 py-2 text-[11px] leading-5 text-[#9faeb7]">修改前：{change.before?.statement}</div></Show>
-                                   <div class="wr-statement" classList={{'wr-excerpt':!expanded() && (claim()?.statement?.length||0)>110}}>{claim()?.statement}</div>
-                                   <Show when={(claim()?.statement?.length||0)>110}>
-                                     <button type="button" class="wr-expand" aria-expanded={expanded()} onClick={()=>setExpanded(!expanded())}>{expanded()?'收起':'展开全文'}</button>
-                                   </Show>
+                                  <ReviewStatement text={claim()?.statement || ''} />
                                 </div>
                               </div>
                               <div class="wr-claim-actions">
@@ -2746,7 +2910,7 @@ export default function PaperWikiWorkspace(props: Props) {
                     <div class="flex gap-3 flex-wrap"><Show when={selected().trigger_kind === 'paper_ingest' && selected().trigger_doc_ids.length === 1}>
                       <button class="wiki-inline-link min-h-11" disabled={saving()} onClick={() => void controlCompile({ proposal_id: selected().proposal_id })}>按规则重新抽取</button>
                     </Show><Show when={canRewrite(selected())}><button class="rounded-lg border border-[#38bdf8]/30 bg-[#38bdf8]/10 px-4 py-2 text-xs font-semibold text-[#8ed5ff] disabled:opacity-50" disabled={saving()} onClick={() => void regenerateProposal()}>让 LLM 重新生成</button></Show><button class="rounded-lg border border-[#da3633]/30 bg-[#da3633]/10 px-4 py-2 text-xs font-semibold text-[#ffb6b0] disabled:opacity-50" disabled={saving()} onClick={() => void rejectProposal()}>驳回</button></div></details>
-                    <footer class="wr-footer" data-empty={!selectedReviewCount() && !reviewDraftStatus()}><span>已选 {selectedReviewCount()} 项 <Show when={reviewDraftStatus()}>· {reviewDraftStatus()}</Show></span>
+                    <footer class="wr-footer" data-empty={!selectedReviewCount() && !reviewDraftStatus()}><span>{selectedReview().label || '未选择修改'} <Show when={reviewDraftStatus()}>· {reviewDraftStatus()}</Show></span>
                       <button disabled={saving()||!selectedReviewCount()} onClick={()=>void approveProposal()}>{saving()?'处理中…':'批准所选'}</button>
                     </footer>
                   </Show>
@@ -2759,10 +2923,10 @@ export default function PaperWikiWorkspace(props: Props) {
       </Show>
 
       <Show when={isActive() && viewMode() !== 'types' && (evidenceOpen() || pdfPreview())}>
-        <Portal><WikiSourcePane anchor={readingArea} fontSize={fontSize()} pdf={Boolean(pdfPreview())}
+        <Portal><WikiSourcePane anchor={readingArea} fontSize={fontSize()} pdf={Boolean(pdfPreview())} library={props.library}
           onClose={() => pdfPreview() ? closePdfPreview() : setEvidenceOpen(false)}>
           <Show when={evidenceOpen()}>
-            <section class="wiki-evidence-panel tcode-scrollbar" aria-label="结论证据" hidden={Boolean(pdfPreview())}>
+            <section class="wiki-evidence-panel tcode-scrollbar" aria-label={props.library ? '证据详情' : '结论证据'} hidden={Boolean(pdfPreview())}>
               <Show when={evidenceData().claim?.statement}>{text => <p class="wk-source-claim">{text()}</p>}</Show>
               <WikiEvidenceDetails />
             </section>
