@@ -22,13 +22,29 @@ function publicAddress(address) {
   return net.isIP(address) === 6 && /^[23][0-9a-f]{3}:/i.test(address)
     && !specialIPv6.check(address, 'ipv6') && !/^2001:db8:/i.test(address);
 }
-async function allowedURL(value) {
+// A system HTTP proxy resolves the CONNECT hostname itself. Some desktop
+// proxies return benchmark addresses to the OS instead of the site's IP.
+// Only the manual Bing view can use this route. Never dial a synthetic
+// address directly or relax the public-address policy for Agent requests.
+const bingHosts = new Set(['www.bing.com', 'cn.bing.com', 'bing.com', 'r.bing.com', 'th.bing.com', 's.cn.bing.net', 'cn.bing.net']);
+const proxyPlaceholders = new net.BlockList();
+proxyPlaceholders.addSubnet('198.18.0.0', 15);
+proxyPlaceholders.addSubnet('2001:2::', 48, 'ipv6');
+async function proxiedBing(url, blocked, manualSession) {
+  if (!manualSession || url.protocol !== 'https:' || url.port || !bingHosts.has(url.hostname)) return false;
+  if (!blocked.every(({ address }) => proxyPlaceholders.check(address, net.isIPv6(address) ? 'ipv6' : 'ipv4'))) return false;
+  // Require a single existing local proxy, without a DIRECT fallback.
+  const route = await manualSession.resolveProxy(url.href);
+  return /^(?:PROXY|HTTPS) (?:127\.0\.0\.1|\[::1\]|localhost):\d{1,5}$/i.test(route);
+}
+async function allowedURL(value, manualSession) {
   const url = new URL(value);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('browser_url_blocked');
   const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (/^(localhost)$/i.test(hostname) || /\.(local|localhost|internal)$/i.test(hostname)) throw new Error('browser_url_blocked');
   const addresses = net.isIP(hostname) ? [{ address: hostname }] : await dns.lookup(hostname, { all: true });
-  if (!addresses.length || addresses.some(item => !publicAddress(item.address))) throw new Error('browser_url_blocked');
+  const blocked = addresses.filter(item => !publicAddress(item.address));
+  if (!addresses.length || (blocked.length && !await proxiedBing(url, blocked, manualSession))) throw new Error('browser_url_blocked');
   return url.href;
 }
 
@@ -102,6 +118,7 @@ class DesktopBrowser {
     if (typeof sessionName !== 'string' || !/^manual-browser-[\w-]{1,145}$/.test(sessionName)) throw new Error('invalid_browser_scope');
     const key = crypto.createHash('sha256').update('desktop-ui:' + sessionName).digest('hex');
     const page = await this.create(key, { session: sessionName });
+    page.manual = true;
     await page.contents.loadURL('about:blank');
   }
   async reset() {
@@ -249,7 +266,10 @@ class DesktopBrowser {
       }
       // Data/blob resources remain inside the sandbox; never allow them as a document.
       if (['image', 'font', 'stylesheet'].includes(details.resourceType) && /^(data|blob):/.test(details.url)) return callback({});
-      allowedURL(details.url).then(() => callback({})).catch(() => callback({ cancel: true }));
+      allowedURL(details.url, page.manual && page.takenOver ? isolated : undefined).then(() => callback({})).catch(() => {
+        if (details.resourceType === 'mainFrame') page.navigationError = 'browser_url_blocked';
+        callback({ cancel: true });
+      });
     });
     const window = new this.BrowserWindow({ title: 'Tcode 浏览器', width: 1200, height: 850, show: false,
       webPreferences: { session: isolated, sandbox: true, contextIsolation: true, nodeIntegration: false,
@@ -268,9 +288,18 @@ class DesktopBrowser {
       window.hide();
     });
     window.on('closed', () => { page.closed = true; this.pages.delete(key); if (!profile) void isolated.clearStorageData(); });
-    contents.on('did-navigate', (_event, _url, status) => { page.httpStatus = status; page.context = null; page.revision++; });
+    contents.on('did-navigate', (_event, _url, status) => {
+      page.httpStatus = status; page.context = null; page.revision++;
+      page.navigationError = '';
+      page.failedURL = '';
+      const history = contents.navigationHistory;
+      if (page.manual && history.getActiveIndex() === 1 && history.getEntryAtIndex(0)?.url === 'about:blank') {
+        history.removeEntryAtIndex(0);
+      }
+    });
     contents.on('did-navigate-in-page', () => { page.revision++; });
     contents.on('did-finish-load', () => {
+      if (page.manual && contents.getURL() === 'about:blank') return;
       page.history.unshift({ url: contents.getURL(), title: contents.getTitle(), time: Date.now() });
       page.history.length = Math.min(page.history.length, 100);
       if (page.fitWidth && page.host) void this.fit(page).catch(() => {});
@@ -288,10 +317,10 @@ class DesktopBrowser {
     const width = await this.evaluate(page, 'Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0, innerWidth)');
     page.contents.setZoomFactor(Math.max(0.25, Math.min(1, page.view.getBounds().width / width)));
   }
-  async navigate(wc, url, { documentReady = false } = {}) {
+  async navigate(wc, url, { documentReady = false, manualSession } = {}) {
     let timer, onReady, expired = false, started = false;
     try {
-      const opening = allowedURL(url).then(target => {
+      const opening = allowedURL(url, manualSession).then(target => {
         if (expired) return;
         started = true;
         if (!documentReady) return wc.loadURL(target);
@@ -322,6 +351,7 @@ class DesktopBrowser {
     const action = payload.action;
     if (!page || !page.view || (!page.takenOver && !['state', 'detach', 'close'].includes(action))) throw new Error('browser_human_control_required');
     const wc = page.contents;
+    let preview;
     if (action === 'close') return this.action(page, {action:'close'});
     if (action === 'menu') {
       const selection = await new Promise(resolve => {
@@ -357,8 +387,40 @@ class DesktopBrowser {
       if (changed) page.view.setBounds(nextBounds);
       if (!page.view.getVisible()) page.view.setVisible(true);
       if (page.fitWidth && changed) await this.fit(page);
-    } else if (action === 'detach') this.detach(page);
-    else if (action === 'navigate') { page.navigationError = ''; await this.navigate(wc, payload.url); }
+    } else if (action === 'detach') {
+      // Preserve the last frame under a renderer menu. Never capture an
+      // Agent takeover or a login session, and never persist this image.
+      const frame = payload.preview && page.manual && page.takenOver && page.host === host
+        ? wc.capturePage().catch(() => null) : null;
+      this.detach(page);
+      if (frame) {
+        const image = await frame;
+        if (image && !image.isEmpty() && !page.closed && !page.host) {
+          preview = image.toJPEG(88).toString('base64');
+        }
+      }
+    }
+    else if (action === 'navigate' || (action === 'reload' && page.failedURL)) {
+      const url = action === 'navigate' ? payload.url : page.failedURL;
+      const request = {};
+      page.navigationPending = request;
+      page.navigationError = '';
+      page.failedURL = '';
+      try {
+        await this.navigate(wc, url, { manualSession: page.manual ? wc.session : undefined });
+      } catch (error) {
+        if (page.navigationPending === request && !page.closed) {
+          page.navigationError ||= error.message === 'browser_url_blocked' ? 'browser_url_blocked'
+            : error.message?.startsWith('browser_navigation_timeout') ? 'browser_navigation_timeout' : 'browser_load_failed';
+          if (URL.canParse(url)) {
+            const target = new URL(url);
+            if (['http:', 'https:'].includes(target.protocol) && !target.username && !target.password) page.failedURL = target.href;
+          }
+        }
+      } finally {
+        if (page.navigationPending === request) page.navigationPending = false;
+      }
+    }
     else if (action === 'back') { if (wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack(); }
     else if (action === 'forward') { if (wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward(); }
     else if (action === 'reload') wc.reload();
@@ -383,7 +445,9 @@ class DesktopBrowser {
     } else if (action === 'clear-data') {
       await wc.session.clearStorageData(); await wc.session.clearCache(); page.history = []; wc.reload();
     } else if (action !== 'state') throw new Error('invalid_browser_panel_action');
-    return { url: wc.getURL(), title: wc.getTitle(), loading: wc.isLoading() || page.navigationPending, error: page.navigationError, canGoBack: wc.navigationHistory.canGoBack(), canGoForward: wc.navigationHistory.canGoForward(), zoom: wc.getZoomFactor(), fitWidth: page.fitWidth, history: page.history, downloads: page.downloads.map(({ path, ...item }) => item), downloadsEnabled: page.downloadsEnabled, attached: page.host === host };
+    const blank = page.manual && wc.getURL() === 'about:blank';
+    return { url: blank ? '' : wc.getURL(), title: blank ? '' : wc.getTitle(), preview, loading: wc.isLoading() || !!page.navigationPending,
+      error: page.navigationError, failedURL: page.failedURL || '', canGoBack: wc.navigationHistory.canGoBack(), canGoForward: wc.navigationHistory.canGoForward(), zoom: wc.getZoomFactor(), fitWidth: page.fitWidth, history: page.history, downloads: page.downloads.map(({ path, ...item }) => item), downloadsEnabled: page.downloadsEnabled, attached: page.host === host };
   }
   async evaluate(page, expression) {
     if (!page.context) {

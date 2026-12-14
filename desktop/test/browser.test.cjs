@@ -67,6 +67,61 @@ test('desktop browser denies local, metadata, non-web and encoded IP destination
   assert.equal(publicAddress('2606:4700:4700::1111'), true);
 });
 
+test('manual Bing can delegate a synthetic DNS answer only to an existing proxy without direct fallback', async t => {
+  let addresses = ['28.0.0.87', '2001:2::34'];
+  t.mock.method(require('node:dns').promises, 'lookup', async () => addresses.map(address => ({ address })));
+  const home = 'https://www.bing.com/';
+  let route = 'PROXY 127.0.0.1:7897';
+  const manual = { resolveProxy: async () => route };
+  assert.equal(await allowedURL(home, manual), home);
+  await assert.rejects(allowedURL(home), /browser_url_blocked/);
+  addresses = ['198.18.0.2', '2001:2::2'];
+  assert.equal(await allowedURL('https://r.bing.com/a.css', manual), 'https://r.bing.com/a.css');
+  for (const url of ['https://www.bing.com.example.org/', 'https://example.com/', 'http://www.bing.com/', 'https://www.bing.com:8080/',
+    'https://user@www.bing.com/', 'https://198.18.0.1', 'https://[2001:2::1]']) {
+    await assert.rejects(allowedURL(url, manual), /browser_url_blocked/);
+  }
+  for (route of ['DIRECT', 'PROXY 127.0.0.1:7897; DIRECT', 'PROXY remote.example:7777', '']) {
+    await assert.rejects(allowedURL(home, manual), /browser_url_blocked/);
+  }
+  route = 'PROXY 127.0.0.1:7897';
+  for (const address of ['127.0.0.1', '169.254.169.254', '10.0.0.1', '::1', '2001:db8::1']) {
+    addresses = ['198.18.0.1', address];
+    await assert.rejects(allowedURL(home, manual), /browser_url_blocked/);
+  }
+});
+
+test('manual navigation errors persist across polling, stay with their tab and retry the requested page', async () => {
+  const browser = new DesktopBrowser({});
+  const url = 'https://www.bing.com/';
+  let current = 'about:blank';
+  const contents = { getURL: () => current, getTitle: () => current, isLoading: () => false, getZoomFactor: () => 1,
+    navigationHistory: { canGoBack: () => false, canGoForward: () => false } };
+  for (const session of ['first', 'second']) browser.pages.set(session, {
+    session, contents, manual: true, view: {}, takenOver: true, history: [], downloads: [], navigationError: '',
+  });
+  let fail = true;
+  browser.navigate = async (_wc, target) => {
+    assert.equal(target, url);
+    if (fail) throw new Error('browser_url_blocked');
+    current = target;
+  };
+  const call = (action, session = 'first') => browser.panel(session, {}, { action, url: action === 'navigate' ? url : undefined });
+  try {
+    const state = await call('navigate');
+    assert.equal(state.url, '');
+    assert.equal(state.title, '');
+    assert.equal(state.loading, false);
+    assert.equal((await call('state')).error, 'browser_url_blocked');
+    assert.equal((await call('state')).failedURL, url);
+    assert.equal((await call('state', 'second')).error, '');
+    fail = false;
+    assert.equal((await call('reload')).url, url);
+    assert.equal((await call('state')).error, '');
+    assert.equal((await call('state')).failedURL, '');
+  } finally { browser.pages.clear(); require('node:fs').rmSync(browser.root, { recursive: true, force: true }); }
+});
+
 test('target blank links request a new browser sidebar', () => {
   const browser = new DesktopBrowser({});
   const sent = [];

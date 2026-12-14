@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, protocol, Menu, Tray, nativeImage, dialog, shell, session, ipcMain, Notification, desktopCapturer, globalShortcut, powerMonitor, clipboard, systemPreferences, safeStorage, screen } = require('electron');
+const { app, BrowserWindow, WebContentsView, protocol, Menu, Tray, nativeImage, nativeTheme, dialog, shell, session, ipcMain, Notification, desktopCapturer, globalShortcut, powerMonitor, clipboard, systemPreferences, safeStorage, screen } = require('electron');
 const { spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
@@ -203,6 +203,12 @@ async function projectRequests(confirmation = false) {
 const folderRoute = id => '/api/desktop/project-roots?' + new URLSearchParams({workspace_id:id});
 
 function installNativeHandlers() {
+  ipcMain.handle('desktop:set-theme', (event, theme) => {
+    assertSender(event, window, origin);
+    if (theme !== 'light' && theme !== 'dark') throw new Error('无效的窗口主题');
+    nativeTheme.themeSource = theme;
+    window.setBackgroundColor(theme === 'dark' ? '#181c1b' : '#ffffff');
+  });
   installProjectCreationHandlers({ ipcMain, dialog, window, projectRequests,
     authorize: event => assertSender(event, window, origin) });
   ipcMain.handle('desktop:chat-permissions', async (event, sessionId, mode) => {
