@@ -111,7 +111,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       await click('创建任务', '[role="dialog"]');
       // A model catalog is already visible on the welcome screen. Do not type into its separate draft.
       await until('active fixture workspace', () => run(() =>
-        document.querySelector('.studio-breadcrumb')?.title === 'restart-fixture' && !document.querySelector('#new-task-workdir')));
+        document.querySelector('.studio-breadcrumb')?.textContent?.trim() === 'restart-fixture' && !document.querySelector('#new-task-workdir')));
     }
     if (phase === 'paper_browser') {
       await select('enable goal mode', toggle);
@@ -145,14 +145,28 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
         return value?.rounds_used === 2 && value.status === 'running';
       });
       await until('stage result displayed during the second round', () => bodyHas(fixture.stageReply, '阶段结果'));
+      assert.equal(await run(() => document.querySelectorAll('.goal-completion').length), 0);
       assert.equal(await bodyHas(fixture.stageReply, '最终结果'), false);
       assert.equal(await ui(fixture.stageFinal), false);
       assert((await fetch(fixture.releaseModel, { method: 'POST' })).ok);
       await until('final result displayed after continuation', () => bodyHas(fixture.stageFinal, '最终结果'));
       await until('goal completed', async () => (await getGoal(scope))?.status === 'completed');
+      const receipt = () => run(final => {
+        const labels = document.querySelectorAll('.goal-completion');
+        const label = labels[0];
+        if (labels.length !== 1 || !label.closest('[data-message-id]').innerText.includes(final)) return '';
+        return label.innerText;
+      }, fixture.stageFinal);
+      const completed = await until('completion on the final goal reply', receipt);
+      assert.match(completed, /目标模式已完成/);
+      assert.match(completed, /总用时.*\d+.*[时分秒]/);
       assert(await bodyHas(fixture.stageReply, '阶段结果'));
       await send(fixture.ordinary);
       await until('ordinary chat restored', () => bodyHas(fixture.ordinaryReply, '最终结果'));
+      assert.equal(await receipt(), completed);
+      await reload();
+      await until('ordinary response restored on reload', () => bodyHas(fixture.ordinaryReply, '最终结果'));
+      assert.equal(await until('goal duration restored on reload', receipt), completed);
       console.log('PASS: stage shown while next round runs, final shown after completion, normal chat unchanged');
       return;
     }

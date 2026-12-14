@@ -61,7 +61,7 @@ instances.createTestInstance = (temp, env) => {
 };
 const timeout = setTimeout(()=>{ console.error('Timed out'); app.exit(1); }, 90000);
 
-async function exercise(stage) {
+async function exercise(stage, workspaceId) {
   const wait = async (fn, message) => {
     for (let i=0; i<140; i++) {
       if (fn()) return fn();
@@ -129,6 +129,23 @@ async function exercise(stage) {
     await click('.we-ref','阅读记录');
     await get('.we-cell-wrap mark','24');
     await get('.wk-source-record','第 1 行');
+    return;
+  }
+  if (stage==='darkSource' || stage==='restoreSource') {
+    await click('button[aria-label="深色模式"]');
+    await get('.studio-shell[data-tone='+(stage==='darkSource'?'dark':'light')+']');
+    await get('.we-cell-wrap mark','24');
+    const pane=await get('.wiki-source-pane'), workspace=await get('.paper-wiki-workspace');
+    ensure(getComputedStyle(pane).backgroundColor===getComputedStyle(workspace).backgroundColor,
+      'Detached source did not inherit the active reading surface');
+    return;
+  }
+  if (stage==='collapseSource') {
+    await click('button[aria-label="收起右侧面板"]');
+    await get('button[aria-label="展开右侧面板"]');
+    ensure(!find('.wiki-source-pane'),'Source pane remained after hiding the inspector');
+    await click('button[aria-label="展开右侧面板"]');
+    await get('.we-cell-wrap mark','24');
     return;
   }
   if (stage==='pdf') {
@@ -246,6 +263,26 @@ async function exercise(stage) {
     ensure(!find('.wv-summary','未提交'),'Discard did not clear the draft');
     return;
   }
+  if(stage==='sharePanel'){
+    await click('.wiki-view-tabs button','知识条目');
+    await click('button[aria-label="更多操作"]');
+    await click('.wk-pop button','共享管理');
+    const dialog=await get('dialog.wiki-share-drawer[open]');
+    await get('.wiki-share-drawer [aria-label="共享范围"]');
+    ensure(dialog.contains(document.activeElement),'Share panel did not receive keyboard focus');
+    const body=await get('.wiki-share-body');
+    ensure(body.scrollWidth <= body.clientWidth+1,'Share panel overflow');
+    body.scrollTop=body.scrollHeight;
+    const close=await get('.wiki-share-drawer [aria-label="关闭共享面板"]');
+    ensure(close.getBoundingClientRect().top >= 0,'Share controls scrolled out of view');
+    body.scrollTop=0;
+    return;
+  }
+  if(stage==='dismissShare'){
+    await click('.wiki-share-drawer [aria-label="关闭共享面板"]');
+    await wait(()=>!find('dialog.wiki-share-drawer[open]'),'Dismiss sharing without changing access');
+    return;
+  }
   if(stage==='library'){
     await click('.studio-resource-nav [aria-label^="资料库"]');
     await click('.resource-library-categories button','文献');
@@ -280,6 +317,45 @@ async function exercise(stage) {
     await get('.message-keeper span','收藏与整理');
     return;
   }
+  if(stage==='chatSource'){
+    await click('[data-message-result-body] button.evidence-source-btn','查看来源');
+    await get('.evidence-title','Reading notes');
+    ensure((await get('.evidence-title')).textContent.trim()==='Reading notes','Internal locator in title');
+    await get('.evidence-locator','第 2 页 · 表 1');
+    await get('.evidence-quote td','24');
+    return;
+  }
+  if(stage==='chatImage'){
+    const first=await get('.evidence-tabs [aria-selected=true]','原文');
+    first.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));
+    await get('.evidence-tabs [aria-selected=true]','图片');
+    const image=await get('.evidence-image-button img');
+    await image.decode();
+    image.click();
+    await get('[aria-label="图片大图预览"] img');
+    window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+    ensure(!find('[aria-label="图片大图预览"]')&&find('.evidence-title'),'Closing the image closed the citation');
+    return;
+  }
+  if(stage==='chatGraph'){
+    await click('.evidence-tabs button','关联');
+    await get('.evidence-tab-content','个节点');
+    return;
+  }
+  if(stage==='switchTask'){
+    const session=await get('.session-row[aria-current=true]');
+    const id=session.dataset.sessionId;
+    await click('button','新建任务');
+    await click('.task-workdir-row input[name=workdir]');
+    await click('button','创建任务');
+    await wait(()=>find('.session-row[aria-current=true]')?.dataset.sessionId!==id && find('.session-row[aria-current=true]'));
+    ensure(!find('.evidence-title')&&!find('.companion-tab button','来源证据'),'A citation leaked into the next task');
+    await click('.session-row[data-session-id="'+id+'"]');
+    await get('.evidence-title','Reading notes');
+    await get('.evidence-tabs [aria-selected=true]','关联');
+    await get('[data-message-result-body]','原表记录了前后读数');
+    return;
+  }
   if(stage==='collect'){
     await click('button[aria-label="收藏与整理"]');
     await get('.ak-source','示例资料 1');
@@ -301,6 +377,14 @@ async function exercise(stage) {
     await get('.ak-quote[data-expanded=true]','归档末记。');
     await click('.ak-source button','收起原文');
     ensure(note.value==='两次原始读数存在差异。'&&!!find('.ak-source select'),'Source inspection lost work');
+    await click('.ak-mode','收藏原文');
+    await get('.ak-main','查看证据');
+    await click('.ak-mode','整理到 Wiki');
+    ensure((await get('.ak-source select')).value==='context_only','Switching modes lost a source');
+    await click('button[aria-label="关闭收藏与整理"]');
+    await get('.feedback-dialog[open]','放弃结论修改');
+    await click('.feedback-dialog[open] button','取消');
+    ensure((await get('.ak-sheet textarea')).value==='两次原始读数存在差异。','Accidental close lost edits');
     return;
   }
   if(stage==='stage'){
@@ -310,6 +394,7 @@ async function exercise(stage) {
     await get('.wr-claim-label','聊天整理 · 背景引用');
     ensure(!find('.paper-wiki-workspace','无摘要'),'Identical summaries should not take up space');
     ensure(!claim.querySelector('input').checked,'Chat addition was pre-approved');
+    ensure(!claim.querySelector('.wr-expand'),'Short statement offered expansion');
     ensure(!find('.wr-index')&&!find('.wr-jump'),'Single answer should not have a directory');
     await firstScreen('.wr-claim','.paper-wiki-workspace',.34);
     return;
@@ -320,7 +405,9 @@ async function exercise(stage) {
     await click('.wiki-source-pane button','关闭证据');
     const row=await get('.wr-claim','两次原始读数存在差异。');
     row.querySelector('input').click();
+    await get('.wr-footer','1 条结论变更');
     await click('.wr-footer button','批准所选');
+    await get('.feedback-dialog[open]','1 条结论变更');
     await click('.feedback-dialog[open] .feedback-primary');
     await wait(()=>!row.isConnected);
     await click('.wiki-view-tabs button','知识条目');
@@ -331,6 +418,46 @@ async function exercise(stage) {
     await get('.wiki-source-pane td','36');
     ensure(!find('.wiki-source-pane','示例资料 1'),'Unselected source leaked into the new claim');
     await click('.wiki-source-pane button','关闭证据');
+    return;
+  }
+  if(stage==='notes'){
+    await click('.wiki-reading-page button','工具');
+    await click('.wk-pop button','添加笔记');
+    const editor=await get('.wiki-notes-modal .cm-content');
+    editor.focus();
+    document.execCommand('insertText',false,'独立笔记 901');
+    await get('.wiki-notes-modal','草稿已自动保存');
+    await click('.wiki-notes-modal button','关闭编辑');
+    await click('.feedback-dialog[open] button','取消');
+    await click('.wiki-notes-modal button','保存草稿并关闭');
+    await wait(()=>!find('.wiki-notes-modal'));
+    ensure(!find('#wiki-personal-notes'),'A draft was published');
+    await click('.wiki-reading-page button','工具');
+    await click('.wk-pop button','添加笔记');
+    await get('.wiki-notes-modal .cm-content','独立笔记 901');
+    await click('.wiki-notes-editor-actions button','保存笔记');
+    await get('#wiki-personal-notes[open]','独立笔记 901');
+    await get('.wk-article-content','两次原始读数存在差异。');
+    return;
+  }
+  if(stage==='archive'){
+    await click('.wiki-reading-page button','工具');
+    await click('.wk-pop button','归档');
+    await get('.wk-notice','可以随时恢复');
+    if(find('.wiki-reading-page button','返回搜索结果'))await click('.wiki-reading-page button','返回搜索结果');
+    const select=await get('select[aria-label="页面状态筛选"]');
+    change(select,'archived');
+    await click('.wk-result','阅读记录');
+    await get('.wiki-article-kind','已归档');
+    await click('.wiki-reading-page button','工具');
+    await click('.wk-pop button','恢复');
+    await get('.wk-notice','页面已恢复');
+    if(find('.wiki-reading-page button','返回搜索结果'))await click('.wiki-reading-page button','返回搜索结果');
+    change(await get('select[aria-label="页面状态筛选"]'),'active');
+    await click('.wk-result','阅读记录');
+    await get('.wk-article-content','两次原始读数存在差异。');
+    await click('#wiki-personal-notes summary');
+    await get('#wiki-personal-notes[open]','独立笔记 901');
     return;
   }
   if(stage==='noSource'){
@@ -357,17 +484,85 @@ async function exercise(stage) {
     await click('button[aria-label="关闭收藏与整理"]');
     return;
   }
+  if(stage==='discover'){
+    await click('.wiki-view-tabs button','待审核');
+    await get('.wr-empty','暂无待审核修改');
+    return;
+  }
+  if(stage==='running'){
+    const signal = workspace => window.dispatchEvent(new CustomEvent('tcode-wiki-progress',{detail:{workspace}}));
+    signal('not-this-workspace');
+    await new Promise(r=>setTimeout(r,250));
+    ensure(!find('.wk-job'),'Cross-workspace notification revealed a job');
+    signal(workspaceId);
+    await get('.wk-job','校对资料中');
+    await get('.wr-empty','完成后会自动显示');
+    return;
+  }
+  if(stage==='failedJob'){
+    await get('.wk-job','任务中断');
+    await get('.wk-job button','重新抽取');
+    ensure(!find('.wk-job button','取消抽取'),'A terminal job is still cancellable');
+    return;
+  }
+  if(stage==='pending'){
+    await click('.wiki-view-tabs button','知识条目');
+    await get('.wiki-reading-page button','返回搜索结果');
+    window.dispatchEvent(new CustomEvent('tcode-wiki-progress',{detail:{workspace:workspaceId,settled:true}}));
+    await click('.wiki-article-contents button','1 条待审核资料');
+    await get('.wr-claim','单独定位的变更');
+    await get('.wr-article','#17');
+    const excerpt = await get('.wr-statement','单独定位的变更');
+    await get('.wr-expand','展开全文');
+    const short = excerpt.clientHeight;
+    ensure(short < excerpt.scrollHeight,'Expansion control offered for an untruncated statement');
+    await click('.wr-expand','展开全文');
+    await wait(()=>excerpt.clientHeight>short && excerpt.clientHeight===excerpt.scrollHeight);
+    await click('.wr-expand','收起');
+    await wait(()=>excerpt.clientHeight===short);
+    return;
+  }
+  if(stage==='paperOnly'){
+    await click('.wr-back');
+    await click('.wiki-inbox aside button','仅书目信息示例');
+    await get('.wr-paper-only','没有提取到可审核的结论');
+    ensure(!find('.wr-tools')&&!find('.wr-jump')&&!find('.wr-links'),'Empty article offered irrelevant review actions');
+    const retry=await get('.wr-paper-only button','重新抽取');
+    ensure(!retry.disabled,'Retry is unavailable');
+    await click('.wr-paper-only button','查看原文 PDF');
+    await get('.wiki-pdf-preview iframe');
+    await click('.wiki-source-close','关闭预览');
+    return;
+  }
+  if(stage==='queueRollover'){
+    const detail = await get('.wr-paper-only');
+    window.dispatchEvent(new CustomEvent('tcode-wiki-progress',{detail:{workspace:workspaceId,settled:true}}));
+    await get('.wiki-view-tabs button','待审核 100');
+    ensure(find('.wr-paper-only')===detail,'Refreshing the first batch closed a previously loaded older proposal');
+    await click('.wr-back');
+    await click('.wiki-inbox aside button','加载更早的提案');
+    await get('.wiki-inbox aside strong','条目提案 · 103');
+    return;
+  }
   if(stage==='citation'){
     await click('button','新建任务');
     const radio=await get('.task-workdir-row input[name=workdir]');
     ensure(document.querySelectorAll('.task-workdir-row').length===1,'Unexpected fixture workspaces');
     radio.click();
     await click('button','创建任务');
-    await wait(()=>!find('#new-task-heading') && find('.studio-breadcrumb')?.title);
+    await wait(()=>!find('#new-task-heading') && find('.studio-breadcrumb')?.textContent?.trim());
     window.dispatchEvent(new CustomEvent('tcode-open-citation',{detail:{ref:{kind:'evidence',id:'note:1'}}}));
     await get('.evidence-title','示例资料 1');
     await click('.evidence-title + .ev-pin button','收藏');
     await get('.evidence-title + .ev-pin button','已收藏');
+    await click('.evidence-title + .ev-pin button','证据库');
+    await get('.we-pinned','示例资料 1');
+    await firstScreen('.we-filters input','.we-center',.3);
+    await click('.we-pinned .we-link','查看完整来源');
+    await get('.wk-source-header','证据详情');
+    await click('.we-pinned .we-link','收起定位');
+    ensure(!find('.wiki-source-pane'),'A dismissed record left a stale source on screen');
+    await click('.companion-tabs button','来源证据');
     await click('.evidence-title + .ev-pin button','证据库');
     await get('.we-pinned','示例资料 1');
     await click('.we-pinned .ev-pin button','已收藏');
@@ -416,7 +611,7 @@ app.on('browser-window-created',(_,win)=>win.webContents.on('did-finish-load',as
         body:JSON.stringify({name:id})}).then(r=>r.json())).workdir.path;
     });
     assert(fs.realpathSync(work).startsWith(fs.realpathSync(profile.root)+path.sep));
-    const sample = (...args)=>execFileSync(path.join(root,'.desktop-venv/bin/python'),['-B','-m','scripts.tests.seed_wiki_evidence',profile.root,work,...args],
+    const sample = (...args)=>execFileSync(process.env.TCODE_DESKTOP_PYTHON || path.join(root,'.desktop-venv/bin/python'),['-B','-m','scripts.tests.seed_wiki_evidence',profile.root,work,...args],
       {env:profile.environment, cwd:root,timeout:20000});
     sample();
     paperId=await run(async()=>{
@@ -425,7 +620,7 @@ app.on('browser-window-created',(_,win)=>win.webContents.on('did-finish-load',as
       return list.items.find(i=>i.evidence_id.endsWith(':table:table_1_page_2'))?.evidence_id;
     });
     assert(paperId);
-    for(const step of ['start','open','save','status','pdf','sync','reopen','repair','verify','undo','fromArticle','agent','cache','draft','library','citation']) {
+    for(const step of ['start','open','save','status','darkSource','restoreSource','collapseSource','pdf','sync','reopen','repair','verify','undo','fromArticle','agent','cache','draft','sharePanel','dismissShare','library','citation']) {
       if(step==='repair')sample('--missing');
       if(step==='agent'){
         assert.equal(calls.length,0,'Opening, saving, checking or committing contacted a model');
@@ -446,8 +641,15 @@ app.on('browser-window-created',(_,win)=>win.webContents.on('did-finish-load',as
     console.log('PASS chat');await capture('chat');
     const n=chatCalls.length;
     assert(n>0);
-    for(const step of ['collect','compose','stage','accept','noSource']){
+    for(const step of ['chatSource','chatImage','chatGraph','switchTask','collect','compose','stage','accept','notes','archive','noSource']){
       await run(exercise,step); console.log('PASS',step); await capture(step);
+    }
+    for(const step of ['discover','running','failedJob','pending','paperOnly','queueRollover']){
+      if(step==='running')sample('--running');
+      if(step==='failedJob')sample('--failed');
+      if(step==='pending')sample('--pending');
+      if(step==='queueRollover')sample('--later-proposals');
+      await run(exercise,step,path.basename(work));console.log('PASS',step);await capture(step);
     }
     assert.equal(chatCalls.length,n,'Collecting or submitting an answer contacted a model');
   }catch(e){

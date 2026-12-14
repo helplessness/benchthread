@@ -118,7 +118,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       workdir.dispatchEvent(new Event('input', { bubbles: true }));
       await click('添加');
       await click('创建任务');
-      await wait('active workspace', () => document.querySelector('.studio-breadcrumb')?.title === 'composer-prediction' && !workdir.isConnected);
+      await wait('active workspace', () => document.querySelector('.studio-breadcrumb')?.textContent?.trim() === 'composer-prediction' && !workdir.isConnected);
       const input = await wait('composer', () => document.querySelector('[data-composer] textarea[aria-label="消息输入"]'));
       const type = text => {
         input.focus();

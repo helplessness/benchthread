@@ -3,6 +3,7 @@
 第一次使用请从[仓库首页的快速开始](../README.md#快速开始)选择平台，生成本机配置、填写模型并发送第一条消息。
 
 - **推荐研究体验路线**：[从首聊到研究档案、沙箱、异步任务与文件往返](RESEARCH-SETUP.md)，各步附验收标准与平台边界。
+- **工作台侧栏与智能 UI**：[运行提醒、结果阅读视图、引用草稿、工具导航和带数据的桌面回归](workbench-sidebars.md)。
 - **研究 Wiki**：[条目与证据核验](wiki/research-wiki-verification.md) · [论文导入与离线示例](wiki/paper-extraction.md) · [测量归属](wiki/generic-measurement-review.md) · [实体类型管理](wiki/workspace-entity-extraction.md) · [审核与会话回执](wiki/review-inbox-and-session.md)。
 - **研究目标**：[任务预算、数据批次与迭代](research-goal-mode.md)。
 - **运行与登录**：[Linux Web](RUNNING.md#linux-web-和-cli) · [首次启用 Web 登录](RUNNING.md#首次启用-web-登录) · [Windows Web](Windows-Web快速启动.md) · [macOS 桌面](../desktop/README.md#打开方式) · [Docker Web](RUNNING.md#docker-本机体验) · [启动排查](RUNNING.md#启动排查)。

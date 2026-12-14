@@ -48,14 +48,35 @@ async function exercise() {
     await find('.wm-toggle', message);
     check(document.querySelector('.wr-footer button').disabled, 'Revision should not preselect changes');
   };
-  await click('.wiki-view-tabs button', '待审核');
+  await click('.wiki-view-tabs button', '测量核验');
+  await find('.wv-scope','已发布条目');
+  await click('.wv-screen .we-empty button','查看待审核提案');
   const first=await find('input[aria-label="选中提案 ' + marker.proposal_id + '"] + button');
   check(first.getBoundingClientRect().top<innerHeight*.28,'Proposal hidden by utility controls');
   window.openReview = async () => {
   await click('input[aria-label="选中提案 ' + marker.proposal_id + '"] + button');
   const panel = await find('.wm-toggle','待归属 3');
   const claim=await find('.wr-claim','样品 A');
-  check(claim.getBoundingClientRect().top<innerHeight*.54,'First claim buried below controls');
+  const inbox = document.querySelector('.wiki-inbox').getBoundingClientRect();
+  const area = claim.getBoundingClientRect();
+  check(area.top - inbox.top < inbox.height * .35, 'First claim buried below controls');
+  if (inbox.width >= 1000) check(area.width > inbox.width * .6,'Proposal list squeezed out the article');
+  check(!document.querySelector('.wiki-inbox>aside').getClientRects().length,'Article should own the reader');
+  check(panel.innerText.includes('待归属 3'),'Hidden measurement status');
+  const host = document.querySelector('.wiki-inbox main');
+  check(parseFloat(getComputedStyle(host).paddingBottom) === 0,
+    'Article text can peek through below the sticky approval bar');
+  host.scrollTop = 90;
+  const savedTop = host.scrollTop;
+  const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  await click('.wm-toggle');
+  await paint();
+  check(!claim.getClientRects().length && !document.querySelector('.wr-footer').getClientRects().length,
+    'Article approval controls compete with measurement editing');
+  await click('.wm-toggle','返回结论审核');
+  await paint();
+  check(Math.abs(host.scrollTop - savedTop) <= 1 && claim.getClientRects().length, 'Lost article position');
+  host.scrollTop = 0;
   check(panel.textContent.includes('待核实 1') && panel.textContent.includes('已匹配 1'), 'Unexpected measurement counts');
   };
   window.startReview = async () => {
@@ -67,7 +88,15 @@ async function exercise() {
   await click('.wr-rows button','薄膜电导率');
   check(all('.wr-claim input[type=checkbox]:disabled:not(:checked)').length === 4, 'Unresolved records selected');
   await click('.wr-claim-actions button','确认实体归属');
-  await find('.wm-editor','样品 A');
+  const editor = await find('.wm-editor','样品 A');
+  const listBox = document.querySelector('.wm-list').getBoundingClientRect();
+  const editorBox = editor.getBoundingClientRect();
+  if (document.querySelector('.wm-review').clientWidth >= 830) {
+    check(Math.abs(editorBox.top - listBox.top)<3 && editorBox.left >= listBox.right,
+      'Wide editor should sit beside the measurement list');
+  } else {
+    check(editorBox.top>=listBox.bottom && editorBox.top<innerHeight*.78,'Narrow editor is buried or overlaps the list');
+  }
   await click('.wm-line button','原文');
   await find('.wiki-source-pane','350 K');
   await click('.wiki-source-pane button','关闭证据');
