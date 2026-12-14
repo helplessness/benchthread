@@ -4,18 +4,15 @@
 
 BenchThread 是一个开源、可自托管的 AI 研究工作台。你和 Agent 可以围绕同一个课题查原文、跑计算、核对结论。几周后再打开，或者把研究交给同事，仍能看见当时的依据、走过的分支和待验证的问题。
 
-**[2 分钟宣传片](docs/media/benchthread-seven.mp4?raw=true)** · [七大特色](#功能亮点) · [快速开始](#快速开始) · [工具接入](#接入自己的工具)
+[七大特色](#功能亮点) · [快速开始](#快速开始) · [工具接入](#接入自己的工具)
 
-<a href="docs/media/benchthread-seven.mp4?raw=true">
-  <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/benchthread-seven.jpg" />
-    <img src="docs/media/benchthread-seven-preview.webp" alt="BenchThread 七大特色动态预览。点击获取 2 分钟完整版，纯配乐，含中文字幕。" width="100%" />
-  </picture>
-</a>
+## 2 分钟了解 BenchThread
 
-[纯配乐版 · 1080p](docs/media/benchthread-seven.mp4?raw=true) · [章节与文字版](docs/media/README.md) · [中文字幕](docs/media/benchthread-seven.zh-CN.srt)
+https://github.com/user-attachments/assets/a1638181-0e78-4796-879d-53e17e0eeda5
 
-*上方为静音预览，正片含原创配乐和中文字幕。[90 秒桌面实录](docs/media/benchthread-desktop.mp4?raw=true)使用[示例数据](docs/media/README.md#先看原始数据)。*
+[下载 1080p 纯配乐原片](docs/media/benchthread-seven.mp4?raw=true) · [章节与文字版](docs/media/README.md) · [中文字幕](docs/media/benchthread-seven.zh-CN.srt)
+
+[90 秒桌面实录](docs/media/benchthread-desktop.mp4?raw=true)使用[示例数据](docs/media/README.md#先看原始数据)。
 
 <details>
 <summary>展开 14 秒桌面实录预览：核查回答、回看原表、展开研究分支</summary>
