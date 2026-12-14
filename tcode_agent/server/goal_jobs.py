@@ -14,14 +14,16 @@ def accepted_ids(goal):
             if row.get('status') in {'queued', 'deduped'} and row.get('identifier')}
 
 
-def remember_goal_messages(session, goal):
-    """Only keep identifiers, never grants or an active goal, across replacements."""
+def remember_goal_messages(session, goal, *, completion=None):
+    """Retain identifiers and a display-only completion receipt, never grants or active goals."""
     stages = list(goal.get('stage_message_ids') or [])
     runs = list(goal.get('run_ids') or [])
     jobs = sorted(accepted_ids(goal))
-    if stages or runs or jobs:
-        session.metadata.setdefault('past_goal_messages', {})[goal['id']] = dict(
-            stages=stages, run_ids=runs, job_ids=jobs)
+    if stages or runs or jobs or completion:
+        record = dict(stages=stages, run_ids=runs, job_ids=jobs)
+        if completion:
+            record['completion'] = completion
+        session.metadata.setdefault('past_goal_messages', {})[goal['id']] = record
 
 
 def past_goal_ids(session):

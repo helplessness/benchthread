@@ -8,7 +8,8 @@ from ..session.manager import SessionManager
 from .workspace_scope import _workspace_context_from_request, _session_owner_kwargs
 from .state import ServerState
 from .goal_mode import (ACTIVE, public_goal, change_goal, goal_service, flush_goal_guidance, settle_data_wait,
-                        record_goal_guidance, goal_budget_clock, goal_completion_verified, goal_display_status)
+                        record_goal_guidance, goal_budget_clock, goal_completion_verified, goal_display_status,
+                        goal_message_verifications, goal_reply_completion)
 from .goal_jobs import received_goal_results, remember_goal_messages
 from . import goal_research
 from ..research.batches import BatchInput, review_batches
@@ -227,7 +228,8 @@ async def _create_goal(session_id, body, request):
             record = goal_research.notebook_record(current, existing, jobs)
             current.metadata.setdefault('goal_notebooks', {})[existing['id']] = dict(record, saved_at=utc_now_iso())
         if existing:
-            remember_goal_messages(current, existing)
+            verdicts = goal_message_verifications(current, current.messages)
+            remember_goal_messages(current, existing, completion=goal_reply_completion(existing, verdicts))
             current.metadata['answered_goal_question_calls'] = list(set(current.metadata.get('answered_goal_question_calls') or []) | set(existing.get('answered_question_calls') or []))
         if existing and existing['status'] == 'stopped':
             current.metadata['stopped_goal_run_ids'] = list(dict.fromkeys([

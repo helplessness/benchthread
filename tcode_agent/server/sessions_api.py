@@ -1477,10 +1477,16 @@ async def get_session(session_id: str, request: Request):
         session,
         current_messages=response_messages,
     )
-    from .goal_mode import goal_message_verifications
+    from .goal_mode import goal_message_verifications, goal_reply_completion
     goal_verifications = goal_message_verifications(session, response_messages)
     from .goal_jobs import matching_events, owned_events, past_goal_ids
     current_goal = (session.metadata or {}).get("goal_mode") or {}
+    goal_completions = {
+        mid: summary
+        for past in ((session.metadata or {}).get("past_goal_messages") or {}).values()
+        for mid, summary in past.get("completion", {}).items()
+    }
+    goal_completions.update(goal_reply_completion(current_goal, goal_verifications))
     past_runs, past_jobs, stage_message_ids = past_goal_ids(session)
     stage_message_ids.update(current_goal.get("stage_message_ids") or [])
     if current_goal.get("status") != "completed" and current_goal.get("validation_message_id"):
@@ -1494,6 +1500,9 @@ async def get_session(session_id: str, request: Request):
         metadata = _public_frontend_message_metadata(message) or {}
         if message.role == "assistant" and message.id in stage_message_ids:
             return {**metadata, "goal_stage_result": True}
+        if (message.role == "assistant" and message.id in goal_completions
+                and not (message.verification or {}).get("superseded")):
+            return {**metadata, "goal_completion": goal_completions[message.id]}
         if getattr(message, "presentation", None) == "async_completion":
             if message.id in goal_receipts:
                 return {**metadata, "goal_receipt": current_goal.get("id")}

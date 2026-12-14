@@ -1468,8 +1468,51 @@ def test_goal_reply_uses_real_validation_without_overwriting_ordinary_history(en
     result = goal_mode.goal_message_verifications(session, messages)
     assert list(result) == ['final']
     assert public_outcome_projection(result['final'])['verification_status'] == status
+    completion = goal_mode.goal_reply_completion(session.metadata['goal_mode'], result)
+    assert list(completion) == (['final'] if verdict == 'pass' else [])
     assert final.verification['confidence'] == 0.5  # Read-only projection, including historical sessions.
     assert ordinary.verification == {'confidence':0.8}
+
+
+def test_completed_reply_keeps_its_elapsed_time_across_edits_and_goal_replacement(env):
+    session, _, client = env
+    validation = dict(verdict='pass', goal_status='SATISFIED', verification_status='VERIFIED', validator='semantic')
+    receipts = {}
+    for n in (1, 2):
+        goal = create(client)
+        final = f'answer-{n}'
+        session.messages.extend([
+            Message(role='user', content='internal', metadata={'goal_id': goal['id'], 'purpose': 'goal_continuation'}),
+            Message(role='assistant', id=final, content='交付内容'),
+            Message(role='user', content='普通问题'),
+            Message(role='assistant', id=f'ordinary-{n}', content='普通回答'),
+        ])
+        finished = asyncio.run(goal_mode.change_goal(
+            session.id, goal_mode.owner(session), goal['id'], status='completed',
+            validation=validation, validation_message_id=final,
+        ))
+        assert finished['completed_at'] == finished['updated_at']
+        # A later experiment association updates the goal, not its completion time.
+        stored = session.metadata['goal_mode']
+        stored['created_at'] = finished['completed_at'] - 45 * n
+        stored['updated_at'] += 100
+        verdicts = goal_mode.goal_message_verifications(session, session.messages)
+        receipts[goal['id']] = {final: {'verified': True, 'elapsed_seconds': 45 * n}}
+        assert goal_mode.goal_reply_completion(stored, verdicts) == receipts[goal['id']]
+    create(client)
+    assert {gid: data['completion'] for gid, data in session.metadata['past_goal_messages'].items()} == receipts
+
+
+def test_goal_elapsed_time_is_optional_for_old_or_inconsistent_records():
+    goal = dict(status='completed', created_at=100, updated_at=118.37, validation={'validator': 'disabled'})
+    assert goal_mode.goal_reply_completion(goal, {'reply': {}}) == {
+        'reply': {'verified': False, 'elapsed_seconds': 18.37},
+    }
+    assert goal_mode.goal_reply_completion(goal, {}) == {}
+    for start in (None, float('nan'), 200, '100', True):
+        assert goal_mode.goal_reply_completion({**goal, 'created_at': start}, {'reply': {}}) == {
+            'reply': {'verified': False},
+        }
 
 
 @pytest.mark.parametrize('state', ['running', 'ready', 'paused', 'stopped', 'budget_exhausted'])

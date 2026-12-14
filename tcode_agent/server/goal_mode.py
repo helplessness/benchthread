@@ -277,6 +277,20 @@ def goal_message_verifications(session, messages):
     return {final.id: deepcopy(goal['validation'])}
 
 
+def goal_reply_completion(goal, verifications):
+    """Use the same checked message binding as the verdict, never the last chat reply."""
+    if goal.get('status') != 'completed' or not verifications:
+        return {}
+    summary = {'verified': goal_completion_verified(goal)}
+    start = goal.get('created_at')
+    # Older sessions have only the timestamp of the terminal transition.
+    end = goal.get('completed_at', goal.get('updated_at'))
+    if (all(type(t) in (int, float) and math.isfinite(t) for t in (start, end))
+            and 0 < start <= end):
+        summary['elapsed_seconds'] = round(end - start, 3)
+    return {message_id: summary for message_id in verifications}
+
+
 def owns_async_result(session, issue):
     from ._shared import _extract_async_issue_resume_data
     origin = _extract_async_issue_resume_data(issue).get('origin_request_id')
@@ -443,6 +457,12 @@ async def change_goal(session_id, scope, goal_id, *, expected_updated_at=None, e
         if (not review_wait_finished and status == 'needs_input' and goal.get('review_wait_started_at') is None
               and now < goal['deadline'] and _pending_goal_review(session, goal)):
             goal['review_wait_started_at'] = now
+        if status == 'completed' and goal.get('status') != 'completed':
+            goal['completed_at'] = now
+        elif goal.get('status') == 'completed':
+            # Archiving a result or associating it with an experiment must not
+            # extend the elapsed time of a previously completed goal.
+            goal.setdefault('completed_at', goal.get('updated_at'))
         goal.update(changes, updated_at=now)
         session.metadata['goal_mode'] = goal
         if guidance_note:
