@@ -1,8 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { sessionStore } from './session';
+import { sanitizeToolCall, sessionStore } from './session';
 
 describe('session model state', () => {
+  it('retains valid start and end timestamps for the execution timeline', () => {
+    const tool = {tool_name: 'read', start_time: 1700000000, end_time: 1700000001.25};
+    expect(sanitizeToolCall(tool)).toMatchObject(tool);
+    expect(sanitizeToolCall({...tool,end_time: NaN})?.end_time).toBeUndefined();
+  });
   it('drops locally cached active sessions missing from the authoritative list', () => {
     sessionStore.setSessions([
       {

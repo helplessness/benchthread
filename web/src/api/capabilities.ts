@@ -1,4 +1,6 @@
 /** MCP servers, skills, plugin commands and health checks. */
+import type { Session } from '../stores/session';
+import { sessionWorkspaceId } from '../utils/sessionRuntimeNotices';
 
 const API_BASE = '';
 
@@ -266,6 +268,13 @@ export async function installSkill(sourceUrl: string, workspaceId = '', discover
     throw new Error(String(data.detail || 'Skill 安装失败'));
   }
   return data;
+}
+
+export function pluginPanelQuery(session: Pick<Session, 'session_id' | 'workdir' | 'workspace_id' | 'workdir_name'>) {
+  const params = new URLSearchParams({ session_id: session.session_id, workdir: session.workdir || '' });
+  const workspaceId = sessionWorkspaceId(session);
+  if (workspaceId) params.set('workspace_id', workspaceId);
+  return params.toString();
 }
 
 export type PluginCommand = {

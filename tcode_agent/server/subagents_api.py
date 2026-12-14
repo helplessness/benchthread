@@ -642,18 +642,16 @@ async def ask_side_question(payload: SideQuestionRequest, request: Request):
     title = f"侧边聊天 · {message[:36]}" if message.strip() else "侧边聊天"
 
     parent_metadata = dict(getattr(parent_session, "metadata", {}) or {})
-    parent_runtime = ServerState.get_or_create_session(
-        parent_session.id,
-        agent_name=parent_agent_name or "build",
-    )
+    # Looking up attachments must not create a runtime in the server root for
+    # a restored task, or replace the active agent on a running parent.
+    parent_runtime = ServerState.sessions.get(parent_session.id, {})
+    if not _runtime_session_matches_context(parent_runtime, parent_context, include_workspace=True):
+        parent_runtime = {}
     resource_context = _merge_resource_context(
         parent_runtime.get("resource_context"),
         parent_metadata.get("resource_context"),
     )
-    side_workdir = str(
-        getattr(parent_session, "workdir", "")
-        or await _resolve_session_workdir(payload.parent_session_id, parent_context)
-    )
+    side_workdir = await _resolve_session_workdir(parent_session.id, parent_context)
     try:
         incoming_resource_context = _build_message_resource_context(
             message,

@@ -108,15 +108,21 @@ export type ChatRuntimeOption = {
   capabilities_verified?: string[];
 };
 
-export async function getChatRuntimes(sessionId?: string): Promise<{
+// Both requests must use the same workspace, including on retry. A 410 from a
+// previously removed workspace can otherwise be reused by the HTTP cache.
+function fetchModelCatalog(path: '/api/chat/runtimes' | '/api/models', sessionId?: string, workspaceId?: string) {
+  const params = new URLSearchParams();
+  if (sessionId) params.set('session_id', sessionId);
+  if (workspaceId) params.set('workspace_id', workspaceId);
+  return fetch(`${API_BASE}${path}${params.size ? `?${params}` : ''}`, { cache: 'no-store' });
+}
+
+export async function getChatRuntimes(sessionId?: string, workspaceId?: string): Promise<{
   default_runtime_id: string;
   preferred_model_id: string;
   runtimes: ChatRuntimeOption[];
 }> {
-  const params = new URLSearchParams();
-  if (sessionId) params.set('session_id', sessionId);
-  const query = params.toString();
-  const resp = await fetch(`${API_BASE}/api/chat/runtimes${query ? `?${query}` : ''}`);
+  const resp = await fetchModelCatalog('/api/chat/runtimes', sessionId, workspaceId);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error(String(data.detail || `Harness 列表请求失败 (${resp.status})`));
@@ -157,15 +163,7 @@ export async function getChatRuntimes(sessionId?: string): Promise<{
 }
 
 export async function getModels(sessionId?: string, workspaceId?: string): Promise<{ current_model: string; models: ModelOption[]; config_scope?: string; config_workdir?: string }> {
-  const params = new URLSearchParams();
-  if (sessionId) {
-    params.set('session_id', sessionId);
-  }
-  if (workspaceId) {
-    params.set('workspace_id', workspaceId);
-  }
-  const query = params.toString();
-  const resp = await fetch(`${API_BASE}/api/models${query ? `?${query}` : ''}`);
+  const resp = await fetchModelCatalog('/api/models', sessionId, workspaceId);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error(String(data.detail || `模型列表请求失败 (${resp.status})`));

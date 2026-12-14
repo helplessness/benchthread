@@ -21,7 +21,7 @@ export async function withShortLivedGetCache<T>(
   const requestEpoch = cacheEpoch;
   const promise = loader()
     .then((value) => {
-      if (ttlMs > 0 && requestEpoch === cacheEpoch) {
+      if (ttlMs > 0 && requestEpoch === cacheEpoch && inflightGetRequests.get(key) === promise) {
         shortLivedGetCache.set(key, {
           expiresAt: Date.now() + ttlMs,
           value,

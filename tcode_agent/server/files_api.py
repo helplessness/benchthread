@@ -18,6 +18,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, ConfigDict, Field
 from python_multipart.exceptions import MultipartParseError
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -30,6 +31,7 @@ from ._shared import (
     SessionManager,
     workdir_utils,
 )
+from .session_transfers import excerpt_sessions
 from .workspace_scope import (
     _resolve_user_workdir_path,
     _session_owner_kwargs,
@@ -364,7 +366,12 @@ async def get_file_content(
         raise HTTPException(404, "File not found")
     try:
         content, size, truncated = await asyncio.to_thread(managed_files.read_text_preview, _base_dir, full_path)
-        return {"path": path, "content": content, "size": size, "truncated": truncated}
+        # Only a complete UTF-8 snapshot can identify a particular file version.
+        digest = None if truncated else hashlib.sha256(content.encode("utf-8")).hexdigest()
+        result = {"path": path, "content": content, "size": size, "truncated": truncated}
+        if digest:
+            result["sha256"] = digest
+        return result
     except UnicodeDecodeError:
         raise HTTPException(400, "Cannot read file")
 
@@ -384,6 +391,72 @@ def _resolve_local_file_access(
             row, rel = project_roots.resolve(project, path)
             return root, project_files.snapshot(row, rel, root)
     return _resolve_workspace_file_path(path, context, desktop_preview=True)
+
+
+class FileExcerptRequest(BaseModel):
+    """Offsets count Unicode code points in the LF-normalized preview."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    workspace_id: str = Field(min_length=1, max_length=128)
+    source_session_id: str = Field(min_length=1, max_length=256)
+    path: str = Field(min_length=1, max_length=2048)
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    start: int = Field(ge=0, le=managed_files.TEXT_PREVIEW_BYTES)
+    end: int = Field(gt=0, le=managed_files.TEXT_PREVIEW_BYTES)
+
+
+def _read_selected_excerpt(payload: FileExcerptRequest, context, source, target):
+    """Never accept excerpt text, a host root or a file grant from the caller."""
+    runtime = ServerState.get_workdir()
+    workdir_utils.assert_workspace_active(runtime, context)
+    root = _resolve_user_workdir_path(context.workspace_id, context).resolve(strict=True)
+    for session in (source, target):
+        if not session.workdir or Path(session.workdir).resolve(strict=True) != root:
+            raise HTTPException(409, "会话工作目录已变化，请重新选择")
+
+    raw = payload.path
+    if raw != raw.strip() or any(c in raw for c in ("\n", "\r", "\0")) or ".." in Path(raw).parts:
+        raise HTTPException(400, "文件路径无效")
+    project = project_roots.inventory(runtime, context)
+    if project and project_roots.uses_project_root(project, raw) and not project_roots.managed_input_relative(raw, root):
+        # Resolve the current desktop grant again. No implicit fallback to a
+        # workspace file with the same name after a grant is revoked.
+        row, relative = project_roots.resolve(project, raw)
+        file = project_files.snapshot(row, relative, root)
+        display = relative
+    else:
+        if project_roots.explicit_reference(raw):
+            raise HTTPException(403, "项目文件已不可访问")
+        relative = project_roots.managed_input_relative(raw, root) or raw
+        _, file = _require_visible_workspace_file(relative, context)
+        display = file.relative_to(root).as_posix()
+    content, _, truncated = managed_files.read_text_preview(root, file)
+    if truncated or hashlib.sha256(content.encode("utf-8")).hexdigest() != payload.sha256:
+        raise HTTPException(409, "文件版本已变化，请重新打开文件并选择片段")
+    content = content.replace("\r\n", "\n").replace("\r", "\n")
+    start, end = payload.start, payload.end
+    if end > len(content) or not content[start:end].strip():
+        raise HTTPException(422, "请重新选择有效的文件片段")
+    return {
+        "display_path": display, "sha256": payload.sha256, "text": content[start:end],
+        "start_line": content.count("\n", 0, start) + 1,
+        "end_line": content.count("\n", 0, end - 1) + 1,
+    }
+
+
+@router.post("/api/sessions/{session_id}/file-excerpt")
+async def resolve_file_excerpt(session_id: str, payload: FileExcerptRequest, request: Request):
+    """Read-only verification for draft insertion and the final submit action."""
+    if not 0 < payload.end - payload.start <= 4000:
+        raise HTTPException(422, "请选择另一条会话和 1 至 4000 个字符")
+    context = _workspace_context_from_request(request, workspace_id=payload.workspace_id)
+    if context.workspace_id != payload.workspace_id:
+        raise HTTPException(404, "工作区不可用")
+    source, target = await excerpt_sessions(context, payload.source_session_id, session_id)
+    try:
+        return await asyncio.to_thread(_read_selected_excerpt, payload, context, source, target)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(409, "文件无法读取，请重新选择") from exc
 
 
 @router.get("/api/files/download")
