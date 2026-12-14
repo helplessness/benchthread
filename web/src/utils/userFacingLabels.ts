@@ -29,6 +29,10 @@ export function skillDisplayName(args: unknown): string {
 
 export function toolDisplayLabel(value: unknown, args?: unknown): string {
   const name = String(value ?? '').toLowerCase();
+  if (name === 'read') return '读取文件';
+  if (name === 'write') return '写入文件';
+  if (name === 'edit') return '编辑文件';
+  if (name === 'task') return '委托子助手';
   if (name === 'skill') return args === undefined ? '加载技能' : `加载技能 · ${skillDisplayName(args)}`;
   if (/goal_checkpoint/.test(name)) return '记录目标进展';
   if (/artifact_query/.test(name)) return '查看任务产物';

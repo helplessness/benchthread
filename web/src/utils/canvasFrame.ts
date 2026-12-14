@@ -229,7 +229,8 @@ window.addEventListener('message',event=>{
  if(node){
   node.classList.add('canvas-selected');
   if(parts.has(node.id))node.setAttribute('aria-pressed','true');
-  if(node!==selectedNode)node.scrollIntoView({block:'nearest',inline:'nearest'});
+  // Only pan the drawing. Scrolling the parent chat would hide its part inspector.
+  if(node!==selectedNode)node.scrollIntoView({block:'nearest',inline:'nearest',container:'nearest'});
  }
  selectedNode=node;
  const focusNode=focused?document.getElementById(focused):null;

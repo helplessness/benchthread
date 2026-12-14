@@ -194,6 +194,22 @@ const buildMarkdownRenderer = (workspaceId: string, role: MarkdownRole, managedP
   const publishedPath = (path: string) => managedPaths && role === 'assistant'
     ? fileAliases?.get(normalizeInlineFilePath(path).replace(/^\.\//, '')) ?? path : path;
 
+  // Only standalone groups get a file layout. Prose, external links and inline
+  // images continue through the normal Markdown renderer and sanitizer.
+  if (role === 'assistant') {
+    const paragraph = renderer.paragraph;
+    renderer.paragraph = function (token) {
+      const children = token.tokens.filter(child => child.type !== 'br' && child.raw.trim());
+      const files = children.length && children.every(child => {
+        if (child.type !== 'link') return false;
+        const path = publishedPath(child.href.trim());
+        return isLocalFileRef(path) && !isImageFileRef(path);
+      });
+      // Full-width spaces between links would otherwise occupy a separate grid cell.
+      return files ? `<p class="markdown-file-group">${this.parser.parseInline(children)}</p>\n` : paragraph.call(this, token);
+    };
+  }
+
   renderer.codespan = function ({ text }) {
     const raw = String(text || '').trim();
     const internalLabel = role !== 'user' ? internalEvidenceTokenLabel(raw) : undefined;
@@ -220,7 +236,8 @@ const buildMarkdownRenderer = (workspaceId: string, role: MarkdownRole, managedP
     const localPath = isLocalFileRef(rawTarget) ? normalizeInlineFilePath(rawTarget, managedPaths) : '';
     const safeHref = escapeHtml(toInlineHref(rawTarget, workspaceId, managedPaths));
     const titleAttr = (title || localPath) ? ` title="${escapeHtml(title || displayLocalPath(localPath))}"` : '';
-    const pathAttr = localPath ? ` data-local-path="${escapeHtml(localPath)}"` : '';
+    const extension = localPath.match(/\.([a-z0-9]{1,8})$/i)?.[1].toUpperCase();
+    const pathAttr = localPath ? ` data-local-path="${escapeHtml(localPath)}" data-file-type="${extension || '文件'}"` : '';
     const externalAttr = localPath ? '' : ' target="_blank" rel="noreferrer"';
     if (localPath && isImageFileRef(localPath)) {
       const safeAlt = escapeHtml(String(tokens.map((token) => token.raw || '').join('') || '图片'));

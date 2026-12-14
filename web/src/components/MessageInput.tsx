@@ -22,7 +22,8 @@ import SlashCommandMenu from './composer/SlashCommandMenu';
 import { builtinCommands, filterCommands, findCommandTrigger, parseBuiltinCommand, skillCommandItems, type CommandItem } from './composer/slashCommands';
 import { compactSession, getSkillCatalog, type SkillCatalogItem } from '../api/client';
 import { createSignal, createUniqueId, Show, For, onMount, createEffect, onCleanup, createMemo, on, untrack } from 'solid-js';
-import { sendMessage, hasActiveChatSocket, isDesktopPermissionPending, cancelMessage, getAgents, getModels, getChatRuntimes, selectModel, getPluginCommands, bootstrapSession, closeSessionSubagents, guideRunningSession, askSideQuestion, chatWithSubagent, getTeamCatalog, type ChatRuntimeOption, type PluginCommand } from '../api/client';
+import { sendMessage, hasActiveChatSocket, isDesktopPermissionPending, cancelMessage, getAgents, getModels, getChatRuntimes, selectModel, getPluginCommands, pluginPanelQuery, bootstrapSession, closeSessionSubagents, guideRunningSession, askSideQuestion, chatWithSubagent, getTeamCatalog, type ChatRuntimeOption, type PluginCommand } from '../api/client';
+import { sessionWorkspaceId } from '../utils/sessionRuntimeNotices';
 import { getHarnessState, HarnessSwitchApiError, switchHarness, type HarnessStateProjection } from '../api/harness';
 import { sessionStore } from '../stores/session';
 import { composerDrafts, composerKey, composerIdentity, type AttachedFile, type ComposerDraft, type StagedGuidance, type StructureRef } from '../stores/composer';
@@ -30,6 +31,7 @@ import FileUpload, { type UploadedFile } from './FileUpload';
 import SketchPanel from './SketchPanel';
 import { ZoomableImage } from './ImageLightbox';
 import { generateId } from '../utils/id';
+import { verifyExcerpt } from '../api/sessionExcerpt';
 import { findFileMentionTrigger, removeFileMentionTrigger } from '../utils/fileMentions';
 import {
   getInlineFileUrl,
@@ -443,6 +445,36 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   const buildFileRefs = () => buildMessageFileRefs(attachedFiles());
   const buildFinalMessage = () => buildMessagePayload(input(), attachedFiles(), structureRefs());
 
+  const hasExcerpts = () => attachedFiles().some(file => file.excerpt);
+  const excerptHint = '跨会话材料只会发给选定的会话。请等待任务结束后在此发送，或先移除引用。';
+  const verifyExcerpts = async () => {
+    const id = sessionStore.currentSessionId(), key = draftKey(), workspace = currentWorkspaceId();
+    if (!id || pendingSubmissions.has(key)) return false;
+    const message = buildFinalMessage();
+    const files = attachedFiles();
+    pendingSubmissions.add(key);
+    try {
+      for (const file of files) {
+        if (!file.excerpt) continue;
+        const { locator, display_path, start_line, end_line } = file.excerpt;
+        if (file.sessionId !== id || locator.workspace_id !== workspace) throw new Error('材料不属于当前会话或工作区，请重新选择。');
+        const result = await verifyExcerpt(id, locator, file.content || '');
+        if (result.display_path !== display_path || result.start_line !== start_line || result.end_line !== end_line) {
+          throw new Error('片段位置已变化，请重新选择。');
+        }
+      }
+      if (key !== draftKey() || workspace !== currentWorkspaceId()) return false;
+      if (buildFinalMessage() !== message) throw new Error('草稿在核对期间发生变化，请再次确认发送。');
+      setCommandFeedback('');
+      return true;
+    } catch (error) {
+      if (key === draftKey()) setCommandFeedback(error instanceof Error ? error.message : '核对片段失败，请重试。');
+      return false;
+    } finally {
+      pendingSubmissions.delete(key);
+    }
+  };
+
   const resetComposer = () => {
     closeFileMentionMenu();
     composerDrafts.update(draftKey(), {roundRef:undefined});
@@ -490,6 +522,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     staged?: StagedGuidance,
   ) => {
     if (mode === 'queue' && permissionPending()) return;
+    if (staged ? staged.files.some(file => file.excerpt) : hasExcerpts()) { setCommandFeedback(excerptHint); return; }
     if (!staged && roundRef()) { setCommandFeedback(roundSendHint); return; }
     if (selectedSkills().length) { setCommandFeedback('请等待当前任务完成后发送带 Skill 的任务'); return; }
     const sessionId = sessionStore.currentSessionId();
@@ -553,6 +586,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   };
 
   const stageRunningGuidance = () => {
+    if (hasExcerpts()) { setCommandFeedback(excerptHint); return; }
     if (roundRef()) { setCommandFeedback(roundSendHint); return; }
     const finalMessage = buildFinalMessage();
     if (!finalMessage) return;
@@ -586,6 +620,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   };
 
   const handleSideQuestionSubmit = async () => {
+    if (hasExcerpts()) { setCommandFeedback(excerptHint); return; }
     if (roundRef()) { setCommandFeedback(roundSendHint); return; }
     if (selectedSkills().length) { setCommandFeedback('已选 Skill 的任务请使用当前会话的发送按钮'); return; }
     const parentSessionId = sessionStore.currentSessionId();
@@ -783,11 +818,9 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         ? sessionStore.sessions().find((item) => item.session_id === sessionId)
         : sessionStore.currentSession()
     ));
-    const workspaceId = String(
-      session?.workspace_id || session?.workdir_name || ''
-    ).trim();
+    const workspaceId = sessionWorkspaceId(session) || undefined;
     try {
-      const runtimeData = await getChatRuntimes(sessionId || undefined);
+      const runtimeData = await getChatRuntimes(sessionId || undefined, workspaceId);
       if (generation !== modelLoadGeneration) return;
       const availableRuntimes = runtimeData.runtimes || [];
       setRuntimeOptions(availableRuntimes);
@@ -822,10 +855,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         setRuntimeLoadError('');
         return;
       }
-      const modelData = await getModels(
-        sessionId || undefined,
-        workspaceId || undefined,
-      );
+      const modelData = await getModels(sessionId || undefined, workspaceId);
       if (generation !== modelLoadGeneration) return;
       if (sessionId && sessionStore.currentSessionId() !== sessionId) return;
 
@@ -947,6 +977,11 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     () => sessionStore.currentSessionId(),
     (activeSessionId) => {
       setNativeModelCatalogSession(undefined);
+      setModels([]);
+      setSelectedModel('');
+      setModelLoadError('');
+      setRuntimeOptions([]);
+      setRuntimeLoadError('');
       inputHistoryState = { index: -1, draft: '' };
       setShowUpload(false);
       setLastSideQuestionResult(null);
@@ -1106,8 +1141,9 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       return;
     }
     if (previousRuntime === 'tcode-native' && runtimeId !== 'tcode-native') {
-      const query = new URLSearchParams({session_id:sessionId, workdir:sessionStore.currentSession()?.workdir || ''});
-      const panels = await fetch('/api/plugins/panels?' + query).then(r=>r.ok ? r.json() : null).catch(()=>null);
+      const session = sessionStore.currentSession();
+      if (!session || session.session_id !== sessionId) return;
+      const panels = await fetch('/api/plugins/panels?' + pluginPanelQuery(session), {cache:'no-store'}).then(r=>r.ok ? r.json() : null).catch(()=>null);
       const count = panels?.panels.reduce((n:number,p:{running:number}) => n+p.running, 0);
       const notice = typeof count === 'number' ? `当前有 ${count} 项插件任务运行中。` : '';
       if (!await confirmAction('切换后，此会话的 TCode 插件和 Agent 团队入口将停用。'+notice+'已提交的任务继续运行，切回 TCode 可查看结果。', {title:'切换 Harness',confirmLabel:'继续切换'})) return;
@@ -1175,11 +1211,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     modelLoadGeneration += 1;
     const prev = activeModel();
     const sessionId = sessionStore.currentSessionId() || undefined;
-    const workspaceId = String(
-      sessionStore.currentSession()?.workspace_id
-      || sessionStore.currentSession()?.workdir_name
-      || '',
-    ).trim() || undefined;
+    const workspaceId = sessionWorkspaceId(sessionStore.currentSession()) || undefined;
     try {
       if (!sessionId) throw new Error('请先创建会话再切换模型');
       if (selectedRuntimeId() !== 'tcode-native') {
@@ -1324,12 +1356,26 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     if (!finalMessage) return;
     if ((!sessionStore.isRunning() || goalMode()) && permissionPending()) return;
     if (!sessionStore.isRunning() && modelTurnBlock()) return;
+    const submittedExcerpts = hasExcerpts();
     const modelNoticeSession = sessionStore.currentSessionId();
     const modelNoticeIdentity = composerIdentity();
     const requestedModel = activeModel();
     if (modelNoticeSession && !sessionStore.isRunning() && !guidingExistingGoal()) {
       if (!await confirmModelSwitch(modelNoticeSession, requestedModel)) return;
       if (sessionStore.currentSessionId() !== modelNoticeSession || composerIdentity() !== modelNoticeIdentity || activeModel() !== requestedModel || sessionStore.isRunning() || modelTurnBlock() || permissionPending()) return;
+    }
+    // A model confirmation can outlive the draft it was opened for. Never
+    // transmit a removed excerpt or silently include a new one.
+    if (submittedExcerpts || hasExcerpts()) {
+      if (sessionStore.isRunning() || guidingExistingGoal()) { setCommandFeedback(excerptHint); return; }
+      if (submittedExcerpts !== hasExcerpts() || finalMessage !== buildFinalMessage()) {
+        setCommandFeedback('草稿已变化，请核对后再次发送。');
+        return;
+      }
+      if (!await verifyExcerpts()) return;
+      if (sessionStore.currentSessionId() !== modelNoticeSession || composerIdentity() !== modelNoticeIdentity
+        || activeModel() !== requestedModel || sessionStore.isRunning() || modelTurnBlock() || permissionPending()
+        || guidingExistingGoal() || finalMessage !== buildFinalMessage()) return;
     }
     const submittedRound = roundRef();
     if (submittedRound && ((!goalMode() && sessionStore.isRunning()) || selectedRuntimeId() !== 'tcode-native')) { setCommandFeedback(roundSendHint); return; }
@@ -1408,7 +1454,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     const submittedSkills = [...selectedSkills()];
     if (submittedSkills.length && selectedRuntimeId() !== 'tcode-native') { setCommandFeedback('当前 Harness 不支持 TCode Skill 选择'); return; }
     const submittedKey = draftKey();
-    const roundDraft = submittedRound ? { text: input(), files: attachedFiles(), structureRefs: structureRefs(),
+    const keepOnFailure = submittedRound || hasExcerpts() || attachedFiles().some(file => file.source === 'smart');
+    const referencedDraft = keepOnFailure ? { text: input(), files: attachedFiles(), structureRefs: structureRefs(),
       selectedSkills: submittedSkills, roundRef: submittedRound } : undefined;
     resetComposer();
     setSelectedSkills([]);
@@ -1433,8 +1480,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       prediction.forgetTurn(requestId, submittedKey);
       console.error('Failed to send message:', error);
       if (submittedSessionId && submittedIdentity === composerIdentity()) {
-        if (roundDraft) composerDrafts.update(submittedKey, { failed: {
-          ...roundDraft, id: generateId(), error: error instanceof Error ? error.message : '提交失败',
+        if (referencedDraft) composerDrafts.update(submittedKey, { failed: {
+          ...referencedDraft, id: generateId(), error: error instanceof Error ? error.message : '提交失败',
         } });
         sessionStore.setSessionStatus(submittedSessionId, error instanceof Error ? error.message : '提交失败');
       }
@@ -1755,11 +1802,28 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
           )}
         </Show>
 
-        <Show when={attachedFiles().length > 0}>
+        <Show when={attachedFiles().some(file => file.source === 'smart')}>
+          <div class="composer-smart-refs" aria-label="本次对话引用" role="group">
+            <For each={attachedFiles().filter(file => file.source === 'smart')}>{file =>
+              <div class="composer-excerpt composer-smart-ref">
+                <details>
+                  <summary title={file.name}>{file.name}</summary>
+                  <Show when={file.selectionSummary} fallback={<blockquote>{file.content}</blockquote>}>
+                    <p>{file.selectionSummary}</p>
+                    <details><summary>查看完整引用</summary><blockquote>{file.content}</blockquote></details>
+                  </Show>
+                </details>
+                <button type="button" title="移除引用" aria-label={`移除引用：${file.name}`}
+                  onClick={() => setAttachedFiles(prev => prev.filter(f => f.id !== file.id))}>×</button>
+              </div>
+            }</For>
+          </div>
+        </Show>
+        <Show when={attachedFiles().some(file => file.source !== 'smart')}>
           <div class="mb-4 space-y-2">
-            <For each={attachedFiles()}>
+            <For each={attachedFiles().filter(file => file.source !== 'smart')}>
               {(file) => (
-                <div class="flex flex-col justify-between gap-3 rounded-2xl border border-[#2a3136] bg-[#13191d] px-4 py-3 md:flex-row md:items-center">
+                <Show when={file.excerpt} fallback={<div class="flex flex-col justify-between gap-3 rounded-2xl border border-[#2a3136] bg-[#13191d] px-4 py-3 md:flex-row md:items-center">
                   <div class="flex min-w-0 flex-1 items-center gap-3">
                     <Show when={file.path && isImageFileRef(file.path)}>
                       <div class="relative h-20 w-20 shrink-0 rounded-xl border border-[#303a41] bg-[#0b1013]">
@@ -1820,7 +1884,22 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                       </svg>
                     </button></Show>
                   </div>
-                </div>
+                </div>}>
+                  {excerpt => <div class="composer-excerpt">
+                    <details>
+                      <summary>{file.name} <small>{'batch' in excerpt().locator ? '批次快照' : '片段'} · {excerpt().locator.sha256.slice(0, 12)}</small></summary>
+                      <small>来自 {sessionStore.sessions().find(item => item.session_id === excerpt().locator.source_session_id)?.title || '同工作区会话'}</small>
+                      <blockquote>{file.content}</blockquote>
+                      <Show when={excerpt().annotation}><p>批注 · {excerpt().annotation}</p></Show>
+                      <small>{'batch' in excerpt().locator ? '发送前会核对登记版本和更正记录。' : '发送前会再核对文件版本。此片段尚未登记为证据。'}</small>
+                    </details>
+                    <button type="button" aria-label={`移除${'batch' in excerpt().locator ? '批次' : '片段'} ${file.name}`}
+                      onClick={() => {
+                        setAttachedFiles(prev => prev.filter(f => f.id !== file.id));
+                        setCommandFeedback('');
+                      }}>×</button>
+                  </div>}
+                </Show>
               )}
             </For>
           </div>
