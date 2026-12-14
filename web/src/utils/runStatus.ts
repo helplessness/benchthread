@@ -86,6 +86,13 @@ export function streamHeartbeatStatusText(
   if (runtime?.permissionRequest) return '等待你确认工具权限';
   if (runtime?.questionRequest) return '等待你回答问题';
   if (contextCompacting) return `正在压缩上下文${suffix}`;
+  if (event.phase === 'wiki') {
+    const progress = event.wiki_progress;
+    if (progress === 0) return 'Wiki 抽取已提交 · 进度见研究 Wiki → 待审核';
+    const percent = typeof progress === 'number' && progress >= 0 && progress <= 1
+      ? ' ' + Math.round(progress * 100) + '%' : '';
+    return `正在生成 Wiki 提案${percent} · 详情见研究 Wiki → 待审核`;
+  }
   const activity = String(event.last_activity_kind || '').trim().toLowerCase();
   if (activity === 'llm_progress:running') return `等待主模型响应${suffix}`;
   if (activity === 'llm_progress:preparing_tools') return `正在检查可用工具和权限${suffix}`;

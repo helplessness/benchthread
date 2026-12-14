@@ -3,3 +3,45 @@
 .ontology-cluster-strip i{width:14px!important;height:14px!important;flex:0 0 auto;border:1px solid #394139;border-radius:0!important}
 .ontology-graph-shell{gap:8px}.ontology-graph-toolbar{gap:6px}.ontology-graph-toolbar form,.ontology-graph-actions{gap:6px}.ontology-graph-help{margin-top:-2px}
 .ontology-graph-issues{border:1px solid #d8d3c7;border-radius:10px;padding:10px 12px;background:#fffdf8;font-size:12px;min-width:0}.ontology-graph-issues summary{cursor:pointer;font-weight:600}.ontology-graph-issues label{display:block;margin:10px 0}.ontology-graph-issues select{max-width:100%;border:1px solid #cec8ba;border-radius:6px;background:#fffefa;padding:5px}.ontology-graph-issues>button{display:block;width:100%;text-align:left;border:0;border-top:1px solid #e6e1d7;background:transparent;padding:9px 2px;overflow-wrap:anywhere;line-height:1.6}.ontology-graph-issues>button:hover{background:#f3f0e7}.ontology-graph-issues>p{color:#747970;line-height:1.6}.ontology-graph-issues button:focus-visible{outline:2px solid #65784b;outline-offset:2px}
+
+.ontology-graph-shell .ontology-graph-picker {
+  width: 100%; min-width: 0; padding: 8px; font-size: 13px; text-overflow: ellipsis;
+  border-radius: 7px; border: 1px solid var(--tcode-border-strong);
+}
+.ontology-graph-guide summary { cursor: pointer; color: var(--tcode-text-muted); font-size: 13px }
+.ontology-graph-detail { max-height: min(65dvh, 560px); scroll-margin-block: 10px; scroll-padding-block: 40px 10px }
+.ontology-graph-detail:focus-visible { outline: 2px solid var(--tcode-accent); outline-offset: -3px }
+.ontology-graph-pinned {
+  position: sticky; top: -18px; margin: -18px -18px 12px; padding: 6px 12px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 12px; background: var(--tcode-surface-soft); border-bottom: 1px solid var(--tcode-border);
+}
+.ontology-graph-pinned button {
+  border-radius: 6px; color: var(--tcode-accent); font-weight: 600; padding: 6px 8px;
+}
+.ontology-graph-pinned button:hover { background: var(--tcode-surface-muted) }
+.ontology-graph-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px }
+.studio-shell .ontology-graph-shell, .studio-shell .ontology-graph-detail { color: var(--bench-text) }
+.studio-shell .ontology-graph-layout, .studio-shell .ontology-graph-detail {
+  border-color: var(--bench-line); background: var(--bench-panel);
+}
+.studio-shell .ontology-graph-shell :is(.ontology-graph-toolbar button,.ontology-graph-picker,.ontology-graph-toolbar select,.ontology-graph-toolbar input) {
+  border-color: var(--bench-edge); color: var(--bench-text); background-color: var(--bench-bg);
+}
+.studio-shell .ontology-graph-shell :is(.ontology-graph-help,.ontology-graph-detail dt,.ontology-graph-detail p,.ontology-graph-detail blockquote) {
+  color: var(--bench-muted);
+}
+.studio-shell .ontology-graph-toolbar button:hover { color: var(--bench-accent); background-color: var(--bench-hover) }
+@container (max-width:760px) {
+  .ontology-graph-layout .ontology-graph-canvas { min-height: 0; height: clamp(240px,43dvh,400px) }
+  .ontology-graph-layout .ontology-graph-detail { min-height: 0; max-height: clamp(180px,36dvh,340px); padding: 18px }
+}
+@container (max-width:430px) {
+  .ontology-graph-toolbar form, .ontology-graph-toolbar .ontology-graph-actions { width: 100%; gap: 6px }
+  .ontology-graph-toolbar form input:not([type=checkbox]) { flex: 1 1 125px; min-width: 0; width: auto }
+  .ontology-graph-toolbar .ontology-graph-actions :is(select,button), .ontology-graph-toolbar form button {
+    white-space: nowrap; font-size: 12px; padding: 7px; min-height: 32px;
+  }
+  .ontology-graph-actions select { min-width: 0; flex: 1 1 44% }
+  .ontology-graph-actions label { font-size: 12px }
+}

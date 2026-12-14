@@ -1,3 +1,5 @@
+import { StudioGlyph } from './StudioGlyph';
+import { RefreshButton } from './PanelToolbar';
 import { promptAction, confirmAction } from './FeedbackDialog';
 import { openEvidenceLibrary } from '../utils/wikiNavigation';
 import { For, Show, createEffect, createSignal, on, onCleanup, onMount } from 'solid-js';
@@ -116,14 +118,22 @@ export default function ResourceLibraryWorkspace(props: {workspaceId?: string; a
   }
 
   return <section class="resource-library">
-    <header class="resource-library-header">
-      <div><span>LOCAL LIBRARY</span><h1>资料库</h1><p>集中查看已入库文献和工作区内的其他资料</p></div>
-      <button class="btn btn-sm" onClick={() => void load()} disabled={loading()}>{loading() ? '刷新中…' : '刷新'}</button>
-    </header>
-
+    <div class="bench-panel-head">
+      <h2>资料库</h2>
+      <RefreshButton loading={loading()} label="刷新资料库" onClick={() => void load()}/>
+    </div>
+    <Show when={!category() && error()}><div class="resource-library-error" role="alert">{error()}</div></Show>
     <Show when={category()} fallback={<div class="resource-library-categories">
-      <button onClick={() => enter('paper')}><span class="resource-library-category-mark">文</span><div><b>文献</b><p>查看本地文献库、PDF 原文、摘要和结构化证据</p><small>{papers().length} 篇已入库文献</small></div><i>→</i></button>
-      <button onClick={() => enter('file')}><span class="resource-library-category-mark">件</span><div><b>其他文件</b><p>查看上传文件、任务产物和其他工作区资料</p><small>{files().length} 个可见文件</small></div><i>→</i></button>
+      <button type="button" onClick={() => enter('paper')}>
+        <span class="resource-library-category-mark"><StudioGlyph name="library" size={19}/></span>
+        <div><b>文献</b><small>{loading() ? '读取中…' : `${papers().length} 篇`}</small><p>原文、摘要与结构化证据</p></div>
+        <StudioGlyph name="next" size={16}/>
+      </button>
+      <button type="button" onClick={() => enter('file')}>
+        <span class="resource-library-category-mark"><StudioGlyph name="assets" size={19}/></span>
+        <div><b>其他文件</b><small>{loading() ? '读取中…' : `${files().length} 个`}</small><p>上传文件、任务产物与项目资料</p></div>
+        <StudioGlyph name="next" size={16}/>
+      </button>
     </div>}>
       <div class="resource-library-breadcrumb"><button onClick={()=>{setCategory();setQuery('');void load();}}>资料库</button><span>/</span><b>{category()==='paper'?'文献':'其他文件'}</b></div>
       <form class="resource-library-search" onSubmit={event=>{event.preventDefault();void load();}}>

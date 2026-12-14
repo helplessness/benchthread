@@ -172,6 +172,10 @@ export function statusLabel(status?: string) {
     canceled: '已取消',
     terminated: '已终止',
     draft: '草稿',
+    editing: '编辑中',
+    retrying: '重试中',
+    accepted: '已接受',
+    published: '已发布',
   };
   return labels[normalized] || status || '待处理';
 }

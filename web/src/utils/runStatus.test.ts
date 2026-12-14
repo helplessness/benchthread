@@ -73,6 +73,14 @@ describe('run status text', () => {
     expect(streamHeartbeatStatusText(event, true)).toBe('正在压缩上下文（已等待 45 秒，最近活动：主模型正在生成回答）');
   });
 
+  it('shows bounded Wiki progress, without passing through private status text or hiding approvals', () => {
+    const event = {phase:'wiki', wiki_progress:0.625, last_activity_kind:'private job metadata'};
+    expect(streamHeartbeatStatusText(event)).toBe('正在生成 Wiki 提案 63% · 详情见研究 Wiki → 待审核');
+    expect(streamHeartbeatStatusText({...event,wiki_progress:2})).not.toContain('%');
+    expect(streamHeartbeatStatusText({...event,wiki_progress:0})).toContain('抽取已提交');
+    expect(streamHeartbeatStatusText(event,false,{permissionRequest:{}})).toBe('等待你确认工具权限');
+  });
+
   it('does not treat an idle chat iterator as proof the model is waiting', () => {
     expect(streamHeartbeatStatusText({ phase: 'first-item' })).toBe('等待运行进展');
     expect(streamHeartbeatStatusText({ phase: 'next-item', last_activity_kind: 'internal-runtime-event' }))

@@ -3,6 +3,7 @@ import { confirmAction } from './FeedbackDialog';
 import { createEffect, createSignal, For, lazy, onCleanup, Show, Suspense } from 'solid-js';
 import { deleteOntologyResource, ontologyQualifierFilters, ontologyRequest, uploadOntologySource } from '../api/ontology';
 import './OntologyWorkspace.css';
+import './OntologyReview.css';
 import OntologyEvidenceReport from './OntologyEvidenceReport';
 import OntologyConflicts from './OntologyConflicts';
 import { conflictLabels } from '../utils/ontologyConflicts';
@@ -52,6 +53,24 @@ export default function OntologyWorkspace(props: { workspaceId?: string; current
   const [reviews, setReviews] = createSignal<any[]>([]);
   const [jobs, setJobs] = createSignal<any[]>([]);
   const [preview, setPreview] = createSignal<Review>();
+  const [reviewName, setReviewName] = createSignal('');
+  const [showReview, setShowReview] = createSignal(false);
+  let reviewHeading: HTMLHeadingElement | undefined;
+  let reviewList: HTMLElement | undefined;
+  let importDetails: HTMLDetailsElement | undefined;
+  const focusReview = () => requestAnimationFrame(() => {
+    if (!reviewHeading?.isConnected || !reviewHeading.getClientRects().length) return;
+    reviewHeading.focus({preventScroll:true});
+    reviewHeading.scrollIntoView({block:'start',behavior:'instant'});
+  });
+  const backToReviews = () => {
+    setShowReview(false);
+    requestAnimationFrame(() => {
+      const trigger = reviewList?.querySelector<HTMLButtonElement>('[aria-current="true"]');
+      trigger?.focus({preventScroll:true});
+      (trigger || reviewList)?.scrollIntoView({block:'nearest',behavior:'instant'});
+    });
+  };
   const [reviewFilter, setReviewFilter] = createSignal('');
   const [reviewPage, setReviewPage] = createSignal(0);
   const filteredOperations = () => (preview()?.operations || []).filter(op => JSON.stringify(op.payload).toLowerCase().includes(reviewFilter().toLowerCase()));
@@ -102,7 +121,7 @@ export default function OntologyWorkspace(props: { workspaceId?: string; current
   async function refresh(w: string, version: number, after = '') {
     const [r, j, m, p, schema] = await Promise.allSettled([ontologyRequest(w, `/reviews?after=${encodeURIComponent(after)}`), ontologyRequest(w, '/jobs?include_deleted=true'), ontologyRequest(w, '/models'), ontologyRequest(w, '/source-policy'), ontologyRequest(w, '/schema')]);
     if (generation !== version) return;
-    if (r.status === 'fulfilled') { setReviews(r.value.items); setNextReviews(r.value.next_cursor); }
+    if (r.status === 'fulfilled') { setReviews(old => after ? [...old, ...r.value.items.filter((item: {item_id:string})=>!old.some(x=>x.item_id===item.item_id))] : r.value.items); setNextReviews(r.value.next_cursor); }
     else { setReviews([]); setNextReviews(null); setError('待审草稿暂时无法读取；导入任务仍可单独管理。'); }
     if (j.status === 'fulfilled') setJobs(j.value.items);
     if (m.status === 'fulfilled') { setModels(m.value.items || []); setDefaultModelRef(m.value.default_model_ref || ''); setModelError(m.value.error || ''); }
@@ -119,6 +138,7 @@ export default function OntologyWorkspace(props: { workspaceId?: string; current
   createEffect(() => {
     const w = workspace(), version = ++generation;
     ++searchSequence; setQuery(''); setEntityId(''); setQueryScope('both'); setPredicateFilter(''); setEvidenceFilter(''); setPolarityFilter(''); setConditions([]);
+    setReviewName(''); setShowReview(false); setNextReviews(null);
     setPreview(undefined); setSelected([]); setChoices({}); setResult(undefined); setReferences([]); setReviews([]); setJobs([]); setSchemaData(undefined); setError(''); setBusy(false);
     refresh(w, version).catch(e => { if (generation === version) setError(String(e)); });
   });
@@ -165,6 +185,24 @@ export default function OntologyWorkspace(props: { workspaceId?: string; current
     if (generation !== version) return;
     setPreview(value); setSelected([]); setReviewFilter(''); setReviewPage(0); setChoices({}); setAcknowledged(false); setEdits({});
   }
+  async function selectReview(id: string, name: string) {
+    if (busy()) return;
+    if (preview()?.item_id !== id) {
+      const version = generation;
+      if (Object.keys(edits()).length || selected().length || Object.keys(choices()).length || acknowledged()) {
+        if (!await confirmAction('切换文档会清除本次未保存的修改和勾选。', {
+          title: '切换审核文档？', confirmLabel: '放弃并切换', tone: 'warning',
+        })) return;
+      }
+      if (generation !== version || busy()) return;
+      await act((w,v)=>openReview(w,v,id));
+      if (generation !== version || preview()?.item_id !== id) return;
+    }
+    setReviewName(name);
+    setShowReview(true);
+    if (importDetails) importDetails.open = false;
+    focusReview();
+  }
   async function search(w: string, version: number, after = '') {
     const sequence = ++searchSequence;
     const params = new URLSearchParams({text:query().trim(), entity_id:entityId(), scope:queryScope(),
@@ -175,14 +213,27 @@ export default function OntologyWorkspace(props: { workspaceId?: string; current
   }
 
   return <section class="ontology-workspace h-full flex-1 overflow-y-auto p-3 space-y-3">
-    <header class="ontology-header"><div><h1 class="text-lg font-semibold">本体知识</h1><p class="text-sm">查询公共知识与当前 Workspace 私有知识，关系探索只读，发布仍需人工审核。</p></div><nav aria-label="本体知识视图"><button classList={{ active:view()==='query' }} onClick={()=>setView('query')}>知识查询</button><button classList={{ active:view()==='graph' }} onClick={()=>setView('graph')}>关系探索</button><button classList={{ active:view()==='review' }} onClick={()=>setView('review')}>知识审核</button><button classList={{ active:view()==='schema' }} onClick={()=>{setView('schema');void act(async(w,v)=>{const data=await ontologyRequest(w,'/schema');if(generation===v){setSchemaData(data);setSchemaClasses(data.workspace.classes || []);setSchemaPredicates(data.workspace.predicates || []);}})}}>实体定义</button><button classList={{active:view()==='conflicts'}} onClick={()=>setView('conflicts')}>冲突处理</button></nav></header>
-    <div class="ontology-source-policy"><div><strong>Agent 可用知识源</strong><small>只影响后续 Agent 取证；图谱范围仍可独立查看。</small></div><label><input type="checkbox" checked={sourcePolicy().public} disabled={busy()} onChange={e=>setKnowledgeSource('public',e.currentTarget.checked)}/><span aria-hidden="true"/>公共本体</label><label><input type="checkbox" checked={sourcePolicy().private} disabled={busy()} onChange={e=>setKnowledgeSource('private',e.currentTarget.checked)}/><span aria-hidden="true"/>私有本体</label><Show when={!sourcePolicy().public&&!sourcePolicy().private}><em>当前无可用本体知识源</em></Show></div>
+    <header class="ontology-header"><div><h1 class="text-lg font-semibold">本体知识</h1><p class="text-sm">查询公共与工作区私有知识。关系只读，发布需审核。</p></div><nav aria-label="本体知识视图">
+        <button aria-pressed={view()==='query'} classList={{active:view()==='query'}} onClick={()=>setView('query')}>知识查询</button>
+        <button aria-pressed={view()==='graph'} classList={{active:view()==='graph'}} onClick={()=>setView('graph')}>关系探索</button>
+        <button aria-pressed={view()==='review'} classList={{active:view()==='review'}} onClick={()=>setView('review')}>知识审核</button>
+        <button aria-pressed={view()==='schema'} classList={{active:view()==='schema'}} onClick={()=>{setView('schema');void act(async(w,v)=>{const data=await ontologyRequest(w,'/schema');if(generation===v){setSchemaData(data);setSchemaClasses(data.workspace.classes || []);setSchemaPredicates(data.workspace.predicates || []);}})}}>实体定义</button>
+        <button aria-pressed={view()==='conflicts'} classList={{active:view()==='conflicts'}} onClick={()=>setView('conflicts')}>冲突处理</button>
+      </nav></header>
+    <details class="ontology-source-settings" open={view()==='query'}>
+      <summary>Agent 知识源 · {sourcePolicy().public ? sourcePolicy().private ? '公共和私有' : '仅公共' : sourcePolicy().private ? '仅私有' : '已关闭'}</summary>
+      <div class="ontology-source-policy"><div><strong>Agent 可用知识源</strong><small>只影响后续 Agent 取证；图谱范围仍可独立查看。</small></div><label><input type="checkbox" checked={sourcePolicy().public} disabled={busy()} onChange={e=>setKnowledgeSource('public',e.currentTarget.checked)}/><span aria-hidden="true"/>公共本体</label><label><input type="checkbox" checked={sourcePolicy().private} disabled={busy()} onChange={e=>setKnowledgeSource('private',e.currentTarget.checked)}/><span aria-hidden="true"/>私有本体</label><Show when={!sourcePolicy().public&&!sourcePolicy().private}><em>当前无可用本体知识源</em></Show></div>
+    </details>
     <Show when={error()}><p role="alert" class="text-red-300">{error()}</p></Show>
     <Show when={jobs().find(job => !job.deleted_at && job.error)}>{job => <p role="alert">导入任务提示：{readableModelError(job().error, job().model_ref, modelLabel)} 可在“导入任务与失败重试”中查看详情并重试。</p>}</Show>
     <Show when={notice()}><p role="status" class="whitespace-pre-wrap text-emerald-300">{notice()}</p></Show>
-    <Show when={view()==='review'}><div class="ontology-review-view space-y-5"><div class="flex flex-wrap gap-3 items-center">
+    <Show when={view()==='review'}><div class="ontology-review-view" data-reading={showReview()}>
+      <div class="ontology-review-actions">
+        <details class="ontology-import" ref={importDetails}>
+          <summary>导入文档</summary>
+          <div class="ontology-import-fields">
       <label class={button}>上传 PDF / TXT / Markdown
-        <input class="block mt-2" type="file" accept=".pdf,.txt,.md" disabled={busy()} onChange={e => {
+        <input class="block mt-2" aria-label="上传本体文档" type="file" accept=".pdf,.txt,.md" disabled={busy()} onChange={e => {
           const file = e.currentTarget.files?.[0]; if (!file) return;
           void act(async (w,v) => {
             const path = await uploadOntologySource(w,file);
@@ -196,10 +247,12 @@ export default function OntologyWorkspace(props: { workspaceId?: string; current
       <Show when={model()}><select class={input} aria-label="本体抽取模型" value={modelRef()} onChange={e=>setModelRef(e.currentTarget.value)}><option value="">{props.currentModelRef ? `当前会话模型（${modelLabel(props.currentModelRef)}）` : `用户默认模型（${defaultModelRef() ? modelLabel(defaultModelRef()) : '未配置'}）`}</option><For each={models()}>{m=><option value={m.id}>{modelDisplayLabel(m)}</option>}</For></select><span>实际抽取模型：{effectiveModelRef() ? modelLabel(effectiveModelRef()) : '未配置，请先前往模型设置'}</span><Show when={modelError() && !effectiveModelRef()}><span role="alert">{modelError()}</span></Show></Show>
       <input class={input} aria-label="来源标识" placeholder="来源标识（修订时保持相同）" value={sourceId()} onInput={e=>setSourceId(e.currentTarget.value)}/>
       <input class={input} type="number" min="1" aria-label="原修订号" placeholder="原修订号（可选）" value={baseRevision()} onInput={e=>setBaseRevision(e.currentTarget.value)}/>
-      <button class={button} disabled={busy()} onClick={()=>void act(refresh)}>刷新</button>
-    </div>
+          </div>
     <p class="text-xs text-[#9aa9b3]">未勾选模型时只识别已知实体名称，不生成催化关系。选择云端模型会把本文文本发送到该已配置服务，仅影响本次任务；扫描件需要后续 OCR，引用定位通过不等于科学结论正确。</p>
-    <details><summary>导入任务与失败重试</summary><For each={jobs()}>{job=><div class="flex flex-wrap gap-3 p-2"><span>{job.source_name || '导入任务'}</span><span>{job.deleted_at?'已删除':IMPORT_STATES[job.state] || '状态待确认'}</span><Show when={job.model_ref}><span>模型：{modelLabel(job.model_ref)}</span></Show><Show when={job.error}><span role="alert">失败原因：{readableModelError(job.error, job.model_ref, modelLabel)}</span></Show>
+        </details>
+        <button class={button} disabled={busy()} onClick={()=>void act(refresh)}>刷新</button>
+      </div>
+    <details class="ontology-import-history"><summary>导入记录与重试（{jobs().length}）</summary><For each={jobs()}>{job=><div class="flex flex-wrap gap-3 p-2"><span>{job.source_name || '导入任务'}</span><span>{job.deleted_at?'已删除':IMPORT_STATES[job.state] || '状态待确认'}</span><Show when={job.model_ref}><span>模型：{modelLabel(job.model_ref)}</span></Show><Show when={job.error}><span role="alert">失败原因：{readableModelError(job.error, job.model_ref, modelLabel)}</span></Show>
       <Show when={!job.deleted_at}><button class={button} disabled={busy()} onClick={()=>void act(async(w,v)=>{ const data=await ontologyRequest(w,`/jobs/${job.id}`); if(generation===v)setNotice(importStatusText(data, modelLabel)); })}>查看状态</button></Show>
       <Show when={!job.deleted_at && ['queued','running'].includes(job.state)}><button class={button} disabled={busy()} onClick={async()=>{if(await confirmAction('停止后才能删除。确认停止这个导入任务？'))void act(async(w,v)=>{await ontologyRequest(w,`/jobs/${job.id}/cancel`,{});setNotice('已请求停止任务；待当前模型调用结束后可删除。');await refresh(w,v);});}}>停止</button></Show>
       <Show when={!job.deleted_at && !['queued','running'].includes(job.state)}><button class={button} disabled={busy()} onClick={()=>void act(async(w,v)=>{await ontologyRequest(w,`/jobs/${job.id}/retry`,{});setNotice('已提交有界重试；失败草稿只保留审计，不可审核或发布。');await refresh(w,v);})}>重试 / 恢复</button><button class={button} disabled={busy()} onClick={async()=>{if(await confirmAction('删除后任务记录会从正常列表隐藏，但可恢复；不会删除已发布知识或来源文件。确认删除？'))void act(async(w,v)=>{await deleteOntologyResource(w,`/jobs/${job.id}`);setNotice('任务记录已软删除，可从本列表恢复；已发布知识与来源文件未受影响。');await refresh(w,v);});}}>删除</button></Show>
@@ -207,13 +260,38 @@ export default function OntologyWorkspace(props: { workspaceId?: string; current
       <Show when={job.deleted_at}><button class={button} disabled={busy()} onClick={()=>void act(async(w,v)=>{await ontologyRequest(w,`/jobs/${job.id}/restore`,{});setNotice('任务记录已恢复。');await refresh(w,v);})}>恢复</button></Show>
     </div>}</For><p class="text-xs">运行中的任务必须先明确停止，任务结束后才能删除。删除仅隐藏任务记录，可恢复；不会删除已发布知识、证据或来源文件。“查看状态”包含已完成/总片段与部分草稿数；只有全部片段验证完成后才进入待审。</p></details>
     <div class="ontology-review-grid">
-      <aside class="ontology-review-list space-y-2"><h2 class="font-semibold">待审文档</h2><For each={reviews()}>{r=><div class="space-y-1"><button class={`${button} block w-full text-left`} disabled={busy()||r.needs_rebase} onClick={()=>void act((w,v)=>openReview(w,v,r.item_id))}><span>{r.name}</span><small class="block">{r.needs_rebase?'公共知识版本已更新，需预览重新绑定':r.published?'已发布':r.decision}</small></button><Show when={r.needs_rebase}><button class={button} disabled={busy()} onClick={()=>void act(async(w,v)=>{const check=await ontologyRequest(w,`/reviews/${r.item_id}/rebase`,{apply:false});if(check.blockers?.length){setNotice(`重新校验发现 ${check.blockers.length} 个待处理冲突，未修改草稿。`);return;}if(!check.can_apply){setNotice('旧版本缺少可验证的内容摘要，不能安全自动绑定；请重新抽取。');return;}if(await confirmAction(`已按当前公共本体重新校验 ${check.validated_spans} 个片段，未发现 schema/实体冲突。确认只更新版本绑定？原候选、人工修改和证据保持不变，不会发布。`)){await ontologyRequest(w,`/reviews/${r.item_id}/rebase`,{apply:true});setNotice('草稿已安全绑定到当前公共知识版本；原候选、人工修改和证据均保留，尚未发布。');await refresh(w,v);}})}>预览并重新绑定</button></Show></div>}</For><Show when={nextReviews()}><button class={button} onClick={()=>void act((w,v)=>refresh(w,v,nextReviews()!))}>下一页</button></Show></aside>
-      <Show when={preview()}>{review=><div class="ontology-review-content space-y-3">
+      <aside ref={reviewList} class="ontology-review-list" aria-label="审核文档">
+        <h2>审核文档 <small>{reviews().length}{nextReviews() ? '+' : ''}</small></h2>
+        <For each={reviews()} fallback={<p class="text-sm">暂无审核文档。导入后，可在这里查看候选。</p>}>{r=><div>
+          <button type="button" class="ontology-review-row" aria-current={preview()?.item_id===r.item_id?'true':undefined}
+            disabled={busy()||r.needs_rebase} onClick={()=>void selectReview(r.item_id,r.name)}>
+            <span>{r.name}</span>
+            <small>{r.needs_rebase?'需重新绑定':r.published?'已发布':r.decision==='accepted'?'待发布':r.decision==='rejected'?'已拒绝':'待审核'}</small>
+          </button>
+          <Show when={r.needs_rebase}><button class={button} disabled={busy()} onClick={()=>void act(async(w,v)=>{const check=await ontologyRequest(w,`/reviews/${r.item_id}/rebase`,{apply:false});if(check.blockers?.length){setNotice(`重新校验发现 ${check.blockers.length} 个待处理冲突，未修改草稿。`);return;}if(!check.can_apply){setNotice('旧版本缺少可验证的内容摘要，不能安全自动绑定；请重新抽取。');return;}if(await confirmAction(`已按当前公共本体重新校验 ${check.validated_spans} 个片段，未发现 schema/实体冲突。确认只更新版本绑定？原候选、人工修改和证据保持不变，不会发布。`)){await ontologyRequest(w,`/reviews/${r.item_id}/rebase`,{apply:true});setNotice('草稿已安全绑定到当前公共知识版本；原候选、人工修改和证据均保留，尚未发布。');await refresh(w,v);}})}>预览并重新绑定</button></Show>
+        </div>}</For>
+        <Show when={nextReviews()}><button class={button} disabled={busy()} onClick={()=>void act((w,v)=>refresh(w,v,nextReviews()!))}>加载更多文档</button></Show>
+      </aside>
+      <Show when={preview()}>{review=><div class="ontology-review-content space-y-3" onKeyDown={e=>{
+        if (e.key==='Escape' && !e.defaultPrevented && !e.isComposing && !busy() &&
+            reviewHeading?.querySelector('button')?.getClientRects().length &&
+            !(e.target as HTMLElement).closest('select,textarea,input')) {
+          e.stopPropagation(); e.preventDefault(); backToReviews();
+        }
+      }}>
+        <h2 class="ontology-review-heading" ref={reviewHeading} tabIndex="-1">
+          <button type="button" onClick={backToReviews} disabled={busy()}>返回列表</button>
+          <span>{reviewName()}</span>
+        </h2>
         <p>来源修订 {review().source_revision}；{review().operations.length} 项候选；{review().questions.length} 个待确认问题。</p>
         <Show when={review().questions.length}><details><summary class="text-amber-300">需核对身份、科学证据、冲突或已隔离关系（{review().questions.length}）</summary><pre class="whitespace-pre-wrap text-xs">{JSON.stringify(review().questions,null,2)}</pre><p class="text-xs">已隔离关系不会进入发布操作；确认问题仅允许发布下方选中的合格候选，不代表修复或发布隔离项。</p></details></Show>
-        <div class="flex flex-wrap gap-3"><button class={button} disabled={!selectablePageIds().length} onClick={selectCurrentPage}>全选当前页（最多 10 项）</button><button class={button} onClick={()=>setSelected([])}>清空全部选择</button><span class="self-center text-sm">已选 {selected().length} 项</span></div>
+        <div class="ontology-review-select"><button class={button} disabled={!selectablePageIds().length} onClick={selectCurrentPage}>全选本页</button><button class={button} disabled={!selected().length} onClick={()=>setSelected([])}>清空选择</button><span role="status">已选 {selected().length} 项</span></div>
         <input class={input} aria-label="筛选审核候选" placeholder="按实体名称、关系或证据筛选" value={reviewFilter()} onInput={e=>{setReviewFilter(e.currentTarget.value);setReviewPage(0);}}/>
-        <div class="flex flex-wrap items-center gap-3"><span>{filteredOperations().length} 项匹配；第 {reviewPage()+1} / {Math.max(1,Math.ceil(filteredOperations().length/REVIEW_PAGE_SIZE))} 页</span><button class={button} disabled={reviewPage()===0} onClick={()=>setReviewPage(p=>p-1)}>上一页候选</button><button class={button} disabled={(reviewPage()+1)*REVIEW_PAGE_SIZE>=filteredOperations().length} onClick={()=>setReviewPage(p=>p+1)}>下一页候选</button></div>
+        <div class="ontology-review-pages">
+          <span>{filteredOperations().length} 项 · {reviewPage()+1} / {Math.max(1,Math.ceil(filteredOperations().length/REVIEW_PAGE_SIZE))} 页</span>
+          <button class={button} aria-label="上一页候选" disabled={reviewPage()===0} onClick={()=>setReviewPage(p=>p-1)}>上一页</button>
+          <button class={button} aria-label="下一页候选" disabled={(reviewPage()+1)*REVIEW_PAGE_SIZE>=filteredOperations().length} onClick={()=>setReviewPage(p=>p+1)}>下一页</button>
+        </div>
         <For each={reviewPageItems()}>{op=><article class="ontology-review-card rounded border border-[#35434d] p-3 space-y-2">
           <label><input type="checkbox" disabled={op.published} checked={selected().includes(op.id)} onChange={e=>choose(op.id,e.currentTarget.checked)}/> {op.published?'已发布：':''}{operationTitle(op)}</label>
           <Show when={op.payload.aliases?.length}><p class="text-sm break-words">别名：{op.payload.aliases!.join('；')}</p></Show>
@@ -221,9 +299,9 @@ export default function OntologyWorkspace(props: { workspaceId?: string; current
           <Show when={op.kind==='assertion' && op.payload.qualifiers && Object.keys(op.payload.qualifiers).length}><dl class="ontology-query-qualifiers"><For each={Object.entries(op.payload.qualifiers || {})}>{([key,value])=><><dt>{SCIENTIFIC_FIELDS[key] || key}</dt><dd>{typeof value==='string'?value:JSON.stringify(value)}</dd></>}</For></dl></Show>
           <blockquote class="whitespace-pre-wrap text-sm text-[#b9c8d1]">{op.payload.quote}</blockquote>
           <details><summary>高级技术详情</summary><code>{op.kind==='entity'?op.payload.entity_id:`${op.payload.subject_id} → ${op.payload.predicate} → ${op.payload.object_id}`}</code></details>
-          <Show when={!op.published && op.kind==='entity'}><div class="flex gap-2"><input class={input} aria-label="实体标签" value={String(edits()[op.id]?.label ?? op.payload.label ?? '')} onInput={e=>setEdits(old=>({...old,[op.id]:{...old[op.id],label:e.currentTarget.value}}))}/><input class={input} aria-label="实体类型" value={String(edits()[op.id]?.type ?? op.payload.type ?? '')} onInput={e=>setEdits(old=>({...old,[op.id]:{...old[op.id],type:e.currentTarget.value}}))}/></div></Show>
+          <Show when={!op.published && op.kind==='entity'}><details class="ontology-review-edit"><summary>修订实体</summary><div class="flex gap-2"><label>名称<input class={input} aria-label="实体标签" value={String(edits()[op.id]?.label ?? op.payload.label ?? '')} onInput={e=>setEdits(old=>({...old,[op.id]:{...old[op.id],label:e.currentTarget.value}}))}/></label><label>类型<input class={input} aria-label="实体类型" value={String(edits()[op.id]?.type ?? op.payload.type ?? '')} onInput={e=>setEdits(old=>({...old,[op.id]:{...old[op.id],type:e.currentTarget.value}}))}/></label></div></details></Show>
           <Show when={!op.published && op.kind==='entity'}><details><summary>修订别名与突变</summary><div class="flex flex-wrap gap-2"><label>别名（分号分隔）<input class={input} aria-label="实体别名" value={((edits()[op.id]?.aliases as string[] | undefined) ?? op.payload.aliases ?? []).join('; ')} onChange={e=>setEdits(old=>({...old,[op.id]:{...old[op.id],aliases:e.currentTarget.value.split(/[;；]/).map(x=>x.trim()).filter(Boolean)}}))}/></label><Show when={op.payload.type==='EnzymeVariant'}><label>突变（空格或逗号分隔）<input class={input} aria-label="变体突变列表" value={((edits()[op.id]?.mutations as string[] | undefined) ?? op.payload.mutations ?? []).join(', ')} onChange={e=>setEdits(old=>({...old,[op.id]:{...old[op.id],mutations:e.currentTarget.value.split(/[,，;；\s]+/).filter(Boolean)}}))}/></label></Show></div><p class="text-xs">别名与突变必须出现在当前实体引文中，保存时重新验证。</p></details></Show>
-          <Show when={!op.published && op.kind==='assertion'}><div class="flex gap-2"><input class={input} aria-label="关系谓词" value={String(edits()[op.id]?.predicate ?? op.payload.predicate ?? '')} onInput={e=>setEdits(old=>({...old,[op.id]:{...old[op.id],predicate:e.currentTarget.value}}))}/><select class={input} aria-label="关系极性" value={String(edits()[op.id]?.polarity ?? op.payload.polarity ?? 'supports')} onChange={e=>setEdits(old=>({...old,[op.id]:{...old[op.id],polarity:e.currentTarget.value}}))}><option value="supports">支持</option><option value="opposes">反对</option></select></div></Show>
+          <Show when={!op.published && op.kind==='assertion'}><details class="ontology-review-edit"><summary>修订关系</summary><div class="flex gap-2"><label>谓词<input class={input} aria-label="关系谓词" value={String(edits()[op.id]?.predicate ?? op.payload.predicate ?? '')} onInput={e=>setEdits(old=>({...old,[op.id]:{...old[op.id],predicate:e.currentTarget.value}}))}/></label><label>极性<select class={input} aria-label="关系极性" value={String(edits()[op.id]?.polarity ?? op.payload.polarity ?? 'supports')} onChange={e=>setEdits(old=>({...old,[op.id]:{...old[op.id],polarity:e.currentTarget.value}}))}><option value="supports">支持</option><option value="opposes">反对</option></select></label></div></details></Show>
           <Show when={!op.published && op.payload.predicate==='has_observation'}><details><summary>修订研究观察</summary><div class="grid gap-2 sm:grid-cols-2"><For each={['metric','value','unit','comparison_target','comparison_value','comparison_unit','fold_change','operator']}>{key=><label>{SCIENTIFIC_FIELDS[key] || key}<input class={`${input} block w-full`} aria-label={`观察${SCIENTIFIC_FIELDS[key] || key}`} value={String(((edits()[op.id]?.qualifiers as Record<string, unknown>) ?? op.payload.qualifiers ?? {})[key] ?? '')} onChange={e=>updateObservation(op,key,e.currentTarget.value)}/></label>}</For></div><p class="text-xs">只填写原文支持的值；保存时重新核对证据。不要把相对活性和 kcat/Km 的倍数合并。</p></details></Show>
           <small>第 {op.span.locator.page || '—'} 页；文本行 {op.span.locator.line_start}–{op.span.locator.line_end}</small>
           <Show when={op.payload.identity_state==='needs_review'}><select class={`${input} block`} aria-label="确认实体身份" value={choices()[op.payload.entity_id!]||''} onChange={e=>setChoices(old=>({...old,[op.payload.entity_id!]:e.currentTarget.value}))}><option value="">请选择实体身份</option><option value={op.payload.entity_id}>保留为新的私有实体</option><For each={op.payload.suggestions}>{id=><option value={id}>{id}</option>}</For></select></Show>

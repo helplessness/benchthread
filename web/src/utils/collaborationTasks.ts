@@ -15,6 +15,12 @@ export function collaborationRunStatus(item: Pick<SubagentItem, 'current_runtime
 export const isWorkflowExecutionSession = (item: Pick<SubagentItem, 'session_id' | 'title' | 'display_name'>) =>
   String(item.session_id || '').startsWith('workflow-agent-')
   || /^Workflow\s*·/.test(String(item.title || item.display_name || ''));
+// A default agent id (e.g. "general") is not a meaningful label for sibling conversations.
+export function collaborationActorLabel(item: Pick<SubagentItem, 'agent_name' | 'display_name' | 'title'>, liveName?: string) {
+  const name = [liveName, item.display_name].find(value => value?.trim() && value.trim() !== item.agent_name);
+  return name?.trim() || item.title?.trim() || item.agent_name || '执行者';
+}
+
 export function collaborationTaskTitle(item: SubagentItem, goal?: string) {
   if (goal?.trim()) return goal.trim();
   return String(item.title || item.display_name || item.agent_name || '执行任务')

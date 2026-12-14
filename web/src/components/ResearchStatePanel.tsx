@@ -39,6 +39,7 @@ import ResearchDialog from './ResearchDialog';
 import ResearchSessionPanel, { type ResearchSessionTab } from './ResearchSessionPanel';
 import { loadResearchNavigation, researchModuleVisible } from '../utils/researchNavigation';
 import { sessionStore } from '../stores/session';
+import { inProject } from '../utils/sessionPlaces';
 import ResearchProjectProvenancePanel from './ResearchProjectProvenancePanel';
 import { groupResearchKnowledgeIssues, researchSourceLabel, researchRelationLabel } from '../utils/researchKnowledgeDisplay';
 
@@ -188,9 +189,7 @@ export default function ResearchStatePanel(props: Props) {
   });
   const progressMarkdown=(value:unknown)=>readableResearchMarkdown(value,new Map([...(referenceRecords.error?[]:referenceRecords()?.entries()||[]),[researchId(),selectedProject()?.title||'当前课题']]));
   const associatedSessions = createMemo(() => sessionStore.sessions().filter(session =>
-    String(session.workspace_id || session.workdir_name || '') === workspaceId()
-    && String(session.research_id || session.metadata?.research_id || '') === researchId()
-    && !session.metadata?.parent_session_id && !session.is_archived));
+    inProject(session, { workspaceId: workspaceId(), researchId: researchId() || '' })));
   const projectActivities = createMemo(() => {
     const target = researchId();
     const originCandidateIds = new Set(selectedProject()?.origin_candidate_ids || []);
@@ -468,7 +467,7 @@ export default function ResearchStatePanel(props: Props) {
   };
 
   return (
-    <div class="research-state-panel mx-auto max-w-7xl space-y-4">
+    <div class="research-state-panel mx-auto max-w-7xl space-y-4" data-map={!!selectedProject() && mapView()} data-advanced={props.view === 'advanced'}>
       <div class="rounded-xl border border-[#2a3136] bg-[#11171b] p-4">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -510,11 +509,15 @@ export default function ResearchStatePanel(props: Props) {
         </Show>
         <Show when={selectedProject()?.status === 'archived'}><p class="mt-3 text-xs">这是已归档课题，只供查看。</p></Show>
         <Show when={unavailable().length}><div role="alert" class="mt-3 text-sm">{unavailable().join('、')}暂时无法读取。 <button type="button" onClick={() => void load()}>重新读取</button></div></Show>
-        <Show when={error()}><div class="mt-3 rounded-lg border border-[#ef4444]/30 bg-[#ef4444]/10 px-3 py-2 text-xs text-[#fca5a5]">{error()}</div></Show>
-        <Show when={notice()}><div class="mt-3 rounded-lg border border-[#38bdf8]/25 bg-[#38bdf8]/8 px-3 py-2 text-xs text-[#8ed5ff]">{notice()}</div></Show>
+        <Show when={error()}><div role="alert" class="mt-3 rounded-lg border border-[#ef4444]/30 bg-[#ef4444]/10 px-3 py-2 text-xs text-[#fca5a5]">{error()}</div></Show>
+        <Show when={notice()}><div role="status" class="mt-3 rounded-lg border border-[#38bdf8]/25 bg-[#38bdf8]/8 px-3 py-2 text-xs text-[#8ed5ff]">{notice()}</div></Show>
       </div>
 
-      <Show when={selectedProject()}>{project => <><div class="flex flex-wrap gap-2" aria-label="课题视图"><button type="button" class="rounded-lg border px-3 py-2 text-xs" aria-pressed={!mapView()&&!changesView()} onClick={() => {setMapView(false);setChangesView(false);}}>课题详情</button><button type="button" class="rounded-lg border px-3 py-2 text-xs" aria-pressed={mapView()} onClick={() => {setMapView(true);setChangesView(false);}}>研究地图 · 预览</button><button type="button" class="rounded-lg border px-3 py-2 text-xs" aria-pressed={changesView()} onClick={()=>{setChangesView(true);setMapView(false);}}>研究变化比较</button><button type="button" class="rounded-lg border px-3 py-2 text-xs" onClick={()=>props.onEvidenceMap?.(project())}>假说与证据地图</button></div><Show when={mapView()}><ResearchMap project={project()} workspaceId={workspaceId()} /></Show><Show when={changesView()}><ResearchChangesPanel project={project()} workspaceId={workspaceId()} focus={props.changeFocus} /></Show></>}</Show>
+      <Show when={selectedProject()}>{project => <><div class="flex flex-wrap gap-2" aria-label="课题视图"><button type="button" class="rounded-lg border px-3 py-2 text-xs" aria-pressed={!mapView()&&!changesView()} onClick={() => {setMapView(false);setChangesView(false);}}>课题详情</button><button type="button" class="rounded-lg border px-3 py-2 text-xs" aria-pressed={mapView()} onClick={e => {
+        const nav=e.currentTarget.parentElement;
+        setMapView(true);setChangesView(false);
+        requestAnimationFrame(()=>nav?.scrollIntoView({block:'start',behavior:'instant'}));
+      }}>研究地图 · 预览</button><button type="button" class="rounded-lg border px-3 py-2 text-xs" aria-pressed={changesView()} onClick={()=>{setChangesView(true);setMapView(false);}}>研究变化比较</button><button type="button" class="rounded-lg border px-3 py-2 text-xs" onClick={()=>props.onEvidenceMap?.(project())}>假说与证据地图</button></div><Show when={mapView()}><ResearchMap project={project()} workspaceId={workspaceId()} /></Show><Show when={changesView()}><ResearchChangesPanel project={project()} workspaceId={workspaceId()} focus={props.changeFocus} /></Show></>}</Show>
       <div style={{ display: mapView()||changesView() ? 'none' : undefined }}>
       <Show when={loading()}><div class="py-16 text-center text-sm text-[#8b99a4]">正在加载研究现场…</div></Show>
       <Show when={!loading() && !researchId()}>
@@ -596,7 +599,7 @@ export default function ResearchStatePanel(props: Props) {
               </div>
               <details><summary class="cursor-pointer text-sm">关联会话 · 当前列表 {associatedSessions().length} 个</summary>
                 <p class="mt-2 text-xs">关联不代表全部消息已进入研究档案。历史会话可在课题管理及会话历史中查看。</p>
-                <For each={associatedSessions()}>{session => <button type="button" class="mt-2 block rounded-lg border px-3 py-2 text-sm" onClick={() => window.dispatchEvent(new CustomEvent('tcode-continue-research', {detail:{researchId:researchId(),workspaceId:workspaceId(),title:selectedProject()?.title,sessionId:session.session_id}}))}>{userFacingTitle(session.title,'未命名会话')} · 打开会话</button>}</For>
+                <For each={associatedSessions()}>{session => <button type="button" class="mt-2 block rounded-lg border px-3 py-2 text-sm" onClick={() => window.dispatchEvent(new CustomEvent('tcode-open-research-session', {detail:{researchId:researchId(),workspaceId:workspaceId(),sessionId:session.session_id}}))}>{userFacingTitle(session.title,'未命名会话')} · 打开会话</button>}</For>
                 <Show when={!associatedSessions().length}><p class="mt-2 text-xs">当前列表没有关联会话。可点击“继续研究”创建并关联一个新会话。</p></Show>
               </details>
             </section>

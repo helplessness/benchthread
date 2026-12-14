@@ -23,7 +23,7 @@ import { createPageVisibleSignal } from '../utils/pageVisibility';
 import { getToolTextDisplayStats } from '../utils/toolTextDisplay';
 import { getToolRuntimeSummary, getToolVerificationLabel } from '../utils/toolRuntime';
 import MarkdownContent from './MarkdownContent';
-import { collaborationTaskTitle, collaborationRunStatus, isFinishedCollaborationTask, isWorkflowExecutionSession } from '../utils/collaborationTasks';
+import { collaborationActorLabel, collaborationTaskTitle, collaborationRunStatus, isFinishedCollaborationTask, isWorkflowExecutionSession } from '../utils/collaborationTasks';
 import { collaborationBudgetNotice } from '../utils/runBudget';
 import SubagentDelegationTree from './SubagentDelegationTree';
 import CollaborationOffice from './CollaborationOffice';
@@ -1495,7 +1495,10 @@ export default function SubagentsWorkspace(props: SubagentsWorkspaceProps) {
     setCollapsedCards(prev => ({ ...prev, [item.session_id]: false }));
     setViewMode('list');
     window.setTimeout(() => {
-      document.querySelector(`[data-subagent-session="${CSS.escape(item.session_id)}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      // Both the compact list and tree remain mounted; the first match may be hidden.
+      const card = document.querySelector<HTMLElement>(`.collaboration-tree-view [data-subagent-session="${CSS.escape(item.session_id)}"]`);
+      card?.querySelector<HTMLButtonElement>('button[aria-expanded]')?.focus({preventScroll:true});
+      card?.scrollIntoView({ behavior: 'instant', block: 'start' });
     });
   };
 
@@ -1510,14 +1513,14 @@ export default function SubagentsWorkspace(props: SubagentsWorkspaceProps) {
       activityOf={item => describeSubagentActivity(item.session_id, collaborationRunStatus(item, stateMap().get(item.session_id)?.status), stateMap().get(item.session_id)?.message || item.last_message || '')}
       onDiscuss={openSideChat}
     />}>
-    <div class="h-full min-w-0 flex flex-col bg-[#171c20]/92" classList={{'collaboration-tasks': Boolean(props.compact)}}>
+    <div class="h-full min-w-0 flex flex-col bg-[#171c20]/92" classList={{'collaboration-tasks': Boolean(props.compact), 'collaboration-tree-view': !props.compact}}>
       <div class="border-b border-[#2a3136] px-4 py-4">
         <div class="flex items-center justify-between gap-3">
           <div>
             <div class="text-[11px] font-semibold text-[#7bd0ff]">{props.compact ? '当前会话任务' : '子代理'}</div>
             <Show when={!props.compact}><div class="mt-1 text-sm font-semibold text-[#f5f7fa]">运行状态与回复</div></Show>
           </div>
-          <div class="flex items-center gap-2">
+          <div class="collaboration-view-actions flex items-center gap-2">
           <Show when={props.compact && peerSettings()}>
             <label class="flex items-center gap-1.5 rounded-full border border-[#3e484f] bg-[#171c20] px-2.5 py-1.5 text-[10px] text-[#9faeb7]" title="允许团队成员在受控白名单内互相提问">
               <input
@@ -1539,6 +1542,7 @@ export default function SubagentsWorkspace(props: SubagentsWorkspaceProps) {
           <button
             class={`rounded-full border px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${autoRefresh() ? 'border-[#38b46a]/28 bg-[#38b46a]/12 text-[#9ee6bb]' : 'border-[#3e484f] bg-[#171c20] text-[#8b949e] hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff]'}`}
             onClick={() => setAutoRefresh((prev) => !prev)}
+            aria-pressed={autoRefresh()}
             title="切换自动刷新"
           >
             {autoRefresh() ? '自动刷新 10s' : '自动刷新 关'}
@@ -1556,7 +1560,9 @@ export default function SubagentsWorkspace(props: SubagentsWorkspaceProps) {
       </div>
 
       <div class="tcode-scrollbar flex-1 overflow-y-auto p-4 space-y-4">
-        <p class="text-xs text-[#9faeb7]">Worker 暂停保留当前进度，在下一次模型或工具调用前停止推进；恢复继续原任务，不重置用量。预算耗尽后禁止新调用，需明确增加额度后恢复。已发出的请求允许返回，不取消远端作业；原地恢复要求当前服务进程仍在运行。</p>
+        <details class="bench-fold"><summary>暂停与用量说明</summary>
+          <p class="text-xs text-[#9faeb7]">Worker 暂停保留当前进度，在下一次模型或工具调用前停止推进；恢复继续原任务，不重置用量。预算耗尽后禁止新调用，需明确增加额度后恢复。已发出的请求允许返回，不取消远端作业；原地恢复要求当前服务进程仍在运行。</p>
+        </details>
         <Show when={props.compact}><button class="collaboration-history-toggle" aria-expanded={showCompleted()} onClick={() => {setShowCompleted(!showCompleted());setCurrentPage(1);}}>{showCompleted() ? '收起已结束任务' : '查看已结束任务'}（{mergedItems().filter(item => isFinishedCollaborationTask(collaborationRunStatus(item, stateMap().get(item.session_id)?.status))).length}）</button></Show>
         <Show when={props.compact && !showCompleted() && !loading() && visibleItems().length === 0}><p>当前没有待处理或运行中的协作任务。</p></Show>
         <Show when={loading() && mergedItems().length === 0}>
@@ -1589,7 +1595,7 @@ export default function SubagentsWorkspace(props: SubagentsWorkspaceProps) {
               const status = () => collaborationRunStatus(item, state()?.status);
               const held = () => ['paused', 'pause_requested'].includes(item.current_runtime_task?.status);
               const note = () => held() ? item.current_runtime_task?.next_action : status() === 'cancelled' ? '当前任务已中止，已有结果和已记录用量保留。' : state()?.message || item.last_message || '';
-              const displayName = () => state()?.display_name || item.display_name || item.title || item.agent_name;
+              const displayName = () => collaborationActorLabel(item, state()?.display_name);
               const lastResponse = () => state()?.last_response || item.last_response || '';
               const messages = () => subagentMessages()[item.session_id] || [];
               const responses = () => getAgentResponses(item.session_id);
@@ -1623,7 +1629,7 @@ export default function SubagentsWorkspace(props: SubagentsWorkspaceProps) {
                         </svg>
                         <div class="min-w-0">
                           <div class="text-sm text-[#f5f7fa] font-semibold truncate" title={contract()?.goal || displayName()}>{props.compact ? collaborationTaskTitle(item, contract()?.goal) : displayName()}</div>
-                          <div class="text-xs text-[#8b949e] truncate">{item.agent_name}{props.compact ? ' · AI 执行者' : ` · ${item.session_id}`}</div>
+                          <div class="text-xs text-[#8b949e] truncate" title={item.session_id}>{item.agent_name}{props.compact ? ' · AI 执行者' : ` · ${item.session_id.slice(0,8)}`}</div>
                         </div>
                       </button>
                       <div class="collaboration-extra flex items-center gap-2">
@@ -1657,11 +1663,14 @@ export default function SubagentsWorkspace(props: SubagentsWorkspaceProps) {
                         </Show>
                       </div>
                     </div>
-                    <Show when={note()}>
+                    <Show when={note() && note() !== statusLabel(status())}>
                       <div class="mt-2 line-clamp-2 text-xs text-[#9faeb7]">{note()}</div>
                     </Show>
                     <Show when={!props.compact || !isCardCollapsed(item.session_id)}>
-                    <Show when={item.budget}><p class="mt-2 text-xs text-[#9faeb7]">{collaborationBudgetNotice(item.budget)}</p></Show>
+                    <Show when={item.budget}><details class="collaboration-budget" open={held() || item.budget?.state === 'exhausted'}>
+                      <summary>预算用量{item.budget?.state === 'exhausted' ? ' · 额度耗尽' : ''}</summary>
+                      <p>{collaborationBudgetNotice(item.budget)}</p>
+                    </details></Show>
                     <Show when={item.current_runtime_task && (held() || ['running', 'reviewing', 'revising', 'recovering', 'queued'].includes(item.current_runtime_task.status))}>
                       <div class="mt-2 flex flex-wrap items-center gap-2 text-xs">
                         <Show when={held() && item.budget?.state === 'exhausted'}>

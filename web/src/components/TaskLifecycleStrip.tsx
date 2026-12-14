@@ -29,7 +29,7 @@ export default function TaskLifecycleStrip(props:{compact?:boolean}={}) {
   </div>;
   return props.compact?<details class="task-phase-menu" data-phase={phase()}
     ref={menu => { onCleanup(dismissDetailsOnOutsideClick(() => menu)); }}>
-    <summary aria-label={`任务阶段：${taskLifecycleLabels[phase()]}，查看完整进度`}><span class="task-phase-dot" aria-hidden="true"/>{taskLifecycleLabels[phase()]}<svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></summary>
+    <summary data-hint="查看任务进度" aria-label={`任务阶段：${taskLifecycleLabels[phase()]}，查看完整进度`}><span class="task-phase-dot" aria-hidden="true"/>{taskLifecycleLabels[phase()]}<svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></summary>
     {strip()}
   </details>:strip();
 }

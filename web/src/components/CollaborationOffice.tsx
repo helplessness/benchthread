@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 import type { SubagentItem } from '../api/subagents';
 import type { TeamPeerThread } from '../api/teams';
 import { normalizeSubagentStatus } from '../utils/subagentTree';
+import { collaborationActorLabel } from '../utils/collaborationTasks';
 import { clampOfficeZoom, idleActions, officeActorPalette, officeActorState, officeToolGlyph, reportLines, shouldReport } from '../utils/officeMotion';
 import { preferenceKeys, readBooleanPreference } from '../utils/userPreferences';
 import './CollaborationOffice.css';
@@ -95,7 +96,7 @@ export default function CollaborationOffice(props: Props) {
     window.addEventListener('tcode:settings-changed', settingsChanged);
     onCleanup(() => {observer.disconnect();viewport.removeEventListener('wheel',wheel);window.removeEventListener('tcode:settings-changed', settingsChanged);});
   });
-  const name = (item: SubagentItem) => item.team_worker?.role || item.worker_role || item.display_name || item.title || item.agent_name;
+  const name = (item: SubagentItem) => item.team_worker?.role || item.worker_role || collaborationActorLabel(item);
   createEffect(() => {
     if (owner !== props.sessionId) {
       owner = props.sessionId; previous = new Map(); known = new Set(members().map(item => item.session_id)); setVisits({}); setReports({}); setIdle({}); setSpawns({}); setSelected(''); resetView();

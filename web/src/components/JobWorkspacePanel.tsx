@@ -83,6 +83,8 @@ function describeLifecycleStatus(workspace: JobWorkspace) {
     queued: '排队中',
     pending: '待处理',
     reviewing: '审核中',
+    pending_review: '待审核',
+    waiting_review: '待审核',
     blocked: '已阻塞',
   };
   return labels[raw.toLowerCase()] || raw || '-';
@@ -729,10 +731,10 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
           </Show>
           <Show when={effectiveWorkspace().artifact_recovery}><p class="text-sm">已取回 {effectiveWorkspace().artifact_recovery?.total_files} 个已有文件；原任务状态保持不变。</p></Show>
 
-          <div>提交时间: {formatTimestamp(effectiveWorkspace().submitted_at)}</div>
-          <div>开始时间: {formatTimestamp(effectiveWorkspace().started_at)}</div>
-          <div>完成时间: {formatTimestamp(effectiveWorkspace().completed_at)}</div>
-          <div>取消时间: {formatTimestamp(effectiveWorkspace().cancelled_at)}</div>
+          <Show when={effectiveWorkspace().submitted_at}><div>提交时间: {formatTimestamp(effectiveWorkspace().submitted_at)}</div></Show>
+          <Show when={effectiveWorkspace().started_at}><div>开始时间: {formatTimestamp(effectiveWorkspace().started_at)}</div></Show>
+          <Show when={effectiveWorkspace().completed_at}><div>完成时间: {formatTimestamp(effectiveWorkspace().completed_at)}</div></Show>
+          <Show when={effectiveWorkspace().cancelled_at}><div>取消时间: {formatTimestamp(effectiveWorkspace().cancelled_at)}</div></Show>
           <Show when={effectiveWorkspace().retry_of || effectiveWorkspace().resume_of}>
             <div>
               任务谱系:
@@ -791,11 +793,12 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
               <For each={previewEntries()}>
                 {(entry) => (
                   <div class="flex items-center justify-between gap-2">
-                    <div class="min-w-0 truncate">
-                      {formatPath(`${entry.label || entry.type || '预览'}${entry.path ? ` · ${entry.path}` : entry.port ? ` · 端口 ${entry.port}` : ''}`)}
+                    <div class="min-w-0 truncate" title={entry.path ? formatPath(entry.path) : undefined}>
+                      {entry.label || (entry.path ? formatPath(entry.path).split('/').pop() : entry.type || '预览')}
+                      <Show when={entry.port}> · 端口 {entry.port}</Show>
                     </div>
                     <button
-                      class={previewButtonClass}
+                      class={previewButtonClass + " shrink-0 whitespace-nowrap"}
                       onClick={() => void openPreviewEntry(entry)}
                     >
                       打开
@@ -875,7 +878,12 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
           </Show>
 
           <Show when={browserOpen()}>
-            <div class="fixed inset-0 z-[110] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onClick={closeBrowser}>
+            <div class="fixed inset-0 z-[110] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onClick={closeBrowser}
+              onKeyDown={event => {
+                if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+                event.stopPropagation(); event.preventDefault();
+                if (!event.repeat) closeBrowser();
+              }}>
               <div
                 class="h-[82vh] w-full max-w-6xl overflow-hidden rounded-[28px] border border-[#2a3136] bg-[#11171b] shadow-[0_28px_80px_rgba(0,0,0,0.46)]"
                 onClick={(e) => e.stopPropagation()}

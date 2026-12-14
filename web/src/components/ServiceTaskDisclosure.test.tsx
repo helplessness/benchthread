@@ -39,9 +39,10 @@ describe('list-first services and tasks', () => {
     expect(html).not.toContain('MCP 服务列表');
   });
   it('places task result controls ahead of timestamps and technical policies', () => {
-    const html = renderToString(() => <JobWorkspacePanel workspace={{ workdir: '/workspace/test', tool: 'test', status: 'completed' } as any} />);
+    const html = renderToString(() => <JobWorkspacePanel workspace={{ workdir: '/workspace/test', tool: 'test', status: 'completed', submitted_at:'2026-12-14T00:00:00Z' } as any} />);
     expect(html).toContain('查看结果文件');
     expect(html.indexOf('查看结果文件')).toBeLessThan(html.indexOf('提交时间'));
+    expect(html).not.toContain('取消时间');
   });
   it('shows the recovery hint only while awaiting retry', () => {
     for (const workspace of [{ recovery: { state: 'retry_wait', error: '访问被拒绝' } }, { transfer_state: 'retry_wait' }]) {

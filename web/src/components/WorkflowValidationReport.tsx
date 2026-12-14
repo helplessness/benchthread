@@ -166,7 +166,7 @@ export function WorkflowValidationReportPanel(props: WorkflowValidationReportPan
   return (
     <Show when={failures().length > 0}>
       <section
-        class={`${isRunView() ? 'mt-4' : 'mt-3'} rounded-2xl border border-[#da3633]/35 bg-[#201317] px-4 py-3`}
+        class={`workflow-validation ${isRunView() ? 'mt-4' : 'mt-3'} rounded-2xl border border-[#da3633]/35 bg-[#201317] px-4 py-3`}
         data-testid="workflow-validation-report"
       >
         <Show when={props.report?.diagnostic}>
@@ -187,26 +187,19 @@ export function WorkflowValidationReportPanel(props: WorkflowValidationReportPan
             </Show>
           </div>
           <span class="rounded-full border border-[#da3633]/30 bg-[#da3633]/10 px-2.5 py-1 text-[10px] font-semibold text-[#ffb6b0]">
-            {failures().length} 个 validator 未通过
+            {failures().length} 项校验未通过
           </span>
         </div>
 
         <div class="mt-3 space-y-3">
           <For each={failures()}>
             {(failure) => (
-              <div class="rounded-xl border border-[#5a1e23] bg-[#160f12] px-3 py-3" data-validator={failure.validator}>
-                <div class="flex flex-wrap items-center gap-2">
-                  <span class="text-xs font-semibold text-[#ffd4d0]">
-                    {failure.validatorLabel} ({failure.validator})
-                  </span>
-                  <code class="rounded border border-[#5a1e23] bg-[#27161a] px-2 py-0.5 text-[10px] text-[#ff9c96]">
-                    {failure.code}
-                  </code>
-                  <Show when={failure.retryable}>
-                    <span class="text-[10px] text-[#d7a19d]">可重试</span>
-                  </Show>
+              <div class="workflow-validation-failure" data-validator={failure.validator}>
+                <div class="workflow-validation-kind">
+                  <strong>{failure.validatorLabel}</strong>
+                  <Show when={failure.retryable}><span>可重试</span></Show>
                 </div>
-                <div class="mt-2 text-xs text-[#f0c1bd]">原因：{failure.message}</div>
+                <Show when={!failure.evidenceValues.length}><p>原因：{failure.message}</p></Show>
                 <Show when={failure.evidenceValues.length > 0}>
                   <div class="mt-2 text-xs text-[#f0c1bd]">
                     {failure.evidenceLabel}：{failure.evidenceValues.join('、')}
@@ -215,6 +208,10 @@ export function WorkflowValidationReportPanel(props: WorkflowValidationReportPan
                 <div class="mt-2 rounded-lg border border-[#f1a02b]/20 bg-[#2a2114] px-3 py-2 text-xs text-[#ffe1b3]">
                   下一步：{failure.nextStep}
                 </div>
+                <details><summary>校验技术详情</summary>
+                  <code>{failure.validator} · {failure.code}</code>
+                  <Show when={failure.evidenceValues.length}><p>原因：{failure.message}</p></Show>
+                </details>
               </div>
             )}
           </For>

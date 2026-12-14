@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
-import { Portal } from 'solid-js/web';
+import { QueueDialog, QueueToolbar } from './PanelToolbar';
+import { confirmAction } from './FeedbackDialog';
 import {
   approveHumanReview,
   deleteHumanReview,
@@ -33,7 +34,7 @@ const REVIEW_FLOW_COLUMNS: Array<{
 }> = [
   {
     status: 'todo',
-    label: 'Todo',
+    label: '待审核',
     description: '等待人工审核',
     accent: 'text-[#ffe1b3]',
     dot: 'bg-[#f1a02b]',
@@ -42,7 +43,7 @@ const REVIEW_FLOW_COLUMNS: Array<{
   },
   {
     status: 'process',
-    label: 'Process',
+    label: '恢复中',
     description: '审核后恢复中',
     accent: 'text-[#8ed5ff]',
     dot: 'bg-[#38bdf8]',
@@ -51,7 +52,7 @@ const REVIEW_FLOW_COLUMNS: Array<{
   },
   {
     status: 'done',
-    label: 'Done',
+    label: '已通过',
     description: '已通过并处理',
     accent: 'text-[#9ee6bb]',
     dot: 'bg-[#38b46a]',
@@ -60,7 +61,7 @@ const REVIEW_FLOW_COLUMNS: Array<{
   },
   {
     status: 'fail',
-    label: 'Fail',
+    label: '失败或驳回',
     description: '失败或已驳回',
     accent: 'text-[#ffb6b0]',
     dot: 'bg-[#da3633]',
@@ -70,6 +71,7 @@ const REVIEW_FLOW_COLUMNS: Array<{
 ];
 
 type HumanReviewPanelProps = {
+  compact?: boolean;
   active?: boolean;
   focusRequest?: {reviewId?: string; reviewIdentifier?: string};
 };
@@ -267,7 +269,6 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
       String(workspace?.workspace_id || '').trim()
       || String(workspace?.workdir || '').trim()
       || String(review.review_data?.workdir || '').trim()
-      || String(review.review_data?.session_id || '').trim()
       || '-';
     if (!raw || raw === '-') return '-';
     const normalized = raw.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -312,6 +313,8 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
     ].filter((item) => String(item.value || '').trim() && String(item.value || '').trim() !== '-');
   };
 
+  const draftValues = () => JSON.stringify([reviewFeedback(), resumeInstruction(), overrideJson(), rejectReason()]);
+  let initialDraft = '';
   const openReview = (review: HumanReviewItem) => {
     setSelectedReview(review);
     setReviewFeedback(String(review.comments || ''));
@@ -322,6 +325,7 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
       setOverrideJson('');
     }
     setRejectReason(String(review.rejection_reason || ''));
+    initialDraft = draftValues();
   };
 
   const closeReview = () => {
@@ -330,6 +334,14 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
     setResumeInstruction('');
     setOverrideJson('');
     setRejectReason('');
+  };
+  const requestCloseReview = async () => {
+    const review = selectedReview();
+    if (!review || submitting()) return;
+    if (draftValues() !== initialDraft && !await confirmAction('关闭后，尚未提交的审核意见和修改将丢失。', {
+      title:'放弃本次编辑？', confirmLabel:'放弃并关闭',
+    })) return;
+    if (selectedReview() && reviewKey(selectedReview()!) === reviewKey(review) && !submitting()) closeReview();
   };
 
   const loadReviews = async (options: { silent?: boolean; includeConfig?: boolean } = {}) => {
@@ -639,63 +651,38 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
   const successButtonClass = 'rounded-full border border-[#38b46a]/28 bg-[#38b46a]/12 px-3 py-1.5 text-xs font-semibold text-[#9ee6bb] disabled:opacity-50';
 
   return (
-    <div class="mb-4 overflow-hidden rounded-3xl border border-[#2a3136] bg-[#13191d] shadow-[0_14px_34px_rgba(0,0,0,0.16)]">
-      <div class="border-b border-[#2a3136] bg-[#10161a] px-4 py-4">
-        <div class="flex items-center justify-between gap-3">
-          <div class="min-w-0">
-            <div class="flex min-w-0 items-center gap-2">
-              <span class="text-[11px] font-semibold uppercase tracking-[0.18em] text-[#ffc176]">人工审核</span>
-              <Show when={enabled()} fallback={<span class="rounded-full border border-[#3e484f] bg-[#171c20] px-2.5 py-1 text-[10px] text-[#8b949e]">关闭</span>}>
-                <span class="rounded-full border border-[#38bdf8]/28 bg-[#38bdf8]/12 px-2.5 py-1 text-[10px] text-[#8ed5ff]">开启</span>
-              </Show>
-              <button
-                class={`rounded-full border px-2.5 py-1 text-[10px] transition-colors ${pendingVisibleReviews().length > 0 ? 'border-[#ff9c96]/28 bg-[#ff9c96]/12 text-[#ffd0cb] hover:border-[#ff9c96]/45' : 'border-[#3e484f] bg-[#171c20] text-[#8b949e] hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff]'}`}
-                onClick={openReviewPanel}
-              >
-                {queueError() ? '审核状态未知' : !queueLoaded() ? '审核加载中…' : `待审: ${pendingVisibleReviews().length}`}
+    <div class="bench-review-panel">
+      <QueueToolbar title="人工审核" loading={loading()} auto={autoRefresh()}
+        status={<span class="bench-state" data-on={enabled()}>{enabled() ? '已开启' : '已关闭'}</span>}
+        count={queueError() ? '审核状态未知' : !queueLoaded() ? '审核加载中…' : `${pendingVisibleReviews().length} 待审`}
+        onToggle={() => setAutoRefresh(prev => !prev)}
+        onRefresh={() => {
+          void rebuildVisibleSessionIds({ includePersisted: true });
+          void loadReviews({ includeConfig: true });
+        }} onOpen={openReviewPanel}/>
+      <Show when={!props.compact && queueLoaded() && !queueError()}>
+        <Show when={pendingVisibleReviews().length} fallback={
+          <p class="bench-empty">当前会话没有待审事项。可打开列表查看审核记录。</p>
+        }>
+          <div class="bench-review-queue">
+            <For each={pendingVisibleReviews()}>{review =>
+              <button type="button" onClick={() => openReview(review)}>
+                <strong>{toolDisplayLabel(review.tool_name)}</strong>
+                <span>{review.reason || '需要人工确认'}</span>
+                <small>{reviewFlowLabel(review)} · {formatReviewTimestamp(review.updated_at || review.created_at)}</small>
               </button>
-            </div>
+            }</For>
           </div>
-          <div class="flex items-center gap-2">
-            <button
-              class={`${panelButtonClass} ${autoRefresh() ? 'border-[#38b46a]/28 bg-[#38b46a]/12 text-[#9ee6bb]' : ''}`}
-              onClick={() => setAutoRefresh((prev) => !prev)}
-              title="切换自动刷新"
-            >
-              {autoRefresh() ? '自动刷新 开' : '自动刷新 关'}
-            </button>
-            <button
-              class={panelButtonClass}
-              onClick={() => {
-                void rebuildVisibleSessionIds({ includePersisted: true });
-                void loadReviews({ includeConfig: true });
-              }}
-              disabled={loading()}
-            >
-              {loading() ? '刷新中...' : '刷新'}
-            </button>
-            <button class={neutralButtonClass} onClick={openReviewPanel}>
-              打开列表
-            </button>
-          </div>
-        </div>
-      </div>
+        </Show>
+      </Show>
 
       <Show when={queueError()}><p role="alert" class="px-4 py-3 text-sm text-[#ffb6b0]">{queueError()}<button type="button" class="ml-2 underline" onClick={() => void loadReviews()}>重试加载</button></p></Show>
 
       <Show when={reviewPanelOpen() && isActive()}>
-        <Portal>
-        <div class="fixed inset-0 z-[94] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onClick={closeReviewPanel}>
-          <div
-            class="flex h-[min(88vh,900px)] w-full max-w-[1500px] flex-col overflow-hidden rounded-[28px] border border-[#2a3136] bg-[#11171b] shadow-[0_30px_90px_rgba(0,0,0,0.5)]"
-            onClick={(e) => e.stopPropagation()}
-          >
+        <QueueDialog label="审核流程列表" empty={!visibleReviews().length} onClose={closeReviewPanel}>
             <Show when={focusError()}><p role="alert" class="px-5 pt-4 text-sm text-[#ffb6b0]">{focusError()}</p></Show>
-            <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[#2a3136] px-5 py-4">
-              <div>
-                <div class="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#ffc176]">人工审核</div>
-                <div class="mt-1 text-sm font-semibold text-[#f5f7fa]">审核流程列表</div>
-              </div>
+            <div class="bench-queue-header">
+              <h2>审核流程列表</h2>
               <div class="flex items-center gap-2">
                 <span class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1 text-[11px] text-[#9faeb7]">{visibleReviews().length} 项</span>
                 <button
@@ -712,12 +699,12 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
               </div>
             </div>
 
-            <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[#2a3136] bg-[#10161a] px-5 py-3">
+            <div class="bench-queue-meta">
               <div class="text-[11px] text-[#6f7d87]">
-                当前 Session 审核溯源
+                当前会话
                 <Show when={lastUpdatedAt()}> · 更新于 {lastUpdatedAt()}</Show>
               </div>
-              <div class="flex flex-wrap items-center gap-2">
+              <Show when={visibleReviews().length > 0}><div class="flex flex-wrap items-center gap-2">
                 <For each={REVIEW_FLOW_COLUMNS}>
                   {(column) => (
                     <span class={`rounded-full border px-2.5 py-1 text-[10px] ${column.badge}`}>
@@ -725,15 +712,16 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
                     </span>
                   )}
                 </For>
-              </div>
+              </div></Show>
             </div>
 
-            <div class="tcode-scrollbar min-h-0 flex-1 overflow-x-auto overflow-y-hidden p-4">
+            <div class="tcode-scrollbar bench-queue-body">
               <Show when={visibleReviews().length > 0} fallback={<div class="rounded-2xl border border-dashed border-[#3e484f] bg-[#171c20] px-4 py-6 text-sm text-[#8b949e]">当前会话无审核记录</div>}>
-                <div class="grid h-full min-w-[900px] grid-cols-4 gap-3">
+                <div class="bench-queue-columns">
                   <For each={REVIEW_FLOW_COLUMNS}>
                     {(column) => (
-                      <section class="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-[#2a3136] bg-[#13191d]">
+                      <section class="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-[#2a3136] bg-[#13191d]"
+                        data-empty={!visibleReviewsByFlow().get(column.status)?.length}>
                         <div class="flex items-center justify-between border-b border-[#2a3136] bg-[#10161a] px-3.5 py-3">
                           <div>
                             <div class={`flex items-center gap-2 text-sm font-semibold ${column.accent}`}>
@@ -756,6 +744,7 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
                                     type="button"
                                     class="block w-full px-3.5 py-3 text-left transition-colors hover:bg-[#1a2126]"
                                     onClick={() => toggleExpandedReview(review)}
+                                    aria-expanded={expandedReviewKey() === reviewKey(review)}
                                   >
                                     <div class="flex items-start justify-between gap-2">
                                       <span class="min-w-0 truncate text-[10px] text-[#7bd0ff]">{isGoalReview(review) ? '执行前审核' : '结果与操作审核'}</span>
@@ -766,8 +755,10 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
                                     <div class="mt-2 line-clamp-2 text-sm font-semibold leading-5 text-[#f1f5f8]">{toolDisplayLabel(review.tool_name)}</div>
                                     <div class="mt-2 line-clamp-2 text-[11px] leading-4 text-[#9faeb7]">{review.reason || '需要人工确认'}</div>
                                     <div class="mt-3 flex items-center justify-between gap-2 text-[10px] text-[#6f7d87]">
-                                      <span class="truncate" title={reviewWorkspaceLabel(review)}>Workspace: {reviewWorkspaceLabel(review)}</span>
-                                      <span>{formatReviewTimestamp(review.updated_at || review.created_at)}</span>
+                                      <Show when={reviewWorkspaceLabel(review) !== '-'}>
+                                        <span class="truncate" title={reviewWorkspaceLabel(review)}>工作区：{reviewWorkspaceLabel(review)}</span>
+                                      </Show>
+                                      <span class="shrink-0">{formatReviewTimestamp(review.updated_at || review.created_at)}</span>
                                     </div>
                                     <Show when={review.resume_status && !review.review_data?.goal_computation && !review.review_data?.goal_tool_execution}>
                                       <div class="mt-2 text-[10px] text-[#8b949e]">{review.status === 'approved' ? reviewPhase(review) : `恢复: ${resumeStatusLabel(String(review.resume_status || ''))}`}</div>
@@ -840,25 +831,17 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
                 </div>
               </Show>
             </div>
-          </div>
-        </div>
-        </Portal>
+        </QueueDialog>
       </Show>
 
       <Show when={selectedReview() && isActive()}>
-        <Portal>
-        <div class="fixed inset-0 z-[95] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onClick={closeReview}>
-          <div
-            role="dialog" aria-modal="true" aria-label="人工审核详情"
-            class="max-h-[90vh] w-full max-w-4xl overflow-hidden rounded-[28px] border border-[#2a3136] bg-[#11171b] shadow-[0_28px_80px_rgba(0,0,0,0.46)]"
-            onClick={(e) => e.stopPropagation()}
-          >
+        <QueueDialog label="人工审核详情" detail onClose={requestCloseReview}>
             <div class="flex items-center justify-between border-b border-[#2a3136] bg-[#10161a] px-5 py-4">
               <div class="min-w-0">
                 <div class="truncate text-xs text-[#8b949e]">{isGoalReview(selectedReview()) ? '执行前审核 · 仅本次计算' : '人工审核详情'}</div>
                 <div class="truncate text-sm font-semibold text-[#e6edf3]">{toolDisplayLabel(selectedReview()?.tool_name)}</div>
               </div>
-              <button class={neutralButtonClass} onClick={closeReview}>关闭</button>
+              <button class={neutralButtonClass} disabled={submitting()} onClick={requestCloseReview}>关闭</button>
             </div>
 
             <div class="tcode-scrollbar max-h-[calc(90vh-58px)] space-y-4 overflow-auto p-5">
@@ -961,9 +944,7 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
                 </button>
               </div>
             </div>
-          </div>
-        </div>
-        </Portal>
+        </QueueDialog>
       </Show>
     </div>
   );
