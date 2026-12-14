@@ -13,7 +13,7 @@ export function tabIndicatorFrames(from: { left: number; width: number }, to: { 
 }
 
 /** Only the decorative bar moves. Labels, hit targets and rounded ends stay intact. */
-export default function TabIndicator(props: { active: string; selector?: string; top?: boolean }) {
+export default function TabIndicator(props: { active: string; selector?: string; top?: boolean; revealActive?: boolean }) {
   let bar!: HTMLSpanElement;
   onMount(() => {
     const host = bar.parentElement!;
@@ -25,18 +25,28 @@ export default function TabIndicator(props: { active: string; selector?: string;
       if (!target || !target.offsetWidth) { animation?.cancel(); bar.style.visibility = 'hidden'; return; }
       const rect = target.getBoundingClientRect(), parent = host.getBoundingClientRect();
       const to = { left: rect.left - parent.left + host.scrollLeft - host.clientLeft, width: rect.width };
+      // Reveal only inside the tab strip. scrollIntoView can also move the conversation.
+      if (props.revealActive) {
+        if (rect.right > parent.right) host.scrollLeft += Math.ceil(rect.right - parent.right);
+        else if (rect.left < parent.left) host.scrollLeft -= Math.ceil(parent.left - rect.left);
+      }
       if (!animate && bar.style.visibility === 'visible' && Math.abs(parseFloat(bar.style.left) - to.left) < .5 && Math.abs(parseFloat(bar.style.width) - to.width) < .5) return;
-      const style = getComputedStyle(bar), from = { left: parseFloat(style.left) || 0, width: parseFloat(style.width) || 0 };
+      const current = bar.getBoundingClientRect();
+      const from = { left: current.left - parent.left + host.scrollLeft - host.clientLeft, width: current.width };
       animation?.cancel();
       Object.assign(bar.style, { left: `${to.left}px`, width: `${to.width}px`, visibility: 'visible' });
       if (animate && from.width && Math.abs(from.left - to.left) > .5 && !media.matches && document.documentElement.dataset.reduceMotion !== 'true') {
-        animation = bar.animate(tabIndicatorFrames(from, to, host.scrollWidth), { duration: 440, easing: 'ease-in-out' });
+        const frames = tabIndicatorFrames(from, to, host.scrollWidth).map(frame => ({
+          offset: frame.offset, transformOrigin: 'left center',
+          transform: `translateX(${parseFloat(frame.left)-to.left}px) scaleX(${parseFloat(frame.width)/to.width})`,
+        }));
+        animation = bar.animate(frames, { duration: 215, easing: 'ease-out' });
       }
     };
     const observer = new ResizeObserver(() => update());
     observer.observe(host);
     createEffect(() => { props.active; update(true); });
-    const preferenceChanged = () => update();
+    const preferenceChanged = () => { animation?.cancel(); update(); };
     media.addEventListener('change', preferenceChanged);
     window.addEventListener('tcode:settings-changed', preferenceChanged);
     onCleanup(() => { animation?.cancel(); observer.disconnect(); media.removeEventListener('change', preferenceChanged); window.removeEventListener('tcode:settings-changed', preferenceChanged); });

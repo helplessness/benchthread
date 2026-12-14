@@ -1,18 +1,19 @@
-// Real desktop backend, fresh profile and original login; no production writes.
+// Real desktop backend and login in a disposable local profile.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
 const { startBackend } = require('../backend.cjs');
-const { createTestInstance, readTestLogin } = require('../test-instance.cjs');
+const { createTestInstance } = require('../test-instance.cjs');
 const projectRoot = path.resolve(__dirname, '../..');
-const credentials = readTestLogin(path.join(projectRoot, '.tcode-local/symphony_route.env'));
+const credentials = { email: 'workspace-lifecycle@example.invalid', password: randomUUID(), userId: 'fixture' };
 const instance = createTestInstance(os.tmpdir(), process.env, credentials);
 // Deliberately reproduce a missing gateway without touching any running service.
 instance.environment.TCODE_DESKTOP_PAUSE_REMOTE_SERVICES = '1';
 const runtimeRoot = path.join(instance.root, 'runtime');
-const python = path.join(projectRoot, '.desktop-venv/bin/python');
+const python = process.env.TCODE_DESKTOP_PYTHON || path.join(projectRoot, '.desktop-venv/bin/python');
 const backend = startBackend({ projectRoot, runtimeRoot, python, environment: instance.environment,
   logPath: path.join(instance.root, 'backend.log') });
 (async () => {
@@ -63,7 +64,7 @@ SharedTracker.record_result(task_id=t['id'],status=status,job_ref={'job_id':'old
     assert(fs.existsSync(active.path), 'Unconfirmed remote job must retain files');
     assert.equal((await create('new-after-failed-purge')).name, 'new-after-failed-purge');
     console.log(JSON.stringify({ passed: true, isolatedRoot: instance.root,
-      checks: ['original login', 'gateway intentionally unavailable', 'finished history purged', 'same name recreated',
+      checks: ['fixture login', 'gateway intentionally unavailable', 'finished history purged', 'same name recreated',
         'active remote job safely blocked with readable error', 'files retained', 'new workspace after failed purge'] }));
   } finally { await backend.stop(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

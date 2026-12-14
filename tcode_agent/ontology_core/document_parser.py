@@ -102,18 +102,24 @@ def parse(source, output, media):
             'coverage': 'bounded_text_extraction_not_semantic_completeness', 'warnings': warnings}
 
 
-if __name__ == '__main__':
+def main(args):
     # Limits apply only to this parser child, not the TCode process.
     import resource
     resource.setrlimit(resource.RLIMIT_CPU, (45, 45))
     if sys.platform.startswith('linux'):
         resource.setrlimit(resource.RLIMIT_AS, (1024**3, 1024**3))
     try:
-        result = parse(sys.argv[1], sys.argv[2], sys.argv[3])
-        Path(sys.argv[2] + '.report.json').write_text(json.dumps(result))
+        source, output, media = args
+        result = parse(source, output, media)
+        Path(output + '.report.json').write_text(json.dumps(result))
     except Exception as exc:
         # No document contents in stderr/logs.
         known = ('line_too_long', 'encrypted_pdf', 'ocr_required', 'empty_document', 'pdf_dependency_missing')
         code = str(exc).split(':', 1)[0] if isinstance(exc, ValueError) and str(exc).startswith(known) else type(exc).__name__
         print(code[:160], file=sys.stderr)
-        sys.exit(1)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv[1:]))

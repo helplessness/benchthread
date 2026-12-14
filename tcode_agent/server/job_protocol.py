@@ -21,6 +21,7 @@ from starlette.responses import JSONResponse
 
 from ..artifact_transport import find_output_bundle
 from ..mcp.dynamic_headers import context_schema, render, validate_rules
+from ..runtime.output_budget import bounded_json_size
 from .managed_job_protocol import LOCAL_TOKEN, WORKER_HEADER, WORKER_TOKEN, configured_async_targets, read_config
 
 TERMINAL = {"completed", "failed", "cancelled", "timed_out"}
@@ -28,6 +29,7 @@ METHODS = ("submitTool", "statusTool", "resultTool")
 OPTIONAL_METHODS = ("cancelTool", "lookupTool")
 MAX_JOB_SECONDS = 30 * 86400
 DEFAULT_BLOCKING_WAIT_SECONDS = 72 * 3600
+MAX_APP_PAYLOAD_BYTES = 2_000_000
 IDENTIFIER = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 
 
@@ -201,10 +203,11 @@ class JobProtocol:
     def target_client(self, target, context=None, timeout=20):
         return _client(self.personal_target(target), context, timeout)
 
-    def published_entries(self):
+    def published_entries(self, entries=None):
         if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
             return {}
-        return {name: entry for name, entry in self.configured_entries().items()
+        entries = self.configured_entries() if entries is None else entries
+        return {name: entry for name, entry in entries.items()
                 if IDENTIFIER.fullmatch(name) and name != "job-protocol-mcp" and not name.startswith("plugin-")
                 and isinstance(entry, dict) and entry.get("enabled", True) and entry.get("personal_artifact_id")
                 and entry.get("invocation_mode") == "async" and not entry.get("file_transfer")}
@@ -253,14 +256,18 @@ class JobProtocol:
         target["version"] = _digest(target)[:24]
         return target
 
-    def static_targets(self):
+    def static_targets(self, entries=None):
         from .desktop_config import remote_url
-        targets = self.configured_entries()
+        entries = self.configured_entries() if entries is None else entries
         return {name: {**entry, "server": name, "version": _digest(entry)[:24], "execution": {"mode": "blocking"}}
-                for name, entry in configured_async_targets(targets).items()
+                for name, entry in configured_async_targets(entries).items()
                 if IDENTIFIER.fullmatch(name) and not entry.get("file_transfer") and not entry.get("personal_artifact_id")
                 and entry.get("transport", "streamable-http") == "streamable-http"
                 and remote_url(entry.get("url", ""), allow_loopback=True)}
+
+    def configured_targets(self):
+        entries = self.configured_entries()
+        return {**self.static_targets(entries), **self.published_entries(entries)}
 
     @staticmethod
     def scope(data):
@@ -329,15 +336,11 @@ class JobProtocol:
                     raise ValueError("远端工具 Schema 与已声明契约不一致")
         return {"ok": True, "mode": mode, "tools": sorted(set(methods) or names), "resumable": bool(methods)}
 
-    async def tool(self, data, *, submitting=False):
+    async def tool(self, data, *, submitting=False, entries=None):
         server, name = data.get("target_server") or data.get("server"), data.get("target_tool") or data.get("tool")
         if not isinstance(server, str) or not isinstance(name, str):
             raise ValueError("缺少计算目标或工具")
-        published = self.published_entries().get(server)
-        if published:
-            target = await self.published_target(server, published, self.scope(data))
-            tool = next((t for t in target["tools"] if t["name"] == name), None)
-        elif server.startswith("plugin-"):
+        if server.startswith("plugin-"):
             scope = self.scope(data)
             active = self.registration(server)
             if not active or active["owner"] != "/".join(scope[:2]):
@@ -345,9 +348,12 @@ class JobProtocol:
             target = active
             tool = next((item for item in target["tools"] if item["name"] == name), None)
         else:
-            target = self.static_targets().get(server)
-            tool = None
-            if target:
+            entries = self.configured_entries() if entries is None else entries
+            published = self.published_entries(entries).get(server)
+            if published:
+                target = await self.published_target(server, published, self.scope(data))
+                tool = next((t for t in target["tools"] if t["name"] == name), None)
+            elif target := self.static_targets(entries).get(server):
                 from ..mcp.personal_binding import allows_owner
                 if not allows_owner(target, *self.scope(data)[:2]):
                     raise ValueError("目标不属于当前用户或租户")
@@ -355,9 +361,10 @@ class JobProtocol:
                 async with _client(target) as client:
                     tools = await client.list_tools()
                 found = next((item for item in tools if item.name == name), None)
-                if found:
-                    tool = {"name": name, "inputSchema": _schema(found.inputSchema),
-                            "output": {"contract": "json"}}
+                tool = ({"name": name, "inputSchema": _schema(found.inputSchema),
+                         "output": {"contract": "json"}} if found else None)
+            else:
+                tool = None
         if not target or not tool:
             raise ValueError("内置网关未注册此工具；旧领域工具请使用原外部 Job Protocol")
         self.check_version(data, target, submitting)
@@ -376,24 +383,27 @@ class JobProtocol:
         if not (data.get("target_server") or data.get("server")):
             principal = self.scope(data)[:2]
             owner = "/".join(principal)
-            entries = {**self.static_targets(), **self.published_entries()}
+            entries = self.configured_targets()
             return {"ok": True, "plugin_targets": [self.public(t) for t in self.active() if t["owner"] == owner],
                     "configured_servers": sorted(name for name, entry in entries.items() if allows_owner(entry, *principal))}
         try:
-            entry = self.published_entries().get(data.get("target_server"))
-            if entry and not data.get("target_tool") and data.get("detail") == "connection":
-                target = await self.published_target(data["target_server"], entry, self.scope(data))
-                return {"ok":True, "tools":len(target["tools"]), "tool_names":[tool["name"] for tool in target["tools"]], "target_version":target["version"],
-                        "compute_authorized": bool(target.get("account_compute"))}
+            entries = None
             if data.get("detail") == "connection" and not data.get("target_tool"):
-                target = self.static_targets().get(data.get("target_server"))
+                entries = self.configured_entries()
+                server = data.get("target_server")
+                entry = self.published_entries(entries).get(server)
+                if entry:
+                    target = await self.published_target(server, entry, self.scope(data))
+                    return {"ok":True, "tools":len(target["tools"]), "tool_names":[tool["name"] for tool in target["tools"]], "target_version":target["version"],
+                            "compute_authorized": bool(target.get("account_compute"))}
+                target = self.static_targets(entries).get(server)
                 if target and allows_owner(target, *self.scope(data)[:2]):
                     from ..mcp.apps import tool_is_visible_to_model
                     async with _client(target) as client:
                         names = [tool.name for tool in await client.list_tools()
                                  if tool_is_visible_to_model(getattr(tool, "meta", None))]
                     return {"ok": True, "tools": len(names), "tool_names": names, "target_version": target["version"]}
-            target, tool = await self.tool(data)
+            target, tool = await self.tool(data, entries=entries)
             schema = tool["inputSchema"]
             arguments = data.get("arguments")
             errors = _errors(schema, _published_arguments(target, tool, arguments)) if arguments is not None else []
@@ -549,15 +559,27 @@ class JobProtocol:
     async def capture_app(client, job, tool_name, result):
         from .job_apps import discover
         app = await discover(client, tool_name)
-        if app:
-            payload = {"content": [b.model_dump(mode="json", by_alias=True) for b in result.content],
-                       "structuredContent": result.structured_content or {}, "_meta": result.meta or {}}
-            try:
-                size = len(_json(payload).encode())
-            except (TypeError, ValueError, RecursionError):
-                return  # Optional UI metadata must never invalidate a successful result.
-            if size <= 2_000_000:
-                job.update(result_app=app, app_payload=payload)
+        if not app:
+            return
+        content = []
+        payload = {"content": content, "structuredContent": result.structured_content or {}, "_meta": result.meta or {}}
+        try:
+            size = bounded_json_size(payload, max_bytes=MAX_APP_PAYLOAD_BYTES)
+            if size is None:
+                return
+            remaining = MAX_APP_PAYLOAD_BYTES - size
+            for block in result.content:
+                item = block.model_dump(mode="json", by_alias=True)
+                # The empty array's brackets were counted above. Later entries also need ", ".
+                separator = 2 if content else 0
+                size = bounded_json_size(item, max_bytes=remaining - separator)
+                if size is None:
+                    return
+                remaining -= size + separator
+                content.append(item)
+        except (TypeError, ValueError, RecursionError):
+            return  # Optional UI metadata must never invalidate a successful result.
+        job.update(result_app=app, app_payload=payload)
 
     @staticmethod
     def valid_remote_id(value):
@@ -579,11 +601,18 @@ class JobProtocol:
         identifier = job["job_id"]
         # Serialize queries/cancellation for one job, not unrelated jobs. This
         # avoids duplicate collection and racing terminal receipts.
-        lock, count = self.operations.get(identifier, (asyncio.Lock(), 0))
+        operation = self.operations.get(identifier)
+        if operation is None:
+            lock, count = asyncio.Lock(), 0
+        else:
+            lock, count = operation
+            job = None  # Refresh after waiting for the preceding operation to commit.
         self.operations[identifier] = lock, count + 1
         try:
             async with lock:
-                return await self._query(self.authorized_job(data), action)
+                if job is None:
+                    job = self.authorized_job(data)
+                return await self._query(job, action)
         finally:
             _, count = self.operations[identifier]
             if count == 1:
@@ -631,7 +660,7 @@ class JobProtocol:
                         job = self.load(db, identifier)
                         if job["status"] not in TERMINAL:
                             job["status"] = "timed_out" if cancel and expired and action != "cancel" and status == "cancelled" else status
-                        self.save(db, job)
+                            self.save(db, job)
                 if action == "result" and job["status"] == "completed" and "result" not in job:
                     response = await client.call_tool(execution["resultTool"], args, raise_on_error=False)
                     collected = _unwrap(response)
@@ -702,7 +731,7 @@ def create_app(protocol, token, registry_token, host, worker_token):
     @server.custom_route("/api/v1/target-registrations", methods=["GET"])
     async def list_targets(request):
         return JSONResponse({"servers": [t["server"] for t in protocol.active()],
-                             "configured_servers": sorted(set(protocol.static_targets()) | set(protocol.published_entries()))})
+                             "configured_servers": sorted(protocol.configured_targets())})
 
     @server.custom_route("/api/v1/target-registrations/{name}/check", methods=["POST"])
     @server.custom_route("/api/v1/target-registrations/{name}", methods=["PUT", "GET", "DELETE"])

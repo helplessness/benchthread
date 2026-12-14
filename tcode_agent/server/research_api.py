@@ -11,8 +11,9 @@ from pathlib import Path
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
+from ..research.finding_reviews import FindingReviews, ReviewConflict
 from ..research import (
     AttributionCorrectionInput,
     ResearchActivityBuilder,
@@ -57,6 +58,7 @@ from ..workflow.registry import WorkflowTemplateRegistry
 from . import workdirs as workdir_utils
 from .auth import current_user_from_request
 from .state import ServerState
+from .session_transfers import excerpt_sessions
 
 
 router = APIRouter(prefix="/api/research", tags=["research"])
@@ -185,17 +187,25 @@ class HypothesisGenerateRequest(BaseModel):
     limit: int = Field(default=3, ge=1, le=8)
 
 
+class ExperimentInputsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    parent_experiment_id: str | None = Field(default=None, min_length=1, max_length=160)
+    paths: list[str] | None = Field(default=None, max_length=50)
+
+
 class ExperimentCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     hypothesis_id: str = Field(min_length=1, max_length=160)
     title: str = Field(min_length=1, max_length=240)
     reason: str = Field(default="", max_length=4000)
     workflow_run_id: str = Field(default="", max_length=240)
     parent_experiment_id: str | None = Field(default=None, max_length=160)
     execution_mode: str = Field(default="shared_workspace", max_length=40)
-    input_artifacts: list[dict[str, object]] = Field(default_factory=list, max_length=1000)
+    input_artifacts: list[dict[str, object]] | None = Field(default=None, max_length=1000)
 
 
 class ExperimentUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     status: str = Field(min_length=1, max_length=40)
     decision: str = Field(default="", max_length=40)
     result_summary: str = Field(default="", max_length=8000)
@@ -255,6 +265,28 @@ class ConflictResolveRequest(BaseModel):
 class ConflictReopenRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=4000)
     evidence_ids: list[str] = Field(min_length=1, max_length=1000)
+
+
+class BatchExcerptRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source_session_id: str = Field(min_length=1, max_length=256)
+    target_session_id: str = Field(default="", max_length=256)
+    experiment_id: str = Field(min_length=1, max_length=256)
+    record_id: str = Field(min_length=1, max_length=512)
+    batch_id: str = Field(min_length=1, max_length=256)
+    sha256: str = Field(default="", pattern=r"^[a-f0-9]{64}$")
+
+
+class FindingReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    finding_revision: int = Field(ge=1)
+    statement_excerpt: str = Field(min_length=1, max_length=4000)
+    source_key: str = Field(min_length=1, max_length=550)
+    source_version: str = Field(pattern=r"^[a-f0-9]{64}$")
+    expected_review_id: str = Field(default="", max_length=64)
+    relation: str = Field(min_length=1, max_length=40)
+    decision: str = Field(min_length=1, max_length=40)
+    reason: str = Field(min_length=1, max_length=2000)
 
 
 class KnowledgeLinkRequest(BaseModel):
@@ -831,7 +863,8 @@ async def replay_research_dead_letter(
     settings = load_research_settings()
     if not settings.journal_active:
         raise HTTPException(409, "Research Journal is not active")
-    report = ResearchDeadLetterReplayer.replay(
+    report = await asyncio.to_thread(
+        ResearchDeadLetterReplayer.replay,
         tenant_id=context.tenant_id,
         user_id=context.user_id,
         workspace_id=context.workspace_id,
@@ -2508,6 +2541,36 @@ async def list_research_experiment_runs(research_id: str, request: Request, page
     return await asyncio.to_thread(service.experiment_runs, page=page, page_size=10)
 
 
+@router.post("/projects/{research_id}/experiment-inputs/preview")
+async def preview_experiment_inputs(research_id: str, payload: ExperimentInputsRequest, request: Request):
+    """Inspect versions before deciding to inherit or explicitly replace the input set."""
+    from ..research.versions import check_input_versions
+    from ..research.workspace_service import ResearchWorkspaceService
+    context = _workspace_context(request)
+    owner = _experiment_owner(context)
+
+    def inspect():
+        ResearchWorkspaceService(**owner)._project(research_id)
+        if payload.paths is not None:
+            if any(not item.strip() or len(item) > 2048 for item in payload.paths):
+                raise ValueError("请选择工作区中的有效文件")
+            items = [{"relative_path": path} for path in dict.fromkeys(payload.paths)]
+            return check_input_versions(items, owner["workdir"], selected=True)
+        if not payload.parent_experiment_id:
+            raise ValueError("请选择要继承的实验或提供新输入")
+        parent = ResearchExperimentStore.get_experiment(payload.parent_experiment_id, **owner)
+        if parent.research_id != research_id or not parent.frozen_at:
+            raise ValueError("只能继承本课题已冻结的实验")
+        return check_input_versions(parent.output_artifacts, parent.execution_workdir)
+
+    try:
+        return {"inputs": await asyncio.to_thread(inspect)}
+    except LookupError as exc:
+        raise HTTPException(404, "未找到当前课题或实验") from exc
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @router.post("/projects/{research_id}/experiments")
 async def create_research_experiment(research_id: str, payload: ExperimentCreateRequest, request: Request):
     context = _workspace_context(request)
@@ -2552,6 +2615,18 @@ async def update_research_experiment(experiment_id: str, payload: ExperimentUpda
     return {"experiment": item.to_dict()}
 
 
+@router.get("/experiments/{experiment_id}/outputs/{index}")
+async def get_frozen_output(experiment_id: str, index: int, request: Request):
+    from ..research.versions import version_response, version_root
+    context = _workspace_context(request)
+    experiment = await _snapshot_call(ResearchExperimentStore.get_experiment, experiment_id, **_experiment_owner(context))
+    if not experiment.frozen_at or not 0 <= index < len(experiment.output_artifacts):
+        raise HTTPException(404, "找不到冻结产物")
+    scope = (context.tenant_id, context.user_id, context.workspace_id)
+    root = version_root(_workspace_path(context), scope, experiment.research_id)
+    return await asyncio.to_thread(version_response, root, experiment.output_artifacts[index])
+
+
 @router.get("/experiments/{experiment_id}/compare/{other_experiment_id}")
 async def compare_research_experiments(experiment_id: str, other_experiment_id: str, request: Request):
     context = _workspace_context(request)
@@ -2565,7 +2640,7 @@ async def compare_research_experiments(experiment_id: str, other_experiment_id: 
     if left.research_id != right.research_id:
         raise HTTPException(404, "experiments not found in the same project")
     left_value, right_value = left.to_dict(), right.to_dict()
-    fields = ("hypothesis_id", "hypothesis_revision", "status", "decision", "result_summary", "run_snapshot")
+    from ..research.experiment_store import COMPARISON_FIELDS as fields
     return {
         "left": left_value,
         "right": right_value,
@@ -3002,6 +3077,65 @@ async def list_research_findings(
         workdir=_workspace_path(context),
     )
     return {"count": len(findings), "findings": [item.to_dict() for item in findings]}
+
+
+def _finding_reviews(request, research_id, *, write=False):
+    manager = _knowledge_manager(_workspace_context(request), load_research_settings(), require_active=write)
+    try:
+        return FindingReviews(research_id, manager)
+    except ValueError as exc:
+        raise HTTPException(404, "课题不存在或不可访问") from exc
+
+
+@router.post("/projects/{research_id}/batch-excerpt")
+async def resolve_batch_excerpt(research_id: str, payload: BatchExcerptRequest, request: Request):
+    """Preview a saved batch, or verify its version for a particular destination."""
+    context = _workspace_context(request)
+    if bool(payload.target_session_id) != bool(payload.sha256):
+        raise HTTPException(422, "转交时必须同时指定目标会话和快照版本")
+    source, target = await excerpt_sessions(context, payload.source_session_id, payload.target_session_id)
+    origin = source.metadata or {}
+    if origin.get("mode") != "research" or origin.get("research_id") != research_id:
+        raise HTTPException(409, "来源会话已不属于当前课题")
+    if target and (target.metadata or {}).get("research_id") not in (None, "", research_id):
+        raise HTTPException(409, "目标会话属于其他课题")
+    try:
+        return await asyncio.to_thread(lambda: _finding_reviews(request, research_id).batch_excerpt(
+            payload.experiment_id, payload.record_id, payload.batch_id, payload.sha256))
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ReviewConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.get("/projects/{research_id}/finding-reviews")
+async def list_finding_reviews(research_id: str, request: Request):
+    return await asyncio.to_thread(lambda: _finding_reviews(request, research_id).list())
+
+
+@router.get("/projects/{research_id}/finding-reviews/source")
+async def get_finding_review_source(
+    research_id: str, request: Request, key: str = Query(..., min_length=1, max_length=550),
+):
+    try:
+        return await asyncio.to_thread(lambda: _finding_reviews(request, research_id).source(key))
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/projects/{research_id}/findings/{finding_id}/reviews")
+async def record_finding_review(
+    research_id: str, finding_id: str, payload: FindingReviewRequest, request: Request,
+):
+    try:
+        return await asyncio.to_thread(lambda: _finding_reviews(request, research_id, write=True).record(
+            finding_id, **payload.model_dump()))
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ReviewConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @router.post("/projects/{research_id}/findings")

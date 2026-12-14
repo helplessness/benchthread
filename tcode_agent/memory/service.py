@@ -8,17 +8,20 @@ hooks, and returns JSON-compatible projections without embeddings.
 from __future__ import annotations
 
 import hashlib
+import json
 import shutil
 import uuid
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from ..atomic_storage import atomic_write_json, file_transaction
 from ..plugins.hooks import HookDispatchMode, HookEvent, HookRegistry
 from ..team.memory import TeamMemoryManager
 from ..team.worker_memory import WorkerMemoryManager
 from .manager import MemoryManager
 from .session_memory import SessionMemoryManager
+from .vector_store import FaissVectorStore
 
 
 MEMORY_SCOPES = frozenset({"global", "team", "worker", "session"})
@@ -360,8 +363,7 @@ class ScopedMemoryService:
             # critical section. The data-file lock is independently acquired by
             # the managers, so no async hooks or nested data locks run here.
             from contextlib import nullcontext
-            from ..atomic_storage import file_transaction
-            base = self._scope_paths(scope, scope_key)[0]
+            base = self._scope_path(scope, scope_key)
             guard = file_transaction(str(base) + ".idempotency") if key else nullcontext()
             with guard:
                 entry = None
@@ -540,20 +542,19 @@ class ScopedMemoryService:
             )
             raise
 
-    def _scope_paths(self, scope: str, scope_key: str) -> list[Path]:
+    def _scope_path(self, scope: str, scope_key: str) -> Path:
         manager = self._manager(scope)
         if scope == "global":
-            base = Path(manager._memory_path(self.workdir))
-        else:
-            base = Path(manager._path(scope_key, self.workdir))
-        return [
-            base,
-            base.with_suffix(base.suffix + ".faiss"),
-            base.with_suffix(base.suffix + ".faiss.meta.json"),
-            base.with_suffix(".faiss"),
-            base.with_suffix(".faiss.meta.json"),
-            Path(str(base) + ".archive"),
-        ]
+            return Path(manager._memory_path(self.workdir))
+        return Path(manager._path(scope_key, self.workdir))
+
+    @staticmethod
+    def _scope_file_version(path: Path) -> tuple[int, int, int, int] | None:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
     async def cleanup_scope(
         self,
@@ -566,30 +567,55 @@ class ScopedMemoryService:
         scope, scope_key = self._normalize_scope(scope, scope_key)
         operation_id = uuid.uuid4().hex
         try:
-            entries = self._load_raw(scope, scope_key)
+            base = self._scope_path(scope, scope_key)
+            legacy = WorkerMemoryManager._legacy_path(scope_key, self.workdir) if scope == "worker" else None
+            source_path = legacy if legacy is not None and not base.exists() else base
+            version = None
+            count = 0
+            if source_path.exists():
+                with file_transaction(source_path):
+                    version = self._scope_file_version(source_path)
+                    if version is not None:
+                        with source_path.open(encoding="utf-8") as stream:
+                            records = json.load(stream)
+                        if not isinstance(records, list) or len(self._manager(scope)._deserialize(records)) != len(records):
+                            raise ValueError("Invalid memory records; refusing to delete the scope")
+                        count = len(records)
             await self._before(
                 HookEvent.MEMORY_DELETE_BEFORE,
                 operation_id=operation_id,
                 scope=scope,
                 scope_key=scope_key,
-                request={"count": len(entries)},
+                request={"count": count},
                 extra={"source": source, "cleanup_scope": True},
                 allow_rejection=allow_rejection,
             )
-            removed_files: list[str] = []
-            for path in dict.fromkeys(self._scope_paths(scope, scope_key)):
-                if not path.exists():
-                    continue
-                if path.is_dir():
-                    shutil.rmtree(path)
-                else:
-                    path.unlink()
-                removed_files.append(path.name)
+            removed_files = []
+            if base.parent.is_dir() or version is not None:
+                with file_transaction(base):
+                    current_source = legacy if legacy is not None and not base.exists() else base
+                    if current_source != source_path or self._scope_file_version(current_source) != version:
+                        raise MemoryServiceError("Memory changed during cleanup; retry with the current records")
+                    removed_files = FaissVectorStore.remove(base, legacy=True)
+                    archive = base.with_name(base.name + ".archive")
+                    if archive.exists():
+                        if archive.is_dir():
+                            shutil.rmtree(archive)
+                        else:
+                            archive.unlink()
+                        removed_files.append(archive.name)
+                    if legacy is not None and legacy.is_file():
+                        # An explicit empty worker store prevents another migration from team storage.
+                        if count or not base.is_file():
+                            atomic_write_json(base, [])
+                    elif base.exists():
+                        base.unlink()
+                        removed_files.insert(0, base.name)
             result = {
                 "operation_id": operation_id,
                 "scope": scope,
                 "scope_key": scope_key,
-                "deleted_count": len(entries),
+                "deleted_count": count,
                 "removed_files": removed_files,
             }
             await self._after(

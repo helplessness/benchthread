@@ -52,3 +52,15 @@ export function paperLibraryPdfUrl(workspaceId: string, docId: string) {
   const params = new URLSearchParams({workspace_id: workspaceId});
   return `/api/paper-library/${encodeURIComponent(docId)}/pdf?${params}`;
 }
+
+export async function highlightedPaperPdf(
+  workspaceId: string, docId: string, page: number, quote: string, signal: AbortSignal, column?: number,
+) {
+  const params = new URLSearchParams({ workspace_id: workspaceId });
+  const response = await fetch(`/api/paper-library/${encodeURIComponent(docId)}/pdf/highlight?${params}`, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ page, quote, column }), signal,
+  });
+  if (response.status !== 200 || response.headers.get('content-type')?.split(';')[0] !== 'application/pdf') return;
+  const blob = await response.blob();
+  return blob.size ? blob : undefined;
+}

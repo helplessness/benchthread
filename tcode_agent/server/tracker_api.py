@@ -7,6 +7,7 @@ import os
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 
 from ..runtime.shared_tracker import SharedTracker
 from ..team.coordinator import cancel_team_background_tasks
@@ -17,7 +18,6 @@ from ._shared import (
 )
 from .workspace_scope import (
     _resolve_user_workdir_path,
-    _session_owner_kwargs,
     _workspace_context_from_request,
 )
 from .schemas import (
@@ -91,8 +91,17 @@ def _assert_tracker_task_generation(
     return task
 
 
+def _check_tracker_task_for_update(
+    task_id: str, workspace_context: workdir_utils.WorkspaceContext, tracker_workdir: str,
+) -> None:
+    task = SharedTracker.get_task(task_id=task_id, workdir=tracker_workdir)
+    if task is None:
+        raise HTTPException(404, f"tracker task not found: {task_id}")
+    _assert_tracker_task_generation(task, workspace_context, tracker_workdir)
+
+
 @router.post("/api/tracker/tasks")
-async def create_tracker_task(request: Request, payload: TrackerTaskCreateRequest):
+def create_tracker_task(request: Request, payload: TrackerTaskCreateRequest):
     _require_tracker_api_auth(request)
     workspace_context, tracker_workdir = _tracker_request_scope(request)
     task = payload.task if isinstance(payload.task, dict) else {}
@@ -124,7 +133,7 @@ async def create_tracker_task(request: Request, payload: TrackerTaskCreateReques
 
 
 @router.post("/api/tracker/tasks/by-identifier/{identifier}/report-execution")
-async def report_tracker_execution(
+def report_tracker_execution(
     request: Request,
     identifier: str,
     payload: TrackerExecutionReportRequest,
@@ -172,7 +181,7 @@ async def report_tracker_execution(
 
 
 @router.get("/api/tracker/tasks")
-async def list_tracker_tasks(
+def list_tracker_tasks(
     request: Request,
     kind: Optional[str] = None,
     status: Optional[str] = None,
@@ -197,7 +206,7 @@ async def list_tracker_tasks(
 
 
 @router.get("/api/tracker/tasks/{task_id}")
-async def get_tracker_task(request: Request, task_id: str):
+def get_tracker_task(request: Request, task_id: str):
     _require_tracker_api_auth(request, allow_user=True)
     _, tracker_workdir = _tracker_request_scope(request)
     task = SharedTracker.get_task(task_id=task_id, workdir=tracker_workdir)
@@ -211,7 +220,7 @@ async def get_tracker_task(request: Request, task_id: str):
 
 
 @router.get("/api/tracker/tasks/{task_id}/events")
-async def get_tracker_task_events(request: Request, task_id: str):
+def get_tracker_task_events(request: Request, task_id: str):
     _require_tracker_api_auth(request, allow_user=True)
     _, tracker_workdir = _tracker_request_scope(request)
     task = SharedTracker.get_task(task_id=task_id, workdir=tracker_workdir)
@@ -226,7 +235,7 @@ async def get_tracker_task_events(request: Request, task_id: str):
 
 
 @router.post("/api/tracker/claim-next")
-async def claim_next_tracker_task(request: Request, payload: TrackerClaimNextRequest):
+def claim_next_tracker_task(request: Request, payload: TrackerClaimNextRequest):
     _require_tracker_api_auth(request)
     local_job_protocol = bool(os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"))
     workspace_context, tracker_workdir = _tracker_request_scope(
@@ -289,15 +298,12 @@ async def claim_next_tracker_task(request: Request, payload: TrackerClaimNextReq
 
 
 @router.post("/api/tracker/tasks/{task_id}/heartbeat")
-async def heartbeat_tracker_task(
+def heartbeat_tracker_task(
     request: Request, task_id: str, payload: TrackerHeartbeatRequest
 ):
     _require_tracker_api_auth(request)
     workspace_context, tracker_workdir = _tracker_request_scope(request)
-    existing = SharedTracker.get_task(task_id=task_id, workdir=tracker_workdir)
-    if existing is None:
-        raise HTTPException(404, f"tracker task not found: {task_id}")
-    _assert_tracker_task_generation(existing, workspace_context, tracker_workdir)
+    _check_tracker_task_for_update(task_id, workspace_context, tracker_workdir)
     try:
         task = SharedTracker.heartbeat(
             task_id=task_id,
@@ -312,22 +318,16 @@ async def heartbeat_tracker_task(
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    return {
-        "task": SharedTracker.get_task(task_id=task_id, workdir=tracker_workdir)
-        or task
-    }
+    return {"task": task}
 
 
 @router.post("/api/tracker/tasks/{task_id}/attach-job-ref")
-async def attach_tracker_job_ref(
+def attach_tracker_job_ref(
     request: Request, task_id: str, payload: TrackerAttachJobRefRequest
 ):
     _require_tracker_api_auth(request)
     workspace_context, tracker_workdir = _tracker_request_scope(request)
-    existing = SharedTracker.get_task(task_id=task_id, workdir=tracker_workdir)
-    if existing is None:
-        raise HTTPException(404, f"tracker task not found: {task_id}")
-    _assert_tracker_task_generation(existing, workspace_context, tracker_workdir)
+    _check_tracker_task_for_update(task_id, workspace_context, tracker_workdir)
     try:
         task = SharedTracker.attach_job_ref(
             task_id=task_id,
@@ -346,15 +346,12 @@ async def attach_tracker_job_ref(
 
 
 @router.post("/api/tracker/tasks/{task_id}/complete")
-async def complete_tracker_task(
+def complete_tracker_task(
     request: Request, task_id: str, payload: TrackerCompleteRequest
 ):
     _require_tracker_api_auth(request)
     workspace_context, tracker_workdir = _tracker_request_scope(request)
-    existing = SharedTracker.get_task(task_id=task_id, workdir=tracker_workdir)
-    if existing is None:
-        raise HTTPException(404, f"tracker task not found: {task_id}")
-    _assert_tracker_task_generation(existing, workspace_context, tracker_workdir)
+    _check_tracker_task_for_update(task_id, workspace_context, tracker_workdir)
     try:
         task = SharedTracker.complete_task(
             task_id=task_id,
@@ -373,15 +370,12 @@ async def complete_tracker_task(
 
 
 @router.post("/api/tracker/tasks/{task_id}/fail")
-async def fail_tracker_task(
+def fail_tracker_task(
     request: Request, task_id: str, payload: TrackerFailRequest
 ):
     _require_tracker_api_auth(request)
     workspace_context, tracker_workdir = _tracker_request_scope(request)
-    existing = SharedTracker.get_task(task_id=task_id, workdir=tracker_workdir)
-    if existing is None:
-        raise HTTPException(404, f"tracker task not found: {task_id}")
-    _assert_tracker_task_generation(existing, workspace_context, tracker_workdir)
+    _check_tracker_task_for_update(task_id, workspace_context, tracker_workdir)
     try:
         task = SharedTracker.fail_task(
             task_id=task_id,
@@ -399,16 +393,12 @@ async def fail_tracker_task(
     }
 
 
-@router.post("/api/tracker/tasks/{task_id}/cancel")
-async def cancel_tracker_task(
+def _cancel_tracker_task_record(
     request: Request, task_id: str, payload: TrackerCancelRequest
-):
+) -> dict[str, Any]:
     _require_tracker_api_auth(request)
     workspace_context, tracker_workdir = _tracker_request_scope(request)
-    existing = SharedTracker.get_task(task_id=task_id, workdir=tracker_workdir)
-    if existing is None:
-        raise HTTPException(404, f"tracker task not found: {task_id}")
-    _assert_tracker_task_generation(existing, workspace_context, tracker_workdir)
+    _check_tracker_task_for_update(task_id, workspace_context, tracker_workdir)
     try:
         task = SharedTracker.cancel_task(
             task_id=task_id,
@@ -420,14 +410,18 @@ async def cancel_tracker_task(
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+    return SharedTracker.get_task(task_id=task_id, workdir=tracker_workdir) or task
 
+
+@router.post("/api/tracker/tasks/{task_id}/cancel")
+async def cancel_tracker_task(
+    request: Request, task_id: str, payload: TrackerCancelRequest
+):
     # 取消任务后，同步取消关联的 agent 会话，
     # 这样 auto-resume 循环才能检测到 cancelled 状态并注入结果通知 agent
-    task_detail = SharedTracker.get_task(task_id=task_id, workdir=tracker_workdir) or task
+    task_detail = await run_in_threadpool(_cancel_tracker_task_record, request, task_id, payload)
     session_id = str(task_detail.get("session_id", "") or "").strip()
     if session_id:
-        workspace_context = _workspace_context_from_request(request)
-        session_owner = _session_owner_kwargs(workspace_context)
         try:
             await cancel_team_background_tasks(session_id)
             await ServerState.cancel_session(session_id)

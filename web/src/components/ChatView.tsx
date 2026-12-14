@@ -1,15 +1,19 @@
+import { BenchThreadMark, StudioGlyph } from './StudioGlyph';
 import ResearchActionCard from './ResearchActionCard';
 import {researchActionReceipts,researchActionDisplayKey} from '../utils/researchAction';
 import {hypothesisMapLinks} from '../api/hypothesisMap';
 import {HypothesisEvidenceSummary} from './HypothesisEvidenceMap';
 import { publicNarrationText, toolDisplayLabel } from '../utils/userFacingLabels';
-import { For, Index, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX } from 'solid-js';
+import { For, Index, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack } from 'solid-js';
 import { sessionStore, type Message } from '../stores/session';
+import type { SessionPlaceStore } from '../stores/sessionPlaces';
+import { researchLink, SessionPlaces, type SessionTab } from '../utils/sessionPlaces';
+import { sessionWorkspaceId } from '../utils/sessionRuntimeNotices';
 import MessageItem, { ToolCallItem } from './MessageItem';
 import HumanReviewCard, { reviewReferences } from './HumanReviewCard';
 import MarkdownContent from './MarkdownContent';
 import { getChatRuntimeStatus, getSession, getSymphonyLocalIssues, hasActiveChatSocket } from '../api/client';
-import { collectProcessTools, type PresentedChatTurn } from '../utils/chatPresentation';
+import { collectProcessTools, processElapsedLabel, type PresentedChatTurn } from '../utils/chatPresentation';
 import { mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
 import { chatPollDelayMs } from '../utils/chatSocketLifecycle';
 import { createPageVisibleSignal } from '../utils/pageVisibility';
@@ -22,6 +26,7 @@ import ArtifactDirectoryCard, { directoryFromTool, withoutDirectoryEcho } from '
 import { publishedFileAliases } from '../utils/inlineFiles';
 
 interface ChatViewProps {
+  places: SessionPlaceStore;
   turns: PresentedChatTurn[];
   onStartConversation?: () => void;
   onInitializeWorkspace?: () => void;
@@ -36,10 +41,8 @@ export function MainProcessGroup(props: {
   hasFinalResult?: boolean;
   preferenceId: string;
   allowSessionActions?: boolean;
-  narrationTitle?: string;
   defaultToolsCollapsed?: boolean;
   includeOrphanOutputs?: boolean;
-  renderTool?: (entry: ReturnType<typeof collectProcessTools>[number]) => JSX.Element;
 }) {
   const commentaryText = (message: Message) => publicNarrationText(message.content,
     props.messages.flatMap(entry => (entry.tool_calls || []).map(tool => tool.tool_name)),
@@ -78,6 +81,31 @@ export function MainProcessGroup(props: {
     sessionStore.messageToolsCollapsePreference(toolsKey()) ?? (props.defaultToolsCollapsed ?? true)
   );
 
+  // Playback only moves a local cursor over stored receipts. Never rerun a tool.
+  const [playhead, setPlayhead] = createSignal(-1);
+  const [paused, setPaused] = createSignal(false);
+  let timeline: HTMLDivElement | undefined;
+  const stopReplay = () => { setPlayhead(-1); setPaused(false); };
+  const canReplay = () => Boolean(props.hasFinalResult && !props.running && tools().length > 1);
+  createEffect(on(() => props.preferenceId, stopReplay, {defer:true}));
+  createEffect(() => {
+    const step = playhead();
+    if (step < 0) return;
+    if (!canReplay() || toolsCollapsed()) { stopReplay(); return; }
+    if (paused()) return;
+    const count = tools().length;
+    const timer = window.setTimeout(() => {
+      if (step + 1 >= count) { stopReplay(); return; }
+      setPlayhead(step + 1);
+      const next = timeline?.children.item(step + 1) as HTMLElement | null;
+      if (timeline && next) {
+        const top = next.getBoundingClientRect().top - timeline.getBoundingClientRect().top;
+        if (top < 0 || top + next.offsetHeight > timeline.clientHeight) timeline.scrollTop += top;
+      }
+    }, Math.max(450, Math.min(1450, 12000 / count)));
+    onCleanup(() => window.clearTimeout(timer));
+  });
+
   const sectionHeader = (
     title: string,
     collapsed: () => boolean,
@@ -103,9 +131,10 @@ export function MainProcessGroup(props: {
   );
 
   return (
-    <div class="space-y-3">
+    <div class="process-transcript">
       <Show when={tools().length > 0}>
-        <section class="overflow-hidden rounded-2xl border border-[#2a3136] bg-[#0d1216]">
+        <section class="process-tools">
+          <div class="process-heading"><StudioGlyph name="changes" size={15}/>
           {sectionHeader(
             '运行工具',
             toolsCollapsed,
@@ -113,22 +142,46 @@ export function MainProcessGroup(props: {
             false,
             tools().length,
           )}
+          <Show when={canReplay() && processElapsedLabel(tools())}>{duration =>
+            <span class="process-duration" title="从首个工具启动到最后一个工具结束">{duration()}</span>
+          }</Show>
+          <Show when={canReplay()}>
+            <button class="process-replay" type="button" title="按顺序回看记录，不会重新执行任务" onClick={() => {
+              if (playhead() >= 0) { setPaused(value => !value); return; }
+              sessionStore.setMessageToolsCollapsed(toolsKey(), false);
+              if (timeline) timeline.scrollTop = 0;
+              setPlayhead(0);
+            }}>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                <path d={playhead() < 0 || paused() ? 'M4 2.5 13 8 4 13.5Z' : 'M5 3v10m6-10v10'}/>
+              </svg>
+              {playhead() < 0 ? '回放' : paused() ? '继续回放' : '暂停回放'}
+            </button>
+            <Show when={playhead() >= 0}>
+              <span class="process-count">{playhead()+1}/{tools().length}</span>
+              <button type="button" class="process-replay" aria-label="结束回放" onClick={stopReplay}><StudioGlyph name="close"/></button>
+            </Show>
+          </Show></div>
           <Show when={!toolsCollapsed()}>
-            <div class="process-scroll max-h-[min(36rem,60vh)] overflow-y-auto overscroll-x-contain overscroll-y-auto space-y-2 border-t border-[#2a3136] px-3 py-3"
+            <div ref={timeline} class="process-scroll process-timeline max-h-[min(36rem,60vh)] overflow-y-auto overscroll-x-contain overscroll-y-auto space-y-2 border-t border-[#2a3136] px-3 py-3"
               role="region" aria-label="工具调用记录" tabIndex={0}>
               <For each={tools()}>
-                {(entry) => props.renderTool
-                  ? props.renderTool(entry)
-                  : <ToolCallItem messageId={entry.messageId} tool={entry.tool} index={entry.index} />}
+                {(entry, index) => <div class="process-step" data-state={entry.tool.state}
+                  data-branch={entry.tool.tool_name === 'task'}
+                  data-replay={playhead() < 0 ? undefined : playhead() === index() ? 'current' : playhead() > index() ? 'past' : 'next'}>
+                  <i class="process-node" aria-hidden="true" />
+                  <ToolCallItem messageId={entry.messageId} tool={entry.tool} index={entry.index}
+                    allowSessionActions={props.allowSessionActions} timeline/>
+                </div>}
               </For>
             </div>
           </Show>
         </section>
       </Show>
       <Show when={commentary().length > 0}>
-        <section class="overflow-hidden rounded-2xl border border-[#31536a] bg-[#0e1820]">
+        <section class="process-commentary">
           {sectionHeader(
-            props.narrationTitle || (props.running ? '实时行动说明' : '行动说明'),
+            props.running ? '实时行动说明' : '行动说明',
             narrationCollapsed,
             () => sessionStore.setMessageToolsCollapsed(narrationKey(), !narrationCollapsed()),
             props.running,
@@ -162,6 +215,8 @@ export function MainProcessGroup(props: {
 }
 
 export function MainChatTurn(props: { turn: PresentedChatTurn; latestAssistantMessageId: string }) {
+  const stageResults = () => props.turn.processMessages.filter(message => message.metadata?.goal_stage_result === true);
+  const processMessages = () => props.turn.processMessages.filter(message => message.metadata?.goal_stage_result !== true);
   const turnTools = createMemo(() => collectProcessTools([
     ...props.turn.processMessages, ...(props.turn.result ? [props.turn.result] : []),
   ]).map(({tool}) => tool));
@@ -202,12 +257,16 @@ export function MainChatTurn(props: { turn: PresentedChatTurn; latestAssistantMe
         <MessageItem message={message()} latestAssistantMessageId={props.latestAssistantMessageId}/>
       </div>}
     </Show>
-    <Show when={props.turn.processMessages.some(message => message.content?.trim() || message.tool_calls?.length || message.content_blocks?.length)}>
+    <Show when={processMessages().some(message => message.content?.trim() || message.tool_calls?.length || message.content_blocks?.length)}>
       <div class="main-chat-row main-chat-row--agent main-chat-row--process">
-        <MainProcessGroup messages={props.turn.processMessages.map(cleanDirectoryEcho)} running={props.turn.running}
+        <MainProcessGroup messages={processMessages().map(cleanDirectoryEcho)} running={props.turn.running}
           hasFinalResult={Boolean(props.turn.result)} preferenceId={props.turn.key}/>
       </div>
     </Show>
+    <For each={stageResults()}>{message => <div class="main-chat-row main-chat-row--agent">
+      <MessageItem message={cleanDirectoryEcho(message)} latestAssistantMessageId={props.latestAssistantMessageId}
+        fileAliases={fileAliases()} />
+    </div>}</For>
     <Show when={props.turn.result}>
       {message => <div class="main-chat-row main-chat-row--agent">
         <MessageItem message={cleanDirectoryEcho(message())} latestAssistantMessageId={props.latestAssistantMessageId}
@@ -236,11 +295,11 @@ export default function ChatView(props: ChatViewProps) {
   let contentResizeObserver: ResizeObserver | undefined;
   let pendingScrollFrame: number | undefined;
   const [messageListElement, setMessageListElement] = createSignal<HTMLDivElement>();
+  const [researchElement, setResearchElement] = createSignal<HTMLDivElement>();
   const activeTab = () => props.activeTab || 'task';
   const currentSession = createMemo(() => sessionStore.currentSession());
-  const researchId = createMemo(() => String(
-    currentSession()?.research_id || currentSession()?.metadata?.research_id || '',
-  ));
+  const researchId = createMemo(() => researchLink(currentSession()));
+  const researchWorkspace = createMemo(() => sessionWorkspaceId(currentSession()));
   const pageVisible = createPageVisibleSignal();
   const presentedTurns = () => props.turns;
   const latestAssistantMessageId = createMemo(() => {
@@ -275,6 +334,7 @@ export default function ChatView(props: ChatViewProps) {
     if (!request || !list || activeTab() !== 'task' || request.key === appliedSearchKey || request.sessionId !== sessionStore.currentSessionId()) return;
     if (request.messageId && !searchTargetReady()) return;
     const timer = window.setTimeout(() => {
+      cancelRestore();
       if (!request.messageId) {
         jumpToLatest();
         appliedSearchKey = request.key;
@@ -291,32 +351,57 @@ export default function ChatView(props: ChatViewProps) {
     }, 60);
     onCleanup(() => window.clearTimeout(timer));
   });
-  let scrollListenerAttached = false;
+  type ReadingPosition = { top: number; message?: string; offset?: number };
+  const positions = new SessionPlaces<Partial<Record<SessionTab, ReadingPosition>>>();
+  createEffect(() => positions.retain(props.places.liveKeys()));
+  let pendingPosition: ReadingPosition | undefined;
+  const cancelRestore = () => { pendingPosition = undefined; };
 
   const handleChatScroll = () => {
-    if (!chatContainer) return;
-    const distFromBottom = chatContainer.scrollHeight - chatContainer.scrollTop - chatContainer.clientHeight;
-    setUserScrolledUp(distFromBottom > 4);
+    const pane = chatContainer;
+    if (!pane?.clientHeight || pendingPosition) return;
+    const key = props.places.key(), tab = activeTab();
+    const follow = tab === 'task' && pane.scrollHeight - pane.scrollTop - pane.clientHeight <= 4;
+    setUserScrolledUp(!follow && tab === 'task');
+    const saved: ReadingPosition | undefined = follow ? undefined : { top: pane.scrollTop };
+    if (saved && tab === 'task') {
+      // A message anchor survives line wrapping and additional earlier messages.
+      const bounds = pane.getBoundingClientRect();
+      const row = document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + 12)
+        ?.closest<HTMLElement>('[data-search-message-ids]');
+      if (row && pane.contains(row)) {
+        saved.message = row.dataset.searchMessageIds?.split(' ')[0];
+        saved.offset = row.getBoundingClientRect().top - bounds.top;
+      }
+    }
+    positions.remember(key, {...positions.get(key), [tab]: saved});
+  };
+
+  const restorePosition = () => {
+    const pane = chatContainer, saved = pendingPosition;
+    if (!pane?.clientHeight || !saved) return;
+    const row = saved.message && [...pane.querySelectorAll<HTMLElement>('[data-search-message-ids]')]
+      .find(el => el.dataset.searchMessageIds?.split(' ').includes(saved.message!));
+    const target = row ? pane.scrollTop + row.getBoundingClientRect().top
+      - pane.getBoundingClientRect().top - (saved.offset || 0) : saved.top;
+    pane.scrollTop = Math.max(0, target);
+    if (Math.abs(pane.scrollTop - Math.max(0, target)) < 1) cancelRestore();
   };
 
   const handleChatWheel = (event: WheelEvent) => {
     // Wheel intent arrives before scroll/ResizeObserver: cancel pending bottom
     // following immediately so freshly loaded content cannot pull history back.
-    if (event.deltaY < 0) setUserScrolledUp(true);
+    cancelRestore();
+    if (activeTab() === 'task' && event.deltaY < 0) setUserScrolledUp(true);
   };
 
   const handleContentInteraction = (event: PointerEvent | KeyboardEvent) => {
+    cancelRestore();
     // Local diagram disclosures/forms can resize the last message. Reading or
     // editing them is explicit intent to keep position, even at the chat bottom.
-    if (event.target instanceof Element && event.target.closest('.intelligent-canvas')) {
+    if (event.target instanceof Element && event.target.closest('.intelligent-canvas, .smart-results, .sent-smart-ref')) {
       setUserScrolledUp(true);
     }
-  };
-
-  const attachScrollListener = () => {
-    if (scrollListenerAttached || !chatContainer) return;
-    scrollListenerAttached = true;
-    chatContainer.addEventListener('scroll', handleChatScroll, { passive: true });
   };
 
   const scrollToBottom = () => {
@@ -326,6 +411,7 @@ export default function ChatView(props: ChatViewProps) {
   };
 
   const jumpToLatest = () => {
+    cancelRestore();
     scrollToBottom();
     setUserScrolledUp(false);
   };
@@ -333,6 +419,8 @@ export default function ChatView(props: ChatViewProps) {
     <button
       type="button"
       class="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap rounded-full border border-[var(--tcode-border-strong)] bg-[var(--tcode-surface)] py-1.5 pl-2 pr-4 text-[13px] font-semibold text-[var(--tcode-text)] shadow-[0_3px_12px_#0002] hover:border-[var(--tcode-primary)] hover:bg-[var(--tcode-surface-soft)] active:bg-[var(--tcode-surface-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--tcode-primary)] motion-safe:transition-colors"
+      aria-label="跳转到最新回复"
+      data-hint=""
       onClick={jumpToLatest}
     >
       <span aria-hidden="true" class="grid size-7 shrink-0 place-items-center rounded-full bg-[var(--tcode-surface-muted)] text-[var(--tcode-primary)]">
@@ -340,7 +428,7 @@ export default function ChatView(props: ChatViewProps) {
           <path d="M8 2.5V10m-3-3 3 3 3-3M4 13h8" />
         </svg>
       </span>
-      跳转到最新回复
+      <span class="chat-latest-label">跳转到最新回复</span>
     </button>
   );
 
@@ -348,6 +436,7 @@ export default function ChatView(props: ChatViewProps) {
   const scrollToBottomIfAtBottom = () => {
     // 研究页复用外层滚动容器，但不属于聊天时间线。后台消息轮询和
     // ResizeObserver 不应改变用户正在阅读或填写的研究页位置。
+    if (pendingPosition) { restorePosition(); return; }
     if (activeTab() !== 'task') return;
     if (!userScrolledUp()) {
       scrollToBottom();
@@ -377,31 +466,33 @@ export default function ChatView(props: ChatViewProps) {
     );
   };
 
-  // 切换会话时重置滚动状态并直接滚到底
-  createEffect(on(() => sessionStore.currentSessionId(), () => {
-    setUserScrolledUp(false);
-    const timer = window.setTimeout(scrollToBottomIfAtBottom, 30);
+  // Record each conversation and each research page separately. During an
+  // async load scrollTop may be clamped until the actual content is rendered.
+  createEffect(on([props.places.key, activeTab], ([key, tab]) => {
+    pendingPosition = positions.get(key)?.[tab];
+    setUserScrolledUp(tab === 'task' && !!pendingPosition);
+    if (chatContainer && !pendingPosition && tab !== 'task') chatContainer.scrollTop = 0;
+    scheduleScrollAfterContentResize();
+    const timer = window.setTimeout(cancelRestore, 5000);
     onCleanup(() => window.clearTimeout(timer));
   }));
 
   // 新消息到来时，只在用户没有向上翻看历史的情况下才自动滚到底
   createEffect(on(() => sessionStore.messages().length, () => {
-    setTimeout(scrollToBottomIfAtBottom, 10);
+    scheduleScrollAfterContentResize();
   }));
-
-  // 挂载 scroll 监听（等容器 ref 就绪后）
-  createEffect(() => {
-    if (chatContainer) attachScrollListener();
-  });
 
   // 流式内容会改变最后一条消息的高度，但不会改变消息数量。
   // 使用 ResizeObserver 跟随底部；用户向上阅读时则完全不干预当前位置。
   createEffect(() => {
-    const list = messageListElement();
-    if (!list || typeof ResizeObserver === 'undefined') return;
+    const list = activeTab() === 'task' ? messageListElement() : researchElement();
     contentResizeObserver?.disconnect();
+    if (!list || typeof ResizeObserver === 'undefined') return;
     contentResizeObserver = new ResizeObserver(scheduleScrollAfterContentResize);
     contentResizeObserver.observe(list);
+    // The composer changes the timeline's bottom padding as it grows. Only
+    // its outer size indicates a viewport change, not those padding updates.
+    if (chatContainer) contentResizeObserver.observe(chatContainer, {box:'border-box'});
   });
 
   onCleanup(() => {
@@ -410,10 +501,6 @@ export default function ChatView(props: ChatViewProps) {
     if (pendingScrollFrame !== undefined) {
       window.cancelAnimationFrame(pendingScrollFrame);
       pendingScrollFrame = undefined;
-    }
-    if (scrollListenerAttached && chatContainer) {
-      chatContainer.removeEventListener('scroll', handleChatScroll);
-      scrollListenerAttached = false;
     }
   });
 
@@ -540,7 +627,9 @@ export default function ChatView(props: ChatViewProps) {
     <div
       ref={chatContainer}
       data-chat-timeline
+      data-research-view={activeTab() !== 'task'}
       class="tcode-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-5 [overflow-anchor:none] md:px-6"
+      onScroll={handleChatScroll}
       onWheel={handleChatWheel}
       onPointerDown={handleContentInteraction}
       onKeyDown={handleContentInteraction}
@@ -548,100 +637,46 @@ export default function ChatView(props: ChatViewProps) {
       <Show
         when={activeTab() === 'task'}
         fallback={
-          <ResearchSessionPanel
-            tab={activeTab() as ResearchSessionTab}
-            researchId={researchId()}
-            workspaceId={String(currentSession()?.workspace_id || currentSession()?.workdir_name || '')}
-            onNavigateTab={props.onResearchTabChange}
-          />
+          <Show when={props.places.key()} keyed>{_key =>
+            <div ref={setResearchElement}>
+              <ResearchSessionPanel
+                tab={activeTab() as ResearchSessionTab}
+                researchId={researchId()} reading={props.places.reading()}
+                workspaceId={researchWorkspace()}
+                onNavigateTab={props.onResearchTabChange}
+              />
+            </div>
+          }</Show>
         }
       >
       <Show
         when={sessionStore.messages().length > 0 || sessionStore.questionRequest() || sessionStore.questionHistory().some(item => item.session_id === sessionStore.currentSessionId())}
         fallback={
-          <div class="studio-welcome flex min-h-full items-center justify-center py-10">
-            <div class="w-full max-w-4xl">
-              <div class="text-center">
-                <div class="mx-auto mb-6 flex h-20 w-20 items-center justify-center rounded-[28px] border border-[#3e484f] bg-[#171c20] shadow-[0_0_28px_rgba(56,189,248,0.12)]">
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="h-10 w-10 text-[#8ed5ff]">
-                    <path d="M13 3a9 9 0 1 0 8.95 10H20a7 7 0 1 1-2.05-4.95l-3.95 3.95H21V5l-3.64 3.64A8.96 8.96 0 0 0 13 3Z" />
-                  </svg>
-                </div>
-                <h2 class="text-2xl font-semibold tracking-tight text-[#f7fafc]">从一个问题，推进一项研究</h2>
-                <p class="mx-auto mt-3 max-w-2xl text-sm leading-6 text-[#9faeb7]">
-                  {sessionStore.currentSessionId()
-                    ? '当前会话已经就绪，可以直接在下方输入新指令，或者把文件拖进输入区作为上下文。'
-                    : '先创建一个任务，再用自然语言连接文献、文件与远程计算。'}
-                </p>
-              </div>
-
-              <div class="mt-8 grid gap-4 md:grid-cols-2">
-                <button
-                  type="button"
-                  class="group rounded-2xl border border-[#3e484f] bg-[#171c20]/86 p-6 text-left transition-colors hover:border-[#7bd0ff]/42 hover:bg-[#18232a]"
-                  onClick={() => {
-                    if (props.onStartConversation) {
-                      props.onStartConversation();
-                      return;
-                    }
-                    sessionStore.setStatus('在下方输入需求，按回车发送。');
-                  }}
-                >
-                  <div class="flex items-center justify-between">
-                    <span class="inline-flex h-11 w-11 items-center justify-center rounded-xl bg-[#38bdf8]/12 text-[#8ed5ff]">
-                      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="h-6 w-6">
-                        <path d="M4 4h16v10H5.17L4 15.17V4Zm0 14 4-4h12v4H4Z" />
-                      </svg>
-                    </span>
-                    <span class="rounded-full bg-[#38bdf8]/10 px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.18em] text-[#8ed5ff]">推荐</span>
-                  </div>
-                  <div class="mt-5 text-lg font-semibold text-[#f5f7fa]">开启新对话</div>
-                  <p class="mt-2 text-sm leading-6 text-[#9faeb7]">描述你的问题和预期结果，或附上文献与文件作为研究上下文。</p>
-                  <div class="mt-6 flex items-center gap-2 text-sm font-semibold text-[#8ed5ff] transition-all group-hover:gap-3">
-                    <span>立即开始</span>
-                    <span>→</span>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  class="group rounded-2xl border border-[#3e484f] bg-[#171c20]/86 p-6 text-left transition-colors hover:border-[#f1a02b]/42 hover:bg-[#241e17]"
-                  onClick={() => {
-                    if (props.onInitializeWorkspace) {
-                      props.onInitializeWorkspace();
-                      return;
-                    }
-                    sessionStore.setStatus('可以先在左侧创建会话并选择工作目录。');
-                  }}
-                >
-                  <div class="flex items-center justify-between">
-                    <span class="inline-flex h-11 w-11 items-center justify-center rounded-xl bg-[#f1a02b]/12 text-[#ffc176]">
-                      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="h-6 w-6">
-                        <path d="M12 2 1 7l11 5 9-4.09V17h2V7L12 2Zm0 13L5 11.82V17l7 3 7-3v-5.18L12 15Z" />
-                      </svg>
-                    </span>
-                  </div>
-                  <div class="mt-5 text-lg font-semibold text-[#f5f7fa]">准备研究空间</div>
-                  <p class="mt-2 text-sm leading-6 text-[#9faeb7]">选择工作目录，整理文件与工具，让研究过程和成果留在同一个空间。</p>
-                  <div class="mt-6 flex items-center gap-2 text-sm font-semibold text-[#ffc176] transition-all group-hover:gap-3">
-                    <span>查看准备项</span>
-                    <span>→</span>
-                  </div>
-                </button>
-              </div>
-
-              <div class="mt-8 flex flex-wrap justify-center gap-3 text-xs text-[#9faeb7]">
-                <div class="rounded-full border border-[#3e484f] bg-[#171c20] px-4 py-2">
-                  代理 {agentDisplayLabel(sessionStore.selectedAgentName())}
-                </div>
-                <Show when={sessionStore.currentSession()?.workdir_name}>
-                  <div class="rounded-full border border-[#3e484f] bg-[#171c20] px-4 py-2">
-                    工作目录 {sessionStore.currentSession()?.workdir_name}
-                  </div>
-                </Show>
-              </div>
+          <section class="studio-welcome" aria-labelledby="studio-welcome-title">
+            <BenchThreadMark size={36}/>
+            <h2 id="studio-welcome-title">今天想做什么？</h2>
+            <p>{sessionStore.currentSessionId() ? '在下方输入想法，或拖入文件开始。' : '选择工作区，开始一个新任务。'}</p>
+            <div class="welcome-actions">
+              <button type="button" onClick={() => {
+                if (props.onStartConversation) props.onStartConversation();
+                else sessionStore.setStatus('在下方输入需求，按回车发送。');
+              }}>
+                <StudioGlyph name="compose" size={16}/>开启新对话
+              </button>
+              <button type="button" onClick={() => {
+                if (props.onInitializeWorkspace) props.onInitializeWorkspace();
+                else sessionStore.setStatus('可以先在左侧创建会话并选择工作目录。');
+              }}>
+                <StudioGlyph name="assets" size={16}/>选择工作区
+              </button>
             </div>
-          </div>
+            <small>
+              <span>{agentDisplayLabel(sessionStore.selectedAgentName())}</span>
+              <Show when={sessionStore.currentSession()?.workdir_name}>{name =>
+                <span title={name()}><StudioGlyph name="assets" size={13}/>{name()}</span>
+              }</Show>
+            </small>
+          </section>
         }
       >
         <div ref={setMessageListElement} class="main-chat-transcript mx-auto flex w-full max-w-6xl flex-col gap-4 py-2">
@@ -669,7 +704,6 @@ export default function ChatView(props: ChatViewProps) {
       </Show>
       <Show when={sessionStore.isRunning() && !sessionStore.questionRequest()}>
         <div class="chat-running-dock sticky bottom-0 z-10 pb-3 pt-4" ref={element => {
-          if (document.documentElement.dataset.desktop !== 'true') return;
           onMount(() => {
             const body = element.closest<HTMLElement>('.studio-chat-body');
             if (!body) return;

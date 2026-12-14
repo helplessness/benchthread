@@ -11,12 +11,17 @@
 
 ## 本地检查
 
+完整 Python 回归包含本地 FastMCP 集成测试，需要同时安装 `dev` 和 `desktop`（后者提供 FastMCP，不需要启动桌面应用）。在独立环境中执行；使用 uv 时，也可以用 `uv sync --locked --extra dev --extra desktop` 安装，再激活所生成的虚拟环境。
+
 ```bash
-python -m pip install '.[dev]'
-python -m pytest -q scripts/tests
+python -m pip install -e '.[dev,desktop]'
+python -m pytest -q
+npm --prefix web ci
 npm --prefix web test
 npm --prefix web run build
 ```
+
+只验证 Wiki、研究目标和打包契约时，安装 `.[dev]` 即可。对应命令见 [CI 的 Check Wiki 步骤](.github/workflows/protocol-v2.yml)，另有[离线导入及删除验收](docs/wiki/paper-extraction.md#离线验收)。
 
 涉及入口或跨模块集成时，运行快速开始中的 smoke 命令。工具、Hook 和插件定义变化时，更新生成目录：
 
@@ -29,6 +34,6 @@ python scripts/dsh.py catalog --check
 
 提交说明应写明用户遇到的问题、修复后的行为及验证结果。重构应说明模块职责和兼容性，不以减少行数作为唯一理由。
 
-发布前同步 `VERSION`、`pyproject.toml`、`tcode_agent.__version__` 和 `web/package.json`。提交并保持工作树干净后运行 `./scripts/tag_release.sh` 创建带注释的本地标签；脚本不会推送标签。
+发布版本以 `VERSION` 为准。运行 `python scripts/verify_release_artifacts.py --print-version` 校验 Python、Web、Desktop 和 AG-UI SDK 的版本。提交并保持工作树干净后运行 `./scripts/tag_release.sh` 创建带注释的本地标签。
 
-构建 Python 发布包前先在干净目录准备 Mol*：运行 `npm --prefix web ci` 和 `npm --prefix web run prebuild`，再执行 `cp -R web/public/vendor tcode_agent/server/static/`。这些文件由锁定的 npm 依赖生成，不提交到 Git；CI 和 `scripts/validate_agui_release.sh` 会在打包前准备它们。
+构建 Python 发布包前，运行 `npm --prefix web ci` 和 `npm --prefix web run build`。用 `diff -qr -x .DS_Store web/dist tcode_agent/server/static` 检查提交的前端资源是否与构建结果一致。CI 和 `scripts/validate_agui_release.sh` 使用同一检查。

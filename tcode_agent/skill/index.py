@@ -17,7 +17,7 @@ from typing import Any, Optional
 
 from ..config.manager import ConfigManager
 from ..memory.embedding_provider import EmbeddingProvider
-from .routing_config import resolve_skill_routing_output_path
+from .routing_config import prepare_skill_routing_output, resolve_skill_routing_output_path
 from .routing_profile import SkillRoutingProfile
 
 
@@ -104,7 +104,7 @@ class SkillVectorIndex:
 
     @classmethod
     def _save_cache(cls, path: Path, payload: dict[str, Any]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        prepare_skill_routing_output(path)
         temporary = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
         temporary.write_text(
             json.dumps(payload, ensure_ascii=False, sort_keys=True),

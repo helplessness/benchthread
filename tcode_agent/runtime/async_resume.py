@@ -19,6 +19,7 @@ from .async_completion import session_completion_events, trusted_completion_rece
 
 active_resume: ContextVar[dict[str, Any] | None] = ContextVar("async_resume", default=None)
 active_origin: ContextVar[dict[str, Any] | None] = ContextVar("async_task_origin", default=None)
+before_next_model = ContextVar("host_pending_receipt", default=None)
 
 
 async def capture_task_context(context) -> dict[str, Any]:

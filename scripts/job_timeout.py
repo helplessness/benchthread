@@ -4,7 +4,7 @@ from decimal import Decimal, InvalidOperation
 
 
 def job_wait_timeout_seconds(value=0):
-    """Match Job Protocol's accepted values and effective finite bounds."""
+    """Validate the Job Protocol value, keeping at least 60 seconds for local polling."""
     if value is None or value == "":
         return 0
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):

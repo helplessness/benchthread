@@ -15,6 +15,10 @@ from typing import Any
 from .config import ResearchSettings, load_research_settings
 from .models import canonical_json, utc_now_iso
 from .store import ResearchEventStore
+from .versions import check_input_versions, record_file, version_root
+
+COMPARISON_FIELDS = ("hypothesis_id", "hypothesis_revision", "reason", "status", "decision", "result_summary",
+                     "metrics", "input_artifacts", "output_artifacts", "run_snapshot", "goal_records")
 
 HYPOTHESIS_STATUSES = {"proposed", "approved", "testing", "supported", "refuted", "inconclusive", "withdrawn"}
 EXPERIMENT_STATUSES = {"planned", "running", "completed", "failed", "cancelled"}
@@ -85,6 +89,7 @@ class ResearchExperiment:
     input_artifacts: list[dict[str, Any]]
     output_artifacts: list[dict[str, Any]]
     metrics: dict[str, Any]
+    goal_records: list[dict[str, Any]]
     base_commit: str
     result_commit: str
     created_by: str
@@ -99,7 +104,8 @@ class ResearchExperiment:
             values["run_snapshot"] = json.loads(values.pop("run_snapshot_json", "{}") or "{}")
         except (TypeError, ValueError):
             values["run_snapshot"] = {}
-        for field, default in (("execution_manifest", {}), ("input_artifacts", []), ("output_artifacts", []), ("metrics", {})):
+        for field, default in (("execution_manifest", {}), ("input_artifacts", []), ("output_artifacts", []), ("metrics", {}),
+                               ("goal_records", [])):
             try:
                 values[field] = json.loads(values.pop(f"{field}_json", "") or canonical_json(default))
             except (TypeError, ValueError):
@@ -112,20 +118,22 @@ class ResearchExperiment:
 
 class ResearchExperimentStore:
     @staticmethod
-    def _artifact_record(name: str, value: Any, *, stage_id: str, execution_workdir: str) -> dict[str, Any]:
+    def _artifact_record(name: str, value: Any, *, stage_id: str, execution_workdir: str,
+                         visible=None, archive=None) -> dict[str, Any]:
         record = {"name": name, "producer_stage_id": stage_id}
         if isinstance(value, dict):
-            record.update(value)
-            return record
+            record.update({k: v for k, v in value.items() if k != "archived"})
+            value = value.get("relative_path") or value.get("path")
+            if not value:
+                return record
         text = str(value or "").strip()
-        candidate = Path(execution_workdir, text).resolve() if execution_workdir and text else None
-        if candidate and candidate.is_file():
-            try:
-                candidate.relative_to(Path(execution_workdir).resolve())
-                digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
-                return {**record, "relative_path": candidate.relative_to(Path(execution_workdir).resolve()).as_posix(), "sha256": digest, "size": candidate.stat().st_size, "media_type": mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"}
-            except ValueError:
-                pass
+        root = Path(execution_workdir).resolve()
+        candidate = root / text
+        if execution_workdir and text and candidate.is_relative_to(root) and ".." not in candidate.parts and candidate.is_file():
+            info = record_file(execution_workdir, text, archive=archive if candidate in (visible or ()) else None)
+            if record.get("sha256") and record["sha256"] != info["sha256"]:
+                raise ValueError(f"产物 {name} 已变化，无法冻结旧版本")
+            return {**record, **info, "media_type": mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"}
         return {**record, "reference": value}
 
     @staticmethod
@@ -294,6 +302,31 @@ class ResearchExperimentStore:
         return ResearchExperiment.from_row(row)
 
     @classmethod
+    def verify_inputs(cls, experiment: ResearchExperiment, *, workdir: str | None):
+        root = workdir
+        if experiment.parent_experiment_id and experiment.execution_manifest.get("inputs_from_parent"):
+            parent = cls.get_experiment(experiment.parent_experiment_id, tenant_id=experiment.tenant_id,
+                                        user_id=experiment.user_id, workspace_id=experiment.workspace_id, workdir=workdir)
+            if parent.research_id != experiment.research_id or not parent.frozen_at:
+                raise ValueError("父实验记录已变化，请重新核对输入")
+            root = parent.execution_workdir
+        return check_input_versions(experiment.input_artifacts, root)
+
+    @classmethod
+    def verify_run_inputs(cls, run, *, workdir: str | None):
+        """Verify the experiment associated with this exact run before taking a stage lease."""
+        metadata = run.metadata or {}
+        conn = cls._connect(workdir)
+        try:
+            row = conn.execute("SELECT * FROM research_experiments WHERE experiment_id=? AND workflow_run_id=?",
+                               (metadata["experiment_id"], run.run_id)).fetchone()
+        finally:
+            conn.close()
+        if not row or any(metadata.get(k) and row[k] != metadata[k] for k in ("tenant_id", "user_id", "workspace_id")):
+            raise ValueError("实验与当前运行或工作区不匹配，请重新核对关联")
+        cls.verify_inputs(ResearchExperiment.from_row(row), workdir=workdir)
+
+    @classmethod
     def create_experiment(cls, *, tenant_id: str, user_id: str, workspace_id: str, research_id: str, hypothesis_id: str, title: str, reason: str = "", workflow_run_id: str = "", parent_experiment_id: str | None = None, source_asset_id: str = "", source_experiment_id: str = "", created_by: str = "", execution_mode: str = "shared_workspace", input_artifacts: list[dict[str, Any]] | None = None, workdir: str | None = None) -> ResearchExperiment:
         now = utc_now_iso()
         experiment_id = f"exp-{uuid.uuid4().hex}"
@@ -316,12 +349,19 @@ class ResearchExperimentStore:
                 inherited_artifacts = json.loads(str(parent["output_artifacts_json"] or "[]"))
             if execution_mode not in {"shared_workspace", "isolated_directory", "git_worktree"}:
                 raise ValueError("invalid experiment execution mode")
+            inputs = check_input_versions(
+                inherited_artifacts if input_artifacts is None else input_artifacts,
+                (parent["execution_workdir"] if parent and input_artifacts is None else workdir),
+                selected=input_artifacts is not None,
+            )
             from .experiment_execution import ExperimentExecutionManager
             execution = ExperimentExecutionManager.prepare(
                 research_id=research_id, experiment_id=experiment_id,
                 mode=execution_mode, workspace=workdir,
                 base_commit=str(parent["result_commit"] or parent["base_commit"] or "") if parent else "",
             )
+            if parent and input_artifacts is None:
+                execution["inputs_from_parent"] = True
             if workflow_run_id.strip():
                 from ..workflow.manager import WorkflowRunManager
                 linked_run = WorkflowRunManager.get(workflow_run_id.strip(), workdir=workdir)
@@ -334,7 +374,7 @@ class ResearchExperimentStore:
             snapshot = cls.workflow_run_snapshot(workflow_run_id, workdir)
             conn.execute(
                 "INSERT INTO research_experiments(experiment_id,tenant_id,user_id,workspace_id,research_id,hypothesis_id,hypothesis_revision,workflow_run_id,parent_experiment_id,source_asset_id,source_experiment_id,title,reason,status,decision,result_summary,run_snapshot_json,execution_mode,execution_workdir,execution_manifest_json,input_artifacts_json,output_artifacts_json,metrics_json,base_commit,result_commit,created_by,created_at,updated_at,frozen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (experiment_id, tenant_id, user_id, workspace_id, research_id, hypothesis_id, int(hypothesis["revision"]), workflow_run_id.strip(), parent_experiment_id, source_asset_id.strip(), source_experiment_id.strip(), title.strip(), reason.strip(), "planned", "", "", canonical_json(snapshot), execution["mode"], execution["workdir"], canonical_json(execution), canonical_json(input_artifacts if input_artifacts is not None else inherited_artifacts), "[]", "{}", execution.get("base_commit", ""), "", created_by, now, now, ""),
+                (experiment_id, tenant_id, user_id, workspace_id, research_id, hypothesis_id, int(hypothesis["revision"]), workflow_run_id.strip(), parent_experiment_id, source_asset_id.strip(), source_experiment_id.strip(), title.strip(), reason.strip(), "planned", "", "", canonical_json(snapshot), execution["mode"], execution["workdir"], canonical_json(execution), canonical_json(inputs), "[]", "{}", execution.get("base_commit", ""), "", created_by, now, now, ""),
             )
             conn.execute("UPDATE research_hypotheses SET status='testing',updated_at=? WHERE hypothesis_id=? AND status='approved'", (now, hypothesis_id))
             conn.commit()
@@ -342,6 +382,34 @@ class ResearchExperimentStore:
         finally:
             conn.close()
         return ResearchExperiment.from_row(row)
+
+    @classmethod
+    def save_goal_record(cls, experiment_id, *, tenant_id, user_id, workspace_id, research_id, record, workdir):
+        """Append an explicit immutable export, serialized with experiment freezes."""
+        conn = cls._connect(workdir)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            scope = (tenant_id, user_id, workspace_id)
+            cls._ensure_active_project(conn, research_id, scope)
+            row = conn.execute(
+                "SELECT frozen_at,goal_records_json FROM research_experiments "
+                "WHERE experiment_id=? AND research_id=? AND tenant_id=? AND user_id=? AND workspace_id=?",
+                (experiment_id, research_id, *scope),
+            ).fetchone()
+            if not row:
+                raise LookupError("找不到当前课题中的实验")
+            records = json.loads(row["goal_records_json"] or "[]")
+            if any(saved["id"] == record["id"] for saved in records):
+                return
+            if row["frozen_at"]:
+                raise ValueError("实验已冻结，请在后续实验中保留新记录")
+            now = utc_now_iso()
+            records.append({**record, "saved_at": now})
+            conn.execute("UPDATE research_experiments SET goal_records_json=?, updated_at=? WHERE experiment_id=?",
+                         (canonical_json(records), now, experiment_id))
+            conn.commit()
+        finally:
+            conn.close()
 
     @classmethod
     def update_experiment(cls, experiment_id: str, *, tenant_id: str, user_id: str, workspace_id: str, status: str, decision: str = "", result_summary: str = "", workflow_run_id: str = "", workdir: str | None = None) -> ResearchExperiment:
@@ -375,8 +443,18 @@ class ResearchExperimentStore:
                 result_commit = str(frozen.get("result_commit") or row["base_commit"] or "")
             snapshot = cls.workflow_run_snapshot(resolved_run_id, workdir) if frozen_at else {}
             if frozen_at:
+                from ..server.workspace_files import collect_user_visible_workspace_files
+                directory = str(row["execution_workdir"] or "")
+                archive = version_root(workdir, (tenant_id, user_id, workspace_id), row["research_id"])
+                visible = set()
+                if directory and any(stage.get("artifacts") for stage in snapshot.get("stages") or []):
+                    files, _, _ = collect_user_visible_workspace_files(Path(directory))
+                    visible = {item.path for item in files}
                 for stage in snapshot.get("stages") or []:
-                    outputs.extend(cls._artifact_record(name, value, stage_id=str(stage.get("stage_id") or ""), execution_workdir=str(row["execution_workdir"] or "")) for name, value in dict(stage.get("artifacts") or {}).items())
+                    outputs.extend(cls._artifact_record(
+                        name, value, stage_id=str(stage.get("stage_id") or ""), execution_workdir=directory,
+                        visible=visible, archive=archive,
+                    ) for name, value in dict(stage.get("artifacts") or {}).items())
                     validation = dict(stage.get("validation") or {})
                     if validation: metrics[str(stage.get("stage_id") or "stage")] = validation
             conn.execute("UPDATE research_experiments SET status=?,decision=?,result_summary=?,workflow_run_id=?,run_snapshot_json=CASE WHEN ?='' THEN run_snapshot_json ELSE ? END,execution_manifest_json=?,output_artifacts_json=?,metrics_json=?,result_commit=?,updated_at=?,frozen_at=? WHERE experiment_id=?", (status, decision, result_summary.strip(), resolved_run_id, canonical_json(snapshot), canonical_json(snapshot), canonical_json(manifest), canonical_json(outputs), canonical_json(metrics), result_commit, now, frozen_at, experiment_id))

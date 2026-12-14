@@ -4,6 +4,11 @@ import { isSettingsSection, type SettingsSection } from './settingsSections';
 export type CompanionView = `plugin:${string}:${string}` | `browser:${string}` | `sidechat:${string}` | 'collaboration' | 'assets' | 'changes' | 'structure' | 'evidence' | `page:${StudioPage}` | `preview:${string}` | `paper:${string}`;
 export type CompanionState = { tabs: CompanionView[]; active: CompanionView; closed: CompanionView[]; settingsSection?: SettingsSection };
 
+/** Keep each path as its own tab, including when restoring a conversation. */
+export function includeCompanion(tabs: CompanionView[], view: CompanionView) {
+  return tabs.includes(view) ? tabs : [...tabs, view];
+}
+
 export function settingsOnlyCompanionState(state: CompanionState): CompanionState {
   if (!state.tabs.includes('page:settings')) {
     return { tabs: ['collaboration'], active: 'collaboration', closed: [] };

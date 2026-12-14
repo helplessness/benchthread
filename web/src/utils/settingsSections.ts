@@ -1,7 +1,7 @@
 export type SettingsSection = 'account' | 'general' | 'notifications' | 'models' | 'collaboration' | 'structure' | 'knowledge' | 'mcp' | 'desktop' | 'feishu' | 'websearch' | 'internet-content';
 export const settingsGroups = ['应用偏好', '任务与研究', '服务与集成'] as const;
 const sections: { id: SettingsSection; label: string; detail: string; group: typeof settingsGroups[number] }[] = [
-  { id: 'general', label: '常规', detail: '界面与交互', group: '应用偏好' },
+  { id: 'general', label: '常规', detail: '界面与交互、聊天输入、下一条消息建议', group: '应用偏好' },
   { id: 'account', label: '账号与安全', detail: '当前账号与登录密码', group: '应用偏好' },
   { id: 'notifications', label: '通知', detail: '任务完成提醒', group: '应用偏好' },
   { id: 'models', label: '模型与执行', detail: '模型供应商、推理、调度与验证', group: '任务与研究' },

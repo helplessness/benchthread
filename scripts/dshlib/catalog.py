@@ -36,7 +36,7 @@ def build_catalog(root: Path) -> dict[str, Any]:
     hooks = hook_catalog.build_catalog(root)
     tools = tool_catalog.build_catalog(root)
     configuration = config_catalog.build_catalog(root)
-    transcripts = fixture_summary(default_fixture_root(root))
+    transcripts = fixture_summary(default_fixture_root(root), project_root=root, allow_missing=True)
     components = {
         "hook_events": hooks,
         "tools": tools,
@@ -123,7 +123,6 @@ def render_markdown(catalog: dict[str, Any]) -> str:
         [
             "",
             "Catalog 诊断不修改 Capability、Permission、Approval、Sandbox 或生产默认。",
-            "两个 SDK Capability mismatch 仍采用更保守的有效值；在第二批单轨化时统一语义来源。",
             "",
             "## Config / Env 安全控制",
             "",

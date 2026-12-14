@@ -1,6 +1,8 @@
 import json
 from contextlib import ExitStack, nullcontext
 import os
+from pathlib import Path
+import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -15,6 +17,29 @@ def isolate_launcher_environment():
     # Launchers configure their process directly, including previously unset keys.
     with patch.dict(os.environ):
         yield
+
+
+def test_shell_env_loader_preserves_caller_flags_and_fails_on_source_error(tmp_path):
+    root = tmp_path / "project"
+    config = root / ".tcode-local"
+    config.mkdir(parents=True)
+    (config / "local.env").write_text('TCODE_FIXTURE_EXPORTED=yes\nPYTHON_BIN="/missing/fixture/python"\n')
+    (config / "failed.env").write_text("return 7\n")
+    loader = Path(__file__).resolve().parents[2] / "scripts" / "load_tcode_env.sh"
+    script = r'''
+source "$1"
+set -a
+load_tcode_env "$2" || exit 10
+[[ "$-" == *a* ]] || exit 11
+[ "$TCODE_FIXTURE_EXPORTED" = yes ] || exit 12
+[ "$PYTHON_BIN" = "$(command -v python3)" ] || exit 13
+set +a
+export TCODE_ENV_FILE=.tcode-local/failed.env
+if load_tcode_env "$2"; then exit 14; else [ "$?" = 7 ] || exit 15; fi
+[[ "$-" != *a* ]] || exit 16
+'''
+    subprocess.run(["bash", "-c", script, "bash", str(loader), str(root)], check=True,
+                   env={"PATH": os.environ["PATH"]}, capture_output=True, text=True)
 
 
 def test_local_profile_is_explicit_and_loopback_only(monkeypatch, tmp_path):

@@ -13,6 +13,7 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from ..atomic_storage import atomic_write_json, file_transaction
 from .auth import require_current_user
 from .desktop_permissions import get_mode, live_permission_mode, set_mode
 from .state import ServerState
@@ -71,10 +72,8 @@ def desktop_router(token: str) -> APIRouter:
             bound = workdirs.WorkspaceContext(context.tenant_id, context.user_id, name)
             state = workdirs.workspace_state(str(runtime), bound) or {}
             if target.exists() and state.get("status") != "purged":
-                workdirs.assert_workspace_active(str(runtime), bound)
-                with project_roots.database(str(runtime)) as db:
-                    if not db.execute(f"SELECT 1 FROM desktop_root_sets WHERE {project_roots.KEY}", project_roots.key(runtime, bound)).fetchone():
-                        raise HTTPException(409, "工作区名称已占用")
+                if project_roots.inventory(str(runtime), bound) is None:
+                    raise HTTPException(409, "工作区名称已占用")
             else:
                 workdirs.create_user_workdir(str(runtime), name, **owner)
             project_roots.attach(str(runtime), bound, str(source), "rw", primary=True,
@@ -151,18 +150,27 @@ def desktop_router(token: str) -> APIRouter:
         except OSError as exc:
             raise HTTPException(500, "无法创建工作区，请检查本机工作区目录是否可写") from exc
 
-    @router.get("/project-roots")
-    def get_project_roots(request: Request, workspace_id: str):
+    def project_roots_payload(runtime, context):
         from .project_files import available
-        context = native_scope(request, workspace_id)
-        project = project_roots.inventory(ServerState.get_workdir(), context)
+        project, display_name = project_roots.inventory_with_display_name(runtime, context)
         if not project:
             raise HTTPException(404, "请先打开一个项目")
-        state = workdirs.workspace_state(ServerState.get_workdir(), context) or {}
-        return {**project, "name": state.get("display_name") or next((Path(r["path"]).name for r in project["roots"] if r["root_id"]=="primary"),
-                                         context.workspace_id.rsplit("-",1)[0]), "roots": [{"id": r["root_id"], "path": r["path"],
-                                      "name": Path(r["path"]).name, "access": r["access"], "available": available(r)}
-                                     for r in project["roots"]]}
+        fallback_name = next(
+            (Path(row["path"]).name for row in project["roots"] if row["root_id"] == "primary"),
+            context.workspace_id.rsplit("-", 1)[0],
+        )
+        roots = [
+            {
+                "id": row["root_id"], "path": row["path"], "name": Path(row["path"]).name,
+                "access": row["access"], "available": available(row),
+            }
+            for row in project["roots"]
+        ]
+        return {**project, "name": display_name or fallback_name, "roots": roots}
+
+    @router.get("/project-roots")
+    def get_project_roots(request: Request, workspace_id: str):
+        return project_roots_payload(ServerState.get_workdir(), native_scope(request, workspace_id))
 
     @router.post("/project-roots")
     def add_project_root(request: Request, payload: dict):
@@ -170,13 +178,15 @@ def desktop_router(token: str) -> APIRouter:
         context = native_scope(request, workspace)
         if not isinstance(payload.get("identity"), list):
             raise HTTPException(400, "缺少所选文件夹身份，请重新选择")
-        with workdirs._WORKSPACE_MUTATION_LOCK:
-            current = project_roots.inventory(ServerState.get_workdir(), context)
-            if not current or any(current[k] != payload.get(k) for k in ("revision","generation")):
-                raise HTTPException(409, "项目已变更，请重新选择文件夹")
-            project_roots.attach(ServerState.get_workdir(), context, str(payload.get("path") or ""),
-                                 payload.get("access", "ro"), expected_identity=payload["identity"])
-        return get_project_roots(request, workspace)
+        runtime = ServerState.get_workdir()
+        try:
+            project_roots.attach(
+                runtime, context, str(payload.get("path") or ""), payload.get("access", "ro"),
+                expected_identity=payload["identity"], expected_version=(payload.get("generation"), payload.get("revision")),
+            )
+        except project_roots.ProjectRevisionConflict as exc:
+            raise HTTPException(409, "项目已变更，请重新选择文件夹") from exc
+        return project_roots_payload(runtime, context)
 
     @router.patch("/project-roots")
     def change_project_root(request: Request, payload: dict):
@@ -185,28 +195,26 @@ def desktop_router(token: str) -> APIRouter:
         runtime = ServerState.get_workdir()
         root_id = str(payload.get("root_id") or "")
         action = payload.get("action")
-        with workdirs._WORKSPACE_MUTATION_LOCK:
-            current = project_roots.inventory(runtime, context)
-            if not current or any(current[k] != payload.get(k) for k in ("revision","generation")):
-                raise HTTPException(409, "目录列表已变更，请刷新后重试")
+        expected_version = (payload.get("generation"), payload.get("revision"))
+        try:
             if action == "remove":
-                project_roots.unlink(runtime, context, root_id)
+                project_roots.unlink(runtime, context, root_id, expected_version=expected_version)
             elif action in ("ro","rw","default"):
-                project_roots.update(runtime, context, root_id, access=None if action=="default" else action,
-                                     make_default=action=="default")
+                project_roots.update(
+                    runtime, context, root_id, access=None if action == "default" else action,
+                    make_default=action == "default", expected_version=expected_version,
+                )
             else:
                 raise HTTPException(400, "不支持的目录操作")
-            return get_project_roots(request, workspace_id)
+        except project_roots.ProjectRevisionConflict as exc:
+            raise HTTPException(409, "目录列表已变更，请刷新后重试") from exc
+        return project_roots_payload(runtime, context)
 
-    @router.get("/project-root")
-    def project_root(request: Request, workspace_id: str):
-        context = native_scope(request, workspace_id)
-        runtime = ServerState.get_workdir()
-        workdirs.assert_workspace_active(runtime, context)
-        from .project_files import binding
-        row = binding(runtime, context)
+    def primary_project_grant(runtime, context):
+        project = project_roots.inventory(runtime, context)
+        row = next((grant for grant in project["roots"] if grant["root_id"] == "primary"), None) if project else None
         if not row or not row["path"]:
-            return {"path": None}
+            return None
         source = Path(row["path"])
         try:
             info = source.stat()
@@ -214,7 +222,7 @@ def desktop_router(token: str) -> APIRouter:
             raise HTTPException(409, "原项目目录不可用，请重新选择")
         if (info.st_dev, info.st_ino) != (row["device"], row["inode"]) or source.resolve() != source:
             raise HTTPException(409, "原项目目录已变更，请重新选择")
-        return {"path": str(source)}
+        return row
 
     @router.post("/project-input")
     def snapshot_project_input(request: Request, payload: dict):
@@ -232,48 +240,6 @@ def desktop_router(token: str) -> APIRouter:
         row, relative = project_roots.resolve(project, selected)
         with project_files.opened(row, relative):
             return {"relative_path": f"@roots/{row['root_id']}/{relative}"}
-
-    @router.post("/project-export")
-    def export_project_file(request: Request, payload: dict):
-        from . import project_files
-        from .files_api import _resolve_workspace_file_path
-        from .project_files import opened
-        import secrets
-        import shutil
-        workspace_id = str(payload.get("workspace_id") or "")
-        project_root(request, workspace_id)
-        context = _workspace_context_from_request(request, workspace_id=workspace_id)
-        row = project_files.binding(ServerState.get_workdir(), context)
-        if not row:
-            raise HTTPException(404, "工作区未关联项目")
-        relative = str(payload.get("destination") or "")
-        if not relative or any(not part or part.startswith(".") for part in relative.split("/")):
-            raise HTTPException(400, "请选择项目内的可写文件")
-        source_name = str(payload.get("source") or "")
-        root, source = _resolve_workspace_file_path(source_name, context)
-        parent, _, name = relative.rpartition("/")
-        with workdirs._WORKSPACE_MUTATION_LOCK, opened(row, parent, directory=True) as directory, opened(
-            {"path": str(root), "device": root.stat().st_dev, "inode": root.stat().st_ino},
-            source.relative_to(root).as_posix(),
-        ) as fd:
-            workdirs.assert_workspace_active(ServerState.get_workdir(), context)
-            project_files.check_writable(ServerState.get_workdir(), context, row)
-            temporary = ".benchthread-" + secrets.token_hex(16)
-            with os.fdopen(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory), "wb") as output:
-                try:
-                    with os.fdopen(os.dup(fd), "rb") as content:
-                        shutil.copyfileobj(content, output)
-                    output.flush()
-                    with opened(row, parent, directory=True) as fresh:
-                        if not os.path.samestat(os.fstat(fresh), os.fstat(directory)):
-                            raise HTTPException(409, "写回位置已变更，请重新选择")
-                        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=fresh)
-                finally:
-                    try:
-                        os.unlink(temporary, dir_fd=directory)
-                    except FileNotFoundError:
-                        pass
-        return {"saved": True}
 
     @router.post('/model-settings')
     async def model_settings_route(request: Request, payload: dict):
@@ -335,19 +301,24 @@ def desktop_router(token: str) -> APIRouter:
 
     @router.get("/services/config")
     async def read_service_config(request: Request):
-        user = require_current_user(request)
-        source = Path(os.environ.get("TCODE_DESKTOP_MCP_CONFIG", ""))
-        config = json.loads(source.read_text(encoding="utf-8")) if source.is_file() else {}
-        job = config.get("job-protocol-mcp", {}) if isinstance(config, dict) else {}
-        desktop_entry = config.get("$desktop", {}) if isinstance(config, dict) else {}
         from .desktop_config import artifact_configuration
+        from .managed_job_protocol import read_config
+
+        user = require_current_user(request)
+        try:
+            config = read_config(os.environ.get("TCODE_DESKTOP_MCP_CONFIG"))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(409, "无法读取现有桌面配置") from exc
+        job = config.get("job-protocol-mcp", {})
+        job = job if isinstance(job, dict) else {}
+        desktop_entry = config.get("$desktop", {})
         try:
             artifacts = artifact_configuration(desktop_entry)
         except (ValueError, TypeError) as exc:
             raise HTTPException(400, str(exc)) from exc
         return {
             **artifacts,
-            "can_edit": user.role in {'owner', 'admin'},
+            "can_edit": user.role in {"owner", "admin"},
             "job_protocol_url": str(job.get("url") or ""),
             "job_protocol_enabled": job.get("enabled", True) is not False,
             "artifact_service_url": str(desktop_entry.get("artifact_service_url", os.environ.get("TCODE_DESKTOP_ARTIFACT_SERVICE_URL", ""))),
@@ -357,71 +328,74 @@ def desktop_router(token: str) -> APIRouter:
 
     @router.put("/services/config")
     async def write_service_config(request: Request):
+        from .desktop_config import artifact_configuration, local_development_services, remote_url
+        from .managed_job_protocol import read_config
+
         user = require_current_user(request)
         if user.role not in {"owner", "admin"}:
             raise HTTPException(403, "Tenant admin role is required")
-        payload = await request.json()
-        from .desktop_config import artifact_configuration, local_development_services, remote_url
-        if not isinstance(payload, dict):
-            raise HTTPException(400, '配置必须是 JSON 对象')
-        has_job = any(key in payload for key in ("job_protocol_url", "job_protocol_enabled", "transport"))
-        job_url = str(payload.get("job_protocol_url") or "").strip()
-        artifact_url = str(payload.get("artifact_service_url") or "").strip()
-        enabled = bool(payload.get("job_protocol_enabled"))
-        transport = str(payload.get("transport") or "streamable-http")
-        allow_loopback = local_development_services()
-        if has_job and enabled and not remote_url(job_url, allow_loopback=allow_loopback):
-            raise HTTPException(400, "Job Protocol 地址必须是有效的远程 HTTP(S) URL")
-        if artifact_url and not remote_url(artifact_url, allow_loopback=allow_loopback):
-            raise HTTPException(400, "Artifact 地址必须是有效的远程 HTTP(S) URL")
-        if transport not in {"streamable-http", "sse"}:
-            raise HTTPException(400, "不支持的 MCP transport")
-        source = Path(os.environ.get("TCODE_DESKTOP_MCP_CONFIG", ""))
-        if not os.environ.get("TCODE_DESKTOP_MCP_CONFIG"):
-            raise HTTPException(409, "桌面配置文件未初始化")
         try:
-            current = json.loads(source.read_text(encoding="utf-8")) if source.is_file() else {}
-        except (OSError, ValueError) as exc:
-            raise HTTPException(409, '无法读取现有桌面配置，未覆盖原文件') from exc
-        if not isinstance(current, dict):
-            raise HTTPException(409, '桌面配置格式无效，未覆盖原文件')
-        existing = current.get("job-protocol-mcp", {}) if isinstance(current, dict) else {}
-        if has_job:
-            current["job-protocol-mcp"] = {
-                **({"headers": existing["headers"]} if isinstance(existing, dict) and "headers" in existing else {}),
-                "url": job_url,
-                "transport": transport,
-                "enabled": enabled,
-                "connect_timeout": int(existing.get("connect_timeout", 10000)) if isinstance(existing, dict) else 10000,
-                "timeout": int(existing.get("timeout", 300000)) if isinstance(existing, dict) else 300000,
-            }
-        desktop_entry = current.get("$desktop", {}) if isinstance(current, dict) else {}
-        artifact_changes = {}
-        if 'artifact_services' in payload:
+            payload = await request.json()
+        except ValueError as exc:
+            raise HTTPException(400, "配置必须是 JSON 对象") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(400, "配置必须是 JSON 对象")
+        config_path = os.environ.get("TCODE_DESKTOP_MCP_CONFIG")
+        if not config_path:
+            raise HTTPException(409, "桌面配置文件未初始化")
+        source = Path(config_path)
+        allow_loopback = local_development_services()
+        fields = {"job_protocol_url": "url", "job_protocol_enabled": "enabled", "transport": "transport"}
+        job_changes = {field: payload[key] for key, field in fields.items() if key in payload}
+        artifact_fields = ("artifact_services", "artifact_default_service_id", "artifact_target_services")
+        artifact_changes = {key: payload[key] for key in artifact_fields if key in payload}
+
+        with file_transaction(source):
             try:
-                if not isinstance(payload['artifact_services'], dict):
-                    raise ValueError('Artifact 服务配置必须是对象')
-                artifact_changes = artifact_configuration({
-                    'artifact_services': payload['artifact_services'],
-                    'artifact_default_service_id': payload.get('artifact_default_service_id', ''),
-                    'artifact_target_services': payload.get('artifact_target_services', {}),
-                }, saving=True)
-            except (ValueError, TypeError) as exc:
-                raise HTTPException(400, str(exc)) from exc
-            default_entry = artifact_changes['artifact_services'].get(artifact_changes['artifact_default_service_id'], {})
-            artifact_changes['artifact_service_url'] = default_entry.get('url', '')
-        elif 'artifact_service_url' in payload:
-            artifact_changes = {'artifact_service_url': artifact_url}
-        current["$desktop"] = {
-            **(desktop_entry if isinstance(desktop_entry, dict) else {}),
-            **artifact_changes,
-            **({"managed_job_protocol": False} if has_job else {}),
-        }
-        source.parent.mkdir(parents=True, exist_ok=True)
-        temp = source.with_suffix(source.suffix + ".tmp")
-        temp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.chmod(temp, 0o600)
-        temp.replace(source)
+                current = read_config(source)
+            except (OSError, ValueError) as exc:
+                raise HTTPException(409, "无法读取现有桌面配置，未覆盖原文件") from exc
+            desktop_entry = current.get("$desktop", {})
+            if not isinstance(desktop_entry, dict):
+                raise HTTPException(409, "桌面配置格式无效，未覆盖原文件")
+            if job_changes:
+                existing = current.get("job-protocol-mcp", {})
+                if not isinstance(existing, dict):
+                    raise HTTPException(409, "Job Protocol 配置格式无效，未覆盖原文件")
+                job = {
+                    "url": "", "transport": "streamable-http", "enabled": bool(existing.get("url")),
+                    "connect_timeout": 10000, "timeout": 300000,
+                    **existing, **job_changes,
+                }
+                job["url"] = str(job["url"] or "").strip()
+                if not isinstance(job["enabled"], bool):
+                    raise HTTPException(400, "Job Protocol 启用状态必须是布尔值")
+                if job["enabled"] and not remote_url(job["url"], allow_loopback=allow_loopback):
+                    raise HTTPException(400, "Job Protocol 地址必须是有效的远程 HTTP(S) URL")
+                if job["transport"] not in ("streamable-http", "sse"):
+                    raise HTTPException(400, "不支持的 MCP transport")
+                current["job-protocol-mcp"] = job
+                if {"url", "enabled"} & job_changes.keys():
+                    desktop_entry["managed_job_protocol"] = False
+            if artifact_changes:
+                try:
+                    if "artifact_services" in artifact_changes and not isinstance(artifact_changes["artifact_services"], dict):
+                        raise ValueError("Artifact 服务配置必须是对象")
+                    artifacts = artifact_configuration(
+                        {**desktop_entry, **artifact_changes},
+                        saving="artifact_target_services" in artifact_changes,
+                    )
+                except (ValueError, TypeError) as exc:
+                    raise HTTPException(400, str(exc)) from exc
+                default_entry = artifacts["artifact_services"].get(artifacts["artifact_default_service_id"], {})
+                desktop_entry.update(artifacts, artifact_service_url=default_entry.get("url", ""))
+            elif "artifact_service_url" in payload:
+                artifact_url = str(payload["artifact_service_url"] or "").strip()
+                if artifact_url and not remote_url(artifact_url, allow_loopback=allow_loopback):
+                    raise HTTPException(400, "Artifact 地址必须是有效的远程 HTTP(S) URL")
+                desktop_entry["artifact_service_url"] = artifact_url
+            current["$desktop"] = desktop_entry
+            atomic_write_json(source, current)
         # The launcher owns environment and MCP lifecycle; apply on next restart.
         return {"saved": True, "restart_required": True}
 
@@ -429,13 +403,12 @@ def desktop_router(token: str) -> APIRouter:
     async def resolve_workspace(request: Request, workspace_id: str):
         # HttpOnly gate cookie alone is insufficient: only the main process
         # knows this extra credential, which is never exposed via preload.
-        if not hmac.compare_digest(request.headers.get("x-tcode-desktop-native", ""), token):
-            raise HTTPException(403, "Native desktop access required")
-        require_current_user(request)
-        context = _workspace_context_from_request(request, workspace_id=workspace_id)
-        workdirs.assert_workspace_active(ServerState.get_workdir(), context)
+        context = native_scope(request, workspace_id)
+        runtime = ServerState.get_workdir()
+        workdirs.assert_workspace_active(runtime, context)
         root = _resolve_user_workdir_path(context.workspace_id, context).resolve(strict=True)
-        return {"path": project_root(request, workspace_id)["path"] or str(root)}
+        row = primary_project_grant(runtime, context)
+        return {"path": row["path"] if row else str(root)}
 
     @router.get("/file")
     async def resolve_workspace_file(request: Request, workspace_id: str, path: str):

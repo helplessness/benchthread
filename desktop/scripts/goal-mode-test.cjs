@@ -10,15 +10,17 @@ app.whenReady().then(async()=>{
     server=await createServer({root,configFile:path.join(root,'vite.config.ts'),server:{host:'127.0.0.1',port:0},plugins:[{
       name:'goal-mode-fixture',enforce:'pre',
       resolveId(id){if(id==='/__goal_fixture.tsx')return path.join(root,'__goal_fixture.tsx');},
-      load(id){if(id===path.join(root,'__goal_fixture.tsx'))return `import {render} from 'solid-js/web';import {createSignal} from 'solid-js';import GoalModePanel from '/src/components/GoalModePanel';import '/src/index.css';render(()=>{const [context,setContext]=createSignal({sid:'fixture',workspace:'workspace'});const [mount,setMount]=createSignal();const [text,setText]=createSignal('');let submit;return <><form id="composer" onSubmit={e=>{e.preventDefault();void submit?.(text());}}><button type="button" onClick={()=>setContext({...context()})}>刷新会话</button><div ref={setMount}/><textarea aria-label="聊天输入" value={text()} onInput={e=>setText(e.currentTarget.value)}/><button>发送</button></form><GoalModePanel controlMount={mount()} sessionId={context().sid} workspaceId={context().workspace} native={true} onSubmitReady={handler=>submit=handler}/></>},document.getElementById('root'));`;},
+      load(id){if(id===path.join(root,'__goal_fixture.tsx'))return `import {render} from 'solid-js/web';import {createSignal} from 'solid-js';import GoalModePanel from '/src/components/GoalModePanel';import '/src/index.css';render(()=>{const [context,setContext]=createSignal({sid:'fixture',workspace:'workspace'});const [mount,setMount]=createSignal();const [text,setText]=createSignal('');let submit;return <><form id="composer" onSubmit={e=>{e.preventDefault();void submit?.(text());}}><button type="button" onClick={()=>setContext({...context()})}>刷新会话</button><button type="button" onClick={()=>setContext({sid:"second", workspace:"workspace-b"})}>切换工作区</button><div ref={setMount}/><textarea aria-label="聊天输入" value={text()} onInput={e=>setText(e.currentTarget.value)}/><button>发送</button></form><GoalModePanel controlMount={mount()} sessionId={context().sid} workspaceId={context().workspace} native={true} onSubmitReady={handler=>submit=handler}/></>},document.getElementById('root'));`;},
       configureServer(dev){dev.middlewares.use((req,res,next)=>{
         const url=new URL(req.url,'http://local');
         const send=(data,status=200)=>{res.statusCode=status;res.setHeader('Content-Type','application/json');res.end(JSON.stringify(data));};
         if(url.pathname==='/__goal_fixture'){res.setHeader('Content-Type','text/html');res.end('<div id="root"></div><script type="module" src="/__goal_fixture.tsx"></script>');return;}
-        if(url.pathname==='/api/fixture/exhaust'){goal.status='budget_exhausted';goal.rounds_used=goal.max_rounds;send({});return;}
-        if(url.pathname==='/api/fixture/complete'){goal.status='completed';send({});return;}
+        if(url.pathname==='/api/fixture/mcp-wait'){const start=Date.now()/1000-43200;Object.assign(goal,{status:'waiting_external',mcp_wait_started_at:start,deadline:start+900,rounds_used:1,max_rounds:2});send({});return;}
+        if(url.pathname==='/api/fixture/exhaust'){delete goal.mcp_wait_started_at;goal.deadline=Date.now()/1000+1800;goal.status='budget_exhausted';goal.rounds_used=goal.max_rounds=100;goal.verification_gaps=['待核对开放时间'];send({});return;}
+        if(url.pathname==='/api/fixture/complete'){goal.status='completed';goal.completion_verified=false;goal.validation={validator:'disabled'};send({});return;}
         if(url.pathname==='/api/fixture/replace'){goal={...goal,id:'goal-replacement-fixture',status:'paused'};send({});return;}
-        if(!url.pathname.startsWith('/api/sessions/fixture/goal'))return next();
+        if(url.pathname==='/api/sessions/second/goal'&&req.method==='GET'){send({goal:null});return;}
+        if(!url.pathname.startsWith('/api/sessions/fixture/goal')&&url.pathname!=='/api/sessions/second/goal')return next();
         if(req.method==='GET'){if(failRead){failRead=false;console.log('Fixture: first goal read failed intentionally');send({detail:'测试状态暂时不可用'},503);return;}send({goal});return;}
         let text='';req.on('data',v=>text+=v);req.on('end',()=>{
           const body=JSON.parse(text);writes.push(body);
@@ -90,35 +92,96 @@ app.whenReady().then(async()=>{
       for(let i=0;i<100 && fields()[0]?.readOnly;i++)await wait(30);
       if(!document.querySelector('[role=alert]')?.textContent.includes('模拟保存失败')||fields().some(x=>x.readOnly)||fields().map(x=>x.value).join('|')!=='新的地点|新的完成条件')throw Error('save failure did not restore editable draft');
       await fetch('/api/fixture/complete');await wait(2200);
+      if(!document.querySelector('dialog')?.textContent.includes('已结束 · 未验收')||document.body.textContent.includes('已完成验收'))throw Error('skipped verification labelled passed');
       button('返回').click();detail().click();await wait(50);
       if(fields().map(x=>x.value).join('|')!=='新的地点|新的完成条件'||!fields().every(x=>x.readOnly)||!button('保存目标').disabled)throw Error('terminal goal lost or can submit draft');
       fields()[0].form.requestSubmit();await wait(50);
       await fetch('/api/fixture/replace');await wait(2200);
       if(fields().length)throw Error('replacement goal inherited old edit');
       if(document.querySelector('dialog input[type=text], dialog input:not([type])').value!=='')throw Error('new goal inherited old guidance draft');
+      const resumeNote=document.querySelector('dialog input:not([type])');
+      resumeNote.value='这次只核对时间';resumeNote.dispatchEvent(new Event('input',{bubbles:true}));
       button('继续目标').click();await wait(100);
       if(document.querySelector('dialog'))throw Error('resume should return space to chat');
+      await fetch('/api/fixture/mcp-wait');await wait(2200);
+      if(document.querySelector('dialog'))throw Error('waiting for MCP opened a dialog');
+      detail().click();await wait(50);
+      const waitText=document.querySelector('dialog').textContent;
+      if(!waitText.includes('15 分钟（等待计算，已停表）')||!waitText.includes('预留一轮')||waitText.includes('时间上限')||!button('暂停目标'))throw Error('inconsistent MCP wait budget: '+waitText);
+      button('返回').click();
       await fetch('/api/fixture/exhaust');await wait(2200);
       if(detail().dataset.status!=='budget_exhausted')throw Error('budget state not shown');
       if(document.querySelector('dialog'))throw Error('polling must not open an overlay');
       detail().click();await wait(50);
       if(!button('继续目标').disabled)throw Error('exhausted budget allows resume');
+      if(document.querySelector('dialog input:not([type])').value)throw Error('submitted note persisted');
+      const extra=document.querySelector('dialog input[type=number]');
+      if(!extra.closest('details').open||!document.body.textContent.includes('104 轮')||!document.body.textContent.includes('待核对开放时间'))throw Error('extension or verification gap missing');
+      extra.value='0';extra.dispatchEvent(new Event('input',{bubbles:true}));
+      if(!button('增加预算并继续').disabled)throw Error('time alone cannot extend exhausted rounds');
+      extra.value='4';extra.dispatchEvent(new Event('input',{bubbles:true}));
       button('增加预算并继续').click();await wait(100);
       toggle().click();await wait(100);
+      if(!toggle().checked||!button('暂停并聊天'))throw Error('switch should explain pause, never stop the goal');
+      button('取消').click();button('停止目标').click();button('确认停止目标').click();await wait(100);
       if(!toggle().checked||!document.querySelector('[role=alert]')?.textContent.includes('停止失败'))throw Error('failed stop must retain enabled switch and show error');
       button('返回').click();await wait(50);
-      toggle().click();await wait(100);
+      detail().click();button('停止目标').click();button('确认停止目标').click();await wait(100);
       if(toggle().checked||document.querySelector('dialog'))throw Error('ordinary mode not restored');
       toggle().click();await wait(50);
       document.querySelector('[aria-label="目标模式设置"]').click();await wait(50);
       document.querySelector('dialog').dispatchEvent(new Event('cancel',{cancelable:true}));await wait(50);
       if(!toggle().checked||document.querySelector('dialog'))throw Error('cancel settings must not alter selected mode');
-      toggle().click();await wait(50);
+      document.querySelector('[aria-label="目标模式设置"]').click();await wait(50);
+      const edit=(element,value)=>{element.value=value;element.dispatchEvent(new Event('input',{bubbles:true}));};
+      if(document.querySelector('dialog textarea').value)throw Error('next goal inherited used criteria');
+      edit(document.querySelector('dialog textarea'),'仅适用于工作区 A');
+      const inputs=document.querySelectorAll('dialog input[type=number]');
+      edit(inputs[0],'2');edit(inputs[1],'12');
+      document.querySelector('dialog [role=switch]').click();
+      button('保存设置').click();await wait(50);
+      button('切换工作区').click();await wait(100);
+      if(toggle().checked||toggle().disabled)throw Error('switch did not reset context');
+      toggle().click();edit(chat,'工作区 B 的新目标');button('发送').click();await wait(100);
     })()`);
     assert.equal(writes[0].workspace_id,'workspace');assert.equal(writes[0].criteria,'报告包含三个术语及解释');
     assert.equal(writes[0].from_chat,true);assert.equal(writes[1].note,'面向初学者');
-    assert.deepEqual(writes.slice(1).map(v=>v.action),['guide','pause','edit','resume','resume','stop','stop']);
+    assert.deepEqual(writes.slice(1,-1).map(v=>v.action),['guide','pause','edit','resume','resume','stop','stop']);
+    assert.equal(writes[4].note,'这次只核对时间');assert.equal(writes[5].note,'');
+    assert.deepEqual(writes.at(-1),{workspace_id:'workspace-b',objective:'工作区 B 的新目标',from_chat:true,max_rounds:8,max_minutes:30,auto_approve_reviews:false,max_auto_computations:3});
     assert.equal(writes[5].extra_rounds,4);assert.equal(writes[5].extra_minutes,15);
     console.log('PASS: desktop goal opt-in, pause/resume, budget confirmation, stop and hidden IDs');
+    window.setSize(440,760);
+    await window.loadURL(`http://127.0.0.1:${server.httpServer.address().port}/tests/acceptance/goal-experiments.html`);
+    await window.webContents.executeJavaScript(`(async()=>{
+      const wait=ms=>new Promise(r=>setTimeout(r,ms));
+      const until=async(what,condition)=>{
+        for(let i=0;i<100;i++){if(condition())return;await wait(40);}
+        throw Error(what+' '+document.body.innerText.slice(-600));
+      };
+      const plan=()=>JSON.parse(document.querySelector('#result').dataset.plan);
+      const choose=value=>{
+        const input=document.querySelector('.experiment-inputs select');
+        input.value=value;input.dispatchEvent(new Event('change',{bubbles:true}));
+      };
+      await until('changed parent blocks creation',()=>document.querySelector('#create')?.disabled&&document.body.innerText.includes('父文件已变化'));
+      document.querySelector('.experiment-inputs [role=alert] button').click();
+      await until('inherit is not an empty list',()=>plan().ready&&!('inputs' in plan()));
+      choose('replace');
+      await until('new inputs require preview',()=>!plan().ready&&document.querySelector('.experiment-file-list input'));
+      if(document.body.innerText.includes('private-project-file.csv'))throw Error('project file shown as workspace input');
+      document.querySelector('.experiment-file-list input').click();
+      if(!document.querySelector('#create').disabled)throw Error('stale plan enabled');
+      choose('empty');document.querySelector('#release').click();await wait(120);
+      if(!plan().ready||plan().inputs.length)throw Error('late response replaced explicit empty inputs');
+      choose('replace');document.querySelector('.experiment-file-list input').click();
+      await until('new version selected',()=>plan().ready&&plan().inputs[0].sha256==='b'.repeat(64));
+      const sides=document.querySelector('.experiment-sides');
+      if(!sides.innerText.includes('a'.repeat(64))||!sides.innerText.includes('b'.repeat(64)))throw Error('same path versions not shown');
+      document.querySelector('.experiment-differences details:last-child').open=true;
+      if(!document.body.innerText.includes('核对仪器漂移')||document.body.innerText.includes('"objective"'))throw Error('raw snapshot displayed');
+      if(document.querySelector('main').scrollWidth>window.innerWidth+1)throw Error('narrow comparison overflow');
+    })()`);
+    console.log('PASS: experiment input inheritance, empty selection, stale preview and narrow comparison');
   }catch(error){console.error(error);process.exitCode=1;}finally{if(window)window.destroy();if(server)await server.close();app.exit(process.exitCode || 0);}
 });

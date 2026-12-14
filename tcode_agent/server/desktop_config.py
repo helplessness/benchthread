@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from ..atomic_storage import atomic_write_json
+
 
 def remote_services_paused() -> bool:
     """Pause service traffic, not the native plugin isolation backend."""
@@ -15,6 +17,8 @@ def remote_services_paused() -> bool:
 
 
 def remote_url(value: str, *, allow_loopback: bool = False) -> bool:
+    if not isinstance(value, str):
+        return False
     try:
         url = urlsplit(value)
         host = (url.hostname or "").lower().rstrip(".")
@@ -127,6 +131,7 @@ def prepare_services(project: Path, runtime: Path, *, managed_job_url: str = "")
     state = "unconfigured"
     config = {}
     candidate = {}
+    managed_blender_url = os.environ.get("TCODE_DESKTOP_BLENDER_MCP_URL", "")
     try:
         candidate = json.loads(source.read_text())
         if not isinstance(candidate, dict):
@@ -145,6 +150,18 @@ def prepare_services(project: Path, runtime: Path, *, managed_job_url: str = "")
             candidate = effective_config(candidate)
         elif (external := external_entry(candidate)):
             candidate["job-protocol-mcp"] = external
+        blender_entry = candidate.get("blender-mcp")
+        if isinstance(blender_entry, dict):
+            blender_url = blender_entry.get("url", "")
+            if remote_url(blender_url, allow_loopback=True) and not remote_url(blender_url):
+                # Older desktops persisted their owned loopback bridge here.
+                candidate.pop("blender-mcp")
+        if managed_blender_url:
+            candidate["blender-mcp"] = {
+                "url": managed_blender_url, "transport": "streamable-http",
+                "invocation_mode": "direct", "enabled": True,
+                "connect_timeout": 3000, "timeout": 180000,
+            }
         for name, entry in candidate.items():
             if remote_services_paused():
                 continue
@@ -158,8 +175,8 @@ def prepare_services(project: Path, runtime: Path, *, managed_job_url: str = "")
                 bool(os.environ.get(LOCAL_URL)) and entry.get("invocation_mode") == "async"
             )
             allow_managed = allow_managed or (
-                name == "blender-mcp" and bool(os.environ.get("TCODE_DESKTOP_BLENDER_MCP_URL"))
-                and entry.get("url") == os.environ["TCODE_DESKTOP_BLENDER_MCP_URL"]
+                name == "blender-mcp" and bool(managed_blender_url)
+                and entry.get("url") == managed_blender_url
             )
             if not remote_url(entry.get("url", ""), allow_loopback=local_development_services() or allow_managed) or entry.get("transport", "streamable-http") not in {"streamable-http", "sse"}:
                 raise ValueError("desktop MCP requires remote HTTP endpoint")
@@ -171,11 +188,7 @@ def prepare_services(project: Path, runtime: Path, *, managed_job_url: str = "")
         state, config = "invalid", {}
     target = runtime / ".tcode/desktop-mcp.effective.json"
     target.parent.mkdir(parents=True, exist_ok=True)
-    temp = target.with_suffix(".tmp")
-    with temp.open("w", encoding="utf-8") as handle:
-        os.chmod(temp, 0o600)
-        json.dump(config, handle, ensure_ascii=False, indent=2)
-    temp.replace(target)
+    atomic_write_json(target, config)
     os.environ.update(TCODE_DESKTOP_MCP_CONFIG=str(source), TCODE_MCP_CONFIG=str(target),
                       TCODE_BRIDGE_MCP_CONFIG=str(target), TCODE_DESKTOP_REMOTE_STATE=state,
                       TCODE_MCP_PROFILE="job-protocol-only", TCODE_PROXY_SUBMIT_MODE="bridge",

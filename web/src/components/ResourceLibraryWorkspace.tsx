@@ -1,4 +1,7 @@
+import { StudioGlyph } from './StudioGlyph';
+import { RefreshButton } from './PanelToolbar';
 import { promptAction, confirmAction } from './FeedbackDialog';
+import { openEvidenceLibrary } from '../utils/wikiNavigation';
 import { For, Show, createEffect, createSignal, on, onCleanup, onMount } from 'solid-js';
 import { listPaperLibrary, type PaperLibraryItem } from '../api/paperLibrary';
 import { deleteWorkspaceFile, renameWorkspaceFile, searchWorkspaceFiles, type WorkspaceFileSearchItem } from '../api/files';
@@ -42,28 +45,46 @@ export default function ResourceLibraryWorkspace(props: {workspaceId?: string; a
     onCleanup(() => { window.removeEventListener('blur', closeOnBlur); document.removeEventListener('pointerdown', closeOutside); });
   });
 
+  let generation=0;
   async function load() {
     const workspaceId = String(props.workspaceId || '').trim();
-    if (!workspaceId) return;
+    const seq=++generation;
+    const current=()=>seq===generation && workspaceId===String(props.workspaceId||'').trim();
+    const kind=category();
     setLoading(true); setError('');
     try {
+      // A task is not required to read the server's default Paper Library.
+      // File browsing still requires an explicitly selected task workspace.
       const [paperResult, fileResult] = await Promise.allSettled([
-        listPaperLibrary(workspaceId, category() === 'paper' ? query() : '', 0, 100),
-        searchWorkspaceFiles(category() === 'file' ? query() : '', workspaceId, 100, setCoverage),
+        kind==='file'?Promise.resolve(null):listPaperLibrary(workspaceId, kind==='paper'?query():'', 0, 100),
+        !workspaceId || kind==='paper'?Promise.resolve(null):searchWorkspaceFiles(
+          kind==='file'?query():'',workspaceId,100,message=>{if(current())setCoverage(message);}),
       ]);
+      if(!current())return;
       if (paperResult.status === 'fulfilled') {
-        setPapers(paperResult.value.items); setPaperEnabled(paperResult.value.enabled);
-      } else { setPapers([]); setPaperEnabled(false); }
-      if (fileResult.status === 'fulfilled') setFiles(fileResult.value);
-      else setFiles([]);
-      if (paperResult.status === 'rejected' && fileResult.status === 'rejected') throw paperResult.reason;
-    } catch (reason) { setError(reason instanceof Error ? reason.message : '资料库加载失败'); }
-    finally { setLoading(false); }
+        if(paperResult.value){setPapers(paperResult.value.items); setPaperEnabled(paperResult.value.enabled);}
+      } else {
+        setPapers([]);
+        if(kind==='paper')throw paperResult.reason;
+      }
+      if (fileResult.status === 'fulfilled') {
+        if(fileResult.value)setFiles(fileResult.value);
+      } else {
+        setFiles([]);
+        if(kind==='file')throw fileResult.reason;
+      }
+    } catch (reason) { if(current())setError(reason instanceof Error ? reason.message : '资料库加载失败'); }
+    finally { if(current())setLoading(false); }
   }
 
-  createEffect(on(() => `${props.workspaceId || ''}:${props.active !== false}`, value => {
-    if (value.endsWith(':true')) void load();
+  createEffect(on(() => [props.workspaceId || '',props.active !== false] as const, ([id,active],previous) => {
+    generation++;
+    if(previous?.[0]!==id){
+      setPapers([]);setFiles([]);setFileMenu();setCoverage('');setQuery('');setError('');
+    }
+    if(active)void load();
   }));
+  onCleanup(()=>{generation++;});
 
   function openPaper(paper: PaperLibraryItem) {
     window.dispatchEvent(new CustomEvent('tcode-preview-library-paper', {detail: {docId: paper.doc_id, title: paper.title}}));
@@ -97,16 +118,24 @@ export default function ResourceLibraryWorkspace(props: {workspaceId?: string; a
   }
 
   return <section class="resource-library">
-    <header class="resource-library-header">
-      <div><span>LOCAL LIBRARY</span><h1>资料库</h1><p>集中查看已入库文献和工作区内的其他资料</p></div>
-      <button class="btn btn-sm" onClick={() => void load()} disabled={loading()}>{loading() ? '刷新中…' : '刷新'}</button>
-    </header>
-
+    <div class="bench-panel-head">
+      <h2>资料库</h2>
+      <RefreshButton loading={loading()} label="刷新资料库" onClick={() => void load()}/>
+    </div>
+    <Show when={!category() && error()}><div class="resource-library-error" role="alert">{error()}</div></Show>
     <Show when={category()} fallback={<div class="resource-library-categories">
-      <button onClick={() => enter('paper')}><span class="resource-library-category-mark">文</span><div><b>文献</b><p>查看本地文献库、PDF 原文、摘要和结构化证据</p><small>{papers().length} 篇已入库文献</small></div><i>→</i></button>
-      <button onClick={() => enter('file')}><span class="resource-library-category-mark">件</span><div><b>其他文件</b><p>查看上传文件、任务产物和其他工作区资料</p><small>{files().length} 个可见文件</small></div><i>→</i></button>
+      <button type="button" onClick={() => enter('paper')}>
+        <span class="resource-library-category-mark"><StudioGlyph name="library" size={19}/></span>
+        <div><b>文献</b><small>{loading() ? '读取中…' : `${papers().length} 篇`}</small><p>原文、摘要与结构化证据</p></div>
+        <StudioGlyph name="next" size={16}/>
+      </button>
+      <button type="button" onClick={() => enter('file')}>
+        <span class="resource-library-category-mark"><StudioGlyph name="assets" size={19}/></span>
+        <div><b>其他文件</b><small>{loading() ? '读取中…' : `${files().length} 个`}</small><p>上传文件、任务产物与项目资料</p></div>
+        <StudioGlyph name="next" size={16}/>
+      </button>
     </div>}>
-      <div class="resource-library-breadcrumb"><button onClick={()=>setCategory()}>资料库</button><span>/</span><b>{category()==='paper'?'文献':'其他文件'}</b></div>
+      <div class="resource-library-breadcrumb"><button onClick={()=>{setCategory();setQuery('');void load();}}>资料库</button><span>/</span><b>{category()==='paper'?'文献':'其他文件'}</b></div>
       <form class="resource-library-search" onSubmit={event=>{event.preventDefault();void load();}}>
         <input value={query()} onInput={event=>setQuery(event.currentTarget.value)} aria-label="搜索资料" placeholder={category()==='paper'?'搜索标题、作者、DOI 或关键词':'搜索文件名或路径'}/><button type="submit">搜索</button>
       </form>
@@ -116,9 +145,14 @@ export default function ResourceLibraryWorkspace(props: {workspaceId?: string; a
       <Show when={category()==='paper'}>
         <div class="resource-library-list resource-library-paper-list">
             <Show when={!loading() && papers().length===0}><div class="resource-library-empty">还没有匹配的入库文献。</div></Show>
-            <For each={papers()}>{paper=><button class="resource-library-row" onClick={()=>openPaper(paper)}>
+            <For each={papers()}>{paper=><article class="resource-library-source">
+              <button class="resource-library-row" onClick={()=>openPaper(paper)}>
               <span class="resource-library-type">PDF</span><span><b>{paper.title}</b><small>{[paper.year, paper.authors.slice(0,3).join('、')].filter(Boolean).join(' · ') || '元数据待完善'}</small><em title={paper.source_path || paper.doc_id}>{paper.source_path || paper.doc_id}</em></span><time>{formatDate(paper.updated_at)}</time>
-            </button>}</For>
+              </button>
+              <button type="button" aria-label={'查看《'+paper.title+'》的证据'} onClick={()=>openEvidenceLibrary({
+                workspace:props.workspaceId,docId:paper.doc_id,origin:'library'
+              })}>证据 ↗</button>
+            </article>}</For>
         </div>
       </Show>
 

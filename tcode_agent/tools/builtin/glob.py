@@ -4,8 +4,6 @@ import glob as glob_module
 from pathlib import Path
 from typing import Any
 
-import pydantic
-
 from ..base import Tool, ToolContext, ParameterSchema
 from ..path_policy import (
     display_path_for_host_path,
@@ -74,23 +72,18 @@ class GlobTool(Tool):
 
         try:
             full_pattern = str(path / pattern)
-            matches = glob_module.glob(full_pattern, recursive=True)
-            matches = [
-                match
-                for match in sorted(matches)
+            display_matches = [
+                display_path_for_host_path(match, context)
+                for match in sorted(glob_module.iglob(full_pattern, recursive=True))
                 if workspace_platform_path_access(match, context) != "hidden"
                 and (not decision.metadata.get("desktop_host")
                      or Path(match).resolve().is_relative_to(path))
-            ]
-            display_matches = [
-                display_path_for_host_path(match, context)
-                for match in matches
             ]
 
             return ToolResult(
                 title=f"Glob: {pattern}",
                 output="\n".join(display_matches),
-                metadata={"count": len(matches), **decision.metadata},
+                metadata={"count": len(display_matches), **decision.metadata},
             )
         except Exception as e:
             return ToolResult(

@@ -1,13 +1,17 @@
 import { For, Index, Show, Suspense, createMemo, createSignal, lazy } from 'solid-js';
+import { preserveRows } from '../utils/preserveRows';
 import { sessionStore } from '../stores/session';
 import {
   getPresentedImageUrl,
   groupCanvasResults,
   type CanvasContentBlock,
   type MessageContentBlock,
+  type PageContentBlock,
+  type ResearchCompareBlock as Comparison,
 } from '../utils/contentBlocks';
 import DataTableBlock from './DataTableBlock';
 import { ZoomableImage } from './ImageLightbox';
+import SmartResult from './SmartResult';
 import JobSummaryBlock from './JobSummaryBlock';
 
 const McpAppHost = lazy(() => import('./McpAppHost'));
@@ -23,8 +27,18 @@ type StructuredContentBlocksProps = {
 
 export default function StructuredContentBlocks(props: StructuredContentBlocksProps) {
   const canvases = createMemo(() => groupCanvasResults(props.blocks || []));
-  const pages = createMemo(() => (props.blocks || []).filter(b => b.type === 'intelligent_page'));
-  const comparisons = createMemo(() => (props.blocks || []).filter(b => b.type === 'research_compare'));
+  // Replayed messages may contain fresh objects for the same immutable results.
+  // Keep active readers and unsaved inputs, never across sessions or versions.
+  const pages = createMemo<PageContentBlock[]>(previous => preserveRows(
+    previous, (props.blocks || []).filter(b => b.type === 'intelligent_page'),
+    b => JSON.stringify([b.session_id, b.page_id, b.revision_id]),
+  ), []);
+  const comparisons = createMemo<Comparison[]>(previous => preserveRows(
+    previous, (props.blocks || []).filter(b => b.type === 'research_compare'),
+    b => JSON.stringify([b.session_id, b.run_id, b.result_digest]),
+  ), []);
+  const smartCount = () => pages().length + comparisons().length + canvases().length;
+  const [showAll, setShowAll] = createSignal(false);
   const selections = createMemo(() => (props.blocks || []).filter(b => b.type === 'result_selection'));
   const images = createMemo(() =>
     (Array.isArray(props.blocks) ? props.blocks : []).filter((block) => block.type === 'image')
@@ -48,20 +62,35 @@ export default function StructuredContentBlocks(props: StructuredContentBlocksPr
 
   return (
     <Show when={
-      pages().length > 0 || selections().length > 0 || images().length > 0 || canvases().length > 0 || comparisons().length > 0
+      smartCount() > 0 || selections().length > 0 || images().length > 0
       || mcpApps().length > 0
       || artifacts().length > 0
       || jobSummaries().length > 0
       || dataTables().length > 0
     }>
       <div class={`space-y-3 ${props.class || ''}`.trim()}>
-        <For each={pages()}>{block => <Suspense fallback={<div role="status">正在加载交互页面…</div>}>
-          <IntelligentPageBlock block={block} allowSessionActions={props.allowSessionActions} />
-        </Suspense>}</For>
-        <For each={comparisons()}>{block => <Suspense fallback={<div role="status">正在加载候选比较…</div>}>
-          <ResearchCompareBlock block={block} allowSessionActions={props.allowSessionActions} />
-        </Suspense>}</For>
-        <Index each={canvases()}>{group => <CanvasResults blocks={group()} allowSessionActions={props.allowSessionActions} />}</Index>
+        <Show when={smartCount() > 0}>
+          <div class="smart-results" role="group" aria-label="交互内容" data-expanded={showAll()}>
+            <For each={pages()}>{block => <SmartResult kind="page" title={block.title}>
+              <IntelligentPageBlock block={block} allowSessionActions={props.allowSessionActions} />
+            </SmartResult>}</For>
+            <For each={comparisons()}>{block => <SmartResult kind="comparison" title={block.title}>
+              <ResearchCompareBlock block={block} allowSessionActions={props.allowSessionActions} />
+            </SmartResult>}</For>
+            <Index each={canvases()}>{group =>
+              <Show when={JSON.stringify([group()[0]!.session_id, group()[0]!.title])} keyed>{_key =>
+                <SmartResult kind="diagram" title={group()[0]!.title} count={group().length}>
+                  <CanvasResults blocks={group()} allowSessionActions={props.allowSessionActions} />
+                </SmartResult>}
+              </Show>}
+            </Index>
+            <Show when={smartCount() > 3}>
+              <button type="button" class="smart-results-more" aria-expanded={showAll()} onClick={() => setShowAll(v => !v)}>
+                {showAll() ? '收起更多内容' : `另有 ${smartCount() - 3} 项，展开查看`}
+              </button>
+            </Show>
+          </div>
+        </Show>
         <For each={selections()}>{block => <div role="status" class="rounded-xl border border-green-700 p-3 text-sm">
           <div>{block.fallback}</div>
           <For each={block.items}>{item => <div class="mt-1 text-xs text-[#9faeb7]">
@@ -151,7 +180,8 @@ export default function StructuredContentBlocks(props: StructuredContentBlocksPr
 function CanvasResults(props: { blocks: CanvasContentBlock[]; allowSessionActions?: boolean }) {
   const [selected, setSelected] = createSignal('');
   const current = () => props.blocks.find(block=>block.canvas_id===selected()) || props.blocks[props.blocks.length-1];
-  return <Show when={current()?.canvas_id} keyed>{(_id)=><Suspense fallback={<div role="status">正在加载画布…</div>}>
+  const identity = () => current() && JSON.stringify([current()!.session_id, current()!.canvas_id, current()!.revision_id]);
+  return <Show when={identity()} keyed>{(_id)=><Suspense fallback={<div role="status">正在加载画布…</div>}>
     <CanvasBlock block={current()!} alternatives={props.blocks} onAlternative={setSelected} allowSessionActions={props.allowSessionActions} />
   </Suspense>}</Show>;
 }

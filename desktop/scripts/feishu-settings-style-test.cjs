@@ -1,7 +1,6 @@
 // Hidden offline UI fixture. Uses no real credentials, connections or chat data.
 const { app, BrowserWindow } = require('electron');
 const path = require('node:path');
-const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
 const assert = require('node:assert/strict');
 app.whenReady().then(async () => {
@@ -46,17 +45,13 @@ app.whenReady().then(async () => {
     await run(`window.button('生成／刷新绑定码').click()`);await settle();
     assert.equal(await run(`document.querySelector('.feishu-binding-code input').value`),'/bind fixture-only');
     for(const width of [1100,600,375]) { win.setSize(width,1000);await settle();assert(await run(`document.documentElement.scrollWidth<=innerWidth`),`${width}px overflow`); }
-    fs.writeFileSync('/tmp/tcode-feishu-mobile.png',(await win.webContents.capturePage()).toPNG());
     win.setSize(1100,1000);await settle();
-    fs.writeFileSync('/tmp/tcode-feishu-desktop.png',(await win.webContents.capturePage()).toPNG());
     await run(`window.fixture={...window.fixture,bound:true,sender_id:'ou_fixture',status:'receiving'};window.poll();undefined`);await settle();
     assert(await run(`document.querySelector('.feishu-bound-identity').textContent.includes('ou_fixture')`));
     assert.equal(await run(`document.querySelector('.feishu-binding-code')`),null);
     await run(`window.button('删除配置').click()`);await settle();
     assert(await run(`document.querySelector('dialog[open]').textContent.includes('删除飞书接入配置？')`));
     await run(`window.button('取消').click()`);await settle();
-    await run(`window.scrollTo(0,document.body.scrollHeight)`);await settle();
-    fs.writeFileSync('/tmp/tcode-feishu-details.png',(await win.webContents.capturePage()).toPNG());
     assert(await run(`!window.actions.some(item=>item.startsWith('DELETE'))`));
     console.log('PASS: credentials failure/retry, secret cleared, disclosures, listening/binding status, no destructive calls, 375/600/1100px fit');
   } catch(error) {console.error(error);process.exitCode=1;} finally {win.destroy();app.exit(process.exitCode||0);}

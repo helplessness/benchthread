@@ -61,6 +61,7 @@ def test_permanent_session_deletion_removes_desktop_permissions(tmp_path, monkey
             await SessionManager.delete(target.id, **owner)
         with closing(desktop_permissions._connection()) as db:
             assert [tuple(row) for row in db.execute("SELECT session_id, mode FROM desktop_chat_permissions")] == [(other.id, "review")]
+        assert desktop_permissions.get_mode(other) == "review"
         assert await SessionManager.get(target.id, **owner) is None
 
     asyncio.run(run())

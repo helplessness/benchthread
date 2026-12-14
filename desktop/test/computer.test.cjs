@@ -2670,6 +2670,19 @@ test('launched installed-app ref survives a known foreground confirmation failur
   } finally { await broker.stop(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('computer status uses one timestamp to select the active task scope', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-state-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const broker = new ComputerBroker({ runtimeRoot: root });
+  broker.taskGrants.set('task', {
+    task_id: 'task', purpose: 'app_task', display_name: 'Fixture', expires_at: 101, max_actions: 10,
+  });
+  let now = 100;
+  t.mock.method(Date, 'now', () => now++);
+  assert.equal(broker.publicState().active_scope.display_name, 'Fixture');
+  assert.equal(broker.publicState().active_scope, null);
+});
+
 test('preview uses only current observed capture and disappears on revocation', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-preview-'));
   const broker = ready(new ComputerBroker({ runtimeRoot: root, driver: { call: async () => permissions } }));

@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from .routing_config import resolve_skill_routing_output_path
+from .routing_config import prepare_skill_routing_output, resolve_skill_routing_output_path
 
 from ..file_lock import append_locked_text, state_thread_lock
 
@@ -44,7 +44,7 @@ class SkillRoutingTraceStore:
         payload = dict(snapshot)
         payload.setdefault("written_at", utc_now_iso())
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            prepare_skill_routing_output(path)
             temporary = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
             temporary.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True),
@@ -74,7 +74,7 @@ class SkillRoutingTraceStore:
         payload.setdefault("created_at", utc_now_iso())
         line = json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n"
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            prepare_skill_routing_output(path)
             with state_thread_lock(cls._thread_lock):
                 append_locked_text(path, line)
             return str(path)

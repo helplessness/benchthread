@@ -3,7 +3,7 @@ import { openCardDetail } from './cardTransition';
 
 afterEach(() => vi.unstubAllGlobals());
 
-it('uses native snapshots only on desktop and cleans names after completion', async () => {
+it.each(['true', 'false'])('uses native snapshots on both surfaces and respects reduced motion (desktop=%s)', async desktop => {
   const source = { style: { viewTransitionName: '' }, dataset: {} } as HTMLElement;
   const target = { style: { viewTransitionName: '' }, dataset: {} } as HTMLElement;
   const open = vi.fn();
@@ -13,7 +13,7 @@ it('uses native snapshots only on desktop and cleans names after completion', as
     expect(target.style.viewTransitionName).toBe('tcode-card-detail');
     return { finished: Promise.resolve() };
   });
-  const root = { dataset: { desktop: 'true' }, classList: { add: vi.fn(), remove: vi.fn() } };
+  const root = { dataset: { desktop }, classList: { add: vi.fn(), remove: vi.fn() } };
   vi.stubGlobal('document', { documentElement: root, querySelector: (selector: string) => selector === '.detail' ? target : null, startViewTransition: start });
   vi.stubGlobal('window', { matchMedia: () => ({ matches: false }) });
   openCardDetail(source, '.detail', open);
@@ -22,11 +22,8 @@ it('uses native snapshots only on desktop and cleans names after completion', as
   expect(open).toHaveBeenCalledTimes(1);
   expect(source.style.viewTransitionName).toBe('');
   expect(target.style.viewTransitionName).toBe('');
-  root.dataset.desktop = 'false';
-  openCardDetail(source, '.detail', open);
-  root.dataset.desktop = 'true';
   vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
   openCardDetail(source, '.detail', open);
   expect(start).toHaveBeenCalledTimes(1);
-  expect(open).toHaveBeenCalledTimes(3);
+  expect(open).toHaveBeenCalledTimes(2);
 });

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
-import { encodeModelGif, gifFrameSvg, gifPlan, GIF_WIDTH, GIF_HEIGHT } from './modelGif';
+import { encodeModelGif, encodeSvgGif, gifFrameSvg, gifPlan, GIF_WIDTH, GIF_HEIGHT } from './modelGif';
 import { diagramPalette } from './modelDiagram';
 import { vectorModel, vectorTree } from './__fixtures__/modelDiagram';
 
@@ -57,5 +57,16 @@ print(json.dumps(dict(size=im.size,count=len(frames),first=frames[0][0],last=fra
     const mid = new AbortController(); let renders = 0;
     await expect(encodeModelGif(vectorModel, {}, [vectorTree], diagramPalette('clay'), mid.signal, () => mid.abort(), async () => { renders++; return new Uint8ClampedArray(GIF_WIDTH * GIF_HEIGHT * 4); })).rejects.toThrow();
     expect(renders).toBe(1);
+  });
+
+  it('encodes only the pixels in a frame view', async () => {
+    const backing = new Uint8ClampedArray(24);
+    const view = backing.subarray(4, 20);
+    for (let i = 0; i < view.length; i += 4) view.set([255, 0, 0, 255], i);
+    const encode = async (frame: Uint8ClampedArray) => {
+      const blob = await encodeSvgGif(1, String, new AbortController().signal, () => {}, async () => frame, 2, 2);
+      return new Uint8Array(await blob.arrayBuffer());
+    };
+    expect(await encode(view)).toEqual(await encode(view.slice()));
   });
 });

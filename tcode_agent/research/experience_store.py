@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
-from typing import Any
+from contextlib import closing
+from heapq import nlargest
+from itertools import chain
+from typing import Any, Callable
 
 from .config import ResearchSettings, load_research_settings
 from .experience_models import (
@@ -19,6 +22,15 @@ from .experience_models import (
 from .models import canonical_json, sha256_text, utc_now_iso
 from .routing_models import RESEARCH_DURABILITIES
 from .store import ResearchEventStore
+
+
+_ACTIVE_SCOPE = (
+    "s.object_type='experience' "
+    "AND s.object_id=e.experience_id AND s.tenant_id=e.tenant_id "
+    "AND s.user_id=e.user_id AND s.workspace_id=e.workspace_id "
+    "AND s.superseded_by='' AND s.state='active'"
+)
+_MAX_LIST_ITEMS = 5000
 
 
 def _owner(tenant_id: str, user_id: str, workspace_id: str) -> tuple[str, str, str]:
@@ -352,7 +364,7 @@ class ResearchExperienceStore:
         owner = _owner(tenant_id, user_id, workspace_id)
         clauses = ["e.tenant_id=?", "e.user_id=?", "e.workspace_id=?"]
         params: list[Any] = [*owner]
-        joins = ""
+        join = ""
         if experience_key:
             clauses.append("e.experience_key=?")
             params.append(experience_key)
@@ -361,17 +373,11 @@ class ResearchExperienceStore:
             params.append(before_revision)
         normalized_research = str(research_id or "").strip()
         if normalized_research:
-            joins = (
-                " JOIN research_object_scopes s ON s.object_type='experience' "
-                "AND s.object_id=e.experience_id AND s.superseded_by='' AND s.state='active'"
-            )
+            join = f" JOIN research_object_scopes s ON {_ACTIVE_SCOPE}"
             clauses.append("s.research_id=?")
             params.append(normalized_research)
         elif unassigned_only:
-            clauses.append(
-                "NOT EXISTS (SELECT 1 FROM research_object_scopes s WHERE s.object_type='experience' "
-                "AND s.object_id=e.experience_id AND s.superseded_by='' AND s.state='active')"
-            )
+            clauses.append(f"NOT EXISTS (SELECT 1 FROM research_object_scopes s WHERE {_ACTIVE_SCOPE})")
         if durability:
             normalized_durability = str(durability or "").strip().lower()
             if normalized_durability not in RESEARCH_DURABILITIES:
@@ -387,21 +393,77 @@ class ResearchExperienceStore:
         if not include_history:
             clauses.append("e.superseded_by=''")
             clauses.append("e.state='active'")
-        params.append(max(1, min(int(limit or 500), 5000)))
+        params.append(max(1, min(int(limit or 500), _MAX_LIST_ITEMS)))
         resolved = settings or load_research_settings()
         connection = cls._connect(workdir, resolved)
         try:
             rows = connection.execute(
-                "SELECT DISTINCT e.* FROM research_experience_items e"
-                + joins
-                + " WHERE "
+                f"SELECT e.* FROM research_experience_items e{join} WHERE "
                 + " AND ".join(clauses)
                 + " ORDER BY e.occurred_at DESC,e.revision DESC LIMIT ?",
                 params,
-            ).fetchall()
+            )
+            return [ResearchExperienceItem.from_row(row) for row in rows]
         finally:
             connection.close()
-        return [ResearchExperienceItem.from_row(row) for row in rows]
+
+    @classmethod
+    def rank_project_page(
+        cls,
+        *,
+        tenant_id: str,
+        user_id: str,
+        workspace_id: str,
+        research_id: str,
+        score: Callable[[str, str, str, str], float | None],
+        offset: int,
+        limit: int,
+        workdir: str,
+        settings: ResearchSettings,
+    ) -> tuple[list[tuple[ResearchExperienceItem, float]], bool] | None:
+        """Rank lightweight rows, then decode page items in the same snapshot.
+
+        Return None for an empty project scope so callers can use older Episode data.
+        """
+        owner = _owner(tenant_id, user_id, workspace_id)
+        where_owner = "e.tenant_id=? AND e.user_id=? AND e.workspace_id=?"
+        with closing(cls._connect(workdir, settings)) as connection, connection:
+            connection.execute("BEGIN")
+            rows = connection.execute(
+                "WITH recent AS (SELECT e.experience_id "
+                f"FROM research_experience_items e JOIN research_object_scopes s ON {_ACTIVE_SCOPE} "
+                f"WHERE {where_owner} AND e.superseded_by='' AND e.state='active' "
+                "AND s.research_id=? "
+                "ORDER BY e.occurred_at DESC,e.revision DESC,e.experience_id DESC LIMIT ?) "
+                "SELECT e.experience_id,e.occurred_at,e.kind,e.durability,e.title,e.summary "
+                "FROM recent JOIN research_experience_items e USING (experience_id)",
+                (*owner, research_id, _MAX_LIST_ITEMS),
+            )
+            first = rows.fetchone()
+            if first is None:
+                return None
+            if offset >= _MAX_LIST_ITEMS:
+                rows.close()
+                return [], False
+            candidates = ((value, row["occurred_at"], row["experience_id"])
+                          for row in chain((first,), rows)
+                          if (value := score(row["title"], row["summary"], row["kind"], row["durability"])) is not None)
+            end = offset + limit
+            ranked = nlargest(end + 1, candidates)
+            page = ranked[offset:end]
+            if not page:
+                return [], False
+            ids = [identifier for _, _, identifier in page]
+            placeholders = ",".join("?" for _ in ids)
+            items = {
+                row["experience_id"]: ResearchExperienceItem.from_row(row)
+                for row in connection.execute(
+                    f"SELECT e.* FROM research_experience_items e WHERE {where_owner} "
+                    f"AND e.experience_id IN ({placeholders})",
+                    (*owner, *ids),
+                )
+            }
+            return [(items[identifier], value) for value, _, identifier in page], len(ranked) > end
 
     @classmethod
     def health(

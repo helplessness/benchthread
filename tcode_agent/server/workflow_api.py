@@ -44,15 +44,13 @@ from ..workflow import (
     WorkflowStageTemplate,
     WorkflowTemplateRegistry,
     WorkflowVersionConflictError,
-    parse_workflow_markers,
-    strip_workflow_markers,
 )
 from ..workflow.drafts import WorkflowDraftStore
 from ..workflow.applicability import (
     assess_workflow_applicability,
     workflow_original_request,
 )
-from ..workflow.markers import strip_retired_workflow_markers
+from ..workflow.markers import parse_workflow_response, strip_retired_workflow_markers
 from . import workflow_runtime
 from ._shared import (
     _append_message_to_session,
@@ -60,8 +58,6 @@ from ._shared import (
     _chat_runtime_status_payload,
     _descendant_session_active,
     _frontend_outcome_validation_enabled,
-    _hydrate_workspace_from_job_files,
-    _load_job_registry,
     _map_job_runtime_status,
     _merge_resource_context,
     _run_subagent_turn_background,
@@ -72,10 +68,12 @@ from .workspace_scope import (
     _workspace_context_from_request,
 )
 from .job_workspace import (
+    _build_job_workspace_summary,
+    _hydrate_workspace_from_job_files,
     _utc_now_iso,
 )
 from .auth_api import _require_tenant_admin
-from .job_workspace import _build_job_workspace_summary, _get_job_workspace_or_404
+from .tmcp_paths import load_tmcp_job_registry
 from .schemas import (
     WorkflowCandidateUpsertRequest,
     WorkflowProposalActionRequest,
@@ -779,9 +777,8 @@ async def _ensure_workflow_protein_workers(
 
 def _workflow_async_deps() -> workflow_runtime.WorkflowAsyncDeps:
     return workflow_runtime.WorkflowAsyncDeps(
-        load_job_registry=_load_job_registry,
+        load_job_registry=load_tmcp_job_registry,
         map_job_runtime_status=_map_job_runtime_status,
-        get_job_workspace=_get_job_workspace_or_404,
         build_job_workspace_summary=_build_job_workspace_summary,
         hydrate_workspace_from_job_files=_hydrate_workspace_from_job_files,
         utc_now_iso=_utc_now_iso,
@@ -2790,8 +2787,7 @@ async def _execute_workflow_stage_with_protein_worker(
                 if normalized_path:
                     artifact_refs.setdefault(f"artifact_{index}", normalized_path)
         response = strip_retired_workflow_markers(response)
-        workflow_markers = parse_workflow_markers(response)
-        clean_response = strip_workflow_markers(response)
+        workflow_markers, clean_response = parse_workflow_response(response)
         template_metadata = dict(template.metadata or {})
         loop_enabled = bool(template_metadata.get("loop_enabled"))
         review_decision = _workflow_review_decision(clean_response)
@@ -2818,7 +2814,6 @@ async def _execute_workflow_stage_with_protein_worker(
             auto_revision_payload = workflow_runtime.declared_tool_revision_payload(
                 stage_template, clean_response,
                 allowed_stage_ids={stage.stage_id for stage in template.stages})
-        candidate_stage_ids = set()
         candidate_stage_ids = {
             str(item).strip()
             for item in (template.metadata or {}).get("candidate_stage_ids", []) or []
@@ -3061,7 +3056,8 @@ async def list_workflow_runs(
         workdir_path=workdir_path,
         context=workspace_context,
     )
-    runs = WorkflowRunManager.list_runs(
+    runs = await asyncio.to_thread(
+        WorkflowRunManager.list_runs,
         session_id=str(session_id or "").strip() or None,
         template_key=str(template_key or "").strip() or None,
         status=str(status or "").strip() or None,
@@ -3368,8 +3364,8 @@ async def get_workflow_run(
         workdir_path=workdir_path,
         context=workspace_context,
     )
-    run = _get_workflow_run_or_404(
-        run_id,
+    run = await asyncio.to_thread(
+        _get_workflow_run_or_404, run_id,
         workdir=target_workdir,
         session_id=session_id,
     )

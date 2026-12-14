@@ -12,6 +12,56 @@ from tcode_agent.harness.prompt_builder import AgentPromptBuilder
 from tcode_agent.providers.base import ChatMessage
 
 
+@pytest.mark.parametrize(
+    ("side_chat", "direct", "cancelled"),
+    [(True, True, False), (True, True, True), (True, False, False), (False, True, False)],
+)
+def test_computer_intent_is_bound_to_direct_side_chat_turn(monkeypatch, side_chat, direct, cancelled):
+    from tcode_agent.server import _shared as server
+
+    message = "用计算器计算 7 + 5"
+    parent = SimpleNamespace(id="parent", metadata={})
+    child = SimpleNamespace(id="child", parent_id=parent.id, metadata={"side_question": side_chat},
+                            agent_name="build", workdir=".", messages=[])
+    agent = SimpleNamespace(agent_info=object(), messages=[],
+                            set_permission_handler=lambda _: None, set_question_handler=lambda _: None,
+                            set_agent_event_emitter=lambda _: None, set_next_user_input_images=lambda _: None)
+    seen_intent = []
+
+    async def run_stream(text, **kwargs):
+        seen_intent.append(agent._next_computer_task_text)
+        if cancelled:
+            raise asyncio.CancelledError
+        yield server.Message(role="assistant", content="12", id="answer")
+
+    agent.run_stream = run_stream
+    monkeypatch.setattr(server.SessionManager, "get", AsyncMock(side_effect=[child, parent]))
+    monkeypatch.setattr(server, "_get_or_create_subagent_runtime_agent", AsyncMock(return_value=(agent, {})))
+    monkeypatch.setattr(server, "_persist_live_session_messages", AsyncMock())
+    monkeypatch.setattr(server, "_extract_subagent_details", lambda _: {})
+    monkeypatch.setattr(server, "_update_worker_runtime_state", AsyncMock())
+    monkeypatch.setattr(server.ServerState, "send_session_event", AsyncMock())
+    monkeypatch.setattr(server.MCPManager, "initialize", AsyncMock())
+    monkeypatch.setattr(server.SkillManager, "load", AsyncMock())
+    monkeypatch.setattr(server, "computer_broker_client", object)
+    finalize = AsyncMock()
+    monkeypatch.setattr(server, "finalize_computer_task", finalize)
+
+    result = asyncio.run(server._run_subagent_turn_background(
+        child.id, parent.id, message, integrate_to_parent=False, direct_side_chat=direct,
+    ))
+
+    assert result["status"] == ("cancelled" if cancelled else "completed")
+    assert seen_intent == [message if direct and side_chat else ""]
+    if direct and side_chat:
+        finalize.assert_awaited_once()
+        assert finalize.await_args.args[0] == child.id
+    else:
+        finalize.assert_not_awaited()
+    assert not server.ServerState.is_running(child.id)
+    assert agent._next_computer_task_text == "" and agent._computer_task_intent is None
+
+
 @pytest.mark.parametrize("require_image", [False, True])
 @pytest.mark.parametrize("actionable", [False, True])
 def test_observe_text_fallback_and_required_screenshot(monkeypatch, require_image, actionable):

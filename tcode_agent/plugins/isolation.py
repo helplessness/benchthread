@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import platform
 import shutil
 import signal
 import sys
@@ -22,6 +23,7 @@ from ..plugin_sdk import (
     ToolDefinition,
     ToolOutput,
 )
+from ..runtime.sandbox.native_python import native_python_executable, native_python_version
 from .manifest import PluginManifest
 from .permissions import PluginPermission
 from .permissions import PluginPermissionScope, normalize_patterns
@@ -185,23 +187,37 @@ def _macos_profile(
     )
 
 
+def plugin_python_version(execution_mode: str) -> str:
+    if (
+        execution_mode == "isolated-worker"
+        and getattr(sys, "frozen", False)
+        and isolation_backend() == "macos-sandbox-exec"
+    ):
+        return native_python_version(native_python_executable())
+    return platform.python_version()
+
+
 def _worker_command(
     plugin_root: Path,
     runtime_root: Path,
     writable_root: Path,
+    *,
+    frozen_host_worker: bool = False,
 ) -> tuple[list[str], Path, Path, Path]:
     """构造 Worker 命令，并返回隔离空间内三个可见根路径。"""
 
     backend = isolation_backend()
     if backend == "macos-sandbox-exec":
+        worker = (
+            [sys.executable, "--tcode-sidecar", "plugin-worker"] if frozen_host_worker
+            else [str(native_python_executable()), "-m", "tcode_agent.plugin_sdk.worker"]
+        )
         return (
             [
                 str(shutil.which("sandbox-exec")),
                 "-p",
                 _macos_profile(plugin_root, runtime_root, writable_root),
-                str(Path(sys.executable).resolve()),
-                "-m",
-                "tcode_agent.plugin_sdk.worker",
+                *worker,
             ],
             plugin_root,
             runtime_root,
@@ -345,29 +361,35 @@ class IsolatedPluginWorker:
             runtime_package = runtime_root / "tcode_agent"
             writable_root = temporary_root / "work"
             writable_root.mkdir()
+            frozen_root = getattr(sys, "_MEIPASS", None) if desktop else None
+            frozen_host_worker = bool(frozen_root and self.execution_mode == "trusted-worker")
             if self.execution_mode == "trusted-worker":
-                shutil.copytree(
-                    Path(__file__).resolve().parents[1], runtime_package,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "static"),
-                )
+                if frozen_host_worker:
+                    runtime_root.mkdir()
+                else:
+                    shutil.copytree(
+                        Path(__file__).resolve().parents[1], runtime_package,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "static"),
+                    )
             else:
+                sdk_source = Path(frozen_root) / "plugin-worker-sdk" if frozen_root else Path(__file__).resolve().parents[1]
                 runtime_package.mkdir(parents=True)
                 (runtime_package / "__init__.py").write_text(
                     '"""隔离插件 SDK 运行时包。"""\n', encoding="utf-8",
                 )
                 shutil.copytree(
-                    Path(__file__).resolve().parents[1] / "plugin_sdk",
+                    sdk_source / "plugin_sdk",
                     runtime_package / "plugin_sdk",
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
                 )
                 # SDK ontology exports need their implementation in the private
                 # runtime too; never add the host source tree to the read roots.
                 shutil.copy2(
-                    Path(__file__).resolve().parents[1] / "ontology_registry.py",
+                    sdk_source / "ontology_registry.py",
                     runtime_package / "ontology_registry.py",
                 )
                 shutil.copytree(
-                    Path(__file__).resolve().parents[1] / "ontology_core",
+                    sdk_source / "ontology_core",
                     runtime_package / "ontology_core",
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
                 )
@@ -381,6 +403,7 @@ class IsolatedPluginWorker:
                 plugin_root,
                 runtime_root,
                 writable_root,
+                frozen_host_worker=frozen_host_worker,
             )
             environment = {
                 "PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -398,6 +421,8 @@ class IsolatedPluginWorker:
                     raise RuntimeError('桌面插件要求 macOS Seatbelt')
                 read_roots: list[Path] = []
                 write_roots: list[Path] = []
+                if frozen_host_worker:
+                    read_roots.extend((Path(frozen_root), Path(sys.executable)))
                 if self.execution_mode == "trusted-worker":
                     for permission in self.granted_permissions:
                         if permission.scope not in {
@@ -430,7 +455,7 @@ class IsolatedPluginWorker:
                 environment['TCODE_PLUGIN_RELAY_CONTROL_FD'] = str(read_fd)
                 try:
                     self._process = await asyncio.create_subprocess_exec(
-                        sys.executable, '-I', '-S', '-c', _DESKTOP_RELAY,
+                        native_python_executable(), '-I', '-S', '-B', '-c', _DESKTOP_RELAY,
                         cwd=writable_root, env=environment, pass_fds=(read_fd,),
                         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE, start_new_session=True,
@@ -621,8 +646,7 @@ class IsolatedPluginWorker:
                         }:
                             break
                         continue
-                    line = str(frame.data).encode("utf-8")
-                    message = decode_message(line)
+                    message = decode_message(frame.data)
                     await self._dispatch_protocol_message(message)
             else:
                 process = self._process

@@ -5,6 +5,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const specialIPv6 = new net.BlockList();
+// Match the backend's default-deny treatment of the special-purpose block;
+// in particular `2001:2::/48` is not a public browser destination.
+specialIPv6.addSubnet('2001::', 23, 'ipv6');
+specialIPv6.addSubnet('3fff::', 20, 'ipv6');
 
 function publicAddress(address) {
   if (net.isIP(address) === 4) {
@@ -15,15 +20,31 @@ function publicAddress(address) {
       || a === 203 && b === 0);
   }
   return net.isIP(address) === 6 && /^[23][0-9a-f]{3}:/i.test(address)
-    && !/^2001:(db8|0):/i.test(address);
+    && !specialIPv6.check(address, 'ipv6') && !/^2001:db8:/i.test(address);
 }
-async function allowedURL(value) {
+// A system HTTP proxy resolves the CONNECT hostname itself. Some desktop
+// proxies return benchmark addresses to the OS instead of the site's IP.
+// Only the manual Bing view can use this route. Never dial a synthetic
+// address directly or relax the public-address policy for Agent requests.
+const bingHosts = new Set(['www.bing.com', 'cn.bing.com', 'bing.com', 'r.bing.com', 'th.bing.com', 's.cn.bing.net', 'cn.bing.net']);
+const proxyPlaceholders = new net.BlockList();
+proxyPlaceholders.addSubnet('198.18.0.0', 15);
+proxyPlaceholders.addSubnet('2001:2::', 48, 'ipv6');
+async function proxiedBing(url, blocked, manualSession) {
+  if (!manualSession || url.protocol !== 'https:' || url.port || !bingHosts.has(url.hostname)) return false;
+  if (!blocked.every(({ address }) => proxyPlaceholders.check(address, net.isIPv6(address) ? 'ipv6' : 'ipv4'))) return false;
+  // Require a single existing local proxy, without a DIRECT fallback.
+  const route = await manualSession.resolveProxy(url.href);
+  return /^(?:PROXY|HTTPS) (?:127\.0\.0\.1|\[::1\]|localhost):\d{1,5}$/i.test(route);
+}
+async function allowedURL(value, manualSession) {
   const url = new URL(value);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('browser_url_blocked');
   const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (/^(localhost)$/i.test(hostname) || /\.(local|localhost|internal)$/i.test(hostname)) throw new Error('browser_url_blocked');
   const addresses = net.isIP(hostname) ? [{ address: hostname }] : await dns.lookup(hostname, { all: true });
-  if (!addresses.length || addresses.some(item => !publicAddress(item.address))) throw new Error('browser_url_blocked');
+  const blocked = addresses.filter(item => !publicAddress(item.address));
+  if (!addresses.length || (blocked.length && !await proxiedBing(url, blocked, manualSession))) throw new Error('browser_url_blocked');
   return url.href;
 }
 
@@ -34,6 +55,27 @@ function looksLikeLogin(value) {
     if (hostname === 'x.com' && pathname.startsWith('/i/jf/onboarding/') && searchParams.get('mode') === 'login') return true;
     return /^(login|signin|passport|sso)\./i.test(hostname) || /\/(login|sign[-_]?in|log[-_]?in|authwall|sso)(\/|$)/i.test(pathname);
   } catch { return false; }
+}
+
+const PUBLIC_SEARCH = {
+  bing: { origin:'https://www.bing.com', path:'/search', selector:'#b_results > li.b_algo h2 a' },
+  duckduckgo: { origin:'https://duckduckgo.com', path:'/', selector:'a[data-testid="result-title-a"]' },
+};
+
+function publicSearchResult(row, engine, pageURL) {
+  try {
+    let url = new URL(row.href, pageURL);
+    if (engine === 'bing' && url.origin === PUBLIC_SEARCH.bing.origin && url.pathname === '/ck/a') {
+      const encoded = url.searchParams.get('u') || '';
+      if (!/^a1[A-Za-z0-9_-]+={0,2}$/.test(encoded)) return null;
+      url = new URL(Buffer.from(encoded.slice(2), 'base64url').toString('utf8'));
+    } else if (engine === 'duckduckgo' && url.origin === PUBLIC_SEARCH.duckduckgo.origin && url.pathname === '/l/') {
+      url = new URL(url.searchParams.get('uddg'));
+    }
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+        url.origin === PUBLIC_SEARCH[engine].origin || !row.title || url.href.length > 512) return null;
+    return {url:url.href, title:row.title};
+  } catch { return null; }
 }
 
 class DesktopBrowser {
@@ -76,6 +118,7 @@ class DesktopBrowser {
     if (typeof sessionName !== 'string' || !/^manual-browser-[\w-]{1,145}$/.test(sessionName)) throw new Error('invalid_browser_scope');
     const key = crypto.createHash('sha256').update('desktop-ui:' + sessionName).digest('hex');
     const page = await this.create(key, { session: sessionName });
+    page.manual = true;
     await page.contents.loadURL('about:blank');
   }
   async reset() {
@@ -215,9 +258,18 @@ class DesktopBrowser {
       item.once('done', (_event, state) => { record.state = state; record.path = item.getSavePath(); });
     });
     isolated.webRequest.onBeforeRequest((details, callback) => {
+      if (args.public_read_fallback && (!['GET', 'HEAD'].includes(details.method)
+          || (details.resourceType === 'mainFrame' && (new URL(details.url).origin !== new URL(args.url).origin
+              || looksLikeLogin(details.url))))) {
+        if (details.resourceType === 'mainFrame') page.publicReadBlocked = true;
+        return callback({cancel:true});
+      }
       // Data/blob resources remain inside the sandbox; never allow them as a document.
       if (['image', 'font', 'stylesheet'].includes(details.resourceType) && /^(data|blob):/.test(details.url)) return callback({});
-      allowedURL(details.url).then(() => callback({})).catch(() => callback({ cancel: true }));
+      allowedURL(details.url, page.manual && page.takenOver ? isolated : undefined).then(() => callback({})).catch(() => {
+        if (details.resourceType === 'mainFrame') page.navigationError = 'browser_url_blocked';
+        callback({ cancel: true });
+      });
     });
     const window = new this.BrowserWindow({ title: 'Tcode 浏览器', width: 1200, height: 850, show: false,
       webPreferences: { session: isolated, sandbox: true, contextIsolation: true, nodeIntegration: false,
@@ -236,9 +288,18 @@ class DesktopBrowser {
       window.hide();
     });
     window.on('closed', () => { page.closed = true; this.pages.delete(key); if (!profile) void isolated.clearStorageData(); });
-    contents.on('did-navigate', (_event, _url, status) => { page.httpStatus = status; page.context = null; page.revision++; });
+    contents.on('did-navigate', (_event, _url, status) => {
+      page.httpStatus = status; page.context = null; page.revision++;
+      page.navigationError = '';
+      page.failedURL = '';
+      const history = contents.navigationHistory;
+      if (page.manual && history.getActiveIndex() === 1 && history.getEntryAtIndex(0)?.url === 'about:blank') {
+        history.removeEntryAtIndex(0);
+      }
+    });
     contents.on('did-navigate-in-page', () => { page.revision++; });
     contents.on('did-finish-load', () => {
+      if (page.manual && contents.getURL() === 'about:blank') return;
       page.history.unshift({ url: contents.getURL(), title: contents.getTitle(), time: Date.now() });
       page.history.length = Math.min(page.history.length, 100);
       if (page.fitWidth && page.host) void this.fit(page).catch(() => {});
@@ -256,10 +317,10 @@ class DesktopBrowser {
     const width = await this.evaluate(page, 'Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0, innerWidth)');
     page.contents.setZoomFactor(Math.max(0.25, Math.min(1, page.view.getBounds().width / width)));
   }
-  async navigate(wc, url, { documentReady = false } = {}) {
+  async navigate(wc, url, { documentReady = false, manualSession } = {}) {
     let timer, onReady, expired = false, started = false;
     try {
-      const opening = allowedURL(url).then(target => {
+      const opening = allowedURL(url, manualSession).then(target => {
         if (expired) return;
         started = true;
         if (!documentReady) return wc.loadURL(target);
@@ -290,6 +351,7 @@ class DesktopBrowser {
     const action = payload.action;
     if (!page || !page.view || (!page.takenOver && !['state', 'detach', 'close'].includes(action))) throw new Error('browser_human_control_required');
     const wc = page.contents;
+    let preview;
     if (action === 'close') return this.action(page, {action:'close'});
     if (action === 'menu') {
       const selection = await new Promise(resolve => {
@@ -320,12 +382,45 @@ class DesktopBrowser {
       const [width, height] = host.getContentSize();
       const x = Math.min(width, Math.round(bounds.x * scale)); const y = Math.min(height, Math.round(bounds.y * scale));
       const nextBounds = { x, y, width: Math.max(0, Math.min(width - x, Math.round(bounds.width * scale))), height: Math.max(0, Math.min(height - y, Math.round(bounds.height * scale))) };
-      const changed = Object.keys(nextBounds).some(key => page.view.getBounds()[key] !== nextBounds[key]);
+      const currentBounds = page.view.getBounds();
+      const changed = Object.keys(nextBounds).some(key => currentBounds[key] !== nextBounds[key]);
       if (changed) page.view.setBounds(nextBounds);
-      page.view.setVisible(true);
+      if (!page.view.getVisible()) page.view.setVisible(true);
       if (page.fitWidth && changed) await this.fit(page);
-    } else if (action === 'detach') this.detach(page);
-    else if (action === 'navigate') { page.navigationError = ''; await this.navigate(wc, payload.url); }
+    } else if (action === 'detach') {
+      // Preserve the last frame under a renderer menu. Never capture an
+      // Agent takeover or a login session, and never persist this image.
+      const frame = payload.preview && page.manual && page.takenOver && page.host === host
+        ? wc.capturePage().catch(() => null) : null;
+      this.detach(page);
+      if (frame) {
+        const image = await frame;
+        if (image && !image.isEmpty() && !page.closed && !page.host) {
+          preview = image.toJPEG(88).toString('base64');
+        }
+      }
+    }
+    else if (action === 'navigate' || (action === 'reload' && page.failedURL)) {
+      const url = action === 'navigate' ? payload.url : page.failedURL;
+      const request = {};
+      page.navigationPending = request;
+      page.navigationError = '';
+      page.failedURL = '';
+      try {
+        await this.navigate(wc, url, { manualSession: page.manual ? wc.session : undefined });
+      } catch (error) {
+        if (page.navigationPending === request && !page.closed) {
+          page.navigationError ||= error.message === 'browser_url_blocked' ? 'browser_url_blocked'
+            : error.message?.startsWith('browser_navigation_timeout') ? 'browser_navigation_timeout' : 'browser_load_failed';
+          if (URL.canParse(url)) {
+            const target = new URL(url);
+            if (['http:', 'https:'].includes(target.protocol) && !target.username && !target.password) page.failedURL = target.href;
+          }
+        }
+      } finally {
+        if (page.navigationPending === request) page.navigationPending = false;
+      }
+    }
     else if (action === 'back') { if (wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack(); }
     else if (action === 'forward') { if (wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward(); }
     else if (action === 'reload') wc.reload();
@@ -350,7 +445,9 @@ class DesktopBrowser {
     } else if (action === 'clear-data') {
       await wc.session.clearStorageData(); await wc.session.clearCache(); page.history = []; wc.reload();
     } else if (action !== 'state') throw new Error('invalid_browser_panel_action');
-    return { url: wc.getURL(), title: wc.getTitle(), loading: wc.isLoading() || page.navigationPending, error: page.navigationError, canGoBack: wc.navigationHistory.canGoBack(), canGoForward: wc.navigationHistory.canGoForward(), zoom: wc.getZoomFactor(), fitWidth: page.fitWidth, history: page.history, downloads: page.downloads.map(({ path, ...item }) => item), downloadsEnabled: page.downloadsEnabled };
+    const blank = page.manual && wc.getURL() === 'about:blank';
+    return { url: blank ? '' : wc.getURL(), title: blank ? '' : wc.getTitle(), preview, loading: wc.isLoading() || !!page.navigationPending,
+      error: page.navigationError, failedURL: page.failedURL || '', canGoBack: wc.navigationHistory.canGoBack(), canGoForward: wc.navigationHistory.canGoForward(), zoom: wc.getZoomFactor(), fitWidth: page.fitWidth, history: page.history, downloads: page.downloads.map(({ path, ...item }) => item), downloadsEnabled: page.downloadsEnabled, attached: page.host === host };
   }
   async evaluate(page, expression) {
     if (!page.context) {
@@ -419,6 +516,29 @@ class DesktopBrowser {
     if (typeof owner !== 'string' || !owner || owner.length > 512 || typeof args.session !== 'string' || !/^[\w.-]{1,160}$/.test(args.session)) throw new Error('invalid_browser_scope');
     if (profile && ((!args.channel_read && args.action !== 'close') || !/^[a-f0-9]{64}$/.test(profile) || this.accountBusy.has(profile))) throw new Error('invalid_browser_account');
     const key = crypto.createHash('sha256').update(owner + ':' + args.session + (profile ? ':' + profile : '')).digest('hex');
+    if (args.public_read_fallback) {
+      if (args.action !== 'open' || profile || args.channel || this.pages.has(key)) return {error:'browser_public_access_restricted'};
+      if (args.public_search_engine) {
+        const search = PUBLIC_SEARCH[args.public_search_engine];
+        const target = new URL(args.url);
+        if (!search || target.origin !== search.origin || target.pathname !== search.path ||
+            [...target.searchParams.keys()].join(',') !== 'q' || !target.searchParams.get('q') || target.hash)
+          return {error:'browser_public_access_restricted'};
+      }
+      await allowedURL(args.url);
+      const isolated = await this.create(key, args, '');
+      isolated.contents.setWindowOpenHandler(() => ({action:'deny'}));
+      try {
+        if (signal?.aborted) return {error:'browser_connection_lost'};
+        try { return await this.action(isolated, args); }
+        catch (error) {
+          if (isolated.publicReadBlocked) return {error:'browser_public_access_restricted'};
+          throw error;
+        }
+      } finally {
+        await this.action(isolated, {action:'close'});
+      }
+    }
     let page = this.pages.get(key);
     if (!page) {
       if (!['open', 'navigate'].includes(args.action)) throw new Error('browser_session_missing: open first');
@@ -544,6 +664,32 @@ class DesktopBrowser {
     if ((verifyTarget || looksLikeLogin(wc.getURL())) && await this.evaluate(page, LOGIN_FORM)) {
       const url = new URL(wc.getURL());
       return {login_required:true, login_page:url.origin + url.pathname, error:'browser_login_required'};
+    }
+    if (args.public_read_fallback) {
+      if ([401, 402, 403, 429].includes(page.httpStatus))
+        return {error:'browser_public_access_restricted'};
+      if (!page.httpStatus || page.httpStatus < 200 || page.httpStatus >= 300)
+        return {error:'browser_document_http_error'};
+      if (new URL(wc.getURL()).origin !== new URL(args.url).origin || looksLikeLogin(wc.getURL()))
+        return {error:'browser_public_access_restricted'};
+      const data = await this.evaluate(page, `(()=>({
+        restricted: (${LOGIN_FORM}) || Boolean(document.querySelector('iframe[src*="captcha" i], [data-paywall], meta[content="paywalled"]')),
+        text: (document.body?.innerText || '').trim().slice(0, 4000)
+      }))()`);
+      if (data.restricted || /verify (?:you are|that you are) human|captcha|subscribe to (?:read|continue)|(?:sign|log) in to (?:read|continue)|验证码|付费墙|登录后(?:阅读|继续)/i.test(data.text))
+        return {error:'browser_public_access_restricted'};
+      if (args.public_search_engine) {
+        const engine = args.public_search_engine;
+        const search = PUBLIC_SEARCH[engine];
+        const rows = await this.evaluate(page, `Array.from(document.querySelectorAll(${JSON.stringify(search.selector)}))
+          .filter(el=>el.getClientRects().length).slice(0,20)
+          .map(el=>({title:(el.innerText||'').trim().slice(0,160),href:el.href.slice(0,4096)}))`);
+        const results = [...new Map(rows.map(row=>publicSearchResult(row, engine, wc.getURL()))
+          .filter(Boolean).map(row=>[row.url,row])).values()].slice(0,10);
+        return {url:wc.getURL(), title:wc.getTitle(), public_search_results:results, page_revision:page.revision};
+      }
+      if (!data.text) return {error:'browser_document_empty'};
+      return {url:wc.getURL(), title:wc.getTitle(), text:data.text, page_revision:page.revision};
     }
     if (args.channel_read?.json_kind && wc.getURL() === new URL(args.url).href) {
       const rule = args.channel_read;

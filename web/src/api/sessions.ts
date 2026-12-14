@@ -28,6 +28,18 @@ export const resetSessionRequestCache = resetShortLivedGetCache;
 
 const API_BASE = '';
 
+export async function predictNextMessage(sessionId: string, messageId: string, signal: AbortSignal): Promise<string> {
+  const response = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}/composer-prediction`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message_id: messageId }),
+    signal,
+  });
+  if (!response.ok) return '';
+  const data = await response.json();
+  return typeof data?.suggestion === 'string' ? data.suggestion : '';
+}
+
 export async function compactSession(sessionId: string): Promise<{ status: string; tokens_saved: number; original_tokens: number; compressed_tokens: number }> {
   const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/compact`, { method: 'POST' });
   const data = await response.json().catch(() => ({}));
@@ -111,7 +123,8 @@ export async function getSessionList(
   const resp = await fetch(`${API_BASE}/api/sessions${query ? `?${query}` : ''}`, { signal: options.signal });
   if (!resp.ok) throw new Error(`Sessions request failed: ${resp.status}`);
   const data = await resp.json();
-  return { sessions: data.sessions || [], archiveCounts: data.archived_workspace_counts || {} };
+  if (!Array.isArray(data.sessions)) throw new Error('会话列表不完整，请稍后重试。');
+  return { sessions: data.sessions, archiveCounts: data.archived_workspace_counts || {} };
 }
 
 export async function getSessions(options: SessionListOptions = {}): Promise<SessionSummary[]> {
@@ -156,21 +169,27 @@ export async function getUsageActivity(): Promise<UsageActivityDay[]> {
 
 export async function getSession(
   sessionId: string,
-  options: { includeToolMessages?: boolean; bustCache?: boolean } = {},
+  options: { includeToolMessages?: boolean; bustCache?: boolean; onUnavailable?: () => void } = {},
 ): Promise<SessionDetailView | null> {
   try {
     const includeToolMessages = Boolean(options.includeToolMessages);
     const cacheKey = `session:${sessionId}:${includeToolMessages ? 'with-tools' : 'default'}`;
-    const ttlMs = options.bustCache ? 0 : 800;
-    return await withShortLivedGetCache(cacheKey, ttlMs, async () => {
+    const load = async () => {
       const resp = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}`);
-      if (!resp.ok) return null;
+      if (!resp.ok) {
+        if ([403, 404, 410].includes(resp.status)) options.onUnavailable?.();
+        return null;
+      }
       const data = await resp.json();
       return {
         ...data,
         messages: sanitizeVisibleMessages(data?.messages || [], { includeToolMessages }),
       } as SessionDetailView;
-    });
+    };
+    // An explicit refresh must not reuse an in-flight snapshot or the 800 ms cache.
+    if (options.bustCache) invalidateSessionGetCache(sessionId);
+    if (options.onUnavailable) return await load();
+    return await withShortLivedGetCache(cacheKey, 800, load);
   } catch (error) {
     console.error('Get session error:', error);
     return null;

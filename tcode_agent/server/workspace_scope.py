@@ -195,7 +195,6 @@ def _list_user_workdirs(
 ) -> list[dict[str, Any]]:
     return workdir_utils.list_user_workdirs(
         ServerState.get_workdir(),
-        _DEFAULT_USER_WORKDIRS,
         tenant_id=(context.tenant_id if context else ""),
         user_id=(context.user_id if context else ""),
     )
@@ -208,7 +207,6 @@ def _create_user_workdir(
     return workdir_utils.create_user_workdir(
         ServerState.get_workdir(),
         name,
-        _DEFAULT_USER_WORKDIRS,
         tenant_id=(context.tenant_id if context else ""),
         user_id=(context.user_id if context else ""),
     )
@@ -239,7 +237,24 @@ async def _resolve_session_workdir(
         if _runtime_session_matches_context(runtime, context, include_workspace=False)
         else ""
     )
-    if runtime_workdir and Path(runtime_workdir).is_dir():
+    # A runtime created without a workspace defaults to the server root. It
+    # must not shadow a restored session's actual folder. Keep a genuinely
+    # bound runtime (including an isolated agent worktree) on the fast path.
+    runtime_exists = bool(runtime_workdir and Path(runtime_workdir).is_dir())
+    placeholder = runtime_exists and not runtime.get("workspace_id") and workdir_utils.same_resolved_path(
+        runtime_workdir, ServerState.get_workdir(),
+    )
+    persisted = (
+        await SessionManager.get(
+            session_id,
+            # A session-only request can inherit a different, purged default.
+            **_session_owner_kwargs(context, include_workspace=False),
+        )
+        if session_id and (not runtime_exists or placeholder)
+        else None
+    )
+    persisted_workdir = str(getattr(persisted, "workdir", "") or "").strip()
+    if runtime_exists and not persisted_workdir:
         runtime_tenant_id = str(
             runtime.get("tenant_id") or (context.tenant_id if context else "")
         )
@@ -254,19 +269,7 @@ async def _resolve_session_workdir(
         )
         return runtime_workdir
 
-    persisted = (
-        await SessionManager.get(
-            session_id,
-            # The session is authoritative for its workspace.  A request that
-            # only carries session_id otherwise inherits the default workspace,
-            # which may be unrelated or already purged.
-            **_session_owner_kwargs(context, include_workspace=False),
-        )
-        if session_id
-        else None
-    )
-    persisted_workdir = str(getattr(persisted, "workdir", "") or "").strip()
-    if persisted_workdir and Path(persisted_workdir).is_dir():
+    if persisted_workdir:
         persisted_tenant_id = str(
             getattr(persisted, "tenant_id", "")
             or (context.tenant_id if context else "")
@@ -281,6 +284,8 @@ async def _resolve_session_workdir(
             user_id=persisted_user_id,
             workspace_id=str(getattr(persisted, "workspace_id", "") or (context.workspace_id if context else "")),
         )
+        if not Path(persisted_workdir).is_dir():
+            raise HTTPException(404, "workspace not found")
         return persisted_workdir
 
     if context is not None:
@@ -303,7 +308,6 @@ def _resolve_workdir_from_name_or_path(
         ServerState.get_workdir(),
         workdir_name=workdir_name,
         workdir_path=workdir_path,
-        default_names=_DEFAULT_USER_WORKDIRS,
         tenant_id=(context.tenant_id if context else ""),
         user_id=(context.user_id if context else ""),
     )
@@ -321,7 +325,6 @@ def _resolve_requested_workdir_for_session(
         workdir_name=workdir_name,
         workdir_path=workdir_path,
         existing_workdir=existing_workdir,
-        default_names=_DEFAULT_USER_WORKDIRS,
         tenant_id=(context.tenant_id if context else ""),
         user_id=(context.user_id if context else ""),
     )

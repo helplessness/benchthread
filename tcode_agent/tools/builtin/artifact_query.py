@@ -14,7 +14,6 @@ from ...runtime.shared_tracker import SharedTracker
 from ...session.manager import SessionManager
 from ...runtime.sandbox.macos_native import publish_file, MAX_BYTES
 from ...workspace.manager import AgentWorkspaceManager
-from ...workspace.async_protein_run import extract_link
 from ... import artifact_transport
 
 
@@ -187,6 +186,8 @@ class ArtifactQueryTool(Tool):
             if not declared:
                 # Older Protein Runs retained the full download list in their
                 # registered checkpoint rather than the tracker projection.
+                from ...workspace.async_protein_run import extract_link
+
                 link = extract_link(task)
                 run_id = str(link.get("workspace_id") or "")
                 if (not run_id or Path(run_id).name != run_id

@@ -160,4 +160,28 @@ class ExternalHarnessBackend:
         await self.process_manager.cancel(context.run_key)
 
 
+class BuiltinHarnessBackend(ExternalHarnessBackend):
+    """An adapter whose runtime ID is declared by its class."""
+
+    RUNTIME_ID: str
+
+    def __init__(
+        self,
+        *,
+        registry: HarnessRuntimeRegistry,
+        interaction_store: InteractionStore,
+        process_manager: HarnessProcessManager | None = None,
+        binding_store: HarnessSessionBindingStore | None = None,
+        handoff_store: HarnessHandoffStore | None = None,
+    ) -> None:
+        super().__init__(
+            runtime_id=self.RUNTIME_ID,
+            registry=registry,
+            interaction_store=interaction_store,
+            process_manager=process_manager,
+            binding_store=binding_store,
+            handoff_store=handoff_store,
+        )
+
+
 __all__ = ["ExternalHarnessBackend"]

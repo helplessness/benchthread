@@ -92,7 +92,7 @@ app.on('browser-window-created',(_,win)=>win.webContents.on('did-finish-load',as
       await until('select '+name,()=>run(n=>{const row=[...document.querySelectorAll('label')].find(l=>l.querySelector('input[name=workdir]') && l.textContent.trim()===n);
         const radio=row?.querySelector('input');if(!radio || radio.disabled)return false;if(!radio.checked)radio.click();return radio.checked;},name));
       await click('创建任务');
-      await until(name,()=>run(n=>document.querySelector('.studio-breadcrumb')?.title===n && !document.querySelector('#new-task-workdir'),name));
+      await until(name,()=>run(n=>document.querySelector('.studio-breadcrumb')?.textContent?.trim()===n && !document.querySelector('#new-task-workdir'),name));
       const dir=path.join(instance.root,'runtime/workdirs/admin_tenant/local-user',name);
       for(const [f,v] of Object.entries(c.files||{})) fs.writeFileSync(path.join(dir,f),v,{flag:'wx'});
       const input='[data-composer] textarea[placeholder]';

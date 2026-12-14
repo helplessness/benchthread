@@ -1,43 +1,37 @@
+import NoticeList from './NoticeList';
+import { BenchThreadMark, StudioGlyph } from './StudioGlyph';
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from 'solid-js';
-import { defaultStudioLayout, parseStudioLayout, studioDimensions, inspectorAnchors, snapInspector, rubberWidth, drawerSpringStep, studioPages, studioPanels, type StudioPage, type StudioPanel, type ResizablePanel } from '../utils/studioLayout';
+import { defaultStudioLayout, parseStudioLayout, studioDimensions, inspectorAnchors, snapInspector, splitInspectorLimit, splitChatMinimum, rubberWidth, drawerSpringStep, studioPages, studioPanels, type StudioPage, type StudioPanel, type ResizablePanel } from '../utils/studioLayout';
 import type { RuntimeNotice } from '../utils/sessionRuntimeNotices';
-import type { CompanionBarProps } from './CompanionTabs';
+import { tabGlyph, type CompanionBarProps } from './CompanionTabs';
+import type { CompanionView } from '../utils/companionState';
 export type StudioShellProps = {
   inspectorScope: string;
   companionBar: CompanionBarProps;
   page: StudioPage; onNavigate: (page: StudioPage)=>void; identity: string;
   workspace: string; workspaceLabel?: string; sessionTitle: string; status: string;
   sidebar: JSX.Element; inspector: JSX.Element; dock: JSX.Element; children: JSX.Element;
-  actions: JSX.Element; sidebarRequest: number; onNewSession: () => void; onCommandPalette: () => void;
+  chatHeader: JSX.Element;
+  actions: JSX.Element; sidebarRequest: number; sidebarCloseRequest?: number; onNewSession: () => void; onCommandPalette: () => void;
   pluginNavigation?: JSX.Element;
   onOpenSkillCenter: () => void; skillCount: number; subagentCount: number;
   onOpenServiceSettings: (section: 'mcp' | 'desktop') => void;
   browserActive?: boolean;
-  inspectorTabs?: ReadonlyArray<{ id: string; label: string }>;
+  inspectorTabs?: ReadonlyArray<{ id: CompanionView; label: string; title?: string }>;
   activeInspectorTab?: string;
   onInspectorTabSelect?: (id: string) => void;
   inspectorRequest?: number; inspectorCloseRequest?: number; inspectorTitle?: string; onInspectorVisibility?: (visible: boolean) => void;
+  completionNotices?: (onCount: (count: number) => void, close: () => void, isOpen: () => boolean) => JSX.Element;
   notices: RuntimeNotice[]; onNoticeSelect: (notice: RuntimeNotice) => void;
   noticeCounts: Record<'jobs' | 'review' | 'workflow', number>;
   contextTabs?: ReadonlyArray<{id: string; label: string}>;
   activeContextTab?: string;
+  relatedSessionCount?: number;
+  onRelatedSessions?: () => void;
   onContextTabSelect?: (id: string) => void;
   mergedMainActive?: boolean;
   onMergedChange?: (merged: boolean) => void;
   splitRequest?: number;
-};
-
-export const ActivityIcon = (props: { name: 'new' | '任务' | '研究库' | '自动化' | '扩展' | '浏览器' | '设置' }) => {
-  const paths: Record<typeof props.name, JSX.Element> = {
-    new: <><path d="M12 5v14M5 12h14" /></>,
-    任务: <><path d="M5 6.5h14v9H9l-4 3v-12Z" /><path d="M8.5 10h7M8.5 13h4" /></>,
-    研究库: <><path d="M4.5 5.5A3.5 3.5 0 0 1 8 3h3v16H8a3.5 3.5 0 0 0-3.5 2V5.5Z" /><path d="M19.5 5.5A3.5 3.5 0 0 0 16 3h-3v16h3a3.5 3.5 0 0 1 3.5 2V5.5Z" /></>,
-    自动化: <><circle cx="12" cy="12" r="8" /><path d="M12 7v5l3 2M9 2h6" /></>,
-    扩展: <><path d="M9 4.5V8H5.5a2.5 2.5 0 1 0 0 5H9v3.5a2.5 2.5 0 1 0 5 0V13h3.5a2.5 2.5 0 1 0 0-5H14V4.5a2.5 2.5 0 1 0-5 0Z" /></>,
-    浏览器: <><circle cx="12" cy="12" r="9" /><ellipse cx="12" cy="12" rx="4" ry="9" /><path d="M3 12h18" /></>,
-    设置: <><circle cx="12" cy="12" r="3" /><path d="M19 13.5v-3l-2.1-.7a7 7 0 0 0-.7-1.7l1-2-2.1-2.1-2 1a7 7 0 0 0-1.7-.7L10.5 2h-3l-.7 2.1a7 7 0 0 0-1.7.7l-2-1L1 5.9l1 2a7 7 0 0 0-.7 1.7L0 10.5v3l2.1.7a7 7 0 0 0 .7 1.7l-1 2L3.9 20l2-1a7 7 0 0 0 1.7.7l.9 2.3h3l.7-2.1a7 7 0 0 0 1.7-.7l2 1 2.1-2.1-1-2a7 7 0 0 0 .7-1.7l2.3-.9Z" transform="translate(2 1) scale(.83)" /></>,
-  };
-  return <svg class="studio-rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{paths[props.name]}</svg>;
 };
 
 interface PanelSizing {
@@ -55,16 +49,40 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
     try { const value = JSON.parse(localStorage.getItem(noticeStorageKey) || '[]'); return Array.isArray(value) ? value.filter(item => typeof item === 'string') : []; } catch { return []; }
   })());
   const noticeKey = (notice: RuntimeNotice) => JSON.stringify([props.identity, props.workspace, notice.runtimeId, notice.revision || '']);
-  const visibleNotices = createMemo(() => props.notices.filter(notice => !hiddenNotices().includes(noticeKey(notice))));
-  const hideNotice = (notice: RuntimeNotice) => {
-    const keys = [...hiddenNotices().filter(key => key !== noticeKey(notice)), noticeKey(notice)].slice(-200);
+  const hiddenKeys = createMemo(() => new Set(hiddenNotices()));
+  const visibleNotices = createMemo(() => props.notices.filter(notice => !hiddenKeys().has(noticeKey(notice))));
+  const hiddenCount = () => props.notices.length - visibleNotices().length;
+  const saveHidden = (keys: string[]) => {
     setHiddenNotices(keys);
     try { localStorage.setItem(noticeStorageKey, JSON.stringify(keys)); } catch { /* 本次会话仍生效。 */ }
   };
-  const defaults=()=>{const value=defaultStudioLayout();value.hidden={rail:false,tree:false,inspector:true,dock:true,tabs:true};value.sizes.tree=sizing.treeShare;value.sizes.inspector=.38;return value;};
+  const hideNotice = (notice: RuntimeNotice) => saveHidden([...hiddenNotices(), noticeKey(notice)].slice(-200));
+  const restoreNotices = () => {
+    const current = new Set(props.notices.map(noticeKey));
+    saveHidden(hiddenNotices().filter(key => !current.has(key)));
+  };
+  const defaults=()=>{const value=defaultStudioLayout();value.hidden={rail:false,tree:false,inspector:true,dock:true,tabs:true};value.sizes.tree=sizing.treeShare;value.sizes.inspector=.36;return value;};
   const [layout,setLayout]=createSignal(defaults());
   const [focused,setFocused]=createSignal(false);
+  const [dark, setDark] = createSignal(false);
+  const themeKey = () => `benchthread.theme:${props.identity}`;
+  createEffect(on(themeKey, key => {
+    try { setDark(localStorage.getItem(key) === 'dark'); } catch { setDark(false); }
+  }));
+  const toggleTheme = () => {
+    const next = !dark();
+    setDark(next);
+    try { localStorage.setItem(themeKey(), next ? 'dark' : 'light'); } catch { /* Session only. */ }
+  };
   const [viewport,setViewport]=createSignal({width:1440,height:900});
+  // Narrow windows keep the navigation collapsed independently of the
+  // desktop split. The sidebar remains mounted for shortcuts and dialogs.
+  const narrow = createMemo(() => viewport().width <= 780);
+  const [navigationOpen, setNavigationOpen] = createSignal(false);
+  const [compactInspector, setCompactInspector] = createSignal(false);
+  createEffect(on([narrow, () => props.sidebarCloseRequest, () => props.identity], () => setCompactInspector(false), {defer:true}));
+  const closeNavigation = () => setNavigationOpen(false);
+  createEffect(on([narrow, () => props.sidebarCloseRequest, () => props.inspectorScope, () => props.page], closeNavigation));
   const [drawerLiveWidth,setDrawerLiveWidth]=createSignal<number|null>(null);
   const [layoutMotion,setLayoutMotion]=createSignal(false);
   let springFrame=0;
@@ -72,7 +90,6 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   let transitionAnimations:Animation[]=[];
   const [opened,setOpened]=createSignal<StudioPage[]>(['console']);
   const [activity,setActivity]=createSignal<'任务'|'研究库'|'自动化'|'扩展'|'设置'>('任务');
-  const [selectedFeature,setSelectedFeature]=createSignal<StudioPage | null>('console');
   const settingsMode=()=>props.page==='settings';
   let previousWorkspace = '';
   let root!: HTMLDivElement;
@@ -80,40 +97,65 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   let noticeMenu!: HTMLDetailsElement;
   let dragging: {id:ResizablePanel;start:number;size:number;prior:number;priorInspector:number;handle:HTMLElement;pointerId:number;raw:number;velocity:number;time:number}|undefined;
   const storageKey=()=>`${sizing.storagePrefix}:${props.identity}`;
-  const hidden=(id:StudioPanel)=>focused()||settingsMode()||layout().hidden[id];
+  const hidden=(id:StudioPanel)=>focused() || settingsMode() ||
+    (narrow() && (id==='tree' || id==='rail') ? !navigationOpen() :
+      narrow() && id === 'inspector' ? navigationOpen() || !compactInspector() : layout().hidden[id]);
   const mainMinimum=()=>sizing.mainMinimum(viewport().width);
   const dimensions=createMemo(()=>studioDimensions({...layout(),sizes:{...layout().sizes,inspector:Math.min(.38,layout().sizes.inspector)}},viewport().width,viewport().height,focused(),sizing.railWidth,mainMinimum()));
   const leftBoundary=()=>dimensions().rail+(hidden('tree')?0:dimensions().tree);
   const anchors=()=>inspectorAnchors(viewport().width,leftBoundary());
-  const merged=()=>!hidden('inspector')&&viewport().width>780&&(layout().inspectorMerged||(!dragging&&drawerLiveWidth()===null&&layout().sizes.inspector*viewport().width>=viewport().width-leftBoundary()-1));
-  const drawerWidth=()=>drawerLiveWidth()??(merged()?viewport().width-leftBoundary():Math.max(anchors()[0],Math.min(anchors()[anchors().length-1],viewport().width*layout().sizes.inspector)));
-  let splitShare=.38;
+  const merged = () => !hidden('inspector') && !narrow() && layout().inspectorMerged;
+  const maxWidth = () => viewport().width - leftBoundary();
+  const splitLimit = () => splitInspectorLimit(maxWidth());
+  // A full-page tab owns no split width. Older layouts stored the maximized width
+  // as well, so use the default when that value cannot describe a split.
+  const splitWidth = () => {
+    const preferred = viewport().width * layout().sizes.inspector;
+    const width = preferred > maxWidth() * .75 ? viewport().width * .36 : preferred;
+    return Math.max(anchors()[0], Math.min(width, splitLimit()));
+  };
+  const drawerWidth = () => drawerLiveWidth() ?? (merged() ? maxWidth() : splitWidth());
+  const reservedWidth = () => hidden('inspector') || merged() ? 0 : Math.max(0, Math.min(drawerWidth(), maxWidth() - splitChatMinimum));
+  const selectedFeature = () => {
+    const tab = !hidden('inspector') && props.activeInspectorTab;
+    if (!tab) return props.page;
+    if (tab === 'collaboration') return 'subagents';
+    return tab.startsWith('page:') ? tab.slice(5) : tab;
+  };
   createEffect(()=>props.onMergedChange?.(merged()));
-  createEffect(on(()=>props.splitRequest,request=>{if(!request)return;const share=Math.min(splitShare,dimensions().inspector/viewport().width);settleDrawer(share*viewport().width);}));
+  createEffect(on(() => props.splitRequest, request => {
+    if (request && merged()) settleDrawer(splitWidth());
+  }, {defer: true}));
   const reducedMotion=()=>document.documentElement.dataset.reduceMotion==='true'||window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   function stopSpring(){cancelAnimationFrame(springFrame);cancelAnimationFrame(motionFrame);springFrame=0;motionFrame=0;transitionAnimations.forEach(animation=>animation.cancel());transitionAnimations=[];setLayoutMotion(false);}
   function settleDrawer(target:number,velocity=0){
     const start=drawerWidth(),wasMerged=merged();
-    const main=root.querySelector<HTMLElement>('.studio-work'),mainWidth=main?.getBoundingClientRect().width;
     stopSpring();const max=anchors()[anchors().length-1];
+    if (target !== max) target = Math.min(target, splitLimit());
     const changingMode=wasMerged!==(target===max),fromMain=wasMerged&&props.mergedMainActive;
     setLayoutMotion(changingMode&&!reducedMotion());
-    if(target===max&&!layout().inspectorMerged)splitShare=Math.min(.38,layout().sizes.inspector);
-    setLayout(previous=>({...previous,inspectorMerged:target===max}));resize('inspector',target);save();
+    if (target === max && !wasMerged) props.companionBar.onSelect(props.companionBar.active);
+    setLayout(previous => ({
+      ...previous, inspectorMerged: target === max,
+      sizes: target === max ? previous.sizes : {...previous.sizes, inspector: target / viewport().width},
+    }));
+    save();
     if(reducedMotion()){setDrawerLiveWidth(null);return;}
     if(changingMode)motionFrame=requestAnimationFrame(()=>{
       motionFrame=0;
       if(!layoutMotion())return;
-      if(main&&mainWidth!==undefined)transitionAnimations.push(main.animate([{width:`${mainWidth}px`},{width:`${viewport().width-leftBoundary()-(target===max?0:dimensions().inspector)}px`}],{duration:420,easing:'cubic-bezier(.2,.7,.2,1)'}));
       const content=root.querySelector<HTMLElement>(target===max?'.companion-tabs':'.studio-work');
-      if(content)transitionAnimations.push(content.animate([{opacity:.35,transform:'translateY(5px)'},{opacity:1,transform:'translateY(0)'}],{duration:320,easing:'cubic-bezier(.2,.7,.2,1)'}));
+      if(content)transitionAnimations.push(content.animate([{opacity:.6},{opacity:1}],{duration:180,easing:'ease-out'}));
       const companion=root.querySelector<HTMLElement>('.studio-context>div');
-      if(fromMain&&companion)transitionAnimations.push(companion.animate([{opacity:0},{opacity:1}],{duration:280,easing:'ease-out'}));
+      if(fromMain&&companion)transitionAnimations.push(companion.animate([{opacity:.4},{opacity:1}],{duration:180,easing:'ease-out'}));
     });
     const began=performance.now();
     let width=Math.min(start,max),speed=target===max&&start>=max-16?-.55:Math.max(-2,Math.min(2,velocity)),time=began;setDrawerLiveWidth(width);
     const tick=(now:number)=>{const next=drawerSpringStep(width,speed,target,now-time);time=now;width=next.width;speed=next.velocity;setDrawerLiveWidth(width);
-      if(Math.abs(width-target)<.4&&Math.abs(speed)<.015&&(!changingMode||now-began>=440)){springFrame=0;setDrawerLiveWidth(null);setLayoutMotion(false);transitionAnimations=[];}else springFrame=requestAnimationFrame(tick);};
+      if(reducedMotion() || now-began>420 || (Math.abs(width-target)<.4&&Math.abs(speed)<.015&&(!changingMode||now-began>=180))){
+        stopSpring();
+        setDrawerLiveWidth(null);
+      }else springFrame=requestAnimationFrame(tick);};
     springFrame=requestAnimationFrame(tick);
   }
   createEffect(()=>{if(hidden('inspector')){stopSpring();setDrawerLiveWidth(null);}});
@@ -136,7 +178,6 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
     const pageGroup = studioPages.find(item => item.id === page)?.group;
     if (pageGroup) {
       setActivity(pageGroup as '任务'|'研究库'|'自动化'|'扩展'|'设置');
-      setSelectedFeature(page);
     }
     if (page !== 'settings') setOpened(previous => previous.includes(page) ? previous : [...previous, page]);
   }));
@@ -145,13 +186,35 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   });
   const save=()=>{try{localStorage.setItem(storageKey(),JSON.stringify(layout()));}catch{/* Layout remains usable without storage. */}};
   createEffect(on(() => props.inspectorRequest, request => {
-    if (request) { setFocused(false); setLayout(previous => ({...previous,hidden:{...previous.hidden,inspector:false}})); save(); }
+    if (request) {
+      closeNavigation();
+      setFocused(false);
+      if (narrow()) setCompactInspector(true);
+      else { setLayout(previous => ({...previous,hidden:{...previous.hidden,inspector:false}})); save(); }
+    }
   }));
   createEffect(on(() => props.inspectorCloseRequest, request => {
-    if (request) { setLayout(previous => ({...previous,hidden:{...previous.hidden,inspector:true}})); save(); }
+    if (request) {
+      setCompactInspector(false);
+      setLayout(previous => ({...previous,hidden:{...previous.hidden,inspector:true}})); save();
+    }
   }));
   createEffect(() => props.onInspectorVisibility?.(!hidden('inspector')&&!(merged()&&props.mergedMainActive)));
   function toggle(id:StudioPanel){
+    if (narrow() && id === 'inspector') {
+      const show = hidden(id);
+      setFocused(false);
+      closeNavigation();
+      setCompactInspector(show);
+      return;
+    }
+    if (narrow() && (id === 'rail' || id === 'tree')) {
+      const show = hidden(id);
+      setFocused(false);
+      setNavigationOpen(show);
+      if (show && root) root.scrollTop = 0;
+      return;
+    }
     if(focused()){setFocused(false);setLayout(previous=>({...previous,hidden:{rail:true,tree:true,inspector:true,dock:true,tabs:true}}));}
     setLayout(previous=>({...previous,hidden:{...previous.hidden,[id]:!previous.hidden[id]}}));save();
   }
@@ -172,9 +235,32 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
       setLayout(previous=>({...previous,sizes:{...previous.sizes,inspector:Math.min(previous.sizes.inspector,available/total)}}));
     }
   }
+  function moveDivider(event: MouseEvent) {
+    if (!dragging || ('pointerId' in event && dragging.pointerId !== event.pointerId)) return;
+    const {id, start, size} = dragging;
+    const delta = (id === 'dock' ? event.clientY : event.clientX) - start;
+    const raw = size + delta * (id === 'tree' ? 1 : -1);
+    if (raw === dragging.raw) return;
+    const now = performance.now();
+    dragging.velocity = (raw - dragging.raw) / Math.max(1, now - dragging.time);
+    dragging.raw = raw;
+    dragging.time = now;
+    if (id === 'inspector') {
+      const [min, max] = bounds(id);
+      dragging.handle.dataset.drop = snapInspector(raw, 0, anchors()) === max ? 'expand' : 'split';
+      setDrawerLiveWidth(rubberWidth(raw, min, max));
+    } else resize(id, raw);
+  }
+  function releaseDivider(event: MouseEvent) {
+    if (!dragging || event.button !== 0 || ('pointerId' in event && dragging.pointerId !== event.pointerId)) return;
+    // A fast drag can release beyond the last coalesced pointermove.
+    moveDivider(event);
+    finishDrag();
+  }
   function finishDrag(cancel=false){
     if(!dragging)return;
     const last=dragging;dragging=undefined;
+    delete last.handle.dataset.drop;
     if(cancel)setLayout(previous=>({...previous,sizes:{...previous.sizes,[last.id]:last.prior,...(last.id==='tree'?{inspector:last.priorInspector}:{})}}));
     if(last.handle.hasPointerCapture(last.pointerId))last.handle.releasePointerCapture(last.pointerId);
     delete document.body.dataset.studioResizing;
@@ -187,16 +273,25 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
       hidden={hidden(id)} aria-label={`调整${studioPanels[id]}${id==='dock'?'高度':'宽度'}`}
       aria-orientation={id==='dock'?'horizontal':'vertical'} aria-controls={`studio-${id}`}
       aria-valuemin={Math.round(bounds(id)[0])} aria-valuemax={Math.round(bounds(id)[1])} aria-valuenow={Math.round(id==='inspector'?drawerWidth():dimensions()[id])}
-      title="拖动调整比例；双击重置；方向键微调；Enter 收起"
+      title={id === 'inspector' ? '向左拖动展开为完整界面，向右拖动恢复分栏。双击重置，方向键微调，Enter 收起' : '拖动调整比例，双击重置，方向键微调，Enter 收起'}
       onPointerDown={event=>{if(event.button!==0)return;event.preventDefault();event.currentTarget.focus();const size=id==='inspector'?drawerWidth():dimensions()[id];stopSpring();dragging={id,start:id==='dock'?event.clientY:event.clientX,size,raw:size,velocity:0,time:performance.now(),prior:layout().sizes[id],priorInspector:layout().sizes.inspector,handle:event.currentTarget,pointerId:event.pointerId};event.currentTarget.setPointerCapture(event.pointerId);document.body.dataset.studioResizing=id==='dock'?'row':'column';}}
-      onPointerMove={event=>{if(!dragging||dragging.pointerId!==event.pointerId)return;const delta=(id==='dock'?event.clientY:event.clientX)-dragging.start;const raw=dragging.size+delta*(id==='tree'?1:-1),now=performance.now();dragging.velocity=(raw-dragging.raw)/Math.max(1,now-dragging.time);dragging.raw=raw;dragging.time=now;resize(id,raw);if(id==='inspector')setDrawerLiveWidth(rubberWidth(raw,bounds(id)[0],bounds(id)[1]));}}
-      onPointerUp={()=>finishDrag()} onPointerCancel={()=>finishDrag(true)} onLostPointerCapture={()=>finishDrag()}
-      onDblClick={()=>{if(id==='inspector'){settleDrawer(snapInspector(defaultStudioLayout().sizes.inspector*viewport().width,0,anchors()));return;}setLayout(previous=>({...previous,sizes:{...previous.sizes,[id]:defaultStudioLayout().sizes[id]}}));save();}}
+      onPointerMove={moveDivider}
+      onPointerCancel={event=>{if (dragging?.pointerId === event.pointerId) finishDrag(true);}}
+      onLostPointerCapture={event=>{if (dragging?.pointerId === event.pointerId) finishDrag();}}
+      onDblClick={()=>{if(id==='inspector'){settleDrawer(snapInspector(defaults().sizes.inspector*viewport().width,0,anchors()));return;}setLayout(previous=>({...previous,sizes:{...previous.sizes,[id]:defaults().sizes[id]}}));save();}}
       onKeyDown={event=>{
         if(event.key==='Enter'){event.preventDefault();toggle(id);menu.querySelector('summary')?.focus();return;}
         const delta:Record<string,number>=id==='dock'?{ArrowUp:16,ArrowDown:-16}:id==='tree'?{ArrowRight:16,ArrowLeft:-16}:{ArrowLeft:16,ArrowRight:-16};
         if(!(event.key in delta)&&!['Home','End'].includes(event.key))return;
-        event.preventDefault();if(id==='inspector'){const points=anchors(),current=drawerWidth(),max=points[points.length-1];settleDrawer(event.key==='Home'?points[0]:event.key==='End'?max:current>max*.75&&delta[event.key]<0?Math.max(points[0],max*.75):snapInspector(current+delta[event.key],0,points));return;}resize(id,event.key==='Home'?bounds(id)[0]:event.key==='End'?bounds(id)[1]:dimensions()[id]+delta[event.key]);save();
+        event.preventDefault();
+        if (id === 'inspector') {
+          if (event.key === 'Home') settleDrawer(anchors()[0]);
+          else if (event.key === 'End' || (event.key === 'ArrowLeft' && drawerWidth() >= splitLimit())) settleDrawer(maxWidth());
+          else settleDrawer(Math.max(anchors()[0], Math.min(splitLimit(), drawerWidth()+delta[event.key])));
+          return;
+        }
+        resize(id,event.key==='Home'?bounds(id)[0]:event.key==='End'?bounds(id)[1]:dimensions()[id]+delta[event.key]);
+        save();
       }} />
   );
   let inspectorPicker: HTMLDivElement | undefined;
@@ -204,63 +299,150 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   let inspectorPickerLeaveTimer: number | undefined;
   const [inspectorPickerOpen, setInspectorPickerOpen] = createSignal(false);
   const [inspectorPickerPinned, setInspectorPickerPinned] = createSignal(false);
+  const [tabQuery, setTabQuery] = createSignal('');
+  const showTabSearch = () => (props.inspectorTabs?.length || 0) >= 6;
+  const matchingTabs = createMemo(() => {
+    const tabs = props.inspectorTabs || [];
+    const query = showTabSearch() && tabQuery().trim().toLocaleLowerCase();
+    return query ? tabs.filter(tab => [tab.label,tab.title].some(text => text?.toLocaleLowerCase().includes(query))) : tabs;
+  });
   const cancelInspectorPickerLeave = () => clearTimeout(inspectorPickerLeaveTimer);
   onCleanup(cancelInspectorPickerLeave);
   function closeInspectorPicker(returnFocus = false) {
     cancelInspectorPickerLeave();
     setInspectorPickerOpen(false);
     setInspectorPickerPinned(false);
+    setTabQuery('');
     if (returnFocus) inspectorPickerTrigger?.focus();
   }
   onMount(()=>{
     const observer=new ResizeObserver(()=>{finishDrag(true);stopSpring();setDrawerLiveWidth(null);setViewport({width:root.clientWidth,height:root.clientHeight});});observer.observe(root);
     const blur=()=>finishDrag(true);
-    const release=()=>finishDrag();
-    const key=(event:KeyboardEvent)=>{if(event.key==='Escape'){closeInspectorPicker();finishDrag(true);if(menu.open){menu.open=false;menu.querySelector('summary')?.focus();}if(noticeMenu?.open){noticeMenu.open=false;noticeMenu.querySelector('summary')?.focus();}}};
-    const click=(event:MouseEvent)=>{if(!menu.contains(event.target as Node))menu.open=false;if(noticeMenu && !noticeMenu.contains(event.target as Node))noticeMenu.open=false;};
+    const key=(event:KeyboardEvent)=>{
+      if(event.key!=='Escape' || event.defaultPrevented || document.querySelector('dialog[open]')) return;
+      finishDrag(true);
+      if (inspectorPickerOpen()) return closeInspectorPicker();
+      if (menu.open) { menu.open=false; menu.querySelector('summary')?.focus(); return; }
+      if (noticeMenu?.open) { noticeMenu.open=false; noticeMenu.querySelector('summary')?.focus(); return; }
+      if (navigationOpen()) { closeNavigation(); root.querySelector<HTMLButtonElement>('.studio-nav-toggle')?.focus(); }
+    };
+    const click = (event: MouseEvent) => {
+      // "More" and "later" remove their own trigger before the click bubbles.
+      const path = event.composedPath();
+      if (!path.includes(menu)) menu.open = false;
+      if (noticeMenu && !path.includes(noticeMenu)) noticeMenu.open = false;
+    };
     const dismissPicker = (event: PointerEvent) => {
       if (inspectorPickerOpen() && !inspectorPicker?.contains(event.target as Node)) closeInspectorPicker();
     };
+    // Quoting from a panel should restore the chat before its editor receives focus.
+    const revealChat = () => {
+      if (!narrow()) return;
+      closeNavigation();
+      setCompactInspector(false);
+    };
+    window.addEventListener('tcode-focus-composer', revealChat, true);
+    onCleanup(() => window.removeEventListener('tcode-focus-composer', revealChat, true));
     document.addEventListener('pointerdown', dismissPicker);
     onCleanup(() => document.removeEventListener('pointerdown', dismissPicker));
-    window.addEventListener('pointerup',release,true);window.addEventListener('mouseup',release,true);
+    window.addEventListener('pointerup',releaseDivider,true);window.addEventListener('mouseup',releaseDivider,true);
     window.addEventListener('blur',blur);window.addEventListener('keydown',key);document.addEventListener('click',click);
-    onCleanup(()=>{observer.disconnect();finishDrag(true);stopSpring();window.removeEventListener('pointerup',release,true);window.removeEventListener('mouseup',release,true);window.removeEventListener('blur',blur);window.removeEventListener('keydown',key);document.removeEventListener('click',click);});
+    onCleanup(()=>{observer.disconnect();finishDrag(true);stopSpring();window.removeEventListener('pointerup',releaseDivider,true);window.removeEventListener('mouseup',releaseDivider,true);window.removeEventListener('blur',blur);window.removeEventListener('keydown',key);document.removeEventListener('click',click);});
   });
   const Frame = (slot: {children: JSX.Element}) => (
-    <div ref={root} class="studio-shell" classList={{'studio-layout-motion':layoutMotion()}} data-merged={merged()} data-merged-main={merged()&&props.mergedMainActive} data-drawer-overlay={!hidden('inspector')&&drawerWidth()>dimensions().inspector+1} data-focus={focused()} data-page={props.page} style={{'--studio-drawer-width':`${drawerWidth()}px`,'--studio-rail':`${dimensions().rail}px`,'--studio-tree':`${hidden('tree')?0:dimensions().tree}px`,'--studio-inspector':`${hidden('inspector')||merged()?0:dimensions().inspector}px`,'--studio-dock':`${dimensions().dock}px`}}>
+    <div ref={root} class="studio-shell" classList={{'studio-layout-motion':layoutMotion()}} data-tone={dark()?'dark':'light'} data-nav={!hidden('tree') && !narrow()} data-merged={merged()} data-merged-main={merged()&&props.mergedMainActive} data-drawer-overlay={!hidden('inspector')&&drawerWidth()>reservedWidth()+1} data-focus={focused()} data-page={props.page} style={{'--studio-drawer-width':`${drawerWidth()}px`,'--studio-rail':`${dimensions().rail}px`,'--studio-tree':`${hidden('tree')?0:dimensions().tree}px`,'--studio-inspector':`${reservedWidth()}px`,'--studio-dock':`${dimensions().dock}px`}}>
       <a class="studio-skip" href="#studio-main">跳到主工作区</a>
       {slot.children}
     </div>
   );
   const Brand = () => (
-    <>
-      <button class="studio-brand" onClick={()=>props.onNavigate('console')} aria-label="返回主聊天"><span>t</span><b>Tcode</b></button>
-      <span class="studio-breadcrumb" title={props.workspaceLabel || props.workspace}>{props.workspaceLabel || props.workspace || '选择工作区'} <i>/</i> {activeTitle()}</span>
-    </>
+    <button type="button" class="studio-brand" onClick={() => {
+      setCompactInspector(false);
+      if (merged()) props.companionBar.onMain();
+      props.onNavigate('console');
+      closeNavigation();
+    }} aria-label="返回主聊天" data-hint="BenchThread · 返回主聊天">
+      <BenchThreadMark/>
+      <b>BenchThread</b>
+    </button>
   );
-  const Notices = () => (
-    <details ref={noticeMenu} class="studio-notices" data-review={visibleNotices().some(notice => notice.kind === 'review')} hidden={!visibleNotices().length}>
-      <summary aria-label={`运行提醒，共 ${visibleNotices().length} 项`} title="待处理运行；查看不会自动完成审核">
-        <span class="studio-notices-dot" aria-hidden="true" />
-        <span>运行提醒 {visibleNotices().length}</span>
+  const Notices = () => {
+    type Category = 'review' | 'running' | 'receipts';
+    const [open, setOpen] = createSignal(false);
+    const [chosen, choose] = createSignal<Category>();
+    const [receipts, setReceipts] = createSignal(0);
+    const review = createMemo(() => visibleNotices().filter(n => n.kind === 'review'));
+    const running = createMemo(() => visibleNotices().filter(n => n.kind !== 'review'));
+    const total = () => visibleNotices().length + receipts();
+    const available = () => props.notices.length + receipts() > 0;
+    const categories = [
+      { key: 'review', label: '待处理', count: () => review().length },
+      { key: 'running', label: '运行中', count: () => running().length },
+      { key: 'receipts', label: '回执', count: receipts },
+    ] as const;
+    // An empty category with hidden rows must still be reachable from receipts.
+    const hasItems = (key: Category) => key === 'receipts' ? receipts() > 0
+      : props.notices.some(n => (n.kind === 'review') === (key === 'review'));
+    const active = () => categories.find(c => c.key === chosen() && hasItems(c.key))?.key
+      || categories.find(c => c.count())?.key || categories.find(c => hasItems(c.key))?.key;
+    const current = () => active() === 'review' ? review() : running();
+    const close = () => { noticeMenu.open = false; };
+    createEffect(() => { if (!available() && noticeMenu) close(); });
+    createEffect(on(() => [props.workspace, props.identity], close, {defer:true}));
+    function toggle() {
+      // Don't switch category out from under someone reading a receipt.
+      if (noticeMenu.open) choose(active());
+      else choose(undefined);
+      setOpen(noticeMenu.open);
+    }
+    return <><span class="sr-only" role="status" aria-atomic="true">{total() ? `运行提醒 ${total()} 项，待处理 ${review().length} 项` : ''}</span>
+    <details ref={noticeMenu} class="studio-notices" onToggle={toggle}
+      data-review={review().length > 0} hidden={!available()}>
+      <summary aria-label={`运行提醒，共 ${total()} 项，其中待处理 ${review().length} 项，任务回执 ${receipts()} 项${hiddenCount() ? '，另有 ' + hiddenCount() + ' 项已隐藏' : ''}`} data-hint={total() ? '运行提醒' : '恢复已隐藏的提醒'}>
+        <StudioGlyph name="bell" size={17}/>
+        <Show when={total() > 0}><span aria-hidden="true">{total() > 99 ? '99+' : total()}</span></Show>
       </summary>
-      <div class="studio-notices-menu">
-        <b>{props.workspace ? '当前工作区' : '当前账号'}</b>
-        <p class="px-2 text-xs">查看不会完成审核。隐藏只关闭这条提醒；运行有新变化时会再次提醒。</p>
-        <For each={visibleNotices()}>{notice=><div>
-          <button onClick={()=>{noticeMenu.open=false;props.onNoticeSelect(notice);}}>
-          <span class={`studio-notice-kind studio-notice-kind-${notice.kind}`}>{notice.kind==='review'?(notice.page==='review'?'待审核':'待处理提案'):notice.kind==='workflow'?'Workflow 运行':'异步运行'}</span>
-          <span class="studio-notice-title" title={notice.title}>{notice.title}</span>
-          <span aria-hidden="true">↗</span>
-        </button>
-        <button aria-label={`隐藏提醒：${notice.title}`} onClick={() => hideNotice(notice)}>隐藏提醒</button>
-        </div>}</For>
+      <div class="studio-notices-menu" role="region" aria-label="运行提醒">
+        <div class="notice-kinds" role="group" aria-label="提醒分类">
+          <For each={categories}>{tab =>
+            <button type="button" class="notice-kind" data-kind={tab.key} aria-pressed={active() === tab.key}
+              disabled={!hasItems(tab.key)} onClick={() => choose(tab.key)}>{tab.label}<span>{tab.count() || (hasItems(tab.key) ? '已隐藏' : 0)}</span></button>
+          }</For>
+          <button type="button" class="notice-close" aria-label="关闭运行提醒" onClick={() => {
+            close(); noticeMenu.querySelector('summary')?.focus();
+          }}><StudioGlyph name="close" size={16}/></button>
+        </div>
+        <Show when={open() && active() !== 'receipts' && current().length && active()} keyed>{_kind =>
+          <NoticeList label={props.workspace ? '当前工作区' : '当前账号'} items={current()} keyOf={noticeKey}
+            searchText={n => [n.reason, n.title, n.externalId, n.runtimeId].join(' ')}>
+            {n => <div class="notice-line">
+              <button type="button" class="notice-link" data-hint={[n.reason,n.title].filter(Boolean).join(' · ')}
+                onClick={() => { close(); props.onNoticeSelect(n); }}>
+                <StudioGlyph name={n.page} size={17}/>
+                <span class="notice-title">{n.reason || n.title}</span>
+                <small>{n.reason ? n.externalId : n.kind==='review' ? (n.page==='review' ? '审核' : '提案') : n.kind==='workflow' ? '流程' : '任务'}</small>
+              </button>
+              <button type="button" class="notice-hide" aria-label={'隐藏提醒：'+n.title} data-hint="仅隐藏提醒，不改变任务状态"
+                onClick={() => {
+                  hideNotice(n);
+                  noticeMenu.querySelector<HTMLButtonElement>('.notice-unhide')?.focus();
+                }}><StudioGlyph name="close" size={15}/></button>
+            </div>}
+          </NoticeList>}
+        </Show>
+        {props.completionNotices?.(setReceipts, close, () => open() && active() === 'receipts')}
+        <Show when={active() !== 'receipts' && hiddenCount() > 0}>
+          <button type="button" class="notice-unhide" onClick={() => {
+            restoreNotices();
+            noticeMenu.querySelector<HTMLButtonElement>('.notice-kind[aria-pressed=true]')?.focus();
+          }}>恢复已隐藏的 {hiddenCount()} 条提醒</button>
+        </Show>
       </div>
-    </details>
-  );
+    </details></>;
+  };
   const FocusButton = () => (
-    <button aria-pressed={focused()} onClick={()=>setFocused(!focused())}>{focused()?'退出专注':'专注模式'}</button>
+    <button type="button" class="studio-focus-button" aria-pressed={focused()} onClick={()=>setFocused(!focused())}
+      data-hint="" aria-label={focused()?'退出专注':'专注模式'}><StudioGlyph name="focus"/></button>
   );
   const OpenedTabs = () => (
     <div ref={inspectorPicker} class="studio-inspector-toggle-wrap"
@@ -274,7 +456,27 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
         if (inspectorPickerPinned() || document.activeElement?.closest('.studio-open-tabs-picker')) return;
         inspectorPickerLeaveTimer = window.setTimeout(() => closeInspectorPicker(), 240);
       }}
-      onKeyDown={event=>{if (event.key === 'Escape' && inspectorPickerOpen()) { event.stopPropagation(); closeInspectorPicker(true); }}}
+      onKeyDown={event=>{
+        if (event.isComposing || event.altKey || event.metaKey || event.ctrlKey) return;
+        if (event.key === 'Escape' && inspectorPickerOpen()) {
+          event.preventDefault(); event.stopPropagation(); closeInspectorPicker(true); return;
+        }
+        const search = event.target instanceof HTMLInputElement;
+        if (search && event.key === 'Enter') {
+          event.preventDefault();
+          event.currentTarget.querySelector<HTMLButtonElement>('.studio-tab-options button')?.click();
+          return;
+        }
+        if (!['ArrowUp','ArrowDown','Home','End'].includes(event.key) || (search && ['Home','End'].includes(event.key))) return;
+        event.preventDefault();
+        setInspectorPickerOpen(true);
+        setInspectorPickerPinned(true);
+        const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('.studio-tab-options button')];
+        const index = items.indexOf(event.target as HTMLButtonElement);
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 :
+          event.key === 'ArrowUp' ? (index <= 0 ? items.length - 1 : index - 1) : (index + 1) % items.length;
+        items[next]?.focus();
+      }}
       onFocusOut={event=>{if (!event.currentTarget.contains(event.relatedTarget as Node | null)) closeInspectorPicker();}}>
       <button ref={inspectorPickerTrigger} type="button" class="studio-inspector-toggle"
         aria-label={`已打开的标签页，${props.inspectorTabs?.length || 0} 个`}
@@ -282,24 +484,30 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
         onClick={()=>{
           cancelInspectorPickerLeave();
           if (inspectorPickerPinned()) closeInspectorPicker();
-          else { setInspectorPickerPinned(true); setInspectorPickerOpen(true); }
-        }}><span>{props.inspectorTabs?.length || 0}</span></button>
+          else {
+            setInspectorPickerPinned(true); setInspectorPickerOpen(true);
+            inspectorPicker?.querySelector<HTMLInputElement>('input')?.focus();
+          }
+        }}><StudioGlyph name="layers"/><span>{props.inspectorTabs?.length || 0}</span></button>
       <Show when={inspectorPickerOpen()}>
         <div class="studio-open-tabs-anchor">
           <div id="studio-open-tabs-picker" class="studio-open-tabs-picker" role="group" aria-label="已打开的标签页">
             <b>已打开的标签页</b>
-            <For each={props.inspectorTabs}>{tab=>{
+            <Show when={showTabSearch()}><input aria-label="搜索已打开的标签页" type="search" value={tabQuery()}
+              placeholder="搜索标签页" onInput={event => setTabQuery(event.currentTarget.value)}/></Show>
+            <div class="studio-tab-options">
+            <For each={matchingTabs()}>{tab=>{
               const active = () => !hidden('inspector') && tab.id === props.activeInspectorTab;
-              return <button type="button" title={tab.label} aria-current={active() ? 'true' : undefined}
+              return <button type="button" title={tab.title || tab.label} aria-current={active() ? 'true' : undefined}
                 onClick={() => {
                   props.onInspectorTabSelect?.(tab.id);
                   closeInspectorPicker(true);
-                  requestAnimationFrame(() => root.querySelector('.companion-tab[data-active=true]')?.scrollIntoView({block: 'nearest', inline: 'nearest'}));
                 }}>
-                <span>{tab.label}</span><Show when={active()}><small aria-hidden="true">当前</small></Show>
+                <StudioGlyph name={tabGlyph(tab.id)} size={16}/><span>{tab.label}</span><Show when={active()}><StudioGlyph name="check" size={15}/></Show>
               </button>;
             }}</For>
-            <Show when={!props.inspectorTabs?.length}><p>暂无打开的标签页</p></Show>
+            <Show when={!matchingTabs().length}><p role="status">{props.inspectorTabs?.length ? '没有匹配的标签页' : '暂无打开的标签页'}</p></Show>
+            </div>
             <Show when={!hidden('inspector')}><button type="button" class="studio-open-tabs-hide"
               onClick={()=>{toggle('inspector');closeInspectorPicker(true);}}>隐藏右侧面板</button></Show>
           </div>
@@ -308,43 +516,101 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
     </div>
   );
   const LayoutMenu = (slot: {device: string}) => (
-    <details ref={menu} class="studio-layout-menu"><summary>布局与面板</summary><div>
-      <b>显示区域</b><For each={Object.keys(studioPanels) as StudioPanel[]}>{id=><label><input type="checkbox" checked={!hidden(id)} onChange={()=>toggle(id)}/>{studioPanels[id]}</label>}</For>
-      <p>拖动边界调整比例，双击重置。方向键可微调，Enter 收起。</p>
+    <details ref={menu} class="studio-layout-menu"><summary aria-label="布局与面板" data-hint=""><StudioGlyph name="layout"/></summary><div>
+      <b>显示区域</b><For each={(Object.keys(studioPanels) as StudioPanel[]).filter(id=>!narrow()||id!=='rail')}>{id=><label><input type="checkbox" checked={!hidden(id)} onChange={()=>toggle(id)}/>{studioPanels[id]}</label>}</For>
+      <Show when={!narrow()}><p>拖动边界或用方向键调整，双击重置。</p></Show>
       <button onClick={()=>{setLayout(defaults());setFocused(false);save();}}>恢复默认布局</button>
-      <small>比例与开关按账号保存在{slot.device}</small>
+      <small>固定工具与布局按账号保存在{slot.device}</small>
     </div></details>
   );
+  let featureGroup: HTMLDetailsElement | undefined;
   const GroupButton = (slot: {group: ReturnType<typeof activity>}) => (
-    <button aria-label={slot.group} aria-current={activity()===slot.group?'page':undefined} onClick={()=>{
+    <button data-hint="" aria-label={slot.group} aria-current={activity()===slot.group?'page':undefined} onClick={()=>{
       if(slot.group==='设置'){props.onNavigate('settings');return;}
       setActivity(slot.group);setFocused(false);
+      if (featureGroup) {
+        featureGroup.open = true;
+        featureGroup.parentElement?.scrollTo({top:0});
+        if (narrow()) featureGroup.closest('.studio-explorer')?.scrollTo({top:0});
+      }
       const target=settingsMode()?pages.find(item=>item.group===slot.group)?.id:null;
-      setSelectedFeature(target || null);if(target)props.onNavigate(target);
-      setLayout(previous=>({...previous,hidden:{...previous.hidden,tree:false}}));save();
-    }}><ActivityIcon name={slot.group}/><span class="studio-rail-label" role="tooltip">{slot.group}</span></button>
+      if(target)props.onNavigate(target);
+      if (!narrow()) {setLayout(previous=>({...previous,hidden:{...previous.hidden,tree:false}}));save();}
+    }}><StudioGlyph name={slot.group} size={19}/><span class="studio-group-label">{slot.group}</span></button>
   );
+  const pinned = createMemo(() => layout().pinnedPages.flatMap(id => pages.filter(page => page.id === id)));
+  const togglePin = (id: StudioPage) => {
+    setLayout(previous => ({
+      ...previous,
+      pinnedPages: previous.pinnedPages.includes(id)
+        ? previous.pinnedPages.filter(page => page !== id)
+        : [...previous.pinnedPages, id],
+    }));
+    save();
+  };
+  const openFeature = (id: StudioPage) => {
+    closeNavigation();
+    props.onNavigate(id);
+  };
   const FeatureList = () => (
-    <nav class="studio-resource-nav" aria-label="功能导航"><details open><summary>功能与工作区</summary>
-      <For each={[activity()]}>{group=><div class="studio-nav-group"><For each={pages.filter(item=>item.group===group)}>{item=>{
-        const count=()=>props.noticeCounts[item.id as keyof StudioShellProps['noticeCounts']] || 0;
-        return <button aria-current={selectedFeature()===item.id?'page':undefined} aria-label={`${item.label}${count()?`，${count()} 项提醒`:''}`} onClick={()=>{setSelectedFeature(item.id);props.onNavigate(item.id);}}><span>{item.mark}</span>{item.label}<Show when={count()>0}><strong class="studio-nav-count">{count()}</strong></Show></button>;
-      }}</For><Show when={group==='扩展'}>{props.pluginNavigation}<button data-testid="skill-center-trigger" aria-label={`Skill Center，${props.skillCount} 个 Skill`} onClick={props.onOpenSkillCenter}><span>技</span>Skill Center<strong class="studio-nav-count">{props.skillCount}</strong></button></Show></div>}</For>
+    <nav class="studio-resource-nav" aria-label="功能导航"><details ref={featureGroup} open><summary>{activity()}<StudioGlyph name="down" size={14}/></summary>
+      <Show when={pinned().length}>
+        <div class="studio-pinned" role="group" aria-label="常用工具">
+          <For each={pinned()}>{item =>
+            <button type="button" aria-current={selectedFeature()===item.id?'page':undefined}
+              aria-label={`打开固定的${item.label}`} onClick={() => openFeature(item.id)}>{item.label}</button>
+          }</For>
+        </div>
+      </Show>
+      <For each={[activity()]}>{group=><div class="studio-nav-group" data-group={group}>
+        <For each={pages.filter(item=>item.group===group)}>{item=>{
+          const count=()=>props.noticeCounts[item.id as keyof StudioShellProps['noticeCounts']] || 0;
+          const isPinned=()=>layout().pinnedPages.includes(item.id);
+          const pinLabel=()=>`${isPinned()?'取消固定':'固定'}${item.label}`;
+          return <div class="studio-feature-row">
+            <button type="button" aria-current={selectedFeature()===item.id?'page':undefined}
+              aria-label={`${item.label}${count()?`，${count()} 项提醒`:''}`} onClick={()=>openFeature(item.id)}>
+              <StudioGlyph name={item.id} size={16}/>{item.label}<Show when={count()>0}><strong class="studio-nav-count">{count()}</strong></Show>
+            </button>
+            <button type="button" class="studio-pin" data-hint="" aria-label={pinLabel()}
+              aria-pressed={isPinned()} onClick={() => togglePin(item.id)}>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill={isPinned()?'currentColor':'none'} stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m15 3 6 6-2 1-5 5v4l-9-9h4l5-5zM9.5 14.5 3 21"/>
+              </svg>
+            </button>
+          </div>;
+        }}</For>
+        <Show when={group==='扩展'}>{props.pluginNavigation}<button data-testid="skill-center-trigger" aria-label={`Skill Center，${props.skillCount} 个 Skill`} onClick={props.onOpenSkillCenter}><StudioGlyph name="skill" size={16}/>Skill Center<strong class="studio-nav-count">{props.skillCount}</strong></button></Show>
+      </div>}</For>
     </details></nav>
   );
+  const researchTabs = () => props.page === 'console' && Boolean(props.contextTabs?.length);
   const WorkTabs = () => (
-    <nav class="studio-tabs" aria-label="工作标签" hidden={hidden('tabs')}><For each={opened()}>{id=>{
+    <nav class="studio-tabs" aria-label={hidden('tabs') && researchTabs() ? '研究会话导航' : '工作标签'}
+      data-research={researchTabs()} hidden={hidden('tabs') && !researchTabs()}>
+      <For each={hidden('tabs') ? ['console'] as StudioPage[] : opened()}>{id=>{
       const active=()=>props.page===id && (id!=='console' || !props.contextTabs?.length || props.activeContextTab==='task');
       return <div data-active={active()}>
       <button aria-current={active()?'page':undefined} onClick={()=>{props.onNavigate(id);if(id==='console')props.onContextTabSelect?.('task');}}>{studioPages.find(p=>p.id===id)?.label}</button>
       <Show when={id!=='console'}><button aria-label={`关闭${studioPages.find(p=>p.id===id)?.label}标签`} onClick={()=>{setOpened(previous=>previous.filter(value=>value!==id));if(props.page===id)props.onNavigate('console');}}>×</button></Show>
     </div>}}</For><Show when={props.page==='console'}><For each={props.contextTabs || []}>{tab=><div data-active={props.activeContextTab===tab.id}>
       <button aria-current={props.activeContextTab===tab.id?'page':undefined} onClick={()=>props.onContextTabSelect?.(tab.id)}>{tab.label}</button>
-    </div>}</For></Show></nav>
+    </div>}</For></Show>
+      <Show when={researchTabs() && props.onRelatedSessions}>
+        <button class="session-related" type="button" aria-haspopup="dialog" onClick={props.onRelatedSessions}>
+          同课题会话 <b>{props.relatedSessionCount}</b>
+        </button>
+      </Show>
+    </nav>
   );
   const Dock = () => (
     <section id="studio-dock" class="studio-execution" hidden={hidden('dock')} aria-label="底部执行区"><header><nav><For each={studioPages.filter(p=>['jobs','review','workflow','subagents'].includes(p.id))}>{item=><button onClick={()=>props.onNavigate(item.id)}>{item.label}</button>}</For></nav><button aria-label="收起执行区" onClick={()=>toggle('dock')}>×</button></header><div>{props.dock}</div></section>
   );
-  return { Frame, Brand, Notices, FocusButton, OpenedTabs, LayoutMenu, GroupButton, FeatureList, WorkTabs, Dock,
-    hidden, toggle, focused, settingsMode, activeTitle, activity, layout, setLayout, save, divider };
+  const expandInspector = () => {
+    if (narrow() || hidden('inspector')) return;
+    const points = anchors();
+    settleDrawer(points[points.length - 1]);
+  };
+  return { Frame, Brand, Notices, dark, toggleTheme, expandInspector, FocusButton, OpenedTabs, LayoutMenu, GroupButton, FeatureList, WorkTabs, Dock,
+    narrow, hidden, toggle, focused, settingsMode, activeTitle, activity, layout, setLayout, save, divider };
 }

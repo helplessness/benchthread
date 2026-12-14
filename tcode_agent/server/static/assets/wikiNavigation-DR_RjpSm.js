@@ -1,0 +1,1 @@
+function n(e={}){window.dispatchEvent(new CustomEvent("tcode-open-evidence-library",{detail:e}))}function i(e={}){window.dispatchEvent(new CustomEvent("tcode-open-paper-wiki",{detail:e}))}export{i as a,n as o};

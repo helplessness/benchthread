@@ -1,4 +1,7 @@
 import { confirmAction } from './FeedbackDialog';
+import { preserveRows } from '../utils/preserveRows';
+import { StudioGlyph } from './StudioGlyph';
+import { RefreshButton } from './PanelToolbar';
 import {
   For,
   Show,
@@ -129,6 +132,28 @@ export default function ProteinRunsWorkspace(props: ProteinRunsWorkspaceProps) {
   let listRequest = 0;
   let detailRequest = 0;
   let appliedFocusKey: number | undefined;
+  let activeWorkspace: string | undefined;
+  const [detailOpen, setDetailOpen] = createSignal(false);
+  let backButton!: HTMLButtonElement;
+  let list!: HTMLElement;
+  let detailPane!: HTMLElement;
+
+  function revealDetail() {
+    setDetailOpen(true);
+    requestAnimationFrame(() => {
+      if (!detailPane?.isConnected) return;
+      detailPane.scrollTop = 0;
+      if (backButton.getClientRects().length) backButton.focus({ preventScroll:true });
+    });
+  }
+  function returnToList() {
+    setDetailOpen(false);
+    requestAnimationFrame(() => {
+      const row = list?.querySelector<HTMLButtonElement>('button[aria-current=true]') || list?.querySelector('button');
+      row?.focus({ preventScroll:true });
+      row?.scrollIntoView({ block:'nearest', behavior:'instant' });
+    });
+  }
 
   const workspaceLabel = createMemo(() => props.workspaceId || 'workspace-1');
 
@@ -163,7 +188,7 @@ export default function ProteinRunsWorkspace(props: ProteinRunsWorkspaceProps) {
       const payload = await listProteinRuns(props.workspaceId);
       if (requestId !== listRequest) return;
       const nextRuns = Array.isArray(payload.runs) ? payload.runs : [];
-      setRuns(nextRuns);
+      setRuns(previous => preserveRows(previous, nextRuns, run => run.run_id));
       setWatcher(payload.watcher || null);
       const current = selectedRunId();
       const requested = props.focusRequest?.key !== appliedFocusKey ? props.focusRequest?.runId : '';
@@ -171,7 +196,10 @@ export default function ProteinRunsWorkspace(props: ProteinRunsWorkspaceProps) {
         ? current
         : current && detail()?.run.run_id === current ? current : nextRuns[0]?.run_id || '');
       setSelectedRunId(nextSelected);
-      if (requested) appliedFocusKey = props.focusRequest?.key;
+      if (requested) {
+        appliedFocusKey = props.focusRequest?.key;
+        revealDetail();
+      }
       setLastUpdatedAt(payload.generated_at || new Date().toISOString());
       if (nextSelected) {
         await loadDetail(nextSelected, showLoading);
@@ -187,6 +215,7 @@ export default function ProteinRunsWorkspace(props: ProteinRunsWorkspaceProps) {
   };
 
   const selectRun = (runId: string) => {
+    revealDetail();
     if (runId === selectedRunId() && detail()) return;
     setSelectedRunId(runId);
     setDetail(null);
@@ -202,9 +231,14 @@ export default function ProteinRunsWorkspace(props: ProteinRunsWorkspaceProps) {
     const workspaceId = props.workspaceId || '';
     void props.focusRequest;
     if (!active) return;
-    void workspaceId;
-    setSelectedRunId('');
-    setDetail(null);
+    if (workspaceId !== activeWorkspace) {
+      activeWorkspace = workspaceId;
+      appliedFocusKey = undefined;
+      detailRequest++;
+      setRuns([]); setDetail(null); setSelectedRunId(''); setDetailOpen(false);
+      setActionNotice(''); setActionError(''); setDeleteNotice(''); setWatcher(null); setLastUpdatedAt('');
+      setLoadingDetail(false);
+    }
     void loadRuns(true);
   });
 
@@ -305,7 +339,7 @@ export default function ProteinRunsWorkspace(props: ProteinRunsWorkspaceProps) {
     const confirmed = await confirmAction(
       `确认永久删除运行“${userFacingTitle(run.title, '蛋白计算')}”吗？该运行的输入快照、输出产物和检查点会一并删除，原聊天消息不受影响。`,
     );
-    if (!confirmed) return;
+    if (!confirmed || current()?.run.run_id !== run.run_id || props.active === false) return;
     setActionLoading('delete');
     setActionError('');
     setActionNotice('');
@@ -316,6 +350,7 @@ export default function ProteinRunsWorkspace(props: ProteinRunsWorkspaceProps) {
       setRuns((items) => items.filter((item) => item.run_id !== run.run_id));
       setSelectedRunId('');
       setDetail(null);
+      returnToList();
       setDeleteNotice(
         `已删除运行（${result.removed_output_count} 个输出，${result.removed_attempt_count} 次计算尝试）`,
       );
@@ -328,28 +363,13 @@ export default function ProteinRunsWorkspace(props: ProteinRunsWorkspaceProps) {
   };
 
   return (
-    <section class="flex min-h-0 min-w-0 flex-1 flex-col bg-[#0f1418]/76">
-      <header class="flex flex-wrap items-start justify-between gap-3 border-b border-[#2a3136] bg-[#0d1216]/88 px-5 py-4">
-        <div>
-          <div class="text-[10px] font-semibold uppercase tracking-[0.24em] text-[#7bd0ff]">Protein Run Observatory</div>
-          <h1 class="mt-1 text-xl font-semibold text-[#f7fafc]">蛋白任务运行记录</h1>
-          <p class="mt-1 text-sm text-[#8b949e]">
-            查看当前 Workspace 的输入、输出、工具步骤、安全审查和检查点；可受控取消或重试外部计算，不执行晋级操作。
-          </p>
+    <section class="bench-records flex min-h-0 min-w-0 flex-1 flex-col bg-[#0f1418]/76">
+      <header class="bench-panel-head">
+        <div class="bench-title-line">
+          <h2>蛋白任务运行记录</h2>
+          <span class="bench-count truncate" title={workspaceLabel()}>{workspaceLabel()}</span>
         </div>
-        <div class="flex items-center gap-2">
-          <span class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1 text-[11px] text-[#9faeb7]">
-            {workspaceLabel()}
-          </span>
-          <button
-            type="button"
-            class="inline-flex h-8 items-center justify-center rounded-full border border-[#303539] bg-[#171c20] px-3 text-xs font-semibold text-[#bdc8d1] transition-colors hover:border-[#7bd0ff]/40 hover:text-[#8ed5ff] disabled:opacity-50"
-            disabled={loadingList()}
-            onClick={() => void loadRuns(true)}
-          >
-            {loadingList() ? '刷新中…' : '刷新'}
-          </button>
-        </div>
+        <RefreshButton label="刷新运行记录" loading={loadingList()} onClick={() => void loadRuns(true)}/>
       </header>
 
       <Show when={error()}>
@@ -376,10 +396,14 @@ export default function ProteinRunsWorkspace(props: ProteinRunsWorkspaceProps) {
         </div>
       </Show>
 
-      <div class="flex min-h-0 flex-1 flex-col overflow-hidden xl:flex-row">
-        <aside class="flex max-h-[40%] w-full shrink-0 flex-col border-b border-[#2a3136] bg-[#11171b]/80 xl:max-h-none xl:w-[360px] xl:border-b-0 xl:border-r">
+      <div class="bench-records-layout" data-empty={!runs().length} data-detail={detailOpen()}
+        onKeyDown={e => {
+          if (e.key !== 'Escape' || e.defaultPrevented || !detailOpen() || !backButton.getClientRects().length) return;
+          e.preventDefault(); e.stopPropagation(); returnToList();
+        }}>
+        <aside ref={list} aria-label="运行记录列表" class="flex min-h-0 min-w-0 flex-col">
           <div class="flex items-center justify-between border-b border-[#242b30] px-4 py-3 text-xs text-[#8b949e]">
-            <span>Run 列表 · {runs().length}</span>
+            <span>运行记录 · {runs().length}</span>
             <span>{lastUpdatedAt() ? formatTime(lastUpdatedAt()) : '—'}</span>
           </div>
           <div class="min-h-0 flex-1 overflow-y-auto p-3">
@@ -391,7 +415,7 @@ export default function ProteinRunsWorkspace(props: ProteinRunsWorkspaceProps) {
                 when={runs().length > 0}
                 fallback={
                   <div class="rounded-xl border border-dashed border-[#303539] bg-[#151b1f] px-4 py-8 text-center">
-                    <div class="text-sm font-semibold text-[#bdc8d1]">当前 Workspace 暂无 Protein Run</div>
+                    <div class="text-sm font-semibold text-[#bdc8d1]">此工作区暂无运行记录</div>
                     <div class="mt-2 text-xs leading-5 text-[#71808a]">正式的蛋白计算任务产生 Run 后，会自动显示在这里。</div>
                   </div>
                 }
@@ -403,6 +427,7 @@ export default function ProteinRunsWorkspace(props: ProteinRunsWorkspaceProps) {
                         type="button"
                         class={`w-full rounded-xl border p-3 text-left transition-colors ${selectedRunId() === run.run_id ? 'border-[#38bdf8]/45 bg-[#38bdf8]/10' : 'border-[#2a3136] bg-[#151b1f] hover:border-[#3e484f] hover:bg-[#171e23]'}`}
                         onClick={() => selectRun(run.run_id)}
+                        aria-current={selectedRunId() === run.run_id ? 'true' : undefined}
                       >
                         <div class="flex items-start justify-between gap-2">
                           <div class="line-clamp-2 text-sm font-semibold leading-5 text-[#e6edf3]">{userFacingTitle(run.title, '蛋白计算')}</div>
@@ -424,15 +449,16 @@ export default function ProteinRunsWorkspace(props: ProteinRunsWorkspaceProps) {
           </div>
         </aside>
 
-        <main class="min-h-0 min-w-0 flex-1 overflow-y-auto p-4 md:p-5">
+        <main ref={detailPane} aria-label="运行详情" class="min-h-0 min-w-0 flex-1 overflow-y-auto p-4 md:p-5">
+          <button ref={backButton} class="bench-records-back" type="button" onClick={returnToList}><StudioGlyph name="next" size={15}/>返回运行记录</button>
           <Show when={loadingDetail() && !current()}>
-            <div class="flex min-h-[240px] items-center justify-center text-sm text-[#71808a]">正在读取 Run 详情…</div>
+            <div class="flex min-h-[240px] items-center justify-center text-sm text-[#71808a]">正在读取运行详情…</div>
           </Show>
           <Show
             when={current()}
             fallback={
               <Show when={!loadingDetail() && runs().length > 0}>
-                <div class="flex min-h-[240px] items-center justify-center text-sm text-[#71808a]">请选择一条 Run 查看详情。</div>
+                <div class="flex min-h-[240px] items-center justify-center text-sm text-[#71808a]">请选择一条运行记录查看详情。</div>
               </Show>
             }
           >
@@ -449,36 +475,38 @@ export default function ProteinRunsWorkspace(props: ProteinRunsWorkspaceProps) {
                   <span class={`rounded-full border px-3 py-1 text-xs font-semibold ${statusClass(current()!.run.lifecycle_status)}`}>
                     {statusLabel(current()!.run.lifecycle_status)}
                   </span>
-                  <button
-                    type="button"
-                    class="rounded-full border border-[#ef4444]/30 bg-[#ef4444]/10 px-3 py-1.5 text-xs font-semibold text-[#fca5a5] transition-colors hover:border-[#ef4444]/55 hover:bg-[#ef4444]/15 disabled:cursor-not-allowed disabled:opacity-45"
-                    disabled={Boolean(actionLoading()) || current()!.run.deletable === false}
-                    title={current()!.run.delete_block_reason || '永久删除此 Run 及其产物'}
-                    onClick={() => void removeRun()}
-                  >
-                    {actionLoading() === 'delete' ? '删除中…' : '删除记录'}
-                  </button>
                 </div>
               </div>
-
-              <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-                <div class={panelClass}>
-                  <div class={mutedLabelClass}>输入</div>
-                  <div class="mt-2 text-2xl font-semibold text-[#f7fafc]">{current()!.inputs.length}</div>
-                </div>
-                <div class={panelClass}>
-                  <div class={mutedLabelClass}>输出</div>
-                  <div class="mt-2 text-2xl font-semibold text-[#f7fafc]">{current()!.outputs.length}</div>
-                </div>
-                <div class={panelClass}>
-                  <div class={mutedLabelClass}>工具 / MCP 步骤</div>
-                  <div class="mt-2 text-2xl font-semibold text-[#f7fafc]">{current()!.tool_calls.length}</div>
-                </div>
-                <div class={panelClass}>
-                  <div class={mutedLabelClass}>恢复次数</div>
-                  <div class="mt-2 text-2xl font-semibold text-[#f7fafc]">{current()!.recovery.resume_count}</div>
-                </div>
+              <div class="bench-records-metrics">
+                <span>输入 <b>{current()!.inputs.length}</b></span>
+                <span>输出 <b>{current()!.outputs.length}</b></span>
+                <span>工具步骤 <b>{current()!.tool_calls.length}</b></span>
+                <span>恢复 <b>{current()!.recovery.resume_count}</b></span>
               </div>
+              <Show when={current()!.outputs.length > 0}>
+                <section class="bench-records-files">
+                  <h3>输出文件</h3>
+                      <div class="space-y-2">
+                        <For each={current()!.outputs}>
+                          {(item) => (
+                            <a
+                              class="block rounded-xl border border-[#2a3136] bg-[#0f1418] px-3 py-2 transition-colors hover:border-[#7bd0ff]/40"
+                              href={proteinRunArtifactUrl(item.artifact_url || '', props.workspaceId)}
+                              target="_blank"
+                              rel="noreferrer"
+                            >
+                              <div class="text-xs font-semibold text-[#8ed5ff]">{item.relative_path}</div>
+                              <div class="mt-2 flex flex-wrap gap-2 text-[10px] text-[#8b949e]">
+                                <span>{item.kind || 'file'}</span>
+                                <span>{formatBytes(item.size)}</span>
+                                <span>SHA {compactHash(item.sha256)}</span>
+                              </div>
+                            </a>
+                          )}
+                        </For>
+                      </div>
+                </section>
+              </Show>
 
               <div class="grid gap-4 lg:grid-cols-2">
                 <section class={panelClass}>
@@ -566,7 +594,7 @@ export default function ProteinRunsWorkspace(props: ProteinRunsWorkspaceProps) {
                 <div class="flex items-center justify-between gap-3">
                   <div>
                     <div class={mutedLabelClass}>后台计算</div>
-                    <h3 class="mt-1 text-sm font-semibold text-[#e6edf3]">Attempt 历史</h3>
+                    <h3 class="mt-1 text-sm font-semibold text-[#e6edf3]">执行历史</h3>
                   </div>
                   <div class="text-[11px] text-[#71808a]">失败 attempt 会保留；重试结果不会覆盖旧产物</div>
                 </div>
@@ -618,17 +646,8 @@ export default function ProteinRunsWorkspace(props: ProteinRunsWorkspaceProps) {
                 </Show>
               </section>
 
-              <section class={panelClass}>
-                <div class="flex items-center justify-between gap-3">
-                  <div>
-                    <div class={mutedLabelClass}>输入与输出</div>
-                    <h3 class="mt-1 text-sm font-semibold text-[#e6edf3]">科研文件</h3>
-                  </div>
-                  <div class="text-[11px] text-[#71808a]">输入仅展示沙箱路径；输出按 Manifest 白名单访问</div>
-                </div>
-                <div class="mt-4 grid gap-4 lg:grid-cols-2">
-                  <div>
-                    <div class="mb-2 text-xs font-semibold text-[#9faeb7]">输入文件</div>
+              <details class="bench-run-support">
+                <summary>输入文件 · {current()!.inputs.length}</summary>
                     <Show when={current()!.inputs.length > 0} fallback={<div class="text-xs text-[#71808a]">没有登记输入文件。</div>}>
                       <div class="space-y-2">
                         <For each={current()!.inputs}>
@@ -647,33 +666,7 @@ export default function ProteinRunsWorkspace(props: ProteinRunsWorkspaceProps) {
                         </For>
                       </div>
                     </Show>
-                  </div>
-                  <div>
-                    <div class="mb-2 text-xs font-semibold text-[#9faeb7]">输出文件</div>
-                    <Show when={current()!.outputs.length > 0} fallback={<div class="text-xs text-[#71808a]">尚未生成输出文件。</div>}>
-                      <div class="space-y-2">
-                        <For each={current()!.outputs}>
-                          {(item) => (
-                            <a
-                              class="block rounded-xl border border-[#2a3136] bg-[#0f1418] px-3 py-2 transition-colors hover:border-[#7bd0ff]/40"
-                              href={proteinRunArtifactUrl(item.artifact_url || '', props.workspaceId)}
-                              target="_blank"
-                              rel="noreferrer"
-                            >
-                              <div class="truncate text-xs font-semibold text-[#8ed5ff]">{item.relative_path}</div>
-                              <div class="mt-2 flex flex-wrap gap-2 text-[10px] text-[#8b949e]">
-                                <span>{item.kind || 'file'}</span>
-                                <span>{formatBytes(item.size)}</span>
-                                <span>SHA {compactHash(item.sha256)}</span>
-                              </div>
-                            </a>
-                          )}
-                        </For>
-                      </div>
-                    </Show>
-                  </div>
-                </div>
-              </section>
+              </details>
 
               <section class={panelClass}>
                 <div class={mutedLabelClass}>工具调用</div>
@@ -741,6 +734,19 @@ export default function ProteinRunsWorkspace(props: ProteinRunsWorkspaceProps) {
                   </Show>
                 </section>
               </div>
+              <details class="bench-run-support">
+                <summary>管理记录</summary>
+                <p>删除会一并移除输入快照、输出和检查点，保留原聊天消息。</p>
+                  <button
+                    type="button"
+                    class="rounded-full border border-[#ef4444]/30 bg-[#ef4444]/10 px-3 py-1.5 text-xs font-semibold text-[#fca5a5] transition-colors hover:border-[#ef4444]/55 hover:bg-[#ef4444]/15 disabled:cursor-not-allowed disabled:opacity-45"
+                    disabled={Boolean(actionLoading()) || current()!.run.deletable === false}
+                    title={current()!.run.delete_block_reason || '永久删除这条记录及其产物'}
+                    onClick={() => void removeRun()}
+                  >
+                    {actionLoading() === 'delete' ? '删除中…' : '删除记录'}
+                  </button>
+              </details>
             </div>
           </Show>
         </main>

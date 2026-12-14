@@ -4,9 +4,9 @@ import { wikiActionFromTool, wikiActionOperationLabel } from './wikiAction';
 
 
 describe('wikiActionFromTool', () => {
-  it('accepts the versioned action emitted by the existing stage tool', () => {
+  it.each(['paper_wiki_stage_changes', 'paper_wiki_prepare_compile'])('accepts the review action from %s', (toolName) => {
     const action = wikiActionFromTool({
-      tool_name: 'paper_wiki_stage_changes',
+      tool_name: toolName,
       arguments: {},
       metadata: {
         wiki_action: {

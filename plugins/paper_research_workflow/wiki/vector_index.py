@@ -1,32 +1,16 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from pathlib import Path
 from typing import Any
 
+from tcode_agent.atomic_storage import atomic_write_json
 from tcode_agent.memory.document_index import DocumentChunkIndex, DocumentSource
 from tcode_agent.memory.retriever import (
     build_embedding_with_version,
     build_embeddings_with_version,
 )
 from tcode_agent.memory.vector_store import FaissVectorStore
-
-
-def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
 
 
 class PaperWikiVectorIndex:
@@ -39,7 +23,6 @@ class PaperWikiVectorIndex:
     def __init__(self, *, index_root: Path, workdir: Path):
         self.index_root = Path(index_root)
         self.workdir = Path(workdir)
-        self.base_path = self.index_root / "pages"
         self.state_path = self.index_root / "pages.state.json"
         self.chunk_index = DocumentChunkIndex(
             root=self.index_root / "page-chunks",
@@ -73,7 +56,8 @@ class PaperWikiVectorIndex:
 
     def write_state(self, payload: dict[str, Any]) -> dict[str, Any]:
         state = dict(payload or {})
-        _atomic_json(self.state_path, state)
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(self.state_path, state, trailing_newline=True, sort_keys=True)
         return state
 
     def requires_rebuild(self) -> bool:
@@ -126,8 +110,7 @@ class PaperWikiVectorIndex:
             },
             "document_index": result,
         }
-        _atomic_json(self.state_path, state)
-        return state
+        return self.write_state(state)
 
     def search(self, query: str, *, limit: int) -> dict[str, Any]:
         state = self.state()

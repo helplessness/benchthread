@@ -6,35 +6,38 @@ import json
 import os
 import re
 import sqlite3
+from collections.abc import Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
-from jsonschema import Draft202012Validator
+from ..plugin_sdk.testing import _async_target_validator, _read_async_target_declaration
 
 
-def declarations(root: Path, paths) -> list[dict]:
+_SERVER_KEY = "CASE WHEN json_valid(data) THEN json_extract(data, '$.server') END"
+
+
+def declarations(root: Path, paths: Sequence[str]) -> list[dict]:
+    if not paths:
+        return []
+    root = root.resolve()
+    validator = _async_target_validator()
     targets = []
     identifiers = set()
     for name in paths:
-        path = (root / name).resolve()
-        if not path.is_relative_to(root.resolve()):
+        relative = Path(name)
+        if relative.is_absolute() or '..' in relative.parts:
+            raise ValueError('async target declaration path must stay inside plugin root')
+        path = (root / relative).resolve()
+        if not path.is_relative_to(root):
             raise ValueError('async target declaration escaped plugin root')
-        if path.stat().st_size > 256_000:
-            raise ValueError('async target declaration exceeds 256 KB')
-        data = json.loads(path.read_text())
-        schema_path = Path(__file__).resolve().parents[1] / 'plugin_sdk/schema/plugin-async-targets-v1.schema.json'
-        Draft202012Validator(json.loads(schema_path.read_text())).validate(data)
-        if data.get('version') != 1 or not isinstance(data.get('targets'), list):
-            raise ValueError('async-targets requires version 1 and a targets array')
+        data = _read_async_target_declaration(path, validator)
         for target in data['targets']:
-            identifier = target.get('id', '')
+            identifier = target['id']
             if not re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,63}', identifier) or identifier in identifiers:
                 raise ValueError('invalid or duplicate async target ID')
             identifiers.add(identifier)
-            if not isinstance(target.get('connection'), dict) or not isinstance(target.get('tools'), list):
-                raise ValueError('async target requires connection and tools')
             if target.get('dynamic_headers'):
                 from ..mcp.dynamic_headers import validate_rules
                 target['dynamic_headers'] = validate_rules(target['dynamic_headers'])
@@ -51,6 +54,7 @@ def store(workdir):
     os.chmod(path, 0o600)
     try:
         db.execute('CREATE TABLE IF NOT EXISTS bindings (owner TEXT, plugin TEXT, target TEXT, data TEXT, PRIMARY KEY(owner,plugin,target))')
+        db.execute(f'CREATE INDEX IF NOT EXISTS idx_async_bindings_server_owner ON bindings(({_SERVER_KEY}), owner)')
         with db:
             yield db
     finally:
@@ -61,6 +65,26 @@ def binding(workdir, owner, plugin, target):
     with store(workdir) as db:
         row = db.execute('SELECT data FROM bindings WHERE owner=? AND plugin=? AND target=?', (owner, plugin, target)).fetchone()
     return json.loads(row[0]) if row else {}
+
+
+def bindings_for_targets(
+    workdir: str, owner: str, target_keys: list[tuple[str, str]],
+) -> dict[tuple[str, str], dict]:
+    if not target_keys:
+        return {}
+    with store(workdir) as db:
+        rows = db.execute(
+            """
+            SELECT binding.plugin, binding.target, binding.data
+            FROM json_each(?) AS requested
+            CROSS JOIN bindings AS binding
+            WHERE binding.owner = ?
+              AND binding.plugin = json_extract(requested.value, '$[0]')
+              AND binding.target = json_extract(requested.value, '$[1]')
+            """,
+            (json.dumps(target_keys), owner),
+        )
+        return {(plugin, target): json.loads(raw) for plugin, target, raw in rows}
 
 
 def save_binding(workdir, owner, plugin, target, data):
@@ -185,24 +209,32 @@ async def restore_plugin(workdir, loaded, *, inactive_only=False):
             save_binding(workdir, owner, loaded.name, target['id'], state)
 
 
+def _target_bindings(workdir, server, owner, *, primary_key_order=False):
+    query = f'SELECT plugin,target,data FROM bindings WHERE ({_SERVER_KEY})=?'
+    params = [server]
+    if owner is not None:
+        query += ' AND owner=?'
+        params.append(owner)
+    query += ' ORDER BY plugin,target' if primary_key_order else ' ORDER BY rowid'
+    with store(workdir) as db:
+        return db.execute(query, params).fetchall()
+
+
 def find_target(workdir, server, owner=''):
     from .registry import PluginRegistry
 
-    with store(workdir) as db:
-        rows = db.execute('SELECT owner,plugin,target,data FROM bindings').fetchall()
-    for binding_owner, plugin, target_id, raw in rows:
+    for plugin, target_id, raw in _target_bindings(workdir, server, owner or None):
         data = json.loads(raw)
-        if data.get('server') == server and (not owner or owner == binding_owner):
-            if data.get('origin') == 'mcp-config':
-                if not data.get('active'):
-                    raise ValueError('自定义 MCP 文件传输已停用')
-                return data['declaration']
-            loaded = PluginRegistry.get(plugin)
-            if not data.get('active') or loaded is None:
-                raise ValueError('插件异步目标已停用')
-            target = next((t for t in plugin_targets(loaded) if t['id'] == target_id), None)
-            if target:
-                return {**target, 'dynamic_headers': data.get('config', {}).get('dynamic_headers', target.get('dynamic_headers', {}))}
+        if data.get('origin') == 'mcp-config':
+            if not data.get('active'):
+                raise ValueError('自定义 MCP 文件传输已停用')
+            return data['declaration']
+        loaded = PluginRegistry.get(plugin)
+        if not data.get('active') or loaded is None:
+            raise ValueError('插件异步目标已停用')
+        target = next((t for t in plugin_targets(loaded) if t['id'] == target_id), None)
+        if target:
+            return {**target, 'dynamic_headers': data.get('config', {}).get('dynamic_headers', target.get('dynamic_headers', {}))}
     return None
 
 
@@ -219,11 +251,16 @@ def approved_servers(workdir, owner):
 def approved_target_version(workdir, owner, server):
     from .registry import PluginRegistry
 
-    with store(workdir) as db:
-        rows = db.execute('SELECT plugin,data FROM bindings WHERE owner=?', (owner,)).fetchall()
-    for plugin, raw in rows:
+    for plugin, _, raw in _target_bindings(workdir, server, owner, primary_key_order=True):
         state = json.loads(raw)
-        if (state.get('active') and state.get('server') == server
-                and (state.get('origin') == 'mcp-config' or PluginRegistry.get(plugin))):
+        if state.get('active') and (state.get('origin') == 'mcp-config' or PluginRegistry.get(plugin)):
             return str(state.get('version') or '')
+    return ''
+
+
+def registered_target_version(workdir, owner, server):
+    """Read the version stored on the binding for an already validated call context."""
+    for _, _, raw in _target_bindings(workdir, server, owner, primary_key_order=True):
+        if version := json.loads(raw).get('version'):
+            return version
     return ''

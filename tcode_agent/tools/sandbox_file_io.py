@@ -1,9 +1,9 @@
-"""Small file operations executed inside the active sandbox in strict mode."""
+"""File operations executed inside the active sandbox in strict mode."""
 
 from __future__ import annotations
 
 import base64
-import hashlib
+from importlib.resources import files
 import json
 import os
 from pathlib import Path
@@ -13,10 +13,10 @@ from typing import Any
 from ..runtime.sandbox import build_tool_sandbox_spec, get_sandbox_runtime
 from ..types import ToolResult
 from .base import ToolContext
-from .path_policy import WorkspacePathDecision
+from .path_policy import WorkspacePathDecision, resolve_workspace_io_path
 
 
-_WORKER = r'''
+_WORKER = files(__package__).joinpath("text_search.py").read_text(encoding="utf-8") + r'''
 import base64
 import glob
 import json
@@ -39,10 +39,187 @@ except ValueError:
     raise SystemExit("file path escapes workspace")
 
 operation = request["operation"]
+EDIT_BLOCK_BYTES = 256 * 1024
+
+
 def match_path(candidate):
     if "result_root" in request:
         return (Path(request["result_root"]) / candidate.relative_to(root)).as_posix()
     return candidate.as_posix()
+
+
+def response_json(result):
+    # Leave one byte for print's trailing newline.
+    budget = int(os.environ.get("TCODE_FILE_IO_RESPONSE_BYTES", 512 * 1024)) - 1
+
+    def encode(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    payload = encode(result)
+    if len(payload.encode()) <= budget:
+        return payload
+    output = result.get("output", "")
+    result.update(output="", truncated=True)
+    if "complete" in result:
+        result["complete"] = False
+    if "hasMore" in result:
+        result["hasMore"] = True
+    room = budget - len(encode(result).encode())
+    if room < 0:
+        result["error"] = "sandbox file operation diagnostics exceed the response limit"
+        room = budget - len(encode(result).encode())
+    low, high = 0, min(len(output), max(0, room))
+    while low < high:
+        middle = (low + high + 1) // 2
+        if len(encode(output[:middle]).encode()) - 2 <= room:
+            low = middle
+        else:
+            high = middle - 1
+    result["output"] = output[:low]
+    return encode(result)
+
+
+def text_chunks(source):
+    import codecs
+    from io import IncrementalNewlineDecoder
+
+    decoder = IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")(), translate=True)
+    offset = 0
+    while True:
+        block = source.read(EDIT_BLOCK_BYTES)
+        buffered = len(decoder.getstate()[0])
+        try:
+            text = decoder.decode(block, final=not block)
+        except UnicodeDecodeError as exc:
+            position = offset - buffered + exc.start
+            raise ValueError(f"invalid UTF-8 at byte offset {position}: {exc.reason}") from exc
+        if text:
+            yield text
+        if not block:
+            return
+        offset += len(block)
+
+
+def file_version(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def rewrite_open_file(source, writable, temporary, checked_version):
+    from shutil import copyfileobj
+    from tempfile import NamedTemporaryFile
+
+    # Hard links and files in non-writable directories must keep their inode.
+    def write_from(stream):
+        stream.seek(0)
+        os.lseek(writable, 0, os.SEEK_SET)
+        while block := stream.read(EDIT_BLOCK_BYTES):
+            pending = memoryview(block)
+            while pending:
+                size = os.write(writable, pending)
+                if not size:
+                    raise OSError("edit did not write the complete file")
+                pending = pending[size:]
+        os.ftruncate(writable, stream.tell())
+        os.fsync(writable)
+
+    keep_original = False
+    with NamedTemporaryFile(dir=temporary.parent, prefix=".tcode-recover-", delete=False) as original:
+        original_path = Path(original.name)
+        try:
+            source.seek(0)
+            copyfileobj(source, original, length=EDIT_BLOCK_BYTES)
+            original.flush()
+            os.fsync(original.fileno())
+            if file_version(os.fstat(writable)) != checked_version:
+                raise ValueError("file changed during edit")
+            with temporary.open("rb") as replacement:
+                try:
+                    write_from(replacement)
+                except OSError:
+                    try:
+                        write_from(original)
+                    except OSError as exc:
+                        keep_original = True
+                        # Exit unsuccessfully so a transactional sandbox discards its copy.
+                        raise SystemExit(f"edit recovery failed; original bytes saved at {original_path.relative_to(root)}") from exc
+                    raise
+        finally:
+            if not keep_original:
+                original_path.unlink(missing_ok=True)
+
+
+def edit_text(path, old, new):
+    import stat
+    from tempfile import NamedTemporaryFile
+
+    if not old:
+        raise ValueError("oldString must not be empty")
+    # Open without following a link installed after workspace path resolution.
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, os.O_RDONLY | flags), "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("edit target must be a regular file")
+        checked_version = file_version(info)
+        stage_options = dict(mode="w", encoding="utf-8", newline="\n", prefix=".tcode-edit-", delete=False)
+        try:
+            stage = NamedTemporaryFile(dir=path.parent, **stage_options)
+        except PermissionError:
+            stage = NamedTemporaryFile(dir=root, **stage_options)
+        with stage as staged:
+            temporary = Path(staged.name)
+            try:
+                overlap = len(old) - 1
+                pending = ""
+                found = False
+                duplicate = False
+                for chunk in text_chunks(source):
+                    if duplicate:
+                        continue  # Preserve decode errors after a duplicate match.
+                    text = pending + chunk
+                    index = text.find(old)
+                    if index >= 0:
+                        end = index + len(old)
+                        if found or text.find(old, end) >= 0:
+                            duplicate = True
+                            continue
+                        staged.write(text[:index])
+                        staged.write(new)
+                        text = text[end:]
+                        found = True
+                    boundary = max(0, len(text) - overlap)
+                    staged.write(text[:boundary])
+                    pending = text[boundary:]
+                if duplicate or not found:
+                    raise ValueError("oldString appears multiple times in file" if duplicate else "oldString not found in file")
+                staged.write(pending)
+                staged.flush()
+                output = os.fstat(staged.fileno())
+                try:
+                    has_attributes = hasattr(os, "listxattr") and bool(os.listxattr(source.fileno()))
+                except OSError:
+                    has_attributes = True
+                preserve_inode = (os.environ.get("TCODE_FILE_IO_PRESERVE_INODE") == "1" or has_attributes
+                                  or info.st_nlink != 1 or temporary.parent != path.parent
+                                  or (output.st_uid, output.st_gid) != (info.st_uid, info.st_gid))
+                if not preserve_inode:
+                    os.fchmod(staged.fileno(), info.st_mode & 0o777)
+                    os.fsync(staged.fileno())
+                # Replacing an entry must not grant write access to a read-only file.
+                writable = os.open(path, os.O_WRONLY | flags)
+                try:
+                    if (file_version(os.fstat(writable)) != checked_version
+                            or file_version(path.stat(follow_symlinks=False)) != checked_version):
+                        raise ValueError("file changed during edit")
+                    if preserve_inode:
+                        rewrite_open_file(source, writable, temporary, checked_version)
+                    else:
+                        os.replace(temporary, path)
+                finally:
+                    os.close(writable)
+            finally:
+                temporary.unlink(missing_ok=True)
+
 
 try:
     if operation == "read":
@@ -60,14 +237,7 @@ try:
         path.write_text(request["content"], encoding="utf-8")
         result = {"output": "File written successfully"}
     elif operation == "edit":
-        old = request["oldString"]
-        if not old:
-            raise ValueError("oldString must not be empty")
-        content = path.read_text(encoding="utf-8")
-        count = content.count(old)
-        if count != 1:
-            raise ValueError("oldString not found in file" if count == 0 else "oldString appears multiple times in file")
-        path.write_text(content.replace(old, request["newString"], 1), encoding="utf-8")
+        edit_text(path, request["oldString"], request["newString"])
         result = {"output": "File edited successfully"}
     elif operation == "glob":
         pattern = request["pattern"]
@@ -83,7 +253,8 @@ try:
         import fnmatch
         pattern = request["pattern"]
         include = request.get("include") or "*"
-        matches, errors, scanned = [], [], 0
+        matches = GrepMatches()
+        errors, scanned = [], 0
         if not path.exists():
             raise FileNotFoundError("search path does not exist")
         entries = [(str(path.parent), [], [path.name])] if path.is_file() else os.walk(path, onerror=lambda exc: errors.append(str(exc)))
@@ -98,29 +269,20 @@ try:
                 try:
                     with target.open("r", encoding="utf-8", errors="ignore") as source:
                         scanned += 1
-                        for number, line in enumerate(source, 1):
-                            if pattern in line:
-                                matches.append(f"{match_path(target)}:{number}: {line.rstrip()}")
-                                if len(matches) >= 1000:
-                                    break
+                        matches.scan(source, pattern, lambda: match_path(target))
                 except OSError as exc:
                     if len(errors) < 20:
                         errors.append(str(exc))
-                if len(matches) >= 1000:
+                if matches.full:
                     break
-            if len(matches) >= 1000:
+            if matches.full:
                 break
-        output = "\n".join(matches) or "No literal substring matches. Regex syntax is not interpreted; this does not establish absence of structured records."
-        truncated = len(matches) >= 1000 or len(output) > 128000
-        result = {"output": output[:128000], "count": len(matches), "scanned_files": scanned,
-                  "complete": not errors and not truncated, "truncated": truncated}
-        if errors:
-            result["error"] = "search incomplete: " + "; ".join(errors)
+        result = matches.report(scanned, errors)
     else:
         raise ValueError("unsupported file operation")
-    print(json.dumps(result, ensure_ascii=False))
+    print(response_json(result))
 except (OSError, UnicodeError, ValueError) as exc:
-    print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+    print(response_json({"error": str(exc)}))
 '''.strip()
 
 
@@ -132,13 +294,11 @@ async def run_sandbox_file_io(
     arguments: dict[str, Any],
     title: str | None = None,
 ) -> ToolResult:
-    if os.environ.get("TCODE_DESKTOP_MANAGED") == "1" and not decision.metadata.get("desktop_root_id") and decision.relative_path.startswith("@project/"):
-        from ..server import project_files
-        from .path_policy import resolve_workspace_io_path
-        if project_files.tool_input_binding(decision, context.extra or {}):
-            decision = resolve_workspace_io_path(decision.relative_path.removeprefix("@project/"), context, tool_id=operation, operation=operation)
-            if decision.blocked:
-                return ToolResult(title=decision.display_path, output="", error=decision.reason)
+    native = os.environ.get("TCODE_DESKTOP_MANAGED") == "1"
+    if native and not decision.blocked and not decision.metadata.get("desktop_root_id") and decision.relative_path.startswith("@project/"):
+        decision = resolve_workspace_io_path(decision.relative_path, context, tool_id=operation, operation=operation)
+    if decision.blocked:
+        return ToolResult(title=title or decision.display_path, output="", error=decision.reason, metadata=decision.metadata)
     request = {"operation": operation, "path": decision.container_path, **arguments}
     root_id = decision.metadata.get("desktop_root_id")
     if root_id and operation in {"glob", "grep"}:
@@ -152,7 +312,6 @@ async def run_sandbox_file_io(
             metadata=decision.metadata,
         )
     try:
-        native = os.environ.get("TCODE_DESKTOP_MANAGED") == "1"
         if native and not root_id and operation in {"write", "edit"} and decision.relative_path.split('/')[0] == 'upload':
             raise ValueError('导入输入只读，请把修改后的文件写入 artifacts 目录')
         spec = build_tool_sandbox_spec(
@@ -183,23 +342,29 @@ async def run_sandbox_file_io(
             raise ValueError("invalid sandbox file response")
         publication = {}
         if native:
-            from ..runtime.sandbox.macos_native import _jobs
+            from ..runtime.sandbox.macos_native import _jobs, _open_result
             state = _jobs[result.sandbox_job_id]
             payload['output'] = str(payload.get('output') or '').replace(str(state['work']), '/workspace')
             if operation in {'write', 'edit'} and not payload.get('error') and not state.get("native_project"):
                 relative = decision.relative_path
-                from ..workspace.write_receipt import native_capture
-                data, previous = (state['work'] / relative).read_bytes(), state['hashes'].get(relative)
-                with native_capture(context, state, relative, data, previous):
-                    state['publish'](relative, data, previous)
+                from ..workspace.write_receipt import LIMIT, native_capture
+                previous = state['hashes'].get(relative)
+                with _open_result(state['work'], relative) as source:
+                    data = source.read(LIMIT + 1) if os.fstat(source.fileno()).st_size <= LIMIT else None
+                    if data is not None and len(data) > LIMIT:
+                        source.seek(0)
+                        data = None
+                    with native_capture(context, state, relative, data, previous):
+                        published = state['publish'](
+                            relative, data if data is not None else source, previous, hash_source=True,
+                        )
                 extra = context.extra or {}
                 workspace_root = Path(extra.get("control_workdir") or extra.get("workdir") or "").resolve()
-                digest = hashlib.sha256(data).hexdigest()
-                if (not state["bound"] and state["workspace"] == workspace_root and digest != previous):
+                if (not state["bound"] and state["workspace"] == workspace_root and published.sha256 != previous):
                     publication = {
                         "sandbox_job_id": result.sandbox_job_id,
                         "backend": "macos-seatbelt",
-                        "published_outputs": [{"path": relative, "sha256": digest, "size": len(data)}],
+                        "published_outputs": [{"path": relative, "sha256": published.sha256, "size": published.size}],
                     }
         return ToolResult(
             title=title or decision.display_path,

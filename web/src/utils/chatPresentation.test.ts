@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { Message } from '../stores/session';
-import { chatRunDirectory, markRecoveredWorkflowMessages, presentChatTurns } from './chatPresentation';
+import { chatRunDirectory, goalElapsedLabel, markRecoveredWorkflowMessages, presentChatTurns, processElapsedLabel, taskStepTitle, toolElapsedLabel } from './chatPresentation';
 
 const message = (id: string, role: Message['role'], content: string): Message => ({
   id,
@@ -10,6 +10,23 @@ const message = (id: string, role: Message['role'], content: string): Message =>
 });
 
 describe('chat presentation', () => {
+  it('formats goal durations without a live clock or invalid time labels', () => {
+    expect(goalElapsedLabel(.3)).toBe('不到 1 秒');
+    expect(goalElapsedLabel(59.9)).toBe('1 分');
+    expect(goalElapsedLabel(3662)).toBe('1 小时 1 分 2 秒');
+    for (const bad of [undefined, -1, NaN, Infinity]) expect(goalElapsedLabel(bad)).toBe('');
+  });
+
+  it('formats complete timings without summing parallel tasks or inventing missing times', () => {
+    const a = {start_time: 1700000000, end_time: 1700000002};
+    const b = {start_time: 1700000001850, end_time: 1700000002100};
+    expect(toolElapsedLabel(b)).toBe('250 ms');
+    expect(processElapsedLabel([{tool:b},{tool:a}])).toBe('2.1 s');
+    expect(processElapsedLabel([{tool:a},{tool:{}}])).toBe('');
+    expect(toolElapsedLabel({start_time: 7, end_time: 5})).toBe('');
+    expect(taskStepTitle({tool_name:'task',arguments:{description:'核对记录',prompt:'内部内容'}})).toBe('核对记录');
+    expect(taskStepTitle({tool_name:'task',arguments:{prompt:'内部内容'}})).toBe('');
+  });
   it('shows the full goal report as the result rather than the checkpoint summary', () => {
     const report = '1. First option — measured\n2. Second option — supporting evidence\n3. Third option — not yet verified';
     const request = {...message('goal', 'user', 'Internal goal continuation'), presentation: 'async_hidden_prompt' as const};

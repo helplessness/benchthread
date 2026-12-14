@@ -1,3 +1,4 @@
+import { goalLabels } from './goalStatus';
 import type { SessionTaskRuntimeSummary, TaskRuntimeItem } from '../api/client';
 import type { ReviewNoticeItem, SymphonyLocalIssue, WorkflowRun } from '../api/client';
 import type { QuestionHistoryItem, Session } from '../stores/session';
@@ -9,6 +10,7 @@ export type RuntimeNotice = {
   sessionId: string;
   runtimeId: string;
   title: string;
+  reason?: string;
   externalId: string;
   reviewId?: string;
   revision?: string;
@@ -109,7 +111,9 @@ export function activeRuntimeNotices(
     const id = String(review.identifier || review.id);
     if (seen.has(`review:${id}`)) continue;
     seen.add(`review:${id}`);
-    notices.push({ kind: 'review', page: 'review', sessionId, runtimeId: `review:${id}`, title: `${review.tool_server}.${review.tool_name}`, externalId: id, reviewId: review.id });
+    notices.push({ kind: 'review', page: 'review', sessionId, runtimeId: `review:${id}`,
+      title: `${id} · ${review.tool_server}.${review.tool_name}`, reason: review.reason?.trim(),
+      externalId: id, reviewId: review.id });
   }
   for (const issue of issues || []) {
     const state = String(issue.state || '').toLowerCase();
@@ -210,9 +214,28 @@ export function taskRuntimeNoticeGroups(summary?: SessionTaskRuntimeSummary | nu
   }));
 }
 
+
 export function taskRuntimeSessionOutcomeBadge(
   summary?: SessionTaskRuntimeSummary | null,
+  goalTerminalStatus?: Session['goal_terminal_status'],
+  currentGoal?: Session['goal_status'],
 ) {
+  if (currentGoal && goalLabels[currentGoal]) {
+    const tone = ['ready', 'running', 'recovering'].includes(currentGoal) ? 'running'
+      : currentGoal === 'waiting_external' ? 'waiting_external' : 'waiting_user';
+    return { status: currentGoal, label: goalLabels[currentGoal],
+      class: ['paused','stopped'].includes(currentGoal) ? SESSION_OUTCOME_BADGES.cancelled.class : STATUS_BADGE_CLASSES[tone] };
+  }
+  if (goalTerminalStatus === 'completed_unverified') {
+    return { status: 'completed', label: '已结束 · 未验收', class: SESSION_OUTCOME_BADGES.partial.class };
+  }
+  if (goalTerminalStatus === 'completed' || goalTerminalStatus === 'blocked') {
+    return {
+      status: goalTerminalStatus,
+      label: goalTerminalStatus === 'completed' ? '已完成验收' : '证据获取受阻',
+      class: SESSION_OUTCOME_BADGES[goalTerminalStatus].class,
+    };
+  }
   const outcomeStatus = String(summary?.session_outcome_status || '').trim().toLowerCase();
   if (!outcomeStatus) return null;
   const badge = SESSION_OUTCOME_BADGES[outcomeStatus];

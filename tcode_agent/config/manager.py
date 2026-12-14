@@ -115,41 +115,37 @@ class ConfigManager:
         return None
 
     @classmethod
-    def _load_local_model_override(
+    def _load_workspace_overrides(
         cls,
         workdir: str,
         config_paths: list[str],
-    ) -> Optional[str]:
-        """Load a workspace-local model without replacing the core config root.
-
-        ``TCODE_CONFIG_ROOT`` intentionally pins providers, plugins, and other
-        trusted configuration to the server project.  The web model selector,
-        however, persists a per-session choice to ``<workdir>/tcode.json``.
-        Only merge that local ``model`` field so the choice can take effect
-        without allowing the workspace file to override the rest of the core
-        configuration.
-        """
+    ) -> dict[str, Any]:
+        """Load the workspace's model and learning toggle under a pinned config root."""
         explicit_root = str(os.environ.get("TCODE_CONFIG_ROOT", "") or "").strip()
         if not explicit_root:
-            return None
+            return {}
 
         local_path = cls.get_local_config_path(workdir)
         normalized_paths = {os.path.abspath(path) for path in config_paths}
-        if os.path.abspath(local_path) in normalized_paths or not os.path.isfile(local_path):
-            return None
+        if os.path.abspath(local_path) in normalized_paths or os.path.islink(local_path) or not os.path.isfile(local_path):
+            return {}
 
         try:
             with open(local_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-        except Exception:
-            return None
+        except (OSError, ValueError):
+            return {}
 
         if not isinstance(data, dict):
-            return None
-        value = data.get("model")
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-        return None
+            return {}
+        overrides = {}
+        model = data.get("model")
+        if isinstance(model, str) and model.strip():
+            overrides["model"] = model.strip()
+        learning = data.get("learning")
+        if isinstance(learning, dict) and isinstance(learning.get("enabled"), bool):
+            overrides["learning"] = {"enabled": learning["enabled"]}
+        return overrides
 
     @classmethod
     def _deep_merge(cls, base: Any, override: Any) -> Any:
@@ -233,6 +229,23 @@ class ConfigManager:
         return copy.deepcopy(cls._config_view())
 
     @classmethod
+    def _read_config_files(cls, config_paths: list[str], *, strict: bool = False) -> dict[str, Any]:
+        merged: dict[str, Any] = {}
+        for path in config_paths:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    merged = cls._deep_merge(merged, data)
+                elif strict:
+                    raise ValueError("Invalid config object")
+            except Exception as e:
+                if strict:
+                    raise
+                print(f"Failed to load config {path}: {e}")
+        return merged
+
+    @classmethod
     def load(cls, workdir: str = None) -> dict[str, Any]:
         """Load merged configuration from all tcode.json files on the path chain."""
         binding = cls._active_binding.get()
@@ -251,21 +264,18 @@ class ConfigManager:
             return cls._config
 
         config_paths = cls._collect_config_paths(normalized_workdir)
-        merged_config: dict[str, Any] = {}
-        for config_path in config_paths:
-            try:
-                with open(config_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, dict):
-                    merged_config = cls._deep_merge(merged_config, data)
-            except Exception as e:
-                print(f"Failed to load config {config_path}: {e}")
+        merged_config = cls._read_config_files(config_paths)
 
         from ..web_model_settings import apply_settings
         apply_settings(merged_config)
-        local_model = cls._load_local_model_override(normalized_workdir, config_paths) if config_paths or merged_config else None
-        if local_model:
-            merged_config["model"] = local_model
+        local_overrides = cls._load_workspace_overrides(normalized_workdir, config_paths)
+        if not config_paths and not merged_config:
+            local_overrides.pop("model", None)
+        if "learning" in local_overrides:
+            local_overrides["learning"] = cls._deep_merge(
+                merged_config.get("learning"), local_overrides["learning"],
+            )
+        merged_config.update(local_overrides)
 
         cls._config = merged_config
         cls._loaded = True
@@ -286,7 +296,15 @@ class ConfigManager:
         if not cls._loaded:
             cls.load()
 
-        config = cls._config_view()
+        return cls._agent_config(cls._config_view(), name)
+
+    @classmethod
+    def read_current_agent_config(cls, name: str, workdir: str) -> Optional[dict[str, Any]]:
+        """Read live agent rules without mutating the session snapshot or the global cache."""
+        return cls._agent_config(cls._read_config_files(cls._collect_config_paths(workdir), strict=True), name)
+
+    @staticmethod
+    def _agent_config(config: dict[str, Any], name: str) -> Optional[dict[str, Any]]:
         agents = config.get("agent", {})
         if isinstance(agents, dict) and name in agents:
             return agents.get(name)

@@ -1,9 +1,10 @@
-"""Process-local coordination for SQLite stores and native connection lifecycle."""
+"""SQLite connection lifecycle and journal mode setup."""
 
 from __future__ import annotations
 
 import sqlite3
 import threading
+from time import monotonic, sleep
 from typing import Any
 
 
@@ -31,3 +32,19 @@ def connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
     kwargs.setdefault("factory", SQLiteConnection)
     with SQLITE_LIFECYCLE_LOCK:
         return sqlite3.connect(*args, **kwargs)
+
+
+def enable_wal(connection: sqlite3.Connection, *, timeout: float) -> None:
+    """Enable WAL, retrying concurrent mode changes that bypass SQLite's busy handler."""
+    deadline = monotonic() + timeout
+    while True:
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) != sqlite3.SQLITE_BUSY:
+                raise
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise
+            sleep(min(0.05, remaining))

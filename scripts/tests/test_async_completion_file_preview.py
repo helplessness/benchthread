@@ -70,3 +70,18 @@ def test_legacy_completion_without_local_receipt_preserves_summary(tmp_path):
     )
     assert "已回传的工作区文件:" not in payload["message"]
     assert payload["can_continue"] and payload["result_summary"] == "原任务已完成"
+
+
+def test_only_final_assistant_reply_has_a_bounded_queue_identifier():
+    message = Message("assistant", "done", presentation="async_final",
+                      metadata={"async_completion_identifier": "LOCAL-001:A", "file": "/not/public",
+                                "workspace": {"session_id": "internal"}, "tool_result_text": "raw"})
+    assert _public_frontend_message_metadata(message) == {"async_completion_identifier": "LOCAL-001:A"}
+    for value in ("", "index\nother", "x" * 201, "a/b", None, 42):
+        message.metadata["async_completion_identifier"] = value
+        assert _public_frontend_message_metadata(message) == {}
+    message.metadata["async_completion_identifier"] = "LOCAL-001:A"
+    message.role = "user"
+    assert _public_frontend_message_metadata(message) == {}
+    message.role, message.presentation = "assistant", None
+    assert _public_frontend_message_metadata(message) == {}

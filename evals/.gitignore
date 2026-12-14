@@ -5,3 +5,5 @@ public_data/*
 __pycache__/
 */__pycache__/
 datasets/*
+!datasets/source_receipts_smoke.jsonl
+!datasets/approval_trace_smoke.jsonl

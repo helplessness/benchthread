@@ -1,6 +1,7 @@
 export const preferenceKeys = {
   compact: 'tcode.settings.compact',
   reduceMotion: 'tcode.settings.reduceMotion',
+  composerPredictions: 'tcode.settings.composerPredictions',
   notify: 'tcode.settings.notify',
   inAppNotify: 'tcode.settings.inAppNotify',
   mcpMode: 'tcode.settings.mcpMode',

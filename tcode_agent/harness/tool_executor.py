@@ -1077,6 +1077,16 @@ class AgentToolExecutor:
         except Exception:
             pass
 
+    @staticmethod
+    def _mark_approved_tool_started(tool_call: ToolCall, context: ToolContext) -> None:
+        if review_id := (tool_call.metadata.get('policy') or {}).get('goal_review_id'):
+            from ..server.goal_tool_review import mark_review_started
+            try:
+                mark_review_started(review_id, context)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception('Failed to record approved tool start')
+
     async def _emit_realtime_tool_progress(
         self,
         *,
@@ -1377,6 +1387,7 @@ class AgentToolExecutor:
                 ),
                 "__permission_resolve__": self.agent._resolve_permission_action,
                 "__question_ask__": self.agent._ask_question_from_context,
+                "paper_ingest_decision": getattr(self.agent, "_paper_ingest_decision", None),
                 "__question_resolve__": self.agent._resolve_question_from_context,
                 "__question_policy__": getattr(self.agent, "_question_policy", "ask"),
                 "__set_plan_mode__": self.agent._set_plan_mode,
@@ -1975,6 +1986,7 @@ class AgentToolExecutor:
                 ToolPipelineStage.TOOL_BODY_ENTERED,
                 route="sandbox",
             )
+            self._mark_approved_tool_started(tool_call, context)
             result = await runtime.run_once(spec)
             body_completed = True
             advance_tool_pipeline_stage(
@@ -2359,7 +2371,8 @@ class AgentToolExecutor:
             reviewed = await review_tool_call(tool_call, context, policy,
                                              native_sandbox_tools=set(_TOOLS_WITH_NATIVE_SANDBOX_HANDLING))
             if isinstance(reviewed, ToolResult):
-                tool_call.state = ToolState.COMPLETED
+                tool_call.state = ToolState.ERROR if reviewed.error else ToolState.COMPLETED
+                tool_call.error = reviewed.error
                 tool_call.end_time = self.agent._current_time()
                 return await self._finalize_and_record(tool_call=tool_call, result=reviewed,
                                                        context=context, source='human-review')
@@ -2492,11 +2505,15 @@ class AgentToolExecutor:
                 route="ask",
                 outcome="approved" if approved else "rejected",
             )
-            if not approved:
+            revoked = bool(approved) and self.agent._resolve_permission_action(tool_call.tool_name) == "deny"
+            if not approved or revoked:
                 tool_call.state = ToolState.ERROR
                 tool_call.end_time = self.agent._current_time()
-                tool_call.error = approved.refusal_message() if isinstance(approved, ApprovalReview) else (
-                    f"Permission rejected for tool: {tool_call.tool_name}")
+                tool_call.error = (
+                    "等待审批期间工具权限已撤销，未执行本次调用。" if revoked else
+                    approved.refusal_message() if isinstance(approved, ApprovalReview) else
+                    f"Permission rejected for tool: {tool_call.tool_name}"
+                )
                 metadata = dict(policy.metadata or {})
                 metadata.update(
                     {
@@ -2612,6 +2629,7 @@ class AgentToolExecutor:
                     route="builtin",
                 )
                 body_entered = True
+                self._mark_approved_tool_started(tool_call, context)
                 if timeout_seconds > 0:
                     result = await asyncio.wait_for(
                         tool.execute(tool_call.arguments, context),
@@ -2728,9 +2746,15 @@ class AgentToolExecutor:
         current = (MCPTool(info["server"], info["tool"], info.get("description", ""),
                            info.get("inputSchema") or {}, info.get("_meta") or {}) if info else None)
         rejection = ""
-        if (current is None or current.id != tool_call.tool_name
+        if self.agent._resolve_permission_action(tool_call.tool_name) == "deny":
+            rejection = "MCP 工具权限已撤销，未执行本次调用。"
+        elif (current is None or current.id != tool_call.tool_name
                 or not AgentSpecificMCPManager()._filter_tools_by_agent(self.agent.agent_info, [current])):
             rejection = "MCP tool admission changed or the tool is unavailable."
+        elif (current.server_name != server_name or current._tool_name != mcp_tool_name
+              or current._input_schema != input_schema or current._metadata != metadata
+              or current.description != description):
+            rejection = "MCP 工具定义已变化，未执行旧调用；请按新的工具定义重新判断。"
         else:
             validation = validate_tool_arguments(current, tool_call.arguments)
             if not validation.accepted:

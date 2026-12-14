@@ -6,9 +6,10 @@ import argparse
 import os
 import secrets
 import stat
-import tempfile
 from pathlib import Path
 from typing import Mapping, MutableMapping
+
+from ..atomic_storage import atomic_write_text, file_transaction
 
 
 TOKEN_ENV = "TCODE_TRACKER_API_TOKEN"
@@ -28,7 +29,8 @@ def resolve_tracker_token_file(
         ).strip()
         base = Path(configured_root).expanduser() if configured_root else Path.cwd()
         path = base / path
-    return path.resolve(strict=False)
+    # Keep the final path component intact so the file check can reject symlinks.
+    return path.parent.resolve() / path.name
 
 
 def _read_token_file(path: Path) -> str:
@@ -54,48 +56,17 @@ def read_tracker_token(
     return _read_token_file(resolve_tracker_token_file(env))
 
 
-def _replace_token_file(path: Path, token: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and path.is_symlink():
-        raise RuntimeError(f"tracker token path must not be a symlink: {path}")
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.",
-        dir=path.parent,
-        text=True,
-    )
-    temporary_path = Path(temporary_name)
-    try:
-        if hasattr(os, "fchmod"):
-            os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(token + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary_path, path)
-        path.chmod(0o600)
-    finally:
-        try:
-            temporary_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
 def ensure_tracker_token(
     environment: MutableMapping[str, str] | None = None,
 ) -> str:
     env = environment if environment is not None else os.environ
     path = resolve_tracker_token_file(env)
     configured = str(env.get(TOKEN_ENV, "") or "").strip()
-    if configured:
+    with file_transaction(path):
         existing = _read_token_file(path)
-        if existing != configured:
-            _replace_token_file(path, configured)
-        token = configured
-    else:
-        token = _read_token_file(path)
-        if not token:
-            token = secrets.token_urlsafe(32)
-            _replace_token_file(path, token)
+        token = configured or existing or secrets.token_urlsafe(32)
+        if token != existing:
+            atomic_write_text(path, token + "\n", mode=0o600)
     env[TOKEN_ENV] = token
     env[TOKEN_FILE_ENV] = path.as_posix()
     return token

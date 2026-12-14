@@ -567,13 +567,14 @@ class Agent:
         })
 
     # 用途：关闭 MCP 与模型提供方连接，释放 Agent 占用的运行资源。
-    async def close(self):
+    async def close(self, *, close_shared_mcp: bool = True):
         """关闭代理，清理资源"""
         # Always attempt both cleanup steps
         mcp_error = None
         await self._cancel_plugin_hook_tasks()
         try:
-            await MCPManager.close()
+            if close_shared_mcp:
+                await MCPManager.close()
         except Exception as e:
             mcp_error = e
 
@@ -1917,23 +1918,20 @@ class Agent:
         workspace = metadata.get("agent_workspace") or {}
         workdir = str(workspace.get("control_workdir") or metadata.get("control_workdir")
                       or getattr(self, "workdir", "") or "")
-        # Avoid creating runtime directories just to inspect absent state.
-        runtime_root = Path(workdir or os.environ.get("TCODE_WORKDIR") or os.getcwd())
-        if (runtime_root / ".tcode/runtime/task_runtime/runtimes.json").is_file():
-            for item in TaskRuntimeStore.list(session_id=session.id, workdir=str(runtime_root)):
-                if item.get("status") not in {"queued", "running", "waiting_external", "waiting_review"}:
-                    continue
-                kind = item.get("runtime_kind")
-                if kind in {"subagent", "subagent_task"}:
-                    selected.add("task_wait")
-                elif kind in {"process", "sandbox_job"}:
-                    selected.add("process")
-                elif kind == "mcp_job":
-                    selected.update(tool.id for tool in getattr(self, "_mcp_discovery_tools", [])
-                                    if tool.server_name == "job-protocol-mcp"
-                                    and any(word in tool._tool_name.lower() for word in ("status", "result", "cancel", "get_job")))
-                elif kind == "agent_tool" and item.get("tool_name") in {"task", "process", "exec"}:
-                    selected.add("task_wait" if item.get("tool_name") == "task" else "process")
+        for item in TaskRuntimeStore.list(session_id=session.id, workdir=workdir or None):
+            if item.get("status") not in {"queued", "running", "waiting_external", "waiting_review"}:
+                continue
+            kind = item.get("runtime_kind")
+            if kind in {"subagent", "subagent_task"}:
+                selected.add("task_wait")
+            elif kind in {"process", "sandbox_job"}:
+                selected.add("process")
+            elif kind == "mcp_job":
+                selected.update(tool.id for tool in getattr(self, "_mcp_discovery_tools", [])
+                                if tool.server_name == "job-protocol-mcp"
+                                and any(word in tool._tool_name.lower() for word in ("status", "result", "cancel", "get_job")))
+            elif kind == "agent_tool" and item.get("tool_name") in {"task", "process", "exec"}:
+                selected.add("task_wait" if item.get("tool_name") == "task" else "process")
         return sorted(selected)
 
     async def _get_core_tool_definitions(self) -> list[ToolDefinition]:
@@ -2539,15 +2537,14 @@ class Agent:
         根据代理权限规则解析工具操作
         返回：allow, deny, 或 ask
         """
-        rules = self.agent_info.permission or {}
-
         mode_override = self._mode_tool_override(tool_name)
-        if mode_override == "deny":
+        if mode_override in {"allow", "deny"}:
             return mode_override
-        if mode_override == "allow":
-            return mode_override
+        return self._configured_permission_action(tool_name, self.agent_info.permission or {}, patterns, mode_override)
 
-        alias_candidates = self._permission_alias_candidates(tool_name)
+    @classmethod
+    def _configured_permission_action(cls, tool_name, rules, patterns=None, fallback=None) -> str:
+        alias_candidates = cls._permission_alias_candidates(tool_name)
 
         # Safe presentation tools are globally available even for narrowly
         # scoped agents that use `"*": "deny"`. A specific tool/wildcard rule
@@ -2558,7 +2555,7 @@ class Agent:
                 if str(pattern) == "*" or not isinstance(action, str):
                     continue
                 if any(
-                    self._matches_permission_pattern(str(pattern), candidate)
+                    cls._matches_permission_pattern(str(pattern), candidate)
                     for candidate in alias_candidates
                 ):
                     explicit_action = action
@@ -2572,10 +2569,10 @@ class Agent:
         matched_action = None
         for pattern, action in rules.items():
             for candidate in alias_candidates:
-                if not self._matches_permission_pattern(str(pattern), candidate):
+                if not cls._matches_permission_pattern(str(pattern), candidate):
                     continue
                 if isinstance(action, dict) and patterns is not None:
-                    matched_action = self._resolve_nested_permission_action(
+                    matched_action = cls._resolve_nested_permission_action(
                         action,
                         patterns,
                     )
@@ -2584,7 +2581,7 @@ class Agent:
                     matched_action = action
                     break
 
-        resolved = str(matched_action or mode_override or "allow").strip().lower()
+        resolved = str(matched_action or fallback or "allow").strip().lower()
         return resolved if resolved in {"allow", "deny", "ask"} else "allow"
 
     # 用途：在工具上下文中执行权限检查，并处理单次或永久授权结果。
@@ -2964,11 +2961,10 @@ class Agent:
                                     "The runtime requests approval for an exact local command or file operation "
                                     "that needs additional filesystem or network access."]
         if os.environ.get("TCODE_DESKTOP_MANAGED") == "1" and self._existing_session:
-            from ..server import project_files, project_roots
+            from ..server import project_files
             session = self._existing_session
-            owner = project_files.tool_owner({"workdir": workdir, **{
+            project = project_files.tool_inventory({"workdir": workdir, **{
                 k: getattr(session, k, "") for k in ("workspace_id", "tenant_id", "user_id")}})
-            project = project_roots.inventory(os.environ["TCODE_WORKDIR"], owner) if owner else None
             if project and project["roots"] and (len(project["roots"]) > 1 or project["default_id"] != "primary"):
                 shell_hint = (
                     "Host commands and file tools use the project's default folder for relative paths."

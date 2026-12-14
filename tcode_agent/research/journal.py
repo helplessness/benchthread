@@ -5,18 +5,58 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections import Counter
+from contextlib import contextmanager
 from dataclasses import fields
-from typing import Iterable
+from itertools import batched, islice
+from pathlib import Path
+from typing import BinaryIO, Iterable
 
+from ..atomic_storage import atomic_output
+from ..file_lock import lock_file, unlock_file
 from ..sqlite_runtime import connect as sqlite_connect
 from .config import ResearchSettings, load_research_settings
 from .models import ResearchEvent, ResearchEventInput, sanitize_value, utc_now_iso
 from .store import ResearchEventStore
 
 
-_DEAD_LETTER_LOCK = threading.RLock()
 _ROUTING_RETRY_LOCK = threading.RLock()
 _ROUTING_RETRY_WORKDIRS: dict[str, int] = {}
+_APPEND_BATCH_SIZE = 64
+_DEAD_LETTER_CHUNK_BYTES = 64 * 1024
+_EVENT_INPUT_FIELDS = {item.name for item in fields(ResearchEventInput)}
+
+
+@contextmanager
+def _dead_letter_transaction(path: Path):
+    """Serialize appends with maintenance that may stream a large file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(path.suffix + ".lock").open("a+b") as guard:
+        lock_file(guard)
+        try:
+            yield
+        finally:
+            unlock_file(guard)
+
+
+def _copy_and_count_lines(source: BinaryIO, target: BinaryIO | None = None) -> int:
+    count = 0
+    last_byte = b""
+    for chunk in iter(lambda: source.read(_DEAD_LETTER_CHUNK_BYTES), b""):
+        if target is not None:
+            target.write(chunk)
+        count += chunk.count(b"\n")
+        last_byte = chunk[-1:]
+    return count + int(last_byte not in (b"", b"\n"))
+
+
+def _dead_letter_input(line: bytes) -> dict | None:
+    try:
+        envelope = json.loads(line.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    data = envelope.get("event_input") if isinstance(envelope, dict) else None
+    return data if isinstance(data, dict) else None
 
 
 class ResearchEventSink:
@@ -56,33 +96,13 @@ class ResearchEventSink:
                 settings=resolved,
                 return_status=True,
             )
-            if (
-                created
-                and resolved.attribution_shadow_active
-                and resolved.attribution_auto_dispatch
-            ):
-                try:
-                    from .attribution import AttributionShadowDispatcher
-
-                    AttributionShadowDispatcher.submit(
-                        persisted,
-                        workdir=workdir,
-                        settings=resolved,
-                    )
-                except Exception:
-                    pass
+            if created:
+                cls._dispatch_attribution(persisted, workdir=workdir, settings=resolved)
             if resolved.routing_active:
-                cls._remember_routing_workdir(workdir)
-                try:
-                    cls.retry_pending_routing(
-                        workdir=workdir, settings=resolved,
-                        owner=(persisted.tenant_id, persisted.user_id, persisted.workspace_id),
-                    )
-                except Exception:
-                    # The transaction already saved both the event and its
-                    # outbox row. A retry/storage outage must not hide that fact.
-                    import logging
-                    logging.getLogger(__name__).exception("Research routing retry deferred")
+                cls._retry_routing_after_append(
+                    (persisted.tenant_id, persisted.user_id, persisted.workspace_id),
+                    workdir=workdir, settings=resolved,
+                )
             return persisted, created
         except Exception as exc:
             cls._write_dead_letter(
@@ -94,6 +114,27 @@ class ResearchEventSink:
             if not resolved.write_fail_open:
                 raise
             return None, False
+
+    @staticmethod
+    def _dispatch_attribution(event: ResearchEvent, *, workdir: str | None, settings: ResearchSettings) -> None:
+        if not (settings.attribution_shadow_active and settings.attribution_auto_dispatch):
+            return
+        try:
+            from .attribution import AttributionShadowDispatcher
+
+            AttributionShadowDispatcher.submit(event, workdir=workdir, settings=settings)
+        except Exception:
+            pass
+
+    @classmethod
+    def _retry_routing_after_append(cls, owner, *, workdir, settings, limit=20) -> None:
+        cls._remember_routing_workdir(workdir)
+        try:
+            cls.retry_pending_routing(workdir=workdir, settings=settings, owner=owner, limit=limit)
+        except Exception:
+            # The event and its outbox row were committed together.
+            import logging
+            logging.getLogger(__name__).exception("Research routing retry deferred")
 
     @classmethod
     def _remember_routing_workdir(cls, workdir):
@@ -198,11 +239,32 @@ class ResearchEventSink:
         settings: ResearchSettings | None = None,
     ) -> list[ResearchEvent]:
         resolved = settings or load_research_settings()
+        if not resolved.journal_active:
+            return []
         result: list[ResearchEvent] = []
-        for event_input in event_inputs:
-            event = cls.append(event_input, workdir=workdir, settings=resolved)
-            if event is not None:
+        for chunk in batched(event_inputs, _APPEND_BATCH_SIZE):
+            try:
+                persisted = ResearchEventStore.append_many(
+                    [event_input.build(resolved) for event_input in chunk],
+                    workdir=workdir, settings=resolved,
+                )
+            except Exception:
+                # A failed batch was rolled back. Keep per-event dead letters and
+                # let good events through even when a later input is invalid.
+                for event_input in chunk:
+                    event = cls.append(event_input, workdir=workdir, settings=resolved)
+                    if event is not None:
+                        result.append(event)
+                continue
+            owners: Counter[tuple[str, str, str]] = Counter()
+            for event, created in persisted:
                 result.append(event)
+                if created:
+                    cls._dispatch_attribution(event, workdir=workdir, settings=resolved)
+                if resolved.routing_active:
+                    owners[(event.tenant_id, event.user_id, event.workspace_id)] += 1
+            for owner, count in owners.items():
+                cls._retry_routing_after_append(owner, workdir=workdir, settings=resolved, limit=max(20, count))
         return result
 
     @classmethod
@@ -216,7 +278,6 @@ class ResearchEventSink:
     ) -> None:
         try:
             path = settings.dead_letter_path(workdir)
-            path.parent.mkdir(parents=True, exist_ok=True)
             payload = sanitize_value(
                 {
                     "failed_at": utc_now_iso(),
@@ -227,15 +288,19 @@ class ResearchEventSink:
                 max_string_chars=settings.content_preview_chars,
                 store_content_preview=settings.store_content_preview,
             )
-            with _DEAD_LETTER_LOCK:
-                with open(path, "a", encoding="utf-8") as handle:
-                    handle.write(
-                        json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n"
-                    )
-            try:
-                path.chmod(0o600)
-            except OSError:
-                pass
+            record = (json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+            with _dead_letter_transaction(path):
+                descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
+                with os.fdopen(descriptor, "a+b") as handle:
+                    if handle.seek(0, os.SEEK_END):
+                        handle.seek(-1, os.SEEK_END)
+                        if handle.read(1) != b"\n":
+                            handle.write(b"\n")
+                    handle.write(record)
+                try:
+                    path.chmod(0o600)
+                except OSError:
+                    pass
         except Exception:
             pass
 
@@ -252,15 +317,15 @@ class ResearchDeadLetterReplayer:
     ) -> dict[str, int | bool]:
         resolved = settings or load_research_settings()
         path = resolved.dead_letter_path(workdir)
-        if not path.exists():
-            return {"exists": False, "line_count": 0, "size_bytes": 0}
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-            return {
-                "exists": True,
-                "line_count": len(lines),
-                "size_bytes": int(path.stat().st_size),
-            }
+            with path.open("rb") as source:
+                return {
+                    "exists": True,
+                    "line_count": _copy_and_count_lines(source),
+                    "size_bytes": os.fstat(source.fileno()).st_size,
+                }
+        except FileNotFoundError:
+            return {"exists": False, "line_count": 0, "size_bytes": 0}
         except OSError:
             return {"exists": True, "line_count": -1, "size_bytes": -1}
 
@@ -288,37 +353,20 @@ class ResearchDeadLetterReplayer:
         if any(not value for value in owner.values()):
             raise ValueError("tenant_id, user_id and workspace_id are required")
         removed = 0
-        retained: list[str] = []
-        with _DEAD_LETTER_LOCK:
-            for line in path.read_text(encoding="utf-8").splitlines():
-                try:
-                    payload = json.loads(line)
-                except Exception:
-                    retained.append(line)
-                    continue
-                event_input = (
-                    payload.get("event_input")
-                    if isinstance(payload, dict)
-                    and isinstance(payload.get("event_input"), dict)
-                    else {}
-                )
-                if all(
-                    str(event_input.get(key) or "").strip() == value
-                    for key, value in owner.items()
-                ):
-                    removed += 1
-                else:
-                    retained.append(line)
-            temporary = path.with_suffix(f"{path.suffix}.tmp")
-            temporary.write_text(
-                "".join(f"{line}\n" for line in retained),
-                encoding="utf-8",
-            )
-            try:
-                temporary.chmod(0o600)
-            except OSError:
-                pass
-            temporary.replace(path)
+        with _dead_letter_transaction(path):
+            if not path.exists():
+                return 0
+            with atomic_output(path, binary=True, mode=0o600) as retained:
+                with path.open("rb") as source:
+                    for line in source:
+                        event_input = _dead_letter_input(line)
+                        if event_input is not None and all(
+                            str(event_input.get(key) or "").strip() == value
+                            for key, value in owner.items()
+                        ):
+                            removed += 1
+                        else:
+                            retained.write(line)
         return removed
 
     @classmethod
@@ -344,76 +392,44 @@ class ResearchDeadLetterReplayer:
         }
         if not path.exists():
             return report
-        allowed_fields = {item.name for item in fields(ResearchEventInput)}
-        retained: list[str] = []
         bounded_limit = max(1, min(int(limit or 100), 5000))
-        with _DEAD_LETTER_LOCK:
-            raw_lines = path.read_text(encoding="utf-8").splitlines()
-            for raw_line in raw_lines:
-                if report["scanned"] >= bounded_limit:
-                    retained.append(raw_line)
-                    continue
-                report["scanned"] += 1
-                try:
-                    envelope = json.loads(raw_line)
-                    raw_input = envelope.get("event_input")
-                    if not isinstance(raw_input, dict):
-                        raise ValueError("missing event_input")
-                    values = {
-                        key: value
-                        for key, value in raw_input.items()
-                        if key in allowed_fields
-                    }
-                    event_input = ResearchEventInput(**values)
-                except Exception:
-                    report["invalid"] += 1
-                    retained.append(raw_line)
-                    continue
-                try:
-                    built_event = event_input.build(resolved)
-                except Exception:
-                    report["invalid"] += 1
-                    retained.append(raw_line)
-                    continue
-                owner = (
-                    built_event.tenant_id,
-                    built_event.user_id,
-                    built_event.workspace_id,
-                )
-                if owner != (tenant_id, user_id, workspace_id):
-                    report["foreign_owner"] += 1
-                    retained.append(raw_line)
-                    continue
-                try:
-                    event = ResearchEventStore.append(
-                        built_event,
-                        workdir=workdir,
-                        settings=resolved,
-                    )
-                    report["replayed"] += 1
-                    if resolved.attribution_shadow_active:
-                        try:
-                            from .attribution import AttributionShadowDispatcher
-
-                            AttributionShadowDispatcher.submit(
-                                event,
-                                workdir=workdir,
-                                settings=resolved,
-                            )
-                        except Exception:
-                            pass
-                except Exception:
-                    report["failed"] += 1
-                    retained.append(raw_line)
-            report["retained"] = len(retained)
-            temporary = path.with_name(f".{path.name}.replay.tmp")
-            temporary.write_text(
-                "".join(f"{line}\n" for line in retained),
-                encoding="utf-8",
-            )
-            os.replace(temporary, path)
-            try:
-                path.chmod(0o600)
-            except OSError:
-                pass
+        owner = (tenant_id, user_id, workspace_id)
+        with _dead_letter_transaction(path):
+            if not path.exists():
+                return report
+            with atomic_output(path, binary=True, mode=0o600) as retained:
+                with path.open("rb") as source:
+                    for line in islice(source, bounded_limit):
+                        report["scanned"] += 1
+                        outcome = cls._replay_line(line, owner, workdir=workdir, settings=resolved)
+                        report[outcome] += 1
+                        if outcome != "replayed":
+                            retained.write(line)
+                            report["retained"] += 1
+                    report["retained"] += _copy_and_count_lines(source, retained)
         return report
+
+    @staticmethod
+    def _replay_line(line: bytes, owner: tuple[str, str, str], *, workdir, settings) -> str:
+        data = _dead_letter_input(line)
+        if data is None:
+            return "invalid"
+        try:
+            event_input = ResearchEventInput(**{key: value for key, value in data.items() if key in _EVENT_INPUT_FIELDS})
+            built_event = event_input.build(settings)
+        except Exception:
+            return "invalid"
+        if (built_event.tenant_id, built_event.user_id, built_event.workspace_id) != owner:
+            return "foreign_owner"
+        try:
+            event = ResearchEventStore.append(built_event, workdir=workdir, settings=settings)
+        except Exception:
+            return "failed"
+        if settings.attribution_shadow_active:
+            try:
+                from .attribution import AttributionShadowDispatcher
+
+                AttributionShadowDispatcher.submit(event, workdir=workdir, settings=settings)
+            except Exception:
+                pass
+        return "replayed"

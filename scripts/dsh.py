@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""统一执行 DSH 目录、回放、基线、Smoke 和有界回归。"""
+"""统一执行 DSH 目录、契约、回放、基线、Smoke 和有界回归。"""
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -14,7 +15,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from dshlib import baseline, catalog, smoke, test_runner, transcript
-from dshlib.common import repo_root
+from dshlib.common import check_or_write, repo_root
 
 
 def _absolute_path(value: str | Path, *, root: Path) -> Path:
@@ -41,6 +42,34 @@ def _catalog_command(args: argparse.Namespace) -> int:
     return 0 if valid else 1
 
 
+def _contracts_command(args: argparse.Namespace) -> int:
+    """检查或更新受版本控制的 Provider 和 SDK 契约快照。"""
+    from tcode_agent.runtime.provider_api import provider_api_catalog_document
+    from dshlib.sdk_readiness import plugin_sdk_public_contract, plugin_sdk_v1_readiness_document
+
+    root = repo_root()
+    directory = Path("tcode_agent/plugins/contracts")
+    readiness = plugin_sdk_v1_readiness_document(root)
+    documents = {
+        "provider_api_internal_v1.json": provider_api_catalog_document(),
+        "plugin_sdk_v1_readiness.json": readiness,
+        "plugin_api_v1.json": plugin_sdk_public_contract(root / directory / "plugin_api_v1.json", readiness),
+    }
+    stale = []
+    for filename, document in documents.items():
+        relative_path = directory / filename
+        content = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+        if not check_or_write(root / relative_path, content, check=args.check):
+            stale.append(relative_path.as_posix())
+    if stale:
+        for path in stale:
+            print(f"[dsh:contracts] 存在漂移：{path}", file=sys.stderr)
+        print("请运行 python scripts/dsh.py contracts 更新契约。", file=sys.stderr)
+        return 1
+    print(f"[dsh:contracts] mode={'check' if args.check else 'write'} files={len(documents)}")
+    return 0
+
+
 def _transcript_command(args: argparse.Namespace) -> int:
     """更新或只读检查全部 Transcript Fixture。"""
 
@@ -50,67 +79,14 @@ def _transcript_command(args: argparse.Namespace) -> int:
         count = transcript.update_fixtures(fixture_root)
         print(f"[dsh:transcript] action=update cases={count} valid=True")
         return 0
-    valid, errors = transcript.check_fixtures(fixture_root)
+    errors, case_count, event_count = transcript.check_fixtures(fixture_root)
     for error in errors:
         print(error, file=sys.stderr)
-    summary = transcript.fixture_summary(fixture_root)
     print(
         "[dsh:transcript] "
-        f"action=check cases={summary['case_count']} events={summary['event_count']} valid={valid}"
+        f"action=check cases={case_count} events={event_count} valid={not errors}"
     )
-    return 0 if valid else 1
-
-
-def _smoke_arguments(args: argparse.Namespace) -> list[str]:
-    """把统一 CLI 的 Smoke 参数投影给共享真实入口执行器。"""
-
-    forwarded = [
-        "--scenario-timeout-seconds",
-        str(args.scenario_timeout_seconds),
-        "--total-timeout-seconds",
-        str(args.total_timeout_seconds),
-        "--report",
-        str(args.report),
-    ]
-    for scenario in args.scenario:
-        forwarded.extend(["--scenario", scenario])
-    return forwarded
-
-
-def _smoke_command(args: argparse.Namespace) -> int:
-    """通过统一入口执行隔离 Server、CLI、Plugin、MCP 与 Worker Smoke。"""
-
-    return smoke.main(_smoke_arguments(args))
-
-
-def _test_arguments(args: argparse.Namespace) -> list[str]:
-    """把统一 CLI 的测试参数投影给有界测试协调器。"""
-
-    forwarded = [
-        "--framework",
-        args.framework,
-        "--granularity",
-        args.granularity,
-        "--target-timeout-seconds",
-        str(args.target_timeout_seconds),
-        "--discovery-timeout-seconds",
-        str(args.discovery_timeout_seconds),
-        "--total-timeout-seconds",
-        str(args.total_timeout_seconds),
-        "--report",
-        str(args.report),
-    ]
-    for pattern in args.include:
-        forwarded.extend(["--include", pattern])
-    for pattern in args.exclude:
-        forwarded.extend(["--exclude", pattern])
-    return forwarded
-
-
-def _test_command(args: argparse.Namespace) -> int:
-    """通过统一入口执行模块或测试粒度的有界回归。"""
-
-    return test_runner.main(_test_arguments(args))
+    return 1 if errors else 0
 
 
 def _baseline_command(args: argparse.Namespace) -> int:
@@ -141,10 +117,10 @@ def _verify_command(args: argparse.Namespace) -> int:
 
     root = Path(args.root).resolve()
     fixture_root = transcript.default_fixture_root(root)
-    valid, errors = transcript.check_fixtures(fixture_root)
+    errors, _, _ = transcript.check_fixtures(fixture_root)
     for error in errors:
         print(error, file=sys.stderr)
-    if not valid:
+    if errors:
         return 1
     catalog_valid, _document = catalog.generate(root, check=True)
     if not catalog_valid:
@@ -206,30 +182,8 @@ def _add_common_root(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--root", default=str(repo_root()))
 
 
-def _add_smoke_options(parser: argparse.ArgumentParser) -> None:
-    """为子命令增加统一真实入口场景和时限参数。"""
-
-    parser.add_argument("--scenario", action="append", choices=smoke.SCENARIO_IDS, default=[])
-    parser.add_argument("--scenario-timeout-seconds", type=float, default=45.0)
-    parser.add_argument("--total-timeout-seconds", type=float, default=120.0)
-    parser.add_argument("--report", default="build/test-reports/dsh-real-entry-smoke.json")
-
-
-def _add_test_options(parser: argparse.ArgumentParser) -> None:
-    """为子命令增加统一测试框架、粒度、过滤和时限参数。"""
-
-    parser.add_argument("--framework", choices=("unittest", "pytest"), default="pytest")
-    parser.add_argument("--granularity", choices=("module", "test"), default="module")
-    parser.add_argument("--include", action="append", default=[])
-    parser.add_argument("--exclude", action="append", default=[])
-    parser.add_argument("--target-timeout-seconds", type=float, default=120.0)
-    parser.add_argument("--discovery-timeout-seconds", type=float, default=30.0)
-    parser.add_argument("--total-timeout-seconds", type=float, default=1800.0)
-    parser.add_argument("--report", default="build/test-reports/dsh-pytest.json")
-
-
 def _build_parser() -> argparse.ArgumentParser:
-    """构建只暴露五个稳定子命令的统一 DSH 参数解析器。"""
+    """构建统一的 DSH 参数解析器。"""
 
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -239,6 +193,10 @@ def _build_parser() -> argparse.ArgumentParser:
     catalog_parser.add_argument("--check", action="store_true")
     catalog_parser.set_defaults(handler=_catalog_command)
 
+    contracts_parser = subparsers.add_parser("contracts", help="更新或检查 Provider 和 SDK 契约")
+    contracts_parser.add_argument("--check", action="store_true")
+    contracts_parser.set_defaults(handler=_contracts_command)
+
     transcript_parser = subparsers.add_parser("transcript", help="更新或检查 Transcript")
     _add_common_root(transcript_parser)
     transcript_parser.add_argument("action", choices=("check", "update"))
@@ -246,12 +204,17 @@ def _build_parser() -> argparse.ArgumentParser:
     transcript_parser.set_defaults(handler=_transcript_command)
 
     smoke_parser = subparsers.add_parser("smoke", help="执行隔离真实入口门禁")
-    _add_smoke_options(smoke_parser)
-    smoke_parser.set_defaults(handler=_smoke_command)
+    smoke.add_arguments(smoke_parser)
+    smoke_parser.set_defaults(handler=smoke.run, report="build/test-reports/dsh-real-entry-smoke.json")
 
     test_parser = subparsers.add_parser("test", help="执行有界回归")
-    _add_test_options(test_parser)
-    test_parser.set_defaults(handler=_test_command)
+    test_runner.add_arguments(test_parser)
+    test_parser.set_defaults(
+        handler=test_runner.run,
+        framework="pytest",
+        target_timeout_seconds=120.0,
+        report=Path("build/test-reports/dsh-pytest.json"),
+    )
 
     baseline_parser = subparsers.add_parser("baseline", help="采集规模与性能基线")
     _add_common_root(baseline_parser)

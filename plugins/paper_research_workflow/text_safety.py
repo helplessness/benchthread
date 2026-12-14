@@ -31,11 +31,21 @@ def contains_pdf_control_code(value: object) -> bool:
     return PDF_CONTROL_CODE_RE.search(str(value or "")) is not None
 
 
+# Common sugar/nucleotide phosphate abbreviations also match the generic
+# "one-letter amino acid + number + one-letter amino acid" shape.
+_NON_MUTATION_TOKENS = {
+    "G1P", "G6P", "X1P", "A1P", "F1P", "F6P", "G1P", "UDP", "UDPG",
+}
+
+
 def find_valid_mutations(value: object) -> list[str]:
     """返回顺序稳定且去重的标准氨基酸替换实体。"""
 
     sanitized = strip_pdf_control_codes(value)
-    return list(dict.fromkeys(match.group(0) for match in MUTATION_RE.finditer(sanitized)))
+    return list(dict.fromkeys(
+        match.group(0) for match in MUTATION_RE.finditer(sanitized)
+        if match.group(0).upper() not in _NON_MUTATION_TOKENS
+    ))
 
 
 def is_valid_mutation(value: object) -> bool:

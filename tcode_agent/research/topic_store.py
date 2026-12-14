@@ -711,16 +711,17 @@ class ResearchTopicStore:
         workdir: str | None = None,
         settings: ResearchSettings | None = None,
     ) -> ResearchProject | None:
-        projects = cls.list_projects(
-            tenant_id=tenant_id,
-            user_id=user_id,
-            workspace_id=workspace_id,
-            include_archived=True,
-            limit=1000,
-            workdir=workdir,
-            settings=settings,
-        )
-        return next((item for item in projects if item.research_id == research_id), None)
+        resolved = settings or load_research_settings()
+        conn = cls._connect(workdir, resolved)
+        try:
+            row = conn.execute(
+                "SELECT * FROM research_projects WHERE research_id = ? "
+                "AND tenant_id = ? AND user_id = ? AND workspace_id = ?",
+                (research_id, tenant_id, user_id, workspace_id),
+            ).fetchone()
+        finally:
+            conn.close()
+        return ResearchProject.from_row(row) if row is not None else None
 
     @classmethod
     def set_project_status(

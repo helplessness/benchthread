@@ -4,7 +4,8 @@ import json
 import os
 import re
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cache
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -340,7 +341,6 @@ WORKFLOW_STAGE_CONTEXT_HARD_CAP_CHARS_DEFAULT = 80_000
 class WorkflowAsyncDeps:
     load_job_registry: Callable[[], dict[str, Any]]
     map_job_runtime_status: Callable[[dict[str, Any]], str]
-    get_job_workspace: Callable[[str], dict[str, Any]]
     build_job_workspace_summary: Callable[[str, dict[str, Any]], dict[str, Any]]
     hydrate_workspace_from_job_files: Callable[[dict[str, Any]], dict[str, Any]]
     utc_now_iso: Callable[[], str]
@@ -538,6 +538,7 @@ def _minify_candidate_for_context(candidate: dict[str, Any]) -> dict[str, Any]:
         "rank": candidate.get("rank"),
         "summary": _shorten_text(candidate.get("summary", ""), limit=1000),
         "score_card": _trim_for_workflow_context(candidate.get("score_card", {}), depth=0),
+        "artifact_refs": dict(candidate["artifact_refs"]) if isinstance(candidate.get("artifact_refs"), dict) else {},
     }
 
 
@@ -547,6 +548,7 @@ def _minify_prior_stage_summary(item: dict[str, Any]) -> dict[str, Any]:
         "label": _shorten_text(item.get("label", ""), limit=120),
         "status": str(item.get("status", "") or "").strip(),
         "summary": _shorten_text(item.get("summary", ""), limit=1000),
+        "artifact_refs": dict(item["artifact_refs"]) if isinstance(item.get("artifact_refs"), dict) else {},
     }
 
 
@@ -576,8 +578,15 @@ def _workflow_context_json_with_budget(
     if len(context_json) <= max_chars:
         return context_json, shrunk
 
-    shrunk["current_candidates"] = shrunk.get("current_candidates", [])[:6]
-    shrunk["prior_stage_summaries"] = shrunk.get("prior_stage_summaries", [])[:6]
+    candidates = shrunk["current_candidates"]
+
+    def candidate_artifacts_after(keep: int) -> list[dict[str, Any]]:
+        return candidates[:keep] + [
+            {key: item[key] for key in ("candidate_id", "artifact_refs")}
+            for item in candidates[keep:] if item["artifact_refs"]
+        ]
+
+    shrunk["current_candidates"] = candidate_artifacts_after(6)
     context_json = json.dumps(shrunk, ensure_ascii=False, indent=2)
     if len(context_json) <= max_chars:
         return context_json, shrunk
@@ -590,17 +599,22 @@ def _workflow_context_json_with_budget(
         "_truncated": True,
         "keys": sorted(str(k) for k in (payload.get("input_payload", {}) or {}).keys())[:40],
     }
-    shrunk["current_candidates"] = shrunk.get("current_candidates", [])[:3]
-    shrunk["prior_stage_summaries"] = shrunk.get("prior_stage_summaries", [])[:4]
+    shrunk["current_candidates"] = candidate_artifacts_after(3)
+    # Trade narrative for space, not the artifact handles the next stage needs.
+    upstream_artifacts = [
+        {key: item[key] for key in ("stage_id", "artifact_refs")}
+        for item in shrunk["prior_stage_summaries"] if item["artifact_refs"]
+    ]
+    shrunk["prior_stage_summaries"] = upstream_artifacts
     context_json = json.dumps(shrunk, ensure_ascii=False, indent=2)
     if len(context_json) <= max_chars:
         return context_json, shrunk
 
-    shrunk["current_candidates"] = []
-    shrunk["prior_stage_summaries"] = []
+    candidate_artifacts = candidate_artifacts_after(0)
+    shrunk["current_candidates"] = candidate_artifacts
     shrunk["context_note"] = (
         "Workflow context was heavily truncated to satisfy LLM input budget. "
-        "Use available summaries and request explicit artifacts when needed."
+        "Use the committed artifact references with the existing read permissions."
     )
     context_json = json.dumps(shrunk, ensure_ascii=False, indent=2)
     if len(context_json) <= max_chars:
@@ -615,9 +629,26 @@ def _workflow_context_json_with_budget(
             "owner": str((payload.get("stage") or {}).get("owner", "") or ""),
             "call_type": str((payload.get("stage") or {}).get("call_type", "") or ""),
         },
-        "context_note": "Minimal context due to strict prompt budget.",
+        "context_note": "Minimal context due to strict prompt budget. Only included artifact references are available here.",
+        "prior_stage_summaries": [],
+        "current_candidates": [],
+        "omitted_artifact_references": sum(len(item["artifact_refs"]) for item in (*upstream_artifacts, *candidate_artifacts)),
     }
-    return json.dumps(hard, ensure_ascii=False, indent=2), hard
+    # Keep whole references under the cap; a chopped path is not a usable handle.
+    for field, identity, entries in (("prior_stage_summaries", "stage_id", upstream_artifacts),
+                                     ("current_candidates", "candidate_id", candidate_artifacts)):
+        for item in entries:
+            refs: dict[str, Any] = {}
+            hard[field].append({identity: item[identity], "artifact_refs": refs})
+            for name, value in item["artifact_refs"].items():
+                refs[name] = value
+                hard["omitted_artifact_references"] -= 1
+                if len(json.dumps(hard, ensure_ascii=False, separators=(",", ":"))) > max_chars:
+                    refs.pop(name)
+                    hard["omitted_artifact_references"] += 1
+            if not refs:
+                hard[field].pop()
+    return json.dumps(hard, ensure_ascii=False, separators=(",", ":")), hard
 
 
 def build_workflow_stage_worker_message(
@@ -660,12 +691,6 @@ def build_workflow_stage_worker_message(
             "idempotency_key": f"{run.run_id}:{normalized_stage_id}:attempt:{next_attempt}",
         },
         "input_payload": dict(run.input_payload or {}),
-        "prior_stage_summaries": prior_stage_summaries,
-        "current_candidates": [
-            item.to_dict()
-            for item in run.candidates
-            if item.source_stage_id in upstream_stage_ids
-        ],
         "output_contract": dict(stage.output_contract or {}),
         "goal_contract": {
             "original_user_request": str(
@@ -679,6 +704,21 @@ def build_workflow_stage_worker_message(
         },
     }
     context_payload = _trim_for_workflow_context(context_payload, depth=0)
+
+    # Only the context budget may omit committed handles. Generic trimming
+    # would silently drop later stages and rewrite paths and structured refs.
+    def trim_summary(row):
+        return {
+            **_trim_for_workflow_context({key: value for key, value in row.items() if key != "artifact_refs"}, depth=2),
+            "artifact_refs": row["artifact_refs"],
+        }
+
+    context_payload["prior_stage_summaries"] = [trim_summary(row) for row in prior_stage_summaries]
+    candidates = [item for item in run.candidates if item.source_stage_id in upstream_stage_ids]
+    context_payload["current_candidates"] = [
+        trim_summary(item.to_dict()) for index, item in enumerate(candidates)
+        if index < WORKFLOW_STAGE_LIST_MAX_ITEMS or item.artifact_refs
+    ]
     context_budget = _bounded_stage_context_budget(stage)
     context_json, context_payload = _workflow_context_json_with_budget(
         payload=context_payload,
@@ -1183,36 +1223,19 @@ def workflow_async_stage_summary(status: str, async_refs: list[dict[str, Any]]) 
 
 
 def workflow_async_ref_task(ref: dict[str, Any], workdir: str) -> Optional[dict[str, Any]]:
-    import os
-    from pathlib import Path
+    metadata = ref.get("metadata") if isinstance(ref.get("metadata"), dict) else {}
+    issue_store = str(ref.get("issue_store") or metadata.get("issue_store") or "").strip()
+    db_path = Path(issue_store)
+    hinted_workdir = str(db_path.parent.parent) if db_path.name == "shared_tracker.sqlite" else ""
+    main_workdir = str(os.environ.get("TCODE_WORKDIR", "") or "").strip()
+    candidates = dict.fromkeys(
+        str(Path(scope)) for scope in (
+            str(workdir or "").strip(),
+            hinted_workdir,
+            main_workdir if main_workdir and Path(main_workdir).is_dir() else "",
+        ) if scope
+    )
 
-    def _append_workdir(candidates: list[str], value: Any) -> None:
-        text = str(value or "").strip()
-        if not text:
-            return
-        normalized = str(Path(text))
-        if normalized not in candidates:
-            candidates.append(normalized)
-
-    def _infer_issue_store_workdir(ref_item: dict[str, Any]) -> str:
-        # 优先使用 submit_job 返回中的 issue_store，避免依赖 TCODE_WORKDIR。
-        metadata = ref_item.get("metadata") if isinstance(ref_item.get("metadata"), dict) else {}
-        issue_store = str(
-            ref_item.get("issue_store")
-            or metadata.get("issue_store")
-            or ""
-        ).strip()
-        if not issue_store:
-            return ""
-        db_path = Path(issue_store)
-        if db_path.name != "shared_tracker.sqlite":
-            return ""
-        return str(db_path.parent.parent)
-
-    candidate_workdirs: list[str] = []
-    _append_workdir(candidate_workdirs, workdir)
-    _append_workdir(candidate_workdirs, _infer_issue_store_workdir(ref))
-    
     identifier = str(
         ref.get("identifier")
         or ref.get("issue_identifier")
@@ -1221,67 +1244,16 @@ def workflow_async_ref_task(ref: dict[str, Any], workdir: str) -> Optional[dict[
     ).strip()
     task_id = str(ref.get("issue_id") or ref.get("id") or "").strip()
     if identifier or task_id:
-        for candidate in candidate_workdirs:
-            task = SharedTracker.get_task(
-                task_id=task_id,
-                identifier=identifier,
-                workdir=candidate,
-            )
+        for candidate in candidates:
+            task = SharedTracker.get_task(task_id=task_id, identifier=identifier, workdir=candidate)
             if task:
                 return task
-        
-        # Fallback: 如果在工作区 workdir 里没找到，尝试主 TCODE_WORKDIR
-        # （e.g. workflow 的 workspace-2 DB 是空的，但 issue 写入了 tcode 主 workdir）
-        main_workdir = str(os.environ.get("TCODE_WORKDIR", "") or "").strip()
-        if main_workdir and Path(main_workdir).is_dir() and main_workdir != workdir:
-            normalized_main = str(Path(main_workdir))
-            if normalized_main not in candidate_workdirs:
-                task = SharedTracker.get_task(
-                    task_id=task_id,
-                    identifier=identifier,
-                    workdir=normalized_main,
-                )
-                if task:
-                    return task
 
     job_id = str(ref.get("job_id") or "").strip()
-    if not job_id:
-        return None
-    for candidate in candidate_workdirs:
-        for task in reversed(SharedTracker.list_tasks(workdir=candidate, limit=200)):
-            workspace = task.get("workspace") if isinstance(task.get("workspace"), dict) else {}
-            job_ref = task.get("job_ref") if isinstance(task.get("job_ref"), dict) else {}
-            workspace_job_ref = (
-                workspace.get("job_ref")
-                if isinstance(workspace.get("job_ref"), dict)
-                else {}
-            )
-            if job_id in {
-                str(workspace.get("job_id") or "").strip(),
-                str(job_ref.get("job_id") or "").strip(),
-                str(workspace_job_ref.get("job_id") or "").strip(),
-            }:
-                return task
-    
-    # Fallback for job_id: 同样尝试主 TCODE_WORKDIR
-    main_workdir = str(os.environ.get("TCODE_WORKDIR", "") or "").strip()
-    if main_workdir and Path(main_workdir).is_dir() and main_workdir != workdir:
-        normalized_main = str(Path(main_workdir))
-        if normalized_main in candidate_workdirs:
-            return None
-        for task in reversed(SharedTracker.list_tasks(workdir=normalized_main, limit=200)):
-            workspace = task.get("workspace") if isinstance(task.get("workspace"), dict) else {}
-            job_ref = task.get("job_ref") if isinstance(task.get("job_ref"), dict) else {}
-            workspace_job_ref = (
-                workspace.get("job_ref")
-                if isinstance(workspace.get("job_ref"), dict)
-                else {}
-            )
-            if job_id in {
-                str(workspace.get("job_id") or "").strip(),
-                str(job_ref.get("job_id") or "").strip(),
-                str(workspace_job_ref.get("job_id") or "").strip(),
-            }:
+    if job_id:
+        for candidate in candidates:
+            task = SharedTracker.find_task_by_job_id(job_id, workdir=candidate)
+            if task:
                 return task
     return None
 
@@ -1334,7 +1306,7 @@ def workflow_async_artifact_refs(
 ) -> dict[str, Any]:
     task = details.get("task") if isinstance(details.get("task"), dict) else {}
     workspace = task.get("workspace") if isinstance(task.get("workspace"), dict) else {}
-    job = details.get("job") if isinstance(details.get("job"), dict) else {}
+    job = details.get("job")
     job_id = str(
         ref.get("job_id")
         or workspace.get("job_id")
@@ -1344,13 +1316,15 @@ def workflow_async_artifact_refs(
         or ""
     ).strip()
     hydrated_workspace: dict[str, Any] = {}
-    if job_id:
+    if job_id and isinstance(job, dict):
+        hydrated_workspace = deps.build_job_workspace_summary(job_id, job)
+    elif job_id:
         try:
-            hydrated_workspace = deps.get_job_workspace(job_id)
+            record = deps.load_job_registry().get(job_id)
+            if isinstance(record, dict):
+                hydrated_workspace = deps.build_job_workspace_summary(job_id, record)
         except Exception:
             hydrated_workspace = {}
-    if not hydrated_workspace and job:
-        hydrated_workspace = deps.build_job_workspace_summary(job_id, job) if job_id else {}
     if not hydrated_workspace and workspace:
         hydrated_workspace = deps.hydrate_workspace_from_job_files(dict(workspace))
 
@@ -1511,6 +1485,8 @@ def sync_workflow_async_waiting_run(
     *,
     deps: WorkflowAsyncDeps,
 ) -> WorkflowRun:
+    # One lazy snapshot per reconciliation pass, including artifact hydration.
+    deps = replace(deps, load_job_registry=cache(deps.load_job_registry))
     ensure_workflow_confirmation_review(run, workdir=workdir)
     current = run
     for stage in list(current.stage_states):

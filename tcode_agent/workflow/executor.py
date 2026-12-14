@@ -6,11 +6,13 @@ import os
 import re
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .manager import WorkflowRunManager
+from .manager import WorkflowRunManager, WorkflowVersionConflictError
 from .human_confirmation import ensure_workflow_confirmation_review
-from .models import WorkflowCandidate, WorkflowRun, WorkflowStageTemplate, WorkflowTemplate
+from .markers import strip_workflow_markers
+from .models import STAGE_RESULT_SUMMARY_MAX_CHARS, WorkflowCandidate, WorkflowRun, WorkflowStageTemplate, WorkflowTemplate
 from .validation import (
     declared_review_decisions,
     WorkflowValidationReport,
@@ -43,7 +45,6 @@ def validate_and_commit_stage(
 ) -> WorkflowStageCommitResult:
     """Validate an isolated draft and publish it only after every check passes."""
 
-    artifacts = dict(artifact_refs or {})
     normalized_response, output_normalization = normalize_stage_output_response(
         stage,
         response,
@@ -51,21 +52,28 @@ def validate_and_commit_stage(
     normalized_metadata = dict(metadata or {})
     if output_normalization.get("applied"):
         normalized_metadata["output_normalization"] = output_normalization
-    candidate_payloads = [
-        item.to_dict() if isinstance(item, WorkflowCandidate) else dict(item)
-        for item in candidates or []
-    ]
-    proposal_payloads = [dict(item) for item in proposals or []]
-    WorkflowRunManager.mark_stage_validating(
+    effective_workdir = validation_workdir or workdir
+    if effective_workdir:
+        effective_workdir = str(Path(effective_workdir).expanduser().resolve())
+    draft = {
+        **(draft_metadata or {}),
+        "response": normalized_response,
+        "result_summary": (
+            str(result_summary).strip()[:STAGE_RESULT_SUMMARY_MAX_CHARS]
+            if result_summary is not None else None
+        ),
+        "validation_workdir": effective_workdir,
+        "artifact_refs": dict(artifact_refs or {}),
+        "candidates": [
+            item.to_dict() if isinstance(item, WorkflowCandidate) else dict(item)
+            for item in candidates or []
+        ],
+        "proposals": [dict(item) for item in proposals or []],
+    }
+    staged = WorkflowRunManager.mark_stage_validating(
         run_id,
         stage.stage_id,
-        draft_result={
-            "response": normalized_response,
-            "artifact_refs": artifacts,
-            "candidates": candidate_payloads,
-            "proposals": proposal_payloads,
-            **dict(draft_metadata or {}),
-        },
+        draft_result=draft,
         validation_report={
             "ok": None,
             "phase": "output",
@@ -75,64 +83,83 @@ def validate_and_commit_stage(
         workdir=workdir,
         expected_version=expected_version,
     )
+    return _finish_stage_validation(
+        run_id, stage, draft, normalized_metadata, workdir=workdir, expected_version=staged.version,
+    )
+
+
+def _finish_stage_validation(
+    run_id: str,
+    stage: WorkflowStageTemplate,
+    draft: dict[str, Any],
+    metadata: dict[str, Any],
+    *,
+    workdir: str,
+    expected_version: int,
+) -> WorkflowStageCommitResult:
+    response = str(draft.get("response") or "")
+    summary = draft.get("result_summary")
+    if "result_summary" not in draft:
+        summary = strip_workflow_markers(response)
+    artifacts = dict(draft.get("artifact_refs") or {})
     validation = validate_stage_output(
         stage,
-        response=normalized_response,
+        response=response,
         artifact_refs=artifacts,
-        workdir=validation_workdir or workdir,
+        workdir=str(draft.get("validation_workdir") or workdir),
     )
     validation_payload = validation.to_dict()
     if stage.review_gate:
         # 明确的业务审核结论用于诊断；缺少审核字段仍属于输出合同问题。
         choices = declared_review_decisions(stage)
         pattern = "|".join(re.escape(value) for value in sorted(choices, key=len, reverse=True))
-        match = re.search(r'(?im)^\s*(?:review_decision\s*[:：]\s*|["\']review_decision["\']\s*:\s*["\'])?(' + pattern + r')\b', normalized_response)
+        match = re.search(r'(?im)^\s*(?:review_decision\s*[:：]\s*|["\']review_decision["\']\s*:\s*["\'])?(' + pattern + r')\b', response)
         decision = match.group(1).upper() if match else ""
         if decision in choices:
-            normalized_metadata["review_decision"] = decision
+            metadata["review_decision"] = decision
             if not validation.ok:
                 from .diagnostics import workflow_diagnostic
                 validation_payload["diagnostic"] = workflow_diagnostic(validation.summary, validation_payload, review_decision=decision)
+    try:
+        if validation.ok:
+            run = WorkflowRunManager.mark_stage_committed(
+                run_id,
+                stage.stage_id,
+                result_summary=str(summary if summary is not None else response).strip(),
+                artifact_refs=artifacts,
+                validation_report=validation_payload,
+                candidates=[item for item in draft.get("candidates", []) or [] if isinstance(item, dict)],
+                proposals=[item for item in draft.get("proposals", []) or [] if isinstance(item, dict)],
+                metadata=metadata,
+                workdir=workdir,
+                expected_version=expected_version,
+            )
+        else:
+            run = WorkflowRunManager.mark_stage_failed(
+                run_id,
+                stage.stage_id,
+                error=validation.summary,
+                metadata={
+                    **metadata,
+                    "validation_report": validation_payload,
+                    "retryable": any(item.retryable for item in validation.checks if not item.ok),
+                },
+                workdir=workdir,
+                expected_version=expected_version,
+            )
+    except WorkflowVersionConflictError:
+        current = _newer_workflow_run(run_id, workdir, expected_version)
+        if current is None:
+            raise
+        return WorkflowStageCommitResult(run=current, validation_report=validation, committed=False)
     if validation.ok:
-        run = WorkflowRunManager.mark_stage_committed(
-            run_id,
-            stage.stage_id,
-            result_summary=str(
-                result_summary
-                if result_summary is not None
-                else normalized_response
-            ).strip(),
-            artifact_refs=artifacts,
-            validation_report=validation_payload,
-            candidates=candidate_payloads,
-            proposals=proposal_payloads,
-            metadata=normalized_metadata,
-            workdir=workdir,
-        )
         ensure_workflow_confirmation_review(run, workdir=workdir)
-        return WorkflowStageCommitResult(
-            run=run,
-            validation_report=validation,
-            committed=True,
-        )
+    return WorkflowStageCommitResult(run=run, validation_report=validation, committed=validation.ok)
 
-    retryable = any(item.retryable for item in validation.checks if not item.ok)
-    run = WorkflowRunManager.mark_stage_failed(
-        run_id,
-        stage.stage_id,
-        error=validation.summary,
-        metadata={
-            **normalized_metadata,
-            "validation_report": validation_payload,
-            "retryable": retryable,
-        },
-        workdir=workdir,
-    )
-    return WorkflowStageCommitResult(
-        run=run,
-        validation_report=validation,
-        committed=False,
-    )
+
+def _newer_workflow_run(run_id: str, workdir: str, version: int) -> WorkflowRun | None:
+    current = WorkflowRunManager.get(run_id, workdir=workdir)
+    return current if current is not None and current.version != version else None
 
 
 def recover_validating_stage(run: WorkflowRun, *, workdir: str = "") -> WorkflowRun:
@@ -151,40 +178,34 @@ def recover_validating_stage(run: WorkflowRun, *, workdir: str = "") -> Workflow
     if stage_state is None:
         return run
     snapshot = (run.metadata or {}).get("template_snapshot")
-    if not isinstance(snapshot, dict):
-        return WorkflowRunManager.mark_stage_failed(
-            run.run_id,
-            stage_state.stage_id,
-            error="workflow template snapshot missing during validation recovery",
-            metadata={"retryable": False},
-            workdir=workdir,
-        )
-    template = WorkflowTemplate.from_dict(snapshot)
-    stage = next(
-        (item for item in template.stages if item.stage_id == stage_state.stage_id),
-        None,
-    )
+    stage = None
+    if isinstance(snapshot, dict):
+        template = WorkflowTemplate.from_dict(snapshot)
+        stage = next((item for item in template.stages if item.stage_id == stage_state.stage_id), None)
     if stage is None:
-        return WorkflowRunManager.mark_stage_failed(
-            run.run_id,
-            stage_state.stage_id,
-            error="workflow stage missing from template snapshot during validation recovery",
-            metadata={"retryable": False},
-            workdir=workdir,
-        )
-    draft = dict(stage_state.draft_result or {})
-    commit_result = validate_and_commit_stage(
-        run_id=run.run_id,
-        stage=stage,
-        response=str(draft.get("response") or ""),
-        artifact_refs=dict(draft.get("artifact_refs") or {}),
-        candidates=[dict(item) for item in draft.get("candidates", []) or [] if isinstance(item, dict)],
-        proposals=[dict(item) for item in draft.get("proposals", []) or [] if isinstance(item, dict)],
-        metadata={"recovered_validation_transaction": True},
-        draft_metadata={"recovered_validation_transaction": True},
+        try:
+            missing = "stage" if isinstance(snapshot, dict) else "template snapshot"
+            return WorkflowRunManager.mark_stage_failed(
+                run.run_id,
+                stage_state.stage_id,
+                error=f"workflow {missing} missing during validation recovery",
+                metadata={"retryable": False},
+                workdir=workdir,
+                expected_version=run.version,
+            )
+        except WorkflowVersionConflictError:
+            current = _newer_workflow_run(run.run_id, workdir, run.version)
+            if current is None:
+                raise
+            return current
+    return _finish_stage_validation(
+        run.run_id,
+        stage,
+        stage_state.draft_result,
+        {"recovered_validation_transaction": True},
         workdir=workdir,
-    )
-    return commit_result.run
+        expected_version=run.version,
+    ).run
 
 
 def _float_value(value: Any, default: float) -> float:

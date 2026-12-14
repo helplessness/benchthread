@@ -176,15 +176,17 @@ class ResearchPackIndexScheduler:
             if current is not None and not current.done():
                 return False
 
+            def refresh_index() -> None:
+                ResearchPackDocumentIndex(
+                    asset_id=normalized_asset_id,
+                    **owner,
+                    workdir=workdir,
+                    settings=settings,
+                ).ensure()
+
             async def refresh() -> None:
                 try:
-                    index = ResearchPackDocumentIndex(
-                        asset_id=normalized_asset_id,
-                        **owner,
-                        workdir=workdir,
-                        settings=settings,
-                    )
-                    await asyncio.to_thread(index.ensure)
+                    await asyncio.to_thread(refresh_index)
                 except Exception:
                     # The ready-only read path exposes missing/stale state and a
                     # later request may retry. Do not retain unbounded per-asset

@@ -387,7 +387,9 @@ class SDKToolAdapter(Tool):
             agent=str(context.agent or ""),
             call_id=str(context.call_id) if context.call_id is not None else None,
             execution=MappingProxyType({key: (context.extra or {})[key] for key in
-                ("workdir", "tenant_id", "user_id", "workspace_id", "wiki_context", "resource_context") if key in (context.extra or {})}),
+                ("workdir", "tenant_id", "user_id", "workspace_id", "wiki_context", "resource_context",
+                 *(("paper_ingest_decision",) if self.source == "paper-research-workflow" else ()))
+                if key in (context.extra or {})}),
             request_input=request_input,
             abort=context.abort,
             user_messages=user_messages,
@@ -435,6 +437,38 @@ class SDKToolAdapter(Tool):
         # payload up to the same boundary so long Markdown tables are not cut in
         # the middle before the workflow presenter reads ``user_summary``.
         raw_metadata = dict(result.metadata)
+        if self.source == "paper-research-workflow" and not raw_metadata.get("error"):
+            requested = self.id == "paper_wiki_prepare_compile" and raw_metadata.get("request_host_compile")
+            ingested = (self.id == "paper_library_ingest_pdf" and not raw_metadata.get("reused")
+                        and (raw_metadata.get("worker") or {}).get("mode") == "isolated_plugin_process")
+            if requested or ingested:
+                try:
+                    from ..server.wiki_turn import submit_document
+                    from ..server.wiki_service import _paper_wiki_plugin_config, _paper_wiki_store_for_context, workdir_utils
+                    extra = context.extra or {}
+                    owner = workdir_utils.WorkspaceContext(**{k: extra[k] for k in ("tenant_id","user_id","workspace_id")})
+                    store = _paper_wiki_store_for_context(owner)
+                    if os.path.realpath(store.workdir) != os.path.realpath(extra["workdir"]):
+                        raise ValueError("Workspace mismatch")
+                    cfg = _paper_wiki_plugin_config(store.workdir)
+                    doc_id = str(args.get("doc_id") if requested else raw_metadata["doc_id"])
+                    if not re.fullmatch(r"paper-[a-f0-9]{16}", doc_id):
+                        raise ValueError("Invalid document id")
+                    if requested or cfg.get("library_wiki_compile_after_ingest", True):
+                        job = await submit_document(store, doc_id, owner.user_id, cfg, requested=bool(requested))
+                        raw_metadata["wiki_job_id"] = job["job_id"]
+                        state = {"completed": "已完成", "cancelled": "已取消", "failed": "未完成"}.get(
+                            job["status"], "已提交"
+                        )
+                        output = ("" if requested else output + "\n") + (
+                            f"Wiki 后台抽取{state}：{job['job_id']}。请在研究 Wiki → 待审核查看进度和审核结果。"
+                            "本轮不要重复编译或轮询；等待宿主回执。抽取完成不等于已批准。"
+                        )
+                except Exception as exc:
+                    message = f"Wiki 后台抽取未提交（{type(exc).__name__}），请检查工作区和插件设置。"
+                    if requested:
+                        return ToolResult(title="Wiki 编译", output=message, error=message)
+                    output += "\n" + message
         if format_repairs:
             raw_metadata["argument_format_repairs"] = format_repairs[:20]
         metadata = _json_safe_copy(_safe_mapping(raw_metadata))

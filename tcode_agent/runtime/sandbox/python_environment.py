@@ -4,21 +4,21 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-import ensurepip
+from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
-import sys
-import sysconfig
+import subprocess
 import tempfile
 from weakref import WeakValueDictionary
 
 from packaging.requirements import Requirement
 
 from .macos_native import MAX_BYTES, _SUPERVISOR, profile
+from .native_python import native_python_executable
 from .network_proxy import authorized_https_proxy
 
 _PACKAGE_HOSTS = {"pypi.org", "files.pythonhosted.org"}
@@ -44,12 +44,24 @@ def _cache_root(workspace: Path) -> Path:
     return workspace / ".tcode" / "runtime" / "python-environments"
 
 
+@lru_cache(maxsize=1)
+def _interpreter_details(executable: Path) -> tuple[dict[str, str], Path]:
+    try:
+        details = subprocess.check_output(
+            [executable, "-I", "-S", "-B", "-c",
+             "import ensurepip, json, sys, sysconfig; "
+             "print(json.dumps([sys.version, sysconfig.get_platform(), ensurepip.__file__]))"],
+            text=True, timeout=5, env={"PATH": "/usr/bin:/bin"}, stderr=subprocess.PIPE,
+        )
+        version, abi, ensurepip_file = json.loads(details)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ValueError("无法检查桌面任务使用的 Python 运行时") from exc
+    runtime = {"version": version, "abi": abi, "executable": str(executable.resolve())}
+    return runtime, Path(ensurepip_file).parent / "_bundled"
+
+
 def _python_runtime() -> dict[str, str]:
-    return {
-        "version": sys.version,
-        "abi": sysconfig.get_platform(),
-        "executable": str(Path(sys.executable).resolve()),
-    }
+    return _interpreter_details(native_python_executable())[0]
 
 
 def environment_packages(workspace: Path, environment: str) -> Path:
@@ -81,18 +93,20 @@ async def _network(online: bool):
 
 
 async def _install(directory: Path, requirements: tuple[str, ...], *, online: bool) -> None:
-    wheel = next(Path(ensurepip.__file__).parent.glob("_bundled/pip-*.whl"), None)
+    executable = native_python_executable()
+    _, wheel_directory = _interpreter_details(executable)
+    wheel = next(wheel_directory.glob("pip-*.whl"), None)
     if wheel is None:
         raise ValueError("当前 Python 没有可用的内置 pip")
     args = [
-        sys.executable, "-I", "-c",
+        str(executable), "-I", "-B", "-c",
         'import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module("pip", run_name="__main__")',
         str(wheel), "--isolated", "--disable-pip-version-check", "--no-cache-dir", "install",
         "--only-binary", ":all:", "--target", str(directory / "packages"),
         "--report", str(directory / "install-report.json"),
     ]
     env = {
-        "PATH": f"{Path(sys.prefix) / 'bin'}:/usr/bin:/bin",
+        "PATH": f"{executable.parent}:/usr/bin:/bin",
         "HOME": str(directory),
         "TMPDIR": str(directory),
         "PIP_CONFIG_FILE": "/dev/null",
@@ -106,7 +120,7 @@ async def _install(directory: Path, requirements: tuple[str, ...], *, online: bo
         else:
             args.extend(["--no-index", "--find-links", str(directory / "wheels")])
         process = await asyncio.create_subprocess_exec(
-            sys.executable, "-I", "-S", "-c", _SUPERVISOR,
+            executable, "-I", "-S", "-B", "-c", _SUPERVISOR,
             env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"},
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
         )

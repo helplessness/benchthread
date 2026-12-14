@@ -34,6 +34,10 @@ def trusted_plugin_allowlist() -> frozenset[str]:
     return _plugin_names(os.environ.get(TRUSTED_ALLOWLIST_ENV))
 
 
+def official_plugin_directories() -> tuple[str, ...]:
+    return tuple(_OFFICIAL_PLUGIN_DIRECTORIES.values())
+
+
 def official_plugin_admitted(name: str, package_root: str | Path) -> bool:
     """只在名称和仓库内固定目录同时匹配时认定官方插件。"""
 
@@ -96,6 +100,7 @@ def plugin_admission_policy() -> dict[str, Any]:
 __all__ = [
     "TRUSTED_ALLOWLIST_ENV",
     "official_plugin_admitted",
+    "official_plugin_directories",
     "plugin_admission_policy",
     "plugin_execution_mode",
     "public_workspace_id",

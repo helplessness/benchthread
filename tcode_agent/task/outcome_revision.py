@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
 from ..providers.base import ChatMessage
-from ..runtime.verification import verification_chat
+from ..runtime.verification import parse_verification_object, verification_chat
 from .outcome_contract import OutcomeContract
 
 
@@ -487,29 +487,7 @@ class OutcomeContractRevisionPlanner:
             )
         except Exception:
             return {}
-        return cls._extract_json_object(str(getattr(response, "content", "") or ""))
-
-    @staticmethod
-    def _extract_json_object(text: str) -> dict[str, Any]:
-        normalized = str(text or "").strip()
-        if normalized.startswith("```") and normalized.endswith("```"):
-            normalized = "\n".join(normalized.splitlines()[1:-1]).strip()
-        try:
-            value = json.loads(normalized)
-            return dict(value) if isinstance(value, dict) else {}
-        except Exception:
-            pass
-        decoder = json.JSONDecoder()
-        for index, char in enumerate(normalized):
-            if char != "{":
-                continue
-            try:
-                value, _ = decoder.raw_decode(normalized[index:])
-            except Exception:
-                continue
-            if isinstance(value, dict):
-                return dict(value)
-        return {}
+        return parse_verification_object(getattr(response, "content", ""))
 
     @classmethod
     def _compile_revision(

@@ -1,3 +1,19 @@
+import type { Message } from '../stores/session';
+
+// Completion cards and final replies may arrive in either order, interleaved with
+// other tasks. Only the explicit async result identity establishes provenance.
+export function asyncFinalForIssue(messages: Message[], identifier: string): string {
+  if (!identifier) return '';
+  for (let i=messages.length-1; i>=0; i--) {
+    const message = messages[i];
+    if (message.role !== 'assistant' || !message.content?.trim()) continue;
+    const owner = message.metadata?.async_completion_identifier;
+    if (owner ? owner === identifier && message.presentation === 'async_final'
+              : message.id === 'msg-async-final-' + identifier) return message.content.trim();
+  }
+  return '';
+}
+
 export type AsyncResultSummaryView = {
   text: string;
   raw: string;
@@ -210,37 +226,57 @@ export function chatTechnicalDetails(summary: AsyncResultSummaryView, receipt: {
   ].filter(Boolean).join('\n');
 }
 
-export const formatAsyncCompletionNotice = (event: {
+type CompletionNoticeEvent = {
+  presentation_summary?: string | null;
   status: string;
   message?: string | null;
   target_server?: string | null;
   target_tool?: string | null;
   result_summary?: string | null;
   error_summary?: string | null;
-}, sessionTitle?: string) => {
-  const softwareTasks: Record<string, [string, string]> = {
-    'gnina-mcp': ['GNINA', '分子对接'],
-    'boltz-mcp': ['Boltz', '结构预测'],
-    'ligandmpnn-mcp': ['LigandMPNN', '序列设计'],
-    'placer-mcp': ['PLACER', '结构建模'],
-    'plip-mcp': ['PLIP', '相互作用分析'],
-    'rfdiffusion-mcp': ['RFdiffusion', '蛋白质设计'],
-    'evolvepro-mcp': ['EvolvePro', '实验进化分析'],
-  };
+};
+
+const softwareTasks: Record<string, [string, string]> = {
+  'gnina-mcp': ['GNINA', '分子对接'],
+  'boltz-mcp': ['Boltz', '结构预测'],
+  'ligandmpnn-mcp': ['LigandMPNN', '序列设计'],
+  'placer-mcp': ['PLACER', '结构建模'],
+  'plip-mcp': ['PLIP', '相互作用分析'],
+  'rfdiffusion-mcp': ['RFdiffusion', '蛋白质设计'],
+  'evolvepro-mcp': ['EvolvePro', '实验进化分析'],
+};
+
+// Used for search too. Reading a title must not parse an entire tool result.
+export function completionHeading(event: CompletionNoticeEvent, sessionTitle?: string) {
   const [software, task] = softwareTasks[event.target_server || '']
     || [event.target_server?.replace(/-mcp$/, '') || '', '后台任务'];
-  const failure = parseAsyncResultSummary(event.error_summary || '');
+  const meaningfulTitle = sessionTitle && !/^(new chat|新对话|新会话|当前任务)$/i.test(sessionTitle.trim())
+    ? compactText(sessionTitle, 100) : '';
+  // The presentation summary is intentionally separate from raw tool output.
+  // Never fall back to putting a JSON result or stack trace in the compact list.
+  const heading = event.presentation_summary?.trimStart().split(/\r?\n/, 1)[0] || '';
+  const displayName = !/^(?:[\[{`<]|Traceback\b)/i.test(heading) && compactText(heading, 96);
+  const fallback = software ? `${software} ${task}` : event.target_tool || task;
+  return { software, task, meaningfulTitle, rowTitle: hideTargetId(displayName || meaningfulTitle || fallback) };
+}
+
+export function completionStatus(event: CompletionNoticeEvent) {
+  const failure = event.status === 'failed' && parseAsyncResultSummary(event.error_summary || '');
   const localWaitTimeout = event.status === 'failed' && Boolean(failure && (
     failure.failure_kind === 'local_wait_timeout'
     || (failure.status === 'timed_out' && failure.job_id && failure.process_id)
   ));
   const status = localWaitTimeout ? '本地等待超时' : event.status === 'failed' ? '失败' : event.status === 'cancelled' ? '已取消' : '已完成';
+  return { localWaitTimeout, status, statusLabel: localWaitTimeout ? '超时' : status };
+}
+
+export const formatAsyncCompletionNotice = (event: CompletionNoticeEvent, sessionTitle?: string) => {
+  const { software, task, meaningfulTitle, rowTitle } = completionHeading(event, sessionTitle);
+  const { localWaitTimeout, status, statusLabel } = completionStatus(event);
   const formatted = formatAsyncResultSummary(
     event.status === 'failed' ? event.error_summary || event.result_summary || '' : event.result_summary || '',
     event.error_summary || '',
   );
-  const meaningfulTitle = sessionTitle && !/^(new chat|新对话|新会话|当前任务)$/i.test(sessionTitle.trim())
-    ? compactText(sessionTitle, 100) : '';
   const result = localWaitTimeout
     ? '本地等待已超时，远端计算是否结束及结果尚未确认。请先核查原任务，不要直接重提。'
     : event.status === 'failed'
@@ -256,6 +292,9 @@ export const formatAsyncCompletionNotice = (event: {
           : '计算已完成，可打开原会话查看结果与校验状态。';
   return {
     title: hideTargetId(`${software ? `${software} ` : ''}${task}${status}`),
+    rowTitle,
+    statusLabel,
+    summary: hideTargetId([meaningfulTitle || (!software && event.target_tool) || '', result].filter(Boolean).join('\n')),
     body: hideTargetId([`任务：${meaningfulTitle || task}`, software ? `软件：${software}` : '软件：未记录', result].join('\n')),
     details: hideTargetId(formatted.raw),
   };

@@ -62,9 +62,64 @@ test('desktop browser denies local, metadata, non-web and encoded IP destination
   for (const url of ['file:///etc/passwd', 'http://localhost', 'http://127.1', 'http://2130706433', 'http://[::1]', 'http://169.254.169.254', 'https://user:secret@example.com']) {
     await assert.rejects(allowedURL(url));
   }
-  for (const ip of ['10.1.2.3', '172.16.1.1', '192.168.1.2', '100.64.1.2', '::ffff:127.0.0.1', '2001:db8::1']) assert.equal(publicAddress(ip), false);
+  for (const ip of ['10.1.2.3', '172.16.1.1', '192.168.1.2', '100.64.1.2', '::ffff:127.0.0.1', '2001:db8::1', '2001:2::1', '3fff::1']) assert.equal(publicAddress(ip), false);
   assert.equal(publicAddress('8.8.8.8'), true);
   assert.equal(publicAddress('2606:4700:4700::1111'), true);
+});
+
+test('manual Bing can delegate a synthetic DNS answer only to an existing proxy without direct fallback', async t => {
+  let addresses = ['28.0.0.87', '2001:2::34'];
+  t.mock.method(require('node:dns').promises, 'lookup', async () => addresses.map(address => ({ address })));
+  const home = 'https://www.bing.com/';
+  let route = 'PROXY 127.0.0.1:7897';
+  const manual = { resolveProxy: async () => route };
+  assert.equal(await allowedURL(home, manual), home);
+  await assert.rejects(allowedURL(home), /browser_url_blocked/);
+  addresses = ['198.18.0.2', '2001:2::2'];
+  assert.equal(await allowedURL('https://r.bing.com/a.css', manual), 'https://r.bing.com/a.css');
+  for (const url of ['https://www.bing.com.example.org/', 'https://example.com/', 'http://www.bing.com/', 'https://www.bing.com:8080/',
+    'https://user@www.bing.com/', 'https://198.18.0.1', 'https://[2001:2::1]']) {
+    await assert.rejects(allowedURL(url, manual), /browser_url_blocked/);
+  }
+  for (route of ['DIRECT', 'PROXY 127.0.0.1:7897; DIRECT', 'PROXY remote.example:7777', '']) {
+    await assert.rejects(allowedURL(home, manual), /browser_url_blocked/);
+  }
+  route = 'PROXY 127.0.0.1:7897';
+  for (const address of ['127.0.0.1', '169.254.169.254', '10.0.0.1', '::1', '2001:db8::1']) {
+    addresses = ['198.18.0.1', address];
+    await assert.rejects(allowedURL(home, manual), /browser_url_blocked/);
+  }
+});
+
+test('manual navigation errors persist across polling, stay with their tab and retry the requested page', async () => {
+  const browser = new DesktopBrowser({});
+  const url = 'https://www.bing.com/';
+  let current = 'about:blank';
+  const contents = { getURL: () => current, getTitle: () => current, isLoading: () => false, getZoomFactor: () => 1,
+    navigationHistory: { canGoBack: () => false, canGoForward: () => false } };
+  for (const session of ['first', 'second']) browser.pages.set(session, {
+    session, contents, manual: true, view: {}, takenOver: true, history: [], downloads: [], navigationError: '',
+  });
+  let fail = true;
+  browser.navigate = async (_wc, target) => {
+    assert.equal(target, url);
+    if (fail) throw new Error('browser_url_blocked');
+    current = target;
+  };
+  const call = (action, session = 'first') => browser.panel(session, {}, { action, url: action === 'navigate' ? url : undefined });
+  try {
+    const state = await call('navigate');
+    assert.equal(state.url, '');
+    assert.equal(state.title, '');
+    assert.equal(state.loading, false);
+    assert.equal((await call('state')).error, 'browser_url_blocked');
+    assert.equal((await call('state')).failedURL, url);
+    assert.equal((await call('state', 'second')).error, '');
+    fail = false;
+    assert.equal((await call('reload')).url, url);
+    assert.equal((await call('state')).error, '');
+    assert.equal((await call('state')).failedURL, '');
+  } finally { browser.pages.clear(); require('node:fs').rmSync(browser.root, { recursive: true, force: true }); }
 });
 
 test('target blank links request a new browser sidebar', () => {
@@ -145,22 +200,33 @@ test('desktop browser serializes sidebar takeover and accepts input only while c
   }
 });
 
-test('native panel converts renderer zoom, clamps bounds and skips unchanged resize', async () => {
+test('native panel converts renderer zoom, clamps bounds and skips unchanged native updates', async () => {
   const browser = new DesktopBrowser({});
-  let bounds = { x: 0, y: 0, width: 1, height: 1 }; let resizes = 0;
+  let bounds = { x: 0, y: 0, width: 1, height: 1 };
+  let boundsReads = 0, resizes = 0, visibilityWrites = 0, visible = false;
   const host = { isDestroyed: () => false, webContents: { getZoomFactor: () => 1.25 }, getContentSize: () => [800, 600], contentView: { addChildView() {}, removeChildView() {} } };
-  const page = { session: 'test', closed: false, takenOver: true, host, fitWidth: false, history: [], downloads: [], contents: { getURL: () => '', getTitle: () => '', isLoading: () => false, getZoomFactor: () => 1, navigationHistory: { canGoBack: () => false, canGoForward: () => false } }, view: { getBounds: () => bounds, setBounds: next => { bounds = next; resizes++; }, setVisible() {} } };
+  const page = { session: 'test', closed: false, takenOver: true, host, fitWidth: false, history: [], downloads: [], contents: { getURL: () => '', getTitle: () => '', isLoading: () => false, getZoomFactor: () => 1, navigationHistory: { canGoBack: () => false, canGoForward: () => false } }, view: {
+    getBounds() { boundsReads++; return bounds; },
+    setBounds(next) { bounds = next; resizes++; },
+    getVisible: () => visible,
+    setVisible(value) { visible = value; visibilityWrites++; },
+  } };
   browser.pages.set('test', page);
   try {
     const command = { action: 'attach', bounds: { x: 40, y: 80, width: 800, height: 600 } };
-    await browser.panel('test', host, command);
+    const attached = await browser.panel('test', host, command);
+    assert.equal(attached.attached, true);
     assert.deepEqual(bounds, { x: 50, y: 100, width: 750, height: 500 });
     await browser.panel('test', host, command);
     assert.equal(resizes, 1);
+    assert.equal(boundsReads, 2);
+    assert.equal(visibilityWrites, 1);
+    assert.equal(visible, true);
     await assert.rejects(browser.panel('test', host, { action: 'zoom', factor: Infinity }), /invalid_browser_zoom/);
     page.takenOver = false;
     await browser.panel('test', host, { action: 'state' });
-    await browser.panel('test', host, { action: 'detach' });
+    const detached = await browser.panel('test', host, { action: 'detach' });
+    assert.equal(detached.attached, false);
     await assert.rejects(browser.panel('test', host, command), /browser_human_control_required/);
   } finally { browser.pages.clear(); require('node:fs').rmSync(browser.root, { recursive: true, force: true }); }
 });

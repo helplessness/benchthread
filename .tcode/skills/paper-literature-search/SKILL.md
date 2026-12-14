@@ -22,7 +22,7 @@ compatibility:
 
 ## 核心原则
 - 检索优先调用 `paper_literature_search` plugin tool；直接调用 MCP 时只使用 `mcp_paper-search-mcp_*`。
-- 需要把 PDF 保存到当前 TCode 工作区时，必须调用 `paper_literature_search(download_pdf_files=true)`：它使用 `paper-download-mcp.resolve_paper_pdf` 解析 URL，再由 TCode 在当前工作区写文件。不要直接让远端 MCP 写客户端绝对路径。
+- 将 PDF 保存到当前工作区时，若能力目录中发现统一下载 MCP 发布的 `paper-download` Skill，且该服务已绑定文件、`artifact_import` 可用，加载该 Skill 后按其指引直接下载并导入。否则沿用 `paper_literature_search(download_pdf_files=true)`：先由 MCP 解析 URL，再由 TCode 在本地下载。不要让远端写客户端绝对路径。
 - 不直接调用或选择 PubMed、Crossref、Semantic Scholar、OpenAlex、ArXiv 的底层工具。
 - 单个 provider 失败不是整个下载失败；以统一下载 MCP 返回的 `attempts` 和最终 `ok` 为准。
 - 只有本地 `.pdf` 文件落地并通过 `scripts/validate_downloaded_pdf.py` 校验才算下载成功。
@@ -50,7 +50,7 @@ compatibility:
 4. 统一检索 MCP 不可用时，才运行 bundled script 并用 `--output` 保存 JSON 作为诊断回退。
 5. 向用户返回结构化结果：至少包含来源、标题、年份、URL，以及可用时的 PMID/DOI。
 6. 若结果包含 `pmc_id`、`pmc_url`、`pdf_url_status`、`pdf_note`，应一并解释，不要把 `pdf_url` 误说成“已验证可下载”。
-7. 如果用户要求落地下载，调用 `paper_literature_search(download_pdf_files=true)`；仅在统一解析和 TCode 本地下载都失败后，才委派一次浏览器子代理。
+7. 如果用户要求落地下载，按上述规则优先使用服务发布的下载 Skill；旧版或未绑定文件服务时继续走本地下载回退。仅在原有回退条件满足后才委派一次浏览器子代理。
 
 ## 浏览器最终兜底
 - 统一下载 MCP 失败后，当前主代理才可以调用 `task` 并设置 `subagent_type="agent-browser"`。`agent-browser` 是绑定到 `browser` 专用代理的 skill，当前主代理不得直接加载它。
@@ -152,7 +152,7 @@ JSON 输出字段包括：
 - 如果所有 source 都失败，再向用户报告失败原因。
 - 若 `pubmed` 结果带 `pmc_id`，优先把它当作后续全文下载的稳定标识符，而不是现场拼接 `/pdf/` 直链。
 - 若 `semanticscholar` 返回 `pdf_url_status=candidate_unverified`，要明确这是候选开放获取链接，不等于已验证直链。
-- 若用户继续追问“帮我下载 PDF”，默认调用 `paper_literature_search(download_pdf_files=true)`；只有统一解析和本地下载失败后才委派浏览器。
+- 若用户继续追问“帮我下载 PDF”，仍按上述落地下载规则执行。
 - 若下载后文件无法打开，或校验脚本报告 `html_markers_detected`、`missing_pdf_header`、`missing_startxref`、`missing_eof_marker` 等失败原因，必须判定为“下载失败/命中反爬或权限页”，不要伪称 PDF 已成功下载。
 
 ## 禁止事项

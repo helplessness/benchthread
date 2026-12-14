@@ -8,7 +8,7 @@ goal_checkpoint_active = ContextVar('goal_checkpoint_active', default=False)
 
 
 class GoalCheckpointParameters(ParameterSchema):
-    state: Literal['continue', 'wait', 'blocked', 'complete']
+    state: Literal['continue', 'wait', 'wait_data', 'blocked', 'complete']
     progress: str = Field(min_length=1, max_length=3000)
     next_step: str = Field(default='', max_length=1500)
 
@@ -23,6 +23,7 @@ class GoalCheckpointTool(Tool):
         return ('Report one goal-mode round checkpoint: progress, next_step, and state. '
                 'A successful checkpoint ends the current round immediately; report it after finishing this round’s work. '
                 'Use wait when only awaiting retained question answers or an existing async result; '
+                'use wait_data with next_step for user-supplied experimental data still to come. '
                 'use blocked for an additional permission, capability or evidence blocker. '
                 'Only available during an explicitly started goal-mode round. complete is a request '
                 'for host verification, not proof of completion. Cannot start, resume, extend or stop a goal.')

@@ -9,19 +9,9 @@ if [[ -n "$(git status --porcelain)" ]]; then
   exit 1
 fi
 
-VERSION="$(tr -d '[:space:]' < VERSION)"
+VERSION="$("${PYTHON_BIN:-python}" scripts/verify_release_artifacts.py --print-version)"
 TAG="v$VERSION"
-PYTHON_VERSION="$(python -c 'from tcode_agent import __version__; print(__version__)')"
-if [[ "$VERSION" == *"alpha."* ]]; then
-  EXPECTED_PYTHON_VERSION="${VERSION/-alpha./a}"
-else
-  EXPECTED_PYTHON_VERSION="$VERSION"
-fi
-if [[ "$PYTHON_VERSION" != "$EXPECTED_PYTHON_VERSION" ]]; then
-  echo "VERSION ($VERSION) 与 Python 版本 ($PYTHON_VERSION) 不一致。" >&2
-  exit 1
-fi
-if git rev-parse "$TAG" >/dev/null 2>&1; then
+if git show-ref --verify --quiet "refs/tags/$TAG"; then
   echo "标签已存在: $TAG" >&2
   exit 1
 fi

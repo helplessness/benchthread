@@ -13,6 +13,14 @@ class ProviderRequestError(Exception):
     """A model provider rejected or failed to complete a request."""
 
 
+class ProviderConnectionError(ConnectionError):
+    """The model transport failed without a usable completed response."""
+
+
+class ModelOutputBudgetError(RuntimeError):
+    """The model output was cut off before it could safely be consumed."""
+
+
 @dataclass
 class ChatMessage:
     """Chat message for LLM"""

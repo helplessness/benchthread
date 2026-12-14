@@ -40,7 +40,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
     await wait('desktop', () => exists(input));
     await button('新建任务'); await wait('create task', () => exists('#new-task-workdir'));
     await text('#new-task-workdir','menu-test'); await button('添加'); await button('创建任务');
-    await wait('fixture workspace', () => run(() => document.querySelector('.studio-breadcrumb')?.title === 'menu-test' && !document.querySelector('#new-task-workdir')));
+    await wait('fixture workspace', () => run(() => document.querySelector('.studio-breadcrumb')?.textContent?.trim() === 'menu-test' && !document.querySelector('#new-task-workdir')));
     const profile = app.getPath('userData');
     assert(JSON.parse(fs.readFileSync(path.join(profile,'test-instance.json'))).isolated);
     fs.writeFileSync(path.join(profile,'runtime/workdirs/admin_tenant/local-user/menu-test/menu-note.txt'), 'local test', {flag:'wx'});

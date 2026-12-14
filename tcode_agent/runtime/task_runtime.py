@@ -3,25 +3,17 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import threading
+import sys
 import time
 import uuid
-from copy import deepcopy
+from contextlib import nullcontext
 from datetime import datetime
-from functools import lru_cache
-from pathlib import Path
+from itertools import islice
 from typing import Any, Optional
 
 from ..types import ToolResult
-
-
-@lru_cache(maxsize=16)
-def _read_runtime_index(path: Path, signature: tuple[int, ...]) -> dict[str, dict[str, Any]]:
-    # The signature invalidates external writes, replacements and recreated files.
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    return raw if isinstance(raw, dict) else {}
+from . import task_runtime_db as storage
 
 
 TASK_RUNTIME_TERMINAL_STATUSES = {"completed", "failed", "cancelled", "blocked"}
@@ -126,8 +118,6 @@ def task_runtime_status_for_tool_result(result: ToolResult) -> str:
         return "waiting_external"
     if workflow_status in {"blocked"}:
         return "blocked"
-    if workflow_status in {"cancelled", "canceled", "terminated"}:
-        return "cancelled"
     if tool_error:
         if bool(metadata.get("sandbox_policy_blocked")) or bool(metadata.get("mcp_sandbox_blocked")):
             return "blocked"
@@ -136,24 +126,7 @@ def task_runtime_status_for_tool_result(result: ToolResult) -> str:
 
 
 class TaskRuntimeStore:
-    """Filesystem-backed runtime lifecycle index plus append-only event log."""
-
-    _LOCK = threading.RLock()
-
-    @classmethod
-    def _base_dir(cls, workdir: Optional[str] = None) -> Path:
-        base = workdir or os.environ.get("TCODE_WORKDIR", os.getcwd())
-        path = Path(base) / ".tcode" / "runtime" / "task_runtime"
-        path.mkdir(parents=True, exist_ok=True)
-        return path
-
-    @classmethod
-    def _index_path(cls, workdir: Optional[str] = None) -> Path:
-        return cls._base_dir(workdir) / "runtimes.json"
-
-    @classmethod
-    def _events_path(cls, workdir: Optional[str] = None) -> Path:
-        return cls._base_dir(workdir) / "events.jsonl"
+    """Runtime lifecycle records stored in the workspace Tracker database."""
 
     @staticmethod
     def _safe_key(value: str) -> str:
@@ -180,47 +153,11 @@ class TaskRuntimeStore:
                 )
             return payload
         if isinstance(value, (list, tuple, set)):
-            values = list(value)
-            payload = [cls._jsonable(item, depth=depth + 1) for item in values[:80]]
-            if len(values) > 80:
-                payload.append(f"...[{len(values) - 80} more items]")
+            payload = [cls._jsonable(item, depth=depth + 1) for item in islice(value, 80)]
+            if len(value) > 80:
+                payload.append(f"...[{len(value) - 80} more items]")
             return payload
         return compact_runtime_text(repr(value), default_chars=1000)
-
-    @classmethod
-    def _read_index(cls, workdir: Optional[str] = None) -> dict[str, dict[str, Any]]:
-        path = cls._index_path(workdir).resolve()
-        try:
-            stat = path.stat()
-            signature = (stat.st_dev, stat.st_ino, stat.st_size,
-                         stat.st_mtime_ns, stat.st_ctime_ns)
-            return _read_runtime_index(path, signature)
-        except Exception:
-            return {}
-
-    @classmethod
-    def _load_index(cls, workdir: Optional[str] = None) -> dict[str, dict[str, Any]]:
-        # Writers own their snapshot; mutations must never change the read cache.
-        return deepcopy(cls._read_index(workdir))
-
-    @classmethod
-    def _save_index(
-        cls,
-        index: dict[str, dict[str, Any]],
-        workdir: Optional[str] = None,
-    ) -> None:
-        path = cls._index_path(workdir)
-        path.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    @classmethod
-    def _append_event(
-        cls,
-        event: dict[str, Any],
-        workdir: Optional[str] = None,
-    ) -> None:
-        path = cls._events_path(workdir)
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
 
     @classmethod
     def record_event(
@@ -236,77 +173,115 @@ class TaskRuntimeStore:
         parent_runtime_id: str = "",
         external_id: str = "",
         tool_name: str = "",
+        tracker_task_id: str = "",
         metadata: Optional[dict[str, Any]] = None,
         workdir: Optional[str] = None,
+        only_if_missing: bool = False,
     ) -> dict[str, Any]:
-        now = time.time()
         key = cls._safe_key(runtime_id)
+        workdir = str(storage.workspace_path(workdir))
+        with storage.connection(workdir, write=True) as (conn, scope_id):
+            existing = storage.get_record(conn, scope_id, key)
+            if only_if_missing and existing is not None:
+                return existing
+            record, event = cls._build_event(
+                existing, key=key, runtime_kind=runtime_kind, status=status, phase=phase,
+                source=source, metadata=metadata,
+                context={
+                    "session_id": session_id, "title": title, "parent_runtime_id": parent_runtime_id,
+                    "external_id": external_id, "tool_name": tool_name, "tracker_task_id": tracker_task_id,
+                },
+            )
+            storage.publish_event(conn, scope_id, key, record, event, existing)
+            return record
+
+    @classmethod
+    def _build_event(
+        cls,
+        existing: dict[str, Any] | None,
+        *,
+        key: str,
+        runtime_kind: str,
+        status: str,
+        phase: str,
+        source: str,
+        metadata: dict[str, Any] | None,
+        context: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        now = time.time()
         normalized_status = str(status or "running").strip().lower() or "running"
         normalized_phase = str(phase or normalized_status).strip().lower() or normalized_status
         safe_metadata = cls._jsonable(metadata or {})
 
-        with cls._LOCK:
-            index = cls._load_index(workdir)
-            record = dict(index.get(key) or {})
-            previous_status = str(record.get("status", "") or "")
-            if not record:
-                record = {
-                    "runtime_id": key,
-                    "runtime_kind": str(runtime_kind or "").strip(),
-                    "created_at": now,
-                    "event_count": 0,
-                }
-            record.update(
-                {
-                    "runtime_kind": str(runtime_kind or record.get("runtime_kind") or "").strip(),
-                    "status": normalized_status,
-                    "phase": normalized_phase,
-                    "source": str(source or record.get("source") or "").strip(),
-                    "updated_at": now,
-                }
-            )
-            for field, value in (
-                ("session_id", session_id),
-                ("title", title),
-                ("parent_runtime_id", parent_runtime_id),
-                ("external_id", external_id),
-                ("tool_name", tool_name),
-            ):
-                text = str(value or "").strip()
-                if text:
-                    record[field] = text
-            if normalized_status in TASK_RUNTIME_TERMINAL_STATUSES:
-                record["completed_at"] = now
-            record["metadata"] = {
-                **dict(record.get("metadata") or {}),
-                **(safe_metadata if isinstance(safe_metadata, dict) else {}),
-            }
-            record["event_count"] = int(record.get("event_count", 0) or 0) + 1
+        record = dict(existing or {"runtime_id": key, "created_at": now, "event_count": 0})
+        previous_status = str(record.get("status", "") or "")
+        record.update(
+            runtime_kind=str(runtime_kind or record.get("runtime_kind") or "").strip(),
+            status=normalized_status,
+            phase=normalized_phase,
+            source=str(source or record.get("source") or "").strip(),
+            updated_at=now,
+        )
+        for field, value in context.items():
+            text = str(value or "").strip()
+            if text:
+                record[field] = text
+        if normalized_status in TASK_RUNTIME_TERMINAL_STATUSES:
+            record["completed_at"] = now
+        record["metadata"] = {
+            **dict(record.get("metadata") or {}),
+            **(safe_metadata if isinstance(safe_metadata, dict) else {}),
+        }
 
-            event = {
-                "event_id": f"rt-{uuid.uuid4()}",
-                "runtime_id": key,
-                "runtime_kind": record.get("runtime_kind", ""),
-                "session_id": record.get("session_id", ""),
-                "title": record.get("title", ""),
-                "external_id": record.get("external_id", ""),
-                "tool_name": record.get("tool_name", ""),
-                "status": normalized_status,
-                "phase": normalized_phase,
-                "source": record.get("source", ""),
-                "previous_status": previous_status,
-                "created_at": now,
-                "metadata": safe_metadata,
-            }
-            record["last_event_id"] = event["event_id"]
-            index[key] = record
-            cls._save_index(index, workdir)
-            cls._append_event(event, workdir)
-            return record
+        event = {
+            "event_id": f"rt-{uuid.uuid4()}",
+            "runtime_id": key,
+            "runtime_kind": record.get("runtime_kind", ""),
+            "session_id": record.get("session_id", ""),
+            "title": record.get("title", ""),
+            "external_id": record.get("external_id", ""),
+            "tool_name": record.get("tool_name", ""),
+            "status": normalized_status,
+            "phase": normalized_phase,
+            "source": record.get("source", ""),
+            "previous_status": previous_status,
+            "created_at": now,
+            "metadata": safe_metadata,
+        }
+        record["last_event_id"] = event["event_id"]
+        return record, event
 
     @classmethod
     def get(cls, runtime_id: str, *, workdir: Optional[str] = None) -> Optional[dict[str, Any]]:
-        return deepcopy(cls._read_index(workdir).get(cls._safe_key(runtime_id)))
+        workdir = str(storage.workspace_path(workdir))
+        with storage.connection(workdir) as db:
+            if db is None:
+                return None
+            conn, scope_id = db
+            return storage.get_record(conn, scope_id, cls._safe_key(runtime_id))
+
+    @classmethod
+    def find_by_reference(
+        cls, reference: str, *, workdir: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        """Prefer an exact runtime key. Otherwise return up to two alias matches."""
+        workdir = str(storage.workspace_path(workdir))
+        with storage.connection(workdir) as db:
+            if db is None:
+                return []
+            conn, scope_id = db
+            direct = storage.get_record(conn, scope_id, cls._safe_key(reference))
+            if direct is not None:
+                return [direct]
+            rows = conn.execute(
+                """
+                SELECT r.payload FROM task_runtime_references a
+                JOIN task_runtime_records r USING (scope_id, runtime_id)
+                WHERE a.scope_id = ? AND a.reference = ? LIMIT 2
+                """,
+                (scope_id, reference),
+            )
+            return [json.loads(row["payload"]) for row in rows]
 
     @classmethod
     def list(
@@ -316,52 +291,23 @@ class TaskRuntimeStore:
         runtime_kind: str = "",
         workdir: Optional[str] = None,
     ) -> list[dict[str, Any]]:
-        items = list(cls._read_index(workdir).values())
-        if session_id:
-            items = [
-                item
-                for item in items
-                if str(item.get("session_id", "") or "") == str(session_id)
-            ]
-        if runtime_kind:
-            items = [
-                item
-                for item in items
-                if str(item.get("runtime_kind", "") or "") == str(runtime_kind)
-            ]
-        items.sort(key=lambda item: float(item.get("updated_at", 0.0)), reverse=True)
-        return deepcopy(items)
-
-    @staticmethod
-    def _record_reference_values(record: dict[str, Any]) -> set[str]:
-        values: set[str] = set()
-
-        def _add(value: Any) -> None:
-            text = str(value or "").strip()
-            if text:
-                values.add(text)
-
-        _add(record.get("external_id"))
-        metadata = record.get("metadata")
-        if not isinstance(metadata, dict):
-            return values
-
-        for key in ("id", "identifier", "job_id", "process_id", "review_id"):
-            _add(metadata.get(key))
-        for nested_key in ("external_refs", "result_metadata"):
-            nested = metadata.get(nested_key)
-            if not isinstance(nested, dict):
-                continue
-            for key in (
-                "id",
-                "identifier",
-                "job_id",
-                "process_id",
-                "review_id",
-                "sandbox_job_id",
-            ):
-                _add(nested.get(key))
-        return values
+        workdir = str(storage.workspace_path(workdir))
+        where = ["scope_id = ?", "payload IS NOT NULL"]
+        params: list[str | int] = []
+        for field, value in (("session_id", session_id), ("runtime_kind", runtime_kind)):
+            if value:
+                where.append(f"{field} = ?")
+                params.append(str(value))
+        with storage.connection(workdir) as db:
+            if db is None:
+                return []
+            conn, scope_id = db
+            rows = conn.execute(
+                "SELECT payload FROM task_runtime_records WHERE "
+                + " AND ".join(where) + " ORDER BY updated_at DESC, rowid",
+                [scope_id, *params],
+            )
+            return [json.loads(row["payload"]) for row in rows]
 
     @classmethod
     def transition_linked_open(
@@ -390,44 +336,46 @@ class TaskRuntimeStore:
         if not wanted:
             return []
 
+        workdir = str(storage.workspace_path(workdir))
         normalized_status = str(status or "completed").strip().lower() or "completed"
         normalized_session_id = str(session_id or "").strip()
-        candidates: list[dict[str, Any]] = []
-        with cls._LOCK:
-            for record in cls._load_index(workdir).values():
-                current_status = str(record.get("status", "") or "").strip().lower()
-                if current_status not in TASK_RUNTIME_LINKED_OPEN_STATUSES:
-                    continue
-                if current_status == normalized_status:
-                    continue
-                record_session_id = str(record.get("session_id", "") or "").strip()
-                if normalized_session_id and record_session_id != normalized_session_id:
-                    continue
-                if wanted.isdisjoint(cls._record_reference_values(record)):
-                    continue
-                candidates.append(dict(record))
-
-        transitioned: list[dict[str, Any]] = []
-        for record in candidates:
-            transitioned.append(
-                cls.record_event(
-                    runtime_id=str(record.get("runtime_id", "") or ""),
+        transition_metadata = {
+            "linked_transition_references": sorted(wanted),
+            **dict(metadata or {}),
+        }
+        references_json = json.dumps(sorted(wanted))
+        statuses_json = json.dumps(sorted(TASK_RUNTIME_LINKED_OPEN_STATUSES))
+        transitioned = []
+        with storage.connection(workdir, write=True, create=False) as db:
+            if db is None:
+                return []
+            conn, scope_id = db
+            sql = """
+                SELECT runtime_id, payload FROM task_runtime_records
+                WHERE scope_id = ? AND status IN (SELECT value FROM json_each(?))
+                  AND status != ? AND runtime_id IN (
+                    SELECT runtime_id FROM task_runtime_references
+                    WHERE scope_id = ? AND reference IN (SELECT value FROM json_each(?))
+                  )
+            """
+            params = [scope_id, statuses_json, normalized_status, scope_id, references_json]
+            if normalized_session_id:
+                sql += " AND session_id = ?"
+                params.append(normalized_session_id)
+            rows = conn.execute(sql + " ORDER BY rowid", params).fetchall()
+            for key, payload in rows:
+                record = json.loads(payload)
+                updated, event = cls._build_event(
+                    record, key=key,
                     runtime_kind=str(record.get("runtime_kind", "") or "runtime"),
                     status=normalized_status,
                     phase=phase or normalized_status,
                     source=source,
-                    session_id=str(record.get("session_id", "") or ""),
-                    title=str(record.get("title", "") or ""),
-                    parent_runtime_id=str(record.get("parent_runtime_id", "") or ""),
-                    external_id=str(record.get("external_id", "") or ""),
-                    tool_name=str(record.get("tool_name", "") or ""),
-                    metadata={
-                        "linked_transition_references": sorted(wanted),
-                        **dict(metadata or {}),
-                    },
-                    workdir=workdir,
+                    context={},
+                    metadata=transition_metadata,
                 )
-            )
+                storage.publish_event(conn, scope_id, key, updated, event, record)
+                transitioned.append(updated)
         return transitioned
 
     @classmethod
@@ -439,30 +387,46 @@ class TaskRuntimeStore:
         workdir: Optional[str] = None,
         limit: Optional[int] = None,
     ) -> list[dict[str, Any]]:
-        path = cls._events_path(workdir)
-        if not path.exists():
-            return []
-        events: list[dict[str, Any]] = []
-        wanted = cls._safe_key(runtime_id) if runtime_id else ""
-        with path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                if not line.strip():
-                    continue
-                try:
-                    event = json.loads(line)
-                except Exception:
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                if wanted and str(event.get("runtime_id", "") or "") != wanted:
-                    continue
-                if session_id and str(event.get("session_id", "") or "") != str(session_id):
-                    continue
-                events.append(event)
+        workdir = str(storage.workspace_path(workdir))
+        where = ["scope_id = ?"]
+        params: list[str | int] = []
+        if runtime_id:
+            where.append("runtime_id = ?")
+            params.append(cls._safe_key(runtime_id))
+        if session_id:
+            where.append("session_id = ?")
+            params.append(str(session_id))
+        order = "seq" if runtime_id else "position"
+        query = (
+            "SELECT payload FROM task_runtime_events WHERE "
+            + " AND ".join(where) + f" ORDER BY {order}"
+        )
         if limit is not None:
-            safe_limit = max(0, int(limit))
-            return events[-safe_limit:] if safe_limit else []
+            safe_limit = max(0, min(int(limit), sys.maxsize))
+            if not safe_limit:
+                return []
+            query += " DESC LIMIT ?"
+            params.append(safe_limit)
+
+        with storage.connection(workdir) as db:
+            if db is None:
+                return []
+            conn, scope_id = db
+            events = [json.loads(row["payload"]) for row in conn.execute(query, [scope_id, *params])]
+        if limit is not None:
+            events.reverse()
         return events
+
+    @classmethod
+    def event_page(
+        cls, runtime_id: str, start: int, limit: int, *, workdir: Optional[str] = None,
+    ) -> list[tuple[int, dict[str, Any]]]:
+        workdir = str(storage.workspace_path(workdir))
+        with storage.connection(workdir) as db:
+            if db is None:
+                return []
+            conn, scope_id = db
+            return storage.event_page(conn, scope_id, cls._safe_key(runtime_id), start, limit)
 
     @staticmethod
     def _timestamp_seconds(value: Any) -> float:
@@ -533,119 +497,74 @@ class TaskRuntimeStore:
         """
 
         normalized_session_id = str(session_id or "").strip()
-        items = (
-            cls.list(session_id=normalized_session_id, workdir=workdir)
-            if normalized_session_id
-            else []
-        )
-        counts = {status: 0 for status in TASK_RUNTIME_KNOWN_STATUSES}
-        for item in items:
-            status = str(item.get("status", "") or "").strip().lower()
-            if not status:
-                continue
-            counts[status] = int(counts.get(status, 0) or 0) + 1
-
         session_outcome_status, session_outcome_updated_at = (
             cls._session_outcome_context(session_metadata)
         )
-        resolved_runtime_ids: set[str] = set()
-        if session_outcome_status == "completed" and session_outcome_updated_at > 0:
-            for item in items:
-                status = str(item.get("status", "") or "").strip().lower()
-                item_updated_at = cls._timestamp_seconds(item.get("updated_at"))
-                if (
-                    status == "blocked"
-                    and item_updated_at > 0
-                    and item_updated_at <= session_outcome_updated_at
-                ):
-                    resolved_runtime_ids.add(str(item.get("runtime_id", "") or ""))
-        if session_outcome_status in {
-            "completed",
-            "failed",
-            "interrupted",
-            "cancelled",
-        } and session_outcome_updated_at > 0:
-            for item in items:
-                status = str(item.get("status", "") or "").strip().lower()
-                runtime_kind = str(
-                    item.get("runtime_kind", "") or ""
-                ).strip().lower()
-                item_updated_at = cls._timestamp_seconds(item.get("updated_at"))
-                if (
-                    runtime_kind == "agent_tool"
-                    and status in {"queued", "running"}
-                    and item_updated_at > 0
-                    and item_updated_at <= session_outcome_updated_at
-                ):
-                    # 已结束回合不可能继续持有同步 Agent Tool；异步任务会使用
-                    # waiting_external 等独立状态，因此这里仅收口旧版遗留的
-                    # queued/running 展示记录，不隐藏真实异步任务。
-                    resolved_runtime_ids.add(str(item.get("runtime_id", "") or ""))
-
-        insight_items = [
-            item
-            for item in items
-            if str(item.get("status", "") or "").strip().lower()
-            in TASK_RUNTIME_INSIGHT_STATUSES
-            and str(item.get("runtime_id", "") or "") not in resolved_runtime_ids
-        ]
-        resolved_items = [
-            item
-            for item in items
-            if str(item.get("runtime_id", "") or "") in resolved_runtime_ids
-        ]
-        safe_item_limit = max(0, int(item_limit or 0))
-        safe_event_limit = max(0, int(event_limit or 0))
-        recent_events = (
-            cls.events(
-                session_id=normalized_session_id,
-                workdir=workdir,
-            )
-            if safe_event_limit
-            else []
-        )
-        recent_events.sort(
-            key=lambda event: float(event.get("created_at", 0.0) or 0.0),
-            reverse=True,
-        )
-
-        # Older event rows predate the display fields. Hydrate them from the current
-        # index record so the UI can render one stable event contract.
-        records_by_id = {
-            str(item.get("runtime_id", "") or ""): item
-            for item in items
-        }
-        hydrated_events: list[dict[str, Any]] = []
-        for event in recent_events[:safe_event_limit]:
-            record = records_by_id.get(str(event.get("runtime_id", "") or ""), {})
-            hydrated_events.append(
-                {
-                    "title": record.get("title", ""),
-                    "external_id": record.get("external_id", ""),
-                    "tool_name": record.get("tool_name", ""),
-                    **event,
-                }
-            )
-
+        finished_turn = session_outcome_status in {"completed", "failed", "interrupted", "cancelled"}
+        item_limit = max(0, int(item_limit or 0))
+        event_limit = max(0, int(event_limit or 0))
+        counts = {status: 0 for status in TASK_RUNTIME_KNOWN_STATUSES}
         active_counts = {status: 0 for status in TASK_RUNTIME_INSIGHT_STATUSES}
-        for item in insight_items:
-            status = str(item.get("status", "") or "").strip().lower()
-            active_counts[status] = int(active_counts.get(status, 0) or 0) + 1
-        resolved_counts = {"blocked": len(resolved_items)}
+        insight_items: list[dict[str, Any]] = []
+        resolved_items: list[dict[str, Any]] = []
+        recent_events: list[dict[str, Any]] = []
+        total = resolved_total = 0
+        updated_at = 0.0
+        workdir = str(storage.workspace_path(workdir))
+        connection = storage.connection(workdir) if normalized_session_id or event_limit else nullcontext()
+        with connection as db:
+            if db is not None:
+                conn, scope_id = db
+                # Keep counts, visible payloads and event hydration on the same snapshot.
+                conn.execute("BEGIN")
+                if normalized_session_id:
+                    rows = conn.execute(
+                        """
+                        SELECT runtime_id, runtime_kind, status, updated_at
+                        FROM task_runtime_records
+                        WHERE scope_id = ? AND session_id = ? AND payload IS NOT NULL
+                        ORDER BY updated_at DESC, rowid
+                        """,
+                        (scope_id, normalized_session_id),
+                    )
+                    for key, runtime_kind, status, row_updated_at in rows:
+                        if total == 0:
+                            updated_at = row_updated_at
+                        total += 1
+                        if status:
+                            counts[status] = counts.get(status, 0) + 1
+                        resolved = finished_turn and (
+                            (status == "blocked" and session_outcome_status == "completed")
+                            # After a turn ends, only its synchronous tool can be treated as closed.
+                            or (status in {"queued", "running"}
+                                and runtime_kind.strip().lower() == "agent_tool")
+                        ) and 0 < cls._timestamp_seconds(row_updated_at) <= session_outcome_updated_at
+                        if resolved:
+                            resolved_total += 1
+                            target = resolved_items
+                        elif status in active_counts:
+                            active_counts[status] += 1
+                            target = insight_items
+                        else:
+                            continue
+                        if len(target) < item_limit:
+                            record = storage.get_record(conn, scope_id, key)
+                            if record is not None:
+                                target.append(record)
+                if event_limit:
+                    recent_events = storage.recent_events(conn, scope_id, normalized_session_id, event_limit)
+
         return {
             "session_id": normalized_session_id,
             "session_outcome_status": session_outcome_status,
             "session_outcome_updated_at": session_outcome_updated_at,
-            "total": len(items),
+            "total": total,
             "active_total": sum(active_counts.values()),
             "counts": counts,
             "active_counts": active_counts,
-            "resolved_counts": resolved_counts,
-            "items": insight_items[:safe_item_limit],
-            "resolved_items": resolved_items[:safe_item_limit],
-            "recent_events": hydrated_events,
-            "updated_at": max(
-                (float(item.get("updated_at", 0.0) or 0.0) for item in items),
-                default=0.0,
-            ),
+            "resolved_counts": {"blocked": resolved_total},
+            "items": insight_items,
+            "resolved_items": resolved_items,
+            "recent_events": recent_events,
+            "updated_at": updated_at,
         }

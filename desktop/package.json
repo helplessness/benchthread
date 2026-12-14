@@ -21,10 +21,9 @@
     "build:backend:mac": "./scripts/build-backend-mac.sh",
     "smoke:backend:mac": "node ./scripts/smoke-backend-mac.cjs",
     "prepare:computer": "./scripts/prepare-computer-driver.sh",
-    "prepackage:mac:dir": "node scripts/prepare-preview-input.cjs",
-    "prepackage:mac": "node scripts/prepare-preview-input.cjs",
-    "package:mac:dir": "npm run prepare:computer && npm run build:web && npm run build:icon:mac && npm run build:backend:mac && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dir --arm64",
-    "package:mac": "npm run prepare:computer && npm run build:web && npm run build:icon:mac && npm run build:backend:mac && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dmg --arm64"
+    "build:package:mac": "node scripts/prepare-preview-input.cjs && npm run prepare:computer && npm run build:web && npm run build:icon:mac && npm run build:backend:mac",
+    "package:mac:dir": "npm run build:package:mac && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dir --arm64",
+    "package:mac": "npm run build:package:mac && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dmg --arm64"
   },
   "devDependencies": {
     "electron": "44.4.3",

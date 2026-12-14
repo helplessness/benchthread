@@ -17,8 +17,12 @@ from ..sqlite_runtime import connect
 KEY = "tenant=? AND user=? AND workspace=? AND generation=?"
 
 
-def key(runtime, owner):
-    return (owner.tenant_id, owner.user_id, owner.workspace_id, workdirs.workspace_generation(runtime, owner))
+class ProjectRevisionConflict(RuntimeError):
+    """The project changed after the user confirmed a folder operation."""
+
+
+def _key(owner, state):
+    return (owner.tenant_id, owner.user_id, owner.workspace_id, max(1, int(state.get("generation") or 1)))
 
 
 @contextmanager
@@ -90,9 +94,6 @@ def create_project(runtime, owner, display_name, folders):
     """Create a managed workspace and publish its folder grants together."""
     if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
         raise HTTPException(403, "无效的桌面目录授权")
-    target = workdirs.resolve_user_workdir_path(
-        runtime, owner.workspace_id, tenant_id=owner.tenant_id, user_id=owner.user_id,
-    )
     # Keep staging on the workspace volume, outside every user's folder list.
     storage = workdirs.workspace_storage_root(runtime)
     storage.mkdir(parents=True, exist_ok=True)
@@ -113,7 +114,8 @@ def create_project(runtime, owner, display_name, folders):
             roots.append((path, folder.access, identity, ancestors))
 
         published = False
-        with workdirs._WORKSPACE_MUTATION_LOCK:
+        identity = staged.lstat()
+        with workdirs.locked_workspace_creation_path(runtime, owner) as target:
             try:
                 with database(runtime) as db:
                     db.execute("BEGIN IMMEDIATE")
@@ -141,7 +143,7 @@ def create_project(runtime, owner, display_name, folders):
                     os.rename(staged, target)
                     published = True
             except Exception:
-                if published:
+                if published and workdirs.workspace_directory_matches(target, identity):
                     shutil.rmtree(target)
                 raise
     return {"name": owner.workspace_id, "warning": warning}
@@ -151,20 +153,72 @@ def list_roots(runtime, owner):
     if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
         return []
     with database(runtime) as db:
-        return [dict(r) for r in db.execute(f"SELECT * FROM desktop_roots WHERE {KEY} ORDER BY root_id", key(runtime, owner))]
+        db.execute("BEGIN")
+        state = workdirs._read_workspace_state(db, owner) or {}
+        if workdirs.workspace_state_is_hidden(state):
+            return []
+        return [dict(row) for row in db.execute(
+            f"SELECT * FROM desktop_roots WHERE {KEY} ORDER BY root_id", _key(owner, state),
+        )]
 
 
-def inventory(runtime, owner):
+def _read_root(db, owner, root_id, *, require_active):
+    state = workdirs._read_workspace_state(db, owner) or {}
+    if require_active:
+        workdirs.assert_workspace_state_active(state)
+    elif workdirs.workspace_state_is_hidden(state):
+        return None
+    row = db.execute(f"SELECT * FROM desktop_roots WHERE {KEY} AND root_id=?", (*_key(owner, state), root_id)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def find_root(runtime, owner, root_id, *, require_active=False):
     if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
         return None
     with database(runtime) as db:
-        workdirs.assert_workspace_active(runtime, owner)
-        k = key(runtime, owner)
-        project = db.execute(f"SELECT generation,revision,default_id FROM desktop_root_sets WHERE {KEY}", k).fetchone()
-        if not project:
-            return None
-        return {**dict(project), "roots": [dict(r) for r in db.execute(
-            f"SELECT * FROM desktop_roots WHERE {KEY} ORDER BY path", k)]}
+        db.execute("BEGIN")
+        return _read_root(db, owner, root_id, require_active=require_active)
+
+
+def _root_set(db, key):
+    return db.execute(f"SELECT generation,revision,default_id FROM desktop_root_sets WHERE {KEY}", key).fetchone()
+
+
+def inventory_with_display_name(runtime, owner):
+    if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
+        return None, ""
+    with database(runtime) as db:
+        db.execute("BEGIN")
+        state = workdirs._read_workspace_state(db, owner) or {}
+        workdirs.assert_workspace_state_active(state)
+        key = _key(owner, state)
+        project = _root_set(db, key)
+        display_name = state.get("display_name") or ""
+        if project is None:
+            return None, display_name
+        roots = [dict(row) for row in db.execute(f"SELECT * FROM desktop_roots WHERE {KEY} ORDER BY path", key)]
+        return {**dict(project), "roots": roots}, display_name
+
+
+def inventory(runtime, owner):
+    project, _ = inventory_with_display_name(runtime, owner)
+    return project
+
+
+@contextmanager
+def _edit_project(runtime, owner, expected_version):
+    """Check lifecycle and confirmation version under the lock that protects the edit."""
+    with database(runtime) as db:
+        db.execute("BEGIN IMMEDIATE")
+        state = workdirs._read_workspace_state(db, owner) or {}
+        workdirs.assert_workspace_state_active(state)
+        key = _key(owner, state)
+        project = _root_set(db, key)
+        if expected_version is not None and (
+            project is None or (project["generation"], project["revision"]) != expected_version
+        ):
+            raise ProjectRevisionConflict()
+        yield db, key, project
 
 
 def explicit_reference(raw):
@@ -250,10 +304,8 @@ def resolve(project, raw, *, write=False, environment=False):
     return root, relative
 
 
-def update(runtime, owner, root_id, *, access=None, make_default=False):
-    with database(runtime) as db:
-        workdirs.assert_workspace_active(runtime, owner)
-        k = key(runtime, owner)
+def update(runtime, owner, root_id, *, access=None, make_default=False, expected_version=None):
+    with _edit_project(runtime, owner, expected_version) as (db, k, _):
         if not db.execute(f"SELECT 1 FROM desktop_roots WHERE {KEY} AND root_id=?", (*k,root_id)).fetchone():
             raise HTTPException(404, "原目录已解除")
         if access is not None:
@@ -265,16 +317,13 @@ def update(runtime, owner, root_id, *, access=None, make_default=False):
             default_id=CASE WHEN ? THEN ? ELSE default_id END WHERE {KEY}""", (make_default,root_id,*k))
 
 
-def attach(runtime, owner, raw, access, *, primary=False, expected_identity=None):
+def attach(runtime, owner, raw, access, *, primary=False, expected_identity=None, expected_version=None):
     if os.environ.get("TCODE_DESKTOP_MANAGED") != "1" or access not in ("rw", "ro"):
         raise HTTPException(403, "无效的桌面目录授权")
-    with database(runtime) as db:
-        workdirs.assert_workspace_active(runtime, owner)
+    with _edit_project(runtime, owner, expected_version) as (db, k, project):
         path, info = checked_directory(runtime, raw)
         if expected_identity is not None and expected_identity != [str(info.st_dev),str(info.st_ino)]:
             raise HTTPException(409, "所选文件夹在确认期间已变更，请重新选择")
-        k = key(runtime, owner)
-        project = db.execute(f"SELECT * FROM desktop_root_sets WHERE {KEY}", k).fetchone()
         if not project and not primary:
             raise HTTPException(404, "请先打开一个项目")
         ancestors = lineage(path)
@@ -296,15 +345,12 @@ def attach(runtime, owner, raw, access, *, primary=False, expected_identity=None
         return dict(db.execute(f"SELECT * FROM desktop_roots WHERE {KEY} AND root_id=?", (*k,root_id)).fetchone())
 
 
-def unlink(runtime, owner, root_id=None):
-    with database(runtime) as db:
-        workdirs.assert_workspace_active(runtime, owner)
-        k = key(runtime, owner)
+def unlink(runtime, owner, root_id=None, *, expected_version=None):
+    with _edit_project(runtime, owner, expected_version) as (db, k, project):
         if root_id is None:
             db.execute(f"DELETE FROM desktop_roots WHERE {KEY}", k)
             db.execute(f"UPDATE desktop_root_sets SET default_id=NULL,revision=revision+1 WHERE {KEY}", k)
         else:
-            project = db.execute(f"SELECT default_id FROM desktop_root_sets WHERE {KEY}", k).fetchone()
             if project and project["default_id"] == root_id and db.execute(
                     f"SELECT 1 FROM desktop_roots WHERE {KEY} AND root_id<>?", (*k,root_id)).fetchone():
                 raise HTTPException(409, "请先将另一个文件夹设为默认目录，再解除关联")

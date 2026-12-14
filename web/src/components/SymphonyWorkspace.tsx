@@ -1,6 +1,6 @@
 import { showFeedback, confirmAction } from './FeedbackDialog';
 import { For, Show, createMemo, createSignal, on, onCleanup, createEffect } from 'solid-js';
-import { Portal } from 'solid-js/web';
+import { QueueDialog, QueueToolbar } from './PanelToolbar';
 import {
   batchDeleteSymphonyLocalIssues,
   deleteSymphonyLocalIssue,
@@ -11,7 +11,7 @@ import {
 } from '../api/client';
 import { sessionStore } from '../stores/session';
 import { createPageVisibleSignal } from '../utils/pageVisibility';
-import { formatAsyncResultSummary } from '../utils/asyncResultSummary';
+import { asyncFinalForIssue, formatAsyncResultSummary } from '../utils/asyncResultSummary';
 import { issueListSignature } from '../utils/symphonyIssueSnapshot';
 import { hasAcceptedSubmission, isDispatchingSubmission, isUnresolvedSubmission } from '../utils/unresolvedSubmission';
 import HumanReviewPanel from './HumanReviewPanel';
@@ -71,28 +71,28 @@ const ISSUE_KANBAN_COLUMNS: Array<{
 }> = [
   {
     status: 'todo',
-    label: 'Todo',
+    label: '待处理',
     description: '等待领取或审核',
     accent: 'text-[#ffe1b3]',
     dot: 'bg-[#f1a02b]',
   },
   {
     status: 'in_progress',
-    label: 'In Progress',
+    label: '进行中',
     description: '正在执行',
     accent: 'text-[#8ed5ff]',
     dot: 'bg-[#38bdf8]',
   },
   {
     status: 'done',
-    label: 'Done',
+    label: '已完成',
     description: '已完成',
     accent: 'text-[#9ee6bb]',
     dot: 'bg-[#38b46a]',
   },
   {
     status: 'failed',
-    label: 'Failed',
+    label: '失败或取消',
     description: '失败或取消',
     accent: 'text-[#ffb6b0]',
     dot: 'bg-[#da3633]',
@@ -301,8 +301,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
     return nextVisible;
   };
 
-  const isAsyncAcceptedNotice = (text: string) =>
-    /^Accepted async (?:symphony|bridge) job:/i.test(String(text || '').trim());
+
 
   const formatIssueChatSummary = (issue: SymphonyLocalIssue) => {
     const state = String(issue.state || '已完成').trim();
@@ -322,51 +321,12 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
     ].filter(Boolean).join('\n');
   };
 
-  const extractFinalSessionResultForIssue = (issue: SymphonyLocalIssue) => {
-    const key = issueKey(issue);
-    if (!key) return '';
-
-    const marker = `[Symphony:${key}]`;
-    const messages = sessionStore.messages();
-    const resultNoticeItems = messages
-      .map((m, i) => ({ i, role: m.role, content: String(m.content || '').trim() }))
-      .filter((x) => (x.role === 'assistant' || x.role === 'system') && x.content.length > 0);
-
-    const markerIndexes = resultNoticeItems
-      .filter((x) => x.content.includes(marker))
-      .map((x) => x.i);
-
-    if (markerIndexes.length === 0) return '';
-
-    const isCandidate = (content: string) => {
-      if (!content) return false;
-      if (content.includes(marker)) return false;
-      if (isAsyncAcceptedNotice(content)) return false;
-      return true;
-    };
-
-    // Prefer an assistant message after the marker because it is usually the skill-final output.
-    for (let j = markerIndexes.length - 1; j >= 0; j -= 1) {
-      const markerPos = markerIndexes[j];
-      for (let i = markerPos + 1; i < messages.length; i += 1) {
-        const m = messages[i];
-        if (!m || m.role !== 'assistant') continue;
-        const content = String(m.content || '').trim();
-        if (isCandidate(content)) return content;
-      }
-    }
-
-    // Fallback: use the nearest assistant message before marker.
-    const latestMarkerPos = markerIndexes[markerIndexes.length - 1];
-    for (let i = latestMarkerPos - 1; i >= 0; i -= 1) {
-      const m = messages[i];
-      if (!m || m.role !== 'assistant') continue;
-      const content = String(m.content || '').trim();
-      if (isCandidate(content)) return content;
-    }
-
-    return '';
-  };
+  const selectedFinalResult = createMemo(() => {
+    const issue = selectedIssueModal();
+    const session = sessionStore.currentSessionId();
+    if (!session || !issue || issue.workspace?.session_id !== session) return '';
+    return asyncFinalForIssue(sessionStore.messages(), issueKey(issue));
+  });
 
   const issueStateClass = (state?: string) => {
     const normalized = String(state || '').toLowerCase();
@@ -885,45 +845,13 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
 
   return (
     <div class="h-full min-w-0 flex flex-col bg-[#171c20]/92">
-      <div class="border-b border-[#2a3136] px-4 py-4">
-        <div class="flex items-center justify-between gap-3">
-          <div>
-            <div class="text-[11px] font-semibold uppercase tracking-[0.18em] text-[#ffc176]">{props.jobsOnly ? '异步任务' : '运行详情'}</div>
-            <div class="mt-1 text-sm font-semibold text-[#f5f7fa]">{props.jobsOnly ? '任务队列、日志与产物' : '流程与异步任务'}</div>
-          </div>
-          <div class="flex items-center gap-2">
-            <button
-              class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1 text-[11px] text-[#9faeb7] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff]"
-              onClick={openIssuePanel}
-            >
-              {total()}
-            </button>
-          <button
-            class={`rounded-full border px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${autoRefresh() ? 'border-[#38b46a]/28 bg-[#38b46a]/12 text-[#9ee6bb]' : 'border-[#3e484f] bg-[#171c20] text-[#8b949e] hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff]'}`}
-            onClick={() => setAutoRefresh((prev) => !prev)}
-            title="切换自动刷新"
-          >
-            {autoRefresh() ? '自动刷新 开' : '自动刷新 关'}
-          </button>
-          <button
-            class="rounded-full border border-[#3e484f] bg-[#171c20] px-2.5 py-1.5 text-[11px] font-semibold text-[#8b949e] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff]"
-            onClick={async () => {
-              const nextVisible = await syncVisibleSessionIds({ includePersisted: true });
-              void loadIssues({ visibleIds: nextVisible });
-            }}
-            disabled={loading()}
-          >
-            {loading() ? '刷新中...' : '刷新'}
-          </button>
-          <button
-            class="rounded-full border border-[#3e484f] bg-[#171c20] px-2.5 py-1.5 text-[11px] font-semibold text-[#bdc8d1] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff]"
-            onClick={openIssuePanel}
-          >
-            打开列表
-          </button>
-        </div>
-      </div>
-      </div>
+      <QueueToolbar title={props.jobsOnly ? '异步任务' : '运行详情'} loading={loading()} auto={autoRefresh()}
+        status={<span class="bench-count">{total()} 个任务</span>}
+        onToggle={() => setAutoRefresh(prev => !prev)}
+        onRefresh={async () => {
+          const nextVisible = await syncVisibleSessionIds({ includePersisted: true });
+          void loadIssues({ visibleIds: nextVisible });
+        }} onOpen={openIssuePanel}/>
 
       <Show when={activeIssues().length > 0}>
         <div class="border-b border-[#2a3136] px-4 py-3">
@@ -1022,7 +950,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
       </Show>
 
       <Show when={!props.jobsOnly}><div class="px-4 pt-4">
-        <HumanReviewPanel active={props.active !== false && pageVisible() && !workspaceBrowserOpen()} />
+        <HumanReviewPanel compact active={props.active !== false && pageVisible() && !workspaceBrowserOpen()} />
       </div>
 
       <div class="tcode-scrollbar flex-1 overflow-y-auto p-4 space-y-3">
@@ -1030,9 +958,13 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
       </div>
       </Show>
       <Show when={props.jobsOnly}><div class="tcode-scrollbar min-h-0 flex-1 overflow-auto p-4 space-y-3">
-        <h2 class="text-sm font-semibold">全部任务 · {total()}</h2>
-        <Show when={!issues().length}><p class="text-sm text-[#8b949e]">当前筛选范围暂无任务。可打开列表切换会话或工作区范围。</p></Show>
-        <For each={issues()}>{issue=><button class="flex w-full items-center justify-between gap-3 rounded border border-[#303539] p-3 text-left" onClick={()=>setSelectedIssueModal(issue)}><span>{issue.title || issue.identifier || issue.id}</span><span class={issueStateClass(issue.state)}>{issueStateLabel(issue.state, issue)}</span></button>}</For>
+        <Show when={!issues().length}><p class="bench-empty">{loading() ? '正在读取任务…' : '这里还没有任务。打开列表可切换会话或工作区。'}</p></Show>
+        <For each={issues()}>{issue => (
+          <button type="button" class="bench-issue-row" onClick={() => setSelectedIssueModal(issue)}>
+            <span>{issue.title || issue.identifier || issue.id}</span>
+            <span class={issueStateClass(issue.state)}>{issueStateLabel(issue.state, issue)}</span>
+          </button>
+        )}</For>
       </div></Show>
 
       <Show when={completionNotices().length > 0}>
@@ -1085,18 +1017,9 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
       </Show>
 
       <Show when={issuePanelOpen()}>
-        <Portal>
-        <div class="fixed inset-0 z-[93] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onClick={closeIssuePanel}>
-          <div
-            role="dialog" aria-modal="true" aria-label="异步任务看板"
-            class="flex h-[min(88dvh,900px)] max-h-[calc(100dvh-2rem)] min-h-0 min-w-0 w-full max-w-[1500px] flex-col overflow-hidden rounded-[28px] border border-[#2a3136] bg-[#11171b] shadow-[0_30px_90px_rgba(0,0,0,0.5)]"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[#2a3136] px-5 py-4">
-              <div>
-                <div class="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#ffc176]">Symphony Kanban</div>
-                <div class="mt-1 text-sm font-semibold text-[#f5f7fa]">异步任务看板</div>
-              </div>
+        <QueueDialog label="异步任务看板" empty={!issues().length} onClose={closeIssuePanel}>
+            <div class="bench-queue-header">
+              <h2>异步任务看板</h2>
               <div class="flex items-center gap-2">
                 <span class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1 text-[11px] text-[#9faeb7]">{issues().length} 项</span>
                 <button
@@ -1113,12 +1036,12 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
               </div>
             </div>
 
-            <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[#2a3136] bg-[#10161a] px-5 py-3">
+            <div class="bench-queue-meta">
               <div class="flex flex-wrap items-center gap-2">
                 <For
                   each={[
-                    { value: 'session' as const, label: '当前 Session' },
-                    { value: 'workspace' as const, label: '当前 Workspace' },
+                    { value: 'session' as const, label: '当前会话' },
+                    { value: 'workspace' as const, label: '当前工作区' },
                     { value: 'all' as const, label: '全部可见' },
                   ]}
                 >
@@ -1130,6 +1053,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                           ? 'border-[#7bd0ff]/35 bg-[#38bdf8]/12 text-[#8ed5ff]'
                           : 'border-[#3e484f] bg-[#171c20] text-[#8b949e] hover:border-[#7bd0ff]/25 hover:text-[#bdc8d1]'
                       }`}
+                      aria-pressed={issueFilterMode() === filter.value}
                       onClick={() => setIssueFilterMode(filter.value)}
                       disabled={filter.value === 'workspace' && !currentWorkspaceId()}
                     >
@@ -1142,14 +1066,11 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                 <Show
                   when={selectionMode()}
                   fallback={(
-                    <button
-                      type="button"
-                      class="rounded-full border border-[#ff9c96]/28 bg-[#ff9c96]/10 px-3 py-1.5 text-[11px] font-semibold text-[#ffd0cb] transition-colors hover:bg-[#ff9c96]/16"
-                      onClick={() => setIssueSelectionMode(true)}
-                      disabled={issues().length === 0}
-                    >
-                      多选删除
-                    </button>
+                    <Show when={issues().length}>
+                      <button type="button" class="bench-queue-select" onClick={() => setIssueSelectionMode(true)}>
+                        多选删除
+                      </button>
+                    </Show>
                   )}
                 >
                   <span class="text-[11px] text-[#9faeb7]">已选 {selectedIssueKeys().size} 项</span>
@@ -1188,19 +1109,21 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                   </button>
                 </Show>
                 <div class="text-[11px] text-[#6f7d87]">
-                  <Show when={issueFilterMode() === 'session'}>Session: {sessionStore.currentSessionId() || '-'}</Show>
-                  <Show when={issueFilterMode() === 'workspace'}>Workspace: {currentWorkspaceId() || '-'}</Show>
+                  <Show when={issueFilterMode() === 'session'}>会话：{sessionStore.currentSessionId() || '-'}</Show>
+                  <Show when={issueFilterMode() === 'workspace'}>工作区：{currentWorkspaceId() || '-'}</Show>
                   <Show when={issueFilterMode() === 'all'}>当前用户可见范围</Show>
                   <Show when={lastUpdatedAt()}> · 更新于 {lastUpdatedAt()}</Show>
                 </div>
               </div>
             </div>
 
-            <div class="tcode-scrollbar min-h-0 flex-1 overflow-x-auto overflow-y-hidden p-4">
-              <div class="grid h-full min-w-[900px] grid-cols-4 gap-3">
+            <div class="tcode-scrollbar bench-queue-body">
+              <Show when={issues().length} fallback={<p class="bench-queue-empty">{loading() ? '正在读取任务…' : '这个范围还没有任务，可切换上方范围查看。'}</p>}>
+              <div class="bench-queue-columns">
                 <For each={ISSUE_KANBAN_COLUMNS}>
                   {(column) => (
-                    <section class="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-[#2a3136] bg-[#13191d]">
+                    <section class="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-[#2a3136] bg-[#13191d]"
+                      data-empty={!issuesByKanbanStatus().get(column.status)?.length}>
                       <div class="flex items-center justify-between border-b border-[#2a3136] bg-[#10161a] px-3.5 py-3">
                         <div>
                           <div class={`flex items-center gap-2 text-sm font-semibold ${column.accent}`}>
@@ -1243,6 +1166,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                                     type="button"
                                     class="block min-w-0 flex-1 px-3.5 py-3 text-left transition-colors hover:bg-[#1a2126]"
                                     onClick={() => toggleIssue(issue())}
+                                    aria-expanded={expandedIssue() === key}
                                   >
                                   <div class="flex items-start justify-between gap-2">
                                     <span class="min-w-0 truncate font-mono text-[10px] text-[#7bd0ff]">{issue().identifier || issue().id}</span>
@@ -1337,16 +1261,13 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                   )}
                 </For>
               </div>
+              </Show>
             </div>
-          </div>
-        </div>
-        </Portal>
+        </QueueDialog>
       </Show>
 
       <Show when={selectedIssueModal()}>
-        <Portal>
-        <div class="fixed inset-0 bg-black/60 z-[95] flex items-center justify-center p-4 backdrop-blur-sm" onClick={() => setSelectedIssueModal(null)}>
-          <div role="dialog" aria-modal="true" aria-label="异步任务详情" class="flex min-h-0 min-w-0 w-full max-w-3xl max-h-[calc(100dvh-2rem)] flex-col bg-[#11171b] border border-[#2a3136] rounded-[28px] overflow-hidden shadow-[0_28px_80px_rgba(0,0,0,0.46)]" onClick={(e) => e.stopPropagation()}>
+        <QueueDialog label="异步任务详情" detail onClose={() => setSelectedIssueModal(null)}>
             <div class="px-5 py-4 border-b border-[#2a3136] bg-[#10161a] flex items-center justify-between">
               <div class="min-w-0">
                 <div class="text-xs text-[#8b949e] truncate">{selectedIssueModal()?.identifier || selectedIssueModal()?.id}</div>
@@ -1366,10 +1287,10 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                   <pre class="text-xs text-[#9ee6bb] whitespace-pre-wrap break-words bg-[#0d1216] border border-[#2a3136] rounded-2xl p-4">{formatAsyncResultSummary(selectedIssueModal()?.result_summary).text}</pre>
                 </div>
               </Show>
-              <Show when={selectedIssueModal() && extractFinalSessionResultForIssue(selectedIssueModal() as SymphonyLocalIssue)}>
+              <Show when={selectedFinalResult()}>
                 <div>
                   <div class="text-xs text-[#8b949e] mb-1">最终结果（技能）</div>
-                  <pre class="text-xs text-[#9fdcff] whitespace-pre-wrap break-words bg-[#0d1216] border border-[#2a3136] rounded-2xl p-4">{extractFinalSessionResultForIssue(selectedIssueModal() as SymphonyLocalIssue)}</pre>
+                  <pre class="text-xs text-[#9fdcff] whitespace-pre-wrap break-words bg-[#0d1216] border border-[#2a3136] rounded-2xl p-4">{selectedFinalResult()}</pre>
                 </div>
               </Show>
               <Show when={selectedIssueModal()?.error_summary}>
@@ -1418,9 +1339,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                 </div>
               </Show>
             </div>
-          </div>
-        </div>
-        </Portal>
+        </QueueDialog>
       </Show>
     </div>
   );

@@ -95,3 +95,27 @@ it('renders generic selected items without scientific-tool branching', () => {
   expect(html).toContain('model-1');
   expect(html).toContain('confidence_score');
 });
+
+describe('compact interactive content', () => {
+  const canvas = { type: 'canvas', schema:'tcode.canvas.v1', kind:'svg', canvas_id:'canvas-test', revision_id:'rev-id', session_id:'session', title:'阅读流程', fallback:'展开' } as const;
+  const page = { type:'intelligent_page', schema:'tcode.intelligent-page.v1', page_id:'page-test', revision_id:'rev-id', session_id:'session', title:'试算阅读进度', fallback:'打开' } as const;
+  it('groups alternative drawings, does not eagerly create viewers or expose implementation identifiers', () => {
+    const html = renderToString(() => <StructuredContentBlocks blocks={[
+      canvas, { ...canvas, canvas_id: 'canvas-test-2' }, page,
+      { type:'research_compare', schema:'tcode.research-compare.v1', run_id:'opaque-run', result_digest:'hash', title:'对照表', session_id:'session', fallback:'查看' }
+    ]} />);
+    expect(html.match(/aria-haspopup="dialog"/g)).toHaveLength(3);
+    expect(html).toContain('阅读流程');
+    expect(html).toContain('试算阅读进度');
+    expect(html).toContain('对照表');
+    expect(html).not.toMatch(/<dialog|<iframe|opaque-run|canvas-test|page-test|正在加载|智能 UI/);
+  });
+  it('folds additional entries only after counting unique diagrams', () => {
+    const html = renderToString(() => <StructuredContentBlocks allowSessionActions={false} blocks={[
+      ...[1,2,3].map(n => ({ ...page, page_id: 'page-' + n })), canvas, {...canvas, canvas_id:'alternative'},
+    ]} />);
+    expect(html).toContain('另有 1 项');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).not.toContain('<iframe');
+  });
+});

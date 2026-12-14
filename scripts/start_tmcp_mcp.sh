@@ -102,7 +102,6 @@ export TMCP_ISSUER_WORKSPACE_ROOTS
 mkdir -p "$LOG_DIR" "$PID_DIR"
 
 SERVERS="ligandmpnn boltz gnina simulation placer plip rfdiffusion evolvepro mutation-scoring simple-demo paper-search paper-download community-predict pythia foldx homology"
-LEGACY_PAPER_SERVERS="paper-arxiv paper-pubmed paper-crossref paper-semanticscholar paper-openalex"
 
 module_for() {
     case "$1" in
@@ -248,27 +247,6 @@ stop_server() {
     rm -f "$pid_file"
 }
 
-stop_legacy_paper_servers() {
-    local name
-    for name in $LEGACY_PAPER_SERVERS; do
-        local pid_file="$PID_DIR/$name.pid"
-        if [ ! -f "$pid_file" ]; then
-            continue
-        fi
-        local pid
-        pid="$(cat "$pid_file")"
-        if is_running "$pid"; then
-            echo "[stop legacy] $name (pid=$pid)"
-            kill "$pid" 2>/dev/null || true
-            sleep 1
-            if is_running "$pid"; then
-                kill -9 "$pid" 2>/dev/null || true
-            fi
-        fi
-        rm -f "$pid_file"
-    done
-}
-
 status_server() {
     local name="$1"
     local pid_file="$PID_DIR/$name.pid"
@@ -310,10 +288,6 @@ resolve_targets() {
 }
 
 TARGETS="$(resolve_targets "$TARGET")"
-
-if [[ "$TARGET" != "gnina-test" && ( "$ACTION" = "start" || "$ACTION" = "stop" || "$ACTION" = "restart" ) ]]; then
-    stop_legacy_paper_servers
-fi
 
 case "$ACTION" in
     start)

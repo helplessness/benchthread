@@ -83,6 +83,8 @@ function describeLifecycleStatus(workspace: JobWorkspace) {
     queued: '排队中',
     pending: '待处理',
     reviewing: '审核中',
+    pending_review: '待审核',
+    waiting_review: '待审核',
     blocked: '已阻塞',
   };
   return labels[raw.toLowerCase()] || raw || '-';
@@ -130,7 +132,6 @@ function resolveWorkspaceJobId(workspace?: JobWorkspace | null) {
 
 export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
   const [hydratedWorkspace, setHydratedWorkspace] = createSignal<JobWorkspace | null>(null);
-  const [timeline, setTimeline] = createSignal<JobTimelineEntry[]>([]);
   const [runtimeJob, setRuntimeJob] = createSignal<RuntimeJob | null>(null);
   const [runtimeEvents, setRuntimeEvents] = createSignal<RuntimeJobEvent[]>([]);
   const [runtimeJobError, setRuntimeJobError] = createSignal('');
@@ -152,6 +153,7 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
   const [browserInitialPath, setBrowserInitialPath] = createSignal('');
   const [browserDisplayPath, setBrowserDisplayPath] = createSignal('');
   const [browserPreviewRequest, setBrowserPreviewRequest] = createSignal<FilePreviewRequest | null>(null);
+  let disposed = false;
 
   const effectiveWorkspace = createMemo<JobWorkspace>(() => ({
     ...(props.workspace || {}),
@@ -263,7 +265,9 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
       details: event.phase || '',
       metadata: event.metadata,
     }));
-    return selectJobTimeline(effectiveWorkspace(), effectiveJobId(), canonical, timeline());
+    return selectJobTimeline(
+      effectiveWorkspace(), effectiveJobId(), canonical, hydratedWorkspace()?.timeline || [],
+    );
   });
 
   const supportsResume = createMemo(() => {
@@ -414,12 +418,6 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
     setBrowserOpen(false);
   };
 
-  const refreshWorkspace = async (jobId: string) => {
-    const details = await getLegacyJobDetails(jobId, effectiveWorkspace());
-    setHydratedWorkspace(details);
-    setTimeline(details?.timeline || []);
-  };
-
   const openPreview = async (requestedPort?: number) => {
     const jobId = effectiveJobId();
     const port = requestedPort || firstPreviewPort();
@@ -451,58 +449,56 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
     window.open(openUrl, '_blank', 'noopener,noreferrer');
   };
 
-  const handleRetry = async () => {
-    const jobId = effectiveJobId();
-    if (!jobId) return;
-    setActionError('');
-    setActionLoading('retry');
-    try {
-      const data = await retryJob(jobId, { reuse_issue: true });
-      sessionStore.setStatus(`已重新提交任务，新的 job_id: ${data.job_id}`);
-      await refreshWorkspace(String(data.job_id || jobId));
-      props.onActionComplete?.();
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      setActionError(msg);
-      sessionStore.setStatus(`重试失败: ${msg}`);
-    } finally {
-      setActionLoading('');
-    }
+  const actionScope = () => {
+    const workspace = props.workspace;
+    return JSON.stringify([
+      sessionStore.currentSessionId(), workspace?.tenant_id, workspace?.user_id,
+      workspace?.workspace_id, workspace?.session_id, workspace?.issue_identifier,
+      resolveWorkspaceJobId(workspace),
+    ]);
   };
 
-  const handleResubmit = async () => {
+  const handleJobAction = async (action: 'retry' | 'resubmit' | 'resume') => {
     const jobId = effectiveJobId();
     if (!jobId) return;
+    const scope = actionScope();
+    const isCurrent = () => !disposed && actionScope() === scope;
+    const sourceWorkspace = effectiveWorkspace();
+    const [label, accepted] = {
+      retry: ['重试', '已重新提交任务'],
+      resubmit: ['重新提交', '已按原参数新建任务'],
+      resume: ['恢复', '已提交恢复任务'],
+    }[action];
     setActionError('');
-    setActionLoading('resubmit');
+    setActionLoading(action);
+    setWorkspaceError('');
     try {
-      const data = await retryJob(jobId, { reuse_issue: false });
-      sessionStore.setStatus(`已按原参数新建任务，新的 job_id: ${data.job_id}`);
-      await refreshWorkspace(String(data.job_id || jobId));
-      props.onActionComplete?.();
+      const payload = { reuse_issue: action !== 'resubmit' };
+      const data = await (action === 'resume' ? resumeJob(jobId, payload) : retryJob(jobId, payload));
+      if (!isCurrent()) return;
+      const warning = data.tracker_update === 'conflict' || data.tracker_update === 'failed'
+        ? '任务已受理，追踪记录未更新。'
+        : '';
+      setWorkspaceError(warning);
+      sessionStore.setStatus(warning
+        ? `${warning}新作业 ID 为 ${data.job_id}`
+        : `${accepted}，新的 job_id: ${data.job_id}`);
+      try {
+        const details = await getLegacyJobDetails(data.job_id || jobId, data.workspace || sourceWorkspace);
+        if (isCurrent()) setHydratedWorkspace(details);
+      } catch (error) {
+        if (isCurrent()) {
+          const message = error instanceof Error ? error.message : String(error);
+          setWorkspaceError(`${warning || '任务已受理。'}详情刷新失败：${message}`);
+        }
+      }
+      if (isCurrent()) props.onActionComplete?.();
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      setActionError(msg);
-      sessionStore.setStatus(`重新提交失败: ${msg}`);
-    } finally {
-      setActionLoading('');
-    }
-  };
-
-  const handleResume = async () => {
-    const jobId = effectiveJobId();
-    if (!jobId) return;
-    setActionError('');
-    setActionLoading('resume');
-    try {
-      const data = await resumeJob(jobId, { reuse_issue: true });
-      sessionStore.setStatus(`已提交恢复任务，新的 job_id: ${data.job_id}`);
-      await refreshWorkspace(String(data.job_id || jobId));
-      props.onActionComplete?.();
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      setActionError(msg);
-      sessionStore.setStatus(`恢复失败: ${msg}`);
+      if (isCurrent()) {
+        const message = error instanceof Error ? error.message : String(error);
+        setActionError(message);
+        sessionStore.setStatus(`${label}失败: ${message}`);
+      }
     } finally {
       setActionLoading('');
     }
@@ -513,42 +509,30 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
     // Do not let hydration of the previous snapshot mask a new tracker state.
     setHydratedWorkspace(null);
     setWorkspaceError('');
-    if (!workspace) {
-      setHydratedWorkspace(null);
-      setTimeline([]);
-      setLoadingWorkspace(false);
-      return;
-    }
     const jobId = resolveWorkspaceJobId(workspace);
-    if (!jobId) {
-      setHydratedWorkspace(null);
-      setTimeline(Array.isArray(workspace.timeline) ? workspace.timeline : []);
+    if (!workspace || !jobId) {
       setLoadingWorkspace(false);
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
+    onCleanup(() => controller.abort());
     setLoadingWorkspace(true);
-    void getLegacyJobDetails(jobId, workspace)
+    void getLegacyJobDetails(jobId, workspace, signal)
       .then((details) => {
-        if (cancelled) return;
+        if (signal.aborted) return;
         setHydratedWorkspace(details);
-        setTimeline(details?.timeline || []);
         setActionError('');
       })
       .catch((error: Error) => {
-        if (cancelled) return;
+        if (signal.aborted) return;
         setHydratedWorkspace(null);
-        setTimeline([]);
         setWorkspaceError(error.message);
       })
       .finally(() => {
-        if (!cancelled) setLoadingWorkspace(false);
+        if (!signal.aborted) setLoadingWorkspace(false);
       });
-
-    onCleanup(() => {
-      cancelled = true;
-    });
   });
 
   let runtimeScope = '';
@@ -645,6 +629,7 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
   });
 
   onCleanup(() => {
+    disposed = true;
     props.onBrowserOpenChange?.(false);
   });
 
@@ -722,9 +707,9 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
                 retryReason={retryReason()}
                 resumeAvailable={resumeAvailable()}
                 resumeReason={resumeReason()}
-                onRetry={() => void handleRetry()}
-                onResubmit={() => void handleResubmit()}
-                onResume={() => void handleResume()}
+                onRetry={() => void handleJobAction('retry')}
+                onResubmit={() => void handleJobAction('resubmit')}
+                onResume={() => void handleJobAction('resume')}
               />
             </Show>
             <Show when={recoveryAllowed()}><button type="button" class={panelButtonClass} onClick={() => setRecoveryOpen(!recoveryOpen())} aria-expanded={recoveryOpen()}>取回已有产物</button></Show>
@@ -746,10 +731,10 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
           </Show>
           <Show when={effectiveWorkspace().artifact_recovery}><p class="text-sm">已取回 {effectiveWorkspace().artifact_recovery?.total_files} 个已有文件；原任务状态保持不变。</p></Show>
 
-          <div>提交时间: {formatTimestamp(effectiveWorkspace().submitted_at)}</div>
-          <div>开始时间: {formatTimestamp(effectiveWorkspace().started_at)}</div>
-          <div>完成时间: {formatTimestamp(effectiveWorkspace().completed_at)}</div>
-          <div>取消时间: {formatTimestamp(effectiveWorkspace().cancelled_at)}</div>
+          <Show when={effectiveWorkspace().submitted_at}><div>提交时间: {formatTimestamp(effectiveWorkspace().submitted_at)}</div></Show>
+          <Show when={effectiveWorkspace().started_at}><div>开始时间: {formatTimestamp(effectiveWorkspace().started_at)}</div></Show>
+          <Show when={effectiveWorkspace().completed_at}><div>完成时间: {formatTimestamp(effectiveWorkspace().completed_at)}</div></Show>
+          <Show when={effectiveWorkspace().cancelled_at}><div>取消时间: {formatTimestamp(effectiveWorkspace().cancelled_at)}</div></Show>
           <Show when={effectiveWorkspace().retry_of || effectiveWorkspace().resume_of}>
             <div>
               任务谱系:
@@ -808,11 +793,12 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
               <For each={previewEntries()}>
                 {(entry) => (
                   <div class="flex items-center justify-between gap-2">
-                    <div class="min-w-0 truncate">
-                      {formatPath(`${entry.label || entry.type || '预览'}${entry.path ? ` · ${entry.path}` : entry.port ? ` · 端口 ${entry.port}` : ''}`)}
+                    <div class="min-w-0 truncate" title={entry.path ? formatPath(entry.path) : undefined}>
+                      {entry.label || (entry.path ? formatPath(entry.path).split('/').pop() : entry.type || '预览')}
+                      <Show when={entry.port}> · 端口 {entry.port}</Show>
                     </div>
                     <button
-                      class={previewButtonClass}
+                      class={previewButtonClass + " shrink-0 whitespace-nowrap"}
                       onClick={() => void openPreviewEntry(entry)}
                     >
                       打开
@@ -892,7 +878,12 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
           </Show>
 
           <Show when={browserOpen()}>
-            <div class="fixed inset-0 z-[110] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onClick={closeBrowser}>
+            <div class="fixed inset-0 z-[110] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onClick={closeBrowser}
+              onKeyDown={event => {
+                if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+                event.stopPropagation(); event.preventDefault();
+                if (!event.repeat) closeBrowser();
+              }}>
               <div
                 class="h-[82vh] w-full max-w-6xl overflow-hidden rounded-[28px] border border-[#2a3136] bg-[#11171b] shadow-[0_28px_80px_rgba(0,0,0,0.46)]"
                 onClick={(e) => e.stopPropagation()}

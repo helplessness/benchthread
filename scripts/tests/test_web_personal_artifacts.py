@@ -139,6 +139,15 @@ def test_two_personal_bindings(tmp_path, monkeypatch):
                 return (roots[name]/'imports'/'roundtrip.txt').read_bytes()
             with ThreadPoolExecutor(max_workers=2) as pool:
                 assert list(pool.map(read_back,users)) == [b'alice',b'bob']
+            upload = '/api/artifacts/upload'
+            sample = {'file': ('single.txt', b'alice attachment', 'text/plain')}
+            assert bob.post(upload, params={'session_id': 'alice'}, files=sample).status_code == 404
+            single = alice.post(upload, params={'session_id': 'alice'}, files=sample)
+            single.raise_for_status()
+            receipt = single.json()
+            assert receipt['session_id'] == 'alice'
+            assert receipt['ref']['service_id'] == 'lab'
+            assert receipt['size'] == len(sample['file'][1])
             issuer.manage('revoke','remote-alice')
             assert alice.post(browse,json={'session_id':'alice','service_id':'lab'}).status_code == 400
             replacement = issuer.manage('rotate','remote-alice')

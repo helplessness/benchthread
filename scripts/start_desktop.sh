@@ -29,6 +29,11 @@ if ! command -v npm >/dev/null 2>&1; then
     exit 1
 fi
 node -e 'const [major,minor]=process.versions.node.split(".").map(Number); if(major<22||(major===22&&minor<12)){console.error("需要 Node.js 22.12 或更高版本");process.exit(1)}'
+check_desktop_python() {
+    "$TCODE_DESKTOP_PYTHON" -c 'import sys
+assert sys.version_info >= (3,12), "需要 Python 3.12 或更高版本"
+import tcode_agent, fastapi, uvicorn, anthropic, rdflib, pypdf, fastmcp, typer, pdfplumber'
+}
 if [ -z "${TCODE_DESKTOP_PYTHON:-}" ]; then
     export TCODE_DESKTOP_PYTHON="$PROJECT_DIR/.desktop-venv/bin/python"
     if [ ! -x "$TCODE_DESKTOP_PYTHON" ]; then
@@ -37,30 +42,28 @@ if [ -z "${TCODE_DESKTOP_PYTHON:-}" ]; then
         python3 -m venv "$PROJECT_DIR/.desktop-venv"
     fi
     # A failed first download leaves a venv behind; repair it on the next run.
-    if ! "$TCODE_DESKTOP_PYTHON" -c 'import tcode_agent, fastapi, uvicorn, anthropic, rdflib, pypdf, fastmcp, typer' >/dev/null 2>&1; then
+    if ! check_desktop_python >/dev/null 2>&1; then
         if command -v uv >/dev/null 2>&1; then
             uv pip install --python "$TCODE_DESKTOP_PYTHON" -e "$PROJECT_DIR[desktop]"
         else
             "$TCODE_DESKTOP_PYTHON" -m ensurepip --upgrade
             "$TCODE_DESKTOP_PYTHON" -m pip install -e "$PROJECT_DIR[desktop]"
         fi
+        check_desktop_python
     fi
+else
+    check_desktop_python
 fi
-"$TCODE_DESKTOP_PYTHON" -c 'import sys, fastapi, uvicorn, anthropic, rdflib, pypdf, fastmcp, typer; assert sys.version_info >= (3,12)'
 if [ ! -f "$PROJECT_DIR/desktop/node_modules/electron/package.json" ]; then
     npm --prefix desktop ci
 fi
-# Must match the installed binary checksum in prepare-computer-driver.sh.
-EXPECTED_DRIVER_SHA256="512f488f631469decfebecc6e5f54e74a6f10e78f9644f89f1eb43ce7e8426ba"
 DRIVER_PATH="$PROJECT_DIR/desktop/vendor/cua-driver"
-if [ ! -x "$DRIVER_PATH" ] || [ "$(shasum -a 256 "$DRIVER_PATH" 2>/dev/null | awk '{print $1}')" != "$EXPECTED_DRIVER_SHA256" ]; then
-    if ! npm --prefix desktop run prepare:computer; then
-        if [ "$COMPUTER_USE_ENABLED" = 1 ] || [ -e "$DRIVER_PATH" ] || [ -L "$DRIVER_PATH" ]; then
-            echo "Cua Driver 未能安全准备，请按桌面 README 排查后重试。" >&2
-            exit 1
-        fi
-        echo "Cua Driver 未下载成功，本次仍可使用聊天和网页浏览器。要使用电脑控制，请运行 npm --prefix desktop run prepare:computer 后重启。" >&2
+if ! "$PROJECT_DIR/desktop/scripts/prepare-computer-driver.sh" --if-needed; then
+    if [ "$COMPUTER_USE_ENABLED" = 1 ] || [ -e "$DRIVER_PATH" ] || [ -L "$DRIVER_PATH" ]; then
+        echo "Cua Driver 未能安全准备，请按桌面 README 排查后重试。" >&2
+        exit 1
     fi
+    echo "Cua Driver 未下载成功，本次仍可使用聊天和网页浏览器。要使用电脑控制，请运行 npm --prefix desktop run prepare:computer 后重启。" >&2
 fi
 if [ ! -d "$PROJECT_DIR/web/node_modules" ]; then
     npm --prefix web ci

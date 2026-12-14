@@ -14,6 +14,50 @@ vi.mock('../api/client', () => ({hasActiveChatSocket: () => false}));
 vi.mock('./MarkdownContent', () => ({default: (props: any) => <p>{props.content}</p>}));
 import MessageItem from './MessageItem';
 
+it('opens a specific pending Wiki proposal only in an actionable session', () => {
+  const wiki_execution = {total:1, completed:1, failed:0, cancelled:0, proposal_id:'wiki-proposal-'+'a'.repeat(16)};
+  const render = (actions:boolean) => renderToString(() => <MessageItem allowSessionActions={actions} message={{
+    id:'wiki', role:'assistant', content:'已生成', metadata:{wiki_execution},
+  }}/>);
+  expect(render(true)).toContain('查看提案');
+  expect(render(false)).not.toContain('查看提案');
+});
+
+it('shows receipt progress independently of real verification, including an explicit zero', () => {
+  const wiki_execution = {total: 1, completed: 1, failed: 0, cancelled: 0};
+  const render = (confidence?: number) => renderToString(() => <MessageItem message={{
+    id:'wiki', role:'assistant', content:'提案待审核', metadata:{wiki_execution},
+    verification:confidence === undefined ? undefined : {
+      verification_status: confidence ? 'VERIFIED' : 'PARTIAL', confidence,
+      criteria_total:2, criteria_passed:confidence ? 2 : 0,
+    },
+  }}/>);
+  const receipt = render();
+  expect(receipt).toContain('Wiki 任务执行情况');
+  expect(receipt).toContain('已完成 1/1');
+  expect(receipt).toContain('暂无综合评分');
+  expect(receipt).not.toContain('data-verification-score-toggle');
+  const graded = render(.95);
+  expect(graded).toContain('已完成 1/1');
+  expect(graded).toContain('已通过 2/2 项验收');
+  expect(graded).toContain('95%');
+  expect(graded).not.toContain('暂无综合评分');
+  const zero = render(0);
+  expect(zero).toContain('data-verification-score-toggle');
+  expect(zero).toContain('部分验证');
+  expect(zero).toMatch(/>0%[<]/);
+});
+
+it('keeps incomplete jobs distinct and ignores inconsistent counts and stage updates', () => {
+  const render = (total: number, goal_stage_result = false) => renderToString(() => <MessageItem message={{
+    id:'wiki-mixed', role:'assistant', content:'处理情况',
+    metadata:{goal_stage_result, wiki_execution:{total,completed:1,failed:1,cancelled:1}},
+  }}/>);
+  expect(render(4)).toContain('已完成 1/4 · 1 项失败 · 1 项取消 · 1 项未确认完成');
+  expect(render(2)).not.toContain('Wiki 任务执行情况');
+  expect(render(4, true)).not.toContain('Wiki 任务执行情况');
+});
+
 it('keeps the completion summary, shows short tool text literally and folds longer returns', () => {
   const card = (text?: string, summary = '处理成功') => renderToString(() => <MessageItem message={{
     id:'msg-async-continuation-test', role:'assistant', presentation:'async_completion',
@@ -46,22 +90,69 @@ const verification = {advisory:true, verification_status:'PARTIAL' as const, con
   criteria_total:2, criteria_passed:0, criteria_failed:1, criteria_unverified:1,
   findings:[{status:'failed' as const,title:'报告完整性',reason:'报告缺少计算依据'}]};
 
+it('labels only the goal delivery, separately from ordinary scores and intermediate results', () => {
+  const render = (metadata = {}) => renderToString(() => <MessageItem message={{
+    id:'goal',role:'assistant',content:'完成报告',metadata,
+    verification:{advisory:true,verification_status:'VERIFIED',confidence:.987,criteria_total:1,criteria_passed:1},
+  }}/>);
+  const goal_completion = {verified:true,elapsed_seconds:18.37};
+  const delivered = render({goal_completion});
+  expect(delivered).toContain('目标模式已完成');
+  expect(delivered).toContain('18 秒');
+  expect(delivered).toContain('99%');
+  expect(render()).not.toContain('目标模式已完成');
+  expect(render({goal_completion,goal_stage_result:true})).not.toContain('目标模式已完成');
+  const unverified = render({goal_completion:{verified:false}});
+  expect(unverified).toContain('目标模式已结束 · 未验收');
+  expect(unverified).not.toContain('总用时');
+});
+
 it('opens a final result body for an interactive result even without assistant text', () => {
   const html = renderToString(() => <MessageItem message={{id:'directory',role:'assistant',content:''}}
     renderResultContent={() => <button type="button">下载到工作区</button>}/>);
   expect(html).toMatch(/data-message-result-body[\s\S]*?最终结果[\s\S]*?下载到工作区/);
 });
 
-it('defaults to folded explanations, with optional acceptance and modification controls', () => {
+it('folds optional actions and explanations into the advisory details', () => {
   const html = renderToString(() => <MessageItem latestAssistantMessageId="result"
     message={{id:'result',role:'assistant',content:'已有结果',verification}}/>);
   expect(html).toContain('aria-expanded="false"');
+  expect(html).toContain('参考置信度');
+  expect(html).toMatch(/<div[^>]*id="verification-actions-result"[^>]*\shidden[\s>]/);
+  expect(html).toContain('1项需要修改');
   expect(html).toContain('接受当前结果并完成');
   expect(html).toContain('要求修改');
   expect(html).toContain('23%');
   expect(html).not.toContain('报告缺少计算依据');
   expect(html).not.toContain('重试上限');
   expect(html).not.toContain('证明等级');
+});
+
+it('keeps required confirmation visible when the score details are collapsed', () => {
+  const html = renderToString(() => <MessageItem latestAssistantMessageId="result"
+    message={{id:'result',role:'assistant',content:'待确认',verification:{
+      ...verification,advisory:false,needs_user_confirmation:true,
+    }}}/>);
+  expect(html).toContain('综合评分');
+  expect(html).toContain('aria-expanded="false"');
+  expect(html).toContain('用户确认');
+  expect(html).toContain('重试上限');
+  expect(html).not.toMatch(/<div[^>]*id="verification-actions-result"[^>]*\shidden/);
+});
+
+it('keeps side-chat messages copyable without offering actions against the main session', () => {
+  const html = renderToString(() => <>
+    <MessageItem allowSessionActions={false} message={{id:'side-user', role:'user', content:'侧聊提问'}} />
+    <MessageItem allowSessionActions={false} latestAssistantMessageId="side-assistant"
+      message={{id:'side-assistant', role:'assistant', content:'侧聊回复', verification}} />
+  </>);
+  expect(html).toContain('侧聊提问');
+  expect(html).toContain('侧聊回复');
+  expect(html).toContain('复制消息');
+  expect(html).toContain('复制回答');
+  for (const action of ['编辑消息', '接受当前结果并完成', '要求修改', '从此回答分支到新聊天', '针对这条回复打开侧聊']) {
+    expect(html).not.toContain(action);
+  }
 });
 
 it('keeps the delivered answer actionable after progress notices and during background calculation', () => {

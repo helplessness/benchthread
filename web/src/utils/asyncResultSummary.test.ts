@@ -1,8 +1,22 @@
 import { describe, expect, it } from 'vitest';
+import { asyncFinalForIssue } from './asyncResultSummary';
 
-import { chatTechnicalDetails, formatAsyncCompletionNotice, formatAsyncResultSummary, hasRemoteCatalogOnly, hideTargetId, parseAsyncResultSummary, returnedFilePreview } from './asyncResultSummary';
+import { chatTechnicalDetails, completionHeading, formatAsyncCompletionNotice, formatAsyncResultSummary, hasRemoteCatalogOnly, hideTargetId, parseAsyncResultSummary, returnedFilePreview } from './asyncResultSummary';
 
 describe('async result summary', () => {
+  it('never attaches an adjacent workflow or another job to a completion card', () => {
+    const role = 'assistant' as const;
+    const messages = [
+      {id:'first',role,content:'ordinary answer'},
+      {id:'final',role,content:'result',presentation:'async_final',metadata:{async_completion_identifier:'A'}},
+      {id:'card',role,content:'[Symphony:B]',presentation:'async_completion'},
+      {id:'other',role,content:'workflow failed',presentation:'workflow_progress'},
+    ];
+    expect(asyncFinalForIssue(messages,'A')).toBe('result');
+    expect(asyncFinalForIssue(messages,'B')).toBe('');
+    expect(asyncFinalForIssue([{id:'msg-async-final-B',role,content:'legacy'}],'B')).toBe('legacy');
+    expect(asyncFinalForIssue([{...messages[1],id:'msg-async-final-B'}],'B')).toBe('');
+  });
   it('separates remote catalog paths from receipt paths without duplicating a directory', () => {
     const summary = formatAsyncResultSummary('{"output_path":"/remote/results"}');
     const receipt = { catalogOnly: true, outputPath: 'work/results', outputAbsPath: '/host/work/results' };
@@ -96,6 +110,20 @@ describe('async result summary', () => {
     expect(notice.details).toBe(raw);
   });
 
+  it('uses a human-facing first line for receipts and does not parse results while searching', () => {
+    const event = {
+      status: 'completed', target_tool:'list_files', presentation_summary: '  核对文档索引\r\n其他说明',
+      get result_summary(): string { throw new Error('search must not read the full payload'); },
+    };
+    expect(completionHeading(event, '文档检查').rowTitle).toBe('核对文档索引');
+    for (const heading of ['{"result":', '[1,2]', '```json', '<html>', 'Traceback (most recent call last):', '']) {
+      event.presentation_summary = heading;
+      expect(completionHeading(event, '文档检查').rowTitle).toBe('文档检查');
+      expect(completionHeading(event, '新会话').rowTitle).toBe('list_files');
+    }
+    expect(formatAsyncCompletionNotice({status:'cancelled'})).toMatchObject({rowTitle:'后台任务',statusLabel:'已取消'});
+  });
+
   it('does not leak truncated JSON or invent validation success', () => {
     const raw = '{"content":[{"type":"text","text":"{\\"job_id\\":\\"job_gnina-mcp_1';
     const notice = formatAsyncCompletionNotice({status: 'completed', target_server: 'gnina-mcp', result_summary: raw}, 'New Chat');
@@ -122,6 +150,7 @@ describe('async result summary', () => {
         status: 'failed', target_server: 'homology-mcp', error_summary: JSON.stringify(failure),
       });
       expect(notice.title).toContain('本地等待超时');
+      expect(notice.statusLabel).toBe('超时');
       expect(notice.body).toContain('远端计算是否结束及结果尚未确认');
       expect(notice.body).toContain('不要直接重提');
       expect(notice.body).not.toContain('计算已完成');

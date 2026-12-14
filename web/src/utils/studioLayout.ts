@@ -12,8 +12,9 @@ export const studioPages = [
   { id: 'team', label: '团队协作', group: '任务', mark: '队' },
   { id: 'research', label: '研究中心', group: '研究库', mark: '研' },
   { id: 'library', label: '资料库', group: '研究库', mark: '资' },
-  { id: 'wiki', label: '文献 Wiki', group: '研究库', mark: '文' },
-  { id: 'ontology', label: '本体知识', group: '研究库', mark: '知' },
+  { id: 'evidence-library', label: '证据库', group: '研究库', mark: '证' },
+  { id: 'wiki', label: '研究 Wiki', group: '研究库', mark: '知' },
+  { id: 'ontology', label: '本体知识', group: '研究库', mark: '体' },
   { id: 'scheduled', label: '定时任务', group: '自动化', mark: '时' },
   { id: 'runtime-workflow', label: '运行时 Workflow', group: '自动化', mark: '临' },
   { id: 'workflow', label: '研究流程', group: '自动化', mark: '流' },
@@ -32,18 +33,20 @@ export const studioPageFromHash = (hash: string): StudioPage => {
   const value = hash.replace(/^#\/?/, '').split('?')[0];
   return isStudioPage(value) ? value : 'console';
 };
-export const studioPanels = { rail:'活动导航', tree:'资源与会话', inspector:'协作面板', dock:'执行区', tabs:'工作标签' };
+export const studioPanels = { rail:'活动导航', tree:'资源与会话', inspector:'右侧面板', dock:'执行区', tabs:'工作标签' };
 export type StudioPanel = keyof typeof studioPanels;
 export type ResizablePanel = 'tree' | 'inspector' | 'dock';
 export interface StudioLayout {
+  pinnedPages: StudioPage[];
   inspectorMerged: boolean;
   navigationShare: number;
   sizes: Record<ResizablePanel,number>;
   hidden: Record<StudioPanel,boolean>;
 }
 export const defaultStudioLayout = (): StudioLayout => ({
+  pinnedPages: [],
   inspectorMerged: false,
-  navigationShare: .22,
+  navigationShare: .36,
   sizes: {tree:.205,inspector:.19,dock:.21},
   hidden: {rail:false,tree:false,inspector:false,dock:false,tabs:false},
 });
@@ -51,6 +54,10 @@ export function parseStudioLayout(raw: string | null): StudioLayout {
   const value=defaultStudioLayout();
   try {
     const saved=JSON.parse(raw || '{}');
+    if (Array.isArray(saved?.pinnedPages)) {
+      const ids = new Set(studioNavigationPages.map(page => page.id));
+      value.pinnedPages = [...new Set<StudioPage>(saved.pinnedPages.filter((id: StudioPage) => ids.has(id)))];
+    }
     value.inspectorMerged=saved?.inspectorMerged===true;
     if (typeof saved.navigationShare === 'number' && Number.isFinite(saved.navigationShare)) value.navigationShare=Math.max(.10,Math.min(.55,saved.navigationShare));
     for (const id of ['tree','inspector','dock'] as const) {
@@ -61,8 +68,14 @@ export function parseStudioLayout(raw: string | null): StudioLayout {
   return value;
 }
 
+// Allow the divider to follow the pointer past the chat while dragging, but never
+// leave a split parked on top of the composer once the pointer is released.
+export const splitChatMinimum = 280;
+export function splitInspectorLimit(available: number) {
+  return Math.max(0, Math.min(available * .75, available - splitChatMinimum));
+}
 export function inspectorAnchors(width: number, rail: number) {
-  const max = Math.max(0, width - rail), min = Math.min(280, max);
+  const max = Math.max(0, width - rail), min = Math.min(280, splitInspectorLimit(max));
   // The first point is a lower bound, not a snap target in the free-resize zone.
   return [...new Set([min, max])];
 }

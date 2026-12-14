@@ -1,11 +1,23 @@
 from tcode_agent.server.paper_wiki_loader import paper_wiki_module
 
 
+def _seed_topic_evidence(workdir, documents):
+    # Approval now checks the live records against the snapshot taken at staging.
+    from tcode_agent.evidence.store import EvidenceStore, build_evidence_record
+
+    for evidence_id, doc_id in documents.items():
+        EvidenceStore.add(build_evidence_record(
+            evidence_id=evidence_id, content=f"调查记录：{doc_id}", kind="paper_chunk",
+            source_type="paper", metadata={"paper_doc_id": doc_id}, defer_embedding=True,
+        ), workdir=str(workdir))
+
+
 def test_reopened_topic_page_retains_only_approved_claim_and_both_sources(tmp_path):
     store_type = paper_wiki_module().PaperWikiStore
     def reopen():
         return store_type(library_root=tmp_path / "library", workdir=str(tmp_path))
     store = reopen()
+    _seed_topic_evidence(tmp_path, {"morning-table": "morning", "evening-table": "evening", "third-note": "notes"})
     claims = [
         {"statement": "两份调查的观察时段不同，不能直接比较客流量。",
          "scope":{"source_doc_ids":["morning","evening"]},
@@ -151,6 +163,7 @@ def test_topic_lookup_and_body_follow_reviewed_revision_not_title(tmp_path):
     import pytest
     wiki = paper_wiki_module()
     store = wiki.PaperWikiStore(library_root=tmp_path / "library", workdir=str(tmp_path))
+    _seed_topic_evidence(tmp_path, {"ev-1": "one", "ev-2": "two"})
     def draft(topic, statement):
         return store.stage_proposal(operations=[{"type": "upsert_page", "page": {
             "title": "同名调查", "status": "canonical", "canonical_key": "research-topic:" + topic,

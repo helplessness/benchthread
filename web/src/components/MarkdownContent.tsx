@@ -1,4 +1,5 @@
 import DOMPurify from 'dompurify';
+import { linkWikiProse, type WikiMatcher } from '../utils/wikiInline';
 import { isZipFile } from '../utils/filePreview';
 import { useClientPlatform } from '../clientPlatform';
 import { isLiteralSmilesLink } from '../utils/smilesMarkdown';
@@ -39,6 +40,9 @@ type MarkdownContentProps = {
   renderKey?: string;
   fileAliases?: ReadonlyMap<string, string>;
   onEvidenceClick?: (evidenceId: string) => void;
+  onWikiLink?: (pageId: string, trigger: HTMLElement) => void;
+  wikiMatcher?: WikiMatcher;
+  readableWikiIds?: string[];
   allowSessionActions?: boolean;
 };
 
@@ -184,11 +188,27 @@ const highlightAssistantCallouts = (content: string) => {
 };
 
 const buildMarkdownRenderer = (workspaceId: string, role: MarkdownRole, managedPaths: boolean,
-  fileAliases?: ReadonlyMap<string, string>) => {
+  fileAliases?: ReadonlyMap<string, string>, wikiLinks = false) => {
   const renderer = new marked.Renderer();
   const displayLocalPath = (path: string) => path.startsWith('/') ? path : `/workspace/${path}`;
   const publishedPath = (path: string) => managedPaths && role === 'assistant'
     ? fileAliases?.get(normalizeInlineFilePath(path).replace(/^\.\//, '')) ?? path : path;
+
+  // Only standalone groups get a file layout. Prose, external links and inline
+  // images continue through the normal Markdown renderer and sanitizer.
+  if (role === 'assistant') {
+    const paragraph = renderer.paragraph;
+    renderer.paragraph = function (token) {
+      const children = token.tokens.filter(child => child.type !== 'br' && child.raw.trim());
+      const files = children.length && children.every(child => {
+        if (child.type !== 'link') return false;
+        const path = publishedPath(child.href.trim());
+        return isLocalFileRef(path) && !isImageFileRef(path);
+      });
+      // Full-width spaces between links would otherwise occupy a separate grid cell.
+      return files ? `<p class="markdown-file-group">${this.parser.parseInline(children)}</p>\n` : paragraph.call(this, token);
+    };
+  }
 
   renderer.codespan = function ({ text }) {
     const raw = String(text || '').trim();
@@ -206,11 +226,18 @@ const buildMarkdownRenderer = (workspaceId: string, role: MarkdownRole, managedP
     const rawTarget = publishedPath(String(href || '').trim());
     const body = this.parser.parseInline(tokens);
     if (!rawTarget) return body;
+    if (rawTarget.startsWith('wiki:')) {
+      const id = rawTarget.slice(5);
+      return wikiLinks && /^[A-Za-z0-9_.:-]{1,180}$/.test(id)
+        ? `<button type="button" class="inline text-[var(--tcode-accent,#7dd3fc)] underline decoration-current underline-offset-2 hover:opacity-75 focus-visible:outline-2" data-wiki-page="${id}">${body}</button>`
+        : body;
+    }
 
     const localPath = isLocalFileRef(rawTarget) ? normalizeInlineFilePath(rawTarget, managedPaths) : '';
     const safeHref = escapeHtml(toInlineHref(rawTarget, workspaceId, managedPaths));
     const titleAttr = (title || localPath) ? ` title="${escapeHtml(title || displayLocalPath(localPath))}"` : '';
-    const pathAttr = localPath ? ` data-local-path="${escapeHtml(localPath)}"` : '';
+    const extension = localPath.match(/\.([a-z0-9]{1,8})$/i)?.[1].toUpperCase();
+    const pathAttr = localPath ? ` data-local-path="${escapeHtml(localPath)}" data-file-type="${extension || '文件'}"` : '';
     const externalAttr = localPath ? '' : ' target="_blank" rel="noreferrer"';
     if (localPath && isImageFileRef(localPath)) {
       const safeAlt = escapeHtml(String(tokens.map((token) => token.raw || '').join('') || '图片'));
@@ -526,13 +553,13 @@ const enhanceRenderedContent = async (
 };
 
 const renderMarkdown = (content: string, role: MarkdownRole, workspaceId: string, managedPaths: boolean,
-  fileAliases?: ReadonlyMap<string, string>) => {
+  fileAliases?: ReadonlyMap<string, string>, wikiLinks = false) => {
   const imageCompatibleContent = autoEmbedStandaloneImagePaths(content);
   const source = role === 'assistant' ? highlightAssistantCallouts(imageCompatibleContent) : imageCompatibleContent;
   const html = marked.parse(source, {
     gfm: true,
     breaks: true,
-    renderer: buildMarkdownRenderer(workspaceId, role, managedPaths, fileAliases),
+    renderer: buildMarkdownRenderer(workspaceId, role, managedPaths, fileAliases, wikiLinks),
   });
 
   return DOMPurify.sanitize(String(html || ''), {
@@ -697,12 +724,13 @@ export default function MarkdownContent(props: MarkdownContentProps) {
     const raw = String(props.content || '');
     if (!raw) return '';
     try {
-      const html = renderMarkdown(raw, role(), workspaceId(), surface === 'desktop', props.fileAliases);
+      const html = renderMarkdown(raw, role(), workspaceId(), surface === 'desktop', props.fileAliases, Boolean(props.onWikiLink));
       const output = html || escapeHtml(raw).replace(/\n/g, '<br>');
       if (role() !== 'assistant' && role() !== 'tool') return output;
       const container = document.createElement('div');
       container.innerHTML = output;
       sanitizeEvidenceProse(container);
+      if (props.onWikiLink && props.wikiMatcher) linkWikiProse(container, props.wikiMatcher, props.readableWikiIds);
       return container.innerHTML;
     } catch (error) {
       console.error('Markdown render failed:', error);
@@ -768,6 +796,12 @@ export default function MarkdownContent(props: MarkdownContentProps) {
         onClick={(event) => {
           const target = event.target;
           if (!(target instanceof Element)) return;
+          const wikiLink = target.closest<HTMLElement>('[data-wiki-page]');
+          if (wikiLink?.dataset.wikiPage && props.onWikiLink) {
+            event.preventDefault();
+            props.onWikiLink(wikiLink.dataset.wikiPage, wikiLink);
+            return;
+          }
 
           const inlineImage = target.closest('img.markdown-inline-image');
           if (inlineImage instanceof HTMLImageElement && usesSingleTapImagePreview()) {

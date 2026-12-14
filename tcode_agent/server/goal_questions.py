@@ -75,7 +75,7 @@ def parse_answer(question, answer):
 def resume_after_questions(goal, session_id, *, allow_completed=False):
     from .state import ServerState
     from ._shared import _is_chat_session_busy
-    if (goal['deadline'] > time.time() and goal['rounds_used'] < goal['max_rounds']
+    if (goal.get('review_wait_started_at') is None and goal['deadline'] > time.time() and goal['rounds_used'] < goal['max_rounds']
             and not pending_questions(goal)
             and ((goal['status'] == 'needs_input' and goal.get('waiting_questions'))
                  or (allow_completed and goal['status'] == 'completed'))
@@ -157,11 +157,11 @@ async def defer_question(session_id, scope, goal_id, payload, call_id):
 
 async def expire_questions(session, goal):
     """Called by the existing supervisor, including while awaiting a preference."""
-    from .goal_mode import public_goal, owner, record_goal_guidance
+    from .goal_mode import public_goal, owner, record_goal_guidance, goal_budget_clock
     if goal['status'] not in {'ready', 'running', 'needs_input', 'waiting_external', 'recovering'}:
         return
     now = time.time()
-    if now >= goal['deadline'] or goal['rounds_used'] >= goal['max_rounds']:
+    if goal_budget_clock(goal, now) >= goal['deadline'] or goal['rounds_used'] >= goal['max_rounds']:
         return
     recovery_due = goal['status'] == 'needs_input' and goal.get('waiting_questions') and not pending_questions(goal)
     if not recovery_due and not any(q['status'] in {'pending', 'defaulted'} and (
@@ -173,7 +173,7 @@ async def expire_questions(session, goal):
         latest = public_goal(current)
         if not latest or latest['id'] != goal['id'] or latest['status'] not in {'ready', 'running', 'needs_input', 'waiting_external', 'recovering'}:
             return
-        if now >= latest['deadline'] or latest['rounds_used'] >= latest['max_rounds']:
+        if goal_budget_clock(latest, now) >= latest['deadline'] or latest['rounds_used'] >= latest['max_rounds']:
             return
         expired = []
         hardened = False

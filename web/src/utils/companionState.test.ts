@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { isCompanionView, parseCompanionState, restoreSideChatTabs, settingsOnlyCompanionState } from './companionState';
+import { includeCompanion, isCompanionView, parseCompanionState, restoreSideChatTabs, settingsOnlyCompanionState } from './companionState';
 
 describe('companion tab state', () => {
+  it('keeps distinct previews in order when opening, reselecting and restoring tabs', () => {
+    const first = includeCompanion(['assets'], 'preview:a%2Fdata.csv');
+    const both = includeCompanion(first, 'preview:b%2Fdata.csv');
+    expect(both).toEqual(['assets','preview:a%2Fdata.csv','preview:b%2Fdata.csv']);
+    expect(includeCompanion(both, 'preview:a%2Fdata.csv')).toBe(both);
+    const stored = {tabs:both, active:both[1], closed:[]};
+    expect(restoreSideChatTabs(parseCompanionState(JSON.stringify(stored)), [])).toEqual(stored);
+  });
   it('does not restore a browser tab without its live desktop session', () => {
     expect(parseCompanionState(JSON.stringify({tabs:['collaboration','browser:manual-browser-test'],active:'browser:manual-browser-test',closed:[]})))
       .toEqual({tabs:['collaboration'],active:'collaboration',closed:[]});

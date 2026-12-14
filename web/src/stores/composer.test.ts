@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { composerDrafts, composerKey } from './composer';
+import { addSmartReference, composerDrafts, composerKey } from './composer';
 
 beforeEach(() => {
   const values = new Map<string, string>();
@@ -10,6 +10,43 @@ beforeEach(() => {
 });
 
 describe('composer draft persistence', () => {
+  it('adds a reference when a Web client does not expose crypto.randomUUID', () => {
+    vi.stubGlobal('crypto', {});
+    try {
+      addSmartReference('limited-web', '继续核对', '图表', '选中项');
+      expect(composerDrafts.get(composerKey('limited-web')).files[0].id).toBeTruthy();
+    } finally { vi.unstubAllGlobals(); }
+  });
+  it('adds one removable reference per snapshot without duplicating the question or replacing a draft', () => {
+    const key = composerKey('smart-draft');
+    composerDrafts.update(key, { text: '原有问题' });
+    for (const data of ['图中第二项', '图中第二项', '图中第三项']) {
+      addSmartReference('smart-draft', '比较一下', '图解', data);
+    }
+    const draft = composerDrafts.get(key);
+    expect(draft.text).toBe('原有问题\n\n比较一下');
+    expect(draft.files.map(f=>f.content)).toEqual(['图中第二项', '图中第三项']);
+    expect(draft.files.every(f => f.sessionId === 'smart-draft' && f.source === 'smart')).toBe(true);
+    expect(composerDrafts.get(composerKey('another-session')).files).toEqual([]);
+  });
+
+  it('restores smart context with the question without discarding later edits', () => {
+    const key = composerKey('smart-retry');
+    addSmartReference('smart-retry', '核对以下选择', '交互页面', '选区快照', '第二步');
+    const draft = composerDrafts.get(key);
+    composerDrafts.update(key, { text: '补充条件', files: [], failed: { ...draft, id: 'old', error: '503' } });
+    composerDrafts.restoreFailed(key);
+    expect(composerDrafts.get(key)).toMatchObject({
+      text: '核对以下选择\n\n补充条件',
+      files: [{ source: 'smart', selectionSummary: '第二步', content: '选区快照' }],
+      failed: undefined,
+    });
+  });
+
+  it('does not put a page-supplied slash command into the command path', () => {
+    addSmartReference('smart-slash', ' /clear ', '标题', '只作为数据');
+    expect(composerDrafts.get(composerKey('smart-slash')).text).toBe('问题：/clear');
+  });
   it('restores a failed experiment submission intact only into an empty draft', () => {
     const key = composerKey('round-retry');
     const roundRef = { research_id: 'project', experiment_id: 'experiment', run_id: 'selected-not-latest' };

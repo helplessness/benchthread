@@ -1,4 +1,5 @@
 """Descriptor-relative access to managed workspace files, including HTTP snapshots."""
+import codecs
 import os
 import shutil
 import stat
@@ -11,7 +12,10 @@ from fastapi import HTTPException
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
+from ..atomic_storage import rename_exclusive
 from ..runtime.sandbox.workspace_snapshot import _parent_fd
+
+TEXT_PREVIEW_BYTES = 512 * 1024
 
 
 @contextmanager
@@ -47,6 +51,22 @@ def read(root, path):
         return stream.read()
 
 
+def decode_text_preview(data: bytes, *, truncated: bool) -> str:
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    content = decoder.decode(data[:TEXT_PREVIEW_BYTES], final=not truncated)
+    if "\x00" in content[:8192]:
+        raise HTTPException(400, "Binary file")
+    return content
+
+
+def read_text_preview(root: Path, path: Path) -> tuple[str, int, bool]:
+    with opened(root, path) as stream:
+        data = stream.read(TEXT_PREVIEW_BYTES + 1)
+        size = os.fstat(stream.fileno()).st_size
+    truncated = len(data) > TEXT_PREVIEW_BYTES
+    return decode_text_preview(data, truncated=truncated), size, truncated
+
+
 def snapshot(root, path):
     # Private response copy preserves FileResponse ranges without reopening a mutable path.
     with opened(root, path) as source:
@@ -77,12 +97,13 @@ def change(root, path, name=None):
     with parent(root, path) as (directory, old):
         if not stat.S_ISREG(os.stat(old, dir_fd=directory, follow_symlinks=False).st_mode):
             raise HTTPException(400, 'Expected a regular file')
-        if name is not None:
+        if name is None:
+            os.unlink(old, dir_fd=directory)
+        else:
             try:
-                os.link(old, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                rename_exclusive(old, name, src_dir_fd=directory, dst_dir_fd=directory)
             except FileExistsError as exc:
                 raise HTTPException(409, 'A file with that name already exists') from exc
-        os.unlink(old, dir_fd=directory)
 
 
 @contextmanager

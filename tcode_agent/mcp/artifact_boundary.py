@@ -147,20 +147,6 @@ def _portable_artifact_servers() -> set[str]:
     }
 
 
-def _artifact_service_url() -> str:
-    from ..artifact_transport import _artifact_service_url as service_url
-    return service_url()
-
-
-def _artifact_headers() -> dict[str, str]:
-    token = str(
-        os.environ.get("TMCP_ARTIFACT_API_TOKEN")
-        or os.environ.get("TMCP_SERVICE_API_TOKEN")
-        or ""
-    ).strip()
-    return {"X-Artifact-Token": token} if token else {}
-
-
 def _context_workspace_id(context: Optional[ToolContext]) -> str:
     extra = getattr(context, "extra", None) if context is not None else None
     values = extra if isinstance(extra, dict) else {}

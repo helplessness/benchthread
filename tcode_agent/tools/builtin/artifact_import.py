@@ -272,7 +272,9 @@ class ArtifactImportTool(_ArtifactFileTool):
             return ToolResult(title=title, output="", error="工作区已有同名文件，保留原文件。请移动或重命名原文件后重试")
         except (OSError, ValueError, TypeError, HTTPException):
             return ToolResult(title=title, output="", error="无法完成导入，请检查文件服务配置和工作区写入状态")
-        return ToolResult(title=title, output=f"已导入 {visible}", output_path=visible)
+        receipt = {"path": relative, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        return ToolResult(title=title, output=f"已导入 {visible}", output_path=visible,
+                          metadata={"published_outputs": [receipt]} if not row else {})
 
 
 class ArtifactBrowseParameters(ParameterSchema):

@@ -20,6 +20,12 @@ type TeamWorkspaceProps = {
   active?: boolean;
 };
 
+const eventNames: Record<string, string> = {
+  task_assigned: '已委托', task_done: '已完成', task_failed: '任务失败', message: '消息',
+  peer_question: '提问', peer_answer: '回复', peer_question_copy: '提问抄送',
+  peer_answer_copy: '回复抄送', peer_timeout: '回复超时',
+};
+
 const eventTypeColor = (type: string) => {
   if (type === 'task_assigned') return 'text-[#58a6ff]';
   if (type === 'task_done') return 'text-[#3fb950]';
@@ -216,20 +222,17 @@ export default function TeamWorkspace(props: TeamWorkspaceProps) {
             when={events().length > 0}
             fallback={<div class="px-4 py-3 text-xs text-[#6e7681]">暂无事件</div>}
           >
-            <div class="tcode-scrollbar max-h-52 overflow-auto px-4 py-3 space-y-2 bg-[#13191d]">
+            <div class="collaboration-events tcode-scrollbar">
               <For each={events()}>
                 {(ev) => (
-                  <div class="min-w-max flex items-start gap-2 rounded-2xl border border-[#2a3136] bg-[#171c20] px-3 py-2 text-[11px] whitespace-nowrap">
-                    <span class="text-[#6e7681] shrink-0">{formatTs(ev.created_at)}</span>
-                    <span class={`font-medium shrink-0 ${eventTypeColor(ev.type)}`}>[{ev.type}]</span>
-                    <span class="text-[#8b949e] shrink-0">{ev.source}</span>
-                    <Show when={ev.target}>
-                      <span class="text-[#6e7681] shrink-0">→ {ev.target}</span>
-                    </Show>
-                    <span class="text-[#c9d1d9] whitespace-nowrap">
-                      {eventPreview(ev)}
-                    </span>
-                  </div>
+                  <article>
+                    <header>
+                      <strong title={ev.type} class={eventTypeColor(ev.type)}>{eventNames[ev.type] || ev.type}</strong>
+                      <span>{ev.source}<Show when={ev.target}> → {ev.target}</Show></span>
+                      <time>{formatTs(ev.created_at)}</time>
+                    </header>
+                    <p>{eventPreview(ev)}</p>
+                  </article>
                 )}
               </For>
             </div>

@@ -5,8 +5,9 @@ This module never imports the application entry point.
 """
 
 import asyncio
-import codecs
+import errno
 import hashlib
+import logging
 import mimetypes
 import os
 import re
@@ -17,6 +18,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, ConfigDict, Field
 from python_multipart.exceptions import MultipartParseError
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -29,6 +31,7 @@ from ._shared import (
     SessionManager,
     workdir_utils,
 )
+from .session_transfers import excerpt_sessions
 from .workspace_scope import (
     _resolve_user_workdir_path,
     _session_owner_kwargs,
@@ -39,7 +42,7 @@ from ..presentation import find_presented_image_block, inspect_image_file
 from .workspace_files import collect_user_visible_workspace_files
 
 router = APIRouter()
-_TEXT_PREVIEW_BYTES = 512 * 1024
+_logger = logging.getLogger(__name__)
 _DEFAULT_UPLOAD_BYTES = 100 * 1024 * 1024
 _MULTIPART_OVERHEAD_BYTES = 64 * 1024
 
@@ -319,14 +322,18 @@ async def rename_workspace_file(payload: dict[str, Any], request: Request):
     path = str(payload.get("path") or "")
     runtime = ServerState.get_workdir()
     project = project_roots.inventory(runtime, context)
-    if project and (project["roots"] or project_roots.explicit_reference(path)):
-        row, rel = project_roots.resolve(project, path, write=True)
-        await asyncio.to_thread(project_files.rename_bound, runtime, context, row, rel, name)
-        return {"path": str(Path(path).with_name(name)), "name": name}
-    _base_path, source = await asyncio.to_thread(_require_visible_workspace_file, path, context)
-    target = source.with_name(name)
-    await asyncio.to_thread(managed_files.change, _base_path, source, name)
-    return {"path": target.relative_to(_base_path).as_posix(), "name": target.name}
+    try:
+        if project and (project["roots"] or project_roots.explicit_reference(path)):
+            row, rel = project_roots.resolve(project, path, write=True)
+            await asyncio.to_thread(project_files.rename_bound, runtime, context, row, rel, name)
+            return {"path": str(Path(path).with_name(name)), "name": name}
+        base, source = await asyncio.to_thread(_require_visible_workspace_file, path, context)
+        await asyncio.to_thread(managed_files.change, base, source, name)
+        return {"path": source.with_name(name).relative_to(base).as_posix(), "name": name}
+    except OSError as exc:
+        if exc.errno == errno.ENOTSUP:
+            raise HTTPException(409, "当前文件系统不支持安全重命名") from exc
+        raise
 
 
 @router.delete("/api/files/entry")
@@ -358,22 +365,15 @@ async def get_file_content(
     if not full_path.is_file():
         raise HTTPException(404, "File not found")
     try:
-        content, size, truncated = await asyncio.to_thread(_read_text_preview, _base_dir, full_path)
-        return {"path": path, "content": content, "size": size, "truncated": truncated}
+        content, size, truncated = await asyncio.to_thread(managed_files.read_text_preview, _base_dir, full_path)
+        # Only a complete UTF-8 snapshot can identify a particular file version.
+        digest = None if truncated else hashlib.sha256(content.encode("utf-8")).hexdigest()
+        result = {"path": path, "content": content, "size": size, "truncated": truncated}
+        if digest:
+            result["sha256"] = digest
+        return result
     except UnicodeDecodeError:
         raise HTTPException(400, "Cannot read file")
-
-
-def _read_text_preview(root: Path, path: Path) -> tuple[str, int, bool]:
-    with managed_files.opened(root, path) as stream:
-        data = stream.read(_TEXT_PREVIEW_BYTES + 1)
-        size = os.fstat(stream.fileno()).st_size
-    truncated = len(data) > _TEXT_PREVIEW_BYTES
-    decoder = codecs.getincrementaldecoder("utf-8")()
-    content = decoder.decode(data[:_TEXT_PREVIEW_BYTES], final=not truncated)
-    if "\x00" in content[:8192]:
-        raise HTTPException(400, "Binary file")
-    return content, size, truncated
 
 
 def _resolve_local_file_access(
@@ -387,11 +387,76 @@ def _resolve_local_file_access(
         relative = project_roots.managed_input_relative(path, root)
         if relative is not None:
             return root, project_files.managed_input_snapshot(root, relative)
-    if project_roots.uses_project_root(project, path):
-        row, rel = project_roots.resolve(project, path)
-        root = _resolve_user_workdir_path(context.workspace_id, context)
-        return root, project_files.snapshot(row, rel, root)
+        if project_roots.uses_project_root(project, path):
+            row, rel = project_roots.resolve(project, path)
+            return root, project_files.snapshot(row, rel, root)
     return _resolve_workspace_file_path(path, context, desktop_preview=True)
+
+
+class FileExcerptRequest(BaseModel):
+    """Offsets count Unicode code points in the LF-normalized preview."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    workspace_id: str = Field(min_length=1, max_length=128)
+    source_session_id: str = Field(min_length=1, max_length=256)
+    path: str = Field(min_length=1, max_length=2048)
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    start: int = Field(ge=0, le=managed_files.TEXT_PREVIEW_BYTES)
+    end: int = Field(gt=0, le=managed_files.TEXT_PREVIEW_BYTES)
+
+
+def _read_selected_excerpt(payload: FileExcerptRequest, context, source, target):
+    """Never accept excerpt text, a host root or a file grant from the caller."""
+    runtime = ServerState.get_workdir()
+    workdir_utils.assert_workspace_active(runtime, context)
+    root = _resolve_user_workdir_path(context.workspace_id, context).resolve(strict=True)
+    for session in (source, target):
+        if not session.workdir or Path(session.workdir).resolve(strict=True) != root:
+            raise HTTPException(409, "会话工作目录已变化，请重新选择")
+
+    raw = payload.path
+    if raw != raw.strip() or any(c in raw for c in ("\n", "\r", "\0")) or ".." in Path(raw).parts:
+        raise HTTPException(400, "文件路径无效")
+    project = project_roots.inventory(runtime, context)
+    if project and project_roots.uses_project_root(project, raw) and not project_roots.managed_input_relative(raw, root):
+        # Resolve the current desktop grant again. No implicit fallback to a
+        # workspace file with the same name after a grant is revoked.
+        row, relative = project_roots.resolve(project, raw)
+        file = project_files.snapshot(row, relative, root)
+        display = relative
+    else:
+        if project_roots.explicit_reference(raw):
+            raise HTTPException(403, "项目文件已不可访问")
+        relative = project_roots.managed_input_relative(raw, root) or raw
+        _, file = _require_visible_workspace_file(relative, context)
+        display = file.relative_to(root).as_posix()
+    content, _, truncated = managed_files.read_text_preview(root, file)
+    if truncated or hashlib.sha256(content.encode("utf-8")).hexdigest() != payload.sha256:
+        raise HTTPException(409, "文件版本已变化，请重新打开文件并选择片段")
+    content = content.replace("\r\n", "\n").replace("\r", "\n")
+    start, end = payload.start, payload.end
+    if end > len(content) or not content[start:end].strip():
+        raise HTTPException(422, "请重新选择有效的文件片段")
+    return {
+        "display_path": display, "sha256": payload.sha256, "text": content[start:end],
+        "start_line": content.count("\n", 0, start) + 1,
+        "end_line": content.count("\n", 0, end - 1) + 1,
+    }
+
+
+@router.post("/api/sessions/{session_id}/file-excerpt")
+async def resolve_file_excerpt(session_id: str, payload: FileExcerptRequest, request: Request):
+    """Read-only verification for draft insertion and the final submit action."""
+    if not 0 < payload.end - payload.start <= 4000:
+        raise HTTPException(422, "请选择另一条会话和 1 至 4000 个字符")
+    context = _workspace_context_from_request(request, workspace_id=payload.workspace_id)
+    if context.workspace_id != payload.workspace_id:
+        raise HTTPException(404, "工作区不可用")
+    source, target = await excerpt_sessions(context, payload.source_session_id, session_id)
+    try:
+        return await asyncio.to_thread(_read_selected_excerpt, payload, context, source, target)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(409, "文件无法读取，请重新选择") from exc
 
 
 @router.get("/api/files/download")
@@ -401,7 +466,7 @@ async def download_file(
     workspace_id: str = Query(default=""),
 ):
     workspace_context = _workspace_context_from_request(request, workspace_id=workspace_id)
-    _base_dir, full_path = _resolve_local_file_access(path, workspace_context)
+    _base_dir, full_path = await asyncio.to_thread(_resolve_local_file_access, path, workspace_context)
 
     if not full_path.is_file():
         raise HTTPException(404, "File not found")
@@ -421,7 +486,7 @@ async def inline_file(
     workspace_id: str = Query(default=""),
 ):
     workspace_context = _workspace_context_from_request(request, workspace_id=workspace_id)
-    _base_dir, full_path = _resolve_local_file_access(path, workspace_context)
+    _base_dir, full_path = await asyncio.to_thread(_resolve_local_file_access, path, workspace_context)
     if not full_path.is_file():
         raise HTTPException(404, "File not found")
 
@@ -449,7 +514,7 @@ async def html_preview(
 ):
     """Render workspace HTML in an opaque, offline iframe origin."""
     workspace_context = _workspace_context_from_request(request, workspace_id=workspace_id)
-    _base_dir, full_path = _resolve_local_file_access(path, workspace_context)
+    _base_dir, full_path = await asyncio.to_thread(_resolve_local_file_access, path, workspace_context)
     if not full_path.is_file() or full_path.suffix.lower() not in {".html", ".htm"}:
         raise HTTPException(404, "HTML file not found")
     return await run_in_threadpool(
@@ -592,58 +657,49 @@ async def upload_file(
     relative_path: str = Query(""),
 ):
     max_file_size = _upload_limit()
-    filename = os.path.basename(file.filename or "uploaded_file")
-    if not filename:
-        filename = "uploaded_file"
+    filename = os.path.basename(file.filename or "") or "uploaded_file"
 
     workspace_context = _workspace_context_from_request(
         request,
         workspace_id=str(workspace_id or "").strip(),
         workdir_name=str(workdir_name or "").strip(),
     )
-    target_root = ""
+    normalized_session = str(session_id or "").strip()
+    workspace_root = None
     session = None
-    if str(session_id or "").strip():
+    if normalized_session:
         owner_kwargs = _session_owner_kwargs(workspace_context)
-        session = await SessionManager.get(str(session_id).strip(), **owner_kwargs)
+        session = await SessionManager.get(normalized_session, **owner_kwargs)
         if not session:
             raise HTTPException(404, "Session not found")
-        target_root = str(getattr(session, "workdir", "") or "").strip()
-    elif str(workdir_name or "").strip() or str(workspace_id or "").strip():
-        target_root = _resolve_user_workdir_path(workspace_context.workspace_id, workspace_context).as_posix()
     else:
-        target_root = _resolve_user_workdir_path(workspace_context.workspace_id, workspace_context).as_posix()
+        workspace_root = _resolve_user_workdir_path(workspace_context.workspace_id, workspace_context)
 
     safe_rel = str(relative_path or "").strip().replace("\\", "/")
     if safe_rel.startswith("/") or "/../" in f"/{safe_rel}/" or safe_rel.startswith("../"):
         raise HTTPException(400, "invalid relative_path")
 
-    target_root_path = Path(target_root).resolve()
+    if workspace_root is None:
+        target_root_path = Path(str(getattr(session, "workdir", "") or "").strip()).resolve()
+        workspace_root = _resolve_user_workdir_path(workspace_context.workspace_id, workspace_context)
+    else:
+        target_root_path = workspace_root
     runtime = ServerState.get_workdir()
-    bound = project_files.binding(runtime, workspace_context) if target_root_path == _resolve_user_workdir_path(workspace_context.workspace_id, workspace_context) else None
+    bound = project_files.binding(runtime, workspace_context) if target_root_path == workspace_root else None
     upload_root_path = (target_root_path / "upload").resolve()
     if not upload_root_path.is_relative_to(target_root_path):
         raise HTTPException(403, "upload path escapes workdir")
-    if safe_rel:
-        full_path = (upload_root_path / safe_rel).resolve()
-    else:
-        full_path = (upload_root_path / filename).resolve()
-
-    try:
-        full_path.relative_to(upload_root_path)
-    except Exception:
+    full_path = (upload_root_path / (safe_rel or filename)).resolve()
+    if not full_path.is_relative_to(upload_root_path):
         raise HTTPException(403, "upload path escapes workdir")
     if full_path == upload_root_path:
         raise HTTPException(400, "invalid upload filename")
 
-    relative_to_workdir = full_path.relative_to(target_root_path).as_posix()
     container_root = (
         str(os.environ.get("TCODE_SANDBOX_CONTAINER_WORKDIR", "/workspace") or "/workspace")
         .rstrip("/")
         or "/workspace"
     )
-    container_path = f"{container_root}/{relative_to_workdir}"
-
     total_bytes = 0
     content_hasher = hashlib.sha256()
     with tempfile.NamedTemporaryFile(prefix="tcode-upload-", delete=False) as staging:
@@ -670,8 +726,15 @@ async def upload_file(
                 with managed_files.publish(target_root_path, full_path, temp_path) as published:
                     full_path = published
                     if bound and bound["access"] == "rw":
-                        await asyncio.to_thread(project_files.mirror_upload, runtime, workspace_context, bound,
-                                                full_path.relative_to(target_root_path).as_posix(), temp_path)
+                        try:
+                            await asyncio.to_thread(
+                                project_files.mirror_upload, runtime, workspace_context, bound,
+                                full_path.relative_to(target_root_path).as_posix(), temp_path,
+                            )
+                        except (FileExistsError, WorkspaceFileExists):
+                            raise
+                        except Exception as exc:
+                            _logger.warning("Optional project attachment copy skipped (%s)", type(exc).__name__)
                 break
             except (FileExistsError, WorkspaceFileExists):
                 full_path = requested_path.with_name(
@@ -711,7 +774,7 @@ async def upload_file(
                         getattr(session, "workspace_id", "")
                         or workspace_context.workspace_id
                     ),
-                    session_id=str(session_id or "").strip(),
+                    session_id=normalized_session,
                     turn_id=turn_id,
                     trace_id=trace_id,
                     actor_type="user",
@@ -746,7 +809,7 @@ async def upload_file(
             "stored_filename": full_path.name,
             "size": total_bytes,
             "sha256": content_sha256,
-            "session_id": str(session_id or "").strip() or None,
+            "session_id": normalized_session or None,
             "workdir": target_root_path.as_posix(),
             "workdir_name": _workdir_name_from_path(target_root_path.as_posix(), workspace_context),
             "message": "File uploaded successfully",
@@ -760,16 +823,6 @@ async def upload_file(
             temp_path.unlink(missing_ok=True)
         except OSError:
             pass
-
-
-def _artifact_service_url(service_id: str = '') -> str:
-    from ..artifact_transport import _artifact_service_url as service_url
-    return service_url(service_id)
-
-
-def _artifact_proxy_headers(service_id: str = '') -> dict[str, str]:
-    from ..artifact_transport import _artifact_headers
-    return _artifact_headers(service_id)
 
 
 def _artifact_proxy_endpoint(service_id: str, request: Request):
@@ -829,6 +882,33 @@ def _artifact_proxy_error(response, service_id: str) -> HTTPException:
     return HTTPException(response.status_code, detail or "Artifact service request failed")
 
 
+async def _forward_artifact(
+    request: Request,
+    service_id: str,
+    method: str,
+    endpoint: str,
+    *,
+    file: UploadFile | None = None,
+    **kwargs: Any,
+) -> dict:
+    import httpx
+
+    selected, base_url, headers = _artifact_proxy_endpoint(service_id, request)
+    timeout = 60.0
+    if file is not None:
+        timeout = float(os.environ.get("TMCP_ARTIFACT_PROXY_TIMEOUT_SECONDS", "900") or 900)
+        kwargs["files"] = {"file": (
+            file.filename or "artifact.bin",
+            file.file,
+            file.content_type or "application/octet-stream",
+        )}
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        response = await client.request(method, f"{base_url}{endpoint}", headers=headers, **kwargs)
+    if response.is_error:
+        raise _artifact_proxy_error(response, selected)
+    return _artifact_proxy_result(response, selected)
+
+
 @router.post("/api/artifacts/upload")
 async def upload_artifact(
     request: Request,
@@ -837,21 +917,11 @@ async def upload_artifact(
     service_id: str = Query(''),
 ):
     """Stream one browser file to the independent Artifact service."""
-    import httpx
-
     workspace_id, normalized_session, owner_id = await _artifact_upload_scope(request, session_id)
-    selected, base_url, headers = _artifact_proxy_endpoint(service_id, request)
-    timeout = float(os.environ.get("TMCP_ARTIFACT_PROXY_TIMEOUT_SECONDS", "900") or 900)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(
-            f"{base_url}/api/v1/artifacts",
-            data={"workspace_id": workspace_id, "owner_id": owner_id},
-            files={"file": (file.filename or "artifact.bin", file.file, file.content_type or "application/octet-stream")},
-            headers=headers,
-        )
-    if response.is_error:
-        raise _artifact_proxy_error(response, selected)
-    result = _artifact_proxy_result(response, selected)
+    result = await _forward_artifact(
+        request, service_id, "POST", "/api/v1/artifacts",
+        file=file, data={"workspace_id": workspace_id, "owner_id": owner_id},
+    )
     result["session_id"] = normalized_session or None
     return result
 
@@ -859,21 +929,13 @@ async def upload_artifact(
 @router.post("/api/artifacts/bundles")
 async def create_artifact_bundle(request: Request, payload: dict[str, Any]):
     """Create an uploading Bundle for browser directory upload."""
-    import httpx
-
     workspace_id, normalized_session, owner_id = await _artifact_upload_scope(
         request, str(payload.get("session_id") or "")
     )
-    selected, base_url, headers = _artifact_proxy_endpoint(str(payload.get('service_id') or ''), request)
-    async with httpx.AsyncClient(timeout=60) as client:
-        response = await client.post(
-            f"{base_url}/api/v1/bundles",
-            json={"workspace_id": workspace_id, "owner_id": owner_id, "name": str(payload.get("name") or "folder")},
-            headers=headers,
-        )
-    if response.is_error:
-        raise _artifact_proxy_error(response, selected)
-    result = _artifact_proxy_result(response, selected)
+    result = await _forward_artifact(
+        request, str(payload.get("service_id") or ""), "POST", "/api/v1/bundles",
+        json={"workspace_id": workspace_id, "owner_id": owner_id, "name": str(payload.get("name") or "folder")},
+    )
     result["session_id"] = normalized_session or None
     return result
 
@@ -887,49 +949,21 @@ async def upload_artifact_bundle_file(
     session_id: str = Query(""),
     service_id: str = Query(''),
 ):
-    import httpx
-
-    workspace_id, _normalized_session, owner_id = await _artifact_upload_scope(
-        request, session_id
+    workspace_id, _, owner_id = await _artifact_upload_scope(request, session_id)
+    return await _forward_artifact(
+        request, service_id, "PUT", f"/api/v1/bundles/{bundle_id}/files",
+        file=file, params={"relative_path": relative_path, "workspace_id": workspace_id, "owner_id": owner_id},
     )
-    selected, base_url, headers = _artifact_proxy_endpoint(service_id, request)
-    timeout = float(os.environ.get("TMCP_ARTIFACT_PROXY_TIMEOUT_SECONDS", "900") or 900)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.put(
-            f"{base_url}/api/v1/bundles/{bundle_id}/files",
-            params={
-                "relative_path": relative_path,
-                "workspace_id": workspace_id,
-                "owner_id": owner_id,
-            },
-            files={"file": (file.filename or "artifact.bin", file.file, file.content_type or "application/octet-stream")},
-            headers=headers,
-        )
-    if response.is_error:
-        raise _artifact_proxy_error(response, selected)
-    return _artifact_proxy_result(response, selected)
 
 
 @router.post("/api/artifacts/bundles/{bundle_id}/complete")
 async def complete_artifact_bundle(
     request: Request, bundle_id: str, payload: dict[str, Any]
 ):
-    import httpx
-
-    workspace_id, _normalized_session, owner_id = await _artifact_upload_scope(
+    workspace_id, _, owner_id = await _artifact_upload_scope(
         request, str(payload.get("session_id") or "")
     )
-    selected, base_url, headers = _artifact_proxy_endpoint(str(payload.get('service_id') or ''), request)
-    async with httpx.AsyncClient(timeout=60) as client:
-        response = await client.post(
-            f"{base_url}/api/v1/bundles/{bundle_id}/complete",
-            json={
-                "expected_files": payload.get("expected_files"),
-                "workspace_id": workspace_id,
-                "owner_id": owner_id,
-            },
-            headers=headers,
-        )
-    if response.is_error:
-        raise _artifact_proxy_error(response, selected)
-    return _artifact_proxy_result(response, selected)
+    return await _forward_artifact(
+        request, str(payload.get("service_id") or ""), "POST", f"/api/v1/bundles/{bundle_id}/complete",
+        json={"expected_files": payload.get("expected_files"), "workspace_id": workspace_id, "owner_id": owner_id},
+    )

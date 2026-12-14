@@ -170,3 +170,61 @@
 .research-map[data-view=analysis] .research-map-position[data-change=relation] .research-map-node { border-style:double; border-width:3px; }
 .research-map[data-view=analysis] .research-map-links [data-change=removed] .research-map-link-base { stroke-dasharray:6 4; }
 .research-map[data-view=analysis] .research-map-links [data-change=relation] .research-map-link-base { stroke-dasharray:10 3 2 3; stroke-width:2.5; }
+
+/* The graph can live in a small inspector even when the whole window is wide. */
+.research-map-detail .research-map-description { white-space: pre-line; overflow-wrap: anywhere }
+.research-map-detail:focus-visible { outline: 2px solid var(--tcode-accent); outline-offset: -3px }
+.research-map .research-map-detail-close {
+  position: sticky; float: right; top: -8px; margin-top: -14px; margin-right: -10px;
+  width: 34px; height: 34px; line-height: 1; border-radius: 8px; background-color: inherit;
+}
+.research-map .research-map-detail-close:hover { background: #dceae5; color: #154535 }
+.research-map-detail button { overflow-wrap: anywhere }
+.research-map .research-map-actions button { white-space: nowrap }
+.research-map .research-map-detail { scroll-padding-block: 36px 12px }
+.research-state-panel[data-map=true][data-advanced=false]>div:first-child:not(:has(>[role],>p)) { display:none }
+.research-state-panel[data-map=true][data-advanced=false]>div:first-child>:not([role],p) { display:none }
+.research-map header { align-items:center }
+.research-map header h3 { margin:0 }
+.research-map .research-map-actions { align-items:center; flex:1 1 auto; justify-content:flex-end }
+.research-map-tools { min-width:0 }
+.research-map-tools[open] { flex:1 1 100% }
+.research-map-tools summary { cursor:pointer; font-size:12px; min-height:32px; padding:7px 4px }
+.research-map-tools summary:hover { color:var(--tcode-accent) }
+.research-map-tools>div { display:flex; flex-wrap:wrap; gap:6px }
+.research-map-tools p { max-width:52ch }
+@container(max-width:470px) {
+  .research-map:not(:popover-open) header h3 { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
+  .research-map header .research-map-actions { justify-content:flex-start }
+  .research-map .research-map-view-switch span { max-width:100%; text-overflow:ellipsis; white-space:nowrap; overflow:hidden }
+}
+.research-state-panel [aria-label="课题视图"] button[aria-pressed=true] {
+  font-weight: 600; color: var(--tcode-accent); background: var(--tcode-surface-muted);
+}
+@container (max-width:900px) {
+  .research-map:not(:popover-open) .research-map-stage { --map-height: clamp(250px,44dvh,430px) }
+  .research-map:not(:popover-open) .research-map-stage .research-map-canvas { height: var(--map-height) }
+  .research-map:not(:popover-open) .research-map-stage .research-map-zoom {
+    bottom: auto; top: calc(var(--map-height) - 55px); left: 10px; gap: 5px;
+  }
+  .research-map:not(:popover-open) .research-map-stage .research-map-detail[data-open=true] {
+    max-height: clamp(166px,34dvh,312px); padding: 24px 16px 14px;
+  }
+  .research-map .research-map-stage-caption { top: 10px; left: 12px; right: 12px; gap: 4px; font-size: 11px }
+}
+@container (max-width:530px) {
+  .research-map .research-map-actions, .research-map .research-map-view-switch { gap: 5px; margin-bottom: 6px }
+  .research-map .research-map-actions button, .research-map .research-map-view-switch button {
+    min-height: 30px; font-size: 12px; padding: 5px 7px; margin: 0; border-radius: 6px;
+  }
+  .research-map .research-map-view-switch span { margin: 0; font-size: 12px }
+  .research-map header { gap: 6px; margin: 0 0 6px }
+  .research-map header p { font-size: 12px; line-height: 1.5; margin-top: 4px }
+}
+@media (any-pointer:coarse) {
+  .research-map .research-map-actions button, .research-map .research-map-view-switch button,
+  .research-map .research-map-detail-close { min-height: 44px; min-width: 44px }
+}
+html[data-reduce-motion=true] .research-map :is(.research-map-universe,.research-map-links path,.research-map-glass *,.research-map-organism,.research-map-position,.research-map-node,.research-map-detail) {
+  animation: none; transition: none;
+}

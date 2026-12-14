@@ -1,12 +1,15 @@
 import { researchStatusLabel, researchFieldLabel, researchValueText, userFacingTitle, toolDisplayLabel } from '../utils/userFacingLabels';
 import { continuationNotice, continuationBudgetExhausted, formatKnownCost } from '../utils/runBudget';
+import ExperimentInputs, { type InputPlan } from './ExperimentInputs';
+import { ResearchExperimentRecords, ExperimentDifferences } from './ResearchExperimentRecords';
 import ResearchRecordDetails from './ResearchRecordDetails';
+import FindingReviews from './FindingReviews';
 import { proteinRunArtifactUrl } from '../api/proteinRuns';
 import { isStructurePath } from './StructureWorkspace';
 import { readResearchSections } from '../utils/researchReads';
 import { latestScopedRead } from '../utils/latestScopedRead';
 import { confirmAction } from './FeedbackDialog';
-import { For, Show, createEffect, createMemo, createSignal, on } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup } from 'solid-js';
 import {
   compareResearchExperiments,
   compareResearchReproduction,
@@ -35,6 +38,8 @@ import {
   type ResearchProjectProvenance,
 } from '../api/research';
 import './ResearchSessionPanel.css';
+import type { SessionReading } from '../stores/sessionPlaces';
+import { openCitation } from '../utils/citations';
 import { researchSourceLabel, researchSourceTypeLabel, researchRelationLabel } from '../utils/researchKnowledgeDisplay';
 
 export type ResearchSessionTab = 'overview' | 'hypotheses' | 'experiments' | 'evidence' | 'findings' | 'continuation';
@@ -53,7 +58,7 @@ const SnapshotSummary = (props: { experiment: ResearchExperiment }) => {
   </Show>;
 };
 
-export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; researchId: string; workspaceId?: string; readOnly?: boolean; onNavigateTab?: (tab: ResearchSessionTab) => void; onChanged?: () => void; onOpenStructure?: () => void }) {
+export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; reading?: SessionReading; researchId: string; workspaceId?: string; readOnly?: boolean; onNavigateTab?: (tab: ResearchSessionTab) => void; onChanged?: () => void; onOpenStructure?: () => void }) {
   const [provenance, setProvenance] = createSignal<ResearchProjectProvenance | null>(null);
   const [checkpoint, setCheckpoint] = createSignal<ResearchCheckpoint | null>(null);
   const [continuation, setContinuation] = createSignal<ResearchContinuation | null>(null);
@@ -72,11 +77,11 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
     researchId: props.researchId, workspaceId: props.workspaceId, roundRef, prompt: roundRef ? prompt : `${prompt}\n当前课题请按平台提供的研究上下文定位。请先查询真实研究目标，再展示操作预览；存在同名记录时请让我确认，不要猜测。仅创建记录不代表启动计算；未经独立确认不要提交计算任务。`,
   }}));
   const loadRuns = async (page = 1) => {
-    const key = researchLoadKey(); setRunError('');
+    const current = runReads.begin(); setRunError('');
     try { const result = await listResearchExperimentRuns(props.researchId, props.workspaceId, page);
-      if (key !== researchLoadKey()) return;
+      if (!current()) return;
       setRunOptions(result.items); setRunPage(result.pagination.page); setRunPages(result.pagination.pages);
-    } catch (cause) { if (key === researchLoadKey()) setRunError(cause instanceof Error ? cause.message : '运行列表读取失败，可重试或使用高级 ID 输入'); }
+    } catch (cause) { if (current()) setRunError(cause instanceof Error ? cause.message : '运行列表读取失败，可重试或使用高级 ID 输入'); }
   };
   const [knowledge, setKnowledge] = createSignal<ResearchKnowledgeSnapshot | null>(null);
   const [findings, setFindings] = createSignal<ResearchFinding[]>([]);
@@ -91,6 +96,7 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
   const [testPlan, setTestPlan] = createSignal('');
   const [falsification, setFalsification] = createSignal('');
   const [showExperimentForm, setShowExperimentForm] = createSignal(false);
+  const [inputPlan, setInputPlan] = createSignal<InputPlan>({ready:false});
   const [parentExperimentId, setParentExperimentId] = createSignal<string | null>(null);
   const [experimentHypothesisId, setExperimentHypothesisId] = createSignal('');
   const [experimentTitle, setExperimentTitle] = createSignal('');
@@ -99,6 +105,30 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
   const [executionMode, setExecutionMode] = createSignal<'shared_workspace' | 'isolated_directory' | 'git_worktree'>('shared_workspace');
   const [compareLeft, setCompareLeft] = createSignal('');
   const [compareRight, setCompareRight] = createSignal('');
+  const changeComparison = (side: 'left' | 'right', id: string) => {
+    comparisonReads.invalidate();
+    setComparison(null);
+    if (side === 'left') setCompareLeft(id);
+    else setCompareRight(id);
+    if (props.reading) props.reading.comparison = [compareLeft(), compareRight()];
+  };
+  const recordList = (element: HTMLDivElement) => {
+    const reading = props.reading;
+    if (!reading) return;
+    const tab = props.tab;
+    const version = JSON.stringify(tab === 'hypotheses' ? hypotheses().map(h => [h.hypothesis_id, h.revision])
+      : tab === 'experiments' ? experiments().map(e => [e.experiment_id, e.updated_at])
+      : tab === 'findings' ? findings().map(f => [f.finding_id, f.current_revision])
+      : knowledge()?.links?.map(link => [link.link_id, link.revision, link.source_hash]));
+    const saved = reading.lists?.[tab];
+    const frame = requestAnimationFrame(() => {
+      if (saved?.version === version) element.scrollTop = saved.top;
+    });
+    element.onscroll = () => {
+      if (element.clientHeight) reading.lists = {...reading.lists, [tab]: {top: element.scrollTop, version}};
+    };
+    onCleanup(() => { cancelAnimationFrame(frame); element.onscroll = null; });
+  };
   const [comparison, setComparison] = createSignal<{ left: ResearchExperiment; right: ResearchExperiment; differences: Record<string, { left: any; right: any }> } | null>(null);
   const [reproductionComparison, setReproductionComparison] = createSignal<Record<string, any> | null>(null);
   // Session 列表会定期刷新并替换 Session 对象。把三个原始属性压缩为
@@ -110,15 +140,24 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
     reloadRevision(),
   ]));
 
+  const hypothesisReads = latestScopedRead(researchLoadKey);
+  const runReads = latestScopedRead(researchLoadKey);
   const loadHypotheses = async () => {
-    const key = researchLoadKey();
+    const current = hypothesisReads.begin();
     const result = await listResearchHypotheses(props.researchId, props.workspaceId);
-    if (key === researchLoadKey()) setHypotheses(result.hypotheses || []);
+    if (current()) setHypotheses(result.hypotheses || []);
   };
   const experimentReads = latestScopedRead(researchLoadKey);
   const comparisonReads = latestScopedRead(() => JSON.stringify([researchLoadKey(),compareLeft(),compareRight()]));
   const reproductionReads = latestScopedRead(researchLoadKey);
-  createEffect(on(researchLoadKey, () => { experimentReads.invalidate(); comparisonReads.invalidate(); reproductionReads.invalidate(); }));
+  createEffect(on(researchLoadKey, () => {
+    const reset = () => {
+      hypothesisReads.invalidate(); runReads.invalidate(); experimentReads.invalidate();
+      comparisonReads.invalidate(); reproductionReads.invalidate();
+    };
+    reset();
+    onCleanup(reset);
+  }));
   const loadExperiments = async () => {
     const current = experimentReads.begin();
     const {results:[hypothesisResult, experimentResult]} = await readResearchSections([
@@ -128,9 +167,26 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
     if (!current()) return;
     setSectionErrors({hypotheses:hypothesisResult.status === 'rejected',experiments:experimentResult.status === 'rejected'});
     setHypotheses(hypothesisResult.status === 'fulfilled' ? hypothesisResult.value.hypotheses || [] : []);
-    setExperiments(experimentResult.status === 'fulfilled' ? experimentResult.value.experiments || [] : []);
+    const items = experimentResult.status === 'fulfilled' ? experimentResult.value.experiments || [] : [];
+    setExperiments(items);
+    const previous = props.reading?.comparison;
+    if (previous && experimentResult.status === 'fulfilled') {
+      const exists = (id: string) => items.some(item => item.experiment_id === id);
+      setCompareLeft(exists(previous[0]) ? previous[0] : '');
+      setCompareRight(exists(previous[1]) ? previous[1] : '');
+      if (props.reading) props.reading.comparison = [compareLeft(), compareRight()];
+    }
   };
 
+  const refreshGoalRecords = (event: Event) => {
+    const detail = (event as CustomEvent).detail;
+    if (props.tab === 'experiments' && detail?.workspaceId === props.workspaceId && detail.researchId === props.researchId) {
+      comparisonReads.invalidate(); setComparison(null);
+      void loadExperiments().catch(() => setNotice('请刷新实验记录。'));
+    }
+  };
+  window.addEventListener('tcode-experiment-recorded',refreshGoalRecords);
+  onCleanup(() => window.removeEventListener('tcode-experiment-recorded',refreshGoalRecords));
   type Section = 'hypotheses' | 'experiments' | 'source' | 'state' | 'continuous';
   const [sectionErrors, setSectionErrors] = createSignal<Partial<Record<Section, boolean>>>({});
   const retrySection = (name: string) => <p role="alert">{name}暂时无法读取。 <button type="button" class={buttonClass} onClick={() => setReloadRevision(v => v + 1)}>重试读取</button></p>;
@@ -141,7 +197,8 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
     const researchId = props.researchId;
     const workspaceId = props.workspaceId;
     const tab = props.tab;
-    const key = researchLoadKey();
+    let active = true;
+    onCleanup(() => { active = false; });
     const scope = JSON.stringify([researchId, workspaceId || '']);
     if (scope !== loadedScope) {
       loadedScope = scope;
@@ -154,7 +211,7 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
     try {
       if (tab === 'overview' || tab === 'continuation') {
         const [source, state, continuous] = await Promise.allSettled([getResearchProjectProvenance(researchId, workspaceId), getResearchCheckpoint(researchId, workspaceId), getResearchContinuation(researchId, workspaceId)]);
-        if (key !== researchLoadKey()) return;
+        if (!active) return;
         setSectionErrors({source: source.status === 'rejected', state: state.status === 'rejected', continuous: continuous.status === 'rejected'});
         setProvenance(source.status === 'fulfilled' ? source.value : null);
         setCheckpoint(state.status === 'fulfilled' ? state.value.checkpoint : null);
@@ -162,14 +219,19 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
       } else if (tab === 'hypotheses') await loadHypotheses();
       else if (tab === 'experiments') await loadExperiments();
       else if (tab === 'evidence') {
-        const result = await getResearchKnowledge(researchId, workspaceId);
-        if (key === researchLoadKey()) setKnowledge(result);
+        const [sources, snapshots] = await Promise.allSettled([
+          getResearchKnowledge(researchId, workspaceId), listResearchExperiments(researchId, workspaceId),
+        ]);
+        if (!active) return;
+        setSectionErrors({source: sources.status === 'rejected', experiments: snapshots.status === 'rejected'});
+        setKnowledge(sources.status === 'fulfilled' ? sources.value : null);
+        setExperiments(snapshots.status === 'fulfilled' ? snapshots.value.experiments || [] : []);
       } else {
         const result = await listResearchFindings(researchId, workspaceId);
-        if (key === researchLoadKey()) setFindings(result.findings || []);
+        if (active) setFindings(result.findings || []);
       }
-    } catch (cause) { if (key === researchLoadKey()) setError(cause instanceof Error ? cause.message : '研究数据加载失败'); }
-    finally { if (key === researchLoadKey()) setLoading(false); }
+    } catch (cause) { if (active) setError(cause instanceof Error ? cause.message : '研究数据加载失败'); }
+    finally { if (active) setLoading(false); }
     },
   ));
 
@@ -215,16 +277,17 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
     finally { setSaving(false); }
   };
   const openExperimentForm = (parent?: ResearchExperiment) => {
+    setInputPlan({ready:false});
     setParentExperimentId(parent?.experiment_id || null); setExperimentHypothesisId(parent?.hypothesis_id || approvedHypotheses()[0]?.hypothesis_id || '');
     setExperimentTitle(parent ? `${parent.title} 的后续实验` : ''); setExperimentReason(parent ? '基于上一实验结果继续验证' : ''); setWorkflowRunId(''); setExecutionMode(parent?.execution_mode || 'shared_workspace'); setShowExperimentForm(true);
     setRunOptions([]); void loadRuns();
   };
   const saveExperiment = async () => {
     if (props.readOnly) return;
-    if (!experimentTitle().trim() || !experimentHypothesisId()) return;
+    if (!experimentTitle().trim() || !experimentHypothesisId() || !inputPlan().ready) return;
     setSaving(true); setError('');
     try {
-      await createResearchExperiment(props.researchId, { hypothesis_id: experimentHypothesisId(), title: experimentTitle().trim(), reason: experimentReason().trim(), workflow_run_id: workflowRunId().trim(), parent_experiment_id: parentExperimentId(), execution_mode: executionMode() }, props.workspaceId);
+      await createResearchExperiment(props.researchId, { hypothesis_id: experimentHypothesisId(), title: experimentTitle().trim(), reason: experimentReason().trim(), workflow_run_id: workflowRunId().trim(), parent_experiment_id: parentExperimentId(), execution_mode: executionMode(), input_artifacts: inputPlan().inputs }, props.workspaceId);
       setShowExperimentForm(false); await loadExperiments(); props.onChanged?.();
       setNotice('实验记录已创建；计算尚未由此操作启动。可通过对话另行准备计算并确认资源。');
     } catch (cause) { setError(cause instanceof Error ? cause.message : '创建实验失败'); }
@@ -310,7 +373,7 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
           <label>验证计划<textarea class={inputClass} value={testPlan()} onInput={(e) => setTestPlan(e.currentTarget.value)}/></label>
           <label>证伪条件<input class={inputClass} value={falsification()} onInput={(e) => setFalsification(e.currentTarget.value)} placeholder="什么结果会证伪它？"/></label>
           <div class="flex justify-end gap-2"><button class={buttonClass} onClick={() => setShowHypothesisForm(false)}>取消</button><button class={buttonClass} disabled={saving() || !statement().trim()} onClick={saveHypothesis}>{editingHypothesis() ? '保存修订' : '创建草案'}</button></div></div></Show>
-        <Show when={hypotheses().length} fallback={<p class="mt-4 text-sm text-[#71808a]">当前课题还没有结构化假说。</p>}><div class="research-scroll-content mt-4 space-y-3"><For each={hypotheses()}>{(item) => <article class="rounded-xl border border-[#30383e] p-4"><div class="flex items-start justify-between gap-3"><div><div class="text-sm font-medium leading-6 text-[#d7dee4]">{item.statement}</div><div class="mt-1 text-[10px] text-[#71808a]">第 {item.revision} 版 · {researchStatusLabel(item.status)}</div></div><div class="flex shrink-0 gap-2"><button class={buttonClass} onClick={() => openHypothesisForm(item)}>修订</button><Show when={item.status === 'proposed'}><button class={buttonClass} disabled={saving()} onClick={() => changeHypothesisStatus(item, 'approved')}>批准</button></Show><Show when={['approved', 'testing'].includes(item.status)}><button class={buttonClass} disabled={saving()} onClick={() => changeHypothesisStatus(item, 'withdrawn')}>撤回</button></Show></div></div><Show when={item.rationale}><p class="mt-3 text-xs leading-5 text-[#9faeb7]">依据：{item.rationale}</p></Show><Show when={item.test_plan}><p class="mt-1 text-xs leading-5 text-[#9faeb7]">验证：{item.test_plan}</p></Show><Show when={item.falsification_condition}><p class="mt-1 text-xs leading-5 text-[#d2a978]">证伪条件：{item.falsification_condition}</p></Show></article>}</For></div></Show>
+        <Show when={hypotheses().length} fallback={<p class="mt-4 text-sm text-[#71808a]">当前课题还没有结构化假说。</p>}><div ref={recordList} class="research-scroll-content mt-4 space-y-3"><For each={hypotheses()}>{(item) => <article class="rounded-xl border border-[#30383e] p-4"><div class="flex items-start justify-between gap-3"><div><div class="text-sm font-medium leading-6 text-[#d7dee4]">{item.statement}</div><div class="mt-1 text-[10px] text-[#71808a]">第 {item.revision} 版 · {researchStatusLabel(item.status)}</div></div><div class="flex shrink-0 gap-2"><button class={buttonClass} onClick={() => openHypothesisForm(item)}>修订</button><Show when={item.status === 'proposed'}><button class={buttonClass} disabled={saving()} onClick={() => changeHypothesisStatus(item, 'approved')}>批准</button></Show><Show when={['approved', 'testing'].includes(item.status)}><button class={buttonClass} disabled={saving()} onClick={() => changeHypothesisStatus(item, 'withdrawn')}>撤回</button></Show></div></div><Show when={item.rationale}><p class="mt-3 text-xs leading-5 text-[#9faeb7]">依据：{item.rationale}</p></Show><Show when={item.test_plan}><p class="mt-1 text-xs leading-5 text-[#9faeb7]">验证：{item.test_plan}</p></Show><Show when={item.falsification_condition}><p class="mt-1 text-xs leading-5 text-[#d2a978]">证伪条件：{item.falsification_condition}</p></Show></article>}</For></div></Show>
       </fieldset></Show>
 
       <Show when={props.tab === 'hypotheses' || props.tab === 'experiments'}><section class="mb-4 rounded-2xl border border-[#355264] p-4">
@@ -325,19 +388,21 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
           <label>已批准假说<select class={inputClass} value={experimentHypothesisId()} disabled={!!parentExperimentId()} onChange={(e) => setExperimentHypothesisId(e.currentTarget.value)}><option value="">选择已批准假说</option><For each={approvedHypotheses()}>{item => <option value={item.hypothesis_id}>{item.statement}</option>}</For></select></label>
           <label>实验名称（必填）<input class={inputClass} value={experimentTitle()} onInput={(e) => setExperimentTitle(e.currentTarget.value)}/></label>
           <label>本次改变与验证目的<textarea class={inputClass} value={experimentReason()} onInput={(e) => setExperimentReason(e.currentTarget.value)}/></label>
-          <Show when={parentExperimentId()}><p class="text-xs leading-6">基于：{experiments().find(e => e.experiment_id === parentExperimentId())?.title}。沿用父实验输出引用；不会自动复制文件、依赖或计算环境。</p></Show>
+          <Show when={parentExperimentId() || 'root'} keyed>{_id => <ExperimentInputs researchId={props.researchId} workspaceId={props.workspaceId}
+            parent={experiments().find(e => e.experiment_id === parentExperimentId())} onChange={setInputPlan}/>}</Show>
           <label>关联已有计算运行（可选，不启动计算）<select class={inputClass} value={workflowRunId()} onChange={e => setWorkflowRunId(e.currentTarget.value)}><option value="">暂不关联，先创建记录</option><For each={runOptions()}>{r => <option value={r.run_id}>{userFacingTitle(r.title,'未命名计算')} · {researchStatusLabel(r.status)}</option>}</For></select></label>
           <div class="flex flex-wrap gap-2"><button type="button" class={buttonClass} disabled={runPage() <= 1} onClick={() => void loadRuns(runPage() - 1)}>上一页运行</button><span class="text-xs">{runPage()} / {runPages()}</span><button type="button" class={buttonClass} disabled={runPage() >= runPages()} onClick={() => void loadRuns(runPage() + 1)}>下一页运行</button><button type="button" class={buttonClass} onClick={() => void loadRuns(runPage())}>刷新运行列表</button></div>
           <Show when={runError()}><p role="alert" class="text-xs">{runError()}</p></Show>
 
           <label>执行位置<select class={inputClass} value={executionMode()} onChange={(e) => setExecutionMode(e.currentTarget.value as any)}><option value="shared_workspace">共享工作区（不隔离）</option><option value="isolated_directory">独立运行目录（数据/远程任务）</option><option value="git_worktree">Git 隔离工作区（代码实验）</option></select></label>
           <p class="text-xs leading-6">此操作仅创建记录并准备执行位置，不提交计算。Git 模式要求干净且已有提交的仓库。</p>
-          <div class="flex justify-end gap-2"><button class={buttonClass} onClick={() => setShowExperimentForm(false)}>取消</button><button class={buttonClass} disabled={saving() || !experimentTitle().trim() || !experimentHypothesisId()} onClick={saveExperiment}>仅创建实验记录</button></div></fieldset></Show>
-        <Show when={experiments().length} fallback={sectionErrors().experiments ? retrySection('实验列表') : <p class="mt-4 text-sm text-[#9faeb7]">当前还没有实验。先批准一个假说，再创建首个实验记录；创建不会启动计算。</p>}><div class="research-scroll-content mt-4 space-y-3"><For each={experiments()}>{(item) => <article class="rounded-xl border border-[#30383e] p-4" style={{ 'margin-left': `${Math.min(experimentDepth(item), 4) * 20}px` }}>
+          <div class="flex justify-end gap-2"><button class={buttonClass} onClick={() => setShowExperimentForm(false)}>取消</button><button class={buttonClass} disabled={saving() || !inputPlan().ready || !experimentTitle().trim() || !experimentHypothesisId()} onClick={saveExperiment}>仅创建实验记录</button></div></fieldset></Show>
+        <Show when={experiments().length} fallback={sectionErrors().experiments ? retrySection('实验列表') : <p class="mt-4 text-sm text-[#9faeb7]">当前还没有实验。先批准一个假说，再创建首个实验记录；创建不会启动计算。</p>}><div ref={recordList} class="research-scroll-content mt-4 space-y-3"><For each={experiments()}>{(item) => <article class="rounded-xl border border-[#30383e] p-4" style={{ 'margin-left': `${Math.min(experimentDepth(item), 4) * 20}px` }}>
           <div class="flex flex-wrap items-start justify-between gap-3"><div class="min-w-0"><h3 class="text-sm font-semibold">{item.title}</h3><p class="mt-1 text-xs">{researchStatusLabel(item.status)} · 假说第 {item.hypothesis_revision} 版 · {item.frozen_at ? '已冻结，继续需新建路线' : '可整理记录'}<Show when={item.decision}> · {researchStatusLabel(item.decision)}</Show></p></div>
             <div class="flex flex-wrap gap-2"><button type="button" class={buttonClass} disabled={props.readOnly} onClick={() => talkAboutResearch(`请查看实验“${item.title}”。${item.frozen_at ? '我想基于它尝试另一条路线，请询问本次改动，展示新记录的创建预览。' : '请帮我整理结果或关联已有计算运行，先展示对应操作预览，不要直接冻结。'}`)}>{item.frozen_at ? '对话中尝试另一条路线' : '对话中整理这次尝试'}</button>
             <Show when={item.source_experiment_id}><button class={buttonClass} onClick={() => runReproductionComparison(item)}>原始/复现差异</button></Show><Show when={item.frozen_at}><button class={buttonClass} disabled={props.readOnly} onClick={() => openExperimentForm(item)}>手动创建后续记录</button></Show></div></div>
           <p class="mt-3 text-xs leading-6">验证：{hypothesisById().get(item.hypothesis_id)?.statement || '查看对应假说版本'}<br/>本次改变与目的：{item.reason || '尚未记录，可在对话中补充说明'}<br/>基于：{item.parent_experiment_id ? experiments().find(e => e.experiment_id === item.parent_experiment_id)?.title || '历史实验' : '首个尝试 / 独立路线'}<br/>计算：{item.workflow_run_id || item.protein_runs?.length ? '已关联运行；实际执行状态以运行详情为准' : '未关联运行；该记录不能证明计算已启动'}</p>
+          <ResearchExperimentRecords item={item} workspaceId={props.workspaceId} reading={props.reading}/>
           <Show when={item.result_summary}><p class="mt-2 rounded-lg bg-[#171c20] p-2 text-xs">结果与理由：{item.result_summary}</p></Show>
           <Show when={item.protein_runs?.length}>
             <details class="mt-3 text-xs"><summary>Boltz 计算轮次（{item.protein_runs?.length}）</summary>
@@ -368,11 +433,46 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
           </details>
         </article>}</For></div></Show>
       </section>
-      <Show when={experiments().length > 1}><section class="rounded-2xl border border-[#2a3136] bg-[#11171b] p-5"><h3 class="text-sm font-semibold">对比实验</h3><p class="mt-2 text-xs">比较记录与运行快照；没有指标或结果时，不自动判断哪条路线更好。</p><div class="mt-3 grid gap-2 sm:grid-cols-[1fr_1fr_auto]"><label>实验 A<select class={inputClass} value={compareLeft()} onChange={(e) => {comparisonReads.invalidate(); setComparison(null); setCompareLeft(e.currentTarget.value);}}><option value="">选择实验 A</option><For each={experiments()}>{(item) => <option value={item.experiment_id}>{item.title}</option>}</For></select></label><label>实验 B<select class={inputClass} value={compareRight()} onChange={(e) => {comparisonReads.invalidate(); setComparison(null); setCompareRight(e.currentTarget.value);}}><option value="">选择实验 B</option><For each={experiments()}>{(item) => <option value={item.experiment_id}>{item.title}</option>}</For></select></label><button class={buttonClass} disabled={!compareLeft() || !compareRight() || compareLeft() === compareRight()} onClick={runComparison}>对比</button></div><Show when={comparison()}>{(result) => <div class="mt-4 grid gap-3 sm:grid-cols-2"><For each={[result().left, result().right]}>{(item) => <div class="rounded-xl bg-[#171c20] p-4"><div class="text-sm font-medium">{item.title}</div><p class="mt-2 text-xs leading-6">状态：{researchStatusLabel(item.status)}<br/>判断：{researchStatusLabel(item.decision,'判断尚未说明')}<br/>本次改变与目的：{item.reason || '未记录'}<br/>假说版本：第 {item.hypothesis_revision} 版<br/>输入 {item.input_artifacts?.length || 0} · 产物 {item.output_artifacts?.length || 0}</p><p class="mt-2 text-xs leading-6">结果：{item.result_summary || '暂无结果摘要，无法据此判断优劣'}</p><ResearchRecordDetails value={{指标:item.metrics||{}}}/><SnapshotSummary experiment={item}/></div>}</For></div>}</Show></section></Show></div></Show>
+      <Show when={experiments().length > 1}><section class="rounded-2xl border border-[#2a3136] bg-[#11171b] p-5"><h3 class="text-sm font-semibold">对比实验</h3><p class="mt-2 text-xs">比较记录与运行快照；没有指标或结果时，不自动判断哪条路线更好。</p><div class="mt-3 grid gap-2 sm:grid-cols-[1fr_1fr_auto]"><label>实验 A<select class={inputClass} value={compareLeft()} onChange={(e) => {changeComparison('left', e.currentTarget.value);}}><option value="">选择实验 A</option><For each={experiments()}>{(item) => <option value={item.experiment_id}>{item.title}</option>}</For></select></label><label>实验 B<select class={inputClass} value={compareRight()} onChange={(e) => {changeComparison('right', e.currentTarget.value);}}><option value="">选择实验 B</option><For each={experiments()}>{(item) => <option value={item.experiment_id}>{item.title}</option>}</For></select></label><button class={buttonClass} disabled={!compareLeft() || !compareRight() || compareLeft() === compareRight()} onClick={runComparison}>对比</button></div><Show when={comparison()}>{(result) => <><ExperimentDifferences differences={result().differences}/><div class="mt-4 grid gap-3 sm:grid-cols-2"><For each={[result().left, result().right]}>{(item) => <div class="rounded-xl bg-[#171c20] p-4"><div class="text-sm font-medium">{item.title}</div><p class="mt-2 text-xs leading-6">状态：{researchStatusLabel(item.status)}<br/>判断：{researchStatusLabel(item.decision,'判断尚未说明')}<br/>本次改变与目的：{item.reason || '未记录'}<br/>假说版本：第 {item.hypothesis_revision} 版<br/>输入 {item.input_artifacts?.length || 0} · 产物 {item.output_artifacts?.length || 0}</p><p class="mt-2 text-xs leading-6">结果：{item.result_summary || '暂无结果摘要，无法据此判断优劣'}</p><ResearchRecordDetails value={{指标:item.metrics||{}}}/><ResearchExperimentRecords item={item} workspaceId={props.workspaceId}/><SnapshotSummary experiment={item}/></div>}</For></div></>}</Show></section></Show></div></Show>
 
       <Show when={props.tab === 'experiments' && reproductionComparison()}>{(result) => <section class="mt-4 rounded-2xl border border-[#c4a7ff]/30 bg-[#11171b] p-5"><h3 class="text-sm font-semibold text-[#d8c8ff]">原始实验与复现实验差异</h3><div class="mt-3 space-y-2"><For each={Object.entries(result().differences || {})}>{([field, values]) => <div class="grid gap-2 rounded-lg bg-[#171c20] p-3 text-xs sm:grid-cols-[120px_1fr_1fr]"><strong class="text-[#9faeb7]">{researchFieldLabel(field)}</strong><span class="text-[#8b99a4]">原始：{researchValueText((values as any).original,field)}</span><span class="text-[#d7dee4]">复现：{researchValueText((values as any).reproduction,field)}</span></div>}</For></div></section>}</Show>
-      <Show when={props.tab === 'evidence'}><section class="rounded-2xl border border-[#2a3136] bg-[#11171b] p-5"><h2 class="text-lg font-semibold text-[#f1f5f9]">证据</h2><Show when={(knowledge()?.links || []).length} fallback={<p class="mt-4 text-sm text-[#71808a]">当前还没有已关联的证据。</p>}><div class="research-scroll-content mt-4 space-y-3"><For each={knowledge()?.links || []}>{(item) => <article class="rounded-xl border border-[#30383e] p-4"><div class="text-sm text-[#d7dee4]">{researchSourceLabel(item)}</div><div class="mt-1 text-xs text-[#596873]">{researchRelationLabel(item.relation)} · {researchSourceTypeLabel(item.object_type)}</div></article>}</For></div></Show></section></Show>
-      <Show when={props.tab === 'findings'}><section class="rounded-2xl border border-[#2a3136] bg-[#11171b] p-5"><h2 class="text-lg font-semibold text-[#f1f5f9]">结论</h2><Show when={findings().length} fallback={<p class="mt-4 text-sm text-[#71808a]">当前还没有经过证据关联的正式结论。</p>}><div class="research-scroll-content mt-4 space-y-3"><For each={findings()}>{(item) => <article class="rounded-xl border border-[#30383e] p-4"><div class="flex justify-between gap-3"><p class="text-sm leading-6 text-[#d7dee4]">{item.statement}</p><span class="text-[10px] text-[#9ee6bb]">{item.status==='active'?'当前有效':researchStatusLabel(item.status)}</span></div><div class="mt-2 text-[10px] text-[#71808a]">证据 {item.evidence_ids.length} 条 · 第 {item.current_revision} 版</div></article>}</For></div></Show></section></Show>
+      <Show when={props.tab === 'evidence'}>
+        <section class="rounded-2xl border border-[#2a3136] bg-[#11171b] p-5">
+          <h2 class="text-lg font-semibold text-[#f1f5f9]">证据</h2>
+          <Show when={!sectionErrors().source} fallback={retrySection('关联证据')}>
+            <Show when={knowledge()?.links?.length} fallback={<p class="mt-4 text-sm text-[#71808a]">当前还没有已关联的证据。</p>}>
+              <div ref={recordList} class="research-scroll-content mt-4 space-y-3">
+                <For each={knowledge()?.links || []}>{item => <article class="rounded-xl border border-[#30383e] p-4">
+                  <div class="text-sm text-[#d7dee4]">{researchSourceLabel(item)}</div>
+                  <div class="mt-1 text-xs text-[#596873]">{researchRelationLabel(item.relation)} · {researchSourceTypeLabel(item.object_type)}
+                    {item.source_revision ? ' · 第 ' + item.source_revision + ' 版' : ''}</div>
+                  <Show when={item.object_type === 'evidence' && item.object_id}>
+                    <button type="button" class={buttonClass} onClick={e => openCitation({kind: 'evidence', id: item.object_id}, e.currentTarget)}>查看原文</button>
+                  </Show>
+                </article>}</For>
+              </div>
+            </Show>
+          </Show>
+        </section>
+        <Show when={!sectionErrors().experiments} fallback={retrySection('实验快照')}>
+          <Show when={experiments().some(experiment => experiment.goal_records?.some(record => record.batches?.length))}>
+            <section class="rounded-2xl border border-[#2a3136] bg-[#11171b] p-5">
+              <h2 class="text-lg font-semibold">已登记的实验批次</h2>
+              <p class="mt-1 text-xs">展开快照核对原始读数。快照保留登记时的数据和判断。</p>
+              <For each={experiments().filter(experiment => experiment.goal_records?.some(record => record.batches?.length))}>{item =>
+                <article class="mt-4">
+                  <h3 class="text-sm font-semibold">{item.title}</h3>
+                  <ResearchExperimentRecords item={item} workspaceId={props.workspaceId} reading={props.reading}/>
+                </article>
+              }</For>
+            </section>
+          </Show>
+        </Show>
+      </Show>
+      <Show when={props.tab === 'findings'}>
+        <FindingReviews researchId={props.researchId} workspaceId={props.workspaceId} readOnly={props.readOnly}
+          findings={findings()} listRef={recordList} onDraft={talkAboutResearch} onReload={() => setReloadRevision(n => n + 1)}/>
+      </Show>
     </Show>
   </div>;
 }

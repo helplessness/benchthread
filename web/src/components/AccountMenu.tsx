@@ -36,7 +36,7 @@ export default function AccountMenu(props: {
         if (event.key === 'Escape' && menu.open) { event.stopPropagation(); closeMenu(); }
       }}
       onFocusOut={event => { if (event.relatedTarget && !menu.contains(event.relatedTarget as Node)) menu.open = false; }}>
-      <summary ref={trigger} aria-label={`当前账号 · ${props.identity}`} title={props.identity}>
+      <summary ref={trigger} aria-label={`当前账号 · ${props.identity}`} data-hint="">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
           <circle cx="12" cy="8" r="3.5"/><path d="M5 20v-2a7 7 0 0 1 14 0v2" stroke-linecap="round"/>
         </svg>

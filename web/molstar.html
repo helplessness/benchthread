@@ -4,7 +4,26 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self' blob: data:; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' blob:; img-src 'self' blob: data:; worker-src 'self' blob:" />
 <title>Mol* · 结构工作台</title>
 <link rel="stylesheet" href="/vendor/molstar-5.11.0/molstar.css" />
-<style>html,body,#viewer{position:absolute;inset:0;margin:0;overflow:hidden;background:#f5f3ea}.msp-plugin{--msp-font-family:system-ui,sans-serif}</style>
+<style>html,body,#viewer{position:absolute;inset:0;margin:0;overflow:hidden;background:#f5f3ea}.msp-plugin{--msp-font-family:system-ui,sans-serif}
+/* Keep a live viewport under the tool drawer in split panes. */
+@media (max-width: 759px) {
+  #viewer .msp-layout-standard-landscape :is(.msp-layout-main,.msp-layout-top,.msp-layout-bottom) {
+    right: 0;
+    left: 32px;
+  }
+  #viewer .msp-layout-hide-left :is(.msp-layout-main,.msp-layout-top,.msp-layout-bottom) { left: 0 }
+  #viewer .msp-layout-standard-landscape :is(.msp-layout-left,.msp-layout-right) {
+    max-width: 100%;
+    z-index: 2;
+  }
+  #viewer .msp-layout-standard-landscape .msp-layout-left { z-index: 3 }
+  #viewer .msp-layout-collapse-left .msp-layout-right { max-width: calc(100% - 32px) }
+}
+@media (max-height: 310px) {
+  #viewer .msp-layout-standard-landscape .msp-layout-top { display: none }
+  #viewer .msp-layout-standard-landscape .msp-layout-main { top: 0 }
+}
+</style>
 </head><body><div id="viewer"></div>
 <script src="/vendor/molstar-5.11.0/molstar.js"></script>
 <script type="module" src="/src/structure/molstarFrame.ts"></script>

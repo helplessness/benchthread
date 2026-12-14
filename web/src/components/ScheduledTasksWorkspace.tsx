@@ -1,5 +1,7 @@
+import { preserveRows } from '../utils/preserveRows';
+import { RefreshButton } from './PanelToolbar';
 import FeedbackDialog, { confirmAction } from './FeedbackDialog';
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount } from 'solid-js';
 import {
   confirmScheduledTask,
   deleteScheduledTask,
@@ -37,6 +39,13 @@ function defaultDateTimeLocal(): string {
   date.setSeconds(0, 0);
   const offset = date.getTimezoneOffset() * 60_000;
   return new Date(date.getTime() - offset).toISOString().slice(0, 16);
+}
+
+function scheduleTypeLabel(type: string) {
+  const names: Record<string,string> = {
+    delay:'延迟任务', at:'指定日期', daily:'每天', weekly:'每周', monthly:'每月', weekdays:'工作日', cron:'Cron',
+  };
+  return names[type] || type;
 }
 
 function formatTimestamp(value?: number | null): string {
@@ -104,10 +113,15 @@ export default function ScheduledTasksWorkspace(props: Props) {
   const [editingTask, setEditingTask] = createSignal<ScheduledTask | null>(null);
   const [historyTask, setHistoryTask] = createSignal<ScheduledTask | null>(null);
   const [runs, setRuns] = createSignal<ScheduledTaskRun[]>([]);
+  const [loadingRuns, setLoadingRuns] = createSignal(false);
+  const [historyError, setHistoryError] = createSignal('');
+  const formId = createUniqueId();
+  let historyRequest = 0;
+  const closeHistory = () => { historyRequest++; setHistoryTask(null); };
   let appliedSearchKey: number | undefined;
   createEffect(() => {
     const request = props.focusRequest;
-    if (!request) {setHistoryTask(null);return;}
+    if (!request) { closeHistory(); return; }
     if (request.key === appliedSearchKey) return;
     const task = tasks().find(item => item.id === request.id);
     if (task) {appliedSearchKey = request.key;setTab('tasks');void openHistory(task);}
@@ -130,20 +144,24 @@ export default function ScheduledTasksWorkspace(props: Props) {
   const inputClass = 'h-10 w-full rounded-xl border border-[#303539] bg-[#0f1418] px-3 text-sm text-[#eef3f6] outline-none focus:border-[#7bd0ff]/55';
   const buttonClass = 'inline-flex h-8 items-center justify-center rounded-full border border-[#303539] bg-[#171c20] px-3 text-xs font-semibold text-[#bdc8d1] transition-colors hover:border-[#7bd0ff]/40 hover:text-[#8ed5ff] disabled:cursor-not-allowed disabled:opacity-50';
 
+  let loadVersion = 0;
   const load = async (showLoading = false) => {
+    const request = ++loadVersion;
     if (showLoading) setLoading(true);
     try {
       const [taskItems, messageData] = await Promise.all([
         listScheduledTasks(adminScope()),
         listScheduledNotifications(),
       ]);
-      setTasks(taskItems);
-      setNotifications(messageData.notifications);
+      if (request !== loadVersion) return;
+      // Stable rows preserve expanded instructions, menus and keyboard focus.
+      setTasks(previous => preserveRows(previous,taskItems));
+      setNotifications(previous => preserveRows(previous,messageData.notifications));
       setUnreadCount(messageData.unread_count);
     } catch (e) {
-      setError(e instanceof Error ? e.message : '加载任务中心失败');
+      if (request === loadVersion) setError(e instanceof Error ? e.message : '加载任务中心失败');
     } finally {
-      if (showLoading) setLoading(false);
+      if (request === loadVersion) setLoading(false);
     }
   };
 
@@ -153,13 +171,22 @@ export default function ScheduledTasksWorkspace(props: Props) {
       .then((preferences) => {
         const value = preferences.timezone || 'Asia/Shanghai';
         setPersonalTimezone(value);
-        if (!editingId() && !preview()) setTimezone(value);
+        if (!editorOpen()) setTimezone(value);
       })
       .catch(() => undefined);
     const timer = window.setInterval(() => void load(false), 5000);
-    onCleanup(() => window.clearInterval(timer));
+    onCleanup(() => { loadVersion++; historyRequest++; window.clearInterval(timer); });
   });
 
+  const formSnapshot = () => JSON.stringify([
+    name(), instruction(), scheduleType(), timezone(), runAt(), delayAmount(), delayUnit(),
+    clock(), weekdays(), monthDay(), cronExpression(),
+  ]);
+  let initialForm = '';
+  const openEditor = () => {
+    initialForm = formSnapshot();
+    setEditorOpen(true);
+  };
   const resetForm = () => {
     setEditorOpen(false);
     setEditingId('');
@@ -176,6 +203,14 @@ export default function ScheduledTasksWorkspace(props: Props) {
     setMonthDay(1);
     setCronExpression('0 9 * * 1-5');
     setPreview(null);
+  };
+
+  const closeEditor = async () => {
+    if (busy()) return;
+    if (formSnapshot() !== initialForm && !await confirmAction('返回列表将丢弃本次未保存的任务内容和时间设置。', {
+      title: '放弃未保存的更改？', confirmLabel: '放弃更改',
+    })) return;
+    resetForm();
   };
 
   const buildInput = (): ScheduledTaskInput => {
@@ -215,8 +250,15 @@ export default function ScheduledTasksWorkspace(props: Props) {
     };
   };
 
+  // Includes button-driven choices (weekdays), scope changes and delayed responses.
+  let previewInput = '';
+  createEffect(() => {
+    if (preview() && JSON.stringify(buildInput()) !== previewInput) setPreview(null);
+  });
+
   const submitForm = async (event: SubmitEvent) => {
     event.preventDefault();
+    if (busy() || preview()) return;
     setError('');
     setNotice('');
     if (!instruction().trim()) {
@@ -235,7 +277,15 @@ export default function ScheduledTasksWorkspace(props: Props) {
         resetForm();
         await load(false);
       } else {
-        setPreview(await prepareScheduledTask(buildInput()));
+        const input = buildInput();
+        const prepared = await prepareScheduledTask(input);
+        previewInput = JSON.stringify(input);
+        if (previewInput !== JSON.stringify(buildInput())) {
+          setNotice('内容已更改，请重新生成确认预览。');
+          return;
+        }
+        setPreview(prepared);
+        requestAnimationFrame(() => document.getElementById(formId)?.querySelector('.schedule-preview')?.scrollIntoView({block:'nearest'}));
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : '保存任务失败');
@@ -246,7 +296,7 @@ export default function ScheduledTasksWorkspace(props: Props) {
 
   const confirmCreate = async () => {
     const current = preview();
-    if (!current) return;
+    if (!current || busy() || previewInput !== JSON.stringify(buildInput())) return;
     setBusy(true);
     setError('');
     try {
@@ -262,7 +312,6 @@ export default function ScheduledTasksWorkspace(props: Props) {
   };
 
   const beginEdit = (task: ScheduledTask) => {
-    setEditorOpen(true);
     setEditingId(task.id);
     setEditingTask(task);
     setName(task.name);
@@ -282,6 +331,7 @@ export default function ScheduledTasksWorkspace(props: Props) {
     if (schedule.day) setMonthDay(Number(schedule.day));
     if (schedule.expression) setCronExpression(String(schedule.expression));
     setPreview(null);
+    openEditor();
   };
 
   const runAction = async (task: ScheduledTask, action: 'pause' | 'resume' | 'run' | 'retry') => {
@@ -309,12 +359,18 @@ export default function ScheduledTasksWorkspace(props: Props) {
   };
 
   const openHistory = async (task: ScheduledTask) => {
+    const request = ++historyRequest;
     setHistoryTask(task);
     setRuns([]);
+    setLoadingRuns(true);
+    setHistoryError('');
     try {
-      setRuns(await listScheduledTaskRuns(task.id, adminScope()));
+      const result = await listScheduledTaskRuns(task.id, adminScope());
+      if (request === historyRequest) setRuns(result);
     } catch (e) {
-      setError(e instanceof Error ? e.message : '加载执行记录失败');
+      if (request === historyRequest) setHistoryError(e instanceof Error ? e.message : '加载执行记录失败');
+    } finally {
+      if (request === historyRequest) setLoadingRuns(false);
     }
   };
 
@@ -342,16 +398,12 @@ export default function ScheduledTasksWorkspace(props: Props) {
 
   return (
     <section class="flex min-w-0 flex-1 flex-col overflow-hidden bg-[#0f1418]/78">
-      <div class="border-b border-[#2a3136] bg-[#0d1216]/90 px-5 py-4">
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div class="text-[11px] font-semibold uppercase tracking-[0.24em] text-[#7bd0ff]">自动化与消息</div>
-            <h1 class="mt-1 text-xl font-semibold text-[#f7fafc]">定时任务中心</h1>
-            <p class="mt-1 text-sm text-[#9faeb7]">持久化执行智能体指令；服务恢复后补发一次遗漏任务。</p>
-          </div>
-          <div class="flex items-center gap-2">
+      <div class="bench-schedule">
+        <div class="bench-panel-head">
+          <h2>定时任务</h2>
+          <div class="bench-panel-actions">
             <Show when={canAdmin()}>
-              <label class="flex h-9 items-center gap-2 rounded-full border border-[#303539] bg-[#171c20] px-3 text-xs text-[#bdc8d1]">
+              <label class="bench-admin">
                 <input
                   type="checkbox"
                   checked={adminScope()}
@@ -363,13 +415,13 @@ export default function ScheduledTasksWorkspace(props: Props) {
                 租户后台
               </label>
             </Show>
-            <button class={buttonClass} onClick={() => { resetForm(); setEditorOpen(true); }}>新建任务</button>
-            <button class={buttonClass} onClick={() => void load(true)}>刷新</button>
+            <button class="bench-action bench-primary" onClick={() => { resetForm(); openEditor(); }}>新建任务</button>
+            <RefreshButton loading={loading()} label="刷新定时任务" onClick={() => void load(true)}/>
           </div>
         </div>
-        <div class="mt-4 flex gap-2">
-          <button class={`${buttonClass} ${tab() === 'tasks' ? '!border-[#38bdf8]/40 !bg-[#38bdf8]/12 !text-[#8ed5ff]' : ''}`} onClick={() => setTab('tasks')}>任务</button>
-          <button class={`${buttonClass} ${tab() === 'notifications' ? '!border-[#38bdf8]/40 !bg-[#38bdf8]/12 !text-[#8ed5ff]' : ''}`} onClick={() => setTab('notifications')}>
+        <div class="bench-segments" role="group" aria-label="任务与消息">
+          <button aria-pressed={tab() === 'tasks'} onClick={() => setTab('tasks')}>任务</button>
+          <button aria-pressed={tab() === 'notifications'} onClick={() => setTab('notifications')}>
             消息
             <Show when={unreadCount() > 0}><span class="rounded-full bg-[#ef4444]/85 px-1.5 py-0.5 text-[10px] text-white">{unreadCount()}</span></Show>
           </button>
@@ -385,12 +437,9 @@ export default function ScheduledTasksWorkspace(props: Props) {
 
       <Show when={tab() === 'tasks'}>
         <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <Show when={editorOpen()}><FeedbackDialog title={editingId() ? '编辑定时任务' : '新建定时任务'} onClose={() => { if (!busy()) setEditorOpen(false); }}>
-          <form class="custom-scrollbar max-h-[56dvh] overflow-y-auto p-1" onSubmit={submitForm}>
+          <Show when={editorOpen()}><FeedbackDialog eyebrow="自动化" title={editingId() ? '编辑定时任务' : '新建定时任务'} busy={busy()} onClose={closeEditor}>
+          <form id={formId} class="schedule-editor" onSubmit={submitForm}>
             <Show when={error()}><p role="alert">{error()}</p></Show>
-            <div class="mb-4 flex items-center justify-between">
-              <Show when={editingId()}><button type="button" class={buttonClass} disabled={busy()} onClick={resetForm}>取消编辑</button></Show>
-            </div>
             <label class="mb-3 block">
               <span class="mb-1 block text-xs font-semibold text-[#bdc8d1]">任务名称</span>
               <input class={inputClass} value={name()} onInput={(e) => setName(e.currentTarget.value)} placeholder="例如：周报生成" />
@@ -440,22 +489,24 @@ export default function ScheduledTasksWorkspace(props: Props) {
               <label class="mb-3 block"><span class="mb-1 block text-xs font-semibold text-[#bdc8d1]">Cron 表达式（5 或 6 段）</span><input class={`${inputClass} font-mono`} value={cronExpression()} onInput={(e) => setCronExpression(e.currentTarget.value)} /></label>
             </Show>
 
-            <button class="mt-2 inline-flex h-10 w-full items-center justify-center rounded-xl border border-[#38bdf8]/35 bg-[#38bdf8]/14 text-sm font-semibold text-[#8ed5ff] hover:bg-[#38bdf8]/20 disabled:opacity-50" type="submit" disabled={busy()}>
-              {busy() ? '处理中...' : editingId() ? '确认保存修改' : '生成确认预览'}
-            </button>
 
             <Show when={preview()}>
               {(value) => (
-                <div class="mt-4 rounded-xl border border-[#f1a02b]/35 bg-[#f1a02b]/8 p-4 text-sm">
+                <div class="schedule-preview mt-4 rounded-xl border border-[#f1a02b]/35 bg-[#f1a02b]/8 p-4 text-sm">
                   <div class="font-semibold text-[#ffc176]">创建前确认</div>
-                  <div class="mt-3 space-y-1 text-[#bdc8d1]"><div>名称：{value().preview.name || instruction().slice(0, 30)}</div><div>类型：{value().preview.schedule_type}</div><div>时区：{value().preview.timezone}</div><div>首次执行：{value().preview.next_run_at ? formatTimestamp(value().preview.next_run_at) : '—'}</div></div>
+                  <div class="mt-3 space-y-1 text-[#bdc8d1]"><div>名称：{value().preview.name || instruction().slice(0, 30)}</div><div>类型：{scheduleTypeLabel(value().preview.schedule_type)}</div><div>时区：{value().preview.timezone}</div><div>首次执行：{value().preview.next_run_at ? formatTimestamp(value().preview.next_run_at) : '—'}</div></div>
                   <div class="mt-3 whitespace-pre-wrap rounded-lg bg-[#0f1418] p-3 text-xs text-[#dee3e8]">{value().preview.instruction}</div>
                   <div class="mt-3 flex gap-2"><button type="button" class="inline-flex h-9 flex-1 items-center justify-center rounded-lg border border-[#22c55e]/35 bg-[#22c55e]/12 font-semibold text-[#9ee6bb]" disabled={busy()} onClick={() => void confirmCreate()}>确认创建</button><button type="button" class={buttonClass} onClick={() => setPreview(null)}>返回修改</button></div>
                 </div>
               )}
             </Show>
           </form>
-          <div class="feedback-dialog-actions"><button type="button" disabled={busy()} onClick={() => setEditorOpen(false)}>返回任务列表</button></div>
+          <div class="feedback-dialog-actions">
+            <button type="button" disabled={busy()} onClick={closeEditor}>返回任务列表</button>
+            <Show when={!preview()}><button class="feedback-primary" type="submit" form={formId} disabled={busy()}>
+              {busy() ? '处理中…' : editingId() ? '确认保存修改' : '生成确认预览'}
+            </button></Show>
+          </div>
           </FeedbackDialog></Show>
 
           <div class="custom-scrollbar min-h-0 flex-1 overflow-y-auto p-5" aria-label="定时任务列表">
@@ -468,15 +519,26 @@ export default function ScheduledTasksWorkspace(props: Props) {
                         <div class="min-w-0"><div class="flex flex-wrap items-center gap-2"><h3 class="font-semibold text-[#eef3f6]">{task.name}</h3><span class={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${statusClass(task.status)}`}>{task.claimed ? '执行中' : statusLabel(task.status)}</span><Show when={adminScope()}><span class="rounded-full border border-[#3e484f] px-2 py-0.5 text-[10px] text-[#9faeb7]">{task.user_id}</span></Show></div><div class="mt-1 text-xs text-[#8ed5ff]">{scheduleSummary(task)}</div></div>
                         <div class="text-right text-[11px] text-[#7f8b93]"><div>下次：{formatTimestamp(task.next_run_at)}</div><div>上次：{task.last_status ? statusLabel(task.last_status) : '尚未执行'}</div></div>
                       </div>
-                      <p class="mt-3 whitespace-pre-wrap text-sm text-[#bdc8d1]">{task.instruction}</p>
+                      <Show when={task.instruction.length > 68 || task.instruction.includes('\n')} fallback={<p class="schedule-summary">{task.instruction}</p>}>
+                        <details class="schedule-instructions"><summary>查看完整指令</summary><p>{task.instruction}</p></details>
+                      </Show>
                       <Show when={task.last_error}><div class="mt-3 rounded-lg border border-[#ef4444]/25 bg-[#ef4444]/8 px-3 py-2 text-xs text-[#fca5a5]">{task.last_error}</div></Show>
-                      <div class="mt-4 flex flex-wrap gap-2">
-                        <Show when={task.status === 'active' || task.status === 'paused'}><button class={buttonClass} disabled={task.claimed} onClick={() => void runAction(task, task.status === 'paused' ? 'resume' : 'pause')}>{task.status === 'paused' ? '恢复' : '暂停'}</button></Show>
-                        <button class={buttonClass} disabled={task.claimed} onClick={() => void runAction(task, 'run')}>立即运行</button>
-                        <Show when={['failed', 'blocked', 'partial'].includes(task.last_status || task.status)}><button class={`${buttonClass} !border-[#f1a02b]/35 !text-[#ffc176]`} disabled={task.claimed} onClick={() => void runAction(task, 'retry')}>手动重试</button></Show>
+                      <div class="schedule-actions">
                         <button class={buttonClass} disabled={task.claimed} onClick={() => beginEdit(task)}>编辑</button>
                         <button class={buttonClass} onClick={() => void openHistory(task)}>执行记录</button>
+                        <Show when={['failed', 'blocked', 'partial'].includes(task.last_status || task.status)}><button class={`${buttonClass} !border-[#f1a02b]/35 !text-[#ffc176]`} disabled={task.claimed} onClick={() => void runAction(task, 'retry')}>手动重试</button></Show>
+                        <details onKeyDown={event => {
+                          if (event.key !== 'Escape' || !event.currentTarget.open) return;
+                          event.preventDefault(); event.stopPropagation(); event.currentTarget.open=false;
+                          event.currentTarget.querySelector('summary')?.focus();
+                        }}>
+                          <summary>更多</summary>
+                          <div>
+                        <Show when={task.status === 'active' || task.status === 'paused'}><button class={buttonClass} disabled={task.claimed} onClick={() => void runAction(task, task.status === 'paused' ? 'resume' : 'pause')}>{task.status === 'paused' ? '恢复' : '暂停'}</button></Show>
+                        <button class={buttonClass} disabled={task.claimed} onClick={() => void runAction(task, 'run')}>立即运行</button>
                         <button class={`${buttonClass} !border-[#ef4444]/30 !text-[#fca5a5]`} disabled={task.claimed} onClick={() => void removeTask(task)}>删除</button>
+                          </div>
+                        </details>
                       </div>
                     </article>
                   )}</For>
@@ -491,13 +553,24 @@ export default function ScheduledTasksWorkspace(props: Props) {
         <div class="custom-scrollbar min-h-0 flex-1 overflow-y-auto p-5">
           <div class="mb-4 flex items-center justify-between"><h2 class="font-semibold text-[#eef3f6]">站内消息</h2><button class={buttonClass} disabled={unreadCount() === 0} onClick={() => void markAllScheduledNotificationsRead().then(() => load(false))}>全部已读</button></div>
           <Show when={notifications().length > 0} fallback={<div class="rounded-2xl border border-dashed border-[#3e484f] p-10 text-center text-sm text-[#7f8b93]">暂无任务消息。</div>}>
-            <div class="space-y-3"><For each={notifications()}>{(item) => <button type="button" class={`block w-full rounded-2xl border p-4 text-left ${item.is_read ? 'border-[#2a3136] bg-[#151b1f]/70' : 'border-[#38bdf8]/30 bg-[#38bdf8]/8'}`} onClick={() => void markRead(item)}><div class="flex items-start justify-between gap-3"><div class="font-semibold text-[#eef3f6]">{item.title}</div><div class="shrink-0 text-[11px] text-[#7f8b93]">{formatTimestamp(item.created_at)}</div></div><div class="mt-2 whitespace-pre-wrap text-sm text-[#bdc8d1]">{item.content}</div></button>}</For></div>
+            <div class="schedule-notifications space-y-3"><For each={notifications()}>{(item) => <button type="button" class={`block w-full rounded-2xl border p-4 text-left ${item.is_read ? 'border-[#2a3136] bg-[#151b1f]/70' : 'border-[#38bdf8]/30 bg-[#38bdf8]/8'}`} onClick={() => void markRead(item)}><div class="flex items-start justify-between gap-3"><div class="font-semibold text-[#eef3f6]">{item.title}</div><div class="shrink-0 text-[11px] text-[#7f8b93]">{formatTimestamp(item.created_at)}</div></div><div class="mt-2 whitespace-pre-wrap text-sm text-[#bdc8d1]">{item.content}</div></button>}</For></div>
           </Show>
         </div>
       </Show>
 
       <Show when={historyTask()}>
-        {(task) => <div class="fixed inset-0 z-[80] flex items-center justify-center bg-black/65 p-4" onClick={() => setHistoryTask(null)}><div class="custom-scrollbar max-h-[82vh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-[#303539] bg-[#11171b] p-5 shadow-2xl" onClick={(event) => event.stopPropagation()}><div class="mb-4 flex items-center justify-between gap-3"><div><div class="text-xs text-[#7bd0ff]">执行记录</div><h2 class="mt-1 text-lg font-semibold text-[#f7fafc]">{task().name}</h2></div><button class={buttonClass} onClick={() => setHistoryTask(null)}>关闭</button></div><Show when={runs().length > 0} fallback={<div class="text-sm text-[#7f8b93]">尚无执行记录。</div>}><div class="space-y-3"><For each={runs()}>{(run) => <div class="rounded-xl border border-[#2a3136] bg-[#0f1418] p-4"><div class="flex flex-wrap items-center justify-between gap-2"><span class={`rounded-full border px-2 py-0.5 text-[10px] ${run.status === 'succeeded' ? 'border-[#22c55e]/35 text-[#9ee6bb]' : run.status === 'failed' ? 'border-[#ef4444]/35 text-[#fca5a5]' : 'border-[#38bdf8]/35 text-[#8ed5ff]'}`}>{statusLabel(run.status)}</span><span class="text-[11px] text-[#7f8b93]">{formatTimestamp(run.started_at)} · {run.trigger}</span></div><Show when={run.output}><div class="mt-3 whitespace-pre-wrap text-sm text-[#bdc8d1]">{run.output}</div></Show><Show when={run.error}><div class="mt-3 whitespace-pre-wrap text-sm text-[#fca5a5]">{run.error}</div></Show></div>}</For></div></Show></div></div>}
+        {task => <FeedbackDialog title={task().name} eyebrow="执行记录" closeButton onClose={closeHistory}>
+          <div class="schedule-history">
+            <Show when={loadingRuns()}><p role="status">正在读取执行记录…</p></Show>
+            <Show when={historyError()}><p role="alert">{historyError()} <button type="button" onClick={() => void openHistory(task())}>重试</button></p></Show>
+            <Show when={!loadingRuns() && !historyError() && !runs().length}><p>尚无执行记录。</p></Show>
+            <For each={runs()}>{run => <article>
+              <header><strong>{statusLabel(run.status)}</strong><span>{formatTimestamp(run.started_at)} · {run.trigger === 'manual' ? '手动执行' : run.trigger === 'retry' ? '重试' : run.trigger === 'scheduled' ? '定时执行' : run.trigger}</span></header>
+              <Show when={run.output}><p>{run.output}</p></Show>
+              <Show when={run.error}><p role="alert">{run.error}</p></Show>
+            </article>}</For>
+          </div>
+        </FeedbackDialog>}
       </Show>
     </section>
   );

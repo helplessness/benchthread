@@ -2028,9 +2028,9 @@ export default function ResearchWorkspace(props: Props) {
         </div>
 
         <Show when={unavailable().length}><p role="alert">暂时无法读取：{unavailable().join('、')}。可点击刷新重试。</p></Show>
-        <Show when={Boolean(health()) && !topicsEnabled()}>
+        <Show when={tab()==='candidates' && Boolean(health()) && !topicsEnabled()}>
           <div class="mt-3 rounded-lg border border-[#f1a02b]/30 bg-[#f1a02b]/10 px-3 py-2 text-xs text-[#ffc176]">
-            当前 Workspace 未开启 Topic Candidate Preview。已记录的 Session 不受影响。
+            当前工作区未开启课题候选预览，已有会话不受影响。
           </div>
         </Show>
         <Show when={error()}>

@@ -1,4 +1,41 @@
-import type { Message } from '../stores/session';
+import type { Message, ToolCall } from '../stores/session';
+import { publicNarrationText, userFacingTitle } from './userFacingLabels';
+
+export function taskStepTitle(tool: Pick<ToolCall, 'tool_name' | 'arguments'>) {
+  const description = tool.tool_name === 'task' && tool.arguments?.description;
+  if (typeof description !== 'string' || description.length > 120 || /[\r\n]/.test(description)) return '';
+  return userFacingTitle(publicNarrationText(description), '');
+}
+
+type ToolTiming = Pick<ToolCall, 'start_time' | 'end_time'>;
+const milliseconds = (value?: number) => !value || value < 0 ? NaN : value < 1e12 ? value * 1000 : value;
+const elapsed = (duration: number) => {
+  if (duration <= 0 || !Number.isFinite(duration)) return '';
+  return duration < 1000 ? `${Math.max(1, Math.round(duration))} ms` : `${(duration/1000).toFixed(1)} s`;
+};
+
+export function toolElapsedLabel(tool: ToolTiming) {
+  return elapsed(milliseconds(tool.end_time) - milliseconds(tool.start_time));
+}
+
+/** Wall time across completed tools. Summing durations double counts parallel work. */
+export function processElapsedLabel(entries: {tool: ToolTiming}[]) {
+  if (!entries.length || entries.some(({tool}) => !toolElapsedLabel(tool))) return '';
+  const start = Math.min(...entries.map(({tool}) => milliseconds(tool.start_time)));
+  const end = Math.max(...entries.map(({tool}) => milliseconds(tool.end_time)));
+  return elapsed(end - start);
+}
+
+/** Wall time from goal creation to completion, including waits between rounds. */
+export function goalElapsedLabel(seconds?: number) {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return '';
+  if (seconds < 1) return '不到 1 秒';
+  const total = Math.round(seconds);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor(total / 60) % 60;
+  return [hours && `${hours} 小时`, minutes && `${minutes} 分`, total % 60 && `${total % 60} 秒`]
+    .filter(Boolean).join(' ');
+}
 
 export type PresentedChatTurn = {
   key: string;

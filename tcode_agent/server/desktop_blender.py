@@ -11,6 +11,20 @@ import subprocess
 import sys
 import time
 
+from ..runtime.sandbox.native_python import native_python_executable
+
+
+_DEFAULT_PROXY = ["{python}", "-c", "from fastmcp.cli import app; app()"]
+
+
+def _proxy_command(configured):
+    if not getattr(sys, "frozen", False):
+        return [part.replace("{python}", sys.executable) for part in configured]
+    if configured == _DEFAULT_PROXY:
+        return [sys.executable, "--tcode-sidecar", "blender-proxy"]
+    python = str(native_python_executable())
+    return [part.replace("{python}", python) for part in configured]
+
 
 def stop_blender(worker):
     if worker is None:
@@ -49,7 +63,7 @@ def start_optional_blender(project: Path, runtime: Path):
             # Do not adopt or terminate another service already on this port.
             with socket.socket() as probe:
                 probe.bind((host, port))
-            command = [part.replace("{python}", sys.executable) for part in config["command"]]
+            command = _proxy_command(config.get("command", _DEFAULT_PROXY))
             upstream = (directory / config["upstream"]).resolve()
             log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             with log_path.open("ab") as log:
@@ -78,23 +92,6 @@ def start_optional_blender(project: Path, runtime: Path):
                 log.write(f"Optional Blender MCP skipped: {type(exc).__name__}: {exc}\n")
         except OSError:
             pass
-    # Publish only a service that this desktop successfully started. A disabled
-    # or failed optional bridge must not produce MCP connection errors on boot.
-    try:
-        path = Path(os.environ.get("TCODE_DESKTOP_MCP_CONFIG") or root / "desktop-mcp.json")
-        config = json.loads(path.read_text()) if path.exists() else {}
-        config["blender-mcp"] = {
-            "url": f"http://{host}:{port}/mcp", "transport": "streamable-http",
-            "invocation_mode": "direct", "enabled": available,
-            "connect_timeout": 3000, "timeout": 180000,
-        }
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(".json.tmp")
-        temp.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n")
-        os.chmod(temp, 0o600)
-        temp.replace(path)
-    except (OSError, ValueError, TypeError):
-        pass
     if available:
         os.environ["TCODE_DESKTOP_BLENDER_MCP_URL"] = f"http://{host}:{port}/mcp"
     else:

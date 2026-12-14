@@ -1,33 +1,13 @@
 """Pure Symphony issue identity, scope and timestamp helpers."""
 
-import json
 import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..runtime.job_input import submit_input_from_description
 from . import workdirs as workdir_utils
 from .job_workspace import _build_issue_workspace_summary
-
-
-def _extract_submit_input_from_description(description: str) -> dict[str, Any]:
-    marker = "submit_job.input:"
-    idx = description.find(marker)
-    if idx < 0:
-        return {}
-    text = description[idx + len(marker) :]
-    start = text.find("{")
-    if start < 0:
-        return {}
-    text = text[start:]
-    try:
-        decoder = json.JSONDecoder()
-        obj, _ = decoder.raw_decode(text)
-        if isinstance(obj, dict):
-            return obj
-    except Exception:
-        return {}
-    return {}
 
 
 def _normalize_issue_state_text(state: Any) -> str:
@@ -81,7 +61,7 @@ def _issue_matches_session(issue: dict[str, Any], session_id: str) -> bool:
     normalized = str(session_id or "").strip()
     if not normalized:
         return True
-    candidates = [str(item or "").strip() for item in _extract_issue_session_candidates(issue)]
+    candidates = _extract_issue_session_candidates(issue)
     if normalized in candidates:
         return True
 
@@ -139,7 +119,7 @@ def _issue_matches_workspace(issue: dict[str, Any], workspace_roots: list[str]) 
                 candidate_paths.append(value)
 
     if not candidate_paths:
-        submit_input = _extract_submit_input_from_description(str(issue.get("description", "") or ""))
+        submit_input = submit_input_from_description(str(issue.get("description", "") or ""))
         value = str(submit_input.get("workdir", "") or "").strip()
         if value:
             candidate_paths.append(value)

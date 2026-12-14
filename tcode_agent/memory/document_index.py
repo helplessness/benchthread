@@ -9,17 +9,16 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import sqlite3
-import tempfile
 import threading
-from dataclasses import asdict, dataclass, field
+from collections import defaultdict
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 from ..sqlite_runtime import connect as sqlite_connect
-from ..atomic_storage import file_transaction
+from ..atomic_storage import atomic_write_json, file_transaction
 
 from .retriever import (
     TOKEN_RE,
@@ -53,21 +52,6 @@ def _sha256(value: str) -> str:
 
 def _canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
 
 
 @dataclass(frozen=True)
@@ -408,6 +392,7 @@ class DocumentChunkIndex:
     """SQLite FTS5 + optional FAISS index for a bounded document collection."""
 
     SCHEMA_VERSION = 1
+    FTS_VERSION = "1"
 
     def __init__(
         self,
@@ -443,7 +428,6 @@ class DocumentChunkIndex:
         connection = sqlite_connect(self.db_path, timeout=30)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute("PRAGMA busy_timeout=30000")
         return connection
 
     def _initialize(self) -> None:
@@ -489,21 +473,64 @@ class DocumentChunkIndex:
                     ON chunks(document_id, ordinal);
                 """
             )
-            connection.execute(
-                "INSERT OR REPLACE INTO index_meta(key,value) VALUES('schema_version',?)",
-                (str(self.SCHEMA_VERSION),),
-            )
-            try:
+            self._fts_available = self._ensure_fts(connection)
+            version = str(self.SCHEMA_VERSION)
+            stored = connection.execute(
+                "SELECT value FROM index_meta WHERE key='schema_version'"
+            ).fetchone()
+            if stored is None or stored[0] != version:
                 connection.execute(
-                    "CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5("
-                    "chunk_id UNINDEXED, document_id UNINDEXED, title, heading_path, content)"
+                    "INSERT OR REPLACE INTO index_meta(key,value) VALUES('schema_version',?)",
+                    (version,),
                 )
-                self._fts_available = True
-            except sqlite3.DatabaseError:
-                self._fts_available = False
             connection.commit()
         finally:
             connection.close()
+
+    def _fts_is_current(self, connection: sqlite3.Connection) -> bool:
+        return connection.execute(
+            "SELECT 1 FROM index_meta WHERE key='fts_version' AND value=? "
+            "AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='chunk_fts')",
+            (self.FTS_VERSION,),
+        ).fetchone() is not None
+
+    def _ensure_fts(self, connection: sqlite3.Connection) -> bool:
+        if connection.execute("SELECT 1 FROM pragma_module_list WHERE name='fts5'").fetchone() is None:
+            return False
+        if self._fts_is_current(connection):
+            return True
+        connection.execute("BEGIN IMMEDIATE")
+        if self._fts_is_current(connection):
+            return True
+        try:
+            connection.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5("
+                "chunk_id UNINDEXED, document_id UNINDEXED, title, heading_path, content)"
+            )
+        except sqlite3.DatabaseError:
+            return False
+        # Older builds could leave stale FTS rows after a format change.
+        self._refresh_fts(connection)
+        connection.execute(
+            "INSERT OR REPLACE INTO index_meta(key,value) VALUES('fts_version',?)",
+            (self.FTS_VERSION,),
+        )
+        return True
+
+    @staticmethod
+    def _refresh_fts(connection: sqlite3.Connection, documents: set[str] | None = None) -> None:
+        where = ""
+        params: tuple[str, ...] = ()
+        if documents is not None:
+            where = " WHERE document_id IN (SELECT value FROM json_each(?))"
+            params = (json.dumps(sorted(documents)),)
+        connection.execute("DELETE FROM chunk_fts" + where, params)
+        connection.execute(
+            "INSERT INTO chunk_fts(chunk_id,document_id,title,heading_path,content) "
+            "SELECT c.chunk_id,c.document_id,d.title,c.heading_path,c.content "
+            "FROM chunks c JOIN documents d USING (document_id)" + where,
+            params,
+        )
 
     def state(self) -> dict[str, Any]:
         if not self.state_path.is_file():
@@ -525,13 +552,18 @@ class DocumentChunkIndex:
             "fts_available": self._fts_available,
             **payload,
         }
-        _atomic_json(self.state_path, state)
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(self.state_path, state, trailing_newline=True, sort_keys=True)
         return state
 
     def _existing_chunks(self, connection: sqlite3.Connection) -> dict[str, sqlite3.Row]:
         return {
             str(row["chunk_id"]): row
-            for row in connection.execute("SELECT * FROM chunks").fetchall()
+            for row in connection.execute(
+                "SELECT chunk_id,document_id,ordinal,line_start,line_end,byte_start,byte_end,"
+                "embedding_version,CASE WHEN embedding_version!='' THEN json_array_length(embedding_json) "
+                "ELSE 0 END AS embedding_dimensions FROM chunks"
+            )
         }
 
     def _embed_changed(
@@ -549,7 +581,7 @@ class DocumentChunkIndex:
             if force_embeddings
             or chunk.chunk_id not in existing
             or not str(existing[chunk.chunk_id]["embedding_version"] or "")
-            or not json.loads(str(existing[chunk.chunk_id]["embedding_json"] or "[]"))
+            or not existing[chunk.chunk_id]["embedding_dimensions"]
         ]
         if not changed:
             return {}, 0, {"status": "unchanged"}
@@ -583,7 +615,7 @@ class DocumentChunkIndex:
             }
         if stored_versions == {str(version)}:
             old = next(row for row in existing.values() if str(row["embedding_version"] or "") == str(version))
-            if len(json.loads(str(old["embedding_json"]))) != len(vectors[0]):
+            if old["embedding_dimensions"] != len(vectors[0]):
                 raise ValueError("Embedding dimensions changed without a new model version")
         return {
             chunk.chunk_id: (vector, str(version))
@@ -612,7 +644,8 @@ class DocumentChunkIndex:
         force_embeddings: bool = False,
     ) -> dict[str, Any]:
         sources = list(documents)
-        if len({source.document_id for source in sources}) != len(sources):
+        source_ids = {source.document_id for source in sources}
+        if len(source_ids) != len(sources):
             raise ValueError("document_id must be unique within one index sync")
         chunks_by_document = {
             source.document_id: chunk_document(
@@ -634,114 +667,104 @@ class DocumentChunkIndex:
             force_embeddings=force_embeddings,
         )
 
-        source_ids = {source.document_id for source in sources}
+        existing_by_document: dict[str, set[str]] = defaultdict(set)
+        for identifier, row in existing.items():
+            existing_by_document[row["document_id"]].add(identifier)
         changed_documents = 0
-        removed_documents = 0
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
             current_documents = {
                 str(row["document_id"]): row
-                for row in connection.execute("SELECT * FROM documents").fetchall()
+                for row in connection.execute(
+                    "SELECT document_id,source_type,source_id,title,format,revision,immutable,"
+                    "content_hash,metadata_json,chunk_count FROM documents"
+                )
             }
-            for stale_id in set(current_documents) - source_ids:
-                if self._fts_available:
-                    connection.execute("DELETE FROM chunk_fts WHERE document_id=?", (stale_id,))
-                connection.execute("DELETE FROM chunks WHERE document_id=?", (stale_id,))
+            removed_documents = set(current_documents) - source_ids
+            fts_documents = set(removed_documents)
+            for stale_id in removed_documents:
                 connection.execute("DELETE FROM documents WHERE document_id=?", (stale_id,))
-                removed_documents += 1
 
             for source in sources:
-                chunks = chunks_by_document[source.document_id]
-                metadata_json = _canonical(source.metadata)
-                current = current_documents.get(source.document_id)
-                document_changed = (
-                    current is None
-                    or str(current["content_hash"] or "") != source.content_hash
-                    or str(current["title"] or "") != source.title
-                    or str(current["revision"] or "") != str(source.revision or "")
-                    or str(current["metadata_json"] or "{}") != metadata_json
-                    or int(current["immutable"] or 0) != int(source.immutable)
-                )
+                document_id = source.document_id
+                chunks = chunks_by_document[document_id]
+                current = current_documents.get(document_id)
+                fields = {
+                    "document_id": document_id,
+                    "source_type": source.source_type,
+                    "source_id": source.source_id,
+                    "title": source.title,
+                    "format": source.format,
+                    "revision": str(source.revision or ""),
+                    "immutable": int(source.immutable),
+                    "content_hash": source.content_hash,
+                    "metadata_json": _canonical(source.metadata),
+                    "chunk_count": len(chunks),
+                }
+                document_changed = current is None or any(current[key] != value for key, value in fields.items())
                 if document_changed:
-                    changed_documents += 1
-                connection.execute(
-                    "INSERT INTO documents(document_id,source_type,source_id,title,format,revision,immutable,"
-                    "content_hash,metadata_json,chunk_count,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(document_id) DO UPDATE SET source_type=excluded.source_type,"
-                    "source_id=excluded.source_id,title=excluded.title,format=excluded.format,"
-                    "revision=excluded.revision,immutable=excluded.immutable,content_hash=excluded.content_hash,"
-                    "metadata_json=excluded.metadata_json,chunk_count=excluded.chunk_count,updated_at=excluded.updated_at",
-                    (
-                        source.document_id,
-                        source.source_type,
-                        source.source_id,
-                        source.title,
-                        source.format,
-                        str(source.revision or ""),
-                        int(source.immutable),
-                        source.content_hash,
-                        metadata_json,
-                        len(chunks),
-                        _now(),
-                    ),
-                )
-                # Stable chunk IDs deliberately survive insertions before a
-                # chunk. Move old ordinals out of the non-negative namespace
-                # before assigning their new positions, otherwise SQLite's
-                # UNIQUE(document_id, ordinal) can reject a valid reorder.
-                connection.execute(
-                    "UPDATE chunks SET ordinal=-(ordinal+1) WHERE document_id=?",
-                    (source.document_id,),
-                )
+                    connection.execute(
+                        "INSERT INTO documents(document_id,source_type,source_id,title,format,revision,immutable,"
+                        "content_hash,metadata_json,chunk_count,updated_at) VALUES("
+                        ":document_id,:source_type,:source_id,:title,:format,:revision,:immutable,"
+                        ":content_hash,:metadata_json,:chunk_count,:updated_at) "
+                        "ON CONFLICT(document_id) DO UPDATE SET source_type=excluded.source_type,"
+                        "source_id=excluded.source_id,title=excluded.title,format=excluded.format,"
+                        "revision=excluded.revision,immutable=excluded.immutable,content_hash=excluded.content_hash,"
+                        "metadata_json=excluded.metadata_json,chunk_count=excluded.chunk_count,updated_at=excluded.updated_at",
+                        {**fields, "updated_at": _now()},
+                    )
+                old_ids = existing_by_document.get(document_id, set())
                 next_ids = {chunk.chunk_id for chunk in chunks}
-                stale_chunks = connection.execute(
-                    "SELECT chunk_id FROM chunks WHERE document_id=?",
-                    (source.document_id,),
-                ).fetchall()
-                for row in stale_chunks:
-                    chunk_id = str(row["chunk_id"])
-                    if chunk_id not in next_ids:
-                        connection.execute("DELETE FROM chunks WHERE chunk_id=?", (chunk_id,))
-                if self._fts_available and document_changed:
-                    connection.execute("DELETE FROM chunk_fts WHERE document_id=?", (source.document_id,))
+                stale_ids = old_ids - next_ids
+                for chunk_id in stale_ids:
+                    connection.execute("DELETE FROM chunks WHERE chunk_id=?", (chunk_id,))
+                reordered = any(
+                    chunk.chunk_id in old_ids and existing[chunk.chunk_id]["ordinal"] != chunk.ordinal
+                    for chunk in chunks
+                )
+                if reordered:
+                    # Temporarily vacate old positions so surviving IDs can swap ordinals.
+                    connection.execute("UPDATE chunks SET ordinal=-(ordinal+1) WHERE document_id=?", (document_id,))
+                if old_ids != next_ids or current is None or current["title"] != source.title:
+                    fts_documents.add(document_id)
+                layout_changed = bool(stale_ids)
                 for chunk in chunks:
                     old = existing.get(chunk.chunk_id)
-                    vector, version = embeddings.get(
-                        chunk.chunk_id,
-                        (
-                            json.loads(str(old["embedding_json"] or "[]")) if old is not None else [],
-                            str(old["embedding_version"] or "") if old is not None else "",
-                        ),
+                    span_changed = old is None or any(
+                        old[key] != getattr(chunk, key)
+                        for key in ("ordinal", "line_start", "line_end", "byte_start", "byte_end")
                     )
+                    layout_changed = layout_changed or span_changed
+                    vector = embeddings.get(chunk.chunk_id)
+                    if not (reordered or span_changed or vector is not None):
+                        continue
                     connection.execute(
                         "INSERT INTO chunks(chunk_id,document_id,ordinal,heading_path,content,content_hash,"
                         "line_start,line_end,byte_start,byte_end,embedding_json,embedding_version) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chunk_id) DO UPDATE SET "
+                        "VALUES(:chunk_id,:document_id,:ordinal,:heading_path,:content,:content_hash,"
+                        ":line_start,:line_end,:byte_start,:byte_end,"
+                        "COALESCE(:embedding_json,'[]'),COALESCE(:embedding_version,'')) "
+                        "ON CONFLICT(chunk_id) DO UPDATE SET "
                         "document_id=excluded.document_id,ordinal=excluded.ordinal,heading_path=excluded.heading_path,"
                         "content=excluded.content,content_hash=excluded.content_hash,line_start=excluded.line_start,"
                         "line_end=excluded.line_end,byte_start=excluded.byte_start,byte_end=excluded.byte_end,"
-                        "embedding_json=excluded.embedding_json,embedding_version=excluded.embedding_version",
-                        (
-                            chunk.chunk_id,
-                            chunk.document_id,
-                            chunk.ordinal,
-                            chunk.heading_path,
-                            chunk.content,
-                            chunk.content_hash,
-                            chunk.line_start,
-                            chunk.line_end,
-                            chunk.byte_start,
-                            chunk.byte_end,
-                            json.dumps(vector, separators=(",", ":")),
-                            version,
-                        ),
+                        "embedding_json=COALESCE(:embedding_json,chunks.embedding_json),"
+                        "embedding_version=COALESCE(:embedding_version,chunks.embedding_version)",
+                        {
+                            **vars(chunk),
+                            "embedding_json": json.dumps(vector[0], separators=(",", ":")) if vector is not None else None,
+                            "embedding_version": vector[1] if vector is not None else None,
+                        },
                     )
-                    if self._fts_available and document_changed:
-                        connection.execute(
-                            "INSERT INTO chunk_fts(chunk_id,document_id,title,heading_path,content) VALUES(?,?,?,?,?)",
-                            (chunk.chunk_id, source.document_id, source.title, chunk.heading_path, chunk.content),
-                        )
+                if document_changed or layout_changed:
+                    changed_documents += 1
+            if fts_documents:
+                if self._fts_available:
+                    self._refresh_fts(connection, fts_documents)
+                else:
+                    connection.execute("DELETE FROM index_meta WHERE key='fts_version'")
             connection.commit()
         except Exception:
             connection.rollback()
@@ -755,7 +778,7 @@ class DocumentChunkIndex:
             "document_count": len(sources),
             "chunk_count": len(all_chunks),
             "changed_document_count": changed_documents,
-            "removed_document_count": removed_documents,
+            "removed_document_count": len(removed_documents),
             "embedded_chunk_count": embedded_count,
             "embedding_update": embedding_update,
             "vector": vector_status,
@@ -768,40 +791,64 @@ class DocumentChunkIndex:
             return {"status": "unavailable", "reason": "faiss_not_installed", "count": 0}
         connection = self._connect()
         try:
-            rows = connection.execute(
+            # Both reads must describe the same SQLite generation.
+            connection.execute("BEGIN")
+            ids: list[str] = []
+            versions: set[str] = set()
+            for row in connection.execute(
                 "SELECT chunk_id,embedding_version FROM chunks "
                 "WHERE embedding_version!='' ORDER BY document_id,ordinal"
-            ).fetchall()
+            ):
+                ids.append(str(row["chunk_id"]))
+                versions.add(str(row["embedding_version"]))
+            if not ids:
+                remove = getattr(self.vector_store, "remove", None)
+                if remove:
+                    remove(self.vector_base_path)
+                return {"status": "empty", "count": 0}
+            if len(versions) != 1:
+                return {"status": "version_mismatch", "count": len(ids), "versions": sorted(versions)}
+            version = next(iter(versions))
+            update = getattr(self.vector_store, "update", None)
+            mode = "rebuild_required"
+            if update:
+                mode = update(
+                    base_path=self.vector_base_path,
+                    ids=ids,
+                    changed_vectors={
+                        identifier: changed_embeddings[identifier][0]
+                        for identifier in ids
+                        if identifier in changed_embeddings
+                    },
+                    embedding_version=version,
+                )
+            if mode == "rebuild_required":
+                cursor = connection.execute(
+                    "SELECT chunk_id,embedding_json FROM chunks "
+                    "WHERE embedding_version!='' ORDER BY document_id,ordinal"
+                )
+                write_batches = getattr(self.vector_store, "write_batches", None)
+                if write_batches:
+                    def batches():
+                        while rows := cursor.fetchmany(256):
+                            yield (
+                                [str(row["chunk_id"]) for row in rows],
+                                [json.loads(row["embedding_json"]) for row in rows],
+                                [],
+                            )
+
+                    write_batches(base_path=self.vector_base_path, count=len(ids),
+                                  batches=batches(), embedding_version=version)
+                else:
+                    self.vector_store.write(
+                        base_path=self.vector_base_path, ids=ids,
+                        vectors=[json.loads(row["embedding_json"]) for row in cursor],
+                        **({"embedding_version": version} if update else {}),
+                    )
+                mode = "rebuilt"
+            return {"status": "ready", "count": len(ids), "embedding_version": version, "update_mode": mode}
         finally:
             connection.close()
-        versions = {str(row["embedding_version"]) for row in rows}
-        if not rows:
-            remove = getattr(self.vector_store, "remove", None)
-            if remove:
-                remove(self.vector_base_path)
-            return {"status": "empty", "count": 0}
-        if len(versions) != 1:
-            return {"status": "version_mismatch", "count": len(rows), "versions": sorted(versions)}
-        ids = [str(row["chunk_id"]) for row in rows]
-        version = next(iter(versions))
-        id_set = set(ids)
-        update = getattr(self.vector_store, "update", None)
-        mode = update(base_path=self.vector_base_path, ids=ids,
-                      changed_vectors={key: value[0] for key, value in changed_embeddings.items() if key in id_set},
-                      embedding_version=version) if update else "rebuild_required"
-        if mode == "rebuild_required":
-            connection = self._connect()
-            try:
-                vectors = [json.loads(str(row["embedding_json"])) for row in connection.execute(
-                    "SELECT embedding_json FROM chunks WHERE embedding_version!='' ORDER BY document_id,ordinal"
-                ).fetchall()]
-            finally:
-                connection.close()
-            self.vector_store.write(base_path=self.vector_base_path, ids=ids, vectors=vectors, **(
-                {"embedding_version": version} if update else {}
-            ))
-            mode = "rebuilt"
-        return {"status": "ready", "count": len(ids), "embedding_version": version, "update_mode": mode}
 
     @staticmethod
     def _query_tokens(query: str) -> list[str]:
@@ -912,6 +959,12 @@ class DocumentChunkIndex:
         normalized = list(dict.fromkeys(str(value) for value in ids if str(value)))
         if not normalized:
             return {}
+        select_chunks = (
+            "SELECT c.chunk_id,c.document_id,c.ordinal,c.heading_path,c.content,"
+            "c.line_start,c.line_end,c.byte_start,c.byte_end,"
+            "d.source_type,d.source_id,d.title,d.format,d.revision,d.immutable,d.metadata_json "
+            "FROM chunks c JOIN documents d ON d.document_id=c.document_id "
+        )
         connection = self._connect()
         try:
             rows: list[sqlite3.Row] = []
@@ -920,9 +973,7 @@ class DocumentChunkIndex:
                 placeholders = ",".join("?" for _ in batch)
                 rows.extend(
                     connection.execute(
-                        "SELECT c.*,d.source_type,d.source_id,d.title,d.format,d.revision,d.immutable,"
-                        "d.metadata_json FROM chunks c JOIN documents d ON d.document_id=c.document_id "
-                        f"WHERE c.chunk_id IN ({placeholders})",
+                        select_chunks + f"WHERE c.chunk_id IN ({placeholders})",
                         batch,
                     ).fetchall()
                 )
@@ -934,9 +985,7 @@ class DocumentChunkIndex:
                     batch = missing[offset : offset + 500]
                     placeholders = ",".join("?" for _ in batch)
                     fallback = connection.execute(
-                        "SELECT c.*,d.source_type,d.source_id,d.title,d.format,d.revision,d.immutable,"
-                        "d.metadata_json FROM chunks c JOIN documents d ON d.document_id=c.document_id "
-                        f"WHERE c.document_id IN ({placeholders}) AND c.ordinal=0",
+                        select_chunks + f"WHERE c.document_id IN ({placeholders}) AND c.ordinal=0",
                         batch,
                     ).fetchall()
                     for row in fallback:
@@ -987,6 +1036,7 @@ class DocumentChunkIndex:
         allowed = set(allowed_document_ids or [])
 
         scores: dict[str, dict[str, float]] = {}
+        scored_rows: dict[str, sqlite3.Row] = {}
         for name, values, weight in (
             ("lexical", lexical, max(0.0, lexical_weight)),
             ("vector", vector, max(0.0, vector_weight)),
@@ -1001,18 +1051,16 @@ class DocumentChunkIndex:
                 if allowed_document_ids is not None and document_id not in allowed:
                     continue
                 chunk_id = str(row["chunk_id"])
+                scored_rows[chunk_id] = row
                 item = scores.setdefault(chunk_id, {"score": 0.0, "lexical": 0.0, "vector": 0.0})
                 normalized = max(0.0, min(1.0, float(raw_score)))
                 item[name] = max(item[name], normalized)
                 item["score"] += weight * (61.0 / (60.0 + rank))
 
         ranked = sorted(scores.items(), key=lambda item: (-item[1]["score"], item[0]))[:safe_limit]
-        ranked_rows = self._chunk_rows(chunk_id for chunk_id, _ in ranked)
         hits: list[dict[str, Any]] = []
         for chunk_id, score in ranked:
-            row = ranked_rows.get(chunk_id)
-            if row is None:
-                continue
+            row = scored_rows[chunk_id]
             metadata = json.loads(str(row["metadata_json"] or "{}"))
             hit = {
                 "chunk_id": chunk_id,

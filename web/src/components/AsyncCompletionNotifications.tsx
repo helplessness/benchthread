@@ -1,4 +1,7 @@
-import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
+import { preserveRows } from '../utils/preserveRows';
+import NoticeList from './NoticeList';
+import { StudioGlyph } from './StudioGlyph';
+import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import {
   getSession,
   listAsyncCompletions,
@@ -7,13 +10,16 @@ import {
   type AsyncCompletionEvent,
 } from '../api/client';
 import { sessionStore } from '../stores/session';
-import { formatAsyncCompletionNotice } from '../utils/asyncResultSummary';
+import { completionHeading, completionStatus, formatAsyncCompletionNotice, hideTargetId } from '../utils/asyncResultSummary';
 import { useClientPlatform } from '../clientPlatform';
 import { composerIdentity } from '../stores/composer';
 
-export default function AsyncCompletionNotifications() {
+export default function AsyncCompletionNotifications(props: { onCount: (n: number) => void; onOpen: () => void; isOpen: boolean }) {
   const { connectNotifications } = useClientPlatform();
   const [events, setEvents] = createSignal<AsyncCompletionEvent[]>([]);
+  const [selectedId, setSelectedId] = createSignal('');
+  const [opening, setOpening] = createSignal('');
+  const [confirmAll, setConfirmAll] = createSignal(false);
   const [dismissed, setDismissed] = createSignal<Set<string>>(new Set());
   const [markingRead, setMarkingRead] = createSignal<Set<string>>(new Set());
   const [readErrors, setReadErrors] = createSignal<Record<string, string>>({});
@@ -25,9 +31,8 @@ export default function AsyncCompletionNotifications() {
   let notificationRevision = 0;
   const identity = composerIdentity();
   const isCurrent = () => !disposed && composerIdentity() === identity;
-  const notice = (event: AsyncCompletionEvent) => formatAsyncCompletionNotice(
-    event, sessionStore.sessions().find(session => session.session_id === event.session_id)?.title,
-  );
+  const titles = createMemo(() => new Map(sessionStore.sessions().map(session => [session.session_id, session.title])));
+  const notice = (event: AsyncCompletionEvent) => formatAsyncCompletionNotice(event, titles().get(event.session_id));
   const notifications = connectNotifications?.(identity, isCurrent, notice, event => void openSession(event));
   const timestampMs = (value: unknown, fallback: number) => {
     const parsed = Number(value || 0);
@@ -43,7 +48,8 @@ export default function AsyncCompletionNotifications() {
       const result = await listAsyncCompletions({ unreadOnly: true });
       if (!isCurrent() || revision !== notificationRevision) return;
       const unread = Array.isArray(result.events) ? result.events : [];
-      setEvents(unread);
+      // Preserve focus and expanded technical details across background polls.
+      setEvents(previous => preserveRows(previous,unread));
       const counts = new Map<string, number>();
       for (const event of unread) {
         const sessionId = String(event.session_id || '').trim();
@@ -70,15 +76,17 @@ export default function AsyncCompletionNotifications() {
     onCleanup(() => { disposed = true; window.clearInterval(timer); unsubscribe?.(); window.removeEventListener('tcode:settings-changed', settingsChanged); });
   });
 
-  const visibleEvents = () => {
+  const enabledEvents = createMemo(() => {
     preferencesVersion();
     if (localStorage.getItem('tcode.settings.inAppNotify') === '0') return [];
-    return events().filter((event) => !dismissed().has(event.id)).slice(0, 3);
-  };
-
-  const dismiss = (eventId: string) => {
-    setDismissed((previous) => new Set([...previous, eventId]));
-  };
+    return events();
+  });
+  const visibleEvents = createMemo(() => enabledEvents().filter(event => !dismissed().has(event.id)));
+  const snoozed = () => enabledEvents().length - visibleEvents().length;
+  createEffect(() => props.onCount(enabledEvents().length));
+  createEffect(() => { enabledEvents(); setConfirmAll(false); });
+  createEffect(() => { if (!props.isOpen) { setConfirmAll(false); setSelectedId(''); } });
+  const dismiss = (id: string) => setDismissed(previous => new Set([...previous, id]));
 
   const markRead = async (event: AsyncCompletionEvent) => {
     if (!isCurrent() || markingAllRead() || markingRead().has(event.id)) return;
@@ -88,7 +96,6 @@ export default function AsyncCompletionNotifications() {
       await markAsyncCompletionRead(event.id);
       if (!isCurrent()) return;
       notificationRevision++;
-      dismiss(event.id);
       const remaining = events().filter(item => item.id !== event.id);
       setEvents(remaining);
       sessionStore.setSessions(previous => previous.map(session => session.session_id === event.session_id
@@ -121,107 +128,142 @@ export default function AsyncCompletionNotifications() {
 
   const openSession = async (event: AsyncCompletionEvent) => {
     const sessionId = String(event.session_id || '').trim();
-    if (!sessionId) return;
+    if (!sessionId || opening() || markingRead().has(event.id) || markingAllRead() || !isCurrent()) return;
+    setOpening(event.id);
+    setReadErrors(previous => ({ ...previous, [event.id]: '' }));
     try {
       const detail = await getSession(sessionId, { bustCache: true });
       if (!isCurrent()) return;
-      if (detail) {
-        await markAsyncCompletionRead(event.id);
-        if (!isCurrent()) return;
-        notificationRevision++;
-        const existing = sessionStore.sessions().find((item) => item.session_id === sessionId);
-        sessionStore.upsertSession({
-          ...existing,
-          session_id: sessionId,
-          title: detail.title || existing?.title,
-          messages: detail.messages || [],
-          created_at: timestampMs(detail.created_at, existing?.created_at || Date.now()),
-          updated_at: timestampMs(detail.updated_at, Date.now()),
-          agent_name: detail.agent_name || existing?.agent_name,
-          status: detail.status || existing?.status,
-          workspace_id: detail.workspace_id || existing?.workspace_id,
-          workdir: detail.workdir || existing?.workdir,
-          workdir_name: detail.workdir_name || existing?.workdir_name,
-          metadata: detail.metadata || existing?.metadata,
-          async_completion_unread_count: 0,
-        });
-        sessionStore.switchSession(sessionId);
-        sessionStore.setMessages(detail.messages || []);
-      }
+      if (!detail) throw new Error('未能打开原会话，回执仍保留');
+      await markAsyncCompletionRead(event.id);
+      if (!isCurrent()) return;
+      notificationRevision++;
+      const existing = sessionStore.sessions().find((item) => item.session_id === sessionId);
+      sessionStore.upsertSession({
+        ...existing,
+        session_id: sessionId,
+        title: detail.title || existing?.title,
+        messages: detail.messages || [],
+        created_at: timestampMs(detail.created_at, existing?.created_at || Date.now()),
+        updated_at: timestampMs(detail.updated_at, Date.now()),
+        agent_name: detail.agent_name || existing?.agent_name,
+        status: detail.status || existing?.status,
+        workspace_id: detail.workspace_id || existing?.workspace_id,
+        workdir: detail.workdir || existing?.workdir,
+        workdir_name: detail.workdir_name || existing?.workdir_name,
+        metadata: detail.metadata || existing?.metadata,
+        async_completion_unread_count: events().filter(e => e.session_id === sessionId && e.id !== event.id).length,
+      });
+      props.onOpen();
+      sessionStore.switchSession(sessionId);
+      sessionStore.setMessages(detail.messages || []);
       setEvents((previous) => previous.filter((item) => item.id !== event.id));
-      dismiss(event.id);
     } catch (error) {
       if (!isCurrent()) return;
-      sessionStore.setStatus(
-        error instanceof Error ? error.message : '打开异步任务原会话失败',
-      );
+      setReadErrors(previous => ({ ...previous, [event.id]: error instanceof Error ? error.message : '打开原会话失败' }));
+      sessionStore.setStatus(error instanceof Error ? error.message : '打开异步任务原会话失败');
+    } finally {
+      if (isCurrent()) setOpening('');
     }
   };
 
-  return (
-    <Show when={visibleEvents().length > 0}>
-      <div class="fixed bottom-3 right-3 z-[110] flex w-[min(340px,calc(100vw-1.5rem))] flex-col gap-1.5">
-        <div class="rounded-lg border px-2.5 py-1.5" style={{ background: 'var(--tcode-surface)', 'border-color': 'var(--tcode-border)', color: 'var(--tcode-text)' }}>
-          <div class="flex items-center justify-between gap-3">
-            <span class="text-[11px]">异步任务 · {events().length} 条未读</span>
-            <button type="button" class="shrink-0 rounded-lg border px-3 py-1.5 text-xs font-semibold disabled:cursor-wait disabled:opacity-60"
-              style={{ 'border-color': 'var(--tcode-border-strong)' }} disabled={markingAllRead() || markingRead().size > 0}
-              onClick={() => void markAllRead()}>{markingAllRead() ? '标记中…' : '全部已读'}</button>
+  let lastButton: HTMLButtonElement | undefined;
+  let back!: HTMLButtonElement;
+  let allButton: HTMLButtonElement | undefined;
+  let cancelButton: HTMLButtonElement | undefined;
+  const confirm = (show: boolean) => {
+    setConfirmAll(show);
+    (show ? cancelButton : allButton)?.focus({preventScroll:true});
+  };
+  function inspect(event: AsyncCompletionEvent, target: HTMLButtonElement) {
+    lastButton = target;
+    setConfirmAll(false);
+    setSelectedId(event.id);
+    back?.focus({ preventScroll: true });
+  }
+  const selected = createMemo(() => selectedId() ? visibleEvents().find(event => event.id === selectedId()) : undefined);
+  const backToList = () => {
+    setSelectedId('');
+    if (lastButton?.isConnected) lastButton.focus({preventScroll:true});
+    else document.querySelector<HTMLButtonElement>('.studio-notices[open] .notice-kind[aria-pressed=true]')?.focus();
+  };
+  createEffect(() => {
+    if (selectedId() && !selected()) backToList();
+  });
+
+  return <Show when={props.isOpen && enabledEvents().length > 0}>
+    <div class="studio-completions" role="group" aria-label="异步任务回执" onKeyDown={e => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || !(selected() || confirmAll())) return;
+      e.preventDefault(); e.stopPropagation();
+      if (confirmAll()) confirm(false);
+      else backToList();
+    }}>
+      <div class="notice-receipt-list" hidden={!!selected()}>
+        <Show when={confirmAll()}>
+          <div class="notice-confirm" role="group" aria-label="全部已读确认">
+            <span>将当前租户下此账号所有工作区的回执标为已读？包括稍后处理的回执。</span>
+            <button type="button" ref={cancelButton} disabled={markingAllRead()} onClick={() => confirm(false)}>取消</button>
+            <button type="button" class="notice-primary" disabled={markingAllRead() || !!markingRead().size} onClick={() => void markAllRead()}>
+              {markingAllRead() ? '标记中…' : '确认全部已读'}
+            </button>
           </div>
-          <Show when={bulkReadError()}><div role="alert" class="mt-2 text-xs" style={{ color: 'var(--tcode-danger)' }}>{bulkReadError()}，可以重试。</div></Show>
-        </div>
-        <For each={visibleEvents()}>
-          {(event) => (
-            <div class="tcode-result-notice overflow-hidden rounded-lg border" data-status={event.status} role="status">
-              <div class="px-3 py-2">
-                <div class="flex items-start justify-between gap-3">
-                  <div class="min-w-0 flex-1">
-                    <div class="tcode-result-notice-title">
-                      {notice(event).title}
-                    </div>
-                    <div class="tcode-result-notice-body mt-1 line-clamp-2 whitespace-pre-line break-words" title={notice(event).body}>
-                      {notice(event).body}
-                    </div>
-                    <details class="tcode-result-notice-hint mt-1">
-                      <summary class="cursor-pointer">技术详情</summary>
-                      <div class="mt-2 break-all">任务编号：{event.identifier}</div>
-                      <Show when={event.target_tool}><div class="break-all">工具：{event.target_tool}</div></Show>
-                      <Show when={notice(event).details}>
-                        <pre class="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-all">{notice(event).details}</pre>
-                      </Show>
-                    </details>
-                  </div>
-                </div>
-                <div class="mt-2 flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    class="rounded-full border border-[#8ff0c8]/38 bg-[#8ff0c8]/12 px-3 py-1.5 text-[11px] font-semibold text-[#c9ffe9]"
-                    onClick={() => void openSession(event)}
-                  >
-                    查看原会话
-                  </button>
-                  <button
-                    type="button"
-                    class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1.5 text-[11px] font-semibold text-[#9faeb7]"
-                    onClick={() => dismiss(event.id)}
-                  >
-                    稍后处理
-                  </button>
-                  <button
-                    type="button"
-                    class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1.5 text-[11px] font-semibold text-[#dee3e8] disabled:cursor-wait disabled:opacity-60"
-                    disabled={markingAllRead() || markingRead().has(event.id)}
-                    onClick={() => void markRead(event)}
-                  >
-                    {markingRead().has(event.id) ? '标记中…' : '已读'}
-                  </button>
-                </div>
-                <Show when={readErrors()[event.id]}><div role="alert" class="mt-2 text-xs text-[var(--tcode-danger)]">标记已读失败：{readErrors()[event.id]}。可以重试。</div></Show>
-              </div>
-            </div>
-          )}
-        </For>
+        </Show>
+        <Show when={bulkReadError()}><p role="alert" class="notice-error">{bulkReadError()}，可以重试。</p></Show>
+        <Show when={snoozed() > 0}>
+          <button type="button" class="notice-restore" onClick={() => setDismissed(new Set())}>恢复稍后处理的 {snoozed()} 条</button>
+        </Show>
+        <NoticeList items={visibleEvents()} label="账号未读" keyOf={e => e.id}
+          searchText={e => {
+            const title = titles().get(e.session_id);
+            return [e.identifier, e.target_tool, e.target_server, title, completionHeading(e, title).rowTitle].join(' ');
+          }}
+          empty="暂无其他回执"
+          tools={<button type="button" ref={allButton} class="notice-all" disabled={!!opening() || markingAllRead() || !!markingRead().size}
+            aria-expanded={confirmAll()} onClick={() => confirm(true)}>全部已读</button>}>
+          {event => {
+            const label = createMemo(() => completionHeading(event, titles().get(event.session_id)));
+            const status = completionStatus(event);
+            return <button type="button" class="notice-receipt" data-status={event.status}
+              data-hint={label().rowTitle + ' · ' + hideTargetId(event.identifier)} data-hint-overflow=""
+              aria-label={'任务回执：' + hideTargetId(event.identifier) + '，' + status.statusLabel + '，' + label().rowTitle}
+              onClick={e => inspect(event,e.currentTarget)}>
+              <small>{status.statusLabel}</small>
+              <span class="notice-title">{label().rowTitle}</span>
+              <span class="receipt-identifier">{hideTargetId(event.identifier)}</span>
+              <StudioGlyph name="next" size={14}/>
+            </button>;
+          }}
+        </NoticeList>
       </div>
-    </Show>
-  );
+      <Show when={selected()} keyed>{event => {
+        const label = createMemo(() => notice(event));
+        return <article class="notice-detail">
+          <header>
+            <button type="button" ref={back} onClick={backToList}><StudioGlyph name="next" size={14}/>返回</button>
+            <strong>{label().title}</strong>
+          </header>
+          <div class="notice-detail-body" tabIndex={0}>
+            <strong>{label().rowTitle}</strong>
+            <p>{label().summary.split('\n').filter(line => line !== label().rowTitle && line !== event.target_tool).join('\n')}</p>
+            <dl>
+              <dt>任务编号</dt><dd>{hideTargetId(event.identifier)}</dd>
+              <Show when={event.target_tool}><dt>工具</dt><dd>{hideTargetId(event.target_tool!)}</dd></Show>
+            </dl>
+            <Show when={label().details}>
+              <details><summary>技术详情</summary><pre>{label().details}</pre></details>
+            </Show>
+            <Show when={readErrors()[event.id]}><p role="alert" class="notice-error">{readErrors()[event.id]}，可以重试。</p></Show>
+          </div>
+          <footer>
+            <button type="button" class="notice-primary" disabled={!!opening() || !event.session_id || markingRead().has(event.id)}
+              onClick={() => void openSession(event)}>{opening() === event.id ? '打开中…' : '查看原会话'}</button>
+            <button type="button" disabled={!!opening() || markingRead().has(event.id)} onClick={() => dismiss(event.id)}>稍后处理</button>
+            <button type="button" disabled={!!opening() || markingAllRead() || markingRead().has(event.id)} onClick={() => void markRead(event)}>
+              {markingRead().has(event.id) ? '标记中…' : '已读'}
+            </button>
+          </footer>
+        </article>;
+      }}</Show>
+    </div>
+  </Show>;
 }

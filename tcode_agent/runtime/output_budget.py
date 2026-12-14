@@ -5,7 +5,18 @@ from __future__ import annotations
 import json
 from collections import deque
 from dataclasses import dataclass
-from typing import Any
+from os import SEEK_END
+from typing import Any, BinaryIO
+
+from ..plugin_sdk._json_encoding import json_chunks
+
+
+def skip_whitespace(text: str, start: int = 0) -> int:
+    """Return the next non-whitespace offset without copying the rest of the string."""
+    while start < len(text) and text[start].isspace():
+        end = min(len(text), start + 4096)
+        start = end - len(text[start:end].lstrip())
+    return start
 
 
 @dataclass(frozen=True)
@@ -28,6 +39,27 @@ class BoundedBytes:
     original_bytes: int
     shown_bytes: int
     truncated: bool
+
+
+def read_log_tail(
+    handle: BinaryIO, *, lines: int, max_bytes: int
+) -> tuple[list[str], bool]:
+    """Read a seekable log's last lines, reporting when the byte cap cuts the requested window."""
+    position = handle.seek(0, SEEK_END)
+    chunks: list[bytes] = []
+    remaining = max_bytes
+    newline_count = 0
+    while position > 0 and remaining > 0 and newline_count <= lines:
+        size = min(64 * 1024, position, remaining)
+        position -= size
+        remaining -= size
+        handle.seek(position)
+        chunk = handle.read(size)
+        chunks.append(chunk)
+        newline_count += chunk.count(b"\n")
+
+    tail = b"".join(reversed(chunks)).decode("utf-8", errors="replace").splitlines()
+    return tail[-lines:], position > 0 and len(tail) <= lines
 
 
 def _marker(label: str, *, original_chars: int, shown_chars: int) -> str:
@@ -72,6 +104,31 @@ def bound_text(
 
     projected = text[:head_chars] + marker + (text[-tail_chars:] if tail_chars else "")
     return BoundedText(projected[:limit], len(text), shown, True)
+
+
+def project_json(value: Any, *, max_chars: int, compact: bool = False) -> tuple[str, bool]:
+    """Return a JSON prefix and flag whether more encoded characters remain."""
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":") if compact else None)
+    remaining = max(0, max_chars)
+    parts = []
+    for chunk in json_chunks(value, encoder):
+        if len(chunk) > remaining:
+            parts.append(chunk[:remaining])
+            return "".join(parts), True
+        parts.append(chunk)
+        remaining -= len(chunk)
+    return "".join(parts), False
+
+
+def bounded_json_size(value: Any, *, max_bytes: int) -> int | None:
+    """Count UTF-8 bytes of strict, sorted JSON, stopping once the limit is exceeded."""
+    encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, sort_keys=True)
+    size = 0
+    for chunk in json_chunks(value, encoder):
+        size += len(chunk.encode("utf-8"))
+        if size > max_bytes:
+            return None
+    return size
 
 
 def project_tool_output(value: Any, *, max_chars: int) -> BoundedText:

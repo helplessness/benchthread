@@ -9,6 +9,7 @@
   "python": ">=3.11",
   "public_exports": [
     "ArtifactAPI",
+    "EmbeddingAPI",
     "EventAPI",
     "EventEnvelope",
     "EventHandler",
@@ -42,7 +43,9 @@
     "VerifierDefinition",
     "VerifierHandler",
     "VerifierOutput",
-    "WorkspaceAPI"
+    "WorkspaceAPI",
+    "register_system_ontology",
+    "register_ontology_package"
   ],
   "manifest": {
     "only_supported_format": "Manifest v2",
@@ -52,8 +55,13 @@
     "supported_scope": "workspace",
     "requires_sdk_and_python_ranges": false,
     "requires_sdk_range": true,
-    "python_range_required_for": ["python"],
-    "runtimes": ["python", "declarative"],
+    "python_range_required_for": [
+      "python"
+    ],
+    "runtimes": [
+      "python",
+      "declarative"
+    ],
     "panel_protocol": "tcode.panel.v1"
   },
   "admission": {
@@ -62,12 +70,15 @@
     "wildcards_supported": false,
     "unknown_community_plugin": "isolated-worker",
     "unknown_permissions": "explicit-host-grant-via-capability-broker",
-    "unknown_contributions": ["tools"],
+    "unknown_contributions": [
+      "tools"
+    ],
     "declarative_workflows": "allowed-after-host-schema-validation"
   },
   "public_context": {
     "members": [
       "config",
+      "embeddings",
       "events",
       "instance",
       "logger",
@@ -135,8 +146,9 @@
     "unload-removes-owned-contributions-and-worker"
   ],
   "official_public_sdk_references": [
+    "enzyme-entity-discovery-demo",
+    "enzyme-reaction-discovery",
     "example-plugin",
-    "git-repo-harness",
-    "openagent-workflow"
+    "protein-research"
   ]
 }

@@ -13,6 +13,7 @@ test('tray reflects actual running state and approved app instead of the enabled
 
 test('tray dismisses on native blur, rejects foreign IPC, and clears preview state on hide', () => {
   let panel;
+  let previewReads = 0;
   class Window extends EventEmitter {
     constructor() { super(); panel = this; this.visible = false; this.bounds = {height:240}; this.webContents = new EventEmitter(); this.webContents.mainFrame = {}; this.sent=[]; this.webContents.send=(...args)=>this.sent.push(args); this.webContents.setWindowOpenHandler=()=>{}; }
     setAlwaysOnTop(){} getBounds(){return this.bounds;} setBounds(b){this.bounds=b;}
@@ -26,10 +27,17 @@ test('tray dismisses on native blur, rejects foreign IPC, and clears preview sta
     ipcMain: { handle:(name,fn)=>handlers.set(name,fn), removeHandler:name=>handlers.delete(name) },
     screen: { getDisplayMatching:()=>({workArea:{x:0,y:25,width:1920,height:1000}}) },
     nativeImage: { createFromPath:()=>({ resize(){return this;}, setTemplateImage(){} }) },
-    getState:()=>({enabled:true,status:'running'}), getPreview:()=>null, showWindow(){}, quit(){} });
+    getState:()=>({enabled:true,status:'running'}), getPreview:()=>{ previewReads++; return null; }, showWindow(){}, quit(){} });
+  panel.webContents.emit('did-finish-load');
+  assert.equal(previewReads, 0, 'hidden tray reads no preview during page load');
   tray.emit('click'); assert.equal(panel.visible,true); assert.equal(panel.bounds.x,1620);
-  assert.throws(()=>handlers.get('tray:state')({sender:{},senderFrame:{url:'file:///untrusted'}}), /Untrusted/);
+  assert.equal(previewReads, 1);
+  panel.webContents.emit('did-finish-load');
+  assert.equal(previewReads, 2, 'visible tray receives the current preview after reload');
+  assert.equal(panel.sent.filter(([name]) => name === 'tray:state').length, 2);
+  assert.throws(()=>handlers.get('tray:action')({sender:{},senderFrame:{url:'file:///untrusted'}}, 'quit'), /Untrusted/);
   panel.emit('blur'); assert.equal(panel.visible,false); assert.ok(panel.sent.some(([name])=>name==='tray:hidden'));
+  controller.update(); assert.equal(previewReads, 2);
   tray.emit('click'); assert.equal(panel.visible,false, 'same tray click that blurs the popup must not reopen it');
   controller.destroy(); assert.equal(handlers.size,0);
 });

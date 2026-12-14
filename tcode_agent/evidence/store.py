@@ -120,12 +120,7 @@ def _clean_list(values: Any) -> list[str]:
         values = [part.strip() for part in re.split(r"[,;\n]", values) if part.strip()]
     if not isinstance(values, (list, tuple, set)):
         return []
-    result: list[str] = []
-    for value in values:
-        text = _clean_string(value)
-        if text and text not in result:
-            result.append(text)
-    return result
+    return list(dict.fromkeys(text for value in values if (text := _clean_string(value))))
 
 
 def _clean_dict(value: Any) -> dict[str, Any]:
@@ -314,6 +309,55 @@ class EvidenceRecord:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    @property
+    def source_version(self) -> str:
+        """Identity of the cited material, not its vector, usage counters or thumbnails."""
+        chunk = self.metadata.get("paper_chunk") or {}
+        anchor = self.metadata.get("paper_anchor") or {}
+        fact = self.metadata.get("paper_fact")
+        attributes = fact.get("attributes") if isinstance(fact, dict) else {}
+        keys = ("doc_id", "page", "page_span", "table_id", "row_index", "column_index",
+                "fact_id", "chunk_id", "anchor_ids", "bbox", "source_offsets")
+        source = {
+            "content": self.content_hash, "kind": self.kind, "type": self.source_type,
+            "id": self.source_id, "locator": self.locator, "path": self.source_path,
+            "doc": self.metadata.get("paper_doc_id"),
+            "assets": self.metadata.get("asset_sha256"),
+            "pdf": self.metadata.get("pdf_sha256") or self.metadata.get("source_sha256"),
+            "citations": [{k: c[k] for k in keys if k in c} for c in self.citations],
+            "chunk": {k: chunk[k] for k in (*keys, "text", "headers", "table_alignment_status", "source_pages", "caption", "footnotes")
+                      if isinstance(chunk, dict) and k in chunk and (k not in ("caption","footnotes") or chunk[k])},
+            "anchor": {k: anchor[k] for k in (*keys, "excerpt") if isinstance(anchor, dict) and k in anchor},
+            "fact": {k: attributes[k] for k in (*keys, "row_object", "column_alignment", "unit", "header")
+                     if isinstance(attributes, dict) and k in attributes},
+        }
+        return hashlib.sha256(json.dumps(source, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+    @property
+    def citation_marker(self) -> str:
+        return f"[evidence:{self.evidence_id}]"
+
+
+def _record_search_text(record: EvidenceRecord) -> str:
+    return build_search_text(
+        content="\n".join(filter(None, (
+            record.title,
+            record.content,
+            "\n".join(record.claims),
+            " ".join(record.entities),
+            record.source_id,
+            record.source_path,
+            record.locator,
+        ))),
+        tags=record.tags,
+        fields={
+            "kind": record.kind,
+            "source_type": record.source_type,
+            "workflow_run_id": record.workflow_run_id,
+            "stage_id": record.stage_id,
+        },
+    )
+
 
 def build_evidence_record(
     *,
@@ -371,28 +415,7 @@ def build_evidence_record(
         status="active",
         schema_version=EVIDENCE_SCHEMA_VERSION,
     )
-    record.search_text = build_search_text(
-        content="\n".join(
-            part
-            for part in [
-                record.title,
-                record.content,
-                "\n".join(record.claims),
-                " ".join(record.entities),
-                record.source_id,
-                record.source_path,
-                record.locator,
-            ]
-            if part
-        ),
-        tags=record.tags,
-        fields={
-            "kind": record.kind,
-            "source_type": record.source_type,
-            "workflow_run_id": record.workflow_run_id,
-            "stage_id": record.stage_id,
-        },
-    )
+    record.search_text = _record_search_text(record)
     if not defer_embedding:
         record.embedding, record.embedding_version = build_embedding_with_version(
             record.search_text,
@@ -408,11 +431,6 @@ def extract_evidence_ids(text: str) -> list[str]:
         if value and value not in ids:
             ids.append(value)
     return ids
-
-
-def _matches_all(record_values: list[str], required: Iterable[str]) -> bool:
-    lower_values = {value.lower() for value in record_values}
-    return all(str(item or "").strip().lower() in lower_values for item in required)
 
 
 def _claim_observations(records: Iterable[EvidenceRecord]) -> list[dict[str, Any]]:
@@ -527,14 +545,6 @@ class EvidenceStore:
         return Path(cls._resolve_workdir(workdir)) / ".tcode" / "evidence" / "doctor_report.json"
 
     @classmethod
-    def _ensure_store(cls, workdir: Optional[str] = None) -> Path:
-        path = cls.evidence_path(workdir)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with cls._open(workdir):
-            pass
-        return path
-
-    @classmethod
     @contextmanager
     def _open(cls, workdir: Optional[str] = None) -> Iterable[sqlite3.Connection]:
         connection = cls._connect(workdir)
@@ -608,6 +618,19 @@ class EvidenceStore:
                         updated_at TEXT NOT NULL DEFAULT '',
                         payload_json TEXT NOT NULL
                     );
+                    CREATE TABLE IF NOT EXISTS evidence_bookmarks (
+                        evidence_id TEXT PRIMARY KEY REFERENCES evidence_records(evidence_id) ON DELETE CASCADE,
+                        saved_at TEXT NOT NULL, source_version TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_evidence_saved ON evidence_bookmarks(saved_at, evidence_id);
+                    CREATE TABLE IF NOT EXISTS evidence_history (
+                        version INTEGER PRIMARY KEY AUTOINCREMENT,
+                        evidence_id TEXT NOT NULL REFERENCES evidence_records(evidence_id) ON DELETE CASCADE,
+                        at TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL,
+                        old_status TEXT NOT NULL, new_status TEXT NOT NULL,
+                        old_source TEXT NOT NULL, new_source TEXT NOT NULL, previous_json TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_evidence_history ON evidence_history(evidence_id,version);
                     CREATE INDEX IF NOT EXISTS idx_evidence_source
                         ON evidence_records(source_type, source_id);
                     CREATE INDEX IF NOT EXISTS idx_evidence_status
@@ -635,6 +658,11 @@ class EvidenceStore:
             BEGIN IMMEDIATE;
             CREATE INDEX IF NOT EXISTS idx_evidence_browse ON evidence_records(status, created_at, evidence_id);
             CREATE INDEX IF NOT EXISTS idx_evidence_created ON evidence_records(created_at, evidence_id);
+            CREATE INDEX IF NOT EXISTS idx_evidence_document ON evidence_records(
+                coalesce(json_extract(payload_json,'$.metadata.paper_doc_id'),
+                         json_extract(payload_json,'$.artifact_refs.doc_id'),
+                         json_extract(payload_json,'$.citations[0].doc_id')),status)
+                WHERE json_valid(payload_json);
             CREATE INDEX IF NOT EXISTS idx_evidence_kind_filter ON evidence_records(lower(kind), status);
             CREATE INDEX IF NOT EXISTS idx_evidence_type_filter ON evidence_records(lower(source_type), status);
             CREATE TABLE IF NOT EXISTS evidence_vector_cache (
@@ -649,7 +677,14 @@ class EvidenceStore:
             CREATE TRIGGER IF NOT EXISTS evidence_revision_insert AFTER INSERT ON evidence_records BEGIN
                 UPDATE evidence_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision';
             END;
-            CREATE TRIGGER IF NOT EXISTS evidence_revision_update AFTER UPDATE OF payload_json ON evidence_records BEGIN
+            DROP TRIGGER IF EXISTS evidence_revision_update;
+            CREATE TRIGGER IF NOT EXISTS evidence_revision_update_v2 AFTER UPDATE OF payload_json ON evidence_records
+            WHEN OLD.updated_at != NEW.updated_at OR OLD.status != NEW.status
+              OR OLD.content_hash != NEW.content_hash
+              OR CASE WHEN json_valid(OLD.payload_json) AND json_valid(NEW.payload_json)
+                 THEN json_remove(OLD.payload_json,'$.metadata.last_used_at','$.metadata.use_count')
+                   != json_remove(NEW.payload_json,'$.metadata.last_used_at','$.metadata.use_count')
+                 ELSE 1 END BEGIN
                 UPDATE evidence_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision';
             END;
             CREATE TRIGGER IF NOT EXISTS evidence_revision_delete AFTER DELETE ON evidence_records BEGIN
@@ -930,28 +965,7 @@ class EvidenceStore:
         record.schema_version = EVIDENCE_SCHEMA_VERSION
         record.content_hash = hashlib.sha256(record.content.encode("utf-8")).hexdigest()
         if not record.search_text:
-            record.search_text = build_search_text(
-                content="\n".join(
-                    part
-                    for part in [
-                        record.title,
-                        record.content,
-                        "\n".join(record.claims),
-                        " ".join(record.entities),
-                        record.source_id,
-                        record.source_path,
-                        record.locator,
-                    ]
-                    if part
-                ),
-                tags=record.tags,
-                fields={
-                    "kind": record.kind,
-                    "source_type": record.source_type,
-                    "workflow_run_id": record.workflow_run_id,
-                    "stage_id": record.stage_id,
-                },
-            )
+            record.search_text = _record_search_text(record)
         return record
 
     @classmethod
@@ -973,7 +987,35 @@ class EvidenceStore:
         return candidates
 
     @classmethod
-    def _write_record(cls, connection: sqlite3.Connection, record: EvidenceRecord) -> None:
+    def _write_record(
+        cls, connection: sqlite3.Connection, record: EvidenceRecord, *,
+        actor: str = "sync", reason: str = "", lifecycle: bool = False,
+    ) -> None:
+        previous = connection.execute(
+            "SELECT evidence_id,payload_json FROM evidence_records WHERE evidence_id=?", (record.evidence_id,)
+        ).fetchone()
+        if previous:
+            before = cls._record_from_row(previous)
+            record.created_at = before.created_at or record.created_at
+            if (not record.embedding and record.content_hash == before.content_hash
+                    and record.search_text == before.search_text):
+                record.embedding = before.embedding
+                record.embedding_version = before.embedding_version
+            if not lifecycle and before.status != "active":
+                record.status = before.status
+            for key in ("last_used_at", "use_count"):
+                if key in before.metadata:
+                    record.metadata[key] = before.metadata[key]
+            old, new = before.source_version, record.source_version
+            if old != new or before.status != record.status:
+                prior = {"title": before.title, "locator": before.locator, "content": before.content,
+                         "source_id": before.source_id, "citations": before.citations}
+                connection.execute(
+                    "INSERT INTO evidence_history(evidence_id,at,actor,reason,old_status,new_status,"
+                    "old_source,new_source,previous_json) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (record.evidence_id, _utc_now(), actor, reason, before.status, record.status,
+                     old, new, json.dumps(prior, ensure_ascii=False)),
+                )
         payload = json.dumps(record.to_dict(), ensure_ascii=False, separators=(",", ":"))
         connection.execute(
             """
@@ -1020,13 +1062,14 @@ class EvidenceStore:
             ) from exc
 
     @classmethod
-    def load(cls, workdir: Optional[str] = None) -> list[EvidenceRecord]:
+    def load(cls, workdir: Optional[str] = None, *, source_type: str = "") -> list[EvidenceRecord]:
         with cls._open(workdir) as connection:
             rows = connection.execute(
-                "SELECT evidence_id, payload_json FROM evidence_records "
-                "ORDER BY created_at, evidence_id"
-            ).fetchall()
-        return [cls._record_from_row(row) for row in rows]
+                "SELECT evidence_id, payload_json FROM evidence_records " +
+                ("WHERE source_type=? " if source_type else "") +
+                "ORDER BY created_at, evidence_id", (source_type,) if source_type else ()
+            )
+            return [cls._record_from_row(row) for row in rows]
 
     @classmethod
     def save(cls, records: list[EvidenceRecord], workdir: Optional[str] = None) -> None:
@@ -1037,7 +1080,10 @@ class EvidenceStore:
         connection = cls._connect(workdir)
         try:
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute("DELETE FROM evidence_records")
+            connection.execute("CREATE TEMP TABLE retained_ids(id TEXT PRIMARY KEY)")
+            connection.executemany("INSERT OR IGNORE INTO retained_ids VALUES(?)",
+                                   [(item.evidence_id,) for item in candidates])
+            connection.execute("DELETE FROM evidence_records WHERE evidence_id NOT IN (SELECT id FROM retained_ids)")
             for record in candidates:
                 cls._write_record(connection, record)
             connection.execute("COMMIT")
@@ -1077,11 +1123,7 @@ class EvidenceStore:
         connection = cls._connect(workdir)
         try:
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                "SELECT created_at FROM evidence_records WHERE evidence_id = ?",
-                (record.evidence_id,),
-            ).fetchone()
-            record.created_at = str(row["created_at"] or "") if row else (record.created_at or now)
+            record.created_at = record.created_at or now
             record.updated_at = now
             cls._write_record(connection, record)
             connection.execute("COMMIT")
@@ -1097,6 +1139,8 @@ class EvidenceStore:
         cls,
         new_records: list[EvidenceRecord],
         workdir: Optional[str] = None,
+        *,
+        embed: bool = True,
     ) -> list[EvidenceRecord]:
         """Prepare embeddings in one batch and upsert in one transaction."""
         candidates = [
@@ -1104,17 +1148,17 @@ class EvidenceStore:
         ]
         if not candidates:
             return []
-        candidates = cls._prepare_records(candidates, workdir)
+        candidates = (
+            cls._prepare_records(candidates, workdir)
+            if embed
+            else [cls._normalize_record(record) for record in candidates]
+        )
         now = _utc_now()
         connection = cls._connect(workdir)
         try:
             connection.execute("BEGIN IMMEDIATE")
             for record in candidates:
-                row = connection.execute(
-                    "SELECT created_at FROM evidence_records WHERE evidence_id = ?",
-                    (record.evidence_id,),
-                ).fetchone()
-                record.created_at = str(row["created_at"] or "") if row else (record.created_at or now)
+                record.created_at = record.created_at or now
                 record.updated_at = now
                 cls._write_record(connection, record)
             connection.execute("COMMIT")
@@ -1124,6 +1168,54 @@ class EvidenceStore:
             raise
         finally:
             connection.close()
+
+    @classmethod
+    def delete_many(
+        cls,
+        evidence_ids: Iterable[str],
+        workdir: Optional[str] = None,
+        *,
+        keep_bookmarks: bool = False,
+    ) -> int:
+        ids = list(dict.fromkeys(str(item).strip() for item in evidence_ids if str(item).strip()))
+        if not ids:
+            return 0
+        with cls._open(workdir) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                sql = "DELETE FROM evidence_records WHERE evidence_id=?"
+                if keep_bookmarks:
+                    sql += " AND evidence_id NOT IN (SELECT evidence_id FROM evidence_bookmarks)"
+                count = connection.executemany(sql, [(item,) for item in ids]).rowcount
+                connection.execute("COMMIT")
+            except Exception:
+                connection.execute("ROLLBACK")
+                raise
+        return count if keep_bookmarks else len(ids)
+
+    @classmethod
+    def touch_many(
+        cls,
+        evidence_ids: Iterable[str],
+        workdir: Optional[str] = None,
+    ) -> int:
+        ids = list(dict.fromkeys(str(item).strip() for item in evidence_ids if str(item).strip()))
+        if not ids:
+            return 0
+        now = _utc_now()
+        with cls._open(workdir) as connection:
+            # Never write back a stale copy of the full payload after another
+            # thread has changed its status. No re-embedding or FTS update.
+            connection.execute("BEGIN IMMEDIATE")
+            count = connection.executemany(
+                """UPDATE evidence_records SET payload_json=json_set(payload_json,
+                   '$.metadata.last_used_at',?, '$.metadata.use_count',
+                   coalesce(json_extract(payload_json,'$.metadata.use_count'),0)+1)
+                   WHERE evidence_id=? AND json_valid(payload_json)""",
+                [(now, key) for key in ids],
+            ).rowcount
+            connection.commit()
+            return count
 
     @classmethod
     def get(cls, evidence_id: str, workdir: Optional[str] = None) -> EvidenceRecord | None:
@@ -1136,6 +1228,17 @@ class EvidenceStore:
                 (normalized,),
             ).fetchone()
         return cls._record_from_row(row) if row else None
+
+    @classmethod
+    @contextmanager
+    def publication_lock(cls, *, workdir):
+        """Hold writers until an independent Wiki transaction has committed."""
+        with cls._open(workdir) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            finally:
+                connection.rollback()
 
     @classmethod
     def get_many(
@@ -1158,11 +1261,172 @@ class EvidenceStore:
                     f"SELECT evidence_id,payload_json FROM evidence_records "
                     f"WHERE evidence_id IN ({placeholders})",
                     batch,
-                ).fetchall()
+                )
                 for row in rows:
                     record = cls._record_from_row(row)
                     result[record.evidence_id] = record
         return result
+
+    @classmethod
+    def refresh_paper_previews(cls, doc_id, *, workdir, digest, pages, tables, figures):
+        """Relink previously cited rows beyond the pre-sync window and imported excerpts.
+
+        Only artifact pointers are patched, inside a single transaction. Nothing from
+        a stale in-memory object can overwrite a concurrent lifecycle decision.
+        """
+        if not doc_id or not digest or not pages:
+            return 0
+        with cls._open(workdir) as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute("""
+                SELECT evidence_id, json_extract(payload_json,'$.artifact_refs'),
+                       json_extract(payload_json,'$.citations[0]'),
+                       json_extract(payload_json,'$.metadata.paper_chunk.source_pages'),
+                       json_extract(payload_json,'$.metadata.asset_sha256'),
+                       json_extract(payload_json,'$.metadata.source_sha256'),
+                       json_extract(payload_json,'$.source_path')
+                FROM evidence_records
+                WHERE json_valid(payload_json)
+                  AND coalesce(json_extract(payload_json,'$.metadata.paper_doc_id'),
+                               json_extract(payload_json,'$.artifact_refs.doc_id'),
+                               json_extract(payload_json,'$.citations[0].doc_id'))=?
+                  AND source_type='paper' AND kind NOT LIKE 'paper_%_image'
+            """, (doc_id,))
+            changes = []
+            for eid, raw, first, source, assets, sha, path in rows:
+                if (sha or json.loads(assets or "{}").get(path)) != digest:
+                    continue
+                current = json.loads(raw or "{}")
+                citation = json.loads(first or "{}")
+                numbers = json.loads(source or "[]") or [citation.get("page")]
+                images = [pages[n] for n in numbers if n in pages]
+                if not images:
+                    continue
+                updated = dict(current, page_image_path=images[0])
+                if not sha:
+                    updated["page_image_paths"] = images
+                    updated["figure_image_paths"] = [p for n in numbers for p in figures.get(n, [])]
+                    if citation.get("table_id") in tables:
+                        updated["table_image_path"] = tables[citation["table_id"]]
+                if updated != current:
+                    changes.append((json.dumps(updated, ensure_ascii=False), eid))
+            db.executemany("""UPDATE evidence_records SET
+                payload_json=json_set(payload_json, '$.artifact_refs', json(?)) WHERE evidence_id=?""", changes)
+            db.commit()
+            return len(changes)
+
+    @classmethod
+    def statuses(cls, evidence_ids: Iterable[str], *, workdir=None) -> dict[str, str]:
+        """Check reference coverage without loading excerpts, images or vectors."""
+        ids = _clean_list(list(evidence_ids))
+        if not ids:
+            return {}
+        result = {}
+        with cls._open(workdir) as db:
+            db.execute("BEGIN")
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                slots = ",".join("?" for _ in batch)
+                result.update(db.execute(
+                    f"SELECT evidence_id,status FROM evidence_records WHERE evidence_id IN ({slots})", batch))
+        return result
+
+    @classmethod
+    def saved_ids(cls, ids, *, workdir):
+        if not isinstance(ids, list) or len(ids) > 500 or not all(isinstance(i, str) and len(i) <= 512 for i in ids):
+            raise ValueError("每次最多查询 500 个证据编号")
+        with cls._open(workdir) as db:
+            return [row[0] for row in db.execute(
+                "SELECT evidence_id FROM evidence_bookmarks WHERE evidence_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(ids),))]
+
+    @classmethod
+    def bookmark_many(cls, sources: dict[str, str], *, workdir) -> list[str]:
+        """Pin exactly the shown versions, all or none. Never update a source."""
+        if not 1 <= len(sources) <= 50:
+            raise ValueError("每次可收藏 1–50 条证据。")
+        with cls._open(workdir) as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute("SELECT evidence_id,payload_json FROM evidence_records WHERE evidence_id IN "
+                              "(SELECT value FROM json_each(?))", (json.dumps(list(sources)),)).fetchall()
+            for row in rows:
+                record = cls._record_from_row(row)
+                if record.status != "active" or sources.get(record.evidence_id) != record.source_version:
+                    raise ValueError("来源已变化，请刷新后再收藏。")
+            if len(rows) != len(sources):
+                raise ValueError("来源已缺失，请刷新后再收藏。")
+            now = _utc_now()
+            db.executemany("INSERT OR IGNORE INTO evidence_bookmarks(evidence_id,saved_at,source_version) VALUES(?,?,?)",
+                           [(eid, now, version) for eid, version in sources.items()])
+            db.commit()
+        return list(sources)
+
+    @classmethod
+    def bookmark(cls, evidence_id: str, *, saved: bool, workdir, expected_source: str = ""):
+        """Workspace-local pointer. Saving is idempotent and never mutates or embeds the source."""
+        if type(saved) is not bool:
+            raise ValueError("请选择收藏或取消收藏。")
+        with cls._open(workdir) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT evidence_id,payload_json FROM evidence_records WHERE evidence_id=?",
+                             (evidence_id,)).fetchone()
+            if not row:
+                raise ValueError("证据已不存在。")
+            if saved:
+                record = cls._record_from_row(row)
+                version = record.source_version
+                if expected_source and (version != expected_source or record.status != "active"):
+                    raise ValueError("原始证据已更新，请刷新后再收藏。")
+                db.execute("INSERT OR IGNORE INTO evidence_bookmarks(evidence_id,saved_at,source_version) VALUES(?,?,?)",
+                           (evidence_id, _utc_now(), version))
+            else:
+                db.execute("DELETE FROM evidence_bookmarks WHERE evidence_id=?", (evidence_id,))
+            db.commit()
+        return {"evidence_id": evidence_id, "saved": saved}
+
+    @classmethod
+    def browse(cls, *, workdir, query="", status="", doc_id="", limit=25, offset=0, saved_only=False):
+        """Owner inventory; SQL counts and stable pages, no vectors or remote calls."""
+        if status and status not in EVIDENCE_STATUSES:
+            raise ValueError("无效的证据状态")
+        document = ("coalesce(json_extract(payload_json,'$.metadata.paper_doc_id'),"
+                    "json_extract(payload_json,'$.artifact_refs.doc_id'),"
+                    "json_extract(payload_json,'$.citations[0].doc_id'))")
+        filters, args = ["json_valid(payload_json)"], []
+        if doc_id:
+            filters.append(document + "=?")
+            args.append(doc_id)
+        if query.strip():
+            filters.append("(instr(lower(evidence_id),lower(?))>0 OR instr(lower(source_id),lower(?))>0 "
+                           "OR instr(lower(json_extract(payload_json,'$.title')),lower(?))>0 "
+                           "OR instr(lower(json_extract(payload_json,'$.content')),lower(?))>0)")
+            args.extend([query.strip()[:200]] * 4)
+        where = " AND ".join(filters) or "1"
+        saved = "evidence_id IN (SELECT evidence_id FROM evidence_bookmarks)"
+        with cls._open(workdir) as db:
+            db.execute("BEGIN")
+            saved_total = db.execute(f"SELECT count(*) FROM evidence_records WHERE {saved} AND {where}", args).fetchone()[0]
+            order = "created_at DESC,evidence_id DESC"
+            if saved_only:
+                where += " AND " + saved
+                order = ("(SELECT saved_at FROM evidence_bookmarks b "
+                         "WHERE b.evidence_id=evidence_records.evidence_id) DESC,evidence_id DESC")
+            counts = {row[0]: row[1] for row in db.execute(
+                f"SELECT status,count(*) FROM evidence_records WHERE {where} GROUP BY status", args)}
+            if status:
+                where += " AND status=?"
+                args.append(status)
+            rows = db.execute(f"""
+                SELECT evidence_id,kind,status,source_type,source_id,updated_at,{document} doc_id,
+                       {saved} AS saved, json_extract(payload_json,'$.title') title,
+                       json_extract(payload_json,'$.locator') locator,
+                       substr(json_extract(payload_json,'$.content'),1,180) excerpt
+                  FROM evidence_records WHERE {where} ORDER BY {order}
+                 LIMIT ? OFFSET ?
+            """, [*args, min(100, max(1, limit)), max(0, offset)])
+            return {"items": [dict(row, saved=bool(row["saved"])) for row in rows], "counts": counts,
+                    "saved_total": saved_total,
+                    "total": counts.get(status, 0) if status else sum(counts.values())}
 
     @classmethod
     def exists(cls, evidence_id: str, workdir: Optional[str] = None) -> bool:
@@ -1181,6 +1445,9 @@ class EvidenceStore:
         evidence_id: str,
         status: str,
         *,
+        actor: str = "cli",
+        reason: str = "",
+        expected_revision: str | None = None,
         workdir: Optional[str] = None,
     ) -> EvidenceRecord | None:
         """Update lifecycle state without changing the stable Evidence ID."""
@@ -1188,11 +1455,55 @@ class EvidenceStore:
         normalized_status = _clean_string(status).lower()
         if normalized_status not in EVIDENCE_STATUSES:
             raise ValueError(f"Unsupported evidence status: {status}")
-        record = cls.get(evidence_id, workdir=workdir)
-        if record is None:
-            return None
-        record.status = normalized_status
-        return cls.upsert(record, workdir=workdir)
+        with cls._open(workdir) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT evidence_id,payload_json FROM evidence_records WHERE evidence_id=?",
+                (_clean_string(evidence_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            record = cls._record_from_row(row)
+            if expected_revision is not None and cls._revision(connection, record) != expected_revision:
+                raise ValueError("证据已更新，请刷新后重新确认。")
+            if normalized_status != record.status:
+                record.status = normalized_status
+                record.updated_at = _utc_now()
+                cls._write_record(connection, record, actor=actor, reason=reason, lifecycle=True)
+            connection.commit()
+            return record
+
+    @staticmethod
+    def _revision(connection, record):
+        version = connection.execute(
+            "SELECT max(version) FROM evidence_history WHERE evidence_id=?", (record.evidence_id,)
+        ).fetchone()[0] or 0
+        return f"{record.source_version}:{record.status}:{version}"
+
+    @classmethod
+    def history(cls, evidence_id: str, *, workdir=None, offset=0, limit=20):
+        with cls._open(workdir) as connection:
+            connection.execute("BEGIN")
+            row = connection.execute(
+                "SELECT evidence_id,payload_json FROM evidence_records WHERE evidence_id=?", (evidence_id,)
+            ).fetchone()
+            if not row:
+                return None
+            record = cls._record_from_row(row)
+            rows = connection.execute(
+                "SELECT * FROM evidence_history WHERE evidence_id=? ORDER BY version DESC LIMIT ? OFFSET ?",
+                (evidence_id, min(100, max(1, limit)), max(0, offset)),
+            )
+            entries = []
+            for row in rows:
+                entry = dict(row)
+                entry["previous"] = json.loads(entry.pop("previous_json"))
+                entries.append(entry)
+            saved = connection.execute("SELECT saved_at,source_version FROM evidence_bookmarks WHERE evidence_id=?",
+                                       (evidence_id,)).fetchone()
+            return {"record": record, "revision": cls._revision(connection, record), "history": entries,
+                    "saved": bool(saved), "saved_at": saved[0] if saved else "",
+                    "changed_since_save": bool(saved and saved[1] != record.source_version)}
 
     @classmethod
     def _add_graph_node(
@@ -1793,89 +2104,90 @@ class EvidenceStore:
                 f"Evidence id does not exist: {target_id}",
             )
 
+        from .assets import asset_checker
+
         asset_counts = {'file_count': 0, 'checked_file_count': 0, 'verified_file_count': 0}
         assets_truncated = False
-        verified_paths: set[str] = set()
-        for record in target_records:
-            from .assets import check_assets
-            asset_report = check_assets(record, workdir=cls._resolve_workdir(workdir), verify=verify_assets, verified_paths=verified_paths)
-            for key in asset_counts:
-                asset_counts[key] += asset_report[key]
-            issues.extend(asset_report['issues'])
-            if asset_report['truncated']:
-                assets_truncated = True
-                add_issue('warn', 'asset_checks_truncated', 'Only a bounded subset of source files was checked.', record=record)
-            if not (record.source_id or record.source_path):
-                add_issue(
-                    "warn",
-                    "missing_source",
-                    "Evidence has neither source_id nor source_path.",
-                    record=record,
-                )
-            if record.source_type.lower() == "paper" and not _has_citation_locator(record):
-                add_issue(
-                    "warn",
-                    "missing_locator",
-                    "Paper evidence has no page/table/chunk locator.",
-                    record=record,
-                )
-            if record.source_type.lower() == "paper" and not record.citations and not record.metadata.get("paper_anchor"):
-                add_issue(
-                    "warn",
-                    "missing_anchor",
-                    "Paper evidence has no citation anchor metadata.",
-                    record=record,
-                )
-            if include_semantic_hints and not record.claims:
-                add_issue(
-                    "warn",
-                    "missing_claims",
-                    "Evidence has no normalized claims.",
-                    record=record,
-                )
-            if include_semantic_hints and not record.entities:
-                add_issue(
-                    "info",
-                    "missing_entities",
-                    "Evidence has no extracted entities.",
-                    record=record,
-                )
-            if not record.search_text:
-                add_issue(
-                    "warn",
-                    "missing_search_text",
-                    "Evidence search_text is missing and should be rebuilt.",
-                    record=record,
-                )
-            if not record.embedding:
-                add_issue(
-                    "info",
-                    "missing_embedding",
-                    "Evidence embedding is missing; search may fall back to lexical matching.",
-                    record=record,
-                )
-            if record.embedding and not record.embedding_version:
-                add_issue(
-                    "info",
-                    "unknown_embedding_version",
-                    "Evidence embedding has no version and will use lexical ranking.",
-                    record=record,
-                )
-            expected_hash = hashlib.sha256(record.content.encode("utf-8")).hexdigest()
-            if not record.content_hash or record.content_hash != expected_hash:
-                add_issue(
-                    "error",
-                    "content_hash_mismatch",
-                    "Evidence content hash is missing or does not match its payload.",
-                    record=record,
-                )
-            if record.status != "active":
-                add_issue(
-                    "warn",
-                    f"evidence_{record.status}",
-                    f"Evidence lifecycle status is {record.status}.",
-                    record=record,
-                )
+        with asset_checker(cls._resolve_workdir(workdir), verify=verify_assets, verified_paths=set()) as check_assets:
+            for record in target_records:
+                asset_report = check_assets(record)
+                for key in asset_counts:
+                    asset_counts[key] += asset_report[key]
+                issues.extend(asset_report['issues'])
+                if asset_report['truncated']:
+                    assets_truncated = True
+                    add_issue('warn', 'asset_checks_truncated', 'Only a bounded subset of source files was checked.', record=record)
+                if not (record.source_id or record.source_path):
+                    add_issue(
+                        "warn",
+                        "missing_source",
+                        "Evidence has neither source_id nor source_path.",
+                        record=record,
+                    )
+                if record.source_type.lower() == "paper" and not _has_citation_locator(record):
+                    add_issue(
+                        "warn",
+                        "missing_locator",
+                        "Paper evidence has no page/table/chunk locator.",
+                        record=record,
+                    )
+                if record.source_type.lower() == "paper" and not record.citations and not record.metadata.get("paper_anchor"):
+                    add_issue(
+                        "warn",
+                        "missing_anchor",
+                        "Paper evidence has no citation anchor metadata.",
+                        record=record,
+                    )
+                if include_semantic_hints and not record.claims:
+                    add_issue(
+                        "warn",
+                        "missing_claims",
+                        "Evidence has no normalized claims.",
+                        record=record,
+                    )
+                if include_semantic_hints and not record.entities:
+                    add_issue(
+                        "info",
+                        "missing_entities",
+                        "Evidence has no extracted entities.",
+                        record=record,
+                    )
+                if not record.search_text:
+                    add_issue(
+                        "warn",
+                        "missing_search_text",
+                        "Evidence search_text is missing and should be rebuilt.",
+                        record=record,
+                    )
+                if not record.embedding:
+                    add_issue(
+                        "info",
+                        "missing_embedding",
+                        "Evidence embedding is missing; search may fall back to lexical matching.",
+                        record=record,
+                    )
+                if record.embedding and not record.embedding_version:
+                    add_issue(
+                        "info",
+                        "unknown_embedding_version",
+                        "Evidence embedding has no version and will use lexical ranking.",
+                        record=record,
+                    )
+                expected_hash = hashlib.sha256(record.content.encode("utf-8")).hexdigest()
+                if not record.content_hash or record.content_hash != expected_hash:
+                    add_issue(
+                        "error",
+                        "content_hash_mismatch",
+                        "Evidence content hash is missing or does not match its payload.",
+                        record=record,
+                    )
+                if record.status != "active":
+                    add_issue(
+                        "warn",
+                        f"evidence_{record.status}",
+                        f"Evidence lifecycle status is {record.status}.",
+                        record=record,
+                    )
 
         content_signatures: dict[str, list[str]] = {}
         for record in target_records:
@@ -2017,9 +2329,10 @@ class EvidenceStore:
                 where.append("EXISTS(SELECT 1 FROM _FACETS_ f WHERE f.evidence_id=e.evidence_id AND f.facet=? AND f.value=?)")
                 parameters.extend([facet, value])
         with cls._open(workdir) as connection:
-            from .maintenance import active_tables, meta
+            from .maintenance import meta_values, tables
             connection.execute('BEGIN')
-            fts, facets, _ = active_tables(connection)
+            index = meta_values(connection, "active_generation", "vector_path", "vector_version")
+            fts, facets, _ = tables(index.get("active_generation", ""))
             where = [clause.replace('_FACETS_', facets) for clause in where]
             if allowed_ids is not None:
                 allowed = _clean_list(list(allowed_ids))
@@ -2031,8 +2344,8 @@ class EvidenceStore:
                 where.append("e.evidence_id IN (SELECT id FROM allowed_evidence)")
             eligible_where = list(where)
             eligible_parameters = list(parameters)
-            vector_path = meta(connection, 'vector_path')
-            vector_version = meta(connection, 'vector_version')
+            vector_path = index.get("vector_path", "")
+            vector_version = index.get("vector_version", "")
             join = ""
             order = "e.created_at,e.evidence_id"
             candidate_limit = safe_limit
@@ -2047,12 +2360,12 @@ class EvidenceStore:
                 "SELECT e.evidence_id,e.payload_json FROM evidence_records e" + join
                 + " WHERE " + predicate + " ORDER BY " + order + " LIMIT ?",
                 [*parameters, candidate_limit],
-            ).fetchall()
+            )
+            filtered = [cls._record_from_row(row) for row in rows]
             selective = bool(required_tags or required_entities or kind or source_type or stage_id or workflow_run_id or allowed_ids is not None)
             eligible = None
             if selective and query_text and vector_path and os.getenv('TCODE_EVIDENCE_SEMANTIC_SEARCH', '1') != '0':
                 eligible = connection.execute("SELECT e.evidence_id,e.updated_at,e.content_hash FROM evidence_records e WHERE " + (' AND '.join(eligible_where) or '1'), eligible_parameters).fetchall()
-        filtered = [cls._record_from_row(row) for row in rows]
         if not query_text:
             return filtered
         semantic_ids: list[str] = []
@@ -2112,10 +2425,12 @@ class EvidenceStore:
                         from .maintenance import put_meta
                         put_meta(connection, 'semantic_query_error_until', time.time() + 60)
         if semantic_ids:
-            candidates = cls.get_many([*[r.evidence_id for r in filtered], *semantic_ids], workdir=workdir)
+            lexical_ids = [record.evidence_id for record in filtered]
+            filtered.clear()
+            candidates = cls.get_many([*lexical_ids, *semantic_ids], workdir=workdir)
             # Reciprocal rank fusion avoids comparing BM25 with cosine scales.
             scores: dict[str, float] = {}
-            for ranking in ([r.evidence_id for r in filtered], semantic_ids):
+            for ranking in (lexical_ids, semantic_ids):
                 for position, identifier in enumerate(ranking, 1):
                     scores[identifier] = scores.get(identifier, 0) + 1 / (60 + position)
             # Revalidate mutable lifecycle after vector search, before returning records.
@@ -2146,7 +2461,7 @@ class EvidenceStore:
 def format_evidence_records(records: Iterable[EvidenceRecord], *, content_chars: int = 300) -> str:
     lines: list[str] = []
     for index, record in enumerate(records, 1):
-        marker = f"[evidence:{record.evidence_id}]"
+        marker = record.citation_marker
         title = f" {record.title}" if record.title else ""
         source = " / ".join(
             part

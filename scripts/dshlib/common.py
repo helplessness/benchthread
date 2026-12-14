@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -16,6 +17,68 @@ def repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def relative_path(path: Path, root: Path) -> str:
+    return path.resolve().relative_to(root.resolve()).as_posix()
+
+
+def attribute_name(node: ast.AST) -> str:
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+    return ".".join(reversed(parts))
+
+
+def keyword_argument(call: ast.Call, name: str) -> ast.AST | None:
+    return next((item.value for item in call.keywords if item.arg == name), None)
+
+
+def call_argument(call: ast.Call, position: int, keyword: str) -> ast.AST | None:
+    value = keyword_argument(call, keyword)
+    if value is not None:
+        return value
+    return call.args[position] if len(call.args) > position else None
+
+
+def iter_python_files(root: Path, source_roots: Iterable[Path]) -> Iterable[Path]:
+    for relative_root in source_roots:
+        source_root = root / relative_root
+        if not source_root.is_dir():
+            continue
+        for path in sorted(source_root.rglob("*.py")):
+            if "__pycache__" not in path.parts:
+                yield path
+
+
+def parse_python_source(path: Path) -> tuple[str, ast.Module]:
+    source = path.read_text(encoding="utf-8")
+    try:
+        return source, ast.parse(source, filename=str(path))
+    except SyntaxError as exc:
+        raise RuntimeError(f"cannot parse {path}: {exc}") from exc
+
+
+def literal_value(node: ast.AST | None, default: Any = None) -> Any:
+    """读取静态字面量，动态表达式返回指定默认值。"""
+    if node is None:
+        return default
+    try:
+        return ast.literal_eval(node)
+    except (TypeError, ValueError, SyntaxError):
+        return default
+
+
+def expression_text(node: ast.AST | None) -> str:
+    if node is None:
+        return "<missing>"
+    try:
+        return ast.unparse(node)
+    except Exception:
+        return type(node).__name__
+
+
 def stable_json(value: Any) -> str:
     """把 JSON 兼容对象渲染为键排序且结尾带换行的稳定文本。"""
 
@@ -27,8 +90,11 @@ def atomic_write_text(path: Path, content: str) -> None:
 
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(f"{path.suffix}.{uuid.uuid4().hex}.tmp")
-    temporary.write_text(content, encoding="utf-8")
-    os.replace(temporary, path)
+    try:
+        temporary.write_text(content, encoding="utf-8", newline="\n")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def check_or_write(path: Path, content: str, *, check: bool) -> bool:

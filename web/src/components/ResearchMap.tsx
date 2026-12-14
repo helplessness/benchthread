@@ -53,6 +53,17 @@ export default function ResearchMap(props: { project: ResearchProject; workspace
   const currentZoom = () => analysis() ? analysisZoom() : zoom();
   const updateZoom = (value: number) => analysis() ? setAnalysisZoom(value) : setZoom(value);
   let canvas: HTMLDivElement | undefined;
+  let inspector: HTMLElement | undefined;
+  let observer: ResizeObserver | undefined;
+  function attachCanvas(element: HTMLDivElement) {
+    canvas = element;
+    observer?.disconnect();
+    observer = new ResizeObserver(entries => {
+      if (entries[0].contentRect.width > 0) centerNode();
+    });
+    observer.observe(element);
+  }
+  onCleanup(()=>observer?.disconnect());
   let mapElement: HTMLElement | undefined;
   const [enlarged, setEnlarged] = createSignal(false);
   let locateFrame = 0;
@@ -136,17 +147,41 @@ export default function ResearchMap(props: { project: ResearchProject; workspace
   const relation = (n: Detail) => n.kind === 'experiment' && n.parent.startsWith('experiment:') ? '延续自' : n.kind === 'experiment' && n.parent.startsWith('session:') ? '来源会话' : '归属';
   const locate = () => {
     updateExpanded(new Set([...currentExpanded(), ...researchMapAncestors(nodes(), selected())]));
+    centerNode();
+  };
+  const centerNode = () => {
     cancelAnimationFrame(locateFrame);
     locateFrame = requestAnimationFrame(() => {
       const p = layout().points.get(selected());
       if (canvas && p) canvas.scrollTo({ left: Math.max(0, p.x * currentZoom() + 20 - canvas.clientWidth / 2), top: Math.max(0, p.y * currentZoom() + 50 - canvas.clientHeight / 2), behavior: 'instant' });
     });
   };
-  const switchView = (next: 'overview' | 'analysis') => { setHovered(''); setView(next); locate(); };
+  function revealDetail() {
+    requestAnimationFrame(()=>{
+      if (!inspector?.isConnected || !detailOpen()) return;
+      inspector.scrollTop = 0;
+      inspector.focus({preventScroll:true});
+      inspector.scrollIntoView({block:'nearest',behavior:'instant'});
+    });
+  }
+  function closeDetail() {
+    setDetailOpen(false);
+    requestAnimationFrame(()=>{
+      const target = canvas?.querySelector<HTMLButtonElement>('.research-map-node.selected');
+      target?.focus({preventScroll:true});
+      target?.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
+    });
+  }
+  const switchView = (next: 'overview' | 'analysis') => {
+    setHovered(''); setView(next); locate();
+    if (detailOpen()) revealDetail();
+  };
   const toggleNode = (n: Detail) => {
     setSelected(n.id); setDetailOpen(true);
     if (childCount(n.id)) { const next = new Set(currentExpanded()); if (next.has(n.id)) next.delete(n.id); else next.add(n.id); updateExpanded(next); }
     props.onSelected?.(n.id);
+    centerNode();
+    revealDetail();
   };
   const overview = () => { updateExpanded(new Set(['project'])); setSelected('project'); setDetailOpen(false); locate(); };
   const linkPath = (n: Detail) => { const a = point(n.parent), b = point(n.id);
@@ -158,13 +193,35 @@ export default function ResearchMap(props: { project: ResearchProject; workspace
     if (!open) { mapElement?.removeAttribute('popover'); setWindowNotice(''); }
   }}>
     <Show when={windowNotice()}><p role="status">{windowNotice()}</p></Show>
-    <header><Show when={!props.snapshotObjects||props.standalone}><div><h3>研究地图 <small>预览</small></h3><p>{analysis() ? '查看研究对象及已记录关系，点击节点核对详情。' : '点击光球或会话展开分支；点击实验查看详情。'}连线仅表示记录中的归属与延续。</p></div></Show><div class="research-map-actions"><button type="button" disabled={loading()} onClick={overview}>重置视图</button><Show when={!analysis()}><button type="button" aria-pressed={!floating()} title="暂停光球呼吸、节点游动与连线流光。系统开启减少动态效果时自动停止动画。" onClick={() => setFloating(v => !v)}>{floating() ? '暂停特效' : '继续特效'}</button></Show><button type="button" disabled={loading()} onClick={() => updateExpanded(new Set(nodes().map(n => n.id)))}>全部展开</button><button type="button" disabled={loading()} onClick={() => { updateExpanded(new Set<string>()); setDetailOpen(false); }}>全部折叠</button><button type="button" disabled={loading()} onClick={() => setRevision(v => v + 1)}>刷新地图</button><Show when={!props.standalone}><button type="button" class="research-map-popout" onClick={openWindow}>{enlarged() ? '退出放大' : '展开放大 · 独立窗口'}</button></Show></div></header>
+    <header>
+      <Show when={!props.snapshotObjects || props.standalone}>
+        <h3>研究地图 <small>预览</small></h3>
+      </Show>
+      <div class="research-map-actions">
+        <button type="button" disabled={loading()} onClick={overview}>重置视图</button>
+        <Show when={!props.standalone}>
+          <button type="button" class="research-map-popout" onClick={openWindow}
+            title={enlarged() ? '退出放大' : '放大查看或在独立窗口打开'}>{enlarged() ? '退出放大' : '放大查看'}</button>
+        </Show>
+        <details class="research-map-tools" onKeyDown={event => {
+          if (event.key !== 'Escape' || !event.currentTarget.open) return;
+          event.preventDefault(); event.stopPropagation(); event.currentTarget.open = false;
+          event.currentTarget.querySelector('summary')?.focus();
+        }}>
+          <summary>更多</summary>
+          <div><Show when={!analysis()}><button type="button" aria-pressed={!floating()} title="暂停光球呼吸、节点游动与连线流光。系统开启减少动态效果时自动停止动画。" onClick={() => setFloating(v => !v)}>{floating() ? '暂停特效' : '继续特效'}</button></Show><button type="button" disabled={loading()} onClick={() => updateExpanded(new Set(nodes().map(n => n.id)))}>全部展开</button><button type="button" disabled={loading()} onClick={() => { updateExpanded(new Set<string>()); setDetailOpen(false); }}>全部折叠</button><button type="button" disabled={loading()} onClick={() => setRevision(v => v + 1)}>刷新地图</button></div>
+          <p>{analysis() ? '点击节点核对详情。' : '点击光球或会话展开分支，点击实验查看详情。'}连线仅表示记录中的归属与延续。</p>
+        </details>
+      </div>
+    </header>
     <div class="research-map-view-switch" role="group" aria-label="研究地图查看方式"><button type="button" aria-pressed={!analysis()} onClick={() => switchView('overview')}>研究全景</button><button type="button" aria-pressed={analysis()} onClick={() => switchView('analysis')}>结构分析</button><button type="button" disabled={loading() || !!error()} onClick={locate}>定位当前对象</button><span role="status">当前对象：{detail()?.title || props.project.title}</span></div>
     <Show when={analysis()}><div class="research-map-legend" aria-label="研究对象类型"><For each={[...new Set(nodes().map(n=>n.kind))]}>{kind=><span data-kind={kind}>{kinds[kind]}</span>}</For></div></Show>
     <Show when={loading()}><p role="status">正在读取会话与实验…</p></Show><Show when={error()}><p role="alert">{error()}，请刷新重试。</p></Show>
-    <Show when={!loading() && !error()}><div class="research-map-stage" data-detail-open={detailOpen()} onKeyDown={e => { if (e.key === 'Escape' && !enlarged()) setDetailOpen(false); }}>
+    <Show when={!loading() && !error()}><div class="research-map-stage" data-detail-open={detailOpen()} onKeyDown={e => {
+      if (e.key === 'Escape' && !e.defaultPrevented && detailOpen()) { e.preventDefault(); e.stopPropagation(); closeDetail(); }
+    }}>
       <div class="research-map-stage-caption"><span>{props.snapshotObjects ? '已保存版本 · 归属与实验延续' : '课题 → 会话 → 实验'}</span><span>{props.snapshotObjects ? `${nodes().length} 个记录节点` : `${sessions().length} 个会话 / ${experiments().length} 个实验`}</span></div>
-      <div ref={canvas} class="research-map-canvas" tabIndex={0} aria-label={analysis() ? '可滚动研究结构分析' : '可滚动动态研究地图'}><div style={{ width: `${layout().width * currentZoom()}px`, height: `${layout().height * currentZoom()}px` }}><div class="research-map-space" style={{ width: `${layout().width}px`, height: `${layout().height}px`, transform: `scale(${currentZoom()})` }}><div class="research-map-universe">
+      <div ref={attachCanvas} class="research-map-canvas" tabIndex={0} aria-label={analysis() ? '可滚动研究结构分析' : '可滚动动态研究地图'}><div style={{ width: `${layout().width * currentZoom()}px`, height: `${layout().height * currentZoom()}px` }}><div class="research-map-space" style={{ width: `${layout().width}px`, height: `${layout().height}px`, transform: `scale(${currentZoom()})` }}><div class="research-map-universe">
         <svg class="research-map-links" width={layout().width} height={layout().height} aria-hidden="true"><defs><marker id={`research-arrow-${id}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="context-stroke" stroke-width="1.5" /></marker></defs><For each={nodes().filter(n => n.parent)}>{n => <g data-kind={n.kind} data-change={changeMark(n.id)?.parentChanged?'relation':changeMark(n.id)?.status==='changed'?undefined:changeMark(n.id)?.status} classList={{ visible: point(n.id).visible, highlighted: selected() === n.id || selected() === n.parent || hovered() === n.id || hovered() === n.parent }}><path class="research-map-link-base" d={linkPath(n)} marker-end={analysis()?`url(#research-arrow-${id})`:undefined} /><Show when={!analysis()}><path class="research-map-link-flow" d={linkPath(n)} pathLength="100" /></Show><Show when={analysis()}><text class="research-map-relation-label" x={relationX(n)} y={(point(n.parent).y + point(n.id).y) / 2 - 10} text-anchor="middle">{changeMark(n.id)?.parentChanged?'关系修改 · ':''}{relation(n)}</text></Show></g>}</For></svg>
         <For each={nodes()}>{n => <div class="research-map-position" data-change={changeMark(n.id)?.relationChanges.length?'relation':changeMark(n.id)?.status} data-kind={n.kind} data-visible={point(n.id).visible} data-related={!hovered()||n.id===hovered()||n.parent===hovered()||nodes().find(row=>row.id===hovered())?.parent===n.id} style={{ transform: `translate(${point(n.id).x}px, ${point(n.id).y}px)` }} inert={!point(n.id).visible} aria-hidden={!point(n.id).visible}>
           <button type="button" class="research-map-node" classList={{ selected: selected() === n.id }} aria-pressed={selected() === n.id} aria-label={`${kinds[n.kind]}：${n.title}${changeLabel(n.id)?`，${changeLabel(n.id)}`:''}${childCount(n.id) ? currentExpanded().has(n.id) ? '，点击折叠' : `，已折叠 ${collapsedCount(n.id)} 项，点击展开` : '，查看详情'}`} aria-expanded={childCount(n.id) ? currentExpanded().has(n.id) : undefined} tabIndex={point(n.id).visible ? 0 : -1} onMouseEnter={() => setHovered(n.id)} onMouseLeave={() => setHovered('')} onClick={() => toggleNode(n)}>
@@ -175,7 +232,7 @@ export default function ResearchMap(props: { project: ResearchProject; workspace
         </div>}</For>
       </div></div></div></div>
       <div class="research-map-zoom"><button type="button" aria-label="缩小地图" disabled={currentZoom() <= .4} onClick={() => updateZoom(Math.max(.4, currentZoom() - .1))}>−</button><span>{Math.round(currentZoom() * 100)}%</span><button type="button" aria-label="放大地图" disabled={currentZoom() >= 1.2} onClick={() => updateZoom(Math.min(1.2, currentZoom() + .1))}>＋</button></div>
-      <aside class="research-map-detail" data-open={detailOpen()} inert={!detailOpen()} aria-hidden={!detailOpen()} aria-label="节点详情" aria-live="polite"><button type="button" class="research-map-detail-close" aria-label="关闭节点详情" onClick={() => setDetailOpen(false)}>×</button><Show when={detail()}>{d => <><small>{kinds[d().kind]}</small><h3>{d().title}</h3><Show when={changeLabel(d().id)}><p class="research-map-change-badge">{changeLabel(d().id)}</p><For each={changeMark(d().id)?.relationChanges}>{line=><p>{line}</p>}</For></Show><p>{d().text || '暂无描述'}</p><button type="button" class="research-map-detail-locate" onClick={() => switchView(analysis() ? 'overview' : 'analysis')}>{analysis() ? '在研究全景中定位' : '在结构分析中定位'}</button><Show when={analysis()}><h4>已记录关系</h4><Show when={d().parent}><p>{relation(d())}：<button type="button" class="research-map-related" onClick={() => { setSelected(d().parent); props.onSelected?.(d().parent); locate(); }}>{nodes().find(n => n.id === d().parent)?.title}</button></p></Show><For each={nodes().filter(n => n.parent === d().id)}>{n => <p>{relation(n)} ← <button type="button" class="research-map-related" onClick={() => { setSelected(n.id); props.onSelected?.(n.id); locate(); }}>{n.title}</button></p>}</For><Show when={!d().parent && !childCount(d().id)}><p>暂无已记录关系</p></Show></Show><Show when={d().status}><p>状态：{labels[d().status!] || researchFieldText('status',d().status)}</p></Show><Show when={Object.keys(d().fields||{}).length}><details class="research-map-metadata"><summary>更多记录字段</summary><For each={Object.entries(d().fields || {}).filter(([, v]) => v !== undefined && v !== null && v !== '' && (typeof v !== 'object' || Object.keys(v).length))}>{([key, value]) => <div><h4>{key}</h4><pre>{typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value)}</pre></div>}</For></details></Show></>}</Show></aside>
+      <aside ref={inspector} tabIndex={-1} class="research-map-detail" data-open={detailOpen()} inert={!detailOpen()} aria-hidden={!detailOpen()} aria-label="节点详情" aria-live="polite"><button type="button" class="research-map-detail-close" aria-label="关闭节点详情" onClick={closeDetail}>×</button><Show when={detail()}>{d => <><small>{kinds[d().kind]}</small><h3>{d().title}</h3><Show when={changeLabel(d().id)}><p class="research-map-change-badge">{changeLabel(d().id)}</p><For each={changeMark(d().id)?.relationChanges}>{line=><p>{line}</p>}</For></Show><p class="research-map-description">{d().text || '暂无描述'}</p><button type="button" class="research-map-detail-locate" onClick={() => switchView(analysis() ? 'overview' : 'analysis')}>{analysis() ? '在研究全景中定位' : '在结构分析中定位'}</button><Show when={analysis()}><h4>已记录关系</h4><Show when={d().parent}><p>{relation(d())}：<button type="button" class="research-map-related" onClick={() => { setSelected(d().parent); props.onSelected?.(d().parent); locate(); revealDetail(); }}>{nodes().find(n => n.id === d().parent)?.title}</button></p></Show><For each={nodes().filter(n => n.parent === d().id)}>{n => <p>{relation(n)} ← <button type="button" class="research-map-related" onClick={() => { setSelected(n.id); props.onSelected?.(n.id); locate(); revealDetail(); }}>{n.title}</button></p>}</For><Show when={!d().parent && !childCount(d().id)}><p>暂无已记录关系</p></Show></Show><Show when={d().status}><p>状态：{labels[d().status!] || researchFieldText('status',d().status)}</p></Show><Show when={Object.keys(d().fields||{}).length}><details class="research-map-metadata"><summary>更多记录字段</summary><For each={Object.entries(d().fields || {}).filter(([, v]) => v !== undefined && v !== null && v !== '' && (typeof v !== 'object' || Object.keys(v).length))}>{([key, value]) => <div><h4>{key}</h4><pre>{typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value)}</pre></div>}</For></details></Show></>}</Show></aside>
     </div><Show when={!props.snapshotObjects && !sessions().length && !experiments().length}><p>当前课题还没有关联会话或实验。纳入研究记录后，光球周围会出现对应节点。</p></Show></Show>
   </section>;
 }

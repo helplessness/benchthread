@@ -14,11 +14,11 @@ import sqlite3
 import time
 import uuid
 import hashlib
-import sys
 import tempfile
 from pathlib import Path
 
 from . import feishu_media as media
+from ..runtime.sandbox.native_python import native_python_executable
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
@@ -180,11 +180,11 @@ class LarkCLI:
                   bounded_download: bool = False) -> str:
         executable = [self.executable]
         if bounded_download:
-            # The downloader cannot grow a file beyond the attachment limit, even
-            # when Content-Length is absent or dishonest. macOS/Linux backend.
-            executable = [sys.executable, '-c',
+            # The extra byte lets checked_bytes reject a short write that the
+            # downloader incorrectly reported as a successful download.
+            executable = [str(native_python_executable()), '-I', '-S', '-B', '-c',
                           'import os,resource,sys; resource.setrlimit(resource.RLIMIT_FSIZE,(int(sys.argv[1]),int(sys.argv[1]))); os.execvp(sys.argv[2],sys.argv[2:])',
-                          str(media.MAX_BYTES), self.executable]
+                          str(media.MAX_BYTES + 1), self.executable]
         process = await asyncio.create_subprocess_exec(
             *executable, *args,
             stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,

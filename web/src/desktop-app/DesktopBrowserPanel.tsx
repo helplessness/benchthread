@@ -7,6 +7,13 @@ import { sessionStore } from '../stores/session';
 import { desktop as browser, type BrowserCommand, type BrowserState } from './bridge';
 import BrowserToolbar from './BrowserToolbar';
 
+const browserHome = 'https://www.bing.com/';
+function navigationMessage(error?: string) {
+  if (error === 'browser_url_blocked') return '无法确认这是公网地址，已停止加载。请检查网址或代理的 DNS 设置。';
+  if (error === 'browser_navigation_timeout') return '页面加载超时，请检查网络后重试。';
+  return error ? '页面加载失败，请检查网址或网络后重试。' : '';
+}
+
 export default function DesktopBrowserPanel(props: BrowserLivePanelProps) {
   const [desktopBrowser, setDesktopBrowser] = createSignal(false);
   const [sidePanelOpen, setSidePanelOpen] = createSignal(false);
@@ -20,6 +27,7 @@ export default function DesktopBrowserPanel(props: BrowserLivePanelProps) {
   const manualItem = () => ({ key: 'manual', parentSessionId: props.parentSessionId, browserSessionId: manualSession(), workspaceId: props.workspaceId, agentSessionId: '', status: 'ready', action: '', title: '', url: '', frameSeq: 0, hidden: true, error: '', updatedAt: 0 });
   const [browserState, setBrowserState] = createSignal<BrowserState>({ url: '', title: '', loading: false, canGoBack: false, canGoForward: false, zoom: 1 });
   const [nativeHost, setNativeHost] = createSignal<HTMLDivElement>();
+  const [menuFrame, setMenuFrame] = createSignal('');
   const task = createBrowserTask(props, item => takenOverSession() === item.browserSessionId
     || ['waiting_login', 'login_interrupted'].includes(item.status));
   const active = createMemo(() => task() || (manualOpen() ? manualItem() : undefined));
@@ -208,13 +216,19 @@ export default function DesktopBrowserPanel(props: BrowserLivePanelProps) {
       const menuAction = (state as BrowserState & { menuAction?: string }).menuAction;
       if (menuAction) window.dispatchEvent(new CustomEvent('tcode:browser-menu-action', { detail: menuAction }));
       setBrowserState(previous => JSON.stringify(previous) === JSON.stringify(state) ? previous : state);
-      window.dispatchEvent(new CustomEvent('tcode:browser-title', { detail: {session:item.browserSessionId, title:state.title || state.url || '浏览器'} }));
-      setConnectionError(state.error ? '页面没有打开，请检查链接或网络后重试' : '');
-    } catch { if (nativeSession() === item.browserSessionId) setConnectionError('无法打开该页面，请检查网址或连接后重试'); }
+      const title = state.title || state.url || (state.error ? '页面加载失败' : '浏览器');
+      window.dispatchEvent(new CustomEvent('tcode:browser-title', { detail: {session:item.browserSessionId, title} }));
+      if (command.action !== 'state' && command.action !== 'attach') setConnectionError('');
+      return state;
+    } catch {
+      if (nativeSession() === item.browserSessionId && !['state', 'attach'].includes(command.action)) {
+        setConnectionError('浏览器操作未完成，请重试');
+      }
+    }
   };
 
   createEffect(() => {
-    const openBrowser = async (url = '') => {
+    const openBrowser = async (url: string) => {
       const browserPanel = browser?.browserPanel;
       if (!browserPanel) return;
       try {
@@ -222,13 +236,10 @@ export default function DesktopBrowserPanel(props: BrowserLivePanelProps) {
         await browser?.browserControl?.(session, 'takeover');
         batch(() => { setManualSessions(previous => [...previous, session]); setSelectedBrowser(session); setDesktopBrowser(true); setSidePanelOpen(true); });
         notifyPanel(true, session);
-        if (url) {
-          setBrowserState(previous => ({ ...previous, loading: true, error: '' }));
-          void browserPanel(session, { action: 'navigate', url }).catch(() => setConnectionError('无法打开新页面，请检查链接或连接后重试'));
-        }
+        void panelCommand({ action: 'navigate', url });
       } catch { setConnectionError('暂时无法打开手动浏览器，请重试'); }
     };
-    const openBrowserEvent = () => { void openBrowser(); };
+    const openBrowserEvent = () => { void openBrowser(browserHome); };
     window.addEventListener('tcode:open-browser', openBrowserEvent);
     const stopNewTabListener = browser?.onBrowserNewTab?.(url => { void openBrowser(url); });
     const closeBrowser = (event: Event) => {
@@ -273,14 +284,29 @@ export default function DesktopBrowserPanel(props: BrowserLivePanelProps) {
   createEffect(() => {
     const session = nativeSession();
     const host = nativeHost();
-    if (!session || !host || !sidePanelOpen() || !panelHuman() || !nativePanel() || !browser?.browserPanel) return;
+    const browserPanel = browser?.browserPanel;
+    if (!session || !host || !sidePanelOpen() || !panelHuman() || !nativePanel() || !browserPanel) return;
+    let layout: { key: string; visible: boolean } | undefined;
+    let disposed = false;
     const resize = () => {
+      if (disposed) return;
       const rect = host.getBoundingClientRect();
-      if (!host.isConnected || !host.getClientRects().length || rect.width < 1 || rect.height < 1) {
-        void browser?.browserPanel?.(session, { action: 'detach' }).catch(() => {});
-        return;
-      }
-      void panelCommand({ action: 'attach', bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } });
+      const visible = host.isConnected && host.getClientRects().length > 0 && rect.width >= 1 && rect.height >= 1;
+      const covered = !visible && host.isConnected && !!host.parentElement?.getClientRects().length;
+      const key = visible
+        ? [rect.x, rect.y, rect.width, rect.height, window.innerWidth, window.innerHeight, window.devicePixelRatio].join(',')
+        : covered ? 'covered' : 'hidden';
+      if (layout?.key === key) return;
+      const requested = { key, visible };
+      layout = requested;
+      const update = visible
+        ? panelCommand({ action: 'attach', bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } })
+        : browserPanel(session, { action: 'detach', preview: covered }).catch(() => undefined);
+      void update.then(state => {
+        if (disposed || layout !== requested) return;
+        if (!state) layout = undefined;
+        setMenuFrame(covered ? state?.preview || '' : '');
+      });
     };
     const observer = new ResizeObserver(resize);
     observer.observe(host);
@@ -294,13 +320,21 @@ export default function DesktopBrowserPanel(props: BrowserLivePanelProps) {
     const stateTimer = window.setInterval(() => {
       if (polling || document.hidden) return;
       polling = true;
-      void panelCommand({ action: 'state' }).finally(() => { polling = false; });
+      const observed = layout;
+      void panelCommand({ action: 'state' }).then(state => {
+        if (state?.attached === false && observed?.visible && observed === layout) {
+          layout = undefined;
+          resize();
+        }
+      }).finally(() => { polling = false; });
     }, 250);
     const boundsTimer = window.setInterval(resize, 1000);
     onCleanup(() => {
+      disposed = true;
+      setMenuFrame('');
       observer.disconnect(); visibilityObserver.disconnect(); window.clearInterval(stateTimer); window.clearInterval(boundsTimer);
       window.removeEventListener('resize', resize);
-      void browser?.browserPanel?.(session, { action: 'detach' }).catch(() => {});
+      void browserPanel(session, { action: 'detach' }).catch(() => {});
     });
   });
 
@@ -359,15 +393,21 @@ export default function DesktopBrowserPanel(props: BrowserLivePanelProps) {
               <header class="flex items-center justify-between gap-3 border-b border-[#26313a] px-4 py-3">
                 <div class="min-w-0">
                   <div class="text-xs font-semibold">{displayingManual() ? '手动浏览' : '你正在接管，Agent 等待交还控制'}</div>
-                  <div class="mt-0.5 truncate text-[11px]" title={browserState().url || item().url}>{browserState().title || item().title || item().url}</div>
+                  <div class="mt-0.5 truncate text-[11px]" title={browserState().url || item().url}>{browserState().title || item().title || item().url || (browserState().loading ? '正在打开网页…' : '')}</div>
                 </div>
                 <button class="shrink-0 rounded-lg border border-[#f1a02b]/60 bg-[#3a2910] px-3 py-1.5 text-xs font-semibold text-[#ffd17a]" onClick={() => void releaseControl()}>
                   {displayingManual() ? '关闭浏览器' : '交还给 Agent'}
                 </button>
               </header>
-              <BrowserToolbar state={browserState()} command={panelCommand} />
-              <Show when={connectionError()}><div class="desktop-browser-error" role="alert">{connectionError()}</div></Show>
-              <div class="relative min-h-0 flex-1 bg-white">
+              <Show when={nativeSession()} keyed>{_session => <BrowserToolbar state={browserState()} command={panelCommand} />}</Show>
+              <Show when={navigationMessage(browserState().error) || connectionError()}>{message =>
+                <div class="desktop-browser-error" role="alert">
+                  <span>{message()}</span>
+                  <Show when={browserState().failedURL}><button type="button" onClick={() => void panelCommand({ action: 'reload' })}>重试</button></Show>
+                </div>
+              }</Show>
+              <div class="desktop-browser-surface relative min-h-0 flex-1">
+                <Show when={menuFrame()}>{frame => <img class="desktop-browser-cover" aria-hidden="true" alt="" src={`data:image/jpeg;base64,${frame()}`}/>}</Show>
                 <Show when={nativePanel()} fallback={
                 <Show when={frameUrl()} fallback={<div class="flex h-full items-center justify-center text-sm text-[#7f8b93]">正在等待浏览器画面…</div>}>
                   <img

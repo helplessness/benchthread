@@ -17,10 +17,13 @@ class OllamaProvider(LLMProvider):
         self,
         base_url: str = "http://localhost:11434",
         model: str = "qwen3-coder-next:latest",
+        *,
+        max_attempts: int = 3,
     ):
         super().__init__("")
         self._base_url = base_url
         self._model = model
+        self._max_attempts = max(1, max_attempts)
         self._session: Optional[aiohttp.ClientSession] = None
 
     @property
@@ -110,7 +113,7 @@ class OllamaProvider(LLMProvider):
             ]
 
         # Retry logic for transient errors
-        max_retries = 3
+        max_retries = self._max_attempts
 
         for attempt in range(max_retries):
             try:

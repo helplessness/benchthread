@@ -1,3 +1,4 @@
+import { RefreshButton } from './PanelToolbar';
 import { confirmAction } from './FeedbackDialog';
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
 import { Portal } from 'solid-js/web';
@@ -73,6 +74,7 @@ import {
 } from './WorkflowWorkspacePanel.helpers';
 import {
   WorkflowBlockedValidation,
+  blockedWorkflowValidationStage,
   WorkflowValidationReportPanel,
   workflowValidationFailures,
 } from './WorkflowValidationReport';
@@ -190,6 +192,22 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
   let stopDagResize: (() => void) | null = null;
   let stopExecutionRecordResize: (() => void) | null = null;
   let templateSelectElement: HTMLSelectElement | undefined;
+  let runDetail!: HTMLDivElement, runList!: HTMLDetailsElement;
+  const runTitle = (run: WorkflowRun) => String(run.metadata?.template_snapshot?.display_name ||
+    templates().find(item => item.template_key === run.template_key)?.display_name || run.template_key || '工作流运行');
+  const reveal = (element?: HTMLElement | null) => {
+    if (!element?.isConnected) return;
+    element.focus({preventScroll:true});
+    element.scrollIntoView({block:'start', inline:'nearest'});
+  };
+  const openRun = (run: WorkflowRun) => {
+    setSelectedRunId(run.run_id);
+    requestAnimationFrame(() => reveal(runDetail));
+  };
+  const backToRuns = () => {
+    runList.open = true;
+    reveal(runList.querySelector<HTMLButtonElement>('button[aria-pressed=true]') || runList.querySelector('summary'));
+  };
 
   const startDagResize = (event: PointerEvent) => {
     event.preventDefault();
@@ -513,10 +531,10 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
     }
 
     const stage = focusedRunStage();
+    const blocked = blockedWorkflowValidationStage(run);
+    if (stage && blocked?.stage_id === stage.stage_id && blocked.validation_report?.diagnostic) return '';
     if (stage?.diagnostic) return `${stage.diagnostic.title}：${stage.diagnostic.message} 处理建议：${stage.diagnostic.suggestion}`;
-    if (stage?.last_error) return stage.diagnostic
-      ? `${stage.diagnostic.title}：${stage.diagnostic.message} 处理建议：${stage.diagnostic.suggestion}`
-      : '当前步骤未完成，请展开阶段状态查看具体原因和保留结果。';
+    if (stage?.last_error) return '当前步骤未完成，请展开阶段状态查看具体原因和保留结果。';
     if (stage?.result_summary) {
       const stageStatus = String(stage.status || '').trim().toLowerCase();
       if (stageStatus === 'waiting_external_job' || stageStatus === 'collecting' || stageStatus === 'review_pending') {
@@ -1369,36 +1387,21 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
   };
 
   return (
-    <div class="overflow-hidden rounded-[28px] border border-[#2a3136] bg-[#13191d] shadow-[0_18px_40px_rgba(0,0,0,0.18)]">
-      <div class="border-b border-[#2a3136] bg-[#10161a] px-4 py-4">
-        <div class="flex items-center justify-between gap-3">
-          <div>
-            <div class="text-[11px] font-semibold uppercase tracking-[0.18em] text-[#7bd0ff]">{props.mode === 'temporary' ? 'Runtime Workflow' : 'Workflow 定义'}</div>
-            <div class="mt-1 text-sm font-semibold text-[#f5f7fa]">{props.mode === 'temporary' ? '临时流程与实时进度' : '已发布流程与运行记录'}</div>
-          </div>
-          <div class="flex items-center gap-2">
-            <span class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1 text-[11px] text-[#9faeb7]">{props.mode === 'temporary' ? drafts().length : runs().length}</span>
-            <button
-              class="rounded-full border border-[#3e484f] bg-[#171c20] px-2.5 py-1.5 text-[11px] font-semibold text-[#8b949e] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff]"
-              onClick={() => {
-                void refreshData({ sync: true });
-              }}
-              disabled={loading()}
-            >
-              {loading() ? '刷新中...' : '刷新'}
-            </button>
-          </div>
+    <div class="bench-workflow">
+      <div class="bench-panel-head">
+        <div class="bench-title-line">
+          <h2>{props.mode === 'temporary' ? '临时流程' : '研究流程'}</h2>
+          <span class="bench-count">{props.mode === 'temporary' ? `${drafts().length} 个草稿` : `${runs().length} 次运行`}</span>
         </div>
-        <div class="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-[#8b949e]">
-          <span class="rounded-full border border-[#2a3136] bg-[#171c20] px-3 py-1">会话: {currentScope().session_id || '-'}</span>
-          <Show when={currentSession()?.workdir_name}>
-            <span class="rounded-full border border-[#2a3136] bg-[#171c20] px-3 py-1">工作目录: {currentSession()?.workdir_name}</span>
-          </Show>
-          <span>上次刷新: {lastUpdatedAt() || '-'}</span>
-        </div>
+        <RefreshButton loading={loading()} label="刷新流程" onClick={() => void refreshData({ sync: true })}/>
       </div>
-
-      <div class="space-y-4 p-4">
+      <details class="bench-fold">
+        <summary>会话与工作目录</summary>
+        <p>会话：{currentScope().session_id || '-'}</p>
+        <Show when={currentSession()?.workdir_name}><p>工作目录：{currentSession()?.workdir_name}</p></Show>
+        <p>上次刷新：{lastUpdatedAt() || '-'}</p>
+      </details>
+      <div class="bench-workflow-body space-y-4">
         <Show when={error()}>
           <div class="rounded-2xl border border-[#5a1e23] bg-[#201317] px-4 py-3 text-sm text-[#ffb6b0]">{error()}</div>
         </Show>
@@ -1419,7 +1422,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                     </option>
                   )}</For>
                 </select>
-                <span>{selectedDraftStatus() || 'new'}</span>
+                <span>{selectedDraftStatus() ? statusLabel(selectedDraftStatus()) : '新建'}</span>
               </div>
               <details class="workflow-temporary-create-details">
                 <summary>手动新建临时 DAG <small>也可以直接在主界面描述多步任务</small></summary>
@@ -1458,7 +1461,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
             </section>
           }>
             <div class="workflow-template-picker">
-              <label for="workflow-template-select">Workflow</label>
+              <label for="workflow-template-select">流程</label>
               <select ref={templateSelectElement} id="workflow-template-select" value={selectedTemplateKey()} classList={{ 'workflow-template-picker__select--running': Boolean(selectedTemplateRun() && activeRuns().some(run => run.run_id === selectedTemplateRun()?.run_id)) }} onChange={(event) => setSelectedTemplateKey(event.currentTarget.value)}>
                 <For each={templates()}>{template => <option value={template.template_key} disabled={template.enabled === false}>{template.display_name} · {template.stages.length} 节点{template.metadata?.workflow_maturity === 'experimental' ? ' · 实验性' : ''}{template.enabled === false ? ' · 已禁用' : ''}</option>}</For>
               </select>
@@ -1480,7 +1483,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                 ? selectedDraftRunDagStages()
                 : (selectedTemplateRun() ? selectedRunDagStages() : (selectedTemplate()?.stages || []))}
               label={catalogMode() === 'temporary'
-                ? `${selectedDraft()?.name || '临时 Workflow'} · ${selectedDraftStatus() || '待生成'}`
+                ? `${selectedDraft()?.name || '临时 Workflow'} · ${selectedDraftStatus() ? statusLabel(selectedDraftStatus()) : '待生成'}`
                 : (selectedTemplateRun() ? '工作流执行图' : `${selectedTemplate()?.display_name || '工作流'} 计划图`)}
               onStageSelect={stageId => setSelectedStageId(stageId)}
             />
@@ -1492,6 +1495,14 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
               aria-valuemin="210"
               aria-valuemax={String(Math.round(window.innerHeight * .72))}
               aria-valuenow={String(Math.round(dagHeight()))}
+              tabIndex={0}
+              onKeyDown={event => {
+                const limit = Math.max(210, Math.round(window.innerHeight * .72));
+                const height = {ArrowUp:dagHeight()-20, ArrowDown:dagHeight()+20, Home:210, End:limit}[event.key];
+                if (height === undefined) return;
+                event.preventDefault();
+                setDagHeight(Math.min(limit,Math.max(210,height)));
+              }}
               onPointerDown={startDagResize}
               onDblClick={() => setDagHeight(300)}
             ><span /></div>
@@ -1572,7 +1583,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
           }</Show>
 
           <Show when={catalogMode() === 'templates'}>
-          <div class="grid gap-4 xl:grid-cols-[minmax(280px,340px)_minmax(0,1fr)]">
+          <div class="workflow-run-layout">
             <div class="workflow-sidebar-list">
               <div class="workflow-manual-create rounded-3xl border border-[#2a3136] bg-[#10161a] p-4">
                 <div class="flex items-center justify-between gap-3">
@@ -1745,7 +1756,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
 	              </div>
 	              </details>
 
-	              <details class="workflow-fold workflow-run-list" open>
+	              <details ref={runList} class="workflow-fold workflow-run-list" open>
 	                <summary><span>运行实例</span><small>{runs().length} 条记录</small></summary>
 	                <div class="workflow-fold__body">
 	              <div class="rounded-3xl border border-[#2a3136] bg-[#10161a] p-4">
@@ -1766,15 +1777,15 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                       {(run) => (
                         <button
                           class={`w-full rounded-2xl border px-3 py-3 text-left transition-colors ${selectedRun()?.run_id === run.run_id ? 'border-[#7bd0ff]/35 bg-[#10202a]' : 'border-[#2a3136] bg-[#0d1216] hover:border-[#3e484f] hover:bg-[#12191e]'}`}
-                          onClick={() => setSelectedRunId(run.run_id)}
+                          onClick={() => openRun(run)}
                           aria-pressed={selectedRun()?.run_id === run.run_id}
                         >
                           <div class="flex items-center justify-between gap-3">
                             <div class="min-w-0">
-                              <div class="truncate text-sm font-semibold text-[#e6edf3]">{templates().find(item => item.template_key === run.template_key)?.display_name || '工作流运行'} · {formatTimestamp(run.created_at)}</div>
-                              <div class="mt-1 truncate text-[11px] text-[#8b949e]">版本 {run.version || 1}</div>
+                              <div class="workflow-history-title" title={runTitle(run)}>{runTitle(run)}</div>
+                              <div class="workflow-history-meta">{formatTimestamp(run.created_at)} · v{run.version || 1}</div>
                             </div>
-                            <span class={`rounded-full border px-2.5 py-1 text-[10px] font-semibold ${statusClass(run.status)}`}>
+                            <span class={`shrink-0 whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px] font-semibold ${statusClass(run.status)}`}>
                               {statusLabel(run.status)}
                             </span>
                           </div>
@@ -1788,24 +1799,34 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
               </details>
             </div>
 
-            <div class="rounded-3xl border border-[#2a3136] bg-[#10161a] p-4">
+            <div class="workflow-run-detail rounded-3xl border border-[#2a3136] bg-[#10161a] p-4" tabIndex={-1} ref={runDetail}
+              onKeyDown={event => {
+                if (event.target === runDetail && event.key === 'Escape' && !event.defaultPrevented) {
+                  event.stopPropagation(); event.preventDefault(); backToRuns();
+                }
+              }}>
               <Show
                 when={selectedRun()}
                 fallback={<div class="rounded-2xl border border-dashed border-[#3e484f] bg-[#0d1216] px-4 py-10 text-sm text-[#8b949e]">选择一个运行实例查看阶段和候选明细。</div>}
               >
-                <div class="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <div class="text-xs font-semibold text-[#8b949e]">运行详情</div>
-                    <div class="mt-1 text-lg font-semibold text-[#f5f7fa]">当前工作流运行</div>
-                    <div class="mt-2 flex flex-wrap gap-2 text-[11px] text-[#8b949e]">
+                <header class="workflow-run-heading">
+                  <button class="btn btn-sm" onClick={backToRuns}>返回运行列表</button>
+                    <div class={`rounded-full border px-3 py-1.5 text-xs font-semibold ${statusClass(selectedRun()?.status)}`}>
+                      {statusLabel(selectedRun()?.status)}
+                    </div>
+                </header>
+                <h3 class="workflow-run-title">{runTitle(selectedRun()!)}</h3>
+                <p class="workflow-current-stage">当前阶段：{selectedRunCheckpointStage()?.label || selectedRun()?.current_stage_id || '—'}</p>
+                <details class="workflow-run-actions">
+                  <summary>运行操作与版本信息</summary>
+                  <div class="my-2 flex flex-wrap gap-2 text-xs">
                       <span class="rounded-full border border-[#2a3136] bg-[#171c20] px-3 py-1">Workflow: {selectedRun()?.template_key}</span>
                       <span class="rounded-full border border-[#2a3136] bg-[#171c20] px-3 py-1">当前阶段: {selectedRun()?.current_stage_id || '-'}</span>
                       <span class="rounded-full border border-[#2a3136] bg-[#171c20] px-3 py-1">版本: v{selectedRun()?.version || 1}</span>
                       <span class="rounded-full border border-[#2a3136] bg-[#171c20] px-3 py-1">候选数: {selectedRun()?.candidates.length || 0}</span>
                       <span class="rounded-full border border-[#2a3136] bg-[#171c20] px-3 py-1">待审查: {pendingWorkflowProposals(selectedRun()).length}</span>
                     </div>
-                  </div>
-                  <div class="flex flex-wrap items-center justify-end gap-2">
+                  <div class="flex flex-wrap items-center gap-2">
                     <button
                       class="rounded-full border border-[#38b46a]/28 bg-[#38b46a]/12 px-3 py-1.5 text-xs font-semibold text-[#9ee6bb] disabled:opacity-50"
                       onClick={() => void handleSaveRunAsTemplate()}
@@ -1851,13 +1872,12 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                     >
                       {actionLoading() === 'terminate' ? '终止中...' : '完全终止'}
                     </button>
-                    <div class={`rounded-full border px-3 py-1.5 text-xs font-semibold ${statusClass(selectedRun()?.status)}`}>
-                      {statusLabel(selectedRun()?.status)}
-                    </div>
                   </div>
-                </div>
+                </details>
                 <Show when={selectedRun()?.metadata?.delivery_record}>{record => <div class="workflow-delivery-card">
-                  <div class="workflow-delivery-heading"><div><span>交付记录</span><strong>{record().schema || 'tcode.workflow-delivery.v1'}</strong></div><b data-state={record().acceptance}>{record().acceptance === 'pending' ? '等待验收' : record().acceptance === 'accepted' ? '已验收' : '生成中'}</b></div>
+                  <div class="workflow-delivery-heading"><span title={record().schema || 'tcode.workflow-delivery.v1'}>交付记录</span>
+                    <b data-state={record().acceptance}>{record().acceptance === 'pending' ? '等待验收' : record().acceptance === 'accepted' ? '已验收' : '未验收'}</b>
+                  </div>
                   <div class="workflow-delivery-stats">
                     <span>节点 <b>{record().stage_summary?.completed || 0}/{record().stage_summary?.total || 0}</b></span>
                     <span>验证 <b>{record().validation?.passed || 0}/{record().validation?.total || 0}</b></span>

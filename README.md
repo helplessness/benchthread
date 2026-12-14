@@ -1,54 +1,98 @@
 # BenchThread
 
-### 为研究而生，让每一次探索都有积累。
+**让每一次探索，都成为下一次研究的起点。**
 
-一个可自托管的 AI 研究工作台。连接文献、工具与计算，将零散的探索沉淀为可追溯、可交接、可继续的研究。
+BenchThread 是一个开源、可自托管的 AI 研究工作台。你和 Agent 可以围绕同一个课题查原文、跑计算、核对结论。几周后再打开，或者把研究交给同事，仍能看见当时的依据、走过的分支和待验证的问题。
 
-**从问题出发，在证据中推进。**
+**[2 分钟宣传片](docs/media/benchthread-seven.mp4?raw=true)** · [七大特色](#功能亮点) · [快速开始](#快速开始) · [工具接入](#接入自己的工具)
 
-**[开始使用](#快速开始)** · **[探索功能](#功能亮点)**
+<a href="docs/media/benchthread-seven.mp4?raw=true">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/benchthread-seven.jpg" />
+    <img src="docs/media/benchthread-seven-preview.webp" alt="BenchThread 七大特色动态预览。点击获取 2 分钟完整版，纯配乐，含中文字幕。" width="100%" />
+  </picture>
+</a>
 
-面向希望把资料整理、工具执行与结果复查串起来的研究者，以及希望接入已有工具的开发者。蛋白质研究是一个应用场景，不是使用前提。先配置模型即可聊天，研究能力和外部服务按需启用。
+[纯配乐版 · 1080p](docs/media/benchthread-seven.mp4?raw=true) · [章节与文字版](docs/media/README.md) · [中文字幕](docs/media/benchthread-seven.zh-CN.srt)
 
-BenchThread 原名 TCode，目前处于开源 Alpha，尚未验收生产多租户部署。界面与截图可能仍显示 TCode；`tcode`、`tcode-server` 和 Python 包名 `tcode-agent` 不变。研究记录与验收反馈提供复查依据，不保证科学结论正确。
+*上方为静音预览，正片含原创配乐和中文字幕。[90 秒桌面实录](docs/media/benchthread-desktop.mp4?raw=true)使用[示例数据](docs/media/README.md#先看原始数据)。*
+
+<details>
+<summary>展开 14 秒桌面实录预览：核查回答、回看原表、展开研究分支</summary>
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/benchthread-cover.jpg" />
+  <img src="docs/media/benchthread-preview.webp" alt="展开参考置信度，回到报告第 2 页核对 24 和 36，再沿研究地图查看两条后续路线" width="100%" />
+</picture>
+
+</details>
 
 ## 功能亮点
 
-### 组织研究，让过程可以积累
+> “周五早高峰，A 入口的骑行量比周一多了 50%。每周都这样吗？”
 
-- **可积累、可交接的研究档案**：将研究资料与记录逐步整理进研究包，选择内容导出、分享或导入，在已有资料上继续研究。不只是保存聊天截图，也不等于备份完整计算环境。
-- **课题确认与分支探索**：先探索问题，再核对候选并确认正式课题；围绕假说创建实验记录，将后续尝试保留为新的研究路线。记录关联不代表所有聊天内容都已自动归档，创建实验也不会自动提交计算。
-- **可复用的研究工作流**：导入、编辑和复用流程定义，在当前会话创建运行实例并查看步骤结果。由对话生成临时流程的能力仍属**实验性**，需要检查步骤、参数和工具可用性后再确认执行。
+原表里，A 入口周一是 24 车次，周五是 36 车次。增幅可以直接算出来，但要回答“每周都这样吗”，还得继续研究。
 
-### 执行与检查，让结果不止是一段文字
+### 01　让研究跨越一次对话
 
-- **对话式三维结构探索**：用自然语言让 Agent 在 Mol* 视图中聚焦、着色、选择区域和测距，直接检查结构与数值。需要实际结构文件和操作授权，不修改原始结构文件。
-- **远程工具与文件往返**：把工作区文件交给已接入的远程 MCP 工具，执行后将输出取回原工作区，减少手动搬运。需配置文件服务、显式绑定及文件字段；任务重启恢复还要求远端支持持久任务。[试一次文件往返](packages/artifact-sdk/README.md#echo_file-快速开始)
-- **浏览器操作与人工接管**：让 Agent 执行网页任务；在桌面端，遇到登录或需要你判断的步骤，可以接管浏览器，处理后再交还。Linux Web 的浏览器执行需另配沙箱环境。[部署说明](docs/RUNNING.md#linux-web-启用-agent-浏览器)
-- **授权电脑控制**：在 **macOS 桌面端**授权 Agent 观察和操作本机应用，并保留暂停与人工接管能力。需要对应驱动和系统权限，不是基础聊天的必需组件。
+把问题确认为课题，记下假说、反例和下一步。首周观察结束后，保留原记录，分出「连续四周复测」和「排除降雨影响」两条路线。下次打开研究地图，沿着分支继续；需要交接时，可以[导出选定资料，交给同事接着做](docs/RESEARCH-SETUP.md#常用研究操作会改变什么)。研究包不包含完整计算环境。
 
-以上能力按实际配置启用，并非首次启动全部可用。**目标模式仍处于实验阶段**：已有目标、预算、指导和暂停恢复等机制，但不承诺无人值守可靠完成长任务，暂不作为成熟主打能力。
+### 02　查看结果验证和参考置信度
 
-![BenchThread 研究工作区：对话、结果表格与后续验证建议](docs/screenshots/research-chat.png)
+展开回答旁的**参考置信度**，查看哪些要求已经通过，哪些还缺证据。启用结果验证后，系统结合目标检查、证据覆盖、独立验证和结果一致性给出参考分数。你可以要求修改，也可以接受当前交付，原来的检查记录仍然保留。
 
-*真实界面，使用虚构数据和本地演示模型，展示结果如何留在工作区；不代表实际科研结果。*
+**置信度不是事实正确率。** 例如，「周五多了 50%」可以复算，「每周五都更多」仍需跨周观测。验证可关闭，或选轻量、标准、严格三档；额外模型审核会消耗 Token。[了解来源核查](docs/RESEARCH-SETUP.md#如何理解普通聊天里的证据核查)
 
-**第一次体验需要什么？** 聊天需要可用的对话模型；文件往返另外需要示例 MCP、文件服务和异步网关，教程会说明如何启动。无需 GPU、私有 TMCP 或 Docker 沙箱。先完成[基础聊天](#快速开始)，再跟着 [`echo_file` 教程](packages/artifact-sdk/README.md#echo_file-快速开始)配置并核对结果。没有模型凭据时可做[协议冒烟验证](docs/PUBLIC-ALPHA.md)，但它不能替代真实聊天体验。
+### 03　在 Wiki 结论和原文之间双向查证
+
+**资料库**保存论文，**证据库**保留出处，**研究 Wiki** 整理你认可的结论。在聊天回答下打开「收藏与整理」，点「收藏原文」保留原表，或点「整理到 Wiki」修改表述、选择引用并送审。只批准勾选的内容。读 Wiki 时可以沿实体链接探索，或在来源可定位时打开对应的 PDF 页；从证据库也能反查哪些结论引用了这张表。
+
+[从论文建立课题 Wiki](#从论文建立课题-wiki) · [证据收藏、测量核验与反向引用](docs/wiki/research-wiki-verification.md)
+
+### 04　关掉窗口，回来继续追踪同一个计算任务
+
+将批量分析交给支持持久任务的远程 MCP 服务。任务受理后，即使退出桌面端，回来也能按原任务编号查进度、取结果，点「继续此任务」回到原会话。提交回执不明确时先保留待核对状态，避免盲目重提。
+
+远端须独立执行并保留任务与产物，本地重启需沿用原数据目录和配置。仅支持阻塞调用的工具没有同样的恢复能力。[异步计算接入](docs/RESEARCH-SETUP.md#4-启用异步计算) · [文件往返示例](packages/artifact-sdk/README.md#echo_file-快速开始)
+
+### 05　在交互图表和三维视图里检查结果
+
+点开对话中的[智能交互页面](docs/workbench-sidebars.md#在对话里查看智能结果)，切换入口、查看每根柱子对应的读数，再把复测周期从两周拖到四周，试算所需工时。选中的内容可以带回输入框，确认后再发送。研究分子结构时，还能授权 Agent 在同一个 Mol* 视图中聚焦、着色和测距，保留原始文件。
+
+### 06　让实测数据决定下一轮怎么走
+
+把“周五通常更多”写成假说，同时记下什么结果会推翻它。等待新数据时暂停推进；拿到记录后，手动录入或导入 CSV / TSV，对照基线，保留更正历史，再把这一轮存为实验快照。[科研目标与数据迭代](docs/research-goal-mode.md)属于实验性目标模式，需要按实际配置启用。
+
+### 07　把重复步骤交给 Agent，关键决定留给你
+
+让多个 Agent 分工，用工作流复用步骤。需要审批时，先看要调用的工具、文件和参数，再决定放行还是提出修改。桌面端可以接管 Agent 浏览器，完成登录后交还控制；macOS 上的本机应用操作需要单独授权。[更多功能与平台差异](docs/FEATURES.md)
+
+BenchThread 原名 TCode，目前处于[开源 Alpha](docs/PUBLIC-ALPHA.md)。界面中仍可能看到 TCode；命令 `tcode`、`tcode-server` 和 Python 包名 `tcode-agent` 不变。生产多租户部署尚未验收。自托管工作台不代表所接入的模型和工具也在本机运行。
 
 ## 快速开始
 
-**想体验上面的研究功能？走[完整研究体验部署路线](docs/RESEARCH-SETUP.md)。** 下方最短命令只跑通聊天，不启用研究档案、课题与研究包，也不启动异步任务或沙箱。推荐路线沿用同一份配置和运行目录，从首聊逐项验证研究、工具与文件往返，不需要安装私有 TMCP。
+先选一条路线。**首聊只需一个可用的文本模型**，不需要 GPU、Docker 或私有 MCP。研究档案、Wiki、异步服务和文件传输需分别启用；视频里的案例不会随安装导入。
 
-| 你的目标 | 选择入口 |
+| 我想做什么 | 从这里开始 |
 | --- | --- |
-| 先确认模型能聊天 | [本机试聊](#方式-a本机试聊无需登录) |
-| 使用研究档案、课题、分支与研究包 | [Linux Web 研究体验：安装、配置、验证](docs/RESEARCH-SETUP.md) |
-| 体验 Mac 应用控制与浏览器接管 | [macOS 桌面](desktop/README.md#打开方式)，不需要先运行 Web |
-| 只想用 Docker 快速跑聊天 | [基础 Compose](docs/RUNNING.md#docker-本机体验)，不是全功能部署 |
+| 像视频里一样打开桌面工作台 | [macOS 桌面端](#macos-桌面端)（Apple Silicon，源码开发版） |
+| 在 Linux 上试聊或部署 | [本机免登录](#方式-a本机试聊无需登录) · [带登录启动](#方式-b带登录启动) |
+| 建立课题、追踪实验和交接资料 | [完整研究体验部署路线](docs/RESEARCH-SETUP.md) · [第一次核对一条结论](docs/RESEARCH-SETUP.md#第一次核对一条结论不需要远程计算) |
+| 使用其他环境 | [Docker 基础聊天](docs/RUNNING.md#docker-本机体验) · [Windows Web（实验性）](docs/Windows-Web快速启动.md#1-首次准备) |
+| 接入已有服务 | [部署与配置](#安装与部署) · [MCP 与 SDK](#接入自己的工具) · [无模型凭据时的协议检查](docs/PUBLIC-ALPHA.md) |
 
-**选择入口：** [Linux Web](#linux-web发出第一条消息) · [macOS 桌面（Apple Silicon）](desktop/README.md#打开方式) · [Windows Web（实验性）](docs/Windows-Web快速启动.md#1-首次准备) · [Docker Web](docs/RUNNING.md#docker-本机体验)
+### macOS 桌面端
 
-已有基础聊天？跳到[配置和启动其他服务](#安装与部署)。
+需要 Apple Silicon、Git、Python 3.12+、Node.js 22.12+（含 npm）、`curl`、`tar` 和 `shasum`。首次启动需联网下载依赖，桌面端会自行启动本地后端，无需另开 Web 服务。
+
+```bash
+git clone https://github.com/helplessness/benchthread.git
+cd benchthread
+./scripts/init_local_config.sh
+./scripts/start_desktop.sh
+```
+
+打开「设置 → 模型与执行」，添加模型服务并测试连接，再新建任务。管理本机账号、开启浏览器接管或电脑控制，请看[桌面使用指南](desktop/README.md#打开方式)。
 
 ### Linux Web：发出第一条消息
 
@@ -207,12 +251,13 @@ TCODE_SANDBOX_EGRESS_PROXY_CONTAINER=tcode-egress-proxy
 | 长任务的提交、状态查询和恢复 | [纯 JSON 异步示例](examples/third_party_mcp/json-async/README.md) → [第三方异步 MCP 接入](docs/服务隔离/第三方MCP插件接入与运行.md)；需要文件时再加 Artifact SDK |
 | 只提供共享或个人文件，不提供工具 | [独立文件服务](packages/artifact-sdk/README.md#仅启动-artifact) |
 
-- **接入示例**：[部署自己的 FastMCP 服务](tcode_agent/MCP_QUICKSTART.md#部署自己的-fastmcp-服务) · [纯 JSON 异步 MCP](examples/third_party_mcp/json-async/README.md)（不需要文件 SDK） · [文件传输 SDK](packages/artifact-sdk/README.md)（远端收发文件） · [插件 SDK](docs/plugin-sdk/README.md)（BenchThread 侧扩展） · [React / Vue 侧栏前端 SDK](packages/tcode-panel-sdk/README.md)。
-- **项目维护**：[文档目录](docs/README.md) · [项目架构](docs/MAINTENANCE.md) · [贡献指南](CONTRIBUTING.md) · [安全与漏洞报告](SECURITY.md)。
+**扩展工作台本身**：[插件 SDK](docs/plugin-sdk/README.md) · [React / Vue 侧栏前端 SDK](packages/tcode-panel-sdk/README.md)。纯 JSON 异步服务不需要文件 SDK；[Artifact SDK](packages/artifact-sdk/README.md) 负责文件传输，不负责任务调度或恢复。
+
+**项目维护**：[文档目录](docs/README.md) · [项目架构](docs/MAINTENANCE.md) · [贡献指南](CONTRIBUTING.md) · [安全与漏洞报告](SECURITY.md)。
 
 ## 从论文建立课题 Wiki
 
-在研究中心打开课题，点「整理论文为课题知识」，选择 2 至 8 篇已经在文献 Wiki 发布的论文。点「生成待审核建议」后，打开「审核本次建议」，只勾选你认可的结论。生成建议本身不会发布结论。
+在研究中心打开课题，点「整理论文为课题知识」，选择 2 至 8 篇已经在研究 Wiki 发布的论文。点「生成待审核建议」后，打开「审核本次建议」，只勾选你认可的结论。生成建议本身不会发布结论。
 
 离开后再回到同一课题，可以继续查看最近一次整理的进度或打开审核建议。如果整理被服务重启打断，页面会提示手动重试，不会自动再次调用模型。已归档课题不能新建整理任务。
 

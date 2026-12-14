@@ -3,17 +3,19 @@ import { describe, expect, it } from 'vitest';
 
 describe('goal composer attachment wiring', () => {
   const source = readFileSync(new URL('./MessageInput.tsx', import.meta.url), 'utf8');
-  const branch = source.slice(source.indexOf('if (goalMode()) {', source.indexOf('const handleSubmit')), source.indexOf('// Capture sticky context'));
+  const start = source.indexOf('// Capture sticky context', source.indexOf('const handleSubmit'));
+  const branch = source.slice(start, source.indexOf('const submittedSessionId', start));
 
   it('sends the shared attachment payload without an attachment prohibition', () => {
-    expect(branch).toContain('submitGoalMessage(finalMessage)');
+    expect(branch).toContain('submitGoalMessage(finalMessage, {...sources, round_ref: submittedRound})');
+    for (const field of ['research_context:', 'wiki_context:', 'file_refs: fileRefs']) expect(branch).toContain(field);
     expect(branch).not.toContain('attachedFiles().length');
     expect(branch).toContain('selectedSkills().length');
     expect(branch).toContain('filter(isImageAttachment).length > 2');
   });
 
   it('clears only the successful unchanged draft in its original session', () => {
-    expect(branch).toMatch(/if \(await submitGoalMessage\(finalMessage\)\) \{/);
+    expect(branch).toContain('if (await submitGoalMessage(finalMessage, {...sources, round_ref: submittedRound})) {');
     expect(branch).toContain('sessionId === sessionStore.currentSessionId()');
     expect(branch).toContain('buildFinalMessage() === finalMessage) resetComposer()');
     const panel = readFileSync(new URL('./GoalModePanel.tsx', import.meta.url), 'utf8');

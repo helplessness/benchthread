@@ -593,7 +593,7 @@
 .studio-theme [class~="text-[#d7ccf5]"],
 .studio-theme [class~="text-[#d8c8ff]"],
 .studio-theme [class~="text-[#d8ceff]"],
-.studio-theme [class~="text-[#ddd3ff]"]{color:#4c6043!important}
+.studio-theme [class~="text-[#ddd3ff]"]{color:var(--tcode-info-text,#4c6043)!important}
 .studio-theme [class~="hover:text-[#bdc8d1]"]:hover,
 .studio-theme [class~="hover:text-[#d8dee4]"]:hover,
 .studio-theme [class~="hover:text-[#dce7ed]"]:hover,
@@ -679,7 +679,7 @@
 .studio-theme [class~="text-[#ffcbc7]"],
 .studio-theme [class~="text-[#ffd0cb]"],
 .studio-theme [class~="text-[#ffd1cd]"],
-.studio-theme [class~="text-[#ffd4d0]"]{color:#a13e36!important}
+.studio-theme [class~="text-[#ffd4d0]"]{color:var(--tcode-danger,#a13e36)!important}
 .studio-theme [class~="hover:text-[#ffe1b3]"]:hover,
 .studio-theme [class~="text-[#b99665]"],
 .studio-theme [class~="text-[#c8b382]"],
@@ -700,7 +700,7 @@
 .studio-theme [class~="text-[#ffe1b3]"],
 .studio-theme [class~="text-[#ffe49a]"],
 .studio-theme [class~="text-[#fff0d5]"],
-.studio-theme [class~="text-[#fff1c2]"]{color:#826021!important}
+.studio-theme [class~="text-[#fff1c2]"]{color:var(--tcode-warning-text,#826021)!important}
 .studio-theme [class~="ring-[#ff9c96]/20"]{--tw-ring-color:#d6b2a6}
 .studio-theme [class~="text-[#33414a]"],
 .studio-theme [class~="text-[#52616a]"],
@@ -755,5 +755,5 @@
 .studio-theme [class~="text-[#b8efca]"],
 .studio-theme [class~="text-[#b9f4db]"],
 .studio-theme [class~="text-[#c9ffe9]"],
-.studio-theme [class~="text-[#d2f4b3]"]{color:#4b603b!important}
+.studio-theme [class~="text-[#d2f4b3]"]{color:var(--tcode-success,#4b603b)!important}
 .studio-theme [class~="to-[#38bdf8]"]{--tw-gradient-to:#e9eddf}

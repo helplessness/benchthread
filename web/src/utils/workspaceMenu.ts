@@ -28,15 +28,17 @@ export function watchSessionMenu(panel: HTMLElement, host: HTMLElement, anchor: 
 
 /** Keep workspace menus within their scrolling sidebar, not just the window. */
 export function watchWorkspaceMenus(host: HTMLElement) {
+  const explorer = host.closest<HTMLElement>('.studio-explorer');
   const position = (menu: HTMLDetailsElement) => {
     const panel = menu.querySelector<HTMLElement>(':scope > div');
     if (!menu.open || !panel) return;
     const anchor = menu.querySelector('summary')!.getBoundingClientRect();
-    const bounds = host.getBoundingClientRect();
-    const left = Math.max(8, bounds.left + host.clientLeft + 8);
-    const right = Math.min(innerWidth - 8, bounds.left + host.clientLeft + host.clientWidth - 8);
-    const top = Math.max(8, bounds.top + host.clientTop + 8);
-    const bottom = Math.min(innerHeight - 8, bounds.top + host.clientTop + host.clientHeight - 8);
+    const viewport = explorer && getComputedStyle(host).overflowY === 'visible' ? explorer : host;
+    const bounds = viewport.getBoundingClientRect();
+    const left = Math.max(8, bounds.left + viewport.clientLeft + 8);
+    const right = Math.min(innerWidth - 8, bounds.left + viewport.clientLeft + viewport.clientWidth - 8);
+    const top = Math.max(8, bounds.top + viewport.clientTop + 8);
+    const bottom = Math.min(innerHeight - 8, bounds.top + viewport.clientTop + viewport.clientHeight - 8);
     if (anchor.bottom < top || anchor.top > bottom) { menu.open = false; return; }
     const width = Math.max(0, Math.min(160, right - left));
     panel.style.boxSizing = 'border-box';
@@ -65,9 +67,11 @@ export function watchWorkspaceMenus(host: HTMLElement) {
   observer.observe(host);
   host.addEventListener('toggle', toggle, true);
   host.addEventListener('scroll', update);
+  explorer?.addEventListener('scroll', update);
   window.addEventListener('resize', update);
   return () => {
     observer.disconnect(); host.removeEventListener('toggle', toggle, true);
+    explorer?.removeEventListener('scroll', update);
     host.removeEventListener('scroll', update); window.removeEventListener('resize', update);
   };
 }

@@ -20,6 +20,9 @@ export type WorkdirListResponse = {
 function workdirApiError(detail: unknown, fallback: string): string {
   const message = String(detail || '').trim();
   if (!message) return fallback;
+  if (message === 'workspace state changed; retry the request') {
+    return '工作区状态已变化，请刷新后重新确认。';
+  }
   if (message === 'workdir is soft-deleted; restore it before reuse') {
     return '同名 Workspace 位于回收站，请点击“恢复”后继续使用。';
   }
@@ -117,18 +120,18 @@ export async function restoreWorkdir(name: string): Promise<Record<string, unkno
   return data;
 }
 
-export async function purgeWorkdir(name: string): Promise<Record<string, unknown>> {
+export async function purgeWorkdir(name: string, expectedUpdatedAt?: number): Promise<Record<string, unknown>> {
   const resp = await fetch(
     `${API_BASE}/api/workdirs/${encodeURIComponent(name)}/purge`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ confirm_workspace_id: name }),
+      body: JSON.stringify({ confirm_workspace_id: name, expected_updated_at: expectedUpdatedAt }),
     },
   );
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data.detail || '永久删除 Workspace 失败');
+    throw new Error(workdirApiError(data.detail, '永久删除工作区失败'));
   }
   return data;
 }

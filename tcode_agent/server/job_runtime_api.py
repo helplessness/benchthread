@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
 import asyncio
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -41,16 +41,29 @@ class JobArtifactRecoveryRequest(BaseModel):
     service_id: str = Field(default='', pattern=r'^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 
 
+async def _owned_tracker_task(
+    job_id: str, tracker_identifier: str, session_id: str, owner: JobOwner, workdir: str | None,
+) -> dict[str, Any] | None:
+    if not tracker_identifier:
+        return None
+    task = await asyncio.to_thread(SharedTracker.get_task, identifier=tracker_identifier, workdir=workdir)
+    if not task or task["session_id"] != session_id.strip():
+        return None
+    workspace = task["workspace"]
+    if any(workspace.get(key) != value for key, value in owner.to_dict().items()):
+        return None
+    ref = task["job_ref"]
+    references = [value for value in (ref.get("job_id"), ref.get("id"), workspace.get("job_id")) if value not in (None, "")]
+    if not references or any(value != job_id for value in references):
+        return None
+    return task
+
+
 @router.post("/{job_id}/recover-artifacts")
 async def recover_runtime_job_artifacts(job_id: str, payload: JobArtifactRecoveryRequest, request: Request):
     provider, owner = await _provider_for_request(request, session_id=payload.session_id, workspace_id=payload.workspace_id)
-    task = await asyncio.to_thread(SharedTracker.get_task, identifier=payload.tracker_identifier, workdir=provider.workdir)
-    workspace = (task or {}).get("workspace") or {}
-    ref = (task or {}).get("job_ref") or {}
-    references = [value for value in (ref.get("job_id"), ref.get("id"), workspace.get("job_id")) if value]
-    if (not task or task.get("session_id") != payload.session_id
-            or any(workspace.get(key) != value for key, value in owner.to_dict().items())
-            or not references or any(value != job_id for value in references)):
+    task = await _owned_tracker_task(job_id, payload.tracker_identifier, payload.session_id, owner, provider.workdir)
+    if task is None:
         raise HTTPException(404, "job not found")
     if task.get("status") not in {"completed", "failed", "cancelled"}:
         raise HTTPException(409, "任务尚未结束，不能手工关联产物。")
@@ -74,20 +87,25 @@ async def _provider_for_request(
     """验证认证用户拥有 Session，并构造绑定 Session 工作目录的 Provider。"""
 
     user = require_current_user(request)
-    owner = JobOwner(
-        tenant_id=str(user.tenant_id or ""),
-        user_id=str(user.user_id or ""),
-        workspace_id=str(workspace_id or "").strip(),
-    )
+    try:
+        owner = JobOwner(
+            tenant_id=str(user.tenant_id or ""),
+            user_id=str(user.user_id or ""),
+            workspace_id=str(workspace_id or "").strip(),
+        )
+    except JobAccessError as exc:
+        raise HTTPException(404, "session or job not found") from exc
+    session_id = session_id.strip()
     session = await SessionManager.get(
-        str(session_id or "").strip(),
+        session_id,
         tenant_id=owner.tenant_id,
         user_id=owner.user_id,
         workspace_id=owner.workspace_id,
     )
     if session is None:
         raise HTTPException(404, "session or job not found")
-    return TaskRuntimeJobProvider(workdir=str(session.workdir or "") or None), owner
+    provider = TaskRuntimeJobProvider(workdir=str(session.workdir or "") or None, session_id=session_id)
+    return provider, owner
 
 
 @router.get("/contract")
@@ -115,20 +133,8 @@ async def get_runtime_job(
     try:
         record = await provider.read(job_id, owner)
     except JobNotFoundError as exc:
-        task = SharedTracker.get_task(identifier=tracker_identifier, workdir=provider.workdir) if tracker_identifier else None
-        workspace = (task or {}).get("workspace") or {}
-        job_ref = (task or {}).get("job_ref") or {}
-        references = [value for value in (
-            job_ref.get("job_id"), job_ref.get("id"), workspace.get("job_id")
-        ) if value not in (None, "")]
-        if (
-            task
-            and task.get("execution_channel") == "bridge"
-            and task.get("session_id") == session_id
-            and all(workspace.get(key) == value for key, value in owner.to_dict().items())
-            and references
-            and all(value == job_id for value in references)
-        ):
+        task = await _owned_tracker_task(job_id, tracker_identifier, session_id, owner, provider.workdir)
+        if task and task["execution_channel"] == "bridge":
             return {"success": True, "job": None, "projection_state": "tracker_only"}
         raise HTTPException(404, "job not found") from exc
     except JobAccessError as exc:

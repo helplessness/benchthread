@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from .builder import latest_user_goal
+from ..runtime.public_web_lookup import needs_public_entry
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-.]+|[\u4e00-\u9fff]{2,}")
@@ -486,7 +487,7 @@ class ToolDefinitionRouter:
             return ["text"]
         categories: list[str] = []
         has_code = _contains_any(goal, _CODE_TERMS)
-        has_web = _contains_any(goal, _WEB_TERMS) or bool(_URL_RE.search(goal))
+        has_web = _contains_any(goal, _WEB_TERMS) or bool(_URL_RE.search(goal)) or needs_public_entry(goal)
         has_artifact = _contains_any(goal, ("文件服务", "artifact"))
         has_research = _contains_any(goal, _RESEARCH_TERMS)
         has_visual = _contains_any(goal, _VISUAL_TERMS) or bool(intelligent_ui_intent(goal))

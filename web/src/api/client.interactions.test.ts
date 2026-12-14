@@ -209,6 +209,62 @@ it('can send hi after async acceptance and keeps the manual continuation card', 
   expect(sessionStore.messages().find(message => message.id === 'completion-card')?.presentation).toBe('async_completion');
 });
 
+it.each(['completed', 'partial', 'error', 'queued', 'background', 'other-run', 'external'])(
+  'only offers a prediction for a normally ended live Native reply (%s)',
+  async scenario => {
+    const id = `prediction-${scenario}`;
+    const complete = vi.fn();
+    class Socket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSED = 3;
+      readyState = Socket.OPEN;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => Promise<void>) | null = null;
+      onclose: ((event: { code: number }) => void) | null = null;
+      constructor() { queueMicrotask(() => this.onopen?.()); }
+      send(value: string) {
+        const { request_id } = JSON.parse(value);
+        const legacy = {
+          type: 'message', role: 'assistant', session_id: id, content: '回复内容',
+          message_id: 'final-reply', done: true, pending_guidance_count: scenario === 'queued' ? 1 : 0,
+          background_running: scenario === 'background',
+        };
+        const terminal = {
+          protocol: 'tcode.agent.events', protocol_version: '2.0.0',
+          event_id: `${id}-finished`, sequence: 2, type: scenario === 'error' ? 'run.error' : 'run.finished',
+          session_id: id, run_id: scenario === 'other-run' ? 'unrelated' : request_id,
+          outcome: scenario === 'partial' ? 'partial' : 'completed',
+          metadata: { tcode: { legacy: scenario === 'error'
+            ? { type: 'error', session_id: id, error: 'fixture error' } : legacy } },
+        };
+        queueMicrotask(async () => {
+          await this.onmessage?.({ data: JSON.stringify({
+            ...terminal, event_id: `${id}-started`, sequence: 1, type: 'run.started',
+            agent_id: 'build', metadata: {},
+          }) });
+          const frame = { data: JSON.stringify(terminal) };
+          await this.onmessage?.(frame);
+          await this.onmessage?.(frame);
+        });
+      }
+      close() { this.readyState = Socket.CLOSED; queueMicrotask(() => this.onclose?.({ code: 1000 })); }
+    }
+    vi.stubGlobal('window', { location: { protocol: 'http:', host: 'localhost' } });
+    vi.stubGlobal('WebSocket', Socket);
+    sessionStore.setCurrentSessionId(id);
+    sessionStore.setMessages([]);
+    const sending = sendMessage('测试', {
+      runtime_id: scenario === 'external' ? 'codex-cli' : 'tcode-native',
+      onNativeReplyCompleted: complete,
+    });
+    if (scenario === 'error') await expect(sending).rejects.toThrow();
+    else await sending;
+    if (scenario === 'completed' || scenario === 'partial') expect(complete).toHaveBeenCalledExactlyOnceWith(id, 'final-reply');
+    else expect(complete).not.toHaveBeenCalled();
+  },
+);
+
 
 it('blocks continuation dispatch while the same session is switching harness', async () => {
   sessionStore.setCurrentSessionId('switching-session');

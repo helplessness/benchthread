@@ -7,6 +7,7 @@ let executable = require('electron');
 if (process.platform === 'darwin') {
   // A separate bundle identity makes simultaneous development windows unambiguous.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-test-app-'));
+  process.once('exit', () => fs.rmSync(root, { recursive: true, force: true }));
   const bundle = path.join(root, 'TCode Desktop Test.app');
   fs.cpSync(path.resolve(executable, '../../..'), bundle, { recursive: true, verbatimSymlinks: true, mode: fs.constants.COPYFILE_FICLONE });
   const plist = path.join(bundle, 'Contents/Info.plist');

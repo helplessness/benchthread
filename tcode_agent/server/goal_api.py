@@ -1,12 +1,19 @@
 from typing import Literal
+import asyncio
 import time
 import uuid
 from fastapi import APIRouter, HTTPException, Request, Query
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ..session.manager import SessionManager
 from .workspace_scope import _workspace_context_from_request, _session_owner_kwargs
 from .state import ServerState
-from .goal_mode import ACTIVE, public_goal, change_goal, goal_service, flush_goal_guidance, record_goal_guidance, received_goal_results
+from .goal_mode import (ACTIVE, public_goal, change_goal, goal_service, flush_goal_guidance, settle_data_wait,
+                        record_goal_guidance, goal_budget_clock, goal_completion_verified, goal_display_status,
+                        goal_message_verifications, goal_reply_completion)
+from .goal_jobs import received_goal_results, remember_goal_messages
+from . import goal_research
+from ..research.batches import BatchInput, review_batches
+from ..research.models import canonical_json, sha256_text
 
 router = APIRouter()
 
@@ -14,10 +21,24 @@ router = APIRouter()
 GoalDesktopPermission = Literal['ask', 'auto', 'review', 'full']
 
 
-class GoalStart(BaseModel):
+class GoalFile(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    path: str = Field(min_length=1, max_length=2048)
+    name: str = Field(default='', max_length=300)
+
+
+class GoalSources(BaseModel):
     model_config = ConfigDict(extra='forbid')
     desktop_permission_mode: GoalDesktopPermission | None = None
     workspace_id: str = Field(min_length=1, max_length=128)
+    research_context: dict | None = None
+    wiki_context: dict | None = None
+    round_ref: dict | None = None
+    file_refs: list[GoalFile] = Field(default_factory=list, max_length=50)
+    experiment_id: str = Field(default='', max_length=160)
+
+
+class GoalStart(GoalSources):
     objective: str = Field(min_length=1, max_length=4000)
     criteria: str = Field(default='完成用户研究目标中的要求，结论必须有可核验证据；不明确时先询问用户，不得虚构实验结果。', min_length=1, max_length=4000)
     from_chat: bool = False
@@ -28,12 +49,15 @@ class GoalStart(BaseModel):
     max_auto_computations: int = Field(default=3, ge=1, le=100)
 
 
-class GoalAction(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    desktop_permission_mode: GoalDesktopPermission | None = None
-    workspace_id: str = Field(min_length=1, max_length=128)
+class GoalAction(GoalSources):
     goal_id: str = Field(min_length=1, max_length=100)
-    action: Literal['pause', 'resume', 'stop', 'guide', 'answer', 'review_policy', 'edit']
+    action: Literal['pause', 'resume', 'stop', 'guide', 'answer', 'review_policy', 'edit',
+                    'wait_data', 'add_batch', 'reuse_baseline', 'bind_experiment', 'save_experiment']
+    prior_goal_id: str = Field(default='', max_length=100)
+    prior_batch_id: str = Field(default='', max_length=150)
+    batch: BatchInput | None = None
+    continue_after_save: bool = False
+    data_due_at: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     revision: int | None = Field(default=None, ge=1)
     objective: str = Field(default='', max_length=4000)
     criteria: str = Field(default='', max_length=4000)
@@ -44,6 +68,21 @@ class GoalAction(BaseModel):
     note: str = Field(default='', max_length=2000)
     extra_rounds: int = Field(default=0, ge=0, le=100)
     extra_minutes: int = Field(default=0, ge=0, le=1440)
+
+    @model_validator(mode="after")
+    def check_research_action(self):
+        if (self.batch is not None or self.continue_after_save) and self.action != 'add_batch':
+            raise ValueError('只有记录新批次时才能附上读数或保存并继续')
+        if self.data_due_at is not None and self.action != 'wait_data':
+            raise ValueError('只有等待数据时才能设置预期到达时间')
+        if (self.prior_goal_id or self.prior_batch_id) and self.action != 'reuse_baseline':
+            raise ValueError('请通过沿用基线操作引用历史数据')
+        if self.experiment_id and self.action != 'bind_experiment':
+            raise ValueError('请通过关联实验操作选择实验')
+        if self.action != 'guide' and (self.file_refs or self.round_ref is not None
+                                       or self.wiki_context is not None or self.research_context is not None):
+            raise ValueError('请通过补充指导添加资料')
+        return self
 
 
 async def scoped_session(request, session_id, workspace, *, native=False):
@@ -58,12 +97,31 @@ async def scoped_session(request, session_id, workspace, *, native=False):
     return session, scope
 
 
-def goal_response(session, goal):
+def goal_response(session, goal, *, known_batches=''):
     # Observation belongs to every response, never to persisted goal metadata.
     if goal:
         goal = dict(goal)
+        if goal['status'] == 'completed':
+            goal['completion_verified'] = goal_completion_verified(goal)
+        validation = goal.get('validation')
+        if isinstance(validation, dict):
+            if validation.get('validator') == 'disabled':
+                goal['validation'] = dict(validation, verdict='skipped', goal_status='UNVERIFIED')
+            elif goal['status'] not in {'completed', 'stopped'}:
+                from ..guard.verification_display import verification_findings
+                goal['verification_gaps'] = list(dict.fromkeys(
+                    item['reason'] for item in verification_findings(validation)
+                ))
+        if goal['status'] in {'stopped', 'completed'}:
+            goal.pop('stage_message_id', None)
         goal.pop('progress_observations', None)
+        goal.pop('round_input_revision', None)
         goal.pop('pending_text_repair', None)  # Private verifier/source handoff.
+        goal.pop('pending_source_followup', None)
+        goal.pop('source_followup_revision', None)
+        goal.pop('source_search_revision', None)
+        goal.pop('source_route_claims', None)
+        goal.pop('stage_message_ids', None)
         goal.pop('text_repair_run_id', None)
         goal.pop('text_repair_revision', None)
         if 'edit_history' in goal:
@@ -71,25 +129,61 @@ def goal_response(session, goal):
                                     for item in goal['edit_history']]
         if goal.get('status') == 'paused':
             goal['received_result_identifier'] = next(reversed(tuple(received_goal_results(session, goal))), None)
-        # A local observation is not a live remote health check or cancellation receipt.
-        from ..runtime.task_runtime import TaskRuntimeStore
-        try:
-            rows = TaskRuntimeStore.list(session_id=session.id, runtime_kind='mcp_job', workdir=session.workdir)
-            goal['external_runtime'] = {
-                'source': 'local_snapshot',
-                'active': sum(row.get('status') in {'queued', 'running', 'waiting_external'} for row in rows),
-                'collecting': sum(row.get('status') == 'collecting' for row in rows),
-                'observed_at': max((row.get('updated_at', 0) for row in rows), default=None),
-            }
-        except (OSError, ValueError, TypeError):
-            goal['external_runtime'] = {'source': 'unavailable'}
+        from .goal_jobs import job_snapshot
+        goal['external_runtime'] = job_snapshot(session, goal)
+        goal['display_status'] = goal_display_status(goal)
+        goal['message_count'] = len(getattr(session, 'messages', None) or [])
+        goal['session_title'] = getattr(session, 'title', '') or ''
+        if goal.get('batches'):
+            # This ledger is append-only, including corrections. An idle
+            # heartbeat need not transfer a potential 200,000 readings.
+            signature = [goal["id"], [(b["id"], b.get("recorded_at")) for b in goal["batches"]]]
+            goal["batch_revision"] = sha256_text(canonical_json(signature))
+            if known_batches == goal["batch_revision"]:
+                goal.pop("batches")
+                goal["batches_unchanged"] = True
+            else:
+                goal['batches'] = review_batches(goal['batches'])
+        goal['research_id'] = (session.metadata or {}).get('research_id') or ''
+        history = (session.metadata or {}).get('goal_notebooks') or {}
+        if history:
+            goal['history'] = [dict(goal_id=key, objective=item['objective'][:100], status=item['status'],
+                                    count=len(item['batches']), saved_at=item['saved_at'])
+                               for key, item in history.items() if item.get('session_id') == session.id]
     return {'goal': goal}
 
 
 @router.get('/api/sessions/{session_id}/goal')
-async def get_goal(session_id: str, request: Request, workspace_id: str = Query(...)):
+async def get_goal(session_id: str, request: Request, workspace_id: str = Query(...),
+                   known_batches: str = Query(default='', max_length=100)):
     session, _ = await scoped_session(request, session_id, workspace_id)
-    return goal_response(session, public_goal(session))
+    return goal_response(session, public_goal(session, copy_batches=False), known_batches=known_batches)
+
+
+@router.get('/api/sessions/{session_id}/goal/history/{goal_id}')
+async def get_goal_notebook(session_id: str, goal_id: str, request: Request, workspace_id: str = Query(...)):
+    session, _ = await scoped_session(request, session_id, workspace_id)
+    record = ((session.metadata or {}).get('goal_notebooks') or {}).get(goal_id)
+    if not record or record.get('session_id') != session.id:
+        raise HTTPException(404, '找不到此会话的历史目标')
+    return {'record': record}
+
+
+@router.get('/api/sessions/{session_id}/goal/{goal_id}/batches/{batch_id}/original')
+async def download_table(session_id: str, goal_id: str, batch_id: str, request: Request, workspace_id: str = Query(...)):
+    from ..research.versions import table_archive, version_response
+    session, _ = await scoped_session(request, session_id, workspace_id)
+    record = public_goal(session)
+    if not record or record['id'] != goal_id:
+        record = ((session.metadata or {}).get('goal_notebooks') or {}).get(goal_id)
+        if not record or record.get('session_id') != session.id:
+            raise HTTPException(404, '未找到本会话的目标记录')
+    batch = next((row for row in record.get('batches', []) if row['id'] == batch_id), None)
+    if not batch or not batch.get('table_goal_id') or not batch.get('sha256'):
+        raise HTTPException(404, '本批没有可取回的原始表格')
+    archive = table_archive(session.workdir, batch['table_goal_id'])
+    return await asyncio.to_thread(version_response, archive, dict(
+        relative_path=batch['filename'], sha256=batch['sha256'], archived=True))
 
 
 @router.post('/api/sessions/{session_id}/goal')
@@ -106,6 +200,11 @@ async def _create_goal(session_id, body, request):
         raise HTTPException(409, '请等待当前运行结束后开启目标模式')
     if not body.objective.strip() or not body.criteria.strip():
         raise HTTPException(422, '请填写目标和完成条件')
+    selected = await goal_research.resolve_selection(session, body, request)
+    if body.experiment_id:
+        selected['experiment'] = await _checked_experiment(session, body.experiment_id)
+        if selected.get('research_round') and selected['research_round']['experiment_id'] != body.experiment_id:
+            raise HTTPException(409, '所选运行与目标实验不一致')
     now = time.time()
     goal = dict(schema='tcode.goal-mode.v1', id='goal-' + uuid.uuid4().hex, objective=body.objective.strip(), criteria=body.criteria.strip(),
                 max_rounds=body.max_rounds, steps_per_round=body.steps_per_round, rounds_used=0,
@@ -114,26 +213,136 @@ async def _create_goal(session_id, body, request):
                 auto_approve_reviews=body.auto_approve_reviews, max_auto_computations=body.max_auto_computations)
     if body.desktop_permission_mode is not None:
         goal['desktop_permission_mode'] = body.desktop_permission_mode
+    previous = public_goal(session)
+    jobs = None
+    if previous and previous['status'] in {'completed', 'stopped'} and (
+            previous.get('batches') or previous.get('files') or previous.get('experiment')):
+        jobs = await asyncio.to_thread(goal_research.job_snapshot, session, previous)
+
     def mutate(current):
         existing = public_goal(current)
         if existing and existing['status'] not in {'completed', 'stopped'}:
             raise HTTPException(409, '当前会话已有未结束目标，请继续或停止它')
+        if jobs is not None and existing and existing['id'] == previous['id']:
+            from ..research.models import utc_now_iso
+            record = goal_research.notebook_record(current, existing, jobs)
+            current.metadata.setdefault('goal_notebooks', {})[existing['id']] = dict(record, saved_at=utc_now_iso())
         if existing:
+            verdicts = goal_message_verifications(current, current.messages)
+            remember_goal_messages(current, existing, completion=goal_reply_completion(existing, verdicts))
             current.metadata['answered_goal_question_calls'] = list(set(current.metadata.get('answered_goal_question_calls') or []) | set(existing.get('answered_question_calls') or []))
         if existing and existing['status'] == 'stopped':
             current.metadata['stopped_goal_run_ids'] = list(dict.fromkeys([
                 *current.metadata.get('stopped_goal_run_ids', []), *existing.get('run_ids', []),
             ]))
-        current.metadata = {**(current.metadata or {}), 'goal_mode': goal}
+        current.metadata = {**(current.metadata or {})}
+        goal_research.attach_selection(current, goal, selected)
+        current.metadata['goal_mode'] = goal
         if body.from_chat:
             from ..types import Message
+            if not current.messages and (getattr(current, 'title', '') or '').strip() in ('', 'New Chat', '新会话', '新任务'):
+                first = goal['objective'].splitlines()[0].strip()
+                current.title = '研究目标' if first.startswith('### ') else first[:56]
             current.messages.append(Message(role='user', content=goal['objective'], id='msg-' + uuid.uuid4().hex,
                                            metadata={'goal_id': goal['id'], 'purpose': 'goal_request'}))
         return goal
     created = await SessionManager.mutate(session_id, mutate, **scope)
+    goal_research.schedule_index(session, selected)
     await goal_service.start()
     goal_service.wake(session_id, created['id'], 'created')
     return goal_response(session, created)
+
+
+async def _checked_experiment(session, experiment_id):
+    try:
+        return await asyncio.to_thread(goal_research.resolve_experiment, session, experiment_id, verify=True)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(409, '当前课题中找不到所选实验，请重新选择') from exc
+
+
+class GoalBatchPreview(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    workspace_id: str = Field(min_length=1, max_length=128)
+    goal_id: str = Field(min_length=1, max_length=100)
+    batch: BatchInput
+
+
+@router.post('/api/sessions/{session_id}/goal/batch-preview')
+async def preview_batch(session_id: str, body: GoalBatchPreview, request: Request):
+    session, _ = await scoped_session(request, session_id, body.workspace_id, native=True)
+    goal = public_goal(session)
+    if not goal or goal['id'] != body.goal_id or goal['status'] in {'completed', 'stopped'}:
+        raise HTTPException(409, '目标已变化，请重新打开目标详情')
+    try:
+        item, _ = await asyncio.to_thread(goal_research.observation, session, goal, body.batch)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return {'batch': item}
+
+
+async def _add_batch(session, scope, goal, body):
+    from ._shared import _is_chat_session_busy
+    from ..research.versions import save_table
+
+    if body.action == 'add_batch' and not body.batch:
+        raise HTTPException(422, '请提供本批记录')
+    try:
+        if body.action == 'reuse_baseline':
+            item = await asyncio.to_thread(goal_research.historical_baseline, session, body.prior_goal_id, body.prior_batch_id)
+            raw = b''
+        else:
+            item, raw = await asyncio.to_thread(goal_research.observation, session, goal, body.batch)
+        existing = next((b for b in goal.get('batches', []) if b['id'] == item['id']), None)
+        if existing:
+            if any(existing.get(k) != v for k, v in item.items()):
+                raise ValueError('本批已保存，不能覆盖，请另建批次')
+            return goal_response(session, goal)
+        if goal['status'] in {'completed', 'stopped'}:
+            raise HTTPException(409, '目标已经结束，请创建新目标')
+        if len(goal.get('batches', [])) >= 200:
+            raise ValueError('本目标已有 200 批数据，请将记录保存到实验并新建目标')
+        if body.continue_after_save and (goal['status'] != 'waiting_data' or item['issues']):
+            raise ValueError('请先单独保存记录，核对等待状态及比较条件后再继续')
+        if raw:
+            item['relative_path'] = await asyncio.to_thread(save_table, session.workdir, goal['id'], item['filename'], raw)
+            item['table_goal_id'] = goal['id']
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    def add(current):
+        latest = public_goal(current)
+        if not latest or latest['id'] != goal['id'] or latest['status'] in {'completed', 'stopped'}:
+            raise HTTPException(409, '目标已结束或被替换，未保存此批数据')
+        if any(b['id'] == item['id'] for b in latest.get('batches', [])):
+            return latest
+        running = latest['status'] == 'running'
+        if not running and (ServerState.is_running(current.id) or _is_chat_session_busy(current.id)):
+            raise HTTPException(409, '请等待当前对话结束，再保存本批记录')
+        now = time.time()
+        item.update(recorded_at=now, revision=latest.get('revision', 1))
+        latest.setdefault('batches', []).append(item)
+        if body.continue_after_save and latest['status'] == 'waiting_data':
+            settle_data_wait(latest, now)
+            if now >= latest['deadline'] or latest['rounds_used'] >= latest['max_rounds']:
+                latest.update(status='budget_exhausted', reason='本批数据已保存，增加预算后再分析')
+            elif any(q['status'] == 'pending' for q in latest.get('questions', [])):
+                latest.update(status='needs_input', waiting_questions=True, reason='本批数据已保存，请回答剩余问题')
+            else:
+                latest.update(status='ready', reason='本批数据已保存，准备继续分析')
+            if body.desktop_permission_mode is not None:
+                latest['desktop_permission_mode'] = body.desktop_permission_mode
+        latest['updated_at'] = now
+        record_goal_guidance(current, latest, '已记录实验数据：' + goal_research.batch_summary(item)
+                             + '。请按原目标分析，不代表批准新的计算。', acknowledge_questions=False)
+        return latest
+
+    result = await SessionManager.mutate(session.id, add, **scope)
+    if result['status'] in ACTIVE:
+        await goal_service.start()
+        goal_service.wake(session.id, goal['id'], 'batch:' + item['id'])
+    return goal_response(session, result)
 
 
 @router.post('/api/sessions/{session_id}/goal/action')
@@ -144,12 +353,44 @@ async def goal_action(session_id: str, body: GoalAction, request: Request):
 
 
 async def _apply_goal_action(session_id, body, request):
-    session, scope = await scoped_session(request, session_id, body.workspace_id, native=body.action in {'resume', 'guide', 'answer', 'edit'})
+    session, scope = await scoped_session(request, session_id, body.workspace_id, native=body.action not in {'pause', 'stop', 'review_policy'})
     goal = public_goal(session)
     if not goal or goal['id'] != body.goal_id:
         raise HTTPException(409, '目标状态已变化，请刷新后重试')
+    if body.action == 'save_experiment':
+        try:
+            await asyncio.to_thread(goal_research.save_goal_snapshot, session, goal, body.note.strip())
+        except (LookupError, ValueError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return goal_response(session, goal)
+    if body.action == 'bind_experiment':
+        if goal['status'] == 'running':
+            raise HTTPException(409, '本轮正在执行，请在本轮结束后关联实验')
+        ref = await _checked_experiment(session, body.experiment_id) if body.experiment_id else None
+        if goal.get('research_round') and (ref or {}).get('experiment_id') != goal['research_round']['experiment_id']:
+            raise HTTPException(409, '目标已有明确的运行引用，不能改为其他实验')
+        updated = await change_goal(session_id, scope, goal['id'], expected_updated_at=goal['updated_at'], experiment=ref)
+        if not updated:
+            raise HTTPException(409, '目标状态已变化，请刷新后重试')
+        return goal_response(session, updated)
+    if body.action in {'add_batch', 'reuse_baseline'}:
+        return await _add_batch(session, scope, goal, body)
     if goal['status'] == 'stopped' or (goal['status'] == 'completed' and body.action != 'answer'):
         raise HTTPException(409, '目标已经结束，请创建新目标')
+    if body.action == 'wait_data':
+        if not body.note.strip():
+            raise HTTPException(422, '请填写在等哪批实验数据')
+        if body.data_due_at is not None and body.data_due_at <= time.time():
+            raise HTTPException(422, '预期到达时间需要晚于现在')
+        if (goal['status'] not in {'needs_input', 'blocked', 'ready', 'paused', 'waiting_data', 'waiting_external'}
+                or goal.get('review_wait_started_at') is not None or ServerState.is_running(session_id)):
+            raise HTTPException(409, '请先等待本轮结束或处理审核，再设置等待数据')
+        result = await change_goal(session_id, scope, goal['id'], expected_updated_at=goal['updated_at'],
+                                   status='waiting_data', data_request=body.note.strip(), data_due_at=body.data_due_at,
+                                   reason='已保留当前进度，数据到齐后请确认继续')
+        if not result:
+            raise HTTPException(409, '目标状态已变化，请刷新后重试')
+        return goal_response(session, result)
     if body.action == 'edit':
         objective, criteria = body.objective.strip(), body.criteria.strip()
         if not objective or not criteria or body.revision is None:
@@ -165,7 +406,7 @@ async def _apply_goal_action(session_id, body, request):
             prior = {k: latest[k] for k in ('objective', 'criteria', 'progress', 'next_step', 'validation',
                                             'validation_message_id') if k in latest}
             latest.setdefault('edit_history', []).append(dict(prior, revision=body.revision, edited_at=time.time()))
-            for key in ('validation', 'validation_message_id', 'pending_text_repair',
+            for key in ('validation', 'validation_message_id', 'stage_message_id', 'pending_text_repair', 'pending_source_followup', 'source_route_claims',
                         'progress_observations', 'no_progress_rounds'):
                 latest.pop(key, None)
             latest.update(objective=objective, criteria=criteria, revision=body.revision + 1,
@@ -229,7 +470,7 @@ async def _apply_goal_action(session_id, body, request):
                 latest['desktop_permission_mode'] = body.desktop_permission_mode
             resume_after_questions(latest, session_id, allow_completed=True)
             if latest['status'] == 'needs_input':
-                if latest['deadline'] <= time.time() or latest['rounds_used'] >= latest['max_rounds']:
+                if latest['deadline'] <= goal_budget_clock(latest) or latest['rounds_used'] >= latest['max_rounds']:
                     latest['reason'] = '回答已保存；轮次或时间预算已耗尽，请增加预算后继续'
                 elif latest.get('waiting_questions') and any(q['status'] == 'pending' for q in latest.get('questions', [])):
                     latest['reason'] = '回答已保存；仍有未回答的问题，全部回答后继续'
@@ -246,20 +487,25 @@ async def _apply_goal_action(session_id, body, request):
         live = goal_service.tasks.get(session_id)
         if (ServerState.is_running(session_id) or _is_chat_session_busy(session_id)) and not (live and not live.done() and goal['status'] == 'running'):
             raise HTTPException(409, '请等待当前普通聊天结束后补充目标指导')
-        if goal['deadline'] <= time.time() or goal['rounds_used'] >= goal['max_rounds']:
+        if goal['status'] != 'waiting_data' and (goal['deadline'] <= goal_budget_clock(goal) or goal['rounds_used'] >= goal['max_rounds']):
             raise HTTPException(409, '预算已耗尽，请明确增加预算后继续；补充指导不会自动增加预算')
+        selected = await goal_research.resolve_selection(session, body, request)
         def guide(current):
             latest = public_goal(current)
             if not latest or latest['id'] != body.goal_id or latest['status'] in {'completed', 'stopped'}:
                 raise HTTPException(409, '目标状态已变化，请刷新后重试')
-            if latest['status'] == 'needs_input':
+            if selected.get('experiment') and latest.get('experiment') and selected['experiment']['experiment_id'] != latest['experiment']['experiment_id']:
+                raise HTTPException(409, '所选运行不属于当前目标关联的实验')
+            goal_research.attach_selection(current, latest, selected)
+            if latest['status'] in {'needs_input', 'blocked'} and latest.get('review_wait_started_at') is None:
                 latest.update(status='ready', reason='')
             latest['updated_at'] = time.time()
-            record_goal_guidance(current, latest, body.note.strip())
+            record_goal_guidance(current, latest, body.note.strip(), acknowledge_questions=latest['status'] != 'waiting_data')
             if body.desktop_permission_mode is not None:
                 latest['desktop_permission_mode'] = body.desktop_permission_mode
             return latest
         result = await SessionManager.mutate(session_id, guide, **scope)
+        goal_research.schedule_index(session, selected)
         await goal_service.start()
     elif body.action in {'pause', 'stop'}:
         state = 'paused' if body.action == 'pause' else 'stopped'
@@ -273,13 +519,23 @@ async def _apply_goal_action(session_id, body, request):
             raise HTTPException(409, '请等待当前普通聊天运行结束后继续目标')
         if goal['status'] in ACTIVE and goal['status'] != 'recovering':
             raise HTTPException(409, '目标仍在运行或等待已有计算，不需要重复继续')
-        rounds = min(100, goal['max_rounds'] + body.extra_rounds)
-        deadline = max(time.time(), goal['deadline']) + body.extra_minutes * 60 if body.extra_minutes else goal['deadline']
-        if rounds <= goal['rounds_used'] or deadline <= time.time():
-            raise HTTPException(409, '预算已耗尽，请明确增加轮次或时间预算后再继续')
-        result = await change_goal(session_id, scope, goal['id'], status='ready', reason='', max_rounds=rounds,
-                                   deadline=deadline, next_step=body.note.strip() or goal.get('next_step', ''), guidance_note=body.note.strip(),
+        if goal.get('review_wait_started_at') is not None:
+            raise HTTPException(409, '目标在等待人工审核，请先处理审核；不需要手动继续')
+        # The request bounds each explicit grant. Never discard part of it.
+        rounds = goal['max_rounds'] + body.extra_rounds
+        now = time.time()
+        settle_data_wait(goal, now)
+        deadline = max(now, goal['deadline']) + body.extra_minutes * 60 if body.extra_minutes else goal['deadline']
+        missing = [name for name, exhausted in (('轮次', rounds <= goal['rounds_used']),
+                                                ('时间', deadline <= time.time())) if exhausted]
+        if missing:
+            raise HTTPException(409, f"预算已耗尽，请增加{'和'.join(missing)}后再继续")
+        result = await change_goal(session_id, scope, goal['id'], expected_updated_at=goal['updated_at'],
+                                   status='ready', reason='', max_rounds=rounds,
+                                   deadline=deadline, guidance_note=body.note.strip(),
                                    **({'desktop_permission_mode': body.desktop_permission_mode} if body.desktop_permission_mode is not None else {}))
+        if not result:
+            raise HTTPException(409, '目标状态已变化，请核对剩余预算后继续')
         await goal_service.start()
     if result and result['status'] in ACTIVE:
         event_id = (f"guidance:{result.get('guidance_version', 0)}" if body.action in {'guide', 'answer'}

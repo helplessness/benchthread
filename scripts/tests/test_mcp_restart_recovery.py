@@ -1,7 +1,10 @@
 """Offline guards for persistent plugin approval and original-job-only reconnect."""
 
 import asyncio
+import sqlite3
 import time
+from contextlib import closing
+from threading import get_ident
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -49,6 +52,74 @@ def test_pending_cancel_backoff_stays_bounded_after_long_outage(monkeypatch, tmp
     assert "计算已完成" not in row["workspace"]["recovery"]["error"]
     assert row["workspace"]["cancellation"]["state"] == "pending"
     assert 0 < row["workspace"]["recovery"]["next_retry_at"] - time.time() <= 10
+
+
+def test_recovery_claim_waits_off_loop_and_does_not_submit(tmp_path, monkeypatch):
+    workdir = str(tmp_path)
+    monkeypatch.delenv("TCODE_SHARED_TRACKER_DB_PATH", raising=False)
+    SharedTracker.upsert_issue({"id": "fixture", "identifier": "LOCAL-LOCK", "state": "In Progress"}, workdir)
+    claim = SharedTracker.claim_recovery
+    remote_call = AsyncMock()
+    monkeypatch.setattr(remote_recovery, "call_job_tool", remote_call)
+
+    async def verify():
+        loop = asyncio.get_running_loop()
+        loop_thread = get_ident()
+        started = asyncio.Event()
+
+        def claim_in_thread(**kwargs):
+            loop.call_soon_threadsafe(started.set)
+            assert get_ident() != loop_thread
+            return claim(**kwargs)
+
+        monkeypatch.setattr(SharedTracker, "claim_recovery", claim_in_thread)
+        with closing(sqlite3.connect(SharedTracker.db_path(workdir))) as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            task = asyncio.create_task(remote_recovery.reconcile_task("fixture", workdir))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                assert not task.done()
+                remote_call.assert_not_awaited()
+            finally:
+                blocker.rollback()
+        await asyncio.wait_for(task, timeout=2)
+
+    asyncio.run(verify())
+    remote_call.assert_not_awaited()
+    saved = SharedTracker.get_task(task_id="fixture", workdir=workdir)["workspace"]["recovery"]
+    assert saved["state"] == "submission_unknown" and saved["lease_until"] == 0
+
+
+def test_interrupted_recovery_keeps_exclusive_lease(tmp_path, monkeypatch):
+    workdir = str(tmp_path)
+    SharedTracker.upsert_issue({
+        "id": "fixture", "identifier": "LOCAL-INTERRUPTED", "state": "In Progress",
+        "workspace": {"job_ref": {"job_id": "accepted-job"}},
+    }, workdir)
+
+    async def verify():
+        started = asyncio.Event()
+
+        async def wait_for_status(*args, **kwargs):
+            started.set()
+            await asyncio.Future()
+
+        query = AsyncMock(side_effect=wait_for_status)
+        monkeypatch.setattr(remote_recovery, "call_job_tool", query)
+        task = asyncio.create_task(remote_recovery.reconcile_task("fixture", workdir))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.wait_for(remote_recovery.reconcile_task("fixture", workdir), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.wait_for(remote_recovery.reconcile_task("fixture", workdir), timeout=2)
+        query.assert_awaited_once()
+        assert query.await_args.args[1] == "get_job_status"
+
+    asyncio.run(verify())
+    saved = SharedTracker.get_task(task_id="fixture", workdir=workdir)
+    assert saved["job_ref"] == {"job_id": "accepted-job"}
+    assert saved["workspace"]["recovery"]["lease_until"] > time.time()
 
 
 def test_completed_recovery_explains_binding_then_offline_without_recollect(monkeypatch, tmp_path):

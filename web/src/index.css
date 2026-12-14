@@ -247,6 +247,19 @@ textarea {
   outline-offset: 2px;
 }
 
+/* Match rendered receipts, never marker-like text inside a code sample. */
+.message-receipt-actions { container: receipt-actions / inline-size; }
+.message-receipt-actions > span > button { min-width:32px; min-height:32px; }
+.message-keeper span { display:none; }
+@container receipt-actions (min-width: 210px) {
+  [data-message-id]:has([data-message-result-body] .evidence-source-btn[data-citation-kind=evidence]) .message-keeper {
+    width:auto; padding-inline:8px; gap:5px; font-size:12px; font-weight:550;
+    color:var(--tcode-primary-strong);
+    &:is(:hover,:focus-visible) { background:var(--tcode-surface-hover); }
+    span {display:inline; white-space:nowrap}
+  }
+}
+
 .markdown-content .markdown-inline-image {
   cursor: zoom-in;
 }

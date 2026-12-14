@@ -1,42 +1,38 @@
-import { For, Show, createMemo, type JSX } from 'solid-js';
+import { For, Show, createMemo } from 'solid-js';
 import type { Message } from '../stores/session';
-import { collectProcessTools, presentChatTurns } from '../utils/chatPresentation';
+import { presentChatTurns } from '../utils/chatPresentation';
 import { MainProcessGroup } from './ChatView';
-import MarkdownContent from './MarkdownContent';
-import StructuredContentBlocks from './StructuredContentBlocks';
-
-function SideChatBubble(props: { message: Message }) {
-  const user = () => props.message.role === 'user';
-  return (
-    <article class={`side-chat-bubble ${user() ? 'side-chat-bubble--user' : 'side-chat-bubble--agent'}`} aria-label={user() ? '用户问题' : 'Agent 回复'}>
-      <Show when={!user()}><div class="side-chat-speaker">研究助手</div></Show>
-      <MarkdownContent content={props.message.content} role={props.message.role}
-        renderKey={`side:${props.message.id}`} allowSessionActions={false}/>
-      <StructuredContentBlocks blocks={props.message.content_blocks} allowSessionActions={false}/>
-    </article>
-  );
-}
+import MessageItem from './MessageItem';
 
 export default function SideChatTranscript(props: {
   messages: Message[];
   running: boolean;
   sessionId: string;
-  renderTool: (entry: ReturnType<typeof collectProcessTools>[number]) => JSX.Element;
 }) {
   const turns = createMemo(() => presentChatTurns(props.messages, props.running));
+  const latestAssistantId = createMemo(() => {
+    for (let index = props.messages.length - 1; index >= 0; index--) {
+      if (props.messages[index].role === 'assistant') return props.messages[index].id;
+    }
+    return '';
+  });
   return <For each={turns()}>{turn => (
-    <div class="side-chat-turn">
-      <Show when={turn.user}>{message => <SideChatBubble message={message()}/>}</Show>
+    <div class="flex min-w-0 flex-col gap-4">
+      <Show when={turn.user}>{message => <div class="main-chat-row main-chat-row--user" aria-label="用户问题">
+        <MessageItem message={message()} latestAssistantMessageId={latestAssistantId()} allowSessionActions={false} running={props.running} />
+      </div>}</Show>
       <Show when={turn.processMessages.length > 0}>
-        <div class="side-chat-process">
+        <div class="main-chat-row main-chat-row--agent main-chat-row--process">
           <MainProcessGroup messages={turn.processMessages} running={turn.running}
             hasFinalResult={Boolean(turn.result)}
-            preferenceId={`side:${props.sessionId}:${turn.key}`} narrationTitle="旁白"
+            preferenceId={`side:${props.sessionId}:${turn.key}`}
             defaultToolsCollapsed={true} includeOrphanOutputs={true}
-            allowSessionActions={false} renderTool={props.renderTool}/>
+            allowSessionActions={false}/>
         </div>
       </Show>
-      <Show when={turn.result}>{message => <SideChatBubble message={message()}/>}</Show>
+      <Show when={turn.result}>{message => <div class="main-chat-row main-chat-row--agent" aria-label="Agent 回复">
+        <MessageItem message={message()} latestAssistantMessageId={latestAssistantId()} allowSessionActions={false} running={props.running} />
+      </div>}</Show>
     </div>
   )}</For>;
 }

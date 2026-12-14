@@ -1,8 +1,8 @@
 import type { DownloadResult } from '../clientPlatform';
 export type DesktopPermissionMode = 'ask' | 'review' | 'full';
 
-export type BrowserCommand = { action: 'attach' | 'detach' | 'close' | 'state' | 'menu' | 'navigate' | 'back' | 'forward' | 'reload' | 'zoom' | 'fit' | 'find' | 'print' | 'screenshot' | 'clear-data' | 'downloads-enabled' | 'reveal-download'; bounds?: { x: number; y: number; width: number; height: number }; url?: string; factor?: number; text?: string; forward?: boolean; enabled?: boolean; id?: string };
-export type BrowserState = { url: string; title: string; loading: boolean; error?: string; canGoBack: boolean; canGoForward: boolean; zoom: number; fitWidth?: boolean; history?: { url: string; title: string; time: number }[]; downloads?: { id: string; name: string; state: string; received: number; total: number }[]; downloadsEnabled?: boolean };
+export type BrowserCommand = { action: 'attach' | 'detach' | 'close' | 'state' | 'menu' | 'navigate' | 'back' | 'forward' | 'reload' | 'zoom' | 'fit' | 'find' | 'print' | 'screenshot' | 'clear-data' | 'downloads-enabled' | 'reveal-download'; bounds?: { x: number; y: number; width: number; height: number }; url?: string; factor?: number; text?: string; forward?: boolean; enabled?: boolean; preview?: boolean; id?: string };
+export type BrowserState = { url: string; title: string; loading: boolean; error?: string; failedURL?: string; preview?: string; canGoBack: boolean; canGoForward: boolean; zoom: number; fitWidth?: boolean; history?: { url: string; title: string; time: number }[]; downloads?: { id: string; name: string; state: string; received: number; total: number }[]; downloadsEnabled?: boolean; attached?: boolean };
 
 interface BrowserBridge {
   panel?: (session: string, command: BrowserCommand) => Promise<BrowserState>;
@@ -22,6 +22,7 @@ export type ComputerState = {
 export type ProjectFolderSet = {revision: number; default_id: string | null; roots: {id: string; path: string; name: string; access: 'ro'|'rw'; available: boolean}[]};
 export type ProjectFolderChoice = { id: string; path: string; name: string };
 type DesktopBridge = {
+  setTheme?: (theme: 'light' | 'dark') => Promise<void>;
   openProject?: () => Promise<{ name: string } | null>;
   selectProjectFolders?: (draftId?: string) => Promise<{ draftId: string; folders: ProjectFolderChoice[] } | null>;
   createProject?: (payload: { draftId: string; name: string; defaultId: string; folders: { id: string; access: 'ro'|'rw' }[] })
@@ -29,7 +30,6 @@ type DesktopBridge = {
   discardProjectFolders?: (draftId: string) => Promise<void>;
   addProjectFolder?: (workspaceId: string) => Promise<string | null>;
   projectFolders?: (workspaceId: string, change?: {id: string; action: 'ro'|'rw'|'default'|'remove'; revision: number}) => Promise<ProjectFolderSet>;
-  exportProjectFile?: (workspaceId: string, source: string) => Promise<void>;
   projectInput?: (workspaceId: string) => Promise<string | null>;
   chatPermissions?: (sessionId: string, mode?: DesktopPermissionMode) => Promise<{
     mode: DesktopPermissionMode; active_mode: DesktopPermissionMode | null;
@@ -49,7 +49,6 @@ type DesktopBridge = {
   browserControl?: BrowserBridge['control'];
   browserInput?: BrowserBridge['input'];
   onNotification: (callback: (id: string) => void) => () => void;
-  onRecovery: (callback: (event: { state: 'recovering' | 'ready'; reason: string }) => void) => () => void;
   computerPreview?: () => Promise<{ image: string; app: string; observed_at?: number } | null>;
   computerStatus?: () => Promise<ComputerState>;
   computerOpenPermission?: (permission: 'accessibility' | 'screen_recording') => Promise<{ success: boolean }>;

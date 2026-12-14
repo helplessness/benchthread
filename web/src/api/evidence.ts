@@ -20,7 +20,7 @@ export type CitationRecord = {
   state: 'available' | 'missing' | 'withdrawn' | 'disabled' | 'forbidden' | 'historical';
   evidence_id?: string; title?: string; content?: string; quote?: string; kind?: string; status?: string;
   source_id?: string; source_path?: string; locator?: unknown; citations?: unknown[];
-  content_hash?: string; source_revision?: number; technical?: Record<string, unknown>;
+  content_hash?: string; source_version?: string; source_revision?: number; technical?: Record<string, unknown>;
   images?: EvidenceImage[]; graph?: EvidenceGraph; doctor?: EvidenceDoctor;
   maintenance?: EvidenceMaintenance;
 };

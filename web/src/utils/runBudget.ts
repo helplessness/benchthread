@@ -8,12 +8,24 @@ export function formatKnownCost(value: number | null | undefined, status?: strin
   return status === 'partial' ? `已知部分 ${amount}（总额未知）` : amount;
 }
 
+export function goalBudgetClock(goal: GoalState, now = Date.now() / 1000): number {
+  return Math.min(now, goal.review_wait_started_at ?? goal.mcp_wait_started_at ?? goal.data_wait_started_at ?? now);
+}
+
 export function goalBudgetExhausted(goal: GoalState, now = Date.now() / 1000): boolean {
-  return goal.status === 'budget_exhausted' || goal.deadline <= now || goal.rounds_used >= goal.max_rounds;
+  return goal.status === 'budget_exhausted' || goal.deadline <= goalBudgetClock(goal, now) || goal.rounds_used >= goal.max_rounds;
+}
+
+export function goalExtensionHint(goal: GoalState, rounds: number, minutes: number, now = Date.now() / 1000): string {
+  const missing = [];
+  if (goal.rounds_used >= goal.max_rounds && !(rounds > 0)) missing.push('轮次');
+  if (goal.deadline <= goalBudgetClock(goal, now) && !(minutes > 0)) missing.push('时间');
+  return missing.length ? `请增加${missing.join('和')}后继续` : '';
 }
 
 export function goalAnswerNotice(goal: GoalState, now = Date.now() / 1000): string {
   const prefix = '回答已保存。';
+  if (goal.status === 'waiting_data') return prefix + '仍在等待实验数据，请在数据到齐后确认继续。';
   if (goal.status === 'paused') return prefix + '目标仍处于暂停状态，点击继续后处理。';
   if (['completed', 'stopped'].includes(goal.status)) return prefix + '目标已结束，未自动继续。';
   if (goal.status !== 'running' && goalBudgetExhausted(goal, now)) return prefix + '轮次或时间预算已耗尽，请增加预算后继续。';
@@ -26,10 +38,23 @@ export function goalAnswerNotice(goal: GoalState, now = Date.now() / 1000): stri
 }
 
 export function goalControlNotice(goal: GoalState, now = Date.now() / 1000): string {
+  if (goal.status === 'waiting_data') return (goalBudgetExhausted(goal,now) ? '可以先保存数据，继续前需增加预算。' : '已停表。') +
+    '收到计算结果或到达预期日期都不会自动继续，数据到齐后由你确认。';
+  if (['needs_input', 'blocked'].includes(goal.status) && goal.review_wait_started_at == null && !goal.waiting_questions && goal.reason) return goal.reason;
+  if (goal.status === 'completed' && !goal.completion_verified)
+    return goal.validation?.validator === 'disabled' ? '本次已关闭结果验收，答复未经独立核对。' : '本次目标已结束，没有可确认的验收通过记录。';
   if (goal.status === 'paused') return '本地目标推进已暂停，禁止该目标新提交计算；暂停不会取消已提交的远端作业。';
   if (['stopped', 'completed'].includes(goal.status)) return '本地目标已结束，禁止该目标新提交计算；已提交的远端作业需要单独确认或取消。';
-  if (goal.status === 'budget_exhausted' || goal.deadline <= now || goal.rounds_used > goal.max_rounds) return '目标预算已耗尽，禁止该目标新提交计算；增加预算后才可继续。远端已有作业不会因此取消。';
-  if (goal.rounds_used >= goal.max_rounds) return '轮次已用满，不再启动下一轮；当前轮内已授权的计算仍受时间、权限与提交上限检查。';
+  if (goal.status === 'budget_exhausted' || goal.deadline <= goalBudgetClock(goal, now) || goal.rounds_used > goal.max_rounds) return '目标预算已耗尽，禁止该目标新提交计算。增加预算后才可继续。远端已有作业不会因此取消。';
+  if (goal.review_wait_started_at != null) return '等待人工审核，不扣执行时间。通过后会自动安排恢复；已提交的远端作业不受影响。';
+  if (goal.rounds_used >= goal.max_rounds) return '轮次已用满。当前轮内已授权但尚未提交的计算需要预留一轮处理结果，请增加轮次后继续。';
+  if (goal.status === 'waiting_external' && goal.external_runtime?.jobs?.some(job => job.sync_error || job.pending_receipt))
+    return '作业已受理，回执尚未同步。请在原作业核对进度和取回状态，无需重复提交。';
+  if (goal.status === 'waiting_external' && goal.mcp_wait_started_at != null)
+    return '已预留一轮处理计算结果。' + (goal.questions?.some(q => q.status === 'pending')
+      ? '回答和结果两项齐备后会自动继续。' : '结果回传后自动继续，无需重复提交。');
+  if (goal.waiting_questions && goal.questions?.some(q => q.status === 'pending'))
+    return goal.status === 'waiting_external' ? '正在等待回答和已有计算结果。两项齐备后会自动继续。' : '请在聊天框上方回答问题。回答后会自动继续，等待期间不消耗轮次。';
   if (goal.status === 'waiting_external') return '本地正在等待已有计算结果；无需重复提交。远端状态以作业记录为准。';
   return '本地可按授权推进；每次计算提交仍需通过权限、预算和一次性授权检查。';
 }
@@ -38,7 +63,7 @@ export function externalRuntimeNotice(runtime: GoalState['external_runtime']): s
   if (!runtime || runtime.source !== 'local_snapshot') return '远端状态未知：没有可用的本地作业记录，不能据此判断远端已停止。';
   if (runtime.observed_at == null) return '远端状态未知：本地暂无作业记录，不能据此判断远端已停止。';
   const stamp = runtime.observed_at ? `，最近记录 ${new Date(runtime.observed_at * 1000).toLocaleString()}` : '';
-  return `本会话作业最近记录：${runtime.active ?? 0} 项排队／运行／等待远端，${runtime.collecting ?? 0} 项结果收集中${stamp}。这是本地快照，未经实时远端确认。`;
+  return `本目标作业最近记录：${runtime.active ?? 0} 项排队／运行／等待远端，${runtime.collecting ?? 0} 项结果收集中${stamp}。这是本地快照，未经实时远端确认。`;
 }
 
 export function continuationBudgetExhausted(item: ResearchContinuation): boolean {

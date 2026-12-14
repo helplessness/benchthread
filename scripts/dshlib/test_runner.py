@@ -10,16 +10,25 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+import tomllib
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Sequence
 
+if __package__:
+    from .common import atomic_write_text, repo_root
+else:
+    from common import atomic_write_text, repo_root
+
 
 REPORT_SCHEMA = "tcode.bounded-unittest-report.v1"
 _WORKER_LIST_PREFIX = "TCODE_BOUNDED_TEST_IDS="
+_OUTPUT_TAIL_CHARS = 16_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,28 +48,35 @@ class ProcessOutcome:
     output_tail: str
 
 
-def _project_root() -> Path:
-    """返回脚本所属仓库的绝对根目录。"""
+def _discover_test_modules(
+    project_root: Path, *, framework: str, includes: Sequence[str],
+) -> list[str]:
+    """静态发现有界运行目标，pytest 默认使用仓库配置的测试路径。"""
+    if framework == "unittest":
+        return [
+            f"tests.{path.stem}"
+            for path in sorted((project_root / "tests").glob("test_*.py"))
+            if path.is_file()
+        ]
 
-    return Path(__file__).resolve().parents[2]
+    settings = project_root / "pyproject.toml"
+    paths = ["tests"]
+    if settings.is_file():
+        with settings.open("rb") as stream:
+            options = tomllib.load(stream).get("tool", {}).get("pytest", {}).get("ini_options", {})
+        paths = list(options.get("testpaths") or paths)
+    if any(pattern.startswith("tests.") for pattern in includes):
+        paths.append("tests")
 
-
-def _discover_test_modules(project_root: Path) -> list[str]:
-    """从 ``tests/test_*.py`` 静态发现并排序 unittest 模块。
-
-    参数:
-        project_root: 包含 ``tests`` 目录的仓库根目录。
-
-    返回:
-        不导入测试代码即可得到的模块名称列表。
-    """
-
-    tests_root = project_root / "tests"
-    return [
-        f"tests.{path.stem}"
-        for path in sorted(tests_root.glob("test_*.py"))
-        if path.is_file()
-    ]
+    files: set[Path] = set()
+    for location in paths:
+        path = project_root / location
+        if path.is_file():
+            files.add(path)
+        elif path.is_dir():
+            for pattern in ("test_*.py", "*_test.py"):
+                files.update(candidate for candidate in path.rglob(pattern) if candidate.is_file())
+    return sorted(".".join(path.relative_to(project_root).with_suffix("").parts) for path in files)
 
 
 def _matches_any(value: str, patterns: Iterable[str]) -> bool:
@@ -121,16 +137,25 @@ def _list_test_ids(module: str) -> list[str]:
     return [test.id() for test in _flatten_suite(suite)]
 
 
-def _bounded_output(value: str | bytes | None, limit: int = 16_000) -> str:
-    """把子进程输出规范为不超过指定字符数的诊断尾部。"""
+def _read_output_tail(stream) -> str:
+    tail = ""
+    has_text = False
+    while chunk := stream.read(64 * 1024):
+        has_text = has_text or bool(chunk.strip())
+        tail = (tail + chunk)[-_OUTPUT_TAIL_CHARS:]
+    return tail if has_text else ""
 
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        text = value.decode("utf-8", errors="replace")
-    else:
-        text = str(value)
-    return text[-max(1, int(limit)) :]
+
+def _signal_process(process: subprocess.Popen, *, force: bool = False) -> None:
+    try:
+        if os.name != "nt":
+            os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
+        elif force:
+            process.kill()
+        else:
+            process.terminate()
+    except ProcessLookupError:
+        pass
 
 
 def _run_process(
@@ -156,55 +181,49 @@ def _run_process(
     environment["PYTHONPATH"] = (
         f"{cwd}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(cwd)
     )
-    process = subprocess.Popen(
+    timed_out = False
+    with subprocess.Popen(
         list(command),
         cwd=cwd,
         env=environment,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         start_new_session=os.name != "nt",
-    )
-    try:
-        stdout, stderr = process.communicate(
-            timeout=max(0.1, float(timeout_seconds))
-        )
-    except subprocess.TimeoutExpired:
-        if os.name != "nt":
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-        else:
-            process.terminate()
+    ) as process, ThreadPoolExecutor(max_workers=2) as pool:
+        readers = [pool.submit(_read_output_tail, stream) for stream in (process.stdout, process.stderr)]
+
+        def collect(timeout=None):
+            deadline = time.monotonic() + timeout if timeout is not None else None
+
+            def remaining():
+                return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+            tails = [reader.result(timeout=remaining()) for reader in readers]
+            process.wait(timeout=remaining())
+            return tails
+
         try:
-            stdout, stderr = process.communicate(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            if os.name != "nt":
+            try:
+                tails = collect(max(0.1, float(timeout_seconds)))
+            except (subprocess.TimeoutExpired, TimeoutError):
+                timed_out = True
+                _signal_process(process)
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            else:
-                process.kill()
-            stdout, stderr = process.communicate()
-        combined = "\n".join(
-            part for part in (stdout, stderr) if str(part or "").strip()
-        )
-        return ProcessOutcome(
-            status="timeout",
-            return_code=None,
-            duration_seconds=round(time.monotonic() - started, 6),
-            output_tail=_bounded_output(combined),
-        )
-    combined = "\n".join(
-        part for part in (stdout, stderr) if str(part or "").strip()
-    )
+                    tails = collect(2.0)
+                except (subprocess.TimeoutExpired, TimeoutError):
+                    _signal_process(process, force=True)
+                    tails = collect()
+        finally:
+            if process.returncode is None:
+                _signal_process(process, force=True)
+    status = "timeout" if timed_out else "passed" if process.returncode == 0 else "failed"
     return ProcessOutcome(
-        status="passed" if process.returncode == 0 else "failed",
-        return_code=int(process.returncode),
+        status=status,
+        return_code=None if timed_out else process.returncode,
         duration_seconds=round(time.monotonic() - started, 6),
-        output_tail=_bounded_output(combined),
+        output_tail="\n".join(part for part in tails if part)[-_OUTPUT_TAIL_CHARS:],
     )
 
 
@@ -221,34 +240,27 @@ def _worker_test_ids(
         导入错误、超时或协议错误诊断。
     """
 
-    outcome = _run_process(
-        [sys.executable, str(Path(__file__).resolve()), "--worker-list", module],
-        cwd=project_root,
-        timeout_seconds=timeout_seconds,
-    )
-    if outcome.status != "passed":
-        return [], outcome
-    payload_line = next(
-        (
-            line
-            for line in reversed(outcome.output_tail.splitlines())
-            if line.startswith(_WORKER_LIST_PREFIX)
-        ),
-        "",
-    )
-    try:
-        payload = json.loads(payload_line.removeprefix(_WORKER_LIST_PREFIX))
-        test_ids = [str(item) for item in payload if str(item).strip()]
-    except Exception:
-        return [], ProcessOutcome(
-            status="failed",
-            return_code=outcome.return_code,
-            duration_seconds=outcome.duration_seconds,
-            output_tail=_bounded_output(
-                f"测试枚举子进程未返回合法协议行。\n{outcome.output_tail}"
-            ),
+    with tempfile.TemporaryDirectory(prefix="tcode-dsh-test-ids-") as directory:
+        output = Path(directory) / "ids.json"
+        outcome = _run_process(
+            [sys.executable, str(Path(__file__).resolve()), "--worker-list", module, "--worker-output", str(output)],
+            cwd=project_root,
+            timeout_seconds=timeout_seconds,
         )
-    return test_ids, outcome
+        if outcome.status != "passed":
+            return [], outcome
+        try:
+            test_ids = json.loads(output.read_text(encoding="utf-8"))
+            if not isinstance(test_ids, list) or not all(isinstance(item, str) and item.strip() for item in test_ids):
+                raise ValueError("invalid test IDs")
+        except (OSError, ValueError):
+            return [], ProcessOutcome(
+                status="failed",
+                return_code=outcome.return_code,
+                duration_seconds=outcome.duration_seconds,
+                output_tail=f"{outcome.output_tail}\n测试枚举子进程未返回合法测试列表。"[-_OUTPUT_TAIL_CHARS:],
+            )
+        return test_ids, outcome
 
 
 def _target_command(
@@ -276,22 +288,9 @@ def _target_command(
     return [sys.executable, "-m", "unittest", "-v", target]
 
 
-def _write_report(path: Path, payload: dict[str, object]) -> None:
-    """使用同目录临时文件原子写入 UTF-8 JSON 报告。"""
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    """登记有界测试协调器的参数。"""
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(path)
-
-
-def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """解析协调器参数和内部测试枚举协议参数。"""
-
-    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--granularity",
         choices=("module", "test"),
@@ -324,8 +323,6 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=Path("build/test-reports/bounded-unittest.json"),
     )
-    parser.add_argument("--worker-list", default="", help=argparse.SUPPRESS)
-    return parser.parse_args(argv)
 
 
 def _validate_positive_timeout(value: float, name: str) -> float:
@@ -340,7 +337,7 @@ def _validate_positive_timeout(value: float, name: str) -> float:
 def _run_coordinator(args: argparse.Namespace) -> int:
     """按指定粒度协调隔离测试、总截止时间和最终报告。"""
 
-    project_root = _project_root()
+    project_root = repo_root()
     if args.framework == "pytest" and args.granularity != "module":
         raise ValueError("pytest 当前只支持 module 粒度")
     target_timeout = _validate_positive_timeout(
@@ -353,7 +350,7 @@ def _run_coordinator(args: argparse.Namespace) -> int:
         args.total_timeout_seconds, "total timeout"
     )
     modules = _select_modules(
-        _discover_test_modules(project_root),
+        _discover_test_modules(project_root, framework=args.framework, includes=args.include),
         includes=tuple(args.include),
         excludes=tuple(args.exclude),
     )
@@ -387,8 +384,9 @@ def _run_coordinator(args: argparse.Namespace) -> int:
                     }
                 )
                 continue
+            module_included = _matches_any(module, args.include)
             for test_id in test_ids:
-                if args.include and not _matches_any(test_id, args.include):
+                if args.include and not module_included and not _matches_any(test_id, args.include):
                     continue
                 if _matches_any(test_id, args.exclude):
                     continue
@@ -462,7 +460,7 @@ def _run_coordinator(args: argparse.Namespace) -> int:
     report_path = args.report
     if not report_path.is_absolute():
         report_path = project_root / report_path
-    _write_report(report_path, payload)
+    atomic_write_text(report_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     print(
         "[bounded-unittest] "
         f"success={success} passed={counts['passed']} failed={counts['failed']} "
@@ -472,26 +470,37 @@ def _run_coordinator(args: argparse.Namespace) -> int:
     return 0 if success else 1
 
 
+def run(args: argparse.Namespace) -> int:
+    """执行有界回归协调器。"""
+
+    try:
+        return _run_coordinator(args)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """执行内部枚举 worker 或有界回归协调器。"""
 
-    args = _parse_args(argv)
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_arguments(parser)
+    parser.add_argument("--worker-list", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--worker-output", type=Path, help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
     if args.worker_list:
         try:
             test_ids = _list_test_ids(str(args.worker_list))
         except Exception as exc:
             print(f"测试枚举失败: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
-        print(
-            f"{_WORKER_LIST_PREFIX}{json.dumps(test_ids, ensure_ascii=False)}",
-            flush=True,
-        )
+        payload = json.dumps(test_ids, ensure_ascii=False)
+        if args.worker_output is None:
+            print(f"{_WORKER_LIST_PREFIX}{payload}", flush=True)
+        else:
+            args.worker_output.write_text(payload, encoding="utf-8")
         return 0
-    try:
-        return _run_coordinator(args)
-    except ValueError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
+    return run(args)
 
 
 if __name__ == "__main__":

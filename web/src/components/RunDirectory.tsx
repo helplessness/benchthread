@@ -22,10 +22,10 @@ export default function RunDirectory(props: {
     props.onNavigate(messageId);
   };
   return <>
-    <button type="button" class="run-directory-trigger" disabled={props.disabled} aria-haspopup="dialog"
+    <button type="button" class="run-directory-trigger" disabled={props.disabled} aria-haspopup="dialog" data-hint="" aria-label="运行目录"
       onClick={() => { setQuery(''); setFilter('all'); setOpen(true); dialog.showModal(); input.focus(); }}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg>
-      运行目录
+      <span>运行目录</span>
     </button>
     <dialog ref={dialog} class="run-directory" aria-labelledby={id}
       onClose={() => setOpen(false)}

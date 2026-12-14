@@ -9,6 +9,52 @@ from tcode_agent.mcp import _review as review
 from tcode_agent.tools.base import ToolContext
 
 
+@pytest.mark.parametrize("server,name,bound,expect_root", [
+    ("paper-download-mcp", "download_paper", True, False),
+    ("paper-download-mcp", "batch_download_papers", True, False),
+    ("paper-download-mcp", "download_paper", False, True),
+    ("paper-download-mcp", "batch_download_papers", False, True),
+    ("paper-download-mcp", "resolve_paper_pdf", True, False),
+    ("boltz-mcp", "fixture", True, True),
+    ("example", "fixture", False, False),
+])
+def test_mcp_workspace_hint_keeps_legacy_routes_but_not_personal_paper_files(
+    monkeypatch, tmp_path, server, name, bound, expect_root,
+):
+    from tcode_agent.mcp import agent_integration as integration
+    from tcode_agent.mcp.manager_auto import MCPManager
+
+    tool = integration.MCPTool(server, name, "fixture", {"type": "object"})
+    entry = {"personal_artifact_id": "fixture-files"} if bound else {}
+    monkeypatch.setitem(MCPManager._server_configs, server, entry)
+    monkeypatch.setattr(MCPManager, "is_initialized", lambda: True)
+    remote = AsyncMock(return_value={"content": [{"type": "text", "text": "fixture"}]})
+    monkeypatch.setattr(MCPManager, "call_tool", remote)
+    monkeypatch.setattr(integration, "_check_human_review_required",
+                        AsyncMock(return_value={"requires_review": False, "reason": "no_review_required"}))
+    monkeypatch.setattr(integration, "_enforce_direct_whitelist", lambda: False)
+    monkeypatch.setattr(integration, "_mcp_sandbox_boundary_error", lambda *_: None)
+    monkeypatch.setattr(tool, "_should_route_to_symphony", lambda *_: False)
+    monkeypatch.setattr(tool, "_emit_mcp_hook", AsyncMock())
+    root = str(tmp_path.resolve())
+    ctx = ToolContext("session", "test", "build", None, extra={"workdir": root})
+    payload = {"papers": [{"doi": "10.0000/fixture"}]} if name == "batch_download_papers" else {"doi": "10.0000/fixture"}
+    result = asyncio.run(tool.execute(payload, ctx))
+    assert not result.error, result.error
+    expected = {**payload, "workspace_root": root} if expect_root else payload
+    assert remote.await_args.args == (server, name, expected)
+
+    if bound and server == "paper-download-mcp" and name != "resolve_paper_pdf":
+        # Even a root that matches the current workspace must stay in TCode.
+        result = asyncio.run(tool.execute({**payload, "workspace_root": root}, ctx))
+        assert not result.error, result.error
+        assert remote.await_args.args == (server, name, payload)
+        remote.reset_mock()
+        result = asyncio.run(tool.execute({**payload, "output_dir": "papers"}, ctx))
+        assert result.error
+        remote.assert_not_awaited()
+
+
 @pytest.mark.parametrize("checks,calls,reason", [
     (["check_unavailable"], 0, "submission_not_sent"),
     (["human_review_disabled", "human_review_disabled"], 1, None),

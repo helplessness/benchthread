@@ -9,7 +9,7 @@ from tempfile import NamedTemporaryFile
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter
 from ..atomic_storage import atomic_write_json, file_transaction
 from ..providers import create_provider
 from ..providers.base import ChatMessage
@@ -28,6 +28,9 @@ class PanelTurn(BaseModel):
     source_run: UUID | None = None
     item_id: str = Field(default="", max_length=160)
     selection: str = Field(default="", max_length=12000)
+
+
+_PANEL_TURN_ADAPTER = TypeAdapter(PanelTurn)
 
 
 def record_directory(manager, session, plugin, panel):
@@ -65,7 +68,7 @@ def history(manager, session, plugin, panel):
     return [public(read_record(path)) for path in sorted(directory.glob("*.json"), key=lambda f:f.stat().st_mtime, reverse=True)[:32]]
 
 
-def _pdf_text(encoded):
+def _read_pdf(encoded: str) -> tuple[str, bytes]:
     from pypdf import PdfReader
     data = base64.b64decode(encoded, validate=True)
     reader = PdfReader(io.BytesIO(data))
@@ -79,13 +82,13 @@ def _pdf_text(encoded):
         pages.append(f"[第 {index} 页]\n{text}")
     if not any(page.partition("\n")[2].strip() for page in pages):
         raise ValueError("PDF 无可提取文本")
-    return "\n\n".join(pages)
+    return "\n\n".join(pages), data
 
 
 async def start(manager, session, plugin, panel, turn):
     directory = record_directory(manager, session, plugin, panel)
     path = directory / f"{turn.request_id}.json"
-    fingerprint = hashlib.sha256(turn.model_dump_json().encode()).hexdigest()
+    fingerprint = hashlib.sha256(_PANEL_TURN_ADAPTER.dump_json(turn)).hexdigest()
     if path.exists():
         previous = read_record(path)
         if previous["fingerprint"] != fingerprint:
@@ -106,10 +109,11 @@ async def start(manager, session, plugin, panel, turn):
         text, name = source["document"], source["document_name"]
         document_ref = source.get("document_ref", "")
     else:
+        text = ""
         try:
-            text = await asyncio.to_thread(_pdf_text, turn.pdf) if turn.pdf else ""
-            pdf_bytes = base64.b64decode(turn.pdf, validate=True)
-            document_ref = str(turn.request_id) if pdf_bytes else ""
+            if turn.pdf:
+                text, pdf_bytes = await asyncio.to_thread(_read_pdf, turn.pdf)
+                document_ref = str(turn.request_id) if pdf_bytes else ""
         except Exception as exc:
             raise HTTPException(422, f"无法读取 PDF：{exc}") from exc
         name = Path(turn.document_name).name

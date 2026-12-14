@@ -22,6 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from ..atomic_storage import atomic_write_json
+from ..plugins.configuration import read_plugin_sources, select_plugins
 from ..runtime.telemetry import TelemetryGateway
 from .effective import (
     EffectiveConfigResolver,
@@ -33,6 +35,14 @@ from .manager import ConfigManager
 
 _SNAPSHOT_ID_RE = re.compile(r"^cfg-[a-f0-9]{32}$")
 _SNAPSHOT_ID_IN_TEXT_RE = re.compile(r"cfg-[a-f0-9]{32}")
+_TOKEN_COUNT_FIELDS = {
+    "max_tokens", "max_input_tokens", "max_output_tokens", "max_completion_tokens", "token_budget",
+}
+_CREDENTIAL_ROUTING_FIELDS = {
+    "url", "baseurl", "baseurlenv", "endpoint", "endpointurl", "host", "port", "protocol",
+    "transport", "proxy", "proxyurl", "name", "id", "serviceid",
+}
+_REDACTED = "<redacted>"
 
 
 def _json_fingerprint(value: Any) -> str:
@@ -45,14 +55,21 @@ def _json_fingerprint(value: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _contains_depth_limit(value: Any) -> bool:
-    if value == "<depth-limit>":
-        return True
+def _redact_runtime_config(value: Any, *, path: str = "config", depth: int = 0) -> Any:
+    """Redact credentials without applying diagnostic display limits."""
+    if is_sensitive_config_key(path):
+        field = path.rsplit(".", 1)[-1].lower()
+        if type(value) is int and field in _TOKEN_COUNT_FIELDS:
+            return value
+        return _REDACTED
+    if depth >= 64 and isinstance(value, (dict, list)):
+        raise ValueError("task configuration snapshot exceeds safe nesting depth")
     if isinstance(value, dict):
-        return any(_contains_depth_limit(item) for item in value.values())
+        return {key: _redact_runtime_config(item, path=f"{path}.{key}", depth=depth + 1)
+                for key, item in value.items()}
     if isinstance(value, list):
-        return any(_contains_depth_limit(item) for item in value)
-    return False
+        return [_redact_runtime_config(item, path=path, depth=depth + 1) for item in value]
+    return value
 
 
 def _command_policy(config: dict[str, Any]) -> dict[str, Any]:
@@ -80,100 +97,16 @@ def _command_policy(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _plugin_snapshot(workdir: str) -> dict[str, Any]:
-    """Capture plugin selection and source hashes without importing plugin code."""
-
-    configured: list[dict[str, Any]] = []
-    sources: list[dict[str, Any]] = []
-    seen_paths: set[str] = set()
-    auto_discover = True
-    plugin_files = [
-        Path(path).parent / "plugins.json"
-        for path in ConfigManager.get_config_paths(workdir)
-    ]
-    effective = Path(ConfigManager.get_effective_config_root(workdir)) / "plugins.json"
-    plugin_files.append(effective)
-    for path in plugin_files:
-        resolved = path.expanduser().resolve(strict=False)
-        key = resolved.as_posix()
-        if key in seen_paths:
-            continue
-        seen_paths.add(key)
-        if not resolved.is_file():
-            continue
-        try:
-            raw = resolved.read_bytes()
-            payload = json.loads(raw.decode("utf-8"))
-        except Exception:
-            continue
-        if not isinstance(payload, dict):
-            continue
-        auto_discover = bool(payload.get("auto_discover", auto_discover))
-        sources.append(
-            {
-                "path": key,
-                "sha256": hashlib.sha256(raw).hexdigest(),
-            }
-        )
-        for item in payload.get("plugins", []):
-            if not isinstance(item, dict):
-                continue
-            captured = copy.deepcopy(item)
-            captured["_source_root"] = resolved.parent.as_posix()
-            configured.append(captured)
-
-    discovered: list[dict[str, Any]] = []
-    if auto_discover:
-        plugins_root = Path(ConfigManager.get_effective_config_root(workdir)) / "plugins"
-        if plugins_root.is_dir():
-            for child in sorted(plugins_root.iterdir()):
-                if child.name.startswith((".", "_")):
-                    continue
-                manifest = child / "plugin.json"
-                module = child / "plugin.py"
-                if not child.is_dir() or not manifest.is_file() or not module.is_file():
-                    continue
-                discovered.append(
-                    {
-                        "name": child.name.replace("_", "-"),
-                        "path": child.as_posix(),
-                        "enabled": True,
-                        "config": {},
-                        "source": "auto_discover_snapshot",
-                        "_source_root": plugins_root.parent.as_posix(),
-                        "manifest_sha256": hashlib.sha256(
-                            manifest.read_bytes()
-                        ).hexdigest(),
-                        "module_sha256": hashlib.sha256(module.read_bytes()).hexdigest(),
-                    }
-                )
-    return {
-        "schema_version": 1,
-        "config_root": ConfigManager.get_effective_config_root(workdir),
-        "auto_discover": auto_discover,
-        "configured": configured,
-        "discovered": discovered,
-        "sources": sources,
-    }
-
-
-def _summary(config: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any]:
+def _summary(workdir: str, config: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any]:
     providers = config.get("provider", {})
     agents = config.get("agent", {})
     permissions = config.get("permission", {})
     plugin_snapshot = config.get("__task_snapshot_plugins__", {})
-    plugins = []
-    if isinstance(plugin_snapshot, dict):
-        plugins = [
-            str(item.get("name") or item.get("path") or "")
-            for item in [
-                *list(plugin_snapshot.get("configured") or []),
-                *list(plugin_snapshot.get("discovered") or []),
-            ]
-            if isinstance(item, dict) and bool(item.get("enabled", True))
-        ]
-    if not plugins:
-        plugins = config.get("plugin", config.get("plugins", []))
+    plugins = [
+        item["name"]
+        for item in select_plugins(workdir, config, plugin_snapshot)
+        if item["enabled"]
+    ]
     sandbox_profiles = config.get("sandbox_profiles", {})
     return {
         "model": str(config.get("model") or ""),
@@ -194,13 +127,20 @@ def _restore_sensitive_values(
     current: Any,
     *,
     path: str = "",
+    credentials_match: bool = True,
 ) -> Any:
     """Overlay credentials only; all behavioural values remain historical."""
 
-    if is_sensitive_config_key(path):
-        return copy.deepcopy(current) if current is not None else None
+    if frozen == _REDACTED and is_sensitive_config_key(path):
+        return copy.deepcopy(current) if credentials_match else None
     if isinstance(frozen, dict):
         current_dict = current if isinstance(current, dict) else {}
+        # A rotated credential is usable only while the destination still matches.
+        routing_keys = {
+            key for key in frozen.keys() | current_dict.keys()
+            if re.sub(r"[^a-z0-9]", "", str(key).lower()) in _CREDENTIAL_ROUTING_FIELDS
+        }
+        credentials_match = credentials_match and all(frozen.get(key) == current_dict.get(key) for key in routing_keys)
         result: dict[str, Any] = {}
         for key, value in frozen.items():
             child_path = f"{path}.{key}" if path else str(key)
@@ -208,8 +148,9 @@ def _restore_sensitive_values(
                 value,
                 current_dict.get(key),
                 path=child_path,
+                credentials_match=credentials_match,
             )
-            if restored is not None:
+            if restored is not None or value is None:
                 result[str(key)] = restored
         return result
     if isinstance(frozen, list):
@@ -219,6 +160,7 @@ def _restore_sensitive_values(
                 value,
                 current_list[index] if index < len(current_list) else None,
                 path=path,
+                credentials_match=credentials_match,
             )
             for index, value in enumerate(frozen)
         ]
@@ -249,7 +191,16 @@ class TaskConfigSnapshot:
     def runtime_config(self) -> dict[str, Any]:
         return copy.deepcopy(self._runtime_config)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, for_storage: bool = False) -> dict[str, Any]:
+        runtime = self.runtime_config_redacted
+        if not for_storage:
+            runtime = redact_config_value("config", runtime, max_depth=8)
+            if "__task_snapshot_plugins__" in self.runtime_config_redacted:
+                runtime["__task_snapshot_plugins__"] = redact_config_value(
+                    "config.__task_snapshot_plugins__",
+                    self.runtime_config_redacted["__task_snapshot_plugins__"],
+                    max_depth=16,
+                )
         return {
             "schema_version": 1,
             "snapshot_id": self.snapshot_id,
@@ -257,7 +208,7 @@ class TaskConfigSnapshot:
             "workdir": self.workdir,
             "task_id": self.task_id,
             "effective_config": copy.deepcopy(self.effective_config),
-            "runtime_config": copy.deepcopy(self.runtime_config_redacted),
+            "runtime_config": copy.deepcopy(runtime),
             "summary": copy.deepcopy(self.summary),
             "command_policy": copy.deepcopy(self.command_policy),
             "config_fingerprint": self.config_fingerprint,
@@ -330,25 +281,9 @@ class TaskConfigSnapshotStore:
             normalized_key = str(key or "").strip()
             if normalized_key and value is not None:
                 runtime_config[normalized_key] = copy.deepcopy(value)
-        runtime_config["__task_snapshot_plugins__"] = _plugin_snapshot(
-            normalized_workdir
-        )
+        runtime_config["__task_snapshot_plugins__"] = read_plugin_sources(normalized_workdir)
         effective = EffectiveConfigResolver.resolve(normalized_workdir).to_dict()
-        redacted = redact_config_value("config", runtime_config, max_depth=8)
-        if not isinstance(redacted, dict):
-            redacted = {}
-        # Plugin selection, permission allow-lists and nested tool/model config
-        # are executable behaviour, not diagnostic display data.  Persist their
-        # secret-redacted shape losslessly and fail closed if it exceeds the
-        # explicit safety bound instead of replaying a sentinel as a permission.
-        redacted_plugins = redact_config_value(
-            "config.__task_snapshot_plugins__",
-            runtime_config["__task_snapshot_plugins__"],
-            max_depth=16,
-        )
-        if _contains_depth_limit(redacted_plugins):
-            raise ValueError("plugin task snapshot exceeds safe nesting depth")
-        redacted["__task_snapshot_plugins__"] = redacted_plugins
+        redacted = _redact_runtime_config(runtime_config)
         policy = _command_policy(runtime_config)
         snapshot = TaskConfigSnapshot(
             snapshot_id=f"cfg-{uuid.uuid4().hex}",
@@ -357,7 +292,7 @@ class TaskConfigSnapshotStore:
             task_id=normalized_task_id,
             effective_config=effective,
             runtime_config_redacted=redacted,
-            summary=_summary(runtime_config, policy),
+            summary=_summary(normalized_workdir, runtime_config, policy),
             command_policy=policy,
             config_fingerprint=_json_fingerprint(
                 {
@@ -370,16 +305,7 @@ class TaskConfigSnapshotStore:
         )
         path = cls._path(snapshot.snapshot_id, normalized_workdir)
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(f".json.{os.getpid()}.{time.time_ns()}.tmp")
-        temporary.write_text(
-            json.dumps(snapshot.to_dict(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(temporary, path)
-        try:
-            path.chmod(0o600)
-        except OSError:
-            pass
+        atomic_write_json(path, snapshot.to_dict(for_storage=True))
         cls._runtime[snapshot.snapshot_id] = snapshot
         if normalized_task_id:
             cls._task_bindings[binding_key] = snapshot.snapshot_id
@@ -468,13 +394,19 @@ class TaskConfigSnapshotStore:
     @classmethod
     def _get_locked(cls, snapshot_id: str, workdir: str) -> TaskConfigSnapshot:
         normalized = str(snapshot_id or "").strip()
+        requested_workdir = Path(workdir).expanduser().resolve()
         cached = cls._runtime.get(normalized)
         if cached is not None:
+            if Path(cached.workdir).expanduser().resolve() != requested_workdir:
+                raise ValueError("config snapshot belongs to another workspace")
             return cached
         path = cls._path(normalized, workdir)
         payload = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict) or payload.get("snapshot_id") != normalized:
             raise ValueError("invalid config snapshot payload")
+        snapshot_workdir = str(payload.get("workdir") or workdir)
+        if Path(snapshot_workdir).expanduser().resolve() != requested_workdir:
+            raise ValueError("config snapshot belongs to another workspace")
         redacted = payload.get("runtime_config", {})
         if not isinstance(redacted, dict):
             raise ValueError("invalid redacted runtime config")
@@ -493,13 +425,13 @@ class TaskConfigSnapshotStore:
 
         # Rehydrate credentials from the current trusted source.  No other value
         # is allowed to drift, so model, permissions and policy stay historical.
-        ConfigManager.load(str(payload.get("workdir") or workdir))
+        ConfigManager.load(workdir)
         current = ConfigManager.get_config_copy()
         runtime_config = _restore_sensitive_values(redacted, current)
         snapshot = TaskConfigSnapshot(
             snapshot_id=normalized,
             created_at=str(payload.get("created_at") or ""),
-            workdir=str(payload.get("workdir") or workdir),
+            workdir=snapshot_workdir,
             task_id=str(payload.get("task_id") or ""),
             effective_config=dict(payload.get("effective_config") or {}),
             runtime_config_redacted=copy.deepcopy(redacted),
@@ -528,12 +460,13 @@ class TaskConfigSnapshotStore:
         normalized_task_id = str(task_id or "").strip()
         requested = str(snapshot_id or "").strip()
         if requested:
-            snapshot = cls.get(requested, workdir)
-            if normalized_task_id:
-                cls._task_bindings[
-                    (ConfigManager._normalize_dir(workdir), normalized_task_id)
-                ] = snapshot.snapshot_id
-            return snapshot
+            with cls._lock:
+                snapshot = cls._get_locked(requested, workdir)
+                if normalized_task_id:
+                    cls._task_bindings[
+                        (ConfigManager._normalize_dir(workdir), normalized_task_id)
+                    ] = snapshot.snapshot_id
+                return snapshot
         return cls.capture(
             workdir,
             task_id=normalized_task_id,

@@ -1,0 +1,1030 @@
+/* Shared between Web and Desktop. Use the size of the pane, not the screen:
+   a 1440px workbench can still have a 280px document viewer. */
+html.studio-theme .studio-shell .studio-context { container: bench-pane / inline-size }
+.studio-shell :is(.studio-resource-nav, .session-list-scroll, .studio-tab-options, .companion-tab-list) {
+  overscroll-behavior: contain;
+  scrollbar-color: var(--bench-edge) transparent;
+  scrollbar-width: thin;
+}
+html.studio-theme .studio-shell .studio-resource-nav:has(>details:not([open])) { flex: 0 0 auto }
+html.studio-theme .studio-shell [data-fit-nav=true] .studio-resource-nav:has(.studio-nav-group:not([data-group="任务"])) {
+  flex-basis: auto;
+}
+html.studio-theme .studio-shell .studio-resource-nav>details>summary {
+  min-height: 30px; font-weight: 600; position: sticky; z-index: 2;
+}
+html.studio-theme .studio-shell .studio-resource-nav>details>summary:hover { color: var(--bench-accent) }
+html.studio-theme .studio-shell .studio-nav-group button[aria-current=page] { font-weight: 600 }
+.studio-shell .studio-feature-row .studio-pin { min-height: 26px; min-width: 26px; border-radius: 6px }
+.studio-shell .studio-feature-row .studio-pin:is(:focus-visible,:hover,[aria-pressed=true]) {
+  opacity: 1; color: var(--bench-accent);
+}
+.studio-shell .studio-feature-row .studio-pin:hover { background-color: var(--bench-bg) !important }
+.studio-shell :is(.studio-rail,.studio-resource-nav,.studio-sessions,.companion-tabs) svg { flex: none }
+html.studio-theme .studio-shell .studio-sessions .session-list-tools { flex-wrap: wrap; row-gap: 4px }
+html.studio-theme .studio-shell .session-list-tools .session-search-morph {
+  flex: 1 1 0; min-width: 30px; border-radius: 7px; transition: background-color .15s;
+}
+html.studio-theme .studio-shell .session-list-tools .session-search-morph[data-open=true] {
+  flex-basis: 100%; border: 1px solid var(--bench-edge);
+}
+html.studio-theme .studio-shell .session-list-tools .session-search-morph[data-open=true] ~ * { display: flex }
+html.studio-theme .studio-shell .session-list-tools .session-search-morph[data-open=true] ~ select { display: block }
+html.studio-theme .studio-shell .session-list-tools .session-search-morph[data-open=false] button:first-child {
+  width: 100%; justify-content: flex-start; padding: 0 6px; gap: 6px; font-size: 12px;
+}
+.studio-shell .session-search-morph[data-open=true] button span,
+.studio-shell .session-search-morph[data-open=false] :is(input,.session-search-close) { display: none }
+html.studio-theme .studio-shell .session-list-tools :is(.session-search-morph button,select,.session-workspace-toggle):hover {
+  background-color: var(--bench-hover); color: var(--bench-text);
+}
+html.studio-theme .studio-shell .session-list-tools select:has(option:checked:not([value=all])) {
+  color: var(--bench-accent); background-color: var(--bench-active);
+}
+html.studio-theme .studio-shell .studio-session-status summary {
+  display: flex; gap: 6px; align-items: center; padding-block: 6px;
+  font-size: 12px; color: var(--bench-muted); min-height: 32px; list-style: none;
+}
+.studio-session-status summary::-webkit-details-marker { display: none }
+.studio-session-status summary::before {
+  content: ""; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg); margin: 0 4px 0 2px;
+}
+.studio-session-status[open] summary::before { transform: rotate(45deg) }
+html.studio-theme .studio-shell .studio-session-status summary:hover { color: var(--bench-accent) }
+@container studio-sidebar (max-width: 213px) {
+  .session-search-toggle span { display: none }
+  html.studio-theme .studio-shell .studio-resource-nav { padding-inline: 6px }
+  html.studio-theme .studio-shell .studio-resource-nav .studio-nav-group button:not(.studio-pin) {
+    gap: 6px; padding-inline: 7px; font-size: 12.5px;
+  }
+  html.studio-theme .studio-shell .studio-sessions .session-list-tools { column-gap: 2px }
+}
+html.studio-theme .studio-shell .companion-tab-list .companion-tab-close {
+  display: grid; place-items: center; width: 26px; min-width: 26px; height: 26px; min-height: 26px;
+}
+html.studio-theme .studio-shell .companion-tab-list .companion-tab-close:hover {
+  background-color: var(--bench-hover); color: var(--bench-text);
+}
+html.studio-theme .studio-shell .companion-tab-list .companion-tab-close[data-delete=true]:hover {
+  background-color: color-mix(in srgb, var(--bench-danger) 10%, transparent); color: var(--bench-danger);
+}
+.studio-shell .companion-tab>button:first-child:hover { color: var(--bench-accent) }
+.studio-shell .companion-new-menu { max-height: min(420px,50dvh); overflow-y: auto; overscroll-behavior: contain }
+html.studio-theme .studio-shell .studio-open-tabs-picker {
+  width: min(298px, 100vw - 20px); display: flex; flex-direction: column; gap: 3px;
+  padding: 7px; border-radius: 12px; max-height: min(480px, 100dvh - 120px); box-shadow: var(--bench-shadow);
+  background: var(--bench-bg); border: 1px solid var(--bench-line);
+}
+.studio-shell .studio-open-tabs-picker input {
+  border-radius: 7px; background: var(--bench-side); color: var(--bench-text); border: 1px solid var(--bench-line);
+  padding: 7px 9px; margin: 0 3px 4px; font-size: 13px; min-width: 0; flex: none;
+}
+.studio-tab-options { min-height: 0; overflow: auto; padding: 2px }
+html.studio-theme .studio-shell .studio-tab-options button {
+  width: 100%; min-height: 34px; display: flex; align-items: center; text-align: left;
+  font-size: 13px; gap: 10px; border-radius: 7px; padding: 5px 9px; color: var(--bench-text);
+}
+.studio-tab-options button span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.studio-tab-options button svg { flex: none; color: var(--bench-muted) }
+html.studio-theme .studio-shell .studio-tab-options button:hover { background-color: var(--bench-hover) }
+html.studio-theme .studio-shell .studio-tab-options button[aria-current=true] {
+  background-color: var(--bench-active); color: var(--bench-accent); font-weight: 600;
+}
+.studio-tab-options button[aria-current=true] svg { color: inherit }
+
+/* One task surface on small screens. The hidden editors stay mounted. */
+@media(max-width:780px) {
+  html.studio-theme .studio-shell { height: 100dvh; overflow: hidden }
+  html.studio-theme .studio-shell :is(.studio-work,.studio-explorer,.studio-context) {
+    flex: 1 1 0; min-height: 0; height: auto; width: 100%;
+  }
+  html.studio-theme .studio-shell .studio-work[hidden] { display: none }
+  html.studio-theme .studio-shell .studio-explorer { overflow-y: auto; overscroll-behavior: contain }
+  html.studio-theme .studio-shell .studio-explorer .studio-resource-nav {
+    max-height: none; flex: 0 0 auto; overflow: visible; border-bottom: 1px solid var(--bench-line);
+  }
+  html.studio-theme .studio-shell .studio-sidebar-split { display: none }
+  html.studio-theme .studio-shell .studio-rail { flex: none; min-height: 52px }
+  html.studio-theme .studio-shell .studio-rail button { min-height: 44px }
+  html.studio-theme .studio-shell .studio-layout-menu>div { max-height: calc(100dvh - 114px); overflow-y: auto }
+  html.studio-theme .studio-shell .studio-execution:not([hidden]) { max-height: 32dvh; flex-shrink: 0 }
+  html.studio-theme .studio-shell:has(:is(.studio-explorer,.studio-context):not([hidden])) .studio-execution { display:none }
+}
+@media(max-height:560px) {
+  html.studio-theme .studio-shell .studio-explorer { overflow: auto }
+  html.studio-theme .studio-shell .studio-resource-nav { min-height: 105px }
+  html.studio-theme .studio-shell .studio-sessions { min-height: 230px }
+}
+@media(max-width:559px), (max-width:780px) and (min-height:561px) {
+  html.studio-theme .studio-shell .studio-explorer .studio-sessions,
+  html.studio-theme .studio-shell .studio-sessions :is([data-embedded=true],.session-list-scroll) {
+    display: flex; flex-direction: column; flex: 1 0 auto; height: auto; min-height: auto; overflow: visible;
+  }
+  html.studio-theme .studio-shell .studio-explorer .studio-sessions { padding-top: 6px }
+  html.studio-theme .studio-shell .studio-sessions [data-embedded=true] { position: relative }
+}
+@media (any-pointer:coarse) {
+  html.studio-theme .studio-shell { --bench-tabs-height: 52px }
+  html.studio-theme .studio-shell .studio-context>header { top: 4px; right: 2px; height:44px }
+  html.studio-theme .studio-shell .companion-tabs { padding-right: 48px; gap:2px }
+  html.studio-theme .studio-shell :is(.studio-context>header>button,.companion-actions .companion-action,.companion-tab-list .companion-tab-close) {
+    min-width: 44px; min-height: 44px;
+  }
+  html.studio-theme .studio-shell .studio-resource-nav .studio-nav-group button:not(.studio-pin),
+  html.studio-theme .studio-shell .studio-tab-options button, html.studio-theme .studio-shell .studio-rail button {
+    min-height: 44px;
+  }
+  html.studio-theme .studio-shell .studio-feature-row .studio-pin { opacity:1; min-width:44px; height:44px }
+  html.studio-theme .studio-shell .studio-sessions .session-row-actions {
+    opacity: 1; width: 44px; height: 44px; top: 50%; transform: translateY(-50%);
+  }
+  html.studio-theme .studio-shell .studio-sessions .session-row { padding-right: 46px; min-height: 52px }
+  html.studio-theme .studio-shell .studio-sessions .session-list-header>div:first-child { height: 44px; margin-right: 92px }
+  html.studio-theme .studio-shell .studio-sessions .session-shortcuts-secondary>button,
+  html.studio-theme .studio-shell .session-list-tools :is(.session-search-morph,.session-search-morph button,select,.session-workspace-toggle),
+  html.studio-theme .studio-shell .studio-explorer>header button,
+  html.studio-theme .studio-shell .studio-resource-nav>details>summary,
+  html.studio-theme .studio-shell .studio-session-status summary,
+  html.studio-theme .session-context-menu button { min-width: 44px; min-height: 44px }
+  html.studio-theme .studio-shell .studio-explorer>header { min-height: 54px }
+  html.studio-theme .studio-shell .studio-topbar :is(.studio-nav-toggle,.studio-right-toggle,.studio-inspector-toggle,.studio-focus-button,.studio-profile>button,.studio-profile summary,.studio-layout-menu>summary) {
+    min-width: 44px; min-height: 44px;
+  }
+}
+@media (max-width:650px) {
+  /* When a pane replaces the chat, keep the task title and global controls,
+     but leave chat-only controls to the chat. */
+  html.studio-theme .studio-shell:has(:is(.studio-explorer,.studio-context):not([hidden])) .studio-topbar .studio-profile { order: 0 }
+  html.studio-theme .studio-shell:has(:is(.studio-explorer,.studio-context):not([hidden])) .studio-chat-header>:not(.session-nav,dialog) {
+    display: none;
+  }
+  html.studio-theme .studio-shell .studio-topbar .studio-tools .computer-use-trigger>svg:first-child { display:block; flex: none }
+}
+@media (max-width:650px) and (any-pointer:coarse) {
+  html.studio-theme .studio-shell .studio-topbar .studio-account-menu summary { padding-inline: 0; justify-content: center }
+  html.studio-theme .studio-shell .studio-topbar .session-trigger { min-width: 36px; height: 44px }
+  html.studio-theme .studio-shell .studio-topbar .studio-tools { min-height: 50px }
+}
+html.studio-theme .studio-shell :is(.studio-explorer,.studio-rail,.studio-context,.studio-open-tabs-picker) :is(button,input,select,summary,[tabindex]):focus-visible,
+html.studio-theme :is(.session-context-menu,.settings-nav) :focus-visible {
+  outline: 2px solid var(--bench-accent,var(--tcode-primary-strong)); outline-offset: -2px;
+}
+@media (prefers-reduced-motion:no-preference) {
+  html:not([data-reduce-motion=true]) .studio-shell :is(.studio-open-tabs-picker,.companion-new-menu,.studio-explorer:not([hidden]),.studio-context:not([hidden]) .companion-tabs) {
+    animation: bench-appear .15s ease-out;
+  }
+  html:not([data-reduce-motion=true]) .studio-shell :is(.studio-rail button,.studio-feature-row button,.session-list-tools button,.companion-action,.companion-tab-close,.bench-action) {
+    transition: background-color .14s, color .14s, box-shadow .14s, opacity .14s;
+  }
+  html:not([data-reduce-motion=true]) .studio-shell :is(.studio-resource-nav,.studio-rail,.companion-actions,.companion-tab,.studio-tools,.bench-action) svg,
+  html:not([data-reduce-motion=true]) .studio-session-status summary::before { transition: transform .16s ease-out }
+  html:not([data-reduce-motion=true]) .studio-shell :is(.studio-rail,.studio-feature-row,.companion-tabs,.studio-tools) button:not(:disabled):active svg,
+  html:not([data-reduce-motion=true]) .bench-action:active svg { transform: scale(.88) }
+  @keyframes bench-appear { from { opacity: .35 } }
+}
+
+.studio-shell .bench-empty-tabs {
+  display: grid; justify-items: center; align-content: center; gap: 12px;
+  flex: 1; min-height: 0; color: var(--bench-muted); font-size: 14px; overflow: auto;
+}
+.studio-shell .bench-empty-tabs button { color: var(--bench-accent); background-color: var(--bench-active); padding-inline: 15px }
+
+/* Queue, schedule and board: a title and one action group; wrap between
+   controls, never between the characters of a control. */
+.studio-shell .bench-panel-head, .bench-title-line, .bench-panel-actions, .bench-board-filter {
+  display: flex; align-items: center; flex-wrap: wrap; min-width: 0; gap: 8px;
+}
+.studio-shell .bench-panel-head, .bench-board-filter {
+  justify-content: space-between; flex: none; padding: 12px 16px;
+  border-bottom: 1px solid var(--bench-line); background-color: var(--bench-bg); color: var(--bench-text);
+}
+html.studio-theme .studio-shell .bench-panel-head h2 {
+  font-size: 16px; font-weight: 650; line-height: 1.45; letter-spacing: 0; margin: 0; color: var(--bench-text);
+}
+.bench-panel-actions { gap: 5px }
+.bench-count,.bench-state,.bench-panel-actions small,.bench-filter-context,.bench-admin {
+  color: var(--bench-muted); font-size: 12px; font-variant-numeric: tabular-nums; line-height: 1.5;
+}
+.bench-state[data-on=true] { color: var(--bench-accent) }
+.bench-count { padding: 2px 7px; background: var(--bench-side); border-radius: 6px }
+html.studio-theme .studio-shell .bench-action, html.studio-theme .studio-shell .bench-segments button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; flex: none; min-height: 32px;
+  padding: 5px 10px; border-radius: 7px; color: var(--bench-muted); border: 1px solid transparent;
+  background: transparent; font-size: 12.5px; font-weight: 550; line-height: 1.4; white-space: nowrap;
+}
+html.studio-theme .studio-shell .bench-refresh { width: 32px; padding: 5px }
+html.studio-theme .studio-shell :is(.bench-action,.bench-segments button):not(:disabled):hover {
+  color: var(--bench-text); background-color: var(--bench-hover);
+}
+html.studio-theme .studio-shell .bench-primary {
+  background: var(--bench-accent); color: var(--bench-bg); border-color: var(--bench-accent);
+}
+html.studio-theme .studio-shell .bench-action.bench-primary:not(:disabled):hover {
+  background-color: color-mix(in srgb,var(--bench-accent) 84%,var(--bench-text)); color: var(--bench-bg);
+}
+.bench-auto i { width: 23px; height: 14px; border-radius: 9px; background: var(--bench-subtle); padding: 2px }
+.bench-auto i::after { content: ""; display: block; width: 10px; height: 10px; border-radius: 50%; background: var(--bench-bg) }
+.bench-auto[aria-pressed=true] i { background-color: var(--bench-accent) }
+.bench-auto[aria-pressed=true] i::after { transform: translateX(9px) }
+.studio-shell :is(.bench-action,.bench-segments button):disabled { opacity: .6; cursor: not-allowed }
+@media (prefers-reduced-motion:no-preference) {
+  html:not([data-reduce-motion=true]) .bench-auto i::after { transition: transform .15s ease-out }
+  html:not([data-reduce-motion=true]) .bench-refresh[aria-busy=true] svg { animation: bench-spin .95s linear infinite }
+  @keyframes bench-spin { to { transform: rotate(1turn) } }
+}
+.bench-review-panel { background: var(--bench-bg); border-radius: 10px; overflow: hidden }
+.bench-review-queue { display: grid; gap: 3px; padding: 6px }
+.bench-review-queue button {
+  text-align: left; display: grid; gap: 4px; padding: 10px; border-radius: 8px;
+  overflow-wrap: anywhere; min-width: 0; font-size: 13px; color: var(--bench-text);
+}
+.bench-review-queue button:hover { background-color: var(--bench-hover) }
+.bench-review-queue button :is(span,small) { color: var(--bench-muted); font-size: 12px }
+html.studio-theme .studio-shell .bench-empty {
+  margin: 0; color: var(--bench-muted); font-size: 13px; line-height: 1.7; padding: 12px 16px; overflow-wrap: anywhere;
+}
+.bench-board-filter { padding-block: 9px }
+.bench-filter-context { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100% }
+.bench-schedule { background-color: var(--bench-bg); padding-bottom: 10px; border-bottom: 1px solid var(--bench-line) }
+.studio-shell .bench-schedule .bench-panel-head { border: none }
+.bench-schedule>.bench-segments { margin-inline: 14px }
+.bench-admin { display: inline-flex; align-items: center; gap: 6px; padding: 6px; cursor: pointer }
+.bench-segments { display: inline-flex; flex-wrap: wrap; align-items: center; border-radius: 9px; background: var(--bench-side); padding: 3px; gap: 2px }
+html.studio-theme .studio-shell .bench-segments button { min-height: 29px; padding: 4px 9px }
+html.studio-theme .studio-shell .bench-segments button[aria-pressed=true] {
+  background: var(--bench-bg); box-shadow: 0 1px 3px #182c2017; color: var(--bench-accent); font-weight: 650;
+}
+.bench-board-scroll { flex: 1; min-height: 0; overflow: auto; padding: 12px; overscroll-behavior: contain }
+.bench-board { display: grid; gap: 10px; grid-template-columns: minmax(0,1fr) }
+.bench-board-column {
+  min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+  border-radius: 10px; border: 1px solid var(--bench-line); background: var(--bench-side);
+}
+.bench-board-column>div:first-child { padding: 9px 12px }
+.bench-board-column>div:last-child { flex: auto; overflow: visible; padding: 8px }
+.bench-board-column[data-empty=true]>div:first-child { border-bottom: 0 }
+.bench-board-column[data-empty=true]>div:last-child { display: none }
+.bench-board-column article { border-radius: 8px; box-shadow: none; overflow-wrap: anywhere }
+@container bench-pane (min-width: 1150px) {
+  .bench-board { height: 100%; grid-template-columns: repeat(5,minmax(0,1fr)) }
+  .bench-board-column>div:last-child { overflow-y: auto }
+  .bench-board-column[data-empty=true]>div:last-child { display: block }
+}
+@container bench-pane (max-width: 430px) {
+  .studio-shell .bench-panel-head,.bench-board-filter { padding: 10px 12px }
+  html.studio-theme .studio-shell .bench-segments button { padding-inline: 7px; font-size: 12px }
+  .bench-panel-actions small { display: none }
+  .bench-schedule>.bench-segments { margin-inline: 12px }
+}
+@media (any-pointer:coarse) {
+  html.studio-theme .studio-shell :is(.bench-action,.bench-segments button) { min-height: 44px; min-width: 44px }
+}
+
+/* Local files, actions and library categories */
+@media (any-pointer:coarse) {
+  html.studio-theme .studio-shell .file-browser-toolbar .file-browser-more summary,
+  html.studio-theme .studio-shell .studio-context .file-extra-actions .btn,
+  html.studio-theme .studio-shell .studio-context .tcode-download-button.is-icon { min-width: 44px; min-height: 44px }
+}
+.studio-shell .file-browser-toolbar>div:first-child { flex: 1 1 68px }
+.studio-shell .file-browser-toolbar .file-browser-location { min-width: 0; font-size: 13px; font-weight: 600 }
+.studio-shell .file-browser-feedback { max-height: 40%; overflow-y: auto; padding: 6px 13px }
+.studio-shell .file-browser-feedback:not(:has(*)) { display: none }
+.file-browser-more { position: relative }
+.file-browser-more summary { list-style: none; cursor: pointer; width: 32px }
+.file-browser-more summary::-webkit-details-marker { display: none }
+.file-browser-more[open] summary { background-color: var(--bench-active); color: var(--bench-accent) }
+.file-extra-actions {
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: 10; width: min(216px,85cqi);
+  max-height: min(45dvh,360px); overflow: auto; overscroll-behavior: contain;
+  display: grid; padding: 6px; gap: 2px; border-radius: 10px; box-shadow: var(--bench-shadow);
+  border: 1px solid var(--bench-line); background-color: var(--bench-bg);
+}
+html.studio-theme .studio-shell .file-extra-actions .btn {
+  border: 0; text-align: left; justify-content: start; color: var(--bench-text);
+  background: transparent; font-size: 13px; padding: 7px 9px; min-height: 32px;
+}
+html.studio-theme .studio-shell .file-extra-actions .btn:hover { background-color: var(--bench-hover) }
+html.studio-theme .studio-shell .file-extra-actions p { margin: 3px 4px 0; padding: 7px 4px; border-top: 1px solid var(--bench-line); font-size: 12px }
+@container file-browser (max-width: 360px) {
+  .studio-shell .file-browser-panel .file-browser-toolbar { padding: 8px; gap: 4px }
+  .studio-shell .file-browser-panel .file-browser-actions { gap: 1px }
+}
+html.studio-theme .studio-shell .resource-library {
+  background: var(--bench-bg); color: var(--bench-text); overflow: auto;
+}
+.studio-shell .resource-library-categories { padding: 12px; gap: 8px }
+html.studio-theme .studio-shell .resource-library-categories>button {
+  grid-template-columns: 36px minmax(0,1fr) auto; gap: 12px; padding: 14px 12px; font-size: 14px;
+  background: var(--bench-bg); border: 1px solid var(--bench-line); border-radius: 10px; color: var(--bench-muted);
+}
+html.studio-theme .studio-shell .resource-library :is(.resource-library-categories>button,.resource-library-source,.resource-library-file-grid article,.resource-library-row):hover {
+  background-color: var(--bench-side); border-color: var(--bench-edge);
+}
+html.studio-theme .studio-shell .resource-library :is(.resource-library-category-mark,.resource-library-type,.resource-library-file-grid article>span) {
+  width: 36px; height: 36px; background: var(--bench-active); color: var(--bench-accent); border-radius: 8px;
+}
+.studio-shell .resource-library-categories b { color: var(--bench-text); font-size: 14px }
+.studio-shell .resource-library-categories small { margin-left: 8px; font-variant-numeric: tabular-nums }
+html.studio-theme .studio-shell .resource-library :is(p,small,em,time,.resource-library-empty,.resource-library-breadcrumb) {
+  color: var(--bench-muted); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere;
+}
+.studio-shell .resource-library-categories>button p { margin: 5px 0 0 }
+html.studio-theme .studio-shell .resource-library :is(.resource-library-source,.resource-library-row,.resource-library-file-grid,.resource-library-file-grid article,.resource-library-breadcrumb,.resource-library-list,.resource-library-search input) {
+  color: var(--bench-text); background-color: var(--bench-bg); border-color: var(--bench-line);
+}
+html.studio-theme .studio-shell .resource-library :is(.resource-library-source,.resource-library-breadcrumb,.resource-library-file-grid) b { color: var(--bench-text); font-size: 13px }
+html.studio-theme .studio-shell .resource-library :is(.resource-library-source>button:not(.resource-library-row),.resource-library-breadcrumb button,.resource-library-file-grid footer button,.resource-library-search button) {
+  white-space: nowrap; min-height: 32px; color: var(--bench-accent); background: var(--bench-side); border-color: var(--bench-line); font-size: 12px;
+}
+html.studio-theme .studio-shell .resource-library :is(.resource-library-search,.resource-library-breadcrumb) button:hover { background-color: var(--bench-hover) }
+.studio-shell .resource-library-search input::placeholder { color: var(--bench-muted) }
+.studio-shell .resource-library-search input { min-width: 0 }
+.studio-shell .resource-library :is(.resource-library-error,.resource-library-note) {
+  color: var(--bench-warn); border-color: currentColor; background: var(--bench-side); font-size: 12px; margin-top: 8px;
+}
+.studio-shell .resource-library .resource-library-error { color: var(--bench-danger) }
+
+/* Search-linked record inspector: size the list against the right pane. */
+.studio-shell .bench-records { overflow-wrap: anywhere }
+.bench-records .bench-title-line { flex: 1; min-width: 0 }
+.bench-records-layout {
+  display: grid; min-height: 0; flex: 1; grid-template-columns: minmax(0,1fr);
+  grid-template-rows: minmax(0,1fr); overflow: hidden;
+}
+.bench-records-back { display: none }
+.bench-records-metrics { display:flex; align-items:center; gap:5px 15px; flex-wrap:wrap; font-size:12px; color:var(--bench-muted) }
+.bench-records-metrics b { font-weight:650; color:var(--bench-text); font-variant-numeric:tabular-nums }
+.bench-records-files h3 { font-size:14px; font-weight:600; margin-bottom:8px }
+.bench-records-files a { overflow-wrap:anywhere }
+.bench-records-files a:hover { background:var(--bench-hover); border-color:var(--bench-accent) }
+.bench-run-support { padding-block:6px; border-top:1px solid var(--bench-line); font-size:13px }
+.bench-run-support summary { padding-block:8px; font-weight:550; cursor:pointer }
+.bench-run-support p { margin-bottom:10px; color:var(--bench-muted) }
+.bench-records :is(button,summary,a):focus-visible { outline:2px solid var(--bench-accent); outline-offset:-2px }
+
+.bench-records-layout>aside { border-bottom: 1px solid var(--bench-line) }
+html.studio-theme .studio-shell .bench-records-layout>aside button[aria-current=true] {
+  background-color: var(--bench-active) !important; border-color: var(--bench-accent) !important;
+}
+@container bench-pane (min-width: 880px) {
+  .bench-records .bench-records-layout { grid-template-columns: clamp(260px,31%,360px) minmax(0,1fr); grid-template-rows: minmax(0,1fr) }
+  .bench-records-layout>aside { border-bottom: none; border-right: 1px solid var(--bench-line) }
+}
+@container bench-pane (max-width: 879px) {
+  .bench-records-layout[data-detail=true]>aside,.bench-records-layout[data-detail=false]>main { display:none }
+  .bench-records-layout>main,.bench-records-layout>aside>div { padding: 10px }
+  .bench-records-layout>main { padding-top:0; overscroll-behavior:contain; scroll-padding-top:50px }
+  .bench-records-layout>main h2 { font-size:16px; line-height:1.4 }
+  .bench-records-back {
+    position:sticky; top:0; z-index:1; display:flex; align-items:center; gap:6px; min-height:44px; width:100%;
+    font-size:13px; font-weight:550; color:var(--bench-accent); background:var(--bench-bg); border-bottom:1px solid var(--bench-line); margin-bottom:10px;
+  }
+  .bench-records-back:hover { background:var(--bench-hover) }
+  .bench-records-back svg { transform:rotate(180deg) }
+  .bench-records-layout>main :is(.grid.gap-4,.grid.gap-3) { grid-template-columns: minmax(0,1fr) }
+  .bench-records-layout>main .grid.grid-cols-2.gap-3 { grid-template-columns: repeat(2,minmax(0,1fr)) }
+  .bench-records-layout>main .flex { flex-wrap: wrap }
+}
+
+/* Tool details stay available but do not push primary content down. */
+.studio-shell .studio-page-scroll:has(>.bench-review-panel,>.bench-workflow) { padding: 0; background: var(--bench-bg) }
+.studio-shell .bench-auto { padding-inline: 4px }
+.studio-shell .bench-review-panel .bench-panel-actions .bench-auto { padding-inline: 3px }
+.studio-shell .resource-library-categories>button :is(small,b) { display: inline; margin-block: 0 }
+.studio-shell .bench-fold { font-size: 12px; color: var(--bench-muted); overflow-wrap: anywhere }
+.studio-shell .bench-fold summary { padding: 7px 0; cursor: pointer; color: var(--bench-muted); font-size: 12px }
+.studio-shell .bench-fold summary:hover { color: var(--bench-accent) }
+.studio-shell .bench-fold p { font-size: 12px; line-height: 1.6; margin: 2px 0; color: var(--bench-muted) }
+.bench-workflow { min-width: 0; color: var(--bench-text); background: var(--bench-bg); border-radius: 10px }
+.bench-workflow>.bench-fold { padding: 0 14px }
+.bench-workflow-body { padding: 4px 14px 14px }
+.workflow-run-layout { display: grid; gap: 12px; grid-template-columns: minmax(0,1fr) }
+.workflow-run-layout>div { min-width: 0 }
+@container bench-pane (min-width: 850px) {
+  .workflow-run-layout { grid-template-columns: minmax(275px,340px) minmax(0,1fr) }
+}
+.studio-shell .bench-workflow :is(.workflow-template-picker,.workflow-fold,.workflow-temporary-create-details,.workflow-temporary-run,.workflow-temporary-create,.workflow-selected-template,.workflow-fold>summary,.workflow-dag-toolbar,.workflow-dag-shell) {
+  background: var(--bench-side); border-color: var(--bench-line); color: var(--bench-text);
+}
+.studio-shell .bench-workflow .workflow-selected-template { border-left-color: var(--bench-accent) }
+.studio-shell .bench-workflow :is(.workflow-template-picker label,.workflow-template-picker>span,.workflow-fold>summary small,.workflow-temporary-create-details>summary small,.workflow-selected-template span,.workflow-dag-toolbar b) {
+  font-size: 12px; color: var(--bench-muted); text-transform: none; letter-spacing: 0;
+}
+.studio-shell .bench-workflow :is(.workflow-temporary-create-details>summary,.workflow-selected-template strong,.workflow-dag-toolbar strong) {
+  font-size: 13px; margin: 0; color: var(--bench-text); overflow-wrap: anywhere;
+}
+.studio-shell .bench-workflow :is(.workflow-template-picker select,.workflow-dag-toolbar-actions button,.workflow-temporary-import) {
+  color: var(--bench-text); font-size: 12px; border-color: var(--bench-edge); background: var(--bench-bg); min-height: 32px;
+}
+.studio-shell .bench-workflow .workflow-dag-toolbar-actions button { min-width: 32px }
+.studio-shell .bench-workflow .workflow-dag-toolbar-actions .workflow-dag-zoom-value { min-width: 48px }
+.studio-shell .bench-workflow :is(.workflow-dag-toolbar-actions button,.workflow-temporary-import):hover {
+  border-color: var(--bench-accent); color: var(--bench-accent);
+}
+.bench-workflow .workflow-primary-dag { max-width: 100%; border: 0; margin-block: 8px; scrollbar-width: thin }
+.bench-workflow .workflow-dag-toolbar { flex-wrap: wrap; gap: 7px; padding: 8px }
+.bench-workflow .workflow-dag-toolbar-actions { flex-wrap: wrap; white-space: nowrap }
+.bench-workflow .workflow-dag-toolbar-actions b { border: 0; padding: 0 }
+.bench-workflow .workflow-dag-shell .workflow-dag { background-color: var(--bench-panel); overflow-x: auto; max-width: 100% }
+.studio-shell .bench-workflow .workflow-primary-dag:has(.workflow-dag-shell[data-empty=true]) {
+  min-height: 0; height: auto !important;
+}
+.bench-workflow .workflow-dag-shell[data-empty=true] :is(.workflow-dag-toolbar,.workflow-dag-toolbar-actions),
+.bench-workflow .workflow-dag-shell[data-empty=true]+.workflow-primary-dag__resize-handle { display: none }
+.bench-workflow .workflow-dag-shell[data-empty=true] .workflow-dag {
+  min-height: 0; height: auto; background: var(--bench-side); padding: 12px;
+}
+.bench-workflow .workflow-dag-shell[data-empty=true] .workflow-dag p { margin: 0; font-size: 13px; color: var(--bench-muted) }
+.bench-workflow .workflow-dag-node:focus-visible .workflow-dag-node__surface { stroke: var(--bench-accent); stroke-width: 3px }
+.studio-shell .workflow-dag-node .workflow-dag-node__surface { filter: none }
+.studio-shell .workflow-primary-dag__resize-handle { background: var(--bench-side) }
+.studio-shell .workflow-primary-dag__resize-handle span { background: var(--bench-edge) }
+.studio-shell .workflow-primary-dag__resize-handle:is(:hover,:focus-visible) span { background: var(--bench-accent) }
+@container bench-pane (max-width: 439px) {
+  .bench-workflow-body { padding: 4px 10px 10px }
+  .bench-workflow .workflow-template-picker { grid-template-columns: minmax(0,1fr) auto; padding: 7px; gap: 6px }
+  .bench-workflow .workflow-template-picker label { position: absolute; clip-path: inset(50%); width: 1px; height: 1px }
+  .bench-workflow .workflow-template-picker>span { max-width: 72px; overflow-wrap: anywhere }
+  .bench-workflow .workflow-temporary-create-details>summary { flex-wrap: wrap; gap: 4px }
+  .bench-workflow .workflow-temporary-create-details:not([open])>summary small { display: none }
+  .bench-workflow .workflow-manual-create { padding: 10px; border-radius: 10px }
+  .bench-workflow .workflow-manual-create>div:first-child { flex-wrap: wrap }
+}
+
+html.studio-theme .studio-shell.studio-layout-motion,
+html.studio-theme .studio-shell.studio-layout-motion .studio-work { transition: none }
+.studio-shell .studio-context .ontology-workspace {
+  color: var(--bench-text); background-color: var(--bench-bg); padding: 12px;
+}
+.studio-shell .ontology-workspace :is(.ontology-header,.ontology-source-policy,.ontology-query-view,.ontology-review-view,.ontology-schema-view) {
+  color: var(--bench-text); background: var(--bench-bg); border-color: var(--bench-line); border-radius: 10px;
+}
+.studio-shell .ontology-workspace :is(.ontology-query-view,.ontology-review-view,.ontology-schema-view) { padding: 12px }
+.studio-shell .ontology-workspace .ontology-header { gap: 10px; padding-bottom: 10px; border-radius: 0 }
+.studio-shell .ontology-header>div { flex-wrap: wrap; gap: 4px }
+.studio-shell .ontology-header h1 { color: var(--bench-text); font-size: 16px; margin: 0 }
+.studio-shell .ontology-workspace :is(.ontology-header,.ontology-source-policy,.ontology-query-view>div) p {
+  color: var(--bench-muted); font-size: 12px; line-height: 1.6;
+}
+.studio-shell .ontology-header nav { flex-wrap: wrap; background: var(--bench-side); border: 0; width: 100%; gap: 3px }
+.studio-shell .ontology-header nav button {
+  flex: 1 0 auto; padding: 6px 8px; min-height: 32px; color: var(--bench-muted); font-size: 12px; white-space: nowrap;
+}
+.studio-shell .ontology-header nav button:hover { background-color: var(--bench-hover) }
+.studio-shell .ontology-header nav button.active { color: var(--bench-accent); background: var(--bench-active); font-weight: 600; box-shadow: none }
+@container bench-pane (max-width: 640px) {
+  .studio-shell .ontology-workspace :is(.ontology-review-grid,.ontology-graph-layout) { grid-template-columns: minmax(0,1fr) }
+  .studio-shell .ontology-workspace .ontology-schema-heading { flex-wrap: wrap; gap: 6px }
+  .studio-shell .ontology-workspace .ontology-search-form { gap: 5px }
+  .studio-shell .plugin-management-header { padding: 12px }
+  .studio-shell .plugin-management-header>div { flex-wrap: wrap; gap: 7px }
+  .studio-shell .plugin-management-header nav { grid-template-columns: repeat(auto-fit,minmax(64px,1fr)) }
+  .studio-shell .plugin-management-header .plugin-management-subtitle { margin: 4px 0; font-size: 12px }
+}
+.studio-shell .structure-workspace .molstar-shell[data-mounted=false] {
+  height: auto !important; min-height: 0; padding: 16px 12px; background: var(--bench-side); color: var(--bench-text);
+  border: 1px dashed var(--bench-edge); border-radius: 9px;
+}
+.molstar-shell[data-mounted=false] :is(.structure-toolbar,.structure-height-handle) { display: none }
+.studio-shell .structure-workspace .structure-empty {
+  position: static; margin: 0; font-size: 13px; text-align: left; color: var(--bench-muted); line-height: 1.65;
+}
+.studio-shell .structure-workspace .structure-toolbar { flex-wrap: wrap; background: var(--bench-side) }
+.studio-shell .structure-workspace .structure-toolbar button { white-space: nowrap }
+html.studio-theme .studio-shell .collaboration-tabs button:hover { color: var(--bench-accent); background: var(--bench-hover) }
+html.studio-theme .settings-nav .settings-empty { text-align: left; padding: 14px 8px; font-size: 13px; color: var(--bench-muted) }
+html.studio-theme .settings-nav .settings-empty button { color: var(--bench-accent); padding: 5px; min-height: 32px; font-weight: 600 }
+html.studio-theme .settings-nav .settings-nav-group button { min-height: 33px; transition: color .12s,background-color .12s }
+html.studio-theme .settings-nav .settings-nav-group button:hover { color: var(--bench-accent); background-color: var(--bench-hover) }
+@media (prefers-reduced-motion: reduce) {
+  html.studio-theme .studio-shell :is(.studio-explorer,.studio-rail,.studio-context,.studio-inspector-toggle-wrap) *,
+  html.studio-theme .settings-nav .settings-nav-group button { transition-duration: 0s !important; animation-duration: 0s !important }
+}
+html[data-reduce-motion=true].studio-theme .studio-shell :is(.studio-explorer,.studio-rail,.studio-context,.studio-inspector-toggle-wrap) *,
+html[data-reduce-motion=true].studio-theme .settings-nav .settings-nav-group button {
+  transition-duration: 0s !important; animation-duration: 0s !important;
+}
+
+/* Drawers and secondary navigation may be siblings of .studio-shell. Reuse
+   the application theme variables, including in dialog top layers. */
+html.studio-theme dialog.wiki-share-drawer {
+  position: fixed; inset: 0 0 0 auto; width: min(640px,100vw); max-width: none;
+  height: 100dvh; max-height: none; margin: 0; padding: 0; border: 0; border-left: 1px solid var(--tcode-border);
+  color: var(--tcode-text); background: var(--tcode-surface); box-shadow: -8px 0 40px #0c191430;
+}
+.wiki-share-drawer::backdrop { background-color: #10211c54 }
+.wiki-share-body { height: 100%; padding: 0 18px 18px; overflow: auto; overscroll-behavior: contain }
+.wiki-share-body section { min-width: 0; overflow-wrap: anywhere }
+.wiki-share-body :is(select,input) { min-width: 0 }
+.wiki-share-body .wiki-share-heading {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; position: sticky; top: 0; z-index: 2;
+  background: var(--tcode-surface); padding: 14px 0 12px; border-bottom: 1px solid var(--tcode-border);
+}
+.wiki-share-heading h2 { margin: 0; font-size: 17px; font-weight: 650 }
+.wiki-share-heading p { margin-top: 3px; font-size: 12px; line-height: 1.6; color: var(--tcode-text-muted) }
+.wiki-share-body :is(button,select) { min-height: 32px }
+.wiki-share-body .wiki-share-heading button { border: 1px solid var(--tcode-border); white-space: nowrap }
+@media (max-width: 520px) {
+  .wiki-share-body { padding-inline: 12px }
+  .wiki-share-body section { padding: 12px }
+  .wiki-share-body section>div.flex { flex-wrap: wrap }
+  .wk-source-header { gap: 4px; padding-inline: 9px }
+  .wk-source-header h2 { font-size: 14px }
+}
+@media (prefers-reduced-motion:no-preference) {
+  html:not([data-reduce-motion=true]) .wiki-share-drawer[open],
+  html:not([data-reduce-motion=true]) .wiki-source-pane:not([data-resizing]) { animation: bench-drawer-in .18s ease-out }
+  html:not([data-reduce-motion=true]) .wiki-source-pane[data-side=left] { --drawer-enter: -12px }
+  @keyframes bench-drawer-in { from { transform: translateX(var(--drawer-enter,12px)); opacity: .45 } }
+}
+html.studio-theme :is(.skill-agent-column,.tenant-nav) button { border-radius: 9px; padding: 9px 10px; text-align: left }
+html.studio-theme :is(.skill-agent-column,.tenant-nav) button:hover { background-color: var(--tcode-surface-hover) !important }
+html.studio-theme :is(.skill-agent-column,.tenant-nav) button:is([aria-current=true],[aria-pressed=true]) {
+  outline: 1px solid var(--tcode-primary); outline-offset: -1px; background-color: var(--tcode-surface-muted) !important;
+}
+html.studio-theme :is(.skill-workspace,.tenant-nav,.wiki-share-body) :is(button,select,input):focus-visible {
+  outline: 2px solid var(--tcode-primary-strong); outline-offset: -2px;
+}
+.skill-agent-picker { display: flex; gap: 9px; align-items: center; justify-content: space-between }
+.skill-agent-picker strong { white-space: nowrap; font-size: 15px }
+.skill-agent-picker span { font-size: 13px; color: var(--tcode-text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.skill-agent-picker select { display: none; min-width: 0; max-width: 65%; border: 1px solid var(--tcode-border); border-radius: 7px; padding: 6px; font-size: 13px }
+html.studio-theme .skill-workspace :is(.skill-view-tab,.skill-detail-tab) { color: var(--tcode-text-muted); font-size: 12px; min-height: 32px }
+html.studio-theme .skill-workspace :is(.skill-view-tab,.skill-detail-tab).active { background: var(--tcode-surface-muted); color: var(--tcode-primary-strong) }
+.skill-markdown .markdown-content :is(p,li,code) { overflow-wrap: anywhere; white-space: normal }
+.skill-markdown .markdown-content pre code { white-space: pre }
+.tenant-window {
+  padding: 0; border: 0; margin: auto; background: transparent;
+  max-width: calc(100vw - 20px); max-height: calc(100dvh - 20px); overflow: visible;
+}
+.tenant-window::backdrop { background-color: rgb(14 24 20 / 42%); backdrop-filter: blur(3px) }
+.tenant-window>div { width: min(1180px,100vw - 20px); height: min(860px,100dvh - 20px); overflow-wrap: anywhere }
+.tenant-window>div>header { flex: none }
+.tenant-window>div>header button { flex: none; white-space: nowrap }
+.tenant-window :is(input,select,button,summary) { min-height: 36px; min-width: 0; font-size: 13px }
+.tenant-window :is(.tenant-layout>main,.tenant-nav) { overscroll-behavior: contain; scrollbar-width: thin }
+.tenant-window .tenant-nav .tenant-picker { display: none }
+.tenant-create { margin-top: 14px }
+.tenant-create summary {
+  color: var(--tcode-primary-strong); text-align: center; cursor: pointer; font-weight: 600; line-height: 1.5;
+  border-radius: 9px; border: 1px solid var(--tcode-border-strong); padding: 7px 10px; list-style: none;
+}
+.tenant-create summary::-webkit-details-marker { display: none }
+.tenant-create summary::before { content: '+'; margin-right: 5px }
+.tenant-create[open] summary::before { content: '−' }
+.tenant-create summary:hover { background: var(--tcode-surface-muted) }
+.tenant-create form { padding-top: 10px }
+@media (max-width: 1023px) {
+  .tenant-window>div>header { padding: 12px 14px; gap: 10px }
+  .tenant-layout { grid-template-rows: auto minmax(0,1fr) }
+  .tenant-layout .tenant-nav {
+    display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 9px; align-items: center;
+    padding: 10px 12px; max-height: min(320px,60dvh);
+  }
+  .tenant-layout .tenant-nav .tenant-picker {
+    display: block; width: 100%; border-radius: 8px; padding: 6px 8px;
+    border: 1px solid var(--tcode-border-strong); text-overflow: ellipsis;
+  }
+  .tenant-layout .tenant-nav .tenant-create { margin: 0 }
+  .tenant-layout .tenant-nav .tenant-create[open] { grid-column: 1/-1 }
+  .tenant-layout>main { padding: 10px 12px }
+  .tenant-layout>main section { padding: 12px }
+  .tenant-window .tenant-layout input { flex: none; width: 100% }
+}
+@media (any-pointer:coarse) {
+  .tenant-window :is(button,input,select,summary), .settings-nav .settings-search, .settings-nav .settings-nav-group button { min-height: 44px }
+  .tenant-create summary { padding-block: 11px }
+}
+@media (max-width: 860px) {
+  .skill-agent-picker select { display: block }
+  .skill-agent-picker span { display: none }
+  .skill-detail-column .skill-detail-intro>div:first-child { flex: 1 0 100%; overflow-wrap: anywhere }
+  .skill-list-column>div:first-child { padding: 10px 12px }
+  .skill-list-column>div:first-child>div { gap: 4px; margin-block: 4px }
+  .skill-detail-column .skill-detail-intro>div:last-child { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; padding: 8px }
+  .skill-detail-column .skill-detail-intro>div:last-child>* { margin: 0 }
+}
+@media(max-width:640px) {
+  html.studio-theme .skill-workspace>header { padding: 6px 12px; gap: 6px; min-height: 54px }
+  .skill-workspace>header>div:last-child span, .skill-workspace>header>div:first-child>div>div:last-child { display: none }
+  .skill-workspace>header>div:first-child { gap: 8px }
+  .skill-workspace>header button { white-space: nowrap }
+}
+
+/* Keep status, disabled controls and field labels legible against dark surfaces. */
+html.studio-theme .studio-shell[data-tone=dark] .studio-context [class*="bg-[#f1a02b]/"] {
+  background-color: color-mix(in srgb,var(--bench-warn) 11%,var(--bench-bg)) !important;
+  border-color: color-mix(in srgb,var(--bench-warn) 32%,var(--bench-bg)) !important;
+  color: var(--bench-warn) !important;
+}
+html.studio-theme .studio-shell .plugin-management :is(.plugin-management-subtitle,.plugin-empty),
+html.studio-theme .studio-shell .ontology-workspace :is(.ontology-source-policy small,.ontology-source-policy span,.ontology-schema-heading p) {
+  color: var(--bench-muted);
+}
+html.studio-theme .studio-shell .plugin-management .plugin-action-primary {
+  color: var(--bench-bg); background-color: var(--bench-accent); border-color: transparent;
+}
+html.studio-theme .studio-shell .ontology-workspace :is(select,input,textarea),
+html.studio-theme .studio-shell .structure-source input {
+  color: var(--bench-text) !important; background-color: var(--bench-bg) !important; border-color: var(--bench-edge) !important;
+}
+html.studio-theme .studio-shell .ontology-workspace :is(.ontology-support-editor>p,.ontology-support-editor small,.ontology-schema-heading p),
+html.studio-theme .studio-shell .ontology-workspace button:not(.active),
+html.studio-theme .studio-shell .ontology-workspace :is(select,input,textarea)::placeholder,
+html.studio-theme .studio-shell .structure-source input::placeholder { color: var(--bench-muted); opacity: 1 }
+html.studio-theme .studio-shell .ontology-workspace button:disabled { opacity: .6 }
+html.studio-theme .studio-shell .ontology-workspace .ontology-source-policy input:checked+span { background-color: var(--bench-accent); border-color: transparent }
+html.studio-theme .studio-shell .ontology-workspace .ontology-source-policy input:checked+span::after { border-color: var(--bench-bg) }
+html.studio-theme .studio-shell .ontology-support-target { background-color: var(--bench-hover) }
+html.studio-theme .studio-shell .ontology-support-editor { border-color: var(--bench-line) }
+html.studio-theme .studio-shell .ontology-workspace :is(details,summary,table,th,td) { border-color: var(--bench-line) }
+html.studio-theme .studio-shell[data-tone=dark] .ontology-workspace .ontology-source-policy :is(div,small,p) {
+  color: var(--bench-muted);
+}
+html.studio-theme .studio-shell .bench-board-column>div:first-child span:first-child { background-color: currentColor !important }
+html.studio-theme .studio-shell .workflow-dag-shell .workflow-dag {
+  background-image: radial-gradient(var(--bench-edge) .75px,transparent .75px); background-size: 15px 15px;
+}
+
+/* An empty conversation should not crowd its own composer out of a short split. */
+html.studio-theme .studio-shell .side-chat-panel { overflow: auto }
+html.studio-theme .studio-shell .side-chat-header { padding: 10px 14px; flex: none }
+html.studio-theme .studio-shell .side-chat-heading h2 { margin: 0; font-size: 15px }
+html.studio-theme .studio-shell .side-chat-header .side-chat-inject-note { margin: 0; font-size: 12px; line-height: 1.55 }
+html.studio-theme .studio-shell .side-chat-empty { margin: 14px 0 }
+html.studio-theme .studio-shell .side-chat-empty p { font-size: 13px; margin: 4px 0 }
+html.studio-theme .studio-shell .side-chat-messages { min-height: 64px }
+@media(max-height:520px) {
+  html.studio-theme .studio-shell .side-chat-header { padding: 4px 10px; gap: 2px }
+  html.studio-theme .studio-shell .side-chat-composer { padding: 5px 10px; max-height: 50dvh; overflow-y: auto }
+  html.studio-theme .studio-shell .side-chat-messages { padding: 5px 10px }
+  html.studio-theme .studio-shell .side-chat-empty { margin: 0 }
+  html.studio-theme .studio-shell .side-chat-empty b { font-size: 13px }
+}
+@media(min-width:560px) and (max-width:780px) and (max-height:560px) {
+  html.studio-theme .studio-shell .studio-explorer:not([hidden]) {
+    display: grid; grid-template-columns: 42% minmax(0,1fr); grid-template-rows: auto minmax(0,1fr);
+  }
+  html.studio-theme .studio-shell .studio-explorer .studio-resource-nav { min-height: 0; overflow-y: auto }
+  html.studio-theme .studio-shell .studio-explorer .studio-sessions {
+    grid-row: 1/3; grid-column: 2; min-height: 0; border-left: 1px solid var(--bench-line);
+  }
+}
+
+/* Keep the stage text independent of the diagram's zoom and scroll offset. */
+.studio-shell .workflow-primary-dag:has(.workflow-dag-shell[data-empty=false]) {
+  display:grid; grid-template-rows:minmax(0,1fr) 14px; overflow:hidden;
+}
+.workflow-dag-shell { display:flex; flex-direction:column; container: flowgraph / inline-size; min-width:0 }
+.workflow-dag-body {
+  display:grid; grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr);
+  min-width:0; min-height:0; flex:1 1 auto;
+}
+.workflow-dag-body > :is(.workflow-dag,.workflow-dag-inspector) {
+  min-width:0; min-height:0; overflow:auto; scrollbar-width:thin;
+}
+.workflow-dag-body .workflow-dag svg { min-height:0 }
+.workflow-dag-shell[data-details=true] .workflow-dag-body { grid-template-columns:minmax(0,1fr) clamp(266px,38%,360px) }
+.workflow-dag-shell .workflow-dag-inspector { max-height:min(480px,56vh); overflow-wrap:anywhere; border:0; border-inline-start:1px solid var(--bench-line,#35424a) }
+.workflow-primary-dag .workflow-dag-inspector { max-height:none }
+.workflow-dag-body .workflow-dag-inspector>header {
+  position:sticky; top:0; align-items:center; background:inherit; font-size:12px; padding:5px 10px;
+  border-bottom:1px solid var(--bench-line,#35424a);
+}
+.workflow-dag-body .workflow-dag-inspector>header button {
+  background:transparent; color:var(--bench-accent,#8cdbbc); font-weight:600; padding:5px 8px; border-radius:6px;
+}
+.workflow-dag-body .workflow-dag-inspector>header button:hover { background:var(--bench-hover,#15232a) }
+.workflow-dag-body .workflow-dag-inspector .workflow-dag-contract { margin:0; background:none; border:none; border-radius:0 }
+.workflow-dag-inspector .workflow-dag-contract dl { font-size:12px; line-height:1.55 }
+.workflow-dag-inspector .workflow-dag-contract dl div { grid-template-columns:58px minmax(0,1fr); gap:6px }
+.workflow-dag-inspector .workflow-dag-contract h3 { font-size:14px; margin-bottom:4px }
+.workflow-dag-inspector .workflow-dag-contract > p { font-size:12px; padding-bottom:2px }
+@container flowgraph (max-width:615px) {
+  .workflow-dag-shell[data-details=true] .workflow-dag-body { grid-template-columns:minmax(0,1fr) }
+  .workflow-dag-shell[data-details=true] :is(.workflow-dag,.workflow-dag-toolbar) { display:none }
+  .workflow-dag-body .workflow-dag-inspector { border:0 }
+}
+.studio-shell .workflow-dag-node .workflow-dag-node__surface { fill:var(--bench-bg); stroke:var(--bench-edge); filter:none }
+.studio-shell .workflow-dag-node:is(:hover,:focus-visible,.workflow-dag-node--selected) .workflow-dag-node__surface { stroke:var(--bench-accent); stroke-width:2.5 }
+.studio-shell .workflow-dag-node :is(.workflow-dag-meta,.workflow-dag-status,.workflow-dag-kicker) { fill:var(--bench-muted); font-size:10px }
+.studio-shell .workflow-dag-node .workflow-dag-title { fill:var(--bench-text) }
+.studio-shell .workflow-dag-node .workflow-dag-gate { fill:var(--bench-accent); font-size:10px }
+.studio-shell .workflow-dag-inspector,.studio-shell .bench-workflow .workflow-temporary-meta {
+  background:var(--bench-bg); border-color:var(--bench-line); color:var(--bench-text);
+}
+.studio-shell .workflow-dag-inspector .workflow-dag-contract h3,.studio-shell .bench-workflow .workflow-temporary-meta strong { color:var(--bench-text) }
+.studio-shell .workflow-dag-inspector :is(dt,header,p),.studio-shell .bench-workflow .workflow-temporary-meta :is(span,summary) {
+  color:var(--bench-muted); font-size:12px;
+}
+.studio-shell .bench-workflow .workflow-temporary-meta>div:first-child { flex-wrap:wrap; overflow-wrap:anywhere }
+.studio-shell .bench-workflow .workflow-temporary-actions button:not(.danger) { color:var(--bench-text); background:var(--bench-side); border-color:var(--bench-edge) }
+.studio-shell .bench-workflow .workflow-temporary-actions button:not(.danger):enabled:hover { color:var(--bench-accent); background:var(--bench-hover) }
+.studio-shell .bench-issue-row {
+  display:grid; width:100%; grid-template-columns:minmax(0,1fr) auto; gap:8px; padding:10px 12px;
+  align-items:center; text-align:start; background:var(--bench-bg); border:1px solid var(--bench-line);
+  border-radius:9px; overflow-wrap:anywhere; font-size:13px; line-height:1.55;
+}
+.studio-shell .bench-issue-row:hover { background:var(--bench-hover); border-color:var(--bench-edge) }
+.studio-shell .bench-issue-row>span:last-child { white-space:nowrap; border-radius:6px; font-size:12px; padding:3px 6px }
+
+.studio-shell .workflow-dag-inspector .workflow-dag-contract dd { color:var(--bench-text) }
+.studio-shell .workflow-dag-inspector .workflow-dag-contract dl div { padding-block:5px; align-items:baseline }
+
+/* Collaboration has its own inline-size container (including the standalone tree view). */
+.studio-shell .collaboration-view-actions { flex-wrap:wrap; gap:6px }
+.studio-shell .collaboration-view-actions button { white-space:nowrap; min-height:31px; padding:4px 9px }
+.studio-shell .collaboration-tree-view>div:first-child>div { flex-wrap:wrap; gap:8px }
+.studio-shell .collaboration-tree-view>div:first-child>div>div:first-child { display:flex; align-items:baseline; gap:10px }
+.studio-shell .collaboration-tree-view [aria-label="子代理视图"] { background:var(--bench-side); border-color:var(--bench-line) }
+.studio-shell .collaboration-budget { margin-top:8px; font-size:12px; line-height:1.55; color:var(--bench-muted) }
+.studio-shell .collaboration-budget summary { cursor:pointer; padding-block:4px }
+.studio-shell .collaboration-budget summary:hover { color:var(--bench-accent) }
+.studio-shell .collaboration-events { min-width:0; max-height:52dvh; overflow:auto; padding:0 14px; scrollbar-width:thin }
+.studio-shell .collaboration-events article { display:grid; gap:6px; padding:10px 0; font-size:12px; overflow-wrap:anywhere }
+.studio-shell .collaboration-events article+article { border-top:1px solid var(--bench-line) }
+.studio-shell .collaboration-events header { display:flex; align-items:baseline; gap:4px 8px; flex-wrap:wrap; color:var(--bench-muted); font-size:11px }
+.studio-shell .collaboration-events time { margin-left:auto; font-variant-numeric:tabular-nums }
+.studio-shell .collaboration-events p { margin:0; line-height:1.6; white-space:pre-wrap; color:var(--bench-text) }
+.studio-shell .subagent-tree-panel { grid-template-columns:minmax(0,1fr) }
+.studio-shell .subagent-tree-panel :is(.subagent-tree-stats,.subagent-tree-root,.subagent-tree-node) {
+  color:var(--bench-text); background:var(--bench-bg); border-color:var(--bench-edge); border-radius:10px; box-shadow:none;
+}
+.studio-shell .subagent-tree-panel .subagent-tree-stats { gap:6px 12px; padding:9px 10px; font-size:12px }
+.studio-shell .subagent-tree-panel .subagent-tree-stats span { color:var(--bench-muted) }
+.studio-shell .subagent-tree-panel .subagent-tree-stats b { color:var(--bench-text) }
+.studio-shell .subagent-tree-panel .subagent-tree-node-main .truncate { white-space:normal; overflow-wrap:anywhere }
+.studio-shell .subagent-tree-panel .subagent-tree-discuss { color:var(--bench-accent); font-size:12px; border-color:var(--bench-line); min-height:32px }
+.studio-shell .subagent-tree-panel :is(.subagent-tree-node-main,.subagent-tree-discuss):hover { background:var(--bench-hover) }
+.studio-shell .subagent-tree-panel .subagent-tree-node--running { border-color:var(--bench-accent) }
+.studio-shell .subagent-tree-panel .subagent-tree-node--failed { border-color:var(--tcode-danger) }
+@container (max-width:740px) {
+  .collaboration-tree-view .subagent-tree-panel>.tcode-scrollbar { padding:8px }
+  .collaboration-tree-view .subagent-tree-panel :is(.subagent-tree-root,.subagent-tree-node) { width:100%; min-width:0 }
+  .collaboration-tree-view .subagent-tree-panel :is(.subagent-tree-roots,.subagent-tree-children) {
+    display:grid; min-width:0; width:auto; grid-template-columns:minmax(0,1fr); gap:9px;
+    border-left:1px solid var(--bench-edge); margin:0 0 0 6px; padding:10px 0 0 9px;
+  }
+  .collaboration-tree-view .subagent-tree-panel :is(.subagent-tree-roots,.subagent-tree-children)::before { display:none }
+  .collaboration-tree-view .subagent-tree-panel .subagent-tree-branch { align-items:stretch; min-width:0 }
+  .collaboration-tree-view .subagent-tree-branch::before { content:''; position:absolute; left:-9px; top:29px; width:9px; height:1px; background:var(--bench-edge) }
+}
+@container (max-width:370px) {
+  html.studio-theme .collaboration-panel>.task-lifecycle {
+    display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); padding:4px 6px; min-height:46px; flex-shrink:0;
+  }
+  .collaboration-panel>.task-lifecycle span { position:relative; flex-direction:column; gap:3px; align-items:center }
+  .collaboration-panel>.task-lifecycle span i { margin:0 }
+  .collaboration-panel>.task-lifecycle span:not(:last-child)::after { position:absolute; width:calc(100% - 28px); left:calc(50% + 14px); top:8px; margin:0 }
+  .studio-shell .collaboration-tree-view>div:first-child { padding:8px 10px }
+  .studio-shell .collaboration-tree-view>div:first-child>div>div:first-child { display:none }
+  .studio-shell .collaboration-tree-view>div:last-child { padding:10px }
+  .studio-shell .collaboration-view-actions { gap:4px }
+  .studio-shell .collaboration-view-actions button { padding:4px 7px }
+  .studio-shell .collaboration-task>div:first-child>div:first-child { flex-wrap:wrap }
+  .studio-shell .collaboration-task>div:first-child>div:first-child>button { flex-basis:100% }
+}
+
+.studio-shell [aria-label="定时任务列表"] article { overflow-wrap:anywhere }
+.schedule-summary,.schedule-instructions { margin:8px 0; font-size:13px; color:var(--bench-muted) }
+.schedule-instructions p { white-space:pre-wrap; line-height:1.65; margin:6px 0; color:var(--bench-text) }
+.schedule-actions,.schedule-actions details>div { display:flex; gap:6px; align-items:center; flex-wrap:wrap }
+.schedule-actions { margin-top:10px }
+.schedule-actions details[open] { flex:1 0 100% }
+.schedule-actions summary,.schedule-instructions summary { cursor:pointer; padding:6px 2px; font-size:12px; font-weight:550; color:var(--bench-muted) }
+.schedule-actions summary:hover,.schedule-instructions summary:hover { color:var(--bench-accent) }
+@container bench-pane (max-width:420px) {
+  .studio-shell [aria-label="定时任务列表"] { padding:10px }
+  .studio-shell [aria-label="定时任务列表"] article { padding:12px; border-radius:10px }
+  .studio-shell [aria-label="定时任务列表"] article>div:first-child { gap:6px }
+  .studio-shell [aria-label="定时任务列表"] article>div:first-child>div:last-child { display:flex; flex-wrap:wrap; gap:0 10px; text-align:start }
+  .studio-shell .schedule-actions button { padding-inline:8px; white-space:nowrap }
+}
+.studio-chat-body .intelligent-canvas :is(.research-compare-evidence,.intelligent-canvas-inspector) {
+  max-height:clamp(176px,calc(100dvh - var(--chat-bottom-clearance,200px) - 215px),480px);
+}
+
+.studio-shell .schedule-notifications button { overflow-wrap:anywhere }
+.studio-shell .schedule-notifications button>div:first-child { flex-wrap:wrap; gap:4px 12px }
+@container bench-pane (max-width:460px) {
+  .studio-shell .schedule-notifications button>div:first-child { display:grid; grid-template-columns:minmax(0,1fr) }
+  .studio-shell .schedule-notifications button { padding:12px }
+  .studio-shell .bench-board-column article>button>div:nth-child(3) { margin-top:6px }
+  .studio-shell .bench-board-column article>button h2 { margin-top:6px; font-size:14px; line-height:1.5 }
+}
+.studio-shell .bench-workflow .workflow-temporary-actions button.danger {
+  background:var(--bench-bg); color:var(--tcode-danger); border-color:color-mix(in srgb,var(--tcode-danger) 40%,transparent);
+}
+
+/* A grid track should never be wider than the padded, scrolling pane. */
+.studio-shell .resource-library-file-grid {
+  grid-template-columns: repeat(auto-fill,minmax(min(250px,100%),1fr));
+  align-content: start;
+}
+.studio-shell .resource-library-file-grid article { min-width: 0 }
+.studio-shell .resource-library-file-grid footer { flex-wrap: wrap }
+.studio-shell .structure-loaded {
+  display: flex; flex: none; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 10px 0; color: var(--bench-text); background: var(--bench-side);
+  font-size: 12px; line-height: 1.5;
+}
+.structure-loaded strong { min-width: 0; text-overflow: ellipsis; white-space: nowrap; overflow: hidden }
+.structure-loaded span { flex: none; color: var(--bench-muted) }
+
+.studio-shell .resource-library-file-grid :is(b,em) {
+  white-space: normal; overflow-wrap: anywhere;
+}
+.studio-shell .resource-library-file-grid b {
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
+.file-change-review { max-height: min(46%, 340px); overscroll-behavior: contain }
+.file-change-review:has(.file-change-diff) { max-height: 62% }
+.file-change-review [hidden] { display: none }
+.file-change-diff { display: grid; justify-items: start; grid-template-columns: minmax(0,1fr); gap: 9px }
+.file-change-diff pre {
+  width: 100%; max-height: min(30dvh, 280px); overflow:auto; white-space: pre-wrap;
+  overflow-wrap: anywhere; padding: 10px; margin: 0; border-radius: 8px;
+  background: var(--tcode-surface-soft); color: var(--tcode-text);
+}
+.file-change-diff pre:focus-visible { outline: 2px solid var(--tcode-primary-strong); outline-offset: 1px }
+
+/* A bounded inbox. Never grow the toolbar or stack every receipt's actions. */
+.studio-shell .studio-notices[hidden] { display:none }
+.studio-shell .studio-topbar .studio-notices > summary {
+  width:auto; min-width:38px; min-height:30px; justify-content:center; gap:4px;
+  border:1px solid transparent; border-radius:7px; background:transparent; color:var(--bench-muted); padding:4px 6px;
+}
+.studio-shell .studio-topbar .studio-notices > summary > span:last-child {
+  background:var(--bench-active); color:var(--bench-accent); border-radius:7px;
+  min-width:18px; padding:0 4px; line-height:18px; font-size:11px; font-weight:600; font-variant-numeric:tabular-nums;
+}
+.studio-shell .studio-topbar .studio-notices > summary:hover,
+.studio-shell .studio-topbar .studio-notices[open] > summary { background:var(--bench-hover); color:var(--bench-text) }
+.studio-shell .studio-topbar .studio-notices[data-review=true] > summary > span:last-child {
+  background:var(--bench-accent); color:var(--bench-bg);
+}
+html.studio-theme .studio-shell .studio-topbar .studio-notices .studio-notices-menu {
+  width:min(396px,calc(100vw - 20px)); max-height:min(390px,calc(100dvh - 72px));
+  right:0; left:auto; top:calc(100% + 6px); padding:0; border:1px solid var(--bench-line);
+  border-radius:13px; background:var(--bench-bg); color:var(--bench-text); font-size:13px;
+  overflow:hidden; overscroll-behavior:contain; display:flex; flex-direction:column;
+}
+html.studio-theme .studio-shell .studio-notices-menu button {
+  flex:none; min-width:0; width:auto; background:transparent; color:inherit; gap:6px; padding:5px 8px;
+  min-height:32px; justify-content:center; border:none; border-radius:7px; font-size:13px; line-height:1.4;
+}
+html.studio-theme .studio-shell .studio-notices-menu button:enabled:is(:hover,:focus-visible) { background:var(--bench-hover) }
+html.studio-theme .studio-shell .studio-notices-menu button:enabled:active { background:var(--bench-active) }
+html.studio-theme .studio-shell .studio-notices-menu :is(button,summary):focus-visible { outline:2px solid var(--bench-accent); outline-offset:-2px }
+html.studio-theme .studio-shell .studio-notices-menu button:disabled { opacity:.55; cursor:default }
+.studio-notices-menu :is(.notice-queue,.studio-completions,.notice-receipt-list,.notice-detail) {
+  min-width:0; min-height:0; display:flex; flex-direction:column;
+}
+.studio-notices-menu .notice-kinds {
+  flex:none; display:flex; gap:4px; background:var(--bench-side); margin:8px; padding:3px; border-radius:9px;
+}
+html.studio-theme .studio-shell .studio-notices-menu .notice-kind { flex:1; padding-inline:2px; color:var(--bench-muted); white-space:nowrap }
+html.studio-theme .studio-shell .studio-notices-menu .notice-kind[aria-pressed=true] {
+  background:var(--bench-bg); box-shadow:0 1px 4px #0d35251a; color:var(--bench-accent); font-weight:600;
+}
+.studio-notices-menu .notice-kind span { font-size:12px; font-variant-numeric:tabular-nums }
+.studio-notices-menu .notice-filter {
+  display:flex; align-items:center; gap:6px; flex:none; margin:0 10px 5px; border-radius:8px;
+  padding:0 8px; border:1px solid var(--bench-line); color:var(--bench-muted);
+}
+.studio-notices-menu .notice-filter:focus-within { border-color:var(--bench-accent); box-shadow:0 0 0 2px var(--bench-active) }
+.studio-notices-menu .notice-filter input { flex:1; min-width:0; height:32px; font-size:13px; background:transparent; color:var(--bench-text); border:none; outline:none; box-shadow:none }
+.studio-notices-menu .notice-rows { min-height:0; overflow-y:auto; overscroll-behavior:contain; padding:0 6px; scrollbar-width:thin }
+.studio-notices-menu .notice-row + .notice-row { border-top:1px solid var(--bench-line) }
+.studio-notices-menu .notice-line { display:flex; align-items:center; gap:2px }
+.studio-notices-menu .notice-title,.studio-notices-menu .receipt-identifier {
+  min-width:0; flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+html.studio-theme .studio-shell .studio-notices-menu :is(.notice-receipt,.notice-link) {
+  width:100%; min-height:42px; justify-content:flex-start; gap:9px; text-align:left;
+}
+html.studio-theme .studio-shell .studio-notices-menu .notice-link { flex:1 }
+.studio-notices-menu .notice-link svg { color:var(--bench-accent) }
+.studio-notices-menu small, .studio-notices-menu .receipt-identifier {
+  flex:none; color:var(--bench-muted); font-size:12px; max-width:36%; font-variant-numeric:tabular-nums;
+}
+.studio-notices-menu .notice-receipt small { color:var(--bench-accent); font-weight:550; min-width:3em }
+.studio-notices-menu .notice-receipt[data-status=failed] small { color:var(--tcode-danger) }
+.studio-notices-menu .notice-receipt[data-status=cancelled] small { color:var(--bench-muted) }
+html.studio-theme .studio-shell .studio-notices-menu .notice-hide { color:var(--bench-muted) }
+.studio-notices-menu .notice-footer,.studio-notices-menu .notice-pages,.studio-notices-menu .notice-detail :is(header,footer) {
+  flex:none; display:flex; align-items:center; gap:5px; font-size:12px; color:var(--bench-muted);
+}
+.studio-notices-menu .notice-footer { min-height:42px; padding:4px 9px 4px 13px; border-top:1px solid var(--bench-line); flex-wrap:wrap }
+.studio-notices-menu .notice-pages { margin-inline-start:auto; gap:2px; font-variant-numeric:tabular-nums }
+.studio-notices-menu .notice-pages button:first-child svg,.studio-notices-menu .notice-detail header svg { transform:rotate(180deg) }
+.studio-notices-menu :is(.notice-empty,.notice-error) { margin:0; padding:16px; color:var(--bench-muted); text-align:center }
+.studio-notices-menu p.notice-error { color:var(--tcode-danger); padding:8px; overflow-wrap:anywhere }
+html.studio-theme .studio-shell .studio-notices-menu :is(.notice-all,.notice-restore,.notice-unhide,.notice-primary) { color:var(--bench-accent); font-size:12px }
+html.studio-theme .studio-shell .studio-notices-menu .notice-close { display:none }
+html.studio-theme .studio-shell .studio-notices-menu .notice-primary { background:var(--bench-active); font-weight:600 }
+.studio-notices-menu .notice-confirm { margin:0 10px 8px; padding:8px; border-radius:7px; background:var(--bench-side); line-height:1.55; display:flex; flex-wrap:wrap; justify-content:flex-end; gap:4px }
+.studio-notices-menu .notice-confirm>span { flex:1 0 100% }
+.studio-notices-menu .notice-detail :is(header,footer) { padding:3px 8px 7px }
+.studio-notices-menu .notice-detail header strong { color:var(--bench-text); font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.studio-notices-menu .notice-detail footer { padding-top:7px; border-top:1px solid var(--bench-line) }
+.studio-notices-menu .notice-detail-body { padding:0 16px 12px; overflow-y:auto; overscroll-behavior:contain; min-height:0; line-height:1.6; overflow-wrap:anywhere }
+.studio-notices-menu .notice-detail-body p { white-space:pre-line; margin:0 }
+.studio-notices-menu .notice-detail-body dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 14px; font-size:12px; margin:10px 0 }
+.studio-notices-menu .notice-detail-body dt { color:var(--bench-muted) }
+.studio-notices-menu .notice-detail-body dd { margin:0 }
+.studio-shell .studio-topbar .studio-notices .notice-detail-body summary {
+  width:auto; background:none; color:var(--bench-muted); display:list-item; list-style:revert;
+  border:none; font-weight:550; font-size:12px; padding:3px 0;
+}
+.studio-notices-menu .notice-detail-body pre { white-space:pre-wrap; padding:8px; font-size:12px; border-radius:7px; background:var(--bench-side) }
+@media(max-width:1220px) {
+  html.studio-theme .studio-shell .studio-topbar .studio-notices .studio-notices-menu {
+    position:fixed; right:10px; top:50px;
+  }
+}
+/* Below 650px the header wraps. Anchor to the sticky header, not the
+   first row, so the bell remains reachable after the menu opens. */
+@media(max-width:650px) {
+  html.studio-theme .studio-shell .studio-topbar .studio-notices .studio-notices-menu {
+    position:absolute; top:100%; max-height:min(390px,calc(100dvh - 100% - 10px));
+  }
+}
+@media(max-width:440px) {
+  html.studio-theme .studio-shell .studio-notices-menu button { padding-inline:5px; gap:4px }
+  .studio-notices-menu .notice-footer { gap:1px; padding-inline:6px; font-size:11px }
+}
+/* On short screens the wrapped header alone can use half the viewport. */
+@media(max-width:650px) and (max-height:500px), (max-height:360px) {
+  html.studio-theme .studio-shell .studio-topbar .studio-notices .studio-notices-menu {
+    position:fixed; top:8px; right:10px; max-height:min(390px,calc(100dvh - 16px)); overflow-y:auto;
+  }
+  html.studio-theme .studio-shell .studio-notices-menu .notice-close { display:inline-flex }
+  .studio-notices-menu .notice-kinds { margin:4px }
+}
+@media(any-pointer:coarse) {
+  html.studio-theme .studio-shell .studio-topbar .studio-notices > summary { min-width:44px; min-height:44px }
+  html.studio-theme .studio-shell .studio-notices-menu button { min-height:44px; min-width:44px }
+}
+.studio-notices-menu .notice-receipt-list:has(.notice-confirm) > :is(.notice-queue,.notice-restore) { display:none }
+.studio-notices-menu .notice-receipt-list:has(.notice-confirm) { overflow:auto }
+.studio-notices-menu .notice-detail-body > strong { display:block; margin-bottom:5px }
+.studio-notices-menu .notice-link small { white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
+
+.asset-history-panel { container: history / inline-size; overscroll-behavior: contain }
+.asset-history-panel [hidden] { display: none }
+.studio-shell .asset-history-panel .asset-change-diff>div {
+  min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.studio-shell .asset-history-panel .asset-change-size { color: var(--bench-muted) }
+.studio-shell .asset-history-panel .asset-change-row:is(:hover,:focus-visible) { background:var(--bench-hover) }
+@container history (max-width: 380px) {
+  .asset-history-picker { flex-basis:100% }
+  .asset-history-picker .asset-history-picker-menu { position:static; max-height:none }
+  .asset-history-picker-menu form>div:first-child { grid-template-columns: minmax(0,1fr) }
+  .asset-history-picker-menu form>div:first-child>span { display: none }
+  .asset-history-picker-option .truncate { white-space: normal; overflow-wrap: anywhere }
+  .asset-history-panel .asset-change-row {
+    display:grid; grid-template-columns: auto minmax(0,1fr); gap: 2px 8px;
+  }
+  .asset-change-row .asset-change-size { grid-column:2; text-align: start }
+}
+.studio-shell[data-tone=dark] .asset-change-diff>div[data-prefix="+"] { color: #a5dbb9!important; background: #24392d }
+.studio-shell[data-tone=dark] .asset-change-diff>div[data-prefix="-"] { color: #ffbdb6!important; background: #442e2d }
+html.studio-theme .studio-shell[data-tone=dark] .asset-change-diff>div:is([data-prefix="@"],[data-header=true]) {
+  color: var(--bench-muted)!important; background: var(--bench-hover);
+}
+
+.workflow-run-detail { scroll-margin-top: 8px; overflow-wrap: anywhere }
+.workflow-run-heading,.workflow-validation-kind { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px }
+.workflow-run-detail .workflow-run-title { font-weight: 650; font-size: 16px; margin: 10px 0 4px; line-height:1.45 }
+.workflow-history-title { font-size: 13px; font-weight: 600; line-height: 1.5; overflow-wrap: anywhere }
+.workflow-history-meta,.workflow-current-stage { font-size: 12px; color: var(--bench-muted); line-height: 1.5 }
+.workflow-run-actions { margin-top: 7px; font-size: 12px }
+.workflow-run-actions summary,.workflow-validation summary { padding-block: 6px; color: var(--bench-muted); cursor: pointer }
+.studio-shell .bench-workflow .workflow-delivery-card {
+  background: var(--bench-side); border-color: var(--bench-line); margin: 9px 0; padding: 10px; border-radius: 10px;
+}
+.studio-shell .workflow-delivery-heading { align-items: center }
+.studio-shell .workflow-delivery-heading :is(span,b),.studio-shell .workflow-delivery-stats b { color: var(--bench-text); font-size: 12px }
+.studio-shell .workflow-delivery-stats { gap: 4px; margin-top: 6px }
+.studio-shell .workflow-delivery-stats span {
+  padding: 3px; border-color: var(--bench-line); color: var(--bench-muted); text-align: center; font-size: 11px;
+}
+.studio-shell .workflow-delivery-unresolved { color: var(--bench-muted); font-size: 12px }
+.studio-shell .workflow-validation {
+  font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; padding: 12px; border-radius: 10px;
+}
+html.studio-theme .studio-shell .workflow-validation :is(div,span,p,code) { color: var(--bench-text)!important }
+html.studio-theme .studio-shell .workflow-validation code { background: var(--bench-side); white-space: pre-wrap }
+.workflow-validation-failure { border-top: 1px solid var(--bench-line); padding-top: 9px }
+.workflow-validation-kind { margin-bottom: 5px }
+.workflow-validation-kind span { font-size: 12px }
+@container bench-pane (max-width: 465px) {
+  .bench-workflow .workflow-run-list .workflow-fold__body,
+  .bench-workflow .workflow-run-list .workflow-fold__body>div { padding: 6px }
+  .bench-workflow .workflow-run-list button>div { align-items: flex-start; flex-direction: column; gap: 4px }
+  .bench-workflow .workflow-run-detail { padding: 10px }
+}

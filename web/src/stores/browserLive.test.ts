@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { browserLiveStore } from './browserLive';
 
 describe('browser live store', () => {
@@ -92,5 +92,53 @@ describe('browser live store', () => {
     expect(active?.title).toBe('');
     expect(active?.frameSeq).toBe(0);
     expect(active?.error).toBe('');
+  });
+
+  it('batches frame writes and restores the latest session after pagehide', async () => {
+    vi.useFakeTimers();
+    const page = new EventTarget();
+    let saved: string | null = null;
+    const setItem = vi.fn((_key: string, value: string) => { saved = value; });
+    vi.stubGlobal('window', page);
+    vi.stubGlobal('sessionStorage', { getItem: () => saved, setItem });
+    try {
+      vi.resetModules();
+      const { browserLiveStore: store } = await import('./browserLive');
+      const frame = { parentSessionId: 'parent', browserSessionId: 'first', workspaceId: 'fixture', status: 'ready' };
+      const sibling = { ...frame, browserSessionId: 'second' };
+      store.upsert(frame);
+      store.setHidden('parent:first', true);
+      store.upsert(sibling);
+      expect(store.activeForParent('parent')?.browserSessionId).toBe('first');
+      expect(store.activeForParent('parent', item => item.browserSessionId === 'second')?.browserSessionId).toBe('second');
+      store.beginObservationTurn('parent');
+      vi.advanceTimersByTime(1);
+      setItem.mockClear();
+
+      for (let frameSeq = 1; frameSeq <= 200; frameSeq++) {
+        store.upsert({ ...frame, frameSeq, title: 'Private title', url: 'https://private.example' }, true);
+      }
+      expect(store.sessions()[0].frameSeq).toBe(200);
+      expect(setItem).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1_000);
+      expect(setItem).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(saved!)[0]).toMatchObject({ frameSeq: 200, hidden: true, previousTurn: true, title: '', url: '', error: '' });
+
+      store.upsert({ ...sibling, frameSeq: 201 }, true);
+      page.dispatchEvent(new Event('pagehide'));
+      expect(setItem).toHaveBeenCalledTimes(2);
+      vi.resetModules();
+      const { browserLiveStore: restored } = await import('./browserLive');
+      expect(restored.activeForParent('parent')).toMatchObject({ browserSessionId: 'second', frameSeq: 201, hidden: true, previousTurn: true });
+
+      restored.upsert({ ...sibling, frameSeq: 202 }, true);
+      restored.upsert({ ...sibling, status: 'closed' }, true);
+      expect(JSON.parse(saved!)[1]).toMatchObject({ status: 'closed', frameSeq: 0 });
+      vi.advanceTimersByTime(1_000);
+      expect(setItem).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 });

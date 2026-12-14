@@ -21,39 +21,14 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-try:
-    from tracker_reporting import TrackerReportError, report_execution
-    from job_timeout import job_wait_timeout_seconds, local_wait_timeout_error
-except ImportError:  # pragma: no cover - package-style test imports
-    from scripts.tracker_reporting import TrackerReportError, report_execution
-    from scripts.job_timeout import job_wait_timeout_seconds, local_wait_timeout_error
+PROJECT_ROOT = str(Path(__file__).resolve().parents[1])
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
-
-def _bootstrap_path() -> None:
-    script_dir = Path(__file__).resolve().parent
-    tcode_root = script_dir.parent
-    if str(tcode_root) not in sys.path:
-        sys.path.insert(0, str(tcode_root))
-
-
-def _extract_submit_input_from_prompt(prompt: str) -> dict:
-    marker = "submit_job.input:"
-    idx = prompt.find(marker)
-    if idx < 0:
-        return {}
-    text = prompt[idx + len(marker) :]
-    start = text.find("{")
-    if start < 0:
-        return {}
-    text = text[start:]
-    try:
-        decoder = json.JSONDecoder()
-        obj, _ = decoder.raw_decode(text)
-        if isinstance(obj, dict):
-            return obj
-    except Exception:
-        return {}
-    return {}
+from scripts.job_timeout import job_wait_timeout_seconds, local_wait_timeout_error
+from scripts.tracker_reporting import TrackerReportError, report_execution
+from tcode_agent.runtime.job_input import submit_input_from_description
+from tcode_agent.runtime.job_receipt import decode_job_receipt
 
 
 def _extract_issue_identifier(prompt: str) -> str:
@@ -99,30 +74,6 @@ def _should_use_job_protocol_direct(prompt: str) -> bool:
     return "submit_job.input:" in prompt
 
 
-def _unwrap_mcp_response(raw: Any) -> dict:
-    """MCPManager.call_tool returns the JSON-RPC result which is {content, structuredContent, isError}.
-    Unwrap to the actual data dict, preferring structuredContent."""
-    if not isinstance(raw, dict):
-        return {}
-    # Already unwrapped (no MCP envelope keys)
-    if "structuredContent" not in raw and "content" not in raw and "isError" not in raw:
-        return raw
-    structured = raw.get("structuredContent")
-    if isinstance(structured, dict):
-        return structured
-    content = raw.get("content")
-    if isinstance(content, list):
-        for item in content:
-            if isinstance(item, dict) and item.get("type") == "text":
-                try:
-                    parsed = json.loads(item["text"])
-                    if isinstance(parsed, dict):
-                        return parsed
-                except Exception:
-                    pass
-    return raw
-
-
 def _inject_pythonpath_if_needed(submit_input: dict) -> dict:
     """If command calls mcp_tool_job_runner.py but lacks PYTHONPATH, prepend it.
     This fixes the case where job commands are hand-crafted (e.g. via curl tests)
@@ -150,7 +101,7 @@ def _inject_pythonpath_if_needed(submit_input: dict) -> dict:
 async def _run_job_protocol_direct(cwd: str, prompt: str) -> str:
     from tcode_agent.mcp.manager_auto import MCPManager
 
-    submit_input = _extract_submit_input_from_prompt(prompt)
+    submit_input = submit_input_from_description(prompt)
     if not submit_input:
         if "submit_job.input:" in prompt:
             raise RuntimeError(
@@ -187,11 +138,11 @@ async def _run_job_protocol_direct(cwd: str, prompt: str) -> str:
         submit_raw = await MCPManager.call_tool(
             "job-protocol-mcp", "submit_job", {"input": submit_input}
         )
-        submit = _unwrap_mcp_response(submit_raw)
+        submit = decode_job_receipt(submit_raw)
         job_id = str(submit.get("job_id", "")).strip()
         process_id = str(submit.get("process_id", "")).strip()
         if not job_id or not process_id:
-            raise RuntimeError(f"invalid submit response: {submit_raw}")
+            raise RuntimeError("Job Protocol 回执缺少任务 ID 或进程 ID")
         request_scope = {
             key: submit_input[key]
             for key in (
@@ -266,7 +217,7 @@ async def _run_job_protocol_direct(cwd: str, prompt: str) -> str:
                     }
                 },
             )
-            status = _unwrap_mcp_response(status_raw)
+            status = decode_job_receipt(status_raw)
             final_status = str(status.get("status", "")).strip().lower()
             if final_status in terminal:
                 break
@@ -288,7 +239,7 @@ async def _run_job_protocol_direct(cwd: str, prompt: str) -> str:
                     }
                 },
             )
-            collect = _unwrap_mcp_response(collect_raw)
+            collect = decode_job_receipt(collect_raw)
         except Exception as exc:
             if final_status != "timed_out":
                 raise
@@ -373,8 +324,6 @@ def main() -> int:
     )
     parser.add_argument("--prompt", default="", help="Prompt fallback when stdin is empty")
     args = parser.parse_args()
-
-    _bootstrap_path()
 
     cwd = os.path.abspath(args.cwd)
     # Prefer explicit --prompt for interactive CLI usage.

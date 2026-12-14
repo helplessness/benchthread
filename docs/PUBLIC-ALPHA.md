@@ -10,6 +10,6 @@
 python scripts/dsh.py smoke --scenario server-websocket-plugin
 ```
 
-这个用例使用本地协议桩验证 Web 对话及 MCP/插件入口，不验证真实模型效果、专业计算或跨平台兼容。开发者还可运行 `python -m pytest -q scripts/tests`；文件 SDK 的安装和测试见 [Artifact SDK](../packages/artifact-sdk/README.md)。
+这个用例使用本地协议桩验证 Web 对话及 MCP/插件入口，不验证真实模型效果、专业计算或跨平台兼容。完整回归请按[贡献指南](../CONTRIBUTING.md#本地检查)安装开发和桌面依赖后运行 `python -m pytest -q`，以同时覆盖 `scripts/tests` 和 `tests` 中纳入默认范围的研究目标等用例；文件 SDK 的安装和测试见 [Artifact SDK](../packages/artifact-sdk/README.md)。
 
 README 中无登录的最小 Web 启动只用于本机回环地址，不应用作公网部署。

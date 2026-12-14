@@ -17,8 +17,6 @@
     "test": "vitest run --environment node"
   },
   "dependencies": {
-    "@ag-ui/client": "1.0.5",
-    "@ag-ui/core": "1.0.5",
     "@antv/g6": "^5.1.1",
     "@codemirror/autocomplete": "^6.20.3",
     "@codemirror/commands": "^6.10.4",
@@ -41,6 +39,8 @@
     "zod": "^4.6.6"
   },
   "devDependencies": {
+    "@ag-ui/client": "1.0.5",
+    "@ag-ui/core": "1.0.5",
     "@tailwindcss/vite": "^4.1.15",
     "@types/node": "24.3.0",
     "@types/three": "0.184.1",

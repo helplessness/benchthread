@@ -1,3 +1,5 @@
+import { StudioGlyph } from './StudioGlyph';
+import { dismissDetailsOnOutsideClick } from '../utils/dismissDetails';
 import { For, Show, createSignal, createEffect, createMemo, on, onCleanup, onMount } from 'solid-js';
 import type { FilePreviewRequest } from '../stores/session';
 import { sessionStore } from '../stores/session';
@@ -58,6 +60,7 @@ export default function FileBrowser(props: FileBrowserProps) {
   const [selectedFile, setSelectedFile] = createSignal<string | null>(null);
   const [fileContent, setFileContent] = createSignal<string>('');
   const [previewTruncated, setPreviewTruncated] = createSignal(false);
+  const [previewSha, setPreviewSha] = createSignal('');
   const [previewError, setPreviewError] = createSignal<string>('');
   const [previewLoading, setPreviewLoading] = createSignal(false);
   const [leftPaneWidth, setLeftPaneWidth] = createSignal(42);
@@ -193,6 +196,7 @@ export default function FileBrowser(props: FileBrowserProps) {
     setSelectedFile(path);
     setFileContent('');
     setPreviewTruncated(false);
+    setPreviewSha('');
     try {
       if (isZipFile(path) || isImageFile(path) || isPdfFile(path) || isHtmlFile(path) || isOfficeFile(path)) {
         return;
@@ -204,6 +208,7 @@ export default function FileBrowser(props: FileBrowserProps) {
         });
         if (requestId !== latestPreviewRequest) return;
         setFileContent(data.content || '');
+        setPreviewTruncated(data.truncated);
       } else {
         const params = new URLSearchParams({ path });
         appendWorkspaceParams(params);
@@ -215,6 +220,7 @@ export default function FileBrowser(props: FileBrowserProps) {
         if (requestId !== latestPreviewRequest) return;
         setFileContent(data.content || '');
         setPreviewTruncated(data.truncated === true);
+        setPreviewSha(String(data.sha256 || ''));
       }
     } catch (e) {
       if (requestId !== latestPreviewRequest) return;
@@ -472,7 +478,7 @@ export default function FileBrowser(props: FileBrowserProps) {
             <button
               class={iconButtonClass}
               onClick={() => props.onClose?.()}
-              title="关闭资产库"
+              aria-label="关闭资产库" data-hint=""
             >
               <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" class="w-4 h-4">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18 18 6M6 6l12 12" />
@@ -483,7 +489,7 @@ export default function FileBrowser(props: FileBrowserProps) {
             <button
               class={iconButtonClass}
               onClick={handleBack}
-              title="返回上级"
+              aria-label="返回上级" data-hint=""
             >
               <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" class="w-4 h-4">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
@@ -491,38 +497,25 @@ export default function FileBrowser(props: FileBrowserProps) {
             </button>
           </Show>
           <span class="file-browser-location text-sm font-medium text-[#e6edf3] truncate max-w-[200px]" title={displayPath(currentPath()) || '/'}>
-            {desktop && props.mode === 'changes' ? '任务改动' : desktop && currentPath().startsWith('@roots/') ? displayPath(currentPath()) : currentPath() || '/'}
+            {props.mode === 'changes' ? '任务改动' : desktop && currentPath().startsWith('@roots/') ? displayPath(currentPath()) : currentPath() || (props.jobId ? '任务产物' : '工作区文件')}
           </span>
         </div>
         <div class="file-browser-actions flex flex-wrap items-center gap-2">
           <Show when={!showHistory() && !props.jobId}>
             <input ref={uploadInput} type="file" multiple hidden aria-label="选择资产文件" disabled={!canUpload() || uploading()}
               onChange={event => { const selected = Array.from(event.currentTarget.files || []); event.currentTarget.value = ''; void uploadFiles(selected); }} />
-            <button class="btn btn-sm" disabled={!canUpload() || uploading()} onClick={() => uploadInput.click()}>{uploading() ? '导入中…' : desktop ? '导入本地文件' : '上传文件'}</button>
-            {WorkspaceFileActions && <WorkspaceFileActions
-              workspaceId={props.workspaceId} projectBound={Boolean(boundWorkspace() && boundWorkspace() === props.workspaceId)}
-              editingFolders={editingWorkspace() === props.workspaceId}
-              toggleFolders={() => setEditingWorkspace(editingWorkspace() === props.workspaceId ? '' : props.workspaceId!)}
-              canUpload={canUpload()} uploading={uploading()} run={runFileAction}
-              pickFolder={files => {
-                const {plan, errors} = previewFolderImport(files);
-                setFolderPlan(plan);
-                setUploadErrors(errors);
-              }}/>}
-
+            <button type="button" class="bench-action bench-primary" disabled={!canUpload() || uploading()}
+              aria-label={desktop ? '导入本地文件' : '上传文件'} data-hint="" onClick={() => uploadInput.click()}>
+              <StudioGlyph name="upload" size={15}/>{uploading() ? '导入中…' : desktop ? '导入' : '上传'}
+            </button>
           </Show>
-          <Show when={selectedFile() && /\.(pdb|cif|mmcif|sdf|mol2)$/i.test(selectedFile()!)}>
-            <button class="btn btn-sm" onClick={()=>window.dispatchEvent(new CustomEvent('tcode-open-structure',{detail:{path:selectedFile(),workspaceId:props.workspaceId,workdir:props.workdir,jobId:props.jobId,artifactRoot:props.artifactRoot}}))}>三维查看</button>
-          </Show>
-          <Show when={FileLocationActions && props.workspaceId && !isArtifactMode() && !selectedFile()?.startsWith('@project/') && selectedFile()} keyed>
-            {path => FileLocationActions && <FileLocationActions workspaceId={props.workspaceId!} path={path} onAction={runFileAction}/>}
-          </Show>
+          <Show when={!showHistory()}>
           <Show when={selectedFile()}>
             {(filePath) => (
               <button
                 class={`${iconButtonClass} tcode-download-button is-icon`}
                 onClick={() => downloadFile(filePath())}
-                title="下载文件"
+                aria-label="下载文件" data-hint=""
               >
                 <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" class="w-4 h-4">
                   <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
@@ -530,25 +523,63 @@ export default function FileBrowser(props: FileBrowserProps) {
               </button>
             )}
           </Show>
-          <button
-            class={iconButtonClass}
-            onClick={handleRefresh}
-            disabled={!hasFileScope()}
-            title="刷新"
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" class={`w-4 h-4 ${loading() ? 'animate-spin' : ''}`}>
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-            </svg>
+          <button type="button" class="bench-action bench-refresh" onClick={handleRefresh}
+            disabled={!hasFileScope() || loading()} aria-busy={loading()} aria-label="刷新目录" data-hint="">
+            <StudioGlyph name="refresh" size={16}/>
           </button>
+          <Show when={!props.jobId || (selectedFile() && /\.(pdb|cif|mmcif|sdf|mol2)$/i.test(selectedFile()!))}>
+            <details class="file-browser-more" ref={menu => onCleanup(dismissDetailsOnOutsideClick(() => menu))}
+              onKeyDown={event => {
+                if (event.key !== 'Escape' || !event.currentTarget.open) return;
+                event.preventDefault(); event.stopPropagation();
+                event.currentTarget.open = false;
+                event.currentTarget.querySelector('summary')?.focus();
+              }} onFocusOut={event => {
+                if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) event.currentTarget.open = false;
+              }}>
+              <summary class="bench-action" aria-label="更多文件操作" data-hint=""><StudioGlyph name="more" size={17}/></summary>
+              <div class="file-extra-actions" onClick={event => {
+                if (!(event.target as Element).closest('button')) return;
+                const menu = event.currentTarget.closest('details');
+                if (menu) { menu.open = false; menu.querySelector('summary')?.focus(); }
+              }}>
+                <Show when={!props.jobId}>
+                  {WorkspaceFileActions && <WorkspaceFileActions
+                    workspaceId={props.workspaceId} projectBound={Boolean(boundWorkspace() && boundWorkspace() === props.workspaceId)}
+                    editingFolders={editingWorkspace() === props.workspaceId}
+                    toggleFolders={() => setEditingWorkspace(editingWorkspace() === props.workspaceId ? '' : props.workspaceId!)}
+                    canUpload={canUpload()} uploading={uploading()} run={runFileAction}
+                    pickFolder={files => {
+                      const {plan, errors} = previewFolderImport(files);
+                      setFolderPlan(plan);
+                      setUploadErrors(errors);
+                    }}/>}
+                </Show>
+                <Show when={selectedFile() && /\.(pdb|cif|mmcif|sdf|mol2)$/i.test(selectedFile()!)}>
+                  <button class="btn btn-sm" onClick={()=>window.dispatchEvent(new CustomEvent('tcode-open-structure',{detail:{path:selectedFile(),workspaceId:props.workspaceId,workdir:props.workdir,jobId:props.jobId,artifactRoot:props.artifactRoot}}))}>三维查看</button>
+                </Show>
+                <Show when={FileLocationActions && props.workspaceId && !isArtifactMode() && !selectedFile()?.startsWith('@project/') && selectedFile()} keyed>
+                  {path => FileLocationActions && <FileLocationActions workspaceId={props.workspaceId!} path={path} onAction={runFileAction}/>}
+                </Show>
+                <Show when={!props.jobId}><p class="file-browser-upload-hint">
+                  单文件最多 100 MB，同名自动改名。导入位置不随浏览目录改变。
+                </p></Show>
+              </div>
+            </details>
+          </Show>
+          </Show>
         </div>
       </div>
 
-      <div class="shrink-0 border-b border-[#2a3136] px-4 py-2 text-xs text-[#8b949e]">
+      <div class="file-browser-feedback shrink-0 border-b border-[#2a3136] px-4 py-2 text-xs text-[#8b949e]">
         <Show keyed when={!showHistory() && !props.jobId && editingWorkspace() === props.workspaceId && boundWorkspace() === props.workspaceId && props.workspaceId}>
           {id => ProjectFolders && <div class="max-h-64 overflow-y-auto"><ProjectFolders workspace={id} changed={() => loadFiles('')}/></div>}
         </Show>
         <Show when={folderPlan()}>{plan=><div class="mb-2 rounded border p-3" role="region" aria-label="确认文件夹导入"><p>将 {plan().files.length} 个文件（{formatSize(plan().bytes)}）复制到当前本地工作区，保留目录结构。跳过 {plan().skipped} 个隐藏或缓存文件；不会修改源目录，也不会在此步骤上传至远程 MCP。</p><div class="mt-2 flex gap-2"><button class="btn btn-sm" disabled={uploading()} onClick={()=>{const files=plan().files;setFolderPlan(undefined);void uploadFiles(files,true);}}>确认导入</button><button class="btn btn-sm" onClick={()=>setFolderPlan(undefined)}>取消</button></div></div>}</Show>
-        <span class="file-browser-upload-hint">{desktop && props.mode === 'changes' ? '选择任务记录，查看公开文件与产物的版本差异。' : props.jobId ? '任务产物只读；上传请使用工作区资产库。' : canUpload() ? `可拖入多个本地文件，保存到 ${props.workspaceId}/upload/（不随浏览目录改变）；单文件最多 100 MB，同名自动改名。` : '选择工作区后可拖入或选择本地文件上传。'}</span>
+        <Show when={!showHistory()}>
+          <span class="file-browser-upload-hint">{props.jobId ? '任务产物只读' : canUpload()
+            ? `拖放或${desktop ? '导入' : '上传'}到 ${props.workspaceId}/upload/` : '选择工作区后可上传文件'}</span>
+        </Show>
         <Show when={uploading()}><p class="mt-1">切换工作区会停止剩余上传；已完成的文件保留在原工作区。</p></Show>
         <Show when={uploadNotice()}><p role="status" class="mt-1 break-all">{uploadNotice()}</p></Show>
         <Show when={uploadErrors().length}><ul role="alert" class="mt-1 max-h-24 overflow-auto" style={{ color: 'var(--tcode-danger, #a13e36)' }}><For each={uploadErrors()}>{error => <li class="break-all">{error}</li>}</For></ul></Show>
@@ -569,7 +600,7 @@ export default function FileBrowser(props: FileBrowserProps) {
         </>
       }</Show>
       <Show when={!showHistory() || props.jobId || !props.workspaceId}>
-      <div ref={browserContentRef} class="flex min-h-0 flex-1">
+      <div ref={browserContentRef} class="file-browser-body flex min-h-0 flex-1" data-preview={!!selectedFile() && !props.onPreview}>
         <div class="tcode-scrollbar min-w-[180px] overflow-y-auto border-r border-[#2a3136] bg-[#13191d]" style={{ width: `${leftPaneWidth()}%` }}>
           <Show when={loading()}>
             <div class="tcode-loading-state" role="status" aria-live="polite">正在读取文件…</div>
@@ -592,6 +623,7 @@ export default function FileBrowser(props: FileBrowserProps) {
                     class={`flex cursor-pointer items-center gap-2 px-3 py-2 transition-colors ${item.type === 'file' && selectedFile() === item.path ? 'bg-[#38bdf8]/12' : 'hover:bg-[#171f24]'}`}
                     role="button"
                     tabIndex={0}
+                    aria-current={item.type === 'file' && selectedFile() === item.path ? 'true' : undefined}
                     aria-label={item.type === 'file' ? `预览文件 ${item.name}` : `打开目录 ${item.name}`}
                     title={displayPath(item.path)}
                     onClick={() => handleNavigate(item)}
@@ -635,7 +667,17 @@ export default function FileBrowser(props: FileBrowserProps) {
           aria-label="拖拽调整文件树与预览宽度"
         />
 
-        <div class="tcode-scrollbar min-w-0 flex-1 overflow-y-auto bg-[#171c20] p-4">
+        <div class="file-browser-preview tcode-scrollbar min-w-0 flex-1 overflow-y-auto bg-[#171c20] p-4">
+          <Show when={selectedFile() && !props.onPreview}>
+            <button type="button" class="file-preview-back" onClick={() => {
+              const selected = browserContentRef?.querySelector<HTMLElement>('.file-browser-list [aria-current="true"]');
+              latestPreviewRequest++;
+              setPreviewLoading(false);
+              setSelectedFile(null);
+              setFileContent('');
+              selected?.focus();
+            }}>‹ 文件列表</button>
+          </Show>
           <Show when={previewLoading()}>
             <div class="text-sm text-[#8b949e] py-2">正在加载文件预览...</div>
           </Show>
@@ -669,7 +711,8 @@ export default function FileBrowser(props: FileBrowserProps) {
                     ) : isZipFile(selectedFile()) ? (
                       <p class="text-sm">ZIP 压缩包可下载后查看。</p>
                     ) : (
-                      <TextFilePreview path={selectedFile() || ''} content={fileContent()} truncated={previewTruncated()} />
+                      <TextFilePreview path={selectedFile() || ''} content={fileContent()} truncated={previewTruncated()}
+                        sha256={previewSha()} workspaceId={props.workspaceId} />
                     )}
                   >
                     <div class="overflow-hidden rounded-2xl border border-[#2a3136] bg-[#0d1216]">

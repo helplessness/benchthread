@@ -303,8 +303,11 @@ def test_file_binding_alias_does_not_enable_protected_compute(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize('tenant,user',[('lab','bob'),('other','alice'),('','')])
-def test_static_personal_target_denies_before_connect(tenant,user):
-    protocol = SimpleNamespace(scope=JobProtocol.scope, published_entries=lambda:{}, static_targets=lambda:{'mine':{
-        'personal_artifact_id':'files','personal_artifact_owner':['lab','alice']}})
+def test_static_personal_target_denies_before_connect(tenant,user,tmp_path,monkeypatch):
+    protocol = JobProtocol(tmp_path)
+    monkeypatch.setattr(protocol, 'configured_entries', lambda: {'mine': {
+        'invocation_mode': 'async', 'url': 'http://127.0.0.1:30871/mcp',
+        'personal_artifact_owner': ['lab', 'alice'],
+    }})
     with pytest.raises(ValueError,match='不属于'):
-        asyncio.run(JobProtocol.tool(protocol,dict(server='mine',tool='echo',tenant_id=tenant,user_id=user)))
+        asyncio.run(protocol.tool(dict(server='mine',tool='echo',tenant_id=tenant,user_id=user)))

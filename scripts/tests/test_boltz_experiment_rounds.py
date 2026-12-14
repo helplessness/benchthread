@@ -99,7 +99,7 @@ def test_chat_explicit_association_enters_existing_submission_path(monkeypatch, 
     from tcode_agent.types import ToolResult
 
     monkeypatch.setattr(ResearchExperimentStore, "get_experiment", lambda *a, **kw: SimpleNamespace(frozen_at=""))
-    monkeypatch.setattr(_proxy, "_get_agent_allowed_routed_servers", lambda context: None)
+    monkeypatch.setattr(_proxy, "get_agent_allowed_routed_servers", lambda context: None)
     monkeypatch.setattr(_proxy, "_validate_target_tool", AsyncMock(return_value=None))
     monkeypatch.setattr(custom_targets, "resolve", lambda server, context: server)
     monkeypatch.setattr(custom_targets, "configured_alias", lambda server, context: server)
@@ -123,9 +123,9 @@ def test_chat_explicit_association_enters_existing_submission_path(monkeypatch, 
 
 
 def test_approved_review_retains_boltz_experiment_at_queue_boundary(monkeypatch, tmp_path):
-    from tcode_agent.mcp import _symphony, artifact_boundary
+    from tcode_agent.mcp import _proxy, _symphony, artifact_boundary, route_permissions
     from tcode_agent.runtime import async_watcher
-    from tcode_agent.server._shared import _enqueue_approved_proxy_review
+    from tcode_agent.server._shared import ServerState, _enqueue_approved_proxy_review
 
     queue = AsyncMock(return_value={"identifier": "LOCAL-fixture"})
     monkeypatch.setattr(_symphony, "enqueue_symphony_local_issue", queue)
@@ -134,6 +134,10 @@ def test_approved_review_retains_boltz_experiment_at_queue_boundary(monkeypatch,
     args = {"input_config": {"tools_input": "fixture.yaml", "diffusion_samples": 2}}
     monkeypatch.setattr(artifact_boundary, "prepare_mcp_artifact_arguments", AsyncMock(return_value=(args, [])))
     server, tool = boltz_rounds.BOLTZ
+    monkeypatch.setattr(ServerState, "get_or_create_agent", lambda *a, **kw:
+                        SimpleNamespace(_resolve_permission_action=lambda _: "allow"))
+    monkeypatch.setattr(route_permissions, "get_agent_allowed_routed_servers", lambda _: {server})
+    monkeypatch.setattr(_proxy, "_validate_target_args_contract", AsyncMock(return_value=None))
     result = asyncio.run(_enqueue_approved_proxy_review({
         "id": "review-fixture", "tool_server": server, "tool_name": tool, "tool_args": args,
         "review_data": {"proxy_source": "job_protocol_submit", "boltz_research": {

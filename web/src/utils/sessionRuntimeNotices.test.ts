@@ -55,6 +55,13 @@ const summary: SessionTaskRuntimeSummary = {
 };
 
 describe('session runtime notices', () => {
+  it('projects the final goal badge without changing ordinary turn badges', () => {
+    const partial = { ...summary, session_outcome_status: 'partial' };
+    expect(taskRuntimeSessionOutcomeBadge(partial, 'completed')).toMatchObject({ status: 'completed', label: '已完成验收' });
+    expect(taskRuntimeSessionOutcomeBadge(partial, 'completed_unverified')).toMatchObject({ status: 'completed', label: '已结束 · 未验收' });
+    expect(taskRuntimeSessionOutcomeBadge(partial, 'blocked')).toMatchObject({ status: 'blocked', label: '证据获取受阻' });
+    expect(taskRuntimeSessionOutcomeBadge(partial, null)?.label).toBe('待验收');
+  });
   it('separates an available result awaiting review from a genuine block', () => {
     expect(taskRuntimeSessionOutcomeBadge({ ...summary, session_outcome_status: 'partial' })?.label).toBe('待验收');
     expect(taskRuntimeSessionOutcomeBadge({ ...summary, session_outcome_status: 'blocked' })?.label).toBe('已阻塞');
@@ -161,6 +168,12 @@ describe('session runtime notices', () => {
       { id: 'j1', state: 'running', title: '对接任务', workspace: { session_id: 's1' } },
       { id: 'j2', state: 'done', tracker_status: 'claimed', title: '已完成', workspace: { session_id: 's1' } },
     ] as SymphonyLocalIssue[];
+    const reviewNotices = activeRuntimeNotices([session], 'ws1', runs, [reviews[0],{...reviews[0],id:'r2',reason:'  核对文档标题  '}], issues);
+    expect(reviewNotices.find(n=>n.reviewId==='r2')).toMatchObject({reason:'核对文档标题',externalId:'r2'});
+    expect(reviewNotices.find(n=>n.reviewId==='r1')?.reason).toBeUndefined();
+    expect(reviewNotices.filter(item=>item.page==='review').map(item=>item.title)).toEqual([
+      'r1 · gnina.dock', 'r2 · gnina.dock',
+    ]);
     expect(activeRuntimeNotices([session], 'ws1', runs, reviews, issues).map(item => `${item.kind}:${item.externalId}`)).toEqual([
       'review:needs-review', 'review:r1', 'workflow:live-flow', 'async:j1',
     ]);

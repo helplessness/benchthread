@@ -9,12 +9,14 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import threading
 import uuid
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -238,25 +240,16 @@ def _replace_path_prefix(payload: Any, old_root: Path, new_root: Path) -> Any:
     return rewrite(payload)
 
 
-def _normalize_row(row: list[Any]) -> list[str]:
-    return [("" if cell is None else str(cell).strip()) for cell in row]
-
-
-def _table_to_markdown(rows: list[list[str]]) -> str:
-    if not rows:
-        return ""
-    width = max((len(row) for row in rows), default=0)
-    normalized = [row + [""] * (width - len(row)) for row in rows]
-    header = normalized[0]
-    separator = ["---"] * width
-    body = normalized[1:] if len(normalized) > 1 else []
-    lines = [
-        "| " + " | ".join(header) + " |",
-        "| " + " | ".join(separator) + " |",
-    ]
-    for row in body:
-        lines.append("| " + " | ".join(row) + " |")
-    return "\n".join(lines)
+@lru_cache(maxsize=1)
+def _load_table_extractor():
+    # Both the SDK and the standalone ingest worker can load library.py by file.
+    path = Path(__file__).resolve().parent / "runtime" / "pdf" / "extract_pdf_tables.py"
+    spec = importlib.util.spec_from_file_location("paper_research_workflow_pdf_tables", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load paper library table extractor: {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.extract_tables
 
 
 def _top_keywords(text: str, limit: int = 8) -> list[str]:
@@ -292,6 +285,19 @@ def _sentence_units(text: str) -> list[str]:
         for part in SENTENCE_SPLIT_RE.split(protected)
         if part.strip()
     ]
+
+
+def _matched_excerpt(text: str, match: re.Match[str], limit: int = 260) -> str:
+    """Keep the trigger inside the original excerpt, even after a long PDF header."""
+    start = 0
+    for split in SENTENCE_SPLIT_RE.finditer(text, 0, match.start()):
+        start = split.end()
+    after = SENTENCE_SPLIT_RE.search(text, match.end())
+    end = after.start() if after else len(text)
+    if end - start > limit:
+        # Prefer some leading context, but never clip the actual match.
+        start = max(start, min(match.start() - limit // 3, end - limit))
+    return text[start:min(end, start + limit)].strip()
 
 
 def _question_types_from_text(text: str) -> list[str]:
@@ -332,17 +338,10 @@ class PaperLibraryStore:
             published_root = Path(target_text).expanduser().as_posix().rstrip("/")
             if physical_root != published_root:
                 self.path_rewrites.append((physical_root, published_root))
-        self._evidence_sync_locks_guard = threading.Lock()
-        self._evidence_sync_locks: dict[str, threading.RLock] = {}
 
-    def _evidence_sync_lock(self, doc_id: str) -> threading.RLock:
-        key = str(doc_id or "").strip()
-        with self._evidence_sync_locks_guard:
-            lock = self._evidence_sync_locks.get(key)
-            if lock is None:
-                lock = threading.RLock()
-                self._evidence_sync_locks[key] = lock
-            return lock
+    def _evidence_sync_lock(self, doc_id: str):
+        # Shared by independent library instances, including worker processes.
+        return self._file_lock("evidence-" + str(doc_id or "").strip())
 
     @property
     def docs_root(self) -> Path:
@@ -1063,34 +1062,14 @@ class PaperLibraryStore:
         return (
             int(visual_artifacts.get("schema_version") or 0) >= VISUAL_ARTIFACT_SCHEMA_VERSION
             and int(doc_chunk_index.get("schema_version") or 0) >= DOC_CHUNK_INDEX_SCHEMA_VERSION
-            and int((record.get("metadata") or {}).get("table_extraction_schema_version") or 0) >= 2
+            and int((record.get("metadata") or {}).get("table_extraction_schema_version") or 0) >= 4
         )
 
     def _extract_text_payload(self, pdf_path: Path) -> dict[str, Any]:
-        extractor_path = (
-            Path(__file__).resolve().parent
-            / "skills"
-            / "pdf"
-            / "scripts"
-            / "extract_pdf_text.py"
-        )
-        try:
-            spec = importlib.util.spec_from_file_location(
-                "paper_research_workflow_pdf_text_extractor",
-                extractor_path,
-            )
-            if spec is None or spec.loader is None:
-                raise RuntimeError(f"cannot load text extractor: {extractor_path}")
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            payload = module.extract_text(pdf_path)
-            if isinstance(payload, dict):
-                return payload
-        except Exception:
-            pass
-
         from pypdf import PdfReader
         reader = PdfReader(str(pdf_path))
+        metadata = reader.metadata
+        author = str(metadata.author or "").strip() if metadata else ""
         pages: list[dict[str, Any]] = []
         full_text_parts: list[str] = []
         for index, page in enumerate(reader.pages, start=1):
@@ -1103,103 +1082,11 @@ class PaperLibraryStore:
             "page_count": len(reader.pages),
             "pages": pages,
             "full_text": "\n\n".join(full_text_parts),
+            "authors": [author[:500]] if author else [],
         }
 
     def _extract_tables_payload(self, pdf_path: Path) -> dict[str, Any]:
-        plugin_root = Path(__file__).resolve().parent
-        extractor_candidates = [
-            plugin_root / "runtime" / "pdf" / "extract_pdf_tables.py",
-            # Compatibility for deployments that still package the legacy plugin copy.
-            plugin_root / "skills" / "pdf" / "scripts" / "extract_pdf_tables.py",
-        ]
-        extractor_path = next(
-            (candidate for candidate in extractor_candidates if candidate.is_file()),
-            extractor_candidates[0],
-        )
-        try:
-            spec = importlib.util.spec_from_file_location(
-                "paper_research_workflow_pdf_table_extractor",
-                extractor_path,
-            )
-            if spec is None or spec.loader is None:
-                raise RuntimeError(f"cannot load table extractor: {extractor_path}")
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            payload = module.extract_tables(pdf_path)
-            if isinstance(payload, dict):
-                return payload
-        except Exception:
-            # Keep the original extraction path as a compatibility fallback.
-            pass
-
-        import pdfplumber
-        tables: list[dict[str, Any]] = []
-        with pdfplumber.open(str(pdf_path)) as pdf:
-            for page_index, page in enumerate(pdf.pages, start=1):
-                found_tables: list[Any] = []
-                try:
-                    found_tables = list(page.find_tables() or [])
-                except Exception:
-                    found_tables = []
-
-                for table_index, table in enumerate(page.extract_tables() or [], start=1):
-                    table_obj = found_tables[table_index - 1] if table_index <= len(found_tables) else None
-                    self._append_table_payload(
-                        tables=tables,
-                        page_index=page_index,
-                        table_index=table_index,
-                        table=table,
-                        page_width=float(page.width or 0),
-                        page_height=float(page.height or 0),
-                        bbox=list(getattr(table_obj, "bbox", []) or []) if table_obj is not None else [],
-                    )
-        return {
-            "pdf_path": pdf_path.as_posix(),
-            "table_count": len(tables),
-            "tables": tables,
-        }
-
-    def _append_table_payload(
-        self,
-        *,
-        tables: list[dict[str, Any]],
-        page_index: int,
-        table_index: int,
-        table: Any,
-        page_width: float,
-        page_height: float,
-        bbox: list[Any],
-    ) -> None:
-        if not table:
-            return
-        normalized_rows = [_normalize_row(row or []) for row in table]
-        rows = [row for row in normalized_rows if any(str(cell or "").strip() for cell in row)]
-        if not rows:
-            return
-        clean_bbox: list[float] = []
-        if len(bbox or []) == 4:
-            try:
-                clean_bbox = [float(value) for value in bbox[:4]]
-            except Exception:
-                clean_bbox = []
-        tables.append(
-            {
-                "table_id": f"page_{page_index}_table_{table_index}",
-                "page": page_index,
-                "page_span": [page_index, page_index],
-                "table_index": table_index,
-                "row_count": len(rows),
-                "column_count": max((len(row) for row in rows), default=0),
-                "header": rows[0],
-                "rows": rows[1:] if len(rows) > 1 else [],
-                "matrix": rows,
-                "markdown": _table_to_markdown(rows),
-                "bbox": clean_bbox,
-                "bbox_coordinate_system": "pdfplumber_top_left_points" if clean_bbox else "",
-                "page_width": page_width,
-                "page_height": page_height,
-            }
-        )
+        return _load_table_extractor()(pdf_path)
 
     def _resize_image_for_visual_manifest(self, image: Any) -> Any:
         max_dim = max(256, int(self.config.visual_image_max_dim or 1600))
@@ -1226,6 +1113,16 @@ class PaperLibraryStore:
         dpi = max(72, min(300, int(self.config.visual_image_dpi or 180)))
         max_pages = max(0, int(self.config.visual_max_pages or 0))
         try:
+            from tcode_agent.evidence.pdf_preview import render_pages
+
+            rendered = render_pages(pdf_path, output_dir, max_pages=max_pages, dpi=dpi,
+                                    max_dim=int(self.config.visual_image_max_dim or 1600))
+            if rendered["page_images"]:
+                return rendered
+            errors.extend(rendered["errors"])
+        except Exception as exc:
+            errors.append(f"PDFium unavailable: {type(exc).__name__}")
+        try:
             from pdf2image import convert_from_path
         except Exception as exc:
             return self._render_page_images_with_pymupdf(
@@ -1234,7 +1131,7 @@ class PaperLibraryStore:
                 dpi=dpi,
                 page_count=page_count,
                 max_pages=max_pages,
-                prior_warnings=[f"pdf2image unavailable, used PyMuPDF fallback: {exc}"],
+                prior_warnings=[*errors, f"pdf2image unavailable: {exc}"],
             )
 
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -1250,7 +1147,7 @@ class PaperLibraryStore:
                 dpi=dpi,
                 page_count=page_count,
                 max_pages=max_pages,
-                prior_warnings=[f"pdf2image page render failed, used PyMuPDF fallback: {exc}"],
+                prior_warnings=[*errors, f"pdf2image page render failed: {exc}"],
             )
 
         for index, image in enumerate(images, start=1):
@@ -1549,16 +1446,11 @@ class PaperLibraryStore:
                 "errors": ["no page images available for figure crops"],
             }
 
+        from tcode_agent.evidence.pdf_preview import figure_rects
         try:
             import fitz
-        except Exception as exc:
-            return {
-                "enabled": True,
-                "image_dir": output_dir.as_posix(),
-                "figure_images": figure_images,
-                "warnings": warnings,
-                "errors": [f"PyMuPDF unavailable for figure extraction: {exc}"],
-            }
+        except ImportError:
+            fitz = None
         try:
             from PIL import Image
         except Exception as exc:
@@ -1575,27 +1467,33 @@ class PaperLibraryStore:
         min_area = max(1, int(self.config.visual_figure_min_area or 4096))
         seen_rects: set[tuple[int, int, int, int, int]] = set()
         try:
-            document = fitz.open(str(pdf_path))
+            if fitz:
+                document = fitz.open(str(pdf_path))
+                page_count = document.page_count
+            else:
+                import pdfplumber
+                document = pdfplumber.open(str(pdf_path))
+                page_count = len(document.pages)
         except Exception as exc:
             return {
                 "enabled": True,
                 "image_dir": output_dir.as_posix(),
                 "figure_images": figure_images,
                 "warnings": warnings,
-                "errors": [f"PyMuPDF open failed for figure extraction: {exc}"],
+                "errors": [f"PDF open failed for figure extraction: {exc}"],
             }
 
         try:
-            for page_index in range(int(getattr(document, "page_count", 0) or 0)):
+            for page_index in range(page_count):
                 page_number = page_index + 1
                 page_image_meta = page_image_by_page.get(page_number) or {}
                 page_image_path = Path(str(page_image_meta.get("image_path") or ""))
                 if not page_image_path.is_file():
                     continue
                 try:
-                    page = document.load_page(page_index)
-                    page_rect = page.rect
-                    image_entries = list(page.get_images(full=True) or [])
+                    page = document.load_page(page_index) if fitz else document.pages[page_index]
+                    page_rect = page.rect if fitz else page
+                    image_entries = list(figure_rects(page, plumber=not fitz))
                 except Exception as exc:
                     errors.append(f"page {page_number} figure metadata failed: {exc}")
                     continue
@@ -1607,59 +1505,53 @@ class PaperLibraryStore:
                         scale_x = page_width_px / max(1.0, float(page_rect.width))
                         scale_y = page_height_px / max(1.0, float(page_rect.height))
                         figure_index = 0
-                        for image_entry in image_entries:
-                            try:
-                                xref = int(image_entry[0])
-                                rects = list(page.get_image_rects(xref) or [])
-                            except Exception:
+                        for xref, (x0, y0, x1, y1) in image_entries:
+                            rect_width = float(x1 - x0)
+                            rect_height = float(y1 - y0)
+                            if rect_width < min_dim or rect_height < min_dim:
                                 continue
-                            for rect in rects:
-                                rect_width = float(rect.width)
-                                rect_height = float(rect.height)
-                                if rect_width < min_dim or rect_height < min_dim:
-                                    continue
-                                if rect_width * rect_height < min_area:
-                                    continue
-                                page_area = max(1.0, float(page_rect.width * page_rect.height))
-                                if rect_width * rect_height / page_area > 0.92:
-                                    continue
-                                left = max(0, int(float(rect.x0) * scale_x))
-                                upper = max(0, int(float(rect.y0) * scale_y))
-                                right = min(page_width_px, int(float(rect.x1) * scale_x))
-                                lower = min(page_height_px, int(float(rect.y1) * scale_y))
-                                if right <= left or lower <= upper:
-                                    continue
-                                key = (page_number, left, upper, right, lower)
-                                if key in seen_rects:
-                                    continue
-                                seen_rects.add(key)
-                                figure_index += 1
-                                figure_id = f"page_{page_number}_figure_{figure_index}"
-                                figure_image_path = output_dir / f"{figure_id}.png"
-                                crop = page_image_obj.crop((left, upper, right, lower))
-                                crop.save(figure_image_path)
-                                crop_width, crop_height = crop.size
-                                figure_images.append(
-                                    {
-                                        "figure_id": figure_id,
-                                        "page": page_number,
-                                        "image_path": figure_image_path.as_posix(),
-                                        "page_image_path": page_image_path.as_posix(),
-                                        "xref": xref,
-                                        "bbox": [
-                                            float(rect.x0),
-                                            float(rect.y0),
-                                            float(rect.x1),
-                                            float(rect.y1),
-                                        ],
-                                        "bbox_coordinate_system": "pymupdf_top_left_points",
-                                        "crop_box": [left, upper, right, lower],
-                                        "width": int(crop_width),
-                                        "height": int(crop_height),
-                                        "kind": "figure_image",
-                                        "caption_hint": self._figure_caption_hint(text_payload, page_number),
-                                    }
-                                )
+                            if rect_width * rect_height < min_area:
+                                continue
+                            page_area = max(1.0, float(page_rect.width * page_rect.height))
+                            if rect_width * rect_height / page_area > 0.92:
+                                continue
+                            left = max(0, int(float(x0) * scale_x))
+                            upper = max(0, int(float(y0) * scale_y))
+                            right = min(page_width_px, int(float(x1) * scale_x))
+                            lower = min(page_height_px, int(float(y1) * scale_y))
+                            if right <= left or lower <= upper:
+                                continue
+                            key = (page_number, left, upper, right, lower)
+                            if key in seen_rects:
+                                continue
+                            seen_rects.add(key)
+                            figure_index += 1
+                            figure_id = f"page_{page_number}_figure_{figure_index}"
+                            figure_image_path = output_dir / f"{figure_id}.png"
+                            crop = page_image_obj.crop((left, upper, right, lower))
+                            crop.save(figure_image_path)
+                            crop_width, crop_height = crop.size
+                            figure_images.append(
+                                {
+                                    "figure_id": figure_id,
+                                    "page": page_number,
+                                    "image_path": figure_image_path.as_posix(),
+                                    "page_image_path": page_image_path.as_posix(),
+                                    "xref": xref,
+                                    "bbox": [
+                                        float(x0),
+                                        float(y0),
+                                        float(x1),
+                                        float(y1),
+                                    ],
+                                    "bbox_coordinate_system": "pymupdf_top_left_points" if fitz else "pdfplumber_top_left_points",
+                                    "crop_box": [left, upper, right, lower],
+                                    "width": int(crop_width),
+                                    "height": int(crop_height),
+                                    "kind": "figure_image",
+                                    "caption_hint": self._figure_caption_hint(text_payload, page_number),
+                                }
+                            )
                 except Exception as exc:
                     errors.append(f"page {page_number} figure crop failed: {exc}")
         finally:
@@ -1772,18 +1664,46 @@ class PaperLibraryStore:
 
     def _resolve_title(self, pdf_path: Path, text_payload: dict[str, Any], title: str) -> str:
         explicit = str(title or "").strip()
-        if explicit:
+        if explicit and explicit.casefold() not in {pdf_path.name.casefold(), pdf_path.stem.casefold()}:
             return explicit
-        for page in text_payload.get("pages", []):
-            if not isinstance(page, dict):
-                continue
-            text = str(page.get("text") or "").strip()
-            if not text:
-                continue
-            first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
-            if first_line:
-                return first_line[:240]
-        return pdf_path.stem
+        try:
+            import pdfplumber
+            from statistics import median
+
+            with pdfplumber.open(pdf_path) as pdf:
+                raw = str(pdf.metadata.get("Title") or "").strip()
+                if (len(raw.split()) >= 3 and Path(raw).suffix.lower() not in {".pdf", ".dvi", ".doc", ".docx"}
+                        and raw.casefold() != pdf_path.stem.casefold()):
+                    return raw[:500]
+                page = pdf.pages[0]
+                lines = [(line["text"], median(c["size"] for c in line["chars"]), line["top"])
+                         for line in page.extract_text_lines(x_tolerance=1)
+                         if line.get("chars") and line["top"] < page.height * .38 and len(line["text"].strip()) >= 8]
+            if lines:
+                size = max(line[1] for line in lines)
+                index = next(i for i, line in enumerate(lines) if line[1] == size)
+                parts = [lines[index][0]]
+                last_top = lines[index][2]
+                for line, font_size, top in lines[index + 1:]:
+                    if abs(font_size - size) > .75 or top - last_top > size * 1.65:
+                        break
+                    parts.append(line)
+                    last_top = top
+                candidate = " ".join(" ".join(parts).split())
+                if len(candidate) >= 14 and any(ch.isalpha() for ch in candidate):
+                    # Prefer the matching text-layer span when it decodes more
+                    # glyphs than the layout reader (e.g. embedded symbols).
+                    first_page = next(iter(text_payload.get("pages") or []), {})
+                    lines = str(first_page.get("text") or "").splitlines()[:16]
+                    from difflib import SequenceMatcher
+                    spans = [" ".join(" ".join(lines[i:i + len(parts)]).split()) for i in range(len(lines))]
+                    match = max(spans, key=lambda value: SequenceMatcher(None, candidate, value).ratio(), default="")
+                    if SequenceMatcher(None, candidate, match).ratio() >= .96:
+                        candidate = match
+                    return candidate[:500]
+        except Exception:
+            pass
+        return f"待核对篇名（{pdf_path.name}）"
 
     def _split_long_text(self, text: str, *, max_chars: int) -> list[str]:
         raw = re.sub(r"\s+", " ", str(text or "")).strip()
@@ -1993,6 +1913,8 @@ class PaperLibraryStore:
             if not table_id:
                 continue
             text = str(table.get("markdown") or "").strip()
+            if text and table.get("footnotes"):
+                text += "\nFootnotes:\n" + "\n".join(table["footnotes"])
             if not text:
                 matrix = table.get("matrix") or []
                 if isinstance(matrix, list):
@@ -2022,6 +1944,9 @@ class PaperLibraryStore:
                     "title": title,
                     "pdf_path": pdf_path,
                     "kind": "table_chunk",
+                    "caption": str(table.get("caption") or "")[:1600],
+                    "footnotes": [str(note)[:600] for note in (table.get("footnotes") or [])[:24]],
+                    "table_alignment_status": (table.get("column_alignment") or {}).get("status", ""),
                     "page": page,
                     "page_span": [page, page],
                     "source_pages": [page] if page else [],
@@ -2245,35 +2170,36 @@ class PaperLibraryStore:
                             "source": "table" if chunk in table_chunks else "text",
                         },
                     )
-            if SUBSTRATE_RE.search(text):
+            if context_match := SUBSTRATE_RE.search(text):
                 self._append_fact(
                     facts,
                     fact_type="passage_observation",
                     label="Substrate context",
-                    value=text[:260],
+                    value=_matched_excerpt(text, context_match),
                     anchor_id=chunk_id,
                     attributes={"source": "text"},
                 )
-            if KINETIC_RE.search(text):
+            if context_match := KINETIC_RE.search(text):
+                excerpt = _matched_excerpt(text, context_match)
                 metrics = [
                     name
                     for name in ("km", "kcat", "kcat/km", "specific activity", "activity")
-                    if name in text.lower()
+                    if name in excerpt.lower()
                 ]
                 self._append_fact(
                     facts,
                     fact_type="passage_observation",
                     label="Kinetic context",
-                    value=text[:260],
+                    value=excerpt,
                     anchor_id=chunk_id,
                     attributes={"metrics": list(dict.fromkeys(metrics)), "source": "text"},
                 )
-            if EXPERIMENT_RE.search(text):
+            if context_match := EXPERIMENT_RE.search(text):
                 self._append_fact(
                     facts,
                     fact_type="experimental_condition",
                     label="Experimental condition",
-                    value=text[:260],
+                    value=_matched_excerpt(text, context_match),
                     anchor_id=chunk_id,
                     attributes={"source": "text"},
                 )
@@ -2876,6 +2802,7 @@ class PaperLibraryStore:
         max_records: int = 200,
         max_context_records: int | None = None,
         max_visual_records: int = 120,
+        embed: bool = True,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Write paper L2 facts into the workspace evidence brain.
 
@@ -3108,8 +3035,11 @@ class PaperLibraryStore:
 
             queue_evidence_record(record_payload, apply_chunk)
 
+        # The callbacks populate visual_refs only *after* the batch is written.
+        visual_start = len(pending_records)
+
         def sync_visual_artifact(item: dict[str, Any], *, visual_kind: str, visual_id: str, label: str) -> None:
-            if len(visual_refs) >= max_visual_records:
+            if len(pending_records) - visual_start >= max_visual_records:
                 return
             image_path = str(item.get("image_path") or "").strip()
             if not image_path:
@@ -3260,6 +3190,7 @@ class PaperLibraryStore:
                 saved_records = EvidenceStore.upsert_many(
                     pending_records,
                     workdir=self.workdir,
+                    **({} if embed else {"embed": False}),
                 )
             except AttributeError:
                 saved_records = [
@@ -3342,14 +3273,17 @@ class PaperLibraryStore:
         if (
             summary.get("enabled")
             and int(summary.get("schema_version") or 0) >= EVIDENCE_BRAIN_SCHEMA_VERSION
-            and all(str(fact.get("evidence_id") or "").strip() for fact in first_batch)
-            and all(
-                str(chunk.get("evidence_id") or "").strip()
-                for chunk in selected_context_chunks
-            )
-            and all(str(item.get("evidence_id") or "").strip() for item in visual_items[:120])
         ):
-            return record
+            try:
+                from tcode_agent.evidence import EvidenceStore
+            except ImportError:
+                # Portable ingestion workers have no host EvidenceStore.
+                return record
+            expected = {str(item.get("evidence_id") or "").strip() for item in
+                        [*first_batch, *selected_context_chunks, *visual_items[:120]]}
+            # A withdrawn row still exists. Never auto-reactivate it to fill a gap.
+            if "" not in expected and expected == EvidenceStore.statuses(expected, workdir=self.workdir).keys():
+                return record
 
         updated_record, sync_summary = self._sync_evidence_for_record(record)
         if sync_summary.get("enabled"):
@@ -3357,16 +3291,128 @@ class PaperLibraryStore:
             return updated_record
         return record
 
-    def sync_evidence_for_record(self, doc_id: str) -> dict[str, Any]:
+    def sync_evidence_for_record(self, doc_id: str, *, embed: bool = True) -> dict[str, Any]:
         doc_id_text = str(doc_id or "").strip()
         with self._evidence_sync_lock(doc_id_text):
             record = self._load_record(doc_id_text)
             if not record:
                 raise FileNotFoundError(f"Paper library record not found: {doc_id}")
-            updated_record, summary = self._sync_evidence_for_record(record)
+            updated_record, summary = self._sync_evidence_for_record(record, embed=embed)
             if summary.get("enabled"):
                 self._write_record(doc_id_text, updated_record)
             return summary
+
+    def verified_document(self, doc_id: str) -> tuple[dict, Path]:
+        """Only the registered, workspace-managed version may supply recovery data."""
+        entry = self._find_registry_entry(doc_id=doc_id)
+        path = self._record_path_for_doc(doc_id).resolve()
+        root = self._doc_dir(doc_id).resolve()
+        if (not entry or not root.is_relative_to(self.library_root) or not path.is_relative_to(root)
+                or not path.is_file() or path.name != "record.json"):
+            raise ValueError("当前工作区没有这篇论文的受管原文。")
+        record = _read_json(path, {})
+        pdf = Path(record.get("pdf_path") or "").resolve()
+        if (record.get("doc_id") != doc_id or not pdf.is_file() or pdf.parent != path.parent
+                or pdf.suffix.lower() != ".pdf" or not record.get("sha256")
+                or (entry.get("sha256") and entry["sha256"] != record["sha256"])
+                or self._compute_sha256(pdf) != record["sha256"]):
+            raise ValueError("论文原件缺失或版本不一致，已停止修复。")
+        return record, pdf
+
+    def _recover_previews(self, record, pdf):
+        if not self.config.render_page_images:
+            raise ValueError("当前配置未启用论文页图，请先开启后再恢复。")
+        root = pdf.parent
+        tables_path, text_path = root / "tables_extract.json", root / "text_extract.json"
+        if any(p.is_symlink() or not p.is_file() for p in (tables_path, text_path)):
+            raise ValueError("缺少原文解析记录，请重新导入论文。")
+        tables = _read_json(tables_path, None)
+        text = _read_json(text_path, None)
+        if not isinstance(tables, dict) or not isinstance(text, dict):
+            raise ValueError("原文解析记录不可读。")
+        count = int(text.get("page_count") or record["metadata"].get("page_count") or 0)
+        page_limit = int(self.config.visual_max_pages or 0)
+        if page_limit > 0 and count > page_limit:
+            raise ValueError(f"原文共 {count} 页，超过当前预览上限 {page_limit} 页。已保留原预览。")
+        with tempfile.TemporaryDirectory(prefix=".preview-", dir=root) as tmp:
+            staging = Path(tmp)
+            manifest = self._build_visual_artifacts(pdf_path=pdf, doc_dir=staging,
+                text_payload=text, table_payload=tables, page_count=count)
+            if (manifest["errors"] or not manifest["page_images"]
+                    or len(manifest["page_images"]) < count
+                    or any(len(manifest[k]) < len(record.get("visual_artifacts", {}).get(k) or [])
+                           for k in ("page_images", "table_images", "figure_images"))):
+                raise ValueError("本次图像没有完整生成，已保留原预览。")
+            if self._compute_sha256(pdf) != record["sha256"]:
+                raise ValueError("原文已变化，请重新核对论文。")
+            files = [(p, root / p.relative_to(staging)) for p in (staging / "visual").rglob("*.png")]
+            # Rewrite sibling visual directories: using root as the destination
+            # would treat its .preview-* child as an already published path.
+            manifest = _replace_path_prefix(manifest, staging / "visual", root / "visual")
+            tables = _replace_path_prefix(tables, staging / "visual", root / "visual")
+            manifest["visual_manifest_path"] = str(root / "visual_manifest.json")
+            published = {str(dest) for _, dest in files}
+            if any(item["image_path"] not in published for bucket in ("page_images","table_images","figure_images")
+                   for item in manifest[bucket]):
+                raise ValueError("生成的预览位置不完整，已保留原预览。")
+            if any(dest.parent.resolve() != dest.parent or dest.is_symlink() for _, dest in files):
+                raise ValueError("预览目录不可写。")
+            for source, dest in files:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                source.replace(dest)
+        record["visual_artifacts"] = manifest
+        record["metadata"].update({k: manifest[k] for k in (
+            "page_image_count", "table_image_count", "figure_image_count")}, visual_error_count=0)
+        for item in [*record.get("l2_chunks", []), *record.get("evidence_anchors", [])]:
+            pages = item.get("source_pages") or [item.get("page")]
+            paths = [p for page in pages if (p := self._page_image_path(manifest, int(page or 0)))]
+            item.update(page_image_paths=paths, page_image_path=paths[0] if paths else "",
+                        table_image_path=self._table_image_path(manifest, item.get("table_id", "")),
+                        figure_image_paths=self._figure_image_paths_for_pages(manifest, pages))
+        _write_json(root / "visual_manifest.json", manifest)
+        _write_json(tables_path, tables)
+        _write_json(root / "l2_chunks.json", self._without_embeddings(record.get("l2_chunks", [])))
+        _write_json(root / "evidence_anchors.json", record.get("evidence_anchors", []))
+
+    def _publish_visual_counts(self, record):
+        with self._file_lock("registry"):
+            registry = self._load_registry()
+            for entry in registry["documents"]:
+                if entry.get("doc_id") == record["doc_id"]:
+                    entry["visual_counts"] = {kind: len(record["visual_artifacts"][kind])
+                        for kind in ("page_images", "figure_images", "table_images", "errors")}
+                    self._save_registry(registry)
+                    break
+
+    def rebuild_evidence(self, doc_id: str, *, visuals: bool = False) -> dict:
+        """No LLM calls. Render into a temporary directory, never clear live previews."""
+        with self._evidence_sync_lock(doc_id):
+            record, pdf = self.verified_document(doc_id)
+            with self._file_lock("ingest-" + record["sha256"]):
+                if self._record_path_for_doc(doc_id).resolve().parent != pdf.parent:
+                    raise ValueError("论文当前版本已更新，请刷新后重试。")
+                if visuals:
+                    self._recover_previews(record, pdf)
+                updated, summary = self._sync_evidence_for_record(record, embed=False)
+                if not summary.get("enabled"):
+                    raise ValueError("证据同步未完成，请重试。")
+                self._write_record(doc_id, updated)
+                if visuals:
+                    from tcode_agent.evidence import EvidenceStore
+
+                    manifest = updated["visual_artifacts"]
+                    figures = {}
+                    for image in manifest["figure_images"]:
+                        figures.setdefault(image["page"], []).append(image["image_path"])
+                    EvidenceStore.refresh_paper_previews(
+                        doc_id, workdir=self.workdir, digest=updated["sha256"], figures=figures,
+                        pages={i["page"]: i["image_path"] for i in manifest["page_images"]},
+                        tables={i["table_id"]: i["image_path"] for i in manifest["table_images"]},
+                    )
+                    self._publish_visual_counts(updated)
+                return {key: summary.get(key) for key in (
+                    "record_count", "context_record_count", "visual_record_count", "truncated",
+                    "fact_truncated", "context_truncated", "visual_truncated")}
 
     def ensure_evidence_for_references(
         self,
@@ -3375,6 +3421,7 @@ class PaperLibraryStore:
         fact_ids: list[str] | None = None,
         chunk_ids: list[str] | None = None,
         max_references: int | None = None,
+        embed: bool = True,
     ) -> dict[str, Any]:
         """Ensure EvidenceStore rows for Claim source references in one paper.
 
@@ -3422,6 +3469,8 @@ class PaperLibraryStore:
             "capped": bool(omitted),
             "omitted_fact_ids": [value for kind, value in omitted if kind == "fact"],
             "omitted_chunk_ids": [value for kind, value in omitted if kind == "chunk"],
+            "omitted_count": len(omitted),
+            "inactive_evidence_ids": [],
             "invalid_fact_ids": [],
             "invalid_chunk_ids": [],
             "missing_fact_ids": [],
@@ -3541,6 +3590,7 @@ class PaperLibraryStore:
                         max_records=len(missing_fact_ids_before),
                         max_context_records=max(1, len(missing_chunk_ids_before)),
                         max_visual_records=0,
+                        embed=embed,
                     )
                     if not sync_summary.get("enabled"):
                         sync_error = str(sync_summary.get("error") or "Evidence sync is disabled")
@@ -3567,21 +3617,25 @@ class PaperLibraryStore:
                 desired_evidence_ids,
                 workdir=self.workdir,
             )
+            inactive = [eid for eid, item in verified_records.items() if item.status != "active"]
+            mismatched = [eid for eid, item in verified_records.items()
+                          if (item.metadata.get("paper_doc_id") or doc_id_text) != doc_id_text]
+            usable = set(verified_records).difference(inactive, mismatched)
             fact_evidence_ids = {
                 fact_id: evidence_id
                 for fact_id, evidence_id in desired_fact_ids.items()
-                if evidence_id in verified_records
+                if evidence_id in usable
             }
             chunk_evidence_ids = {
                 chunk_id: evidence_id
                 for chunk_id, evidence_id in desired_chunk_ids.items()
-                if evidence_id in verified_records
+                if evidence_id in usable
             }
             missing_fact_ids = [
-                fact_id for fact_id in valid_fact_ids if fact_id not in fact_evidence_ids
+                fact_id for fact_id in valid_fact_ids if desired_fact_ids[fact_id] not in verified_records
             ]
             missing_chunk_ids = [
-                chunk_id for chunk_id in valid_chunk_ids if chunk_id not in chunk_evidence_ids
+                chunk_id for chunk_id in valid_chunk_ids if desired_chunk_ids[chunk_id] not in verified_records
             ]
 
             fact_refs = []
@@ -3666,6 +3720,8 @@ class PaperLibraryStore:
                 "processed_count": len(selected),
                 "max_references": safe_limit,
                 "capped": bool(omitted),
+                "omitted_count": len(omitted),
+                "inactive_count": len(inactive),
                 "existing_count": len(existing_records),
                 "created_count": created_count,
                 "invalid_count": len(invalid_fact_ids) + len(invalid_chunk_ids),
@@ -3704,6 +3760,10 @@ class PaperLibraryStore:
 
             result = {
                 **empty_result,
+                "inactive_evidence_ids": inactive,
+                "mismatched_evidence_ids": mismatched,
+                "inactive_count": len(inactive),
+                "mismatched_count": len(mismatched),
                 "invalid_fact_ids": invalid_fact_ids,
                 "invalid_chunk_ids": invalid_chunk_ids,
                 "missing_fact_ids": missing_fact_ids,
@@ -4521,6 +4581,8 @@ class PaperLibraryStore:
             "pdf_path": processing_path.as_posix(),
             "metadata": {
                 "title": resolved_title,
+                "authors": [value[:500] for value in (text_payload.get("authors") or [])
+                            if isinstance(value, str) and value.strip()][:30],
                 "file_name": path.name,
                 "original_pdf_path": path.as_posix(),
                 "pmid": resolved_pmid,
@@ -4673,12 +4735,17 @@ class PaperLibraryStore:
 
     def get_record(self, doc_id: str, *, sync_evidence: bool = True) -> dict[str, Any]:
         doc_id_text = str(doc_id or "").strip()
+        if not sync_evidence:
+            # record.json is published by atomic rename. Do not stall readers
+            # while the background job renders an entire document.
+            record = self._load_record(doc_id_text)
+            if not record:
+                raise FileNotFoundError(f"Paper library record not found: {doc_id}")
+            return record
         with self._evidence_sync_lock(doc_id_text):
             record = self._load_record(doc_id_text)
             if not record:
                 raise FileNotFoundError(f"Paper library record not found: {doc_id}")
-            if not sync_evidence:
-                return record
             return self._ensure_record_evidence_synced(doc_id_text, record)
 
     def _query_categories(self, question: str) -> set[str]:
@@ -4834,6 +4901,25 @@ class PaperLibraryStore:
         rescored.sort(key=lambda pair: pair[0], reverse=True)
         return [dict(item, score=score) for score, item in rescored[:safe_limit]]
 
+    def _filter_citable(self, items: list, key: str) -> list:
+        """Keep unsynced paper excerpts, never hand out a disabled citation marker."""
+        if not items:
+            return items
+        try:
+            from tcode_agent.evidence import EvidenceStore
+        except ImportError:
+            return items  # ingestion worker without the host registry
+        pairs = [(row, row.get("evidence_id") or f"paper:{row.get(key, '')}") for row in items]
+        states = EvidenceStore.statuses([eid for _, eid in pairs], workdir=self.workdir)
+        result = []
+        for item, eid in pairs:
+            if eid in states and states[eid] != "active":
+                continue
+            if eid not in states and item.get("evidence_id"):
+                item = {k:v for k,v in item.items() if k not in {"evidence_id","citation_marker"}}
+            result.append(item)
+        return result
+
     def _candidate_facts(
         self,
         *,
@@ -4856,6 +4942,7 @@ class PaperLibraryStore:
             for fact in record.get("l2_facts", []) or []:
                 if isinstance(fact, dict):
                     facts.append(dict(fact))
+        facts = self._filter_citable(facts, "fact_id")
         if not facts:
             return []
         ranked = semantic_rank(
@@ -4936,6 +5023,7 @@ class PaperLibraryStore:
             item for item in chunks
             if not candidate_doc_ids or str(item.get("doc_id") or "") in candidate_doc_ids
         ]
+        filtered_chunks = self._filter_citable(filtered_chunks, "chunk_id")
         if not filtered_chunks:
             return []
 
@@ -5058,12 +5146,13 @@ class PaperLibraryStore:
         records: dict[str, dict[str, Any]] = {}
         for doc in candidate_docs:
             doc_id_key = str(doc.get("doc_id") or "")
-            record = self._load_record(doc_id_key) or {}
-            records[doc_id_key] = (
-                self._ensure_record_evidence_synced(doc_id_key, record)
-                if record and sync_evidence
-                else record
-            )
+            with self._evidence_sync_lock(doc_id_key):
+                record = self._load_record(doc_id_key) or {}
+                records[doc_id_key] = (
+                    self._ensure_record_evidence_synced(doc_id_key, record)
+                    if record and sync_evidence
+                    else record
+                )
         passage_hits = self._candidate_passages(
             question=query_text,
             candidate_docs=candidate_docs,

@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack
+from collections.abc import Callable
+from contextlib import AsyncExitStack, contextmanager
 import hashlib
 import http.client
 import json
@@ -17,14 +18,18 @@ import socket
 import sys
 import tempfile
 import uuid
-from typing import BinaryIO
+from typing import BinaryIO, NamedTuple
 
+from ...atomic_storage import apply_reviewed_file
 from .base import SandboxJob, SandboxJobStatus, SandboxResult, SandboxSpec
+from .native_python import native_python_executable, native_python_prefix
 from .native_temp import host_tmp_root
 
 MAX_BYTES = 64 * 1024 * 1024
 MAX_FILES = 2000
 MAX_OUTPUT = 512 * 1024
+MAX_SNAPSHOT_DEPTH = 32
+FILE_COPY_CHUNK = 1024 * 1024
 
 # The shared command policy can normalize an explicit workspace path to this
 # alias. Resolve it for shell navigation without rewriting code or heredocs.
@@ -41,15 +46,34 @@ _NATIVE_SHELL = '''cd() {
 '''
 
 
+@contextmanager
+def _open_result(root, relative):
+    from .workspace_snapshot import _parent_fd
+
+    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        with _parent_fd(descriptor, relative) as (parent, name):
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, 'rb') as stream:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError('结果不是普通文件')
+                yield stream
+    finally:
+        os.close(descriptor)
+
+
 def _publish_changes(exported, before, after, publish, metadata, prefix, source_hashes=None):
     changes = [rel for rel in after if before.get(rel) != after[rel] and ".devcontainer" not in Path(rel).parts]
     files = metadata['artifacts'] = []
     outputs = metadata.setdefault('published_outputs', []) if prefix else None
     original = before if source_hashes is None else source_hashes
     for index, rel in enumerate(changes):
-        data = (exported / rel).read_bytes()
         try:
-            publish(prefix + rel, data, None if prefix else original.get(rel))
+            with _open_result(exported, rel) as stream:
+                published = publish(prefix + rel, stream, None if prefix else original.get(rel), source_sha256=after[rel])
+            if published is None:
+                raise ValueError('结果未写回')
         except Exception as exc:
             remaining = [prefix + path for path in changes[index:]]
             metadata['unpublished_artifacts'] = remaining
@@ -57,7 +81,7 @@ def _publish_changes(exported, before, after, publish, metadata, prefix, source_
                              f'未写回 {len(remaining)} 项：{remaining[:10]}（名称最多显示 10 项）') from exc
         files.append(prefix + rel)
         if outputs is not None and len(outputs) < 256:
-            outputs.append({"path": prefix + rel, "sha256": after[rel], "size": len(data)})
+            outputs.append({"path": prefix + rel, "sha256": after[rel], "size": published.size})
 
 _jobs: dict[str, dict] = {}
 _starting = 0
@@ -157,9 +181,12 @@ def profile(
     allow_fork: bool = False,
 ) -> str:
     # No /Users, whole project, Homebrew prefix, blanket read or Mach service grant.
+    python_prefix = native_python_prefix()
+    python_roots = (python_prefix.resolve(),) if getattr(sys, 'frozen', False) else (
+        Path(sys.base_prefix).resolve(), (python_prefix / 'bin').resolve(), (python_prefix / 'lib').resolve(),
+    )
     roots = {Path('/bin'), Path('/usr/bin'), Path('/usr/lib'), Path('/System/Library'),
-             Path('/System/Volumes/Preboot/Cryptexes/OS'), Path(sys.base_prefix).resolve(),
-             (Path(sys.prefix) / 'bin').resolve(), (Path(sys.prefix) / 'lib').resolve(),
+             Path('/System/Volumes/Preboot/Cryptexes/OS'), *python_roots,
              root.resolve(), *[path.resolve() for path in extra_read],
              *[path.resolve() for path in extra_write]}
     reads = ' '.join(f'(subpath {_literal(path)})' for path in sorted(roots))
@@ -167,13 +194,13 @@ def profile(
     mime_types = Path('/etc/apache2/mime.types')
     if mime_types.is_file():
         reads += f' (literal {_literal(mime_types.resolve())})'
-    venv_config = Path(sys.prefix) / 'pyvenv.cfg'
+    venv_config = (python_prefix / 'pyvenv.cfg').resolve()
     if venv_config.is_file():
         reads += f' (literal {_literal(venv_config)})'
     return '\n'.join([
         '(version 1)', '(deny default)', '(allow process-exec)',
         '(allow sysctl-read)', '(allow file-read-metadata)',
-        f'(allow file-read* (literal "/") (literal "/dev/null") (literal "/dev/urandom") (literal {_literal(Path(sys.executable).resolve())}) {reads})',
+        f'(allow file-read* (literal "/") (literal "/dev/null") (literal "/dev/urandom") (literal {_literal(native_python_executable().resolve())}) {reads})',
         f'(allow file-write* (literal "/dev/null") (subpath {_literal(root.resolve())}) '
         + ' '.join(f'(subpath {_literal(path.resolve())})' for path in extra_write) + ')',
         *([f'(deny file-write* (subpath {_literal(read_only.resolve())}))'] if read_only else []),
@@ -192,7 +219,7 @@ def _project_command(root: Path, project: Path, command: list[str], proxy=None, 
     toolchain = profile(root, extra_read=(*prefixes, *tls, Path("/Library/Frameworks/Python.framework")),
                         extra_write=(project, *extra_write), project_worktree=project)
     path = ":".join(map(str, (project / ".venv/bin", project / "node_modules/.bin",
-                            *(entry / "bin" for entry in prefixes), Path(sys.prefix) / "bin")))
+                            *(entry / "bin" for entry in prefixes), native_python_prefix() / "bin")))
     env = {
         "PATH": path + ":/usr/bin:/bin", "HOME": str(root / "home"), "TMPDIR": str(root / "tmp"),
         "LANG": "en_US.UTF-8", "TALL_WORKSPACE": str(project),
@@ -226,7 +253,7 @@ async def run_project_setup(project: Path, command: list[str], *, hosts=(), appr
         (root / "tmp").mkdir()
         argv, env = _project_command(root, project, command, proxy)
         proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-I", "-S", "-c", _SUPERVISOR, stdin=asyncio.subprocess.PIPE,
+            native_python_executable(), "-I", "-S", "-B", "-c", _SUPERVISOR, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"}, start_new_session=True,
         )
@@ -314,7 +341,7 @@ for action in (lambda:Path(sys.argv[1]).read_text(),lambda:Path(sys.argv[1]).wri
  except OSError as exc: assert exc.errno in (errno.EPERM,errno.EACCES),str(exc)
  else: raise AssertionError('sandbox boundary failed')
 print('seatbelt-ok')'''
-            result = subprocess.run(['/usr/bin/sandbox-exec', '-p', profile(work), str(Path(sys.executable).resolve()), '-I', '-S', '-c', script, str(secret), str(server.getsockname()[1])],
+            result = subprocess.run(['/usr/bin/sandbox-exec', '-p', profile(work), native_python_executable(), '-I', '-S', '-B', '-c', script, str(secret), str(server.getsockname()[1])],
                 cwd=work, env={'PATH':'/usr/bin:/bin', 'HOME':str(work)}, capture_output=True, text=True, timeout=5, close_fds=True)
             return result.returncode == 0 and result.stdout.strip() == 'seatbelt-ok' and secret.read_text() == 'probe-only'
     except (OSError, subprocess.SubprocessError):
@@ -350,6 +377,37 @@ def _registered_agent_workspace(expected: Path, workspace: Path, session_id: str
         return False
 
 
+def _selected_snapshot_entries(fd: int, names: list[str]):
+    if sys.platform == "darwin":
+        import fcntl
+
+        # Match the directory entry's actual spelling, including on case-insensitive volumes.
+        # O_SYMLINK opens the link itself so the ordinary snapshot rules can reject or record it.
+        flags = os.O_EVTONLY | os.O_SYMLINK | os.O_NONBLOCK
+        for index, name in enumerate(names):
+            try:
+                entry = os.open(name, flags, dir_fd=fd)
+                try:
+                    path = fcntl.fcntl(entry, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0]
+                    info = os.fstat(entry) if os.path.basename(path) == os.fsencode(name) else None
+                finally:
+                    os.close(entry)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                # If descriptor metadata is unavailable, enumerate this directory once.
+                names = names[index:]
+                break
+            if info is not None:
+                yield name, info
+        else:
+            return
+    existing = set(os.listdir(fd))
+    for name in names:
+        if name in existing:
+            yield name, os.stat(name, dir_fd=fd, follow_symlinks=False)
+
+
 def copy_tree(
     source: Path | int, destination: Path, *, relative_paths: set[str] | None = None,
     preserve_executable: bool = False,
@@ -360,30 +418,46 @@ def copy_tree(
     hashes: dict[str, str] = {}
     total = 0
     entries = 0
+    selected = None
+    if relative_paths is not None:
+        selected = {}
+        for value in relative_paths:
+            parent = Path()
+            for name in value.split("/", MAX_SNAPSHOT_DEPTH + 1)[:MAX_SNAPSHOT_DEPTH + 1]:
+                if name in {"", ".", ".."} or "\0" in name:
+                    break
+                selected.setdefault(parent, set()).add(name)
+                parent /= name
 
     def visit(fd: int, target: Path, relative: Path):
         nonlocal total, entries
-        if len(relative.parts) > 32:
+        if len(relative.parts) > MAX_SNAPSHOT_DEPTH:
             raise ValueError('本地执行输入目录超过 32 层')
-        for name in sorted(os.listdir(fd)):
-            rel = relative / name
-            inside_devcontainer = ".devcontainer" in relative.parts
+        inside_devcontainer = ".devcontainer" in relative.parts
+
+        def included(name):
             if inside_devcontainer:
-                if name not in {"devcontainer.json", "system-packages.txt", "Dockerfile"} and (
-                    name.startswith(".") or not (name.endswith((".deb", ".Dockerfile", ".yaml", ".yml")) or name.startswith("Dockerfile."))
-                ):
-                    continue
-            elif setup_links is None and _excluded(name) and name != ".devcontainer":
-                continue
-            if relative_paths is not None and not any(
-                item == rel.as_posix() or item.startswith(rel.as_posix() + '/')
-                for item in relative_paths
-            ):
-                continue
+                return name in {"devcontainer.json", "system-packages.txt", "Dockerfile"} or (
+                    not name.startswith(".") and
+                    (name.endswith((".deb", ".Dockerfile", ".yaml", ".yml")) or name.startswith("Dockerfile."))
+                )
+            return setup_links is not None or not _excluded(name) or name == ".devcontainer"
+
+        names = sorted(
+            name for name in (os.listdir(fd) if selected is None else selected.get(relative, ()))
+            if included(name)
+        )
+        if not names:
+            return
+        snapshot_entries = (
+            ((name, os.stat(name, dir_fd=fd, follow_symlinks=False)) for name in names)
+            if selected is None else _selected_snapshot_entries(fd, names)
+        )
+        for name, info in snapshot_entries:
+            rel = relative / name
             entries += 1
             if entries > 4000:
                 raise ValueError('本地执行输入目录项过多')
-            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if stat.S_ISLNK(info.st_mode) and setup_links is not None:
                 setup_links[rel.as_posix()] = os.readlink(name, dir_fd=fd)
             elif stat.S_ISLNK(info.st_mode) and rel.as_posix() in ignored_setup_links:
@@ -401,26 +475,18 @@ def copy_tree(
             elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and name != ".devcontainer":
                 if len(hashes) >= MAX_FILES or total + info.st_size > MAX_BYTES:
                     raise ValueError('本地执行输入超过 2000 个文件或 64 MiB，请使用较小工作区')
-                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
                 try:
                     actual = os.fstat(child)
                     if not stat.S_ISREG(actual.st_mode) or actual.st_nlink != 1:
                         raise ValueError('文件身份在读取前发生变化')
                     with os.fdopen(child, 'rb', closefd=False) as stream:
-                        data = stream.read(MAX_BYTES - total + 1)
-                    total += len(data)
-                    if total > MAX_BYTES:
-                        raise ValueError('本地执行输入超过 64 MiB')
-                    digest = hashlib.sha256(data).hexdigest()
-                    if relative_paths is None:
-                        copied = target / name
-                        copied.write_bytes(data)
-                        if preserve_executable and actual.st_mode & 0o111:
-                            copied.chmod(0o644 | (actual.st_mode & 0o111))
-                    else:
-                        existing = destination / rel
-                        publish_file(destination, rel.as_posix(), data,
-                                     expected=digest if existing.exists() else None)
+                        if relative_paths is None:
+                            execute_bits = actual.st_mode & 0o111 if preserve_executable else 0
+                            size, digest = _copy_snapshot_file(stream, target, name, MAX_BYTES - total, execute_bits)
+                        else:
+                            size, digest = _publish_snapshot_file(stream, destination, rel.as_posix(), MAX_BYTES - total)
+                    total += size
                     hashes[rel.as_posix()] = digest
                 finally:
                     os.close(child)
@@ -438,53 +504,196 @@ class WorkspaceFileExists(ValueError):
     """A create-only publication found an existing workspace file."""
 
 
-def publish_file(root: Path | int, relative: str, data: bytes | bytearray | BinaryIO, *, expected: str | None = None) -> None:
-    parts = Path(relative).parts
-    if not parts or Path(relative).is_absolute() or any(p in {'.', '..'} or _excluded(p) for p in parts):
+class PublishedFile(NamedTuple):
+    size: int
+    sha256: str | None
+
+
+def _copy_and_hash(source, target, limit):
+    digest = hashlib.sha256()
+    size = 0
+    chunk_size = FILE_COPY_CHUNK if limit is None else min(FILE_COPY_CHUNK, limit + 1)
+    buffer = memoryview(bytearray(chunk_size))
+    while count := source.readinto(buffer if limit is None else buffer[:limit - size + 1]):
+        size += count
+        if limit is not None and size > limit:
+            raise ValueError('本地执行输入超过 64 MiB')
+        chunk = buffer[:count]
+        digest.update(chunk)
+        if target is not None:
+            target.write(chunk)
+    return size, digest.hexdigest()
+
+
+@contextmanager
+def _publication_target(root, relative):
+    path = Path(relative)
+    parts = path.parts
+    if not parts or path.is_absolute() or any(part in {'.', '..'} or _excluded(part) for part in parts):
         raise ValueError('不允许写入管理文件或工作区之外')
     fd = os.dup(root) if isinstance(root, int) else os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    temp = '.native-' + uuid.uuid4().hex
     try:
         for part in parts[:-1]:
-            try: os.mkdir(part, mode=0o700, dir_fd=fd)
-            except FileExistsError: pass
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd); fd = child
-        try:
-            old = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
-        except FileNotFoundError:
-            old = None
-        if old is not None:
             try:
-                if not stat.S_ISREG(os.fstat(old).st_mode):
-                    raise ValueError('输出目标不是普通文件')
-                if expected is None:
-                    raise WorkspaceFileExists('目标文件已变化，保留原文件，请重试')
-                with os.fdopen(old, 'rb', closefd=False) as stream:
-                    previous = hashlib.sha256(stream.read(MAX_BYTES + 1)).hexdigest()
-                if previous != expected:
-                    raise ValueError('目标文件已变化，保留原文件，请重试')
-            finally: os.close(old)
-        elif expected is not None:
-            raise ValueError('目标文件已移除，请重试')
-        out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+                os.mkdir(part, mode=0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd, parts[-1]
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _staged_file(fd, *, mode=0o600):
+    name = '.native-' + uuid.uuid4().hex
+    out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=fd)
+    try:
         with os.fdopen(out, 'wb') as stream:
-            if expected is not None and isinstance(root, int):
-                os.fchmod(stream.fileno(), os.stat(parts[-1], dir_fd=fd, follow_symlinks=False).st_mode & 0o777)
-            if isinstance(data, (bytes, bytearray)):
-                stream.write(data)
+            yield name, stream
+    finally:
+        try:
+            os.unlink(name, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+
+
+def _destination_info(fd, name, expected, *, allow_missing=False):
+    try:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        if expected is not None and not allow_missing:
+            raise ValueError('目标文件已移除，请重试') from None
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('输出目标不是普通文件')
+    if expected is None:
+        raise WorkspaceFileExists('目标文件已变化，保留原文件，请重试')
+    return info
+
+
+def _file_version(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _verify_destination(fd, name, expected, info):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(name, flags, dir_fd=fd), 'rb') as stream:
+        version = _file_version(info)
+        if _file_version(os.fstat(stream.fileno())) != version:
+            raise ValueError('目标文件已变化，保留原文件，请重试')
+        try:
+            _, previous = _copy_and_hash(stream, None, MAX_BYTES)
+        except ValueError as exc:
+            raise ValueError('目标文件已变化，保留原文件，请重试') from exc
+        if previous != expected or _file_version(os.fstat(stream.fileno())) != version:
+            raise ValueError('目标文件已变化，保留原文件，请重试')
+
+
+def _replace_reviewed_destination(fd, name, temporary, current, expected):
+    verified_version = None
+
+    def matches(candidate):
+        nonlocal verified_version
+        info = _destination_info(fd, candidate, expected)
+        version = _file_version(info)
+        if candidate == name:
+            return version == _file_version(current)
+        if verified_version is None:
+            # Rename changes ctime. Verify content on the displaced inode once,
+            # then use its post-rename version to catch writes through open handles.
+            if not os.path.samestat(current, info) or current.st_mode != info.st_mode:
+                return False
+            _verify_destination(fd, candidate, expected, info)
+            verified_version = version
+        return version == verified_version
+
+    apply_reviewed_file(name, matches, temporary, dir_fd=fd)
+
+
+def _install_staged_file(fd, temporary, name, *, replace):
+    if replace:
+        os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
+    else:
+        os.link(temporary, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+
+
+def _copy_snapshot_file(source, folder, name, limit, execute_bits):
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        with _staged_file(fd, mode=0o666) as (temporary, output):
+            result = _copy_and_hash(source, output, limit)
+            if execute_bits:
+                os.fchmod(output.fileno(), 0o644 | execute_bits)
             else:
-                shutil.copyfileobj(data, stream, length=1024 * 1024)
+                try:
+                    previous = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    if stat.S_ISREG(previous.st_mode):
+                        os.fchmod(output.fileno(), stat.S_IMODE(previous.st_mode) & 0o777)
+            output.flush()
+            _install_staged_file(fd, temporary, name, replace=True)
+            return result
+    finally:
+        os.close(fd)
+
+
+def _publish_snapshot_file(source, root, relative, limit):
+    with _publication_target(root, relative) as (fd, name), _staged_file(fd) as (temporary, output):
+        size, digest = _copy_and_hash(source, output, limit)
+        output.flush()
+        os.fsync(output.fileno())
+        current = _destination_info(fd, name, digest, allow_missing=True)
+        if current is not None:
+            _verify_destination(fd, name, digest, current)
+        _install_staged_file(fd, temporary, name, replace=current is not None)
+        return size, digest
+
+
+def publish_file(
+    root: Path | int,
+    relative: str,
+    data: bytes | bytearray | BinaryIO,
+    *,
+    expected: str | None = None,
+    before_publish: Callable[[], None] | None = None,
+    source_sha256: str | None = None,
+    hash_source: bool = False,
+) -> PublishedFile:
+    with _publication_target(root, relative) as (fd, name):
+        current = _destination_info(fd, name, expected)
+        with _staged_file(fd) as (temporary, stream):
+            if current is not None and isinstance(root, int):
+                os.fchmod(stream.fileno(), current.st_mode & 0o777)
+            digest = None
+            need_digest = hash_source or source_sha256 is not None
+            limit = MAX_BYTES if source_sha256 is not None else None
+            if isinstance(data, (bytes, bytearray)):
+                if need_digest:
+                    if limit is not None and len(data) > limit:
+                        raise ValueError('本地执行输入超过 64 MiB')
+                    digest = hashlib.sha256(data).hexdigest()
+                stream.write(data)
+            elif need_digest:
+                _, digest = _copy_and_hash(data, stream, limit)
+            else:
+                shutil.copyfileobj(data, stream, length=FILE_COPY_CHUNK)
+            if source_sha256 is not None and digest != source_sha256:
+                raise ValueError('结果文件已变化，未写回')
             stream.flush()
             os.fsync(stream.fileno())
-        if expected is None:
-            os.link(temp, parts[-1], src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-        else:
-            os.replace(temp, parts[-1], src_dir_fd=fd, dst_dir_fd=fd)
-    finally:
-        try: os.unlink(temp, dir_fd=fd)
-        except FileNotFoundError: pass
-        os.close(fd)
+            published = PublishedFile(stream.tell(), digest)
+            if before_publish is not None:
+                before_publish()
+            if current is None:
+                _install_staged_file(fd, temporary, name, replace=False)
+            else:
+                _replace_reviewed_destination(fd, name, temporary, current, expected)
+            return published
 
 
 def _needs_linux(spec: SandboxSpec) -> bool:
@@ -554,8 +763,10 @@ class MacOSNativeRuntime:
         container = shell_tool and backend == 'linux'
         native_project = None
         project_file = spec.metadata.get("project_file_input") or ""
+        requested_root_id = spec.metadata.get("desktop_root_id")
         managed_artifact = (
             spec.tool_name == "read" and project_file.startswith("artifacts/")
+            and not requested_root_id
             and (expected / project_file).is_file()
         )
         session_id = str(spec.metadata.get("session_id") or "")
@@ -675,11 +886,11 @@ class MacOSNativeRuntime:
                 if spec.tool_name not in {"read", "glob", "grep"}:
                     raise ValueError("托管输入文件只读")
                 bound = None
-            if spec.metadata.get("desktop_root_id"):
+            if requested_root_id:
                 if workspace != expected or spec.tool_name not in {"read","write","edit","glob","grep"}:
                     raise ValueError("项目文件授权不适用于当前任务")
-                bound = next((r for r in project_roots.list_roots(server_root, scope)
-                              if r["root_id"] == spec.metadata["desktop_root_id"] and
+                bound = next((r for r in roots
+                              if r["root_id"] == requested_root_id and
                               r["grant_id"] == spec.metadata.get("desktop_grant_id")), None)
                 if not bound or (spec.tool_name in {"write","edit"} and bound["access"] != "rw"):
                     raise ValueError("项目目录已解除或不允许写入")
@@ -736,7 +947,8 @@ class MacOSNativeRuntime:
                             destination = work / relative
                             if destination.exists() or any((work / parent).is_file() for parent in Path(relative).parents):
                                 continue
-                            publish_file(work, relative, (work / artifact).read_bytes())
+                            with _open_result(work, artifact) as stream:
+                                publish_file(work, relative, stream, source_sha256=hashes[artifact])
                             hashes[relative] = hashes[artifact]
             source_hashes = hashes
             if prepared_project:
@@ -755,12 +967,20 @@ class MacOSNativeRuntime:
             shutil.rmtree(root, ignore_errors=True)
             manifest.unlink(missing_ok=True)
             raise ValueError('工作目录未包含在本地任务副本中')
-        env = {'PATH': f'{Path(sys.prefix).resolve()}/bin:/usr/bin:/bin', 'HOME': str(root / 'home'),
+        env = {'PATH': f'{native_python_prefix().resolve()}/bin:/usr/bin:/bin', 'HOME': str(root / 'home'),
                'TMPDIR': str(root / 'tmp'), 'LANG': 'en_US.UTF-8', 'TALL_WORKSPACE': str(work)}
+        file_args = None
         if spec.tool_name in {'read', 'write', 'edit', 'glob', 'grep'}:
             env['TCODE_FILE_IO_REQUEST'] = spec.env['TCODE_FILE_IO_REQUEST']
+            env['TCODE_FILE_IO_RESPONSE_BYTES'] = str(MAX_OUTPUT)
+            if not container:
+                from ...tools.sandbox_file_io import _WORKER
+
+                file_args = [str(native_python_executable()), '-I', '-B', '-c', _WORKER]
             if native_project and project_prefix and project_prefix != Path("."):
                 env["TCODE_FILE_IO_PROJECT_PREFIX"] = project_prefix.as_posix()
+        if native_project and spec.tool_name == "edit":
+            env["TCODE_FILE_IO_PRESERVE_INODE"] = "1"
         if native_project and spec.tool_name in {"glob", "grep"}:
             source = Path(native_project.control_workdir)
             grant = next((row for row in roots if source.is_relative_to(row["path"])), None)
@@ -810,9 +1030,8 @@ class MacOSNativeRuntime:
                 if item == "/workspace" or item.startswith("/workspace/") else item
                 for item in direct
             ] if direct else ["/bin/bash", "--noprofile", "--norc", "-c", _NATIVE_SHELL + command]
-            if not shell_tool:
-                from ...tools.sandbox_file_io import _WORKER
-                parts = [sys.executable, "-I", "-c", _WORKER]
+            if file_args is not None:
+                parts = file_args
             argv, project_env = _project_command(root, work, parts, service_ports=service_ports, extra_write=temp_writes)
             env.update(project_env)
         elif spec.tool_name == 'skill_run':
@@ -834,7 +1053,9 @@ class MacOSNativeRuntime:
             argv = ['/usr/bin/sandbox-exec', '-p', job_profile, *parts]
         else:
             job_profile = profile(root, extra_read=environment_reads, extra_write=temp_writes, allow_fork=shell_process)
-            if direct:
+            if file_args is not None:
+                parts = file_args
+            elif direct:
                 parts = [
                     str(work) + item[len('/workspace'):]
                     if item == '/workspace' or item.startswith('/workspace/') else item
@@ -845,7 +1066,7 @@ class MacOSNativeRuntime:
             argv = ['/usr/bin/sandbox-exec', '-p', job_profile, *parts]
         if spec.mounts:
             argv[2] += f'\n(deny file-write* (subpath {_literal(work / "inputs")}))'
-        proc = await asyncio.create_subprocess_exec(sys.executable, '-I', '-S', '-c', _SUPERVISOR,
+        proc = await asyncio.create_subprocess_exec(native_python_executable(), '-I', '-S', '-B', '-c', _SUPERVISOR,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             env={'PATH': '/usr/bin:/bin', 'LANG': 'en_US.UTF-8'}, close_fds=True, start_new_session=True)
         try:
@@ -866,15 +1087,19 @@ class MacOSNativeRuntime:
             job.metadata['network'] = 'internal'
         if service_ports:
             job.metadata['service_ports'] = service_ports
-        def publish(relative, data, previous=None):
+        def publish(relative, data, previous=None, *, source_sha256=None, hash_source=False):
             if native_project:
                 return  # The worker already wrote the isolated worktree.
             if bound:
                 if (workspace / relative).exists():
                     raise ValueError(f'旧托管工作区存在同名文件 {relative}；请先核对两份文件，未写入')
-                project_files.publish_bound(server_root, scope, bound, relative, data, expected=previous)
-            else:
-                publish_file(workspace, relative, data, expected=previous)
+                return project_files.publish_bound(
+                    server_root, scope, bound, relative, data, expected=previous, source_sha256=source_sha256,
+                    hash_source=hash_source,
+                )
+            return publish_file(
+                workspace, relative, data, expected=previous, source_sha256=source_sha256, hash_source=hash_source,
+            )
         state = {'publish': publish, 'job': job, 'proc': proc, 'stdout': bytearray(), 'stderr': bytearray(), 'exit_code': None,
                  'work': work, 'root': root, 'workspace': workspace, 'hashes': hashes, 'spec': spec, 'bound': bound,
                  'native_project': bool(native_project),
@@ -911,9 +1136,16 @@ class MacOSNativeRuntime:
                             or len(project_roots.list_roots(server_root, scope)) > 1)
                         if managed_only:
                             assert_workspace_active(server_root, scope)
-                            _publish_changes(exported, hashes, result_hashes,
-                                lambda ref, data, _: publish_file(workspace, ref.removeprefix('/workspace/'), data),
-                                job.metadata, f'/workspace/artifacts/local/{identifier}/')
+
+                            def publish_managed(ref, stream, _, *, source_sha256):
+                                return publish_file(
+                                    workspace, ref.removeprefix('/workspace/'), stream, source_sha256=source_sha256,
+                                )
+
+                            _publish_changes(
+                                exported, hashes, result_hashes, publish_managed, job.metadata,
+                                f'/workspace/artifacts/local/{identifier}/',
+                            )
                             refs = job.metadata['artifacts']
                             if refs:
                                 state['stdout'].extend(('\n托管结果（未写回项目目录）：\n' + '\n'.join(refs[:10])).encode())

@@ -324,6 +324,7 @@ function markLastAssistantErrorForSession(targetSessionId: string, errorText: st
 }
 
 export type SendMessageOptions = {
+  onNativeReplyCompleted?: (sessionId: string, assistantMessageId: string) => void;
   async_continuation_id?: string;
   selected_skills?: string[];
   request_id?: string;
@@ -843,9 +844,11 @@ export async function sendMessage(message: string, options: SendMessageOptions =
           }
 
           case 'stream_heartbeat': {
+            if (data.phase === 'wiki') notifyWikiQueue(targetSessionId);
             const heartbeatStatus = streamHeartbeatStatusText(
               data,
               Boolean(targetSessionId && contextCompactingSessions.has(targetSessionId)),
+              targetSessionId ? sessionStore.getSessionRuntimeState(targetSessionId) : undefined,
             );
             if (targetSessionId) {
               sessionStore.setSessionStatus(targetSessionId, heartbeatStatus);
@@ -857,6 +860,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
           
           case 'message':
             if (data.role === 'assistant' && targetSessionId) {
+              if (data.metadata?.wiki_execution) notifyWikiQueue(targetSessionId, true);
               updateSessionMessages(targetSessionId, (prev) => {
                 const updated = [...prev];
                 const incomingMessageId = String(data.message_id || '').trim();
@@ -1523,8 +1527,19 @@ export async function sendMessage(message: string, options: SendMessageOptions =
               );
             }
           }
+          const terminal = adaptedFrame.runtimeEvent;
+          const assistantMessageId = typeof data.message_id === 'string' ? data.message_id : '';
+          const completedNativeReply = !settled && requestSent && currentSessionId() === targetSessionId
+            && selectedRuntimeId === 'tcode-native' && !options.async_continuation_id
+            && terminal?.type === 'run.finished'
+            && terminal.run_id === clientRequestId && terminal.session_id === targetSessionId
+            && data.role === 'assistant' && assistantMessageId && String(data.content || '').trim()
+            && !backgroundActive && !data.background_running && !data.child_session_active
+            && remainingGuidance === 0 && !Number(data.pending_guidance_count || 0)
+            && !data.guidance_worker_active && !data.question_request;
           ws.close();
           settleResolved();
+          if (completedNativeReply) options.onNativeReplyCompleted?.(targetSessionId, assistantMessageId);
         }
       } catch (e) {
         console.error('Parse error:', e);
@@ -1619,6 +1634,12 @@ export async function sendMessage(message: string, options: SendMessageOptions =
       settleResolved();
     };
   });
+}
+
+function notifyWikiQueue(sessionId?: string | null, settled = false) {
+  if (!sessionId || typeof window === 'undefined') return;
+  const workspace = sessionStore.sessions().find(s => s.session_id === sessionId)?.workspace_id;
+  if (workspace) window.dispatchEvent(new CustomEvent('tcode-wiki-progress', {detail: {workspace, settled}}));
 }
 
 export async function respondQuestion(requestId: string, answer: string, sessionId = sessionStore.currentSessionId()): Promise<void> {

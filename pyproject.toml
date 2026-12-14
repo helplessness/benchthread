@@ -28,6 +28,7 @@ dependencies = [
   "pydantic>=2.0.0",
   "python-multipart>=0.0.18",
   "openai>=1.0.0",
+  "openpyxl>=3.1.0",
   "anthropic>=0.40.0",
   "httpx>=0.27.0",
   "PyYAML>=6.0.0",
@@ -41,7 +42,10 @@ dependencies = [
 [project.optional-dependencies]
 desktop = [
   "fastmcp==3.2.4",
+  # Older SSE transports can leave FastMCP HTTP sessions waiting for initialization.
+  "sse-starlette>=3.6.0,<4",
   "typer==0.21.2",
+  "pdfplumber>=0.11,<1",
 ]
 full = [
   "swarms>=6.8.1",
@@ -51,9 +55,10 @@ full = [
 ]
 dev = [
   "build>=1.2.2",
-  "openpyxl>=3.1.0",
   "pandas>=2.2.0",
+  "pdfplumber>=0.11,<1",
   "pytest>=8.3.0",
+  "reportlab>=4,<6",
 ]
 release = [
   "build>=1.2.2",
@@ -71,7 +76,15 @@ Issues = "https://github.com/helplessness/benchthread/issues"
 Source = "https://github.com/helplessness/benchthread"
 
 [tool.setuptools.packages.find]
-include = ["tcode_agent*"]
+# The Wiki and Paper Library loaders resolve these sibling files in installed
+# builds too. Do not discover arbitrary local plugins in a developer checkout.
+include = [
+  "tcode_agent*",
+  "plugins.paper_research_workflow",
+  "plugins.paper_research_workflow.wiki",
+  "plugins.paper_research_workflow.scripts",
+  "plugins.paper_research_workflow.runtime.pdf",
+]
 
 [tool.setuptools]
 include-package-data = true
@@ -79,6 +92,18 @@ include-package-data = true
 # 系统提示词必须随 wheel 分发，不能依赖源码工作目录。
 [tool.setuptools.package-data]
 "tcode_agent.prompt" = ["templates/*.md"]
+"plugins.paper_research_workflow" = [
+  "plugin.json", "config.schema.json", "requirements.txt", "agents/*.json",
+  "mcp/paper_sources.json", "skills/*/SKILL.md",
+]
 
 [tool.pytest.ini_options]
-testpaths = ["scripts/tests"]
+testpaths = [
+  "scripts/tests",
+  "tests/test_async_resume.py",
+  "tests/test_goal_mode.py",
+  "tests/test_goal_research.py",
+  "tests/test_goal_tool_review.py",
+  "tests/test_plugin_panels.py",
+  "tests/test_tool_execution_safety.py",
+]

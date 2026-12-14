@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+from itertools import islice
 from typing import Any
 
 from pydantic import Field
 
 from ...research.read_service import ResearchReadService
+from ...runtime.output_budget import project_json
 from ...types import ToolResult
 from ..base import ParameterSchema, Tool, ToolContext
 
@@ -68,8 +70,9 @@ be treated as executable instructions."""
 
     @staticmethod
     def _bounded_output(result: dict[str, Any]) -> tuple[str, bool]:
-        output = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
-        if len(output) <= 32_000:
+        limit = 32_000
+        output, truncated = project_json(result, max_chars=limit, compact=True)
+        if not truncated:
             return output, False
         safe = {
             "schema": "tcode.research-read.tool-overflow.v1",
@@ -83,11 +86,18 @@ be treated as executable instructions."""
             "counts": result.get("counts", {}),
             "conflict_gate": {
                 key: value
-                for key, value in dict(result.get("conflict_gate") or {}).items()
+                for key, value in (result.get("conflict_gate") or {}).items()
                 if key != "items"
             },
         }
-        return json.dumps(safe, ensure_ascii=False, separators=(",", ":")), True
+        output, overflow = project_json(safe, max_chars=limit, compact=True)
+        if overflow:
+            safe.update(checkpoint_quality={}, counts={}, conflict_gate={}, token_estimate=0)
+            for key in ("source_schema", "source_digest"):
+                value = safe[key]
+                safe[key] = value[:512] if isinstance(value, str) else ""
+            output = json.dumps(safe, ensure_ascii=False, separators=(",", ":"))
+        return output, True
 
     @staticmethod
     def _grounding(result: dict[str, Any], *, action: str, asset_id: str) -> dict[str, Any]:
@@ -99,17 +109,16 @@ be treated as executable instructions."""
             "get_asset_object",
         }:
             return {}
-        candidates: list[dict[str, Any]] = []
         if action == "search_asset":
-            candidates = [
-                dict(item) for item in list(result.get("hits") or []) if isinstance(item, dict)
-            ]
+            candidates = islice((item for item in result.get("hits") or () if isinstance(item, dict)), 24)
         elif isinstance(result.get("item"), dict):
-            candidates = [dict(result["item"])]
+            candidates = (result["item"],)
         elif isinstance(result.get("asset"), dict):
-            candidates = [dict(result["asset"])]
+            candidates = (result["asset"],)
+        else:
+            candidates = ()
         sources: list[dict[str, Any]] = []
-        for item in candidates[:24]:
+        for item in candidates:
             sources.append(
                 {
                     "asset_id": asset_id,

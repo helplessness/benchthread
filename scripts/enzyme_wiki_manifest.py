@@ -7,20 +7,19 @@ import argparse
 import datetime
 import hashlib
 import json
-import os
 import re
-import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
 from plugins.enzyme_reaction_discovery.tools.markdown_wiki import parse_wiki
 from plugins.enzyme_reaction_discovery.tools.wiki_chunks import evidence_fragments
+from tcode_agent.atomic_storage import atomic_write_text, file_transaction
 
 PLUGIN = Path(__file__).resolve().parents[1] / "plugins/enzyme_reaction_discovery"
 
 
-def prepare_manifest(plugin=PLUGIN, version=None):
-    root = Path(plugin).resolve()
+def _prepare_manifest(root, version):
     knowledge = root / "knowledge"
     current = json.loads((knowledge / "manifest.json").read_text(encoding="utf-8"))
     if version is not None and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
@@ -65,27 +64,16 @@ def prepare_manifest(plugin=PLUGIN, version=None):
                             "enzyme_activity_is_not_protein": True}
     if changed or release != current["knowledge_version"]:
         result["released_at"] = datetime.date.today().isoformat()
-    return result, result != current
+    return result, result != current, len(entries) - activity_count
 
 
 def publish_manifest(plugin=PLUGIN, version=None, *, write=False):
-    manifest, changed = prepare_manifest(plugin, version)
-    if write and changed:
-        target = Path(plugin).resolve() / "knowledge/manifest.json"
-        # 先完整校验，再同目录原子替换；不修改 Wiki 正文或任何运行数据。
-        descriptor, temporary = tempfile.mkstemp(prefix=".manifest-", suffix=".tmp", dir=target.parent)
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, target)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
-    root = Path(plugin).resolve() / "knowledge"
-    protein_count = sum(parse_wiki((root / entry["path"]).read_text(encoding="utf-8"), entry)["identity"]["identity_level"] == "protein"
-                        for entry in manifest["cards"])
+    root = Path(plugin).resolve()
+    target = root / "knowledge" / "manifest.json"
+    with file_transaction(target) if write else nullcontext():
+        manifest, changed, protein_count = _prepare_manifest(root, version)
+        if write and changed:
+            atomic_write_text(target, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
     return {"valid": True, "changed": changed, "written": bool(write and changed),
             "knowledge_version": manifest["knowledge_version"], "card_count": len(manifest["cards"]),
             "protein_count": protein_count, "enzyme_activity_count": len(manifest["cards"]) - protein_count}

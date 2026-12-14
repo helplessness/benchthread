@@ -1,14 +1,18 @@
 import { createSignal } from 'solid-js';
+import type { SessionExcerpt } from '../api/sessionExcerpt';
+import { generateId } from '../utils/id';
 
 export type AttachedFile = {
   id: string;
   name: string;
   path?: string;
   displayPath?: string;
+  selectionSummary?: string;
   file?: File;
   mode: 'path' | 'content';
   content?: string;
-  source?: 'upload' | 'mention';
+  source?: 'upload' | 'mention' | 'excerpt' | 'smart';
+  excerpt?: SessionExcerpt;
   sessionId?: string;
   portableRef?: { kind: 'artifact'; artifact_id: string } | { kind: 'artifact_bundle'; bundle_id: string };
 };
@@ -22,10 +26,12 @@ export type ComposerDraft = { roundRef?: RoundRef; text: string; files: Attached
 export type FailedSubmission = ComposerDraft & { id: string; error: string };
 export type StagedGuidance = ComposerDraft & { id: string; mode: 'steer' | 'queue' };
 type GuidanceSubmission = ComposerDraft & { id: string; mode: 'steer' | 'queue' };
+type ComposerPrediction = { messageId: string; text: string };
 type Entry = ComposerDraft & {
   failed?: FailedSubmission;
   guidance?: GuidanceSubmission;
   stagedGuidance?: StagedGuidance[];
+  prediction?: ComposerPrediction;
 };
 const [entries, setEntries] = createSignal<Record<string, Entry>>({});
 const prefix = 'tcode-composer-v1:';
@@ -42,6 +48,13 @@ export function composerKey(sessionId: string | null): string {
 function sanitizeFiles(files: unknown, key: string): AttachedFile[] {
   const sessionId = JSON.parse(key)[1];
   return Array.isArray(files) ? files.filter(file => file && typeof file === 'object'
+    && (file.source !== 'smart' || (file.mode === 'content' && typeof file.content === 'string' && !!file.content
+      && (file.selectionSummary === undefined || typeof file.selectionSummary === 'string')
+      && !file.path && !file.portableRef && !file.excerpt && typeof file.id === 'string'))
+    && (file.source !== 'excerpt' && !file.excerpt || file.source === 'excerpt' && file.mode === 'content'
+      && !file.path && !file.portableRef && typeof file.content === 'string'
+      && typeof file.excerpt?.locator?.sha256 === 'string' && typeof file.excerpt?.annotation === 'string'
+      && typeof file.excerpt?.display_path === 'string')
     && file.sessionId === sessionId && typeof file.name === 'string'
     && (typeof file.path === 'string' || typeof file.content === 'string')) : [];
 }
@@ -90,6 +103,8 @@ export const composerDrafts = {
           && ['steer', 'queue'].includes(value.guidance.mode)
           ? { ...value.guidance, files: sanitizeFiles(value.guidance.files, key), structureRefs: sanitizeStructureRefs(value.guidance.structureRefs, key) } : undefined,
         stagedGuidance: sanitizeStagedGuidance(value.stagedGuidance, key),
+        prediction: typeof value.prediction?.messageId === 'string' && typeof value.prediction?.text === 'string'
+          ? { messageId: value.prediction.messageId, text: value.prediction.text } : undefined,
       };
     } catch { return { text: '', files: [], structureRefs: [] }; }
   },
@@ -171,3 +186,19 @@ export const composerDrafts = {
     });
   },
 };
+
+// Keep the editable question separate from the immutable data the user selected.
+// Use the draft's existing per-session persistence, queue, retry and remove paths.
+export function addSmartReference(sessionId: string, request: string, name: string, content: string, description?: string) {
+  const key = composerKey(sessionId);
+  const draft = composerDrafts.get(key);
+  const question = request.trim().replace(/^\//, '问题：/');
+  const duplicate = draft.files.some(file => file.source === 'smart' && file.content === content);
+  const append = question && draft.text !== question && !draft.text.endsWith('\n\n' + question);
+  composerDrafts.update(key, {
+    text: append ? [draft.text, question].filter(Boolean).join('\n\n') : draft.text,
+    files: duplicate ? draft.files : [...draft.files, {
+      id: generateId(), sessionId, source: 'smart', name, mode: 'content', content, selectionSummary: description,
+    }],
+  });
+}

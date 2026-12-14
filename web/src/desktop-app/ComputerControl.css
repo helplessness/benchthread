@@ -1,0 +1,117 @@
+/* This button opens the control panel. The actual switch and grants stay inside it. */
+html.studio-theme .studio-topbar .computer-use-panel .computer-use-trigger {
+  --control-tone: var(--bench-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 4px 9px;
+  border: 1px solid color-mix(in srgb, var(--control-tone) 31%, var(--bench-line));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--control-tone) 5%, var(--bench-bg));
+  color: var(--control-tone);
+  font-size: 13px;
+  font-weight: 620;
+  min-height: 35px;
+  white-space: nowrap;
+  transition: background-color .14s, border-color .14s;
+}
+html.studio-theme .studio-topbar .computer-use-panel .computer-use-trigger:is(:hover,[aria-expanded=true]) {
+  background: color-mix(in srgb, var(--control-tone) 12%, var(--bench-bg));
+  border-color: var(--control-tone);
+}
+.studio-topbar .computer-control-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+}
+.studio-topbar .computer-control-status::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.studio-topbar .computer-use-trigger:is([data-control=off],[data-control=checking]) .computer-control-status {
+  color: var(--bench-muted);
+}
+html.studio-theme .studio-topbar .computer-use-panel .computer-use-trigger:is([data-control=paused],[data-control=taken_over]) {
+  --control-tone: var(--bench-warn);
+}
+html.studio-theme .studio-topbar .computer-use-panel .computer-use-trigger[data-control=unavailable] {
+  --control-tone: var(--bench-danger);
+}
+html.studio-theme .studio-topbar .computer-use-panel .computer-use-trigger[data-control=approval] {
+  --control-tone: #215fac;
+}
+html.studio-theme .studio-shell[data-tone=dark] .studio-topbar .computer-use-trigger[data-control=approval] {
+  --control-tone: #9bccff;
+}
+html.studio-theme .studio-topbar .computer-use-panel .computer-use-trigger[data-control=running] {
+  background: #11684f;
+  border-color: #11684f;
+  color: white;
+}
+.studio-topbar .computer-use-trigger[data-control=running] .computer-control-status::before {
+  color: #adf3d9;
+  box-shadow: 0 0 0 3px #adf3d934;
+}
+.computer-app-preview {
+  margin: 12px 0;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--tcode-border);
+}
+.computer-use-panel .computer-app-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  text-align: left;
+  border-radius: 9px;
+  background: var(--tcode-surface-soft);
+  color: var(--tcode-text);
+}
+.computer-app-row > span:nth-child(2) { display: grid; gap: 4px; flex: 1; min-width: 0 }
+.computer-app-row strong { overflow-wrap: anywhere; font-size: 14px }
+.computer-use-panel .computer-app-row small { margin: 0; color: var(--tcode-text-muted); font-size: 12px }
+.computer-use-panel .computer-app-row:is(:hover,:focus-visible) { border-color: var(--tcode-primary) }
+.computer-app-frame {
+  margin: 10px 0 0;
+  padding: 8px;
+  border: 1px solid var(--tcode-border);
+  border-radius: 10px;
+  background: var(--tcode-surface);
+}
+.computer-app-frame img { display: block; width: 100%; border-radius: 6px }
+.computer-app-frame figcaption { margin-top: 8px; font-size: 11px; line-height: 1.5; color: var(--tcode-text-muted) }
+.computer-controls .danger { color: var(--tcode-danger) }
+.computer-approval {
+  display: grid;
+  min-width: 0;
+  margin: 12px 0;
+  border: 1px solid color-mix(in srgb, var(--bench-warn) 48%, var(--tcode-border));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bench-warn) 7%, var(--tcode-surface));
+}
+.computer-approval span { overflow-wrap: anywhere }
+.computer-exact-action {
+  min-width: 0;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  margin: 0;
+  padding: 8px;
+  background: var(--tcode-surface);
+  color: var(--tcode-text);
+  border: 1px solid var(--tcode-border-strong);
+  border-radius: 6px;
+}
+@media(max-width:1100px) {
+  html.studio-theme .studio-topbar .computer-use-panel .computer-use-trigger { gap: 5px; font-size: 12px; padding: 4px 7px }
+  .studio-topbar .computer-use-trigger svg:last-child { display:none }
+  html.studio-theme .studio-topbar #computer-use-controls { position:fixed; right:10px; top:var(--bench-bar); max-width:calc(100vw - 20px) }
+}

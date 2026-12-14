@@ -16,11 +16,12 @@ import sys
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
-
+from ._json_encoding import encode_json_bounded
 from .contracts import (
     PLUGIN_API_VERSION,
     PluginHealth,
@@ -33,6 +34,7 @@ from .contracts import (
     ToolOutput,
 )
 from .protocol import (
+    MAX_PROTOCOL_LINE_BYTES,
     WORKER_PROTOCOL,
     decode_message,
     encode_message,
@@ -41,6 +43,7 @@ from .protocol import (
 )
 
 
+_ARTIFACT_ENCODER = json.JSONEncoder(ensure_ascii=False, allow_nan=False)
 _CURRENT_HOST_REQUEST_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
     "tcode_plugin_host_request_id",
     default="",
@@ -87,10 +90,10 @@ def _json_safe(value: Any, *, depth: int = 0) -> Any:
     if isinstance(value, Mapping):
         return {
             str(key)[:128]: _json_safe(item, depth=depth + 1)
-            for key, item in list(value.items())[:128]
+            for key, item in islice(value.items(), 128)
         }
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [_json_safe(item, depth=depth + 1) for item in list(value)[:128]]
+        return [_json_safe(item, depth=depth + 1) for item in islice(value, 128)]
     return f"<{type(value).__name__}>"
 
 
@@ -129,14 +132,16 @@ class _RpcBridge:
     def __init__(self) -> None:
         """保存原始协议输出流和待完成响应表。"""
 
-        self._output = sys.stdout
+        self._output = sys.stdout.buffer
         self._write_lock = asyncio.Lock()
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
 
     async def write(self, message: Mapping[str, Any]) -> None:
         """串行写出一条完整消息，避免并发响应互相穿插。"""
 
-        payload = encode_message(message).decode("utf-8")
+        await self.write_encoded(encode_message(message))
+
+    async def write_encoded(self, payload: bytes) -> None:
         async with self._write_lock:
             self._output.write(payload)
             self._output.flush()
@@ -156,11 +161,12 @@ class _RpcBridge:
         if method == "capability.invoke" and params.get("capability") in {"artifacts.read_text", "artifacts.publish_json"}:
             # Artifact data is evidence, not preview metadata. Preserve JSON
             # values exactly or fail before sending; never use _json_safe here.
-            encoded = json.dumps(dict(params), ensure_ascii=False, allow_nan=False)
-            if len(encoded.encode("utf-8")) > 192 * 1024:
+            parameters = dict(params)
+            encoded = encode_json_bounded(parameters, _ARTIFACT_ENCODER, max_bytes=192 * 1024)
+            if encoded is None:
                 raise ValueError("artifact request exceeds 192 KiB; no data was sent")
             wire_params = json.loads(encoded)
-            if wire_params != dict(params):
+            if wire_params != parameters:
                 raise TypeError("artifact requests require JSON-native values and string object keys")
         else:
             wire_params = _json_safe(params)
@@ -839,7 +845,7 @@ async def _handle_host_request(
         response = response_message(request_id, result=_json_safe(result))
         # Serialization failures must reach the host instead of leaving its
         # request pending until timeout.
-        encode_message(response)
+        payload = encode_message(response)
     except Exception as exc:
         response = response_message(
             request_id,
@@ -848,9 +854,10 @@ async def _handle_host_request(
                 "message": str(exc)[:2000],
             },
         )
+        payload = encode_message(response)
     finally:
         _CURRENT_HOST_REQUEST_ID.reset(token)
-    await state.bridge.write(response)
+    await state.bridge.write_encoded(payload)
     if method == "stop":
         stop_event.set()
 
@@ -864,7 +871,7 @@ async def _serve() -> int:
     tasks: set[asyncio.Task[None]] = set()
     try:
         while not stop_event.is_set():
-            line = await asyncio.to_thread(sys.stdin.buffer.readline)
+            line = await asyncio.to_thread(sys.stdin.buffer.readline, MAX_PROTOCOL_LINE_BYTES + 1)
             if not line:
                 break
             try:

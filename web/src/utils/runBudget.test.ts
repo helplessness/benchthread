@@ -1,9 +1,28 @@
 import { expect, it } from 'vitest';
 import type { GoalState } from '../api/goalMode';
 import type { ResearchContinuation } from '../api/research';
-import { formatKnownCost, goalAnswerNotice, goalBudgetExhausted, goalControlNotice, externalRuntimeNotice, continuationNotice, continuationBudgetExhausted, collaborationBudgetNotice } from './runBudget';
+import { formatKnownCost, goalAnswerNotice, goalBudgetClock, goalBudgetExhausted, goalControlNotice, goalExtensionHint, externalRuntimeNotice, continuationNotice, continuationBudgetExhausted, collaborationBudgetNotice } from './runBudget';
 
 const goal = {status:'paused', deadline:200, rounds_used:2, max_rounds:4} as GoalState;
+
+it('points to only the missing budget and accepts explicit grants above 100 total rounds', () => {
+  const exhausted = {...goal, status:'budget_exhausted', rounds_used:100, max_rounds:100};
+  expect(goalExtensionHint(exhausted, 0, 0, 201)).toContain('轮次和时间');
+  expect(goalExtensionHint(exhausted, 0, 15, 201)).toContain('增加轮次后');
+  expect(goalExtensionHint(exhausted, 4, 0, 201)).toContain('增加时间后');
+  expect(goalExtensionHint(exhausted, 4, 0, 100)).toBe('');
+  expect(goalExtensionHint(exhausted, 4, 15, 201)).toBe('');
+});
+
+it('distinguishes a closed unverified goal and pending answers from verified completion', () => {
+  const closed = {...goal, status:'completed'};
+  expect(goalControlNotice(closed)).toContain('没有可确认');
+  expect(goalControlNotice({...closed, validation:{validator:'disabled'}})).toContain('未经独立核对');
+  expect(goalControlNotice({...closed, completion_verified:true})).not.toContain('未经独立核对');
+  const pending = {...goal, status:'waiting_external', waiting_questions:true, questions:[{status:'pending'}] as GoalState['questions']};
+  expect(goalControlNotice(pending, 100)).toContain('两项齐备');
+  expect(goalControlNotice({...pending, status:'needs_input'}, 100)).toContain('回答后会自动继续');
+});
 
 it('explains whether a saved answer will continue or still needs attention', () => {
   expect(goalAnswerNotice({...goal, status:'ready'}, 100)).toContain('将继续处理');
@@ -34,6 +53,26 @@ it('allows resume only with remaining round and time budgets', () => {
   expect(goalBudgetExhausted({...goal, deadline:100}, 100)).toBe(true);
   expect(goalBudgetExhausted({...goal, rounds_used:4}, 100)).toBe(true);
   expect(goalBudgetExhausted({...goal, status:'budget_exhausted'}, 100)).toBe(true);
+});
+
+it('keeps the execution budget for a goal-owned MCP result without lifting round limits', () => {
+  const waiting = {...goal, status:'waiting_external', mcp_wait_started_at:150};
+  const now = 150 + 12 * 3600;
+  expect(waiting.deadline - goalBudgetClock(waiting, now)).toBe(50);
+  expect(goalBudgetExhausted(waiting, now)).toBe(false);
+  expect(goalExtensionHint(waiting, 0, 0, now)).toBe('');
+  expect(goalControlNotice(waiting, now)).toContain('预留一轮');
+  expect(goalControlNotice({...waiting, questions:[{status:'pending'}] as GoalState['questions']}, now)).toContain('两项齐备');
+  expect(goalBudgetExhausted({...waiting, rounds_used:4}, now)).toBe(true);
+  expect(goalBudgetExhausted({...waiting, mcp_wait_started_at:undefined}, now)).toBe(true);
+});
+
+it('only suspends the clock, not round limits, while waiting for review', () => {
+  const waiting = {...goal, status:'needs_input', review_wait_started_at:150};
+  expect(goalBudgetExhausted(waiting, 86400)).toBe(false);
+  expect(goalBudgetExhausted({...waiting, rounds_used:4}, 86400)).toBe(true);
+  expect(goalControlNotice(waiting, 86400)).toContain('不扣执行时间');
+  expect(goalBudgetExhausted({...waiting, review_wait_started_at:undefined}, 86400)).toBe(true);
 });
 
 it('does not turn absent or stale local records into live remote claims', () => {

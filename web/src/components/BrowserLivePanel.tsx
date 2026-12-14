@@ -1,6 +1,6 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack, type Accessor } from 'solid-js';
 import { useClientPlatform } from '../clientPlatform';
-import { browserLiveStore, type BrowserLiveSession } from '../stores/browserLive';
+import { browserLiveStore, isTerminalBrowserStatus, type BrowserLiveSession } from '../stores/browserLive';
 
 export type BrowserLivePanelProps = {
   parentSessionId: string;
@@ -8,11 +8,9 @@ export type BrowserLivePanelProps = {
   running: boolean;
 };
 
-const terminalBrowserStatuses = new Set(['closed', 'idle_timeout', 'stopped']);
-
 const statusLabel = (status: string, connected: boolean) => {
   const normalizedStatus = String(status || '').trim().toLowerCase();
-  if (!connected && !terminalBrowserStatuses.has(normalizedStatus)) return '正在连接';
+  if (!connected && !isTerminalBrowserStatus(normalizedStatus)) return '正在连接';
   switch (normalizedStatus) {
     case 'starting': return '正在启动';
     case 'running': return '正在操作';
@@ -29,7 +27,7 @@ const statusLabel = (status: string, connected: boolean) => {
 export function createBrowserTask(props: BrowserLivePanelProps, keepActive?: (item: BrowserLiveSession) => boolean) {
   return createMemo(() => browserLiveStore.activeForParent(
     props.parentSessionId,
-    item => !terminalBrowserStatuses.has(item.status.trim().toLowerCase())
+    item => !isTerminalBrowserStatus(item.status)
       && ((props.running && !item.previousTurn) || !!keepActive?.(item)),
   ) || undefined);
 }
@@ -52,8 +50,7 @@ export function createBrowserObservation(
     const item = active();
     const workspaceId = effectiveWorkspaceId();
     if (!item || item.key === 'manual' || !workspaceId) return '';
-    const status = String(item.status || '').trim().toLowerCase();
-    const lifecycle = terminalBrowserStatuses.has(status) ? 'terminal' : 'live';
+    const lifecycle = isTerminalBrowserStatus(item.status) ? 'terminal' : 'live';
     return `${item.key}:${workspaceId}:${lifecycle}`;
   });
 
@@ -92,7 +89,8 @@ export function createBrowserObservation(
     setControlMode('agent');
     untrack(() => options?.onConnect?.());
     setConnectionError('');
-    if (terminalBrowserStatuses.has(String(item.status || '').trim().toLowerCase())) {
+    let observedStatus = String(item.status || '').trim().toLowerCase();
+    if (isTerminalBrowserStatus(observedStatus)) {
       return;
     }
 
@@ -126,14 +124,15 @@ export function createBrowserObservation(
         try {
           const data = JSON.parse(String(event.data || '{}'));
           if (data.type !== 'browser_state') return;
-          const nextStatus = String(data.status || '').trim().toLowerCase();
-          if (!options?.onState?.(data, item.status, nextStatus)) {
+          const previousStatus = observedStatus;
+          observedStatus = String(data.status || '').trim().toLowerCase() || previousStatus;
+          if (!options?.onState?.(data, previousStatus, observedStatus)) {
             setControlMode(['agent', 'human', 'paused'].includes(data.control_mode) ? data.control_mode : 'agent');
           }
           setPendingConfirmation(data.pending_confirmation && typeof data.pending_confirmation === 'object'
             ? data.pending_confirmation
             : null);
-          if (terminalBrowserStatuses.has(nextStatus)) {
+          if (isTerminalBrowserStatus(observedStatus)) {
             clearFrame();
           }
           browserLiveStore.upsert({
@@ -162,7 +161,7 @@ export function createBrowserObservation(
         liveSocket = null;
         const latest = browserLiveStore.activeForParent(item.parentSessionId);
         if (latest?.browserSessionId !== item.browserSessionId) return;
-        if (terminalBrowserStatuses.has(String(latest.status || '').toLowerCase())) return;
+        if (isTerminalBrowserStatus(latest.status)) return;
         reconnectAttempt += 1;
         const delay = Math.min(5000, 400 * (2 ** Math.min(reconnectAttempt, 4)));
         reconnectTimer = window.setTimeout(connect, delay);
@@ -212,7 +211,7 @@ export function BrowserObservationView(props: {
   onTakeControl: () => void;
 }) {
   const item = () => props.item;
-  const terminal = () => terminalBrowserStatuses.has(item().status.trim().toLowerCase());
+  const terminal = () => isTerminalBrowserStatus(item().status);
   const [expanded, setExpanded] = createSignal(false);
   const [bounds, setBounds] = createSignal<ObservationBounds>();
   const [placement, setPlacement] = createSignal<ObservationRect>();

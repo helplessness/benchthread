@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import MarkdownContent from './MarkdownContent';
+import { pageSelectionPreview, splitSmartReferences } from './composer/smartReference';
 import UserMessageText from './UserMessageText';
 import { displayWorkspacePath } from '../utils/filePreview';
 import { confirmModelSwitch } from '../utils/modelSwitchNotice';
@@ -25,6 +26,7 @@ import type { Message, ProcessNote, ToolCall } from '../stores/session';
 import { useClientPlatform } from '../clientPlatform';
 import { formatResponseTime } from '../utils/responseTime';
 import { getToolTextDisplayStats } from '../utils/toolTextDisplay';
+import { goalElapsedLabel, toolElapsedLabel, taskStepTitle } from '../utils/chatPresentation';
 import { skillDisplayName, toolDisplayLabel } from '../utils/userFacingLabels';
 import { getToolRuntimeSummary, getToolVerificationLabel } from '../utils/toolRuntime';
 import { mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
@@ -32,6 +34,7 @@ import { compactProcessNotes, type CompactProcessNote } from '../utils/processNo
 import { researchActionDisplayIndexes, researchActionFromTool } from '../utils/researchAction';
 import ResearchActionCard from './ResearchActionCard';
 import { wikiActionFromTool } from '../utils/wikiAction';
+import { openResearchWiki } from '../utils/wikiNavigation';
 import WikiActionCard from './WikiActionCard';
 import {
   canReviewOutcome,
@@ -50,6 +53,8 @@ import {
 interface MessageItemProps {
   message: Message;
   latestAssistantMessageId?: string;
+  running?: boolean;
+  allowSessionActions?: boolean;
   displayMode?: 'default' | 'process' | 'commentary';
   renderResultContent?: () => JSX.Element;
   fileAliases?: ReadonlyMap<string, string>;
@@ -300,10 +305,10 @@ function HumanReviewRequiredCard(props: { alert: HumanReviewAlert }) {
   );
 }
 
-function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolText?: string }) {
+function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolText?: string; goalReceipt?: string }) {
   const [submitting, setSubmitting] = createSignal(false);
   const [notice, setNotice] = createSignal('');
-  const continuationAvailable = createMemo(() => props.alert.status === 'completed');
+  const continuationAvailable = createMemo(() => !props.goalReceipt && props.alert.status === 'completed');
   const alreadyContinued = createMemo(() =>
     isAsyncJobAlreadyContinued(props.alert.identifier)
   );
@@ -356,6 +361,10 @@ function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolTex
     return `继续异步任务 ${props.alert.identifier}。`;
   };
 
+  const receiptTitle = () => {
+    const name = props.alert.title.replace(/异步任务已(?:完成|失败|取消)。?$/, '').trim();
+    return !name || name === '异步任务' || name === '异步任务状态更新' ? '' : name;
+  };
   const formatted = createMemo(() => formatAsyncResultSummary(props.alert.summary));
   const details = createMemo(() => chatTechnicalDetails(formatted(), props.alert));
   const displaySummary = createMemo(() => {
@@ -422,10 +431,9 @@ function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolTex
             <span class={`rounded-full border px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.12em] ${tone().badge}`}>
               异步任务{props.alert.status === 'failed' ? '失败' : props.alert.status === 'cancelled' ? '取消' : '完成'}
             </span>
-            <span class={`text-xs font-semibold ${tone().soft}`}>计算任务</span>
+            <Show when={receiptTitle()}><span class={`break-all text-sm font-semibold ${tone().text}`}>{receiptTitle()}</span></Show>
+            <span class={`break-all text-xs ${tone().soft}`}>{hideTargetId(props.alert.identifier)}</span>
           </div>
-
-          <div class={`text-base font-semibold ${tone().text}`}>{props.alert.title}</div>
           <Show when={displaySummary()}>
             <div class={`mt-2 whitespace-pre-line text-sm ${tone().soft}`}>{displaySummary()}</div>
           </Show>
@@ -473,6 +481,12 @@ function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolTex
           </Show>
         </div>
 
+        <Show when={props.goalReceipt}>
+          <button type="button" class="shrink-0 rounded-lg border px-3 py-2 text-sm"
+            onClick={() => window.dispatchEvent(new CustomEvent('tcode-open-goal-details', {detail:{
+              sessionId:sessionStore.currentSessionId(), goalId:props.goalReceipt, identifier:props.alert.identifier,
+            }}))}>{props.goalReceipt === 'previous' ? '查看原作业' : '查看目标进度'}</button>
+        </Show>
         <Show when={continuationAvailable()}>
           <button
             class={`inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-xl border px-3 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${tone().button}`}
@@ -1062,10 +1076,12 @@ export function ProcessSummary(props: { notes: ProcessNote[]; maxItems?: number;
 }
 
 export function ToolCallItem(props: {
+  timeline?: boolean;
   messageId: string;
   tool: ToolCall;
   index: number;
   showResearchAction?: boolean;
+  allowSessionActions?: boolean;
 }) {
   const detailKey = createMemo(() => getToolDetailKey(props.tool, props.index));
   const isCollapsed = createMemo(() =>
@@ -1088,9 +1104,9 @@ export function ToolCallItem(props: {
     ? `操作已发送；此条记录不代表任务完成，实际效果请查看后续观察。\n${props.tool.output || ''}`.trim()
     : props.tool.error || props.tool.output || '（无返回内容）');
   const resultStats = createMemo(() => getToolTextDisplayStats(resultText()));
-  const workflowProposal = createMemo(() => workflowProposalFromTool(props.tool));
+  const workflowProposal = createMemo(() => props.allowSessionActions === false ? null : workflowProposalFromTool(props.tool));
   const researchAction = createMemo(() =>
-    props.showResearchAction === false ? null : researchActionFromTool(props.tool)
+    props.allowSessionActions === false || props.showResearchAction === false ? null : researchActionFromTool(props.tool)
   );
   const detailLabel = createMemo(() => {
     if (getToolVerificationLabel(props.tool)) return '动作回执';
@@ -1107,6 +1123,7 @@ export function ToolCallItem(props: {
     <div class="overflow-hidden rounded-2xl border border-[#2a3136] bg-[#13191d] shadow-[0_10px_24px_rgba(0,0,0,0.18)]">
       <button
         class="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-[#182027]"
+        aria-expanded={!isCollapsed()}
         onClick={() => sessionStore.setMessageToolDetailsCollapsed(props.messageId, detailKey(), !isCollapsed())}
       >
         <span class="min-w-0 flex flex-1 items-start gap-2">
@@ -1122,6 +1139,9 @@ export function ToolCallItem(props: {
           <span class="min-w-0">
             <span class="flex min-w-0 flex-wrap items-center gap-2">
               <span class="break-all text-xs font-semibold text-[#8ed5ff]">{toolDisplayLabel(props.tool.tool_name, props.tool.arguments)}</span>
+              <Show when={props.timeline && taskStepTitle(props.tool)}>
+                {label => <span class="process-description" title={label()}>{label()}</span>}
+              </Show>
               <Show when={runtimeSummary()}>
                 <span class={`flex-shrink-0 rounded-full border px-2 py-0.5 text-[10px] ${runtimeSummary()!.badgeClass}`}>
                   {runtimeSummary()!.badge}
@@ -1130,10 +1150,11 @@ export function ToolCallItem(props: {
             </span>
           </span>
         </span>
+        <Show when={props.timeline && toolElapsedLabel(props.tool)}>{elapsed => <span class="process-duration">{elapsed()}</span>}</Show>
         <span class="flex-shrink-0 rounded-full border border-[#3e484f] bg-[#171c20] px-2 py-1 text-[10px] text-[#9faeb7]">{getToolVerificationLabel(props.tool) || formatToolState(props.tool.state)}</span>
       </button>
 
-      <Show when={props.tool.tool_name === 'task'}>
+      <Show when={props.allowSessionActions !== false && props.tool.tool_name === 'task'}>
         <SwarmRunSummary metadata={props.tool.metadata} />
       </Show>
 
@@ -1207,6 +1228,7 @@ export function ToolCallItem(props: {
 function MessageItem(props: MessageItemProps) {
   const platform = useClientPlatform();
   const desktop = platform.surface === 'desktop';
+  const allowSessionActions = () => props.allowSessionActions !== false;
   const [recoveredReport, setRecoveredReport] = createSignal('');
   const [fullReportOpen, setFullReportOpen] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
@@ -1243,11 +1265,13 @@ function MessageItem(props: MessageItemProps) {
   const [forking, setForking] = createSignal(false);
   const [forkError, setForkError] = createSignal('');
   const isWorkflowFinalReport = createMemo(() => Boolean(completedWorkflowRunId(props.message)));
-  const displayContent = createMemo(() => props.message.content);
+  const userMessage = createMemo(() => props.message.role === 'user' ? splitSmartReferences(props.message.content || '') : undefined);
+  const displayContent = createMemo(() => userMessage()?.text ?? props.message.content);
   createEffect(() => {
     const message = props.message;
-    const sessionId = sessionStore.currentSessionId();
     setRecoveredReport('');
+    if (!allowSessionActions()) return;
+    const sessionId = sessionStore.currentSessionId();
     if (!sessionId || !needsWorkflowReportRecovery(message)) return;
     let cancelled = false;
     void getWorkflowRun(completedWorkflowRunId(message), { session_id: sessionId })
@@ -1260,6 +1284,7 @@ function MessageItem(props: MessageItemProps) {
     onCleanup(() => { cancelled = true; });
   });
   const [verificationExpanded, setVerificationExpanded] = createSignal(false);
+  const advisory = () => props.message.verification?.advisory === true;
   const verificationProblems = createMemo(() => verificationFeedback(props.message.verification));
   const [outcomeActionPending, setOutcomeActionPending] = createSignal(false);
   const [outcomeActionError, setOutcomeActionError] = createSignal('');
@@ -1287,7 +1312,7 @@ function MessageItem(props: MessageItemProps) {
   const isLiveProcess = createMemo(() =>
     (isAssistantToolProgress() || props.displayMode === 'commentary') &&
     isLatestAssistantMessage() &&
-    sessionStore.isRunning()
+    (props.running ?? sessionStore.isRunning())
   );
   const showResponseActions = createMemo(() =>
     props.message.role === 'assistant'
@@ -1378,12 +1403,12 @@ function MessageItem(props: MessageItemProps) {
     return true;
   });
   const humanReviewAlert = createMemo(() =>
-    props.message.role === 'assistant'
+    allowSessionActions() && props.message.role === 'assistant'
       ? parseHumanReviewAlert(String(props.message.content || ''))
       : null
   );
   const asyncCompletionAlert = createMemo(() =>
-    props.message.role === 'assistant'
+    allowSessionActions() && props.message.role === 'assistant'
       ? parseAsyncJobCompletionAlert(String(props.message.content || ''))
       : null
   );
@@ -1406,12 +1431,34 @@ function MessageItem(props: MessageItemProps) {
       ? outcomeVerificationSummary(props.message.verification)
       : ''
   );
+  const goalCompletion = createMemo(() => {
+    const completion = props.message.metadata?.goal_completion;
+    if (!showResponseActions() || props.message.metadata?.goal_stage_result || props.message.verification?.superseded
+        || typeof completion?.verified !== 'boolean') return;
+    return completion;
+  });
+  const wikiExecution = createMemo(() => {
+    const counts = props.message.metadata?.wiki_execution;
+    if (!counts || !showResponseActions() || props.message.metadata?.goal_stage_result) return;
+    const {total, completed, failed, cancelled} = counts;
+    if (![total, completed, failed, cancelled].every(n => Number.isSafeInteger(n) && n >= 0)
+        || !total || completed + failed + cancelled > total) return;
+    const pending = total - completed - failed - cancelled;
+    const parts = [`已完成 ${completed}/${total}`];
+    if (failed) parts.push(`${failed} 项失败`);
+    if (cancelled) parts.push(`${cancelled} 项取消`);
+    if (pending) parts.push(`${pending} 项未确认完成`);
+    return {label: parts.join(' · '), fraction: completed / total, failed: failed > 0,
+      proposalId: completed ? counts.proposal_id : undefined};
+  });
   const verificationStatus = createMemo(() =>
     String(props.message.verification?.verification_status || '').toUpperCase()
   );
-  const verificationScore = createMemo(() =>
-    Math.round((props.message.verification?.confidence || 0) * 100)
-  );
+  const verificationScoreText = createMemo(() => {
+    const value = props.message.verification;
+    const score = Math.round((value?.confidence || 0) * 100);
+    return value?.advisory && value.validator === 'semantic_unavailable' && !score ? '暂无法评估' : `${score}%`;
+  });
   const verificationStatusLabel = createMemo(() => {
     if (props.message.verification?.superseded) return '已失效';
     if (verificationStatus() === 'VERIFIED') return '已验证';
@@ -1484,7 +1531,7 @@ function MessageItem(props: MessageItemProps) {
     (props.message.verification?.needs_user_confirmation ? 'pending' : '')
   ));
   const canConfirmOutcome = createMemo(() => (
-    props.message.role === 'assistant' &&
+    allowSessionActions() && props.message.role === 'assistant' &&
     (!props.message.verification?.advisory || (() => {
       const messages = sessionStore.messages();
       const latest = latestDeliveredAssistant(messages);
@@ -1537,6 +1584,7 @@ function MessageItem(props: MessageItemProps) {
   return (
       <div
         data-message-id={props.message.id}
+        data-role={props.message.role}
         class={`message-enter ${props.message.role === 'user' ? 'user-message-item' : ''} ${
           props.message.role === 'user'
             ? 'rounded-2xl border border-[#2f4552] bg-[#101920] shadow-[0_10px_24px_rgba(0,0,0,0.16)]'
@@ -1601,57 +1649,70 @@ function MessageItem(props: MessageItemProps) {
             </Show>
           </div>
 
+          <Show when={wikiExecution()}>{execution =>
+            <div class="wiki-execution" role="group" aria-label="Wiki 任务执行情况" data-failed={execution().failed}>
+              <i aria-hidden="true" style={{'--progress': execution().fraction * 100 + '%'}}/>
+              <strong>Wiki 任务</strong>
+              <span>{execution().label}</span>
+              <Show when={allowSessionActions()}>
+                <button type="button" onClick={() => openResearchWiki({
+                  origin: 'chat', review: true, proposalId: execution().proposalId,
+                  workspace: sessionStore.currentSession()?.workspace_id,
+                })}>{execution().proposalId ? '查看提案' : '查看待审核'}</button>
+              </Show>
+              <Show when={!verificationSummary() && props.message.verification?.validator !== 'disabled'}>
+                <span class="wiki-execution-unscored">暂无综合评分</span>
+              </Show>
+            </div>
+          }</Show>
+          <Show when={goalCompletion()}>{completion =>
+            <div class="goal-completion" data-verified={completion().verified}>
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor"
+                stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="10" cy="10" r="8" />
+                <path d={completion().verified ? 'm6.4 10 2.4 2.4 4.8-5' : 'M10 6v5m0 3h.01'} />
+              </svg>
+              <strong>{completion().verified ? '目标模式已完成' : '目标模式已结束 · 未验收'}</strong>
+              <Show when={goalElapsedLabel(completion().elapsed_seconds)}>{elapsed =>
+                <span title="从创建目标到结束，包含等待时间">总用时 {elapsed()}</span>
+              }</Show>
+            </div>
+          }</Show>
           <Show when={props.message.verification?.validator === 'disabled' && verificationStatus() === 'NOT_REQUIRED'}>
             <div class="mb-3 text-xs text-[#89969e]">结果验证已关闭</div>
           </Show>
           <Show when={verificationSummary()}>
             <div
-              class={`mb-3 max-w-xl overflow-hidden rounded-xl border bg-[#0d1317] ${
-                verificationStatus() === 'VERIFIED'
-                  ? 'border-[#285344]'
-                  : verificationStatus() === 'PARTIAL'
-                    ? 'border-[#594524]'
-                    : 'border-[#3a444b]'
-              }`}
+              class="verification-card mb-3 max-w-xl overflow-hidden rounded-xl border"
+              data-verification-status={verificationStatus()}
+              data-advisory={advisory()}
             >
               <button
                 type="button"
                 data-ripple
                 data-verification-score-toggle
                 aria-expanded={verificationExpanded()}
-                aria-controls={`verification-details-${props.message.id}`}
+                aria-controls={`verification-details-${props.message.id}` + (advisory() && canConfirmOutcome() ? ` verification-actions-${props.message.id}` : '')}
                 onClick={() => setVerificationExpanded((value) => !value)}
                 class="flex w-full items-center gap-3 px-3 py-2 text-left"
               >
-                <span
-                  class={`h-2 w-2 flex-shrink-0 rounded-full ${
-                    verificationStatus() === 'VERIFIED'
-                      ? 'bg-[#52d6a0]'
-                      : verificationStatus() === 'PARTIAL'
-                        ? 'bg-[#f1a02b]'
-                        : 'bg-[#8b98a1]'
-                  }`}
-                />
-                <span class="min-w-0 flex-1">
+                <span aria-hidden="true" class="verification-marker h-2 w-2 flex-shrink-0 rounded-full"/>
+                <span class="verification-summary min-w-0 flex-1">
                   <span class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                    <span class="text-[11px] font-semibold text-[#dce5ea]">{props.message.verification?.advisory ? '参考置信度' : '综合评分'}</span>
-                    <span class="text-[10px] text-[#89969e]">{verificationStatusLabel()}</span>
+                    <span class="text-[11px] font-semibold text-[#dce5ea]">{advisory() ? '参考置信度' : '综合评分'}</span>
+                    <Show when={advisory()}>
+                      <span class="verification-value font-semibold tabular-nums">{verificationScoreText()}</span>
+                    </Show>
+                    <span class={advisory() ? 'sr-only' : 'text-[10px] text-[#89969e]'}>{verificationStatusLabel()}</span>
                   </span>
-                  <span class="block truncate text-[11px] text-[#9eabb3]" title={verificationBrief()}>
+                  <span class="verification-brief block truncate text-[11px] text-[#9eabb3]" title={verificationBrief()}>
                     {verificationBrief()}
                   </span>
                 </span>
                 <span class="flex flex-shrink-0 items-center gap-2">
-                  <span class={`text-sm font-semibold tabular-nums ${
-                    verificationStatus() === 'VERIFIED'
-                      ? 'text-[#8ce8c2]'
-                      : verificationStatus() === 'PARTIAL'
-                        ? 'text-[#ffc176]'
-                        : 'text-[#b8c2cc]'
-                  }`}>
-                    {props.message.verification?.advisory && props.message.verification?.validator === 'semantic_unavailable' && !verificationScore()
-                      ? '暂无法评估' : `${verificationScore()}%`}
-                  </span>
+                  <Show when={!advisory()}>
+                    <span class="verification-value text-sm font-semibold tabular-nums">{verificationScoreText()}</span>
+                  </Show>
                   <span class="verification-disclosure-label">{verificationExpanded() ? '收起' : '详情'}</span>
                   <svg
                     viewBox="0 0 20 20"
@@ -1664,36 +1725,34 @@ function MessageItem(props: MessageItemProps) {
                 </span>
               </button>
 
-              <Show when={props.message.verification?.advisory}>
-                <div class="border-t border-[#273138] px-3 py-2 text-[11px] text-[#89969e]">
-                  {props.message.verification?.delivery_state === 'accepted' ? '已接受并完成，原有问题仍保留。' : '结果已交付，可继续聊天。'} 点击上方查看需要核对的内容；分数不代表事实正确率。
-                </div>
-              </Show>
               <Show when={canConfirmOutcome()}>
-                <div class="border-t border-[#273138] px-3 py-2.5">
+                <div id={`verification-actions-${props.message.id}`} hidden={advisory() && !verificationExpanded()}
+                  class="border-t border-[#273138] px-3 py-2.5">
                   <div class="space-y-2.5">
-                    <div class="flex flex-wrap items-center justify-between gap-2">
-                    <span class="text-[11px] text-[#c8b382]">
-                      {props.message.verification?.advisory ? '你可以接受当前结果，也可以提出修改。' : outcomeConfirmationState() === 'modification_requested'
-                        ? '上次修改未通过，可以继续补充要求'
-                        : outcomeConfirmationState() === 'repair_exhausted'
-                          ? '已到重试上限，可以提高上限后继续'
-                        : outcomeConfirmationState() === 'objective_failure'
-                          ? '客观检查未通过，请要求修改'
-                          : '确认是否接受当前结果'}
-                    </span>
-                    <Show when={!props.message.verification?.advisory}><label class="flex items-center gap-1.5 text-[10px] text-[#89969e]">
-                      重试上限
-                      <select
-                        value={outcomeRepairLimit()}
-                        disabled={outcomeActionPending() || sessionStore.isRunning()}
-                        onChange={event => setOutcomeRepairLimit(Number(event.currentTarget.value))}
-                        class="rounded-md border border-[#34414a] bg-[#0b1115] px-1.5 py-1 text-[#dce5ea]"
-                      >
-                        <For each={[1, 2, 3, 4, 5]}>{value => <option value={value}>{value} 次</option>}</For>
-                      </select>
-                    </label></Show>
-                    </div>
+                    <Show when={!advisory()}>
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <span class="text-[11px] text-[#c8b382]">
+                          {outcomeConfirmationState() === 'modification_requested'
+                            ? '上次修改未通过，可以继续补充要求'
+                            : outcomeConfirmationState() === 'repair_exhausted'
+                              ? '已到重试上限，可以提高上限后继续'
+                            : outcomeConfirmationState() === 'objective_failure'
+                              ? '客观检查未通过，请要求修改'
+                              : '确认是否接受当前结果'}
+                        </span>
+                        <label class="flex items-center gap-1.5 text-[10px] text-[#89969e]">
+                          重试上限
+                          <select
+                            value={outcomeRepairLimit()}
+                            disabled={outcomeActionPending() || sessionStore.isRunning()}
+                            onChange={event => setOutcomeRepairLimit(Number(event.currentTarget.value))}
+                            class="rounded-md border border-[#34414a] bg-[#0b1115] px-1.5 py-1 text-[#dce5ea]"
+                          >
+                            <For each={[1, 2, 3, 4, 5]}>{value => <option value={value}>{value} 次</option>}</For>
+                          </select>
+                        </label>
+                      </div>
+                    </Show>
                     <div class="flex flex-wrap justify-end gap-2">
                     <button
                       type="button"
@@ -1753,19 +1812,21 @@ function MessageItem(props: MessageItemProps) {
                 </div>
               </Show>
 
-              <Show when={verificationExpanded()}>
-                <div
-                  id={`verification-details-${props.message.id}`}
-                  data-verification-score-details
-                  class="border-t border-[#273138] px-3 py-2.5 text-[11px] text-[#aebbc3]"
-                >
+              <div
+                id={`verification-details-${props.message.id}`}
+                hidden={!verificationExpanded()}
+                data-verification-score-details
+                class="border-t border-[#273138] px-3 py-2.5 text-[11px] text-[#aebbc3]"
+              >
+                <Show when={verificationExpanded()}>
                   <For each={verificationProblems().slice(0, 3)}>{problem => <div class="mb-2 leading-relaxed">
                     <span class="font-semibold text-[#ffc176]">{problem.status === 'failed' ? '需要修改' : '尚未核实'}：{problem.title}</span>
                     <div class="mt-1">{problem.reason}</div>
                   </div>}</For>
                   <Show when={verificationProblems().length > 3}><div class="text-[#9eabb3]">另有{verificationProblems().length - 3}项内容需要核对。</div></Show>
-                  <Show when={!verificationProblems().length}><div>目前未发现明确的问题；仍建议核对重要结论。</div></Show>
-                  <Show when={!props.message.verification?.advisory}>
+                  <Show when={!verificationProblems().length}><div>目前未发现明确的问题，仍建议核对重要结论。</div></Show>
+                  <Show when={advisory()}><div class="mt-1 text-[#89969e]">置信度仅供参考，不代表事实正确率。</div></Show>
+                  <Show when={!advisory()}>
                   <Show when={verificationNarrative()}>
                     <div class="mb-2 rounded-lg border border-[#2b3941] bg-[#111a1f] px-2.5 py-2 leading-relaxed text-[#cbd5db]">
                       {verificationNarrative()}
@@ -1804,8 +1865,8 @@ function MessageItem(props: MessageItemProps) {
                     </div>
                   </Show>
                   </Show>
-                </div>
-              </Show>
+                </Show>
+              </div>
             </div>
           </Show>
           
@@ -1818,9 +1879,12 @@ function MessageItem(props: MessageItemProps) {
               <div class="user-message-edit-footer"><small>{editPermissionPending() ? '等待桌面权限确认' : '从这里重新运行后续对话；不会撤销已执行的操作。'}</small><button type="button" disabled={editPending()} onClick={() => setEditing(false)}>取消</button><button type="button" disabled={editPending() || sessionStore.isRunning() || !editText().trim() || editPermissionPending()} onClick={() => void submitEdit()}>{editPending() ? '发送中…' : '发送'}</button></div>
             </div>
           </Show>
-          <Show when={!editing() && (displayContent() || (props.message.content_blocks?.length || 0) > 0 || props.renderResultContent)}>
+          <Show when={!editing() && (props.message.content || (props.message.content_blocks?.length || 0) > 0 || props.renderResultContent)}>
             <div
               data-message-result-body
+              data-answer={props.message.role === 'assistant' && (!props.displayMode || props.displayMode === 'default')
+                && !isWorkflowNarration() && !isLiveProcess() && props.message.presentation !== 'async_completion'
+                && !asyncCompletionAlert() && !humanReviewAlert() && !props.message.metadata?.goal_stage_result}
               class={`rounded-2xl ${
                 props.displayMode === 'commentary' || isWorkflowNarration()
                   ? 'border border-[#31536a] bg-[#0e1820] px-4 py-3.5'
@@ -1839,7 +1903,9 @@ function MessageItem(props: MessageItemProps) {
                       ? '任务进展与结果'
                     : isLiveProcess()
                       ? '实时过程'
-                      : props.displayMode === 'process'
+                      : props.message.presentation === 'async_completion' || asyncCompletionAlert()
+                      ? '异步作业回执'
+                      : props.displayMode === 'process' || props.message.metadata?.goal_stage_result === true
                       ? '阶段结果'
                       : '最终结果'}
                 </div>
@@ -1857,13 +1923,14 @@ function MessageItem(props: MessageItemProps) {
                             when={isJsonText(String(displayContent() || ''))}
                             fallback={
                               <Show
-                                when={isWorkflowNarration() && String(props.message.id || '').startsWith('workflow-run:')}
+                                 when={allowSessionActions() && isWorkflowNarration() && String(props.message.id || '').startsWith('workflow-run:')}
                                 fallback={<MarkdownContent
                                 content={desktop && props.message.role === 'user' ? String(displayContent() || '').replace(
                                   /^(### File: [^\n]+\n)Path: (@roots\/[^\n]+)/gm,
                                   (_, heading, path) => heading + '项目文件：' + displayWorkspacePath(path, desktop),
                                 ) : String(displayContent() || '')}
-                                role={props.message.role}
+                                 role={props.message.role}
+                                 allowSessionActions={allowSessionActions()}
                                 fileAliases={props.fileAliases}
                                 renderKey={String(props.message.id || 'message')}
                                 class="text-sm text-[#dee3e8]"
@@ -1879,7 +1946,7 @@ function MessageItem(props: MessageItemProps) {
                           </Show>
                         }
                       >
-                        {(alert) => <AsyncJobCompletionCard alert={alert()} toolText={props.message.metadata?.tool_result_text} />}
+                        {(alert) => <AsyncJobCompletionCard alert={alert()} toolText={props.message.metadata?.tool_result_text} goalReceipt={props.message.metadata?.goal_receipt} />}
                       </Show>
                     }
                   >
@@ -1888,8 +1955,20 @@ function MessageItem(props: MessageItemProps) {
                 </div>
                 </UserMessageText>
               </Show>
+              <For each={userMessage()?.refs}>{reference =>
+                <details class="sent-smart-ref">
+                  <summary title={reference.title}>引用 · {reference.title}</summary>
+                  <Show when={pageSelectionPreview(reference.text)} fallback={<pre tabIndex={0}>{reference.text}</pre>}>
+                    {preview => <>
+                      <p>{preview()}</p>
+                      <details><summary>查看完整引用</summary><pre tabIndex={0}>{reference.text}</pre></details>
+                    </>}
+                  </Show>
+                </details>
+              }</For>
               <StructuredContentBlocks
                 blocks={props.message.content_blocks}
+                allowSessionActions={allowSessionActions()}
                 class={props.message.content ? 'mt-3' : ''}
               />
               {props.renderResultContent?.()}
@@ -1943,7 +2022,7 @@ function MessageItem(props: MessageItemProps) {
             </details>
           </Show>
 
-          <Show when={props.message.role === 'assistant' && wikiActions().length > 0}>
+           <Show when={allowSessionActions() && props.message.role === 'assistant' && wikiActions().length > 0}>
             <div class="space-y-3">
               <For each={wikiActions()}>
                 {(action) => <WikiActionCard action={action} />}
@@ -1984,6 +2063,7 @@ function MessageItem(props: MessageItemProps) {
                           messageId={props.message.id}
                           tool={tool}
                           index={index()}
+                          allowSessionActions={allowSessionActions()}
                           showResearchAction={visibleResearchActionIndexes().has(index())}
                         />
                       )}
@@ -1999,21 +2079,23 @@ function MessageItem(props: MessageItemProps) {
               <Show when={copied()}><span role="status" class="text-xs">已复制</span></Show>
               <time>{responseTime()}</time>
               <button type="button" aria-label={copied() ? '已复制消息' : '复制消息'} title="复制" onClick={() => void copyResponse()}><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="8" y="8" width="12" height="12" rx="3"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg></button>
-              <button type="button" aria-label="编辑消息" title={sessionStore.isRunning() ? '任务结束后可编辑' : '再次编辑'} disabled={sessionStore.isRunning()} onClick={() => { setEditText(props.message.content); setEditError(''); setEditing(true); }}><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m15 4 5 5M4 20l5-1L20 8a2 2 0 0 0-5-5L4 14z"/></svg></button>
+              <Show when={allowSessionActions()}>
+                <button type="button" aria-label="编辑消息" title={sessionStore.isRunning() ? '任务结束后可编辑' : '再次编辑'} disabled={sessionStore.isRunning()} onClick={() => { setEditText(props.message.content); setEditError(''); setEditing(true); }}><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m15 4 5 5M4 20l5-1L20 8a2 2 0 0 0-5-5L4 14z"/></svg></button>
+              </Show>
             </div>
           </Show>
           <Show when={editError()}><p role="alert" class="user-message-edit-error">{editError()}</p></Show>
           <Show when={props.message.role === 'user' && forkError()}><p role="alert" class="user-message-edit-error">{forkError()}</p></Show>
           {/* Usage info */}
-          <Show when={props.message.usage}>
-            <div class="mt-3 inline-flex items-center gap-2 rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1 text-[11px] text-[#9faeb7]">
+          <Show when={props.message.usage && !showResponseActions()}>
+            <div class="mt-3 inline-flex items-center gap-2 text-[11px] text-[#9faeb7]">
               令牌 {props.message.usage!.prompt_tokens} / {props.message.usage!.completion_tokens} / {props.message.usage!.total_tokens}
               <Show when={responseTime()}>{(time) => <span>· {time()}</span>}</Show>
             </div>
           </Show>
 
           <Show when={showResponseActions()}>
-            <div class="group/response-actions mt-2 flex items-center gap-1 text-[#7f8b93]">
+            <div class="message-receipt-actions group/response-actions mt-2 flex flex-wrap items-center gap-1 text-[#7f8b93]">
               <span class="group relative inline-flex">
                 <button
                   type="button"
@@ -2039,6 +2121,35 @@ function MessageItem(props: MessageItemProps) {
                   {copied() ? '已复制' : '复制回答'}
                 </span>
               </span>
+              <Show when={allowSessionActions()}>
+                <span class="group relative inline-flex">
+                  <button
+                    type="button"
+                    class="message-keeper inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-[#20282d] hover:text-[#dce5ea]"
+                    aria-label="收藏与整理"
+                    aria-haspopup="dialog"
+                    onClick={event => {
+                      const body = event.currentTarget.closest('[data-message-id]')?.querySelector('[data-message-result-body]');
+                      const citations = body?.querySelectorAll<HTMLButtonElement>(
+                        'button.evidence-source-btn[data-citation-kind="evidence"]');
+                      const ids = Array.from(citations || [], button => button.dataset.evidenceId || '').filter(Boolean);
+                      window.dispatchEvent(new CustomEvent('tcode-open-paper-wiki', {
+                        detail: {saveText:props.message.content || displayContent(), answerIds:[...new Set(ids)], origin:'chat'},
+                      }));
+                    }}
+                  >
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M5 4h11a2 2 0 0 1 2 2v14H7a2 2 0 0 1-2-2V4Z" />
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M8 8h7M8 12h7M8 16h4" />
+                    </svg>
+                    <span aria-hidden="true">收藏与整理</span>
+                  </button>
+                  <span role="tooltip" class="pointer-events-none absolute bottom-full left-1/2 z-30 mb-1.5 -translate-x-1/2 whitespace-nowrap rounded-md border border-[#3e484f] bg-[#11171b] px-2 py-1 text-[11px] text-[#dce5ea] opacity-0 shadow-lg transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                    收藏原文或整理到 Wiki
+                  </span>
+                </span>
+              </Show>
+              <Show when={allowSessionActions()}>
               <span class="group relative inline-flex">
                 <button
                   type="button"
@@ -2065,8 +2176,19 @@ function MessageItem(props: MessageItemProps) {
                   {sessionStore.isRunning() ? '当前回答结束后可分支' : '从此回答分支到新聊天'}
                 </span>
               </span>
-              <button type="button" class="side-chat-response-trigger" aria-label="针对这条回复打开侧聊"
+              <button type="button" class="side-chat-response-trigger" aria-label="针对这条回复打开侧聊" data-hint=""
                 onClick={()=>window.dispatchEvent(new CustomEvent('tcode-open-side-chat',{detail:{parentSessionId:sessionStore.currentSessionId(),sourceMessageId:props.message.id}}))}>侧聊</button>
+              </Show>
+              <Show when={props.message.usage}>{usage =>
+                <details class="response-usage">
+                  <summary title="查看令牌用量" aria-label="查看令牌用量">
+                    <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                      <path d="M4 16v-4m6 4V4m6 12V8"/>
+                    </svg>
+                  </summary>
+                  <span>输入 {usage().prompt_tokens} · 输出 {usage().completion_tokens} · 共 {usage().total_tokens} 令牌</span>
+                </details>
+              }</Show>
               <Show when={responseTime()}>
                 <span class="ml-1 text-[11px] opacity-0 transition-opacity group-hover/response-actions:opacity-100 group-focus-within/response-actions:opacity-100">
                   {responseTime()}

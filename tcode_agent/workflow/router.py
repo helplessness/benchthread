@@ -8,23 +8,11 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 from .clarifications import missing_required_fields_from_contract
+from .models import _truthy
 from .registry import WorkflowTemplateRegistry
 from .input_bindings import bind_workflow_request
 # Compatibility exports; only used for explicitly selected legacy agents.
 from .legacy_protein_routing import guard_protein_design_brainstorming_route, is_protein_design_brainstorm_mode
-
-def _metadata_bool(value: Any, *, default: bool = True) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, str):
-        normalized = value.strip().lower()
-        if normalized in {"0", "false", "no", "off", "disabled"}:
-            return False
-        if normalized in {"1", "true", "yes", "on", "enabled"}:
-            return True
-        return default
-    return bool(value)
-
 
 def _metadata_float(value: Any, *, default: float) -> float:
     try:
@@ -74,8 +62,8 @@ def _workflow_routing_config(template) -> dict[str, Any]:
     ).strip()
     return {
         "configured": configured,
-        "enabled": _metadata_bool(routing.get("enabled"), default=True),
-        "auto_start": _metadata_bool(routing.get("auto_start"), default=configured),
+        "enabled": _truthy(routing.get("enabled"), default=True),
+        "auto_start": _truthy(routing.get("auto_start"), default=configured),
         "match_threshold": max(
             0.1,
             min(0.95, _metadata_float(routing.get("match_threshold"), default=0.38)),

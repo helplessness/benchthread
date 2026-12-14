@@ -1,5 +1,5 @@
 import { createSignal, Show } from 'solid-js';
-import FeedbackDialog, { showFeedback } from './FeedbackDialog';
+import { SettingsFormDialog, showFeedback } from './FeedbackDialog';
 import { changeAccountPassword, type AuthUser } from '../api/auth';
 
 function PasswordDialog(props: { email: string; setup: boolean; onClose: () => void; onSaved: () => void }) {
@@ -8,6 +8,7 @@ function PasswordDialog(props: { email: string; setup: boolean; onClose: () => v
   const [confirm, setConfirm] = createSignal('');
   const [error, setError] = createSignal('');
   const [saving, setSaving] = createSignal(false);
+  let form!: HTMLFormElement;
 
   async function save(event: SubmitEvent) {
     event.preventDefault();
@@ -30,9 +31,9 @@ function PasswordDialog(props: { email: string; setup: boolean; onClose: () => v
     await showFeedback('下次登录这个账号时，请使用新密码。', { title: '密码已保存', tone: 'success' });
   }
 
-  return <FeedbackDialog title={props.setup ? '设置登录密码' : '修改密码'} eyebrow={props.email}
-    onClose={() => { if (!saving()) props.onClose(); }}>
-    <form class="settings-form" onSubmit={save}>
+  return <SettingsFormDialog title={props.setup ? '设置登录密码' : '修改密码'} eyebrow={props.email}
+    dirty={!!(current() || next() || confirm())} busy={saving()} onClose={props.onClose} onSave={() => form.requestSubmit()}>
+    {requestClose => <form ref={form} class="settings-form" onSubmit={save}>
       <Show when={!props.setup}>
         <label>当前密码<input type="password" autocomplete="current-password" required autofocus
           value={current()} onInput={event => setCurrent(event.currentTarget.value)} /></label>
@@ -44,11 +45,11 @@ function PasswordDialog(props: { email: string; setup: boolean; onClose: () => v
         value={confirm()} onInput={event => setConfirm(event.currentTarget.value)} /></label>
       <Show when={error()}><p role="alert">{error()}</p></Show>
       <footer class="feedback-dialog-actions">
-        <button type="button" disabled={saving()} onClick={props.onClose}>取消</button>
+        <button type="button" disabled={saving()} onClick={requestClose}>取消</button>
         <button class="feedback-primary" type="submit" disabled={saving()}>保存密码</button>
       </footer>
-    </form>
-  </FeedbackDialog>;
+    </form>}
+  </SettingsFormDialog>;
 }
 
 export default function AccountSecuritySettings(props: { user: AuthUser; onPasswordSaved: () => void }) {

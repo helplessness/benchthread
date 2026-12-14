@@ -1,16 +1,14 @@
-import { createEffect, createSignal, lazy, onCleanup, onMount, Show, Suspense } from 'solid-js';
+import { createSignal, onMount, Show } from 'solid-js';
 import App from '../App';
 import { ClientPlatformContext } from '../clientPlatform';
 import { desktopPlatform } from './desktopPlatform';
 import { enterLocalWorkspace, getDesktopAccounts, login, registerDesktopAccount, type DesktopAccounts } from '../api/auth';
 import { createAccountSession } from '../stores/accountSession';
-import type { SettingsSection } from '../utils/settingsSections';
 import LoginForm from '../components/LoginForm';
-import { AppLoading, LazyPanelFallback } from '../components/WorkspaceLoading';
+import { AppLoading } from '../components/WorkspaceLoading';
+import { createSettingsWindow } from '../components/SettingsWindow';
 import DesktopStudioShell from './DesktopStudioShell';
 import DesktopAccountActions from './DesktopAccountActions';
-
-const SettingsWorkspace = lazy(() => import('../components/SettingsWorkspace'));
 
 function DesktopLogin(props: {accounts: DesktopAccounts}) {
   const [registering, setRegistering] = createSignal(false);
@@ -46,24 +44,7 @@ export default function DesktopApp() {
   const [accounts, setAccounts] = createSignal<DesktopAccounts>({accounts: [], local_workspace: false, can_register: false});
   onMount(() => { void getDesktopAccounts().then(setAccounts).catch(error => console.warn('无法读取最近账号列表：', error)); });
 
-  const [section, setSection] = createSignal<SettingsSection>('general');
-  const [settingsOpen, setSettingsOpen] = createSignal(false);
-  function openSettings(next?: SettingsSection) {
-    if (next) setSection(next);
-    setSettingsOpen(true);
-  }
-  function SettingsWindow(props: {workspaceId?: string}) {
-    createEffect(() => document.body.classList.toggle('settings-dialog-open', settingsOpen()));
-    onCleanup(() => document.body.classList.remove('settings-dialog-open'));
-    return <Show when={settingsOpen()}>
-      <dialog class="tcode-settings-window" aria-label="设置" ref={element => queueMicrotask(() => element.isConnected && element.showModal())}
-        onCancel={event => {event.preventDefault(); setSettingsOpen(false);}}>
-        <header><b>设置</b><button aria-label="关闭设置窗口" onClick={() => setSettingsOpen(false)}>×</button></header>
-        <div><Suspense fallback={<LazyPanelFallback/>}><SettingsWorkspace initialSection={section()} workspaceId={props.workspaceId}
-          account={session.user() || undefined} onPasswordSaved={session.passwordSaved}/></Suspense></div>
-      </dialog>
-    </Show>;
-  }
+  const { openSettings, SettingsWindow } = createSettingsWindow(() => session.user() || undefined, session.passwordSaved);
 
   return <ClientPlatformContext.Provider value={desktopPlatform}><Show when={!session.checking()} fallback={<AppLoading label="正在打开本机工作区…"/>}>
     <Show when={session.scope()} keyed fallback={session.failed()

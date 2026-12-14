@@ -12,7 +12,7 @@ from graders.artifact import grade_artifacts
 from graders.biodesign_depth import grade_biodesign_depth
 from graders.combin_rank import grade_combin_rank
 from graders.constraint import grade_constraints
-from graders.evidence_trace import grade_evidence_trace
+from graders.evidence_trace import grade_approval_trace, grade_evidence_trace, grade_interrupted_delivery
 from graders.general_task import grade_general_task
 from graders.protein_rank import grade_json_valid, grade_protein_rank
 from graders.team_trace import grade_team_trace
@@ -47,6 +47,8 @@ def grade_trial(
     scores.update(grade_constraints(raw, result.final_output))
     scores.update(grade_tool_trace(raw, result.tool_calls))
     scores.update(grade_team_trace(raw, getattr(result, "subagent_calls", [])))
+    scores.update(grade_interrupted_delivery(raw, getattr(result, "messages", []), result.final_output))
+    scores.update(grade_approval_trace(raw, getattr(result, "approval_trace", None)))
     scores.update(
         grade_evidence_trace(
             raw,

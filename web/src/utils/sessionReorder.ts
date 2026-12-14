@@ -12,7 +12,7 @@ export function sessionDragSort(host: HTMLElement, callbacks: {
   start: () => void; drop: (id: string, target: string, kind?:string) => void; end: () => void;
 }) {
   let pending: { id: number; x: number; y: number; row: HTMLElement } | undefined;
-  let active: { rows: HTMLElement[]; tops: number[]; heights: number[]; from: number; to: number; scroll: number } | undefined;
+  let active: { rows: HTMLElement[]; tops: number[]; heights: number[]; from: number; to: number; scroller: HTMLElement; scroll: number } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined, frame = 0, pointerY = 0, suppressClick = false;
   const animations = new Set<Animation>();
   const reduced = () => matchMedia('(prefers-reduced-motion: reduce)').matches || document.documentElement.dataset.reduceMotion === 'true';
@@ -23,7 +23,7 @@ export function sessionDragSort(host: HTMLElement, callbacks: {
   const paint = () => {
     if (!active || !pending) return;
     const d = active;
-    let delta = pointerY - pending.y + host.scrollTop - d.scroll;
+    let delta = pointerY - pending.y + d.scroller.scrollTop - d.scroll;
     if(pending.row.dataset.sortGroup!==undefined&&pending.row.dataset.workspaceSortId===undefined){
       const last=d.rows.length-1;
       delta=Math.max(d.tops[0]-d.tops[d.from],Math.min(d.tops[last]+d.heights[last]-d.tops[d.from]-d.heights[d.from],delta));
@@ -40,10 +40,10 @@ export function sessionDragSort(host: HTMLElement, callbacks: {
   };
   const tick = () => {
     if (!active || !pending) return;
-    const rect = host.getBoundingClientRect();
+    const rect = active.scroller.getBoundingClientRect();
     if (pointerY > rect.top && pointerY < rect.bottom) {
       const speed = pointerY < rect.top + 32 ? -10 : pointerY > rect.bottom - 32 ? 10 : 0;
-      if (speed) { host.scrollTop += speed; paint(); }
+      if (speed) { active.scroller.scrollTop += speed; paint(); }
     }
     frame = requestAnimationFrame(tick);
   };
@@ -81,7 +81,9 @@ export function sessionDragSort(host: HTMLElement, callbacks: {
         && r.dataset.sortGroup===row.dataset.sortGroup && r.dataset.sessionPinned === row.dataset.sessionPinned);
       const from = group.indexOf(row); if (from < 0) { pending = undefined; callbacks.end(); return; }
       const bounds = group.map(r => r.getBoundingClientRect());
-      active = {rows:group,tops:bounds.map(r=>r.top),heights:bounds.map(r=>r.height),from,to:from,scroll:host.scrollTop};
+      const scroller = getComputedStyle(host).overflowY === 'visible'
+        ? host.closest<HTMLElement>('.studio-explorer') || host : host;
+      active = {rows:group,tops:bounds.map(r=>r.top),heights:bounds.map(r=>r.height),from,to:from,scroller,scroll:scroller.scrollTop};
       suppressClick = true; row.classList.add('is-session-dragging'); host.classList.add('is-session-sorting');
       host.setPointerCapture(pending.id); frame = requestAnimationFrame(tick);
     }, 320);

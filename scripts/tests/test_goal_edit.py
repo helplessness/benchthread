@@ -156,3 +156,88 @@ def test_edit_reconciles_durable_wait(tmp_path, monkeypatch, case):
         assert answered['goal']['status'] == (control or expected)
         assert answered['goal']['rounds_used'] == 2 and answered['goal']['questions'][0]['answer'] == answer
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("revoked", ["permission", "route", "current_config", "target_tool"])
+@pytest.mark.parametrize("phase", ["contract", "queue_preparation", "claim_write"])
+def test_goal_review_respects_permission_revoked_before_queue_write(tmp_path, monkeypatch, revoked, phase):
+    from types import SimpleNamespace
+    from tcode_agent.config.manager import ConfigManager
+    from tcode_agent.runtime.shared_tracker import SharedTracker
+    from tcode_agent.server import _shared, goal_computation
+
+    for key in ("TCODE_WORKDIR", "TCODE_CONFIG_ROOT"):
+        monkeypatch.setenv(key, str(tmp_path))
+    monkeypatch.setenv("TCODE_SHARED_TRACKER_DB_PATH", str(tmp_path / "fixture-tracker.sqlite"))
+    monkeypatch.setattr(SessionManager, "_sessions", {})
+    monkeypatch.setattr(SessionManager, "_loaded", False)
+    monkeypatch.setattr(SessionManager, "_lock", None)
+    allowed = True
+    submit = "mcp_job-protocol-mcp_submit_job"
+    target = "simple-demo-mcp"
+    target_tool = f"mcp_{target}_echo_text"
+    initial = {"agent": {"build": {"permission": {submit: "allow"}}}}
+    config_path = tmp_path / "tcode.json"
+    config_path.write_text(json.dumps(initial))
+
+    def revoke():
+        nonlocal allowed
+        allowed = False
+        if revoked in {"current_config", "target_tool"}:
+            rules = {submit: "deny"} if revoked == "current_config" else {submit: "allow", target_tool: "deny"}
+            config_path.write_text(json.dumps({"agent": {"build": {"permission": rules}}}))
+
+    agent = SimpleNamespace(_resolve_permission_action=lambda _: "deny" if revoked == "permission" and not allowed else "allow")
+    monkeypatch.setattr(goal_mode.ServerState, "get_or_create_agent", lambda *a, **kw: agent)
+    monkeypatch.setattr(goal_mode.ServerState, "is_running", lambda _: False)
+    monkeypatch.setattr("tcode_agent.mcp.route_permissions.get_agent_allowed_routed_servers",
+                        lambda _: set() if revoked == "route" and not allowed else {target})
+
+    async def validate(**_):
+        if phase == "contract":
+            revoke()
+
+    original_change = goal_computation.change_goal
+
+    async def change(*args, **kwargs):
+        result = await original_change(*args, **kwargs)
+        if phase == "claim_write" and any(v["status"] == "claimed" for v in kwargs.get("computation_reviews", {}).values()):
+            revoke()
+        return result
+
+    writes = Mock()
+
+    async def queue(*args, admission, **kwargs):
+        if phase == "queue_preparation":
+            revoke()
+        try:
+            async with admission():
+                writes()
+        except PermissionError as exc:
+            return {"status": "failed", "error": str(exc)}
+        return {"status": "queued", "identifier": "LOCAL-fixture"}
+
+    enqueue = AsyncMock(side_effect=queue)
+    monkeypatch.setattr("tcode_agent.mcp._proxy._validate_target_args_contract", validate)
+    monkeypatch.setattr(goal_computation, "change_goal", change)
+    monkeypatch.setattr(_shared, "_enqueue_approved_proxy_review", enqueue)
+
+    async def exercise():
+        goal = dict(id="g", status="needs_input", objective="回显合成文本", criteria="收到真实回显", deadline=time.time()+90,
+                    max_rounds=4, rounds_used=1, steps_per_round=3, updated_at=time.time(), run_ids=["prior"])
+        session = await SessionManager.create(workdir=str(tmp_path), agent_name="build", metadata={"goal_mode": goal})
+        review = SharedTracker.upsert_review(dict(id="echo-review", status="approved", tool_server=target,
+            tool_name="echo_text", tool_args={"text": "fixture"}, review_data=dict(
+                session_id=session.id, origin_request_id="prior", proxy_source="job_protocol_submit",
+                goal_computation={"goal_id": "g", "max_submissions": 1})), session.workdir)
+        with ConfigManager.bind_snapshot("fixture", initial, workdir=str(tmp_path)):
+            result = await goal_computation.resume_approved_computation(review)
+            assert ConfigManager.get_agent("build")["permission"][submit] == "allow"
+        assert result["status"] == "failed" and not result["started"], result
+        writes.assert_not_called()
+        assert enqueue.await_count == int(phase != "contract")
+        assert goal_mode.public_goal(session)["computation_reviews"][review["id"]]["status"] == "failed"
+        assert not (await goal_computation.resume_approved_computation(review))["started"]
+        writes.assert_not_called()
+
+    asyncio.run(exercise())

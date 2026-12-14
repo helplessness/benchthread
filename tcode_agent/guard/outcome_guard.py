@@ -63,10 +63,12 @@ class OutcomeValidationResult:
     criterion_assessments: dict[str, str] = field(default_factory=dict)
     # Ephemeral handoff for goal chat only; never project private source excerpts.
     goal_repair_sources: list = field(default_factory=list, repr=False)
+    evidence_gap: str = field(default="", repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         value = asdict(self)
         value.pop("goal_repair_sources")
+        value.pop("evidence_gap")
         return value
 
 
@@ -686,14 +688,6 @@ def apply_user_outcome_confirmation(
     return adjudicated
 
 
-def _validator_timeout_seconds() -> float:
-    try:
-        raw = float(os.environ.get("TCODE_OUTCOME_VALIDATOR_TIMEOUT_SECONDS", "90"))
-    except Exception:
-        raw = 90.0
-    return max(5.0, min(raw, 300.0))
-
-
 def _validator_max_tokens() -> int:
     try:
         raw = int(os.environ.get("TCODE_OUTCOME_VALIDATOR_MAX_TOKENS", "2048"))
@@ -1049,6 +1043,14 @@ async def _semantic_validation(
                    "Give 1-4 objects with call_id and a verbatim quote (24-480 characters) from the result "
                    "supporting each omission. Otherwise omit this key, especially for missing data, "
                    "unsupported conclusions, new execution, artifacts, unresolved requirements or authority.")
+    if ledger.ordinary_source_review:
+        prompt += ("\nFor source-dependent conclusions check the particular record and passage, not merely a "
+                   "successful call, link, file path or a different record in a batch. A heading index is not "
+                   "body text. Qualify a claim to what the observed excerpt actually establishes. "
+                   "Only for a material unresolved factual question with a plausible permitted read-only "
+                   "check, return evidence_gap as one short question in the user's language, not commands "
+                   "or a URL, and verdict partial. Do not suggest a check already exhausted, forbidden by "
+                   "the user, or unnecessary for the requested conclusion. Otherwise omit evidence_gap.")
     timeout_seconds = policy["timeout"]
     options = _semantic_provider_options(provider)
     options["max_tokens"] = min(options["max_tokens"], policy["max_tokens"])
@@ -1133,6 +1135,9 @@ async def _semantic_validation(
                   if isinstance(item, dict) and item.get("status") in {"failed", "unverified"}][:5]
         if isinstance(parsed.get("findings"), list) else [],
         validator="semantic",
+        evidence_gap=(parsed["evidence_gap"].strip()[:320] if verdict in {"partial", "repair"}
+                      and ledger.ordinary_source_review
+                      and isinstance(parsed.get("evidence_gap"), str) else ""),
         goal_repair_sources=parsed["goal_repair_sources"]
         if (offer_sources and parsed.get("verdict") == "repair" and not needs_user_confirmation
             and isinstance(parsed.get("goal_repair_sources"), list) and 1 <= len(parsed["goal_repair_sources"]) <= 4) else [],
@@ -1190,6 +1195,25 @@ async def validate_outcome(
             raise
         result = OutcomeValidationResult(verdict="partial", validator="semantic_unavailable",
             failed_criteria=["结果验证暂不可用，当前置信度无法充分评估"], verification_status="PARTIAL")
+    if ledger.ordinary_source_review:
+        from ..runtime.source_receipts import LABELS, checked_citations
+
+        records = [row for entry in ledger.entries for row in entry.references.get("source_records", [])]
+        mismatches = list(dict.fromkeys(
+            (url, level, status) for url, level, status in (checked_citations(candidate, records) if records else [])
+            if status != "observed"))
+        if mismatches:
+            # Model agreement cannot turn the wrong receipt depth into a verified conclusion.
+            if result.verdict == "pass":
+                result.verdict = "partial"
+                result.goal_status = "UNVERIFIED"
+                result.verification_status = "PARTIAL"
+            result.confidence = min(result.confidence, 0.69)
+            checks = "；".join(
+                (f"该回执未返回所标注的{LABELS[level]}" if status == "mismatch"
+                 else f"本轮未找到与所标{LABELS[level]}相符的回执") + (f"：{url}" if url else "")
+                for url, level, status in mismatches[:3])
+            result.findings.insert(0, {"status": "unverified", "title": "来源层级与回执不一致", "reason": checks})
     return advisory_outcome_validation(result, verification_mode) if verification_mode else result
 
 

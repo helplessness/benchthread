@@ -4,7 +4,7 @@ Features:
 - Fetch web pages and return as text/markdown/html
 - Convert HTML to Markdown
 - Handle images (return as attachments)
-- Cloudflare bot detection workaround
+- Preserve access errors rather than retrying a challenge
 - Configurable timeout and size limits
 """
 
@@ -33,6 +33,7 @@ import pydantic
 
 from ..base import Tool, ToolContext, ParameterSchema
 from ...types import ToolResult
+from ...runtime.source_receipts import source_url
 
 
 # Constants from original tcode
@@ -50,7 +51,7 @@ class _SavedDocument:
     format: str
     content: str
     output: str
-    blocks: tuple[tuple[str, str], ...] | None = None
+    blocks: tuple[tuple[str, str, str], ...] | None = None
 
     @property
     def page_chars(self) -> int:
@@ -88,6 +89,10 @@ def _validate_public_url(url: str) -> None:
         raise ValueError("Private or local network URLs are not allowed")
 
 
+class _NonPublicAddress(OSError):
+    pass
+
+
 class _PublicNetworkResolver(aiohttp.abc.AbstractResolver):
     async def resolve(
         self,
@@ -106,7 +111,7 @@ class _PublicNetworkResolver(aiohttp.abc.AbstractResolver):
         for resolved_family, socktype, protocol, _canonname, sockaddr in infos:
             address = str(sockaddr[0]).split("%", 1)[0]
             if not ipaddress.ip_address(address).is_global:
-                raise OSError("Private or local network URLs are not allowed")
+                raise _NonPublicAddress("Private or local network URLs are not allowed")
             resolved.append(
                 {
                     "hostname": host,
@@ -138,7 +143,7 @@ class WebFetchParameters(ParameterSchema):
     document_id: str = pydantic.Field(default="", max_length=32)
 
 
-def _paper_blocks(content: str, content_type: str, markdown) -> tuple[tuple[str, str], ...]:
+def _paper_blocks(content: str, content_type: str, markdown) -> tuple[tuple[str, str, str], ...]:
     if content_type.endswith("xml") or content.lstrip().startswith("<?xml"):
         # JATS can carry an external DOCTYPE; ElementTree does not load it.
         # Reject entity declarations before parsing, including internal entities.
@@ -150,25 +155,27 @@ def _paper_blocks(content: str, content_type: str, markdown) -> tuple[tuple[str,
         article = root if root.tag == "article" else root.find(".//article")
         if article is None:
             raise ValueError("No article body found in XML")
-        def walk(node, path=""):
+        def walk(node, path="", level="excerpt"):
             if node.tag in {"ref-list", "supplementary-material", "sub-article"}:
                 return
+            if node.tag in {"body", "abstract"}:
+                level = "body" if node.tag == "body" else "abstract"
             title = node.find("title") if node.tag in {"sec", "abstract", "caption"} else None
             if title is not None or node.tag in {"abstract", "caption"}:
                 label = (" ".join("".join(title.itertext()).split()) if title is not None
                          else "Abstract" if node.tag == "abstract" else "Figure/Table caption")
                 if label:
                     path = f"{path} / {label}" if path else label
-                    yield path, ""
+                    yield path, "", "index"
             if node.tag in {"article-title", "p", "tr", "th", "td"}:
                 separator = " " if node.tag == "tr" else ""
                 value = " ".join(separator.join(node.itertext()).split())
                 if value:
-                    yield (value, "") if node.tag == "article-title" else (path, value)
+                    yield (value, "", "index") if node.tag == "article-title" else (path, value, level)
                 return
             for child in node:
                 if child is not title:
-                    yield from walk(child, path)
+                    yield from walk(child, path, level)
         return tuple(walk(article))
     if "html" in content_type:
         content = markdown(content)
@@ -183,10 +190,11 @@ def _paper_blocks(content: str, content_type: str, markdown) -> tuple[tuple[str,
             while headings and headings[-1][0] >= level:
                 headings.pop()
             headings.append((level, match[2].strip()))
-            rows.append((" / ".join(label for _, label in headings), ""))
+            rows.append((" / ".join(label for _, label in headings), "", "index"))
             part = (match[3] or "").strip()
         if part:
-            rows.append((" / ".join(label for _, label in headings), part))
+            level = "abstract" if any(label.casefold() in {"abstract", "摘要"} for _, label in headings) else "excerpt"
+            rows.append((" / ".join(label for _, label in headings), part, level))
     return tuple(rows)
 
 
@@ -313,22 +321,6 @@ character offsets; section/evidence views use row offsets. A preview is not the 
                 async with session.get(
                     url, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)
                 ) as response:
-                    # Check for Cloudflare bot detection
-                    if (
-                        response.status == 403
-                        and response.headers.get("cf-mitigated") == "challenge"
-                    ):
-                        # Retry with different User-Agent
-                        headers["User-Agent"] = "tcode"
-                        async with session.get(
-                            url,
-                            headers=headers,
-                            timeout=aiohttp.ClientTimeout(total=timeout),
-                        ) as response:
-                            pass
-                    else:
-                        pass  # response already set
-
                     if not response.ok:
                         return ToolResult(
                             title=url,
@@ -399,6 +391,12 @@ character offsets; section/evidence views use row offsets. A preview is not the 
                         content = content_bytes.decode("latin-1")
 
                     output = await self._format_content(content, content_type, fmt)
+                    if content_type in {"text/html", "application/xhtml+xml"} and fmt != "html":
+                        from ...browser.fallback import requires_rendering
+                        # Use the admitted starting URL, not a redirect supplied by the site.
+                        if str(response.url.origin()) == str(aiohttp.client.URL(url).origin()) and requires_rendering(url, content, output):
+                            return ToolResult(title=title, output="", error="网页需要浏览器渲染，后台读取未取得内容。",
+                                              metadata={"desktop_browser_render_required": True})
                     document = _SavedDocument(time.monotonic() + 900, url, content_type, fmt, content, output)
                     document_id = ""
                     if context.session_id and (parsed.view or len(output) > document.page_chars):
@@ -415,10 +413,18 @@ character offsets; section/evidence views use row offsets. A preview is not the 
                 error=f"Request timed out after {timeout} seconds",
             )
         except aiohttp.ClientError as e:
+            connection_failed = isinstance(e, aiohttp.ClientConnectorError)
+            address_denied = connection_failed and isinstance(getattr(e, "os_error", None), _NonPublicAddress)
+            transport_unavailable = connection_failed and not address_denied and not isinstance(
+                e, (aiohttp.ClientSSLError, aiohttp.ClientProxyConnectionError),
+            )
             return ToolResult(
                 title=url,
                 output="",
-                error=f"Network error: {str(e)}",
+                error="目标域名解析到了非公网地址，未发送请求。" if address_denied else f"Network error: {str(e)}",
+                metadata={**({"source_route_unavailable": True} if connection_failed else {}),
+                          **({"source_address_denied": True} if address_denied else {}),
+                          **({"desktop_browser_transport_unavailable": True} if transport_unavailable else {})},
             )
         except Exception as e:
             return ToolResult(
@@ -447,6 +453,8 @@ character offsets; section/evidence views use row offsets. A preview is not the 
                 recovery = f' Use the default view with document_id="{document_id}" to read the original text.' if document_id else ""
                 return ToolResult(title=document.url, output="", error=f"Cannot extract document sections: {exc}.{recovery}")
             result.title = document.url
+            if result.metadata.get("observed_source_levels") and (url := source_url(document.url)):
+                result.metadata["observed_source_url"] = url
         else:
             output = document.output
             if parsed.offset > len(output):
@@ -482,12 +490,12 @@ character offsets; section/evidence views use row offsets. A preview is not the 
         return result
 
     @staticmethod
-    def _document_view(parsed: WebFetchParameters, blocks: tuple[tuple[str, str], ...]) -> ToolResult:
+    def _document_view(parsed: WebFetchParameters, blocks: tuple[tuple[str, str, str], ...]) -> ToolResult:
         rows = []
-        for heading, block in blocks:
+        for heading, block, level in blocks:
             if not block:
                 if parsed.view == "sections":
-                    rows.append(heading)
+                    rows.append((heading, "index"))
                 continue
             if parsed.view == "evidence" and parsed.section.casefold() in heading.casefold():
                 match = block.casefold().find(parsed.query.casefold())
@@ -497,25 +505,28 @@ character offsets; section/evidence views use row offsets. A preview is not the 
                     start = max(0, match - 400)
                     if parsed.query:
                         end = min(len(block), start + 2000)
-                        rows.append(prefix + ("…" if start else "") + block[start:end] + ("…" if end < len(block) else ""))
+                        rows.append((prefix + ("…" if start else "") + block[start:end] + ("…" if end < len(block) else ""), level))
                     else:
-                        rows.extend(prefix + block[i:i+2000] for i in range(0, len(block), 2000))
+                        rows.extend((prefix + block[i:i+2000], level) for i in range(0, len(block), 2000))
         # Paginate by rows, keeping each model result bounded.
         if parsed.view == "sections":
             rows = list(dict.fromkeys(rows))
         output = []
+        observed_levels = set()
         size = 0
-        for row in rows[parsed.offset:]:
+        for row, level in rows[parsed.offset:]:
             row = row[:2400]
             if size + len(row) + 2 > 8000:
                 break
             output.append(row)
+            observed_levels.add(level)
             size += len(row) + 2
         next_offset = parsed.offset + len(output)
         more = next_offset < len(rows)
         body = "\n\n".join(output) or "No matching headings or evidence paragraphs."
         return ToolResult(title=parsed.url, output=body,
-                          metadata={"total_rows": len(rows), "next_offset": next_offset if more else None})
+                          metadata={"total_rows": len(rows), "next_offset": next_offset if more else None,
+                                    "observed_source_levels": sorted(observed_levels)})
 
     async def _format_content(self, content: str, content_type: str, fmt: str) -> str:
         """Format content based on requested format"""

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { getModels, selectModel } from './client';
+import { getChatRuntimes, getModels, pluginPanelQuery, selectModel } from './client';
 
 describe('model API client', () => {
   afterEach(() => {
@@ -29,8 +29,32 @@ describe('model API client', () => {
 
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/models?session_id=session-ws1&workspace_id=ws1',
+      { cache: 'no-store' },
     );
     expect(result.models).toHaveLength(1);
+  });
+
+  it('uses the session workspace before requesting models and rechecks failed discovery', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ detail: 'workspace is purged' }, {status: 410}))
+      .mockResolvedValueOnce(Response.json({ runtimes: [{ runtime_id: 'tcode-native' }] }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(getChatRuntimes('session-ws1', 'ws1')).rejects.toThrow('workspace is purged');
+    const result = await getChatRuntimes('session-ws1', 'ws1');
+    expect(result.runtimes[0].runtime_id).toBe('tcode-native');
+    expect(fetchMock.mock.calls).toEqual(Array(2).fill([
+      '/api/chat/runtimes?session_id=session-ws1&workspace_id=ws1',
+      { cache: 'no-store' },
+    ]));
+  });
+
+  it('keeps the panel directory and workspace aligned with the model selector', () => {
+    const session = { session_id: 's', workdir: '/local folder/ws1', workdir_name: 'ws1' };
+    expect(Object.fromEntries(new URLSearchParams(pluginPanelQuery(session)))).toEqual({
+      session_id: 's', workdir: session.workdir, workspace_id: 'ws1',
+    });
+    expect(new URLSearchParams(pluginPanelQuery({ ...session, workspace_id: 'ws2' })).get('workspace_id')).toBe('ws2');
   });
 
   it('surfaces a non-2xx response instead of returning an empty model list', async () => {

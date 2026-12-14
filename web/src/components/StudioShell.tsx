@@ -1,0 +1,144 @@
+import { createEffect, For, Show } from 'solid-js';
+import { StudioGlyph } from './StudioGlyph';
+import WorkbenchHint from './WorkbenchHint';
+import { createStudioControls, type StudioShellProps } from './studioControls';
+import { CompanionTabList, CompanionActions } from './CompanionTabs';
+import { defaultStudioLayout, studioNavigationPages } from '../utils/studioLayout';
+import '../studio.css';
+import '../studioTheme.css';
+import '../interface.css';
+import './StudioShell.css';
+import './Workbench.css';
+import './WorkbenchSidebars.css';
+import DesktopServices from './DesktopServices';
+import { useClientPlatform } from '../clientPlatform';
+import type { JSX } from 'solid-js';
+
+function NavigationDivider(props: {value: number; onChange: (value: number) => void; onSave: () => void}) {
+  let drag: {start: number; share: number; before: number; height: number; pointerId: number} | undefined;
+  // Short groups fit their contents until the first manual resize.
+  const visibleShare = (handle: HTMLElement) => (handle.previousElementSibling?.clientHeight || 0) /
+    Math.max(1, handle.parentElement!.clientHeight);
+  const adjust = (share: number) => props.onChange(Math.max(.10, Math.min(.55, share)));
+  const reset = () => { adjust(defaultStudioLayout().navigationShare); props.onSave(); };
+
+  return <div class="studio-sidebar-split" role="separator" tabindex="0" aria-label="调整功能导航与会话列表高度"
+    aria-orientation="horizontal" aria-valuemin={10} aria-valuemax={55} aria-valuenow={Math.round(props.value * 100)}
+    title="上下拖动；方向键调整；双击恢复"
+    onPointerDown={event => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      const handle = event.currentTarget;
+      handle.focus();
+      drag = {start: event.clientY, share: visibleShare(handle), before: props.value, height: handle.parentElement!.clientHeight, pointerId: event.pointerId};
+      handle.setPointerCapture(event.pointerId);
+    }}
+    onPointerMove={event => {
+      if (drag?.pointerId === event.pointerId) adjust(drag.share + (event.clientY - drag.start) / drag.height);
+    }}
+    onPointerUp={event => {
+      if (drag?.pointerId !== event.pointerId) return;
+      if (event.clientY !== drag.start) adjust(drag.share + (event.clientY - drag.start) / drag.height);
+      else adjust(drag.before);
+      drag = undefined;
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+      props.onSave();
+    }}
+    onPointerCancel={() => { if (drag) adjust(drag.before); drag = undefined; }}
+    onLostPointerCapture={() => { drag = undefined; }}
+    onDblClick={reset}
+    onKeyDown={event => {
+      const current = visibleShare(event.currentTarget);
+      const steps: Record<string, number> = {ArrowUp: current - .02, ArrowDown: current + .02, Home: .10, End: .55};
+      if (!(event.key in steps)) return;
+      event.preventDefault();
+      adjust(steps[event.key]);
+      props.onSave();
+    }}/>
+}
+
+export default function StudioShell(props: StudioShellProps & {
+  nativeTools?: JSX.Element; commandTrigger?: JSX.Element; onOpenBrowser?: () => void;
+  onThemeChange?: (theme: 'light' | 'dark') => void;
+}) {
+  const desktop = useClientPlatform().surface === 'desktop';
+  const groups = [...new Set(studioNavigationPages.map(page => page.group))].filter(group => group !== '设置');
+  const ui = createStudioControls(props, {
+    storagePrefix: desktop ? 'tcode-desktop-layout-v1' : 'tcode-studio-layout-v1',
+    treeShare: .16,
+    railWidth: 64,
+    mainMinimum: width => width >= 1100 ? 560 : 360,
+    treeReserve: (width, visible) => visible ? 280 : width,
+    shrinkInspectorOnTreeResize: true,
+  }, studioNavigationPages);
+  createEffect(() => props.onThemeChange?.(ui.dark() ? 'dark' : 'light'));
+  return <ui.Frame>
+    <header class="studio-topbar" hidden={ui.settingsMode()}>
+      <div class="studio-identity">
+        <ui.Brand/>
+        <button type="button" class="studio-nav-toggle"
+          aria-label={ui.hidden('tree') ? '工具与会话' : '收起资源与会话'} aria-expanded={!ui.hidden('tree')}
+          data-hint={ui.hidden('tree') ? '展开工具与会话' : '收起工具与会话'}
+          aria-controls="studio-tree" onClick={() => ui.toggle('tree')}>
+          <StudioGlyph name="left"/>
+        </button>
+      </div>
+      {props.chatHeader}
+      <div class="studio-tools" data-testid="app-topbar-actions">
+        <ui.Notices/>
+        {props.nativeTools}
+        <DesktopServices onOpenSettings={props.onOpenServiceSettings}/>
+        <ui.FocusButton/><ui.OpenedTabs/><ui.LayoutMenu device={desktop ? "此电脑" : "此浏览器"}/>
+        <button class="studio-right-toggle" type="button" aria-controls="studio-inspector" aria-expanded={!ui.hidden('inspector')}
+          aria-label={ui.hidden('inspector') ? '展开右侧面板' : '收起右侧面板'}
+          data-hint="" onClick={() => ui.toggle('inspector')}>
+          <StudioGlyph name="right"/>
+        </button>
+      </div>
+      <div class="studio-profile">
+        {props.actions}
+        <button type="button" onClick={ui.toggleTheme} aria-pressed={ui.dark()} aria-label="深色模式" data-hint={ui.dark() ? '切换到浅色模式' : '切换到深色模式'}>
+          <StudioGlyph name={ui.dark() ? 'sun' : 'moon'}/>
+        </button>
+        <button type="button" aria-label="设置" data-hint="" onClick={() => props.onNavigate('settings')}><StudioGlyph name="设置"/></button>
+      </div>
+    </header>
+    <nav class="studio-rail" aria-label="活动导航" hidden={ui.hidden('rail')}>
+      <Show when={ui.hidden('tree')}>
+        <button type="button" class="studio-rail-new" aria-label="新建任务" data-hint="" onClick={props.onNewSession}><StudioGlyph name="new" size={20}/></button>
+      </Show>
+      <For each={groups}>{group => <>
+        <ui.GroupButton group={group}/>
+        <Show when={group === '扩展' && props.onOpenBrowser}><button aria-label="浏览器" data-hint="打开浏览器 · Bing 搜索" onClick={props.onOpenBrowser}><StudioGlyph name="浏览器" size={19}/><span class="studio-group-label">浏览器</span></button></Show>
+      </>}</For>
+    </nav>
+    <aside id="studio-tree" class="studio-explorer" hidden={ui.hidden('tree')} aria-label="资源与会话"
+      data-fit-nav={ui.layout().navigationShare === defaultStudioLayout().navigationShare}
+      style={{'--studio-navigation-share': `${ui.layout().navigationShare * 100}%`}}>
+      <header>
+        <button type="button" class="studio-new-task" title="新建会话，选择工作区" onClick={props.onNewSession}><StudioGlyph name="new" size={18}/>新建任务</button>
+        {props.commandTrigger}
+      </header>
+      <ui.FeatureList/>
+      <NavigationDivider value={ui.layout().navigationShare}
+        onChange={navigationShare => ui.setLayout(previous => ({...previous, navigationShare}))} onSave={ui.save}/>
+      <div class="studio-sessions">{props.sidebar}</div>
+    </aside>
+    <section class="studio-work" hidden={ui.narrow() && (!ui.hidden('tree') || !ui.hidden('inspector'))}>
+      <ui.WorkTabs/>
+      <main id="studio-main" tabindex="-1" aria-label={ui.activeTitle()}>{props.children}</main>
+    </section>
+    <aside id="studio-inspector" class="studio-context" data-browser={!!props.browserActive} data-collaboration={!props.browserActive && (props.inspectorTitle === '协作' || props.inspectorTitle === '伴随查看')} hidden={ui.hidden('inspector')} aria-label={props.inspectorTitle || '会话上下文'}>
+      <header><b>{props.inspectorTitle || '会话上下文'}</b><button aria-label="收起右侧面板" data-hint="" onClick={()=>ui.toggle('inspector')}><StudioGlyph name="right"/></button></header>
+      <div><Show when={props.inspectorScope} keyed>{_scope => <>
+        <div class="companion-tabs"><CompanionTabList {...props.companionBar}/><CompanionActions {...props.companionBar} onExpand={ui.narrow() ? undefined : ui.expandInspector} extraAction={props.onOpenBrowser ? {label: '打开浏览器', run: props.onOpenBrowser} : undefined}/></div>
+        <Show when={props.onOpenBrowser}><div id="studio-browser-host" hidden={!props.companionBar.active.startsWith('browser:')}/></Show>
+        {props.inspector}
+      </>}</Show></div>
+    </aside>
+    <ui.Dock/>
+    <WorkbenchHint/>
+    {ui.divider('tree')}{ui.divider('inspector')}{ui.divider('dock')}
+    <footer class="studio-status sr-only" hidden={ui.focused() || ui.settingsMode()}><span>{props.sessionTitle}</span><span>{props.status}</span><span>{desktop ? '本机工作区' : '当前账号工作区'}</span></footer>
+  </ui.Frame>;
+}

@@ -10,14 +10,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
 import threading
 import time
 from datetime import datetime, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
+from ..atomic_storage import atomic_write_json
 from ..memory.document_index import DocumentChunkIndex, DocumentSource
 from ..memory.embedding_provider import EmbeddingProvider
 from .config import ResearchSettings, load_research_settings
@@ -52,21 +52,6 @@ def _pack_lock(path: Path) -> threading.RLock:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
 
 
 def _digest(value: Any) -> str:
@@ -151,15 +136,6 @@ class ResearchPackDocumentIndex:
         self.root = self.workdir / ".tcode" / "research" / "pack-indexes" / key
         self.state_path = self.root / "pack-state.json"
         self._lock = _pack_lock(self.root)
-        # Legacy combined index remains readable during a rolling migration.
-        self.legacy_index = DocumentChunkIndex(
-            root=self.root,
-            workdir=self.workdir,
-            collection_id=f"researchpack:{self.asset_id}",
-            chunk_size=1800,
-            chunk_overlap=220,
-        )
-        self.index = self.legacy_index
         self.parent_index = DocumentChunkIndex(
             root=self.root / "parent",
             workdir=self.workdir,
@@ -175,17 +151,31 @@ class ResearchPackDocumentIndex:
             chunk_overlap=220,
         )
 
+    @cached_property
+    def legacy_index(self) -> DocumentChunkIndex:
+        return DocumentChunkIndex(
+            root=self.root,
+            workdir=self.workdir,
+            collection_id=f"researchpack:{self.asset_id}",
+            chunk_size=1800,
+            chunk_overlap=220,
+        )
+
+    def _saved_state(self) -> dict[str, Any] | None:
+        try:
+            value = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            return None
+        return value if isinstance(value, dict) else None
+
     def state(self) -> dict[str, Any]:
-        if self.state_path.is_file():
-            try:
-                value = json.loads(self.state_path.read_text(encoding="utf-8"))
-                if isinstance(value, dict):
-                    return value
-            except Exception:
-                pass
-        legacy = self.legacy_index.state()
-        if legacy.get("status") == "ready":
-            return {**legacy, "asset_id": self.asset_id, "layout": "legacy-combined"}
+        saved = self._saved_state()
+        if saved is not None:
+            return saved
+        if (self.root / "state.json").is_file():
+            legacy = self.legacy_index.state()
+            if legacy.get("status") == "ready":
+                return {**legacy, "asset_id": self.asset_id, "layout": "legacy-combined"}
         parent = self.parent_index.state()
         overlay = self.overlay_index.state()
         if parent.get("status") == "ready" or overlay.get("status") == "ready":
@@ -399,8 +389,9 @@ class ResearchPackDocumentIndex:
             )
             or _now(),
         }
-        if write:
-            _atomic_json(self.state_path, value)
+        if write and value != self._saved_state():
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(self.state_path, value, trailing_newline=True, sort_keys=True)
         return value
 
     def _sync_layer(
@@ -488,21 +479,21 @@ class ResearchPackDocumentIndex:
         connection = index._connect()
         try:
             rows = connection.execute(
-                "SELECT document_id,metadata_json FROM documents"
-            ).fetchall()
+                """
+                SELECT d.document_id FROM documents d
+                WHERE EXISTS (
+                    SELECT 1 FROM json_each(
+                        CASE WHEN json_valid(d.metadata_json) THEN d.metadata_json END,
+                        '$.source_research_ids'
+                    ) AS scope
+                    WHERE typeof(scope.key) = 'integer' AND scope.type = 'text' AND scope.value = ?
+                )
+                """,
+                (source_id,),
+            )
+            return {str(row["document_id"]) for row in rows}
         finally:
             connection.close()
-        return {
-            str(row["document_id"])
-            for row in rows
-            if source_id
-            in list(
-                json.loads(str(row["metadata_json"] or "{}")).get(
-                    "source_research_ids"
-                )
-                or []
-            )
-        }
 
     def _search_indexes(
         self,

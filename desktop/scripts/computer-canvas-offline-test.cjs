@@ -34,7 +34,7 @@ async function main() {
   const win = new BrowserWindow({show:false,width:1100,height:1000,webPreferences:{nodeIntegration:false,contextIsolation:true,backgroundThrottling:false}});
   win.webContents.on('console-message', event => console.error('Renderer:',event.message));
   const evaluate = script => win.webContents.executeJavaScript(script);
-  const wait = script => evaluate(`new Promise((resolve,reject)=>{const start=Date.now();const poll=()=>{if(${script})resolve(true);else if(Date.now()-start>5000)reject(new Error('Offline condition timed out: '+${JSON.stringify(script)}));else setTimeout(poll,20)};poll()})`);
+  const wait = (script, run = evaluate) => run(`new Promise((resolve,reject)=>{const start=Date.now();const poll=()=>{if(${script})resolve(true);else if(Date.now()-start>5000)reject(new Error('Offline condition timed out: '+${JSON.stringify(script)}));else setTimeout(poll,20)};poll()})`);
   try {
     await win.loadFile(path.join(root,'page/index.html'));
     await wait('window.offline && document.querySelector(".intelligent-canvas-stage iframe")');
@@ -95,13 +95,16 @@ async function main() {
     await evaluate('document.querySelector(".intelligent-canvas-quality summary").click();document.querySelector(".intelligent-canvas-quality-issue button").click()');
     await wait('document.querySelector(".intelligent-canvas-detail h4").textContent==="反证与错误"');
     assert.equal(await frame().executeJavaScript('document.getElementById("counter").getAttribute("aria-pressed")'),'true');
+    await evaluate('document.querySelector(".intelligent-canvas-breadcrumb button").click()');
+    await wait('!document.querySelector(".canvas-selected")', script => frame().executeJavaScript(script));
     win.webContents.focus();
     await evaluate('document.querySelector("iframe").focus()');
     await frame().executeJavaScript('document.getElementById("candidate").focus()');
+    assert.equal(await frame().executeJavaScript('document.activeElement.id'),'candidate');
     win.webContents.debugger.attach('1.3');
     await win.webContents.debugger.sendCommand('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
     await win.webContents.debugger.sendCommand('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
-    await wait('document.querySelector(".intelligent-canvas-detail h4").textContent==="关键候选"');
+    await wait('document.querySelector(".intelligent-canvas-detail h4")?.textContent==="关键候选"');
     assert.equal(await frame().executeJavaScript('document.activeElement.getAttribute("aria-label")'),'关键候选');
     await frame().executeJavaScript("parent.postMessage({type:'tcode-canvas-select',nonce:'wrong',element_id:'counter'},'*')");
     await evaluate('new Promise(r=>setTimeout(r,20))');

@@ -14,33 +14,12 @@ from typing import Any, Optional
 
 import aiohttp
 
-from .env_file import load_process_env_file
-from .tracker_scope import (
-    _tracker_base, _tracker_scopes, _tracker_headers,
-    _tracker_scope_poll_suspended, _suspend_tracker_scope,
-)
+from . import tracker_worker
+from .job_receipt import decode_job_receipt
+from .tracker_worker import get_task as _get_task, post as _tracker_post
 
 TCODE_ROOT = Path(__file__).resolve().parents[2]
-
-
-def _load_runtime_env_file() -> None:
-    if os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
-        return
-    env_file = str(
-        os.environ.get("TCODE_ENV_FILE", "") or TCODE_ROOT / "config" / "symphony_route.env"
-    ).strip()
-    path = Path(env_file).expanduser()
-    if not path.is_absolute():
-        path = TCODE_ROOT / path
-    if not path.is_file():
-        return
-    try:
-        load_process_env_file(path)
-    except Exception:
-        pass
-
-
-_load_runtime_env_file()
+tracker_worker.load_worker_env(TCODE_ROOT)
 
 
 from tcode_agent.config.manager import ConfigManager  # noqa: E402
@@ -85,17 +64,11 @@ def _allowed_servers() -> list[str]:
 
 
 def _poll_interval() -> float:
-    try:
-        return max(1.0, float(os.environ.get("TCODE_BRIDGE_POLL_SECONDS", "2")))
-    except Exception:
-        return 2.0
+    return tracker_worker.poll_interval("TCODE_BRIDGE_POLL_SECONDS")
 
 
 def _lease_seconds() -> int:
-    try:
-        return max(15, int(os.environ.get("TCODE_BRIDGE_LEASE_SECONDS", "30")))
-    except Exception:
-        return 30
+    return tracker_worker.lease_seconds("TCODE_BRIDGE_LEASE_SECONDS")
 
 
 def _resolve_bridge_mcp_config() -> str:
@@ -105,27 +78,6 @@ def _resolve_bridge_mcp_config() -> str:
     _, current, preferred, _ = bridge_config_paths(workdir)
     path, _ = configured_bridge_gateway(workdir)
     return path or str(current or preferred)
-
-
-def _unwrap_mcp_response(raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, dict):
-        return {}
-    if "structuredContent" not in raw and "content" not in raw and "isError" not in raw:
-        return raw
-    structured = raw.get("structuredContent")
-    if isinstance(structured, dict):
-        return structured
-    content = raw.get("content")
-    if isinstance(content, list):
-        for item in content:
-            if isinstance(item, dict) and item.get("type") == "text":
-                try:
-                    parsed = json.loads(str(item.get("text") or ""))
-                except Exception:
-                    continue
-                if isinstance(parsed, dict):
-                    return parsed
-    return raw
 
 
 def _stringify_summary(payload: Any) -> str:
@@ -228,40 +180,6 @@ def _extract_tool_progress(payload: Any) -> Optional[dict[str, Any]]:
     return None
 
 
-async def _tracker_post(
-    session: aiohttp.ClientSession,
-    endpoint: str,
-    payload: dict[str, Any],
-    scope: Optional[dict[str, str]] = None,
-) -> dict[str, Any]:
-    async with session.post(
-        f"{_tracker_base()}{endpoint}",
-        headers=_tracker_headers(scope),
-        json=payload,
-        timeout=aiohttp.ClientTimeout(total=30),
-    ) as resp:
-        data = await resp.json(content_type=None)
-        if resp.status >= 400:
-            raise RuntimeError(str((data or {}).get("detail") or data or f"tracker request failed: {resp.status}"))
-        return data if isinstance(data, dict) else {}
-
-
-async def _tracker_get(
-    session: aiohttp.ClientSession,
-    endpoint: str,
-    scope: Optional[dict[str, str]] = None,
-) -> dict[str, Any]:
-    async with session.get(
-        f"{_tracker_base()}{endpoint}",
-        headers=_tracker_headers(scope),
-        timeout=aiohttp.ClientTimeout(total=30),
-    ) as resp:
-        data = await resp.json(content_type=None)
-        if resp.status >= 400:
-            raise RuntimeError(str((data or {}).get("detail") or data or f"tracker request failed: {resp.status}"))
-        return data if isinstance(data, dict) else {}
-
-
 async def _claim_next(session: aiohttp.ClientSession) -> Optional[dict[str, Any]]:
     allowed = _allowed_servers()
     # Plugin targets live in the local broker, not the static executor config.
@@ -284,33 +202,10 @@ async def _claim_next(session: aiohttp.ClientSession) -> Optional[dict[str, Any]
                 return None  # Do not claim an old target the local gateway cannot execute.
     if not allowed:
         return None
-    for scope in _tracker_scopes():
-        if _tracker_scope_poll_suspended(scope):
-            continue
-        data = await _tracker_post(
-            session,
-            "/api/tracker/claim-next",
-            {
-                "worker_id": _worker_id(),
-                "channel": "bridge",
-                "lease_seconds": _lease_seconds(),
-                "allowed_servers": allowed,
-            },
-            scope,
-        )
-        if data.get("scope_available") is False:
-            _suspend_tracker_scope(scope, data.get("retry_after_seconds"))
-            continue
-        task = data.get("task")
-        if isinstance(task, dict) and task:
-            task["_tracker_scope"] = scope
-            return task
-    return None
-
-
-async def _get_task(session: aiohttp.ClientSession, task_id: str, scope: Optional[dict[str, str]] = None) -> dict[str, Any]:
-    data = await _tracker_get(session, f"/api/tracker/tasks/{task_id}", scope)
-    return data.get("task") if isinstance(data.get("task"), dict) else {}
+    return await tracker_worker.claim_next(
+        session, channel="bridge", worker_id=_worker_id(),
+        lease_seconds=_lease_seconds(), allowed_servers=allowed,
+    )
 
 
 async def _heartbeat(
@@ -324,21 +219,11 @@ async def _heartbeat(
     error_summary: str = "",
     scope: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
-    data = await _tracker_post(
-        session,
-        f"/api/tracker/tasks/{task_id}/heartbeat",
-        {
-            "claim_token": claim_token,
-            "worker_id": _worker_id(),
-            "lease_seconds": _lease_seconds(),
-            "status": status,
-            "workspace_patch": workspace_patch or {},
-            "result_summary": result_summary,
-            "error_summary": error_summary,
-        },
-        scope,
+    return await tracker_worker.heartbeat(
+        session, task_id, claim_token, worker_id=_worker_id(), lease_seconds=_lease_seconds(),
+        status=status, workspace_patch=workspace_patch, result_summary=result_summary,
+        error_summary=error_summary, scope=scope,
     )
-    return data.get("task") if isinstance(data.get("task"), dict) else {}
 
 
 async def _attach_job_ref(
@@ -588,9 +473,7 @@ async def _run_task(session: aiohttp.ClientSession, task: dict[str, Any]) -> Non
         )
         lease_task.cancel()
         await asyncio.gather(lease_task, return_exceptions=True)
-        if isinstance(submit_raw, dict) and submit_raw.get("isError"):
-            raise RuntimeError("Job Protocol 返回工具错误，未取得远端任务引用")
-        submit_data = _unwrap_mcp_response(submit_raw)
+        submit_data = decode_job_receipt(submit_raw)
         if submit_kwargs and submit_data.get("submission_state") == "not_sent":
             submit_started = False
             raise ValueError(submit_data.get("error") or "内置 Job Protocol 拒绝提交")
@@ -662,15 +545,15 @@ async def _run_task(session: aiohttp.ClientSession, task: dict[str, Any]) -> Non
                     }
                 },
             )
-            status_data = _unwrap_mcp_response(status_raw)
-            if (submit_kwargs and not status_raw.get("isError")
+            status_data = decode_job_receipt(status_raw)
+            if (submit_kwargs
                     and status_data.get("remote_outcome") == "unknown"
                     and status_data.get("job_id") == job_ref["job_id"]):
                 from .remote_recovery import remote_outcome_unknown
                 await _heartbeat(session, task_id, claim_token, status="running", scope=scope,
                                  workspace_patch={"recovery": remote_outcome_unknown(time.time())})
                 return
-            if (submit_kwargs and not status_raw.get("isError")
+            if (submit_kwargs
                     and status_data.get("submission_state") == "unknown"
                     and status_data.get("job_id") == job_ref["job_id"]
                     and status_data.get("process_id") == job_ref["process_id"]):
@@ -729,9 +612,9 @@ async def _run_task(session: aiohttp.ClientSession, task: dict[str, Any]) -> Non
                     }
                 },
             )
-            if not isinstance(collect_raw, dict) or not collect_raw or collect_raw.get("isError"):
+            if not isinstance(collect_raw, dict) or not collect_raw:
                 raise RuntimeError("计算已完成，但 Job Protocol 未返回可用结果")
-            collect_data = _unwrap_mcp_response(collect_raw)
+            collect_data = decode_job_receipt(collect_raw)
             await _complete(
                 session,
                 task_id,
@@ -801,26 +684,9 @@ async def _run_task(session: aiohttp.ClientSession, task: dict[str, Any]) -> Non
 
 
 async def main() -> int:
-    async with aiohttp.ClientSession() as session:
-        while True:
-            try:
-                task = await _claim_next(session)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                print(f"[bridge-worker] loop error: {exc}", file=sys.stderr, flush=True)
-                await asyncio.sleep(_poll_interval())
-                continue
-            if not task:
-                await asyncio.sleep(_poll_interval())
-                continue
-            try:
-                await _run_task(session, task)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                print(f"[bridge-worker] task error: {exc}", file=sys.stderr, flush=True)
-                await asyncio.sleep(_poll_interval())
+    return await tracker_worker.run_worker_loop(
+        label="bridge-worker", claim=_claim_next, process=_run_task, interval=_poll_interval,
+    )
 
 
 def run():

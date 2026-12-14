@@ -1610,7 +1610,29 @@ This tool is designed for Docker + gVisor browser sandboxes and does not control
             )
         if os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
             from ...browser.desktop import execute_desktop_browser
+            from ...browser.fallback import desktop_public_read
             from ...runtime.async_resume import active_resume
+            if fallback := desktop_public_read.get():
+                if fallback.attempted or parsed.action != "open" or parsed.url != fallback.url or parsed.channel:
+                    return ToolResult(title="网页读取", output="", error="浏览器兜底只允许读取原公开页面。")
+                fallback.attempted = True
+                result = await execute_desktop_browser({
+                    "action": "open", "url": fallback.url, "public_read_fallback": True,
+                    **({"public_search_engine": fallback.search_engine} if fallback.search_engine else {}),
+                }, context)
+                fallback.restricted = result.metadata.get("error_code") in {"browser_login_required", "browser_public_access_restricted"}
+                if fallback.search_engine:
+                    from ...runtime.public_web_lookup import candidate_url
+
+                    fallback.candidate_urls = tuple(dict.fromkeys(
+                        url for row in result.metadata.get("public_browser_search_results", [])
+                        if not result.error and (url := candidate_url(row.get("url")))
+                    ))
+                else:
+                    fallback.read_succeeded = not result.error and bool(result.output)
+                    if fallback.read_succeeded:
+                        fallback.evidence = result.metadata.get("public_browser_evidence")
+                return result
             restored = (active_resume.get() or {}).get("result") or {}
             restored_read = (restored.get("result_receipt") or {}).get("browser_read")
             if restored_read and (parsed.action != "open" or not parsed.channel or

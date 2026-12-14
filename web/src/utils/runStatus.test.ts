@@ -68,9 +68,34 @@ describe('run status text', () => {
   });
 
   it('distinguishes model waiting from a compaction heartbeat', () => {
-    const event = { phase: 'first-item', stalled_for_seconds: 45 };
-    expect(streamHeartbeatStatusText(event, false)).toBe('等待模型首次响应（已等待 45 秒）');
-    expect(streamHeartbeatStatusText(event, true)).toBe('正在压缩上下文（已等待 45 秒）');
+    const event = { phase: 'first-item', stalled_for_seconds: 45, last_activity_kind: 'llm_progress:running' };
+    expect(streamHeartbeatStatusText(event, false)).toBe('等待主模型响应（已等待 45 秒，最近活动：主模型正在生成回答）');
+    expect(streamHeartbeatStatusText(event, true)).toBe('正在压缩上下文（已等待 45 秒，最近活动：主模型正在生成回答）');
+  });
+
+  it('shows bounded Wiki progress, without passing through private status text or hiding approvals', () => {
+    const event = {phase:'wiki', wiki_progress:0.625, last_activity_kind:'private job metadata'};
+    expect(streamHeartbeatStatusText(event)).toBe('正在生成 Wiki 提案 63% · 详情见研究 Wiki → 待审核');
+    expect(streamHeartbeatStatusText({...event,wiki_progress:2})).not.toContain('%');
+    expect(streamHeartbeatStatusText({...event,wiki_progress:0})).toContain('抽取已提交');
+    expect(streamHeartbeatStatusText(event,false,{permissionRequest:{}})).toBe('等待你确认工具权限');
+  });
+
+  it('does not treat an idle chat iterator as proof the model is waiting', () => {
+    expect(streamHeartbeatStatusText({ phase: 'first-item' })).toBe('等待运行进展');
+    expect(streamHeartbeatStatusText({ phase: 'next-item', last_activity_kind: 'internal-runtime-event' }))
+      .toBe('等待运行进展');
+    expect(streamHeartbeatStatusText({ phase: 'first-item' }, false, {
+      runningTool: { tool_name: 'mcp_paper-search-mcp_search' },
+    })).toBe('等待文献检索与整理返回');
+    expect(streamHeartbeatStatusText({ last_activity_kind: 'tool_runtime_progress:running' }))
+      .toBe('等待工具返回（最近活动：工具状态已更新）');
+    expect(streamHeartbeatStatusText({ last_activity_kind: 'llm_progress:running' }, false, {
+      permissionRequest: { request_id: 'fixture' },
+    })).toBe('等待你确认工具权限');
+    expect(streamHeartbeatStatusText({ last_activity_kind: 'llm_progress:running' }, false, {
+      questionRequest: { request_id: 'fixture' },
+    })).toBe('等待你回答问题');
   });
 
   it('shows turn activity details in stream heartbeats', () => {
@@ -79,7 +104,7 @@ describe('run status text', () => {
       stalled_for_seconds: 120,
       turn_elapsed_seconds: 420,
       last_activity_kind: 'subagent:completed',
-    })).toBe('等待模型继续响应（已等待 120 秒，本轮 420 秒，最近活动：子 Agent 已完成）');
+    })).toBe('等待运行进展（已等待 120 秒，本轮 420 秒，最近活动：子 Agent 已完成）');
   });
 
   it('describes the subagent integration phase without claiming completion', () => {
@@ -197,7 +222,7 @@ describe('run status text', () => {
     expect(formatAgentRunError(
       'Agent turn exceeded maximum duration of 3600s; last_activity=stream_item',
     )).toBe(
-      '本轮执行超过最大时长 3600 秒（最近活动：模型返回了新消息）',
+      '本轮执行超过最大时长 3600 秒（最近活动：收到新的运行消息）',
     );
   });
 

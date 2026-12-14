@@ -1,6 +1,7 @@
 import { For, Show, lazy, untrack, createEffect, createMemo, createResource, createSignal, createUniqueId, on, onCleanup, onMount } from 'solid-js';
 import { canvasRequest, type CanvasData, type CanvasHistory, type CanvasOperation, type SpatialReport } from '../api/canvas';
-import { composerDrafts, composerKey } from '../stores/composer';
+import { useSmartViewer } from './SmartResult';
+import { addSmartReference } from '../stores/composer';
 import { sessionStore } from '../stores/session';
 import { canvasFrame } from '../utils/canvasFrame';
 import { passVerticalScrollToParent } from '../utils/scrollBoundary';
@@ -16,6 +17,7 @@ const SolidSceneViewer=lazy(()=>import('./SolidSceneViewer'));
 
 
 export default function CanvasBlock(props: { block: CanvasContentBlock; alternatives?: CanvasContentBlock[]; onAlternative?: (id:string)=>void; allowSessionActions?: boolean; onSaveHandoff?: (value: CanvasData) => Promise<void> }) {
+  const viewer = useSmartViewer();
   const [solidMode,setSolidMode]=createSignal(false);
   const [solidView,setSolidView]=createSignal<SolidView>();
   const [spatial,setSpatial]=createSignal<SpatialReport>();
@@ -23,7 +25,8 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
   const [solidShare,setSolidShare]=createSignal(0);
   const [solidTarget,setSolidTarget]=createSignal('');
   let solidRaf=0;
-  const [collapsed, setCollapsed] = createSignal(false);
+  const [folded, setCollapsed] = createSignal(false);
+  const collapsed = () => folded() || !!viewer && !viewer.open();
   const [zoom, setZoom] = createSignal(1);
   const contentId = createUniqueId();
   const toolsId = createUniqueId();
@@ -139,6 +142,25 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
     type: 'tcode-canvas-viewport', nonce: drawing()?.nonce, zoom: zoom(),
   }, '*');
   createEffect(() => { drawing(); zoom(); updateViewport(); });
+  let inspector: HTMLElement | undefined;
+  let stage: HTMLDivElement | undefined;
+  const showSelection = () => requestAnimationFrame(() => {
+    if (!inspector?.isConnected || !selected() || collapsed()) return;
+    inspector.scrollTop = 0;
+    const { top } = inspector.getBoundingClientRect();
+    const stacked = stage && top > stage.getBoundingClientRect().top + 10;
+    const viewport = inspector.closest('.smart-result-viewer, .studio-chat-body')?.getBoundingClientRect();
+    if (stacked || top < (viewport?.top ?? 0) || top > (viewport?.bottom ?? window.innerHeight) - 360) {
+      inspector.scrollIntoView({ block: 'start', behavior: 'instant' });
+    }
+    if (stacked) inspector.focus({ preventScroll: true });
+  });
+  const returnToStage = () => {
+    if (!stage) return;
+    const selectedPart = stage.querySelector<HTMLButtonElement>('.intelligent-canvas-parts button[aria-pressed=true]');
+    (selectedPart || stage).focus({ preventScroll:true });
+    stage.scrollIntoView({ block: 'start', behavior: 'instant' });
+  };
   const choose = (id: string, exact=false) => {
     stopTimeline();
     if (!id) { setSelected(''); return; }
@@ -149,6 +171,7 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
     }
     setSelected(id);
     setNotice('');
+    showSelection();
   };
   createEffect(() => { selected(); focus(); expandedComponent(); collapsed(); drawing(); timeline(); solidMode(); highlight(); });
   createEffect(()=>{
@@ -215,16 +238,16 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
     if (!current || !selected() || !instruction().trim() || !canEdit()) return;
     const canvasId = current.canvas_id, sessionId = props.block.session_id;
     const target = selected(), input = instruction();
+    const title = part()?.label || props.block.title;
     setBusy(true); setError('');
     try {
     const selection = await canvasRequest<{ selection_id: string }>(canvasId, sessionId, '/selection', {
       base_revision_id: current.revision_id, element_ids: [target],
     });
     if (sessionStore.currentSessionId() !== sessionId || props.block.canvas_id !== canvasId) return;
-    const key = composerKey(sessionId);
-    const existing = composerDrafts.get(key);
-    const request = canvasSelectionRequest(canvasId, current.revision_id, target, input, selection.selection_id);
-    composerDrafts.update(key, { text: [existing.text, request].filter(Boolean).join('\n\n') });
+    const reference = canvasSelectionRequest(canvasId, current.revision_id, target, '', selection.selection_id);
+    addSmartReference(sessionId, input, `图解选区 · ${title}`, reference);
+    viewer?.toChat();
     setNotice('选区和要求已加入当前会话输入框，发送后由 Agent 处理。');
     } catch (reason) { setError(reason instanceof Error ? reason.message : '选区保存失败'); }
     finally { setBusy(false); }
@@ -240,7 +263,9 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
   return <section class="intelligent-canvas" data-style={style()} data-mode={mode()} data-collapsed={collapsed()} aria-label={`交互画布：${props.block.title}`}>
     <header class="intelligent-canvas-header">
       <div><span class="intelligent-canvas-eyebrow">交互图解</span><h3>{props.block.title}</h3></div>
+      <Show when={!viewer} fallback={<button type="button" onClick={viewer?.close}>返回对话</button>}>
         <button type="button" aria-expanded={!collapsed()} aria-controls={contentId} onClick={() => setCollapsed(value => !value)}>{collapsed() ? '展开图解' : '收起图解'}</button>
+      </Show>
     </header>
     <div class="intelligent-canvas-content" id={contentId} hidden={collapsed()}>
     <Show when={data.loading}><p class="intelligent-canvas-message" role="status">正在加载画布…</p></Show>
@@ -252,7 +277,7 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
 
         <div class="intelligent-canvas-control-group"><span>操作</span><div class="intelligent-canvas-modes" aria-label="画布模式">
           <button type="button" aria-pressed={mode() === 'explore'} onClick={() => setMode('explore')}>探索</button>
-          <button type="button" aria-pressed={mode() === 'edit'} disabled={props.allowSessionActions === false} onClick={() => setMode('edit')}>编辑</button>
+          <button type="button" aria-pressed={mode() === 'edit'} disabled={props.allowSessionActions === false} onClick={() => { setMode('edit'); showSelection(); }}>编辑</button>
         </div></div>
         <Show when={solidScene()}><div class="intelligent-canvas-control-group"><span>视图</span><div class="intelligent-canvas-modes" aria-label="图形视图"><button type="button" aria-pressed={!solidMode()} onClick={()=>setSolidMode(false)}>图解</button><button type="button" aria-pressed={solidMode()} onClick={()=>setSolidMode(true)}>三维</button></div></div></Show>
         <Show when={value() && history.latest && !history.error}><label class="intelligent-canvas-version">版本<select aria-label="版本记录" value={value()?.revision_id} disabled={busy()||history.loading} onChange={e=>setRevision(e.currentTarget.value)}>
@@ -366,7 +391,7 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
         <p class="intelligent-canvas-history">旧版平面图未保存空间模型，前后遮挡可能不准确。请重新生成空间装配图；旧版本继续保留。</p>
       </Show>
       <div class="intelligent-canvas-body" data-editing={mode()==='edit'} data-selected={!!selected()}>
-        <div class="intelligent-canvas-stage">
+        <div class="intelligent-canvas-stage" ref={stage} tabIndex={-1}>
           <div hidden={!!solidScene()} class="intelligent-canvas-zoom" role="group" aria-label="图解缩放">
             <button type="button" aria-label="缩小图解" disabled={zoom() <= .25} onClick={() => setZoom(v => Math.max(.25, v - .25))}>−</button>
             <span aria-live="polite">{Math.round(zoom() * 100)}%</span>
@@ -381,8 +406,12 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
             </nav>
           </Show>
         </div>
-        <aside class="intelligent-canvas-inspector" aria-label="选区说明与编辑" on:wheel={passVerticalScrollToParent}>
+        <aside class="intelligent-canvas-inspector" ref={inspector} tabIndex={-1} aria-label="选区说明与编辑" on:wheel={passVerticalScrollToParent}>
           <Show when={selected()}>
+            <div class="intelligent-canvas-selection-nav">
+              <span>{mode()==='edit' ? '编辑选区' : '部件说明'}</span>
+              <button type="button" onClick={returnToStage}>返回图解</button>
+            </div>
             <Show when={mode()==='explore'}><div class="intelligent-canvas-detail" aria-live="polite">
               <span class="intelligent-canvas-eyebrow">{partIndex() >= 0 ? `${String(partIndex() + 1).padStart(2, '0')} / ${current().parts.length}` : '选中元素'}</span>
               <h4>{part()?.label || '所选图形元素'}</h4>

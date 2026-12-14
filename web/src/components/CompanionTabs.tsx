@@ -1,3 +1,4 @@
+import { StudioGlyph, type GlyphName } from './StudioGlyph';
 import { For, Show, createSignal, onMount, onCleanup } from 'solid-js';
 import { isSideChatView, type CompanionView } from '../utils/companionState';
 import TabIndicator from './TabIndicator';
@@ -22,20 +23,68 @@ export interface CompanionBarProps {
   onSplit: () => void;
 }
 
+export function tabGlyph(view: CompanionView): GlyphName {
+  if (view.startsWith('sidechat:')) return 'chat';
+  if (view.startsWith('browser:')) return '浏览器';
+  if (view.startsWith('plugin:')) return 'plugins';
+  if (view.startsWith('page:')) return view.slice(5) as GlyphName;
+  if (view === 'collaboration') return 'subagents';
+  if (view === 'structure' || view === 'assets' || view === 'changes') return view;
+  return 'file';
+}
+
 export function CompanionTabList(props: CompanionBarProps) {
+  let strip!: HTMLElement;
+  function move(event: KeyboardEvent) {
+    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    const current = event.target instanceof Element && event.target.closest('.companion-tab');
+    if (!current) return;
+    const items = [...strip.querySelectorAll('.companion-tab')];
+    const index = items.indexOf(current);
+    const next = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: items.length - 1 }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    const target = items[(next + items.length) % items.length];
+    target.querySelector('button')?.focus({preventScroll:true});
+    const bounds = strip.getBoundingClientRect();
+    const tab = target.getBoundingClientRect();
+    if (tab.left < bounds.left) strip.scrollLeft += tab.left - bounds.left;
+    else if (tab.right > bounds.right) strip.scrollLeft += tab.right - bounds.right;
+  }
+  onMount(() => {
+    const wheel = (event: WheelEvent) => {
+      if (event.ctrlKey || event.shiftKey || event.deltaX || strip.scrollWidth <= strip.clientWidth) return;
+      const before = strip.scrollLeft;
+      strip.scrollLeft += event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? strip.clientWidth : 1);
+      if (strip.scrollLeft !== before) event.preventDefault();
+    };
+    strip.addEventListener('wheel', wheel, {passive:false});
+    onCleanup(() => strip.removeEventListener('wheel', wheel));
+  });
   return (
-    <nav class="companion-tab-list elastic-tabs" aria-label="侧边标签">
-      <TabIndicator active={props.merged&&props.mainActive?'main':props.active} selector=".companion-tab[data-active=true]" top />
-      <Show when={props.merged}><div class="companion-tab" data-active={props.mainActive}><button aria-pressed={props.mainActive} onClick={props.onMain}>主界面</button></div></Show>
+    <nav ref={strip} class="companion-tab-list elastic-tabs" aria-label="侧边标签" onKeyDown={move}>
+      <TabIndicator active={props.merged&&props.mainActive?'main':props.active} selector=".companion-tab[data-active=true]" revealActive/>
+      <Show when={props.merged}><div class="companion-tab" data-active={props.mainActive}><button aria-pressed={props.mainActive} onClick={props.onMain}><StudioGlyph name="chat" size={15}/>主界面</button></div></Show>
       <For each={props.tabs}>{tab => <div class="companion-tab" data-active={props.active===tab&&!(props.merged&&props.mainActive)}>
-        <button title={props.title(tab)} aria-pressed={props.active===tab&&!(props.merged&&props.mainActive)} onClick={()=>props.onSelect(tab)}>{props.label(tab)}</button>
-        <button class="companion-tab-close" aria-label={`关闭${props.label(tab)}标签`} title={isSideChatView(tab) ? '关闭并删除这段侧聊' : '关闭标签'} disabled={isSideChatView(tab) && props.closePending(tab)} onClick={()=>props.onClose(tab)}>×</button>
+        <button data-hint={props.title(tab)} data-hint-overflow={props.title(tab) === props.label(tab) ? '' : undefined} aria-pressed={props.active===tab&&!(props.merged&&props.mainActive)} onClick={()=>props.onSelect(tab)}><StudioGlyph name={tabGlyph(tab)} size={15}/><span>{props.label(tab)}</span></button>
+        <button type="button" class="companion-tab-close" data-delete={isSideChatView(tab)}
+          aria-label={isSideChatView(tab) ? `删除侧聊：${props.label(tab)}` : `关闭${props.label(tab)}标签`}
+          data-hint={isSideChatView(tab) ? '删除侧聊（需确认）' : '关闭标签'} disabled={isSideChatView(tab) && props.closePending(tab)}
+          onClick={event => {
+            const keyboard = event.detail === 0;
+            props.onClose(tab);
+            if (keyboard && !isSideChatView(tab)) queueMicrotask(() => {
+              if (document.activeElement !== document.body) return;
+              const target = strip.querySelector<HTMLButtonElement>('.companion-tab[data-active=true] button');
+              (target || document.querySelector<HTMLButtonElement>('.studio-right-toggle'))?.focus();
+            });
+          }}><StudioGlyph name="close" size={14}/></button>
       </div>}</For>
     </nav>
   );
 }
 
-export function CompanionActions(props: CompanionBarProps & {extraAction?: {label: string; run: () => void}}) {
+export function CompanionActions(props: CompanionBarProps & {onExpand?: () => void; extraAction?: {label: string; run: () => void}}) {
   const [showCompanionMenu, setShowCompanionMenu] = createSignal(false);
   let companionMenuElement: HTMLDivElement | undefined;
   onMount(() => {
@@ -44,6 +93,8 @@ export function CompanionActions(props: CompanionBarProps & {extraAction?: {labe
     };
     const escape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || !showCompanionMenu()) return;
+      event.preventDefault();
+      event.stopPropagation();
       if (companionMenuElement?.contains(document.activeElement)) {
         companionMenuElement.querySelector('button')?.focus();
       }
@@ -55,13 +106,29 @@ export function CompanionActions(props: CompanionBarProps & {extraAction?: {labe
   return (
     <div class="companion-actions" role="group" aria-label="侧边面板操作">
       <Show when={props.lastClosed}>{tab => (
-        <button type="button" class="companion-action" aria-label={`重开标签：${props.label(tab())}`} title={`重开标签：${props.label(tab())}`} onClick={props.onReopen}>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5v5h5M4 10a8 8 0 1 1 1.2 7.6"/></svg>
+        <button type="button" class="companion-action" aria-label={`重开标签：${props.label(tab())}`} data-hint="" onClick={props.onReopen}>
+          <StudioGlyph name="reopen"/>
           <span>重开标签</span>
         </button>
       )}</Show>
-      <div ref={companionMenuElement} class="companion-new">
-        <button type="button" class="companion-action companion-action--add" aria-label="打开新标签" title="打开新标签" aria-expanded={showCompanionMenu()} aria-controls={showCompanionMenu() ? "companion-new-menu" : undefined} onClick={()=>setShowCompanionMenu(value=>!value)}>
+      <div ref={companionMenuElement} class="companion-new"
+        onFocusOut={event => {
+          if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) setShowCompanionMenu(false);
+        }}
+        onKeyDown={event => {
+          if (event.metaKey || event.altKey || event.ctrlKey || event.isComposing) return;
+          if (!['ArrowDown','ArrowUp','Home','End'].includes(event.key)) return;
+          if (!showCompanionMenu() && !event.key.startsWith('Arrow')) return;
+          event.preventDefault();
+          setShowCompanionMenu(true);
+          const options = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('.companion-new-menu button:enabled')];
+          if (!options.length) return;
+          const index = options.indexOf(event.target as HTMLButtonElement);
+          const next = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1 :
+            event.key === 'ArrowUp' ? (index <= 0 ? options.length - 1 : index - 1) : (index + 1) % options.length;
+          options[next].focus();
+        }}>
+        <button type="button" class="companion-action companion-action--add" aria-label="打开新标签" data-hint="" aria-expanded={showCompanionMenu()} aria-controls={showCompanionMenu() ? "companion-new-menu" : undefined} onClick={()=>setShowCompanionMenu(value=>!value)}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
           <span>打开标签</span>
         </button>
@@ -71,7 +138,12 @@ export function CompanionActions(props: CompanionBarProps & {extraAction?: {labe
           <button type="button" disabled={!props.canCreateChat || props.creatingChat} onClick={()=>{setShowCompanionMenu(false);props.onCreateChat();}}>{props.creatingChat ? '创建中…' : '新建侧边聊天'}</button>
         </div></Show>
       </div>
-      <Show when={props.merged}><button type="button" class="companion-action" aria-label="恢复独立分栏" title="恢复独立分栏" onClick={props.onSplit}><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M14 4v16"/></svg></button></Show>
+      <Show when={!props.merged && props.onExpand}>
+        <button type="button" class="companion-action" aria-label="展开为完整界面" data-hint="" onClick={props.onExpand}>
+          <StudioGlyph name="expand"/>
+        </button>
+      </Show>
+      <Show when={props.merged}><button type="button" class="companion-action" aria-label="恢复独立分栏" data-hint="" onClick={props.onSplit}><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M14 4v16"/></svg></button></Show>
     </div>
   );
 }

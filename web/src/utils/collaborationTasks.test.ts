@@ -1,8 +1,14 @@
 import {describe, expect, it} from 'vitest';
-import {collaborationRunStatus, collaborationTaskTitle, isFinishedCollaborationTask, isWorkflowExecutionSession, mergeCollaborationRecords} from './collaborationTasks';
+import {collaborationActorLabel, collaborationRunStatus, collaborationTaskTitle, isFinishedCollaborationTask, isWorkflowExecutionSession, mergeCollaborationRecords} from './collaborationTasks';
 import {isCollaborationPage, studioNavigationPages, studioPageFromHash} from './studioLayout';
 import type {SubagentItem} from '../api/client';
 describe('collaboration entry and task summaries', () => {
+  it('distinguishes siblings with generic names but preserves custom names', () => {
+    const item = {agent_name:'general', display_name:'general', title:'文档核对'};
+    expect(collaborationActorLabel(item)).toBe('文档核对');
+    expect(collaborationActorLabel({...item,display_name:'审核员'}, 'general')).toBe('审核员');
+    expect(collaborationActorLabel(item,'整理员')).toBe('整理员');
+  });
   it('shows acknowledged pauses and pending safe pauses over stale live running events', () => {
     for (const status of ['paused', 'pause_requested']) {
       expect(collaborationRunStatus({status:'busy',current_runtime_task:{status}}, 'running')).toBe(status);

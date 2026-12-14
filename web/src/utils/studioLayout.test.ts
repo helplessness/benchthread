@@ -1,6 +1,17 @@
 import { describe,it,expect } from 'vitest';
-import { defaultStudioLayout,parseStudioLayout,studioDimensions,inspectorAnchors,snapInspector,rubberWidth,drawerSpringStep,studioNavigationPages,studioPageFromHash,studioPages } from './studioLayout';
+import { defaultStudioLayout,parseStudioLayout,studioDimensions,inspectorAnchors,snapInspector,splitInspectorLimit,rubberWidth,drawerSpringStep,studioNavigationPages,studioPageFromHash,studioPages } from './studioLayout';
 describe('complete studio shell',()=>{
+  it('keeps the composer reachable at the widest split and still allows full expansion', () => {
+    for (const viewport of [781, 802, 980, 1100, 1440, 1920]) {
+      const available = viewport - 244;
+      const [min,max] = inspectorAnchors(viewport,244);
+      const limit = splitInspectorLimit(available);
+      expect(limit).toBeGreaterThanOrEqual(min);
+      expect(available - limit).toBeGreaterThanOrEqual(280);
+      expect(snapInspector(limit,0,[min,max])).toBe(limit);
+      expect(snapInspector(available * .8,0,[min,max])).toBe(max);
+    }
+  });
   it('resizes freely through 75 percent and snaps to full only above the threshold',()=>{
     const anchors=inspectorAnchors(1440,64);
     expect(anchors).toEqual([280,1376]);
@@ -39,10 +50,16 @@ describe('complete studio shell',()=>{
     expect(1440-d.rail-d.tree-d.inspector).toBeGreaterThanOrEqual(560);
   });
   it('persists the sidebar vertical split and safely restores old preferences',()=>{
-    expect(parseStudioLayout('{}').navigationShare).toBe(.22);
+    expect(parseStudioLayout('{}').navigationShare).toBe(.36);
     expect(parseStudioLayout(JSON.stringify({navigationShare:.15})).navigationShare).toBe(.15);
     expect(parseStudioLayout(JSON.stringify({navigationShare:9})).navigationShare).toBe(.55);
     expect(parseStudioLayout(JSON.stringify({navigationShare:-1})).navigationShare).toBe(.10);
+  });
+  it('keeps pinned tools in user order without duplicating or reviving contextual pages',()=>{
+    expect(parseStudioLayout('{}').pinnedPages).toEqual([]);
+    expect(parseStudioLayout('{"pinnedPages":"wiki"}').pinnedPages).toEqual([]);
+    const pinnedPages = ['wiki', 'changes', 'unknown', null, 'wiki', 'team', 'console', 'sidechat', 'protein-runs'];
+    expect(parseStudioLayout(JSON.stringify({pinnedPages})).pinnedPages).toEqual(['wiki','changes']);
   });
   it('allows narrow desktop navigation without changing web dimensions',()=>{
     const layout=defaultStudioLayout();layout.sizes.tree=.08;layout.hidden.inspector=true;

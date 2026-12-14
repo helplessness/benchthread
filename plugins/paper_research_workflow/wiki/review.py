@@ -145,6 +145,7 @@ def default_review_selection(review_model: dict[str, Any]) -> dict[str, Any]:
                 "include_page_fields": bool(item.get("page_fields_changed") or item.get("is_new")),
                 "accepted_claim_change_ids": [
                     str(change["change_id"]) for change in item.get("claim_changes") or []
+                    if (change.get("after") or {}).get("origin") != "model_background"
                 ],
             }
             for item in review_model.get("operations") or []
@@ -274,6 +275,8 @@ def derive_selected_operations(
         ordered_keys = [key for key in after_order if key in result_claims]
         ordered_keys.extend(key for key in result_claims if key not in ordered_keys)
         target_page["claims"] = [result_claims[key] for key in ordered_keys]
+        if after_page.get("_sync_relations"):
+            target_page["_sync_relations"] = True
 
         claim_evidence = {
             str(evidence_id)

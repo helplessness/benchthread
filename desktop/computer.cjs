@@ -540,6 +540,8 @@ class ComputerBroker {
   }
   publicState({ forModel = false } = {}) {
     const pending = this.pendingApproval;
+    const checkedAt = now();
+    const activeScope = [...this.taskGrants.values()].find(scope => scope.expires_at > checkedAt);
     return {
       available: Boolean(this.driver), enabled: this.enabled, status: this.control, driver_generation: this.generation,
       control_epoch: this.epoch, pending_approval: pending ? {
@@ -554,7 +556,7 @@ class ComputerBroker {
         used: Math.max(0, ...[...this.taskBudgets.values()].map(item => item.actions)),
         limit: this.maxActions,
       },
-      active_scope: [...this.taskGrants.values()].find(scope => scope.expires_at > now()) ? this.#publicScope([...this.taskGrants.values()].find(scope => scope.expires_at > now())) : null,
+      active_scope: activeScope ? this.#publicScope(activeScope) : null,
       permissions: this.permissions,
     };
   }

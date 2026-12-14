@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import json
 import shutil
 import subprocess
@@ -13,19 +14,28 @@ from fastapi import HTTPException
 
 from tcode_agent.plugins import panel_runs
 from tcode_agent.plugins.declarative_agents import read_agents
+from tcode_agent.plugins.manager import PluginManager
 from tcode_agent.plugins.manifest import load_manifest, PluginManifestSchemaError
 from tcode_agent.plugin_sdk.testing import contract_test_plugin
+from tcode_agent.runtime.workspace_registry import registry_workspace
+from tcode_agent.workflow import WorkflowTemplateRegistry
 
 
 SAMPLES = Path(__file__).resolve().parents[1] / "examples/plugins"
 
 
-def test_registry_first_import_registers_artifact_tools():
+@pytest.mark.parametrize("first_import", [
+    "tcode_agent.plugins.registry",
+    "tcode_agent.plugins.package_install",
+    "tcode_agent.workspace.async_protein_run",
+])
+def test_import_order_registers_builtin_tools(first_import):
     subprocess.run(
         [sys.executable, "-Werror:Built-in tools could not be fully loaded", "-c",
-         "from tcode_agent.plugins.registry import PluginRegistry\n"
+         f"import {first_import}\n"
          "from tcode_agent.tools.registry import ToolRegistry\n"
-         "assert ToolRegistry.get('artifact_upload') and ToolRegistry.get('artifact_import')"],
+         "assert all(ToolRegistry.get(name) for name in "
+         "('artifact_upload', 'artifact_import', 'artifact_query', 'read', 'task_wait'))"],
         cwd=SAMPLES.parents[1], check=True,
     )
 
@@ -67,6 +77,77 @@ def test_panel_contract_before_load(sample):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_declarative_plugin_uses_validated_agent_definitions(sample, tmp_path, monkeypatch, anyio_backend):
+    manager = PluginManager(str(tmp_path))
+    read_text = Path.read_text
+    agents = sorted((sample / "agents").glob("*.json"))
+    reads = []
+
+    def record_read(path, *args, **kwargs):
+        if path in agents:
+            reads.append(path)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", record_read)
+    loaded = await manager.load_plugin({"name": "evidence-assistant", "path": str(sample)})
+    try:
+        assert loaded is not None and "evidence_assistant_review" in loaded.agents
+        assert agents and sorted(reads) == agents
+    finally:
+        await manager.unload_plugin("evidence-assistant")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_plugin_workflow_load_uses_validated_document(sample, tmp_path, monkeypatch, anyio_backend):
+    manifest = sample / "plugin.json"
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    data["workflows"] = ["workflows"]
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    workflow_dir = sample / "workflows/fixture"
+    prompts = workflow_dir / "prompts"
+    prompts.mkdir(parents=True)
+    (prompts / "prepare.md").write_text("# Prepare\n\nExample prompt.", encoding="utf-8")
+    workflow = workflow_dir / "workflow.json"
+    payload = {
+        "template_key": "fixture", "display_name": "Fixture", "domain": "test",
+        "stages": [{"stage_id": "prepare", "label": "Prepare", "owner": "build",
+                    "call_type": "agent", "depends_on": [], "prompt_file": "prepare.md"}],
+    }
+    workflow.write_text(json.dumps(payload), encoding="utf-8")
+    read_text = Path.read_text
+    reads = []
+
+    def record_read(path, *args, **kwargs):
+        if path == workflow:
+            reads.append(path)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", record_read)
+    manager = PluginManager(str(tmp_path))
+    configuration = {"name": "evidence-assistant", "path": str(sample)}
+    loaded = await manager.load_plugin(configuration)
+    try:
+        key = "evidence-assistant.fixture"
+        assert loaded is not None and loaded.workflows == [key]
+        assert reads == [workflow]
+        with registry_workspace(tmp_path):
+            template = WorkflowTemplateRegistry.get(key)
+            assert template is not None
+            assert template.metadata["routing"]["auto_start"] is False
+            assert template.metadata["requires_explicit_confirmation"] is True
+            assert template.stages[0].metadata["prompt_markdown"].endswith("Example prompt.")
+    finally:
+        await manager.unload_plugin("evidence-assistant")
+
+    workflow.write_text(json.dumps({**payload, "stages": None}), encoding="utf-8")
+    assert any(".stages:" in item.message for item in contract_test_plugin(sample))
+    with pytest.raises(PluginManifestSchemaError, match=r"\.stages:"):
+        await manager.load_plugin(configuration)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
 async def test_session_retry_revocation_and_restart(sample, tmp_path, monkeypatch, anyio_backend):
     manifest = load_manifest(sample)
     agents = {a.name: a for a in read_agents(sample, manifest)}
@@ -89,10 +170,26 @@ async def test_session_retry_revocation_and_restart(sample, tmp_path, monkeypatc
     monkeypatch.setattr(panel_runs, "create_provider", create_provider)
     monkeypatch.setattr(panel_runs.PluginRegistry, "get", lambda name:plugin)
     monkeypatch.setattr(panel_runs.BuiltinAgents, "get", agents.get)
-    turn = panel_runs.PanelTurn(request_id=uuid4(), question="Compare the two groups",
-        document_name="fixture.pdf", pdf=base64.b64encode((SAMPLES/"证据核对示例.pdf").read_bytes()).decode())
+    pdf = (SAMPLES / "证据核对示例.pdf").read_bytes()
+    turn = panel_runs.PanelTurn(request_id=uuid4(), question='比较两组数据和 "对照组"',
+        document_name="样例.pdf", pdf=base64.b64encode(pdf).decode())
+    parse_pdf, decode_pdf = panel_runs._read_pdf, base64.b64decode
+    parses, decodes = [], []
+
+    def record_parse(encoded):
+        parses.append(encoded)
+        return parse_pdf(encoded)
+
+    def record_decode(encoded, *args, **kwargs):
+        if encoded == turn.pdf:
+            decodes.append(encoded)
+        return decode_pdf(encoded, *args, **kwargs)
+
+    monkeypatch.setattr(panel_runs, "_read_pdf", record_parse)
+    monkeypatch.setattr(base64, "b64decode", record_decode)
     results = await asyncio.gather(*(panel_runs.start(manager,session,plugin,panel,turn) for _ in range(2)))
     assert results[0]["id"] == results[1]["id"]
+    assert parses and parses == decodes
     await asyncio.wait_for(reached.wait(), 2)
     assert len(panel_runs.history(manager,session,plugin,panel)) == 1
     other = SimpleNamespace(tenant_id="t", user_id="u", id="s2", metadata={})
@@ -109,6 +206,8 @@ async def test_session_retry_revocation_and_restart(sample, tmp_path, monkeypatc
     directory = panel_runs.record_directory(manager,session,plugin,panel)
     archived = directory / f"{turn.request_id}.json"
     record=json.loads(archived.read_text())
+    assert record["fingerprint"] == hashlib.sha256(turn.model_dump_json().encode()).hexdigest()
+    assert archived.with_suffix(".pdf").read_bytes() == pdf
     record.update(status="running", boot="previous-process")
     archived.write_text(json.dumps(record))
     assert panel_runs.read_record(archived)["status"] == "interrupted"

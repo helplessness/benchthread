@@ -6,9 +6,12 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+from ._json_encoding import encode_json_bounded
+
 
 WORKER_PROTOCOL = "tcode.plugin-worker.v2"
 MAX_PROTOCOL_LINE_BYTES = 512 * 1024
+_MESSAGE_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
 
 
 class PluginWorkerProtocolError(RuntimeError):
@@ -18,22 +21,27 @@ class PluginWorkerProtocolError(RuntimeError):
 def encode_message(message: Mapping[str, Any]) -> bytes:
     """编码一条协议消息，并在写出前执行硬大小限制。"""
 
-    payload = json.dumps(
-        dict(message),
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8") + b"\n"
-    if len(payload) > MAX_PROTOCOL_LINE_BYTES:
+    payload = encode_json_bounded(dict(message), _MESSAGE_ENCODER, max_bytes=MAX_PROTOCOL_LINE_BYTES - 1)
+    if payload is None:
         raise PluginWorkerProtocolError("plugin worker message exceeds protocol limit")
-    return payload
+    return payload + b"\n"
 
 
 def decode_message(payload: bytes | str) -> dict[str, Any]:
     """解码并校验一条请求、响应或事件消息。"""
 
-    raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
-    if len(raw) > MAX_PROTOCOL_LINE_BYTES:
+    if len(payload) > MAX_PROTOCOL_LINE_BYTES:
         raise PluginWorkerProtocolError("plugin worker message exceeds protocol limit")
+    if isinstance(payload, str):
+        if not payload.isascii():
+            remaining = MAX_PROTOCOL_LINE_BYTES
+            for offset in range(0, len(payload), 4096):
+                remaining -= len(payload[offset:offset + 4096].encode("utf-8"))
+                if remaining < 0:
+                    raise PluginWorkerProtocolError("plugin worker message exceeds protocol limit")
+        raw = payload.removeprefix("\ufeff")
+    else:
+        raw = bytes(payload)
     try:
         message = json.loads(raw)
     except (TypeError, ValueError) as exc:

@@ -9,7 +9,7 @@ it('terminates a pending worker frame on cancellation and never finishes a parti
   }
   vi.stubGlobal('Worker',EncoderWorker);
   await expect(encodeSvgGif(6,String,controller.signal,()=>{},async(_source,_signal,width=400,height=600)=>new Uint8ClampedArray(width*height*4),960,720)).rejects.toThrow();
-  expect(messages).toEqual(['init','frame']);expect(terminated).toBeGreaterThan(0);
+  expect(messages).toEqual(['init','frame']);expect(terminated).toBe(1);
 });
 it('reports worker encoding failures and releases its worker',async()=>{
   let terminated=0;

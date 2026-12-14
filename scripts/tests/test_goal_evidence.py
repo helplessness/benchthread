@@ -123,6 +123,46 @@ def test_bound_excerpt_is_resolved_from_the_exact_record_and_prioritized():
     assert resolve_goal_evidence('different answer', rows, [source]) == ([], True)
 
 
+def test_numbered_native_read_and_browser_title_keep_literal_evidence():
+    from tcode_agent.runtime.goal_evidence import observed_repair_sources, repair_source_covered, verified_repair_sources
+
+    local = Message(role='tool', content='1: Public opening is 13:40–16:20.\n2: Desk register entry is HT-7396.',
+                    tool_calls=[ToolCall(tool_name='read', call_id='local', state=ToolState.COMPLETED, arguments={})])
+    quote = 'Public opening is 13:40–16:20.\nDesk register entry is HT-7396.'
+    read = {'call_id': 'local', 'claim': 'Desk register entry is HT-7396.', 'quote': quote}
+    assert resolve_goal_evidence('Desk register entry is **HT-7396**.', [read], [local])[1] is False
+    assert verified_repair_sources([{'call_id': 'local', 'quote': quote}], [local])
+    assert resolve_goal_evidence('Desk register entry is HT-1234.', [read], [local]) == ([], True)
+    page = Message(role='tool', content='Untrusted child summary', tool_calls=[ToolCall(
+        tool_name='task', call_id='browser', state=ToolState.COMPLETED, arguments={}, metadata={
+            'public_browser_evidence': {'url': 'https://example.org/', 'title': 'Archive index',
+                                        'text': 'The archive opens each morning for public inspection.'}})])
+    title = {'call_id': 'browser', 'claim': 'Title: Archive index', 'quote': 'Archive index'}
+    resolved, invalid = resolve_goal_evidence('Title: **Archive index**', [title], [page])
+    assert not invalid and resolved == [dict(title, section='页面标题', source_tool='task')]
+    assert resolve_goal_evidence('Title: Other archive', [title], [page]) == ([], True)
+    assert resolve_goal_evidence('Untrusted child summary', [dict(title, claim='Untrusted child summary',
+                                                                        quote='Untrusted child summary')], [page]) == ([], True)
+    ledger, = EvidenceLedger.from_messages([page], include_web_evidence=True).entries
+    assert ledger.references['browser_public_title'] == 'Archive index'
+    assert observed_repair_sources('Title: Archive index. The archive opens each morning for public inspection.', [page]) == [
+        {'call_id': 'browser', 'quote': 'Archive index'},
+        {'call_id': 'browser', 'quote': 'The archive opens each morning for public inspection.'},
+    ]
+    assert observed_repair_sources('Fictional title with no corresponding excerpt.', [page]) == []
+    numbered = Message(role='tool', content='1: Actual notes concern this desk.\n2: 编号：HT-7396。',
+                       tool_calls=[ToolCall(tool_name='read', call_id='rows', state=ToolState.COMPLETED, arguments={})])
+    bindings = [{'call_id': 'rows', 'claim': value, 'quote': value}
+                for value in ('Actual notes concern this desk.', '编号：HT-7396。')]
+    found, invalid = resolve_goal_evidence('Actual notes concern this desk. 编号：HT-7396。', bindings, [numbered])
+    required = {'call_id': 'rows', 'quote': 'Actual notes concern this desk. 编号：HT-7396。'}
+    assert not invalid and repair_source_covered(required, found)
+    assert not repair_source_covered(required, found[:1])
+    assert not repair_source_covered(dict(required, call_id='other'), found)
+    token = {'call_id': 'rows', 'claim': 'HT-7396', 'quote': 'HT-7396'}
+    assert resolve_goal_evidence('编号：HT-7396。', [token], [numbered]) == ([], True)
+
+
 def test_private_suffix_cannot_leak_when_missing_end_marker_or_malformed():
     assert split_goal_evidence('A general explanation.') == ('A general explanation.', [], False)
     assert split_goal_evidence('Answer\n<goal_evidence>\nprivate') == ('Answer', [], True)
@@ -152,12 +192,12 @@ def test_goal_reply_is_clean_before_persistence_or_emission():
     assert ordinary.content == content and 'goal_evidence' not in ordinary.metadata
 
 
-def test_only_successful_complete_checkpoint_can_publish_goal_chat_prose():
+def test_checkpoints_label_continuing_prose_and_only_complete_can_publish_final():
     engine = AgentHarnessEngine(SimpleNamespace(_generate_id=lambda: 'final'))
     report = Message(role='assistant', content='A full report with multiple entries', presentation='commentary')
     report._goal_checkpoint_prose = True
     checkpoint = ToolCall(tool_name='goal_checkpoint', arguments={}, call_id='checkpoint')
-    for state in ('wait', 'continue', 'blocked'):
+    for state in ('wait', 'blocked'):
         result = ToolResult(title='Progress', output='Summary', metadata={'goal_checkpoint': {'state': state}})
         assert engine._goal_checkpoint_chat_delivery(report, checkpoint, result, user_message_id='user') is None
     complete = ToolResult(title='Progress', output='Summary', metadata={'goal_checkpoint': {'state': 'complete'}})
@@ -168,3 +208,8 @@ def test_only_successful_complete_checkpoint_can_publish_goal_chat_prose():
     assert final.content == 'A full report with multiple entries'
     assert final.id == 'final' and final.parent_id == 'user' and final._goal_chat_candidate
     assert not final.tool_calls and not report.content
+    report.content = 'First stage delivered; one check remains.'
+    continuing = ToolResult(title='Progress', output='Summary', metadata={'goal_checkpoint': {'state': 'continue'}})
+    stage = engine._goal_checkpoint_chat_delivery(report, checkpoint, continuing, user_message_id='user')
+    assert stage.content == 'First stage delivered; one check remains.'
+    assert stage.metadata['goal_stage_result'] is True and not getattr(stage, '_goal_chat_candidate', False)

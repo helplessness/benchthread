@@ -32,6 +32,7 @@ export default function WikiActionCard(props: { action: WikiActionPayload }) {
     && props.action.operations.every((item) => ['archive_page', 'restore_page'].includes(item.type))
   ));
   const pending = createMemo(() => status() === 'pending_review');
+  const simple = createMemo(() => Boolean(props.action.simple));
 
   const refreshProposal = async () => {
     try {
@@ -103,7 +104,7 @@ export default function WikiActionCard(props: { action: WikiActionPayload }) {
         <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div class="min-w-0 flex-1">
             <div class="flex flex-wrap items-center gap-2">
-              <span class="rounded-full border border-[#a78bfa]/35 bg-[#a78bfa]/12 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-[#c4b5fd]">Wiki Proposal</span>
+              <span class="rounded-full border border-[#a78bfa]/35 bg-[#a78bfa]/12 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-[#c4b5fd]">{simple() ? '资料更新' : 'Wiki Proposal'}</span>
               <span class={`rounded-full border px-2.5 py-1 text-[10px] ${pending() ? 'border-[#f1a02b]/35 bg-[#f1a02b]/10 text-[#ffc176]' : status() === 'applied' ? 'border-[#38b46a]/35 bg-[#38b46a]/10 text-[#9ee6bb]' : 'border-[#3e484f] bg-[#171c20] text-[#9faeb7]'}`}>
                 {proposalStatusLabel(status())}
               </span>
@@ -111,31 +112,35 @@ export default function WikiActionCard(props: { action: WikiActionPayload }) {
             <div class="mt-2 text-sm font-semibold text-[#f4efff]">{props.action.title}</div>
             <div class="mt-1 text-xs leading-5 text-[#b7accf]">{props.action.message || '请核对操作后确认。'}</div>
           </div>
-          <span class="shrink-0 font-mono text-[9px] text-[#776b91]">{props.action.proposal_id}</span>
+          <Show when={!simple()}><span class="shrink-0 font-mono text-[9px] text-[#776b91]">{props.action.proposal_id}</span></Show>
         </div>
 
-        <div class="mt-3 space-y-2">
-          <For each={props.action.operations}>
-            {(operation) => (
-              <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#332b45] bg-[#100d18]/70 px-3 py-2 text-xs">
-                <div class="min-w-0">
-                  <div class="truncate font-semibold text-[#e8e0fa]">{operation.title}</div>
-                  <div class="mt-0.5 text-[10px] text-[#857a9c]">{operation.page_type || 'Wiki'} · r{Number(operation.revision || 0)} · {operation.current_status || '当前状态未知'} → {operation.target_status || '待审核'}</div>
+        <Show when={!simple()}>
+          <div class="mt-3 space-y-2">
+            <For each={props.action.operations}>
+              {(operation) => (
+                <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#332b45] bg-[#100d18]/70 px-3 py-2 text-xs">
+                  <div class="min-w-0">
+                    <div class="truncate font-semibold text-[#e8e0fa]">{operation.title}</div>
+                    <div class="mt-0.5 text-[10px] text-[#857a9c]">{operation.page_type || 'Wiki'} · r{Number(operation.revision || 0)} · {operation.current_status || '当前状态未知'} → {operation.target_status || '待审核'}</div>
+                  </div>
+                  <span class="rounded-full border border-[#a78bfa]/28 bg-[#a78bfa]/10 px-2 py-1 text-[10px] text-[#c4b5fd]">{wikiActionOperationLabel(operation.type)}</span>
                 </div>
-                <span class="rounded-full border border-[#a78bfa]/28 bg-[#a78bfa]/10 px-2 py-1 text-[10px] text-[#c4b5fd]">{wikiActionOperationLabel(operation.type)}</span>
-              </div>
-            )}
-          </For>
-        </div>
+              )}
+            </For>
+          </div>
+        </Show>
 
         <Show when={!directConfirm()}>
-          <div class="mt-3 rounded-lg border border-[#f1a02b]/25 bg-[#f1a02b]/8 px-3 py-2 text-xs leading-5 text-[#ffc176]">该 Proposal 包含内容或 Claim 变更，必须进入完整 Wiki 审核页逐项核对，聊天卡片不会直接应用。</div>
+          <div class="mt-3 rounded-lg border border-[#f1a02b]/25 bg-[#f1a02b]/8 px-3 py-2 text-xs leading-5 text-[#ffc176]">
+            {simple() ? '请打开 Wiki 审核页确认这条结论；正式 Wiki 还没有改变。' : '该 Proposal 包含内容或 Claim 变更，必须进入完整 Wiki 审核页逐项核对，聊天卡片不会直接应用。'}
+          </div>
         </Show>
         <Show when={notice()}><div class="mt-3 text-xs text-[#9ee6bb]">{notice()}</div></Show>
         <Show when={error()}><div class="mt-3 text-xs text-[#fca5a5]">{error()}</div></Show>
 
         <div class="mt-4 flex flex-wrap gap-2">
-          <Show when={directConfirm() && pending()}>
+          <Show when={directConfirm() && pending() && !simple()}>
             <button
               type="button"
               class="rounded-lg border border-[#38b46a]/40 bg-[#38b46a]/14 px-3 py-2 text-xs font-semibold text-[#b8efca] disabled:cursor-not-allowed disabled:opacity-50"

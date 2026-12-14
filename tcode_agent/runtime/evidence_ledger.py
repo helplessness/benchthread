@@ -8,6 +8,8 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from .source_receipts import checked_citations, observed_source_records
+
 
 _EVIDENCE_TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+|[\u4e00-\u9fff]{2,}")
 
@@ -89,6 +91,9 @@ def _call_facts(tool_name: str, arguments: dict, metadata: dict) -> dict[str, An
                     outputs.append({"path": path, "sha256": digest, "size": size})
             if outputs:
                 facts["published_outputs"] = outputs
+    if tool_name == "artifact_import" and isinstance(metadata.get("published_outputs"), list):
+        # The built-in importer emits its receipt only after an authorized write.
+        facts["published_outputs"] = metadata["published_outputs"][:1]
     return facts
 
 
@@ -113,6 +118,7 @@ class EvidenceLedger:
     # Requirements, not observations or evidence of completion.
     applied_user_guidance: tuple[str, ...] = ()
     goal_claim_bindings: list[dict[str, str]] = field(default_factory=list)
+    ordinary_source_review: bool = False
 
     @classmethod
     def from_messages(
@@ -122,6 +128,7 @@ class EvidenceLedger:
         preview_chars: int = 1200,
         turn_id: str = "",
         include_web_evidence: bool = False,
+        ordinary_source_review: bool = False,
     ) -> "EvidenceLedger":
         entries: list[EvidenceEntry] = []
         for message in messages or []:
@@ -166,12 +173,25 @@ class EvidenceLedger:
                 # Bind composition recovery to the same intended scene, not an
                 # unrelated successful read/style or another drawing.
                 arguments = getattr(tool_call, "arguments", {}) or {}
+                if ordinary_source_review and state_value == "completed" and not error and not metadata.get("execution_skipped"):
+                    if sources := observed_source_records(tool_call):
+                        refs["source_records"] = sources
+                    if tool_name == "webfetch" and arguments.get("view") == "sections":
+                        refs["source_view"] = "section_index_only"
                 if (include_web_evidence and tool_name == "webfetch" and isinstance(arguments, dict)
                         and arguments.get("view") == "evidence" and not error and state_value == "completed"):
                     # Keep bounded section excerpts together: a single section can
                     # contain adjacent experiments with different substrates.
                     limit = max(limit, 8500)
                     refs["web_evidence_section"] = True
+                public_browser = metadata.get("public_browser_evidence") if tool_name == "task" else None
+                if (include_web_evidence and state_value == "completed" and not error
+                        and isinstance(public_browser, dict) and str(public_browser.get("text") or "").strip()):
+                    refs["browser_page_read"] = True
+                    refs["browser_public_url"] = public_browser.get("url")
+                    refs["browser_public_title"] = str(public_browser.get("title") or "")[:240]
+                    content = str(public_browser["text"])[:4000]
+                    limit = max(limit, 4200)
                 refs["call_order"] = len(entries) + 1
                 if (state_value == "completed" and not error and metadata.get("tracker") == "sqlite"
                         and metadata.get("accepted_async") is True and metadata.get("identifier_kind") == "local_acceptance_id"
@@ -286,6 +306,7 @@ class EvidenceLedger:
                     expected_paths.add(str(artifact.get("path") or "").strip())
 
         bound_ids = {row['call_id'] for row in self.goal_claim_bindings}
+        cited_sources = {url for url, _, _ in checked_citations(candidate, [])} if self.ordinary_source_review else set()
         ranked: list[tuple[float, int, EvidenceEntry]] = []
         for index, entry in enumerate(self.entries):
             serialized_refs = json.dumps(
@@ -314,6 +335,8 @@ class EvidenceLedger:
                 score += 0.25
             if entry.call_id in bound_ids:
                 score += 10
+            if cited_sources.intersection(row["url"] for row in entry.references.get("source_records", [])):
+                score += 1
             if score > 0 or not query_tokens:
                 ranked.append((score, index, entry))
 

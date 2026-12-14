@@ -91,6 +91,7 @@ def _run_fixture(task: EvalTask) -> AgentRunResult:
         artifacts=list(task.raw.get("fixture_artifacts") or []),
         messages=messages,
         duration_s=duration_s,
+        approval_trace=dict(task.raw.get("fixture_approval_trace") or {}),
     )
 
 

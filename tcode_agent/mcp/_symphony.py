@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import copy
@@ -12,7 +13,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Optional
 
-from ..runtime.shared_tracker import SharedTracker
+from ..runtime.shared_tracker import SharedTracker, task_orchestration
 from ..task.orchestration import OrchestrationManager, build_action_policy
 from ..tools.base import ToolContext
 from ..workspace_lifecycle import managed_workspace_generation_for_path
@@ -33,13 +34,10 @@ from ._utils import (
     _inject_async_target_identity,
     _inject_context_workspace_root_hint,
     _inject_workspace_root_hint,
-    _load_issue_store,
+    _issue_matches_workspace_claims,
     _never_route_servers,
     _normalize_routed_tool_args,
-    _prune_redundant_issues_by_fingerprint,
     _routed_servers,
-    _save_issue_store,
-    _symphony_memory_issues_path,
     _tracker_db_path_text,
     _trigger_symphony_refresh,
 )
@@ -57,6 +55,7 @@ def _record_mcp_job_runtime(
     tool_name: str,
     context: Optional[ToolContext],
     execution_channel: str = "",
+    tracker_task_id: str = "",
     metadata: Optional[dict[str, Any]] = None,
 ) -> None:
     """把 MCP 异步任务写入统一 TaskRuntime，并固化 Owner 三元组。"""
@@ -84,6 +83,7 @@ def _record_mcp_job_runtime(
             title=f"{server_name}.{tool_name}",
             external_id=identifier,
             tool_name=tool_name,
+            tracker_task_id=tracker_task_id,
             metadata={
                 "owner": {
                     "tenant_id": str(owner.get("tenant_id") or ""),
@@ -488,6 +488,16 @@ def build_job_protocol_submit_input(
     }
 
 
+async def _reconcile_queued_plan(task: dict[str, Any], workdir: str) -> None:
+    if not task_orchestration(task):
+        return
+    try:
+        await asyncio.to_thread(OrchestrationManager.reconcile_from_task, task, workdir)
+    except Exception:
+        # The plan is derived from the committed task on a later update or retry.
+        pass
+
+
 async def enqueue_symphony_local_issue(
     *,
     server_name: str,
@@ -497,6 +507,7 @@ async def enqueue_symphony_local_issue(
     description: str = "",
     input_schema: Optional[dict] = None,
     admission=None,
+    on_acceptance=None,
 ) -> dict[str, Any]:
     from ..runtime.async_resume import assert_submission_allowed
     assert_submission_allowed(server_name, tool_name)
@@ -523,21 +534,7 @@ async def enqueue_symphony_local_issue(
         if approved.get("binding_fingerprint") and approved.get("target_version") != target_version:
             raise ValueError("获批的文件或执行契约已变化，请重新审核，未入队")
     workdir_text = _context_control_workdir(context)
-    tracker_workdir = workdir_text or str(
-        os.environ.get("TCODE_WORKDIR", "") or ""
-    ).strip()
-    issue_path = _symphony_memory_issues_path(tracker_workdir)
-    store = _load_issue_store(issue_path)
-    issues = store.get("issues", [])
-    if not isinstance(issues, list):
-        issues = []
-
-    prune_refresh_triggered = False
-    issues, removed = _prune_redundant_issues_by_fingerprint(issues)
-    if removed > 0:
-        store["issues"] = issues
-        _save_issue_store(issue_path, store)
-        prune_refresh_triggered = await _trigger_symphony_refresh()
+    tracker_workdir = workdir_text or str(os.environ.get("TCODE_WORKDIR") or "").strip()
 
     from .custom_targets import exact_fingerprint_arguments, pinned_target
     tool_args = (copy.deepcopy(normalized_args) if pinned_target(context, server_name)
@@ -557,9 +554,13 @@ async def enqueue_symphony_local_issue(
         session_id,
         fingerprint_args,
     )
+    workspace_owner = _context_workspace_claims(context)
+    matching_issues = SharedTracker.issues_with_fingerprint(dedupe_fingerprint, tracker_workdir)
     duplicate = _find_duplicate_issue(
-        issues,
-        dedupe_fingerprint,
+        [
+            issue for issue in matching_issues
+            if _issue_matches_workspace_claims(issue, workspace_owner, trusted_store=True)
+        ],
         failed_cooldown_seconds=int(
             os.environ.get("SYMPHONY_FAILED_DUP_COOLDOWN_SECONDS", "120")
         ),
@@ -576,9 +577,32 @@ async def enqueue_symphony_local_issue(
             duplicate_protein_run = extract_link(duplicate)
         except Exception:
             duplicate_protein_run = {}
+        receipt = {
+            "id": duplicate.get("id", ""),
+            "identifier": duplicate_identifier,
+            "acceptance_id": duplicate_identifier,
+            "identifier_kind": "local_acceptance_id",
+            "remote_job_id": "",
+            "title": duplicate.get("title", ""),
+            "status": "deduped",
+            "duplicate_state": duplicate_state,
+            "duplicate_result_summary": str(duplicate.get("result_summary", "")),
+            "tracker": "sqlite",
+            "issue_store": _tracker_db_path_text(tracker_workdir),
+            "refresh_triggered": False,
+            "routed_server": server_name,
+            "routed_tool": tool_name,
+            "route_mode": f"job-protocol-via-{execution_channel}",
+            "execution_channel": execution_channel,
+            "protein_run": duplicate_protein_run,
+        }
+        if on_acceptance is not None and duplicate_identifier:
+            on_acceptance(receipt)
+        await _reconcile_queued_plan(duplicate, tracker_workdir)
         if duplicate_identifier:
             _record_mcp_job_runtime(
                 identifier=duplicate_identifier,
+                tracker_task_id=str(duplicate.get("id") or ""),
                 status=(
                     "completed"
                     if duplicate_state.strip().lower() in {"done", "closed", "completed"}
@@ -595,25 +619,7 @@ async def enqueue_symphony_local_issue(
                     "dedupe_fingerprint": dedupe_fingerprint,
                 },
             )
-        return {
-            "id": duplicate.get("id", ""),
-            "identifier": duplicate.get("identifier", ""),
-            "acceptance_id": duplicate.get("identifier", ""),
-            "identifier_kind": "local_acceptance_id",
-            "remote_job_id": "",
-            "title": duplicate.get("title", ""),
-            "status": "deduped",
-            "duplicate_state": str(duplicate.get("state", "")),
-            "duplicate_result_summary": str(duplicate.get("result_summary", "")),
-            "tracker": "sqlite",
-            "issue_store": _tracker_db_path_text(tracker_workdir),
-            "refresh_triggered": prune_refresh_triggered,
-            "routed_server": server_name,
-            "routed_tool": tool_name,
-            "route_mode": f"job-protocol-via-{execution_channel}",
-            "execution_channel": execution_channel,
-            "protein_run": duplicate_protein_run,
-        }
+        return receipt
 
     issue_id = f"local-{uuid.uuid4().hex[:10]}"
     identifier = f"LOCAL-{datetime.utcnow().strftime('%Y%m%d%H%M%S%f')}"
@@ -678,7 +684,6 @@ async def enqueue_symphony_local_issue(
         input_schema=input_schema,
         execution_workdir=durable_execution_workdir,
     )
-    workspace_owner = _context_workspace_claims(context)
     workspace_generation = managed_workspace_generation_for_path(
         tracker_workdir or _context_control_workdir(context)
     )
@@ -727,7 +732,8 @@ async def enqueue_symphony_local_issue(
             or context_extra.get("plan_id")
             or ""
         ).strip()
-        orchestration_info = OrchestrationManager.ensure_mcp_task_plan(
+        orchestration_info = await asyncio.to_thread(
+            OrchestrationManager.prepare_mcp_task_plan,
             identifier=identifier,
             issue_id=issue_id,
             title=f"{server_name}.{tool_name}",
@@ -736,7 +742,6 @@ async def enqueue_symphony_local_issue(
             tool_args=tool_args,
             execution_channel=execution_channel,
             submit_input=submit_input,
-            session_id=session_id,
             workdir=tracker_workdir,
             plan_id=requested_plan_id,
         )
@@ -864,42 +869,66 @@ async def enqueue_symphony_local_issue(
     )
     from ..runtime.asset_history import record_async_job
 
+    receipt = {
+        "id": issue_id,
+        "identifier": identifier,
+        "acceptance_id": identifier,
+        "identifier_kind": "local_acceptance_id",
+        "remote_job_id": "",
+        "title": issue_record["title"],
+        "status": "queued",
+        "tracker": "sqlite",
+        "issue_store": _tracker_db_path_text(tracker_workdir),
+        "refresh_triggered": False,
+        "routed_server": server_name,
+        "routed_tool": tool_name,
+        "route_mode": f"job-protocol-via-{execution_channel}",
+        "execution_channel": execution_channel,
+        "submit_input": submit_input,
+        "orchestration": orchestration_payload,
+        "tool_contract": tool_contract,
+        "protein_run": protein_run_link,
+    }
     await record_async_job(workdir_text, identifier, session=str(getattr(context, "session_id", "") or ""))
     try:
         async with admission() if admission is not None else nullcontext():
-            SharedTracker.upsert_issue(
+            tracker_issue = SharedTracker.upsert_issue(
                 issue_record,
                 tracker_workdir,
                 source="agent_integration",
                 append_event=True,
             )
+            if on_acceptance is not None:
+                on_acceptance(receipt)
     except Exception as exc:
-        await record_async_job(workdir_text, identifier, completed=True)
-        if protein_run_link:
-            try:
-                from ..workspace.async_protein_run import update_status
-
-                update_status(
-                    protein_run_link,
-                    identifier=identifier,
-                    status="failed",
-                    phase="enqueue_failed",
-                    target_server=server_name,
-                    target_tool=tool_name,
-                    error_summary=str(exc),
-                )
-            except Exception:
-                pass
-        raise
-    if orchestration_payload:
         try:
-            task = SharedTracker.get_task(identifier=identifier, workdir=tracker_workdir)
-            if task:
-                OrchestrationManager.reconcile_from_task(task, tracker_workdir)
-        except Exception:
-            pass
+            tracker_issue = SharedTracker.get_task(task_id=issue_id, workdir=tracker_workdir)
+        except Exception as lookup_error:
+            raise exc from lookup_error
+        if not tracker_issue or tracker_issue["identifier"] != identifier:
+            await record_async_job(workdir_text, identifier, completed=True)
+            if protein_run_link:
+                try:
+                    from ..workspace.async_protein_run import update_status
+
+                    update_status(
+                        protein_run_link,
+                        identifier=identifier,
+                        status="failed",
+                        phase="enqueue_failed",
+                        target_server=server_name,
+                        target_tool=tool_name,
+                        error_summary=str(exc),
+                    )
+                except Exception:
+                    pass
+            raise
+        if on_acceptance is not None:
+            on_acceptance(receipt)
+    await _reconcile_queued_plan(tracker_issue, tracker_workdir)
     _record_mcp_job_runtime(
         identifier=identifier,
+        tracker_task_id=str(tracker_issue.get("id") or ""),
         status="waiting_external",
         phase="queued",
         server_name=server_name,
@@ -914,28 +943,7 @@ async def enqueue_symphony_local_issue(
             "protein_run": protein_run_link,
         },
     )
-    refresh_triggered = (
+    receipt["refresh_triggered"] = (
         await _trigger_symphony_refresh() if execution_channel == "symphony" else False
     )
-    refresh_triggered = refresh_triggered or prune_refresh_triggered
-
-    return {
-        "id": issue_id,
-        "identifier": identifier,
-        "acceptance_id": identifier,
-        "identifier_kind": "local_acceptance_id",
-        "remote_job_id": "",
-        "title": issue_record["title"],
-        "status": "queued",
-        "tracker": "sqlite",
-        "issue_store": _tracker_db_path_text(tracker_workdir),
-        "refresh_triggered": refresh_triggered,
-        "routed_server": server_name,
-        "routed_tool": tool_name,
-        "route_mode": f"job-protocol-via-{execution_channel}",
-        "execution_channel": execution_channel,
-        "submit_input": submit_input,
-        "orchestration": orchestration_payload,
-        "tool_contract": tool_contract,
-        "protein_run": protein_run_link,
-    }
+    return receipt

@@ -9,13 +9,32 @@ import re
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
+from .markers import MAX_RAW_MARKER_CHARS
 from .models import WorkflowCandidate, WorkflowProposal, WorkflowRun, WorkflowStageState, WorkflowTemplate
 from .registry import WorkflowTemplateRegistry
 from .input_bindings import request_binding_field
 from .delivery import build_workflow_delivery_record
+
+
+_RecoveryPhase = Literal["termination", "continuation"]
+_RECOVERY_CONTINUATION_STATUSES = {"queued", "running", "waiting_external_job", "collecting", "validating"}
+_RECOVERY_FILE_CACHE_LIMIT = 4096
+
+
+def _file_signature(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _recovery_phase(run: WorkflowRun) -> _RecoveryPhase | None:
+    if run.status == "terminated" and run.metadata.get("termination_cleanup_pending"):
+        return "termination"
+    if run.status in _RECOVERY_CONTINUATION_STATUSES and not run.metadata.get("terminated"):
+        return "continuation"
+    return None
 
 
 def _append_research_workflow_snapshot(
@@ -26,7 +45,11 @@ def _append_research_workflow_snapshot(
 
     try:
         from ..research import ResearchEventInput, ResearchEventSink
+        from ..research.config import load_research_settings
 
+        settings = load_research_settings()
+        if not settings.journal_active:
+            return
         metadata = dict(getattr(run, "metadata", {}) or {})
         owner = {
             "tenant_id": str(metadata.get("tenant_id") or ""),
@@ -43,7 +66,7 @@ def _append_research_workflow_snapshot(
             "privacy_state": "private",
         }
         resolved_workdir = str(workdir or "").strip() or None
-        ResearchEventSink.append(
+        events = [
             ResearchEventInput(
                 event_type="workflow.started",
                 **common,
@@ -57,8 +80,7 @@ def _append_research_workflow_snapshot(
                 },
                 stable_state_version="workflow.started",
             ),
-            workdir=resolved_workdir,
-        )
+        ]
         for stage in list(getattr(run, "stage_states", []) or []):
             status = str(getattr(stage, "status", "") or "").strip().lower()
             event_type = {
@@ -81,7 +103,7 @@ def _append_research_workflow_snapshot(
                     or "workflow-stage"
                 ),
             }
-            ResearchEventSink.append(
+            events.append(
                 ResearchEventInput(
                     event_type=event_type,
                     **stage_common,
@@ -104,7 +126,6 @@ def _append_research_workflow_snapshot(
                     },
                     stable_state_version=f"{status}:{attempt}",
                 ),
-                workdir=resolved_workdir,
             )
         run_status = str(getattr(run, "status", "") or "").strip().lower()
         terminal_event = (
@@ -121,7 +142,7 @@ def _append_research_workflow_snapshot(
                 max(0, int(getattr(stage, "attempt", 0) or 0))
                 for stage in list(getattr(run, "stage_states", []) or [])
             )
-            ResearchEventSink.append(
+            events.append(
                 ResearchEventInput(
                     event_type=terminal_event,
                     **common,
@@ -136,8 +157,8 @@ def _append_research_workflow_snapshot(
                     },
                     stable_state_version=f"{run_status}:{generation}",
                 ),
-                workdir=resolved_workdir,
             )
+        ResearchEventSink.append_many(events, workdir=resolved_workdir, settings=settings)
     except Exception:
         pass
 
@@ -158,6 +179,7 @@ class WorkflowRunManager:
 
     _RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
     _LOCK = threading.RLock()
+    _recovery_file_cache: OrderedDict[Path, tuple[tuple[int, ...], _RecoveryPhase | None]] = OrderedDict()
     _DEFAULT_RUNNING_LEASE_SECONDS = 30 * 60
     _ACTIVE_RUN_STATUSES = {
         "pending",
@@ -197,14 +219,8 @@ class WorkflowRunManager:
         return cls._normalize_workdir(workdir) / ".tcode" / "workflow" / "runs"
 
     @classmethod
-    def _ensure_storage(cls, workdir: Optional[str | Path] = None) -> Path:
-        root = cls._storage_root(workdir)
-        root.mkdir(parents=True, exist_ok=True)
-        return root
-
-    @classmethod
     def _run_path(cls, run_id: str, workdir: Optional[str | Path] = None) -> Path:
-        root = cls._ensure_storage(workdir).resolve()
+        root = cls._storage_root(workdir).resolve()
         normalized = cls._normalize_run_id(run_id)
         path = (root / f"{normalized}.json").resolve()
         try:
@@ -226,24 +242,28 @@ class WorkflowRunManager:
         with cls._LOCK:
             path = cls._run_path(run.run_id, workdir)
             was_existing = path.exists()
-            if was_existing and not allow_terminated_restart:
-                stored = json.loads(path.read_text(encoding="utf-8"))
-                if stored.get("metadata", {}).get("terminated") and (run.status != "terminated" or not run.metadata.get("terminated")):
-                    raise ValueError("workflow has been terminated; late results cannot restart it")
+            stored = None
+            if was_existing and (not allow_terminated_restart or expected_version is not None):
+                try:
+                    stored = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    if not allow_terminated_restart:
+                        raise
             if expected_version is not None:
-                actual_version = 0
-                if path.exists():
+                actual_version = 1 if was_existing else 0
+                if isinstance(stored, dict):
                     try:
-                        existing = json.loads(path.read_text(encoding="utf-8"))
-                        if isinstance(existing, dict):
-                            actual_version = max(1, int(existing.get("version", 1) or 1))
-                    except Exception:
-                        actual_version = 1
+                        actual_version = max(1, int(stored.get("version", 1) or 1))
+                    except (TypeError, ValueError, OverflowError):
+                        pass
                 if actual_version != int(expected_version):
                     raise WorkflowVersionConflictError(
                         expected_version=int(expected_version),
                         actual_version=actual_version,
                     )
+            if was_existing and not allow_terminated_restart:
+                if stored.get("metadata", {}).get("terminated") and (run.status != "terminated" or not run.metadata.get("terminated")):
+                    raise ValueError("workflow has been terminated; late results cannot restart it")
 
             run.version = max(1, int(getattr(run, "version", 1) or 1))
             if increment_version:
@@ -251,6 +271,7 @@ class WorkflowRunManager:
             run.touch()
             run.metadata["delivery_record"] = build_workflow_delivery_record(run)
             payload = json.dumps(run.to_dict(), ensure_ascii=False, indent=2)
+            path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
             tmp_path.write_text(payload, encoding="utf-8")
             os.replace(tmp_path, path)
@@ -263,6 +284,8 @@ class WorkflowRunManager:
         cls,
         run_id: str,
         workdir: Optional[str | Path] = None,
+        *,
+        expected_version: Optional[int] = None,
     ) -> Optional[WorkflowRun]:
         with cls._LOCK:
             path = cls._run_path(run_id, workdir)
@@ -274,7 +297,10 @@ class WorkflowRunManager:
                 return None
             if not isinstance(payload, dict):
                 return None
-            return WorkflowRun.from_dict(payload)
+            run = WorkflowRun.from_dict(payload)
+            if expected_version is not None and int(run.version) != int(expected_version):
+                raise WorkflowVersionConflictError(expected_version=int(expected_version), actual_version=int(run.version))
+            return run
 
     @classmethod
     def _get_stage(cls, run: WorkflowRun, stage_id: str) -> WorkflowStageState:
@@ -885,7 +911,7 @@ class WorkflowRunManager:
     ) -> list[WorkflowRun]:
         """List workflow runs with optional filters."""
 
-        root = cls._ensure_storage(workdir)
+        root = cls._storage_root(workdir)
         items: list[WorkflowRun] = []
         for path in sorted(root.glob("*.json")):
             run = cls._load(path.stem, workdir)
@@ -898,6 +924,45 @@ class WorkflowRunManager:
             if status and run.status != str(status):
                 continue
             items.append(run)
+        return sorted(items, key=lambda item: item.updated_at, reverse=True)
+
+    @classmethod
+    def list_recovery_runs(
+        cls, phase: _RecoveryPhase, *, workdir: Optional[str | Path] = None,
+    ) -> list[WorkflowRun]:
+        """Use file signatures to skip unchanged runs outside the requested recovery phase."""
+        root = cls._storage_root(workdir).resolve()
+        paths = sorted(root.glob("*.json"))
+        # Keep this scan's cache hits available even if earlier files cause eviction.
+        with cls._LOCK:
+            known = {
+                path: entry
+                for path in paths
+                if (entry := cls._recovery_file_cache.get(path)) is not None
+            }
+        items: list[WorkflowRun] = []
+        for path in paths:
+            with cls._LOCK:
+                try:
+                    signature = _file_signature(path.stat())
+                    cached = known.get(path)
+                    if cached is not None and cached[0] == signature and cached[1] != phase:
+                        if path in cls._recovery_file_cache:
+                            cls._recovery_file_cache.move_to_end(path)
+                        continue
+                    run = cls._load(path.stem, workdir)
+                    if run is None:
+                        continue
+                    current_phase = _recovery_phase(run)
+                    if _file_signature(path.stat()) == signature:
+                        cls._recovery_file_cache[path] = (signature, current_phase)
+                        cls._recovery_file_cache.move_to_end(path)
+                        if len(cls._recovery_file_cache) > _RECOVERY_FILE_CACHE_LIMIT:
+                            cls._recovery_file_cache.popitem(last=False)
+                except (OSError, TypeError, ValueError):
+                    continue
+            if current_phase == phase:
+                items.append(run)
         return sorted(items, key=lambda item: item.updated_at, reverse=True)
 
     @classmethod
@@ -926,6 +991,9 @@ class WorkflowRunManager:
                 "workflow stage dependencies are not committed: "
                 + ", ".join(missing_dependencies)
             )
+        if (run.metadata or {}).get("experiment_id"):
+            from ..research.experiment_store import ResearchExperimentStore
+            ResearchExperimentStore.verify_run_inputs(run, workdir=str(workdir) if workdir else None)
         stage.mark_running()
         stage.idempotency_key = f"{run.run_id}:{stage.stage_id}:attempt:{stage.attempt}"
         running_metadata = dict(metadata or {})
@@ -1042,7 +1110,7 @@ class WorkflowRunManager:
     ) -> WorkflowRun:
         """Persist an uncommitted result before executable validation."""
 
-        run = cls._load(run_id, workdir)
+        run = cls._load(run_id, workdir, expected_version=expected_version)
         if run is None:
             raise KeyError(f"workflow run not found: {run_id}")
         stage = cls._get_stage(run, stage_id)
@@ -1070,7 +1138,7 @@ class WorkflowRunManager:
             summary=f"Stage validating: {stage.label or stage.stage_id}",
             payload={"attempt": stage.attempt},
         )
-        return cls._save(run, workdir, expected_version=expected_version)
+        return cls._save(run, workdir, expected_version=run.version)
 
     @classmethod
     def mark_stage_committed(
@@ -1089,7 +1157,7 @@ class WorkflowRunManager:
     ) -> WorkflowRun:
         """Commit a validated stage result and expose it to downstream stages."""
 
-        run = cls._load(run_id, workdir)
+        run = cls._load(run_id, workdir, expected_version=expected_version)
         if run is None:
             raise KeyError(f"workflow run not found: {run_id}")
         stage = cls._get_stage(run, stage_id)
@@ -1161,7 +1229,7 @@ class WorkflowRunManager:
                 proposed_by=str(spec.get("proposed_by") or "workflow").strip() or "workflow",
                 payload=dict(spec.get("payload") or {}),
                 summary=str(spec.get("summary") or "").strip()[:1200],
-                raw_marker=str(spec.get("raw_marker") or "")[:8192],
+                raw_marker=str(spec.get("raw_marker") or "")[:MAX_RAW_MARKER_CHARS],
                 metadata=dict(spec.get("metadata") or {}),
             )
             run.proposals.append(proposal)
@@ -1385,7 +1453,7 @@ class WorkflowRunManager:
         graceful degradation without manual intervention.
         """
 
-        run = cls._load(run_id, workdir)
+        run = cls._load(run_id, workdir, expected_version=expected_version)
         if run is None:
             raise KeyError(f"workflow run not found: {run_id}")
         stage = cls._get_stage(run, stage_id)
@@ -1731,7 +1799,7 @@ class WorkflowRunManager:
             proposed_by=str(proposed_by or "workflow").strip() or "workflow",
             payload=dict(payload or {}),
             summary=str(summary or "").strip()[:1200],
-            raw_marker=str(raw_marker or "")[:8192],
+            raw_marker=str(raw_marker or "")[:MAX_RAW_MARKER_CHARS],
             metadata=dict(metadata or {}),
         )
         run.proposals.append(proposal)

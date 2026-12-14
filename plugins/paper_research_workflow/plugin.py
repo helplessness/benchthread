@@ -11,6 +11,7 @@ import re
 import shlex
 import shutil
 import sys
+import tempfile
 import unicodedata
 import urllib.parse
 import uuid
@@ -23,12 +24,22 @@ import aiohttp
 import pydantic
 
 from tcode_agent.agent.agents import BuiltinAgents
+from tcode_agent.evidence import EvidenceStore, build_evidence_record
 from tcode_agent.mcp.manager_auto import MCPManager
 from tcode_agent.plugin_sdk import (
     PluginContext, PluginMetadata, PromptContribution, PublicEvent, ToolDefinition, ToolOutput,
 )
 from tcode_agent.presentation import inspect_image_file
 from tcode_agent.runtime import RuntimeArtifactManager
+from tcode_agent.runtime.local_process import start_local_process, stop_local_process
+from tcode_agent.runtime.paper_ingest_intent import (
+    SAVE as PAPER_LIBRARY_INGEST_SAVE_OPTION,
+    SKIP as PAPER_LIBRARY_INGEST_SKIP_OPTION,
+    SKIP_PATTERNS as _PAPER_LIBRARY_INGEST_SKIP_PATTERNS,
+    answer_allows_save,
+    current_paper_ingest_intent,
+)
+from tcode_agent.runtime.pdf_validation import paper_pdf_validator
 from tcode_agent.runtime.sandbox import (
     SandboxMount,
     build_tool_sandbox_spec,
@@ -62,7 +73,22 @@ except Exception:
     PaperLibraryStore = _LIBRARY_MODULE.PaperLibraryStore
 
 if __package__:
+    from .wiki import external_sources as _external_sources
     from .wiki import PaperWikiCompiler, PaperWikiStore
+    from .wiki.entity_links import LINK, linked_pages
+    from .wiki.external_sources import (
+        LARGE_FILE_BYTES,
+        LARGE_PREINDEX_UNITS,
+        MAX_PREINDEX_UNITS,
+        has_save_prompt,
+        has_write_intent,
+        is_short_confirmation,
+        normalize_source,
+        now_iso,
+        preindex_file_source,
+        quote_message,
+    )
+    from .wiki.store import WikiNotFoundError
 else:
     # PluginManager loads plugin.py as a standalone module. Load the sibling
     # wiki directory as a temporary package so its own relative imports work
@@ -84,6 +110,20 @@ else:
         raise
     PaperWikiCompiler = _WIKI_MODULE.PaperWikiCompiler
     PaperWikiStore = _WIKI_MODULE.PaperWikiStore
+    linked_pages = sys.modules[f"{_WIKI_SPEC.name}.entity_links"].linked_pages
+    LINK = sys.modules[f"{_WIKI_SPEC.name}.entity_links"].LINK
+    WikiNotFoundError = sys.modules[f"{_WIKI_SPEC.name}.store"].WikiNotFoundError
+    _external_sources = importlib.import_module(f"{_WIKI_SPEC.name}.external_sources")
+    has_save_prompt = _external_sources.has_save_prompt
+    has_write_intent = _external_sources.has_write_intent
+    is_short_confirmation = _external_sources.is_short_confirmation
+    normalize_source = _external_sources.normalize_source
+    now_iso = _external_sources.now_iso
+    preindex_file_source = _external_sources.preindex_file_source
+    quote_message = _external_sources.quote_message
+    LARGE_FILE_BYTES = _external_sources.LARGE_FILE_BYTES
+    LARGE_PREINDEX_UNITS = _external_sources.LARGE_PREINDEX_UNITS
+    MAX_PREINDEX_UNITS = _external_sources.MAX_PREINDEX_UNITS
 
 
 ALLOWED_RESEARCH_AGENTS = {
@@ -103,14 +143,6 @@ RESEARCH_MANAGER_AGENTS = {
 }
 
 DEFAULT_SEARXNG_BASE = "http://127.0.0.1:8888"
-PDF_VALIDATION_SCRIPT_PATH = (
-    Path(__file__).resolve().parents[2]
-    / ".claude"
-    / "skills"
-    / "paper-literature-search"
-    / "scripts"
-    / "validate_downloaded_pdf.py"
-)
 PAPER_SEARCH_SERVER_NAMES = ("paper-search-mcp",)
 PAPER_DOWNLOAD_SERVER_NAMES = ("paper-download-mcp",)
 SUPPORTED_PAPER_SOURCES = ("pubmed", "crossref", "semanticscholar", "openalex", "arxiv")
@@ -369,12 +401,17 @@ class PaperWikiGetPageParameters(ParameterSchema):
     level: str = "claims"
     include_history: bool = False
     max_claims: int = 12
+    linked_page_id: str = pydantic.Field(
+        default="", description="Optional single linked page to read when the original page cannot answer the question."
+    )
 
 
 class PaperWikiProposalParameters(ParameterSchema):
     proposal_id: str = ""
     status: str = ""
     limit: int = 30
+    offset: int = pydantic.Field(default=0, ge=0, description="Offset in proposals, pages or claims.")
+    operation_index: int = pydantic.Field(default=-1, ge=-1, description="For one proposal: -1 lists pages; otherwise read claims for this page index.")
 
 
 class PaperWikiStageChangesParameters(ParameterSchema):
@@ -385,14 +422,25 @@ class PaperWikiStageChangesParameters(ParameterSchema):
             '[{"type":"archive_page","page_id":"wiki-..."}]. '
             "Restore example: "
             '[{"type":"restore_page","page_id":"wiki-..."}]. '
-            "Do not use archive_page or restore_page as JSON object keys."
+            "For a conversation_correction, use exactly one "
+            '{"type":"correct_claim","page_id":"wiki-...","revision":3,"claim_id":"claim-...",'
+            '"statement":"corrected statement","evidence_ids":["paper:..."]}. Leave claim_id empty to add a finding. '
+            "Paper evidence is not required when the statement comes from an explicit user confirmation or a source "
+            "the Agent actually read: use source={kind:\"user_confirmation\",quote:<verbatim user text>} or "
+            "source={kind:\"web\",url:<http(s) URL>,title:<title>,quote:<read excerpt>,accessed_at:<ISO time>} "
+            "(database uses kind:\"database\" with identifier/title). "
+            "For a workspace text/CSV/Excel file use source={kind:\"file\",path:<relative path>,"
+            "locator:\"L12-L20\" or \"Sheet1!A2:D2\",quote:<verbatim excerpt>} and set confidence "
+            "(0–1) on the operation; use trigger_kind=\"conversation_correction\". "
+            "Automatic file additions require explicit Wiki write intent and workspace opt-in for this type. "
+            "Optionally add section and fields."
         )
     )
     trigger_kind: str = pydantic.Field(
         default="agent_synthesis",
         description=(
             "Reason for staging. Use user_natural_language for an explicit "
-            "user-requested archive or restore action."
+            "user-requested archive or restore action. Use conversation_correction for a sourced correction or addition to an existing page."
         ),
     )
     trigger_doc_ids: list[str] | str | None = None
@@ -473,108 +521,8 @@ def _context_workdir(context: Optional[ToolContext]) -> str:
     return str(context.extra.get("workdir") or "").strip()
 
 
-PAPER_LIBRARY_INGEST_SAVE_OPTION = "保存到本地文献库"
-PAPER_LIBRARY_INGEST_SKIP_OPTION = "不保存，只临时分析"
-
-_PAPER_LIBRARY_INGEST_SKIP_PATTERNS = (
-    "不要入库",
-    "不入库",
-    "无需入库",
-    "不需要入库",
-    "别入库",
-    "不要保存到本地",
-    "不要保存到库",
-    "不保存到本地",
-    "不保存到库",
-    "不要保存数据库",
-    "不保存数据库",
-    "不要保存",
-    "不保存",
-    "只分析",
-    "临时分析",
-    "只是分析",
-    "不希望保存",
-    "don't save",
-    "do not save",
-    "no save",
-    "skip ingest",
-    "without ingest",
-    "just analyze",
-    "only analyze",
-)
-
-_PAPER_LIBRARY_INGEST_SAVE_PATTERNS = (
-    "force_reindex",
-    "force reindex",
-    "重新入库",
-    "强制入库",
-    "入库",
-    "写入库",
-    "存入库",
-    "加入库",
-    "保存到本地文献库",
-    "保存进本地文献库",
-    "保存到本地数据库",
-    "保存进本地数据库",
-    "保存到本地库",
-    "保存进本地库",
-    "本地文献库",
-    "本地数据库",
-    "重建索引",
-    "重新索引",
-    "ingest",
-    "add to library",
-    "save to local database",
-    "save into local database",
-    "save to local library",
-    "local paper library",
-)
-
-
-def _recent_user_text_for_tool_context(context: Optional[ToolContext]) -> str:
-    if not context:
-        return ""
-    values: list[str] = []
-    for message in reversed(list(getattr(context, "messages", []) or [])):
-        role = str(getattr(message, "role", "") or "").strip().lower()
-        if role != "user":
-            continue
-        content = str(getattr(message, "content", "") or "").strip()
-        if content:
-            values.append(content)
-        if len(values) >= 3:
-            break
-    return "\n".join(reversed(values))
-
-
-def _paper_library_ingest_user_intent(
-    parsed: PaperLibraryIngestPdfParameters,
-    context: Optional[ToolContext],
-) -> str:
-    if bool(parsed.confirmed_by_user) or bool(parsed.force_reindex):
-        return "save"
-    # Document titles, identifiers and URLs are evidence metadata, not consent.
-    text = _recent_user_text_for_tool_context(context).lower()
-    if any(pattern in text for pattern in _PAPER_LIBRARY_INGEST_SKIP_PATTERNS):
-        return "skip"
-    if any(pattern in text for pattern in _PAPER_LIBRARY_INGEST_SAVE_PATTERNS):
-        return "save"
-    return "ask"
-
-
-def _paper_library_ingest_answer_allows_save(answer: Any) -> bool:
-    text = str(answer or "").strip().lower()
-    if not text:
-        return False
-    save_option = PAPER_LIBRARY_INGEST_SAVE_OPTION.lower()
-    skip_option = PAPER_LIBRARY_INGEST_SKIP_OPTION.lower()
-    if text in {"1", "yes", "y", "true", "ok", "确认", "是", "保存", "入库"}:
-        return True
-    if text in {"2", "no", "n", "false", "取消", "否", "不", "不保存"}:
-        return False
-    if skip_option in text or any(pattern in text for pattern in _PAPER_LIBRARY_INGEST_SKIP_PATTERNS):
-        return False
-    return save_option in text or any(pattern in text for pattern in _PAPER_LIBRARY_INGEST_SAVE_PATTERNS)
+def _normalized_wiki_text(value: object) -> str:
+    return unicodedata.normalize("NFKC", " ".join(str(value or "").split())).casefold()
 
 
 def _paper_library_ingest_cancel_result(
@@ -607,7 +555,10 @@ async def _confirm_paper_library_ingest_if_needed(
     *,
     pdf_path: str,
 ) -> Optional[ToolResult]:
-    intent = _paper_library_ingest_user_intent(parsed, context)
+    is_worker = str(context.agent or "").startswith("worker_")
+    intent = (context.extra or {}).get("paper_ingest_decision") or current_paper_ingest_intent(
+        context.messages, trust_request=not is_worker,
+    )
     if intent == "save":
         return None
     if intent == "skip":
@@ -618,8 +569,7 @@ async def _confirm_paper_library_ingest_if_needed(
 
     payload = {
         "question": (
-            "是否要把这篇 PDF 保存到本地文献库？如果你只是想临时分析这篇文献，"
-            "请选择“不保存，只临时分析”。"
+            "是否要把这篇 PDF 保存到当前工作区的文献库？保存后可用于生成 Wiki 审核提案。"
         ),
         "type": "single",
         "options": [
@@ -647,22 +597,22 @@ async def _confirm_paper_library_ingest_if_needed(
     }
     answer = ""
     extra = context.extra if isinstance(context.extra, dict) else {}
-    resolver = extra.get("__question_resolve__")
-    if resolver:
-        resolved = resolver(payload)
-        if hasattr(resolved, "__await__"):
-            resolved = await resolved
-        if resolved is not None:
-            answer = str(resolved).strip()
     callback = extra.get("__question_ask__")
-    if callback and not answer:
+    if callback:
         asked = callback(payload)
         if hasattr(asked, "__await__"):
             asked = await asked
         answer = "" if asked is None else str(asked).strip()
-    if _paper_library_ingest_answer_allows_save(answer):
+    if answer_allows_save(answer):
         parsed.confirmed_by_user = True
         return None
+    if not answer and is_worker:
+        return ToolResult(
+            title="等待确认文献入库",
+            output="请由父会话询问是否保存当前 PDF；尚未写入文献库。",
+            metadata={"type": "question_waiting", "awaiting_input": True, "waiting_for_user": True,
+                      "question_payload": payload, "should_end_turn": True, "termination_scope": "agent"},
+        )
     return _paper_library_ingest_cancel_result(
         pdf_path=pdf_path,
         reason="未获得保存到本地文献库的确认",
@@ -1470,19 +1420,6 @@ def _compact_table_payload(
     }
 
 
-def _merge_unique_strings(*groups: Any) -> list[str]:
-    values: list[str] = []
-    seen: set[str] = set()
-    for group in groups:
-        for item in _normalize_list(group):
-            key = item.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            values.append(item)
-    return values
-
-
 def _safe_slug(value: str, fallback: str) -> str:
     text = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(value or "")).strip("._")
     return text or fallback
@@ -1619,270 +1556,6 @@ def _coerce_mcp_payload(payload: Any) -> Any:
         if text_items:
             return {"items": [_parse_jsonish(text) for text in text_items]}
     return payload
-
-
-def _extract_arxiv_url(item: dict[str, Any]) -> str:
-    direct = str(item.get("url") or item.get("abstract_url") or item.get("id") or "").strip()
-    if direct:
-        return direct
-    links = item.get("links")
-    if isinstance(links, list):
-        for link in links:
-            if not isinstance(link, dict):
-                continue
-            href = str(link.get("href") or "").strip()
-            title = str(link.get("title") or "").lower()
-            rel = str(link.get("rel") or "").lower()
-            if href and ("abs" in title or "alternate" in rel):
-                return href
-        for link in links:
-            if isinstance(link, dict) and str(link.get("href") or "").strip():
-                return str(link.get("href") or "").strip()
-    return ""
-
-
-def _normalize_arxiv_results(payload: Any) -> list[dict[str, Any]]:
-    data = _coerce_mcp_payload(payload)
-    papers = []
-    if isinstance(data, dict):
-        papers = data.get("papers") or data.get("results") or []
-    if not isinstance(papers, list):
-        return []
-
-    normalized: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for paper in papers:
-        if not isinstance(paper, dict):
-            continue
-        arxiv_id = str(paper.get("arxiv_id") or paper.get("id") or "").strip()
-        title = str(paper.get("title") or "").strip()
-        url = _extract_arxiv_url(paper)
-        pdf_url = str(paper.get("pdf_url") or "").strip()
-        doi = str(paper.get("doi") or "").strip()
-        if not url and arxiv_id:
-            url = f"https://arxiv.org/abs/{arxiv_id}"
-        if not title and not url:
-            continue
-        raw_authors = paper.get("authors") or []
-        authors = [str(author or "").strip() for author in raw_authors if str(author or "").strip()] if isinstance(raw_authors, list) else []
-        year = _guess_year(
-            str(paper.get("published") or ""),
-            str(paper.get("updated") or ""),
-            title,
-            url,
-        )
-        snippet = str(paper.get("summary") or paper.get("abstract") or "").strip()
-        candidate = {
-            "title": title or url,
-            "year": year,
-            "source": "arxiv",
-            "authors": authors,
-            "url": url,
-            "snippet": snippet,
-            "arxiv_id": arxiv_id,
-            "doi": doi,
-            "pdf_url": pdf_url,
-        }
-        key = candidate["url"] or candidate["title"]
-        if key in seen:
-            continue
-        seen.add(str(key))
-        normalized.append(candidate)
-    return normalized
-
-
-def _normalize_pubmed_results(payload: Any) -> list[dict[str, Any]]:
-    data = _coerce_mcp_payload(payload)
-    articles = []
-    if isinstance(data, dict):
-        articles = data.get("articles") or []
-    if not isinstance(articles, list):
-        return []
-
-    normalized: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for article in articles:
-        if not isinstance(article, dict):
-            continue
-        pmid = str(article.get("pubmed_id") or article.get("pmid") or "").strip()
-        title = str(article.get("title") or "").strip()
-        url = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else ""
-        raw_authors = article.get("authors") or []
-        if isinstance(raw_authors, list):
-            authors = [str(part or "").strip() for part in raw_authors if str(part or "").strip()]
-        else:
-            author_text = str(raw_authors or "").strip()
-            authors = [part.strip() for part in author_text.split(",") if part.strip()] if author_text else []
-        journal = str(article.get("journal") or "").strip()
-        publication_date = str(article.get("publication_date") or article.get("publicationDate") or article.get("pub_date") or article.get("pubdate") or "").strip()
-        doi = str(article.get("doi") or "").strip()
-        pmc_id = str(article.get("pmc_id") or article.get("pmcId") or "").strip()
-        snippet_parts = [part for part in [journal, publication_date, doi] if part]
-        candidate = {
-            "title": title or pmid or url,
-            "year": _guess_year(publication_date, title, url),
-            "source": "pubmed",
-            "authors": authors,
-            "url": url or (f"https://doi.org/{doi}" if doi and doi.startswith("10.") else ""),
-            "snippet": " | ".join(snippet_parts),
-            "pubmed_id": pmid,
-            "pmc_id": pmc_id,
-            "doi": doi,
-        }
-        key = candidate["url"] or pmid or candidate["title"]
-        if not key or key in seen:
-            continue
-        seen.add(str(key))
-        normalized.append(candidate)
-    return normalized
-
-
-def _normalize_crossref_author(author: Any) -> str:
-    if isinstance(author, dict):
-        name = str(author.get("name") or "").strip()
-        if name:
-            return name
-        given = str(author.get("given") or "").strip()
-        family = str(author.get("family") or "").strip()
-        return " ".join(part for part in [given, family] if part).strip()
-    return str(author or "").strip()
-
-
-def _normalize_crossref_results(payload: Any) -> list[dict[str, Any]]:
-    data = _coerce_mcp_payload(payload)
-    works = []
-    if isinstance(data, dict):
-        if isinstance(data.get("items"), list):
-            works = data.get("items") or []
-        elif isinstance(data.get("results"), list):
-            works = data.get("results") or []
-        elif isinstance(data.get("result"), dict):
-            works = [data.get("result")]
-    if not isinstance(works, list):
-        return []
-
-    normalized: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for work in works:
-        if not isinstance(work, dict):
-            continue
-        raw_title = work.get("title")
-        title = str(raw_title[0] or "").strip() if isinstance(raw_title, list) and raw_title else str(raw_title or "").strip()
-        doi = str(work.get("DOI") or work.get("doi") or "").strip()
-        url = str(work.get("URL") or work.get("url") or "").strip() or (f"https://doi.org/{doi}" if doi else "")
-        raw_authors = work.get("author") or work.get("authors") or []
-        authors = [name for name in (_normalize_crossref_author(author) for author in raw_authors) if name] if isinstance(raw_authors, list) else []
-        container = work.get("container-title") or work.get("containerTitle") or work.get("journal") or []
-        journal = str(container[0] or "").strip() if isinstance(container, list) and container else str(container or "").strip()
-        published = work.get("published") or {}
-        date_parts = published.get("date-parts") if isinstance(published, dict) else None
-        year = None
-        if isinstance(date_parts, list) and date_parts and isinstance(date_parts[0], list) and date_parts[0]:
-            try:
-                year = int(date_parts[0][0])
-            except Exception:
-                year = None
-        if year is None:
-            year = _guess_year(
-                str(work.get("pub_date") or ""),
-                str(work.get("published-print") or ""),
-                str(work.get("published-online") or ""),
-                title,
-                url,
-            )
-        snippet = str(work.get("abstract") or journal or "").strip()
-        candidate = {
-            "title": title or doi or url,
-            "year": year,
-            "source": "crossref",
-            "authors": authors,
-            "url": url,
-            "snippet": snippet,
-            "doi": doi,
-        }
-        key = candidate["url"] or candidate["title"]
-        if not key or key in seen:
-            continue
-        seen.add(str(key))
-        normalized.append(candidate)
-    return normalized
-
-
-def _normalize_semanticscholar_results(payload: Any) -> list[dict[str, Any]]:
-    data = _coerce_mcp_payload(payload)
-    papers = []
-    if isinstance(data, dict):
-        papers = data.get("papers") or data.get("data") or data.get("results") or []
-    if not isinstance(papers, list):
-        return []
-
-    normalized: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for paper in papers:
-        if not isinstance(paper, dict):
-            continue
-        paper_id = str(paper.get("paperId") or paper.get("paper_id") or "").strip()
-        title = str(paper.get("title") or "").strip()
-        url = str(paper.get("url") or "").strip() or (
-            f"https://www.semanticscholar.org/paper/{paper_id}" if paper_id else ""
-        )
-        if not title and not url:
-            continue
-        raw_authors = paper.get("authors") or []
-        authors: list[str] = []
-        if isinstance(raw_authors, list):
-            for author in raw_authors:
-                if isinstance(author, dict):
-                    name = str(author.get("name") or "").strip()
-                else:
-                    name = str(author or "").strip()
-                if name:
-                    authors.append(name)
-        external_ids = paper.get("external_ids") if isinstance(paper.get("external_ids"), dict) else {}
-        if not external_ids and isinstance(paper.get("externalIds"), dict):
-            external_ids = paper.get("externalIds")
-        doi = str(external_ids.get("DOI") or paper.get("doi") or "").strip() if isinstance(external_ids, dict) else str(paper.get("doi") or "").strip()
-        arxiv_id = str(external_ids.get("ArXiv") or external_ids.get("Arxiv") or paper.get("arxiv_id") or "").strip() if isinstance(external_ids, dict) else str(paper.get("arxiv_id") or "").strip()
-        pdf_url = str(paper.get("open_access_pdf_url") or paper.get("pdf_url") or "").strip()
-        if not pdf_url and arxiv_id:
-            pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
-        venue = str(paper.get("venue") or paper.get("journal") or "").strip()
-        snippet = str(paper.get("abstract") or "").strip() or " | ".join(
-            [part for part in [venue, doi] if part]
-        )
-        year = paper.get("year")
-        if not isinstance(year, int):
-            year = _guess_year(str(paper.get("publication_date") or paper.get("publicationDate") or ""), title, url)
-        candidate = {
-            "title": title or paper_id or url,
-            "year": year,
-            "source": "semanticscholar",
-            "authors": authors,
-            "url": url,
-            "snippet": snippet,
-            "paper_id": paper_id,
-            "doi": doi,
-            "arxiv_id": arxiv_id,
-            "pdf_url": pdf_url,
-        }
-        key = candidate["url"] or candidate["title"]
-        if not key or key in seen:
-            continue
-        seen.add(str(key))
-        normalized.append(candidate)
-    return normalized
-
-
-def _normalize_protocol_results(source: str, payload: Any) -> list[dict[str, Any]]:
-    if source == "arxiv":
-        return _normalize_arxiv_results(payload)
-    if source == "pubmed":
-        return _normalize_pubmed_results(payload)
-    if source == "crossref":
-        return _normalize_crossref_results(payload)
-    if source == "semanticscholar":
-        return _normalize_semanticscholar_results(payload)
-    return []
 
 
 def _normalize_candidate(item: dict[str, Any], fallback_source: str = "web") -> Optional[dict[str, Any]]:
@@ -2106,28 +1779,6 @@ def _paper_pdf_resolution_arguments(candidate: dict[str, Any]) -> dict[str, Any]
     return {key: value for key, value in values.items() if value not in (None, "")}
 
 
-def _extract_doi_from_value(value: Any) -> str:
-    text = urllib.parse.unquote(str(value or "").strip())
-    if not text:
-        return ""
-    match = re.search(r"(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)", text, flags=re.IGNORECASE)
-    if not match:
-        return ""
-    return match.group(1).rstrip(").,;]")
-
-
-def _extract_arxiv_id_from_value(value: Any) -> str:
-    text = urllib.parse.unquote(str(value or "").strip())
-    if not text:
-        return ""
-    match = re.search(r"arxiv\.org/(?:abs|pdf)/([^/?#]+)", text, flags=re.IGNORECASE)
-    raw = match.group(1) if match else text
-    raw = raw.removesuffix(".pdf")
-    if re.fullmatch(r"(?:[a-z.-]+/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?", raw, flags=re.IGNORECASE):
-        return raw
-    return ""
-
-
 def _extract_pubmed_id_from_value(value: Any) -> str:
     text = str(value or "").strip()
     if not text:
@@ -2154,55 +1805,6 @@ def _looks_like_pdf_download_request(text: str) -> bool:
             flags=re.IGNORECASE,
         )
     )
-
-
-def _extract_semanticscholar_id_from_value(value: Any) -> str:
-    text = urllib.parse.unquote(str(value or "").strip())
-    if not text:
-        return ""
-    if ":" in text and not text.startswith("http"):
-        return text
-    parsed = urllib.parse.urlparse(text)
-    segments = [part for part in parsed.path.split("/") if part]
-    if segments and segments[0].lower() == "paper" and len(segments) >= 2:
-        return segments[-1]
-    return text if text and " " not in text else ""
-
-
-def _extract_pdf_lookup_value(source: str, candidate: dict[str, Any]) -> str:
-    if source == "arxiv":
-        return str(candidate.get("arxiv_id") or "").strip() or _extract_arxiv_id_from_value(candidate.get("url"))
-    if source == "pubmed":
-        return str(candidate.get("pubmed_id") or "").strip() or _extract_pubmed_id_from_value(candidate.get("url"))
-    if source == "crossref":
-        return str(candidate.get("doi") or "").strip() or _extract_doi_from_value(candidate.get("url"))
-    if source == "semanticscholar":
-        paper_id = str(candidate.get("paper_id") or "").strip()
-        if paper_id:
-            return paper_id
-        doi = str(candidate.get("doi") or "").strip() or _extract_doi_from_value(candidate.get("url"))
-        if doi:
-            return f"DOI:{doi}"
-        arxiv_id = str(candidate.get("arxiv_id") or "").strip() or _extract_arxiv_id_from_value(candidate.get("url"))
-        if arxiv_id:
-            return f"ARXIV:{arxiv_id}"
-        return _extract_semanticscholar_id_from_value(candidate.get("url"))
-    return ""
-
-
-def _build_pdf_tool_args(source: str, candidate: dict[str, Any]) -> Optional[dict[str, Any]]:
-    value = _extract_pdf_lookup_value(source, candidate)
-    if not value:
-        return None
-    if source == "arxiv":
-        return {"arxiv_id": value}
-    if source == "pubmed":
-        return {"pubmed_id": value}
-    if source == "crossref":
-        return {"doi": value}
-    if source == "semanticscholar":
-        return {"paper_id": value}
-    return None
 
 
 def _safe_file_size(path: Path) -> int:
@@ -2277,49 +1879,33 @@ def _copy_pdf_to_current_dir(
     candidate: dict[str, Any],
     source_path: Path,
     current_dir: Path,
-) -> tuple[Path, bool, str]:
-    target_dir = Path(current_dir).expanduser().resolve()
+) -> tuple[dict[str, Any], bool]:
+    target_dir = current_dir.expanduser().resolve()
+    target_path = target_dir / f"{_candidate_pdf_basename(candidate, source_path)}.pdf"
+    if source_path == target_path:
+        return _validate_downloaded_pdf_path(source_path), False
+
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".paper-pdf-", dir=target_dir) as directory:
+            staged = Path(directory) / target_path.name
+            shutil.copy2(source_path, staged)
+            validation = _validate_downloaded_pdf_path(staged)
+            if not validation["ok"]:
+                validation["path"] = str(source_path)
+                return validation, False
+            staged.replace(target_path)
     except OSError as exc:
-        return source_path, False, f"copy_target_dir_unavailable:{exc}"
-
-    target_path = target_dir / f"{_candidate_pdf_basename(candidate, source_path)}.pdf"
-    try:
-        if source_path.resolve() == target_path.resolve():
-            return target_path, False, ""
-    except OSError:
-        pass
-
-    try:
-        shutil.copy2(source_path, target_path)
-    except OSError as exc:
-        return source_path, False, f"copy_to_current_dir_failed:{exc}"
-    return target_path, True, ""
-
-
-def _load_pdf_validation_func() -> tuple[Any, str]:
-    script_path = PDF_VALIDATION_SCRIPT_PATH
-    if not script_path.exists():
-        return None, f"validator_missing:{script_path.as_posix()}"
-
-    spec = importlib.util.spec_from_file_location(
-        "paper_download_validation",
-        script_path,
-    )
-    if spec is None or spec.loader is None:
-        return None, f"validator_import_failed:{script_path.as_posix()}"
-
-    module = importlib.util.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(module)
-    except Exception as exc:
-        return None, str(exc)
-
-    validate_func = getattr(module, "validate_pdf", None)
-    if not callable(validate_func):
-        return None, f"validator_missing_function:{script_path.as_posix()}"
-    return validate_func, ""
+        return {
+            "ok": False,
+            "path": str(source_path),
+            "exists": source_path.is_file(),
+            "size": _safe_file_size(source_path),
+            "errors": ["copy_to_current_dir_failed"],
+            "error": str(exc),
+        }, False
+    validation["path"] = str(target_path)
+    return validation, True
 
 
 def _summarize_pdf_validation_errors(validation: dict[str, Any]) -> str:
@@ -2344,21 +1930,10 @@ def _validate_downloaded_pdf_path(path_value: Any) -> dict[str, Any]:
             "errors": ["empty_path"],
         }
 
-    resolved_path = Path(os.path.expanduser(raw_path)).resolve()
-    validate_func, load_error = _load_pdf_validation_func()
-    if validate_func is None:
-        return {
-            "ok": False,
-            "path": str(resolved_path),
-            "exists": resolved_path.exists(),
-            "size": _safe_file_size(resolved_path),
-            "errors": ["validator_unavailable"],
-            "error": load_error,
-        }
-
+    resolved_path = Path(raw_path).expanduser().resolve()
     try:
-        result = validate_func(resolved_path)
-    except Exception as exc:
+        return paper_pdf_validator()(resolved_path)
+    except OSError as exc:
         return {
             "ok": False,
             "path": str(resolved_path),
@@ -2367,30 +1942,6 @@ def _validate_downloaded_pdf_path(path_value: Any) -> dict[str, Any]:
             "errors": ["validator_exception"],
             "error": str(exc),
         }
-
-    if not isinstance(result, dict):
-        return {
-            "ok": False,
-            "path": str(resolved_path),
-            "exists": resolved_path.exists(),
-            "size": _safe_file_size(resolved_path),
-            "errors": ["validator_invalid_result"],
-            "error": str(result),
-        }
-
-    normalized = dict(result)
-    normalized["path"] = str(resolved_path)
-    normalized["exists"] = bool(normalized.get("exists", resolved_path.exists()))
-    normalized["size"] = int(normalized.get("size") or _safe_file_size(resolved_path))
-    errors = normalized.get("errors")
-    if isinstance(errors, list):
-        normalized["errors"] = [str(item).strip() for item in errors if str(item).strip()]
-    elif errors:
-        normalized["errors"] = [str(errors).strip()]
-    else:
-        normalized["errors"] = []
-    normalized["ok"] = bool(normalized.get("ok"))
-    return normalized
 
 
 def _normalize_browser_download_path(path_value: Any, workdir: Path) -> str:
@@ -2754,6 +2305,7 @@ class PaperResearchWorkflowPlugin:
             "`paper_library_query`’描述；当 Wiki 启用时，以本节为准。\n"
             "- Wiki 是当前 Workspace 内可编辑、可追溯的知识投影，论文原文和 EvidenceStore 才是最终可信来源；"
             "两者冲突时以原文为准。\n"
+            "- 标注「模型常识」的基础知识只用于解释背景，不得作为论文证据或用于补齐缺失的实验结果。\n"
             "- 询问实体、突变、蛋白或概念的特点、属性、作用、影响、差异、关系、概述或跨论文共识时，"
             "必须先调用 `paper_wiki_search`；命中后再仅对少量相关页面调用 "
             "`paper_wiki_get_page(level=\"claims\")`。这类请求不能因为看起来简单就直接从 "
@@ -2763,6 +2315,9 @@ class PaperResearchWorkflowPlugin:
             "用户明确指定只查询 Paper Library 时也可直接进入证据层。\n"
             "- 禁止把整个 Wiki 塞入上下文。先 `paper_wiki_search` 获取有界摘要，再仅对少量命中页调用 "
             "`paper_wiki_get_page(level=\"claims\")`；精确数字、页码、表格和原文句子继续回到文献库证据层核验。\n"
+            "- 当前页不能回答问题且正文链接能补齐所缺信息时，用相同 page_id/source_id 再调用 "
+            "`paper_wiki_get_page`，以 linked_page_id 指定一个正文链接。每次回答最多沿链接补读一篇，"
+            "当前页足够时不补读。正文链接只是阅读线索，引用目标页的实际证据。\n"
         )
         if agent_name == "paper_auto_coordinator":
             return shared + (
@@ -2781,8 +2336,36 @@ class PaperResearchWorkflowPlugin:
                 "不得把 `archive_page` / `restore_page` 当作 JSON key。"
                 "trigger_kind 使用 `user_natural_language`。这一步不会修改正式页面，必须等待用户在操作卡片中确认。\n"
                 "- 永久删除不能通过 Agent 或 Proposal 执行；必须让用户进入 Wiki 界面，先归档，再输入小写 `yes`。\n"
-                "- 普通知识问答只读，不自动沉淀。除上面的单页归档/恢复外，需要写入时委派 "
-                "`paper_synthesis` 提交建议。Agent 无权批准或应用建议。\n"
+                "- 区分原始来源和整理后的结论。普通问答只引用原文；不要顺带改 Wiki。用户只想收藏原文时，"
+                "如可用，调用 evidence_write(bookmark_ids=[已核实的当前工作区证据编号])，不要重复保存内容，"
+                "也不要把你的回答写成证据。不可用时指引用户点回答下的「收藏与整理 → 收藏原文」。"
+                "未说明要收藏来源还是整理结论时，先问清楚。\n"
+                "- 仅当用户要求修正或补充自有 Wiki 时，才可调用 "
+                "`paper_wiki_stage_changes(trigger_kind=\"conversation_correction\")` 提交一条修正或补充。"
+                "先读当前页的版本、结论 ID 和旧来源，再回 Paper Library 核验新证据；不同实验条件、新旧结论可同时成立时应补充而非覆盖。"
+                "用户猜测、未入库附件或模型推断本身不能作为证据，用户要求只读或不保存时不要提交。"
+                "说明已待审核，正式页面还未更新。需新建条目或综合多条证据时沿用 `paper_synthesis`。\n"
+                "- 用户在本轮对话中明确确认一条内容，并且明确要求写入 Wiki 时，可以提交 "
+                "`correct_claim` 并设置 `source={\"kind\":\"user_confirmation\",\"quote\":\"<用户消息逐字片段>\"}`，"
+                "同时给出 `section` 和可选的 `fields`。quote 必须逐字出现在用户消息中；不得替用户补全，"
+                "不得把普通聊天、模型推断或未获写入许可的内容当作确认。\n"
+                "- 只有你实际读取了网页或数据库内容后，才可以提交 `source={\"kind\":\"web\",\"url\":\"https://...\","
+                "\"title\":\"...\",\"quote\":\"<读到的摘录>\",\"accessed_at\":\"...\"}`（数据库用 kind=database 和 "
+                "identifier/title）。搜索摘要、仅看到链接或未核对的二手转述不能作为来源。外部资料与论文冲突时保留分歧，"
+                "交由审核人判断。以上来源都只生成待审 Proposal，不能直接发布。\n"
+                "- 只有你实际读取了工作区文件内容后，才可以提交 `source={\"kind\":\"file\",\"path\":\"<相对路径>\","
+                "\"locator\":\"L12-L20 或 Sheet1!A2:D2\",\"quote\":\"<逐字摘录>\"}`。文件来源必须给出你真正读过的位置，"
+                "不能根据文件名或摘要猜测。提交前先用 Wiki 搜索确认唯一相关页面，不要猜 page_id；"
+                "从文件回答不构成写入授权。仅在用户明确要求写入时，提交与当前问题直接相关、且你实际引用过的范围；"
+                "不要因为文件里还有其他行就顺便写入。拿不准或没有唯一页面时不要提交，改为告诉用户。"
+                "仅工作区明确授权的类型，新增且证据充分、置信度 >= 0.85 的文件结论才可自动写入；修改已有结论、"
+                "冲突、证据不足或共享页面会进入人工审核。\n"
+            )
+        if agent_name in {"paper_auto_coordinator", "paper_library_manager", "paper_synthesis"}:
+            shared += (
+                "- 本轮目标是从论文生成待审 Wiki 时，工具或下属返回 pending_review 与 proposal_id 后立即交付并结束。"
+                "不要重复编译、轮询或继续委派。未能对齐的原表标为待人工核对，不猜数值或反应类型；"
+                "同一文档的表格识别回退最多尝试一次，失败不阻塞已有待审提案的交付。\n"
             )
         if agent_name == "paper_library_retriever":
             return shared + (
@@ -2802,8 +2385,8 @@ class PaperResearchWorkflowPlugin:
             )
         if agent_name == "paper_synthesis":
             return shared + (
-                "- 只有用户或 manager 明确要求沉淀时，才在比对现有页面后调用 `paper_wiki_stage_changes`；"
-                "建议必须携带 source_doc_ids、Claims 和 evidence_ids。普通问答不自动写 Wiki。\n"
+                "- 整理多条知识时，只有用户或 manager 明确要求才提交。核验出自有条目有误时，"
+                "可以按 `conversation_correction` 合同提交带原始论文证据的单条修正；不拿聊天猜测当来源。\n"
                 "- 你只能提交 pending proposal，不能批准或应用自己的建议。\n"
             )
         if agent_name == "paper_review":
@@ -2874,8 +2457,8 @@ class PaperResearchWorkflowPlugin:
                     "\n- 对跨多篇或未知文献的库内知识问答，必须先遵守上面的 Knowledge Retrieval Routing：实体属性、关系、概述和共识先查 Wiki；Wiki 未命中或需要精确证据时，再选择 `paper_library_query`、`paper_library_retriever`、`paper_reader`、`paper_synthesis` 或必要时 `paper_generalist`。"
                     "\n- 对单篇本地 PDF 的直接结构化抽取，不创建临时 `task` helper，不默认走 `paper_review`。"
                     "\n- 需要本轮拿到结果用于回答用户时，委派固定成员必须使用 `assign_task(worker_name=\"...\", task=\"完整具体任务\", wait=true, ...)`；`task` 是必填项，不能只传 goal/deliverable；只有明确适合后台处理时才使用异步。"
-                    "\n- 下载远程论文并要求保存到当前工作区时，必须调用 `paper_literature_search(download_pdf_files=true)` 或同步委派 `paper_search`；该工具会用统一下载 MCP 解析 URL，再把 PDF 写入 TCode 当前工作区。不要直接调用远端 `paper-download-mcp.download_paper` 写本地路径，因为 MCP 与 TCode 可能不共享文件系统。"
-                    "\n- 用户要求解析并保存到本地数据库时，拿到 `downloaded_pdf_path` 后必须继续同步委派 `paper_library_manager`，先完成 `paper_library_lookup_pdf`；若已命中，看到真实 doc_id/record_path 后立刻结束；若未命中，按 `paper_library_lookup_pdf -> paper_library_ingest_pdf` 路径入库。"
+                    "\n- 下载远程论文并保存到当前工作区：若已发现统一下载 MCP 发布的 `paper-download` Skill 且文件绑定与 `artifact_import` 均可用，按该技能直接调用下载工具并使用 `artifact_import` 落地；否则沿用 `paper_literature_search(download_pdf_files=true)` 或同步委派 `paper_search`。不要让远端写客户端本地路径。"
+                    "\n- 用户要求解析并保存到本地数据库时，拿到已验证的 `artifact_import` 本地路径或 `downloaded_pdf_path` 后必须继续同步委派 `paper_library_manager`，先完成 `paper_library_lookup_pdf`；若已命中，看到真实 doc_id/record_path 后立刻结束；若未命中，按 `paper_library_lookup_pdf -> paper_library_ingest_pdf` 路径入库。"
                     "\n- 只有统一下载 MCP 解析和 TCode 本地直连下载都失败、返回 HTML/PDF viewer、JS 跳转、403/429 或超时，才受控委派一次 `task(subagent_type=\"agent-browser\")`。遇到登录、验证码、付费墙、工作区路径错误或无 PDF 链接时直接报告失败，不要反复启动浏览器。"
                     + "\n- 当本地文献库证据不足且用户目标仍需要更完整结论时，你可以主动继续调用 "
                     "`paper_search`、`paper_reader`、`paper_synthesis`、`paper_review`。"
@@ -2892,8 +2475,8 @@ class PaperResearchWorkflowPlugin:
                     "\n- 对跨多篇或未知文献的库内知识问答，必须先遵守上面的 Knowledge Retrieval Routing：实体属性、关系、概述和共识先查 Wiki；Wiki 未命中或需要精确证据时，再选择 `paper_library_query`、`paper_library_retriever`、`paper_reader`、`paper_synthesis` 或必要时 `paper_generalist`。"
                     "\n- 对单篇本地 PDF 的直接结构化抽取，不创建临时 `task` helper，不默认走 `paper_review`。"
                     "\n- 需要本轮拿到结果用于回答用户时，委派固定成员必须使用 `assign_task(worker_name=\"...\", task=\"完整具体任务\", wait=true, ...)`；`task` 是必填项，不能只传 goal/deliverable；只有明确适合后台处理时才使用异步。"
-                    "\n- 下载远程论文并要求保存到当前工作区时，必须调用 `paper_literature_search(download_pdf_files=true)` 或同步委派 `paper_search`；该工具会用统一下载 MCP 解析 URL，再把 PDF 写入 TCode 当前工作区。不要直接调用远端 `paper-download-mcp.download_paper` 写本地路径，因为 MCP 与 TCode 可能不共享文件系统。"
-                    "\n- 用户要求解析并保存到本地数据库时，拿到 `downloaded_pdf_path` 后必须继续同步委派 `paper_library_manager`，先完成 `paper_library_lookup_pdf`；若已命中，看到真实 doc_id/record_path 后立刻结束；若未命中，按 `paper_library_lookup_pdf -> paper_library_ingest_pdf` 路径入库。"
+                    "\n- 下载远程论文并保存到当前工作区：若已发现统一下载 MCP 发布的 `paper-download` Skill 且文件绑定与 `artifact_import` 均可用，按该技能直接调用下载工具并使用 `artifact_import` 落地；否则沿用 `paper_literature_search(download_pdf_files=true)` 或同步委派 `paper_search`。不要让远端写客户端本地路径。"
+                    "\n- 用户要求解析并保存到本地数据库时，拿到已验证的 `artifact_import` 本地路径或 `downloaded_pdf_path` 后必须继续同步委派 `paper_library_manager`，先完成 `paper_library_lookup_pdf`；若已命中，看到真实 doc_id/record_path 后立刻结束；若未命中，按 `paper_library_lookup_pdf -> paper_library_ingest_pdf` 路径入库。"
                     "\n- 只有统一下载 MCP 解析和 TCode 本地直连下载都失败、返回 HTML/PDF viewer、JS 跳转、403/429 或超时，才受控委派一次 `task(subagent_type=\"agent-browser\")`。遇到登录、验证码、付费墙、工作区路径错误或无 PDF 链接时直接报告失败，不要反复启动浏览器。"
                     + "\n- 当本地文献库证据不足时，先不要主动升级到后续团队流程。"
                     "\n- 先由你自己整合已有结果、判断缺口、尝试给出部分答案或提出最小必要澄清。"
@@ -2960,58 +2543,22 @@ class PaperResearchWorkflowPlugin:
         existing_error: str = "",
     ) -> tuple[str, str, dict[str, Any]]:
         source_path = Path(os.path.expanduser(str(output_path or "").strip())).resolve()
-        validation_path = source_path
-        copied_to_current_dir = False
-
         if current_dir:
-            staged_path, copied_to_current_dir, copy_error = _copy_pdf_to_current_dir(
-                candidate,
-                source_path,
-                Path(current_dir),
-            )
-            if copy_error:
-                validation = {
-                    "ok": False,
-                    "path": str(staged_path),
-                    "exists": staged_path.exists(),
-                    "size": _safe_file_size(staged_path),
-                    "errors": ["copy_to_current_dir_failed"],
-                    "error": copy_error,
-                }
-                candidate["pdf_validation"] = validation
-                candidate["pdf_validation_ok"] = False
-                candidate["pdf_invalid_download_path"] = str(staged_path)
-                candidate.pop("pdf_download_path", None)
-                validation_message = (
-                    "Downloaded file failed PDF validation: "
-                    + _summarize_pdf_validation_errors(validation)
-                )
-                candidate["pdf_validation_error"] = validation_message
-                merged_error = validation_message if not existing_error else f"{existing_error}; {validation_message}"
-                return "", merged_error, validation
-            validation_path = staged_path
-
-        validation = _validate_downloaded_pdf_path(validation_path)
-        normalized_path = str(validation.get("path") or validation_path).strip() or str(validation_path).strip()
+            validation, copied_to_current_dir = _copy_pdf_to_current_dir(candidate, source_path, Path(current_dir))
+            candidate["pdf_current_dir"] = str(Path(current_dir).expanduser().resolve())
+        else:
+            validation = _validate_downloaded_pdf_path(source_path)
+            copied_to_current_dir = False
+        normalized_path = validation["path"]
         candidate["pdf_validation"] = validation
         candidate["pdf_validation_ok"] = bool(validation.get("ok"))
         candidate["pdf_copied_to_current_dir"] = copied_to_current_dir
-        if current_dir:
-            candidate["pdf_current_dir"] = str(Path(current_dir).expanduser().resolve())
 
         if validation.get("ok"):
             candidate["pdf_download_path"] = normalized_path
             candidate.pop("pdf_invalid_download_path", None)
             candidate.pop("pdf_validation_error", None)
             return normalized_path, existing_error, validation
-
-        if copied_to_current_dir:
-            staged_path = Path(normalized_path)
-            try:
-                if staged_path.exists() and staged_path.is_file():
-                    staged_path.unlink()
-            except OSError:
-                pass
 
         candidate["pdf_invalid_download_path"] = normalized_path
         candidate.pop("pdf_download_path", None)
@@ -3143,14 +2690,7 @@ class PaperResearchWorkflowPlugin:
         task_dir: Path,
     ) -> dict[str, Any]:
         target_dir = task_dir.resolve(strict=False)
-        target_dir.mkdir(parents=True, exist_ok=True)
-        filename = f"{_candidate_pdf_basename(candidate, Path('paper.pdf'))}.pdf"
-        destination = target_dir / filename
-        for index in range(2, 1000):
-            if not destination.exists():
-                break
-            destination = target_dir / f"{Path(filename).stem}-{index}.pdf"
-        temp_path = destination.with_suffix(".pdf.part")
+        basename = _candidate_pdf_basename(candidate, Path("paper.pdf"))
         headers = {
             "Accept": "application/pdf,application/octet-stream;q=0.9,*/*;q=0.1",
             "Accept-Encoding": "identity",
@@ -3158,44 +2698,51 @@ class PaperResearchWorkflowPlugin:
         }
         final_url = str(pdf_url or "").strip()
         try:
-            async with aiohttp.ClientSession(headers=headers) as session:
-                async with session.get(
-                    final_url,
-                    allow_redirects=True,
-                    timeout=aiohttp.ClientTimeout(total=120),
-                ) as response:
-                    final_url = str(response.url)
-                    if response.status >= 400:
-                        return {
-                            "ok": False,
-                            "error": f"HTTP {response.status}",
-                            "pdf_url": final_url,
-                            "output_path": "",
-                        }
-                    with temp_path.open("wb") as handle:
-                        async for chunk in response.content.iter_chunked(65536):
-                            if chunk:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".paper-pdf-", dir=target_dir) as directory:
+                staged = Path(directory) / f"{basename}.pdf"
+                async with aiohttp.ClientSession(headers=headers) as session:
+                    async with session.get(
+                        final_url,
+                        allow_redirects=True,
+                        timeout=aiohttp.ClientTimeout(total=120),
+                    ) as response:
+                        final_url = str(response.url)
+                        if response.status >= 400:
+                            return {
+                                "ok": False,
+                                "error": f"HTTP {response.status}",
+                                "pdf_url": final_url,
+                                "output_path": "",
+                            }
+                        with staged.open("wb") as handle:
+                            async for chunk in response.content.iter_chunked(65536):
                                 handle.write(chunk)
-            temp_path.replace(destination)
-        except Exception as exc:
-            temp_path.unlink(missing_ok=True)
+                validation = _validate_downloaded_pdf_path(staged)
+                if not validation["ok"]:
+                    validation["path"] = str(target_dir / staged.name)
+                    return {
+                        "ok": False,
+                        "error": "Downloaded file failed PDF validation: "
+                        + _summarize_pdf_validation_errors(validation),
+                        "pdf_url": final_url,
+                        "output_path": "",
+                        "pdf_validation": validation,
+                    }
+                for index in range(1, 1000):
+                    filename = f"{basename}-{index}.pdf" if index > 1 else staged.name
+                    destination = target_dir / filename
+                    if not destination.exists():
+                        staged.replace(destination)
+                        break
+                else:
+                    raise FileExistsError("could not choose an unused PDF filename")
+        except (OSError, aiohttp.ClientError, ValueError) as exc:
             return {
                 "ok": False,
                 "error": str(exc),
                 "pdf_url": final_url,
                 "output_path": "",
-            }
-
-        validation = _validate_downloaded_pdf_path(destination)
-        if not validation.get("ok"):
-            destination.unlink(missing_ok=True)
-            return {
-                "ok": False,
-                "error": "Downloaded file failed PDF validation: "
-                + _summarize_pdf_validation_errors(validation),
-                "pdf_url": final_url,
-                "output_path": "",
-                "pdf_validation": validation,
             }
         return {
             "ok": True,
@@ -3203,7 +2750,7 @@ class PaperResearchWorkflowPlugin:
             "pdf_url": final_url,
             "output_path": destination.as_posix(),
             "filename": destination.name,
-            "file_size": destination.stat().st_size,
+            "file_size": validation["size"],
             "error": "",
         }
 
@@ -4899,9 +4446,9 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
                         progress=0.15,
                         message="正在读取论文记录并按 Claim 核验 Evidence",
                     )
-                proposal = await asyncio.to_thread(
-                    self.plugin.wiki_compiler(workdir).compile_document,
+                proposal = await self.plugin.wiki_compiler(workdir).compile_ingested_document(
                     doc_id,
+                    job_id=job_id,
                     created_by="paper_library_manager",
                     max_pages=self.plugin.library_wiki_max_pages_per_compile,
                     auto_approve_new_pages=self.plugin.library_wiki_auto_approve_new_pages,
@@ -4920,7 +4467,7 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
                     if auto_approved:
                         job_message = "已自动批准并创建新的 Wiki 页面"
                     elif proposal_status == "pending_review":
-                        job_message = "已生成涉及现有页面的 Wiki Proposal，等待人工审核"
+                        job_message = "已生成 Wiki Proposal，等待人工审核"
                     else:
                         job_message = "已生成 Wiki 草稿，请检查校验问题"
                     await asyncio.to_thread(
@@ -4933,6 +4480,7 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
                             "doc_id": doc_id,
                             "proposal_id": proposal.get("proposal_id"),
                             "proposal_status": proposal_status,
+                            "coverage": proposal.get("coverage", {}),
                             "auto_approved": auto_approved,
                             "applied_page_ids": list(proposal.get("applied_page_ids") or []),
                             "evidence_ensure": dict(proposal.get("evidence_ensure") or {}),
@@ -5123,48 +4671,31 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
         }
 
     @staticmethod
-    def _ingest_registry_snapshot(store: PaperLibraryStore, pdf_path: str) -> dict[str, Any]:
+    def _read_ingest_worker_payload(output_path: Path) -> dict[str, Any]:
         try:
-            lookup = store.lookup_pdf(pdf_path)
-            sha256 = str(lookup.get("sha256") or "")
-            entry = store._find_registry_entry(sha256=sha256) if sha256 else None
-            return {
-                "existing": bool(lookup.get("existing")),
-                "version_id": str((entry or {}).get("version_id") or ""),
-            }
-        except Exception:
-            return {"existing": False, "version_id": ""}
+            payload = json.loads(output_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return payload if isinstance(payload, dict) else {}
 
-    def _recover_committed_ingest(
-        self,
-        *,
-        store: PaperLibraryStore,
-        pdf_path: str,
-        before: dict[str, Any],
-        force_reindex: bool,
+    @staticmethod
+    def _published_ingest_result(
+        store: PaperLibraryStore, pdf_path: str, *, attempt_id: str = "",
     ) -> dict[str, Any] | None:
         try:
             lookup = store.lookup_pdf(pdf_path)
-            if not lookup.get("existing"):
+            if not lookup.get("existing") or lookup.get("needs_reindex"):
                 return None
-            entry = store._find_registry_entry(sha256=str(lookup.get("sha256") or "")) or {}
-            before_existing = bool(before.get("existing"))
-            version_changed = str(entry.get("version_id") or "") != str(before.get("version_id") or "")
-            if force_reindex and before_existing and not version_changed:
-                return None
-            record = store.get_record(str(lookup.get("doc_id") or ""), sync_evidence=False)
-            result = store._reused_ingest_result(
-                path=Path(pdf_path).expanduser().resolve(),
-                lookup=lookup,
-                record=record,
-            )
-            if not before_existing or version_changed:
-                result["existing"] = False
-                result["reused"] = False
-            result["worker_timeout_recovered"] = True
-            return result
-        except Exception:
+            record = store.get_record(lookup["doc_id"], sync_evidence=False)
+        except (OSError, ValueError):
             return None
+        metadata = record.get("metadata") or {}
+        if attempt_id and metadata.get("ingest_attempt_id") != attempt_id:
+            return None
+        result = store._reused_ingest_result(path=Path(pdf_path), lookup=lookup, record=record)
+        if attempt_id:
+            result.update(existing=False, reused=False, version_id=metadata.get("library_version_id", ""))
+        return result
 
     async def _execute_in_sandbox(
         self,
@@ -5179,14 +4710,8 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
     ) -> ToolResult:
         workspace = Path(workdir).expanduser().resolve(strict=False)
         store = self.plugin.library_store(workdir)
-        before_snapshot = self._ingest_registry_snapshot(store, pdf_path)
-        if before_snapshot.get("existing") and not parsed.force_reindex:
-            reused = self._recover_committed_ingest(
-                store=store,
-                pdf_path=pdf_path,
-                before={"existing": False, "version_id": ""},
-                force_reindex=False,
-            )
+        if not parsed.force_reindex:
+            reused = await asyncio.to_thread(self._published_ingest_result, store, pdf_path)
             if reused is not None:
                 reused["sandbox"] = {
                     "enabled": True,
@@ -5293,24 +4818,6 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
             shutil.rmtree(job_dir, ignore_errors=True)
             raise
         except Exception as exc:
-            recovered = self._recover_committed_ingest(
-                store=store,
-                pdf_path=pdf_path,
-                before=before_snapshot,
-                force_reindex=bool(parsed.force_reindex),
-            )
-            if recovered is not None:
-                recovered["sandbox"] = {
-                    "enabled": True,
-                    **sandbox_runtime_meta,
-                    "status": "committed_result_recovered",
-                }
-                tool_result = await asyncio.to_thread(self._format_result, recovered, path_metadata)
-                self._schedule_background_evidence_sync(str(recovered.get("doc_id") or ""), workdir)
-                if not recovered.get("reused") or parsed.force_reindex:
-                    self._schedule_background_wiki_compile(str(recovered.get("doc_id") or ""), workdir)
-                shutil.rmtree(job_dir, ignore_errors=True)
-                return tool_result
             error = f"{type(exc).__name__}: {exc}"
             public_input_path = _workspace_relative_path(input_path, workdir)
             public_output_path = _workspace_relative_path(output_path, workdir)
@@ -5334,47 +4841,9 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
             )
             shutil.rmtree(job_dir, ignore_errors=True)
             return tool_result
-        worker_payload: dict[str, Any] = {}
-        if output_path.is_file():
-            try:
-                loaded = json.loads(output_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    worker_payload = loaded
-            except Exception:
-                worker_payload = {}
-        if sandbox_result.exit_code != 0 or not worker_payload.get("ok"):
-            recovered = self._recover_committed_ingest(
-                store=store,
-                pdf_path=pdf_path,
-                before=before_snapshot,
-                force_reindex=bool(parsed.force_reindex),
-            )
-            if recovered is not None:
-                recovered["sandbox"] = {
-                    "enabled": True,
-                    **sandbox_runtime_meta,
-                    "status": "committed_result_recovered",
-                    "exit_code": sandbox_result.exit_code,
-                    "sandbox_job_id": sandbox_result.sandbox_job_id,
-                    "container_id": sandbox_result.container_id,
-                }
-                try:
-                    chunk_index = await asyncio.to_thread(store._rebuild_chunk_index)
-                    recovered["chunk_index_count"] = int(chunk_index.get("count") or 0)
-                    await asyncio.to_thread(
-                        store.update_post_commit_stage,
-                        str(recovered.get("doc_id") or ""),
-                        "global_chunk_index",
-                        "completed",
-                    )
-                except Exception:
-                    pass
-                tool_result = await asyncio.to_thread(self._format_result, recovered, path_metadata)
-                self._schedule_background_evidence_sync(str(recovered.get("doc_id") or ""), workdir)
-                if not recovered.get("reused") or parsed.force_reindex:
-                    self._schedule_background_wiki_compile(str(recovered.get("doc_id") or ""), workdir)
-                shutil.rmtree(job_dir, ignore_errors=True)
-                return tool_result
+        worker_payload = self._read_ingest_worker_payload(output_path)
+        worker_result = worker_payload.get("result")
+        if sandbox_result.exit_code != 0 or not worker_payload.get("ok") or not isinstance(worker_result, dict):
             error = str(worker_payload.get("error") or sandbox_result.stderr or sandbox_result.stdout or "sandbox ingest failed")
             public_output_path = _workspace_relative_path(output_path, workdir)
             tool_result = ToolResult(
@@ -5409,12 +4878,11 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
             )
             shutil.rmtree(job_dir, ignore_errors=True)
             return tool_result
-        result = dict(worker_payload.get("result") or {})
         try:
             result = await asyncio.to_thread(
                 store.commit_prepared_ingest,
                 staging_library_root=staged_library_root,
-                result=result,
+                result=worker_result,
                 source_path=Path(pdf_path),
                 force_reindex=bool(parsed.force_reindex),
             )
@@ -5480,7 +4948,6 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
         """Run the mutating ingest in a killable process instead of a thread."""
 
         store = self.plugin.library_store(workdir)
-        before_snapshot = self._ingest_registry_snapshot(store, pdf_path)
         job_id = uuid.uuid4().hex
         job_dir = self.plugin._workspace_root(workdir) / "paper_ingest_jobs" / job_id
         input_path = job_dir / "input.json"
@@ -5502,79 +4969,39 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
             "config": self._sandbox_config_payload(),
             "path_rewrites": [],
         }
-        input_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         worker_path = Path(__file__).resolve().parent / "scripts" / "paper_library_ingest_worker.py"
         process: asyncio.subprocess.Process | None = None
 
-        async def stop_process() -> None:
-            if process is None or process.returncode is not None:
-                return
-            process.terminate()
-            try:
-                await asyncio.wait_for(process.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
-
         try:
-            process = await asyncio.create_subprocess_exec(
-                sys.executable,
-                worker_path.as_posix(),
-                "--input",
-                input_path.as_posix(),
-                "--output",
-                output_path.as_posix(),
+            input_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            process = await start_local_process(
+                [sys.executable, str(worker_path), "--input", str(input_path), "--output", str(output_path)],
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+            timed_out = False
             try:
                 stdout_bytes, stderr_bytes = await asyncio.wait_for(
                     process.communicate(),
                     timeout=_paper_library_worker_timeout_seconds(),
                 )
             except asyncio.TimeoutError:
-                await stop_process()
-                shutil.rmtree(store.staging_root / job_id, ignore_errors=True)
-                result = self._recover_committed_ingest(
-                    store=store,
-                    pdf_path=pdf_path,
-                    before=before_snapshot,
-                    force_reindex=bool(parsed.force_reindex),
-                )
-                if result is not None:
-                    tool_result = await asyncio.to_thread(self._format_result, result, path_metadata)
-                    self._schedule_background_evidence_sync(str(result.get("doc_id") or ""), workdir)
-                    if not result.get("reused") or parsed.force_reindex:
-                        self._schedule_background_wiki_compile(str(result.get("doc_id") or ""), workdir)
-                    return tool_result
-                error = "paper library ingest worker timed out; transaction was not published"
-                return ToolResult(
-                    title="paper library ingest",
-                    output=(
-                        "本地文献库入库超时，本次事务未发布。\n"
-                        f"- error: {error}\n"
-                        "- retryable: true"
-                    ),
-                    error=error,
-                    metadata={
-                        "ingest_transaction": {
-                            "attempt_id": job_id,
-                            "status": "rolled_back",
-                            "published": False,
-                        },
-                        "path_resolution": _workspace_relative_payload(path_metadata, workdir),
-                    },
-                )
+                timed_out = True
+                if not await stop_local_process(process, discard_output=True):
+                    raise RuntimeError("could not confirm paper library ingest worker exit")
+                stdout_bytes = stderr_bytes = b""
             stdout = stdout_bytes.decode("utf-8", errors="replace")
             stderr = stderr_bytes.decode("utf-8", errors="replace")
-            worker_payload: dict[str, Any] = {}
-            if output_path.is_file():
-                loaded = json.loads(output_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    worker_payload = loaded
-            if process.returncode != 0 or not worker_payload.get("ok"):
-                shutil.rmtree(store.staging_root / job_id, ignore_errors=True)
-                error = str(worker_payload.get("error") or stderr or stdout or "local ingest worker failed")
+            worker_payload = self._read_ingest_worker_payload(output_path)
+            result = worker_payload.get("result")
+            if process.returncode != 0 or not worker_payload.get("ok") or not isinstance(result, dict):
+                result = await asyncio.to_thread(self._published_ingest_result, store, pdf_path, attempt_id=job_id)
+                if result is not None and timed_out:
+                    result["worker_timeout_recovered"] = True
+            if result is None:
+                fallback = "local ingest worker timed out" if timed_out else "local ingest worker failed"
+                error = str(worker_payload.get("error") or stderr or stdout or fallback)
                 return ToolResult(
                     title="paper library ingest",
                     output=(
@@ -5593,7 +5020,6 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
                         "path_resolution": _workspace_relative_payload(path_metadata, workdir),
                     },
                 )
-            result = dict(worker_payload.get("result") or {})
             result["plugin_tool_id"] = self.id
             result["worker"] = {
                 "mode": "local_process",
@@ -5605,12 +5031,10 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
             if not result.get("reused") or parsed.force_reindex:
                 self._schedule_background_wiki_compile(str(result.get("doc_id") or ""), workdir)
             return tool_result
-        except asyncio.CancelledError:
-            await stop_process()
-            shutil.rmtree(store.staging_root / job_id, ignore_errors=True)
-            raise
         finally:
-            shutil.rmtree(job_dir, ignore_errors=True)
+            if process is None or process.returncode is not None or await stop_local_process(process, discard_output=True):
+                shutil.rmtree(store.staging_root / job_id, ignore_errors=True)
+                shutil.rmtree(job_dir, ignore_errors=True)
 
     async def execute(self, args: dict[str, Any], context: ToolContext) -> ToolResult:
         guard = _ensure_research_agent(context)
@@ -6504,11 +5928,13 @@ class _PaperWikiTool(_ResearchTool):
         tenant_id, user_id, _ = self._shared_identity(context)
         if not tenant_id or not user_id:
             return []
-        from tcode_agent.server.wiki_shares import WikiShareStore
-
         server_workdir = str(os.environ.get("TCODE_WORKDIR") or "").strip()
         if not server_workdir:
             return []
+        # An isolated local-only worker has no server root or home directory.
+        # Do not bootstrap the server package just to return an empty scope.
+        from tcode_agent.server.wiki_shares import WikiShareStore
+
         return WikiShareStore(server_workdir).list_accessible_sources(
             tenant_id=tenant_id,
             grantee_user_id=user_id,
@@ -6783,6 +6209,7 @@ class PaperWikiGetPageTool(_PaperWikiTool):
             "Owner pages may include a separate user_notes field; treat it as user-authored, "
             "unverified context rather than paper evidence. "
             "Pass source_id from paper_wiki_search when the hit came from a shared Wiki."
+            " Use linked_page_id once per answer only when a listed link can fill an information gap."
         )
 
     @property
@@ -6810,8 +6237,9 @@ class PaperWikiGetPageTool(_PaperWikiTool):
                     output="该共享 Wiki 来源不存在、已撤销，或当前用户无权访问。",
                     error="shared Wiki source is not accessible",
                 )
+            store = self._shared_store(scope)
             page = await asyncio.to_thread(
-                self._shared_store(scope).get_page,
+                store.get_page,
                 parsed.page_id,
                 include_history=bool(parsed.include_history),
             )
@@ -6822,7 +6250,7 @@ class PaperWikiGetPageTool(_PaperWikiTool):
                     error="Wiki page is outside the shared scope",
                 )
         else:
-            owner_store = self.plugin.wiki_store(_context_workdir(context))
+            store = owner_store = self.plugin.wiki_store(_context_workdir(context))
             page = await asyncio.to_thread(
                 owner_store.get_page,
                 parsed.page_id,
@@ -6831,6 +6259,29 @@ class PaperWikiGetPageTool(_PaperWikiTool):
             page.update(
                 await asyncio.to_thread(owner_store.get_page_user_notes, parsed.page_id)
             )
+        related = list({item["page_id"]: item for item in linked_pages(page.get("content") or "")}.values())[:20]
+        if parsed.linked_page_id:
+            for message in reversed(context.messages):
+                if message.role == "user":
+                    break
+                if any(
+                    call.tool_name == self.id
+                    and call.call_id != context.call_id
+                    and call.arguments.get("linked_page_id")
+                    and call.metadata.get("linked_wiki_read")
+                    for call in message.tool_calls
+                ):
+                    return ToolResult(title="paper wiki page", output="本轮已沿正文链接补读一篇 Wiki。")
+            if not any(item["page_id"] == parsed.linked_page_id for item in related):
+                return ToolResult(title="paper wiki page", output="目标不在当前条目的正文链接中。")
+            try:
+                target = await asyncio.to_thread(store.get_page, parsed.linked_page_id)
+            except WikiNotFoundError:
+                target = None
+            if not target or target.get("status") == "archived" or (scope and not scope.permits_page(target)):
+                return ToolResult(title="paper wiki page", output="目标 Wiki 条目不可用。")
+            page = target
+            related = []
         level = str(parsed.level or "claims").strip().lower()
         max_claims = max(1, min(int(parsed.max_claims or 12), 50))
         public = dict(page)
@@ -6865,22 +6316,70 @@ class PaperWikiGetPageTool(_PaperWikiTool):
             f"- sources: {', '.join(page.get('source_doc_ids') or []) or 'NA'}",
             f"- summary: {page.get('summary') or 'NA'}",
         ]
-        if level != "summary":
+        if related:
+            public["entity_links"] = related
+            lines.append("正文链接（仅在当前页信息不足时补读一篇）：")
+            lines.extend(f"- {item['label']} (linked_page_id={item['page_id']})" for item in related)
+        relations = await asyncio.to_thread(
+            store.page_relations, str(page.get("page_id") or ""),
+            **({"allowed_page_ids": scope.page_ids, "allowed_page_types": scope.page_types} if scope else {}),
+        )
+        if relations:
+            public["relations"] = relations
+            lines.append("相关实体（经审核的结构化关系；仅在需要时按目标页读取）：")
+            lines.extend(
+                f"- {item['predicate']}：{item['title']}"
+                + (f" (page_id={item['page_id']})" if item.get("available") and item.get("page_id") else "（目标页不可用）")
+                for item in relations[:30]
+            )
+        if parsed.linked_page_id:
+            public["linked_wiki_read"] = True
+            public["content"] = LINK.sub(r"\1", str(page.get("content") or ""))[:4000]
+            lines.extend(["", public["content"]])
+        if level == "summary":
+            lines.append("摘要仅供定位，请读取 claims 核对逐条结论的有效支持和原文来源。")
+        else:
+            projected = await asyncio.to_thread(store.live_claims, page.get("claims") or [])
+            public["claims"] = projected[:max_claims]
+            for claim in public["claims"]:
+                claim["support_status"] = claim["effective_support_status"]
+            if any(c["evidence_warnings"] for c in projected):
+                lines.append("证据提示：仅背景、待核对、未归属或失效的来源不能当作已证实结论；"
+                             "跨论文差异需分别列明条件和出处，精确数值请对照原文。")
             lines.append(f"- claims returned: {len(public.get('claims') or [])}")
             topic_sources = {}
             if scope is None and str(page.get("canonical_key", "")).startswith("research-topic:"):
                 ids = list(dict.fromkeys(eid for c in public["claims"] for eid in c.get("evidence_ids", [])))
-                records = await asyncio.to_thread(owner_store.evidence_records, ids, limit=100)
+                records = await asyncio.to_thread(owner_store.evidence_records, ids)
                 topic_sources = {r["evidence_id"]: r for r in records if r.get("status") == "active"}
                 public["topic_sources"] = []
                 lines.append("本页是课题已发布结论。页面来源列表是整理范围，不是逐条引用；"
                              "只用各条结论下的原始证据作答，不从全工作区补充未审核结论。")
             for claim in list(public.get("claims") or [])[:max_claims]:
+                source_kind = (claim.get("scope") or {}).get("source_kind")
+                source_label = {
+                    "user_confirmation": " · 用户确认", "web": " · 网页来源", "database": " · 数据库来源",
+                    "file": " · 本地文件", "model_knowledge": " · 模型常识",
+                }.get(str(source_kind or ""), "")
                 lines.append(
                     f"  - [{claim.get('support_status')}] {claim.get('statement')} "
-                    f"(claim_id={claim.get('claim_id')})"
+                    f"(claim_id={claim.get('claim_id')}{source_label})"
                 )
+                if claim.get("evidence_warnings"):
+                    lines.append("    来源核验：" + "、".join(claim["source_warnings"]))
+                for anchor in claim.get("source_anchors", []):
+                    if anchor.get("page"):
+                        pos = f"第 {anchor['page']} 页"
+                        if anchor.get("row_index"):
+                            pos += f" · 表 {anchor.get('table_id', '')} 第 {anchor['row_index']} 行"
+                        if anchor.get("column_index"):
+                            pos += f" 第 {anchor['column_index']} 列"
+                        lines.append("    原文定位：" + pos)
+                if claim.get("evidence_ids"):
+                    lines.append("    Evidence IDs: " + ", ".join(claim["evidence_ids"][:6]))
                 for eid in claim.get("evidence_ids") or []:
+                    if eid in claim.get("changed_evidence_ids", []):
+                        continue
                     if source := topic_sources.get(eid):
                         lines.append(f"    原始证据：{source.get('title')}，{source.get('locator')}；"
                                      f"摘录：{str(source.get('content') or '')[:500]}")
@@ -6896,7 +6395,7 @@ class PaperWikiGetPageTool(_PaperWikiTool):
                             public["topic_sources"].append(ref)
             if any(ref.get("path") for ref in public.get("topic_sources", [])):
                 lines.append("需要核对原文件时，用 read 读取上述相对路径；委派时原样传递路径，不能只传文献编号。")
-        if level == "full":
+        if level == "full" and not parsed.linked_page_id:
             lines.extend(["", str(page.get("content") or "")])
         if (
             level != "summary"
@@ -6916,6 +6415,29 @@ class PaperWikiGetPageTool(_PaperWikiTool):
             metadata=public,
             output_path=("" if scope is not None else str(page.get("markdown_path") or "")),
         )
+
+
+def _proposal_slice(proposal, parsed):
+    rows = proposal.get("operations") or []
+    result = {k: proposal.get(k) for k in ("proposal_id","proposal_hash","status","trigger_kind","trigger_doc_ids")}
+    result["operation_count"] = len(rows)
+    result["claim_count"] = sum(len((op.get("page") or {}).get("claims") or []) for op in rows)
+    result["warnings"] = [str(w)[:240] for w in (proposal.get("validation") or {}).get("warnings", [])[:10]]
+    start = parsed.offset
+    stop = start + max(1, min(parsed.limit, 30))
+    if parsed.operation_index < 0:
+        result["pages"] = [
+            {"index": i, "title": str(page.get("title") or op.get("page_id") or "")[:240],
+             "claims": len(page.get("claims") or [])}
+            for i, op in enumerate(rows[start:stop], start) for page in [op.get("page") or {}]]
+    else:
+        if parsed.operation_index >= len(rows):
+            raise ValueError("无效的页面序号")
+        rows = (rows[parsed.operation_index].get("page") or {}).get("claims") or []
+        result["claims"] = [{"statement": str(c.get("statement") or "")[:600],
+                             "evidence_ids": (c.get("evidence_ids") or [])[:5]} for c in rows[start:stop]]
+    result["next_offset"] = stop if stop < len(rows) else None
+    return result
 
 
 class PaperWikiProposalTool(_PaperWikiTool):
@@ -6938,24 +6460,23 @@ class PaperWikiProposalTool(_PaperWikiTool):
         parsed = PaperWikiProposalParameters(**args)
         store = self.plugin.wiki_store(_context_workdir(context))
         if str(parsed.proposal_id or "").strip():
-            result = await asyncio.to_thread(store.get_proposal, parsed.proposal_id)
-            output = (
-                f"Wiki Proposal {result.get('proposal_id')}\n"
-                f"- status: {result.get('status')}\n"
-                f"- trigger: {result.get('trigger_kind')}\n"
-                f"- operations: {len(result.get('operations') or [])}\n"
-                f"- hash: {result.get('proposal_hash')}"
-            )
+            result = _proposal_slice(await asyncio.to_thread(store.get_proposal, parsed.proposal_id), parsed)
+            output = "Wiki Proposal " + json.dumps(result, ensure_ascii=False)
         else:
             result = await asyncio.to_thread(
                 store.list_proposals,
                 status=parsed.status,
+                offset=parsed.offset,
                 limit=max(1, min(int(parsed.limit or 30), 100)),
             )
+            result["proposals"] = [{k: row.get(k) for k in (
+                "proposal_id","status","trigger_kind","operation_count","claim_count","proposal_hash")}
+                for row in result["proposals"]]
             output = "\n".join(
                 [f"Wiki Proposals: {result.get('count', 0)}"]
                 + [
-                    f"- {item.get('proposal_id')} · {item.get('status')} · {item.get('trigger_kind')}"
+                    f"- {item.get('proposal_id')} · {item.get('status')} · {item.get('trigger_kind')} · "
+                    f"{item.get('operation_count')} pages · {item.get('claim_count')} claims"
                     for item in result.get("proposals") or []
                 ]
             )
@@ -6980,12 +6501,25 @@ class PaperWikiCompileDocumentTool(_PaperWikiTool):
         if guard:
             return guard
         parsed = PaperWikiCompileDocumentParameters(**args)
-        proposal = await asyncio.to_thread(
-            self.plugin.wiki_compiler(_context_workdir(context)).compile_document,
+        if (context.extra or {}).get("isolated_plugin_worker"):
+            # No provider credentials in the isolated process. Host checks workspace and document.
+            return ToolResult(title="Wiki 编译", output="需要宿主服务执行文献抽取",
+                              metadata={"request_host_compile": parsed.doc_id})
+        proposal = await self.plugin.wiki_compiler(_context_workdir(context)).compile_ingested_document(
             parsed.doc_id,
             created_by=str(context.agent or "paper_synthesis"),
             max_pages=self.plugin.library_wiki_max_pages_per_compile,
         )
+        operations = [{"type": item["type"], "page_id": item.get("page_id") or "",
+                       "title": (item.get("page") or {}).get("title") or "待审核页面"}
+                      for item in proposal.get("operations") or []]
+        action = {
+            "schema": "tcode.wiki-action.v1", "kind": "proposal_review", "status": "ready",
+            "title": "论文 Wiki 提案待审核", "proposal_status": proposal.get("status"),
+            "proposal_id": proposal.get("proposal_id"), "proposal_hash": proposal.get("proposal_hash"),
+            "operations": operations, "direct_confirm_allowed": False,
+            "message": "正式 Wiki 尚未更新；请逐项核对原文和提案中的警告。",
+        }
         return ToolResult(
             title="paper wiki compile proposal",
             output=(
@@ -6995,7 +6529,7 @@ class PaperWikiCompileDocumentTool(_PaperWikiTool):
                 f"- operations: {len(proposal.get('operations') or [])}\n"
                 "- next_step: 由用户在文献 Wiki 的待审核页面查看证据后批准或驳回。"
             ),
-            metadata=proposal,
+            metadata={**proposal, "wiki_action": action} if proposal.get("status") == "pending_review" else proposal,
         )
 
 
@@ -7007,8 +6541,10 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
     @property
     def description(self) -> str:
         return (
-            "Stage evidence-linked Wiki page operations as a human-review proposal. "
-            "This tool cannot approve or apply its own changes."
+            "Stage Wiki page operations as a human-review proposal. Evidence can come from a paper, "
+            "an explicit user confirmation in this conversation, a web/database source the Agent "
+            "actually read, or a text/CSV/Excel file in the workspace. Only use for requested Wiki changes; "
+            "never use to bookmark a source or routinely after answering. File auto-apply requires opt-in."
         )
 
     @property
@@ -7036,6 +6572,10 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
                 error="invalid operations",
             )
         normalized_agent = str(context.agent or "").strip().removeprefix("worker_")
+        correction = parsed.trigger_kind == "conversation_correction"
+        if correction and (len(operations) != 1 or not isinstance(operations[0], dict)
+                           or operations[0].get("type") != "correct_claim"):
+            return ToolResult(title="Wiki 修正格式错误", output="请提交一条有来源的 correct_claim 操作。", error="invalid correction operation")
         if normalized_agent == "paper_auto_coordinator" and any(
             not isinstance(item, dict) for item in operations
         ):
@@ -7044,7 +6584,7 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
                 output="自然语言 Wiki 操作必须是一个结构化页面操作对象。",
                 error="coordinator natural-language action must be an object",
             )
-        if normalized_agent == "paper_auto_coordinator" and any(
+        if normalized_agent == "paper_auto_coordinator" and not correction and any(
             str(item.get("type") or "").strip() not in {"archive_page", "restore_page"}
             for item in operations
             if isinstance(item, dict)
@@ -7063,7 +6603,7 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
                     "use an explicit type field and page_id"
                 ),
             )
-        if normalized_agent == "paper_auto_coordinator" and len(operations) != 1:
+        if normalized_agent == "paper_auto_coordinator" and not correction and len(operations) != 1:
             return ToolResult(
                 title="paper wiki proposal ambiguous",
                 output="自然语言归档/恢复一次只能提交一个已唯一确认的 Wiki 页面。",
@@ -7087,7 +6627,7 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
             else ""
         )
         if (
-            normalized_agent == "paper_auto_coordinator"
+            (normalized_agent == "paper_auto_coordinator" or correction)
             and selected_page_id
             and requested_page_id == selected_page_id
             and str(selected_wiki_page.get("access") or "").strip() == "shared_read_only"
@@ -7098,7 +6638,7 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
                 error="selected shared Wiki page is read-only",
             )
         store = self.plugin.wiki_store(_context_workdir(context))
-        if normalized_agent == "paper_auto_coordinator":
+        if normalized_agent == "paper_auto_coordinator" and not correction:
             requested_operation = dict(operations[0])
             requested_type = str(requested_operation.get("type") or "").strip()
             requested_page_id = str(requested_operation.get("page_id") or "").strip()
@@ -7128,14 +6668,185 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
             if isinstance(parsed.trigger_doc_ids, str)
             else list(parsed.trigger_doc_ids or [])
         )
-        proposal = await asyncio.to_thread(
-            store.stage_proposal,
-            operations=[dict(item) for item in operations if isinstance(item, dict)],
-            trigger_kind=parsed.trigger_kind,
-            trigger_doc_ids=trigger_docs,
-            created_by=str(context.agent or "paper_synthesis"),
-            require_evidence=self.plugin.library_wiki_require_evidence,
-        )
+        actor = str(context.agent or "paper_synthesis")
+        file_pending_reason = ""
+        if correction:
+            item = operations[0]
+            user_text = next((str(message.content or "").lower() for message in reversed(context.messages or [])
+                              if message.role == "user"), "")
+            if any(pattern in user_text
+                   for pattern in (*_PAPER_LIBRARY_INGEST_SKIP_PATTERNS, "只读", "不要修改", "不要更新", "别改", "不改 wiki")):
+                return ToolResult(title="Wiki 只读", output="用户要求不保存或不改写，未生成提案。")
+            statement = str(item.get("statement") or "").strip()
+            source = item.get("source") if isinstance(item.get("source"), dict) else {}
+            source_kind = str(source.get("kind") or item.get("source_kind") or "paper").strip().lower()
+            if source_kind == "file" and not (has_write_intent(user_text) or
+                     (has_save_prompt(context.messages) and is_short_confirmation(user_text))):
+                return ToolResult(title="文件未写入 Wiki", output=(
+                    "未收到明确的 Wiki 写入要求。普通问答请仅引用来源；收藏原文请使用证据库。"
+                ), error="wiki write not requested")
+            evidence_ids = item.get("evidence_ids")
+            source_meta = None
+            if source_kind != "paper":
+                quote = str(source.get("quote") or source.get("excerpt") or "").strip()
+                latest_user = next(
+                    (message for message in reversed(context.messages or [])
+                     if getattr(message, "role", "") == "user"),
+                    None,
+                )
+                matched = None
+                if source_kind == "user_confirmation":
+                    matched = quote_message(context.messages, quote)
+                    if matched is None:
+                        return ToolResult(
+                            title="用户确认未通过校验",
+                            output="用户确认必须逐字出现在本轮用户消息中；未找到对应原文，未生成 Proposal。",
+                            error="user confirmation quote was not found in the conversation",
+                        )
+                    latest_text = str(getattr(latest_user, "content", "") or "")
+                    allowed = (
+                        has_write_intent(latest_text)
+                        or (has_save_prompt(context.messages) and is_short_confirmation(latest_text))
+                    )
+                    if not allowed:
+                        return ToolResult(
+                            title="等待用户确认写入",
+                            output=(
+                                "用户尚未明确要求把这条内容写入 Wiki。请先询问“是否写入 Wiki？”，"
+                                "得到明确确认后再提交；本次未生成 Proposal。"
+                            ),
+                            error="user confirmation is not explicit",
+                        )
+                try:
+                    source_meta = normalize_source(
+                        source, actor=actor, session_id=context.session_id,
+                        workdir=_context_workdir(context),
+                        message_id=(
+                            str(getattr(matched, "id", "") or context.message_id or context.call_id or "")
+                            if source_kind == "user_confirmation" else ""
+                        ),
+                    )
+                except ValueError as exc:
+                    return ToolResult(title="Wiki 来源无效", output=str(exc), error="invalid wiki source")
+                tenant_id, user_id, workspace_id = self._shared_identity(context)
+                current_page: dict[str, Any] = {}
+                if source_kind == "file":
+                    try:
+                        current_page = await asyncio.to_thread(store.get_page, requested_page_id)
+                    except Exception:
+                        current_page = {}
+                    if current_page and any(
+                        _normalized_wiki_text(claim.get("statement")) == _normalized_wiki_text(statement)
+                        for claim in current_page.get("claims") or []
+                        if isinstance(claim, dict)
+                    ):
+                        return ToolResult(
+                            title="已有相同结论",
+                            output="这条结论已经在页面中，没有重复写入。",
+                            metadata={
+                                "status": "duplicate",
+                                "page_id": requested_page_id,
+                                "page_title": str(current_page.get("title") or ""),
+                                "statement": statement,
+                            },
+                        )
+                source_evidence_id = "wiki-source-" + hashlib.sha256(
+                    f"{source_kind}\0{requested_page_id}\0{source_meta['quote']}\0"
+                    f"{source_meta.get('message_id', '')}\0{source_meta.get('url', '')}\0"
+                    f"{source_meta.get('path', '')}\0{source_meta.get('locator', '')}\0"
+                    f"{source_meta.get('sha256', '')}".encode("utf-8")
+                ).hexdigest()[:32]
+                if source_kind == "file":
+                    await asyncio.to_thread(
+                        self._materialize_file_units, store, source_meta, actor=actor,
+                    )
+                    record = await asyncio.to_thread(
+                        _external_sources.file_evidence, source_meta, statement,
+                        workdir=str(store.workdir), actor=actor,
+                        context={"tenant_id": tenant_id, "user_id": user_id,
+                                 "workspace_id": workspace_id, "session_id": context.session_id},
+                    )
+                else:
+                    record = build_evidence_record(
+                        evidence_id=source_evidence_id,
+                        kind="user_confirmed_note" if source_kind == "user_confirmation" else "external_source",
+                        title=source_meta["title"],
+                        content=source_meta["quote"],
+                        source_type="conversation" if source_kind == "user_confirmation" else source_kind,
+                        source_id=(
+                            source_meta.get("message_id") or context.session_id
+                            if source_kind == "user_confirmation"
+                            else source_meta.get("url") or source_meta.get("identifier") or ""
+                        ),
+                        locator=(
+                            f"用户确认 · {source_meta['confirmed_at']}"
+                            if source_kind == "user_confirmation" else source_meta["locator"]
+                        ),
+                        claims=[statement] if statement else [],
+                        confidence=0.9 if source_kind == "user_confirmation" else 0.65,
+                        tags=["wiki_source", source_kind],
+                        metadata={
+                            "external_source": source_meta,
+                            "tenant_id": tenant_id,
+                            "user_id": user_id,
+                            "workspace_id": workspace_id,
+                            "session_id": context.session_id,
+                            "message_id": source_meta.get("message_id", ""),
+                        },
+                        source_agent=actor,
+                        workdir=str(store.workdir),
+                    )
+                saved = await asyncio.to_thread(EvidenceStore.upsert, record, workdir=str(store.workdir))
+                evidence_ids = [saved.evidence_id]
+            try:
+                proposal = await asyncio.to_thread(
+                    store.stage_conversation_claim, page_id=requested_page_id,
+                    revision=item.get("revision"), claim_id=str(item.get("claim_id") or "").strip(),
+                    statement=statement, evidence_ids=evidence_ids,
+                    actor=actor, source_kind=source_kind, source_meta=source_meta,
+                    entity_section=str(item.get("section") or "").strip(),
+                    profile_fields=item.get("fields") if isinstance(item.get("fields"), dict) else None,
+                )
+            except Exception as exc:
+                return ToolResult(title="Wiki 修正未暂存", output=str(exc), error="correction not staged")
+            if source_kind == "file":
+                auto, reason = await asyncio.to_thread(
+                    _external_sources.auto_append_file, store, current_page, proposal, item, source_meta,
+                    actor=actor, owner=user_id, shared=lambda page: self._page_is_shared(context, page),
+                    requested=has_write_intent(user_text),
+                )
+                if auto:
+                    updated = dict(auto.get("page") or {})
+                    return ToolResult(
+                        title="已自动更新 Wiki",
+                        output=(
+                            f"已自动更新「{updated.get('title') or current_page.get('title') or 'Wiki 页面'}」："
+                            f"{statement}"
+                        ),
+                        metadata={
+                            "status": "auto_applied",
+                            "page_id": str(updated.get("page_id") or ""),
+                            "page_title": str(updated.get("title") or ""),
+                            "statement": statement,
+                            "proposal_id": str(proposal.get("proposal_id") or ""),
+                            "event_id": str(auto.get("event_id") or ""),
+                            "previous_revision": int(auto.get("previous_revision") or 0),
+                            "revision": int(updated.get("revision") or 0),
+                        },
+                    )
+                file_pending_reason = reason or "需要你确认"
+                await asyncio.to_thread(
+                    store.add_proposal_warning, proposal["proposal_id"], file_pending_reason,
+                )
+        else:
+            proposal = await asyncio.to_thread(
+                store.stage_proposal,
+                operations=[dict(item) for item in operations if isinstance(item, dict)],
+                trigger_kind=parsed.trigger_kind,
+                trigger_doc_ids=trigger_docs,
+                created_by=actor,
+                require_evidence=self.plugin.library_wiki_require_evidence,
+            )
         action_operations: list[dict[str, Any]] = []
         direct_confirm_allowed = True
         for operation in list(proposal.get("operations") or []):
@@ -7191,6 +6902,7 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
             "proposal_status": str(proposal.get("status") or ""),
             "workspace_id": self._shared_identity(context)[2],
             "operations": action_operations,
+            "simple": bool(file_pending_reason),
             "direct_confirm_allowed": bool(
                 direct_confirm_allowed
                 and action_operations
@@ -7198,18 +6910,108 @@ class PaperWikiStageChangesTool(_PaperWikiTool):
                 and str(proposal.get("status") or "") == "pending_review"
             ),
         }
+        if file_pending_reason:
+            wiki_action["title"] = f"确认这条结论：{statement}"
+            wiki_action["message"] = (
+                f"{source_meta.get('title') or '本地文件'} · {source_meta.get('range') or ''}；"
+                f"{file_pending_reason}"
+            )
+        staged_output = (
+            f"已记录来源，等待你确认：{file_pending_reason}\n正式 Wiki 还没有改变。"
+            if file_pending_reason else
+            "Wiki 修改建议已进入人工审核，未修改正式页面。\n"
+            f"- proposal_id: {proposal.get('proposal_id')}\n"
+            f"- status: {proposal.get('status')}\n"
+            f"- proposal_hash: {proposal.get('proposal_hash')}\n"
+            f"- warnings: {len((proposal.get('validation') or {}).get('warnings') or [])}"
+        )
         return ToolResult(
             title="paper wiki changes staged",
-            output=(
-                "Wiki 修改建议已进入人工审核，未修改正式页面。\n"
-                f"- proposal_id: {proposal.get('proposal_id')}\n"
-                f"- status: {proposal.get('status')}\n"
-                f"- proposal_hash: {proposal.get('proposal_hash')}\n"
-                f"- warnings: {len((proposal.get('validation') or {}).get('warnings') or [])}"
-            ),
-            metadata={**proposal, "wiki_action": wiki_action},
+            output=staged_output,
+            metadata={
+                **proposal,
+                "wiki_action": wiki_action,
+                **({"file_pending_reason": file_pending_reason} if file_pending_reason else {}),
+            },
         )
 
+    def _page_is_shared(self, context: ToolContext, page: dict[str, Any]) -> bool:
+        tenant_id, user_id, workspace_id = self._shared_identity(context)
+        if not tenant_id or not user_id or not workspace_id:
+            return True
+        server_workdir = str(os.environ.get("TCODE_WORKDIR") or "").strip()
+        if not server_workdir:
+            return True
+        try:
+            from tcode_agent.server.wiki_shares import WikiShareStore
+
+            return WikiShareStore(server_workdir).page_is_shared(
+                page, tenant_id=tenant_id, owner_user_id=user_id, workspace_id=workspace_id,
+            )
+        except Exception:
+            return True
+
+    def _materialize_file_units(
+        self,
+        store: Any,
+        source_meta: dict[str, Any],
+        *,
+        actor: str,
+    ) -> None:
+        try:
+            size = int(source_meta.get("size") or 0)
+            limit = LARGE_PREINDEX_UNITS if size > LARGE_FILE_BYTES else MAX_PREINDEX_UNITS
+            units = preindex_file_source(source_meta, workdir=str(store.workdir), limit=limit)
+        except Exception:
+            return
+        records = []
+        for unit in units:
+            range_text = str(unit.get("range") or "")
+            if not range_text or (range_text == source_meta.get("range")
+                                  and unit.get("quote") == source_meta["quote"]):
+                continue
+            citation = {
+                "path": source_meta.get("path", ""),
+                "original_path": source_meta.get("original_path", ""),
+                "locator": range_text,
+                "sheet": unit.get("sheet", ""),
+                "line_start": unit.get("line_start"),
+                "line_end": unit.get("line_end"),
+                "sha256": source_meta.get("sha256", ""),
+                "text": unit.get("quote", ""),
+            }
+            if unit.get("headers"):
+                citation["headers"] = list(unit["headers"])
+            records.append(build_evidence_record(
+                evidence_id=_external_sources.file_evidence_id({**source_meta, **unit}, indexed=True),
+                kind="file_source",
+                title=str(source_meta.get("title") or ""),
+                content=str(unit.get("quote") or ""),
+                source_type="file",
+                source_id=f"file:{source_meta.get('sha256', '')}",
+                source_path=source_meta.get("original_path") or source_meta.get("path", ""),
+                locator=str(unit.get("locator") or range_text),
+                citations=[citation],
+                claims=[],
+                confidence=0.55,
+                tags=["wiki_source", "file", "auto_captured"],
+                metadata={
+                    "external_source": {
+                        **source_meta,
+                        "quote": str(unit.get("quote") or ""),
+                        "range": range_text,
+                        "locator": str(unit.get("locator") or range_text),
+                        "auto_captured": True,
+                    },
+                    "file_sha256": source_meta.get("sha256", ""),
+                    "auto_captured": True,
+                },
+                source_agent=actor,
+                workdir=str(store.workdir),
+                defer_embedding=True,
+            ))
+        if records:
+            EvidenceStore.upsert_many(records, workdir=str(store.workdir), embed=False)
 
 class PaperWikiLintTool(_PaperWikiTool):
     @property

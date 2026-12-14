@@ -47,6 +47,8 @@ export interface Message {
   research_grounding?: Record<string, any>;
   verification?: MessageVerification;
   metadata?: {
+    goal_completion?: { verified: boolean; elapsed_seconds?: number };
+    wiki_execution?: { total: number; completed: number; failed: number; cancelled: number; proposal_id?: string };
     guidance?: {
       id?: string;
       sequence?: number;
@@ -248,6 +250,8 @@ export interface Session {
   workdir?: string;
   workdir_name?: string;
   task_runtime?: SessionTaskRuntimeSummary;
+  goal_terminal_status?: 'completed' | 'completed_unverified' | 'blocked' | null;
+  goal_status?: import('../api/generated/protocol').SessionSummary['goal_status'];
   is_archived?: boolean;
   archived_at?: number;
   async_completion_unread_count?: number;
@@ -363,6 +367,7 @@ export function sanitizeToolCall(toolCall: any): ToolCall | null {
     output: output || undefined,
     error: error || undefined,
     start_time: typeof toolCall.start_time === 'number' && Number.isFinite(toolCall.start_time) ? toolCall.start_time : undefined,
+    end_time: typeof toolCall.end_time === 'number' && Number.isFinite(toolCall.end_time) ? toolCall.end_time : undefined,
     metadata,
   };
 }
@@ -1126,13 +1131,10 @@ function createSessionStore() {
     const session = sessions().find(s => s.session_id === sessionId);
     if (session) {
       setMessages(session.messages);
-      if (session.agent_name) {
-        setSelectedAgentName(toVisibleAgentName(session.agent_name));
-      }
-      setSelectedSchedulerMode(getEffectiveSchedulerMode(session.agent_name, session.scheduler_mode));
-      if (session.reasoning_effort) {
-        setSelectedReasoningEffort(session.reasoning_effort);
-      }
+      const agent = session.agent_name || readPreference(preferenceKeys.agent, 'build');
+      setSelectedAgentName(toVisibleAgentName(agent));
+      setSelectedSchedulerMode(getEffectiveSchedulerMode(agent, session.scheduler_mode));
+      setSelectedReasoningEffort(session.reasoning_effort || readPreference(preferenceKeys.reasoning, 'medium'));
     } else {
       setMessages([]);
     }

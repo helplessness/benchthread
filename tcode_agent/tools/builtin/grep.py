@@ -8,6 +8,7 @@ from typing import Any
 import pydantic
 
 from ..base import Tool, ToolContext, ParameterSchema
+from ..text_search import GrepMatches
 from ..path_policy import (
     display_path_for_host_path,
     authorize_workspace_io_path,
@@ -73,7 +74,7 @@ class GrepTool(Tool):
         path = decision.host_path
         include = parsed.include or "*"
 
-        results = []
+        matches = GrepMatches()
         errors, scanned = [], 0
         include_pattern = include.replace("*", ".*")
 
@@ -105,34 +106,24 @@ class GrepTool(Tool):
                     try:
                         with open(
                             filepath, "r", encoding="utf-8", errors="ignore"
-                        ) as f:
+                        ) as source:
                             scanned += 1
-                            for i, line in enumerate(f, 1):
-                                if pattern in line:
-                                    display_path = display_path_for_host_path(
-                                        filepath,
-                                        context,
-                                    )
-                                    results.append(f"{display_path}:{i}: {line.rstrip()}")
-                                    if len(results) >= 1000:
-                                        break
+                            matches.scan(source, pattern, lambda: display_path_for_host_path(filepath, context))
                     except OSError as exc:
                         if len(errors) < 20:
                             errors.append(str(exc))
 
-                    if len(results) >= 1000:
+                    if matches.full:
                         break
-                if len(results) >= 1000:
+                if matches.full:
                     break
 
-            output = "\n".join(results) or "No literal substring matches. Regex syntax is not interpreted; this does not establish absence of structured records."
-            truncated = len(results) >= 1000 or len(output) > 128000
+            report = matches.report(scanned, errors)
             return ToolResult(
                 title=f"Grep: {pattern}",
-                output=output[:128000],
-                error=("search incomplete: " + "; ".join(errors)) if errors else None,
-                metadata={"count": len(results), "scanned_files": scanned, "complete": not errors and not truncated,
-                          "truncated": truncated, **decision.metadata},
+                output=report.pop("output"),
+                error=report.pop("error", None),
+                metadata={**report, **decision.metadata},
             )
         except Exception as e:
             return ToolResult(

@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .store import WikiValidationError
+from .store import DEFAULT_ENTITY_TYPE, WikiValidationError
 
 
 def collect_topic_sources(store, page_ids):
@@ -70,7 +70,7 @@ def topic_operation(research_id, title, sources, synthesis):
                        "origin": "topic_synthesis"})
     # Do not duplicate conclusions in summary/content: partial review controls publication.
     return {"type": "upsert_page", "page": {"canonical_key": f"research-topic:{research_id}",
-            "page_type": "concept", "title": title, "status": "canonical",
+            "page_type": DEFAULT_ENTITY_TYPE, "title": title, "status": "canonical",
             "source_doc_ids": [s["doc_id"] for s in sources], "claims": claims,
             "origin": "topic_synthesis"}}
 

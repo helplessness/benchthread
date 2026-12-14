@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from itertools import islice
 from typing import Any, Mapping, Optional
 
 
@@ -58,7 +59,7 @@ def _safe_health_value(value: Any, *, depth: int = 0) -> Any:
     if isinstance(value, (list, tuple, set, frozenset)):
         return [
             _safe_health_value(item, depth=depth + 1)
-            for item in list(value)[:32]
+            for item in islice(value, 32)
         ]
     return f"<{type(value).__name__}>"
 

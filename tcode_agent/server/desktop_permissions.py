@@ -17,15 +17,23 @@ from .state import ServerState
 
 def _connection():
     db = workdirs._workspace_state_connection(ServerState.get_workdir())
-    db.execute(
-        """CREATE TABLE IF NOT EXISTS desktop_chat_permissions (
-            session_id TEXT NOT NULL, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
-            workspace_id TEXT NOT NULL, session_created_at REAL NOT NULL,
-            mode TEXT NOT NULL CHECK(mode IN ('review', 'full')),
-            PRIMARY KEY (session_id, tenant_id, user_id, workspace_id)
-        )"""
-    )
-    return db
+    try:
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'desktop_chat_permissions'"
+        ).fetchone()
+        if not exists:
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS desktop_chat_permissions (
+                    session_id TEXT NOT NULL, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
+                    workspace_id TEXT NOT NULL, session_created_at REAL NOT NULL,
+                    mode TEXT NOT NULL CHECK(mode IN ('review', 'full')),
+                    PRIMARY KEY (session_id, tenant_id, user_id, workspace_id)
+                )"""
+            )
+        return db
+    except BaseException:
+        db.close()
+        raise
 
 
 def _key(session):

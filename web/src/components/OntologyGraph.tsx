@@ -111,6 +111,25 @@ export default function OntologyGraph(props: { workspaceId: string }) {
   const [selected, setSelection] = createSignal<Selection>();
   const [hovered, setHovered] = createSignal<Selection>();
   const selection = createMemo(() => selected() || hovered());
+  let inspector: HTMLElement | undefined;
+  let detailTrigger: HTMLElement | undefined;
+  let picker: HTMLSelectElement | undefined;
+  function inspect(value: Selection, trigger?: HTMLElement) {
+    detailTrigger = trigger || picker;
+    setHovered(undefined);
+    setSelection(value);
+    requestAnimationFrame(() => {
+      if (!inspector?.isConnected || !selected()) return;
+      inspector.scrollTop = 0;
+      inspector.focus({preventScroll:true});
+      inspector.scrollIntoView({block:'nearest',behavior:'instant'});
+    });
+  }
+  const unpin = () => {
+    setSelection(undefined); setHovered(undefined);
+    detailTrigger?.focus({preventScroll:true});
+    detailTrigger?.scrollIntoView({block:'nearest',behavior:'instant'});
+  };
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal('');
   const [showLabels, setShowLabels] = createSignal(true);
@@ -204,11 +223,11 @@ export default function OntologyGraph(props: { workspaceId: string }) {
       const node = shown.nodes.find(item => item.id === String(event.target?.id || ''));
       if (!node) return;
       if (node.aggregate) setCollapsed(old => { const next = new Set(old); next.delete(node.cluster); return next; });
-      else setSelection({ kind: 'node', value: node });
+      else inspect({ kind: 'node', value: node });
     });
     graph.on('edge:click', (event: any) => {
       const edge = shown.edges.find(item => item.id === String(event.target?.id || ''));
-      if (edge) setSelection({ kind: 'edge', value: edge });
+      if (edge) inspect({ kind: 'edge', value: edge });
     });
     graph.on('node:pointerenter', (event: any) => {
       const node = shown.nodes.find(item => item.id === String(event.target?.id || ''));
@@ -296,12 +315,40 @@ export default function OntologyGraph(props: { workspaceId: string }) {
     </div>
     <Show when={error()}><p class="ontology-graph-error">{error()}</p></Show>
     <div class="ontology-cluster-strip" aria-label="实体类型图例与折叠控制"><For each={clusters()}>{cluster => {const nodes=()=>data()?.nodes.filter(node=>node.cluster===cluster)||[];const type=()=>nodes()[0]?.type||cluster;return <button classList={{ collapsed: collapsed().has(cluster) }} onClick={() => toggleCluster(cluster)}><i style={{background:colors().get(cluster),'clip-path':shapeClip(stableShape(type()))}}/>{type()}<span>{nodes().length}</span></button>}}</For></div>
-    <div class="ontology-graph-help">拖动节点调整位置 · 拖动画布平移 · 滚轮缩放 · 悬停预览，点击固定详情。{ranking() === 'coverage' ? '排序先看已标识来源数，再看相邻实体数、关系数；' : '排序按连接度（关系条数）；'}邻域优先显示近邻。来源多不代表独立验证或结论更可靠。</div>
-    <div class="ontology-graph-help">红色：同记录条件下相反 · 蓝色：条件不同 · 金色：条件不足或待核对 · 虚线：私有关系</div>
-    <div class="ontology-graph-layout"><div class="ontology-graph-canvas" ref={container}><Show when={loading()}><div class="ontology-graph-loading">正在计算知识关系…</div></Show><Show when={!loading() && !data()?.nodes.length}><div class="ontology-graph-loading">{data()?.status === 'not_found' ? '未找到匹配实体，请更换名称或范围。' : '当前范围还没有可展示的实体关系。'}</div></Show></div><aside class="ontology-graph-detail"><Show when={selection()} fallback={<><strong>实体与关系详情</strong><p>点击实体或关系固定完整信息。虚线表示 Workspace 私有关系，红色表示同记录条件下相反，具体原因可在下方关系列表中查看。</p></>}>{selected => <Show when={selected().kind === 'node'} fallback={(()=>{const edge=selected().value as OntologyGraphEdge;const subject=nodeName(edge.original_source || edge.source),object=nodeName(edge.original_target || edge.target),location=readableLocator(edge.locator||{});return <><strong>{subject} → {readablePredicate(edge.predicate)} → {object}</strong><dl><dt>主体</dt><dd>{subject}</dd><dt>关系</dt><dd>{readablePredicate(edge.predicate)}</dd><dt>客体</dt><dd>{object}</dd><dt>范围</dt><dd>{edge.scope === 'private' ? 'Workspace 私有' : '公共知识'}</dd><dt>结论</dt><dd>{edge.polarity === 'supports' ? '支持' : edge.polarity === 'opposes' ? '反对' : edge.polarity}</dd><dt>比较结果</dt><dd>{conflictText(edge)}</dd><dt>记录条件</dt><dd>{JSON.stringify(edge.qualifiers || {})}</dd><Show when={edge.counterparts?.length}><dt>相反主张</dt><dd><For each={edge.counterparts}>{other => <p>{other.scope === 'private' ? '私有' : '公共'} · {conflictLabels[other.condition_relation]}<br/>{JSON.stringify(other.qualifiers)}<br/>{other.source_id || '来源未标识'}<Show when={other.quote}><blockquote>{other.quote}</blockquote></Show><For each={other.evidence_ids || []}>{id => <button type="button" class="underline" onClick={event => openCitation({kind:'ontology_evidence',id},event.currentTarget)}>查看相反原文</button>}</For></p>}</For></dd></Show><Show when={location}><><dt>原文定位</dt><dd>{location}</dd></></Show><dt>原文证据</dt><dd><Show when={edge.evidence_ids?.length} fallback={'暂无可打开的原文'}><span class="flex flex-wrap gap-1">{edge.evidence_ids.map(id => <button type="button" class="underline decoration-dotted" onClick={event => openCitation({kind:'ontology_evidence',id},event.currentTarget)}>查看原文</button>)}</span></Show></dd></dl><Show when={edge.quote}><blockquote>{edge.quote}</blockquote></Show><details><summary>技术详情（可复制）</summary><pre>{JSON.stringify({relation_id:edge.id,subject_id:edge.source,predicate:edge.predicate,object_id:edge.target,evidence_ids:edge.evidence_ids,source_id:edge.source_id,source_revision:edge.source_revision,locator:edge.locator},null,2)}</pre></details></>})()}>{(()=>{const node=selected().value as DisplayNode;return <><strong>{node.label || '待确认实体'}</strong><dl><dt>类型</dt><dd>{node.type}</dd><Show when={node.description}><><dt>说明</dt><dd>{node.description}</dd></></Show><dt>分组</dt><dd>{node.cluster}</dd><dt>已标识来源</dt><dd>{node.source_count ?? '—'}</dd><dt>相邻实体</dt><dd>{node.neighbor_count ?? '—'}</dd><dt>关联</dt><dd>{node.importance} 条关系</dd><dt>身份范围</dt><dd>{node.scope === 'private' ? 'Workspace 私有' : '公共实体'}</dd></dl><details><summary>技术详情（可复制）</summary><pre>{JSON.stringify({entity_id:node.id,center_distance:node.distance},null,2)}</pre></details></>})()}</Show>}</Show></aside></div>
+    <details class="ontology-graph-guide"><summary>图例与操作说明</summary>
+      <div class="ontology-graph-help">拖动节点调整位置 · 拖动画布平移 · 滚轮缩放 · 悬停预览，点击固定详情。{ranking() === 'coverage' ? '排序先看已标识来源数，再看相邻实体数、关系数；' : '排序按连接度（关系条数）；'}邻域优先显示近邻。来源多不代表独立验证或结论更可靠。</div>
+      <div class="ontology-graph-help">红色：同记录条件下相反 · 蓝色：条件不同 · 金色：条件不足或待核对 · 虚线：私有关系</div>
+    </details>
+    <Show when={data()?.nodes.length}>
+      <select class="ontology-graph-picker" aria-label="查看实体或关系详情" ref={picker}
+        disabled={loading()} onChange={event=>{
+          const key = event.currentTarget.value;
+          const node = data()?.nodes.find(n=>'node:'+n.id===key);
+          const edge = data()?.edges.find(e=>'edge:'+e.id===key);
+          if (node) inspect({kind:'node',value:node});
+          else if (edge) inspect({kind:'edge',value:edge});
+          else unpin();
+        }}>
+        <option value="" selected={!selected()}>选择实体或关系查看详情</option>
+        <optgroup label="实体"><For each={data()?.nodes}>{node=>
+          <option value={'node:'+node.id} selected={selected()?.kind==='node' && selected()?.value.id===node.id}>{node.label}</option>
+        }</For></optgroup>
+        <Show when={data()?.edges.length}><optgroup label="关系"><For each={data()?.edges}>{edge=>
+          <option value={'edge:'+edge.id} selected={selected()?.kind==='edge' && selected()?.value.id===edge.id}>{nodeName(edge.source)} → {readablePredicate(edge.predicate)} → {nodeName(edge.target)}</option>
+        }</For></optgroup></Show>
+      </select>
+    </Show>
+    <div class="ontology-graph-layout"><div class="ontology-graph-canvas" ref={container}><Show when={loading()}><div class="ontology-graph-loading">正在计算知识关系…</div></Show><Show when={!loading() && !data()?.nodes.length}><div class="ontology-graph-loading">{data()?.status === 'not_found' ? '未找到匹配实体，请更换名称或范围。' : '当前范围还没有可展示的实体关系。'}</div></Show></div>
+      <aside class="ontology-graph-detail" ref={inspector} tabindex="-1" aria-label="实体与关系详情"
+        onKeyDown={e=>{ if(e.key==='Escape' && selected() && !e.defaultPrevented) {e.preventDefault();e.stopPropagation();unpin();} }}>
+        <Show when={selected()}><div class="ontology-graph-pinned"><span>{selected()?.kind==='node'?'实体':'关系'}详情</span>
+          <button type="button" onClick={unpin}>取消固定</button></div></Show>
+        <Show when={selection()} keyed fallback={<><strong>实体与关系详情</strong><p>选择列表中的条目，或点击图中的实体与关系。</p></>}>{item => <Show when={item.kind === 'node'} fallback={(()=>{const edge=item.value as OntologyGraphEdge;const subject=nodeName(edge.original_source || edge.source),object=nodeName(edge.original_target || edge.target),location=readableLocator(edge.locator||{});return <><strong>{subject} → {readablePredicate(edge.predicate)} → {object}</strong><dl><dt>主体</dt><dd>{subject}</dd><dt>关系</dt><dd>{readablePredicate(edge.predicate)}</dd><dt>客体</dt><dd>{object}</dd><dt>范围</dt><dd>{edge.scope === 'private' ? '工作区私有' : '公共知识'}</dd><dt>结论</dt><dd>{edge.polarity === 'supports' ? '支持' : edge.polarity === 'opposes' ? '反对' : edge.polarity}</dd><dt>比较结果</dt><dd>{conflictText(edge)}</dd><dt>记录条件</dt><dd>{Object.keys(edge.qualifiers || {}).length ? JSON.stringify(edge.qualifiers) : '未记录'}</dd><Show when={edge.counterparts?.length}><dt>相反主张</dt><dd><For each={edge.counterparts}>{other => <p>{other.scope === 'private' ? '私有' : '公共'} · {conflictLabels[other.condition_relation]}<br/>{JSON.stringify(other.qualifiers)}<br/>{other.source_id || '来源未标识'}<Show when={other.quote}><blockquote>{other.quote}</blockquote></Show><For each={other.evidence_ids || []}>{id => <button type="button" class="underline" onClick={event => openCitation({kind:'ontology_evidence',id},event.currentTarget)}>查看相反原文</button>}</For></p>}</For></dd></Show><Show when={location}><><dt>原文定位</dt><dd>{location}</dd></></Show><dt>原文证据</dt><dd><Show when={edge.evidence_ids?.length} fallback={'暂无可打开的原文'}><span class="flex flex-wrap gap-1">{edge.evidence_ids.map(id => <button type="button" class="underline decoration-dotted" onClick={event => openCitation({kind:'ontology_evidence',id},event.currentTarget)}>查看原文</button>)}</span></Show></dd></dl><Show when={edge.quote}><blockquote>{edge.quote}</blockquote></Show><details><summary>技术详情（可复制）</summary><pre>{JSON.stringify({relation_id:edge.id,subject_id:edge.source,predicate:edge.predicate,object_id:edge.target,evidence_ids:edge.evidence_ids,source_id:edge.source_id,source_revision:edge.source_revision,locator:edge.locator},null,2)}</pre></details></>})()}>{(()=>{const node=item.value as DisplayNode;return <><strong>{node.label || '待确认实体'}</strong><dl><dt>类型</dt><dd>{node.type}</dd><Show when={node.description}><><dt>说明</dt><dd>{node.description}</dd></></Show><dt>分组</dt><dd>{node.cluster}</dd><dt>已标识来源</dt><dd>{node.source_count ?? '—'}</dd><dt>相邻实体</dt><dd>{node.neighbor_count ?? '—'}</dd><dt>关联</dt><dd>{node.importance} 条关系</dd><dt>身份范围</dt><dd>{node.scope === 'private' ? '工作区私有' : '公共实体'}</dd></dl><details><summary>技术详情（可复制）</summary><pre>{JSON.stringify({entity_id:node.id,center_distance:node.distance},null,2)}</pre></details></>})()}</Show>}</Show>
+      </aside>
+    </div>
     <details class="ontology-graph-issues"><summary>关系核对 · {(data()?.edges || []).filter(edge => edge.conflict_categories?.length || edge.conflict).length} 条待比较关系</summary>
       <label>筛选 <select aria-label="关系核对筛选" value={issueFilter()} onChange={event => setIssueFilter(event.currentTarget.value)}><option value="all">全部差异与争议</option><For each={Object.entries(conflictLabels)}>{([key,label]) => <option value={key}>{label}</option>}</For></select></label>
-      <For each={(data()?.edges || []).filter(edge => issueFilter() === 'all' ? edge.conflict_categories?.length || edge.conflict : edge.conflict_categories?.includes(issueFilter())).slice(0, 50)}>{edge => <button type="button" onClick={() => { setSelection({kind:'edge',value:edge}); setHovered(undefined); }}>
+      <For each={(data()?.edges || []).filter(edge => issueFilter() === 'all' ? edge.conflict_categories?.length || edge.conflict : edge.conflict_categories?.includes(issueFilter())).slice(0, 50)}>{edge => <button type="button" onClick={event => inspect({kind:'edge',value:edge},event.currentTarget)}>
         {data()?.nodes.find(node => node.id === edge.source)?.label} → {readablePredicate(edge.predicate)} → {data()?.nodes.find(node => node.id === edge.target)?.label} · {edge.polarity === 'opposes' ? '反对' : '支持'} · {conflictText(edge)}
       </button>}</For>
       <p>列表最多展示前 50 条，请按类型筛选或搜索实体缩小范围。比较仅覆盖当前知识范围；条件相同指已记录字段相同，不代表完整实验条件相同。</p>

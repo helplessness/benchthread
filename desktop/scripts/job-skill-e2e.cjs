@@ -114,7 +114,7 @@ fixture.listen(0, '127.0.0.1', () => {
       await type('#new-task-workdir','skill-e2e');
       await button('添加');
       await button('创建任务');
-      await wait('new session', () => run(() => document.querySelector('.studio-breadcrumb')?.title === 'skill-e2e'));
+      await wait('new session', () => run(() => document.querySelector('.studio-breadcrumb')?.textContent?.trim() === 'skill-e2e'));
       const input = '[data-composer] textarea[placeholder]';
       await type(input,'请加载 desktop-fixture-skill，只读取技能正文，不执行计算。');
       await wait('send', () => run(s => {

@@ -9,6 +9,7 @@ import os
 import time
 import urllib.error
 import urllib.request
+from contextvars import ContextVar
 from typing import Any, Optional
 
 from ..config.manager import ConfigManager
@@ -43,6 +44,9 @@ def _post_json(url: str, payload: dict[str, Any], timeout: int = 30, headers: Op
             return None
     with urllib.request.build_opener(NoRedirect).open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+batch_fallback_budget = ContextVar("batch_fallback_budget", default=None)
 
 
 class EmbeddingProvider:
@@ -247,9 +251,18 @@ class EmbeddingProvider:
 
         # 旧版 Ollama 不支持批量接口时逐条回退。
         try:
-            result = [cls._embed_ollama(text, cfg) for text in materialized]
+            budget = batch_fallback_budget.get()
+            deadline = time.monotonic() + budget if budget is not None else None
+            result = []
+            for text in materialized:
+                if deadline is not None and time.monotonic() >= deadline:
+                    # A large job exhausting its budget is not a provider outage.
+                    raise TimeoutError("embedding fallback budget exhausted")
+                result.append(cls._embed_ollama(text, cfg))
             cls._unavailable_until.pop(provider_key, None)
             return result
+        except TimeoutError:
+            raise
         except Exception as exc:
             cls._mark_unavailable(provider_key)
             raise RuntimeError(f"Ollama batch embedding request failed: {exc}") from exc

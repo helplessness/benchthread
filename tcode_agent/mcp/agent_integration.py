@@ -12,11 +12,9 @@ from ..tools.base import ParameterSchema, Tool, ToolContext
 from ..types import ToolResult
 from ..delegation import build_permission_delegation_metadata
 from ._utils import (
-    _agents_allowed_to_route_server,
     _check_human_review_required,
     _context_control_workdir,
     _enforce_direct_whitelist,
-    _get_agent_allowed_routed_servers,
     _get_turn_guard,
     _inject_context_workspace_root_hint,
     _mcp_sandbox_boundary_error,
@@ -28,6 +26,7 @@ from ._utils import (
 )
 from .recovery_policy import job_protocol_recovery_policy_error
 from .apps import tool_is_visible_to_model
+from .route_permissions import agents_allowed_to_route_server, get_agent_allowed_routed_servers
 
 
 def _schema_python_type(schema: Any) -> Any:
@@ -284,10 +283,10 @@ class MCPTool(Tool):
 
             should_route = self._should_route_to_symphony(context)
             if should_route:
-                allowed_servers = _get_agent_allowed_routed_servers(context)
+                allowed_servers = get_agent_allowed_routed_servers(context)
                 server_key = self.server_name.strip().lower()
                 if allowed_servers is not None and server_key not in allowed_servers:
-                    route_agents = _agents_allowed_to_route_server(
+                    route_agents = agents_allowed_to_route_server(
                         self.server_name,
                         _context_control_workdir(context),
                     )
@@ -452,7 +451,7 @@ class MCPTool(Tool):
 
             if _enforce_direct_whitelist():
                 if not MCPManager._is_direct_call_allowed(self.server_name):
-                    route_agents = _agents_allowed_to_route_server(
+                    route_agents = agents_allowed_to_route_server(
                         self.server_name,
                         _context_control_workdir(context),
                     )

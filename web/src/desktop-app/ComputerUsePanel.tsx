@@ -1,3 +1,5 @@
+import { StudioGlyph } from '../components/StudioGlyph';
+import './ComputerControl.css';
 import { Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
 import { desktop, type ComputerState } from './bridge';
 
@@ -89,6 +91,13 @@ export default function ComputerUsePanel() {
   createEffect(on(approvalId, () => { setLocalPreview(false); setRememberControl(false); setRememberApp(false); setSafetyOpen(false); setNavigation(computerNavigationDefault(state()?.pending_approval?.action_summary || {})); setSingleMessage(false); setRecipient(''); setMessageText(''); }));
   const label = () => !state() ? '状态读取中' : !state()?.enabled ? '已关闭' : state()?.pending_approval ? '等待授权'
     : ({ running: '正在操作电脑', paused: '本地已暂停', taken_over: '由你接管', unavailable: '不可用' } as Record<string, string>)[state()?.status || 'unavailable'] || '等待操作';
+  const controlState = () => {
+    const current = state();
+    if (!current) return 'checking';
+    if (!current.enabled) return 'off';
+    if (current.pending_approval) return 'approval';
+    return current.status || 'unavailable';
+  };
   const summary = () => state()?.pending_approval?.action_summary || {};
   const readable = (key: string, fallback = '') => String(summary()[key] || fallback);
   const operationLabel = () => {
@@ -232,11 +241,14 @@ export default function ComputerUsePanel() {
     finally { setBusy(false); }
   }
   return <div ref={container} class="studio-layout-menu computer-use-panel">
-    <button ref={trigger} type="button" class="computer-use-trigger"
+    <button ref={trigger} type="button" class="computer-use-trigger" data-control={controlState()}
+      data-hint={'电脑控制 · ' + label() + ' (⌃⌥C)'}
       aria-expanded={panelOpen()} aria-controls="computer-use-controls" aria-keyshortcuts="Control+Alt+C"
       onClick={togglePanel}>
-      <span class={`desktop-service-light is-${state()?.status === 'running' ? 'connected' : state()?.available ? 'unconfigured' : 'failed'}`} aria-hidden="true"/>
-      电脑控制 · {label()}<span aria-hidden="true">⌄</span>
+      <StudioGlyph name="computer" size={18}/>
+      <span>电脑控制</span>
+      <span class="computer-control-status" aria-live="polite">{label()}</span>
+      <StudioGlyph name="down" size={13}/>
     </button>
     <Show when={panelOpen()}><div id="computer-use-controls" role="region" aria-label="电脑控制">
       <div class="computer-panel-scroll" role="region" tabIndex={0} aria-label="电脑控制与授权内容">

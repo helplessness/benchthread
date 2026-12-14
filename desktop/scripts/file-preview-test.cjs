@@ -9,6 +9,7 @@ const { pathToFileURL } = require('node:url');
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-preview-test-'));
 app.setPath('userData', profile);
 const web = path.resolve(__dirname, '../../web');
+const workspace = 'file-preview-fixture';
 
 app.whenReady().then(async () => {
   let server;
@@ -18,13 +19,19 @@ app.whenReady().then(async () => {
     const samples = { 'a.docx': docx, 'a.xlsx': xlsx, 'a.pptx': pptx };
     const text = { 'a.md': '# Preview heading\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\n<img src="bad" onerror="window.markdownRan=true">', 'a.csv': 'name,note\n"a,b",hello' };
     const { createServer } = await import(pathToFileURL(path.join(web, 'node_modules/vite/dist/node/index.js')));
-    server = await createServer({ root: web, configFile: false, server: { host: '127.0.0.1', port: 0 }, plugins: [
+    server = await createServer({ root: web, configFile: false, cacheDir: path.join(profile, 'vite-cache'), server: { host: '127.0.0.1', port: 0 }, plugins: [
       (await import(pathToFileURL(path.join(web, 'node_modules/vite-plugin-solid/dist/esm/index.mjs')))).default(),
       { name: 'file-preview-fixture',
         configureServer(vite) {
           vite.middlewares.use(async (req, res, next) => {
             const url = new URL(req.url, 'http://localhost');
             const file = url.searchParams.get('path');
+            if ((url.pathname === '/api/files' || url.pathname.startsWith('/api/files/')) && url.searchParams.get('workspace_id') !== workspace) {
+              res.statusCode = 400;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ detail: 'Missing fixture workspace' }));
+              return;
+            }
             if (url.pathname === '/') {
               res.setHeader('Content-Type', 'text/html');
               res.end(await vite.transformIndexHtml('/', '<body><script type="module" src="/src/file-preview-fixture.tsx"></script></body>'));
@@ -34,6 +41,9 @@ app.whenReady().then(async () => {
             } else if (url.pathname === '/api/files/content') {
               res.setHeader('Content-Type', 'application/json');
               res.end(JSON.stringify({ content: text[file] || '' }));
+            } else if (url.pathname === '/api/files/html-preview' && file === 'a.html') {
+              res.setHeader('Content-Type', 'text/html');
+              res.end('<p>Fixture HTML preview</p>');
             } else if (samples[file] && ['/api/files/inline', '/api/files/download'].includes(url.pathname)) {
               res.end(samples[file]);
             } else next();
@@ -48,7 +58,7 @@ import FilePreviewPanel from './components/FilePreviewPanel';
 import FileBrowser from './components/FileBrowser';
 const [file,setFile]=createSignal('a.md');
 window.pickFile=setFile;
-render(()=><><FilePreviewPanel path={file()}/><FileBrowser previewRequest={{path:file()}}/></>,document.body);`;
+render(()=><><FilePreviewPanel path={file()} workspaceId=${JSON.stringify(workspace)}/><FileBrowser workspaceId=${JSON.stringify(workspace)} previewRequest={{path:file()}}/></>,document.body);`;
         },
       },
     ] });

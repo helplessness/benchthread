@@ -194,7 +194,7 @@ Node 测试使用仓库内公开的合成样本，不依赖根目录的私有 `t
 TCODE_RUN_DESKTOP_RESTART_E2E=1 .venv/bin/python -m pytest -q -s scripts/tests/test_goal_desktop_restart.py
 ```
 
-两个场景可独立运行：在上述路径后加 `::test_goal_survives_real_desktop_restart[settings]`（整个测试路径用引号包住）只测快捷草稿与模型选择；使用 `[restart]` 只测目标恢复。恢复场景先后启动两次 Electron，复用同一临时档案，检查待审核刷新、退出期间结果回传、暂停时查看结果与补充指导、手动继续及切回普通聊天。两个场景均使用本机模拟服务，不读取正式配置、不提交 GPU 任务。
+三个场景可独立运行：在上述路径后加 `::test_goal_survives_real_desktop_restart[settings]`（整个测试路径用引号包住）只测快捷草稿与模型选择；使用 `[restart]` 测目标恢复；使用 `[stream]` 测等待提示、聊天连接断开后恢复已落库结果及下一条普通消息。恢复场景先后启动两次 Electron，复用同一临时档案，检查待审核刷新、退出期间结果回传、暂停时查看结果与补充指导、手动继续及切回普通聊天。所有场景均使用本机模拟服务，不读取正式配置、不提交 GPU 任务。
 
 ## 五步实施与当前边界
 

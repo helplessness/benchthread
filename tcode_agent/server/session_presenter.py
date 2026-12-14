@@ -110,6 +110,52 @@ def serialize_runtime_messages(session: Session) -> list[dict[str, Any]]:
     return messages
 
 
+def _current_goal_status(session: Session, messages) -> str | None:
+    from .goal_mode import goal_display_status
+
+    goal = (session.metadata or {}).get("goal_mode")
+    if not isinstance(goal, dict) or goal.get("status") not in {
+        "ready", "running", "recovering", "waiting_data", "waiting_external", "needs_input",
+        "budget_exhausted", "paused", "stopped",
+    }:
+        return None
+    if goal["status"] in {"stopped", "paused"}:
+        for message in reversed(messages):
+            if message.role != "user":
+                continue
+            if (message.metadata or {}).get("goal_id") == goal.get("id"):
+                break
+            if is_real_user_message(message):
+                return None
+    return goal_display_status(goal)
+
+
+def _goal_terminal_status(session: Session, messages) -> str | None:
+    from .goal_mode import goal_completion_verified, public_goal
+
+    goal = public_goal(session)
+    if not goal or goal["status"] not in {"completed", "blocked"}:
+        return None
+    last_round = (goal.get("run_ids") or [None])[-1]
+    # Attribute the display to the latest goal round, never to a later
+    # ordinary conversation (or a previous revision after the goal was edited).
+    for message in reversed(messages):
+        if message.role != "user":
+            continue
+        metadata = message.metadata or {}
+        if metadata.get("goal_round_id"):
+            if (metadata.get("goal_id") == goal["id"]
+                    and metadata["goal_round_id"] == last_round
+                    and metadata.get("goal_revision", 1) == goal.get("revision", 1)):
+                if goal["status"] == "completed" and not goal_completion_verified(goal):
+                    return "completed_unverified"
+                return goal["status"]
+            return None
+        if is_real_user_message(message):
+            return None
+    return None
+
+
 def serialize_session_summary(
     session: Session,
     *,
@@ -155,6 +201,8 @@ def serialize_session_summary(
         "message_preview": message_preview,
         "async_completion_unread_count": unread_completion_count(session),
         "usage": session_own_usage(session),
+        "goal_terminal_status": _goal_terminal_status(session, visible_messages),
+        "goal_status": _current_goal_status(session, visible_messages),
         "task_runtime": {
             "session_id": task_runtime["session_id"],
             "session_outcome_status": task_runtime["session_outcome_status"],
@@ -207,6 +255,35 @@ def _public_frontend_message_metadata(message: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return {}
     public: dict[str, Any] = {}
+    if raw.get("goal_stage_result") is True and getattr(message, "role", None) == "assistant":
+        public["goal_stage_result"] = True
+    # A Wiki receipt proves the state of its own jobs, not the quality of the
+    # whole answer. Keep job IDs and raw results out of the public projection.
+    jobs = raw.get("wiki_jobs")
+    if (getattr(message, "role", None) == "assistant" and isinstance(jobs, dict)
+            and jobs and not public.get("goal_stage_result")):
+        states = tuple(jobs.values())
+        public["wiki_execution"] = {
+            "total": len(states),
+            "completed": states.count("completed"),
+            "failed": states.count("failed"),
+            "cancelled": states.count("cancelled"),
+        }
+        # Deep-link only a unique host-validated pending proposal, never a
+        # model-supplied ID in the prose. Multiple targets use the inbox.
+        targets = raw.get("wiki_review_targets")
+        if isinstance(targets, dict):
+            pending = {pid for job, pid in targets.items()
+                       if jobs.get(job) == "completed" and isinstance(pid, str)
+                       and re.fullmatch(r"wiki-proposal-[a-f0-9]{16,32}(?:-[a-f0-9]{16})?", pid)}
+            if len(pending) == 1:
+                public["wiki_execution"]["proposal_id"] = next(iter(pending))
+    # Match only explicitly attributed final replies to the selected queue item.
+    # Replaying a session must not expose the remaining private continuation data.
+    if getattr(message, "presentation", None) == "async_final" and getattr(message, "role", None) == "assistant":
+        identifier = raw.get("async_completion_identifier")
+        if isinstance(identifier, str) and re.fullmatch(r"[\w.:@-]{1,200}", identifier):
+            public["async_completion_identifier"] = identifier
     if getattr(message, "presentation", None) == "async_completion" and getattr(message, "role", None) == "assistant":
         text = raw.get("tool_result_text")
         if not isinstance(text, str) or not text:
@@ -240,6 +317,9 @@ def _public_frontend_message_metadata(message: Any) -> dict[str, Any]:
     completed_at = raw.get("completed_at")
     if isinstance(completed_at, (int, float)) and completed_at > 0:
         public["completed_at"] = completed_at
+    native_chat_request_id = raw.get("native_chat_request_id")
+    if isinstance(native_chat_request_id, str) and native_chat_request_id:
+        public["native_chat_request_id"] = native_chat_request_id[:160]
     source_runtime_id = str(raw.get("source_runtime_id") or "").strip()
     if source_runtime_id:
         public["source_runtime_id"] = source_runtime_id[:200]

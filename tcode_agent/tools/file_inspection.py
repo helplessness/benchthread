@@ -51,19 +51,20 @@ _CODE_SUFFIXES = {
 }
 
 
-def open_regular_file_no_symlinks(path: str | Path) -> tuple[int, os.stat_result]:
+def open_regular_file_no_symlinks(path: str | Path, *, canonical: bool = False) -> tuple[int, os.stat_result]:
     """Open a regular file without following any path component symlink.
 
     Tool path policy resolves the requested path before this helper is called.
     Walking that canonical path one directory at a time closes the remaining
     check/open race where a writable parent could otherwise be swapped for a
-    symlink after policy validation.
+    symlink after policy validation. Use canonical for an already checked path.
     """
 
     filepath = Path(path).expanduser()
     if not filepath.is_absolute():
         filepath = Path.cwd() / filepath
-    filepath = filepath.resolve(strict=False)
+    if not canonical:
+        filepath = filepath.resolve(strict=False)
 
     file_flags = (
         os.O_RDONLY
@@ -168,31 +169,18 @@ class FileInspection:
 
 
 def _decode_sample(head: bytes) -> tuple[bool, str, str]:
-    if not head:
-        return True, "utf-8", ""
     if head.startswith(b"\xef\xbb\xbf"):
-        try:
-            decoder = codecs.getincrementaldecoder("utf-8-sig")(errors="strict")
-            return True, "utf-8-sig", decoder.decode(head, final=False)
-        except UnicodeDecodeError:
-            return False, "unknown", ""
-    if head.startswith(b"\xff\xfe"):
-        try:
-            decoder = codecs.getincrementaldecoder("utf-16")(errors="strict")
-            return True, "utf-16-le", decoder.decode(head, final=False)
-        except UnicodeDecodeError:
-            return False, "unknown", ""
-    if head.startswith(b"\xfe\xff"):
-        try:
-            decoder = codecs.getincrementaldecoder("utf-16")(errors="strict")
-            return True, "utf-16-be", decoder.decode(head, final=False)
-        except UnicodeDecodeError:
-            return False, "unknown", ""
-    if b"\x00" in head:
+        codec = encoding = "utf-8-sig"
+    elif head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        codec = "utf-16"
+        encoding = "utf-16-le" if head.startswith(b"\xff\xfe") else "utf-16-be"
+    elif b"\x00" in head:
         return False, "binary", ""
+    else:
+        codec = encoding = "utf-8"
     try:
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
-        return True, "utf-8", decoder.decode(head, final=False)
+        decoder = codecs.getincrementaldecoder(codec)(errors="strict")
+        return True, encoding, decoder.decode(head, final=False)
     except UnicodeDecodeError:
         return False, "unknown", ""
 
@@ -218,7 +206,7 @@ def _json_lines(text: str) -> bool:
         return False
     try:
         return all(isinstance(json.loads(line), (dict, list)) for line in lines)
-    except (TypeError, ValueError, json.JSONDecodeError):
+    except (TypeError, ValueError):
         return False
 
 
@@ -283,20 +271,31 @@ def _recommendation(
     return "read", "文件较小，可使用有界 Read 读取。"
 
 
+def _sample_limit(value: int | None, env_name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        configured = int(os.environ.get(env_name, default))
+    except ValueError:
+        configured = default
+    cap = max(minimum, min(configured, maximum))
+    return cap if value is None else max(minimum, min(int(value), cap))
+
+
 def inspect_file_bounded(
     path: str | Path,
     *,
-    head_bytes: int = 16 * 1024,
-    tail_bytes: int = 4 * 1024,
-    preview_chars: int = 4 * 1024,
-    large_file_bytes: int = 5 * 1024 * 1024,
+    head_bytes: int | None = None,
+    tail_bytes: int | None = None,
+    preview_chars: int | None = None,
+    large_file_bytes: int | None = None,
 ) -> FileInspection:
     """Inspect one regular file without scanning or hashing the full content."""
 
     filepath = Path(path)
-    head_limit = max(512, min(int(head_bytes), 256 * 1024))
-    tail_limit = max(0, min(int(tail_bytes), 64 * 1024))
-    preview_limit = max(256, min(int(preview_chars), 32 * 1024))
+    head_limit = _sample_limit(head_bytes, "TCODE_FILE_PREFLIGHT_HEAD_BYTES", 16 * 1024, 512, 256 * 1024)
+    tail_limit = _sample_limit(tail_bytes, "TCODE_FILE_PREFLIGHT_TAIL_BYTES", 4 * 1024, 0, 64 * 1024)
+    preview_limit = _sample_limit(preview_chars, "TCODE_FILE_PREFLIGHT_PREVIEW_CHARS", 4 * 1024, 256, 32 * 1024)
+    if large_file_bytes is None:
+        large_file_bytes = _sample_limit(None, "TCODE_FILE_PREFLIGHT_THRESHOLD_BYTES", 5 * 1024 * 1024, 1024, 1024**3)
 
     file_fd, info = open_regular_file_no_symlinks(filepath)
     try:

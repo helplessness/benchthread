@@ -1,5 +1,6 @@
 import { For, Show } from 'solid-js';
 import type { SubagentItem } from '../api/subagents';
+import { collaborationActorLabel } from '../utils/collaborationTasks';
 import { buildSubagentTree, normalizeSubagentStatus, summarizeSubagentTree, type SubagentTreeNode } from '../utils/subagentTree';
 
 interface SubagentDelegationTreeProps {
@@ -18,10 +19,10 @@ export default function SubagentDelegationTree(props: SubagentDelegationTreeProp
   const Branch = (branchProps: { node: SubagentTreeNode }) => {
     const item = () => branchProps.node.item;
     const status = () => normalizeSubagentStatus(props.statusOf(item()));
-    const displayName = () => item().display_name || item().title || item().agent_name;
+    const displayName = () => collaborationActorLabel(item());
     return <li class="subagent-tree-branch">
       <article class={`subagent-tree-node subagent-tree-node--${status()}`}>
-        <button class="subagent-tree-node-main" type="button" onClick={() => props.onSelect(item())} title="打开该子代理详情">
+        <button class="subagent-tree-node-main" type="button" onClick={() => props.onSelect(item())} title={`查看详情：${displayName()}`}>
           <span class={`subagent-pixel-avatar subagent-pixel-avatar--${status()}`} aria-hidden="true"><span /></span>
           <span class="min-w-0 flex-1">
             <span class="block truncate text-xs font-semibold text-[#f5f7fa]">{displayName()}</span>

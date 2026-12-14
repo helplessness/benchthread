@@ -5,6 +5,9 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PYTHON="${TCODE_DESKTOP_PYTHON:-$ROOT/.desktop-venv/bin/python}"
 OUTPUT="$ROOT/build/release/backend"
 LOCK="$ROOT/build/.desktop-backend-build.lock"
+NATIVE_VERSION="3.12.14"
+NATIVE_PYTHON="cpython-$NATIVE_VERSION-macos-aarch64-none"
+NATIVE_BINARY="python${NATIVE_VERSION%.*}"
 
 [ "$(uname -s)" = Darwin ] || { echo "macOS backend must be built on macOS" >&2; exit 1; }
 [ -x "$PYTHON" ] || { echo "Desktop Python not found: $PYTHON" >&2; exit 1; }
@@ -14,27 +17,41 @@ if ! mkdir "$LOCK" 2>/dev/null; then
     echo "Another desktop backend build is already running" >&2
     exit 1
 fi
-trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+trap 'rm -rf "$LOCK"' EXIT
 
-if ! "$PYTHON" -c 'from importlib.metadata import version; assert version("pyinstaller") == "6.22.3"; assert version("fastmcp") == "3.2.4"; assert version("typer") == "0.21.2"' >/dev/null 2>&1; then
-    command -v uv >/dev/null 2>&1 || { echo "uv is required to install the pinned packager" >&2; exit 1; }
-    uv pip install --python "$PYTHON" --requirement "$ROOT/packaging/requirements-macos.txt"
+command -v uv >/dev/null 2>&1 || { echo "uv is required to prepare the macOS backend" >&2; exit 1; }
+uv pip install --python "$PYTHON" --requirement "$ROOT/packaging/requirements-macos.txt"
+
+if ! NATIVE_EXECUTABLE="$(uv python find --managed-python "$NATIVE_PYTHON" 2>/dev/null)"; then
+    uv python install --no-bin "$NATIVE_PYTHON"
+    NATIVE_EXECUTABLE="$(uv python find --managed-python "$NATIVE_PYTHON")"
 fi
 
-rm -rf "$ROOT/build/pyinstaller" "$ROOT/dist/tcode-backend" "$OUTPUT"
 cd "$ROOT"
 "$PYTHON" -m PyInstaller \
     --noconfirm \
     --clean \
-    --workpath "$ROOT/build/pyinstaller" \
-    --distpath "$ROOT/dist" \
+    --workpath "$LOCK/work" \
+    --distpath "$LOCK/dist" \
     "$ROOT/packaging/tcode-backend.spec"
 
-mkdir -p "$(dirname "$OUTPUT")"
-mv "$ROOT/dist/tcode-backend" "$OUTPUT"
-test -x "$OUTPUT/tcode-backend"
-if find "$OUTPUT" -path '*/.tcode-local/*' -o -name 'local.env' -o -name 'desktop.env' | grep -q .; then
+STAGED="$LOCK/dist/tcode-backend"
+test -x "$STAGED/tcode-backend"
+NATIVE_PREFIX="$(cd "$(dirname "$NATIVE_EXECUTABLE")/.." && pwd -P)"
+BUNDLED_PYTHON="$STAGED/native-python"
+mkdir -p "$BUNDLED_PYTHON/bin" "$BUNDLED_PYTHON/lib"
+install -m 0755 "$NATIVE_EXECUTABLE" "$BUNDLED_PYTHON/bin/$NATIVE_BINARY"
+ln -s "$NATIVE_BINARY" "$BUNDLED_PYTHON/bin/python3"
+ln -s "$NATIVE_BINARY" "$BUNDLED_PYTHON/bin/python"
+rsync -a --exclude='site-packages/' --exclude='__pycache__/' --exclude='.DS_Store' "$NATIVE_PREFIX/lib/" "$BUNDLED_PYTHON/lib/"
+test -s "$BUNDLED_PYTHON/lib/$NATIVE_BINARY/LICENSE.txt"
+"$BUNDLED_PYTHON/bin/python3" -I -S -B -c 'import ensurepip, sys; assert sys.version.split()[0] == sys.argv[1]; assert ensurepip.version()' "$NATIVE_VERSION"
+if [ -n "$(find "$STAGED" \( -name '.tcode-local' -o -name 'local.env' -o -name 'desktop.env' \) -print -quit)" ]; then
     echo "Private runtime configuration was included in the packaged backend" >&2
     exit 1
 fi
+
+mkdir -p "$(dirname "$OUTPUT")"
+rm -rf "$OUTPUT"
+mv "$STAGED" "$OUTPUT"
 echo "Built standalone desktop backend: $OUTPUT"

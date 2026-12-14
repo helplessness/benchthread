@@ -1,3 +1,4 @@
+import { QueueDialog, RefreshButton } from './PanelToolbar';
 import { confirmAction } from './FeedbackDialog';
 import {
   For,
@@ -251,47 +252,26 @@ export default function KanbanWorkspace(props: KanbanWorkspaceProps = {}) {
 
   return (
     <section class="flex h-full min-w-0 flex-1 flex-col bg-[#0f1418]/82">
-      <div class="flex flex-wrap items-center justify-between gap-4 border-b border-[#2a3136] bg-[#0d1216]/92 px-5 py-4">
-        <div>
-          <div class="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#7bd0ff]">Agent Progress</div>
-          <h1 class="mt-1 text-xl font-semibold text-[#f7fafc]">任务看板</h1>
-          <p class="mt-1 text-sm text-[#9faeb7]">按 Session、Workspace 或当前用户可见范围汇总 Todo、子 Agent 与异步任务。</p>
-        </div>
-        <div class="flex items-center gap-2 text-xs">
-          <span class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1.5 text-[#9faeb7]">
-            {cards().length} 个任务
-          </span>
-          <span class="hidden rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1.5 text-[#7f8b93] sm:inline-flex">
-            {lastUpdatedAt() ? `更新于 ${lastUpdatedAt()}` : `每 ${pollIntervalSeconds()} 秒刷新`}
-          </span>
-          <button
-            type="button"
-            class="inline-flex h-8 items-center justify-center rounded-full border border-[#7bd0ff]/30 bg-[#38bdf8]/10 px-3 font-semibold text-[#8ed5ff] transition-colors hover:bg-[#38bdf8]/16 disabled:opacity-60"
-            onClick={() => void loadCards()}
-            disabled={loading()}
-          >
-            {loading() ? '刷新中...' : '刷新'}
-          </button>
+      <div class="bench-panel-head">
+        <div class="bench-title-line"><h2>任务看板</h2><span class="bench-count">{cards().length} 个任务</span></div>
+        <div class="bench-panel-actions">
+          <small>{lastUpdatedAt() ? `更新于 ${lastUpdatedAt()}` : `每 ${pollIntervalSeconds()} 秒刷新`}</small>
+          <RefreshButton loading={loading()} label="刷新任务看板" onClick={() => void loadCards()}/>
         </div>
       </div>
-
-      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[#2a3136] bg-[#10161a] px-5 py-3">
-        <div class="flex flex-wrap items-center gap-2">
+      <div class="bench-board-filter">
+        <div class="bench-segments" role="group" aria-label="任务范围">
           <For
             each={[
-              { value: 'session' as const, label: '当前 Session' },
-              { value: 'workspace' as const, label: '当前 Workspace' },
+              { value: 'session' as const, label: '当前会话' },
+              { value: 'workspace' as const, label: '当前工作区' },
               { value: 'all' as const, label: '全部可见' },
             ]}
           >
             {(filter) => (
               <button
                 type="button"
-                class={`rounded-full border px-3 py-1.5 text-[11px] font-semibold transition-colors ${
-                  filterMode() === filter.value
-                    ? 'border-[#7bd0ff]/35 bg-[#38bdf8]/12 text-[#8ed5ff]'
-                    : 'border-[#3e484f] bg-[#171c20] text-[#8b949e] hover:border-[#7bd0ff]/25 hover:text-[#bdc8d1]'
-                }`}
+                aria-pressed={filterMode() === filter.value}
                 onClick={() => setFilterMode(filter.value)}
                 disabled={
                   (filter.value === 'session' && !sessionStore.currentSessionId())
@@ -303,9 +283,9 @@ export default function KanbanWorkspace(props: KanbanWorkspaceProps = {}) {
             )}
           </For>
         </div>
-        <div class="text-[11px] text-[#6f7d87]">
-          <Show when={filterMode() === 'session'}>Session: {sessionStore.currentSessionId() || '-'}</Show>
-          <Show when={filterMode() === 'workspace'}>Workspace: {currentWorkspaceId() || '-'}</Show>
+        <div class="bench-filter-context">
+          <Show when={filterMode() === 'session'}>会话：{sessionStore.currentSessionId() || '-'}</Show>
+          <Show when={filterMode() === 'workspace'}>工作区：{currentWorkspaceId() || '-'}</Show>
           <Show when={filterMode() === 'all'}>当前用户全部可见任务</Show>
         </div>
       </div>
@@ -316,11 +296,11 @@ export default function KanbanWorkspace(props: KanbanWorkspaceProps = {}) {
         </div>
       </Show>
 
-      <div class="tcode-scrollbar min-h-0 flex-1 overflow-x-auto overflow-y-hidden p-4">
-        <div class="grid h-full min-w-[1420px] grid-cols-5 gap-3">
+      <div class="tcode-scrollbar bench-board-scroll">
+        <div class="bench-board">
           <For each={COLUMNS}>
             {(column) => (
-              <div class="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-[#2a3136] bg-[#11171b]/92">
+              <div class="bench-board-column" data-empty={!cardsByStatus().get(column.status)?.length}>
                 <div class="flex items-center justify-between border-b border-[#2a3136] bg-[#151b1f] px-4 py-3">
                   <div class={`flex items-center gap-2 text-sm font-semibold ${column.accent}`}>
                     <span class={`h-2.5 w-2.5 rounded-full ${column.dot}`} />
@@ -350,13 +330,13 @@ export default function KanbanWorkspace(props: KanbanWorkspaceProps = {}) {
                             class="block w-full text-left"
                             onClick={(event) => openCardDetail(event.currentTarget.closest('article') as HTMLElement, '.task-card-detail', () => openCard(card))}
                           >
-                            <div class="flex items-start justify-between gap-2">
+                            <div class="bench-card-source flex flex-wrap items-start justify-between gap-2">
                               <span class="rounded-full border border-[#3e484f] bg-[#0f1418] px-2 py-0.5 text-[10px] font-semibold text-[#9faeb7]">
                                 {sourceLabel(card)}
                               </span>
-                              <span class="max-w-[120px] truncate font-mono text-[10px] text-[#6f7d87]" title={card.workspace_id}>
+                              <Show when={filterMode() === 'all'}><span class="max-w-full truncate font-mono text-[10px] text-[#6f7d87]" title={card.workspace_id}>
                                 {card.workspace_id || '默认项目'}
-                              </span>
+                              </span></Show>
                             </div>
                             <h2 class="mt-3 line-clamp-3 text-sm font-semibold leading-5 text-[#f1f5f8]">
                               {card.title}
@@ -418,14 +398,8 @@ export default function KanbanWorkspace(props: KanbanWorkspaceProps = {}) {
       </div>
 
       <Show when={selectedCard()}>
-        <div
-          class="fixed inset-0 z-[95] flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm"
-          onClick={closeCard}
-        >
-          <div
-            class="task-card-detail flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-3xl border border-[#2a3136] bg-[#11171b] shadow-[0_30px_90px_rgba(0,0,0,0.5)]"
-            onClick={(event) => event.stopPropagation()}
-          >
+        <QueueDialog label="看板任务详情" detail onClose={closeCard}>
+          <section class="task-card-detail flex min-h-0 max-h-[90dvh] w-full flex-col">
             <div class="flex items-start justify-between gap-4 border-b border-[#2a3136] px-5 py-4">
               <div class="min-w-0">
                 <div class="text-[11px] font-semibold uppercase tracking-[0.18em] text-[#7bd0ff]">
@@ -543,8 +517,8 @@ export default function KanbanWorkspace(props: KanbanWorkspaceProps = {}) {
                 </div>
               </Show>
             </div>
-          </div>
-        </div>
+          </section>
+        </QueueDialog>
       </Show>
     </section>
   );

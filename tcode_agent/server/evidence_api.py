@@ -186,7 +186,8 @@ async def resolve_evidence(body: CitationResolveBody, request: Request):
         payload["state"] = ('withdrawn' if status == 'retracted' else 'missing' if status == 'missing'
                             else 'historical' if status in {'stale', 'superseded'} else 'available')
         payload.update(title=source['title'], content=source['content'], status=status,
-                       content_hash=source['content_hash'], content_truncated=source.get('content_truncated', False))
+                       content_hash=source['content_hash'], source_version=source.get('source_version'),
+                       content_truncated=source.get('content_truncated', False))
         if source.get('source_notice'):
             payload['content'] = str(payload.get('content') or '') + '\n\n' + source['source_notice']
         payload["technical"] = {"evidence_id": record.evidence_id, 'original_available': source.get('original_available')}

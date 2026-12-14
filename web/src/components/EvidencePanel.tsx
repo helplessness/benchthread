@@ -1,10 +1,13 @@
 import MarkdownContent from './MarkdownContent';
+import EvidenceBookmark from './EvidenceBookmark';
+import { sourceTitle, wikiLocator } from '../utils/wikiSources';
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup } from 'solid-js';
 import { openCitation, type CitationRef } from '../utils/citations';
 import { evidenceKindLabel, graphEdgeTypeLabel, graphNodeTypeLabel, readableSourceLabel, shortDisplayPath, stringifyEvidenceItem } from '../utils/evidenceDisplay';
 import { evidenceImageUrl, evidenceMaintenance, resolveCitation, type CitationRecord, type EvidenceNode, type EvidenceMaintenance } from '../api/evidence';
 import ImageLightbox, { type LightboxImageSource } from './ImageLightbox';
 import './EvidencePanel.css';
+import type { SessionReading } from '../stores/sessionPlaces';
 
 const stateCopy: Record<CitationRecord['state'], string> = {
   available: '当前可用', missing: '来源不存在或不可访问', forbidden: '来源不存在或不可访问',
@@ -35,9 +38,20 @@ const tabs = ['原文', '图片', '关联', '检查'] as const;
 type Tab = typeof tabs[number];
 
 export default function EvidencePanel(props: {
+  reading?: SessionReading;
   request?: { ref: CitationRef; key: number }; workspaceId: string; sessionId?: string; onClose?: () => void; onLoaded?: () => void;
 }) {
   const id = createUniqueId();
+  let pane!: HTMLDivElement;
+  const sourceVersion = (value: CitationRecord) => value.state === 'available' && (value.content_hash || value.source_revision)
+    ? JSON.stringify([value.content_hash, value.source_version, value.source_revision]) : '';
+  const remember = (next: Tab) => {
+    const source = record(), reading = props.reading, ref = props.request?.ref;
+    if (reading && source && ref && sourceVersion(source) && pane.clientHeight) {
+      reading.source = {id: JSON.stringify(ref), version: sourceVersion(source), tab: next, top: pane.scrollTop};
+    }
+  };
+  const chooseTab = (next: Tab) => { setTab(next); remember(next); };
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal('');
   const [record, setRecord] = createSignal<CitationRecord>();
@@ -63,6 +77,13 @@ export default function EvidencePanel(props: {
     void resolveCitation(request.ref, workspaceId, sessionId, abort.signal).then(payload => {
       if (current !== sequence) return;
       setRecord(payload); setMaintenance(payload.maintenance); props.onLoaded?.();
+      const saved = props.reading?.source;
+      const restore = saved && saved.id === JSON.stringify(request.ref) && saved.version === sourceVersion(payload);
+      if (restore && tabs.includes(saved.tab as Tab)) setTab(saved.tab as Tab);
+      if (props.reading && !restore) props.reading.source = undefined;
+      requestAnimationFrame(() => {
+        if (current === sequence) pane.scrollTop = restore ? saved.top : 0;
+      });
     }).catch(cause => {
       if (current !== sequence || cause?.name === 'AbortError') return;
       setError(readableSourceLabel(cause instanceof Error ? cause.message : '', '读取来源失败，请重试。'));
@@ -107,7 +128,7 @@ export default function EvidencePanel(props: {
   const location = createMemo(() => {
     const value = record()?.locator;
     if (!value) return '';
-    if (typeof value === 'string') return readableSourceLabel(value, '');
+    if (typeof value === 'string') return wikiLocator(readableSourceLabel(value, ''));
     const item = value as Record<string, unknown>;
     return [item.page ? `第 ${item.page} 页` : '', item.line_start ? `第 ${item.line_start}${item.line_end && item.line_end !== item.line_start ? `至 ${item.line_end}` : ''} 行` : '', item.table_id ? `表格 ${readableSourceLabel(item.table_id, '')}`.trim() : ''].filter(Boolean).join(' · ') || stringifyEvidenceItem(value);
   });
@@ -123,22 +144,25 @@ export default function EvidencePanel(props: {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault();
     const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
-    setTab(tabs[next]); document.getElementById(`${id}-tab-${next}`)?.focus();
+    chooseTab(tabs[next]); document.getElementById(`${id}-tab-${next}`)?.focus();
   };
   return <section class="evidence-panel" aria-label="来源证据" aria-busy={loading()}>
     <header class="evidence-panel-header"><h2>来源证据</h2><Show when={props.onClose}><button type="button" class="evidence-close" aria-label="关闭来源证据" title="关闭来源证据" onClick={() => props.onClose?.()}>×</button></Show></header>
-    <div class="evidence-panel-body">
+    <div class="evidence-panel-body" ref={pane} onScroll={() => remember(tab())}>
       <Show when={!loading()} fallback={<p class="evidence-empty" role="status">正在加载来源…</p>}>
         <Show when={!error()} fallback={<div class="evidence-notice" data-state="fail" role="alert">{error()}<button type="button" onClick={() => setRetry(value => value + 1)}>重试</button></div>}>
           <Show when={record()} fallback={<p class="evidence-empty">当前没有打开的来源。</p>}>
             {item => <>
               <div class="evidence-notice" data-state={item().state} role="status">{stateCopy[item().state]}</div>
               <Show when={!['missing', 'forbidden'].includes(item().state)}>
-                <h3 class="evidence-title">{readableSourceLabel(item().title, evidenceKindLabel(item().kind) || '证据原文')}</h3>
+                <h3 class="evidence-title">{sourceTitle(item(), evidenceKindLabel(item().kind) || '证据原文')}</h3>
+                <Show when={props.request?.ref.kind==='evidence' && item().evidence_id}>{id=>
+                  <EvidenceBookmark id={id()} workspace={props.workspaceId} origin="chat"/>
+                }</Show>
                 <Show when={location()}><p class="evidence-locator">{location()}</p></Show>
                 <Show when={item().source_path || item().source_id}><p class="evidence-source">来源：{readableSourceLabel(shortDisplayPath(item().source_path || item().source_id), '已关联的来源资料')}</p></Show>
                 <nav class="evidence-tabs" role="tablist" aria-label="证据详情">
-                  <For each={tabs}>{(value, index) => <button type="button" role="tab" id={`${id}-tab-${index()}`} aria-selected={tab() === value} aria-controls={`${id}-content`} tabIndex={tab() === value ? 0 : -1} onClick={() => setTab(value)} onKeyDown={event => selectTab(event, index())}>{value}<Show when={count(value) !== undefined}><span>{count(value)}</span></Show></button>}</For>
+                  <For each={tabs}>{(value, index) => <button type="button" role="tab" id={`${id}-tab-${index()}`} aria-selected={tab() === value} aria-controls={`${id}-content`} tabIndex={tab() === value ? 0 : -1} onClick={() => chooseTab(value)} onKeyDown={event => selectTab(event, index())}>{value}<Show when={count(value) !== undefined}><span>{count(value)}</span></Show></button>}</For>
                 </nav>
                 <div id={`${id}-content`} role="tabpanel" aria-labelledby={`${id}-tab-${tabs.indexOf(tab())}`} tabIndex={0} class="evidence-tab-content">
                   <Show when={tab() === '原文'}>

@@ -45,3 +45,16 @@
 .plugin-diagnostic-item { padding:10px 0; overflow-wrap:anywhere; }
 .plugin-empty { padding:24px 12px; text-align:center; line-height:1.7; color:var(--tcode-text-secondary,#4b554e); }
 @media(max-height:600px) { .plugin-management-header { padding:10px 14px; } .plugin-management-toolbar { margin-top:8px; } .plugin-install-body { max-height:40dvh; } }
+
+/* Individual permission targets, including when the card is embedded. */
+.plugin-card > label {
+  display: flex; align-items: flex-start; gap: 8px; min-height: 36px; padding: 7px 4px;
+  font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; cursor: pointer;
+  border-radius: 6px;
+}
+.plugin-card > label:first-of-type { margin-top: 8px }
+.plugin-card > label:is(:hover,:focus-within) { background: var(--tcode-surface-muted,#edf1eb) }
+.plugin-card > label > input[type=checkbox] {
+  flex: none; width: 16px; height: 16px; margin-top: 2px; cursor: inherit;
+  accent-color: var(--tcode-primary-strong,#3d5b31);
+}

@@ -1,9 +1,32 @@
-import { For, Show, createMemo, createSignal } from 'solid-js';
+import CsvPreviewTable from './CsvPreviewTable';
+import { Show, createMemo, createSignal } from 'solid-js';
 import DOMPurify from 'dompurify';
 import { marked } from 'marked';
 import { csvPreview } from '../utils/csvPreview';
+import { excerptEvent, type ExcerptPreview } from '../api/sessionExcerpt';
+import { sessionStore } from '../stores/session';
+import { sessionWorkspaceId } from '../utils/sessionRuntimeNotices';
 
-export default function TextFilePreview(props: { path: string; content: string; truncated?: boolean }) {
+export default function TextFilePreview(props: { path: string; content: string; truncated?: boolean; sha256?: string; workspaceId?: string }) {
+  let preview!: HTMLDivElement;
+  const canTransfer = () => props.sha256 && !props.truncated && props.content && props.workspaceId
+    && sessionStore.currentSessionId() && !sessionStore.currentSession()?.is_archived
+    && sessionWorkspaceId(sessionStore.currentSession()) === props.workspaceId;
+  const selectExcerpt = () => {
+    const content = props.content.replace(/\r\n?/g, '\n');
+    const selected = window.getSelection();
+    const text = selected?.anchorNode && selected.focusNode && preview.contains(selected.anchorNode) && preview.contains(selected.focusNode)
+      ? selected.toString().replace(/\r\n?/g, '\n') : '';
+    const index = text ? content.indexOf(text) : -1;
+    // Rendered Markdown and CSV selections may not map to the source. For
+    // ambiguous matches let the user choose directly in the raw text.
+    const selection: [number, number] | undefined = index >= 0 && index === content.lastIndexOf(text)
+      ? [index, index + text.length] : undefined;
+    window.dispatchEvent(new CustomEvent<ExcerptPreview>(excerptEvent, {detail: {
+      workspaceId: props.workspaceId!, sourceId: sessionStore.currentSessionId()!,
+      path: props.path, content, sha256: props.sha256!, selection,
+    }}));
+  };
   const [sourceFor, setSourceFor] = createSignal('');
   const markdown = () => /\.md(?:own)?$|\.markdown$/i.test(props.path);
   const csv = () => /\.csv$/i.test(props.path);
@@ -23,7 +46,11 @@ export default function TextFilePreview(props: { path: string; content: string; 
     }
   });
 
-  return <>
+  return <div ref={preview}>
+    <Show when={canTransfer()}>
+      <button type="button" class="excerpt-trigger" onMouseDown={event => event.preventDefault()}
+        onClick={selectExcerpt}>带到其他会话</button>
+    </Show>
     <Show when={props.truncated}>
       <p class="mb-2 text-sm text-[#b6c2c9]" role="status">仅预览文件开头，请下载原文件查看完整内容。</p>
     </Show>
@@ -39,20 +66,11 @@ export default function TextFilePreview(props: { path: string; content: string; 
     <Show when={table()}>{data => <>
       <Show when={data().limited}><p class="mb-2 text-sm text-[#b6c2c9]">仅预览前 200 行、100 列；请下载原文件查看完整内容。</p></Show>
       <Show when={data().rows.length} fallback={<p class="text-sm text-[#b6c2c9]">没有可预览的 CSV 数据。</p>}>
-        <div class="max-h-[65vh] overflow-auto rounded border border-[#2a3136]" tabIndex={0} role="region" aria-label="CSV 表格预览">
-          <table class="w-full border-collapse text-left text-sm text-[#dee3e8]">
-            <thead class="sticky top-0 bg-[#22292e]"><tr><For each={data().rows[0]}>
-              {cell => <th scope="col" class="border border-[#2a3136] px-3 py-2 whitespace-pre-wrap">{cell}</th>}
-            </For></tr></thead>
-            <tbody><For each={data().rows.slice(1)}>{row => <tr><For each={row}>
-              {cell => <td class="border border-[#2a3136] px-3 py-2 whitespace-pre-wrap">{cell}</td>}
-            </For></tr>}</For></tbody>
-          </table>
-        </div>
+        <Show when={data().rows} keyed>{rows => <CsvPreviewTable rows={rows}/>}</Show>
       </Show>
     </>}</Show>
     <Show when={!csv() && (!markdown() || source())}>
       <pre class="overflow-x-auto rounded border border-[#2a3136] bg-[#0d1216] p-4 font-mono text-xs text-[#e6edf3] whitespace-pre-wrap">{plainText()}</pre>
     </Show>
-  </>;
+  </div>;
 }

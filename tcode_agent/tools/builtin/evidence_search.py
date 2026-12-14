@@ -4,6 +4,7 @@ from typing import Any
 import asyncio
 
 from ...evidence import EvidenceStore, format_evidence_records
+from ...evidence.presentation import citation_metadata
 from ...types import ToolResult
 from ..base import ParameterSchema, Tool, ToolContext
 
@@ -56,37 +57,13 @@ marker for the View source button. Do not spell out internal IDs or tool names."
         notice = '' if retrieval['semantic'] == 'ready' else '检索状态：语义检索未就绪或已降级，不能把未命中视为全库不存在相关证据。\n'
         if not retrieval['lexical_ready']:
             notice += '历史证据索引准备中，检索覆盖尚不完整。\n'
-        if not records:
-            return ToolResult(
-                title="Evidence search",
-                output=notice + "No evidence records found.",
-                metadata={"count": 0, "items": [], 'retrieval': retrieval},
-            )
         return ToolResult(
             title="Evidence search",
-            output=notice + format_evidence_records(records),
+            output=notice + (format_evidence_records(records) if records else "No evidence records found."),
             metadata={
                 "count": len(records),
                 'retrieval': retrieval,
-                "items": [
-                    {
-                        "evidence_id": item.evidence_id,
-                        "citation_marker": f"[evidence:{item.evidence_id}]",
-                        "kind": item.kind,
-                        "title": item.title,
-                        "source_type": item.source_type,
-                        "source_id": item.source_id,
-                        "source_path": item.source_path,
-                        "locator": item.locator,
-                        "claims": item.claims,
-                        "entities": item.entities,
-                        "tags": item.tags,
-                        "confidence": item.confidence,
-                        "workflow_run_id": item.workflow_run_id,
-                        "stage_id": item.stage_id,
-                    }
-                    for item in records
-                ],
+                "items": [citation_metadata(item) for item in records],
             },
         )
 

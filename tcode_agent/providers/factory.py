@@ -81,6 +81,7 @@ def create_provider(
     model_ref: Optional[str] = None,
     *,
     session_id: Optional[str] = None,
+    single_attempt: bool = False,
 ) -> LLMProvider:
     """Create provider from tcode.json model/provider config."""
     selection = _resolve_provider_selection(workdir=workdir, model_ref=model_ref)
@@ -95,6 +96,8 @@ def create_provider(
     options = _provider_options(provider_cfg)
     timeout_seconds = _provider_timeout_seconds(provider_cfg)
     web_service = str(options.get("webModelService") or "")
+    retry_options = {"max_retries": 0} if single_attempt else {}
+    local_options = {"max_attempts": 1} if single_attempt else {}
 
     def managed_options(base_url: str, protocol: str) -> dict:
         from .web_model_transport import guarded_client, allow_local_models
@@ -122,7 +125,7 @@ def create_provider(
             model=model_id,
             base_url=base_url or None,
             timeout_seconds=timeout_seconds,
-            **(managed_options(base_url, "anthropic") if web_service else {"api_key": api_key}),
+            **(managed_options(base_url, "anthropic") if web_service else {"api_key": api_key, **retry_options}),
         ))
 
     # OpenAI-compatible providers (including local Ollama /v1 gateway)
@@ -140,7 +143,7 @@ def create_provider(
             timeout_seconds=timeout_seconds,
             api_mode=api_mode or None,
             session_id=session_id,
-            **(managed_options(base_url, "openai_compatible") if web_service else {"api_key": api_key}),
+            **(managed_options(base_url, "openai_compatible") if web_service else {"api_key": api_key, **retry_options}),
         ))
 
     if provider_id.startswith("ollama") or "ollama" in npm:
@@ -154,11 +157,11 @@ def create_provider(
                 default="http://localhost:11434",
             )
         )
-        return identified(OllamaProvider(base_url=base_url, model=model_id))
+        return identified(OllamaProvider(base_url=base_url, model=model_id, **local_options))
 
     from .ollama import OllamaProvider
 
-    return identified(OllamaProvider(model=model_id))
+    return identified(OllamaProvider(model=model_id, **local_options))
 
 
 def clone_provider(provider: LLMProvider) -> LLMProvider:

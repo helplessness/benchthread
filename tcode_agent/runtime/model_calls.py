@@ -16,15 +16,20 @@ def new_model_call(model, **context):
             "reported_model": None, "model_identity_source": "request_only", **context}
 
 
-def finish_model_call(call, response=None, error=None):
+def finish_model_call(call, response=None, error=None, *, elapsed_ms=None):
     """缺失、超时与截断均如实记录，响应模型只能取服务端回包。"""
     metadata = getattr(response, "response_metadata", None) or {}
     reported = getattr(response, "reported_model", None) or metadata.get("model_name") or metadata.get("model")
+    usage = getattr(response, "usage", None)
+    counters = {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                if isinstance(usage, dict) and type(usage.get(key)) is int and usage[key] >= 0}
     return {**call, "timestamp": datetime.now(timezone.utc).isoformat(),
             "status": "failed" if error is not None else "completed",
             "reported_model": reported if isinstance(reported, str) and reported else None,
             "model_identity_source": "response" if isinstance(reported, str) and reported else "request_only",
             "finish_reason": getattr(response, "finish_reason", None) or metadata.get("finish_reason"),
+            **({"elapsed_ms": elapsed_ms} if elapsed_ms is not None else {}),
+            **({"usage": counters} if counters else {}),
             **({"error_type": type(error).__name__} if error is not None else {})}
 
 
