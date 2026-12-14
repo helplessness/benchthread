@@ -228,14 +228,17 @@ export default function StructureWorkspace(props: { workspaceId: string; workdir
     <Show when={files().length}><select aria-label="选择工作区结构" disabled={busy() || loading()} onChange={event => { if (event.currentTarget.value) void load({ path: event.currentTarget.value }).catch(fail); }}><option value="">选择结构文件（搜索前 100 项）</option><For each={files()}>{file => <option value={file.path}>{file.display_path || file.name}</option>}</For></select></Show>
     <Show when={error()}><p role="alert" class="structure-error">{error()}</p></Show>
     <Show when={notice()}><p role="status" class="structure-notice">{notice()}</p></Show>
-    <div ref={shell} class="molstar-shell" classList={{ 'is-resizing': resizing() }} style={{ height: `${viewerHeight()}px` }} aria-busy={loading() || busy()}>
+    <div ref={shell} class="molstar-shell" classList={{ 'is-resizing': resizing() }} data-mounted={mounted()} style={{ height: `${viewerHeight()}px` }} aria-busy={loading() || busy()}>
+      <Show when={state().ready}><div class="structure-loaded" role="status">
+        <strong title={state().path}>{state().path?.split('/').pop()}</strong><span>{state().atoms?.toLocaleString()} 个原子</span>
+      </div></Show>
       <div class="structure-toolbar">
-        <button class="btn btn-sm" disabled={!mounted()} onClick={() => api?.controls()}>Structure Tools</button>
+        <button class="btn btn-sm" disabled={!state().ready || busy()} title="显示或收起 Structure Tools" onClick={() => api?.controls()}>结构工具</button>
         <button class="btn btn-sm" disabled={!mounted()} onClick={() => { if (document.fullscreenElement) void document.exitFullscreen(); else void shell.requestFullscreen().catch(fail); }}>展开 / 收回</button>
         <button class="btn btn-sm" disabled={!state().ready || busy()} onClick={() => void local('undo')}>上一视角</button>
         <button class="btn btn-sm" disabled={!state().ready || busy()} onClick={() => void local('reset')}>恢复全貌</button>
       </div>
-      <Show when={mounted()} fallback={<p class="structure-empty">从资产库点击“三维查看”，或让 Agent 打开工作区的结构文件。Mol* 按需加载，不会上传坐标到外部网站。</p>}>
+      <Show when={mounted()} fallback={<p class="structure-empty">选择工作区里的结构文件，或在文件预览中选择“三维查看”。Mol* 按需加载。</p>}>
         <iframe ref={frame} src="/molstar.html" title="Mol* 完整结构查看器" class="molstar-frame" onLoad={() => resolveFrame?.()} />
       </Show>
       <Show when={loading() || busy()}><div class="molstar-busy">{loading() ? '正在加载结构…' : 'Agent 正在操作视图…'}</div></Show>
@@ -247,7 +250,7 @@ export default function StructureWorkspace(props: { workspaceId: string; workdir
         onKeyDown={event => { const value = event.key === 'ArrowUp' ? viewerHeight() - 40 : event.key === 'ArrowDown' ? viewerHeight() + 40 : event.key === 'Home' ? 320 : event.key === 'End' ? 1200 : undefined; if (value !== undefined) { event.preventDefault(); setViewerHeight(clampHeight(value)); saveHeight(); } }}
         onDblClick={() => { setViewerHeight(480); saveHeight(); }}><span /><small>拖动调整高度</small></div>
     </div>
-    <details class="structure-help"><summary>操作提示</summary><small>画布内滚轮缩放结构，底部拖动条调整区域高度。序列栏选择残基，Structure Tools 提供组分、表示、着色与测量。可在聊天中要求测量两个位点的 Cα 距离并标注。</small></details>
+    <details class="structure-help"><summary>操作提示</summary><small>画布内滚轮缩放结构，底部拖动条调整区域高度。序列栏选择残基，结构工具提供组分、表示、着色与测量。可在聊天中要求测量两个位点的 Cα 距离并标注。</small></details>
     <Show when={state().measurements?.length}><div class="structure-measurements"><strong>Agent 测距</strong><button class="btn btn-sm" disabled={busy() || loading()} onClick={() => void local('clear_measurements')}>清除测距</button><For each={state().measurements}>{m => <p>{m.atoms.map(a => `${a.chain || '_'}:${a.residue_number}${a.insertion_code || ''} ${a.atom_name}`).join(' ↔ ')} <strong>{m.distance_angstrom.toFixed(measurementPrecision())} Å</strong></p>}</For></div></Show>
     <Show when={state().ready}><details class="structure-selection" open>
       <summary>选区与 Agent · {state().selected_atoms || 0} 个原子</summary>

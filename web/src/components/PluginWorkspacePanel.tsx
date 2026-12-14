@@ -13,6 +13,7 @@ export default function PluginWorkspacePanel(props: {panel:PanelDescriptor; quer
     const controller = new AbortController();
     onCleanup(() => controller.abort());
     setHtml('');
+    setStatus('正在打开插件面板…');
     const receive = async (event: MessageEvent) => {
       const sender = frame?.contentWindow;
       const msg = event.data;
@@ -48,7 +49,7 @@ export default function PluginWorkspacePanel(props: {panel:PanelDescriptor; quer
       setHtml('<meta http-equiv="Content-Security-Policy" content="' + policy + '"><script>' + panelSDK + '</script>' + result.html);
     }).catch(error => { if (!controller.signal.aborted) setStatus(String(error.message)); });
   });
-  return <Show when={html()} fallback={<p role="status">{status()}</p>}>
-    <iframe ref={frame} title={props.panel.title} sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc={html()} style={{width:'100%',flex:'1',border:'0'}}/>
+  return <Show when={html()} fallback={<p class="p-4 text-sm" role="status">{status()}</p>}>
+    <iframe ref={frame} title={props.panel.title} sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc={html()} style={{width:'100%',flex:'1',border:'0','min-height':'0'}}/>
   </Show>;
 }

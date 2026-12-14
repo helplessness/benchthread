@@ -30,6 +30,16 @@ export default function AssetHistory(props: { workspaceId: string; onPreview?: (
   const [changeOffset, setChangeOffset] = createSignal(0);
   const [error, setError] = createSignal('');
   const [loading, setLoading] = createSignal(false);
+  let panel!: HTMLElement, opener: HTMLButtonElement | undefined;
+  let scroll = 0;
+  function backToChanges() {
+    controller?.abort();
+    setPath(''); setLoading(false); setError('');
+    queueMicrotask(() => {
+      panel.scrollTop = scroll;
+      if (opener?.isConnected) opener.focus({preventScroll:true});
+    });
+  }
   let pickerRef: HTMLDivElement | undefined;
   let controller: AbortController | undefined;
   let listController: AbortController | undefined;
@@ -70,14 +80,18 @@ export default function AssetHistory(props: { workspaceId: string; onPreview?: (
   }
 
   async function selectRun(item: Run) {
-    setRun(item.id); setSelectedRun(item); setPath(''); setChangeOffset(0); setPickerOpen(false);
+    setData(undefined); setRun(item.id); setSelectedRun(item); setPath(''); setChangeOffset(0); setPickerOpen(false);
     await loadChanges(item.id, 0);
   }
 
   async function loadDiff(item: Change) {
     controller?.abort();
     const current = new AbortController(); controller = current;
+    scroll = panel.scrollTop;
+    setData(previous => previous && { ...previous, selected_change: item, diff: undefined, unavailable: undefined });
     setPath(item.path); setLoading(true); setError('');
+    panel.scrollTop = 0;
+    panel.querySelector<HTMLButtonElement>('.asset-change-back')?.focus({preventScroll:true});
     try {
       const query = new URLSearchParams({ workspace_id: props.workspaceId, run_id: run(), path: item.path });
       const response = await fetch(`/api/files/history?${query}`, { signal: current.signal });
@@ -100,7 +114,14 @@ export default function AssetHistory(props: { workspaceId: string; onPreview?: (
   const selectedChange = () => data()?.selected_change || data()?.changes.find(item => item.path === path());
   const changeTotal = () => data()?.change_total || 0;
 
-  return <section class="asset-history-panel min-h-0 flex-1 overflow-auto p-4" aria-label="资产版本差异">
+  return <section ref={panel} class="asset-history-panel min-h-0 flex-1 overflow-auto p-4" aria-label="资产版本差异"
+    onKeyDown={event=>{
+      if (event.key!=='Escape' || event.defaultPrevented || (!pickerOpen() && !path())) return;
+      event.stopPropagation(); event.preventDefault();
+      if (pickerOpen()) { setPickerOpen(false); pickerRef?.querySelector('button')?.focus(); }
+      else backToChanges();
+    }}>
+    <div hidden={Boolean(path())}>
     <div class="flex flex-wrap gap-2 items-center">
       <div ref={pickerRef} class="asset-history-picker relative min-w-0 flex-1 sm:max-w-2xl">
         <button class="asset-history-picker-trigger btn btn-sm w-full justify-between font-normal" data-selected={Boolean(run())} aria-haspopup="listbox" aria-expanded={pickerOpen()} onClick={() => setPickerOpen(!pickerOpen())}>
@@ -156,7 +177,7 @@ export default function AssetHistory(props: { workspaceId: string; onPreview?: (
         <button class="btn btn-sm" type="submit">筛选</button>
       </form>
     </Show>
-    <For each={data()?.changes}>{item => <button class="asset-change-row flex w-full gap-3 border-b p-2 text-left" data-status={item.status} aria-pressed={path() === item.path} onClick={() => void loadDiff(item)}>
+    <For each={data()?.changes}>{item => <button class="asset-change-row flex w-full gap-3 border-b p-2 text-left" data-status={item.status} aria-pressed={path() === item.path} onClick={event => { opener=event.currentTarget; void loadDiff(item); }}>
       <span class="asset-change-status">{statusName[item.status]}</span><span class="asset-change-path break-all flex-1">{item.path}</span><span class="asset-change-size text-xs">{item.before?.size ?? '—'} → {item.after?.size ?? '—'} B</span>
     </button>}</For>
     <Show when={data() && !data()!.changes.length && !loading()}><p class="py-3">没有匹配的文件变化。</p></Show>
@@ -165,12 +186,18 @@ export default function AssetHistory(props: { workspaceId: string; onPreview?: (
         <div class="flex gap-1"><button class="btn btn-xs" disabled={!changeOffset()} onClick={() => { setPath(''); void loadChanges(run(), Math.max(0, changeOffset() - CHANGE_PAGE)); }}>上一页</button><button class="btn btn-xs" disabled={changeOffset() + CHANGE_PAGE >= changeTotal()} onClick={() => { setPath(''); void loadChanges(run(), changeOffset() + CHANGE_PAGE); }}>下一页</button></div>
       </div>
     </Show>
-    <Show when={path()}><div class="my-3 flex flex-wrap items-center gap-2"><h3 class="asset-change-path mr-auto break-all">{path()} · {selectedChange()?.status === 'added' ? '新增内容' : selectedChange()?.status === 'deleted' ? '删除内容' : '修改前后'}</h3>
+    </div>
+    <Show when={path()}>
+    <button type="button" class="asset-change-back btn btn-sm" onClick={backToChanges}>返回改动列表</button>
+    <Show when={loading()}><p role="status">正在读取差异…</p></Show>
+    <Show when={error()}><p role="alert">{error()}</p></Show>
+    <div class="my-3 flex flex-wrap items-center gap-2"><h3 class="asset-change-path mr-auto break-all">{path()} · {selectedChange()?.status === 'added' ? '新增内容' : selectedChange()?.status === 'deleted' ? '删除内容' : '修改前后'}</h3>
       <Show when={props.onPreview && selectedChange()?.after}><button class="btn btn-sm" onClick={() => props.onPreview?.(path())}>打开文件</button></Show>
       <Show when={props.onQuote}><button class="btn btn-sm" onClick={() => props.onQuote?.(`请审查并处理任务改动：${path()}（${statusName[selectedChange()?.status || ''] || selectedChange()?.status}）。`)}>加入主任务</button></Show>
-    </div></Show>
+    </div>
     <Show when={selectedChange()}>{item => <details class="asset-change-hashes text-xs opacity-70"><summary>文件版本校验 · SHA-256</summary><p class="break-all">修改前：{item().before?.hash || '未记录 / 不存在'}<br/>修改后：{item().after?.hash || '未记录 / 不存在'}</p></details>}</Show>
     <Show when={data()?.unavailable}><p>{data()?.unavailable}</p></Show>
-    <Show when={data()?.diff !== undefined}><pre class="asset-change-diff overflow-auto text-xs p-3 border rounded" style={{ 'max-height': '55vh' }}><For each={data()?.diff?.split('\n')}>{line => <div data-prefix={line[0]} data-header={line.startsWith('+++ ') || line.startsWith('--- ')} style={{ color: line.startsWith('+') ? '#356341' : line.startsWith('-') ? '#993f36' : 'inherit', 'min-height': '1.4em' }}>{line}</div>}</For></pre></Show>
+    <Show when={data()?.diff !== undefined}><pre tabIndex={0} aria-label="历史文件差异" class="asset-change-diff overflow-auto text-xs p-3 border rounded" style={{ 'max-height': '55vh' }}><For each={data()?.diff?.split('\n')}>{line => <div data-prefix={line[0]} data-header={line.startsWith('+++ ') || line.startsWith('--- ')} style={{ color: line.startsWith('+') ? '#356341' : line.startsWith('-') ? '#993f36' : 'inherit', 'min-height': '1.4em' }}>{line}</div>}</For></pre></Show>
+    </Show>
   </section>;
 }

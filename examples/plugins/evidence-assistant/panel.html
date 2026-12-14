@@ -1,14 +1,81 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><style>
-:root{color-scheme:light dark;font:15px system-ui}body{margin:16px}label{display:block;margin:16px 0 6px}button,textarea,input{font:inherit}textarea{width:100%;box-sizing:border-box}button{padding:.5em 1em;margin-block:8px}article{border-block-start:1px solid #888;padding-block:10px}blockquote{white-space:pre-wrap;margin-inline:0}
-</style><h2>文献证据助手</h2><label for="paper">选择本地 PDF</label><input type="file" id="paper" accept=".pdf,application/pdf">
-<label for="question">要核对什么问题？</label><textarea id="question" rows="3"></textarea>
-<button type="button" id="search">查找证据</button><p role="status" id="status"></p><section id="results"></section>
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<style>
+  :root {
+    color-scheme:light dark; font:14px/1.55 system-ui,sans-serif;
+    --ink:#202725; --muted:#58635f; --edge:#dce3df; --soft:#f4f7f5; --accent:#11684f; --on:#fff;
+  }
+  @media(prefers-color-scheme:dark) {
+    :root { --ink:#e4ebe7; --muted:#acbfb5; --edge:#3a4942; --soft:#202c26; --accent:#88dbc0; --on:#132720 }
+  }
+  * { box-sizing:border-box }
+  body { margin:0; color:var(--ink); overflow-wrap:anywhere }
+  main { max-width:740px; margin:auto; padding:14px }
+  header,.row { display:flex; gap:8px; align-items:center; justify-content:space-between; flex-wrap:wrap }
+  h2 { margin:0; font-size:16px }
+  h3 { margin:0; font-size:14px; line-height:1.55 }
+  label { display:block; font-weight:550; margin:10px 0 5px }
+  button,textarea,input { font:inherit; color:inherit; max-width:100%; font-size:13px }
+  textarea,input { width:100%; padding:9px; background:var(--soft); border-radius:8px; border:1px solid var(--edge) }
+  textarea { resize:vertical; min-height:65px }
+  button,input::file-selector-button {
+    font:inherit; font-size:13px; cursor:pointer; padding:6px 10px; border-radius:8px;
+    border:1px solid var(--edge); background:transparent; color:inherit; min-height:34px;
+  }
+  button.primary { color:var(--on); background:var(--accent); border-color:var(--accent); font-weight:550 }
+  button:not(:disabled):hover,input::file-selector-button:hover { background:var(--soft); border-color:var(--accent); color:var(--accent) }
+  button:disabled { cursor:not-allowed; opacity:.52 }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+  #count,small,p { font-size:12px; color:var(--muted) }
+  #count { margin-left:5px; font-weight:500 }
+  p { margin:6px 0 }
+  #status:empty { display:none }
+  #status { color:var(--accent); padding:6px 0 }
+  #compose { margin:10px 0 14px }
+  #permissions { margin:12px 0 0; padding:8px 10px; background:var(--soft); border-radius:8px }
+  article { margin-top:12px; border-top:1px solid var(--edge); padding-top:12px }
+  article small { display:block; margin:4px 0 7px }
+  article section { margin:8px 0; font-size:13px }
+  details { margin-block:8px }
+  summary { cursor:pointer; color:var(--accent); font-size:13px; padding:6px 0; font-weight:550 }
+  blockquote { white-space:pre-wrap; margin:5px 0 8px; padding:10px 12px; background:var(--soft); border-radius:8px; font-size:13px }
+  .actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
+  @media(prefers-reduced-motion:no-preference) { button { transition:background 140ms, color 140ms, border-color 140ms } }
+</style>
+<main>
+  <header>
+    <h2>文献证据助手<span id="count"></span></h2>
+    <button id="toggle" class="primary" type="button" aria-controls="compose" aria-expanded="false" hidden>新问题</button>
+  </header>
+  <p id="permissions" hidden></p>
+  <div id="compose" hidden>
+    <label for="paper">本地 PDF <small>最多 8 MiB</small></label>
+    <input type="file" id="paper" accept=".pdf,application/pdf">
+    <label for="question">要核对什么问题？</label>
+    <textarea id="question" rows="3" maxlength="12000"></textarea>
+    <div class="row"><button type="button" class="primary" id="search">查找证据</button><small>提交后由插件团队处理</small></div>
+  </div>
+  <p role="status" id="status">正在读取记录…</p>
+  <section id="results" aria-label="本会话的文献记录"></section>
+</main>
 <script>
 const paper = document.querySelector('#paper'), question = document.querySelector('#question');
 const statusLine = document.querySelector('#status'), results = document.querySelector('#results');
 const search = document.querySelector('#search');
 const sdk = window.tcodePanel;
-let timer;
+const compose = document.querySelector('#compose'), toggle = document.querySelector('#toggle');
+const permissions = document.querySelector('#permissions');
+let timer, ready = false, revision = 0;
+function showForm(open) {
+  compose.hidden = !open;
+  toggle.setAttribute('aria-expanded', String(open));
+  toggle.textContent = open ? '收起' : '新问题';
+}
+toggle.onclick = () => {
+  showForm(compose.hidden);
+  if (!compose.hidden) paper.focus();
+};
 function action(label, fn) {
   const button = document.createElement('button');
   button.textContent = label;
@@ -20,34 +87,64 @@ function action(label, fn) {
   return button;
 }
 function cards(result) {
+  if (!result) return [];
   try {
     const value = JSON.parse(result.trim().replace(/^\x60\x60\x60(?:json)?\s*/i,'').replace(/\s*\x60\x60\x60$/,''));
-    return Array.isArray(value) ? value : [value];
+    return (Array.isArray(value) ? value : [value]).filter(Boolean);
   } catch {return [{conclusion:result}];}
 }
 async function refresh() {
   clearTimeout(timer);
-  const {runs} = await sdk.history();
-  results.replaceChildren();
-  for (const run of runs.filter(item=>!item.source_run)) {
+  const request = ++revision;
+  const {runs, grants = []} = await sdk.history();
+  if (request !== revision) return;
+  const canSearch = grants.includes('team.run') && grants.includes('document.read');
+  const canShare = grants.includes('selection.share');
+  const records = runs.filter(item => !item.source_run);
+  permissions.hidden = canSearch && canShare;
+  permissions.textContent = '在「扩展 → 插件」中授权：' + [
+    !canSearch && '读取文档和运行团队后可查找、复核',
+    !canShare && '允许带入草稿后可引用',
+  ].filter(Boolean).join('；') + '。';
+  toggle.hidden = !canSearch || !records.length;
+  if (!ready || !canSearch) showForm(canSearch && !records.length);
+  if (!ready) statusLine.textContent = '';
+  ready = true;
+  document.querySelector('#count').textContent = records.length || '';
+  const opened = new Set(Array.from(results.querySelectorAll('details[open]'), d => d.dataset.id));
+  const next = document.createDocumentFragment();
+  for (const run of records) {
     const article = document.createElement('article');
     const title = document.createElement('h3');
     title.textContent = run.question;
-    article.append(title);
+    const source = document.createElement('small');
+    source.textContent = run.document_name || '';
+    article.append(title, source);
     if (run.status !== 'completed') {
       if (run.status === "running") article.append(action("停止任务",async()=>{await sdk.cancel(run.id);await refresh();}));
       article.append(document.createTextNode(run.error || ({running:'团队正在处理…',interrupted:'任务已中断',cancelled:'任务已停止'}[run.status] || run.status)));
     } else {
       const items = cards(run.result);
+      const detail = document.createElement('details');
+      detail.dataset.id = run.id;
+      detail.open = opened.has(run.id) || (!results.childElementCount && records[0] === run);
+      const summary = document.createElement('summary');
+      summary.textContent = '证据条目 · ' + items.length;
+      detail.append(summary);
+      if (items.length) article.append(detail);
       if (!items.length) article.append(document.createTextNode('没有找到支持该结论的证据。'));
       for (const [index,item] of items.entries()) {
         const itemId = run.id + "-" + index;
         const quote = document.createElement('blockquote');
         quote.textContent = [item.page && '第 '+String(item.page).replace(/[^0-9–-]/g,'')+' 页',item.quote,item.conclusion,item.limitation].filter(Boolean).join('\n') || JSON.stringify(item);
-        article.append(quote,action('核对这一条',async () => {
+        const actions = document.createElement('div');
+        actions.className = 'actions';
+        detail.append(quote,actions);
+        if (canSearch) actions.append(action('核对这一条',async () => {
           await sdk.submit({request_id:crypto.randomUUID(),source_run:run.id,item_id:itemId,selection:quote.textContent,question:'请只核对选中的这条证据。'});
           await refresh();
-        }),action('带入对话',async () => {
+        }));
+        if (canShare) actions.append(action('带入对话',async () => {
           await sdk.share({run:run.id,item_id:itemId,text:quote.textContent});
           statusLine.textContent='证据已加入对话草稿';
         }));
@@ -58,12 +155,25 @@ async function refresh() {
             ? '复核结果：'+cards(review.result).map(card=>[card.conclusion,card.limitation].filter(Boolean).join(' ')).join(' ')
             : review.error || (review.status==='running' ? '正在复核这一条…' : review.status);
           if (review.status==='running') section.append(action('停止复核',async()=>{await sdk.cancel(review.id);await refresh();}));
-          article.append(section);
+          detail.append(section);
         }
       }
     }
-    results.append(article);
+    article.dataset.id = run.id;
+    next.append(article);
   }
+  // Polling must not steal focus from an unchanged result or collapse its details.
+  const existing = new Map(Array.from(results.children, row => [row.dataset.id, row]));
+  let position = 0;
+  for (const row of Array.from(next.children)) {
+    const old = existing.get(row.dataset.id);
+    existing.delete(row.dataset.id);
+    const target = old?.isEqualNode(row) ? old : row;
+    if (old && old !== target) old.remove();
+    if (results.children[position] !== target) results.insertBefore(target, results.children[position] || null);
+    position++;
+  }
+  for (const stale of existing.values()) stale.remove();
   if (runs.some(run=>run.status==='running')) timer=setTimeout(()=>refresh().catch(showError),1500);
 }
 function showError(error) {statusLine.textContent=error.message;}
@@ -80,8 +190,10 @@ search.onclick = async () => {
       reader.readAsDataURL(file);
     });
     await sdk.submit({request_id:crypto.randomUUID(),question:prompt,document_name:file.name,pdf:encoded});
-    statusLine.textContent='';
+    statusLine.textContent='已提交，正在查找证据。';
+    showForm(false);
     await refresh();
+    statusLine.textContent='';
   } catch(error) {showError(error);}
   finally {search.disabled=false;}
 };

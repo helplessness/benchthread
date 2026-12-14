@@ -428,9 +428,9 @@ export default function PluginPanel(props: PluginPanelProps) {
           </div>
           <div class="flex items-center gap-2">
             <button class="plugin-action plugin-action-primary" onClick={() => setInstallOpen(true)}>安装插件</button>
-            <button class="plugin-action" onClick={() => props.onHide?.()} title="隐藏面板">
+            <Show when={props.onHide}><button class="plugin-action" onClick={() => props.onHide?.()} title="隐藏面板">
               关闭
-            </button>
+            </button></Show>
           </div>
         </div>
 

@@ -5,15 +5,19 @@ import { displayWorkspacePath, isHtmlFile, isImageFile, isOfficeFile, isPdfFile,
 import { ZoomableImage } from './ImageLightbox';
 import OfficeFilePreview from './OfficeFilePreview';
 import TextFilePreview from './TextFilePreview';
+import type { SessionReading } from '../stores/sessionPlaces';
 
 interface FilePreviewPanelProps {
   path?: string;
+  reading?: SessionReading;
   workspaceId?: string;
   workdir?: string;
 }
 
 export default function FilePreviewPanel(props: FilePreviewPanelProps) {
   const [content, setContent] = createSignal('');
+  const [version, setVersion] = createSignal('');
+  let pane!: HTMLDivElement;
   const [truncated, setTruncated] = createSignal(false);
   const [error, setError] = createSignal('');
   const [loading, setLoading] = createSignal(false);
@@ -39,7 +43,7 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
   createEffect(on([selectedPath, workspace, workdir], async ([selected, workspaceId, workdir]) => {
     const controller = new AbortController();
     onCleanup(() => controller.abort());
-    setContent(''); setError('');
+    setContent(''); setError(''); setVersion('');
     setTruncated(false);
     setLoading(false);
     if (!selected || isRichPreview() || isZipFile(selected)) return;
@@ -54,6 +58,7 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
       if (!controller.signal.aborted) {
         setContent(String(data.content || ''));
         setTruncated(data.truncated === true);
+        setVersion(String(data.sha256 || ''));
       }
     } catch (reason) {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : '文件预览失败');
@@ -62,6 +67,13 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
     }
   }));
 
+  createEffect(on([selectedPath, version, loading, () => props.reading], ([selected, hash, busy, reading]) => {
+    if (!reading || busy || !hash) return;
+    const saved = reading.file;
+    const top = saved?.path === selected && saved.version === hash ? saved.top : 0;
+    const frame = requestAnimationFrame(() => { pane.scrollTop = top; });
+    onCleanup(() => cancelAnimationFrame(frame));
+  }));
   return <section class="file-preview-panel h-full min-h-0 bg-[#171c20]" aria-label="文件预览">
     <header class="flex h-12 items-center border-b border-[#2a3136] px-4">
       <span class="truncate text-xs text-[#b6c2c9]" title={displayPath()}>{displayPath() || '尚未选择文件'}</span>
@@ -73,7 +85,9 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
           })}`}>下载</a>
       </Show>
     </header>
-    <div class="tcode-scrollbar h-[calc(100%-3rem)] overflow-auto p-3">
+    <div ref={pane} class="tcode-scrollbar h-[calc(100%-3rem)] overflow-auto p-3" onScroll={() => {
+      if (props.reading && version() && pane.clientHeight) props.reading.file = {path: path(), version: version(), top: pane.scrollTop};
+    }}>
       <Show when={loading()}><div class="tcode-loading-state" role="status" aria-live="polite">正在加载文件预览…</div></Show>
       <Show when={error()}><div role="alert" class="rounded border border-[#f85149]/35 bg-[#f85149]/10 p-4 text-sm text-[#ffb4ae]">{error()}</div></Show>
       <Show when={!loading() && !error() && path()} fallback={<div class="p-3 text-sm text-[#8b949e]">从聊天或文件列表中选择一个文件。</div>}>
@@ -88,7 +102,7 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
         </Show>
         <Show when={isZipFile(path())}><p class="text-sm">ZIP 压缩包可下载后查看。</p></Show>
         <Show when={!isRichPreview() && !isZipFile(path())}>
-          <TextFilePreview path={path()} content={content()} truncated={truncated()} />
+          <TextFilePreview path={path()} content={content()} truncated={truncated()} sha256={version()} workspaceId={workspace()} />
         </Show>
       </Show>
     </div>

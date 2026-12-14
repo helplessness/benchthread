@@ -1,3 +1,4 @@
+import { StudioGlyph } from './StudioGlyph';
 import { For, Show, createMemo, createSignal, onMount } from 'solid-js';
 import {
   getSkillCatalog,
@@ -195,11 +196,16 @@ export default function SkillLibrary(props: SkillLibraryProps) {
   });
 
   return (
-    <div class="skill-workspace fixed inset-0 z-[80] flex flex-col bg-[#0c1115] text-[#dee3e8]">
+    <div class="skill-workspace fixed inset-0 z-[80] flex flex-col bg-[#0c1115] text-[#dee3e8]"
+      onKeyDown={event => {
+        if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented || installOpen()) return;
+        event.stopPropagation(); event.preventDefault(); props.onClose();
+      }}>
       <header class="flex h-16 shrink-0 items-center justify-between border-b border-[#2a3136] bg-[#0f1418]/96 px-5 backdrop-blur-xl">
         <div class="flex min-w-0 items-center gap-4">
           <button
             type="button"
+            ref={button => queueMicrotask(() => button.focus({ preventScroll: true }))}
             onClick={props.onClose}
             class="inline-flex h-10 items-center gap-2 rounded-xl border border-[#303539] bg-[#171c20] px-3 text-sm font-semibold text-[#bdc8d1] transition hover:border-[#7bd0ff]/40 hover:text-[#8ed5ff]"
           >
@@ -233,7 +239,7 @@ export default function SkillLibrary(props: SkillLibraryProps) {
       </Show>
 
       <main class="skill-center-layout min-h-0 flex-1">
-        <aside class="skill-agent-column min-h-0 overflow-y-auto border-r border-[#2a3136] bg-[#11171b] p-4">
+        <aside aria-label="选择 Agent" class="skill-agent-column min-h-0 overflow-y-auto border-r border-[#2a3136] bg-[#11171b] p-4">
           <div class="mb-3 px-2 text-[11px] font-semibold uppercase tracking-[0.2em] text-[#6f7d87]">Agent 视图</div>
           <div class="space-y-1.5">
             <For each={agents()}>
@@ -241,6 +247,8 @@ export default function SkillLibrary(props: SkillLibraryProps) {
                 <button
                   type="button"
                   onClick={() => selectAgent(agent.name)}
+                  aria-pressed={selectedAgent() === agent.name}
+                  title={`${agent.display_name} · ${agent.name}`}
                   class={`w-full rounded-2xl border px-3 py-3 text-left transition ${
                     selectedAgent() === agent.name
                       ? 'border-[#38bdf8]/35 bg-[#38bdf8]/10 text-[#f7fafc]'
@@ -264,15 +272,19 @@ export default function SkillLibrary(props: SkillLibraryProps) {
 
         <section class="skill-list-column flex min-h-0 flex-col border-r border-[#2a3136] bg-[#0f1418]">
           <div class="shrink-0 border-b border-[#2a3136] p-4">
-            <div class="mb-3">
-              <div class="text-[11px] font-semibold uppercase tracking-[0.18em] text-[#7bd0ff]">
-                {currentAgent()?.display_name || selectedAgent()}
-              </div>
-              <div class="mt-1 text-lg font-black text-[#f7fafc]">可用 Skills</div>
+            <div class="skill-agent-picker mb-3">
+              <strong>可用 Skills</strong>
+              <span>{currentAgent()?.display_name || selectedAgent()}</span>
+              <select aria-label="选择 Agent" value={selectedAgent()} onChange={event => selectAgent(event.currentTarget.value)}>
+                <For each={agents()}>{agent =>
+                  <option value={agent.name} selected={selectedAgent() === agent.name}>{agent.display_name && agent.display_name !== agent.name ? `${agent.display_name} · ${agent.name}` : agent.name}</option>
+                }</For>
+              </select>
             </div>
             <label class="flex items-center gap-2 rounded-xl border border-[#30383e] bg-[#11171b] px-3 py-2.5 focus-within:border-[#38bdf8]/50">
-              <span class="text-[#64727c]" aria-hidden="true">⌕</span>
+              <StudioGlyph name="search" size={16}/>
               <input
+                type="search" aria-label="搜索技能"
                 value={query()}
                 onInput={(event) => setQuery(event.currentTarget.value)}
                 placeholder="搜索名称、描述或标签"
@@ -280,13 +292,13 @@ export default function SkillLibrary(props: SkillLibraryProps) {
               />
             </label>
             <div class="mt-3 grid grid-cols-3 gap-2 rounded-xl border border-[#2a3136] bg-[#11171b] p-1">
-              <button type="button" class={`skill-view-tab ${view() === 'active' ? 'active' : ''}`} onClick={() => selectView('active')}>
+              <button type="button" aria-pressed={view() === 'active'} class={`skill-view-tab ${view() === 'active' ? 'active' : ''}`} onClick={() => selectView('active')}>
                 已加载 {availableCount() - disabledCount()}
               </button>
-              <button type="button" class={`skill-view-tab ${view() === 'disabled' ? 'active' : ''}`} onClick={() => selectView('disabled')}>
+              <button type="button" aria-pressed={view() === 'disabled'} class={`skill-view-tab ${view() === 'disabled' ? 'active' : ''}`} onClick={() => selectView('disabled')}>
                 已关闭 {disabledCount()}
               </button>
-              <button type="button" class={`skill-view-tab ${view() === 'all' ? 'active' : ''}`} onClick={() => selectView('all')}>
+              <button type="button" aria-pressed={view() === 'all'} class={`skill-view-tab ${view() === 'all' ? 'active' : ''}`} onClick={() => selectView('all')}>
                 全部 {availableCount()}
               </button>
             </div>
@@ -299,7 +311,9 @@ export default function SkillLibrary(props: SkillLibraryProps) {
                 fallback={
                   <div class="m-2 rounded-2xl border border-dashed border-[#344149] bg-[#13191d] px-5 py-10 text-center">
                     <div class="text-sm font-semibold text-[#bdc8d1]">当前视图没有技能</div>
-                    <div class="mt-2 text-xs leading-5 text-[#75838d]">可切换状态筛选，或为该 Agent 重新开启技能。</div>
+                    <Show when={query()} fallback={<div class="mt-2 text-xs leading-5 text-[#75838d]">可切换状态筛选，或为该 Agent 重新开启技能。</div>}>
+                      <button type="button" class="mt-2 text-sm underline" onClick={() => setQuery('')}>清除搜索</button>
+                    </Show>
                   </div>
                 }
               >
@@ -312,6 +326,7 @@ export default function SkillLibrary(props: SkillLibraryProps) {
                           <button
                             type="button"
                             onClick={() => void openSkill(skill.name)}
+                            aria-current={selectedSkill() === skill.name ? 'true' : undefined}
                             class={`group w-full rounded-2xl border p-3 pr-16 text-left transition ${
                               selectedSkill() === skill.name
                                 ? 'border-[#38bdf8]/40 bg-[#17232a] shadow-[0_10px_30px_rgba(0,0,0,0.2)]'
@@ -366,7 +381,7 @@ export default function SkillLibrary(props: SkillLibraryProps) {
                 return (
                   <div class="mx-auto w-full max-w-[1180px] px-5 py-6 md:px-8 md:py-8">
                     <div class="border-b border-[#2a3136] pb-6">
-                      <div class="flex flex-wrap items-start justify-between gap-5">
+                      <div class="skill-detail-intro flex flex-wrap items-start justify-between gap-5">
                         <div class="min-w-0 flex-1">
                           <div class="text-[11px] font-semibold uppercase tracking-[0.2em] text-[#7bd0ff]">Skill 详情</div>
                           <h1 class="skill-detail-title mt-3 break-words font-['Space_Grotesk'] text-3xl font-black tracking-tight text-[#f7fafc] md:text-4xl">

@@ -21,6 +21,9 @@ async function initialize(): Promise<ViewerApi> {
     extensions: ['model-export', 'geo-export', 'ma-quality-assessment'],
   });
   const plugin = viewer.plugin;
+  // A tall sidebar is not a phone screen. Mol*'s portrait layout reserves
+  // 361px below the canvas even with only the collapsed left rail visible.
+  plugin.layout.setProps({ controlsDisplay: 'landscape' });
   const { StructureElement: E, StructureProperties: P, Unit, Queries, QueryContext, StructureSelection } = molstar.lib.structure;
   const { Vec3, Quat } = molstar.lib.math.LinearAlgebra;
   let path = '', sha256 = '', sourceData: unknown;
@@ -222,7 +225,12 @@ async function initialize(): Promise<ViewerApi> {
       plugin.managers.structure.selection.fromLoci('remove', loci, false);
     },
     controls() {
-      plugin.layout.setProps({ regionState: { ...plugin.layout.state.regionState, right: plugin.layout.state.regionState.right === 'hidden' ? 'full' : 'hidden' } });
+      const { regionState, showControls } = plugin.layout.state;
+      const opening = !showControls || regionState.right === 'hidden';
+      plugin.layout.setProps({ showControls: true, regionState: {
+        ...regionState, right: opening ? 'full' : 'hidden',
+        left: opening && window.innerWidth < 760 ? 'collapsed' : regionState.left,
+      } });
       viewer.handleResize();
     },
     resize() { viewer.handleResize(); },
