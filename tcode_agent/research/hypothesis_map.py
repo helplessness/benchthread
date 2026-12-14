@@ -56,7 +56,7 @@ class HypothesisMap:
                 assets = check_assets(item, workdir=self.workdir)
                 codes = {issue['code'] for issue in assets['issues']}
                 original_missing = bool(codes & {'asset_missing', 'asset_unreadable', 'asset_outside_workspace', 'asset_hash_mismatch'})
-                data.update(title=item.title or "未命名证据", content=item.content[:20000], locator=item.locator, status=item.status, content_hash=item.content_hash, source_type=item.source_type,
+                data.update(title=item.title or "未命名证据", source_version=item.source_version, content=item.content[:20000], locator=item.locator, status=item.status, content_hash=item.content_hash, source_type=item.source_type,
                             source_status=item.status, content_truncated=len(item.content) > 20000,
                             original_available=False if original_missing else True if assets['checked_file_count'] else None,
                             original_verified=bool(assets['file_count'] and assets['verified_file_count'] == assets['file_count'] and not original_missing),

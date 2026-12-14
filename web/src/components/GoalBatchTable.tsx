@@ -7,8 +7,11 @@ export default function GoalBatchTable(props: {
   batches: GoalBatch[]; preview?: GoalBatch; limit?: number; onCorrect?:(item:GoalBatch) => void;
   sessionId?:string; workspaceId?:string; goalId?:string;
   usage?:BatchUse[];
+  initialBatchId?: string;
+  onSelectBatch?: (batch?: GoalBatch) => void;
+  onTransfer?: (batch: GoalBatch) => Promise<void>;
 }) {
-  const [all, setAll] = createSignal(false);
+  const [all, setAll] = createSignal(Boolean(props.initialBatchId));
   const [error,setError] = createSignal('');
   const [loading,setLoading] = createSignal(false);
   const download = async (batch:GoalBatch) => {
@@ -18,13 +21,29 @@ export default function GoalBatchTable(props: {
     catch(err) { setError(err instanceof Error ? err.message : '下载失败'); }
     finally { setLoading(false); }
   };
-  const [open, setOpen] = createSignal<string>();
+  const transfer = async (batch: GoalBatch) => {
+    if (!props.onTransfer || loading()) return;
+    setLoading(true); setError('');
+    try { await props.onTransfer(batch); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : '读取批次失败'); }
+    finally { setLoading(false); }
+  };
+  const [open, setOpen] = createSignal<string | undefined>(props.initialBatchId);
+  const select = (batch?: GoalBatch) => {
+    setOpen(batch?.id);
+    props.onSelectBatch?.(batch);
+    if (batch && props.onSelectBatch) requestAnimationFrame(() => {
+      if (!table.isConnected || open() !== batch.id) return;
+      const detail = table.querySelector<HTMLElement>('.goal-batch-detail');
+      if (detail?.closest('[data-research-view=true]')) detail.scrollIntoView({block:'nearest', inline:'nearest'});
+    });
+  };
   let table!: HTMLTableElement;
   const numberOf = (batch:GoalBatch) => batch === props.preview ? props.batches.length + 1
     : props.batches.findIndex(row => row.id === batch.id) + 1;
   const jumpTo = (batch:GoalBatch) => {
     if (!props.preview) setAll(true);
-    setOpen(batch.id);
+    select(batch);
     queueMicrotask(() => {
       const button = table.querySelector<HTMLButtonElement>(`[data-batch-number="${numberOf(batch)}"]`);
       button?.focus({preventScroll:true});
@@ -49,7 +68,7 @@ export default function GoalBatchTable(props: {
           <tr data-preview={batch === props.preview} data-warning={Boolean(batch.review_note || batch.issues.length || batch.meets_threshold === false)}>
             <th scope="row">
               <button type="button" class="goal-disclose" aria-expanded={expanded()} title="查看读数和来源" data-batch-number={numberOf(batch)}
-                onClick={() => setOpen(expanded() ? undefined : batch.id)}>{batch.label}<span aria-hidden="true">{expanded() ? '−' : '+'}</span></button>
+                onClick={() => select(expanded() ? undefined : batch)}>{batch.label}<span aria-hidden="true">{expanded() ? '−' : '+'}</span></button>
               <small>第 {numberOf(batch)} 批 · {batch.prior_batch_id ? '沿用实测' : sourceLabels[batch.kind]} · {batch.values.length} 次</small>
             </th>
             <td title={String(batch.mean)}>{resultNumber(batch.mean)} <small>{batch.metric} · {batch.unit}</small></td>
@@ -85,6 +104,9 @@ export default function GoalBatchTable(props: {
             <div class="goal-actions">
               <Show when={batch.table_goal_id && props.goalId && props.workspaceId && props.sessionId}>
                 <button type="button" disabled={loading()} onClick={() => download(batch)}>{batch.generated_table ? '下载读数' : '下载原表'}</button>
+              </Show>
+              <Show when={props.onTransfer && !props.preview && !batch.review_note}>
+                <button type="button" disabled={loading()} onClick={() => transfer(batch)}>带到其他会话</button>
               </Show>
               <Show when={props.onCorrect && !props.batches.some(b => b.supersedes_id === batch.id)}>
                 <button type="button" onClick={() => props.onCorrect?.(batch)}>更正这批数据</button>

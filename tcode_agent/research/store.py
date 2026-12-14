@@ -239,6 +239,7 @@ class ResearchEventStore:
                 "research_resolutions",
                 "research_conflicts",
                 "research_change_events",
+                "research_finding_reviews",
                 "research_finding_versions",
                 "research_findings",
                 "research_checkpoints",

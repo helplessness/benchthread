@@ -19,3 +19,90 @@
 @keyframes feedback-dialog-enter{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}
 @media(prefers-reduced-motion:no-preference){html:not([data-reduce-motion=true]) .feedback-dialog[open]{animation:feedback-dialog-enter 220ms cubic-bezier(.2,.7,.2,1)}}
 @media(max-width:600px){.feedback-dialog>header{padding:22px 20px 18px}.feedback-dialog-body{padding:0 20px 22px}.feedback-dialog h2{font-size:21px}.feedback-dialog-body>p{font-size:16px}}
+
+/* Keep the MCP controls reachable on short desktop windows without changing confirmation dialogs. */
+.mcp-list-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; margin:16px 0 10px }
+.settings-page .mcp-list-head .service-list-title { margin:0 }
+.settings-page .mcp-list-head input[type=search] {
+  width:min(100%,230px); min-height:34px; box-sizing:border-box; padding:6px 10px;
+  border:1px solid var(--tcode-border); border-radius:8px; color:var(--tcode-text);
+  background:var(--tcode-surface); font-size:13px;
+}
+.mcp-list-head input[type=search]:focus-visible { outline:2px solid var(--tcode-accent); outline-offset:2px }
+.feedback-dialog[open]:has(.mcp-editor) {
+  display:flex; flex-direction:column; width:min(610px,calc(100vw - 24px)); max-height:calc(100dvh - 26px);
+  border-radius:16px; overflow:hidden; font-size:14px;
+}
+.feedback-dialog:has(.mcp-editor)>header { padding:12px 18px; gap:12px; flex:none; border:0; border-bottom:1px solid var(--tcode-border) }
+.feedback-dialog:has(.mcp-editor)>header :is(.feedback-dialog-icon,small) { display:none }
+.feedback-dialog:has(.mcp-editor)>header div { min-width:0 }
+.feedback-dialog:has(.mcp-editor)>header h2 {
+  margin:0; font-size:17px; overflow-wrap:anywhere; line-height:1.4; max-height:16dvh; overflow-y:auto;
+}
+.feedback-dialog:has(.mcp-editor)>header button { min-width:34px; min-height:34px; width:34px; height:34px; border-radius:9px; padding:0 }
+.feedback-dialog:has(.mcp-editor)>.feedback-dialog-body {
+  padding:0 18px; min-height:0; overflow:auto; scroll-padding-block:16px 82px; overscroll-behavior:contain; scrollbar-width:thin;
+}
+.feedback-dialog .settings-form.mcp-editor { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; min-width:0; margin:0; padding:14px 0 0; border:none }
+.feedback-dialog .settings-form.mcp-editor :is(label,details,p) { margin:0; min-width:0; overflow-wrap:anywhere }
+.feedback-dialog .mcp-editor .mcp-form-grid { grid-template-columns:repeat(2,minmax(0,1fr)) }
+.feedback-dialog .settings-form.mcp-editor :is(label:not(.settings-toggle),.mcp-form-grid label) { display:grid; gap:5px; font-size:13px; color:var(--tcode-text) }
+.feedback-dialog .settings-form.mcp-editor :is(input:not([type=checkbox]):not([type=radio]),select) {
+  margin:0; padding:7px 10px; min-width:0; max-width:100%; width:100%; min-height:38px;
+  font-size:14px; line-height:1.45; border-radius:8px; box-sizing:border-box;
+}
+.feedback-dialog .settings-form.mcp-editor label.settings-toggle {
+  display:flex; flex-direction:row; align-items:center; justify-content:space-between; gap:16px;
+  padding:8px 0; cursor:pointer; text-align:start;
+}
+.feedback-dialog .settings-form.mcp-editor .settings-toggle :is(b,small) { display:block; text-align:start; line-height:1.55 }
+.feedback-dialog .settings-form.mcp-editor .settings-toggle b { font-size:13px; color:var(--tcode-text) }
+.feedback-dialog .settings-form.mcp-editor .settings-toggle small { font-size:12px; color:var(--tcode-text-muted); margin-top:3px }
+.feedback-dialog .settings-form.mcp-editor .settings-toggle input:focus-visible+i { outline:2px solid var(--feedback-accent); outline-offset:3px }
+.feedback-dialog .mcp-editor>details { border-color:var(--tcode-border); padding-top:6px }
+.feedback-dialog .mcp-editor>details>summary { font-size:13px; font-weight:550; padding-block:6px; color:var(--tcode-text); min-height:32px }
+.feedback-dialog .mcp-editor>details[open]>*+* { margin-top:10px }
+.feedback-dialog .mcp-editor>.feedback-dialog-actions {
+  position:sticky; z-index:1; bottom:0; gap:8px; align-items:center;
+  margin:0; padding:12px 0; background:var(--tcode-surface,#fff); border-top:1px solid var(--tcode-border);
+}
+.feedback-dialog .mcp-editor>.feedback-dialog-actions button { min-height:36px; padding:6px 13px; font-size:13px; border-radius:8px; white-space:nowrap }
+.feedback-dialog .mcp-editor>.feedback-dialog-actions .service-remove { color:var(--tcode-danger,#ae3737); border:1px solid transparent; margin-inline-end:auto }
+@media(max-width:520px) {
+  .feedback-dialog:has(.mcp-editor)>.feedback-dialog-body { padding:0 12px }
+  .feedback-dialog .mcp-editor .mcp-form-grid { grid-template-columns:minmax(0,1fr) }
+  .feedback-dialog .mcp-editor>.feedback-dialog-actions { gap:5px }
+  .feedback-dialog .mcp-editor>.feedback-dialog-actions button { padding-inline:8px; min-width:0 }
+  .feedback-dialog .settings-form.mcp-editor :is(input:not([type=checkbox]):not([type=radio]),select) { font-size:16px }
+}
+@media(max-height:390px) {
+  .feedback-dialog:has(.mcp-editor)>header { padding-block:5px }
+  .feedback-dialog .mcp-editor>.feedback-dialog-actions { padding-block:6px }
+}
+
+.feedback-dialog[open]:has(.schedule-editor,.schedule-history) {
+  display:flex; flex-direction:column; width:min(580px,calc(100vw - 24px)); max-height:calc(100dvh - 28px);
+  border-radius:14px; overflow:hidden;
+}
+.feedback-dialog:has(.schedule-editor,.schedule-history)>header { padding:12px 18px; border-top:0; border-bottom:1px solid var(--tcode-border); flex:none }
+.feedback-dialog:has(.schedule-editor,.schedule-history)>header .feedback-dialog-icon { display:none }
+.feedback-dialog:has(.schedule-editor,.schedule-history)>header h2 { font-size:17px; max-height:15vh; overflow:auto; overflow-wrap:anywhere }
+.feedback-dialog:has(.schedule-editor,.schedule-history)>.feedback-dialog-body { display:flex; flex-direction:column; min-height:0; padding:0 16px; overflow:auto }
+.feedback-dialog .schedule-editor { min-height:0; overflow:auto; padding:14px 5px; scroll-padding:14px; scrollbar-width:thin }
+.feedback-dialog .schedule-editor :is(label,select,input) { min-width:0; max-width:100% }
+.feedback-dialog .schedule-editor textarea { display:block; min-height:98px; resize:vertical; line-height:1.5 }
+.feedback-dialog .schedule-editor :is(input:not([type=radio]):not([type=checkbox]),textarea,select) { font-size:14px; padding:7px 10px; border-radius:8px; min-height:38px }
+.feedback-dialog .schedule-editor textarea[required] { min-height:100px }
+.feedback-dialog .schedule-editor button { padding:5px 10px; min-height:34px; min-width:34px; font-size:13px }
+.feedback-dialog .schedule-editor+.feedback-dialog-actions { flex:none; margin:0; padding:12px 4px; gap:8px }
+.feedback-dialog .schedule-editor+.feedback-dialog-actions button { min-width:0; min-height:36px; padding:6px 12px; font-size:13px; white-space:nowrap }
+.schedule-history { min-height:0; padding:0 4px; font-size:14px; overflow-wrap:anywhere; line-height:1.6 }
+.schedule-history article { padding:14px 0 }
+.schedule-history article+article { border-top:1px solid var(--tcode-border) }
+.schedule-history header { display:flex; flex-wrap:wrap; justify-content:space-between; gap:6px; font-size:12px; color:var(--tcode-text-muted) }
+.schedule-history p { white-space:pre-wrap; margin:8px 0 0 }
+.schedule-history p[role=alert] { color:var(--tcode-danger) }
+@media(max-width:520px) {
+  .feedback-dialog .schedule-editor .grid-cols-2 { grid-template-columns:minmax(0,1fr) }
+  .feedback-dialog .schedule-editor+.feedback-dialog-actions button { padding-inline:8px }
+}

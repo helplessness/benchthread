@@ -563,6 +563,7 @@ class ResearchProjectDeletionManager:
         for table in (
             "research_resolutions",
             "research_change_events",
+            "research_finding_reviews",
             "research_finding_versions",
             "research_knowledge_lint_runs",
             "research_knowledge_links",

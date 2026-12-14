@@ -13,6 +13,7 @@ from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..research.finding_reviews import FindingReviews, ReviewConflict
 from ..research import (
     AttributionCorrectionInput,
     ResearchActivityBuilder,
@@ -57,6 +58,7 @@ from ..workflow.registry import WorkflowTemplateRegistry
 from . import workdirs as workdir_utils
 from .auth import current_user_from_request
 from .state import ServerState
+from .session_transfers import excerpt_sessions
 
 
 router = APIRouter(prefix="/api/research", tags=["research"])
@@ -263,6 +265,28 @@ class ConflictResolveRequest(BaseModel):
 class ConflictReopenRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=4000)
     evidence_ids: list[str] = Field(min_length=1, max_length=1000)
+
+
+class BatchExcerptRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source_session_id: str = Field(min_length=1, max_length=256)
+    target_session_id: str = Field(default="", max_length=256)
+    experiment_id: str = Field(min_length=1, max_length=256)
+    record_id: str = Field(min_length=1, max_length=512)
+    batch_id: str = Field(min_length=1, max_length=256)
+    sha256: str = Field(default="", pattern=r"^[a-f0-9]{64}$")
+
+
+class FindingReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    finding_revision: int = Field(ge=1)
+    statement_excerpt: str = Field(min_length=1, max_length=4000)
+    source_key: str = Field(min_length=1, max_length=550)
+    source_version: str = Field(pattern=r"^[a-f0-9]{64}$")
+    expected_review_id: str = Field(default="", max_length=64)
+    relation: str = Field(min_length=1, max_length=40)
+    decision: str = Field(min_length=1, max_length=40)
+    reason: str = Field(min_length=1, max_length=2000)
 
 
 class KnowledgeLinkRequest(BaseModel):
@@ -3053,6 +3077,65 @@ async def list_research_findings(
         workdir=_workspace_path(context),
     )
     return {"count": len(findings), "findings": [item.to_dict() for item in findings]}
+
+
+def _finding_reviews(request, research_id, *, write=False):
+    manager = _knowledge_manager(_workspace_context(request), load_research_settings(), require_active=write)
+    try:
+        return FindingReviews(research_id, manager)
+    except ValueError as exc:
+        raise HTTPException(404, "课题不存在或不可访问") from exc
+
+
+@router.post("/projects/{research_id}/batch-excerpt")
+async def resolve_batch_excerpt(research_id: str, payload: BatchExcerptRequest, request: Request):
+    """Preview a saved batch, or verify its version for a particular destination."""
+    context = _workspace_context(request)
+    if bool(payload.target_session_id) != bool(payload.sha256):
+        raise HTTPException(422, "转交时必须同时指定目标会话和快照版本")
+    source, target = await excerpt_sessions(context, payload.source_session_id, payload.target_session_id)
+    origin = source.metadata or {}
+    if origin.get("mode") != "research" or origin.get("research_id") != research_id:
+        raise HTTPException(409, "来源会话已不属于当前课题")
+    if target and (target.metadata or {}).get("research_id") not in (None, "", research_id):
+        raise HTTPException(409, "目标会话属于其他课题")
+    try:
+        return await asyncio.to_thread(lambda: _finding_reviews(request, research_id).batch_excerpt(
+            payload.experiment_id, payload.record_id, payload.batch_id, payload.sha256))
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ReviewConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.get("/projects/{research_id}/finding-reviews")
+async def list_finding_reviews(research_id: str, request: Request):
+    return await asyncio.to_thread(lambda: _finding_reviews(request, research_id).list())
+
+
+@router.get("/projects/{research_id}/finding-reviews/source")
+async def get_finding_review_source(
+    research_id: str, request: Request, key: str = Query(..., min_length=1, max_length=550),
+):
+    try:
+        return await asyncio.to_thread(lambda: _finding_reviews(request, research_id).source(key))
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/projects/{research_id}/findings/{finding_id}/reviews")
+async def record_finding_review(
+    research_id: str, finding_id: str, payload: FindingReviewRequest, request: Request,
+):
+    try:
+        return await asyncio.to_thread(lambda: _finding_reviews(request, research_id, write=True).record(
+            finding_id, **payload.model_dump()))
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ReviewConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @router.post("/projects/{research_id}/findings")

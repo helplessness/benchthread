@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 26
+SCHEMA_VERSION = 27
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS research_schema_meta (
@@ -448,6 +448,31 @@ CREATE INDEX IF NOT EXISTS idx_research_findings_owner_project
     ON research_findings(
         tenant_id, user_id, workspace_id, research_id, status, updated_at
     );
+
+-- A human interpretation belongs to one exact statement and one versioned
+-- source. Recording a different interpretation never rewrites a finding.
+CREATE TABLE IF NOT EXISTS research_finding_reviews (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    review_id TEXT NOT NULL UNIQUE,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    research_id TEXT NOT NULL,
+    finding_id TEXT NOT NULL REFERENCES research_findings(finding_id),
+    finding_revision INTEGER NOT NULL,
+    statement_excerpt TEXT NOT NULL,
+    source_key TEXT NOT NULL,
+    source_title TEXT NOT NULL,
+    source_version TEXT NOT NULL,
+    source_locator TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_finding_reviews_owner
+    ON research_finding_reviews(tenant_id, user_id, workspace_id, research_id, finding_id, source_key, sequence);
 
 CREATE TABLE IF NOT EXISTS research_finding_versions (
     version_id TEXT PRIMARY KEY,

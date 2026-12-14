@@ -1,4 +1,7 @@
-import { For, Show, createSignal } from 'solid-js';
+import { For, Show, createSignal, onCleanup } from 'solid-js';
+import { readBatchExcerpt, excerptEvent } from '../api/sessionExcerpt';
+import { sessionStore } from '../stores/session';
+import { researchLink } from '../utils/sessionPlaces';
 import { downloadExperimentOutput, type ResearchExperiment } from '../api/research';
 import { jobLabel, localStamp } from '../utils/goalResearch';
 import { goalLabels } from '../utils/goalStatus';
@@ -6,6 +9,7 @@ import { researchFieldLabel, researchValueText } from '../utils/userFacingLabels
 import ResearchRecordDetails from './ResearchRecordDetails';
 import GoalBatchTable from './GoalBatchTable';
 import './ResearchExperimentRecords.css';
+import type { SessionReading } from '../stores/sessionPlaces';
 
 function recordStatus(status:string) {
   if (status === 'completed') return '已结束';
@@ -13,9 +17,17 @@ function recordStatus(status:string) {
   return goalLabels[status as keyof typeof goalLabels] || '已记录';
 }
 
-export function ResearchExperimentRecords(props:{item:ResearchExperiment; workspaceId?:string}) {
+export function ResearchExperimentRecords(props:{item:ResearchExperiment; workspaceId?:string; reading?:SessionReading}) {
+  const controller = new AbortController();
+  onCleanup(() => controller.abort());
   const records = () => (props.item.goal_records || []).slice().reverse();
   const outputs = () => props.item.output_artifacts || [];
+  const saved = props.reading?.batch;
+  const recordId = saved?.experimentId === props.item.experiment_id && records().find(record =>
+    record.id === saved.recordId && record.revision === saved.revision &&
+    record.batches.some(batch => batch.id === saved.batchId && batch.sha256 === saved.sha256)
+  )?.id;
+  if (saved?.experimentId === props.item.experiment_id && !recordId && props.reading) props.reading.batch = undefined;
   const [saving,setSaving] = createSignal<number>();
   const [error,setError] = createSignal('');
   const download = async (index:number) => {
@@ -26,10 +38,10 @@ export function ResearchExperimentRecords(props:{item:ResearchExperiment; worksp
   };
   return <div class="experiment-records">
     <Show when={records().length}>
-      <details>
+      <details open={Boolean(recordId)}>
         <summary>目标与数据快照 · {records().length} 份</summary>
         <For each={records()}>{record =>
-          <details>
+          <details open={record.id === recordId}>
             <summary>{record.saved_at && new Date(record.saved_at).toLocaleString()} · {record.batches.length} 批 · {recordStatus(record.status)}</summary>
             <p>目标 v{record.revision} · {record.objective}</p>
             <p>完成条件 · {record.criteria}</p>
@@ -37,7 +49,27 @@ export function ResearchExperimentRecords(props:{item:ResearchExperiment; worksp
             <Show when={record.progress}><p>当时进展 · {record.progress}</p></Show>
             <Show when={record.next_step}><p>计划下一步 · {record.next_step}</p></Show>
             <Show when={record.batches.length}><GoalBatchTable batches={record.batches} usage={record.batch_usage} limit={5} sessionId={record.session_id}
-              workspaceId={props.workspaceId} goalId={record.goal_id}/></Show>
+              workspaceId={props.workspaceId} goalId={record.goal_id}
+              onTransfer={props.reading && props.workspaceId ? async batch => {
+                const sourceId = sessionStore.currentSessionId();
+                if (!sourceId || researchLink(sessionStore.currentSession()) !== props.item.research_id) {
+                  throw new Error('当前会话的课题关联已变化。');
+                }
+                const preview = await readBatchExcerpt({
+                  research_id: props.item.research_id, experiment_id: props.item.experiment_id,
+                  record_id: record.id, batch_id: batch.id,
+                }, props.workspaceId!, sourceId, undefined, controller.signal);
+                if (controller.signal.aborted || sessionStore.currentSessionId() !== sourceId) return;
+                window.dispatchEvent(new CustomEvent(excerptEvent, {detail:preview}));
+              } : undefined}
+              initialBatchId={record.id === recordId ? saved?.batchId : undefined}
+              onSelectBatch={batch => {
+                if (!props.reading) return;
+                props.reading.batch = batch ? {
+                  experimentId: props.item.experiment_id, recordId: record.id,
+                  revision: record.revision, batchId: batch.id, sha256: batch.sha256,
+                } : undefined;
+              }}/></Show>
             <For each={record.files}>{file => <p class="experiment-version">{file.relative_path}<code title={file.sha256}>{file.sha256.slice(0,12)}</code></p>}</For>
             <For each={record.jobs}>{job => <p>{job.tool || job.server || 'MCP'} · {jobLabel(job)} · {localStamp(job.received_at || job.updated_at)} <code>{job.identifier}</code></p>}</For>
           </details>

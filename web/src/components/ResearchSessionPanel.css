@@ -88,13 +88,13 @@
   box-shadow: 0 0 0 3px rgb(120 134 90 / 13%);
 }
 
-.research-session-panel button {
+.research-session-panel button:not(.feedback-primary) {
   border-color: #c8c2b4 !important;
   background: #fffefa;
   color: #363a31 !important;
 }
 
-.research-session-panel button:hover:not(:disabled) {
+.research-session-panel button:not(.feedback-primary):hover:not(:disabled) {
   border-color: #78865a !important;
   background: #f3f2e9;
   color: #1f2418 !important;

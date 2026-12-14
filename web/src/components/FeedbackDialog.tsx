@@ -9,7 +9,14 @@ export default function FeedbackDialog(props:{title:string;tone?:Tone;eyebrow?:s
   const tone=()=>props.tone||'info';
   onMount(()=>dialog.showModal());
   onCleanup(()=>dialog.close());
-  return <dialog ref={dialog} class="feedback-dialog" data-tone={tone()} aria-labelledby={titleId} onKeyDown={event=>event.stopPropagation()} onCancel={event=>{event.preventDefault();props.onClose();}}>
+  return <dialog ref={dialog} class="feedback-dialog" data-tone={tone()} aria-labelledby={titleId}
+    onKeyDown={event=>{
+      event.stopPropagation();
+      if (event.key!=='Escape' || event.defaultPrevented || event.isComposing) return;
+      event.preventDefault();
+      if (!event.repeat) props.onClose();
+    }}
+    onCancel={event=>{event.preventDefault();props.onClose();}}>
     <header><span class="feedback-dialog-icon" aria-hidden="true">{props.icon ?? <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/>{tone()==='success'?<path d="m8 12 3 3 5-6"/>:<><path d="M12 7v6"/><path d="M12 17h.01"/></>}</svg>}</span><div><small>{props.eyebrow ?? ('TCode · ' + (tone()==='success'?'操作完成':tone()==='danger'?'谨慎操作':tone()==='warning'?'操作确认':'操作提示'))}</small><h2 id={titleId}>{props.title}</h2></div>
       <Show when={props.closeButton}><button type="button" class="feedback-close" aria-label="关闭" disabled={props.busy} onClick={props.onClose}>×</button></Show>
     </header>

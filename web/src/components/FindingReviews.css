@@ -1,0 +1,42 @@
+.finding-reviews { font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+.review-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.review-toolbar h2, .review-toolbar b:first-child, .review-toolbar small:first-child { margin-right: auto; }
+.finding-reviews small, .finding-editor small { font-size: 12px; color: var(--tcode-text-muted); display: block; }
+.finding-reviews button:not(dialog button) {
+  border: 1px solid var(--tcode-border);
+  padding: 4px 10px;
+  font-size: 13px;
+  color: var(--tcode-primary-strong, var(--tcode-primary));
+  background: var(--tcode-surface);
+  border-radius: 7px;
+}
+.finding-reviews button:not(dialog button):is(:hover, [aria-pressed=true]) { background: var(--tcode-surface-soft); }
+.review-statement { font-size: 15px; margin-block: 10px; }
+.review-entry { padding: 12px 0; border-top: 1px solid var(--tcode-border); font-size: 13px; }
+.review-entry[data-changed=true] > .review-toolbar > b:last-child { color: #98511a; }
+.review-entry p, .review-entry .review-toolbar, .review-entry blockquote { margin-block: 7px; }
+.review-entry blockquote { border-left: 3px solid var(--tcode-primary); padding-left: 10px; white-space: pre-wrap; }
+.review-entry[data-changed=true] blockquote { background: #f8e8c8; border-color: #bb6f2c; color: #53381e; padding-block: 5px; }
+.review-entry summary { cursor: pointer; }
+.review-prior, .review-source { background: var(--tcode-bg); padding: 10px 12px; border-radius: 10px; margin-block: 10px; }
+.finding-editor { font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.finding-editor .review-source { background: var(--tcode-surface-soft); }
+.finding-editor .review-source p { max-height: 18dvh; overflow-y: auto; white-space: pre-wrap; }
+.finding-editor label { display: block; margin-top: 9px; font-weight: 550; min-width: 0; }
+.feedback-dialog .finding-editor :is(select, textarea) {
+  display: block;
+  width: 100%;
+  background: var(--tcode-surface);
+  color: var(--tcode-text);
+  font-weight: 400;
+  border-radius: 7px;
+  border: 1px solid var(--tcode-border);
+  margin-block: 5px;
+  padding: 7px;
+  font-size: 14px;
+}
+.finding-editor [role=alert] { color: var(--tcode-danger, #993518); }
+.review-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 10px; }
+.feedback-dialog:has(.finding-editor) { width: min(620px, 100vw - 20px); }
+.feedback-dialog:has(.finding-editor) > header { padding-block: 15px 7px; }
+.feedback-dialog:has(.finding-editor) .feedback-dialog-actions { padding-top: 14px; margin-top: 12px; }
