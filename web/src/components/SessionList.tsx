@@ -5,18 +5,13 @@ import FolderIcon from './FolderIcon';
 import { useClientPlatform } from '../clientPlatform';
 import { For, Show, createSignal, createEffect, createMemo, onMount, onCleanup } from 'solid-js';
 import { Portal } from 'solid-js/web';
-import {
-  sanitizeMessageVerification,
-  sanitizeToolCall,
-  sessionStore,
-  type ToolCall,
-} from '../stores/session';
+import { sessionStore } from '../stores/session';
+import { sessionFromSummary, sessionTimestamp as normalizeTimestampMs, type SessionNavigator } from '../stores/sessionNavigation';
+import { researchLink } from '../utils/sessionPlaces';
 import {
   getMCPServers,
   getSessionList,
-  getSession,
   getSessionUsageSummary,
-  markSessionAsyncCompletionsRead,
   deleteSession as deleteSessionApi,
   clearWorkspaceSessions,
   previewWorkspaceSessionDeletion,
@@ -37,12 +32,9 @@ import {
   type WorkdirItem,
 } from '../api/client';
 import { listResearchProjects } from '../api/research';
-import { isFixedTeamBootstrapAgent } from '../utils/teamRegistry';
-import { restoredSchedulerMode } from '../utils/schedulerCapabilities';
-import { mergeWithLocalSyntheticMessages, shouldApplyHydratedSession, shouldApplySessionSelection } from '../utils/messageSnapshots';
 import {
   taskRuntimeSessionOutcomeBadge,
-  pendingQuestionSessions, sessionAttention, type RuntimeNotice,
+  pendingQuestionSessions, sessionAttention, sessionWorkspaceId, type RuntimeNotice,
 } from '../utils/sessionRuntimeNotices';
 import { preferenceKeys, readPreference } from '../utils/userPreferences';
 import UsageDetailModal from './UsageDetailModal';
@@ -51,6 +43,7 @@ import { parseWorkspaceList, sessionWorkspaceKey, workspaceAccentHue, type Works
 import { watchWorkspaceMenus, watchSessionMenu } from '../utils/workspaceMenu';
 
 interface SessionListProps {
+  navigation: SessionNavigator;
   workspaceLabel?: (id: string) => string;
   workdirs: () => WorkdirItem[];
   refreshDirectory: () => Promise<WorkdirItem[]>;
@@ -69,8 +62,6 @@ interface SessionListProps {
 
 export default function SessionList(props: SessionListProps) {
   let disposed = false;
-  let selectionRequestRevision = 0;
-  let loadingSessionId = '';
   const inFlight = new Set<string>();
   const [mcpServers, setMcpServers] = createSignal<MCPServerStatus[]>([]);
   const [showWorkdirModal, setShowWorkdirModal] = createSignal(false);
@@ -96,10 +87,13 @@ export default function SessionList(props: SessionListProps) {
   const [deleteConfirmation, setDeleteConfirmation] = createSignal<{sessionId:string;title:string} | null>(null);
   const [sessionSearch, setSessionSearch] = createSignal('');
   const [searchOpen, setSearchOpen] = createSignal(false);
+  let sessionMenuTrigger: HTMLElement | undefined;
+  let menuFocusIndex = 0;
   let searchInput!: HTMLInputElement;
   let searchButton!: HTMLButtonElement;
   const closeSessionSearch = () => { setSessionSearch(''); setSearchOpen(false); searchButton.focus(); };
   const [sessionFilter, setSessionFilter] = createSignal<'all' | 'active' | 'attention' | 'completed'>('all');
+  const filtering = () => Boolean(sessionSearch().trim()) || sessionFilter() !== 'all';
   const [pinnedSessions, setPinnedSessions] = createSignal<string[]>(
     (() => { try { const value = JSON.parse(localStorage.getItem('tcode.pinned-sessions') || '[]'); return Array.isArray(value) ? value.map(String) : []; } catch { return []; } })(),
   );
@@ -145,14 +139,6 @@ export default function SessionList(props: SessionListProps) {
     onCleanup(()=>document.removeEventListener('pointerdown',dismiss));
   });
 
-  const normalizeTimestampMs = (value: unknown, fallback = Date.now()) => {
-    const raw = Number(value);
-    if (!Number.isFinite(raw) || raw <= 0) return fallback;
-    // 10~11 位通常是秒级时间戳，统一转成毫秒。
-    if (raw < 1_000_000_000_000) return raw * 1000;
-    return raw;
-  };
-
   const getSessionDisplayTimestamp = (session: { updated_at?: number; created_at?: number }) => {
     const updatedAt = normalizeTimestampMs(session.updated_at, 0);
     if (updatedAt > 0) return updatedAt;
@@ -179,43 +165,18 @@ export default function SessionList(props: SessionListProps) {
   const getSidebarSessions = async () => {
     const revision = ++sidebarListRequest;
     const result = await getSessionList({ includeArchiveCounts: true });
-    if (!disposed && revision > archiveCountsRevision) {
-      archiveCountsRevision = revision;
-      setArchiveCounts(new Map(Object.entries(result.archiveCounts)));
-    }
+    if (disposed || revision <= archiveCountsRevision) return;
+    archiveCountsRevision = revision;
+    setArchiveCounts(new Map(Object.entries(result.archiveCounts)));
     return result.sessions;
   };
 
   const loadSessions = async () => {
     try {
       const sessions = await getSidebarSessions();
-      if (disposed) return;
-      const frontendSessions = sessions.map(s => ({
-        title: s.title,
-        status: s.status,
-        is_archived: Boolean(s.is_archived),
-        archived_at: s.archived_at ? normalizeTimestampMs(s.archived_at) : undefined,
-        session_id: s.session_id,
-        messages: [],
-        created_at: normalizeTimestampMs(s.created_at),
-        updated_at: normalizeTimestampMs(s.updated_at),
-        agent_name: s.agent_name,
-        workspace_id: String(s.workspace_id || ''),
-        workdir: s.workdir,
-        workdir_name: s.workdir_name,
-        task_runtime: s.task_runtime,
-        goal_terminal_status: s.goal_terminal_status,
-        goal_status: s.goal_status,
-        async_completion_unread_count: Number(s.async_completion_unread_count || 0),
-        pending_question_ids: s.pending_question_ids,
-        pending_permission_id: s.pending_permission_id,
-        mode: s.mode === 'research' ? 'research' as const : 'general' as const,
-        research_id: String(s.research_id || ''),
-        mode_source: String(s.mode_source || 'default'),
-        archive_cause: String(s.archive_cause || ''),
-        archive_locked: Boolean(s.archive_locked),
-        scheduler_mode: sessionStore.sessions().find(item => item.session_id === s.session_id)?.scheduler_mode || 'supervisor' as const,
-      }));
+      if (!sessions) return;
+      const known = new Map(sessionStore.sessions().map(item => [item.session_id, item]));
+      const frontendSessions = sessions.map(item => sessionFromSummary(item, known.get(item.session_id)));
       sessionStore.mergeSessions(frontendSessions, 'active');
 
       if (sessions.length > 0) {
@@ -225,65 +186,7 @@ export default function SessionList(props: SessionListProps) {
         const targetSessionId =
           currentId && backendIds.has(currentId) ? currentId : sessions[0].session_id;
 
-        if (targetSessionId) {
-          const sessionData = await getSession(targetSessionId);
-          if (disposed) return;
-          if (sessionData) {
-            if (!shouldApplyHydratedSession(sessionStore.currentSessionId(), targetSessionId)) return;
-            const activeSessionId = sessionStore.currentSessionId();
-            const localMessages = shouldApplyHydratedSession(activeSessionId, targetSessionId)
-              ? sessionStore.messages()
-              : sessionStore.sessions().find(
-                  (item) => item.session_id === targetSessionId,
-                )?.messages || [];
-            const messages = mergeWithLocalSyntheticMessages(localMessages, sessionData.messages.map((m: any) => ({
-              id: m.id,
-              role: m.role,
-              content: m.content,
-              presentation: m.presentation,
-              content_blocks: m.content_blocks,
-              research_grounding: m.research_grounding,
-              verification: sanitizeMessageVerification(m.verification),
-              metadata: m.metadata,
-              tool_calls: Array.isArray(m.tool_calls)
-                ? m.tool_calls
-                    .map((tc: any) => sanitizeToolCall(tc))
-                    .filter((tc: ToolCall | null): tc is ToolCall => tc !== null)
-                : undefined,
-              usage: m.usage ? {
-                prompt_tokens: m.usage.prompt_tokens,
-                completion_tokens: m.usage.completion_tokens,
-                total_tokens: m.usage.total_tokens,
-              } : undefined,
-            })));
-            sessionStore.upsertSession({
-              session_id: targetSessionId,
-              title: sessionData.title,
-              status: sessionData.status,
-              is_archived: Boolean(sessionData.is_archived),
-              archived_at: sessionData.archived_at
-                ? normalizeTimestampMs(sessionData.archived_at)
-                : undefined,
-              messages,
-              created_at: normalizeTimestampMs(sessionData.created_at),
-              updated_at: normalizeTimestampMs(sessionData.updated_at),
-              agent_name: sessionData.agent_name || '',
-              workspace_id: String(sessionData.workspace_id || ''),
-              workdir: String(sessionData.workdir || ''),
-              workdir_name: String(sessionData.workdir_name || ''),
-              mode: sessionData.mode === 'research' ? 'research' : 'general',
-              research_id: String(sessionData.research_id || ''),
-              mode_source: String(sessionData.mode_source || 'default'),
-              archive_cause: String(sessionData.archive_cause || ''),
-              archive_locked: Boolean(sessionData.archive_locked),
-              scheduler_mode: restoredSchedulerMode(sessionData.metadata),
-              metadata: sessionData.metadata || {},
-            });
-            if (shouldApplyHydratedSession(sessionStore.currentSessionId(), targetSessionId)) {
-              sessionStore.switchSession(targetSessionId);
-            }
-          }
-        }
+        if (targetSessionId) await props.navigation.open(targetSessionId, {hydrate: true});
       }
     } catch (e) {
       console.error('Failed to load sessions:', e);
@@ -292,33 +195,32 @@ export default function SessionList(props: SessionListProps) {
 
   const refreshTaskRuntimeSummaries = async () => {
     try {
+      // The server returns all visible top-level active sessions. Reconcile
+      // removals as well as links, including changes made in another window.
+      // Do not undo a create, archive or rebind while the request was in flight.
+      const before = new Map(sessionStore.sessions().map(item => [item.session_id, item]));
       const summaries = await getSidebarSessions();
-      if (disposed) return;
-      if (summaries.length === 0) return;
-      const runtimeBySession = new Map(
-        summaries.map(item => [item.session_id, {
-          taskRuntime: item.task_runtime,
-          goalTerminalStatus: item.goal_terminal_status,
-          goalStatus: item.goal_status,
-          unreadCount: Number(item.async_completion_unread_count || 0),
-          questionIds: item.pending_question_ids,
-          permissionId: item.pending_permission_id,
-          updatedAt: normalizeTimestampMs(item.updated_at),
-        }]),
-      );
-      sessionStore.setSessions(prev => prev.map(session => {
-        const update = runtimeBySession.get(session.session_id);
-        return update ? {
-          ...session,
-          task_runtime: update.taskRuntime,
-          goal_terminal_status: update.goalTerminalStatus,
-          goal_status: update.goalStatus,
-          async_completion_unread_count: update.unreadCount,
-          pending_question_ids: update.questionIds,
-          pending_permission_id: update.permissionId,
-          updated_at: Math.max(session.updated_at || 0, update.updatedAt || 0),
-        } : session;
-      }));
+      if (!summaries) return;
+      const current = new Map(sessionStore.sessions().map(item => [item.session_id, item]));
+      const incoming = summaries.flatMap(item => {
+        const known = current.get(item.session_id);
+        const prior = before.get(item.session_id);
+        if (prior && !known || known?.is_archived && !prior?.is_archived) return [];
+        if (known && (!prior || researchLink(known) !== researchLink(prior))) return [known];
+        const summary = sessionFromSummary(item, known);
+        if (known) {
+          summary.updated_at = Math.max(known.updated_at, summary.updated_at);
+          summary.agent_name = known.agent_name || summary.agent_name;
+        }
+        return [summary];
+      });
+      for (const [id, item] of current) {
+        if (!item.is_archived && (!before.has(id) || before.get(id)?.is_archived)) incoming.push(item);
+      }
+      const active = sessionStore.currentSessionId();
+      sessionStore.mergeSessions(incoming, 'active');
+      const next = sessionStore.currentSessionId();
+      if (next && active !== next) await props.navigation.open(next, {hydrate: true});
     } catch (e) {
       console.error('Failed to refresh session runtime summaries:', e);
     }
@@ -340,9 +242,17 @@ export default function SessionList(props: SessionListProps) {
       if (event?.target instanceof Element && event.target.closest('.session-context-menu')) return;
       setContextMenu(null);
     };
-    const closeContextMenuOnKey = (event: KeyboardEvent) => { if (event.key === 'Escape') closeContextMenu(); };
+    const closeContextMenuOnKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || !contextMenu()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeContextMenu();
+      sessionMenuTrigger?.focus({preventScroll:true});
+    };
     document.addEventListener('pointerdown', closeContextMenu);
     document.addEventListener('keydown', closeContextMenuOnKey);
+    const menuHost = sessionScroll.closest('.studio-explorer') ?? sessionScroll;
+    menuHost.addEventListener('scroll', closeContextMenu, true);
     window.addEventListener('blur', closeContextMenu);
     void loadSessions();
     void poll('usage', loadUsageSummary);
@@ -353,6 +263,7 @@ export default function SessionList(props: SessionListProps) {
       clearInterval(usageInterval);
       document.removeEventListener('pointerdown', closeContextMenu);
       document.removeEventListener('keydown', closeContextMenuOnKey);
+      menuHost.removeEventListener('scroll', closeContextMenu, true);
       window.removeEventListener('blur', closeContextMenu);
     });
   });
@@ -394,9 +305,8 @@ export default function SessionList(props: SessionListProps) {
   const openWorkdirModal = async () => {
     setWorkdirError('');
     const current = await refreshWorkdirs();
-    if (current.length > 0) {
-      setSelectedWorkdirName(current[0].name);
-    }
+    const active = sessionWorkspaceId(sessionStore.currentSession());
+    setSelectedWorkdirName(current.find(row => row.name === active)?.name || current[0]?.name || '');
     setManageWorkdirs(false);
     setShowWorkdirModal(true);
   };
@@ -563,114 +473,9 @@ export default function SessionList(props: SessionListProps) {
   };
 
   const handleSelectSession = async (sessionId: string) => {
-    if (
-      sessionStore.currentSessionId() === sessionId
-      && (loadingSessionId === sessionId || sessionStore.messages().length > 0)
-    ) {
-      props.onOpenHome?.();
-      if (window.innerWidth < 1024) props.onSelect?.();
-      return;
-    }
-    const requestRevision = ++selectionRequestRevision;
-    loadingSessionId = sessionId;
-    // Switch session in store first
-    sessionStore.switchSession(sessionId);
-    props.onOpenHome?.();
-    
-    // Load messages from backend
-    try {
-      const sessionData = await getSession(sessionId);
-      if (sessionData && sessionData.messages) {
-        if (!shouldApplySessionSelection(
-          sessionStore.currentSessionId(),
-          sessionId,
-          requestRevision,
-          selectionRequestRevision,
-        )) return;
-        const activeSessionId = sessionStore.currentSessionId();
-        const localMessages = shouldApplyHydratedSession(activeSessionId, sessionId)
-          ? sessionStore.messages()
-          : sessionStore.sessions().find(
-              (item) => item.session_id === sessionId,
-            )?.messages || [];
-        const messages = mergeWithLocalSyntheticMessages(localMessages, sessionData.messages.map((m: any) => ({
-          id: m.id,
-          role: m.role,
-          content: m.content,
-          presentation: m.presentation,
-          content_blocks: m.content_blocks,
-          research_grounding: m.research_grounding,
-          verification: sanitizeMessageVerification(m.verification),
-          metadata: m.metadata,
-          tool_calls: Array.isArray(m.tool_calls)
-            ? m.tool_calls
-                .map((tc: any) => sanitizeToolCall(tc))
-                .filter((tc: ToolCall | null): tc is ToolCall => tc !== null)
-            : undefined,
-          usage: m.usage ? {
-            prompt_tokens: m.usage.prompt_tokens,
-            completion_tokens: m.usage.completion_tokens,
-            total_tokens: m.usage.total_tokens,
-          } : undefined,
-        })));
-        sessionStore.upsertSession({
-          session_id: sessionId,
-          title: sessionData.title,
-          status: sessionData.status,
-          is_archived: Boolean(sessionData.is_archived),
-          archived_at: sessionData.archived_at
-            ? normalizeTimestampMs(sessionData.archived_at)
-            : undefined,
-          messages,
-          created_at: normalizeTimestampMs(sessionData.created_at),
-          updated_at: normalizeTimestampMs(sessionData.updated_at),
-          agent_name: sessionData.agent_name || '',
-          workspace_id: String(sessionData.workspace_id || ''),
-          workdir: String(sessionData.workdir || ''),
-          workdir_name: String(sessionData.workdir_name || ''),
-          mode: sessionData.mode === 'research' ? 'research' : 'general',
-          research_id: String(sessionData.research_id || ''),
-          mode_source: String(sessionData.mode_source || 'default'),
-          archive_cause: String(sessionData.archive_cause || ''),
-          archive_locked: Boolean(sessionData.archive_locked),
-          scheduler_mode: restoredSchedulerMode(sessionData.metadata),
-          metadata: sessionData.metadata || {},
-        });
-        if (shouldApplyHydratedSession(sessionStore.currentSessionId(), sessionId)) {
-          sessionStore.switchSession(sessionId);
-        }
-        if (Number(sessionData.metadata?.async_completion_events?.length || 0) > 0) {
-          void markSessionAsyncCompletionsRead(sessionId).catch((error) => {
-            console.error('Failed to mark async completions read:', error);
-          });
-          sessionStore.setSessions((prev) => prev.map((item) => (
-            item.session_id === sessionId
-              ? { ...item, async_completion_unread_count: 0 }
-              : item
-          )));
-        }
-        const sessionAgentName = sessionData.agent_name || '';
-        if (sessionAgentName && isFixedTeamBootstrapAgent(sessionAgentName)) {
-          try {
-            const resp = await bootstrapSession(sessionAgentName, sessionId);
-            sessionStore.updateSessionAgent(sessionId, resp.agent_name || sessionAgentName);
-            sessionStore.refreshSubagents();
-          } catch (e) {
-            console.error('Failed to bootstrap fixed team on session switch:', e);
-            sessionStore.setStatus('固定团队初始化失败');
-          }
-        }
-      }
-    } catch (e) {
-      console.error('Failed to load session messages:', e);
-    } finally {
-      if (requestRevision === selectionRequestRevision) loadingSessionId = '';
-    }
-    
-    // Only call onSelect on mobile (screen width < 1024px)
-    if (window.innerWidth < 1024) {
-      props.onSelect?.();
-    }
+    const opened = await props.navigation.open(sessionId);
+    if (!disposed && opened && window.innerWidth < 1024) props.onSelect?.();
+    return opened;
   };
 
   const handleDeleteSession = async (sessionId: string) => {
@@ -794,19 +599,23 @@ export default function SessionList(props: SessionListProps) {
   const openSessionMenu = async (event: MouseEvent, sessionId: string, title: string) => {
     event.preventDefault();
     event.stopPropagation();
+    sessionMenuTrigger = event.currentTarget as HTMLElement;
+    const rect = sessionMenuTrigger.getBoundingClientRect();
+    const keyboard = event.clientX === 0 && event.clientY === 0;
+    menuFocusIndex = 0;
     const session = sessionStore.sessions().find(item => item.session_id === sessionId);
     const pendingMenu = {
       sessionId, title, researchId: '', researchTitle: '',
       researchUnavailableReason: '正在读取研究课题…',
-      isResearch: session?.mode === 'research',
-      x: event.clientX,
-      y: event.clientY,
+      isResearch: Boolean(researchLink(session)),
+      x: keyboard ? rect.left : event.clientX,
+      y: keyboard ? rect.bottom : event.clientY,
     };
     setContextMenu(pendingMenu);
     let researchId = '';
     let researchTitle = '';
     let researchUnavailableReason = '';
-    if (session?.mode !== 'research') {
+    if (!researchLink(session)) {
       const workspaceId = String(
         session?.workspace_id
         || session?.metadata?.workspace_id
@@ -882,8 +691,8 @@ export default function SessionList(props: SessionListProps) {
   const openSessionRow = (id: string) => {
     const action = sessionFilter() === 'attention' ? attention(id) : null;
     if (action?.kind === 'review') return props.onOpenReview(action.notice);
-    void handleSelectSession(id).then(async () => {
-      if (!action || sessionStore.currentSessionId() !== id) return;
+    void handleSelectSession(id).then(async opened => {
+      if (!opened || !action || sessionStore.currentSessionId() !== id) return;
       await getChatRuntimeStatus(id);
       if (sessionStore.currentSessionId() === id) props.onOpenInteraction(id, action.kind);
     });
@@ -976,7 +785,7 @@ export default function SessionList(props: SessionListProps) {
           </button></Show>
         </div>
 
-        <button
+        <Show when={!props.embedded}><button
           onClick={handleNewSession}
           class="task-create-primary mt-5 flex w-full items-center justify-center gap-2 px-4 text-sm font-semibold"
         >
@@ -984,12 +793,12 @@ export default function SessionList(props: SessionListProps) {
             <path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2Z" />
           </svg>
           新建任务
-        </button>
+        </button></Show>
 
         <div class="session-shortcuts-secondary mt-5 space-y-1 text-xs">
           <button
             type="button"
-            aria-label="返回当前聊天"
+            aria-label="返回当前聊天" data-hint=""
             class="flex w-full items-center gap-3 rounded-lg border border-[#38bdf8]/25 bg-[#38bdf8]/10 px-3 py-2 text-[#8ed5ff] transition-colors hover:bg-[#38bdf8]/16"
             onClick={() => props.onOpenHome?.()}
           >
@@ -997,11 +806,10 @@ export default function SessionList(props: SessionListProps) {
               <path d="M3 13h8V3H3v10Zm0 8h8v-6H3v6Zm10 0h8V11h-8v10Zm0-18v6h8V3h-8Z" />
             </svg>
             <span>主页</span>
-            <span class="studio-rail-label" role="tooltip">返回当前聊天</span>
           </button>
           <button
             type="button"
-            aria-label="历史记录"
+            aria-label="历史记录" data-hint="查看历史记录"
             class="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-[#7f8b93] transition-colors hover:bg-[#171c20] hover:text-[#dee3e8]"
             onClick={() => props.onOpenHistory?.()}
           >
@@ -1009,7 +817,6 @@ export default function SessionList(props: SessionListProps) {
               <path d="M13 3a9 9 0 1 0 8.95 10H20a7 7 0 1 1-2.05-4.95l-3.95 3.95H21V5l-3.64 3.64A8.96 8.96 0 0 0 13 3Z" />
             </svg>
             <span>历史记录</span>
-            <span class="studio-rail-label" role="tooltip">查看历史记录</span>
           </button>
         </div>
       </div>
@@ -1017,7 +824,7 @@ export default function SessionList(props: SessionListProps) {
       <div class="session-list-header shrink-0 px-2 py-2">
         <div ref={recentSessionsRef} class="mb-2 flex items-center justify-between">
           <div>
-            <div class="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#7bd0ff]">最近任务</div>
+            <div class="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#7bd0ff]">{grouped() ? '工作区' : '最近任务'}</div>
           </div>
           <div class="rounded-full border border-[#3e484f] bg-[#171c20] px-2 py-1 text-[10px] text-[#bdc8d1]">
             {visibleSessions().length}
@@ -1027,19 +834,19 @@ export default function SessionList(props: SessionListProps) {
           <div class="session-search-morph" data-open={searchOpen()} onFocusOut={event => {
             if (!event.currentTarget.contains(event.relatedTarget as Node | null) && !sessionSearch()) setSearchOpen(false);
           }} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeSessionSearch(); } }}>
-            <button ref={searchButton} type="button" class="session-search-toggle" aria-label="搜索会话" title="搜索会话" aria-expanded={searchOpen()}
+            <button ref={searchButton} type="button" class="session-search-toggle" aria-label="搜索会话" data-hint="" aria-expanded={searchOpen()}
               onClick={() => { setSearchOpen(true); queueMicrotask(() => searchInput.focus()); }}>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4.5 4.5" /></svg>
+              <span>搜索</span>
             </button>
-            <input ref={searchInput} type="search" value={sessionSearch()} onInput={event=>setSessionSearch(event.currentTarget.value)} placeholder="搜索任务或研究空间" aria-label="搜索任务" tabIndex={searchOpen() ? 0 : -1} disabled={!searchOpen()} />
-            <button type="button" class="session-search-close" aria-label="清除并收起搜索" title="收起搜索" tabIndex={searchOpen() ? 0 : -1} disabled={!searchOpen()} onClick={closeSessionSearch}>×</button>
+            <input ref={searchInput} type="search" value={sessionSearch()} onInput={event=>setSessionSearch(event.currentTarget.value)} placeholder="任务或工作区" aria-label="搜索任务" tabIndex={searchOpen() ? 0 : -1} disabled={!searchOpen()} />
+            <button type="button" class="session-search-close" aria-label="清除并收起搜索" data-hint="" tabIndex={searchOpen() ? 0 : -1} disabled={!searchOpen()} onClick={closeSessionSearch}>×</button>
           </div>
           <select value={sessionFilter()} onChange={event=>setSessionFilter(event.currentTarget.value as 'all' | 'active' | 'attention' | 'completed')} aria-label="筛选任务状态">
             <option value="all">全部状态</option><option value="active">运行中</option><option value="attention">待处理</option><option value="completed">已完成</option>
           </select>
-          <button type="button" class="session-workspace-toggle" aria-label="按工作区分组" aria-pressed={grouped()} onClick={()=>{setContextMenu(null);saveWorkspaces({grouped:!grouped()});}}>
+          <button type="button" class="session-workspace-toggle" data-hint={grouped() ? '切换为平铺任务列表' : '按工作区分组显示任务'} aria-label="按工作区分组" aria-pressed={grouped()} onClick={()=>{setContextMenu(null);saveWorkspaces({grouped:!grouped()});}}>
             <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7h7l2 2h9v11H3zM3 7V4h7l2 3M6 13h12M6 17h8"/></svg>
-            <span class="studio-rail-label" role="tooltip">{grouped() ? '切换为平铺任务列表' : '按工作区分组显示任务'}</span>
           </button>
         </div>
       </div>
@@ -1049,12 +856,17 @@ export default function SessionList(props: SessionListProps) {
           when={grouped() ? workspaceGroups().length > 0 : visibleSessions().length > 0}
           fallback={
             <div class="rounded-2xl border border-dashed border-[#3e484f] bg-[#171c20]/80 px-4 py-6 text-center text-[#8b949e]">
-              <div class="text-sm">{sessionSearch().trim()||sessionFilter()!=='all'?'没有匹配的任务':'还没有任务'}</div>
+              <div class="text-sm" role="status">{filtering() ? '没有匹配的任务' : '还没有任务'}</div>
               <button
-                onClick={handleNewSession}
+                type="button"
+                onClick={() => {
+                  if (!filtering()) return handleNewSession();
+                  setSessionFilter('all');
+                  closeSessionSearch();
+                }}
                 class="mt-3 rounded-lg border border-[#38bdf8]/35 bg-[#38bdf8]/10 px-3 py-2 text-xs font-semibold text-[#8ed5ff] transition-colors hover:bg-[#38bdf8]/18"
               >
-                创建第一个任务
+                {filtering() ? '清除筛选' : '创建第一个任务'}
               </button>
             </div>
           }
@@ -1062,6 +874,7 @@ export default function SessionList(props: SessionListProps) {
           <div class="space-y-1">
             <For each={renderedGroups()}>{id=>{
               const group={id,get title(){return workspaceGroups().find(item=>item.id===id)?.title||'';},get sessions(){return grouped()?workspaceGroups().find(item=>item.id===id)?.sessions||[]:visibleSessions();}};
+              const rows = createMemo(() => new Map(group.sessions.map(item => [item.session_id, item] as const)));
               const workspaceId = id.startsWith('id:') ? id.slice(3) : '';
               const archivedOnly = () => group.sessions.length ? 0 : archiveCounts().get(workspaceId) || 0;
               const countLabel = () => archivedOnly() ? `${archivedOnly()} 个已归档会话`
@@ -1079,7 +892,7 @@ export default function SessionList(props: SessionListProps) {
                     <span>{archivedOnly() ? `归档 ${archivedOnly()}` : group.sessions.length}</span>
                   </span>
                   <details class="session-workspace-menu" onClick={event=>event.stopPropagation()} onKeyDown={event=>{event.stopPropagation();if(event.key==='Escape'){event.currentTarget.open=false;event.currentTarget.querySelector('summary')?.focus();}}}>
-                    <summary aria-label={`工作区操作：${group.title}`}>⋯</summary>
+                    <summary data-hint="工作区操作" aria-label={`工作区操作：${group.title}`}>⋯</summary>
                     <div onClick={event=>{if((event.target as Element).closest('button'))event.currentTarget.closest('details')!.open=false;}}>
                       <button type="button" onClick={()=>toggleWorkspace('pinned',group.id)}>{workspacePreferences().pinned.includes(group.id)?'取消置顶':'置顶工作区'}</button>
                       <button type="button" onClick={()=>setRenamingWorkspace({id:group.id,name:group.title})}>重命名</button>
@@ -1098,16 +911,20 @@ export default function SessionList(props: SessionListProps) {
                 </div>
               </Show>
               <div class="space-y-1" hidden={grouped()&&workspacePreferences().collapsed.includes(group.id)&&!sessionSearch().trim()}>
-            <For each={group.sessions}>
-              {(session) => {
-                const runtime = () => sessionStore.getSessionRuntimeState(session.session_id);
-                const outcomeBadge = () => taskRuntimeSessionOutcomeBadge(session.task_runtime, session.goal_terminal_status, session.goal_status);
+            <For each={Array.from(rows().keys())}>
+              {sessionId => {
+                // Background refreshes replace records, not tasks. Keep the row and keyboard focus.
+                const session = createMemo<ReturnType<typeof visibleSessions>[number]>(
+                  previous => rows().get(sessionId) ?? previous, rows().get(sessionId)!,
+                );
+                const runtime = () => sessionStore.getSessionRuntimeState(sessionId);
+                const outcomeBadge = () => taskRuntimeSessionOutcomeBadge(session().task_runtime, session().goal_terminal_status, session().goal_status);
                 const runtimeLabel = () => {
-                  if (sessionFilter() === 'attention') return attention(session.session_id)?.label || outcomeBadge()?.label || '';
+                  if (sessionFilter() === 'attention') return attention(sessionId)?.label || outcomeBadge()?.label || '';
                   const runtimeStatus = String(runtime().status || '');
                   if (runtime().permissionRequest) return '等待权限';
                   if (runtime().questionRequest) return '等待回答';
-                  if (session.goal_status && !runtime().isRunning) return outcomeBadge()?.label || '';
+                  if (session().goal_status && !runtime().isRunning) return outcomeBadge()?.label || '';
                   if (runtimeStatus.includes('待接入指导（单步）') || runtimeStatus.includes('待继续（单步）')) return '待接入';
                   if (runtimeStatus.includes('待执行追加指导（单步）')) return '待执行';
                   if (runtime().runningTool?.tool_name) {
@@ -1135,45 +952,46 @@ export default function SessionList(props: SessionListProps) {
                   }
                   return outcomeBadge()?.class || 'border-[#3e484f] bg-[#171c20] text-[#9faeb7]';
                 };
-                const sessionTitle = () => session.title || session.messages[0]?.content || '新会话';
-                const isResearchSession = () => session.mode === 'research' || session.metadata?.mode === 'research';
-                const label = () => grouped() ? '' : props.workspaceLabel?.(session.workspace_id || session.workdir_name || '') || session.workdir_name;
-                const sessionDescription = () => [sessionTitle(), isResearchSession() ? '已关联课题' : '', label(), formatTime(getSessionDisplayTimestamp(session)), runtimeLabel()].filter(Boolean).join(' · ');
+                const sessionTitle = () => session().title || session().messages[0]?.content || '新会话';
+                const isResearchSession = () => Boolean(researchLink(session()));
+                const label = () => grouped() ? '' : props.workspaceLabel?.(session().workspace_id || session().workdir_name || '') || session().workdir_name;
+                const sessionDescription = () => [sessionTitle(), isResearchSession() ? '已关联课题' : '', label(), formatTime(getSessionDisplayTimestamp(session())), runtimeLabel()].filter(Boolean).join(' · ');
 
                 return <div
                   role="button"
                   tabindex="0"
                   title={`${sessionDescription()} · 长按拖动排序；Alt + ↑/↓ 调整位置`}
-                  data-session-id={session.session_id}
-                  data-session-pinned={!desktop()&&pinnedSessions().includes(session.session_id)}
-                  data-sort-group={sessionSortGroup(session)}
+                  data-session-id={sessionId}
+                  data-session-pinned={!desktop()&&pinnedSessions().includes(sessionId)}
+                  data-sort-group={sessionSortGroup(session())}
                   aria-label={sessionDescription()}
-                  aria-current={sessionStore.currentSessionId() === session.session_id ? 'true' : undefined}
+                  aria-current={sessionStore.currentSessionId() === sessionId ? 'true' : undefined}
                   data-research-session={isResearchSession() ? 'true' : undefined}
-                  data-context-focused={contextMenu()?.sessionId === session.session_id}
-                  onClick={() => openSessionRow(session.session_id)}
-                  onContextMenu={(event) => void openSessionMenu(event, session.session_id, sessionTitle())}
+                  data-context-focused={contextMenu()?.sessionId === sessionId}
+                  onClick={() => openSessionRow(sessionId)}
+                  onContextMenu={(event) => void openSessionMenu(event, sessionId, sessionTitle())}
                   onKeyDown={(event) => {
                     if (event.target === event.currentTarget && event.altKey && ['ArrowUp','ArrowDown'].includes(event.key)) {
-                      event.preventDefault();moveSession(session.session_id,event.key==='ArrowUp'?-1:1);return;
+                      event.preventDefault();moveSession(sessionId,event.key==='ArrowUp'?-1:1);return;
                     }
                     if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
                       event.preventDefault();
-                      openSessionRow(session.session_id);
+                      openSessionRow(sessionId);
                     }
                   }}
-                  class={`session-row group w-full rounded-md border p-2 text-left transition-colors ${sessionStore.currentSessionId() === session.session_id ? 'border-[#38bdf8]/38 bg-[#132028]' : 'border-transparent hover:border-[#3e484f] hover:bg-[#171f24]'}`}
+                  class={`session-row group w-full rounded-md border p-2 text-left transition-colors ${sessionStore.currentSessionId() === sessionId ? 'border-[#38bdf8]/38 bg-[#132028]' : 'border-transparent hover:border-[#3e484f] hover:bg-[#171f24]'}`}
                 >
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0 flex-1">
                       <div class="session-row-title truncate text-xs font-semibold text-[#f5f7fa]">
-                        <Show when={!desktop()&&pinnedSessions().includes(session.session_id)}><span class="session-pin-mark" title="已置顶">◆</span></Show>
-                        <Show when={isResearchSession()}><span class="session-research-mark" title="已关联课题">已关联</span></Show>
+                        <Show when={!desktop()&&pinnedSessions().includes(sessionId)}><span class="session-pin-mark" title="已置顶">◆</span></Show>
+                        <Show when={isResearchSession()}><span class="session-research-mark" title="研究会话，已关联课题">研究</span></Show>
                         {sessionTitle()}
                       </div>
-                      <div class="session-row-meta mt-1 flex items-center gap-1 text-[10px] text-[#7f8b93]">
+                      <div class="session-row-meta mt-1 flex items-center gap-1 text-[10px] text-[#7f8b93]"
+                        data-idle={runtimeLabel() === '空闲'} data-running={runtime().isRunning} title={runtimeLabel()}>
                         <Show when={label()}><span class="session-row-workspace truncate">{label()}</span></Show>
-                        <span class="session-row-time">{formatTime(getSessionDisplayTimestamp(session))}</span>
+                        <span class="session-row-time">{formatTime(getSessionDisplayTimestamp(session()))}</span>
                             <span class={`session-row-status truncate rounded-full border px-1 ${runtimeBadgeClass()}`}>
                               {runtimeLabel()}
                             </span>
@@ -1181,8 +999,9 @@ export default function SessionList(props: SessionListProps) {
                     </div>
                     <button class="session-row-actions"
                         aria-label={`会话操作：${sessionTitle()}`}
-                        title="会话操作"
-                        onClick={(event) => void openSessionMenu(event, session.session_id, sessionTitle())}
+                        aria-haspopup="menu" aria-expanded={contextMenu()?.sessionId===sessionId}
+                        data-hint="会话操作" title=""
+                        onClick={(event) => void openSessionMenu(event, sessionId, sessionTitle())}
                       >⋯</button>
                   </div>
                 </div>;
@@ -1195,7 +1014,26 @@ export default function SessionList(props: SessionListProps) {
       </div>
 
       <Show when={contextMenu()} keyed>{menu =>
-        <Portal><div ref={panel => onCleanup(watchSessionMenu(panel, sessionScroll, menu))} class="session-context-menu" role="menu" style={{left:`${menu.x}px`,top:`${menu.y}px`}}>
+        <Portal><div ref={panel => {
+          onCleanup(watchSessionMenu(panel, sessionScroll.closest<HTMLElement>('.studio-explorer') || sessionScroll, menu));
+          queueMicrotask(() => {
+            if (!panel.isConnected || contextMenu() !== menu) return;
+            const buttons = panel.querySelectorAll<HTMLButtonElement>('button:enabled');
+            buttons[Math.min(menuFocusIndex, buttons.length-1)]?.focus({preventScroll:true});
+          });
+        }} class="session-context-menu" role="menu" aria-label="会话操作" style={{left:`${menu.x}px`,top:`${menu.y}px`}}
+        onFocusOut={event => {
+          if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node) && contextMenu() === menu) setContextMenu(null);
+        }}
+        onKeyDown={event => {
+          if (!['ArrowDown','ArrowUp','Home','End'].includes(event.key)) return;
+          event.preventDefault();
+          const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled')];
+          const index = buttons.indexOf(event.target as HTMLButtonElement);
+          menuFocusIndex = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length-1 :
+            (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
+          buttons[menuFocusIndex]?.focus();
+        }}>
           <button role="menuitem" disabled={sortGroup(menu.sessionId).indexOf(menu.sessionId)<=0} onClick={()=>{moveSession(menu.sessionId,-1);setContextMenu(null);}}>上移</button>
           <button role="menuitem" disabled={sortGroup(menu.sessionId).indexOf(menu.sessionId)>=sortGroup(menu.sessionId).length-1} onClick={()=>{moveSession(menu.sessionId,1);setContextMenu(null);}}>下移</button>
           <Show when={!desktop()}><button role="menuitem" onClick={event=>{setContextMenu(null);togglePinnedSession(event,menu.sessionId);}}>{pinnedSessions().includes(menu.sessionId)?'取消置顶':'置顶'}</button></Show>

@@ -1,7 +1,8 @@
+import { StudioGlyph } from './StudioGlyph';
 import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
 import { useClientPlatform } from '../clientPlatform';
 
-type ServiceState = { state: string; url: string };
+type ServiceState = { state: string; url: string; managed?: boolean };
 type Services = { remote: string; job_protocol?: ServiceState; artifact?: ServiceState; artifacts?: (ServiceState & { service_id: string; name: string; default: boolean })[]; config_file: string; artifact_configured: boolean; dev_local_services: boolean; local_execution: string };
 
 export default function DesktopServices(props: { onOpenSettings: (section: 'mcp' | 'desktop') => void }) {
@@ -12,6 +13,12 @@ export default function DesktopServices(props: { onOpenSettings: (section: 'mcp'
   const [error, setError] = createSignal('');
   let details: HTMLDetailsElement | undefined;
   const jobState = () => status()?.job_protocol?.state || status()?.remote || 'checking';
+  const jobAddress = () => {
+    const job = status()?.job_protocol;
+    if (job?.managed) return '由桌面端管理';
+    if (job?.url) return job.url;
+    return jobState() === 'unconfigured' ? '尚未配置地址' : '';
+  };
   const artifactState = () => status()?.artifact?.state || (status()?.artifact_configured ? 'checking' : 'unconfigured');
   const artifacts = () => status()?.artifacts?.length ? status()!.artifacts! : [{ service_id: '', name: 'Artifact 文件服务', default: Boolean(status()?.artifact?.url), state: artifactState(), url: status()?.artifact?.url || '' }];
   const stateLabel = (state: string) => ({ connected: '已连接', disconnected: '连接失败', invalid: '配置无效', unconfigured: '未配置', checking: '检查中' } as Record<string, string>)[state] || '状态未知';
@@ -58,12 +65,20 @@ export default function DesktopServices(props: { onOpenSettings: (section: 'mcp'
     });
   });
   return <details ref={details} class="studio-layout-menu desktop-services">
-    <summary><span class={`desktop-service-light is-${indicator()}`} aria-hidden="true" />{summaryLabel()}</summary>
+    <summary data-hint="" aria-label={summaryLabel()}><StudioGlyph name="cloud"/>
+      <span class={`desktop-service-light is-${indicator()}`} aria-hidden="true" /><span class="sr-only">{summaryLabel()}</span>
+    </summary>
     <div>
       <b>远端服务</b>
       <p role="status" class="desktop-service-overview">{error() || (busy() ? '正在检查远程服务…' : `${desktop ? 'Job Protocol · ' : ''}${status()?.artifacts?.length ?? (status()?.artifact_configured ? 1 : 0)} 个 Artifact 服务，任务使用其绑定的文件服务。`)}</p>
       <div class="desktop-service-items" role="region" aria-label="远程服务列表" tabIndex={0}>
-        <Show when={desktop || status()?.job_protocol}><div><span class={`desktop-service-light is-${stateTone(jobState())}`} aria-hidden="true"/><span><b>Job Protocol</b><small>提交、查询和取消远程计算任务</small><code title={status()?.job_protocol?.url || ''}>{status()?.job_protocol?.url || '尚未配置地址'}</code></span><span class="desktop-service-item-actions"><strong>{stateLabel(jobState())}</strong><button onClick={() => openSettings('mcp')}>设置</button></span></div></Show>
+        <Show when={desktop || status()?.job_protocol}><div>
+          <span class={`desktop-service-light is-${stateTone(jobState())}`} aria-hidden="true"/>
+          <span><b>Job Protocol</b><small>提交、查询和取消远程计算任务</small>
+            <Show when={jobAddress()}>{label => <code title={label()}>{label()}</code>}</Show>
+          </span>
+          <span class="desktop-service-item-actions"><strong>{stateLabel(jobState())}</strong><button onClick={() => openSettings('mcp')}>设置</button></span>
+        </div></Show>
         <For each={artifacts()}>{item => <div><span class={`desktop-service-light is-${stateTone(item.state)}`} aria-hidden="true"/><span><b>{item.name || '未命名文件服务'}{item.default ? '（普通上传默认）' : ''}</b><small>文件传输服务</small><code title={item.url}>{item.url || '尚未配置地址'}</code></span><span class="desktop-service-item-actions"><strong title="连通性检查不代表当前账号已有目录读取或下载权限">{item.state === 'connected' ? '服务可达' : stateLabel(item.state)}</strong><button aria-label={`配置 ${item.name || '未命名文件服务'}`} onClick={() => openSettings('desktop')}>设置</button></span></div>}</For>
       </div>
       {/* <p>{status()?.dev_local_services ? '开发联调模式：连接这台电脑上已运行的 Job Protocol；桌面不会代为启动计算服务。正式部署需改用服务器地址。' : '远程 MCP 在服务器运行，无需在此电脑启动 Job Protocol 或 Sandbox Runner。'}</p>

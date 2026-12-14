@@ -31,7 +31,7 @@ import SideChatTranscript from './SideChatTranscript';
 import { agentDisplayLabel } from './composer/executionLabels';
 import QuestionCard from './QuestionCard';
 import InteractionPanel from './composer/InteractionPanel';
-import { isWorkflowExecutionSession } from '../utils/collaborationTasks';
+import { collaborationActorLabel, isWorkflowExecutionSession } from '../utils/collaborationTasks';
 import { generateId } from '../utils/id';
 
 type SideChatWorkspaceProps = {
@@ -956,7 +956,7 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
   const selectedTitle = createMemo(() => {
     const item = selectedItem();
     if (!item) return '旁支聊天';
-    return item.display_name || item.title || item.agent_name || '旁支聊天';
+    return collaborationActorLabel(item);
   });
 
   return (
@@ -1012,7 +1012,7 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
                       <div class="flex items-start justify-between gap-2">
                         <div class="min-w-0">
                           <div class="truncate text-sm font-semibold text-[#f5f7fa]">
-                            {item.display_name || item.title || item.agent_name}
+                            {collaborationActorLabel(item)}
                           </div>
                           <div class="mt-1 truncate font-mono text-[10px] text-[#6f7d87]">{item.session_id}</div>
                         </div>
@@ -1038,10 +1038,10 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
       <div class="flex min-w-0 flex-1 flex-col">
         <Show when={props.embedded}>
           <header class="collaboration-chat-header">
-            <div><b>侧边讨论</b><button aria-label="关闭侧边讨论" onClick={() => props.onClose?.()}>×</button></div>
+            <div><b>侧边讨论</b><Show when={props.onClose}><button type="button" aria-label="关闭侧边讨论" onClick={() => props.onClose?.()}>×</button></Show></div>
             <label>讨论对象<select aria-label="选择侧边讨论对象" value={requestedSelectedId()} onChange={event => selectSession(event.currentTarget.value)}>
               <option value="">选择执行者或独立讨论</option>
-              <For each={orderedItems()}>{item => <option value={item.session_id} selected={requestedSelectedId() === item.session_id}>{item.display_name || item.title || item.agent_name} · {item.session_id.match(/wf-([a-z0-9]+)/)?.[1] || item.session_id.slice(0,8)}</option>}</For>
+              <For each={orderedItems()}>{item => <option value={item.session_id} selected={requestedSelectedId() === item.session_id}>{collaborationActorLabel(item)} · {item.session_id.match(/wf-([a-z0-9]+)/)?.[1] || item.session_id.slice(0,8)}</option>}</For>
             </select></label>
             <small>所属主会话：{sessionStore.currentSession()?.title || parentSessionId().slice(0, 8)}</small>
             <Show when={props.pending}><p role="status">正在创建独立讨论…</p></Show>

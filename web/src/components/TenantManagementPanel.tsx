@@ -1,5 +1,5 @@
 import { confirmAction } from './FeedbackDialog';
-import { For, Show, createMemo, createSignal, onMount } from 'solid-js';
+import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import {
   addTenantMember,
   createTenant,
@@ -25,6 +25,9 @@ interface TenantManagementPanelProps {
 const roleLabel = (role: string) => ({ owner: '所有者', admin: '管理员', member: '成员' }[role] || role);
 
 export default function TenantManagementPanel(props: TenantManagementPanelProps) {
+  let dialog!: HTMLDialogElement;
+  let createPanel!: HTMLDetailsElement;
+  let detailsPane!: HTMLElement;
   const [tenants, setTenants] = createSignal<TenantSummary[]>([]);
   const [selectedTenantId, setSelectedTenantId] = createSignal(props.currentUser.tenant_id);
   const [members, setMembers] = createSignal<TenantMember[]>([]);
@@ -57,19 +60,22 @@ export default function TenantManagementPanel(props: TenantManagementPanelProps)
     setNotice('');
   };
 
+  let memberRequest = 0;
   const loadMembers = async (tenant = selectedTenant()) => {
+    const request = ++memberRequest;
+    setMembers([]);
     if (!tenant || !['owner', 'admin'].includes(tenant.role)) {
-      setMembers([]);
+      setMembersLoading(false);
       return;
     }
     setMembersLoading(true);
     try {
-      setMembers(await listTenantMembers(tenant.tenant_id));
+      const next = await listTenantMembers(tenant.tenant_id);
+      if (request === memberRequest) setMembers(next);
     } catch (value) {
-      showError(value);
-      setMembers([]);
+      if (request === memberRequest) showError(value);
     } finally {
-      setMembersLoading(false);
+      if (request === memberRequest) setMembersLoading(false);
     }
   };
 
@@ -95,6 +101,9 @@ export default function TenantManagementPanel(props: TenantManagementPanelProps)
   };
 
   const selectTenant = async (tenant: TenantSummary) => {
+    if (busy() || tenant.tenant_id === selectedTenantId()) return;
+    createPanel.open = false;
+    detailsPane.scrollTop = 0;
     setSelectedTenantId(tenant.tenant_id);
     setRenameValue(tenant.name);
     setDeleteConfirmation('');
@@ -125,6 +134,8 @@ export default function TenantManagementPanel(props: TenantManagementPanelProps)
       setNewTenantId('');
       setNewTenantName('');
       await loadAll(tenantId);
+      createPanel.open = false;
+      detailsPane.scrollTop = 0;
     }, '租户已创建，你是该租户的所有者。');
   };
 
@@ -210,19 +221,25 @@ export default function TenantManagementPanel(props: TenantManagementPanelProps)
     }, '成员已移除，其账号和其他租户关系不受影响。');
   };
 
-  onMount(() => void loadAll(props.currentUser.tenant_id));
+  const close = () => { if (!busy()) props.onClose(); };
+  onMount(() => {
+    dialog.showModal();
+    void loadAll(props.currentUser.tenant_id);
+  });
+  onCleanup(() => dialog.close());
 
   return (
-    <div class="fixed inset-0 z-[90] flex items-center justify-center bg-black/70 p-3 backdrop-blur-sm" onMouseDown={(event) => {
-      if (event.target === event.currentTarget) props.onClose();
-    }}>
+    <dialog ref={dialog} class="tenant-window" aria-label="个人与租户管理"
+      onKeyDown={event => event.stopPropagation()}
+      onCancel={event => { event.preventDefault(); close(); }}
+      onMouseDown={event => { if (event.target === dialog) close(); }}>
       <div class="flex h-[min(860px,94vh)] w-[min(1180px,96vw)] min-w-0 flex-col overflow-hidden rounded-2xl border border-[#303a42] bg-[#11171b] text-[#dee3e8] shadow-[0_30px_100px_rgba(0,0,0,0.62)]">
         <header class="flex items-center justify-between gap-4 border-b border-[#2a3136] px-5 py-4">
           <div>
             <h2 class="text-lg font-semibold text-[#f7fafc]">个人与租户管理</h2>
-            <p class="mt-1 text-xs text-[#8f9da7]">当前账号：{props.currentUser.email} · 用户 ID：{props.currentUser.user_id}</p>
+            <p class="mt-1 text-xs text-[#8f9da7]">{props.currentUser.email || '当前账号'} · {props.currentUser.user_id}</p>
           </div>
-          <button type="button" class="rounded border border-[#3a434a] px-3 py-1.5 text-xs hover:border-[#7bd0ff]/50 hover:text-[#8ed5ff]" onClick={props.onClose}>关闭</button>
+          <button type="button" class="rounded border border-[#3a434a] px-3 py-1.5 text-xs hover:border-[#7bd0ff]/50 hover:text-[#8ed5ff]" disabled={Boolean(busy())} onClick={close}>关闭</button>
         </header>
 
         <Show when={error()}>
@@ -232,20 +249,34 @@ export default function TenantManagementPanel(props: TenantManagementPanelProps)
           <div class="mx-5 mt-3 rounded border border-[#22c55e]/30 bg-[#22c55e]/10 px-3 py-2 text-sm text-[#86efac]">{notice()}</div>
         </Show>
 
-        <div class="grid min-h-0 flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[320px_minmax(0,1fr)]">
-          <aside class="min-h-0 overflow-y-auto border-b border-[#2a3136] bg-[#0d1216]/75 p-4 lg:border-b-0 lg:border-r">
-            <div class="mb-3 flex items-center justify-between">
+        <div class="tenant-layout grid min-h-0 flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[320px_minmax(0,1fr)]">
+          <aside class="tenant-nav min-h-0 overflow-y-auto border-b border-[#2a3136] bg-[#0d1216]/75 p-4 lg:border-b-0 lg:border-r" aria-label="我的租户">
+            <div class="mb-3 hidden items-center justify-between lg:flex">
               <h3 class="text-xs font-bold uppercase tracking-[0.18em] text-[#8f9da7]">我的租户</h3>
               <span class="text-xs text-[#65737d]">{tenants().length}</span>
             </div>
             <Show when={!loading()} fallback={<div class="py-8 text-center text-sm text-[#8f9da7]">正在加载租户...</div>}>
-              <div class="space-y-2">
+              <select class="tenant-picker" aria-label="选择租户" disabled={Boolean(busy())}
+                value={selectedTenantId()} onChange={event => {
+                  const next = tenants().find(item => item.tenant_id === event.currentTarget.value);
+                  if (next) void selectTenant(next);
+                }}>
+                <For each={tenants()}>{tenant =>
+                  <option value={tenant.tenant_id} selected={tenant.tenant_id === selectedTenantId()}>
+                    {tenant.name} · {tenant.tenant_id}{tenant.tenant_id === props.currentUser.tenant_id ? '（当前）' : ''}{tenant.status !== 'active' ? ' · 已停用' : ''}
+                  </option>
+                }</For>
+              </select>
+              <div class="hidden space-y-2 lg:block">
                 <For each={tenants()}>
                   {(tenant) => (
                     <button
                       type="button"
                       class={`w-full rounded-xl border p-3 text-left transition ${selectedTenantId() === tenant.tenant_id ? 'border-[#38bdf8]/55 bg-[#38bdf8]/10' : 'border-[#2d353b] bg-[#151b1f] hover:border-[#51606a]'}`}
                       onClick={() => void selectTenant(tenant)}
+                      disabled={Boolean(busy())}
+                      aria-current={selectedTenantId() === tenant.tenant_id ? 'true' : undefined}
+                      title={`${tenant.name} · ${tenant.tenant_id}`}
                     >
                       <div class="flex items-start justify-between gap-2">
                         <div class="min-w-0">
@@ -269,16 +300,18 @@ export default function TenantManagementPanel(props: TenantManagementPanelProps)
               </div>
             </Show>
 
-            <form class="mt-5 space-y-2 rounded-xl border border-[#2d353b] bg-[#151b1f] p-3" onSubmit={handleCreateTenant}>
-              <h4 class="text-sm font-semibold text-[#edf4f8]">创建新租户</h4>
+            <details ref={createPanel} class="tenant-create">
+              <summary>新建租户</summary>
+              <form class="space-y-2" onSubmit={handleCreateTenant}>
               <input class="h-9 w-full rounded border border-[#364048] bg-[#0d1216] px-3 text-xs outline-none focus:border-[#38bdf8]/60" placeholder="租户 ID，例如 lab-a" value={newTenantId()} onInput={(event) => setNewTenantId(event.currentTarget.value)} required />
               <input class="h-9 w-full rounded border border-[#364048] bg-[#0d1216] px-3 text-xs outline-none focus:border-[#38bdf8]/60" placeholder="展示名称，例如 蛋白设计实验室" value={newTenantName()} onInput={(event) => setNewTenantName(event.currentTarget.value)} required />
               <p class="text-[10px] leading-4 text-[#6f7d87]">租户 ID 将进入目录路径，创建后不可修改。</p>
               <button class="h-9 w-full rounded border border-[#38bdf8]/35 bg-[#38bdf8]/12 text-xs font-semibold text-[#8ed5ff] disabled:opacity-50" disabled={Boolean(busy())}>{busy() === 'create-tenant' ? '创建中...' : '创建租户'}</button>
-            </form>
+              </form>
+            </details>
           </aside>
 
-          <main class="min-h-0 overflow-y-auto p-4 md:p-5">
+          <main ref={detailsPane} class="min-h-0 overflow-y-auto p-4 md:p-5">
             <Show when={selectedTenant()} fallback={<div class="py-20 text-center text-sm text-[#8f9da7]">请选择或创建租户。</div>}>
               {(tenantAccessor) => {
                 const tenant = () => tenantAccessor();
@@ -316,7 +349,7 @@ export default function TenantManagementPanel(props: TenantManagementPanelProps)
                             <h3 class="text-sm font-semibold text-[#f7fafc]">成员管理</h3>
                             <p class="mt-1 text-xs text-[#81909a]">已有账号只需填写邮箱；新账号还需要至少 12 位的初始密码。</p>
                           </div>
-                          <span class="text-xs text-[#81909a]">{members().length} 人</span>
+                          <span class="ml-2 shrink-0 text-xs text-[#81909a]">{members().length} 人</span>
                         </div>
                         <Show when={!membersLoading()} fallback={<div class="py-6 text-center text-xs text-[#81909a]">加载成员...</div>}>
                           <div class="space-y-2">
@@ -390,6 +423,6 @@ export default function TenantManagementPanel(props: TenantManagementPanelProps)
           </main>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }

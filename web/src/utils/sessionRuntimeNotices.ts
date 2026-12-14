@@ -10,6 +10,7 @@ export type RuntimeNotice = {
   sessionId: string;
   runtimeId: string;
   title: string;
+  reason?: string;
   externalId: string;
   reviewId?: string;
   revision?: string;
@@ -110,7 +111,9 @@ export function activeRuntimeNotices(
     const id = String(review.identifier || review.id);
     if (seen.has(`review:${id}`)) continue;
     seen.add(`review:${id}`);
-    notices.push({ kind: 'review', page: 'review', sessionId, runtimeId: `review:${id}`, title: `${review.tool_server}.${review.tool_name}`, externalId: id, reviewId: review.id });
+    notices.push({ kind: 'review', page: 'review', sessionId, runtimeId: `review:${id}`,
+      title: `${id} · ${review.tool_server}.${review.tool_name}`, reason: review.reason?.trim(),
+      externalId: id, reviewId: review.id });
   }
   for (const issue of issues || []) {
     const state = String(issue.state || '').toLowerCase();

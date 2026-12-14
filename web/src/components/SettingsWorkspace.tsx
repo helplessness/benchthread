@@ -48,6 +48,8 @@ export default function SettingsWorkspace(props: {
     else setLocalSection(next);
   };
   const [query, setQuery] = createSignal('');
+  let settingsSearch!: HTMLInputElement;
+  const clearSearch = () => { setQuery(''); settingsSearch.focus(); };
   createEffect(() => {
     if (props.section === undefined) setLocalSection(props.initialSection || 'mcp');
   });
@@ -128,6 +130,11 @@ export default function SettingsWorkspace(props: {
     setArtifactDraft(draft => draft && { ...draft, entry: { ...draft.entry, ...patch } });
   const [desktopConfigAvailable, setDesktopConfigAvailable] = createSignal(false);
   const [servers, setServers] = createSignal<MCPConfigServer[]>([]);
+  const [serviceQuery, setServiceQuery] = createSignal('');
+  const matchingServices = () => {
+    const text = serviceQuery().trim().toLowerCase();
+    return text ? servers().filter(server => server.name.toLowerCase().includes(text)) : servers();
+  };
   const boundFileServers = () => mcpListState() === 'ready' ? servers().filter(server => server.personal_artifact) : [];
   const [mcpListState, setMcpListState] = createSignal<'loading' | 'ready' | 'failed'>('loading');
   const [canEdit, setCanEdit] = createSignal(false);
@@ -159,7 +166,7 @@ export default function SettingsWorkspace(props: {
     } catch (error) { setMcpListState('failed'); setStatus(error instanceof Error ? error.message : 'MCP 配置加载失败'); }
   };
   onMount(() => {
-    void getChatRuntimes(sessionStore.currentSessionId() || undefined).then(data => {
+    void getChatRuntimes(sessionStore.currentSessionId() || undefined, props.workspaceId).then(data => {
       setSchedulerCapabilities(data.runtimes.find(item => item.runtime_id === 'tcode-native')?.capabilities);
       if (!autoSwarm().available && scheduler() === 'auto_swarm_builder') setScheduler('supervisor');
     }).catch(() => {
@@ -449,7 +456,14 @@ export default function SettingsWorkspace(props: {
     <nav class="settings-nav" aria-label="设置分类">
       <label class="settings-search">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>
-        <input type="search" value={query()} onInput={event=>setQuery(event.currentTarget.value)} placeholder="搜索设置" aria-label="搜索设置"/>
+        <input ref={settingsSearch} type="search" value={query()} onInput={event=>setQuery(event.currentTarget.value)}
+          onKeyDown={event => {
+            if (event.isComposing || !query()) return;
+            if (event.key === 'Escape') { event.stopPropagation(); event.preventDefault(); clearSearch(); }
+            if (event.key === 'Enter' && visibleSections().length) {
+              event.preventDefault(); setSection(visibleSections()[0].id);
+            }
+          }} placeholder="搜索设置" aria-label="搜索设置"/>
       </label>
       <div class="settings-category-list">
         <For each={settingsGroups}>{group=><Show when={visibleSections().some(item=>item.group===group)}>
@@ -463,7 +477,10 @@ export default function SettingsWorkspace(props: {
             }</For>
           </div>
         </Show>}</For>
-        <Show when={!visibleSections().length}><p class="settings-empty" role="status">没有匹配的设置</p></Show>
+        <Show when={!visibleSections().length}><div class="settings-empty">
+          <p role="status">没有匹配的设置</p>
+          <button type="button" onClick={clearSearch}>清除搜索</button>
+        </div></Show>
       </div>
       <div class="settings-compact-nav">
         <span>{visibleSections().find(item=>item.id===section())?.group ?? '搜索结果'}</span>
@@ -577,10 +594,19 @@ export default function SettingsWorkspace(props: {
       </div></Show>
       <Show when={section()==='mcp'}><div class="settings-page settings-page-wide service-page">
         <div class="settings-title-row"><div><h2>MCP 服务</h2></div><Show when={canEdit()}><button class="settings-save service-add" onClick={()=>editServer()}>添加 MCP</button></Show></div>
-        <h3 class="service-list-title">已配置服务 <Show when={mcpListState()==='ready'}><span>{servers().length}</span></Show></h3>
+        <div class="mcp-list-head">
+          <h3 class="service-list-title">已配置服务 <Show when={mcpListState()==='ready'}><span aria-live="polite">{serviceQuery().trim() ? matchingServices().length + ' / ' : ''}{servers().length}</span></Show></h3>
+          <Show when={mcpListState() === 'ready' && (servers().length > 5 || serviceQuery())}>
+            <input type="search" aria-label="筛选 MCP 服务" placeholder="按服务名筛选" value={serviceQuery()} onInput={e => setServiceQuery(e.currentTarget.value)} />
+          </Show>
+        </div>
         <section class="service-list" aria-label="MCP 服务列表">
           <Show when={mcpListState()==='ready'} fallback={<p class="service-empty">{mcpListState()==='failed' ? '无法读取服务列表。' : '正在读取服务…'}</p>}>
-            <For each={servers()} fallback={<p class="service-empty">暂无 MCP 服务。{canEdit() && '点击「添加 MCP」连接第一个服务。'}</p>}>{server=><McpServiceRow server={server}/>}</For>
+            <For each={matchingServices()} fallback={<p class="service-empty">
+              <Show when={serviceQuery().trim()} fallback={<>暂无 MCP 服务。{canEdit() && '点击「添加 MCP」连接第一个服务。'}</>}>
+                未找到匹配的服务。<button type="button" class="settings-link" onClick={() => setServiceQuery('')}>清除筛选</button>
+              </Show>
+            </p>}>{server=><McpServiceRow server={server}/>}</For>
           </Show>
         </section>
         <Show when={editing() !== null}><SettingsFormDialog title={editing() ? `编辑 ${editing()}` : '添加 MCP'} dirty={mcpDraftState() !== initialMcpState()} busy={busy()} onClose={resetEditor} onSave={() => void saveServer()}>{requestClose => <fieldset class="settings-form settings-editor-fields mcp-editor" disabled={busy()}>
@@ -594,7 +620,7 @@ export default function SettingsWorkspace(props: {
             {toggle('绑定个人文件', '仅在服务提供了个人文件令牌时开启；不会开放计算工具直连。', personalFiles(), value => { setPersonalFiles(value); setPersonalToken(''); }, busy())}
             <Show when={personalFiles()}><label>个人访问令牌<input type="password" autocomplete="new-password" value={personalToken()} onInput={e=>setPersonalToken(e.currentTarget.value)} placeholder={existingHeaders().some(h=>h.toLowerCase()==='authorization')?'已保存，留空保留':'填写服务提供者签发的 Token'}/></label>
               <p class="settings-muted">保存时验证同一地址下的文件服务。聊天中可按服务名称列出和下载自己的文件。</p></Show>
-          </Show>{toggle('启用此 MCP','关闭后保留配置，但不会连接或暴露工具。',enabled(),setEnabled)}<details><summary>高级设置</summary><div class="mcp-form-grid"><label>连接超时（毫秒）<input type="number" value={connectTimeout()} onInput={e=>setConnectTimeout(Number(e.currentTarget.value))}/></label><label>调用超时（毫秒）<input type="number" value={timeout()} onInput={e=>setTimeout(Number(e.currentTarget.value))}/></label></div><Show when={existingHeaders().length}><p class="settings-muted">已保存的请求头：{existingHeaders().join('、')}。留空会保留原值。</p></Show><For each={headers()}>{(row,index)=><div class="mcp-header-row"><input value={row.name} onInput={e=>updateHeader(index(),'name',e.currentTarget.value)} placeholder="Header 名称"/><input type="password" value={row.value} onInput={e=>updateHeader(index(),'value',e.currentTarget.value)} placeholder="值（保存后不回显）"/><button onClick={()=>setHeaders(rows=>rows.filter((_,i)=>i!==index()))}>移除</button></div>}</For><p class="settings-muted">固定值直接填写；环境变量使用 <code>{'${ENV_NAME}'}</code>，可与 Bearer 前缀组合，凭据不提供给 Agent。</p><button class="settings-link" onClick={addHeader}>添加固定值／环境变量请求头</button><DynamicHeadersEditor value={dynamicHeaders()} onChange={setDynamicHeaders} disabled={busy()}/></details><footer class="feedback-dialog-actions"><Show when={editing()}>{serverName=><button class="service-remove" disabled={busy()} onClick={()=>void removeServer(serverName())}>删除服务</button>}</Show><button type="button" disabled={busy()} onClick={requestClose}>取消</button><button type="button" class="feedback-primary" disabled={busy()} onClick={()=>void saveServer()}>保存并连接</button></footer><Show when={status()}><p role="status">{status()}</p></Show></fieldset>}</SettingsFormDialog></Show>
+          </Show>{toggle('启用此 MCP','关闭后保留配置，但不会连接或暴露工具。',enabled(),setEnabled)}<details><summary>高级设置</summary><div class="mcp-form-grid"><label>连接超时（毫秒）<input type="number" value={connectTimeout()} onInput={e=>setConnectTimeout(Number(e.currentTarget.value))}/></label><label>调用超时（毫秒）<input type="number" value={timeout()} onInput={e=>setTimeout(Number(e.currentTarget.value))}/></label></div><Show when={existingHeaders().length}><p class="settings-muted">已保存的请求头：{existingHeaders().join('、')}。留空会保留原值。</p></Show><For each={headers()}>{(row,index)=><div class="mcp-header-row"><input aria-label={`请求头名称 ${index()+1}`} value={row.name} onInput={e=>updateHeader(index(),'name',e.currentTarget.value)} placeholder="Header 名称"/><input type="password" aria-label={`请求头值 ${index()+1}`} autocomplete="new-password" value={row.value} onInput={e=>updateHeader(index(),'value',e.currentTarget.value)} placeholder="值（保存后不回显）"/><button onClick={()=>setHeaders(rows=>rows.filter((_,i)=>i!==index()))}>移除</button></div>}</For><p class="settings-muted">固定值直接填写；环境变量使用 <code>{'${ENV_NAME}'}</code>，可与 Bearer 前缀组合，凭据不提供给 Agent。</p><button class="settings-link" onClick={addHeader}>添加固定值／环境变量请求头</button><DynamicHeadersEditor value={dynamicHeaders()} onChange={setDynamicHeaders} disabled={busy()}/></details><Show when={status()}><p role="status">{status()}</p></Show><footer class="feedback-dialog-actions"><Show when={editing()}>{serverName=><button class="service-remove" disabled={busy()} onClick={()=>void removeServer(serverName())}>删除服务</button>}</Show><button type="button" disabled={busy()} onClick={requestClose}>取消</button><button type="button" class="feedback-primary" disabled={busy()} onClick={()=>void saveServer()}>保存并连接</button></footer></fieldset>}</SettingsFormDialog></Show>
         <PluginAsyncTargetsSettings workspaceId={props.workspaceId}/><details class="settings-service-details"><summary>高级：配置文件与重新加载</summary><div class="settings-config-path" title={configFile()}>MCP 配置文件：{configFile() || '读取中…'} <Show when={canEdit()}><button onClick={()=>void reloadMCPConfig().then(()=>setStatus('MCP 连接已重新加载')).catch(error=>setStatus(error.message))}>重新加载</button></Show></div></details><details class="settings-service-details"><summary>高级：连接诊断与代理路由</summary><div class="settings-embedded-panel"><MCPAndSkillsPanel embedded width={640}/></div></details></div></Show>
       <Show when={section()==='desktop'}><div class="settings-page settings-page-wide service-page">
         <div class="settings-title-row"><div><h2>Artifact 文件服务</h2></div>

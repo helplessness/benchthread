@@ -48,9 +48,9 @@ function ActivityChart(props: { days: UsageActivityDay[] }) {
   const cells = createMemo(() => activityCalendar(props.days));
   const max = createMemo(() => Math.max(1, ...cells().map((cell) => cell.value)));
   const cellColor = (value: number) => {
-    if (!value) return '#3b4046';
+    if (!value) return 'var(--bench-hover, var(--tcode-surface-muted))';
     const strength = Math.log1p(value) / Math.log1p(max());
-    return strength > .8 ? '#3675ce' : strength > .6 ? '#6496dd' : strength > .4 ? '#92b5e7' : '#c2d5f0';
+    return `color-mix(in srgb, var(--bench-accent, #11684f) ${Math.round(15 + strength * 85)}%, var(--tcode-surface))`;
   };
   const weekly = createMemo(() => {
     const result: { label: string; value: number }[] = [];
@@ -66,18 +66,18 @@ function ActivityChart(props: { days: UsageActivityDay[] }) {
   const barMax = createMemo(() => Math.max(1, ...bars().map((bar) => bar.value)));
   const activeDays = createMemo(() => props.days.filter((day) => day.total_tokens > 0).length);
   const peak = createMemo(() => Math.max(0, ...props.days.map((day) => day.total_tokens)));
-  return <section class="mt-5 rounded-2xl border border-[#2a3136] bg-[#13191d] p-4">
+  return <section class="usage-activity mt-5 rounded-2xl border border-[#2a3136] bg-[#13191d] p-4">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div><div class="text-sm font-semibold text-[#f5f7fa]">Token 活动</div><div class="mt-1 text-xs text-[#8b949e]">最近一年 · 根据有时间戳的会话事件统计；无逐日记录的旧用量不计入图表</div></div>
       <div class="flex gap-1 rounded-lg border border-[#303b46] p-1">
-        <For each={[['daily', '每日'], ['weekly', '每周'], ['cumulative', '累计']] as const}>{([key, label]) => <button type="button" class={`rounded-md px-3 py-1 text-xs ${mode() === key ? 'bg-[#365c91] text-white' : 'text-[#9ba8b5] hover:text-white'}`} onClick={() => setMode(key)}>{label}</button>}</For>
+        <For each={[['daily', '每日'], ['weekly', '每周'], ['cumulative', '累计']] as const}>{([key, label]) => <button type="button" aria-pressed={mode() === key} class={`rounded-md px-3 py-1 text-xs ${mode() === key ? 'bg-[#365c91] text-white' : 'text-[#9ba8b5] hover:text-white'}`} onClick={() => setMode(key)}>{label}</button>}</For>
       </div>
     </div>
     <div class="mt-4 flex gap-6 text-xs text-[#9ba8b5]"><span>活动天数 <strong class="text-[#e1e9f2]">{activeDays()}</strong></span><span>单日峰值 <strong class="text-[#e1e9f2]">{formatYi(peak())}</strong></span></div>
     <div class="mt-4 overflow-x-auto pb-2">
-      <Show when={mode() === 'daily'} fallback={<div class="flex h-40 min-w-[620px] items-end gap-[3px] border-b border-[#33404b] pb-1"><For each={bars()}>{(bar) => <div class="min-w-0 flex-1 rounded-t bg-[#638dd0] transition-all" style={{ height: `${Math.max(bar.value ? 3 : 0, bar.value / barMax() * 100)}%` }} title={`${bar.label} 起：${formatActivityYi(bar.value)}`} />}</For></div>}>
+      <Show when={mode() === 'daily'} fallback={<div class="flex h-40 min-w-[620px] items-end gap-[3px] border-b border-[#33404b] pb-1"><For each={bars()}>{(bar) => <div class="usage-bar min-w-0 flex-1 rounded-t" role="img" aria-label={`${bar.label} 起，${formatActivityYi(bar.value)}`} style={{ height: `${Math.max(bar.value ? 3 : 0, bar.value / barMax() * 100)}%` }} title={`${bar.label} 起：${formatActivityYi(bar.value)}`} />}</For></div>}>
         <div class="grid min-w-[720px] grid-flow-col grid-rows-7 gap-[4px]" style={{ 'grid-auto-columns': 'minmax(8px, 1fr)' }}>
-          <For each={cells()}>{(cell) => <div class="aspect-square rounded-[4px]" style={{ background: cellColor(cell.value) }} title={`${cell.date}：${formatActivityYi(cell.value)}`} role="img" aria-label={`${cell.date}，${formatActivityYi(cell.value)}`} />}</For>
+          <For each={cells()}>{(cell) => <div class="usage-day aspect-square rounded-[4px]" style={{ background: cellColor(cell.value) }} title={`${cell.date}：${formatActivityYi(cell.value)}`} role="img" aria-label={`${cell.date}，${formatActivityYi(cell.value)}`} />}</For>
         </div>
         <div class="mt-2 flex min-w-[720px] justify-between text-[10px] text-[#87939e]"><For each={Array.from({ length: 12 }, (_, i) => i)}>{(i) => <span>{new Date(new Date().getFullYear(), new Date().getMonth() - 11 + i, 1).getMonth() + 1}月</span>}</For></div>
       </Show>

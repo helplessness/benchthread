@@ -21,17 +21,9 @@
 .computer-exact-action{line-height:1.65}
 html.studio-theme .studio-rail{padding:16px 8px;background:#eef2ec;gap:10px;border-right-color:#d9e1d5}
 html.studio-theme .studio-rail button{min-height:48px;border-radius:12px;transition:background-color 160ms ease,color 160ms ease,box-shadow 160ms ease}
-html.studio-theme .studio-rail-icon{width:24px;height:24px}
 html.studio-theme .studio-rail button[aria-current=page]{background:#dfe9d9;color:var(--tcode-primary-strong);box-shadow:inset 0 0 0 1px #c7d5bf}
 html.studio-theme .studio-rail button[aria-current=page]::before{content:'';position:absolute;left:-6px;width:3px;height:22px;border-radius:3px;background:var(--tcode-primary-strong)}
 html.studio-theme .studio-rail button:not(.studio-rail-new):hover{background:#e3eadd}
-html.studio-theme .studio-rail-new{background:var(--tcode-primary-strong);border:1px solid var(--tcode-primary-strong);color:#fff;margin-bottom:16px;box-shadow:0 3px 8px #37553218}
-html.studio-theme .studio-rail-new:hover{background:#486442;color:#fff}
-html.studio-theme .studio-rail-label{font-size:15px;line-height:1.45;padding:9px 14px;border-radius:10px}
-html.studio-theme .studio-topbar{padding-inline:20px;gap:20px}
-html.studio-theme .studio-brand b{font-family:Georgia,'Songti SC',serif;font-size:23px;letter-spacing:-1px;font-weight:600}
-html.studio-theme .studio-brand>span{border-radius:8px;background:var(--tcode-primary-strong);font-family:Georgia,serif}
-html.studio-theme .studio-topbar{border-bottom-color:#d9e1d5}
 html.studio-theme .studio-breadcrumb{font-size:13px}
 html.studio-theme :is(.studio-tools>button,.studio-layout-menu>summary){min-height:36px;font-size:13px}
 html.studio-theme .studio-explorer{background:var(--tcode-surface-soft);container-name:studio-sidebar;container-type:inline-size}
@@ -55,7 +47,6 @@ html.studio-theme .studio-resource-nav button:hover>span{border-color:#b9c8b1}
   html.studio-theme .studio-resource-nav button>span{width:22px;height:22px}
   html.studio-theme .studio-sessions .session-row{padding-inline:6px}
 }
-html.studio-theme .studio-sessions{border-top:1px solid #d9e1d5;background:#eef2ec}
 html.studio-theme .studio-sessions .session-list-tools{grid-template-columns:minmax(0,1fr) 68px;gap:4px}
 html.studio-theme .studio-sessions .session-list-tools :is(input,select){height:28px;min-height:28px;padding-inline:5px;font-size:11px}
 @container studio-sidebar (max-width:219px){
@@ -77,13 +68,9 @@ html.studio-theme .studio-context>header>b{display:none}
 html.studio-theme .companion-tabs{min-height:40px;padding:4px 40px 0 6px;gap:3px}
 html.studio-theme .studio-sessions .session-row{padding-block:5px}
 html.studio-theme .studio-sessions .session-list-header{padding-block:5px}
-html.studio-theme :is(.studio-layout-menu>div,.studio-notices-menu,.session-context-menu,.companion-new-menu,.studio-chat-info-popover,.studio-rail-label,.asset-history-picker-menu){
-  background:rgba(250,252,248,.88);color:var(--tcode-text);border:1px solid rgba(198,210,190,.8);
-  backdrop-filter:blur(18px) saturate(1.15);-webkit-backdrop-filter:blur(18px) saturate(1.15);
-  box-shadow:0 12px 32px #28332c16,inset 0 1px #ffffffb3;
-}
-@media(prefers-reduced-transparency:reduce){
-  html.studio-theme :is(.studio-layout-menu>div,.studio-notices-menu,.session-context-menu,.companion-new-menu,.studio-chat-info-popover,.studio-rail-label,.asset-history-picker-menu){background:var(--tcode-surface);backdrop-filter:none;-webkit-backdrop-filter:none}
+html.studio-theme :is(.studio-layout-menu>div,.studio-notices-menu,.session-context-menu,.companion-new-menu,.studio-chat-info-popover,.asset-history-picker-menu){
+  background:var(--bench-panel,var(--tcode-surface));color:var(--tcode-text);
+  border:1px solid var(--tcode-border-strong);box-shadow:var(--tcode-popover-shadow);
 }
 html.studio-theme .studio-sessions .session-row{padding:6px 10px;min-height:52px}
 html.studio-theme .studio-sessions .session-row-title{font-size:14px;line-height:1.55}
@@ -92,10 +79,7 @@ html.studio-theme .studio-sessions [data-embedded=true]>.session-shortcuts{displ
 html.studio-theme .studio-sessions [data-embedded=true]>.session-shortcuts>button{flex:1;min-width:0;min-height:34px;margin:0;padding:6px;font-size:12px;white-space:nowrap}
 html.studio-theme .studio-sessions [data-embedded=true]>.session-shortcuts>.session-shortcuts-secondary{flex:none;display:flex;gap:4px;margin:0}
 html.studio-theme .studio-sessions .session-shortcuts-secondary>button{flex:none;width:34px;height:34px;padding:0;display:grid;place-items:center}
-html.studio-theme .studio-sessions .session-shortcuts-secondary>button>span:not([role=tooltip]){display:none}
-html.studio-theme .studio-sessions :is(.session-shortcuts-secondary>button,.session-workspace-toggle){position:relative}
-html.studio-theme .studio-sessions :is(.session-shortcuts-secondary>button,.session-workspace-toggle)>.studio-rail-label{display:block;left:auto;right:0;top:calc(100% + 4px);transform:translateY(-3px);visibility:hidden}
-html.studio-theme .studio-sessions :is(.session-shortcuts-secondary>button,.session-workspace-toggle):is(:hover,:focus-visible)>.studio-rail-label{visibility:visible;opacity:1;transform:none}
+html.studio-theme .studio-sessions .session-shortcuts-secondary>button>span{display:none}
 html.studio-theme .studio-sessions .session-list-scroll{padding:8px}
 html.studio-theme .studio-sessions .session-list-header{padding:8px 8px 0;background:inherit}
 html.studio-theme .studio-sessions .session-list-header .session-list-tools{margin-bottom:0}
@@ -104,18 +88,13 @@ html.studio-theme .companion-tab-list.elastic-tabs .companion-tab[data-active=tr
 html.studio-theme .studio-sessions .session-row-workspace{max-width:none;flex:1}
 html.studio-theme .studio-sessions .session-row-actions{top:3px}
 @media(prefers-reduced-motion:no-preference){
-  html.studio-theme .studio-rail-icon{transition:transform 200ms cubic-bezier(.2,.8,.2,1),color 160ms ease}
-  html.studio-theme .studio-rail-new:is(:hover,:focus-visible) .studio-rail-icon{transform:scale(1.18) rotate(90deg)}
-  html.studio-theme .studio-rail-new:active .studio-rail-icon{transform:scale(.95) rotate(90deg)}
   html.studio-theme .studio-rail button[aria-current=page]::before{animation:studio-marker-enter 180ms ease-out}
 }
 @media(prefers-reduced-motion:reduce){
   html.studio-theme .studio-rail-new:is(:hover,:focus-visible,:active){transform:none!important;transition:none!important}
-  html.studio-theme .studio-rail button:is(:hover,:focus-visible) .studio-rail-icon{transform:none}
-  html.studio-theme :is(.studio-rail-icon,.studio-rail-label,.studio-rail button,.studio-resource-nav button,.session-row){transition:none}
+  html.studio-theme :is(.studio-rail button,.studio-resource-nav button,.session-row){transition:none}
 }
 @media(max-width:1050px){
-  html.studio-theme .studio-topbar{gap:8px;padding-inline:12px}
   html.studio-theme :is(.studio-tools>button,.studio-layout-menu>summary){font-size:12px;padding-inline:8px}
 }
 
@@ -174,6 +153,19 @@ html.studio-theme [aria-labelledby=delete-session-title] p { font-size:13px; lin
 html.studio-theme .file-preview-panel>header { min-width:0; padding-inline:12px; }
 html.studio-theme .file-preview-panel>header>span { min-width:0; font-size:13px; }
 @media(max-width:780px) {
+  html.studio-theme .studio-nav-toggle {
+    padding:7px;flex:none;display:grid;place-items:center;border-radius:7px;cursor:pointer;color:var(--tcode-text)
+  }
+  html.studio-theme .studio-nav-toggle:is(:hover,[aria-expanded=true]) {background:var(--tcode-surface-muted)}
+  html.studio-theme .studio-shell .studio-rail {gap:4px;padding:5px 8px}
+  html.studio-theme .studio-shell .studio-rail button {min-height:40px;min-width:38px;margin:0}
+  html.studio-theme .studio-shell .studio-rail button[aria-current=page]::before {display:none}
+  html.studio-theme .studio-shell .studio-explorer {height:clamp(400px, 100dvh - 205px, 660px)}
+  html.studio-theme .studio-shell .studio-explorer>header {height:40px;flex:none}
+  html.studio-theme .studio-shell .studio-resource-nav {flex-basis:34%;max-height:45%}
+  html.studio-theme .studio-shell .studio-work {min-height:max(505px,100dvh - 112px)}
+  html.studio-theme .studio-shell .studio-context {height:76dvh;scroll-margin-top:145px}
+  html.studio-theme .studio-shell .studio-brand {padding:0}
   .studio-theme .tcode-settings-window { width:calc(100vw - 16px); height:calc(100dvh - 24px); }
 }
 html.studio-theme{
@@ -235,15 +227,8 @@ html.studio-theme .paper-wiki-workspace .markdown-editor .cm-content{font-size:1
 }
 html.studio-theme .companion-tab[data-active=true]{box-shadow:inset 0 2px var(--tcode-primary-strong)}
 html.studio-theme .studio-chat-header{min-height:42px;padding:6px 14px;gap:8px}
-html.studio-theme .studio-welcome{min-height:0;padding-block:16px;align-items:flex-start}
-html.studio-theme .studio-welcome .text-center>div:first-child{display:none}
-html.studio-theme .studio-welcome .group{padding:16px}
-html.studio-theme .studio-welcome h2{font-size:22px}
 html.studio-theme .studio-chat-header h1{font-size:16px;line-height:1.4}
 html.studio-theme .task-lifecycle{min-height:25px;padding:3px 14px;background:var(--tcode-surface-soft)}
-html.studio-theme .task-context-strip{min-height:30px;padding:3px 14px;background:var(--tcode-surface);gap:8px}
-html.studio-theme .task-context-strip button{padding:3px 5px;border-color:transparent;background:transparent;font-size:11px}
-html.studio-theme .task-context-strip button:hover{border-color:var(--tcode-border);background:var(--tcode-surface-soft)}
 @media(min-width:781px){
   html.studio-theme .studio-shell .studio-context{grid-area:auto;position:absolute;right:0;top:50px;bottom:calc(var(--studio-dock) + 24px);width:min(var(--studio-drawer-width),calc(100% - var(--studio-rail) - var(--studio-tree)));z-index:30;box-shadow:-8px 0 24px #2637240a}
 }
@@ -268,10 +253,6 @@ html.studio-theme .skill-workspace>header{height:auto;min-height:64px;padding:10
 html.studio-theme .skill-agent-column{padding:12px}
 html.studio-theme .skill-detail-column h1{font-weight:650}
 html.studio-theme .studio-chat-header h1{font-size:17px;font-weight:650;line-height:1.5}
-html.studio-theme .studio-welcome{padding-block:24px}
-html.studio-theme .studio-welcome h2{font-size:26px;font-weight:650;letter-spacing:-.04em}
-html.studio-theme .studio-welcome .group{border-radius:12px;padding:20px}
-html.studio-theme .studio-welcome .group:hover{box-shadow:0 4px 16px #28332c0c}
 html.studio-theme [data-composer] textarea{font-size:15px;line-height:1.65}
 html.studio-theme .side-chat-bubble{font-size:15px}
 html.studio-theme [data-composer] textarea { font-size:16px; line-height:1.75; }
@@ -283,8 +264,6 @@ html.studio-theme ::-webkit-scrollbar-track{background:var(--tcode-surface-soft)
 html.studio-theme ::-webkit-scrollbar-thumb{background:var(--tcode-border-strong);border-radius:8px}
 @media(prefers-reduced-motion:no-preference){
   html.studio-theme :is(.studio-layout-menu[open]>div,.studio-notices-menu,.companion-new-menu){animation:studio-navigation-enter 140ms ease-out}
-  html.studio-theme .studio-welcome .group{transition:transform 160ms ease,box-shadow 160ms ease,border-color 140ms ease}
-  html.studio-theme .studio-welcome .group:hover{transform:translateY(-2px)}
 }
 @media(prefers-reduced-motion:no-preference){
   html.studio-theme.tcode-card-transition::view-transition-group(tcode-card-detail){animation-duration:320ms;animation-timing-function:cubic-bezier(.2,.8,.2,1)}
@@ -335,6 +314,12 @@ html.studio-theme .studio-chat-body > [data-chat-timeline] {
   padding-bottom: var(--chat-bottom-clearance);
   scroll-padding-bottom: var(--chat-bottom-clearance);
 }
+/* Tables, editable records and review controls need an unobscured scroll area. */
+html.studio-theme .studio-chat-body > [data-chat-timeline][data-research-view=true] {
+  grid-row: 1;
+  padding-bottom: 18px;
+  scroll-padding-bottom: 18px;
+}
 html.studio-theme .studio-chat-body > [data-chat-timeline] > .sticky {
   bottom: var(--chat-composer-height, 0px);
 }
@@ -343,6 +328,19 @@ html.studio-theme .studio-chat-body > [data-chat-timeline] > :is(.chat-latest-re
   inset-inline: 0;
   padding-block: 0;
 }
+/* A centered text pill obscures the active conversation, especially chart
+   launchers and their action rows. Keep pending questions fully labelled. */
+html.studio-theme .studio-chat-body .chat-latest-reply:has(.chat-latest-label) {
+  justify-content: flex-end;
+  padding-inline: var(--chat-composer-gutter);
+}
+html.studio-theme .chat-latest-reply button:has(.chat-latest-label) {
+  width: 44px;
+  height: 44px;
+  justify-content: center;
+  padding: 0;
+}
+html.studio-theme .chat-latest-reply .chat-latest-label { display: none; }
 html.studio-theme .studio-chat-body .chat-running-dock {
   padding-inline: var(--chat-composer-gutter);
   padding-bottom: 0;
@@ -422,17 +420,22 @@ html.studio-theme .composer-tools-right > select {
   html.studio-theme .composer-tools-right > div { flex-wrap: wrap; justify-content: flex-end; }
 }
 
-/* The research shelf fits the default three-row navigation pane without
-   changing the user's saved divider position. */
-html.studio-theme .studio-resource-nav .studio-nav-group[data-group="研究库"] {
-  display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 4px
+html.studio-theme .studio-resource-nav .studio-feature-row {display:flex;align-items:center;min-width:0}
+html.studio-theme .studio-resource-nav .studio-feature-row button:first-child {flex:1;min-width:0}
+html.studio-theme .studio-resource-nav .studio-nav-group .studio-feature-row .studio-pin {
+  flex:0 0 26px;width:26px;min-height:28px;justify-content:center;padding:0;opacity:0;color:var(--tcode-text-muted)
 }
-html.studio-theme .studio-resource-nav .studio-nav-group[data-group="研究库"] button:first-child {grid-column:1/-1}
-html.studio-theme .studio-resource-nav .studio-nav-group[data-group="研究库"] button {
-  min-width:0;gap:6px;padding:4px 5px;min-height:38px;font-size:13px;white-space:nowrap
+html.studio-theme .studio-resource-nav .studio-feature-row:is(:hover,:focus-within) button.studio-pin,
+html.studio-theme .studio-resource-nav .studio-feature-row button.studio-pin[aria-pressed=true] {opacity:1;color:var(--tcode-primary-strong)}
+@media (hover:none) {
+  html.studio-theme .studio-resource-nav .studio-nav-group .studio-feature-row button.studio-pin {opacity:1}
 }
-html.studio-theme .studio-resource-nav .studio-nav-group[data-group="研究库"] button>span {width:22px;height:22px}
-@container studio-sidebar (max-width:242px) {
-  html.studio-theme .studio-resource-nav .studio-nav-group[data-group="研究库"] button:not(:first-child)>span {display:none}
-  html.studio-theme .studio-resource-nav .studio-nav-group[data-group="研究库"] button:not(:first-child) {justify-content:center}
+html.studio-theme .studio-resource-nav .studio-pinned {
+  display:flex;gap:5px;overflow-x:auto;padding:2px 1px 6px;margin-bottom:3px;border-bottom:1px solid var(--tcode-border);scrollbar-width:thin
+}
+html.studio-theme .studio-resource-nav .studio-pinned button {
+  white-space:nowrap;width:auto;flex:none;min-height:28px;padding:4px 8px;border:1px solid var(--tcode-border);font-size:12px
+}
+@container studio-sidebar (max-width:215px) {
+  html.studio-theme .studio-resource-nav .studio-nav-group .studio-feature-row button:first-child {justify-content:flex-start;font-size:12px;gap:4px;padding-inline:4px}
 }
