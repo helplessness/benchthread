@@ -129,6 +129,17 @@ server.log
 server.pid
 agent_workspace/
 /docs_my/
+# 本地实验回执、排查笔记和实测截图。使用说明放在公开的目标模式文档。
+/docs/evidence/
+/docs/harness-improvement.md
+/docs/rsi-delivery*.md
+/docs/rsi-desktop-benchmark.md
+/docs/rsi-experience.md
+/docs/rsi-method-audit.md
+/docs/rsi-tests.md
+/docs/screenshots/rsi-*.png
+/desktop/scripts/rsi-live-e2e.cjs
+/desktop/scripts/rsi-transfer-e2e.cjs
 
 # 首次公开时排除的研究数据、真实验收记录和私有评测。
 # 只忽略这些目录，不影响插件代码、Schema 或公开示例。

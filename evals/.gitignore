@@ -7,3 +7,8 @@ __pycache__/
 datasets/*
 !datasets/source_receipts_smoke.jsonl
 !datasets/approval_trace_smoke.jsonl
+
+# Per-run desktop fixtures, historical graders and local replay checks
+/rsi_delivery/
+/rsi_desktop/
+/rsi_audit/
