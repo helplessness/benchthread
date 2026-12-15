@@ -3,7 +3,7 @@
 from typing import Any
 
 from ..base import Tool, ToolContext, ParameterSchema
-from ..path_policy import authorize_workspace_io_path
+from ..path_policy import authorize_workspace_io_path, write_mode_after_read
 from ...types import ToolResult
 
 
@@ -76,6 +76,10 @@ Examples:
                 decision.metadata['citation_format_repairs'] = repairs
         from ...runtime.sandbox.base import file_isolation_enabled
 
+        mode = write_mode_after_read(context, decision)
+        if mode is None:
+            return ToolResult(title=decision.display_path, output="", error="目标路径已变化，未覆盖已有内容。",
+                              metadata=decision.metadata)
         if file_isolation_enabled() and not decision.host_access:
             from ..sandbox_file_io import run_sandbox_file_io
 
@@ -83,7 +87,7 @@ Examples:
                 operation="write",
                 decision=decision,
                 context=context,
-                arguments={"content": parsed.content},
+                arguments={"content": parsed.content, **({"exclusive": True} if mode == "x" else {})},
             )
         filepath = decision.host_path
 
@@ -93,13 +97,17 @@ Examples:
                 parent_dir.mkdir(parents=True, exist_ok=True)
 
             from ...workspace.write_receipt import capture
-            with capture(context, decision, parsed.content):
-                with open(filepath, "w", encoding="utf-8") as f:
-                    f.write(parsed.content)
+            with capture(context, decision, parsed.content), open(filepath, mode, encoding="utf-8") as f:
+                f.write(parsed.content)
 
             return ToolResult(
                 title=decision.display_path,
                 output=f"File written successfully: {decision.display_path}",
+                metadata=decision.metadata,
+            )
+        except FileExistsError:
+            return ToolResult(
+                title=decision.display_path, output="", error="新建失败，目标路径已被占用，未覆盖已有内容。",
                 metadata=decision.metadata,
             )
         except Exception as e:

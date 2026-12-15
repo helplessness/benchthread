@@ -15,7 +15,7 @@ from ..file_inspection import (
     inspect_file_bounded,
     open_regular_file_no_symlinks,
 )
-from ..path_policy import authorize_workspace_io_path
+from ..path_policy import authorize_workspace_io_path, missing_read_metadata
 from ...types import ToolResult
 
 
@@ -638,7 +638,7 @@ Examples:
                 title=decision.display_path,
                 output="",
                 error=f"File not found: {decision.display_path}",
-                metadata=decision.metadata,
+                metadata=missing_read_metadata(decision),
             )
         except Exception as exc:
             return ToolResult(

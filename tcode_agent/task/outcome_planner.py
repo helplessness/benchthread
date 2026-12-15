@@ -16,18 +16,17 @@ import asyncio
 import hashlib
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
 from ..providers.base import ChatMessage
 from ..runtime.async_completion import async_continuation_identifier
 from ..runtime.verification import parse_verification_object, verification_chat
-from .outcome_contract import OutcomeContract
-
+from .outcome_contract import OutcomeContract, _message_requests_json
 
 _MUTATION_WORDS = re.compile(
-    r"(?:修改|更新|编辑|重写|写入|修正|写(?=\s|`|到|成|入)|创建|新建|生成|保存|落地|实现|修复|"
+    r"(?:修改|更新|编辑|重写|写入|写进|修正|写(?=\s|`|到|成|入)|创建|新建|生成|保存|落地|实现|修复|"
     r"(?<![A-Za-z0-9_])(?:modify|update|edit|rewrite|write|create|generate|save|"
     r"implement|fix)(?![A-Za-z0-9_]))",
     re.IGNORECASE,
@@ -57,7 +56,7 @@ _BARE_FILE = re.compile(
 _NEGATED_MUTATION = re.compile(r"(?:不要|不能|不得|无需|不必|禁止|勿|do\s+not\b|don't\b|without\b)[^。；;！!？?\n]{0,48}$", re.IGNORECASE)
 _ATTRIBUTIVE_MUTATION = re.compile(r"(?:完成|出来|好)?(?:了|过)?的")
 _LINE_SUFFIX = re.compile(r":\d+(?::\d+)?$")
-_INPUT_WORDS = re.compile(r"输入|只读|读取|阅读|读回|核对|对照|打开|(?<![A-Za-z])(?:read|inspect|open)(?![A-Za-z])", re.IGNORECASE)
+_INPUT_WORDS = re.compile(r"输入|只读|读取|先读|阅读|读回|核对|对照|打开|(?<![A-Za-z])(?:read|inspect|open)(?![A-Za-z])", re.IGNORECASE)
 _COMPLEX_TASK_WORDS = re.compile(
     r"(?:调研|研究|分析|比较|评估|规划|设计|实现|开发|修复|排查|测试|运行|执行|"
     r"下载|克隆|拉取|\bclone\b|\bdownload\b|生成报告|生成方案|工作流|workflow|research|analy[sz]e|compare|evaluate|plan|"
@@ -140,13 +139,17 @@ class OutcomeContractPlanner:
             )
 
         structured = cls._structured_output_contract(user_message, output_format)
-        if structured is not None:
-            return structured
-
-
         managed_delivery_targets: list[str] = []
         targets = cls._mutation_targets(user_message, workspace_root, delivery_targets=managed_delivery_targets)
         if targets:
+            # A file and a machine-readable reply can both be required. Keep
+            # file verification even when the caller supplies a response schema.
+            replies, reply_checks = [], []
+            if structured is not None and (
+                structured.contract.deliverables[0].schema or _message_requests_json(user_message, file_delivery=True)
+            ):
+                replies = [asdict(d) for d in structured.contract.deliverables]
+                reply_checks = [asdict(c) for c in structured.contract.success_criteria]
             baselines = [
                 cls._artifact_baseline(path, workspace_root)
                 for path in targets
@@ -162,7 +165,8 @@ class OutcomeContractPlanner:
                     "required_proof_level": "P2",
                     "semantic_validation": "always",
                     "max_repair_attempts": 2,
-                    "success_criteria": [
+                    "deliverables": replies + [{"name": "workspace_file", "kind": "artifact"}],
+                    "success_criteria": reply_checks + [
                         {
                             "description": (
                                 "Every explicitly requested workspace file was created "
@@ -199,6 +203,9 @@ class OutcomeContractPlanner:
                 confidence=0.95,
                 targets=tuple(targets),
             )
+
+        if structured is not None:
+            return structured
 
         if (workspace_root and cls._host_minimum_level(user_message) != "V3"
                 and re.search(r"下载|\bdownload\b", user_message, re.IGNORECASE)
@@ -652,7 +659,8 @@ class OutcomeContractPlanner:
         for match in _BARE_FILE.finditer(text):
             if any(match.start() < end and start < match.end() for start, end in (*occupied, *source_spans)):
                 continue
-            candidates.append((match.group("target"), match.start()))
+            # Sentence punctuation is not part of an unquoted filename.
+            candidates.append((match.group("target").rstrip("."), match.start()))
 
         resolved: list[str] = []
         named_delivery: dict[str, bool] = {}
@@ -662,6 +670,10 @@ class OutcomeContractPlanner:
             # Multiple mentioned files are only accepted when the mutation intent is
             # close to that file.  A single file can use the intent from the full turn.
             nearby = text[max(0, position - 64):position]
+            # A later sentence can describe an input again. Never carry the
+            # preceding file's mutation verb into that sentence.
+            if len(unique_candidates) > 1:
+                nearby = re.split(r"[。！？!?；;]|\.(?=\s)", nearby)[-1]
             if re.search(r'对应(?:来源)?\s*$', nearby) and (raw.startswith(('sources/', 'source/')) or '对应来源' in nearby):
                 continue
             # A read target stays an input even if an earlier clause creates

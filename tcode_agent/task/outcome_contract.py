@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 
-def _message_requests_json(user_message: str) -> bool:
+def _message_requests_json(user_message: str, *, file_delivery: bool = False) -> bool:
     text = str(user_message or "").strip().lower()
     if not text:
         return False
@@ -25,7 +25,7 @@ def _message_requests_json(user_message: str) -> bool:
     text = re.sub(
         r"(?:不要|不需要|无需|不用|不必|禁止|不得|不允许|不)\s*"
         r"(?:(?:再|向用户|为用户|直接|单独|额外)\s*)*"
-        r"(?:(?:展示|显示|输出|返回|生成|提供|呈现|包含|使用|采用|以|用)\s*)?"
+        r"(?:(?:展示|显示|输出|返回|回复|回答|答复|生成|提供|呈现|包含|使用|采用|以|用)\s*)?"
         r"(?:(?:内部|任何|原始|严格的?|完整的?|有效的?|结构化的?)\s*)*"
         r"json(?!\s*(?:以外|之外|外))",
         "",
@@ -34,11 +34,29 @@ def _message_requests_json(user_message: str) -> bool:
     text = re.sub(
         r"\b(?:do\s+not|don't|never|without|avoid|no(?:\s+need\s+to)?)\s+"
         r"(?:(?:show(?:ing)?|display(?:ing)?|return(?:ing)?|output(?:ting)?|"
-        r"generat(?:e|ing)|provid(?:e|ing)|us(?:e|ing)|include|including)\s+)?"
+        r"reply(?:ing)?(?:\s+(?:with|in))?|respond(?:ing)?(?:\s+(?:with|in))?|generat(?:e|ing)|provid(?:e|ing)|us(?:e|ing)|include|including)\s+)?"
         r"(?:(?:any|the|internal|raw|strict|valid|structured)\s+)*json\b",
         "",
         text,
     )
+    # A named file has its own format. Only a separate reply instruction
+    # can require JSON in the chat as well. Ignore explanatory clauses while
+    # preserving an independent request later in the same turn.
+    text = "，".join(
+        part for part in re.split(r"[，,。;；！!？?\n]", text)
+        if not re.search(r"如何|怎么|怎样|为什么|解释|介绍|\b(?:what\s+is|how\s+to|explain)\b", part)
+        or re.search(r"(?:只|仅)输出|不要\s*json\s*外|\b(?:only|without)\b", part)
+    )
+    text = re.sub(r"json\s*(?:(?:格式的?)?(?:文件|文档|附件|路径)|files?\b)", "", text)
+    reply = re.search(
+        r"(?:回复|答复|回答|返回|(?:只|仅)输出)\s*(?:(?:中|请|只|仅|用|使用|采用|为|一个|有效的?|严格的?)\s*)*"
+        r"json(?![a-z0-9_])"
+        r"|(?:用|以)\s*json\s*(?:格式)?(?:回复|回答|答复)"
+        r"|\b(?:reply|respond|return|answer)\s+(?:(?:with|in|as|a|an|only|valid|strict|single)\s+)*json\b",
+        text,
+    )
+    if file_delivery or reply:
+        return bool(reply)
     compact = "".join(text.split())
     json_terms = (
         "strict json",
@@ -59,18 +77,13 @@ def _message_requests_json(user_message: str) -> bool:
         return True
     # Accept ordinary delivery language such as “生成一个符合标准的 JSON”，while
     # avoiding explanatory questions such as “如何生成 JSON”.
-    explanatory = re.search(
-        r"(?:如何|怎么|怎样|为什么|解释|介绍|what\s+is|how\s+to|explain)",
-        text,
-        flags=re.IGNORECASE,
-    )
     delivery = re.search(
         r"(?:生成|输出|返回|给我|创建|create|generate|return|output|produce)"
-        r"[^，,。.!?;；\n]{0,48}json",
+        r"[^，,。.!?;；\n]{0,48}json(?![a-z0-9_])",
         text,
         flags=re.IGNORECASE,
     )
-    return bool(delivery and not explanatory)
+    return bool(delivery)
 
 
 @dataclass

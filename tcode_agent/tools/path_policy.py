@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import posixpath
+import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
@@ -32,6 +33,48 @@ class WorkspacePathDecision:
     metadata: dict[str, object] = field(default_factory=dict)
     host_access: bool = False
     needs_approval: bool = False
+
+
+def missing_read_metadata(decision: WorkspacePathDecision) -> dict[str, object]:
+    """Preserve a real ENOENT without projecting a native job or host path."""
+    meta = decision.metadata
+    rel = decision.relative_path
+    if (decision.blocked or not rel or rel != meta.get("relative_path")
+            or rel.startswith("/") or ".." in Path(rel).parts or meta.get("external_mount")):
+        return meta
+    display = f"「{rel}」" if re.fullmatch(r"[\w./ ()-]{1,180}", rel) else ""
+    # A missing destination is recoverable. Do not set the terminal
+    # workspace_file_missing signal used by required goal inputs.
+    return {**meta, "read_error_kind": "not_found",
+            "user_error": f"读取时工作区文件{display}不存在。此结果仅说明读取时的状态。"}
+
+
+def write_mode_after_read(context: ToolContext, decision: WorkspacePathDecision) -> str | None:
+    """Use exclusive creation after a missing read. Refuse a redirected path."""
+    if decision.blocked:
+        return None
+    requested = _requested_workspace_relative_path(decision.raw_path, _workdir_from_context(context))
+    for message in reversed(getattr(context, "messages", None) or []):
+        role = getattr(message, "role", "")
+        if role == "user" and not (getattr(message, "metadata", None) or {}).get("internal"):
+            break
+        if role != "tool":
+            continue
+        for call in reversed(getattr(message, "tool_calls", None) or []):
+            metadata = getattr(call, "metadata", None) or {}
+            relative = metadata.get("relative_path")
+            if (not relative or relative not in (requested, decision.relative_path)
+                    or metadata.get("execution_skipped") or metadata.get("synthetic")):
+                continue
+            same_target = relative == decision.relative_path and all(
+                metadata.get(k) == decision.metadata.get(k) for k in
+                ("workspace", "host_path", "container_path", "desktop_root_id", "desktop_grant_id"))
+            state = getattr(call.state, "value", call.state)
+            if same_target and call.tool_name == "write" and state == "completed" and not call.error:
+                return "w"
+            if call.tool_name == "read" and state == "error" and metadata.get("read_error_kind") == "not_found":
+                return "x" if same_target else None
+    return "w"
 
 
 def _env_bool(name: str, default: bool) -> bool:

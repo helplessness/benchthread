@@ -13,7 +13,7 @@ from typing import Any
 from ..runtime.sandbox import build_tool_sandbox_spec, get_sandbox_runtime
 from ..types import ToolResult
 from .base import ToolContext
-from .path_policy import WorkspacePathDecision, resolve_workspace_io_path
+from .path_policy import WorkspacePathDecision, missing_read_metadata, resolve_workspace_io_path
 
 
 _WORKER = files(__package__).joinpath("text_search.py").read_text(encoding="utf-8") + r'''
@@ -32,7 +32,8 @@ if project_prefix:
     raw_path = "/workspace/" + Path(raw_path).relative_to("/workspace", project_prefix).as_posix()
 if "TCODE_FILE_IO_RESULT_ROOT" in os.environ:
     request["result_root"] = os.environ["TCODE_FILE_IO_RESULT_ROOT"]
-path = (root / raw_path.removeprefix("/workspace").lstrip("/") if raw_path == "/workspace" or raw_path.startswith("/workspace/") else Path(raw_path)).resolve(strict=False)
+requested = root / raw_path.removeprefix("/workspace").lstrip("/") if raw_path == "/workspace" or raw_path.startswith("/workspace/") else Path(raw_path)
+path = requested.resolve(strict=False)
 try:
     path.relative_to(root)
 except ValueError:
@@ -233,8 +234,12 @@ try:
                   "truncated": start + limit < len(lines), "prefixOmitted": start > 0,
                   "hasMore": start + limit < len(lines)}
     elif operation == "write":
+        exclusive = request.get("exclusive") is True
+        if exclusive and requested != path:
+            raise ValueError("目标路径已变化，未覆盖已有内容。")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(request["content"], encoding="utf-8")
+        with path.open("x" if exclusive else "w", encoding="utf-8") as target:
+            target.write(request["content"])
         result = {"output": "File written successfully"}
     elif operation == "edit":
         edit_text(path, request["oldString"], request["newString"])
@@ -282,7 +287,12 @@ try:
         raise ValueError("unsupported file operation")
     print(response_json(result))
 except (OSError, UnicodeError, ValueError) as exc:
-    print(response_json({"error": str(exc)}))
+    result = {"error": str(exc)}
+    if operation == "read" and isinstance(exc, FileNotFoundError) and requested == path and exc.filename == str(path):
+        result["read_error_kind"] = "not_found"
+    if operation == "write" and request.get("exclusive") and isinstance(exc, FileExistsError):
+        result["error"] = "新建失败，目标路径已被占用，未覆盖已有内容。"
+    print(response_json(result))
 '''.strip()
 
 
@@ -366,11 +376,14 @@ async def run_sandbox_file_io(
                         "backend": "macos-seatbelt",
                         "published_outputs": [{"path": relative, "sha256": published.sha256, "size": published.size}],
                     }
+        metadata = decision.metadata
+        if operation == "read" and payload.get("error") and payload.get("read_error_kind") == "not_found":
+            metadata = missing_read_metadata(decision)
         return ToolResult(
             title=title or decision.display_path,
             output=str(payload.get("output") or ""),
             error=str(payload.get("error") or "") or None,
-            metadata={**decision.metadata, "sandbox": True, **publication,
+            metadata={**metadata, "sandbox": True, **publication,
                       **{key: payload[key] for key in ('count', 'scanned_files', 'complete', 'truncated', 'prefixOmitted', 'hasMore') if key in payload}},
         )
     except Exception as exc:
