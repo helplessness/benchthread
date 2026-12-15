@@ -18,6 +18,18 @@ describe('research goal', () => {
     expect([...affectedBaselines(rows)]).toEqual([]);
   });
   afterEach(() => vi.unstubAllGlobals());
+  it.each([
+    ['verification_failed', '验收未通过'], ['verification_unavailable', '验收暂不可用'],
+    ['stalled', '多轮无新进展'], ['waiting_review', '等待审核'], ['waiting_answer', '等待回答'],
+  ])('explains why a goal paused without changing the resume state (%s)', (display_status, label) => {
+    const goal = {...base, status: 'needs_input', display_status};
+    expect(goalStatusLabel(goal)).toBe(label);
+    const summary = goalSummaryStatus(goal);
+    expect(summary.goal_status).toBe(display_status);
+    expect(summary.goal_terminal_status).toBeNull();
+    expect(taskRuntimeSessionOutcomeBadge(null, null, summary.goal_status)?.label).toBe(label);
+    expect(goal.status).toBe('needs_input');
+  });
   it('retains five seconds of budget after a day on hold, and does not imply an automatic step', () => {
     expect(goalBudgetClock(base,86700)).toBe(300);
     expect(goalBudgetExhausted(base,86700)).toBe(false);

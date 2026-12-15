@@ -3,6 +3,7 @@ import { verificationStageLabels, verificationStageStatus, verificationEffective
 import { For, Index, Show, createEffect, createSignal, onMount } from 'solid-js';
 import MCPAndSkillsPanel from './MCPAndSkillsPanel';
 import PluginAsyncTargetsSettings from './PluginAsyncTargetsSettings';
+import RsiSettings from './RsiSettings';
 import MCPFileTransferEditor from './MCPFileTransferEditor';
 import DynamicHeadersEditor from './DynamicHeadersEditor';
 import type { DynamicHeaders } from '../api/capabilities';
@@ -583,6 +584,10 @@ export default function SettingsWorkspace(props: {
         <div class="settings-note settings-note-important"><strong>隐私提示</strong><span>允许 Agent 操作视图后，Agent 可以读取当前结构与选区，但结构坐标不会因此上传到外部网站。</span></div>
         <button class="settings-save" onClick={saveStructure}>保存更改</button>
       </div></Show>
+      <Show when={section()==='rsi'}>
+        <RsiSettings workspace={props.workspaceId} session={sessionStore.currentSessionId() || undefined}
+          onLearningEnabled={() => setLearningEnabled(true)} />
+      </Show>
       <Show when={section()==='knowledge'}><div class="settings-page"><h2>本体知识</h2><p>选择当前工作区允许 Agent 检索的已发布本体知识。</p>
         <div class="settings-section"><h3>本体知识源</h3><section class="settings-group">
           {selectRow('默认知识源','公共与私有范围可以组合使用，也可以完全关闭。',<select value={ontologyMode()} disabled={busy() || !props.workspaceId} onChange={event=>setOntologyMode(event.currentTarget.value)}><option value="public">仅公共本体</option><option value="private">仅当前工作区私有本体</option><option value="both">公共与私有本体</option><option value="none">不使用本体知识源</option></select>,'该设置只影响当前工作区。私有知识不会自动发布到公共本体。')}
@@ -591,6 +596,7 @@ export default function SettingsWorkspace(props: {
           {toggle('本地经验学习','从已完成任务中总结经验，帮助后续任务改进。',learningEnabled(),setLearningEnabled,!learningEditable() || busy(),'经验仅保存在当前工作区本地，不会训练或修改模型，也不会自动上传。关闭后停止生成和使用学习经验，但不删除已有记录。')}
         </section></div></Show>
         <button class="settings-save" disabled={busy() || !props.workspaceId || !sessionStore.currentSessionId()} onClick={()=>void saveKnowledge()}>保存更改</button>
+        <button type="button" class="rsi-link" onClick={()=>{ setQuery(''); setSection('rsi'); }}>管理 RSI 自我改进</button>
       </div></Show>
       <Show when={section()==='mcp'}><div class="settings-page settings-page-wide service-page">
         <div class="settings-title-row"><div><h2>MCP 服务</h2></div><Show when={canEdit()}><button class="settings-save service-add" onClick={()=>editServer()}>添加 MCP</button></Show></div>

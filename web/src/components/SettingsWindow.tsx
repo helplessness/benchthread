@@ -12,6 +12,9 @@ export function createSettingsWindow(account: Accessor<AuthUser | undefined>, on
     if (next) setSection(next);
     setOpened(true);
   }
+  const openRsi = () => openSettings('rsi');
+  onMount(() => window.addEventListener('tcode:open-rsi', openRsi));
+  onCleanup(() => window.removeEventListener('tcode:open-rsi', openRsi));
   function SettingsDialog(props: { workspaceId?: string }) {
     let dialog!: HTMLDialogElement;
     onMount(() => {

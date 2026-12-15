@@ -263,6 +263,12 @@ def goal_display_status(goal):
             return 'waiting_review'
         if goal.get('waiting_questions') and any(q['status'] == 'pending' for q in goal.get('questions', [])):
             return 'waiting_answer'
+        # A paused supervisor does not necessarily have a question for the
+        # user. Only report a cause attached to this transition, never infer
+        # it from an older round's retained validation or translated text.
+        cause = goal.get('pause_cause')
+        if cause in ('verification_failed', 'verification_unavailable', 'stalled'):
+            return cause
     return status
 
 

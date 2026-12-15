@@ -52,6 +52,9 @@ export function goalQuestionNotice(question: GoalQuestion): string {
   return `非关键偏好，将于 ${new Date((question.deadline || 0) * 1000).toLocaleTimeString()} 暂用默认值「${question.default_answer}」，之后仍可补答。`;
 }
 export type GoalState = {
+  rsi_mode?: import('./improvements').RsiMode;
+  improvement_mode?: import('./improvements').ImprovementMode;
+  improvement_trial?: import('./improvements').Trial;
   id: string; objective: string; criteria: string; status: string; reason: string;
   display_status?: string;
   message_count?: number;

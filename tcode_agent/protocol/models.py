@@ -166,7 +166,8 @@ class SessionSummary(ProtocolModel):
     task_runtime: SessionTaskRuntimeSummary
     goal_terminal_status: Literal["completed", "completed_unverified", "blocked"] | None = None
     goal_status: Literal["ready", "running", "waiting_external", "waiting_data", "waiting_review",
-                         "waiting_answer", "needs_input", "paused", "stopped", "budget_exhausted", "recovering"] | None = None
+                         "waiting_answer", "verification_failed", "verification_unavailable", "stalled",
+                         "needs_input", "paused", "stopped", "budget_exhausted", "recovering"] | None = None
     is_archived: bool = False
     archived_at: Optional[float] = None
     mode: str = "general"

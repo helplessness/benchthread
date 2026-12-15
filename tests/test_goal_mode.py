@@ -1298,6 +1298,23 @@ def test_completion_skips_model_validation_when_account_switch_is_off(env, monke
     assert response['validation']['goal_status'] == 'UNVERIFIED'
 
 
+@pytest.mark.parametrize('cause', ['verification_failed', 'verification_unavailable', 'stalled'])
+def test_goal_pause_label_only_describes_current_wait(env, cause):
+    session, _, client = env
+    goal = create(client)
+    stored = session.metadata['goal_mode']
+    stored.update(status='needs_input', pause_cause=cause)
+    assert goal_api.goal_response(session, stored)['goal']['display_status'] == cause
+    assert goal_mode.goal_display_status(dict(stored, review_wait_started_at=0)) == 'waiting_review'
+    asking = dict(stored, waiting_questions=True, questions=[{'status':'pending'}])
+    assert goal_mode.goal_display_status(asking) == 'waiting_answer'
+    assert goal_mode.goal_display_status(dict(asking, review_wait_started_at=0)) == 'waiting_review'
+    # A new runtime pause must not inherit the previous verifier result.
+    again = asyncio.run(goal_mode.change_goal(session.id, goal_mode.owner(session), goal['id'],
+                        status='needs_input', reason='请切回原生运行时'))
+    assert 'pause_cause' not in again and goal_mode.goal_display_status(again) == 'needs_input'
+
+
 def test_goal_details_only_show_verified_success_and_readable_gaps(env):
     session, _, client = env
     create(client)
@@ -1819,6 +1836,7 @@ def test_goal_uses_only_local_checks_and_preserves_round_budget(env, monkeypatch
     final = session.metadata["goal_mode"]
     assert runner.await_count == 3 and agent._goal_improvement is None
     assert final["status"] == "needs_input" and final["no_progress_rounds"] == 2
+    assert goal_mode.goal_display_status(final) == "stalled"
     assert final["rounds_used"] == 3 and final["deadline"] == initial["deadline"]
     agent.provider.chat.assert_not_awaited()
     assert prompts[:2] == ["base", "base"]

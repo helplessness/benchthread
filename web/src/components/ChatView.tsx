@@ -519,6 +519,11 @@ export default function ChatView(props: ChatViewProps) {
     let consecutiveFailures = 0;
     let polling = false;
 
+    // A response can outlive both the selected session and this effect (even
+    // when the user switches away and back). A live socket owns newer turns.
+    const ownsSnapshot = () => !disposed && pageVisible()
+      && sessionStore.currentSessionId() === sessionId && !hasActiveChatSocket(sessionId);
+
     const syncRuntimeStatus = async (): Promise<boolean> => {
       try {
         const [runtime, localIssuesData] = await Promise.all([
@@ -528,7 +533,7 @@ export default function ChatView(props: ChatViewProps) {
         if (!runtime) return false;
         // A new user turn may have started while this background poll was in
         // flight. Its live socket owns foreground state until it finishes.
-        if (hasActiveChatSocket(sessionId)) return true;
+        if (!ownsSnapshot()) return true;
 
         const hasActiveAsyncIssue = (Array.isArray(localIssuesData?.issues) ? localIssuesData.issues : [])
           .some((issue) => isActiveAsyncIssueState(issue?.state));
@@ -585,12 +590,14 @@ export default function ChatView(props: ChatViewProps) {
         }
         if (!hasLiveSocket) {
           const runtimeSynced = await syncRuntimeStatus();
+          if (!ownsSnapshot()) return;
+          const currentMessages = sessionStore.messages();
           const latest = await getSession(sessionId);
-          const snapshotSynced = Boolean(latest && Array.isArray(latest.messages));
+          if (!ownsSnapshot() || currentMessages !== sessionStore.messages()) return;
+          const snapshotSynced = Boolean(latest?.session_id === sessionId && Array.isArray(latest.messages));
           pollSucceeded = runtimeSynced || snapshotSynced;
 
           if (snapshotSynced && latest) {
-            const currentMessages = sessionStore.messages();
             const stableNext = mergeAndStabilizeVisibleMessages(currentMessages, latest.messages);
             if (stableNext !== currentMessages) sessionStore.setMessages(stableNext);
           }

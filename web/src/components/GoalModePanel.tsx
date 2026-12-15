@@ -1,6 +1,7 @@
 import { For, Show, createSignal, createEffect, createMemo, createUniqueId, onCleanup, untrack } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import { goalRequest, goalQuestionNotice, type GoalState, type SubmitGoal } from '../api/goalMode';
+import { improvements, probeNames, rsiLabels, rsiPreference, trialSummary } from '../api/improvements';
 import { goalStatusLabel as statusLabel, goalSummaryStatus, goalWaitLabel } from '../utils/goalStatus';
 import { listResearchExperiments } from '../api/research';
 import GoalResearchPanel from './GoalResearchPanel';
@@ -37,6 +38,28 @@ export default function GoalModePanel(props: {
   const [draftCriteria, setDraftCriteria] = createSignal('');
   const [draftRounds, setDraftRounds] = createSignal(8);
   const [draftMinutes, setDraftMinutes] = createSignal(30);
+  const [rsiStatus, setRsiStatus] = createSignal('');
+  createEffect(() => {
+    if (!editing()) return;
+    const session = props.sessionId, workspace = props.workspaceId;
+    let request = 0;
+    const refresh = () => {
+      const id = ++request;
+      void rsiPreference().then(async value => {
+        if (id !== request) return;
+        let text = value.paused ? '已暂停' : rsiLabels[value.mode];
+        if (!value.paused && value.mode !== 'off' && session && workspace) {
+          const local = await improvements(session, workspace, value.revision);
+          if (!local.enabled) text = '此工作区已暂停';
+        }
+        if (id === request) setRsiStatus(text);
+      }).catch(() => { if (id === request) setRsiStatus('暂未读取'); });
+    };
+    setRsiStatus('');
+    refresh();
+    window.addEventListener('tcode:settings-changed',refresh);
+    onCleanup(()=>{ request++; window.removeEventListener('tcode:settings-changed',refresh); });
+  });
   const [experiment,setExperiment] = createSignal('');
   const [draftExperiment,setDraftExperiment] = createSignal('');
   const [choices,setChoices] = createSignal<{experiment_id:string;title:string;frozen_at:string}[]>([]);
@@ -375,6 +398,10 @@ export default function GoalModePanel(props: {
       <div class="flex flex-wrap gap-3"><label>最多轮次 <input type="number" min="1" max="100" required value={draftRounds()} onInput={e => setDraftRounds(e.currentTarget.valueAsNumber)} class="w-20 rounded bg-[#11171b] p-1" /></label>
         <label>时间预算（分钟） <input type="number" min="1" max="1440" required value={draftMinutes()} onInput={e => setDraftMinutes(e.currentTarget.valueAsNumber)} class="w-20 rounded bg-[#11171b] p-1" /></label></div>
       <p class="text-xs">等待人工审核、实验数据或本目标的异步计算时停表。提交计算需留出至少一轮处理结果。权限与安全检查不变。</p>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span>新目标沿用 RSI 账号设置{rsiStatus() ? ' · '+rsiStatus() : ''}</span>
+        <button type="button" class="goal-text-action" onClick={()=>window.dispatchEvent(new Event('tcode:open-rsi'))}>管理 RSI 自我改进</button>
+      </div>
       <fieldset class="space-y-2 rounded border p-3" style={{'border-color':'var(--tcode-border)'}}>
         <legend>{active() ? '当前目标的工具审核' : '下一个目标的工具审核'}</legend>
         <label class="flex min-h-10 cursor-pointer items-center justify-between gap-4"><span>自动通过工具人工审核</span><input type="checkbox" role="switch" aria-label="自动通过工具人工审核" checked={draftAutoReviews()} onChange={e => setDraftAutoReviews(e.currentTarget.checked)} /></label>
@@ -422,6 +449,10 @@ export default function GoalModePanel(props: {
         </div>
       </Show>
       <p class="goal-mode-notice" role="status">{goalControlNotice(g())}</p>
+      <Show when={g().verification_gaps?.length}><section class="goal-mode-section">
+        <h3>上次验收待核对</h3>
+        <ul class="goal-mode-gaps"><For each={g().verification_gaps}>{gap => <li>{gap}</li>}</For></ul>
+      </section></Show>
       <Show when={g().status === 'waiting_data'}><div class="goal-data-request">
         <strong>{g().data_request}</strong>
         <Show when={g().data_due_at}>{due => <p>{due() < now() ? '已过预期时间' : '预期到达'} · {new Date(due()*1000).toLocaleString()}</p>}</Show>
@@ -489,10 +520,16 @@ export default function GoalModePanel(props: {
             <p>{item.objective}</p><p>完成条件：{item.criteria}</p></div>}</For></details></Show>
       </section>
       <Show when={g().progress}><section class="goal-mode-section"><h3>最新进展</h3><p>{g().progress}</p></section></Show>
-      <Show when={g().verification_gaps?.length}><section class="goal-mode-section">
-        <h3>上次验收待核对</h3>
-        <ul class="goal-mode-gaps"><For each={g().verification_gaps}>{gap => <li>{gap}</li>}</For></ul>
-      </section></Show>
+      <Show when={g().improvement_mode && g().improvement_mode !== 'off'}>
+        <details class="goal-mode-section">
+          <summary>RSI 自我改进 · {g().rsi_mode ? rsiLabels[g().rsi_mode!] : g().improvement_mode === 'model' ? '模型规划' : '本地'}</summary>
+          <Show when={g().improvement_trial} fallback={<p>尚未触发。符合条件时会核对已有进展或参考相似任务的经验。</p>}>{trial => <>
+            <p>{trialSummary(trial(), g().improvement_mode)}</p>
+            <For each={trial().probes}>{probe => <p>{probeNames[probe.role]}覆盖 {probe.passed} / {probe.total} 项检查</p>}</For>
+            <p>目标是否完成仍由原验收流程判断。</p>
+          </>}</Show>
+        </details>
+      </Show>
       <Show when={g().next_step}><section class="goal-mode-section"><h3>下一步</h3><p>{g().next_step}</p></section></Show>
       <Show when={g().reason && g().reason !== goalControlNotice(g()) && g().status !== 'waiting_data'}><p class="goal-mode-notice">{g().reason}</p></Show>
       <section class="goal-mode-section"><h3>完成条件</h3><p class="whitespace-pre-wrap">{g().criteria}</p></section>

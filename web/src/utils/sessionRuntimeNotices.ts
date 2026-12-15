@@ -224,7 +224,9 @@ export function taskRuntimeSessionOutcomeBadge(
     const tone = ['ready', 'running', 'recovering'].includes(currentGoal) ? 'running'
       : currentGoal === 'waiting_external' ? 'waiting_external' : 'waiting_user';
     return { status: currentGoal, label: goalLabels[currentGoal],
-      class: ['paused','stopped'].includes(currentGoal) ? SESSION_OUTCOME_BADGES.cancelled.class : STATUS_BADGE_CLASSES[tone] };
+      class: ['paused','stopped'].includes(currentGoal) ? SESSION_OUTCOME_BADGES.cancelled.class
+        : ['verification_failed', 'verification_unavailable', 'stalled'].includes(currentGoal)
+          ? SESSION_OUTCOME_BADGES.partial.class : STATUS_BADGE_CLASSES[tone] };
   }
   if (goalTerminalStatus === 'completed_unverified') {
     return { status: 'completed', label: '已结束 · 未验收', class: SESSION_OUTCOME_BADGES.partial.class };

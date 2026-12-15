@@ -287,6 +287,11 @@ def test_bounded_chat_revision(monkeypatch, tmp_path, case):
         if case in ('foreign_source','fabricated_quote','missing_data','blocked','unavailable','last_round','light',
                     'premature_incomplete_read', 'incomplete_no_checkpoint', 'premature_unread_file'):
             assert first['status']=='needs_input' and not first.get('pending_text_repair'), first
+            if case in ('unavailable', 'fabricated_quote', 'missing_data'):
+                expected = 'verification_unavailable' if case == 'unavailable' else 'verification_failed'
+                assert goal_mode.goal_display_status(first) == expected
+                if case == 'fabricated_quote':
+                    assert '引用' in first['reason'] and '实验归属' not in first['reason']
             assert turns==[False] and len(reviews)==1
             return
         if case == 'missing_public_source':

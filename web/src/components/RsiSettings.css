@@ -1,0 +1,60 @@
+.rsi-page { max-width: 820px; font-size: 14px; line-height: 1.55; color: var(--tcode-text); }
+.rsi-page :is(.rsi-note,.rsi-history p,.rsi-observations p,.rsi-save-line span) { color:var(--tcode-text-muted); font-size:13px; }
+.rsi-page .rsi-heading, .rsi-page .rsi-save-line { display:flex; align-items:center; flex-wrap:wrap; gap:10px 18px; }
+.rsi-page .rsi-heading { justify-content:space-between; margin:16px 0 10px; }
+.rsi-heading h3 { font-size:15px; font-weight:600; }
+.rsi-heading span { font-size:13px; color:var(--tcode-primary); font-weight:550; }
+.rsi-choices { border:1px solid var(--tcode-border); overflow:hidden; border-radius:12px; }
+.rsi-choice { display:flex; align-items:flex-start; gap:12px; cursor:pointer; padding:15px 18px; }
+.rsi-choice + .rsi-choice { border-top:1px solid var(--tcode-border); }
+.rsi-choice:hover { background:color-mix(in srgb,var(--tcode-primary) 4%,transparent); }
+.rsi-choice.selected { background:color-mix(in srgb,var(--tcode-primary) 8%,transparent); }
+.rsi-choice input[type=radio] { flex:none; width:16px; height:16px; margin:3px 0 0; padding:0; accent-color:var(--tcode-primary); }
+.rsi-choice:has(:focus-visible) { outline:2px solid var(--tcode-primary); outline-offset:-3px; }
+.rsi-choice b,.rsi-choice small { display:block; }
+.rsi-choice b { font-weight:600; }
+.rsi-choice.selected b { color:var(--tcode-primary); }
+.rsi-choice small { font-size:13px; margin-top:3px; color:var(--tcode-text-muted); }
+.rsi-page .rsi-save-line { margin-block:18px 12px; }
+.rsi-page .rsi-save-line .settings-save { margin:0; }
+.rsi-link { font-size:13px; color:var(--tcode-primary); font-weight:550; padding:5px 0; cursor:pointer; }
+.rsi-link:hover { text-decoration:underline; }
+.settings-save + .rsi-link { display:block; margin-top:14px; }
+.rsi-page .rsi-warning { margin-block:12px; font-size:13px; color:var(--tcode-text); border-inline-start:3px solid var(--tcode-primary); padding-left:12px; }
+.rsi-history { border-top:1px solid var(--tcode-border); margin-top:20px; padding-top:12px; }
+.rsi-history summary { padding:6px 0; font-size:14px; font-weight:550; cursor:pointer; }
+.rsi-history p { margin:5px 0; }
+.rsi-page .rsi-history .improvement-review { margin-top:18px; padding-top:16px; }
+.rsi-observations { padding:0 0 6px; }
+.rsi-examples { margin:10px 0; }
+.rsi-examples summary { color:var(--tcode-primary); font-size:13px; cursor:pointer; }
+.rsi-example { padding:10px 0; overflow-wrap:anywhere; font-size:13px; }
+.rsi-example + .rsi-example { border-top:1px solid var(--tcode-border); }
+.rsi-example small { color:var(--tcode-text-muted); }
+.rsi-draft-path { display:block; margin-top:3px; overflow-wrap:anywhere; white-space:normal; user-select:all; font-size:12px; }
+@media (max-width:600px) { .rsi-choice { padding:12px; gap:9px; } }
+
+.improvement-review {
+  margin-top: 32px;
+  padding-top: 24px;
+  border-top: 1px solid var(--tcode-border);
+  color: var(--tcode-text);
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.improvement-review h3 { font-size: 16px; font-weight: 650; }
+.improvement-review p, .improvement-review small { margin: 6px 0; color: var(--tcode-text-muted); font-size: 13px; }
+.improvement-review small { display: block; }
+.improvement-line { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 10px; }
+.improvement-review summary:focus-visible { outline: 2px solid var(--tcode-primary); outline-offset: 2px; }
+.improvement-contrast { margin-top: 16px; font-variant-numeric: tabular-nums; }
+.improvement-contrast table { width: 100%; margin: 14px 0; border-collapse: collapse; font-size: 13px; }
+.improvement-contrast :is(td, th) { text-align: right; padding: 8px 6px; border-bottom: 1px solid var(--tcode-border); }
+.improvement-contrast :is(td, th):first-child { text-align: left; }
+.improvement-contrast :is(td, th):not(:first-child) { white-space: nowrap; }
+.improvement-contrast td small { margin: 2px 0 0; }
+.improvement-review .gain { color: var(--tcode-primary); font-weight: 650; }
+.improvement-review .loss { color: var(--tcode-danger, #b43a35); }
+.improvement-review details { margin-top: 12px; }
+.improvement-review summary { cursor: pointer; font-size: 13px; padding: 6px 0; }

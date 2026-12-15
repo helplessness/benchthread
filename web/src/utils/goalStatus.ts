@@ -4,6 +4,7 @@ import type { GoalState } from '../api/goalMode';
 export const goalLabels: Record<NonNullable<SessionSummary['goal_status']>, string> = {
   ready: '准备推进', running: '正在推进', waiting_external: '等待已有计算',
   waiting_data: '等待实验数据', waiting_review: '等待审核', waiting_answer: '等待回答',
+  verification_failed: '验收未通过', verification_unavailable: '验收暂不可用', stalled: '多轮无新进展',
   recovering: '检查恢复状态', needs_input: '需要你处理', paused: '本地已暂停',
   stopped: '目标已停止', budget_exhausted: '等待增加预算',
 };
