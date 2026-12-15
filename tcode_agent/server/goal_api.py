@@ -9,7 +9,7 @@ from .workspace_scope import _workspace_context_from_request, _session_owner_kwa
 from .state import ServerState
 from .goal_mode import (ACTIVE, public_goal, change_goal, goal_service, flush_goal_guidance, settle_data_wait,
                         record_goal_guidance, goal_budget_clock, goal_completion_verified, goal_display_status,
-                        goal_message_verifications, goal_reply_completion)
+                        goal_for_client, goal_message_verifications, goal_reply_completion)
 from .goal_jobs import received_goal_results, remember_goal_messages
 from . import goal_research
 from ..research.batches import BatchInput, review_batches
@@ -42,6 +42,7 @@ class GoalStart(GoalSources):
     objective: str = Field(min_length=1, max_length=4000)
     criteria: str = Field(default='完成用户研究目标中的要求，结论必须有可核验证据；不明确时先询问用户，不得虚构实验结果。', min_length=1, max_length=4000)
     from_chat: bool = False
+    improvement_mode: Literal['off', 'local', 'model'] = 'off'
     max_rounds: int = Field(default=8, ge=1, le=100)
     max_minutes: int = Field(default=30, ge=1, le=1440)
     steps_per_round: int = Field(default=12, ge=1, le=50)
@@ -100,7 +101,7 @@ async def scoped_session(request, session_id, workspace, *, native=False):
 def goal_response(session, goal, *, known_batches=''):
     # Observation belongs to every response, never to persisted goal metadata.
     if goal:
-        goal = dict(goal)
+        goal = goal_for_client(goal)
         if goal['status'] == 'completed':
             goal['completion_verified'] = goal_completion_verified(goal)
         validation = goal.get('validation')
@@ -112,21 +113,6 @@ def goal_response(session, goal, *, known_batches=''):
                 goal['verification_gaps'] = list(dict.fromkeys(
                     item['reason'] for item in verification_findings(validation)
                 ))
-        if goal['status'] in {'stopped', 'completed'}:
-            goal.pop('stage_message_id', None)
-        goal.pop('progress_observations', None)
-        goal.pop('round_input_revision', None)
-        goal.pop('pending_text_repair', None)  # Private verifier/source handoff.
-        goal.pop('pending_source_followup', None)
-        goal.pop('source_followup_revision', None)
-        goal.pop('source_search_revision', None)
-        goal.pop('source_route_claims', None)
-        goal.pop('stage_message_ids', None)
-        goal.pop('text_repair_run_id', None)
-        goal.pop('text_repair_revision', None)
-        if 'edit_history' in goal:
-            goal['edit_history'] = [{k: item[k] for k in ('revision', 'objective', 'criteria', 'edited_at')}
-                                    for item in goal['edit_history']]
         if goal.get('status') == 'paused':
             goal['received_result_identifier'] = next(reversed(tuple(received_goal_results(session, goal))), None)
         from .goal_jobs import job_snapshot
@@ -211,6 +197,12 @@ async def _create_goal(session_id, body, request):
                 deadline=now + body.max_minutes * 60, created_at=now, updated_at=now,
                 status='ready', progress='', next_step='', reason='', run_ids=[],
                 auto_approve_reviews=body.auto_approve_reviews, max_auto_computations=body.max_auto_computations)
+    from .goal_improvement import initial_mode, optional
+    requested = body.improvement_mode if 'improvement_mode' in body.model_fields_set else None
+    if requested not in (None, 'off'):
+        goal.update(await initial_mode(session, requested))
+    elif requested is None:
+        goal.update(await optional(initial_mode, session, None) or {})
     if body.desktop_permission_mode is not None:
         goal['desktop_permission_mode'] = body.desktop_permission_mode
     previous = public_goal(session)

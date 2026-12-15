@@ -21,6 +21,7 @@ from ..runtime.task_runtime import TaskRuntimeStore, task_runtime_status_for_too
 from ..runtime import goal_evidence
 from ..session.manager import SessionManager
 from .state import ServerState
+from . import goal_improvement
 from .goal_jobs import LIVE, accepted_ids, awaiting_receipts, owned_job, past_goal_ids, received_goal_results, scoped_records
 from .goal_research import batch_usage, check_goal_sources, input_revision, research_prompt
 
@@ -173,6 +174,37 @@ def public_goal(session, *, copy_batches=True):
         # GET-only projection. Keep large immutable rows out of deepcopy.
         return dict(deepcopy({k: v for k, v in raw.items() if k != 'batches'}), batches=raw['batches'])
     return deepcopy(raw)
+
+
+def goal_for_client(goal, *, summary=False):
+    """Project the same public fields in goal responses and session history."""
+    private = {
+        'progress_observations', 'round_input_revision', 'rsi_revision', 'pending_text_repair',
+        'pending_source_followup', 'source_followup_revision', 'source_search_revision',
+        'source_route_claims', 'stage_message_ids', 'text_repair_run_id', 'text_repair_revision',
+    }
+    if summary:
+        private.update(('batches', 'files', 'batch_usage'))
+    if goal.get('status') in {'stopped', 'completed'}:
+        private.add('stage_message_id')
+    result = {key: value for key, value in goal.items() if key not in private}
+    if 'edit_history' in result:
+        result['edit_history'] = [
+            {k: item[k] for k in ('revision', 'objective', 'criteria', 'edited_at') if k in item}
+            for item in (goal.get('edit_history') or []) if isinstance(item, dict)
+        ]
+    trial = result.pop('improvement_trial', None)
+    if isinstance(trial, dict):
+        # Experience IDs, receipts, strategies and model-generated plans stay local.
+        fields = ('state', 'round', 'kind', 'calls', 'signals', 'phase', 'result')
+        view = {key: trial[key] for key in fields if key in trial}
+        if isinstance(trial.get('probes'), list):
+            view['probes'] = [
+                {key: row[key] for key in ('role', 'passed', 'total') if key in row}
+                for row in trial['probes'] if isinstance(row, dict)
+            ]
+        result['improvement_trial'] = view
+    return result
 
 
 def goal_budget_clock(goal, now=None):
@@ -913,6 +945,13 @@ class GoalModeService:
                     agent.set_permission_handler(permission_handler)
                     agent.set_question_handler(question_handler)
                     agent.set_agent_event_emitter(None)
+                    study = None
+                    if (goal.get('rsi_revision') and not (preparation or repair or source_followup
+                            or partial or goal.get('status') != 'ready')):
+                        study = await goal_improvement.optional(goal_improvement.prepare, agent, fresh, goal, run_id)
+                        if not await goal_improvement.still_ready(session, goal, run_id, scope):
+                            return
+                    agent._goal_improvement = study
                     agent.set_next_user_message_context(metadata={'internal': True, 'purpose': 'goal_continuation', 'goal_id': goal['id'], 'goal_round_id': run_id,
                                                                  'goal_revision': goal.get('revision', 1),
                                                                  'goal_guidance_version': goal.get('guidance_version', 0),
@@ -1070,6 +1109,9 @@ class GoalModeService:
                                 and verification_settings['enabled'] and verification_settings['mode'] in {'standard', 'strict'}
                                 and goal['rounds_used'] + 1 < goal['max_rounds']):
                             contract.metadata['goal_chat_text_repair'] = True
+                        if study and not (invalid_bindings or questions or blocked):
+                            from ..learning.review import prepare
+                            await prepare(study, current, ledger, round_messages, candidate, contract, verification_settings)
                         result = await validate_outcome(candidate, contract, ledger,
                                                         provider=agent.provider, workspace_root=session.workdir,
                                                         verification_enabled=verification_settings["enabled"],
@@ -1271,14 +1313,17 @@ class GoalModeService:
                         elif pending_source_followup or checkpoint.get('state') == 'continue':
                             stage_id = next((m.id for m in reversed(round_messages) if m.role == 'assistant'
                                 and m.content and not m.tool_calls and m.presentation != 'commentary'), '')
-                    await change_goal(session.id, scope, goal['id'], expected_status='running', round_revision=goal.get('revision', 1), consumed_guidance_version=goal.get('guidance_version', 0), resume_on_guidance=not permission_blocked and not questions, status=state, progress=progress, next_step=next_step, waiting_questions=waiting_questions,
+                    saved = await change_goal(session.id, scope, goal['id'], expected_status='running', round_revision=goal.get('revision', 1), consumed_guidance_version=goal.get('guidance_version', 0), resume_on_guidance=not permission_blocked and not questions, status=state, progress=progress, next_step=next_step, waiting_questions=waiting_questions,
                                       progress_observations=history, no_progress_rounds=repeated, validation=validation, validation_message_id=validation_message_id, stage_message_id=stage_id,
                                       **({'pause_cause': pause_cause} if pause_cause else {}),
+                                      **goal_improvement.receipt(study, goal),
                                       **({'batch_usage': [*goal.get('batch_usage', []), usage]} if usage else {}),
                                       **({'data_request': next_step.strip() or progress.strip() or '请补充实测数据'} if state == 'waiting_data' else {}),
                                       **({'pending_text_repair': pending_repair} if pending_repair else {}),
                                       **({'pending_source_followup': pending_source_followup} if pending_source_followup else {}),
                                       reason=blocked[0] if blocked else ('问题已保留，等待回答或非关键偏好超时；关键输入不会自动确认' if questions else (validation_reason if validation_failed else ('请检查结果或补充信息后继续' if state == 'needs_input' else ''))))
+                    if study is not None:
+                        await goal_improvement.optional(goal_improvement.finish, study, current, goal, saved)
             except asyncio.CancelledError:
                 latest = public_goal(await SessionManager.get(session.id, **scope))
                 if latest and latest['id'] == goal['id'] and latest['status'] == 'running':
@@ -1317,6 +1362,7 @@ class GoalModeService:
                     agent._goal_checkpoint_callback = None
                     agent._goal_queue_preparation = False
                     agent._goal_text_repair = False
+                    agent._goal_improvement = None
                     agent._goal_authorization_blocked_callback = previous[7]
                     agent._goal_question_callback = previous[8]
                     agent._review_read_permissions = previous[9]

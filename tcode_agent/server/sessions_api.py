@@ -1477,7 +1477,7 @@ async def get_session(session_id: str, request: Request):
         session,
         current_messages=response_messages,
     )
-    from .goal_mode import goal_message_verifications, goal_reply_completion
+    from .goal_mode import goal_for_client, goal_message_verifications, goal_reply_completion
     goal_verifications = goal_message_verifications(session, response_messages)
     from .goal_jobs import matching_events, owned_events, past_goal_ids
     current_goal = (session.metadata or {}).get("goal_mode") or {}
@@ -1537,10 +1537,7 @@ async def get_session(session_id: str, request: Request):
     response_metadata.pop("goal_notebooks", None)  # Read historical measurements only on demand.
     response_metadata.pop("past_goal_messages", None)
     if isinstance(response_metadata.get("goal_mode"), dict):
-        response_metadata["goal_mode"] = {key: value for key, value in response_metadata["goal_mode"].items()
-                                           if key not in {"pending_source_followup", "source_followup_revision", "source_search_revision",
-                                                          "source_route_claims", "stage_message_ids", "round_input_revision",
-                                                          "batches", "files", "batch_usage"}}
+        response_metadata["goal_mode"] = goal_for_client(response_metadata["goal_mode"], summary=True)
     if isinstance(response_metadata.get("async_completion_events"), list):
         response_metadata["async_completion_events"] = [
             {key: value for key, value in event.items() if key != "task_context"}

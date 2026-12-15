@@ -1744,6 +1744,208 @@ def test_repeated_checkpoint_stops_instead_of_looping(env, monkeypatch):
     assert session.metadata['goal_mode']['status'] == 'needs_input'
 
 
+def test_goal_and_session_history_share_a_public_rsi_receipt(env, monkeypatch):
+    from tcode_agent.server import sessions_api
+
+    session, _, client = env
+    create(client)
+    session.parent_id = None
+    session.title = "Ledger"
+    session.created_at = session.last_active_at = 100
+    monkeypatch.setattr(sessions_api, "_workspace_context_from_request", lambda _: session)
+    goal = session.metadata["goal_mode"]
+    public = {"state": "adopted", "kind": "local", "round": 1, "calls": 0,
+              "phase": "experience", "signals": ["experience"]}
+    score = {"role": "reference", "passed": 1, "total": 2}
+    goal.update(rsi_revision=3, pending_text_repair={"private": "source"},
+                progress_observations=["observation"],
+                improvement_trial={**public, "binding": "binding", "key": "key", "experience_id": "private",
+                                   "prior": {}, "recipe": ["reply"], "probes": [{**score, "steps": ["private"]}]})
+    before = deepcopy(goal)
+    detail = client.get("/api/sessions/session/goal?workspace_id=workspace").json()["goal"]
+    history = asyncio.run(sessions_api.get_session(session.id, None))["metadata"]["goal_mode"]
+    for view in (detail, history):
+        assert not {"rsi_revision", "pending_text_repair", "progress_observations"}.intersection(view)
+        assert view["improvement_trial"] == {**public, "probes": [score]}
+    assert goal == before
+
+
+@pytest.mark.parametrize("mode", ["local", "model"])
+def test_old_goal_options_cannot_enable_rsi_on_an_unconfigured_account(env, monkeypatch, mode):
+    session, _, client = env
+    monkeypatch.setenv("TCODE_WORKDIR", session.workdir)
+    response = client.post("/api/sessions/session/goal", json={
+        "workspace_id": "workspace", "objective": "核对列表", "improvement_mode": mode})
+    assert response.status_code == 409 and "RSI" in response.json()["detail"]
+    assert "goal_mode" not in session.metadata
+    assert "improvement_mode" not in create(client, objective="核对列表")
+
+
+@pytest.mark.parametrize("mode", ["off", "legacy", "observe", "auto"])
+def test_goal_uses_only_local_checks_and_preserves_round_budget(env, monkeypatch, mode):
+    from tcode_agent.learning import feedback
+    from tcode_agent.learning.library import Library, configure
+    from tcode_agent.learning.runtime import bind_turn
+    from tcode_agent.providers.base import ChatMessage
+
+    session, service, client = env
+    monkeypatch.setenv("TCODE_WORKDIR", session.workdir)
+    monkeypatch.setattr("tcode_agent.learning.runtime.environment", lambda *_: "stable")
+    if mode != "legacy":
+        configure(session.tenant_id, session.user_id, mode, 0)
+    initial = create(client, objective="整理发布清单")
+    if mode == "legacy":
+        # Restoring an earlier trial must not spend its old model-planning budget.
+        session.metadata["goal_mode"]["improvement_mode"] = "model"
+    agent, runner, _ = fake_agent(monkeypatch, session)
+    agent.workdir = session.workdir
+    agent.provider = SimpleNamespace(chat=AsyncMock())
+    prompts = []
+
+    async def turn(**kwargs):
+        msg = Message("user", "supervisor", id=f"u{len(prompts)}", metadata=agent._next_user_message_metadata)
+        agent.messages.append(msg)
+        bind_turn(agent, session, msg, in_goal=True, supplied_contract=None)
+        visible = [ChatMessage("system", "base"), ChatMessage("user", msg.content)]
+        selected = await feedback.before_request(agent, visible, 4096)
+        prompts.append(visible[0].content)
+        await feedback.sent(agent, selected)
+        agent._goal_checkpoint_callback({"state": "continue", "progress": "正在整理", "next_step": "检查"})
+        session.messages = list(agent.messages)
+
+    runner.side_effect = turn
+    for _ in range(3):
+        asyncio.run(service._round(session, deepcopy(session.metadata["goal_mode"])))
+    final = session.metadata["goal_mode"]
+    assert runner.await_count == 3 and agent._goal_improvement is None
+    assert final["status"] == "needs_input" and final["no_progress_rounds"] == 2
+    assert final["rounds_used"] == 3 and final["deadline"] == initial["deadline"]
+    agent.provider.chat.assert_not_awaited()
+    assert prompts[:2] == ["base", "base"]
+    if mode in {"off", "legacy"}:
+        assert "improvement_trial" not in final and prompts[-1] == "base" and not Library(session).path.exists()
+        return
+    trial = final["improvement_trial"]
+    assert trial["round"] == 3 and trial["calls"] == 0 and trial["signals"] == ["stalled"]
+    if mode == "observe":
+        assert trial["state"] == "shadow" and prompts[-1] == "base"
+        assert not Library(session).path.exists()
+        return
+    assert trial["state"] == "adopted" and "Execution checks" in prompts[-1]
+    assert [r["outcome"] for r in Library(session).read()["experiments"]] == ["unresolved"]
+    final.update(status="ready", no_progress_rounds=1)
+    asyncio.run(goal_mode.GoalModeService()._round(session, deepcopy(final)))
+    assert session.metadata["goal_mode"]["improvement_trial"] == trial
+    assert len(Library(session).read()["experiments"]) == 1 and runner.await_count == 4
+    agent.provider.chat.assert_not_awaited()
+
+
+@pytest.mark.parametrize("setting,requested,expected", [
+    ("auto", None, "model"), ("auto", "off", None), ("auto", "local", "local"),
+    ("observe", None, "local"), ("observe", "model", "local"), ("off", None, None),
+])
+def test_new_goal_inherits_account_once_and_honors_a_lower_limit(env, monkeypatch, setting, requested, expected):
+    from tcode_agent.learning.library import configure
+
+    session, _, client = env
+    monkeypatch.setenv("TCODE_WORKDIR", session.workdir)
+    monkeypatch.setenv("TCODE_CONFIG_ROOT", session.workdir)
+    configure(session.tenant_id, session.user_id, setting, 0)
+    goal = create(client, objective="检查发货表", **({"improvement_mode": requested} if requested else {}))
+    assert goal.get("improvement_mode") == expected and "rsi_revision" not in goal
+    assert goal.get("rsi_mode") == (setting if expected else None)
+    assert session.metadata["goal_mode"].get("rsi_revision") == (1 if expected else None)
+
+
+@pytest.mark.parametrize("disabled", [True, False])
+def test_disabled_or_retired_rsi_cannot_be_reactivated_by_a_goal_request(env, monkeypatch, disabled):
+    from tcode_agent.learning.library import configure
+
+    session, _, client = env
+    monkeypatch.setenv("TCODE_WORKDIR", session.workdir)
+    configure(session.tenant_id, session.user_id, "auto" if disabled else "off", 0)
+    if disabled:
+        monkeypatch.setenv("TCODE_LEARNING_ENABLED", "0")
+    response = client.post("/api/sessions/session/goal", json={
+        "workspace_id": "workspace", "objective": "核对列表", "improvement_mode": "model"})
+    assert response.status_code == 409
+    assert "improvement_mode" not in create(client, objective="核对列表")
+
+
+def test_disabled_improvement_cannot_be_opted_in_and_does_not_block_native_goal(env, monkeypatch):
+    session, _, client = env
+    monkeypatch.setenv("TCODE_ADAPTIVE_HINTS_ENABLED", "0")
+    payload = dict(workspace_id="workspace", objective="整理报告")
+    url = "/api/sessions/session/goal"
+    assert client.post(url, json={**payload, "improvement_mode": "model"}).status_code == 409
+    assert client.post(url, json={**payload, "improvement_mode": "force"}).status_code == 422
+    assert "goal_mode" not in session.metadata
+    assert "improvement_mode" not in create(client, objective="整理报告")
+
+
+@pytest.mark.parametrize("interruption", ["pause", "guidance", "disable", "cancel", "rollback", "approval", "archived"])
+def test_goal_change_during_local_preparation_cannot_deliver_stale_advice(env, monkeypatch, interruption):
+    from tcode_agent.learning.library import Library, configure
+    from tcode_agent.server import goal_improvement
+
+    session, service, client = env
+    monkeypatch.setenv("TCODE_WORKDIR", session.workdir)
+    monkeypatch.setattr("tcode_agent.learning.runtime.environment", lambda *_: "stable")
+    configure(session.tenant_id, session.user_id, "auto", 0)
+    create(client, objective="整理发布清单")
+    agent, runner, _ = fake_agent(monkeypatch, session)
+    agent.workdir = session.workdir
+    goal = session.metadata["goal_mode"]
+    goal.update(no_progress_rounds=1, rounds_used=2)
+    prepare = goal_improvement.prepare
+
+    async def interrupted(*args):
+        study = await prepare(*args)
+        assert study and study.managed
+        live = session.metadata["goal_mode"]
+        if interruption == "pause":
+            live["status"] = "paused"
+        elif interruption == "guidance":
+            live["guidance_version"] = 1
+        elif interruption == "disable":
+            monkeypatch.setenv("TCODE_LEARNING_ENABLED", "0")
+        elif interruption == "approval":
+            monkeypatch.setattr(goal_mode.TaskRuntimeStore, "list", lambda **kwargs: [
+                dict(runtime_kind="agent_tool", status="waiting_review", tool_name="read")])
+        elif interruption == "archived":
+            session.metadata["archived"] = True
+        elif interruption == "rollback":
+            configure(session.tenant_id, session.user_id, "off", 1)
+        else:
+            raise asyncio.CancelledError
+        return study
+
+    monkeypatch.setattr(goal_improvement, "prepare", interrupted)
+    run_native = runner.side_effect
+    bindings = []
+
+    async def check_binding(**kwargs):
+        from tcode_agent.learning.runtime import bind_turn
+
+        bind_turn(agent, session, Message(role="user", content="继续"), in_goal=True, supplied_contract=None)
+        bindings.append(agent._improvement)
+        await run_native(**kwargs)
+
+    runner.side_effect = check_binding
+    if interruption == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(service._round(session, deepcopy(goal)))
+    else:
+        asyncio.run(service._round(session, deepcopy(goal)))
+    live = session.metadata["goal_mode"]
+    assert agent._goal_improvement is None and "improvement_trial" not in live
+    assert runner.await_count == int(interruption in {"disable", "rollback"})
+    assert bindings == [None] * runner.await_count
+    if interruption == "approval":
+        assert live["status"] == "needs_input"
+    assert not Library(session).path.exists()
+
+
 def test_existing_evidence_can_complete_after_idle_rounds_without_a_new_tool(env, monkeypatch):
     session, service, client = env
     goal = create(client)
