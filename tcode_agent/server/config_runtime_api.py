@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
-from typing import Any
+import sqlite3
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..config.effective import (
     EffectiveConfigResolver,
@@ -140,6 +143,103 @@ async def update_learning_setting(
             raise HTTPException(409, "工作区学习配置格式无效，未覆盖原文件")
         local_config["learning"] = {**learning, "enabled": payload["enabled"]}
     return {"success": True, "enabled": _learning_enabled(workdir), "editable": True}
+
+
+class RsiModeChange(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    mode: Literal["off", "auto", "observe"]
+    revision: int = Field(ge=0)
+
+
+def _require_rsi_user(request: Request):
+    from ..agui.auth import APIKeyPrincipal
+
+    user = require_current_user(request)
+    if isinstance(getattr(request.state, "agui_api_key", None), APIKeyPrincipal):
+        raise HTTPException(403, "请登录后访问 RSI")
+    return user
+
+
+async def _account_rsi(request: Request, change: RsiModeChange | None = None):
+    from ..learning.library import Conflict, configure, tested_release
+    from ..learning.policy import DESCRIPTIONS
+    from .auth import rsi_preference
+
+    user = _require_rsi_user(request)
+    owner = (user.tenant_id, user.user_id)
+    try:
+        if change is None:
+            value = await asyncio.to_thread(rsi_preference, *owner)
+        else:
+            value = await asyncio.to_thread(configure, *owner, change.mode, change.revision)
+        if value["mode"] != "off":
+            try:
+                release, report = tested_release()
+                if release != value["release"]:
+                    raise Conflict("内置策略已更新，请重新启用")
+                value.update(report=report, descriptions=DESCRIPTIONS)
+            except Conflict as exc:
+                value.update(paused=str(exc))
+        return value
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(503, "暂时无法访问 RSI 设置，请稍后重试") from exc
+
+
+@router.get("/rsi")
+async def get_rsi_setting(request: Request):
+    return await _account_rsi(request)
+
+
+@router.put("/rsi")
+async def set_rsi_setting(request: Request, change: RsiModeChange):
+    return await _account_rsi(request, change)
+
+
+def _workspace_rsi(session):
+    """Read a single account selection without modifying the workspace or building an index."""
+    from ..learning.experience import summary
+    from ..learning.library import Library
+    from ..learning.manager import LearningManager
+    from ..learning.runtime import shadow_report
+
+    library = Library(session)
+    preference = library.preference()
+    config = LearningManager._config(session.workdir, live=True)
+    enabled = config.enabled and config.adaptive_enabled
+    result = {
+        "revision": preference["revision"], "enabled": enabled, "learning_enabled": config.enabled,
+        "adaptive_enabled": config.adaptive_enabled, "editable": os.environ.get("TCODE_LEARNING_ENABLED") is None,
+        "effective_active": "",
+    }
+    if not enabled or not preference["revision"] or preference["mode"] == "off":
+        return result
+    state = library.effective(library.read(), preference)
+    result["effective_active"] = state["active"]
+    if preference["mode"] == "observe":
+        result["shadow"] = shadow_report(session, state)
+    else:
+        result["reasoning"] = summary(state, library=library if config.skill_draft_enabled else None)
+        result["measured"] = library.measured(state)
+    return result
+
+
+@router.get("/learning/improvements")
+async def get_improvements(request: Request, session_id: str = Query(min_length=1),
+                           workspace_id: str = Query(min_length=1)):
+    from ..learning.library import Conflict
+
+    _require_rsi_user(request)
+    session = await _owned_session(request, session_id=session_id, workspace_id=workspace_id)
+    if SessionManager.is_archived_session(session):
+        raise HTTPException(404, "会话已归档")
+    try:
+        return await asyncio.to_thread(_workspace_rsi, session)
+    except Conflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+        raise HTTPException(503, "工作区策略记录暂时不可用") from exc
 
 
 @router.get("/snapshot")

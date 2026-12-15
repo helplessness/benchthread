@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Optional
 
@@ -1026,7 +1027,9 @@ async def _semantic_validation(
         "short. Example JSON: {\"verdict\":\"pass\",\"failed_criteria\":[],"
         "\"unsupported_claims\":[],\"missing_deliverables\":[],"
         "\"repair_instructions\":[],\"warnings\":[],\"confidence\":0.9,"
-        "\"needs_user_confirmation\":false}.\n\n"
+        "\"needs_user_confirmation\":false"
+        + (ledger.learning_review.example_field if ledger.learning_review is not None else "")
+        + "}.\n\n"
         + json.dumps(payload, ensure_ascii=False)
     )
     prompt = {
@@ -1051,12 +1054,17 @@ async def _semantic_validation(
                    "check, return evidence_gap as one short question in the user's language, not commands "
                    "or a URL, and verdict partial. Do not suggest a check already exhausted, forbidden by "
                    "the user, or unnecessary for the requested conclusion. Otherwise omit evidence_gap.")
+    learning = ledger.learning_review
+    if learning is not None:
+        prompt += learning.instruction
     timeout_seconds = policy["timeout"]
     options = _semantic_provider_options(provider)
     options["max_tokens"] = min(options["max_tokens"], policy["max_tokens"])
+    started, response = time.monotonic(), None
     try:
         response = await asyncio.wait_for(
             verification_chat(provider, source="automatic_guard", session=usage_session, mode=mode,
+                role="rsi_shared" if learning is not None else "",
                 messages=[
                     ChatMessage(
                         role="system",
@@ -1084,14 +1092,20 @@ async def _semantic_validation(
             needs_user_confirmation=True,
         )
 
+    finally:
+        if learning is not None and response is None:
+            await learning.account(None, started, "unavailable")
+
     parsed = _extract_json_object(getattr(response, "content", "") or "")
     if not parsed:
+        if learning is not None and response is not None:
+            await learning.account(response, started, "unavailable")
         response_text = str(getattr(response, "content", "") or "")
         finish_reason = str(getattr(response, "finish_reason", "") or "unknown")
         diagnostic = (
             f"semantic validator returned empty content (finish_reason={finish_reason}); no automatic retry"
             if not response_text.strip()
-            else response_text[:1000]
+            else "semantic validator returned invalid JSON" if learning is not None else response_text[:1000]
         )
         return OutcomeValidationResult(
             verdict="partial",
@@ -1123,6 +1137,11 @@ async def _semantic_validation(
         needs_user_confirmation = True
     if needs_user_confirmation and verdict == "pass":
         verdict = "partial"
+    if learning is not None:
+        decision = "ineligible"
+        if parsed.get("verdict") == verdict:
+            decision = learning.observe(parsed, verdict, validator_confidence)
+        await learning.account(response, started, decision)
     return OutcomeValidationResult(
         verdict=verdict,
         failed_criteria=_normalize_string_list(parsed.get("failed_criteria")),

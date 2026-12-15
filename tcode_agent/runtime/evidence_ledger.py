@@ -119,6 +119,8 @@ class EvidenceLedger:
     applied_user_guidance: tuple[str, ...] = ()
     goal_claim_bindings: list[dict[str, str]] = field(default_factory=list)
     ordinary_source_review: bool = False
+    # An optional in-process observer. Never evidence, never serialised.
+    learning_review: Any = field(default=None, repr=False, compare=False)
 
     @classmethod
     def from_messages(

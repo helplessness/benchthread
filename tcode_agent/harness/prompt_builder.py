@@ -2755,6 +2755,8 @@ class AgentPromptBuilder:
             response = None
         if response is None:
             provider_chat_kwargs: dict[str, Any] = {}
+            from ..learning.feedback import before_request, sent
+            sent_study = await before_request(self.agent, safe_messages_for_api, max_input_chars - preflight_chars)
             configured_max_output_tokens = self._configured_max_output_tokens()
             if configured_max_output_tokens:
                 provider_chat_kwargs["max_tokens"] = configured_max_output_tokens
@@ -2810,6 +2812,8 @@ class AgentPromptBuilder:
                         messages_for_api=safe_messages_for_api,
                         max_input_chars=max_input_chars,
                     )
+                    sent_study = None  # No proof that a shortened prompt retained the advice.
+            await sent(self.agent, sent_study)
 
         response = await self._continue_truncated_text(
             response,

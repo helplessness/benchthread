@@ -897,6 +897,12 @@ class Agent:
                 return str(getattr(msg, "id", "") or "").strip()
         return self.messages[-1].id if self.messages else self._generate_id()
 
+    def _display_skill_recommendations(self):
+        """Keep host auto-load selection on the original routing result."""
+        rows = self._recommended_skills[:3]
+        study = getattr(self, "_improvement", None)
+        return study.recommendations(rows) if rows and study is not None else rows
+
     # 用途：把当前 Skill 路由结果整理成注入系统提示词的推荐说明。
     def _build_skill_recommendation_prompt(self) -> str:
         composite_plan = (
@@ -923,7 +929,7 @@ class Agent:
                 lines.append(
                     "The top candidates are close. Do not auto-load one by guess; compare their boundaries and clarify only when the task cannot proceed safely."
                 )
-            for item in self._recommended_skills[:3]:
+            for item in self._display_skill_recommendations():
                 marker = " [primary]" if bool(item.get("selected")) else ""
                 summary = f"- {item.get('name', 'unknown')}{marker}: {item.get('reason', item.get('description', ''))}"
                 when_to_use = str(item.get("when_to_use", "") or "").strip()
@@ -2053,7 +2059,7 @@ class Agent:
                         "",
                         "Recommended skills for this request:",
                     ]
-                    for item in self._recommended_skills[:3]:
+                    for item in self._display_skill_recommendations():
                         lines.append(
                             f"- **{item.get('name', 'unknown')}**: {item.get('description', '') or item.get('reason', '')} ({item.get('reason', '相关')})"
                         )

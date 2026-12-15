@@ -1425,6 +1425,9 @@ class AgentHarnessEngine:
                     "repair_attempt": repair_attempt,
                 },
             )
+            if ordinary_chat and not terminal_blocked and not local_queue and getattr(self.agent, "_improvement", None):
+                from ..learning.review import prepare
+                await prepare(self.agent._improvement, session, ledger, turn_messages, content, contract, settings)
             validation = await validate_outcome(
                 content,
                 contract,
@@ -4672,8 +4675,9 @@ class AgentHarnessEngine:
             "turn_count": len(turn_messages),
         })
 
+        reflection = None
         try:
-            LearningManager.capture_turn(
+            reflection = LearningManager.capture_turn(
                 agent=self.agent,
                 user_message=user_message,
                 final_message=final_message,
@@ -4722,6 +4726,9 @@ class AgentHarnessEngine:
                 },
                 clear_active=True,
             )
+        if reflection is not None and getattr(self.agent, "_improvement", None):
+            from ..learning.feedback import finish_chat
+            await finish_chat(self.agent, reflection, final_message, normalized_completion)
         return final_message
 
     async def run(
@@ -4786,6 +4793,7 @@ class AgentHarnessEngine:
                 async for message in stream:
                     yield message
         finally:
+            self.agent._improvement = None
             if heartbeat is not None:
                 heartbeat.cancel()
                 with suppress(asyncio.CancelledError):
@@ -4904,6 +4912,9 @@ class AgentHarnessEngine:
         self.agent._last_research_grounding = {}
         self.agent._research_route_model_fallback_calls = {turn_id: 0}
         self.agent.messages.append(user_msg)
+        from ..learning.runtime import bind_turn
+        bind_turn(self.agent, session, user_msg, in_goal=goal_checkpoint_active.get(),
+                  supplied_contract=outcome_contract)
         guidance_port = getattr(self.agent, "_guidance_port", None)
         guidance_owner_id = str(
             getattr(self.agent, "_guidance_owner_id", "") or ""
