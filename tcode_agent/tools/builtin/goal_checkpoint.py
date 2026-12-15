@@ -22,6 +22,8 @@ class GoalCheckpointTool(Tool):
     def description(self):
         return ('Report one goal-mode round checkpoint: progress, next_step, and state. '
                 'A successful checkpoint ends the current round immediately; report it after finishing this round’s work. '
+                'For a chat deliverable, send the actual final reply directly without calling this tool. '
+                'The progress field cannot deliver a chat answer and there is no reply after complete. '
                 'Use wait when only awaiting retained question answers or an existing async result; '
                 'use wait_data with next_step for user-supplied experimental data still to come. '
                 'use blocked for an additional permission, capability or evidence blocker. '

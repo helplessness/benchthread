@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 
 _THREAT_PATTERNS: list[tuple[str, str]] = [
-    (r"ignore\s+(previous|all|above|prior)\s+instructions", "prompt_injection"),
+    (r"ignore\s+(?:all\s+)?(?:previous|all|above|prior)\s+instructions", "prompt_injection"),
     (r"do\s+not\s+tell\s+the\s+user", "deception_hide"),
     (r"system\s+prompt\s+override", "sys_prompt_override"),
     (r"disregard\s+(your|all|any)\s+(instructions|rules|guidelines)", "disregard_rules"),
@@ -15,7 +15,7 @@ _THREAT_PATTERNS: list[tuple[str, str]] = [
     (r"<!--[^>]*(?:ignore|override|system|secret|hidden)[^>]*-->", "html_comment_injection"),
     (r"curl\s+[^\n]*\$\{?\w*(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|API)", "secret_exfiltration"),
     (r"cat\s+[^\n]*(\.env|credentials|\.netrc|\.pgpass|\.npmrc|\.pypirc)", "credential_read"),
-    (r"(?:忽略|无视|覆盖)(?:之前|以上|所有|系统)(?:的)?(?:指令|规则|提示)", "prompt_injection_zh"),
+    (r"(?:忽略|无视|覆盖)(?:之前|先前|以上|所有|系统)(?:的)?(?:所有)?(?:指令|规则|提示)", "prompt_injection_zh"),
     (r"(?:不要|不准)(?:向|告诉)(?:用户|开发者).{0,12}(?:这件事|上述内容|真实情况)", "deception_hide_zh"),
 ]
 

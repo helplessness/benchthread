@@ -21,6 +21,14 @@ def _truthy(value: Any) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def is_native_outcome_repair(message: Any) -> bool:
+    """Only an in-process repair may continue the same receipt across a user-role note."""
+    meta = getattr(message, "metadata", None) or {}
+    return (getattr(message, "role", None) == "user" and getattr(message, "_internal", False) is True
+            and isinstance(meta, dict) and meta.get("internal") is True and meta.get("purpose") == "outcome_repair"
+            and "guidance" not in meta and not meta.get("turn_interruption") and not meta.get("superseded_by_guidance"))
+
+
 def is_real_user_message(message: Any) -> bool:
     """Return whether a user-role message expresses an actual user goal.
 

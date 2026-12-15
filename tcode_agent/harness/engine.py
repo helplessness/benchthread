@@ -1259,6 +1259,7 @@ class AgentHarnessEngine:
         contract: Any,
         turn_start_index: int,
         repair_attempt: int,
+        terminal_blocked: bool = False,
     ) -> Any:
         from ..guard import (
             deterministic_verifier_enabled,
@@ -1271,7 +1272,8 @@ class AgentHarnessEngine:
         from ..runtime.proof_pack import proof_pack_enabled
 
         from ..server.auth import session_result_verification_settings
-        settings = await session_result_verification_settings(await self._turn_session())
+        session = await self._turn_session()
+        settings = await session_result_verification_settings(session)
         if not settings["enabled"]:
             from ..guard.outcome_guard import disabled_outcome_validation
             validation = disabled_outcome_validation()
@@ -1382,18 +1384,33 @@ class AgentHarnessEngine:
 
         from ..tools.builtin.goal_checkpoint import goal_checkpoint_active
         from ..runtime.async_resume import active_resume
-        ordinary_sources = (not goal_checkpoint_active.get() and not active_resume.get()
-                            and not async_receipt and not _workflow_stage_uses_its_own_validation(self.agent)
-                            and not any(d.required and d.kind != "message" for d in contract.deliverables)
+        ordinary_chat = (not goal_checkpoint_active.get() and not active_resume.get()
+                         and not async_receipt and not _workflow_stage_uses_its_own_validation(self.agent))
+        ordinary_sources = (ordinary_chat and not any(d.required and d.kind != "message" for d in contract.deliverables)
                             and not any(c.required and c.expected_artifacts for c in contract.success_criteria))
+        turn_messages = self.agent.messages[turn_start_index:]
         ledger = EvidenceLedger.from_messages(
-            self.agent.messages[turn_start_index:],
+            turn_messages,
             turn_id=str(getattr(self, "_active_guidance_turn_id", "") or ""),
             include_web_evidence=ordinary_sources,
             ordinary_source_review=ordinary_sources,
         )
-        ledger.ordinary_source_review = ordinary_sources and not any(
-            entry.references.get("local_queue_receipt") for entry in ledger.entries)
+        local_queue = any(entry.references.get("local_queue_receipt") for entry in ledger.entries)
+        ledger.ordinary_source_review = ordinary_sources and not local_queue
+        planning = (contract.metadata or {}).get("planning")
+        automatic = (ordinary_chat and not local_queue and isinstance(planning, dict)
+                     and planning.get("source") == "automatic")
+        file_delivery = (automatic and planning.get("reason_code") == "explicit_file_mutation_target"
+                         and any(c.required and c.expected_artifacts for c in contract.success_criteria))
+        json_reply = automatic and planning.get("reason_code") == "structured_output_requirement"
+        if ledger.ordinary_source_review or file_delivery or json_reply:
+            from ..runtime.goal_evidence import attach_ordinary_reads
+            attach_ordinary_reads(ledger, turn_messages, getattr(self.agent, "workdir", None),
+                                  file_delivery=file_delivery)
+        elif (goal_checkpoint_active.get() and not local_queue and not active_resume.get()
+              and not async_receipt and self._goal_has_chat_deliverable(contract)):
+            from ..runtime.goal_evidence import attach_goal_turn_reads
+            attach_goal_turn_reads(ledger, turn_messages, session)
         enforce_v2 = deterministic_verifier_enabled()
         if guard_is_enabled:
             await self._emit_outcome_progress(
@@ -1443,6 +1460,13 @@ class AgentHarnessEngine:
                 required_proof_level=contract.required_proof_level,
                 achieved_proof_level=shadow.achieved_proof_level,
             )
+        if guard_is_enabled and terminal_blocked and validation.verification_status == "VERIFIED":
+            # A good explanation of the stop does not verify completion of the blocked operation.
+            validation.verdict = "partial"
+            validation.verification_status = "PARTIAL"
+            validation.goal_status = "UNVERIFIED"
+            validation.confidence = min(validation.confidence, 0.69)
+            validation.warnings.append("本轮工具执行受阻，已保留可交付的部分。")
         if guard_is_enabled and repair_attempt:
             unread = self._report_repair_readback(turn_start_index)
             if unread:
@@ -2322,6 +2346,11 @@ class AgentHarnessEngine:
             if str(getattr(msg, "role", "") or "") != "tool":
                 continue
             for existing in getattr(msg, "tool_calls", []) or []:
+                if (matches and tool_call.tool_name == "read"
+                        and existing.tool_name in {"write", "edit", "multiedit"}):
+                    from ..runtime.read_material import written_since_failed_read
+                    if written_since_failed_read(getattr(self.agent, "workdir", None), matches[-1], existing):
+                        matches.clear()
                 if matches and script and existing.tool_name in {"edit", "write"}:
                     edited = str((existing.arguments or {}).get("filePath") or "")
                     state = getattr(existing.state, "value", existing.state)
@@ -5994,6 +6023,7 @@ class AgentHarnessEngine:
                     contract=contract,
                     turn_start_index=turn_start_index,
                     repair_attempt=outcome_repair_attempts,
+                    terminal_blocked=terminal_summary_mode and terminal_summary_result is not None,
                 )
                 self._merge_delivery_findings(assistant_msg, validation)
                 gap = getattr(validation, "evidence_gap", "")

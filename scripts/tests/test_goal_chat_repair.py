@@ -17,6 +17,91 @@ from tcode_agent.session.manager import SessionManager
 from tcode_agent.types import AgentInfo, Message, ToolCall, ToolState
 
 
+@pytest.mark.parametrize("variant", ["complete", "changed", "over_budget", "duplicated_id", "partial"])
+def test_goal_files_fit_as_a_set_or_keep_the_normal_preview(tmp_path, variant):
+    from tcode_agent.runtime import goal_evidence
+    from tcode_agent.runtime.evidence_ledger import EvidenceLedger
+    from tcode_agent.runtime.read_material import MAX_MATERIAL
+
+    goal = {"objective": "只读 run.txt 和 total.json，在聊天中返回汇总。"}
+    messages = []
+    for name in ("run.txt", "total.json"):
+        text = "1: " + "x" * (MAX_MATERIAL // 2 if variant == "over_budget" else 1500) + "\n2: tail"
+        call = ToolCall("read", name, {"filePath": name}, state=ToolState.COMPLETED,
+                        metadata={"totalLinesKnown": True}, output=text)
+        if variant == "partial" and name == "run.txt":
+            call.truncated = True
+        messages.append(Message("tool", text, [call]))
+    previous = [messages[0]] if variant == "duplicated_id" else []
+    ledger = EvidenceLedger.from_messages(previous + messages)
+    if variant == "changed":
+        messages[-1].content += "new"
+    reads = goal_evidence.attach_requested_reads(ledger, goal, messages, tmp_path)
+    view = ledger.slice_for_contract({})
+    if variant == "complete":
+        assert set(reads) == {"run.txt", "total.json"}
+        assert len(view["entries"]) == 2
+        assert all(e["content_preview"].endswith("tail") and not e["truncated"] for e in view["entries"])
+    else:
+        assert not reads and all(e["truncated"] and len(e["content_preview"]) <= 1200 for e in view["entries"])
+
+
+@pytest.mark.parametrize("variant", [
+    "short", "truncated", "foreign", "synthetic", "skipped", "duplicate", "unrelated", "guidance", "failed",
+])
+def test_verifier_receives_explicit_short_reads_without_fabricating_claims(tmp_path, variant):
+    from tcode_agent.runtime import goal_evidence
+    from tcode_agent.runtime.evidence_ledger import EvidenceLedger
+
+    goal = {"objective": "只读 prices.csv 和 filter.txt，在聊天中返回入选数量。"}
+    note = "1: a\n2: b"
+    small = ToolCall("read", "b", {"filePath": str(tmp_path / "filter.txt")}, state=ToolState.COMPLETED,
+                     metadata={"totalLinesKnown": True}, output=note)
+    long = ToolCall("read", "a", {"filePath": "prices.csv"}, state=ToolState.COMPLETED,
+                    metadata={"totalLinesKnown": True}, output="1: code,price\n2: a,16")
+    if variant in {"truncated", "synthetic", "skipped"}:
+        small.metadata["execution_skipped" if variant == "skipped" else variant] = True
+    if variant == "failed":
+        small.error = "failed"
+    if variant == "foreign":
+        small.arguments["filePath"] = "/other/filter.txt"
+    if variant == "unrelated":
+        small.arguments["filePath"] = "other.txt"
+    if variant == "duplicate":
+        small.call_id = long.call_id
+    if variant == "guidance":
+        goal["guidance"] = ["changed request"]
+    messages = [Message("tool", c.output, [c]) for c in (long, small)]
+    ledger = EvidenceLedger.from_messages(messages)
+    ledger.goal_claim_bindings = [{"claim": "count", "call_id": "a", "quote": "1: code,price"}]
+    contract = {"goal": goal["objective"]}
+    if variant == "short":
+        assert [e["call_id"] for e in ledger.slice_for_contract(contract)["entries"]] == ["a"]
+    reads = goal_evidence.attach_requested_reads(ledger, goal, messages, tmp_path)
+    evidence = ledger.slice_for_contract(contract)
+    names = {e["references"]["requested_read"]: e for e in evidence["entries"]
+             if "requested_read" in e["references"]}
+    if variant == "short":
+        assert set(names) == {"prices.csv", "filter.txt"}
+        assert names["filter.txt"]["content_preview"] == note
+        assert str(tmp_path) not in json.dumps(evidence)
+        for text in ("a\nb", note, "[目标证据记录标识: b]\n" + note):
+            citation = {"call_id": "b", "claim": "count", "quote": text}
+            resolved, bad = goal_evidence.resolve_goal_evidence("count", [citation], messages, requested_reads=reads)
+            assert not bad and resolved[0]["quote"] == "a b"
+        for text in ("b", "a\nx", "[目标证据记录标识: c]\n" + note, "[目标证据记录标识: b]\n1: a"):
+            citation = {"call_id": "b", "claim": "count", "quote": text}
+            assert goal_evidence.resolve_goal_evidence("count", [citation], messages, requested_reads=reads) == ([], True)
+        validation = {"validator": "semantic", "verdict": "partial", "missing_deliverables": ["chat"]}
+        sources = goal_evidence.missing_reply_sources(goal, {"state": "complete"}, validation, messages, tmp_path)
+        assert {r["call_id"] for r in sources} == {"a", "b"}
+    else:
+        assert not names and not reads
+        citation = {"call_id": "b", "claim": "count", "quote": note}
+        assert goal_evidence.resolve_goal_evidence("count", [citation], messages, requested_reads=reads) == ([], True)
+    assert [e["call_id"] for e in evidence["goal_claim_bindings"]] == ["a"]
+
+
 @pytest.mark.parametrize(('objective', 'targets'), [
     ('帮我打开工作区里的「会议记录.md」，核对记录并在聊天里回复。别改文件。', ()),
     ('请创建文件 report.md，写入验收汇总。', ('report.md',)),
@@ -50,6 +135,8 @@ def test_goal_plans_deliverables_from_user_intent_not_supervisor_instructions(tm
 
 @pytest.mark.parametrize('case', [
     'fixed', 'second_rejection', 'attempted_tool', 'pseudo_tool', 'missing_binding', 'foreign_source',
+    'premature_checkpoint', 'premature_rejected', 'premature_incomplete_read', 'incomplete_no_checkpoint',
+    'premature_unread_file',
     'missing_data', 'missing_public_source', 'blocked', 'unavailable', 'last_round', 'light', 'pause', 'stop', 'interrupted',
     'deadline', 'disabled', 'guidance', 'strict', 'paraphrased_binding', 'fabricated_quote', 'edit_during_validation',
     'edit_then_error', 'edit_then_error_last_round', 'edit_then_error_open_tool', 'edit_then_error_external_and_open_tool',
@@ -75,7 +162,8 @@ def test_bounded_chat_revision(monkeypatch, tmp_path, case):
             return ChatResponse(content=json.dumps({'verdict':'pass', 'confidence':0.98}))
         if case == 'unavailable':
             return ChatResponse(content='not a verifier JSON response')
-        verdict = ('blocked' if case == 'blocked' else 'repair') if len(reviews) == 1 or case == 'second_rejection' else 'pass'
+        verdict = ('blocked' if case == 'blocked' else 'repair') if len(reviews) == 1 or case in {
+            'second_rejection', 'premature_rejected'} else 'pass'
         if case in ('paraphrased_binding', 'fabricated_quote', 'missing_public_source'):
             verdict = 'pass'  # A semantic pass cannot override the host's private citation check.
         assessments = {}
@@ -85,7 +173,9 @@ def test_bounded_chat_revision(monkeypatch, tmp_path, case):
             assessments = {c['criterion_id']: 'pass' if verdict=='pass' else 'fail'
                            for c in payload['contract']['success_criteria']}
         return ChatResponse(content=json.dumps(dict(verdict=verdict, confidence=0.92, criterion_assessments=assessments,
-            missing_deliverables=['new measurement'] if case == 'missing_data' else [],
+            missing_deliverables=(['new measurement'] if case == 'missing_data' else ['final reply']
+                                  if (case.startswith('premature') or case == 'incomplete_no_checkpoint')
+                                  and verdict == 'repair' else []),
             repair_instructions=['Include the observed source quote.'] if verdict == 'repair' else [],
             goal_repair_sources=[hint])))
 
@@ -94,6 +184,12 @@ def test_bounded_chat_revision(monkeypatch, tmp_path, case):
         goal = dict(id='g', objective='Explain the observed timing in chat.', criteria='Quote the original result.',
             status='ready', updated_at=time.time(), deadline=time.time()+90, rounds_used=0,
             max_rounds=1 if case in {'last_round', 'edit_then_error_last_round'} else 4, steps_per_round=3)
+        if case.startswith('premature') or case == 'incomplete_no_checkpoint':
+            goal['objective'] = 'Use read-only timing.txt. Explain the observed timing in chat.'
+            goal['wiki_context'] = {'schema': 'tcode.wiki-chat-context.v1', 'mode': 'sticky', 'page': None}
+            goal['research_context'] = {'schema': 'tcode.research-chat-context.v1', 'mode': 'sticky', 'assets': []}
+            if case == 'premature_unread_file':
+                goal['objective'] += ' Also compare second.txt.'
         session = await SessionManager.create(workdir=str(tmp_path), agent_name='build', metadata={'goal_mode':goal})
         async def edit_current():
             from tcode_agent.server import goal_api
@@ -149,9 +245,16 @@ def test_bounded_chat_revision(monkeypatch, tmp_path, case):
             def source(ref):
                 return Message(id=ref,role='tool',content=quote,tool_calls=[ToolCall(tool_name='read',
                     arguments={'filePath':'timing.txt'},call_id=ref,state=ToolState.COMPLETED)])
+            record = source('owned')
+            if case.startswith('premature') or case == 'incomplete_no_checkpoint':
+                record.content = '1: ' + quote
+                record.tool_calls[0].metadata = {'totalLinesKnown': True, 'hasMore': case == 'premature_incomplete_read'}
+                draft.content = 'I will post my answer after reporting progress.'
+                if case.startswith('premature'):
+                    agent._goal_checkpoint_callback({'state': 'complete', 'progress': 'Ready to answer.'})
             agent.messages.extend([Message(id='prev',role='user',content='different goal'),source('other'),
                 Message(id='anchor',role='user',content=run_input.latest_user_text(),metadata=agent._next_user_message_metadata),
-                source('owned'),draft])
+                record,draft])
             await SessionManager.mutate(session.id, lambda s: setattr(s,'messages',list(agent.messages)))
         monkeypatch.setattr(native_execution,'run_native_turn',turn)
         async def current():
@@ -181,7 +284,8 @@ def test_bounded_chat_revision(monkeypatch, tmp_path, case):
             assert len(reviews) == 2 and 'Give one sentence.' in reviews[-1]
             assert last['status'] == 'completed' and last['rounds_used'] == 2 and len(last['run_ids']) == 2
             return
-        if case in ('foreign_source','fabricated_quote','missing_data','blocked','unavailable','last_round','light'):
+        if case in ('foreign_source','fabricated_quote','missing_data','blocked','unavailable','last_round','light',
+                    'premature_incomplete_read', 'incomplete_no_checkpoint', 'premature_unread_file'):
             assert first['status']=='needs_input' and not first.get('pending_text_repair'), first
             assert turns==[False] and len(reviews)==1
             return
@@ -223,7 +327,7 @@ def test_bounded_chat_revision(monkeypatch, tmp_path, case):
         last = await current()
         assert turns==[False,True] and last['rounds_used']==2
         assert last['text_repair_run_id'] and not last.get('pending_text_repair')
-        assert last['status']==('completed' if case in {'fixed','strict','paraphrased_binding'} else 'needs_input'), last
+        assert last['status']==('completed' if case in {'fixed','strict','paraphrased_binding','premature_checkpoint'} else 'needs_input'), last
         assert len(reviews)==(1 if case in ('attempted_tool','pseudo_tool') else 2)
         hidden = next(m for m in agent.messages if m.role=='user' and m.metadata.get('goal_round_id')==last['text_repair_run_id'])
         assert hidden.presentation=='async_hidden_prompt'
@@ -234,3 +338,83 @@ def test_bounded_chat_revision(monkeypatch, tmp_path, case):
             assert final.content==quote and final.id!='draft'
     edit_current = None
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", [
+    "normal", "round", "revision", "guidance", "other_goal", "stopped", "ordinary", "source_followup",
+    "external", "new_instruction", "truncated", "attachment", "missing", "wrong_name", "not_internal",
+])
+def test_only_active_goal_turn_can_restore_its_named_inputs(tmp_path, monkeypatch, case):
+    from tcode_agent.guard.outcome_guard import OutcomeValidationResult
+    from tcode_agent.task.outcome_contract import OutcomeContract
+    from tcode_agent.tools.builtin.goal_checkpoint import goal_checkpoint_active
+
+    monkeypatch.chdir(tmp_path)
+    for key in ("WORKDIR", "CONFIG_ROOT"):
+        monkeypatch.setenv("TCODE_" + key, str(tmp_path))
+    monkeypatch.setattr(SessionManager, "_sessions", {})
+    monkeypatch.setattr(SessionManager, "_lock", None)
+    monkeypatch.setattr("tcode_agent.guard.outcome_guard_enabled", lambda: True)
+    monkeypatch.setattr("tcode_agent.runtime.proof_pack.proof_pack_enabled", lambda: False)
+    monkeypatch.setattr("tcode_agent.server.auth.session_result_verification_settings",
+                        AsyncMock(return_value={"enabled": True, "mode": "standard"}))
+    goal = {"objective": "只读 table.ts 和 params.json，在聊天中回复 JSON。", "id": "g", "status": "running",
+            "run_ids": ["before", "r"], "revision": 2, "guidance_version": 1}
+    meta = {"internal": True, "purpose": "goal_continuation", "goal_id": "g", "goal_round_id": "r",
+            "goal_revision": 2, "goal_guidance_version": 1}
+    meta.update({
+        "round": {"goal_round_id": "before"}, "revision": {"goal_revision": 1},
+        "guidance": {"goal_guidance_version": 0}, "other_goal": {"goal_id": "other"},
+        "source_followup": {"goal_source_followup": ["other"]},
+        "not_internal": {"internal": False},
+    }.get(case, {}))
+    if case == "stopped":
+        goal["status"] = "stopped"
+    if case == "attachment":
+        goal["files"] = ["other.csv"]
+    prompt = Message("user", "目标本轮", metadata=meta)
+
+    def file(name, text):
+        call = ToolCall("read", name, {"filePath": name}, state=ToolState.COMPLETED,
+                        metadata={"totalLinesKnown": True}, output=text)
+        return Message("tool", text, [call])
+
+    code = file("table.ts", "a"*1700 + " end")
+    tiny = file("params.json", "1: [1]")
+    if case == "truncated":
+        code.tool_calls[0].truncated = True
+    if case == "external":
+        tiny.tool_calls[0].arguments["filePath"] = "../params.json"
+    if case == "wrong_name":
+        tiny.tool_calls[0].arguments["filePath"] = "other.json"
+    captured = []
+
+    async def inspect(candidate, contract, ledger, **kwargs):
+        assert not ledger.ordinary_source_review
+        captured.append(ledger.slice_for_contract(contract, candidate))
+        return OutcomeValidationResult(verdict="pass", verification_status="VERIFIED", goal_status="SATISFIED")
+
+    monkeypatch.setattr("tcode_agent.guard.validate_outcome", inspect)
+
+    async def run():
+        session = await SessionManager.create(workdir=str(tmp_path), agent_name="build", metadata={"goal_mode": goal})
+        agent = Agent(AgentInfo(name="build"), SimpleNamespace(name="fixture"), session.id, str(tmp_path))
+        agent.messages[:] = [file("old.txt", "private"), prompt, code]
+        if case != "missing":
+            agent.messages.append(tiny)
+        if case == "new_instruction":
+            agent.messages.append(Message("user", "changed"))
+        token = goal_checkpoint_active.set(case != "ordinary")
+        try:
+            await agent._engine._validate_outcome_candidate(
+                '{"index":1}', contract=OutcomeContract.compile(goal["objective"]), turn_start_index=1, repair_attempt=0,
+            )
+        finally:
+            goal_checkpoint_active.reset(token)
+
+    asyncio.run(run())
+    view, = captured
+    assert all(e["call_id"] != "old.txt" for e in view["entries"])
+    named = {e["references"]["requested_read"]: e["content_preview"] for e in view["entries"]
+             if "requested_read" in e["references"]}
+    assert named == ({"table.ts": code.content, "params.json": tiny.content} if case == "normal" else {})

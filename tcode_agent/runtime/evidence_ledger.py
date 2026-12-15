@@ -335,6 +335,8 @@ class EvidenceLedger:
                 score += 0.25
             if entry.call_id in bound_ids:
                 score += 10
+            if entry.references.get("requested_read"):
+                score += 1
             if cited_sources.intersection(row["url"] for row in entry.references.get("source_records", [])):
                 score += 1
             if score > 0 or not query_tokens:
@@ -355,6 +357,9 @@ class EvidenceLedger:
             payload = entry.to_dict()
             preview = str(payload.get("content_preview") or "")
             limit = max(preview_chars, 16_000) if entry.tool_name in {"intelligent_page", "canvas", "knowledge_search"} or entry.references.get("hypothesis_map") or entry.references.get("research_changes") else preview_chars
+            if entry.references.get("requested_read"):
+                # The host already bounded the complete set of named inputs.
+                limit = max(limit, len(preview))
             if (entry.references.get("web_evidence_section") or entry.references.get("browser_page_read")) and extended_sections < 6:
                 limit = max(limit, 8500)
                 extended_sections += 1
