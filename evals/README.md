@@ -2,20 +2,24 @@
 
 This directory contains a small, project-native evaluation harness for TCode agents.
 
-Start with the no-model smoke test:
+## RSI checks
+
+Run `python evals/run_improvement_eval.py --out /tmp/tcode-comparison.json` for a local comparison of tool recovery, memory selection, Skill recommendations and source checks. Use `--export-cases FILE` to inspect the example format. The optional `--model provider/model` adds 12 requests per trial on six fictional pairs of abstracts.
+
+Run `python -m pytest -q scripts/tests/test_learning_*.py scripts/tests/test_improvement_eval.py` for offline regression tests. The tests use synthetic inputs without personal workspaces, archived desktop runs or paid model calls. See the [user guide](../docs/research-goal-mode.md#rsi-自我改进) for account settings and costs.
+
+## Running existing fixtures
+
+From the repository root, run the two synthetic source checks or the single approval check without a model.
 
 ```bash
-cd /path/to/tcode
-python evals/run_eval.py --dataset evals/datasets/lite.jsonl --adapter fixture --agent fixture --trials 1 --out evals/results/smoke.jsonl
+python evals/run_eval.py --out evals/results/source-receipts.jsonl
+python evals/run_eval.py --dataset evals/datasets/approval_trace_smoke.jsonl --out evals/results/approval.jsonl
 ```
 
-To check source labels against actual tool receipt fields with offline fixtures:
+The default fixture uses `evals/datasets/source_receipts_smoke.jsonl`. Choose another JSONL file with `--dataset`. The examples below that use `lite.jsonl`, team or general-agent datasets require local inputs.
 
-```bash
-python evals/run_eval.py --dataset evals/datasets/source_receipts_smoke.jsonl --adapter fixture --out evals/results/source-receipts.jsonl
-```
-
-`source_receipt_accuracy` checks that each explicit source label matches its own successful tool receipt, not a different record in the same batch. It does not judge whether a passage entails the surrounding claim. The legacy `evidence_rate` metric remains a text heuristic for older datasets.
+`source_receipt_accuracy` checks the source and reading level against actual tool receipts. For a single annotated claim, `annotated_claim_match` also requires the expected excerpt and an answer in the accepted list. These checks cannot establish whether an arbitrary passage supports an arbitrary claim.
 
 For interruption scenarios, add `interrupted_delivery` to `metrics` with an
 `expected_interruption_reason` such as `turn_budget`, and optionally
@@ -32,7 +36,7 @@ grader. A chat response saying “executed once” or an unavailable host trace
 cannot pass. A no-service grader smoke run is available with
 `--dataset evals/datasets/approval_trace_smoke.jsonl --adapter fixture`.
 
-Then run the general smoke dataset against a real TCode agent:
+If you have a local general smoke dataset, you can run it against a configured TCode agent. This can incur model charges.
 
 ```bash
 cd /path/to/tcode
