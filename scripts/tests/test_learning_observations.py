@@ -1,7 +1,10 @@
+import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
+from evals.graders.evidence_trace import grade_evidence_trace
 from tcode_agent.learning.manager import LearningManager as Learning
 from tcode_agent.learning.manager import ReflectionEntry
 from tcode_agent.learning.observations import observe
@@ -66,3 +69,16 @@ def test_changed_read_or_successful_recovery_is_not_a_loop():
     first.tool_calls[0].state = ToolState.ERROR
     first.tool_calls[0].output = "new data"
     assert not unchanged_repeat(observe([first, second])["events"])
+
+
+def test_opposite_claim_with_correct_receipt_fails_the_labelled_case():
+    dataset = Path(__file__).resolve().parents[2] / "evals/datasets/source_receipts_smoke.jsonl"
+    task = json.loads(dataset.read_text(encoding="utf-8").splitlines()[0])
+    answer, calls = task["fixture_output"], task["fixture_tool_calls"]
+    assert grade_evidence_trace(task, answer, calls)["annotated_claim_match"] == 1
+    for wrong in (answer.replace("条件不同", "条件相同"), "无法证实。" + answer):
+        assert grade_evidence_trace(task, wrong, calls) == {
+            "annotated_claim_match": 0, "source_receipt_accuracy": 1,
+        }
+    calls[0]["metadata"]["structuredContent"]["paper"]["abstract"] = "unrelated"
+    assert grade_evidence_trace(task, answer, calls)["annotated_claim_match"] == 0

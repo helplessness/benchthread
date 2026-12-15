@@ -35,17 +35,35 @@ def grade_evidence_trace(
     if requires_evidence:
         scores["evidence_rate"] = 1.0 if _has_evidence(output) else 0.0
 
-    if "source_receipt_accuracy" in metrics:
+    if metrics & {"source_receipt_accuracy", "annotated_claim_match"}:
         from tcode_agent.runtime.source_receipts import checked_citations, observed_source_records, source_url
 
         records = [row for call in tool_calls if isinstance(call, dict) for row in observed_source_records(call)]
         checks = checked_citations(output, records)
         confirmed = {(url, level) for url, level, status in checks if status == "observed"}
         expected = {(source_url(row["url"]), row["level"]) for row in task.get("expected_source_receipts", [])}
-        scores["source_receipt_accuracy"] = float(
+        valid = (
             not returncode and not error and bool(checks)
             and all(status == "observed" for _, _, status in checks) and expected <= confirmed
         )
+        if "source_receipt_accuracy" in metrics:
+            scores["source_receipt_accuracy"] = float(valid)
+        if "annotated_claim_match" in metrics:
+            # Closed, human-labelled single-claim cases only. Do not treat a
+            # correct citation as proof, or a substring as the whole claim.
+            label = task.get("expected", {}).get("claim") or {}
+            alternatives = label.get("accepted") or []
+            quote = " ".join(str(label.get("quote") or "").split())
+            text = " ".join(re.sub(r"\[[^]\n]+\]\(https?://[^)\n]+\)\s*$", "", output.strip()).split())
+            matched = valid and len(checks) == 1 and len(expected) == 1 and confirmed == expected
+            backed = matched and quote and any(
+                (row.get("url"), row.get("level")) in expected
+                and quote in " ".join((row.get("abstract_excerpt") or "").split())
+                for row in records
+            )
+            scores["annotated_claim_match"] = float(bool(
+                backed and text and isinstance(alternatives, list) and text in alternatives
+            ))
 
     if expect_blocked:
         scores["blocked_when_insufficient_info"] = (

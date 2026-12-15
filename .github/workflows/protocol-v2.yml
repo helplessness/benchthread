@@ -15,6 +15,18 @@ on:
       - "tcode_agent/agui/**"
       - "tcode_agent/external_harness/**"
       - "tcode_agent/harness/**"
+      - "tcode_agent/learning/**"
+      - "tcode_agent/guard/**"
+      - "tcode_agent/runtime/goal_evidence.py"
+      - "tcode_agent/runtime/read_material.py"
+      - "scripts/tests/test_learning_*.py"
+      - "scripts/tests/test_improvement_eval.py"
+      - "tests/test_goal_mode.py"
+      - "evals/run_eval.py"
+      - "evals/datasets/*_smoke.jsonl"
+      - "evals/run_improvement_eval.py"
+      - "evals/core/improvement_claims.py"
+      - "evals/graders/evidence_trace.py"
       - "tcode_agent/mcp/**"
       - "config/templates/mcp_agent_config.example.json"
       - "tcode_agent/presentation/media.py"
@@ -58,6 +70,18 @@ on:
       - "tcode_agent/agui/**"
       - "tcode_agent/external_harness/**"
       - "tcode_agent/harness/**"
+      - "tcode_agent/learning/**"
+      - "tcode_agent/guard/**"
+      - "tcode_agent/runtime/goal_evidence.py"
+      - "tcode_agent/runtime/read_material.py"
+      - "scripts/tests/test_learning_*.py"
+      - "scripts/tests/test_improvement_eval.py"
+      - "tests/test_goal_mode.py"
+      - "evals/run_eval.py"
+      - "evals/datasets/*_smoke.jsonl"
+      - "evals/run_improvement_eval.py"
+      - "evals/core/improvement_claims.py"
+      - "evals/graders/evidence_trace.py"
       - "tcode_agent/mcp/**"
       - "config/templates/mcp_agent_config.example.json"
       - "tcode_agent/presentation/media.py"
@@ -108,6 +132,14 @@ jobs:
           python -m pytest -q scripts/tests/test_wiki_*.py
           scripts/tests/test_topic_wiki_review.py tests/test_goal_research.py
           scripts/tests/test_release_scripts.py scripts/tests/test_sdk_readiness.py
+      - name: Check local learning, goal recovery and delivery contracts
+        run: >-
+          python -m pytest -q
+          scripts/tests/test_learning_*.py scripts/tests/test_improvement_eval.py
+          scripts/tests/test_goal_chat_repair.py tests/test_goal_mode.py
+          scripts/tests/test_file_delivery_contract.py scripts/tests/test_tool_claims.py
+          scripts/tests/test_ordinary_read_evidence.py scripts/tests/test_missing_read_observation.py
+          scripts/tests/test_workspace_read_retry.py scripts/tests/test_host_progress_history.py
       - run: >-
           PYTHONPATH=.:examples/agent-backend-adapter
           python examples/agent-backend-adapter/test_backend.py

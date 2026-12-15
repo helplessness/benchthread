@@ -9,6 +9,8 @@ from pathlib import Path
 
 EVAL_ROOT = Path(__file__).resolve().parent
 TCODE_ROOT = EVAL_ROOT.parent
+if str(TCODE_ROOT) not in sys.path:
+    sys.path.insert(0, str(TCODE_ROOT))
 if str(EVAL_ROOT) not in sys.path:
     sys.path.insert(0, str(EVAL_ROOT))
 
@@ -20,7 +22,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run TCode agent eval tasks and write JSONL results.",
     )
-    parser.add_argument("--dataset", default="evals/datasets/lite.jsonl")
+    parser.add_argument("--dataset", type=Path, help="JSONL input, relative to --workdir or absolute")
     parser.add_argument("--adapter", default="fixture", choices=["fixture", "tcode", "command"])
     parser.add_argument("--agent", default="fixture")
     parser.add_argument("--model", default="")
@@ -33,7 +35,14 @@ def main() -> int:
     args = parser.parse_args()
 
     workdir = Path(args.workdir).expanduser().resolve()
-    dataset = (workdir / args.dataset).resolve() if not Path(args.dataset).is_absolute() else Path(args.dataset)
+    # Use the distributed synthetic cases for an offline smoke run, even on hosts with private datasets.
+    dataset = args.dataset
+    if dataset is None:
+        dataset = (EVAL_ROOT / "datasets/source_receipts_smoke.jsonl" if args.adapter == "fixture"
+                   else Path("evals/datasets/lite.jsonl"))
+    dataset = (workdir / dataset).resolve()
+    if not dataset.is_file():
+        parser.error(f"dataset unavailable: {dataset}. Specify a JSONL file with --dataset.")
     out = (workdir / args.out).resolve() if not Path(args.out).is_absolute() else Path(args.out)
 
     result_path = run_eval(
