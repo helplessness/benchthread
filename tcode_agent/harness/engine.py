@@ -5179,21 +5179,20 @@ class AgentHarnessEngine:
             all_tool_ids=set(_CAPABILITY_MAP.keys()),
         )
         if warning:
-            if (
-                isinstance(self.agent._output_format, dict)
-                and self.agent._output_format.get("type") == "json_schema"
-            ):
-                self._append_session_event(
-                    "turn.hallucinated_tool_warning", payload={"warning": warning},
-                )
-            else:
-                assistant_msg.content = f"{assistant_msg.content}\n\n{warning}"
+            # Keep verification notes out of user content, including plain JSON
+            # requests without a formal response schema and future turn context.
+            assistant_msg.metadata = {**(assistant_msg.metadata or {}), "unverified_tool_use": warning}
+            self._append_session_event("turn.hallucinated_tool_warning", payload={"warning": warning})
         return None
 
     def _merge_delivery_findings(self, assistant_msg, validation):
+        metadata = assistant_msg.metadata or {}
+        warning = metadata.get("unverified_tool_use")
+        if warning and validation.validator != "disabled" and warning not in validation.warnings:
+            validation.warnings.append(warning)
+            self.agent._last_outcome_validation.update(validation.to_dict())
         if not getattr(validation, "advisory", False):
             return
-        metadata = assistant_msg.metadata or {}
         failures = metadata.get("validation_warnings", [])
         if failures:
             validation.failed_criteria.extend(failures)

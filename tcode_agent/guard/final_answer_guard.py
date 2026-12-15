@@ -2,7 +2,7 @@
 
 基于 ToolCapability 类型系统进行轻量级校验，不引入额外 LLM 调用。
 - 证据门控：检查本轮是否有"生产型"工具调用（排除辅助性工具）
-- 幻觉检测：检查 final answer 是否引用了本轮未实际调用的工具名
+- 调用核对：仅检查回答中明确声称本轮已执行的工具操作
 
 配置来源：config/templates/symphony_route.env.example 中的环境变量，见文件内注释。
 """
@@ -16,8 +16,8 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..task.outcome_contract import OutcomeContract
-    from ..types import Message
     from ..tools.capabilities import ToolCapability
+    from ..types import Message
 
 # ── 默认值（当环境变量未设置时使用） ────────────────────────────────
 _DEFAULT_SUPPORT_TAGS: frozenset[str] = frozenset({"planning", "interaction", "memory", "history"})
@@ -84,7 +84,7 @@ def _get_min_tool_name_len() -> int:
 
 
 def _collect_tool_results(
-    turn_messages: list[Message],
+    turn_messages: list[Message], *, attempted_only: bool = False,
 ) -> list[tuple[str, bool, str | None, dict[str, object]]]:
     """收集本轮所有工具调用结果。
 
@@ -103,6 +103,12 @@ def _collect_tool_results(
             call_id = getattr(tc, "call_id", None)
             raw_metadata = getattr(tc, "metadata", None) or {}
             metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
+            state = getattr(tc, "state", None)
+            if attempted_only and (getattr(state, "value", state) in ("pending", "skipped") or any(metadata.get(key) for key in (
+                "synthetic", "execution_skipped", "permission_denied", "human_review_required",
+                "goal_action_confirmation_required", "sandbox_policy_blocked", "mcp_sandbox_blocked",
+            ))):
+                continue
             results.append((name, error, call_id, metadata))
 
             # Delegating tools preserve the child's actual calls in a bounded
@@ -285,42 +291,60 @@ def check_thin_trace(
     return False, None
 
 
-def _is_negated_tool_reference(content: str, start: int, end: int) -> bool:
-    """识别“未调用某工具”这类否定陈述，避免把诚实说明误报为幻觉。"""
+# Names such as "task", "read" and "browser" are also common data values.
+# Require an assertion of use in the same clause. Never infer use from a bare
+# identifier, even when a model formats it as inline code.
+_CLAIM_BEFORE = re.compile(
+    r"(?:(?:已(?:经)?|我(?:们)?(?:刚刚|刚|确实|实际|本轮|刚才)?|本轮|本次|刚刚)\s*"
+    r"(?:实际|成功|直接)?\s*(?:调用|使用|执行|运行|通过|用)了?|(?:调用|使用|执行|运行)了|"
+    r"\b(?:I|we)\s+(?:have\s+)?(?:just\s+|actually\s+|successfully\s+)?"
+    r"(?:called|invoked|used|ran|executed)\b)\s*(?:工具\s*|the\s+)?[:：]?\s*"
+    r"(?:[A-Za-z_][\w.-]*\s*(?:、|和|及|与|\band\b)\s*)*$", re.IGNORECASE | re.ASCII,
+)
+_CLAIM_AFTER = re.compile(
+    r"\s*(?:工具)?\s*(?:返回了|返回的(?:结果|内容|数据)|已(?:经)?(?:被)?(?:调用|执行|运行)|"
+    r"(?:tool\s+)?(?:(?:was|has been)\s+(?:called|invoked|used|executed)|returned)\b)", re.IGNORECASE | re.ASCII,
+)
+_NONCURRENT = re.compile(
+    r"上(?:一)?(?:轮|次|回合)|先前|之前|此前|历史|缓存|例如|示例|举例|假设|如果|若|建议|计划|引用|是否|能否|"
+    r"(?:并未|尚未|没有|未|不会|无法|不曾|不再)\s*(?:实际|曾经)?\s*(?:调用|使用|通过|用|执行|运行)|"
+    r"\b(?:previous(?:ly)?|earlier|last (?:time|turn)|cached|history|example|if|never|not|didn't|would|could)\b", re.IGNORECASE,
+)
 
-    before = content[max(0, start - 48) : start]
-    after = content[end : min(len(content), end + 40)]
-    chinese_before = re.search(
-        r"(?:未|没有|尚未|并未|不曾|无法)\s*(?:实际)?\s*(?:调用|使用|用|执行|运行)"
-        r"\s*(?:工具)?(?:\s*[0-9A-Za-z_.*-]+(?:\s*[/、,，或和]\s*)?)*\s*$",
-        before,
-    )
-    english_before = re.search(
-        r"(?:did\s+not|didn't|never|not)\s+(?:actually\s+)?(?:call|use|invoke|run)\s+"
-        r"(?:the\s+)?(?:[0-9A-Za-z_.*-]+(?:\s*[/,]|\s+(?:or|and)\s+)?)*$",
-        before,
-        re.IGNORECASE,
-    )
-    chinese_after = re.match(r"\s*(?:未被|没有被|并未被)\s*(?:调用|使用|执行|运行)", after)
-    english_after = re.match(
-        r"\s+(?:was|were|is|are)\s+not\s+(?:called|used|invoked|run)",
-        after,
-        re.IGNORECASE,
-    )
-    return bool(chinese_before or english_before or chinese_after or english_after)
+
+def _answer_prose(text: str) -> str:
+    """Exclude quoted examples, code blocks and data without editing the answer."""
+    if text.lstrip().startswith(("{", "[")):
+        try:
+            json.loads(text)
+            return ""
+        except (ValueError, RecursionError):
+            pass
+    lines, fence = [], None
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if fence:
+            if stripped.startswith(fence):
+                fence = None
+        elif stripped.startswith(("```", "~~~")):
+            fence = stripped[:3]
+        elif not stripped.startswith(">"):
+            lines.append(line.replace("`", "").replace("**", ""))
+    return "\n".join(lines)
 
 
 def _has_substantive_tool_reference(content: str, tool_id: str) -> bool:
-    """按完整工具标识查找非否定引用，避免子串和否定语境误匹配。"""
-
-    pattern = re.compile(
-        rf"(?<![0-9A-Za-z_]){re.escape(tool_id)}(?![0-9A-Za-z_])",
-        re.IGNORECASE,
+    token = re.compile(
+        rf"(?<![0-9A-Za-z_./-]){re.escape(tool_id)}(?![0-9A-Za-z_/-]|\.[A-Za-z0-9])", re.IGNORECASE,
     )
-    return any(
-        not _is_negated_tool_reference(content, match.start(), match.end())
-        for match in pattern.finditer(content)
-    )
+    for match in token.finditer(content):
+        left = re.split(r"[。！？!?\n，,;；]|\.\s", content[max(0, match.start() - 96):match.start()])[-1]
+        right = re.split(r"[。！？!?\n，,;；]|\.\s", content[match.end():match.end() + 72])[0]
+        if _NONCURRENT.search(left) or _NONCURRENT.search(right):
+            continue
+        if _CLAIM_BEFORE.search(left) or _CLAIM_AFTER.match(right):
+            return True
+    return False
 
 
 def _without_completed_action_references(content: str, turn_messages: list[Message]) -> str:
@@ -352,7 +376,7 @@ def _without_completed_action_references(content: str, turn_messages: list[Messa
             )
         # Only a parenthesized list immediately qualified by the tool name.
         pattern = re.compile(prefix + r"`?\s*[（(]([A-Za-z_0-9\s→>/,、-]+)[）)]", re.IGNORECASE)
-        def replace_chain(match: re.Match[str]) -> str:
+        def replace_chain(match: re.Match[str], name=name, completed=completed) -> str:
             tokens = re.findall(r"[A-Za-z_][A-Za-z_0-9]*", match.group(1).lower())
             return name if tokens and all(token in completed for token in tokens) else match.group(0)
         content = pattern.sub(replace_chain, content)
@@ -375,7 +399,7 @@ def check_hallucinated_tool_refs(
     *,
     min_name_len: int | None = None,
 ) -> str | None:
-    """比对 final answer 是否引用了本轮未实际调用的工具名。
+    """将明确声称本轮已执行的工具操作与回执比对。
 
     用 _CAPABILITY_MAP.keys() 作为"已知工具全集"，不硬编码任何工具名。
     只检查长度 >= min_name_len 的工具名，避免短名误匹配。
@@ -387,13 +411,15 @@ def check_hallucinated_tool_refs(
     """
     if min_name_len is None:
         min_name_len = _get_min_tool_name_len()
-    results = _collect_tool_results(turn_messages)
-    called: set[str] = {name for name, _, _, _ in results}
+    results = _collect_tool_results(turn_messages, attempted_only=True)
+    called = {name.casefold() for name, _, _, _ in results}
 
-    checked_content = _without_completed_action_references(final_content, turn_messages)
+    checked_content = _answer_prose(_without_completed_action_references(final_content, turn_messages))
+    if not checked_content:
+        return None
     suspicious: list[str] = []
     for tid in all_tool_ids:
-        if tid in called:
+        if tid.casefold() in called:
             continue
         if len(tid) < min_name_len:
             continue
@@ -403,10 +429,7 @@ def check_hallucinated_tool_refs(
     if not suspicious:
         return None
 
-    return (
-        f"⚠️ 回答中提到了以下工具但本轮并未实际调用: {', '.join(sorted(suspicious))}。"
-        f"请核实这些信息是否来自上下文缓存而非凭空生成。"
-    )
+    return f"本轮未找到 {'、'.join(sorted(suspicious))} 的调用记录，相关操作尚未核实。"
 
 
 def check_incomplete_paper_json(
@@ -425,7 +448,7 @@ def check_incomplete_paper_json(
     raw = str(final_content or "").strip()
     try:
         payload = json.loads(raw)
-    except Exception:
+    except (ValueError, RecursionError):
         return False, None
     if not isinstance(payload, dict) or not isinstance(payload.get("kinetics_records"), list):
         return False, None

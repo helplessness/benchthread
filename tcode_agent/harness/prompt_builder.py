@@ -2627,6 +2627,12 @@ class AgentPromptBuilder:
                 continue
 
             if msg.role == "assistant":
+                assistant_metadata = getattr(msg, "metadata", {}) or {}
+                # Host progress is a view of the tool receipt, not a model
+                # message. A parallel tool result may still follow it.
+                if (getattr(msg, "presentation", None) == "commentary"
+                        and assistant_metadata.get("public_commentary") and not msg.tool_calls):
+                    continue
                 if (
                     not str(getattr(msg, "content", "") or "").strip()
                     and not getattr(msg, "tool_calls", None)
@@ -2677,7 +2683,6 @@ class AgentPromptBuilder:
                                     },
                                 }
                             )
-                assistant_metadata = getattr(msg, "metadata", {}) or {}
                 if formatted_tcs and assistant_metadata.get("host_tool_dispatch") is True:
                     # Preserve execution/history receipts, but don't impersonate a
                     # model function call: reasoning providers require model-owned state.
