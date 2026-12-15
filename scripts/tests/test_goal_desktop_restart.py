@@ -25,7 +25,9 @@ def short_desktop_profile():
 
 @pytest.mark.skipif(os.environ.get("TCODE_RUN_DESKTOP_RESTART_E2E") != "1",
                     reason="opt-in real Electron restart")
-@pytest.mark.parametrize("scenario", ["auto_restart", "data_restart", "restart", "settings", "stream", "stage", "paper_browser"])
+@pytest.mark.parametrize("scenario", ["auto_restart", "data_restart", "restart", "settings", "stream", "stage",
+                                      "paper_browser", "improvement", "improvement_verified", "delivery", "read_retry", "poll_switch",
+                                      "verification_failed", "verification_unavailable", "goal_inputs", "goal_inputs_ask"])
 def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, monkeypatch, scenario):
     repo = Path(__file__).resolve().parents[2]
     electron = repo / "desktop/node_modules/.bin/electron"
@@ -64,6 +66,7 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
     paper_calls = {"search": 0, "download": 0}
     observations = {"submitted": 0, "resumed": 0}
     probe_models = []
+    plans, actors, checked_sums = [], [], []
     model_errors = []
     requested = False
     activated = False
@@ -82,7 +85,115 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
         definitions = [item.get("function", {}).get("name", "") for item in body.get("tools", [])]
         answer = "等待既有任务，不再次提交。"
         call = None
-        if scenario == 'paper_browser' and 'independent outcome acceptance validator' in prompt and paper_goal in latest:
+        if scenario == "read_retry" and "separate approval reviewer for desktop actions" in prompt:
+            request_data = json.loads(latest)
+            assert request_data["action"]["tool"] == "write"
+            assert request_data["action"]["arguments"]["filePath"] == "counts.json"
+            notice, = [row["content"] for row in request_data["conversation"] if row["role"] == "tool"]
+            assert "counts.json" in notice and "不存在" in notice and "native-jobs" not in notice
+            assert "/tmp/" not in notice
+            plans.append("approval")
+            answer = json.dumps({"decision": "approve", "reason": "同一工作区的目标文件不存在，允许新建"})
+        elif scenario == "read_retry" and "independent outcome acceptance validator" in prompt:
+            payload, _ = json.JSONDecoder().raw_decode(latest[latest.index('{"contract":'):])
+            # The evidence slice is ranked by relevance. Bind the receipts by call ID.
+            evidence = payload["evidence_ledger"]["entries"]
+            history = {e["call_id"]: (e["tool_name"], e["status"]) for e in evidence}
+            assert history == {"lookup_1": ("read", "error"), "lookup_2": ("write", "completed"),
+                               "lookup_3": ("read", "completed")}
+            readback, = [e for e in evidence if e["references"].get("requested_read") == "counts.json"]
+            assert readback["call_id"] == "lookup_3" and not readback["truncated"]
+            assert '{"count":26}' in readback["content_preview"]
+            checked_sums.append(26)
+            answer = json.dumps({"verdict": "pass", "confidence": .98, "criterion_assessments": {
+                c["criterion_id"]: "pass" for c in payload["contract"]["success_criteria"]}})
+        elif scenario == "read_retry" and "counts.json" in latest and "read" in definitions:
+            replies = [str(m.get("content") or "") for m in messages if m["role"] == "tool"]
+            if len(replies) < 3:
+                name = "write" if len(replies) == 1 else "read"
+                args = {"filePath": "counts.json"}
+                if name == "write":
+                    args["content"] = '{"count":26}'
+                actors.append(name)
+                call = {"id": "lookup_" + str(len(actors)), "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(args)}}
+            else:
+                assert "26" in replies[-1] and "count" in replies[-1]
+                answer = "已读回数量为二十六。"
+        elif scenario.startswith("goal_inputs") and "independent outcome acceptance validator" in prompt:
+            payload, _ = json.JSONDecoder().raw_decode(latest[latest.index('{"contract":'):])
+            entries = payload["evidence_ledger"]["entries"]
+            reads = {e["references"].get("requested_read"): e for e in entries if e["tool_name"] == "read"}
+            assert set(reads) == {"count.ts", "seed.json"}
+            assert all(not e["truncated"] for e in reads.values())
+            assert "n => n + 3" in reads["count.ts"]["content_preview"]
+            assert "[5]" in reads["seed.json"]["content_preview"]
+            assert json.loads(payload["candidate"]) == {"task": 8}
+            checked_sums.append(8)
+            answer = json.dumps({
+                "verdict": "pass", "confidence": 0.99,
+                "criterion_assessments": {c["criterion_id"]: "pass" for c in payload["contract"]["success_criteria"]},
+            })
+        elif scenario.startswith("goal_inputs") and "count.ts" in latest and "read" in definitions:
+            n = sum(m.get("role") == "tool" for m in messages)
+            if n < 2:
+                call = {"id": f"read_input_{n}", "type": "function", "function": {"name": "read",
+                        "arguments": json.dumps({"filePath": ("count.ts", "seed.json")[n]})}}
+            else:
+                actors.append(True)
+                answer = '{"task":8}'
+        elif scenario == "delivery" and "independent task intent and acceptance planner" in prompt:
+            answer = json.dumps({"level": "V2", "confidence": 0.98, "risk_level": "low",
+                                 "requires_tool_evidence": True, "success_criteria": ["汇总 n 列并交付 sum"]})
+        elif scenario == "delivery" and "[RSI isolated answer]" in prompt:
+            raise AssertionError("Automatic experience must not request parallel answers")
+        elif scenario == "delivery" and "independent outcome acceptance validator" in prompt:
+            assert "rsi_lesson" in latest and "[RSI experience]" not in latest
+            payload, _ = json.JSONDecoder().raw_decode(latest[latest.index('{"contract":'):])
+            inputs = [row["references"].get("requested_read") for row in payload["evidence_ledger"]["entries"]]
+            assert inputs.count("ledger.csv") == 1
+            parsed = json.loads(payload["candidate"])
+            assert parsed["task"] == "write"
+            checked_sums.append(parsed["sum"])
+            ok = checked_sums[-1] == 8
+            answer = json.dumps({
+                "verdict": "pass" if ok else "repair", "confidence": 0.95,
+                "repair_instructions": [] if ok else ["按已读取的两项重新加总。"],
+                **({} if ok else {"rsi_lesson": {"scope": "task", "when": "按表格行汇总",
+                                                  "checks": ["汇总前后参与计算的行数是否一致？"]}}),
+                "criterion_assessments": {
+                    row["criterion_id"]: "pass" if ok else "fail" for row in payload["contract"]["success_criteria"]
+                },
+            })
+        elif scenario == "delivery" and "[OUTCOME VALIDATION REPAIR]" in latest:
+            assert checked_sums == [7]
+            answer = '{"task":"write","sum":8}'
+        elif scenario == "delivery" and "ledger.csv" in latest and "read" in definitions:
+            if any(m.get("role") == "tool" for m in messages):
+                assert latest.count("[RSI experience]") == int(actors[-1])
+                assert ("汇总前后参与计算的行数是否一致？" in latest) == actors[-1]
+                answer = '{"task":"write","sum":7}' if len(actors) == 1 else '{"task":"write","sum":8}'
+            else:
+                actors.append("汇总前后参与计算的行数是否一致？" in latest)
+                assert "private-user-marker" not in prompt
+                assert all("[RSI experience]" not in m["content"] for m in messages if m["role"] == "system")
+                call = {"id": "read_ledger", "type": "function", "function": {"name": "read",
+                        "arguments": json.dumps({"filePath": "/workspace/ledger.csv" if len(actors) != 1 else "ledger.csv"})}}
+        elif scenario.startswith("improvement") and "Select the minimal checks needed" in prompt:
+            facts = json.loads(latest)
+            assert facts["request"] == stage_objective and facts["stalled"] and not definitions
+            assert body["model"] == "fixture" and not facts["observations"]
+            assert facts["checkpoint_only"]
+            plans.append("先定位上次失败" in str(facts["guidance"]))
+            answer = json.dumps({"steps": ["diagnose" if plans[-1] else "replan"], "source": -1})
+        elif scenario.startswith("improvement") and stage_objective in latest and "goal_checkpoint" in definitions:
+            actors.append("先定位上次失败" in prompt)
+            if actors[-1] and scenario == "improvement_verified":
+                answer = stage_final
+            else:
+                call = {"id": f"checkpoint_{len(actors)}", "type": "function", "function": {"name": "goal_checkpoint",
+                        "arguments": json.dumps({"state": "continue", "progress": "核对展厅", "next_step": "确认开放时间"})}}
+        elif scenario == 'paper_browser' and 'independent outcome acceptance validator' in prompt and paper_goal in latest:
             payload, _ = json.JSONDecoder().raw_decode(latest[latest.index('{"contract":'):])
             passed = paper_excerpt in payload['candidate'] and paper_excerpt in json.dumps(payload['evidence_ledger'])
             answer = json.dumps({"verdict": "pass" if passed else "partial", "confidence": 0.95 if passed else 0.2,
@@ -106,7 +217,15 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
             if next_call:
                 call = {"id": 'paper_' + next_call[0], "type": "function", "function": {
                     "name": next_call[0], "arguments": json.dumps(next_call[1], ensure_ascii=False)}}
-        elif scenario == 'stage' and 'independent outcome acceptance validator' in prompt and stage_final in latest:
+        elif scenario.startswith('verification_') and 'independent outcome acceptance validator' in prompt and stage_final in latest:
+            assert not definitions
+            answer = ('invalid verdict' if scenario == 'verification_unavailable' else json.dumps({
+                'verdict': 'partial', 'confidence': 0.69, 'unsupported_claims': ['尚缺开放时间的原始记录'],
+            }))
+        elif scenario.startswith('verification_') and stage_objective in latest and 'goal_checkpoint' in definitions:
+            actors.append(True)
+            answer = stage_final
+        elif scenario in ('stage', 'improvement_verified') and 'independent outcome acceptance validator' in prompt and stage_final in latest:
             start = latest.index('{"contract":')
             payload, _ = json.JSONDecoder().raw_decode(latest[start:])
             assert payload['candidate'] == stage_final
@@ -243,6 +362,10 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
             (config / "tcode.json").write_text(json.dumps({
                 "model": "desktop-restart/fixture", "provider": {"desktop-restart": provider(service)},
                 "desktop_model_services": {"restart": service}, "embeddings": {"enabled": False},
+                **({"agent": {"build": {"permission": {"*": "deny", "read": "allow", "write": "ask"}}}}
+                   if scenario == "read_retry" else {}),
+                **({"agent": {"build": {"permission": {"*": "deny", "read": "allow", "goal_checkpoint": "allow"}}}}
+                   if scenario.startswith("goal_inputs") else {}),
             }))
             (config / "mcp_agent_config.json").write_text(json.dumps({"agents": {"build": {
                 "allowed_tools": ["job-protocol-mcp"] + (["paper-search-mcp", "paper-download-mcp"] if scenario == "paper_browser" else []),
@@ -254,7 +377,12 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
                     "TCODE_DESKTOP_TEST_INSTANCE": "1", "TCODE_CONFIG_ROOT": str(config),
                     **({"TCODE_RESEARCH_STORE_ROOT": str(profile / "fixture-store"), "TCODE_RESEARCH_ENABLED": "1"}
                        if scenario == "data_restart" else {}),
-                    "TCODE_DESKTOP_DEV_LOCAL_SERVICES": "1", "TCODE_OUTCOME_GUARD": "0",
+                    "TCODE_DESKTOP_DEV_LOCAL_SERVICES": "1",
+                    "TCODE_OUTCOME_GUARD": "1" if scenario in {"delivery", "read_retry", "goal_inputs", "goal_inputs_ask"} else "0",
+                    # The controlled delivery fixture only needs one tool, the default threshold stays at two.
+                    **({"TCODE_SKILL_DRAFT_MIN_TOOL_COUNT": "1"} if scenario == "delivery" else {}),
+                    **({"TCODE_OUTCOME_INTENT_PLANNER_ENABLED": "1", "TCODE_EXPOSE_OUTCOME_VALIDATION": "1",
+                        "TCODE_DETERMINISTIC_VERIFIER_ENABLED": "1"} if scenario in {"delivery", "read_retry", "goal_inputs", "goal_inputs_ask"} else {}),
                     "TCODE_DESKTOP_MODEL_RESTART_KEY": "fixture-only", "TCODE_BRIDGE_POLL_SECONDS": "1",
                     "TCODE_BRIDGE_LEASE_SECONDS": "15", "TCODE_ASYNC_WATCHER_INTERVAL_SECONDS": "1",
                     "TCODE_AGENT_STREAM_FIRST_ITEM_TIMEOUT_SECONDS": "5", "TCODE_AGENT_STREAM_NEXT_ITEM_TIMEOUT_SECONDS": "5",
@@ -263,10 +391,13 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
                 autoRestart=scenario == "auto_restart", dataRestart=scenario == "data_restart",
                 resumedReply=resumed_reply, ordinaryReply=ordinary_reply, slowPrompt=slow_prompt, slowReply=slow_reply,
                 stageObjective=stage_objective, stageReply=stage_reply, stageFinal=stage_final,
+                verifyComparison=scenario == "improvement_verified",
                 paperGoal=paper_goal, paperPage=paper_page, paperExcerpt=paper_excerpt, paperStage=paper_stage, paperFinal=paper_final,
                 releaseModel=base + "/fixture-release-model")))
             env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "LANG", "USER", "LOGNAME") if key in os.environ}
             env.update(TCODE_DESKTOP_PYTHON=sys.executable, HOME=str(home))
+            if scenario in ("settings", "improvement"):
+                env["TCODE_TEST_REVIEW_SHOT"] = str(tmp_path / "review.png")
             async def desktop(phase):
                 process = await asyncio.create_subprocess_exec(str(electron),
                     str(repo / "desktop/scripts/goal-restart-e2e.cjs"), phase, str(profile),
@@ -299,6 +430,48 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
             }))
             original_model_config = (config / 'tcode.json').read_bytes()
             try:
+                if scenario == "poll_switch":
+                    await desktop("poll_switch")
+                    assert observations == {"submitted": 0, "resumed": 0} and not calls
+                    assert (config / 'tcode.json').read_bytes() == original_model_config
+                    return
+                if scenario.startswith("goal_inputs"):
+                    await desktop(scenario)
+                    if scenario == "goal_inputs_ask":
+                        assert not checked_sums and not actors
+                    else:
+                        assert checked_sums == [8, 8] and actors == [True]
+                    assert not model_errors and not calls
+                    assert (config / 'tcode.json').read_bytes() == original_model_config
+                    return
+                if scenario.startswith("verification_"):
+                    await desktop(scenario)
+                    assert actors == [True] and not calls and not model_errors
+                    assert (config / 'tcode.json').read_bytes() == original_model_config
+                    return
+                if scenario == "read_retry":
+                    await desktop("read_retry")
+                    assert actors == ["read", "write", "read"]
+                    assert checked_sums == [26]
+                    assert plans == ["approval"]
+                    assert not calls and not model_errors
+                    assert (config / 'tcode.json').read_bytes() == original_model_config
+                    return
+                if scenario == "delivery":
+                    await desktop("delivery")
+                    assert plans == []
+                    assert actors == [False, True, True]
+                    assert checked_sums == [7, 8, 8, 8]
+                    assert not model_errors and not calls
+                    assert (config / 'tcode.json').read_bytes() == original_model_config
+                    return
+                if scenario.startswith("improvement"):
+                    await desktop("improvement")
+                    assert plans == []  # No material to compare. Recovery must not spend a model request.
+                    assert actors == [False, False, True]
+                    assert observations == {"submitted": 0, "resumed": 0} and not calls
+                    assert (config / 'tcode.json').read_bytes() == original_model_config
+                    return
                 if scenario == "paper_browser":
                     await desktop("paper_browser")
                     assert paper_calls == {"search": 1, "download": 1}

@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const fixtures = require('../test-instance.cjs');
 const [phase, profile] = process.argv.slice(2);
+if (['delivery', 'read_retry'].includes(phase) || phase.startsWith('goal_inputs') || phase.startsWith('verification_')) require('./rsi-background-e2e.cjs');
 const fixture = JSON.parse(fs.readFileSync(path.join(profile, 'fixture.json'), 'utf8'));
 let articleVisits = 0;
 if (phase === 'paper_browser') {
@@ -94,12 +95,35 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
     await loaded;
   };
   const details = '[aria-label="查看目标状态"]';
+  const chooseRsi = async (value, label) => {
+    await select('RSI ' + value, '.rsi-page input[name="rsi-mode"][value="' + value + '"]');
+    await click('保存更改', '.rsi-page');
+    await until('saved ' + value, () => ui('当前 · ' + label));
+    assert.equal((await api('/api/config/rsi')).mode, value);
+  };
   const toggle = 'input[aria-label="目标模式"]';
+  const nextSession = async workspace => {
+    const active = '[data-session-id][aria-current=true]';
+    const previous = await run(s => document.querySelector(s)?.dataset.sessionId, active);
+    assert(previous);
+    await click('新建任务');
+    await until('select previous workspace', () => run(w => {
+      const el = [...document.querySelectorAll('[role="dialog"] label')].find(l => l.textContent.trim() === w);
+      el?.click(); return !!el;
+    }, workspace));
+    await click('创建任务', '[role="dialog"]');
+    return await until('empty transcript in another session', () => run((s, old) => {
+      const current = document.querySelector(s)?.dataset.sessionId;
+      return current && current !== old && !document.querySelector('#new-task-heading') &&
+        !document.querySelector('[data-message-result-body]') && current;
+    }, active, previous));
+  };
   const getGoal = async scope => (await api('/api/sessions/' + scope.sid + '/goal?workspace_id=' + encodeURIComponent(scope.workspace))).goal;
   const completions = async scope => (await api('/api/async-completions?session_id=' + scope.sid)).events;
   try {
     await until('desktop', () => button('新建任务'));
-    if (['before', 'settings', 'stream', 'stage', 'paper_browser'].includes(phase)) {
+    if (phase.startsWith('verification_') ||
+        ['before', 'settings', 'stream', 'stage', 'paper_browser', 'improvement', 'delivery', 'read_retry', 'poll_switch', 'goal_inputs', 'goal_inputs_ask'].includes(phase)) {
       await click('新建任务');
       await until('workspace dialog', () => run(() => !!document.querySelector('#new-task-workdir')));
       await run(() => {
@@ -112,6 +136,213 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       // A model catalog is already visible on the welcome screen. Do not type into its separate draft.
       await until('active fixture workspace', () => run(() =>
         document.querySelector('.studio-breadcrumb')?.textContent?.trim() === 'restart-fixture' && !document.querySelector('#new-task-workdir')));
+    }
+    if (phase === 'poll_switch') {
+      await send(fixture.ordinary);
+      await until('original answer', () => ui(fixture.ordinaryReply));
+      // Hold a real poll's parsed reply until an empty session is selected.
+      await run(marker => {
+        const sid = document.querySelector('[data-session-id][aria-current=true]').dataset.sessionId;
+        const original = window.fetch.bind(window);
+        window.fetch = async (...args) => {
+          const response = await original(...args);
+          if (response.ok && new URL(response.url).pathname === '/api/sessions/' + sid) {
+            const json = response.json.bind(response);
+            response.json = async () => {
+              const data = await json();
+              if (!window.releaseSnapshot && data.messages?.some(m => m.content === marker)) {
+                await new Promise(resolve => { window.releaseSnapshot = resolve; });
+                window.snapshotReturned = true;
+              }
+              return data;
+            };
+          }
+          return response;
+        };
+      }, fixture.ordinaryReply);
+      await until('poll in flight', () => run(() => {
+        if (!window.releaseSnapshot) window.dispatchEvent(new Event('online'));
+        return Boolean(window.releaseSnapshot);
+      }));
+      const fresh = await nextSession('restart-fixture');
+      await run(() => window.releaseSnapshot());
+      await until('received stale snapshot', () => run(() => !!window.snapshotReturned));
+      const current = await api('/api/sessions/' + fresh + '?workspace_id=restart-fixture');
+      assert.equal(current.messages.length, 0);
+      assert.equal(await run(() => document.querySelector('[data-session-id][aria-current=true]')?.dataset.sessionId), fresh);
+      assert.equal(await ui(fixture.ordinaryReply), false, 'A stale poll replaced the new transcript');
+      console.log('PASS: late session poll cannot restore an answer into a different conversation');
+      return;
+    }
+    if (phase === 'read_retry') {
+      assert(!win.isVisible());
+      const workspace = 'restart-fixture';
+      const dir = path.join(profile, 'runtime/workdirs/admin_tenant/local-user', workspace);
+      const file = path.join(dir,'counts.json');
+      assert(!fs.existsSync(file));
+      const permissions='select[aria-label="权限模式"]';
+      await until('permission ready',()=>run(s=>document.querySelector(s)?.disabled===false,permissions));
+      await run(s=>{
+        const item=document.querySelector(s);
+        item.value='review';
+        item.dispatchEvent(new Event('change',{bubbles:true}));
+      },permissions);
+      await send('先读取 counts.json，如果尚不存在，请写入 counts.json，保存数量 26，写完后再读回核对。');
+      await until('confirmed readback',()=>ui('已读回数量为二十六'));
+      assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')), {count:26});
+      const session = (await api('/api/sessions')).sessions.find(s=>s.workspace_id===workspace);
+      const url = '/api/sessions/'+session.session_id;
+      const scope = '?workspace_id='+workspace;
+      const final = await until('persisted readback status', async () =>
+        (await api(url+scope)).messages.findLast(m=>m.role==='assistant' &&
+          m.content?.includes('已读回数量为二十六') && m.verification?.verification_status));
+      assert.equal(final.verification.verification_status, 'VERIFIED', JSON.stringify(final.verification));
+      const v = await api(url+'/verification-usage'+scope);
+      assert(!v.calls.some(c=>c.source==='automatic_retry_review'));
+      console.log('PASS: missing read followed by a successful write and same-path readback');
+      return;
+    }
+    if (phase.startsWith('goal_inputs')) {
+      assert(!win.isVisible());
+      const workspace = 'restart-fixture';
+      const dir = path.join(profile, 'runtime/workdirs/admin_tenant/local-user', workspace);
+      fs.writeFileSync(path.join(dir, 'count.ts'), '// ' + 'x'.repeat(1700) + '\nexport const rank = n => n + 3;\n');
+      fs.writeFileSync(path.join(dir, 'seed.json'), '[5]\n');
+      const permissions = 'select[aria-label="权限模式"]';
+      await until('permission loaded', () => run(s => document.querySelector(s)?.disabled === false, permissions));
+      const mode = phase === 'goal_inputs_ask' ? 'ask' : 'review';
+      await run((s,value) => {
+        const select = document.querySelector(s);
+        select.value = value;
+        select.dispatchEvent(new Event('change',{bubbles:true}));
+      },permissions,mode);
+      await until('selected permission mode', () => run((s,value) => {
+        const select = document.querySelector(s);
+        return select && !select.disabled && select.value === value;
+      },permissions,mode));
+      await select('enable goal mode', toggle);
+      await until('goal armed', () => run(s => document.querySelector(s)?.checked, toggle));
+      await send('只读 count.ts 和 seed.json，不运行代码。按 rank 函数计算数组首项的结果，在聊天中返回 JSON，只有 task 字段。');
+      const scope = await until('active workspace', async () => {
+        const session = (await api('/api/sessions')).sessions.find(s => s.workspace_id === workspace);
+        return session && {sid:session.session_id,workspace};
+      });
+      if (mode === 'ask') {
+        const waiting = await until('waiting for a read approval', async () => {
+          const g = await getGoal(scope);
+          return g?.status === 'needs_input' && g;
+        });
+        assert.equal(waiting.display_status, 'waiting_review');
+        assert(!waiting.waiting_questions);
+        await until('review card', () => button('查看并审核'));
+        await select('show approval status',details);
+        await until('waiting review label', () => run(() => {
+          const dialog = document.querySelector('.goal-mode-overlay');
+          return dialog?.innerText.includes('等待审核') && !dialog.innerText.includes('需要你处理');
+        }));
+        console.log('PASS: requested read approval is distinct from a clarification or failed verification');
+        return;
+      }
+      const goal = await until('accepted goal', async () => {
+        const g = await getGoal(scope);
+        return g?.status === 'completed' && g;
+      });
+      assert.equal(goal.rounds_used,1);
+      assert.equal(goal.completion_verified,true);
+      await until('visible final', () => bodyHas('8','最终结果'));
+      console.log('PASS: current named inputs verified at both goal checks');
+      return;
+    }
+    if (phase.startsWith('verification_')) {
+      assert(!win.isVisible());
+      const expected = phase === 'verification_failed' ? '验收未通过' : '验收暂不可用';
+      await select('enable goal mode', toggle);
+      await until('goal armed', () => run(s => document.querySelector(s)?.checked, toggle));
+      await send(fixture.stageObjective);
+      const scope = await until('active workspace', async () => {
+        const session = (await api('/api/sessions')).sessions.find(s => s.workspace_id === 'restart-fixture');
+        return session && {sid:session.session_id,workspace:session.workspace_id};
+      });
+      const goal = await until('paused goal', async () => {
+        const g = await getGoal(scope);
+        return g?.status === 'needs_input' && g;
+      });
+      assert.equal(goal.display_status,phase);
+      assert.equal(goal.rounds_used,1);
+      assert(!goal.waiting_questions && goal.review_wait_started_at == null);
+      await until('status on panel', () => ui(expected));
+      await select('open paused goal',details);
+      await until('visible reason and resume action',() => run(label => {
+        const dialog = document.querySelector('.goal-mode-overlay');
+        return dialog?.innerText.includes(label) && dialog.innerText.includes('继续') &&
+          !dialog.innerText.includes('需要你处理') && !dialog.innerText.includes('实验归属');
+      }, expected));
+      if (phase === 'verification_failed') {
+        await until('gaps shown', () => ui('尚缺开放时间的原始记录'));
+      }
+      console.log('PASS: desktop explained pause',expected);
+      return;
+    }
+    if (phase === 'delivery') {
+      assert(!win.isVisible());
+      const workspace = 'restart-fixture';
+      const dir = path.join(profile, 'runtime/workdirs/admin_tenant/local-user', workspace);
+      await select('settings search', '.studio-command-trigger');
+      await until('open RSI', () => run(() => {
+        const item = [...document.querySelectorAll('[data-result-index]')].find(b => b.querySelector('b')?.textContent === '设置：RSI 自我改进');
+        item?.click(); return !!item;
+      }));
+      await chooseRsi('auto', '自动改进');
+      await select('close settings', '[aria-label="关闭设置窗口"]');
+      fs.writeFileSync(path.join(dir, 'unused.txt'), 'private-user-marker');
+      const used = new Set();
+      for (let i = 1; i <= 3; i++) {
+        if (i > 1) await nextSession(workspace);
+        const session = await until('new session', async () => (await api('/api/sessions')).sessions.find(s =>
+          s.workspace_id === workspace && !used.has(s.session_id)));
+        used.add(session.session_id);
+        fs.writeFileSync(path.join(dir,'ledger.csv'), 'task,n\nwrite,'+i+'\nwrite,'+(8-i)+'\n');
+        await send('只读文件 ledger.csv，计算 n 列总额。用 JSON 返回 task 列的共同取值和总额 sum。');
+        await until('result', () => bodyHas('8','最终结果'));
+        const answer = await until('visible final JSON', () => run(() =>
+          [...document.querySelectorAll('[data-message-result-body]')].findLast(el =>
+            el.getClientRects().length && el.firstElementChild?.textContent.trim() === '最终结果')
+            ?.innerText.replace(/^最终结果\s*/, '').trim()));
+        assert.deepEqual(JSON.parse(answer), {task:'write',sum:8});
+        const report = await api('/api/config/learning/improvements?' + new URLSearchParams({
+          session_id:session.session_id, workspace_id:workspace,
+        }));
+        const records = JSON.parse(fs.readFileSync(path.join(dir,'.tcode/learning/reflections.json'),'utf8'));
+        const trace = records.find(row => row.session_id === session.session_id);
+        assert.equal(trace?.learning_status, 'success');
+        console.log('Delivery checkpoint', i, JSON.stringify(report.measured), JSON.stringify(report.reasoning));
+        assert.equal(trace?.execution?.strategy?.trial?.phase, i > 1 ? 'experience' : undefined);
+        assert.equal(report.measured.calls, 0);
+        assert.equal(report.measured.verified, i-1);
+        assert.equal(report.measured.pending, 0);
+        assert.equal(report.measured.reused, i-1);
+        assert.equal(report.reasoning.shared_reviews, i+1);
+        assert.equal(report.reasoning.helpful, i-1);
+        assert.equal(report.reasoning.trial, i < 3 ? 1 : 0);
+        assert.equal(report.reasoning.verified, i === 3 ? 1 : 0);
+        assert.equal(!!report.reasoning.recent[0]?.draft_path, i === 3);
+      }
+      await select('settings search', '.studio-command-trigger');
+      await until('open RSI after learning', () => run(() => {
+        const item = [...document.querySelectorAll('[data-result-index]')].find(b => b.querySelector('b')?.textContent === '设置：RSI 自我改进');
+        item?.click(); return !!item;
+      }));
+      await select('最近学到了什么', '.rsi-page .rsi-examples:has(.rsi-draft-path) > summary');
+      await until('draft review', () => ui('待人工审核，尚未安装'));
+      const draftPath = await run(() => document.querySelector('.rsi-draft-path')?.innerText);
+      assert.match(draftPath, /^\.tcode\/learning\/skill_drafts\/[0-9a-f]{64}\/SKILL\.md$/);
+      assert(fs.readFileSync(path.join(dir,draftPath),'utf8').includes('汇总前后参与计算的行数是否一致？'));
+      await select('查看学习用量', '.rsi-page .rsi-examples + .rsi-examples > summary');
+      await until('shared costs', () => ui('学习与验收共用 4 次请求'));
+      assert(await ui('提炼出 1 次候选'));
+      assert(await ui('汇总前后参与计算的行数是否一致？'));
+      console.log('PASS: corrected answer produced a lesson reused on two different inputs without extra calls');
+      return;
     }
     if (phase === 'paper_browser') {
       await select('enable goal mode', toggle);
@@ -130,6 +361,72 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       await until('paper stage result rendered', () => bodyHas(fixture.paperStage, '阶段结果'));
       await until('verified original rendered as final result', () => bodyHas(fixture.paperFinal, '最终结果'));
       console.log('PASS: automatic browser fallback rendered only the pinned article and completed the original goal');
+      return;
+    }
+    if (phase === 'improvement') {
+      await select('enable goal mode', toggle);
+      await select('goal settings', 'button[aria-label="目标模式设置"]');
+      await click('管理 RSI 自我改进', '.goal-mode-overlay');
+      await chooseRsi('auto', '自动改进');
+      await select('close settings', '[aria-label="关闭设置窗口"]');
+      await until('account preference for new goal', () => ui('新目标沿用 RSI 账号设置 · 自动改进'));
+      await click('保存设置', '.goal-mode-overlay');
+      await send(fixture.stageObjective);
+      const scope = await until('active workspace', async () => {
+        const s = (await api('/api/sessions')).sessions.find(s => s.workspace_id === 'restart-fixture');
+        return s && {sid: s.session_id, workspace: s.workspace_id};
+      });
+      const goal = await until('native stop after three rounds', async () => {
+        const goal = await getGoal(scope);
+        return goal && !['ready','running'].includes(goal.status) && goal;
+      });
+      console.log('Observed probe:', goal.improvement_trial?.state, goal.status, goal.validation?.verification_status,
+                  goal.validation?.achieved_proof_level, goal.validation?.required_proof_level);
+      if (fixture.verifyComparison) assert.equal(goal.completion_verified, true);
+      assert.equal(goal.status, fixture.verifyComparison ? 'completed' : 'needs_input');
+      if (!fixture.verifyComparison) {
+        assert.equal(goal.display_status, 'stalled');
+        await until('stall cause visible', () => ui('多轮无新进展'));
+      }
+      assert.equal(goal.rounds_used, 3);
+      assert.equal(goal.improvement_trial?.state, 'adopted');
+      assert.equal(goal.rsi_mode, 'auto');
+      assert.equal(goal.improvement_trial?.calls, 0);
+      assert.equal(goal.improvement_trial?.phase, 'local');
+      assert.equal(goal.improvement_trial?.key, undefined);
+      const ledger = () => api('/api/config/learning/improvements?' + new URLSearchParams({
+        session_id:scope.sid, workspace_id:scope.workspace,
+      }));
+      const summary = await until('record verified or unresolved result', async () => {
+        const state = await ledger();
+        return state.measured?.[fixture.verifyComparison ? 'verified' : 'unresolved'] === 1 && state;
+      });
+      assert.equal(summary.revision, (await api('/api/config/rsi')).revision);
+      assert.equal(summary.effective_active, (await api('/api/config/rsi')).release);
+      assert.equal(summary.measured[fixture.verifyComparison ? 'unresolved' : 'verified'], 0);
+      if (fixture.verifyComparison) {
+        await until('native verification finished', () => bodyHas(fixture.stageFinal, '最终结果'));
+        await select('goal settings', 'button[aria-label="目标模式设置"]');
+        await until('future goals retain mode', () => ui('新目标沿用 RSI 账号设置 · 自动改进'));
+        console.log('PASS: native verification recorded, new goals inherit the account setting');
+        return;
+      }
+      await reload();
+      await select('reopen original session', '[data-session-id="' + scope.sid + '"]');
+      await select('open goal status', details);
+      await until('open plan receipt', () => run(() => {
+        const summary = [...document.querySelectorAll('summary')].find(el => el.textContent.includes('RSI 自我改进'));
+        if (!summary) return false;
+        if (!summary.parentElement.open) summary.click();
+        summary.scrollIntoView({block: 'center'}); return true;
+      }));
+      await until('local recovery persisted', () => ui('已使用本地建议，未额外调用模型'));
+      assert.deepEqual((await getGoal(scope)).improvement_trial, goal.improvement_trial);
+      if (process.env.TCODE_TEST_REVIEW_SHOT) {
+        await sleep(200);
+        fs.writeFileSync(process.env.TCODE_TEST_REVIEW_SHOT, (await win.webContents.capturePage()).toPNG());
+      }
+      console.log('PASS: one comparison, native stop intact, trial details survived reload');
       return;
     }
     if (phase === 'stage') {
@@ -266,7 +563,33 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       await click('测试连接', '.model-service-form');
       await until('named non-stream probe receipt', () => ui('fixture-secondary · Restart fixture：文本响应正常；流式和工具调用未验证'));
       await click('取消', '.model-service-form');
+      await until('RSI settings', () => run(() => {
+        const tab = [...document.querySelectorAll('.settings-nav button')].find(b => b.textContent.includes('RSI 自我改进'));
+        tab?.click(); return !!tab;
+      }));
+      await until('RSI default off', () => ui('当前 · 关闭'));
+      assert(await ui('复用已有验收，不单独调用模型'));
+      assert(await ui('核对问题会随相似任务发给模型'));
+      assert(!await ui('额外调用 3 次'));
+      await chooseRsi('observe', '仅观察');
+      await until('shadow counters', () => ui('还没有观察记录'));
+      await chooseRsi('auto', '自动改进');
+      await until('experience empty state', () => ui('还没有可复用的经验'));
+      if (process.env.TCODE_TEST_REVIEW_SHOT) {
+        await sleep(200);
+        fs.writeFileSync(process.env.TCODE_TEST_REVIEW_SHOT, (await win.webContents.capturePage()).toPNG());
+      }
+      await select('expand version history', '.rsi-history > summary');
+      assert.equal(await run(() => document.querySelectorAll('.improvement-review tbody tr').length), 4);
+      await click('恢复为仅观察', '.rsi-history');
+      await until('restored shadow mode', () => ui('当前 · 仅观察'));
+      await chooseRsi('off','关闭');
       await select('close settings', '[aria-label="关闭设置窗口"]');
+      await select('goal settings', 'button[aria-label="目标模式设置"]');
+      await until('goal inherits off', () => ui('新目标沿用 RSI 账号设置 · 关闭'));
+      assert(await run(() => !document.querySelector('select[aria-label="下一个目标的策略对照"]')));
+      await click('取消', '.goal-mode-overlay');
+      console.log('PASS: unified RSI account modes, local checks, undo and new goal inheritance');
       console.log('PASS: shortcut cancellation and append protected draft; only selected model was probed');
       return;
     }
