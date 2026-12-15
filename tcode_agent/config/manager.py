@@ -303,6 +303,14 @@ class ConfigManager:
         """Read live agent rules without mutating the session snapshot or the global cache."""
         return cls._agent_config(cls._read_config_files(cls._collect_config_paths(workdir), strict=True), name)
 
+    @classmethod
+    def read_current_learning_config(cls, workdir: str) -> dict[str, Any]:
+        """A user can opt out while a task still has a bound runtime snapshot."""
+        paths = cls._collect_config_paths(workdir)
+        current = cls._read_config_files(paths, strict=True).get("learning", {})
+        override = cls._load_workspace_overrides(workdir, paths).get("learning", {})
+        return cls._deep_merge(current, override)
+
     @staticmethod
     def _agent_config(config: dict[str, Any], name: str) -> Optional[dict[str, Any]]:
         agents = config.get("agent", {})

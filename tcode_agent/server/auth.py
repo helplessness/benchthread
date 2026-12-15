@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import sqlite3
@@ -64,6 +65,41 @@ def _db_path() -> Path:
 
 def _now() -> float:
     return time.time()
+
+
+def rsi_preference(tenant_id: str, user_id: str, *, mode: str | None = None,
+                   revision: int | None = None, release: str = "") -> dict:
+    """Account consent only. The workspace retains all observations and lessons."""
+    if not tenant_id or not user_id:
+        raise ValueError("需要登录后设置 RSI")
+    if mode not in {None, "off", "auto", "observe"}:
+        raise ValueError("不支持此 RSI 模式")
+    default = {"mode": "off", "revision": 0, "release": "", "history": []}
+    if mode is None and not _db_path().is_file():
+        return default
+    with _connect() as conn:
+        if mode is None:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rsi_preferences'").fetchone():
+                return default
+        else:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("""CREATE TABLE IF NOT EXISTS rsi_preferences (
+                tenant_id TEXT, user_id TEXT, mode TEXT NOT NULL, revision INTEGER NOT NULL,
+                release TEXT NOT NULL, history TEXT NOT NULL,
+                CHECK(mode IN ('off', 'auto', 'observe')), PRIMARY KEY(tenant_id, user_id))""")
+        row = conn.execute("""SELECT mode, revision, release, history FROM rsi_preferences
+                              WHERE tenant_id=? AND user_id=?""", (tenant_id, user_id)).fetchone()
+        current = {**dict(row), "history": json.loads(row["history"])} if row else default
+        if mode is None:
+            return current
+        if current["revision"] != revision:
+            raise ValueError("另一窗口已更新 RSI，请刷新后再试")
+        history = [{"mode": mode, "at": _now(), "release": release}, *current["history"][:19]]
+        conn.execute("""INSERT INTO rsi_preferences VALUES (?,?,?,?,?,?)
+            ON CONFLICT(tenant_id,user_id) DO UPDATE SET mode=excluded.mode, revision=excluded.revision,
+            release=excluded.release, history=excluded.history""",
+            (tenant_id, user_id, mode, revision + 1, release, json.dumps(history)))
+        return {"mode": mode, "revision": revision + 1, "release": release, "history": history}
 
 
 def result_verification_settings(tenant_id: str, user_id: str, *, enabled: bool | None = None,

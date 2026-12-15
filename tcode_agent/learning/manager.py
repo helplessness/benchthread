@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -23,7 +24,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..config.manager import ConfigManager
-from ..atomic_storage import atomic_write_json, file_transaction
+from ..atomic_storage import atomic_write_json, atomic_write_text, file_transaction
+from .observations import digest, observe, owner_of, successful_path
 from ..memory.indexing import (
     ensure_vector_index,
     persistent_memory_record,
@@ -31,6 +33,8 @@ from ..memory.indexing import (
     records_contain_embeddings,
 )
 from ..memory.retriever import build_search_text
+
+_log = logging.getLogger(__name__)
 
 
 def _utc_now() -> datetime:
@@ -134,6 +138,7 @@ class ReflectionEntry:
     learning_status: str = "unknown"
     verification: dict[str, Any] = field(default_factory=dict)
     verification_ref: dict[str, Any] = field(default_factory=dict)
+    execution: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -163,12 +168,15 @@ class LearningManager:
         return scan_prompt_text(content, source=source)
 
     @classmethod
-    def _config(cls, workdir: Optional[str]) -> LearningConfig:
+    def _config(cls, workdir: Optional[str], *, live=False) -> LearningConfig:
         try:
-            ConfigManager.load(workdir or os.getcwd())
-            raw = dict(ConfigManager.get_config_copy().get("learning", {}) or {})
+            if live:
+                raw = ConfigManager.read_current_learning_config(workdir or os.getcwd())
+            else:
+                ConfigManager.load(workdir or os.getcwd())
+                raw = dict(ConfigManager.get_config_copy().get("learning", {}) or {})
         except Exception:
-            raw = {}
+            raw = {"enabled": False} if live else {}
         reflection = dict(raw.get("reflection", {}) or {})
         flush = dict(raw.get("compaction_flush", {}) or {})
         skill_drafts = dict(raw.get("skill_drafts", {}) or {})
@@ -302,21 +310,25 @@ class LearningManager:
         return cls._reflections_path(workdir)
 
     @classmethod
-    def _skill_drafts_dir(cls, workdir: Optional[str]) -> Path:
-        path = cls._base_dir(workdir) / "skill_drafts"
-        path.mkdir(parents=True, exist_ok=True)
-        return path
-
-    @classmethod
     def _skill_draft_index_path(cls, workdir: Optional[str]) -> Path:
-        return cls._base_dir(workdir) / "skill_drafts.index.json"
+        root = Path(workdir or os.environ.get("TCODE_WORKDIR") or os.getcwd()).resolve()
+        return root / ".tcode" / "learning" / "skill_drafts.index.json"
 
     @classmethod
-    def _load_reflections(cls, workdir: Optional[str], *, locked: bool = False) -> list[ReflectionEntry]:
-        if not locked:
+    def _load_reflections(cls, workdir: Optional[str], *, locked: bool = False,
+                          review_owner: Optional[dict[str, str]] = None) -> list[ReflectionEntry]:
+        # Review reads one atomic snapshot. Never migrate records, rebuild a
+        # vector index, call an embedding service or inspect another user's DB.
+        reviewing = review_owner is not None
+        if not locked and not reviewing:
             with file_transaction(cls._reflections_path(workdir)):
                 return cls._load_reflections(workdir, locked=True)
-        path = cls._reflections_path(workdir)
+        if reviewing:
+            path = Path(workdir).resolve() / ".tcode" / "learning" / "reflections.json"
+            if not path.is_file() or path.resolve() != path:
+                return []
+        else:
+            path = cls._reflections_path(workdir)
         if not path.exists():
             ensure_vector_index(
                 [],
@@ -330,13 +342,25 @@ class LearningManager:
         if not isinstance(raw, list) or any(not isinstance(item, dict) for item in raw):
             raise ValueError("Reflection store is damaged; refusing to overwrite existing data")
         records = raw
-        if records_contain_embeddings(records):
+        if not reviewing and records_contain_embeddings(records):
             raw = [persistent_memory_record(item) for item in records]
             atomic_write_json(path, raw)
         entries: list[ReflectionEntry] = []
+        if reviewing:
+            from ..session.store_sqlite import SessionSQLiteStore
+            storage = str(SessionSQLiteStore.db_path().resolve().parent.parent)
+            cutoff = _utc_now() - timedelta(days=30)
         for item in raw if isinstance(raw, list) else []:
             if not isinstance(item, dict):
                 continue
+            if reviewing:
+                ref = item.get("verification_ref") or {}
+                if (ref.get("owner") != review_owner or ref.get("storage_root") != storage
+                        or item.get("source_kind") != "turn_complete"
+                        or not (item.get("execution") or {}).get("strategy")
+                        or (_parse_iso(item.get("updated_at") or "") or cutoff) <= cutoff
+                        or (_parse_iso(item.get("expires_at") or "") or cutoff) <= _utc_now()):
+                    continue
             try:
                 entries.append(
                     ReflectionEntry(
@@ -369,11 +393,14 @@ class LearningManager:
                         learning_status=str(item.get("learning_status") or "unknown"),
                         verification=dict(item.get("verification") or {}),
                         verification_ref=dict(item.get("verification_ref") or {}),
+                        execution=dict(item.get("execution") or {}),
                     )
                 )
             except Exception as exc:
                 raise ValueError("Invalid reflection record; refusing to overwrite existing data") from exc
         cls._refresh_verifications(entries, workdir)
+        if reviewing:
+            return entries
         ensure_vector_index(
             entries,
             base_path=cls._reflection_vector_base_path(workdir),
@@ -414,42 +441,37 @@ class LearningManager:
         return entries, stored
 
     @classmethod
-    def _load_skill_draft_index(cls, workdir: Optional[str]) -> list[SkillDraftIndexEntry]:
+    def _read_skill_draft_index(cls, workdir: Optional[str]) -> list[SkillDraftIndexEntry]:
+        """Read stored data without persisting a viewer's transient verification state."""
         path = cls._skill_draft_index_path(workdir)
         if not path.exists():
             return []
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            raise ValueError("Invalid skill draft index")
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
+            entries = [SkillDraftIndexEntry(**item) for item in raw]
+        except TypeError as exc:
+            raise ValueError("Invalid skill draft entry") from exc
+        if (len({item.fingerprint for item in entries if isinstance(item.fingerprint, str)}) != len(entries)
+                or any(not isinstance(item.source_reflection_ids, list)
+                       or not all(isinstance(key, str) for key in item.source_reflection_ids)
+                       or type(item.success_count) is not int or type(item.blocked) is not bool
+                       or not isinstance(item.findings, list) for item in entries)):
+            raise ValueError("Invalid skill draft index")
+        return entries
+
+    @classmethod
+    def _load_skill_draft_index(cls, workdir: Optional[str], *, review_owner=None) -> list[SkillDraftIndexEntry]:
+        entries = cls._read_skill_draft_index(workdir)
+        if not entries:
             return []
-        entries: list[SkillDraftIndexEntry] = []
-        for item in raw if isinstance(raw, list) else []:
-            if not isinstance(item, dict):
-                continue
-            try:
-                entries.append(
-                    SkillDraftIndexEntry(
-                        id=str(item.get("id", "")),
-                        created_at=str(item.get("created_at", "")),
-                        updated_at=str(item.get("updated_at", "")),
-                        scope_kind=str(item.get("scope_kind", "")),
-                        scope_key=str(item.get("scope_key", "")),
-                        agent_name=str(item.get("agent_name", "")),
-                        task_type=str(item.get("task_type", "")),
-                        fingerprint=str(item.get("fingerprint", "")),
-                        file_path=str(item.get("file_path", "")),
-                        success_count=int(item.get("success_count", 0) or 0),
-                        source_reflection_ids=list(item.get("source_reflection_ids", []) or []),
-                        blocked=bool(item.get("blocked", False)),
-                        findings=list(item.get("findings", []) or []),
-                    )
-                )
-            except Exception:
-                continue
-        reflections = {item.id: item for item in cls._load_reflections(workdir)}
+        reflections = {item.id: item for item in cls._load_reflections(workdir, review_owner=review_owner)}
         for entry in entries:
             sources = [reflections.get(key) for key in entry.source_reflection_ids]
-            if not sources or any(item is None or not item.success for item in sources):
+            if (not sources or any(item is None or not item.success or not item.toolchain
+                    or item.source_kind != "turn_complete" or cls._draft_fingerprint(item) != entry.fingerprint
+                    for item in sources)):
                 entry.blocked = True
                 entry.success_count = 0
                 entry.findings.append({"kind": "verification", "detail": "来源经验缺少当前有效验收；草稿不可作为已验证经验使用。"})
@@ -462,10 +484,7 @@ class LearningManager:
         workdir: Optional[str],
     ) -> None:
         path = cls._skill_draft_index_path(workdir)
-        path.write_text(
-            json.dumps([asdict(item) for item in entries], ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        atomic_write_json(path, [asdict(item) for item in entries])
 
     @classmethod
     def _prune_expired(
@@ -482,9 +501,10 @@ class LearningManager:
                 continue
             alive.append(item)
         alive.sort(key=lambda item: item.updated_at, reverse=True)
-        grouped: dict[tuple[str, str], list[ReflectionEntry]] = {}
+        grouped: dict[tuple[str, str, str], list[ReflectionEntry]] = {}
         for item in alive:
-            grouped.setdefault((item.scope_kind, item.scope_key), []).append(item)
+            owner = digest(item.verification_ref.get("owner") or {})
+            grouped.setdefault((owner, item.scope_kind, item.scope_key), []).append(item)
         result: list[ReflectionEntry] = []
         for bucket in grouped.values():
             result.extend(bucket[:max_per_scope])
@@ -518,16 +538,7 @@ class LearningManager:
 
     @classmethod
     def _collect_toolchain(cls, messages: list[Any]) -> list[str]:
-        tools: list[str] = []
-        seen: set[str] = set()
-        for msg in messages or []:
-            for tc in getattr(msg, "tool_calls", []) or []:
-                tool_name = str(getattr(tc, "tool_name", "") or "").strip()
-                if not tool_name or tool_name in seen:
-                    continue
-                seen.add(tool_name)
-                tools.append(tool_name)
-        return tools
+        return successful_path(observe(messages))
 
     @classmethod
     def _collect_artifact_paths(cls, messages: list[Any]) -> list[str]:
@@ -569,13 +580,13 @@ class LearningManager:
         failure_reason: str,
         learning_status: str = "unknown",
     ) -> tuple[str, str]:
-        tool_text = ", ".join(toolchain[:6]) if toolchain else "未调用工具"
+        tool_text = ", ".join(toolchain[:6]) if toolchain else "无可复用工具回执"
         summary = (
             f"task_type={task_type} | status={learning_status} | "
             f"confidence={round(confidence, 3)} | tools={tool_text} | goal={goal[:120]}"
         )
         if success:
-            advice = f"类似任务优先复用 {tool_text} 的顺序，尽量沿用这次的短路径。"
+            advice = ""
         elif learning_status == "failed":
             fail_text = failure_reason[:120] if failure_reason else "这次路径不稳定"
             advice = f"类似任务先规避本次失败点：{fail_text}。必要时减少探索型工具试探。"
@@ -584,7 +595,8 @@ class LearningManager:
         return summary, advice
 
     @classmethod
-    def _apply_verification(cls, entry: ReflectionEntry, verification: dict[str, Any]) -> None:
+    def _apply_verification(cls, entry: ReflectionEntry, verification: dict[str, Any], *,
+                            supervisor: dict[str, Any] | None = None) -> None:
         """Consume host verification only; text/tool success cannot establish an outcome."""
         from ..guard.outcome_guard import public_outcome_projection
         from ..guard.proof_levels import proof_level_satisfies
@@ -594,20 +606,28 @@ class LearningManager:
         bound = bool(ref.get("message_id") and ref.get("contract_id")) and type(version) is int and version > 0
         bound = bound and verification.get("contract_id") == ref.get("contract_id")
         bound = bound and verification.get("contract_version") == ref.get("contract_version")
+        # The earlier chat check is provisional for a goal. A supervisor
+        # verdict has its own round binding, never invent a chat contract for it.
+        if supervisor is not None or ref.get("goal_round"):
+            bound = bound and not verification.get("superseded") and bool(supervisor)
+            verification = supervisor if bound else {}
         value = public_outcome_projection(verification) if bound else {}
         state = value.get("confirmation_state")
         status = "unknown"
         if value.get("superseded"):
             reason = "来源验收已被新契约替代"
-        elif value.get("criteria_failed", 0) > 0 or state == "objective_failure":
+        elif (value.get("criteria_failed", 0) > 0 or state == "objective_failure"
+              or (bound and supervisor is not None and verification.get("failed_criteria"))):
             status, reason = "failed", "当前验收存在未通过条件"
-        elif state in {"pending", "modification_requested"} or (
+        elif state in {"pending", "modification_requested"} or value.get("delivery_state") == "modification_requested" or (
             value.get("needs_user_confirmation") and not value.get("user_confirmed")
         ):
             status, reason = "pending", "等待用户确认或修改后重新验收"
         elif (
             value.get("verification_status") == "VERIFIED"
             and value.get("validator") in {"deterministic", "semantic"}
+            and not any(verification.get(key) for key in
+                        ("failed_criteria", "missing_deliverables", "unsupported_claims", "issues"))
             and not value.get("criteria_unverified", 0)
             and state != "repair_exhausted"
             and value.get("required_proof_level")
@@ -639,6 +659,42 @@ class LearningManager:
             entry.summary += f" | proof={value['achieved_proof_level']}/{value['required_proof_level']}"
         entry.search_text = cls._reflection_search_text(entry)
 
+    @staticmethod
+    def _goal_review(snapshot, messages, index):
+        """Return None for ordinary chat and an empty verdict for an unbound goal.
+
+        Check historical messages too. Older reflections have no goal_round marker.
+        """
+        from ..runtime.goal_evidence import matches_goal_round
+
+        reply = messages[index]
+        goal = (snapshot.get("metadata") or {}).get("goal_mode") or {}
+        parent = {}
+        for i in range(index - 1, -1, -1):
+            if messages[i].get("role") != "user":
+                continue
+            parent = messages[i].get("metadata") or {}
+            if not parent.get("internal") or parent.get("goal_id"):
+                break
+        if parent.get("purpose") != "goal_continuation":
+            return {} if goal.get("validation_message_id") == reply.get("id") else None
+        if (not matches_goal_round(parent, goal) or parent.get("superseded_by_guidance")
+                or reply.get("tool_calls") or (reply.get("metadata") or {}).get("internal")
+                or reply.get("presentation") == "commentary" or not reply.get("content")
+                or goal.get("validation_message_id") != reply.get("id") or goal.get("waiting_questions")
+                or goal.get("review_wait_started_at") is not None):
+            return {}
+        result = goal.get("validation") or {}
+        if (not isinstance(result, dict) or result.get("validator") not in {"deterministic", "semantic"}
+                or result.get("superseded")):
+            return {}
+        if goal.get("status") == "needs_input" and goal.get("pause_cause") == "verification_failed":
+            return result if result.get("failed_criteria") and result.get("verdict") in ("repair", "partial") else {}
+        if goal.get("status") != "completed":
+            return {}
+        from ..server.goal_mode import goal_completion_verified
+        return result if goal_completion_verified(goal) else {}
+
     @classmethod
     def _refresh_verifications(cls, entries: list[ReflectionEntry], workdir: Optional[str]) -> None:
         """Re-read canonical messages so later confirmation/revision takes effect locally."""
@@ -647,27 +703,35 @@ class LearningManager:
         sessions: dict[tuple, dict[str, Any]] = {}
         for entry in entries:
             ref = entry.verification_ref
+            # Legacy name-only paths included requests, failures and approvals.
+            # A verified final answer cannot retroactively validate those steps.
+            entry.toolchain = successful_path(entry.execution)
             root = str(ref.get("storage_root") or "")
             owner = dict(ref.get("owner") or {})
             key = (root, entry.session_id, tuple(sorted(owner.items())))
             if key not in sessions:
                 snapshot = None
                 try:
-                    if root and SessionSQLiteStore.db_path(root).is_file():
+                    if (root and root == str(SessionSQLiteStore.db_path().resolve().parent.parent)
+                            and SessionSQLiteStore.db_path(root).is_file()):
                         snapshot = SessionSQLiteStore.get(entry.session_id, root, **owner)
                 except (OSError, ValueError, TypeError, sqlite3.DatabaseError):
                     pass  # Unreadable validation must never preserve a success label.
                 sessions[key] = snapshot or {}
             snapshot = sessions[key]
             verification = {}
-            if snapshot and Path(snapshot.get("workdir") or root).resolve() == Path(workdir or os.getcwd()).resolve():
-                message = next((item for item in snapshot.get("messages", [])
-                                if item.get("id") == ref.get("message_id")), None)
+            supervisor = None
+            if (snapshot and not (snapshot.get("metadata") or {}).get("archived_at")
+                    and Path(snapshot.get("workdir") or root).resolve() == Path(workdir or os.getcwd()).resolve()):
+                messages = snapshot.get("messages", [])
+                index = next((i for i, item in enumerate(messages) if item.get("id") == ref.get("message_id")), None)
+                message = messages[index] if index is not None else None
                 if message and message.get("role") == "assistant" and not message.get("error") and hashlib.sha256(
                     str(message.get("content") or "").encode("utf-8")
                 ).hexdigest() == ref.get("content_sha256"):
                     verification = dict(message.get("verification") or {})
-            cls._apply_verification(entry, verification)
+                    supervisor = cls._goal_review(snapshot, messages, index)
+            cls._apply_verification(entry, verification, supervisor=supervisor)
 
     @classmethod
     def _build_fingerprint(
@@ -688,7 +752,7 @@ class LearningManager:
                 agent_name,
                 task_type,
                 normalized_goal,
-                ",".join(sorted(toolchain)),
+                ",".join(toolchain),
             ]
         )
         return hashlib.sha1(payload.encode("utf-8")).hexdigest()
@@ -735,12 +799,16 @@ class LearningManager:
         messages: list[Any],
         final_message: Any = None,
         source_session: Any = None,
+        execution: Optional[dict[str, Any]] = None,
     ) -> Optional[ReflectionEntry]:
         task_type = cls._infer_task_type(
             agent_name=agent_name,
             goal=goal,
             toolchain=toolchain,
         )
+        strategy = (execution or {}).get("strategy") or {}
+        if not strategy.get("shadow") and strategy.get("task") in {"structured_data", "local_document"}:
+            task_type = strategy["task"]
         artifact_paths = cls._collect_artifact_paths(messages)
         from ..session.store_sqlite import SessionSQLiteStore
 
@@ -753,9 +821,11 @@ class LearningManager:
             "contract_id": str(verification.get("contract_id") or ""),
             "contract_version": verification.get("contract_version"),
             "storage_root": str(SessionSQLiteStore.db_path().resolve().parent.parent),
-            "owner": {key: str(getattr(source_session, key)) for key in ("tenant_id", "user_id", "workspace_id")
-                      if getattr(source_session, key, None)},
+            "owner": owner_of(source_session),
         }
+        if any(getattr(m, "role", "") == "user" and
+               (getattr(m, "metadata", None) or {}).get("purpose") == "goal_continuation" for m in messages):
+            verification_ref["goal_round"] = True
         fingerprint = cls._build_fingerprint(
             scope_kind=scope_kind,
             scope_key=scope_key,
@@ -785,6 +855,7 @@ class LearningManager:
             outcome=_clean_text(final_output, limit=800),
             artifact_paths=artifact_paths,
             verification_ref=verification_ref,
+            execution=execution if execution is not None else observe(messages, final_output),
         )
         cls._apply_verification(entry, verification)
         entry.embedding = []
@@ -831,13 +902,16 @@ class LearningManager:
                 existing.session_id != entry.session_id
                 or existing.verification_ref.get("message_id") != entry.verification_ref.get("message_id")
                 or existing.verification_ref.get("storage_root") != entry.verification_ref.get("storage_root")
+                or existing.verification_ref.get("owner") != entry.verification_ref.get("owner")
             ):
                 continue
             entry.id = existing.id
             entry.created_at = existing.created_at
             entry.updated_at = now
             entry.repeat_count = existing.repeat_count + 1
-            # A compaction flush must not change a result's original memory scope.
+            # Compaction may span multiple steps and lose original receipts.
+            if entry.source_kind == "compaction_flush" and existing.source_kind == "turn_complete":
+                return entries, existing
             entry.scope_kind, entry.scope_key = existing.scope_kind, existing.scope_key
             entries[index] = entry
             return entries, entry
@@ -860,7 +934,13 @@ class LearningManager:
             return None
 
         final_output = _clean_text(getattr(final_message, "content", ""))
-        toolchain = cls._collect_toolchain(turn_messages)
+        execution = observe(turn_messages, str(getattr(final_message, "content", "") or ""))
+        study = getattr(agent, "_improvement", None)
+        if study is not None:
+            execution["strategy"] = study.record()
+            if not study.shadow:
+                user_message = study.objective
+        toolchain = successful_path(execution)
         if not cls._substantial_enough(
             final_output=final_output,
             toolchain=toolchain,
@@ -887,11 +967,16 @@ class LearningManager:
             messages=turn_messages,
             final_message=final_message,
             source_session=getattr(agent, "_existing_session", None),
+            execution=execution,
         )
         if not entry:
             return None
 
         entries, stored = cls._store_reflection(entry, workdir, config.reflection_max_per_scope)
+        if (execution.get("strategy", {}).get("trial") or {}).get("experience_id"):
+            # A learned check has its own stable identity. Only the committed
+            # outcome can promote it, never the toolchain alone.
+            return stored
         cls._maybe_generate_skill_draft(
             workdir=workdir,
             config=config,
@@ -1008,6 +1093,7 @@ class LearningManager:
         max_items: int,
         min_confidence: float,
         window_days: int,
+        owner: Optional[dict[str, str]] = None,
     ) -> list[ReflectionEntry]:
         entries = cls._load_reflections(workdir)
         cutoff = _utc_now() - timedelta(days=max(1, window_days))
@@ -1016,6 +1102,8 @@ class LearningManager:
             for item in entries
             if item.success
             and item.confidence >= min_confidence
+            and (_parse_iso(item.expires_at) or _utc_now()) >= _utc_now()
+            and (item.verification_ref.get("owner") or {}) == (owner or {})
             and cls._scope_matches(item, scope_kind=scope_kind, scope_key=scope_key)
             and (_parse_iso(item.updated_at) or _utc_now()) >= cutoff
         ]
@@ -1039,23 +1127,9 @@ class LearningManager:
         max_hints: int,
     ) -> list[str]:
         hints: list[str] = []
-        preferred_tools: list[str] = []
-        avoided_tools: list[str] = []
-
         for item in reflections:
-            for tool in item.toolchain:
-                if tool not in preferred_tools:
-                    preferred_tools.append(tool)
-            if item.failure_reason:
-                if "webfetch" in item.toolchain and "file://" in item.failure_reason.lower():
-                    avoided_tools.append("webfetch(file://...)")
-
-        if preferred_tools:
-            hints.append(f"优先复用近期成功路径里的工具顺序：{', '.join(preferred_tools[:6])}。")
-        if avoided_tools:
-            hints.append(f"尽量规避近期失败过的探索路径：{', '.join(dict.fromkeys(avoided_tools))}。")
-
-        for item in reflections:
+            if item.toolchain:
+                hints.append(f"类似任务中已完成的步骤（仅供参考）：{', '.join(item.toolchain[:6])}。")
             if item.next_advice and item.next_advice not in hints:
                 hints.append(item.next_advice)
             if len(hints) >= max_hints:
@@ -1082,20 +1156,37 @@ class LearningManager:
         if not (config.enabled and config.adaptive_enabled):
             return []
 
-        scope_kind, scope_key = cls._scope_from_agent(agent)
-        reflections = cls._recent_reflections_for_scope(
-            workdir=getattr(agent, "workdir", None),
-            scope_kind=scope_kind,
-            scope_key=scope_key,
-            goal=goal,
-            max_items=config.adaptive_max_reflections,
-            min_confidence=config.adaptive_min_confidence,
-            window_days=config.adaptive_window_days,
-        )
-        if not reflections:
-            return []
-
+        study = getattr(agent, "_improvement", None)
         sections: list[tuple[str, str, str]] = []
+        if study is not None:
+            if not study.shadow and study.policy.memory != "native":
+                goal = study.objective
+            guidance = study.guidance(agent.messages)
+            if guidance:
+                sections.append(("Execution checks", guidance,
+                                 "仅作本轮执行参考。原始请求、权限、审批、工具契约与验收条件保持不变。"))
+        scope_kind, scope_key = cls._scope_from_agent(agent)
+        try:
+            reflections = cls._recent_reflections_for_scope(
+                workdir=getattr(agent, "workdir", None),
+                scope_kind=scope_kind,
+                scope_key=scope_key,
+                goal=goal,
+                max_items=config.adaptive_max_reflections * (4 if study is not None else 1),
+                min_confidence=config.adaptive_min_confidence,
+                window_days=config.adaptive_window_days,
+                owner=owner_of(getattr(agent, "_existing_session", None)),
+            )
+            if study is not None:
+                reflections = study.select_examples(reflections, config.adaptive_max_reflections)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError) as exc:
+            # Preserve the damaged file and keep all writes strict. Only this
+            # optional prompt enrichment can proceed without past reflections.
+            _log.warning("Omitting unreadable reflection history (%s)", type(exc).__name__)
+            return sections
+        if not reflections:
+            return sections
+
         reflection_lines = [
             f"- [{item.agent_name}/{item.task_type}] {item.summary}"
             for item in reflections
@@ -1126,6 +1217,85 @@ class LearningManager:
         return sections
 
     @classmethod
+    def _draft_fingerprint(cls, entry: ReflectionEntry) -> str:
+        trial = (entry.execution.get("strategy", {}).get("trial") or {})
+        if trial.get("experience_id"):
+            return digest(["experience", entry.verification_ref.get("owner"), entry.scope_kind, entry.scope_key,
+                           trial["experience_id"]])
+        return digest([entry.verification_ref.get("owner"), entry.scope_kind, entry.scope_key,
+                       entry.agent_name, entry.task_type, entry.toolchain])
+
+    @classmethod
+    def experience_draft_paths(cls, library, rows):
+        """Locate this owner's pending drafts without opening any generated skill."""
+        from .experience import stage
+
+        active = [r for r in rows if stage(r) == "verified" and len(set(r["refs"])) >= 2]
+        if not active:
+            return {}
+        root = library.root
+        index = root / ".tcode/learning/skill_drafts.index.json"
+        try:
+            if index.resolve() != index or not index.is_file() or index.stat().st_size > 2_000_000:
+                return {}
+            entries = cls._load_skill_draft_index(str(root), review_owner=library.owner)
+            paths = {}
+            for row in active:
+                for item in entries:
+                    scope = (item.scope_kind, item.scope_key)
+                    if item.blocked or row["scope"] != digest(scope):
+                        continue
+                    fingerprint = digest(["experience", library.owner, *scope, row["id"]])
+                    refs = item.source_reflection_ids
+                    if (item.fingerprint != fingerprint or item.success_count < 2
+                            or not all(isinstance(x, str) for x in refs)
+                            or len(set(refs)) < 2 or not set(refs).issubset(row["refs"])):
+                        continue
+                    draft = index.parent / "skill_drafts" / fingerprint / "SKILL.md"
+                    if draft.resolve() == draft and draft.is_file() and Path(item.file_path) == draft:
+                        paths[row["id"]] = draft.relative_to(root).as_posix()
+                    break
+            return paths
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return {}
+
+    @classmethod
+    def sync_experience_draft(cls, study, row, config):
+        """Experience may create a reviewable draft, never install or execute a Skill."""
+        from .experience import safe_lesson, stage
+
+        if not config.skill_draft_enabled or not safe_lesson(row["lesson"]):
+            return
+        root = study.library.root
+        fingerprint = digest(["experience", study.owner, *study.scope, row["id"]])
+        index = root / ".tcode/learning/skill_drafts.index.json"
+        draft = index.parent / "skill_drafts" / fingerprint / "SKILL.md"
+        if (index.resolve() != index or draft.resolve() != draft
+                or Path(str(index) + ".lock").is_symlink()):
+            return
+        with file_transaction(index):
+            live = next((r for r in study.library.read().get("experience", ()) if r["id"] == row["id"]), None)
+            if not live or not study.library.current(study.state):
+                return
+            if stage(live) != "verified":
+                if draft.exists():
+                    entries = cls._read_skill_draft_index(str(root))
+                    for item in entries:
+                        if item.fingerprint == fingerprint:
+                            item.blocked = True
+                            item.findings = [{"kind": "experience", "detail": "后续任务未通过，暂停使用此草稿。"}]
+                            item.updated_at = _utc_now_iso()
+                            cls._save_skill_draft_index(entries, str(root))
+                return
+            refs = [r for r in cls._load_reflections(str(root), review_owner=study.owner)
+                    if r.id in live["refs"] and r.success and r.source_kind == "turn_complete"
+                    and cls._draft_fingerprint(r) == fingerprint and len(r.toolchain) >= config.skill_draft_min_tool_count]
+            if len({r.session_id for r in refs}) < max(2, config.skill_draft_min_success_count):
+                return
+            cls._maybe_generate_skill_draft(workdir=str(root), config=config, entry=refs[-1],
+                                            reflections=refs, lesson=live["lesson"], locked=True)
+
+    @classmethod
     def _skill_draft_bucket(
         cls,
         *,
@@ -1137,8 +1307,12 @@ class LearningManager:
             for item in reflections
             if item.scope_kind == entry.scope_kind
             and item.scope_key == entry.scope_key
+            and item.source_kind == "turn_complete"
             and item.agent_name == entry.agent_name
             and item.task_type == entry.task_type
+            and item.toolchain == entry.toolchain
+            and item.verification_ref.get("owner") == entry.verification_ref.get("owner")
+            and not (item.execution.get("strategy", {}).get("trial") or {}).get("experience_id")
             and item.success and item.learning_status == "success"
         ]
         matched.sort(key=lambda item: item.updated_at, reverse=True)
@@ -1157,7 +1331,7 @@ class LearningManager:
             f"- {item.next_advice}"
             for item in matched[:3]
             if item.next_advice
-        ) or "- 优先沿用近期成功的短路径，不要无谓试探。"
+        ) or "- 仅列出这些任务共同完成的步骤。使用前核对当前输入、权限与验收条件。"
         return (
             "---\n"
             f"name: auto-draft-{_slugify(entry.task_type or entry.agent_name, 'draft')}\n"
@@ -1191,33 +1365,58 @@ class LearningManager:
         config: LearningConfig,
         entry: ReflectionEntry,
         reflections: list[ReflectionEntry],
+        lesson: dict | None = None,
+        locked: bool = False,
     ) -> Optional[SkillDraftIndexEntry]:
         if not (config.enabled and config.skill_draft_enabled):
             return None
-        if not entry.success or entry.learning_status != "success":
+        if entry.source_kind != "turn_complete" or not entry.success or entry.learning_status != "success":
             return None
         if len(entry.toolchain) < config.skill_draft_min_tool_count:
             return None
 
-        matched = cls._skill_draft_bucket(reflections=reflections, entry=entry)
+        matched = reflections if lesson else cls._skill_draft_bucket(reflections=reflections, entry=entry)
         success_total = len({(item.verification_ref.get("storage_root"), item.session_id,
                               item.verification_ref.get("message_id")) for item in matched})
         if success_total < config.skill_draft_min_success_count:
             return None
 
-        draft_content = cls._build_skill_draft_content(entry=entry, matched=matched)
+        if lesson:
+            questions = "\n".join("- " + item for item in lesson["checks"])
+            draft_content = (
+                "---\nname: review-" + cls._draft_fingerprint(entry)[:12] + "\n"
+                "description: 供人工复核的问题（" + lesson["when"] + "）\nstatus: draft\nauto_generated: true\n---\n\n"
+                "# " + lesson["when"] + "\n\n" + questions + "\n\n"
+                "这些问题来自相似任务，仅供复核。采纳前须审核，不改变权限或验收条件。\n"
+            )
+        else:
+            draft_content = cls._build_skill_draft_content(entry=entry, matched=matched)
         scan = cls._scan_text(draft_content, source=f"learning:skill_draft:{entry.agent_name}")
-        index_entries = cls._load_skill_draft_index(workdir)
+        fingerprint = cls._draft_fingerprint(entry)
+        index = cls._skill_draft_index_path(workdir)
+        draft_path = index.parent / "skill_drafts" / fingerprint / "SKILL.md"
+        if (index.resolve() != index or draft_path.resolve() != draft_path
+                or Path(str(index) + ".lock").is_symlink()):
+            return None
+        # Both ordinary learning and RSI update the same index. Experience
+        # updates already hold this lock while rechecking the original receipt.
+        with nullcontext() if locked else file_transaction(index):
+            return cls._publish_skill_draft(workdir, entry, matched, success_total, draft_path, scan, draft_content)
 
-        fingerprint = entry.fingerprint
+    @classmethod
+    def _publish_skill_draft(cls, workdir, entry, matched, success_total, draft_path, scan, draft_content):
+        fingerprint = cls._draft_fingerprint(entry)
+        try:
+            index_entries = cls._read_skill_draft_index(workdir)
+        except (OSError, ValueError, RecursionError):
+            _log.warning("Keeping unreadable skill draft index unchanged")
+            return None
         existing = next((item for item in index_entries if item.fingerprint == fingerprint), None)
         now = _utc_now_iso()
-        draft_dir = cls._skill_drafts_dir(workdir) / _slugify(entry.agent_name, "agent") / _slugify(entry.task_type, "task")
-        draft_dir.mkdir(parents=True, exist_ok=True)
-        draft_path = draft_dir / "SKILL.md"
+        draft_path.parent.mkdir(parents=True, exist_ok=True)
 
         if not scan.blocked:
-            draft_path.write_text(scan.sanitized_content or draft_content, encoding="utf-8")
+            atomic_write_text(draft_path, scan.sanitized_content or draft_content)
 
         source_ids = [item.id for item in matched[:6]]
         if existing:
