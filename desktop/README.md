@@ -105,6 +105,10 @@ Debian bookworm/trixie 的 amd64 与 arm64 工具链也可用 `apt_packages` 按
 
 ### 网页操作与电脑控制
 
+Agent 浏览器的连续操作、并行判断、按需识图和可选的 Jev 设置见[浏览器快速决策](../docs/gui/14-browser-decisions.md)。未配置 Jev 时，快速判断默认跟随当前主模型。
+
+电脑控制的执行路径、开关、耗时统计和隔离测试见 [Computer Use 性能与验证](../docs/gui/13-computer-use-latency.md)。在仓库根目录运行 `python3 scripts/computer_latency.py` 可查看最近 100 条计时记录。
+
 - **Agent 浏览器**使用 Electron 内置 Chromium。源码启动下载 Electron，DMG 自带 Electron；两者都不需要另装浏览器、ChromeDriver、Docker 或 Cua，也不要求给浏览器授予 macOS 辅助功能或屏幕录制权限。配置支持工具调用的模型后，可在新会话说「用内置浏览器打开 https://example.com，读取页面主标题」，同时检查浏览器侧栏是否出现页面。
 - **Computer Use** 用于控制其他 macOS 应用。源码启动会准备锁定版本的 Cua CLI；桌面 npm 依赖包含对应的 Node SDK。需要手动准备或重试时，在仓库根目录运行 `npm --prefix desktop run prepare:computer`，成功后重启桌面。如果提示缓存校验失败，只移走报错指出的驱动归档，再运行同一命令；如需离线准备，可用 `TCODE_COMPUTER_DRIVER_ARCHIVE=/绝对路径/归档.tar.gz` 指定同一版本、已下载的归档，仍会校验。DMG 已内置驱动和 SDK，不需要收件人在终端安装。
 
@@ -259,6 +263,10 @@ TCODE_RUN_DESKTOP_RESTART_E2E=1 .venv/bin/python -m pytest -q -s scripts/tests/t
 这些改动针对现用 Symphony / SharedTracker 任务路径。统一 `/api/runtime/jobs` 未注册的取消适配器仍失败关闭；Workspace 删除链路、变更远程服务配置后的来源迁移、服务端幂等查询及下游 GPU/队列终止验收仍未覆盖。Job Protocol 的进程终止回执不能单独证明所有下游计算已停止。
 
 ## Computer Use 本地实时预览
+
+源码桌面端可以用 `./scripts/start_desktop.sh --start-hidden` 在后台启动。通过 Dock 或菜单栏打开窗口，再按需开启「允许 Computer Use」。后台审批请求不会主动把主窗口切到前台。
+
+桌面宿主将 Computer Use 限制在后台。需要前台投递、启动未运行的应用或重新启动已退出的进程时，操作会被拒绝。支持原生导航的窗口可直接操作工作表标签和文档页面。其他控件仍取决于对应应用的后台支持情况。使用纯文本主模型时，可通过 `vision_model` 指定识图模型。审批面板会显示截图接收方。详见[权限、模型分工与实测](../docs/gui/13-computer-use-latency.md)。
 
 电脑操作预览位于 TCode 主窗口右下角，随主窗口移动、隐藏和最小化。切换到其他应用时，预览遵循 TCode 主窗口的层级。返回 TCode 可继续查看当前获准的窗口。
 

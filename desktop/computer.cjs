@@ -5,6 +5,35 @@ const path = require('node:path');
 const { spawnSync, execFile } = require('node:child_process');
 
 const PROTOCOL = 1;
+const INPUT_BINDINGS = Symbol('verified native fields');
+
+// Join two independent reads using exact window coordinates, role, accessible
+// name and value. Never choose the nearest control or use a placeholder as text.
+function bindNativeInputs(result, elements, fields) {
+  const bindings = new Map();
+  Object.defineProperty(result, INPUT_BINDINGS, {value: bindings});
+  const sameFrame = (a, b) => ['x', 'y', 'w', 'h'].every(k =>
+    Number.isFinite(a?.[k]) && Number.isFinite(b?.[k]) && Math.abs(a[k] - b[k]) < 0.51);
+  const controls = elements.filter(el => /^AX(?:SecureTextField|TextField|SearchField|TextArea)$/.test(el.role));
+  for (const element of controls) {
+    if (!element.element_token) continue;
+    const labels = [element.label, element.title, element.description, element.placeholder].filter(Boolean);
+    const matches = fields.filter(field => field.role === element.role && sameFrame(element.frame, field.frame)
+      && labels.some(label => field.names.includes(label)));
+    const field = matches.length === 1 ? matches[0] : null;
+    const valid = field && element.enabled !== false && !/Secure/.test(element.subrole || '')
+      && controls.filter(e => e.element_token === element.element_token || sameFrame(e.frame, field.frame)).length === 1
+      && /^field:[\da-f-]{36}$/i.test(field.token)
+      && (field.empty ? !element.value || field.names.includes(element.value)
+        : typeof element.value === 'string' && crypto.createHash('sha256').update(element.value).digest('base64') === field.hash);
+    bindings.set(element.element_token, valid ? field.token : null);
+    element.background_replace = Boolean(valid);
+    if (valid && field.empty) {
+      if (element.value && !element.placeholder) element.placeholder = element.value;
+      element.value = '';
+    }
+  }
+}
 const MAX_FRAME = 4 * 1024 * 1024;
 const READ_ONLY = new Set(['capabilities', 'list_apps', 'list_windows', 'observe', 'status', 'query_action']);
 const WRITE = new Set(['click_element', 'right_click', 'open_menu', 'select_option', 'set_value', 'click_at', 'double_click', 'scroll', 'type_text', 'press_key', 'activate_app']);
@@ -225,7 +254,9 @@ function driverErrorEvidence(response) {
 }
 
 class McpDriverAdapter {
-  constructor({ executable, filePanel, hostBundleId = 'com.tcode.desktop', expectedVersion = '0.35.2', sdkLoader = () => import('@trycua/cua-driver'), callTimeoutMs = 30_000 }) {
+  constructor({ executable, filePanel, navigation, verifiedInput, hostBundleId = 'com.tcode.desktop', expectedVersion = '0.35.2', sdkLoader = () => import('@trycua/cua-driver'), callTimeoutMs = 30_000 }) {
+    this.navigation = navigation;
+    this.verifiedInput = verifiedInput;
     this.filePanel = filePanel;
     this.executable = executable;
     this.hostBundleId = hostBundleId;
@@ -344,6 +375,29 @@ class McpDriverAdapter {
     let response;
     try {
       this.#requireEnabled(revision);
+      if (String(args.element_token || '').startsWith('field:')) {
+        if (!this.verifiedInput || tool !== 'set_value' || typeof args.value !== 'string' || args.delivery_mode !== 'background') {
+          throw Object.assign(new Error('unsupported native field action'), {code:'failed_known', safeCode:'stale_observation'});
+        }
+        const state = this.verifiedInput(args.pid, args.window_id, args.element_token, args.value);
+        if (state !== 'confirmed') {
+          throw Object.assign(new Error('native field value not confirmed'), state === 'stale'
+            ? {code:'failed_known', safeCode:'stale_observation'} : {code:'outcome_unknown'});
+        }
+        return {route:'accessibility_value', action_receipt:{effect:'confirmed', delivery:'background', verification:'native_confirmed'}};
+      }
+      if (String(args.element_token || '').startsWith('nav:')) {
+        if (!this.navigation || tool !== 'click' || args.delivery_mode !== 'background' || (args.count ?? 1) !== 1 || args.action) {
+          throw Object.assign(new Error('unsupported navigation action'), { code: 'failed_known', safeCode: 'stale_observation' });
+        }
+        const action = this.navigation(args.pid, args.window_id, args.element_token);
+        if (action.state !== 'delivered') {
+          throw Object.assign(new Error('native navigation not verified'), action.state === 'stale'
+            ? { code: 'failed_known', safeCode: 'stale_observation' } : { code: 'outcome_unknown' });
+        }
+        return { route: 'accessibility_navigation',
+          action_receipt: { effect: 'unverifiable', delivery: 'background', verification: 'pending' } };
+      }
       if (String(args.element_token || '').startsWith('picker:')) {
         if (!this.filePanel || !['click', 'double_click'].includes(tool)) {
           throw Object.assign(new Error('unsupported file row action'), { code: 'failed_known', safeCode: 'stale_observation' });
@@ -412,6 +466,8 @@ class McpDriverAdapter {
     if (typeof structured === 'string') { try { structured = JSON.parse(structured); } catch { structured = { summary: structured }; } }
     const image = normalized.content.find(item => item.type === 'image' && typeof item.data === 'string');
     const result = { ...(structured || {}), ...(image ? { _image: { data: image.data, mime_type: image.mimeType || 'image/png' } } : {}) };
+    // Only our own exact-window native probe can attest group coverage.
+    delete result.native_navigation_count;
     if (tool === 'get_window_state' && this.filePanel && args.pid && args.window_id) {
       const panel = this.filePanel(args.pid, args.window_id);
       if (panel.elements.length) {
@@ -419,6 +475,27 @@ class McpDriverAdapter {
         if (result.snapshot) result.snapshot = { ...result.snapshot, elements: result.elements };
         result.file_panel = 'Use click_element on a listed file or directory token to invoke its native Open action. Reobserve after each directory change.';
       }
+    }
+    if (tool === 'get_window_state' && this.navigation && args.pid && args.window_id && !result.file_panel) {
+      const elements = result.elements || result.snapshot?.elements || [];
+      if (!elements.some(element => element.role === 'AXSheet' || element.modal === true)) {
+        // Surface shallow tab/page controls before a large table consumes the
+        // text projection. Keep every original element ID and parent index.
+        const {elements: extra, complete_group, fields = []} = this.navigation(args.pid, args.window_id);
+        if (this.verifiedInput) bindNativeInputs(result, elements, fields);
+        if (extra?.length) {
+          const existing = new Set(elements.map(e => JSON.stringify([e.role, e.label || e.title])));
+          result.elements = [...extra.filter(e => !existing.has(JSON.stringify([e.role, e.label]))), ...elements];
+          result.returned_element_count = result.elements.length;
+          if (complete_group === true && result.elements.length === elements.length + extra.length
+              && !elements.some(e => String(e.element_token || '').startsWith('nav:'))) {
+            result.native_navigation_count = extra.length;
+          }
+        }
+      }
+    }
+    if (tool === 'get_window_state' && this.verifiedInput && !result[INPUT_BINDINGS]) {
+      bindNativeInputs(result, result.elements || result.snapshot?.elements || [], []);
     }
     if (response.action) {
       if (actualDelivery === 'unknown' && effect !== 'Confirmed') {
@@ -462,12 +539,16 @@ class McpDriverAdapter {
 }
 
 class ComputerBroker {
-  constructor({ runtimeRoot, driver, waitTextExecutable, ledgerPath, enabled = true, maxActions = 30, maxActiveMs = 10 * 60_000, onStateChange = () => {}, onPermissionRequired = () => {}, hostPermissions = null, onTestEvidence = null }) {
+  constructor({ runtimeRoot, driver, waitTextExecutable, ledgerPath, enabled = true, backgroundOnly = false, maxActions = 30, maxActiveMs = 10 * 60_000, onStateChange = () => {}, onPermissionRequired = () => {}, hostPermissions = null, onTestEvidence = null, runningProcess = null, runningApplications = null, screenLocked = null }) {
+    this.backgroundOnly = backgroundOnly;
     this.runtimeRoot = path.resolve(runtimeRoot);
     this.socketPath = path.join(this.runtimeRoot, 'computer', 'broker.sock');
     this.ledgerPath = ledgerPath || path.join(this.runtimeRoot, 'computer', 'ledger.jsonl');
     this.driver = driver;
     this.waitTextExecutable = waitTextExecutable;
+    this.runningProcess = runningProcess;
+    this.runningApplications = runningApplications;
+    this.screenLocked = screenLocked;
     this.onTestEvidence = onTestEvidence;
     this.enabled = enabled;
     this.driver?.setEnabled?.(enabled);
@@ -499,6 +580,7 @@ class ComputerBroker {
     this.rawActionResults = new Map();
     this.actionDigests = new Map();
     this.approvalResumes = new WeakSet();
+    this.callClocks = new WeakMap();
     this.localPreviewApprovals = new WeakSet();
     this.previewSequence = 0;
     this.approvalRevision = 0;
@@ -522,7 +604,7 @@ class ComputerBroker {
     this.#loadLedger();
   }
 
-  startupPayload() { return { socket_path: this.socketPath, secret: this.secret, enabled: true }; }
+  startupPayload() { return { socket_path: this.socketPath, secret: this.secret, enabled: true, background_only: this.backgroundOnly }; }
   async setEnabled(enabled) {
     if (typeof enabled !== 'boolean') throw new Error('invalid computer enabled state');
     if (enabled === this.enabled) {
@@ -549,7 +631,7 @@ class ComputerBroker {
         revision: pending.revision,
         operation: pending.operation, app: pending.app, window: pending.window,
         delivery_mode: pending.delivery_mode, parameter_digest: pending.parameter_digest,
-        ...(forModel ? {} : { action_summary: pending.action_summary }), expires_at: pending.expires_at,
+        ...(forModel ? {} : { action_summary: { ...pending.action_summary, background_only: this.backgroundOnly } }), expires_at: pending.expires_at,
       } : null,
       ...(!forModel ? { remembered_apps: [...new Set([...this.appPolicies.values()].map(item => item.name))] } : {}),
       action_budget: {
@@ -780,7 +862,7 @@ class ComputerBroker {
     }
     if (pending.scope?.continuous || pending.renewal) {
       const approvedScope = this.taskGrants.get(pending.task_id);
-      approvedScope.allow_foreground = approvedScope.duration === 'task' && spec.allow_foreground === true;
+      approvedScope.allow_foreground = !this.backgroundOnly && approvedScope.duration === 'task' && spec.allow_foreground === true;
     }
     const proposal = pending.action_summary.control_proposal;
     const scope = this.taskGrants.get(pending.task_id);
@@ -797,6 +879,8 @@ class ComputerBroker {
     }
     this.pendingApproval = null;
     this.approvalResumes.add(pending.message);
+    const clock = this.callClocks.get(pending.message);
+    if (clock) clock.approval_ms = Math.round(performance.now() - clock.approvalStart);
     if (spec.local_preview === true && pending.action_summary.local_preview_proposal) this.localPreviewApprovals.add(pending.message);
     this.#ledger({ event: 'approval', approval_id: pending.approval_id, task_id: pending.task_id,
       approval_kind: pending.renewal ? 'renewal' : pending.scope ? 'task' : 'action', duration: scope?.duration, navigation: Boolean(scope?.navigation),
@@ -899,10 +983,13 @@ class ComputerBroker {
     if (['emergency_stop', 'pause', 'user_takeover'].includes(reason)) {
       for (const fence of this.taskFences.values()) fence.user_stopped = true;
     }
+    if (reason === 'screen_locked') {
+      for (const fence of this.taskFences.values()) fence.screen_locked = true;
+    }
     const pending = this.pendingApproval;
     if (pending) {
       clearTimeout(pending.timer);
-      pending.resolve(this.#response(pending.message, 'rejected', 'control_revoked', false, true));
+      pending.resolve(this.#response(pending.message, 'rejected', reason === 'screen_locked' ? reason : 'control_revoked', false, true));
     }
     this.epoch += 1; this.control = reason === 'user_takeover' ? 'taken_over' : 'paused';
     this.grants.clear(); this.taskGrants.clear(); this.captures.clear(); this.observations.clear(); this.targets.clear(); this.latestPreview = null; this.pendingApproval = null;
@@ -1193,6 +1280,9 @@ class ComputerBroker {
     if (WRITE.has(message.operation) && (typeof message.action_id !== 'string' || !/^[a-f0-9]{32}$/.test(message.action_id))) return 'protocol_error';
     if (message.broker_session_id !== this.brokerSessionId || message.driver_generation !== this.generation || message.control_epoch !== this.epoch) return 'control_revoked';
     const p = message.payload;
+    if (this.backgroundOnly && p.delivery_mode !== undefined && p.delivery_mode !== 'background') return 'background_only';
+    if (p.feedback_for !== undefined && (message.operation !== 'observe' || !p.target_ref || typeof p.feedback_for !== 'string'
+      || p.local_wait_probe || p.local_wait_final || !/^[a-f0-9]{32}$/.test(p.feedback_for))) return 'protocol_error';
     if (p.query !== undefined && (typeof p.query !== 'string' || p.query.length > 120)) return 'protocol_error';
     if (p.cursor !== undefined && (!Number.isInteger(p.cursor) || p.cursor < 0)) return 'protocol_error';
     if (p.limit !== undefined && (!Number.isInteger(p.limit) || p.limit < 1 || p.limit > 50)) return 'protocol_error';
@@ -1230,6 +1320,8 @@ class ComputerBroker {
   }
 
   async handle(message, owner = null) {
+    const clock = this.callClocks.get(message) || { start: performance.now(), approval_ms: 0 };
+    this.callClocks.set(message, clock);
     if (!this.enabled && !['status', 'capabilities', 'query_action', 'release_control', 'end_task'].includes(message.operation)) {
       this.onPermissionRequired();
       return this.#response(message, 'rejected', 'computer_disabled', false, true);
@@ -1244,11 +1336,18 @@ class ComputerBroker {
     const taskId = String(payload.task_id || '');
     let taskFence = this.taskFences.get(taskId);
     if (!taskFence) { taskFence = { ended: false }; this.taskFences.set(taskId, taskFence); }
-    if (taskFence.user_stopped && !['status', 'capabilities', 'query_action', 'release_control', 'end_task'].includes(operation)) {
+    const passive = ['status', 'capabilities', 'query_action', 'release_control', 'end_task'].includes(operation);
+    if (taskFence.user_stopped && !passive) {
       return this.#response(message, 'cancelled', 'control_revoked', false, true, {
         user_stopped: true, next_operation: 'stop',
         guidance: '用户已停止本轮电脑操作。不要重试、重新发现应用或请求授权；等待用户的新指令。',
       });
+    }
+    // An already locked desktop cannot deliver trustworthy per-window AX.
+    // A new human turn may start after unlock. Never resume this task's queue.
+    if (!passive && (taskFence.screen_locked || this.screenLocked?.() === true)) {
+      if (!taskFence.screen_locked) this.revoke('screen_locked');
+      return this.#response(message, 'cancelled', 'screen_locked', false, true, { next_operation: 'stop' });
     }
     if (payload.target_ref) {
       const target = this.targets.get(String(payload.target_ref));
@@ -1270,6 +1369,10 @@ class ComputerBroker {
       payload.app = { ...target.app };
       if (target.window) payload.window = { ...target.window };
     }
+    // The native launch helper may activate a window even without a foreground request.
+    if (this.backgroundOnly && operation === 'activate_app' && !(Number(payload.app?.pid) > 0)) {
+      return this.#response(message, 'rejected', 'background_only', false, true);
+    }
     const tokenOperation = (DRIVER_CONTRACTS[operation]?.token && (!['double_click', 'right_click'].includes(operation) || payload.element_id))
       || (DRIVER_CONTRACTS[operation]?.optional_token && payload.element_id);
     if (tokenOperation && payload.target_ref) {
@@ -1278,6 +1381,9 @@ class ComputerBroker {
         || observation.generation !== this.generation || observation.target_ref !== String(payload.target_ref || '')
         || !observation.element_ids.has(String(payload.element_id || ''))) {
         return this.#response(message, 'rejected', 'stale_observation', false, true);
+      }
+      if (['set_value', 'type_text'].includes(operation) && observation.inputs?.get(payload.element_id) === null) {
+        return this.#response(message, 'rejected', 'background_unavailable', false, true);
       }
     }
     if (operation === 'query_action') {
@@ -1332,12 +1438,13 @@ class ComputerBroker {
     }
     if (operation === 'activate_app' && Number(payload.app?.pid) > 0) {
       try {
-        const listed = await this.driver.call('list_apps', this.#driverArgs('list_apps', payload));
+        const listed = await this.#checkProcess(payload);
         const current = (listed?.apps || []).find(app => Number(app.pid) === Number(payload.app.pid)
           && String(app.bundle_id || '') === String(payload.app.bundle_id || '') && app.running !== false);
         const currentIdentity = current && String(current.process_start_identity || current.process_start_time || hostProcessStartIdentity(current.pid));
         if (!current || !currentIdentity || currentIdentity !== String(payload.app.process_start_identity || '')) {
-          if (payload.target_ref) return this.#response(message, 'rejected', 'target_not_found', false, true, { next_operation: 'list_apps' });
+          // A stale PID must not downgrade into an app launch on background-only hosts.
+          if (payload.target_ref || this.backgroundOnly) return this.#response(message, 'rejected', 'target_not_found', false, true, { next_operation: 'list_apps' });
           payload.app = { bundle_id: String(payload.app.bundle_id || '') }; delete payload.window;
         }
       } catch (preflightError) {
@@ -1402,6 +1509,16 @@ class ComputerBroker {
     if (WRITE.has(operation) && this.recovery.get(taskId)?.needsObserve) {
       return this.#pendingObservation(message, taskId);
     }
+    // A superseded element is not a request for another approval. Recheck
+    // after queued preflight too, since a read can overlap a queued write.
+    const staleElement = () => {
+      if (!tokenOperation || !payload.target_ref || !activeScope?.continuous) return false;
+      const seen = activeScope.last_observations[payload.app.bundle_id];
+      return !seen || seen.observation_id !== payload.observation_id
+        || seen.window !== String(payload.window?.handle || payload.window?.window_id || '')
+        || now() - seen.at > 60_000;
+    };
+    if (staleElement()) return this.#response(message, 'rejected', 'stale_observation', false, true);
     const renewal = activeScope?.continuous && activeScope.expires_at <= now()
       && activeScope.operations.includes(operation) && activeScope.allowed_apps.includes(payload.app?.bundle_id)
       && activeScope.process_identities[payload.app.bundle_id] === payload.app?.process_start_identity
@@ -1411,7 +1528,7 @@ class ComputerBroker {
       return this.#response(message, 'rejected', 'computer_task_deadline', false, true);
     }
     const localWaitRead = payload.local_wait_probe || payload.local_wait_final;
-    if (!localWaitRead && !activeScope && payload.task_intent && payload.target_ref && ['activate_app', 'observe'].includes(operation) && this.appPolicies.size) {
+    if (!localWaitRead && !payload.feedback_for && !activeScope && payload.task_intent && payload.target_ref && ['activate_app', 'observe'].includes(operation) && this.appPolicies.size) {
       const policy = this.appPolicies.get(this.appPolicyKey(payload));
       const scope = policy && this.#scopeFromPayload(payload);
       if (scope?.continuous) this.installTaskScope({ scope, task_id: taskId, app: payload.app,
@@ -1420,6 +1537,27 @@ class ComputerBroker {
     }
     let grant = renewal ? null : this.#findGrant(operation, payload);
     const taskGrant = this.#findTaskGrant(operation, payload);
+    // A feedback read is never an authority to open/renew an approval or
+    // choose another window. Consume only the latest exact dispatch once.
+    if (payload.feedback_for) {
+      const feedback = taskFence.feedback;
+      if (!taskGrant || !payload.window?.window_id || !feedback || feedback.action !== payload.feedback_for
+        || feedback.target !== payload.target_ref || feedback.scope !== taskGrant
+        || feedback.generation !== this.generation || feedback.epoch !== this.epoch) {
+        return this.#response(message, 'rejected', 'feedback_unavailable', false, true);
+      }
+      delete taskFence.feedback;
+      if (feedback.wait) {
+        const start = performance.now();
+        try { clock.change = await feedback.wait(); } catch { clock.change = 'unavailable'; }
+        clock.change_wait_ms = Math.round(performance.now() - start);
+      }
+      if (taskFence.ended || taskFence.revision !== feedback.revision || this.taskFences.get(taskId) !== taskFence || !this.enabled
+        || message.control_epoch !== this.epoch || message.driver_generation !== this.generation
+        || this.#findTaskGrant(operation, payload) !== taskGrant || this.cancelledOwners.has(owner?.id)) {
+        return this.#response(message, 'cancelled', 'control_revoked', false, true);
+      }
+    }
     if (localWaitRead && (operation !== 'observe' || !taskGrant || !payload.window?.window_id
       || !payload.target_ref || taskGrant.last_observations[payload.app.bundle_id]?.window !== String(payload.window.window_id))) {
       return this.#response(message, 'rejected', 'local_wait_scope_unavailable', false, true);
@@ -1462,6 +1600,7 @@ class ComputerBroker {
       return this.#response(message, 'rejected', 'task_authorization_required', false, true);
     }
     if (!grant) {
+      if (payload.feedback_for) return this.#response(message, 'rejected', 'feedback_unavailable', false, true);
       if (this.pendingApproval) return this.#response(message, 'rejected', 'approval_in_progress', false, true);
       const expiresAt = now() + 10 * 60_000;
       this.control = 'waiting_for_approval';
@@ -1483,6 +1622,8 @@ class ComputerBroker {
             : this.#actionSummary(operation, payload),
           owner_id: String(owner?.id || ''),
         };
+        clock.approvalStart = performance.now();
+        this.callClocks.set(pending.message, clock);
         pending.timer = setTimeout(() => {
           if (this.pendingApproval !== pending) return;
           this.pendingApproval = null; this.control = 'paused';
@@ -1511,7 +1652,7 @@ class ComputerBroker {
     }
     if (WRITE.has(operation) && operation !== 'activate_app' && payload.target_ref) {
       let running;
-      try { running = await this.driver.call('list_apps', this.#driverArgs('list_apps', payload)); beforeFrontmostPid = running?.apps?.find(app => app.active)?.pid || null; }
+      try { running = await this.#checkProcess(payload); beforeFrontmostPid = running?.apps?.find(app => app.active)?.pid || null; }
       catch (preflightError) {
         releaseDispatch();
         return this.#response(message, 'failed_known', preflightError.safeCode || preflightError.code || 'driver_error', false, true);
@@ -1567,6 +1708,10 @@ class ComputerBroker {
     if (!this.enabled) return queuedReturn(this.#response(message, 'cancelled', 'computer_disabled', false, true));
     if (taskFence.ended) return queuedReturn(this.#response(message, 'cancelled', 'task_ended', false, true));
     if (owner?.id && this.cancelledOwners.has(String(owner.id))) return queuedReturn(this.#response(message, 'cancelled', 'caller_disconnected', false, true));
+    if (!this.#nativeProcessMatches(payload.app)) {
+      return queuedReturn(this.#response(message, 'rejected', 'target_not_found', false, true));
+    }
+    if (staleElement()) return queuedReturn(this.#response(message, 'rejected', 'stale_observation', false, true));
     if (message.control_epoch !== this.epoch || message.driver_generation !== this.generation) return queuedReturn(this.#response(message, 'cancelled', 'control_revoked', false, true));
     // The dispatch lock alone cannot fence end_task/cancelOwner while native
     // preflight awaits. Revalidate the authoritative grant after every await,
@@ -1597,6 +1742,12 @@ class ComputerBroker {
     }
     const entry = { request_id: message.request_id, action_id: actionId, request_digest: requestDigest, task_id: taskId, operation, grant_id: grant.grant_id, epoch: this.epoch, generation: this.generation, status: 'dispatching', dispatched_at: new Date().toISOString() };
     const inflight = { revoked: false, owner_id: String(owner?.id || ''), task_id: taskId }; this.inflight.set(message.request_id, inflight);
+    clock.dispatch = performance.now();
+    if (operation === 'observe' || WRITE.has(operation)) {
+      delete taskFence.feedback;
+      taskFence.revision = (taskFence.revision || 0) + 1;
+    }
+    const revision = taskFence.revision;
     this.#ledger(entry); this.requests.set(actionId, this.#response(message, 'outcome_unknown', 'outcome_unknown', true, false));
     if (WRITE.has(operation)) {
       taskBudget.actions += 1;
@@ -1605,6 +1756,10 @@ class ComputerBroker {
     if (operation === 'observe' && dispatchScope?.continuous) dispatchScope.read_started_at ||= now();
     try {
       let result;
+      let waitForChange = null;
+      if (WRITE.has(operation) && dispatchScope && payload.target_ref) {
+        try { waitForChange = this.watchWindow?.(payload.target_ref); } catch { /* Optional local timing hint. */ }
+      }
       if (operation === 'capabilities') result = { enabled: this.enabled, summary: this.enabled ? 'Native macOS computer control is available.' : 'Computer Use is disabled. Ask the user to enable it in the desktop panel.', operations: this.enabled ? [...OPERATIONS] : ['status', 'capabilities'] };
       else {
         try {
@@ -1648,6 +1803,8 @@ class ComputerBroker {
             const typing = this.#driverArgs('type_text', payload);
             delete typing.x; delete typing.y;
             result = { ...await this.driver.call('type_text', typing), input_mode: 'replace' };
+          } else if (operation === 'list_apps') {
+            result = await this.#listApps(payload);
           } else result = operation === 'activate_app'
             ? await this.#activateApp(payload, taskId, () => !taskFence.ended && !inflight.revoked
               && message.control_epoch === this.epoch && message.driver_generation === this.generation)
@@ -1655,6 +1812,9 @@ class ComputerBroker {
         } catch (driverError) {
           throw driverError;
         }
+      }
+      if (this.backgroundOnly && result?.escalation?.recommended === 'foreground') {
+        result = { ...result, escalation: { recommended: 'verify_state' } };
       }
       if (operation === 'observe' && localWaitRead && result.background_input?.observation?.frame_freshness !== 'unknown' && result._image?.data && this.waitTextExecutable) {
         const png = Buffer.from(result._image.data, 'base64');
@@ -1673,6 +1833,10 @@ class ComputerBroker {
       }
       if (this.onTestEvidence) await this.onTestEvidence({ operation, payload, result, capture: this.captures.get(payload.capture_id) }).catch(() => {});
       if (inflight.revoked || taskFence.ended) throw Object.assign(new Error('control revoked during dispatch'), { code: 'outcome_unknown' });
+      if (operation === 'observe' && (taskFence.revision !== revision || !this.#nativeProcessMatches(payload.app)
+        || payload.feedback_for && (dispatchScope !== this.taskGrants.get(taskId) || dispatchScope.expires_at <= now()))) {
+        throw Object.assign(new Error('observation superseded'), { code: 'failed_known', safeCode: 'stale_observation' });
+      }
       if (operation === 'observe') {
         if (!Array.isArray(result.elements) && Array.isArray(result.snapshot?.elements)) {
           result.elements = result.snapshot.elements;
@@ -1681,7 +1845,8 @@ class ComputerBroker {
         result.observation_id = String(payload.observation_id || '');
         this.observations.set(result.observation_id, {
           task_id: taskId, target_ref: String(payload.target_ref || ''), epoch: this.epoch, generation: this.generation,
-          element_ids: observationElementIds(result),
+          element_ids: observationElementIds(result.elements || result),
+          inputs: result[INPUT_BINDINGS],
           controls: (result.elements || []).map(item => ({
             token: String(item.element_token || item.element_id || item.id || ''),
             label: String(item.label || item.title || item.value || item.description || '').trim(), enabled: item.enabled,
@@ -1787,6 +1952,10 @@ class ComputerBroker {
         if (capture) capture.model_image_path = publicResult.model_image_path;
       }
       const response = this.#response(message, 'completed_known', '', WRITE.has(operation), true, publicResult);
+      if (WRITE.has(operation) && dispatchScope && payload.target_ref) {
+        taskFence.feedback = { action: actionId, target: publicResult.window_target_ref || payload.target_ref,
+          scope: dispatchScope, generation: this.generation, epoch: this.epoch, revision, wait: waitForChange };
+      }
       const waiting = WRITE.has(operation) && result.action_receipt?.verification === 'pending';
       if (WRITE.has(operation)) {
         if (waiting) {
@@ -1807,7 +1976,8 @@ class ComputerBroker {
           delete scope.last_observations[String(payload.app?.bundle_id || '')];
         }
       }
-      this.requests.set(actionId, response); this.#ledger({ ...entry, status: 'completed_known',
+      this.requests.set(actionId, response); this.#ledger({ ...entry, status: 'completed_known', timing: response.audit.timing,
+        ...(payload.feedback_for ? { feedback_for: payload.feedback_for } : {}),
         ...(result.action_receipt ? { action_receipt: result.action_receipt } : {}), completed_at: new Date().toISOString() }); return response;
     } catch (driverError) {
       if (this.onTestEvidence) await this.onTestEvidence({ operation, payload, error: driverError, capture: this.captures.get(payload.capture_id) }).catch(() => {});
@@ -1902,6 +2072,13 @@ class ComputerBroker {
       for (const key of ['x', 'y']) if (payload[key] !== undefined) args[key] = payload[key];
     } else if (operation === 'set_value') {
       args.value = String(payload.text ?? '');
+      const token = this.observations.get(payload.observation_id)?.inputs?.get(payload.element_id);
+      if (token !== undefined) {
+        if (!token || (payload.delivery_mode || 'background') !== 'background')
+          throw Object.assign(new Error('unavailable field'), {code:'failed_known', safeCode:'background_unavailable'});
+        args.element_token = token;
+        args.delivery_mode = 'background';
+      }
     } else if (operation === 'scroll') {
       const horizontal = Number(payload.delta_x || 0);
       const vertical = Number(payload.delta_y || 0);
@@ -1968,7 +2145,7 @@ class ComputerBroker {
         ...(candidates.length ? { recovery: {
           tool: 'computer_control', operation: 'activate_app',
           instruction: 'Select one candidate using task evidence, pass its exact target_ref to computer_control activate_app, then computer_observe that same window. Do not retry the ambiguous app ref. If the task cannot distinguish the candidates, ask the user.',
-          candidates: publicCandidates.map(candidate => ({ operation: 'activate_app', target_ref: candidate.target_ref, delivery_mode: payload.delivery_mode || 'foreground' })),
+          candidates: publicCandidates.map(candidate => ({ operation: 'activate_app', target_ref: candidate.target_ref, delivery_mode: payload.delivery_mode || (this.backgroundOnly ? 'background' : 'foreground') })),
         } } : {}),
       },
     });
@@ -1998,9 +2175,7 @@ class ComputerBroker {
       if (!Number.isInteger(pid) || pid <= 0) throw Object.assign(new Error('launch returned no process'), {
         code: 'failed_known', safeCode: 'window_not_ready', publicResult: { next_operation: 'list_apps' },
       });
-      const processStartIdentity = String(
-        result?.process_start_identity || result?.process_start_time || hostProcessStartIdentity(pid),
-      );
+      const processStartIdentity = this.#startIdentity({ ...result, bundle_id: bundleId, pid });
       if (!processStartIdentity) throw Object.assign(new Error('launched process identity unavailable'), {
         code: 'failed_known', safeCode: 'process_identity_unavailable',
       });
@@ -2058,8 +2233,6 @@ class ComputerBroker {
         }
         if (result.launch_state) result.launch_state.window_ready = true;
       }
-    } else if (operation === 'list_apps' && Array.isArray(result?.apps)) {
-      result.apps = result.apps.map(app => ({ ...app, target_ref: this.#registerTarget(payload.task_id, app) }));
     } else if (operation === 'list_windows' && Array.isArray(result?.windows)) {
       const expectedPid = Number(payload.app?.pid);
       result.windows = result.windows.filter(window => !Number.isInteger(expectedPid) || Number(window.pid) === expectedPid).map(window => ({
@@ -2075,9 +2248,70 @@ class ComputerBroker {
     }
   }
 
+  async #listApps(payload) {
+    // A named task may target one already-running app. Explicit searches,
+    // paging, other aliases and installed apps still use the driver's full catalog.
+    const query = String(payload.query || '').trim().toLocaleLowerCase();
+    let requireSelection = false;
+    if (payload.prefer_running === true && query && !payload.cursor && this.runningProcess
+      && this.runningApplications && !this.onTestEvidence) {
+      try {
+        const apps = this.runningApplications(query);
+        const matches = apps.filter(app => [app.name, app.bundle_id, app.bundle_name].some(
+          key => key && key.toLocaleLowerCase() === query));
+        requireSelection = matches.length > 0;
+        const app = matches[0];
+        if (matches.length === 1 && app.ready && app.bundle_id && app.name
+          && apps.filter(a => a.bundle_id === app.bundle_id).length === 1) {
+          const current = this.runningProcess(app.pid);
+          if (current?.pid === app.pid && current.bundle_id === app.bundle_id
+            && /^mac:\d+:\d+$/.test(current.process_start_identity)) {
+            const alias = app.bundle_name?.toLocaleLowerCase() === query && app.bundle_name !== app.name
+              ? app.bundle_name : undefined;
+            return { apps: [{...current, name: app.name, bundle_name: alias, active: app.active, running: true}],
+              running_exact: true };
+          }
+        }
+      } catch { /* Fall through to an ordinary discovery request. */ }
+    }
+    const result = await this.driver.call('list_apps', this.#driverArgs('list_apps', payload));
+    // The driver may collapse two running instances to one installed item.
+    return requireSelection ? { ...result, require_selection: true } : result;
+  }
+
+  #startIdentity(app) {
+    if (app.process_start_identity || app.process_start_time) return String(app.process_start_identity || app.process_start_time);
+    if (this.runningProcess && !this.onTestEvidence && Number(app.pid) > 0) {
+      let current;
+      try { current = this.runningProcess(Number(app.pid)); }
+      catch { return hostProcessStartIdentity(app.pid); }
+      if (current?.pid === Number(app.pid) && current.bundle_id === app.bundle_id
+        && /^mac:\d+:\d+$/.test(current.process_start_identity)) return current.process_start_identity;
+    }
+    return hostProcessStartIdentity(app.pid);
+  }
+
+  #nativeProcessMatches(app) {
+    if (!String(app?.process_start_identity || '').startsWith('mac:')) return true;
+    try {
+      const current = this.runningProcess?.(Number(app.pid));
+      return current?.pid === app.pid && current.bundle_id === app.bundle_id
+        && current.process_start_identity === app.process_start_identity;
+    } catch { return false; }
+  }
+
+  async #checkProcess(payload) {
+    if (!String(payload.app?.process_start_identity || '').startsWith('mac:')) {
+      return this.driver.call('list_apps', this.#driverArgs('list_apps', payload));
+    }
+    // Once natively bound, never fall back to a coarser identity on a miss.
+    const current = this.runningProcess?.(Number(payload.app.pid));
+    return { apps: current ? [current] : [] };
+  }
+
   #registerTarget(taskId, app, window = null) {
     if (!app?.bundle_id) return '';
-    const processStartIdentity = String(app.process_start_identity || app.process_start_time || hostProcessStartIdentity(app.pid));
+    const processStartIdentity = this.#startIdentity(app);
     const targetRef = `target_${digest({
       task_id: String(taskId || ''), generation: this.generation, epoch: this.epoch,
       // Stable within this task lease, never resurrect an ended turn's ref.
@@ -2193,7 +2427,7 @@ class ComputerBroker {
       detail.local_preview_proposal = true;
     }
     const screenshotNotice = payload.screenshot_service
-      ? `目标窗口截图将发送给 ${payload.screenshot_service} 服务（当前模型：${payload.screenshot_model || '未指定'}）。同一服务内切换模型沿用授权，换供应商时重新确认；不开放其他应用。`
+      ? `需要识别时，目标窗口截图将发送给 ${payload.screenshot_service} 服务（识别模型为 ${payload.screenshot_model || '未指定'}）。识别结果将交给当前主模型。更换接收服务时重新确认。`
       : '目标窗口截图会交给已获准的视觉模型；不开放其他应用。';
     if (activeScope && String(activeScope.screenshot_service || '') !== String(payload.screenshot_service || '')) {
       return { ...detail, title: '确认更换截图接收供应商', application: appName,
@@ -2212,7 +2446,7 @@ class ComputerBroker {
       const labels = { click_element: '点击', double_click: '双击', right_click: '右键', open_menu: '打开菜单', select_option: '选择', set_value: '填写', type_text: '输入' };
       return { ...detail, title: `允许在 ${scope.display_name} 完成这项任务？`, application: scope.display_name,
         purpose: scope.target_label,
-        allowed: `任务：${scope.private_task_text || scope.target_label}。${scope.continuous ? `允许在该应用中连续${scope.mode === 'foreground' ? '切换前台并' : '后台'}观察、滚动、导航、点击、双击、打开菜单、选择选项和填写普通输入框；无需逐个确认已识别控件。选择本次任务始终允许时，可按需将此应用切到前台。` : `允许观察、滚动和方向键导航；${scope.controls.map(rule => `${rule.operations.map(op => labels[op]).join('/')}“${rule.label}”${rule.text !== undefined ? `（精确输入“${rule.text}”）` : ''}`).join('；') || '其他操作需另行批准'}。`}`,
+        allowed: `任务：${scope.private_task_text || scope.target_label}。${scope.continuous ? `允许在该应用中连续${scope.mode === 'foreground' ? '切换前台并' : '后台'}观察、滚动、导航、点击、双击、打开菜单、选择选项和填写普通输入框，无需逐个确认已识别控件。${this.backgroundOnly ? '仅后台操作，不切到前台。' : '选择本次任务始终允许时，可按需将此应用切到前台。'}` : `允许观察、滚动和方向键导航。${scope.controls.map(rule => `${rule.operations.map(op => labels[op]).join('/')}“${rule.label}”${rule.text !== undefined ? `（精确输入“${rule.text}”）` : ''}`).join('、') || '其他操作需另行批准'}。`}`,
         navigation_proposal: Boolean(scope.continuous),
         screenshot_recipient: String(payload.screenshot_service || ''),
         remember_app_proposal: Boolean(scope.continuous && this.appPolicyKey(payload)),
@@ -2267,30 +2501,36 @@ class ComputerBroker {
     const limit = Math.max(1, Math.min(50, Number(payload.limit) || 25));
     if (operation === 'list_apps' && Array.isArray(value.apps)) {
       const candidates = value.apps
-      .map(app => ({ ...app, aliases: query ? localizedAppNames(app) : [] }))
+      .map(app => ({ ...app, aliases: value.running_exact && app.bundle_name
+        ? [app.bundle_name] : query ? localizedAppNames(app) : [] }))
       .filter(app => query
         ? `${app.name || ''}\n${app.bundle_id || ''}\n${app.aliases.join('\n')}`.toLocaleLowerCase().includes(query)
         : app.running !== false)
       .sort((a, b) => Number(Boolean(b.running)) - Number(Boolean(a.running))
         || Number(Boolean(b.active)) - Number(Boolean(a.active))
         || String(a.name || '').localeCompare(String(b.name || ''))
-        || String(a.bundle_id || '').localeCompare(String(b.bundle_id || '')))
+        || String(a.bundle_id || '').localeCompare(String(b.bundle_id || '')));
+      // Bind identities only for the returned page. Enumerating hundreds
+      // of installed apps must not evict an active task's window refs.
+      value.apps = candidates.slice(cursor, cursor + limit)
       .map(app => ({
-        target_ref: app.target_ref, bundle_id: String(app.bundle_id || '').slice(0, 256), name: String(app.name || '').slice(0, 256),
+        target_ref: this.#registerTarget(payload.task_id, app), bundle_id: String(app.bundle_id || '').slice(0, 256), name: String(app.name || '').slice(0, 256),
         ...(app.aliases.length ? { aliases: app.aliases } : {}),
         running: app.running !== false, active: Boolean(app.active),
         ...(Array.isArray(app.windows) ? { window_count: app.windows.length } : {}),
       }));
-      value.apps = candidates.slice(cursor, cursor + limit);
       value.page = { cursor, limit, returned: value.apps.length, total: candidates.length,
         next_cursor: cursor + limit < candidates.length ? cursor + limit : null, query: String(payload.query || '') };
       value.discovery = query
-        ? { scope: 'installed_and_running', selection_required: value.apps.length !== 1 }
+        ? { scope: value.running_exact ? 'running_exact' : 'installed_and_running',
+            selection_required: Boolean(value.require_selection) || candidates.length !== 1 }
         : {
             scope: 'running_only', selection_required: true, installed_search_available: true,
             next_call: { operation: 'list_apps', query: '<requested application name>', limit },
             note: 'Absence here does not mean an application is not installed. Search once by the user-visible application name before concluding that.',
           };
+      delete value.require_selection;
+      delete value.running_exact;
     }
     if (operation === 'list_windows' && Array.isArray(value.windows)) {
       const candidates = value.windows
@@ -2329,12 +2569,14 @@ class ComputerBroker {
       if (Array.isArray(value.elements)) value.elements = value.elements.map(({ frame: _frame, ...item }) => item);
       for (const key of ['window_bounds', 'geometry', 'bounds', 'display', 'coordinate_transform', 'transform', 'screenshot_scale']) delete value[key];
       value._note = value.actionable_elements_available
-        ? 'Listed elements are actionable evidence, not proof that the AX tree is complete. You may act on an exact listed element_token with this target_ref and observation_ref; do not repeat observe merely to rediscover it. After any action, use a fresh observe to verify the requested state change.'
+        ? 'Listed elements are actionable evidence, not proof the AX tree is complete. Act on the exact element_token with this target_ref and observation_ref. Inspect each fresh result. Do not repeat observe merely to rediscover it.'
         : 'AX coverage may be partial or unknown. Use the delivered screenshot when available; take another fresh observe only when evidence needed for the next bounded action is absent.';
       if (!value.coordinate_contract && !value.actionable_elements_available) {
         value._note = 'This observation has no actionable elements or valid coordinate contract. A one-shot image may depict a hidden or previous surface and does not authorize pixel input. Rediscover the app and list_windows, select its current task-relevant window, then observe that new target. Do not keep clicking or observing the old surface.';
       }
       delete value.tree_markdown;
+      // Nested snapshots may repeat the full, unfiltered global AX tree.
+      delete value.snapshot;
       delete value.observation_id;
       delete value.capture_id;
       delete value.capture_binding;
@@ -2380,6 +2622,18 @@ class ComputerBroker {
 
   #response(message, status, errorCode, executed, outcomeKnown, result = {}) {
     const response = { request_id: message.request_id, action_id: message.action_id || '', status, executed, outcome_known: outcomeKnown, error_code: errorCode || '', result, audit: { request_id: message.request_id, action_id: message.action_id || '', task_id: String(message.payload?.task_id || ''), target_ref: String(result?.target_ref || ''), operation: message.operation, status, error_code: errorCode || '', epoch: this.epoch, generation: this.generation } };
+    const clock = this.callClocks.get(message);
+    if (clock) {
+      const finish = performance.now();
+      const approval = clock.approval_ms || (clock.approvalStart && !clock.dispatch
+        ? Math.round(finish - clock.approvalStart) : 0);
+      response.audit.timing = {
+        host_ms: Math.round(finish - clock.start), approval_ms: approval,
+        preflight_ms: Math.max(0, Math.round((clock.dispatch ?? finish) - clock.start) - approval - (clock.change_wait_ms || 0)),
+        dispatch_ms: clock.dispatch ? Math.round(finish - clock.dispatch) : 0,
+        ...(clock.change ? { change: clock.change, change_wait_ms: clock.change_wait_ms } : {}),
+      };
+    }
     if (status !== 'outcome_unknown') this.requests.set(message.request_id, response);
     return response;
   }

@@ -40,6 +40,30 @@ function createComputerPreview({ host, WebContentsView, ipcMain, desktopCapturer
   const taskKey = target => target.task_id;
   const available = () => getTargets().filter(target => !dismissedTasks.has(taskKey(target)));
   const trusted = event => event.sender === panel.webContents && event.senderFrame === panel.webContents.mainFrame && event.senderFrame.url === url;
+  // A timing hint only. Neither a preview nor motion is an observation or
+  // permission. The broker still retrieves and binds a fresh Driver snapshot.
+  let changes = 0;
+  const listeners = new Set();
+  function changed(event, key) {
+    if (!trusted(event) || !activeTarget || key !== activeTarget.key || collapsed || !hostVisible()) return;
+    changes++;
+    for (const notify of listeners) notify();
+  }
+  ipcMain.on('computer-preview:changed', changed);
+  function watchWindow(key) {
+    if (destroyed || !activeTarget || key !== activeTarget.key || !hostVisible() || collapsed) return null;
+    const target = activeTarget, baseline = changes;
+    return () => new Promise(resolve => {
+      const check = () => {
+        if (destroyed || activeTarget !== target || !hostVisible() || collapsed) finish('unavailable');
+        else if (changes > baseline) finish('changed');
+      };
+      const finish = value => { clearTimeout(timer); listeners.delete(check); resolve(value); };
+      const timer = setTimeout(() => finish('timeout'), 280);
+      listeners.add(check);
+      check();
+    });
+  }
   const mediaSession = panel.webContents.session;
   mediaSession.setPermissionCheckHandler((contents, permission) => contents === panel.webContents && permission === 'media' && Boolean(activeTarget));
   mediaSession.setPermissionRequestHandler((contents, permission, callback, details) => callback(
@@ -133,9 +157,11 @@ function createComputerPreview({ host, WebContentsView, ipcMain, desktopCapturer
   for (const event of hostEvents) host.on(event, update);
   void panel.webContents.loadFile(file);
   const timer = setInterval(update, 500); timer.unref();
-  return { update, reopen() { dismissedTasks.clear(); update(); },
+  return { update, watchWindow, reopen() { dismissedTasks.clear(); update(); },
     destroy() {
       destroyed = true; activeTarget = null; clearInterval(timer);
+      ipcMain.removeListener('computer-preview:changed', changed);
+      for (const notify of listeners) notify();
       for (const event of hostEvents) host.off(event, update);
       ipcMain.removeHandler('computer-preview:source'); ipcMain.removeHandler('computer-preview:action');
       if (!host.isDestroyed()) { setVisible(false); host.contentView.removeChildView(panel); }

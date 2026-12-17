@@ -5,10 +5,32 @@ const collapse = document.getElementById('collapse');
 let observation = 0;
 let key = '', generation = 0, stream = null, lastFrame = 0, frames = 0;
 let retryTimer = null, retries = 0;
+// Sample the existing exact-window preview locally at most 12 times/s.
+// Only a change notification leaves this renderer, never pixels or a hash.
+const sample = typeof OffscreenCanvas === 'function'
+  ? new OffscreenCanvas(64, 40).getContext('2d', { willReadFrequently: true }) : null;
+let previous = null, sampledAt = 0;
+function sampleFrame(targetKey, stamp) {
+  if (!sample || stamp - sampledAt < 83) return;
+  sampledAt = stamp;
+  sample.drawImage(video, 0, 0, 64, 40);
+  const current = sample.getImageData(0, 0, 64, 40).data;
+  let changed = 0;
+  if (previous) {
+    for (let i = 0; i < current.length; i += 4) {
+      if (Math.abs(current[i] - previous[i]) + Math.abs(current[i + 1] - previous[i + 1])
+        + Math.abs(current[i + 2] - previous[i + 2]) >= 36 && ++changed >= 3) break;
+    }
+  }
+  if (changed >= 3) window.computerPreview.changed(targetKey);
+  previous = current;
+}
 function stopVideo() {
   clearTimeout(retryTimer); retryTimer = null;
   if (stream) console.debug(`TCODE_LOCAL_PREVIEW stopped frames=${frames}`);
   generation++;
+  previous = null; sampledAt = 0;
+  sample?.clearRect(0, 0, 64, 40);
   stream?.getTracks().forEach(track => track.stop());
   stream = null; video.srcObject = null; video.hidden = true;
   document.body.dataset.previewState = 'stopped';
@@ -34,6 +56,7 @@ async function startVideo(targetKey) {
     function onFrame() {
       if (attempt !== generation) return;
       lastFrame = performance.now(); frames++;
+      try { sampleFrame(targetKey, lastFrame); } catch { previous = null; }
       retries = 0;
       if (frames % 50 === 0 || frames === 1) console.debug(`TCODE_LOCAL_PREVIEW live frames=${frames}`);
       video.hidden = false; status.hidden = true;

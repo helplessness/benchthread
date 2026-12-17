@@ -263,3 +263,44 @@ test('versioned refs work without a duplicate revision argument but stale refs s
     await assert.rejects(browser.action(page, { action: 'click', ref: 'e12' }), /stale_ref/);
   } finally { require('node:fs').rmSync(browser.root, { recursive: true, force: true }); }
 });
+
+test('hidden browser delivers Enter only to the validated renderer, without native window focus', async () => {
+  const browser = new DesktopBrowser({});
+  const page = {
+    revision: 2, takenOver: false,
+    contents: {
+      isLoading: () => false, getURL: () => 'https://example.com/', getTitle: () => 'Search',
+      sendInputEvent: () => assert.fail('Enter must not require a focused window'),
+    },
+  };
+  const delivered = [];
+  let risk = '';
+  browser.evaluate = async (_page, expression) => {
+    assert.equal(_page, page);
+    if (expression.includes('human_review_required')) return risk ? {error:risk} : {};
+    if (expression.includes('globalThis.tcodeRefs=new Map')) return { headings: [], text: 'Search', elements: [] };
+    assert.match(expression, /el\.focus\(\)/);
+    return undefined;
+  };
+  browser.command = async (target, method, payload) => {
+    assert.equal(target, page);
+    if (method === 'Page.captureScreenshot') return {data: ''};
+    assert.equal(method, 'Input.dispatchKeyEvent');
+    delivered.push(payload);
+    return {};
+  };
+  try {
+    risk = 'human_review_required';
+    await assert.rejects(browser.action(page, {action:'press', ref:'r2-e0', key:'Enter'}), /human_review_required/);
+    risk = '';
+    await assert.rejects(browser.action(page, {action:'press', ref:'r1-e0', key:'Return'}), /stale_ref/);
+    assert.equal(delivered.length, 0);
+    for (const key of ['Enter', 'Return']) {
+      await browser.action(page, {action:'press', ref:'r' + page.revision + '-e0', key});
+      assert.deepEqual(delivered.splice(0), [
+        {type:'keyDown', key:'Enter', code:'Enter', windowsVirtualKeyCode:13, text:'\r'},
+        {type:'keyUp', key:'Enter', code:'Enter', windowsVirtualKeyCode:13},
+      ]);
+    }
+  } finally { require('node:fs').rmSync(browser.root, {recursive:true, force:true}); }
+});

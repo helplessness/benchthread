@@ -23,6 +23,26 @@ test('every operation has one coherent read/write/control contract', () => {
   assert.equal(DRIVER_CONTRACTS.end_task.internal, true);
 });
 
+test('background-only hosts reject foreground and launch before grants or dispatch', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-cu-background-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const calls = [];
+  const broker = ready(new ComputerBroker({runtimeRoot: root, backgroundOnly: true,
+    driver: {call: async tool => {calls.push(tool); return {};}}}));
+  assert.equal(broker.startupPayload().background_only, true);
+  for (const operation of [...WRITE, 'observe']) {
+    const request = message(broker, operation, {task_id: 'bg', delivery_mode: 'foreground', allow_foreground: true});
+    const response = await broker.handle(request);
+    assert.equal(response.error_code, 'background_only', operation);
+    assert.equal(response.executed, false);
+  }
+  const launch = await broker.handle(message(broker, 'activate_app', {task_id: 'bg', app: {bundle_id: 'com.example.test'}}));
+  assert.equal(launch.error_code, 'background_only');
+  assert.equal(broker.pendingApproval, null);
+  assert.equal(broker.publicState().action_budget.used, 0);
+  assert.deepEqual(calls, []);
+});
+
 test('every write operation requires an action id before dispatch', async () => {
   for (const operation of WRITE) {
     const broker = ready(new ComputerBroker({ enabled: true, runtimeRoot: fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-cu-class-')), expectedDriverVersion: '0.34.0' }));
@@ -261,6 +281,62 @@ test('Driver adapter rejects incompatible embedded daemon versions before connec
   }) });
   await assert.rejects(adapter.start(), error => error.code === 'driver_protocol_error' && error.actualVersion === '0.35.0');
   assert.equal(connected, false); assert.equal(stopped, true);
+});
+
+test('native navigation is exact-window, single-action, background only with no pointer fallback', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-navigation-'));
+  const executable = path.join(root, 'cua-driver');
+  fs.writeFileSync(executable, 'fixture');
+  const calls = [];
+  let elements = [{role:'AXWindow'}], actions = 0, complete = false;
+  const driver = {
+    metadata: async () => ({ embedded: true, pid: 77, driverVersion: '0.35.2', hostBundleId: 'com.tcode.desktop' }),
+    callTool: async tool => {
+      calls.push(tool);
+      return { structuredJson: JSON.stringify({elements, native_navigation_count: 99}), images: [], text: '', rawJson: '{}' };
+    }, uniffiDestroy() {},
+  };
+  const adapter = new McpDriverAdapter({executable, navigation: (pid, wid, token) => {
+    assert.deepEqual([pid, wid], [7, 11]);
+    if (!token) return {complete_group:complete, elements:[{role:'AXPage', label:'page', element_token:'nav:page'}]};
+    actions++;
+    return {state:token === 'nav:page' ? 'delivered' : token === 'nav:old' ? 'stale' : 'unknown'};
+  }, sdkLoader: async () => ({
+    EmbeddedCuaDriverHost: class {
+      async start() { return {socketPath:'/tmp/nav-fixture.sock',pid:77,generation:'g',driverVersion:'0.35.2',contractVersion:'0.8.0'}; }
+      waitForExit() { return new Promise(() => {}); }
+      async stop() {}
+      uniffiDestroy() {}
+    },
+    CuaDriver: {connect: () => driver},
+  })});
+  t.after(async () => {await adapter.stop(); fs.rmSync(root, {recursive:true, force:true});});
+  const target = {pid:7, window_id:11};
+  const view = await adapter.call('get_window_state', target);
+  assert.equal(view.elements[0].element_token, 'nav:page');
+  assert.equal(view.native_navigation_count, undefined);
+  complete = true;
+  assert.equal((await adapter.call('get_window_state', target)).native_navigation_count, 1);
+  elements = [{role:'AXPage', label:'page'}];
+  assert.equal((await adapter.call('get_window_state', target)).native_navigation_count, undefined);
+  const args = {...target, element_token:'nav:page', delivery_mode:'background'};
+  for (const fields of [{delivery_mode:'foreground'}, {count:2}, {action:'pick'}]) {
+    await assert.rejects(adapter.call('click', {...args, ...fields}), e => e.safeCode === 'stale_observation');
+  }
+  await assert.rejects(adapter.call('right_click', args), e => e.safeCode === 'stale_observation');
+  assert.equal(actions, 0);
+  const receipt = await adapter.call('click', args);
+  assert.equal(receipt.route, 'accessibility_navigation');
+  assert.equal(receipt.action_receipt.delivery, 'background');
+  assert.equal(receipt.action_receipt.verification, 'pending');
+  await assert.rejects(adapter.call('click', {...args, element_token:'nav:old'}), e => e.safeCode === 'stale_observation');
+  await assert.rejects(adapter.call('click', {...args, element_token:'nav:unknown'}), e => e.code === 'outcome_unknown');
+  assert.equal(actions, 3);
+  for (const original of [[{role:'AXSheet'}], [{role:'AXPage', label:'page', element_token:'native'}]]) {
+    elements = original;
+    assert.deepEqual((await adapter.call('get_window_state', target)).elements, original);
+  }
+  assert.deepEqual(calls, Array(5).fill('get_window_state'));
 });
 
 test('Driver adapter preserves native action effects instead of treating delivery as success', async () => {
@@ -966,6 +1042,26 @@ test('cold launch waits boundedly for its exact window before foregrounding', as
   assert.equal(windowReads, 3);
   assert.equal(calls.at(-1).tool, 'bring_to_front');
   assert.equal(calls.at(-1).args.window_id, 7);
+});
+
+test('background-only hosts never relaunch a vanished process when a raw pid is stale', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-cu-stale-bg-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const calls = [];
+  const broker = ready(new ComputerBroker({runtimeRoot: root, backgroundOnly: true,
+    driver: {call: async tool => {
+      if (tool === 'check_permissions') return permissions;
+      calls.push(tool);
+      return {apps: []};
+    }}}));
+  const reply = await broker.handle(message(broker, 'activate_app', {
+    task_id: 'bg', delivery_mode: 'background',
+    app: {bundle_id: 'fixture.app', pid: 999, process_start_identity: 'old'},
+  }));
+  assert.equal(reply.error_code, 'target_not_found');
+  assert.equal(reply.executed, false);
+  assert.equal(broker.pendingApproval, null);
+  assert.deepEqual(calls, ['list_apps']);
 });
 
 test('activate_app recovers a definitely stale pid through the same approved bundle only', async () => {
@@ -1738,6 +1834,59 @@ test('resolved approval clears only its unacknowledged automatic panel request',
   });
 });
 
+test('native background replacement requires matching reads and never falls back to synthetic input', async t => {
+  const frame = {x:10, y:20, w:200, h:30};
+  const control = {element_token:'s1:2', role:'AXTextField', label:'搜索', frame, value:'搜索', enabled:true};
+  const token = 'field:' + crypto.randomUUID();
+  const input = {role:'AXTextField', frame, names:['搜索'], token, empty:true};
+  let fields = [input], elements = [control], state = 'confirmed', writes = 0;
+  const adapter = new McpDriverAdapter({executable:__filename, navigation:() => ({fields}),
+    verifiedInput:(pid,wid,ref,text) => {
+      assert.deepEqual([pid,wid,ref,text], [9,10,token,'新内容']);
+      writes++;
+      return state;
+    }, sdkLoader:async () => ({
+      EmbeddedCuaDriverHost:class {
+        async start() { return {socketPath:'/tmp/fixture',pid:77,generation:'g',driverVersion:'0.35.2',contractVersion:'0.8.0'}; }
+        waitForExit() { return new Promise(() => {}); }
+        async stop() {}
+      },
+      CuaDriver:{connect:() => ({
+        metadata:async () => ({embedded:true, pid:77, driverVersion:'0.35.2', hostBundleId:'com.tcode.desktop'}),
+        callTool:async tool => {
+          assert.equal(tool, 'get_window_state');
+          return {structuredJson:JSON.stringify({elements}), images:[], rawJson:'{}'};
+        },
+      })},
+    })});
+  t.after(() => adapter.stop());
+  const target = {pid:9,window_id:10};
+  const observe = async () => (await adapter.call('get_window_state',target)).elements[0];
+  const first = await observe();
+  assert.equal(first.background_replace, true);
+  assert.equal(first.value, '');
+  assert.equal(first.placeholder, '搜索');
+  assert(!JSON.stringify(first).includes(token));
+  for (const rows of [[], [input,input], [{...input, names:['别的']}], [{...input, empty:false,hash:'mismatch'}],
+    [{...input,frame:{...frame,x:11}}]]) {
+    fields = rows;
+    assert.equal((await observe()).background_replace, false);
+  }
+  fields = [input];
+  elements = [control,{...control,element_token:'s1:3'}];
+  assert.equal((await observe()).background_replace,false);
+  const args = {...target, element_token:token,value:'新内容',delivery_mode:'background'};
+  await assert.rejects(adapter.call('type_text',args), e=>e.safeCode==='stale_observation');
+  await assert.rejects(adapter.call('set_value',{...args,delivery_mode:'foreground'}), e=>e.safeCode==='stale_observation');
+  assert.equal(writes,0);
+  assert.equal((await adapter.call('set_value',args)).action_receipt.verification,'native_confirmed');
+  state = 'stale';
+  await assert.rejects(adapter.call('set_value',args), e=>e.safeCode==='stale_observation');
+  state = 'unknown';
+  await assert.rejects(adapter.call('set_value',args), e=>e.code==='outcome_unknown');
+  assert.equal(writes,3);
+});
+
 test('element tokens stay bound to their explicit observation and process epoch', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-computer-element-observation-'));
   const broker = ready(new ComputerBroker({ runtimeRoot: root, driver: { call: async tool => {
@@ -1789,6 +1938,214 @@ test('element tokens are collected from nested driver snapshots', async () => {
     element_id: 's00000001:1', text: 'value',
   }), request_id: 'd'.repeat(32) }, 'task', 'set_value');
   assert.equal((await written).status, 'completed_known');
+});
+
+async function feedbackFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-cu-feedback-'));
+  const app = { bundle_id: 'fixture.app', name: 'Fixture', pid: 42, running: true };
+  const fixture = { lists: 0, writes: 0, reads: 0, current: { ...app, process_start_identity: 'mac:1000:1234' } };
+  const broker = ready(new ComputerBroker({runtimeRoot: root, runningProcess: () => fixture.current,
+    driver: {call: async tool => {
+      if (tool === 'check_permissions') return permissions;
+      if (tool === 'list_apps') { fixture.lists++; return {apps: [app]}; }
+      if (tool === 'list_windows') return {windows: [{pid: 42, window_id: 7}, {pid: 42, window_id: 8}]};
+      if (tool === 'get_window_state') {
+        fixture.reads++;
+        if (fixture.onRead) await fixture.onRead();
+        return { elements: [{role: 'AXButton', label: 'Next', enabled: true, element_token: 'frame-' + fixture.reads}],
+          snapshot: { elements: [{role: 'AXMenu', element_token: 'menu-outside-target'}] } };
+      }
+      if (tool === 'click') {
+        fixture.writes++;
+        return { action_receipt: {effect: 'unverifiable', verification: 'pending'} };
+      }
+      return {};
+    }}}));
+  t.after(async () => { await broker.stop(); fs.rmSync(root, {recursive:true, force:true}); });
+  const intent = {task_id: 'task', text: '测试目标 Next', turn_id: 'turn-m', user_message_id: 'm'};
+  const proof = crypto.createHmac('sha256', Buffer.from(broker.secret, 'hex')).update(JSON.stringify(intent)).digest('hex');
+  const request = (op, args = {}) => ({...message(broker, op, {task_id: 'task', task_intent: intent,
+    task_intent_proof: proof, screenshot_service: 'fixture', delivery_mode: 'background', ...args}),
+    request_id: crypto.randomBytes(16).toString('hex')});
+  const apps = await broker.handle(request('list_apps'));
+  const windows = await broker.handle(request('list_windows', {target_ref: apps.result.apps[0].target_ref}));
+  const [target, other] = windows.result.windows.map(row => row.target_ref);
+  const first = await requestAndApprove(broker, request('observe', {target_ref: target}), 'task', 'observe');
+  const click = () => broker.handle(request('click_element', {target_ref: target,
+    observation_id: first.result.observation_ref, element_id: 'frame-1'}));
+  const read = (action, extra) => broker.handle(request('observe', {target_ref: target, feedback_for: action.action_id, ...extra}));
+  return Object.assign(fixture, {broker, click, read, target, other, request, first});
+}
+
+test('feedback never releases a stale frame if the process changes while the driver reads', async t => {
+  const f = await feedbackFixture(t);
+  f.onRead = () => { f.current = null; };
+  const action = await f.click();
+  const result = await f.read(action);
+  assert.equal(result.error_code, 'stale_observation');
+  assert.equal(result.result?.elements, undefined);
+  assert.equal(f.writes, 1);
+  assert.equal(f.reads, 2);
+  assert.equal(f.broker.pendingApproval, null);
+});
+
+test('window observation cannot address a token present only in a nested global snapshot', async t => {
+  const f = await feedbackFixture(t);
+  assert.equal(f.first.result.snapshot, undefined);
+  const result = await f.broker.handle(f.request('click_element', {target_ref: f.target,
+    observation_id: f.first.result.observation_ref, element_id: 'menu-outside-target'}));
+  assert.equal(result.error_code, 'stale_observation');
+  assert.equal(f.writes, 0);
+});
+
+test('unique running-app discovery skips the installed catalog only for an exact task query', async t => {
+  const f = await feedbackFixture(t);
+  const app = { ...f.current, ready: true, active: false };
+  f.broker.runningApplications = () => [app];
+  const search = args => f.broker.handle(f.request('list_apps', {query: 'Fixture', prefer_running: true, ...args}));
+  for (const query of ['Fixture', 'FIXTURE.APP', '  fixture  ']) {
+    const {result} = await search({query});
+    assert.equal(result.discovery.scope, 'running_exact');
+    assert.equal(result.discovery.selection_required, false);
+    assert.equal(result.apps.length, 1);
+    assert.equal(result.apps[0].name, 'Fixture');
+    assert.equal(result.apps[0].pid, undefined);
+    assert.equal(result.apps[0].process_start_identity, undefined);
+    assert.equal(f.lists, 1);
+  }
+  for (const args of [{query: 'Fixt'}, {query: ''}, {cursor: 1}, {prefer_running: false}]) {
+    const before = f.lists;
+    const {result} = await search(args);
+    assert.notEqual(result.discovery.scope, 'running_exact');
+    assert.equal(f.lists, before + 1);
+  }
+  f.broker.runningApplications = () => { throw Error('not available'); };
+  assert.equal((await search()).result.discovery.scope, 'installed_and_running');
+});
+
+test('an exact package name resolves the localized running process and never hides a collision', async t => {
+  const f = await feedbackFixture(t);
+  const localized = {...f.current, name: '本地看板', bundle_name: 'Fixture', ready: true, active: false};
+  const search = query => f.broker.handle(f.request('list_apps', {query, prefer_running: true}));
+  f.broker.runningApplications = query => {
+    assert.equal(query, 'fixture');
+    return [localized];
+  };
+  const before = f.lists;
+  const {result} = await search('  FIXTURE  ');
+  assert.equal(result.discovery.scope, 'running_exact');
+  assert.equal(result.discovery.selection_required, false);
+  assert.equal(f.lists, before);
+  assert.equal(result.apps[0].name, '本地看板');
+  assert.deepEqual(result.apps[0].aliases, ['Fixture']);
+  assert.equal(result.apps[0].bundle_name, undefined);
+  assert.equal(result.apps[0].launch_path, undefined);
+  for (const other of [
+    {name:'Fixture', bundle_id:'other.bundle', pid:91},
+    {name:'Other', bundle_name:'Fixture', bundle_id:'another.bundle', pid:92},
+  ]) {
+    f.broker.runningApplications = () => [localized, other];
+    const collision = (await search('Fixture')).result;
+    assert.equal(collision.discovery.scope, 'installed_and_running');
+    assert.equal(collision.discovery.selection_required, true);
+  }
+  f.broker.runningApplications = () => [localized];
+  assert.equal((await search('Fixt')).result.discovery.scope, 'installed_and_running');
+  assert.equal(f.writes, 0);
+});
+
+test('ambiguous, starting and departed running apps require selection even if the driver returns one app', async t => {
+  const f = await feedbackFixture(t);
+  const app = { ...f.current, ready: true };
+  for (const apps of [
+    [app, { ...app, pid: 43, bundle_id: 'different.app' }],
+    [app, { ...app, pid: 43, name: 'Other name' }],
+    [{...app, ready: false}], [{...app, pid: 43}],
+  ]) {
+    f.broker.runningApplications = () => apps;
+    const {result} = await f.broker.handle(f.request('list_apps', {query: 'Fixture', prefer_running: true}));
+    assert.equal(result.discovery.scope, 'installed_and_running');
+    assert.equal(result.discovery.selection_required, true);
+    assert.equal(result.apps.length, 1);
+  }
+  assert.equal(f.lists, 5);
+  assert.equal(f.writes, 0);
+});
+
+test('application discovery binds process identities only on the returned page', async t => {
+  const f = await feedbackFixture(t);
+  const initial = f.broker.targets.size;
+  const original = f.broker.driver.call;
+  const apps = Array.from({ length: 600 }, (_, i) => ({
+    name: 'Other ' + String(i).padStart(3, '0'), bundle_id: 'other.' + i, pid: i + 1000, running: true,
+  }));
+  f.broker.driver.call = async (tool, ...args) => tool === 'list_apps' ? {apps} : original(tool, ...args);
+  let checked = 0;
+  const current = f.broker.runningProcess;
+  f.broker.runningProcess = pid => {
+    if (pid === 42) return current(pid);
+    checked++;
+    return {...apps[pid - 1000], process_start_identity: 'mac:1000:1'};
+  };
+  const response = await f.broker.handle(f.request('list_apps', {query: 'Other', cursor: 4, limit: 3}));
+  assert.equal(response.result.page.total, 600);
+  assert.equal(response.result.page.next_cursor, 7);
+  assert.equal(checked, 3);
+  assert.equal(f.broker.targets.size, initial + 3);
+  assert.equal((await f.click()).status, 'completed_known');
+});
+
+test('automatic feedback consumes only the latest same-task, same-window, same-service receipt', async t => {
+  const f = await feedbackFixture(t);
+  const action = await f.click();
+  assert.equal(action.status, 'completed_known');
+  assert.equal(f.lists, 1, 'native validation must not enumerate applications again');
+  for (const extra of [{target_ref: f.other}, {screenshot_service: 'other'}, {feedback_for: 'b'.repeat(32)}]) {
+    assert.equal((await f.read(action, extra)).error_code, 'feedback_unavailable');
+    assert.equal(f.broker.pendingApproval, null);
+  }
+  assert.equal(f.reads, 1);
+  assert.equal((await f.read(action)).status, 'completed_known');
+  assert.equal((await f.click()).error_code, 'stale_observation');
+  assert.equal(f.writes, 1);
+  assert.equal(f.broker.pendingApproval, null);
+  assert.equal((await f.read(action)).error_code, 'feedback_unavailable');
+  assert.equal(f.reads, 2);
+  assert.equal(f.writes, 1);
+});
+
+test('native process revalidation fails closed even for same-second PID reuse before click and feedback', async t => {
+  for (const after of [false, true]) {
+    for (const change of [null, {process_start_identity: 'mac:1000:1235'}, {pid: 99}, {bundle_id: 'another.app'}]) {
+      const f = await feedbackFixture(t);
+      const action = after && await f.click();
+      f.current = change && {...f.current, ...change};
+      const response = after ? await f.read(action) : await f.click();
+      assert.equal(response.error_code, 'target_not_found');
+      assert.equal(f.lists, 1);
+      assert.equal(f.writes, Number(after));
+      assert.equal(f.reads, 1);
+      assert.equal(f.broker.pendingApproval, null);
+    }
+  }
+});
+
+test('expired or revoked action feedback never starts a renewal or captures a frame', async t => {
+  for (const reason of ['expiry', 'takeover', 'during_motion_wait']) {
+    const f = await feedbackFixture(t);
+    if (reason === 'during_motion_wait') f.broker.watchWindow = () => async () => {
+      f.broker.revoke('user_takeover');
+      return 'changed';
+    };
+    const action = await f.click();
+    if (reason === 'expiry') f.broker.taskGrants.get('task').expires_at = 0;
+    if (reason === 'takeover') f.broker.revoke('user_takeover');
+    const response = await f.read(action);
+    assert.notEqual(response.status, 'completed_known');
+    assert.equal(f.broker.pendingApproval, null);
+    assert.equal(f.reads, 1);
+    assert.equal(f.writes, 1);
+  }
 });
 
 test('write preflight rejects a reused pid with a changed process-start identity', async () => {
@@ -2716,6 +3073,38 @@ test('observation without a coordinate contract directs rediscovery, not pixel r
     assert.match(result.result._note, /Rediscover the app and list_windows/);
     assert.match(result.result._note, /does not authorize pixel input/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a lock before discovery or during a turn prevents reads, writes and implicit resume', async t => {
+  for (const when of ['before', 'during', 'event']) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-locked-'));
+    let locked = when === 'before';
+    const calls = [];
+    const broker = ready(new ComputerBroker({ runtimeRoot: root, screenLocked: () => locked, driver: {
+      call: async tool => { calls.push(tool); return tool === 'check_permissions' ? permissions : { apps: [] }; },
+      stop: async () => {},
+    } }));
+    t.after(async () => { await broker.stop(); fs.rmSync(root, {recursive: true, force: true}); });
+    const request = (op, extra = {}) => broker.handle({ ...message(broker, op, { task_id:'task', ...extra }),
+      request_id:crypto.randomBytes(16).toString('hex') });
+    if (!locked) assert.equal((await request('list_apps')).status, 'completed_known');
+    if (when === 'event') broker.revoke('screen_locked');
+    else locked = true;
+    const before = calls.length;
+    for (const operation of ['list_apps', 'observe', 'click_element', 'activate_app']) {
+      const result = await request(operation, operation === 'click_element'
+        ? {element_id: 'button1', observation_id: 'obs_' + 'a'.repeat(32)} : {});
+      assert.equal(result.error_code, 'screen_locked', `${when}/${operation}`);
+      assert.equal(result.executed, false);
+      assert.equal(result.result.next_operation, 'stop');
+    }
+    locked = false;
+    assert.equal((await request('list_apps')).error_code, 'screen_locked');
+    assert.equal(calls.length, before);
+    assert.equal(broker.publicState().pending_approval, null);
+    assert.equal((await request('end_task', {terminal_id: 'locked-turn'})).status, 'completed_known');
+    assert.equal((await request('list_apps')).status, 'completed_known');
+  }
 });
 
 test('explicit user stop blocks rediscovery until the human turn ends', async () => {

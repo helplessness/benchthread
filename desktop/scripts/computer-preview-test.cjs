@@ -33,6 +33,9 @@ app.whenReady().then(async () => {
     assert.equal(panel.webContents.isFocused(),false);
     await new Promise(r=>setTimeout(r,800));
     assert.ok((await read()).count>first.count+2,'video must update without broker observations');
+    assert.equal(controller.watchWindow('wrong-window'), null);
+    const watch = controller.watchWindow(target.key);
+    assert.equal(await watch(), 'changed', 'animation must signal motion on the exact preview');
     host.setContentSize(730, 520);
     controller.update();
     const [width, height] = host.getContentSize();
@@ -41,6 +44,7 @@ app.whenReady().then(async () => {
     assert.deepEqual(panel.getBounds(), { x: 0, y: height - 238, width: 320, height: 238 });
     host.hide();
     await waitFor(s=>s.state==='stopped'&&s.tracks.length===0);
+    assert.equal(controller.watchWindow(target.key), null);
     assert.equal(panel.getVisible(), false);
     controller.update();
     assert.equal(host.isVisible(), false, 'an update must not raise a hidden host');
@@ -65,6 +69,7 @@ app.whenReady().then(async () => {
     sourceAvailable=true;await waitFor(s=>s.state==='live');
     target=null;controller.update();await waitFor(s=>s.state==='stopped'&&s.tracks.length===0);
     controller.destroy();
+    assert.equal(ipcMain.listenerCount('computer-preview:changed'), 0);
     assert.ok(!host.contentView.children.includes(panel));
     console.log('PASS: preview embedded in host; resize, hide, minimize, restore, video updates, stop and reconnect.');
     source.destroy();host.destroy();app.exit(0);

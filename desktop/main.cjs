@@ -25,6 +25,7 @@ const projectRoot = app.isPackaged ? process.resourcesPath : path.resolve(__dirn
 const computerNativePath = app.isPackaged ? path.join(process.resourcesPath, 'computer/preview-input.node')
   : path.join(__dirname, 'vendor/preview-input.node');
 const smoke = process.argv.includes('--smoke-test');
+const startHidden = process.argv.includes('--start-hidden');
 const testInstance = process.argv.includes('--test-instance') ? createTestInstance(app.getPath('temp'), process.env,
   process.env.TCODE_DESKTOP_TEST_LOGIN_CONFIG ? readTestLogin(process.env.TCODE_DESKTOP_TEST_LOGIN_CONFIG) : undefined) : undefined;
 if (testInstance) {
@@ -112,7 +113,10 @@ function emitComputerState() {
 }
 
 function requestComputerPanelOpen(approvalKey = '') {
-  showWindow();
+  // A passive approval request must not move focus away from the user's work.
+  // The explicit menu shortcut still opens the window normally.
+  if (!approvalKey) showWindow();
+  else if (window && !window.isDestroyed() && !window.isFocused()) window.flashFrame(true);
   pendingComputerPanelRequest = ++computerPanelRequest;
   pendingComputerPanelApproval = String(approvalKey || '');
   if (window && !window.isDestroyed()) {
@@ -295,7 +299,7 @@ function installNativeHandlers() {
   ipcMain.handle('desktop:model-settings', async (event, payload) => {
     assertSender(event, window, origin);
     if (modelConfigPending) throw new Error('正在处理模型配置，请稍候');
-    if (!payload || !['list','save','test','default'].includes(payload.action)) throw new Error('无效的模型配置操作');
+    if (!payload || !['list','save','test','default','reset_decision'].includes(payload.action)) throw new Error('无效的模型配置操作');
     modelConfigPending = true;
     try {
       return await requestModelSettings(payload, secrets, window.webContents.session.cookies, origin, backend.token);
@@ -553,9 +557,9 @@ async function start({ coldStart = false } = {}) {
       })`).catch(() => {});
     }
     await window.loadURL(`${origin}/desktop.html`);
-    // Startup may finish while the window is occluded by another app. Present
-    // the loaded workbench again, but respect a window the user explicitly hid.
-    if (window.isVisible()) showWindow();
+    // Loading a large session history can take a while. Do not reclaim focus
+    // from an application the user switched to in the meantime.
+    if (window.isVisible() && window.isFocused()) showWindow();
     if (managedE2E) {
       await computerStart;
       const healthy = await backendHealthy();
@@ -702,13 +706,29 @@ if (!app.requestSingleInstanceLock()) {
     const packagedDriver = path.join(process.resourcesPath, 'computer', 'cua-driver');
     const developmentDriver = process.env.TCODE_COMPUTER_DRIVER || path.join(projectRoot, 'desktop', 'vendor', 'cua-driver');
     const computerDriverPath = app.isPackaged ? packagedDriver : developmentDriver;
+    let runningProcess = null, runningApplications = null, screenLocked = null, lockEvent = false;
+    if (process.platform === 'darwin') {
+      try {
+        const native = require(computerNativePath);
+        screenLocked = native.screenLocked;
+        if (process.env.TCODE_COMPUTER_NATIVE_IDENTITY !== '0') ({runningProcess, runningApplications} = native);
+      }
+      catch { console.warn('Computer Use will verify processes with the driver.'); }
+    }
     computer = new ComputerBroker({
       runtimeRoot,
+      backgroundOnly: true,
       waitTextExecutable: path.join(path.dirname(computerNativePath), 'wait-text'),
+      runningProcess, runningApplications,
+      screenLocked: () => lockEvent || screenLocked?.() === true,
       enabled: false,
       driver: fs.existsSync(computerDriverPath) ? new McpDriverAdapter({
         executable: computerDriverPath,
-        ...(process.platform === 'darwin' ? { filePanel: (...args) => JSON.parse(require(computerNativePath).filePanel(...args)) } : {}),
+        ...(process.platform === 'darwin' ? {
+          filePanel: (...args) => JSON.parse(require(computerNativePath).filePanel(...args)),
+          navigation: (...args) => JSON.parse(require(computerNativePath).navigation(...args)),
+          verifiedInput: (...args) => require(computerNativePath).verifiedInput(...args),
+        } : {}),
         hostBundleId: app.isPackaged ? 'com.tcode.desktop' : 'com.github.Electron',
         // The SDK passes dylib paths to native dlopen, which cannot read inside ASAR.
         ...(app.isPackaged ? { sdkLoader: () => import(pathToFileURL(path.join(process.resourcesPath,
@@ -731,11 +751,13 @@ if (!app.requestSingleInstanceLock()) {
       throw error;
     });
     window = new BrowserWindow({
+      show: !startHidden,
       title: testInstance ? 'TCode Desktop · 独立测试' : 'TCode Desktop', width: 1440, height: 960, minWidth: 980, minHeight: 680,
       backgroundColor: '#f7f8f7',
       webPreferences: { session: desktopSession, preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, backgroundThrottling: false },
     });
     if (testInstance) window.on('page-title-updated', event => event.preventDefault());
+    window.on('focus', () => window.flashFrame(false));
     window.on('blur', () => {
       if (process.platform === 'darwin') {
         try { if (!require(computerNativePath).mouseButtonDown()) return; }
@@ -818,7 +840,8 @@ if (!app.requestSingleInstanceLock()) {
       setTimeout(() => recovery?.recover('system-resume').catch(() => {}), 750);
     });
     powerMonitor.on('suspend', () => { computer?.revoke('system_suspend'); emitComputerState(); });
-    powerMonitor.on('lock-screen', () => { computer?.revoke('screen_locked'); emitComputerState(); });
+    powerMonitor.on('lock-screen', () => { lockEvent = true; computer?.revoke('screen_locked'); emitComputerState(); });
+    powerMonitor.on('unlock-screen', () => { lockEvent = false; });
     const icon = nativeImage.createFromPath(path.join(__dirname, 'assets/tcodeTemplate.png')).resize({ width: 18, height: 18 });
     icon.setTemplateImage(true);
     tray = new Tray(icon);
@@ -828,6 +851,7 @@ if (!app.requestSingleInstanceLock()) {
     computerPreviewPanel = createComputerPreview({ host: window, WebContentsView, ipcMain, desktopCapturer,
       getState: () => computer?.publicState(), getTargets: () => computer?.previewTargets() || [],
       stop: () => { computer?.revoke('emergency_stop'); emitComputerState(); } });
+    if (computer) computer.watchWindow = key => computerPreviewPanel?.watchWindow(key);
     Menu.setApplicationMenu(Menu.buildFromTemplate([
       { label: 'TCode Desktop', submenu: [
         { label: '关于 TCode Desktop', click: () => dialog.showMessageBox(window, { message: 'TCode Desktop · 本地开发版', detail: '关闭窗口后任务继续运行。系统唤醒或本地服务异常退出后会自动恢复；远程任务沿用原任务编号继续跟踪。' }) },

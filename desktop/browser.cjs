@@ -5,6 +5,61 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const browserPage = require('./browser-page.cjs');
+const {pageToken, quickCommand} = require('./browser-quick.cjs');
+
+// BrowserWindow's navigation events and the page state set by create() are
+// authoritative. Remove all listeners on every exit, including timeout.
+function waitForPage(page, predicate, maxMs) {
+  const wc = page.contents;
+  if (predicate() || page.closed || wc.isDestroyed?.()) return Promise.resolve();
+  const events = ['did-start-navigation', 'did-navigate', 'did-navigate-in-page',
+    'dom-ready', 'did-stop-loading', 'did-fail-load', 'destroyed'];
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timer);
+      for (const event of events) wc.removeListener?.(event, check);
+      resolve();
+    };
+    const check = () => {
+      if (page.closed || wc.isDestroyed?.() || predicate()) done();
+    };
+    const timer = setTimeout(done, maxMs);
+    for (const event of events) wc.on?.(event, check);
+    check();
+  });
+}
+
+// A guarded return is an explicit one-entry move in the current isolated
+// tab. Chromium may omit script-driven entries from canGoBack()/goBack().
+// Never reload a remembered URL or skip over an unknown entry.
+function moveHistory(page, args) {
+  const wc = page.contents || page.window.webContents;
+  const history = wc.navigationHistory;
+  const back = args.action === 'back';
+  const beforeURL = wc.getURL();
+  const {guard} = args;
+  if (!guard) {
+    if (back ? history.canGoBack() : history.canGoForward()) {
+      if (back) history.goBack(); else history.goForward();
+      return {beforeURL};
+    }
+    return null;
+  }
+  const current = history.getActiveIndex();
+  const index = current + (back ? -1 : 1);
+  const target = guard.visit;
+  if (guard.kind !== 'history' || page.takenOver || page.profile || page.manual || page.loadingDocument
+      || page.closed || page.httpStatus !== 200 || args.page_revision !== page.revision
+      || !target || typeof target.url !== 'string' || current !== guard.source_index ||
+      index < 0 || index !== target.index || index >= history.length()
+      || beforeURL !== guard.url || beforeURL === target.url
+      || history.getEntryAtIndex(current)?.url !== beforeURL || history.getEntryAtIndex(index)?.url !== target.url
+      || !target.url.startsWith('https://') || new URL(target.url).origin !== new URL(beforeURL).origin
+      || looksLikeLogin(target.url)) throw new Error('stale_ref: browser history changed');
+  history.goToIndex(index);
+  return {beforeURL, index, destination:target.url};
+}
 const specialIPv6 = new net.BlockList();
 // Match the backend's default-deny treatment of the special-purpose block;
 // in particular `2001:2::/48` is not a public browser destination.
@@ -245,7 +300,10 @@ class DesktopBrowser {
   async create(key, args, profile = '') {
     if (this.pages.size >= 4) throw new Error('browser_session_limit: close an existing browser session');
     const existing = profile && this.accountSessions.get(profile);
-    const isolated = existing || this.session.fromPartition(`tcode-browser-${crypto.randomBytes(16).toString('hex')}`, { cache: false });
+    // A random, non-persistent partition can reuse cacheable resources within
+    // one public session. Never share HTTP cache with accounts or later tasks.
+    const isolated = existing || this.session.fromPartition(`tcode-browser-${crypto.randomBytes(16).toString('hex')}`,
+      { cache: !profile && !args.public_read_fallback && !args.channel });
     if (profile) this.accountSessions.set(profile, isolated);
     isolated.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
     isolated.setPermissionCheckHandler(() => false);
@@ -287,9 +345,20 @@ class DesktopBrowser {
       page.takenOver = false; page.resumeAgent?.(); page.resumeAgent = null;
       window.hide();
     });
-    window.on('closed', () => { page.closed = true; this.pages.delete(key); if (!profile) void isolated.clearStorageData(); });
+    window.on('closed', () => {
+      page.closed = true; this.pages.delete(key);
+      if (!profile) { void isolated.clearStorageData(); void isolated.clearCache?.(); }
+    });
+    contents.on('did-start-navigation', (event, _url, sameDocument, mainFrame) => {
+      if ((event.isMainFrame ?? mainFrame) && !(event.isSameDocument ?? sameDocument)) page.loadingDocument = true;
+    });
+    contents.on('dom-ready', () => { page.loadingDocument = false; });
+    contents.on('did-stop-loading', () => { page.loadingDocument = false; });
     contents.on('did-navigate', (_event, _url, status) => {
+      page.quickLast = null;
       page.httpStatus = status; page.context = null; page.revision++;
+      page.documentNumber = (page.documentNumber || 0) + 1;
+      page.documentId = crypto.randomUUID();
       page.navigationError = '';
       page.failedURL = '';
       const history = contents.navigationHistory;
@@ -309,6 +378,7 @@ class DesktopBrowser {
     return page;
   }
   detach(page) {
+    page.quickLast = null;
     if (page.host && !page.host.isDestroyed()) page.host.contentView.removeChildView(page.view);
     page.host = null;
   }
@@ -353,11 +423,21 @@ class DesktopBrowser {
     const wc = page.contents;
     let preview;
     if (action === 'close') return this.action(page, {action:'close'});
+    if (action === 'quick') {
+      const run = async () => {
+        const quickResult = await quickCommand(this, page, host, payload);
+        return {...await this.panel(sessionName, host, {action:'state'}), quickResult};
+      };
+      const next = page.tail.then(run, run);
+      page.tail = next.catch(() => {});
+      return next;
+    }
+    if (!['state','menu','attach'].includes(action)) page.quickLast = null;
     if (action === 'menu') {
       const selection = await new Promise(resolve => {
         const entry = (label, action) => ({ label, click: () => resolve(action) });
         const menu = this.Menu.buildFromTemplate([
-          entry('在页面中查找', 'find'), entry('打印', 'print'), { type: 'separator' },
+          entry('本地快捷指令', 'quick'), entry('在页面中查找', 'find'), entry('打印', 'print'), { type: 'separator' },
           { label: `缩放 ${Math.round(wc.getZoomFactor() * 100)}%`, submenu: [entry('缩小', 'zoom-out'), entry('重置为 100%', 'zoom-reset'), entry('放大', 'zoom-in'), entry('适应宽度', 'fit')] },
           entry('保存页面截图', 'screenshot'), { type: 'separator' },
           entry('下载', 'downloads'), entry('历史记录', 'history'), entry('浏览器设置', 'settings'),
@@ -446,15 +526,16 @@ class DesktopBrowser {
       await wc.session.clearStorageData(); await wc.session.clearCache(); page.history = []; wc.reload();
     } else if (action !== 'state') throw new Error('invalid_browser_panel_action');
     const blank = page.manual && wc.getURL() === 'about:blank';
-    return { url: blank ? '' : wc.getURL(), title: blank ? '' : wc.getTitle(), preview, loading: wc.isLoading() || !!page.navigationPending,
+    return { url: blank ? '' : wc.getURL(), title: blank ? '' : wc.getTitle(), pageToken: pageToken(page), preview, loading: wc.isLoading() || !!page.navigationPending,
       error: page.navigationError, failedURL: page.failedURL || '', canGoBack: wc.navigationHistory.canGoBack(), canGoForward: wc.navigationHistory.canGoForward(), zoom: wc.getZoomFactor(), fitWidth: page.fitWidth, history: page.history, downloads: page.downloads.map(({ path, ...item }) => item), downloadsEnabled: page.downloadsEnabled, attached: page.host === host };
   }
-  async evaluate(page, expression) {
+  async evaluate(page, expression, current) {
     if (!page.context) {
       const { frameTree } = await this.command(page, 'Page.getFrameTree');
       const result = await this.command(page, 'Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'tcode-browser-control' });
       page.context = result.executionContextId;
     }
+    if (current && !current()) return null;
     const result = await this.command(page, 'Runtime.evaluate', { contextId: page.context, expression, returnByValue: true, awaitPromise: true });
     if (result.exceptionDetails) throw new Error('browser_dom_action_failed: observe again before retrying');
     return result.result.value;
@@ -611,10 +692,149 @@ class DesktopBrowser {
       if (page.takenOver && !page.closed) await this.control(page.session, 'release');
     }
   }
+  async settle(page, action, effect, revision, layoutOnly = false) {
+    if (!page.contents) return;
+    const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const wc = page.contents;
+    if (action === 'scroll' && effect) {
+      // Wait for lazy content and layout anchoring, then read back the actual
+      // offset. A correction is absolute, bounded and never replays the wheel.
+      const current = () => !page.closed && !page.takenOver && !page.loadingDocument && page.revision === revision + 1;
+      const deadline = performance.now()+850;
+      const probe = browserPage.script(browserPage.scrollSample, {layoutOnly});
+      let last = {y:effect.initial, height:effect.height}, stable = 0;
+      do {
+        await pause(Math.min(last.pending ? 75 : 32, Math.max(1,deadline-performance.now())));
+        if (!current()) return;
+        const sample = await this.evaluate(page, probe, current);
+        if (!sample) return;
+        stable = last.y === sample.y && last.height === sample.height ? stable + 1 : 0;
+        last = sample;
+        if (stable >= (sample.reserved ? 4 : 2) && !sample.pending) break;
+      } while (performance.now() < deadline);
+      if (last && current() &&
+          Math.abs(effect.initial-effect.expected) <= 1 && Math.abs(last.y-effect.expected) > 1 &&
+          Math.abs(last.y-effect.expected) <= 256) {
+        await this.evaluate(page, 'if(scrollY===' + Number(last.y) + ')window.scrollTo({top:' + Number(effect.expected) + ',behavior:"instant"})',current);
+        await pause(35);
+      }
+      return;
+    }
+    if (['fill', 'type'].includes(action)) await pause(32);
+    if (['click', 'press', 'back', 'forward'].includes(action)) {
+      // Give asynchronous form handlers a chance to start navigation. The
+      // URL/field is still verified by the caller before a dependent step.
+      await waitForPage(page, () => page.loadingDocument || wc.getURL() !== effect?.beforeURL, 300);
+    }
+    if (page.loadingDocument) await waitForPage(page, () => !page.loadingDocument, 30000);
+    if (page.closed || wc.isDestroyed?.()) throw new Error('browser_session_closed');
+    if (page.loadingDocument) throw new Error('browser_navigation_timeout');
+  }
+  async observePage(page, action, interactive, expectedLink, hints = {}, timing) {
+    const normalize = s => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const expected = normalize(expectedLink);
+    const literal = hints.wait_for_text;
+    const search = !!hints.expected_search;
+    const scroll = hints.expected_scroll;
+    const previousContent = hints.previousContent;
+    const visit = hints.kind === 'history' ? hints.visit : null;
+    const upcoming = hints.upcoming_links;
+    const targeted = !!(expected || search || visit || scroll || previousContent);
+    const deadline = Date.now() + (literal ? 8000 : targeted ? 5500 : 2200);
+    let softDeadline;
+    let painted = false;
+    for (;;) {
+      const revision = page.revision;
+      let state;
+      try {
+        const options = expected || search || upcoming || literal || previousContent ?
+          {revision, expected, search, upcoming, literal, previousContent} : revision;
+        state = await this.evaluate(page, browserPage.script(browserPage.observe, options));
+      } catch (error) {
+        // A navigation can replace the isolated JS context between reading
+        // its id and evaluating. Retry the read only, never an input.
+        if (!interactive || page.closed || Date.now() >= deadline ||
+            !/context|navigation|frame was detached|browser_dom_action_failed/i.test(String(error.message))) throw error;
+        page.context = null;
+      }
+      if (!interactive || !page.contents) return state;
+      const loading = page.loadingDocument || revision !== page.revision;
+      if (state && !loading) {
+        // CSS transitions in offscreen views may be waiting for the first
+        // composite. Paint only the isolated renderer, without showing it.
+        if (state.pending_controls && !painted) {
+          painted = true;
+          await this.command(page, 'Page.captureScreenshot', {
+            format:'jpeg', quality:10, fromSurface:true, clip:{x:0,y:0,width:1,height:1,scale:1},
+          }).catch(() => {});
+          continue;
+        }
+        const busy = state.pending_content ?? state.headings?.some(h => /^(searching|loading|正在(?:搜索|加载)|搜索中|加载中)[. …]*$/i.test(h));
+        const shell = !state.elements?.length && (!state.text?.trim() || state.pending_controls);
+        const moving = ['click','press','open','navigate','back','forward'].includes(action);
+        // Some pages keep a "Searching…" indicator while progressively
+        // rendering results. A visible exact match is ready for binding.
+        // The next tool must still revalidate the candidate and destination.
+        const ready = expected ? state.elements?.some(el => el.tag === 'a' && !el.excluded
+          && /^https?:/.test(el.href) && normalize(el.text) === expected)
+          : search && state.elements?.some(el => el.kind === 'search' && el.in_view);
+        const stale = state.route_pending || (visit && (state.h1 !== visit.h1 || page.contents.getTitle() !== visit.title));
+        const y = state.viewport?.y + scroll;
+        const needsSpace = scroll && (y < -1 || y > state.viewport?.max_y + 1);
+        const missing = ((expected || search) && !ready) || needsSpace;
+        // An immediate second history move needs the verified document
+        // identity, but does not depend on a regenerated list of results.
+        const transit = visit && hints.next_history && !stale && !shell;
+        const pending = literal ? !state.wait_text_matched : stale || missing || (moving && !transit && !ready && (shell || busy));
+        // A hydrated site can have hundreds of navigation links before it
+        // has a single result. Wait on the requested control, not network idle.
+        softDeadline ??= Date.now() + 950;
+        const until = literal || busy || shell || stale ? deadline : Math.min(softDeadline, deadline);
+        if (!pending || Date.now() >= until || page.httpStatus >= 400 || state.restricted) {
+          if (missing && (shell || busy)) state.target_pending = true;
+          return state;
+        }
+        const start = performance.now();
+        try {
+          // Only wake on the missing condition. Hidden or ineligible
+          // lookalikes must not cause a tight read/observe loop.
+          const found = expected && state.elements?.some(el => el.tag === 'a' && normalize(el.text) === expected);
+          await this.evaluate(page, browserPage.script(browserPage.waitForContent, {
+            timeout:Math.max(1, Math.min(literal ? 2000 : found ? 180 : 800, until-Date.now())),
+            expected:!found && missing ? expected : '', literal, retryOnly:!!(found && missing),
+            search:!!(missing && search), busy:!!busy, visit:stale && visit ? {title:visit.title, h1:visit.h1} : null,
+            previousContent, scroll,
+          }));
+          // A rendered lookalike that is not eligible for the guarded form
+          // can wake the cheap probe early. Bound the re-read rate.
+          if (performance.now() - start < 10) await new Promise(resolve => setTimeout(resolve, 32));
+          continue;
+        } catch (error) {
+          if (!/context|navigation|frame was detached|browser_dom_action_failed/i.test(String(error.message))) throw error;
+          page.context = null;
+        } finally {
+          if (timing) timing.target_wait_ms = (timing.target_wait_ms || 0) + performance.now() - start;
+        }
+      }
+      if (page.closed || Date.now() >= deadline) throw new Error('browser_observation_timeout');
+      if (page.loadingDocument) await waitForPage(page, () => !page.loadingDocument, deadline-Date.now());
+      else await new Promise(resolve => setTimeout(resolve, 40));
+    }
+  }
   async action(page, args, verifyTarget) {
     const wc = page.contents || page.window.webContents;
     const action = args.action;
+    const started = performance.now();
+    const previousDocument = page.documentNumber;
+    if (args.wait_for_text != null && (typeof args.wait_for_text !== 'string' ||
+        !args.wait_for_text.trim() || args.wait_for_text.length > 160 || /[\u0000-\u001F]/.test(args.wait_for_text) ||
+        !['wait','click','press','open','navigate','observe'].includes(action) || args.guard || page.profile ||
+        page.manual || page.takenOver || verifyTarget || args.channel_read || args.public_read_fallback))
+      return {error:'invalid_browser_wait_target'};
+    let effect;
+    const revisionBefore = page.revision;
     if (action === 'close') { page.loginWait?.(false); page.resumeAgent?.(); page.resumeAgent = null; this.detach(page); page.closed = true; for (const [key, item] of this.pages) if (item === page) this.pages.delete(key); if (page.view) wc.close(); page.forceClose = true; page.window.close(); return { closed: true }; }
+    if (args.guard && page.takenOver) throw new Error('browser_human_control_active');
     if (page.takenOver && !['observe', 'snapshot', 'screenshot', 'text', 'get', 'wait'].includes(action)) {
       await page.agentControl;
       if (page.closed) throw new Error('browser_session_closed');
@@ -625,41 +845,57 @@ class DesktopBrowser {
     }
     else if (!['observe', 'snapshot', 'screenshot', 'text', 'get', 'wait', 'fill', 'type', 'click', 'press', 'scroll', 'back', 'forward', 'reload'].includes(action)) throw new Error('unsupported_desktop_browser_action');
     else if (['fill', 'type', 'click', 'press', 'scroll'].includes(action)) {
-      const embeddedRevision = /^r(\d+)-e\d+$/.exec(args.ref || '');
+      // The text model may place a complete returned ref in the CSS field.
+      // Treat it as a versioned ref, never as a CSS fallback for a stale one.
+      const ref = args.ref || (/^r\d+-e\d+$/.test(args.selector || '') ? args.selector : '');
+      const embeddedRevision = /^r(\d+)-e\d+$/.exec(ref);
       const revision = args.page_revision ?? (embeddedRevision ? Number(embeddedRevision[1]) : null);
-      if (args.ref && revision !== page.revision) throw new Error(`stale_ref: 页面已更新，请先 observe，再使用新元素编号与 page_revision=${page.revision}，不要原样重试`);
-      if (!args.ref && !args.selector && !['scroll', 'press'].includes(action)) throw new Error('browser_target_required');
-      const target = args.ref ? `globalThis.tcodeRefs?.get(${JSON.stringify(args.ref)})` : args.selector ? `document.querySelector(${JSON.stringify(args.selector)})` : 'document.activeElement';
-      const risk = await this.evaluate(page, `(()=>{const el=${target};if(!el?.isConnected)return 'stale_ref';
-        const label=[el.innerText,el.getAttribute('aria-label'),el.name,el.type].filter(Boolean).join(' ');
-        if(/password|credit|payment|购买|支付|转账|删除|发送|发布|签署|同意协议|captcha|验证码/i.test(label))return 'human_review_required';
-        if(['fill','type','press'].includes(${JSON.stringify(action)}) && !/search|搜索|搜一搜|查找/i.test([el.type,el.placeholder,el.getAttribute('aria-label'),el.form?.getAttribute('role')].join(' ')) && !/^(q|wd|query|search|keyword)$/i.test(el.name||''))return 'human_review_required';
-        return '';})()`);
-      if (risk && action !== 'scroll') throw new Error(risk + ': this browser action requires user takeover');
-      await this.evaluate(page, `(async()=>{const el=${target};if(!el?.isConnected)throw new Error('stale target');
-        if(${JSON.stringify(action)}==='click')el.click();
-        else if(['fill','type'].includes(${JSON.stringify(action)})){el.focus();const value=${JSON.stringify(String(args.text || ''))};
-          const setter=Object.getOwnPropertyDescriptor(el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype,'value')?.set;
-          if(!setter)throw new Error('not an input');setter.call(el,${action === 'type' ? 'el.value+value' : 'value'});el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));}
-        else if(${JSON.stringify(action)}==='press')el.focus();
-        else if(${JSON.stringify(action)}==='scroll')window.scrollBy(${Number(args.delta_x) || 0},${Number(args.delta_y) || 600});})()`);
+      if ((ref || args.guard || (action === 'scroll' && revision != null)) &&
+          (revision !== page.revision || (ref && Number(embeddedRevision?.[1]) !== revision))) {
+        throw new Error('stale_ref: 页面已更新，请使用最新页面版本和元素编号');
+      }
+      if (!ref && !args.selector && !['scroll', 'press'].includes(action)) throw new Error('browser_target_required');
+      if (args.guard && (page.loadingDocument || page.profile || page.manual || !page.contents || wc.getURL() !== args.guard.url ||
+          (!ref && action !== 'scroll'))) throw new Error('stale_ref');
+      effect = await this.evaluate(page, browserPage.script(browserPage.interact, {
+        action, ref, selector:args.selector, text:args.text, delta_x:args.delta_x, delta_y:args.delta_y, guard:args.guard,
+      }));
+      if (effect?.error) throw new Error(effect.error + ': action was not dispatched');
+      if (effect?.previousContent) effect.previousDocument = previousDocument;
       if (action === 'press') {
         const keys = { Enter: 'Return', Return: 'Return', Tab: 'Tab', Escape: 'Escape', Backspace: 'Backspace', ArrowDown: 'Down', ArrowUp: 'Up' };
         const keyCode = keys[args.key]; if (!keyCode) throw new Error('unsupported_browser_key');
-        wc.sendInputEvent({ type: 'keyDown', keyCode }); wc.sendInputEvent({ type: 'keyUp', keyCode });
+        if (keyCode === 'Return') {
+          // Deliver Enter to the page's own Chromium input target without focusing the OS window.
+          const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+          await this.command(page, 'Input.dispatchKeyEvent', { ...enter, type: 'keyDown', text: '\r' });
+          await this.command(page, 'Input.dispatchKeyEvent', { ...enter, type: 'keyUp' });
+        } else {
+          wc.sendInputEvent({ type: 'keyDown', keyCode }); wc.sendInputEvent({ type: 'keyUp', keyCode });
+        }
       }
       page.revision++;
-    } else if (action === 'back' && wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
-    else if (action === 'forward' && wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
+    } else if (action === 'back' || action === 'forward') {
+      effect = moveHistory(page, args);
+      if (!effect) return {error:'browser_history_unavailable'};
+    }
     else if (action === 'reload') await this.navigate(wc, wc.getURL());
-    else if (action === 'wait') await new Promise(resolve => setTimeout(resolve, /^\d+$/.test(String(args.text || '')) ? Math.min(Number(args.text), 15000) : 1000));
-    // Observe after asynchronous navigation, without treating a dispatched click as proof.
-    await new Promise(resolve => setTimeout(resolve, 500));
-    if (!verifyTarget && !['open', 'navigate'].includes(action) && wc.isLoading()) await new Promise(resolve => {
-      const timer = setTimeout(done, 15000);
-      function done() { clearTimeout(timer); wc.removeListener('did-stop-loading', done); resolve(); }
-      wc.once('did-stop-loading', done);
-    });
+    else if (action === 'wait' && !args.wait_for_text) await new Promise(resolve => setTimeout(resolve, /^\d+$/.test(String(args.text || '')) ? Math.min(Number(args.text), 15000) : 1000));
+    // Account checkpoints and public-read fallback keep their own evidence
+    // boundary. Ordinary interactions wait on the main document, never on all
+    // fonts, lazy images and third-party frames.
+    const interactive = !verifyTarget && !args.channel_read && !args.public_read_fallback && !page.profile && !page.manual;
+    const dispatched = performance.now();
+    if (interactive) {
+      await this.settle(page, action, effect, revisionBefore, args.screenshot_mode === 'never' && !!args.guard);
+    } else {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      if (!verifyTarget && !['open', 'navigate'].includes(action) && wc.isLoading()) await new Promise(resolve => {
+        const timer = setTimeout(done, 15000);
+        function done() { clearTimeout(timer); wc.removeListener('did-stop-loading', done); resolve(); }
+        wc.once('did-stop-loading', done);
+      });
+    }
     page.revision++;
     if ((verifyTarget || looksLikeLogin(wc.getURL())) && await this.evaluate(page, LOGIN_FORM)) {
       const url = new URL(wc.getURL());
@@ -717,6 +953,7 @@ class DesktopBrowser {
       return items.length ? {url:wc.getURL(),title:'雪球',page_revision:page.revision,items,partial:true,
         ...(verifyTarget ? {login_verified:true} : {})} : {error:'browser_channel_no_evidence'};
     }
+    if (interactive && page.httpStatus === 429) return {error:'browser_rate_limited'};
     if (['open', 'navigate'].includes(action) &&
         (!Number.isInteger(page.httpStatus) || page.httpStatus < 200 || page.httpStatus >= 300)) {
       return {error: Number.isInteger(page.httpStatus) ?
@@ -778,10 +1015,59 @@ class DesktopBrowser {
       // screenshots or unrelated form values seen right after sign-in.
       return {url:verifyTarget, title:wc.getTitle(), page_revision:page.revision, text:expected, login_verified:true};
     }
-    const state = await this.evaluate(page, `(()=>{globalThis.tcodeRefs=new Map();const elements=[];
-      for(const el of document.querySelectorAll('a,button,input,textarea,select,[role="button"]')){const r=el.getBoundingClientRect();if(!r.width||!r.height)continue;
-        const ref='r'+${page.revision}+'-e'+elements.length;globalThis.tcodeRefs.set(ref,el);elements.push({ref,tag:el.tagName.toLowerCase(),text:(el.innerText||el.getAttribute('aria-label')||el.placeholder||'').slice(0,160),value:el.type==='password'?'[redacted]':String(el.value||'').slice(0,160),href:el.tagName==='A'?el.href.slice(0,180):undefined});if(elements.length>=200)break;}
-      return {headings:Array.from(document.querySelectorAll('h1,h2,h3')).map(el=>el.innerText.trim()).filter(Boolean).slice(0,40),text:document.body?.innerText.slice(0,6000)||'',elements};})()`);
+    const settled = performance.now();
+    const timing = {dispatch_ms:dispatched-started, settle_ms:settled-dispatched, observation_ms:0, capture_ms:0};
+    const result = await this.feedback(page, args, interactive, effect, 1, timing);
+    if (interactive && !result.error) {
+      const nav = result.documentTiming;
+      if (nav && previousDocument !== page.documentNumber) Object.assign(timing, nav);
+      result._browser_timing = {...timing, host_ms:performance.now()-started};
+    }
+    delete result.documentTiming;
+    return result;
+  }
+  async feedback(page, args, interactive, effect, retries = 1, timing = {observation_ms:0, capture_ms:0}) {
+    const wc = page.contents || page.window.webContents;
+    const action = args.action;
+    const before = performance.now();
+    const hints = args.guard ? {...args.guard} : {wait_for_text:args.wait_for_text};
+    if (effect?.previousContent && page.documentNumber === effect.previousDocument &&
+        wc.getURL().split('#')[0] !== effect.beforeURL.split('#')[0]) {
+      hints.previousContent = effect.previousContent;
+    }
+    const state = await this.observePage(page, action, interactive, hints.expected_link, hints, timing);
+    timing.observation_ms += performance.now()-before;
+    const observationRevision = page.revision;
+    if (action === 'screenshot' && interactive && !page.takenOver && !state.restricted && !looksLikeLogin(wc.getURL()))
+      state.visual_read_allowed = true;
+    if (state.visual_read_allowed) state.document_id = page.documentId;
+    if (interactive && page.httpStatus === 429) return {error:'browser_rate_limited'};
+    if (interactive && state.route_pending) return {error:'browser_observation_timeout'};
+    if (interactive) {
+      state.http_status = page.httpStatus;
+      if (args.wait_for_text && (state.wait_text_matched !== true || page.httpStatus !== 200 || state.restricted)) {
+        state.wait_text_matched = false;
+        state.wait_warning = '未核实目标文字。仅重新观察页面，不要重复触发此前的点击或提交。';
+      }
+      const index = wc.navigationHistory?.getActiveIndex?.();
+      if (Number.isInteger(index) && index >= 0) state.history_index = index;
+    }
+    if (interactive && state.viewport && effect) {
+      if (action === 'scroll') {
+        const actual = state.viewport.y - effect.before;
+        state.scroll = {before:effect.before, requested:effect.delta, actual, after:state.viewport.y,
+          matched:Math.abs(actual - effect.delta) <= 1, at_boundary:Math.abs(effect.expected - effect.before - effect.delta) > 1};
+      } else if (['click','press','back','forward'].includes(action)) {
+        state.url_changed = wc.getURL() !== effect.beforeURL;
+        if (effect.destination) {
+          state.history_matched = state.url_changed && wc.getURL() === effect.destination
+            && effect.index === state.history_index && page.httpStatus === 200 && !state.restricted
+            && wc.getTitle() === args.guard.visit.title && state.h1 === args.guard.visit.h1;
+        }
+      } else if (['fill','type'].includes(action)) {
+        state.value_matched = effect.valueMatched;
+      }
+    }
     if (['open', 'navigate'].includes(action) && !state.text?.trim() && !state.elements?.length) {
       return {error:'browser_document_empty'};
     }
@@ -793,8 +1079,26 @@ class DesktopBrowser {
       state.text = await this.evaluate(page, `(()=>{const el=${target};return (el?.innerText||el?.textContent||'').trim().slice(0,18000)})()`);
     }
     let screenshot = ''; let screenshotWarning = '';
-    try { screenshot = (await this.command(page, 'Page.captureScreenshot', { format: 'jpeg', quality: 65, fromSurface: true, captureBeyondViewport: false })).data; }
-    catch { screenshotWarning = '截图未能及时返回；页面文字已读取，但不能据此声称已验证截图或视觉位置'; }
+    const captureStart = performance.now();
+    try {
+      if (!interactive || args.screenshot_mode !== 'never') {
+        const lossless = state.visual_read_allowed && args.lossless_read === true;
+        const format = lossless ? { format: 'png' } : { format: 'jpeg', quality: 65 };
+        screenshot = (await this.command(page, 'Page.captureScreenshot', { ...format, fromSurface: true, captureBeyondViewport: false })).data;
+        if (lossless && screenshot.length > 10 * 1024 * 1024) throw new Error('browser_image_too_large');
+      }
+    }
+    catch { screenshot = ''; screenshotWarning = '未取得完整截图，无法据此确认视觉内容或位置'; }
+    if (!interactive || args.screenshot_mode !== 'never') timing.capture_ms += performance.now()-captureStart;
+    if (interactive && (observationRevision !== page.revision || page.loadingDocument)) {
+      // A redirect landed during capture. Never pair a stale frame or
+      // element table with the destination URL.
+      if (!retries || page.takenOver || page.closed || !['open', 'navigate','click','press','observe','snapshot','screenshot'].includes(action))
+        return {error:'browser_observation_timeout'};
+      await this.settle(page, 'observe');
+      if (looksLikeLogin(wc.getURL())) return {error:'browser_login_required'};
+      return this.feedback(page, args, true, effect, retries - 1, timing);
+    }
     return { url: wc.getURL(), title: wc.getTitle(), page_revision: page.revision, ...state, screenshot, screenshot_warning: screenshotWarning };
   }
 }
