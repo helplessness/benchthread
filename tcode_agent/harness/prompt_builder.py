@@ -20,6 +20,7 @@ from ..presentation import inspect_image_file, normalize_content_blocks
 from ..context.builder import ModelContextAssembly, ModelContextBuilder, UserDirectiveBudgetExceeded
 from ..checkpoint.manager import CheckpointManager
 from ..checkpoint.milestone import save_milestone_checkpoint
+from ..message_context import commentary_start
 from ..providers.base import ChatMessage, ChatResponse, ModelOutputBudgetError, ToolDefinition
 from ..prompt.builder import ProjectPromptAssembler, latest_user_goal
 from ..prompt.complete import CompletePromptRegistry
@@ -2242,7 +2243,7 @@ class AgentPromptBuilder:
             tools: 当前轮最终暴露给模型的工具定义。
 
         返回:
-            无工具或 JSON Schema 输出时保持原前缀，否则追加固定 Section。
+            无工具或 JSON Schema 输出时保持原前缀，否则追加公开说明和本轮衔接提示。
         """
 
         activation = evaluate_public_action_commentary_activation(
@@ -2256,7 +2257,42 @@ class AgentPromptBuilder:
             prefix_before
             + "\n\n# Public Action Commentary\n\n"
             + section.content
+            + self._commentary_continuation()
         )
+
+    def _commentary_continuation(self) -> str:
+        """Refer to the last public update without copying tool data into system text."""
+        messages = getattr(self.agent, "messages", None) or []
+        start = commentary_start(messages)
+        if start is None:
+            return ""
+        results = 0
+        failed = False
+        shown = False
+        for message in messages[start + 1:]:
+            metadata = getattr(message, "metadata", None) or {}
+            if metadata.get("superseded_by_guidance"):
+                continue
+            if message.role == "tool":
+                results += 1
+                for call in getattr(message, "tool_calls", ()) or ():
+                    state = getattr(call, "state", None)
+                    if getattr(call, "error", None) or getattr(state, "value", state) in {"error", "interrupted", "skipped"}:
+                        failed = True
+            elif message.role == "assistant" and metadata.get("public_commentary"):
+                shown = True
+        if not results:
+            return ""
+        hint = "有工具发现已向用户展示，无需复述。" if shown else ""
+        if failed:
+            hint += ("最近有操作未完成。结合返回内容判断障碍是否仍影响任务。"
+                     "若需要换方案，将具体障碍和选择新办法的理由连起来，不复述重试过程。")
+        elif not messages[start].content:
+            hint += "首批操作没有附带说明。若还需调用工具，结合已有结果交代要解决的问题和下一步的理由。"
+        else:
+            hint += (f"结合最近 {results} 条工具结果，回应上次说明中待解决的问题。"
+                     "若只是准备工作，继续调用工具即可，无需另写旁白。")
+        return "\n\n" + hint
 
     async def call_llm(
         self,

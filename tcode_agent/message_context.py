@@ -68,6 +68,28 @@ def latest_user_goal(messages: list[Any]) -> str:
     return ""
 
 
+def commentary_start(messages: list[Any]) -> int | None:
+    """Last narrated tool request, or the first silent one in this user turn.
+
+    Host receipts and budget reminders are not new model decisions. Preloaded
+    tool results without an assistant request are not an opening, either.
+    """
+    start = None
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        metadata = getattr(message, "metadata", None) or {}
+        if is_real_user_message(message) or "guidance_handoff" in metadata:
+            break
+        if (message.role != "assistant" or metadata.get("internal")
+                or metadata.get("superseded_by_guidance") or metadata.get("public_commentary")):
+            continue
+        if getattr(message, "tool_calls", None):
+            start = index
+        if str(message.content or "").strip():
+            break
+    return start
+
+
 def applied_turn_guidance(messages: list[Any], turn_id: str) -> tuple[str, ...]:
     """Select only runtime-applied user steering for this exact turn."""
     if not turn_id:

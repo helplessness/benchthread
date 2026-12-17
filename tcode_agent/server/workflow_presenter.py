@@ -756,6 +756,8 @@ def workflow_run_narration_text(
             )
             lines.extend(result or ["已提交，但公开产物中还没有足够内容可作可靠总结。"])
         elif status in {"running", "queued", "validating"}:
+            if any(item.get("attempt") == attempt and item.get("text") for item in updates):
+                continue
             goal = _workflow_stage_goal(stage)
             lines.append(f"正在核对：{goal}。" if goal else "正在处理，尚未产生可核对的阶段结果。")
         elif status in {"failed", "blocked"}:

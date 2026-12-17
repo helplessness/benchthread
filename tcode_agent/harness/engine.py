@@ -646,82 +646,6 @@ class AgentHarnessEngine:
     def _final_response_process_message(self) -> str:
         return "现有信息已经够用了，我开始把结果收拢成回复。"
 
-    def _tool_public_action(self, tool_call: ToolCall) -> str:
-        tool_name = str(getattr(tool_call, "tool_name", "") or "").strip()
-        normalized = tool_name.lower()
-        arguments = getattr(tool_call, "arguments", {}) or {}
-        if not isinstance(arguments, dict):
-            arguments = {}
-
-        exact_actions = {
-            "paper_library_lookup_pdf": "我先检查本地文献库里是否已有这篇论文。",
-            "paper_library_ingest_pdf": (
-                "我把 PDF 写入本地文献库，方便后续按证据层读取。"
-            ),
-            "paper_library_get_record": "我读取已入库论文的结构化记录和证据层。",
-            "paper_literature_search": "我用论文标识符检索候选文献和可用 PDF。",
-            "paper_prepare_workspace": "我先准备这次文献任务的工作区。",
-            "paper_collect_helper_results": "我收集团队成员已经完成的阶段结果。",
-            "paper_save_cards": "我把可复用的文献证据保存成卡片。",
-            "paper_write_artifact": "我把整理出的中间结果写成可复用文件。",
-            "import_resource": "我尝试把用户给的本地资源导入当前工作区。",
-            "read": "我读取相关文件内容，先确认已有上下文。",
-            "write": "我把结果写入文件，方便后续复用和检查。",
-            "edit": "我修改相关文件，尽量让改动贴着这次需求。",
-            "grep": "我在项目里搜索相关线索。",
-            "glob": "我先定位可能相关的文件。",
-            "bash": "我运行本地命令获取确定性结果。",
-            "exec": "我运行本地命令获取确定性结果。",
-            "websearch": "我通过搜索补充公开资料线索。",
-            "web_search": "我通过搜索补充公开资料线索。",
-            "webfetch": "我打开网页读取指定来源内容。",
-            "web_fetch": "我打开网页读取指定来源内容。",
-            "browser": "我用隔离浏览器检查页面或下载入口。",
-            "computer": "我读取当前应用状态，再执行获准的界面操作。",
-            "todo_write": "我更新任务清单，保持后续步骤可追踪。",
-            "todowrite": "我更新任务清单，保持后续步骤可追踪。",
-            "todo_read": "我读取当前任务清单，确认进度状态。",
-            "todoread": "我读取当前任务清单，确认进度状态。",
-            "list_workers": "我查看当前团队里有哪些可用成员。",
-            "assign_task": "我把这一步交给合适的团队成员同步处理。",
-            "task": "我把这部分拆给子代理处理，再把结果合并回来。",
-        }
-        if is_computer_tool(normalized):
-            operation = computer_operation(normalized, arguments).lower()
-            return {
-                "list_apps": "我先确认目标应用是否可用。",
-                "get_window_state": "我读取目标窗口的当前状态，确认下一步操作位置。",
-                "observe": "我读取目标窗口的当前状态，确认下一步操作位置。",
-                "activate_app": "我把目标应用切到前台，准备继续操作。",
-                "click": "我执行一次获准的界面点击，再核对页面变化。",
-                "set_value": "我填写获准的界面字段，再核对输入结果。",
-                "select": "我选择获准的界面选项，再核对页面状态。",
-                "scroll": "我滚动目标界面，继续定位需要操作的内容。",
-                "open_context_menu": "我打开目标项的上下文菜单，确认可用操作。",
-            }.get(operation, "我读取当前应用状态，再执行获准的界面操作。")
-        if normalized in exact_actions:
-            return exact_actions[normalized]
-
-        if normalized.startswith("paper_library_"):
-            return "我调用本地文献库能力，补齐论文记录或证据定位。"
-        if normalized.startswith("paper_"):
-            return "我调用文献工作流工具，推进检索、入库或证据整理。"
-        if normalized.startswith("mcp_"):
-            return "我调用外部 MCP 能力，获取当前步骤需要的结构化结果。"
-        return f"我调用 {tool_name or '工具'} 获取下一步需要的信息。"
-
-    def _tool_start_process_message(
-        self,
-        tool_call: ToolCall,
-        *,
-        last_completed_tool_name: str = "",
-    ) -> str:
-        action = self._tool_public_action(tool_call)
-        previous = str(last_completed_tool_name or "").strip()
-        if previous:
-            return f"拿到 {previous} 的结果后，{action}"
-        return action
-
     def _tool_progress_process_message(
         self,
         tool_call: ToolCall,
@@ -5108,11 +5032,12 @@ class AgentHarnessEngine:
             parsed_tool_calls = [
                 self.agent._parse_tool_call(tc) for tc in tool_calls
             ]
-            if not str(response_content or "").strip():
-                actions = [self._tool_public_action(tool_call) for tool_call in parsed_tool_calls]
-                response_content = "\n\n".join(actions)
+            if not has_prose:
                 from ..message_context import pending_guidance_handoff
 
+                # A tool-only request belongs in the tool log, not the conversation.
+                # A user steering handoff still needs its actual interruption status.
+                response_content = ""
                 handoffs = pending_guidance_handoff(self.agent.messages)
                 if handoffs:
                     handoff = handoffs[-1].metadata["guidance_handoff"]
@@ -5124,19 +5049,15 @@ class AgentHarnessEngine:
                         "returned": "刚才的步骤已经返回，我会按你的新要求判断它的结果还能不能用。",
                     }.get(outcome, "")
                     skipped = "旧计划里尚未开始的步骤先不跑。" if handoff["skipped_tool_count"] else ""
-                    response_content = f"收到你的修改。{previous}{skipped}\n\n{response_content}"
-        presentation = (
-            "commentary"
-            if parsed_tool_calls and str(response_content or "").strip()
-            else "final"
-        )
-        if streamed or presentation == "commentary":
+                    response_content = f"收到你的修改。{previous}{skipped}"
+        is_commentary = bool(parsed_tool_calls and response_content)
+        if is_commentary or (streamed and not parsed_tool_calls):
             await self._emit_model_output_event(
                 status="completed",
                 iteration=iteration,
                 message_id=stream_message_id,
                 content=response_content,
-                presentation=presentation,
+                presentation="commentary" if is_commentary else "final",
             )
 
         # 统一入口允许最小合同测试桩省略 Usage；真实 Agent 仍使用累计值。
@@ -5157,11 +5078,7 @@ class AgentHarnessEngine:
             id=stream_message_id,
             parent_id=user_message_id,
             usage=turn_usage if turn_usage.total_tokens > 0 else None,
-            presentation=(
-                "commentary"
-                if parsed_tool_calls and str(response_content or "").strip()
-                else None
-            ),
+            presentation="commentary" if is_commentary else None,
             metadata={
                 **goal_metadata,
                 **({"host_tool_dispatch": True} if host_tool_dispatch and parsed_tool_calls else {}),
@@ -5199,14 +5116,14 @@ class AgentHarnessEngine:
     async def _append_public_tool_progress(
         self, tool_call: ToolCall, *, assistant_msg: Message,
         turn_start_index: int, turn_id: str, user_message_id: str, iteration: int,
-    ) -> bool:
-        """Fill missing public commentary from explicit facts in the same message.
+    ) -> Optional[Message]:
+        """Publish explicit public facts under their own message ID.
 
         Workflow owns its cumulative reply. Ordinary model commentary remains
         primary; unknown outputs are not summarized or sent to another model.
         """
         if dict(getattr(self.agent, "_active_tool_trace_context", {}) or {}).get("workflow_run_id"):
-            return False
+            return None
         from ..presentation.public_progress import tool_public_progress
         updates = tool_public_progress(tool_call)
         known = [entry for message in self.agent.messages[turn_start_index:]
@@ -5214,7 +5131,7 @@ class AgentHarnessEngine:
                  if isinstance(entry, dict)]
         updates = [entry for entry in updates if not any(prior.get("topic") == entry.get("topic") for prior in known)]
         if not updates or len(known) >= 6:
-            return False
+            return None
         updates = updates[:2]
         commentary_key = json.dumps(
             [assistant_msg.id, str(tool_call.call_id or ""), [entry.get("topic") for entry in updates]],
@@ -5238,7 +5155,7 @@ class AgentHarnessEngine:
             status="completed", iteration=iteration, message_id=commentary.id,
             content=commentary.content, presentation="commentary",
         )
-        return True
+        return commentary
 
     async def _execute_turn_tool(
         self, tool_call: ToolCall, *, assistant_msg: Message,
@@ -5440,7 +5357,6 @@ class AgentHarnessEngine:
             (msg.metadata or {}).get("browser_search_goal_id") == goal_id
             for msg in self.agent.messages[:turn_start_index]
         ))
-        last_completed_tool_name = ""
         consecutive_tool_failures = 0
         max_tool_calls = self._max_tool_calls_per_turn()
         tool_budget_notice_sent = False
@@ -5449,6 +5365,7 @@ class AgentHarnessEngine:
         report_repair_paths = {'read': set(), 'write': set()}
         report_repair_calls = 0
         source_followup = False
+        source_gap = ""
         report_repair_written: set[str] = set()
         completion_state = "partial"
         terminal_summary_mode = False
@@ -6751,11 +6668,12 @@ class AgentHarnessEngine:
                         error="computer_verification_limit_exceeded",
                         metadata={"verification_required": True, "should_end_turn": True},
                     )
-                if await self._append_public_tool_progress(
+                progress_message = await self._append_public_tool_progress(
                     tool_call, assistant_msg=assistant_msg, turn_start_index=turn_start_index,
                     turn_id=turn_id, user_message_id=user_msg.id, iteration=iterations,
-                ):
-                    yield assistant_msg
+                )
+                if progress_message is not None:
+                    yield progress_message
 
                 if (terminal_summary_mode and terminal_summary_result is not None
                         and terminal_summary_result.error == "computer_verification_limit_exceeded"):

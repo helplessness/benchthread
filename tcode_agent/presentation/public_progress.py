@@ -103,7 +103,8 @@ def tool_public_progress(call: Any) -> list[dict[str, Any]]:
         pattern = public_text(arguments.get("pattern"), limit=120)
         if (metadata.get("count") == 0 and not str(getattr(call, "output", "") or "").strip()
                 and pattern and re.fullmatch(r"[\w.-]+", pattern) and pattern not in {".", ".."}):
-            return [{"topic": "missing-file:" + pattern.casefold(), "text": f"当前检索范围内没有找到 {pattern}，因此还没有可读取的内容；这个结果只说明该范围内未匹配到文件。", "source_refs": [str(call.call_id)], "epistemic_status": "unknown"}]
+            return [{"topic": "missing-file:" + pattern.casefold(), "text": f"这次搜索的范围内没有找到 {pattern}。",
+                     "source_refs": [str(call.call_id)], "epistemic_status": "unknown"}]
     if state != "completed" or not isinstance(metadata, dict) or metadata.get("ok") is not True:
         return []
     public = metadata.get("public_progress")

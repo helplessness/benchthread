@@ -191,6 +191,44 @@ export function mergeToolCalls(existing: ToolCall[] = [], incoming: ToolCall[] =
   return merged;
 }
 
+function isAssistantPlaceholder(message?: Message): boolean {
+  return message?.role === 'assistant' && !message.content?.trim()
+    && !message.tool_calls?.length && !message.process_notes?.length && !message.content_blocks?.length;
+}
+
+/** A silent tool request can start before any assistant text has arrived. */
+export function applyAssistantToolEvent(messages: Message[], messageId: string, tool: ToolCall): Message[] {
+  const updated = [...messages];
+  let index = messageId ? updated.findIndex(item => item.id === messageId) : -1;
+  // Preloaded tools can report their user parent ID. Never give an
+  // assistant the user's ID or attach a late receipt to unrelated prose.
+  if (index >= 0 && updated[index].role !== 'assistant') {
+    messageId = '';
+    index = -1;
+  }
+  if (index < 0 && !messageId) {
+    for (let i = updated.length - 1; i >= 0 && updated[i].role !== 'user'; i--) {
+      if (updated[i].role !== 'assistant') continue;
+      if (index < 0) index = i;
+      if (tool.call_id && updated[i].tool_calls?.some(call => call.call_id === tool.call_id)) {
+        index = i;
+        break;
+      }
+    }
+  }
+  if (index < 0 && isAssistantPlaceholder(updated[updated.length - 1])) {
+    index = updated.length - 1;
+    updated[index] = { ...updated[index], id: messageId || updated[index].id };
+  }
+  if (index < 0) {
+    index = updated.length;
+    updated.push({ id: messageId || generateId(), role: 'assistant', content: '', created_at: Date.now() });
+  }
+  const target = updated[index];
+  updated[index] = { ...target, tool_calls: mergeToolCalls(target.tool_calls, [tool]) };
+  return updated;
+}
+
 function normalizeSubagentFinalResponse(value: string): string {
   return String(value || '').replace(/^✅\s*最终回答:\s*/, '').trim();
 }
@@ -544,42 +582,6 @@ export async function sendMessage(message: string, options: SendMessageOptions =
           return;
         }
 
-        const upsertToolCallOnAssistant = (
-          toolName: string,
-          toolArgs: Record<string, any>,
-          callId: string | undefined,
-          scopeSessionId: string,
-          messageId = '',
-        ) => {
-          updateSessionMessages(scopeSessionId, (prev) => {
-            const updated = [...prev];
-            let targetIndex = messageId
-              ? updated.findIndex((item) => item.id === messageId && item.role === 'assistant')
-              : -1;
-            if (targetIndex < 0) {
-              targetIndex = updated.length - 1;
-              while (targetIndex >= 0 && updated[targetIndex]?.role !== 'assistant') {
-                targetIndex -= 1;
-              }
-            }
-            const target = updated[targetIndex];
-            if (!target || target.role !== 'assistant') return updated;
-
-            updated[targetIndex] = {
-              ...target,
-              tool_calls: mergeToolCalls(target.tool_calls || [], [
-                {
-                  tool_name: toolName,
-                  arguments: toolArgs || {},
-                  call_id: callId,
-                  state: 'running',
-                },
-              ]),
-            };
-            return updated;
-          });
-        };
-
         const upsertStreamedAssistantText = (
           payload: {
             message_id?: string;
@@ -610,14 +612,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
             if (targetIndex < 0) {
               const lastIndex = updated.length - 1;
               const last = updated[lastIndex];
-              const reusablePlaceholder = Boolean(
-                last &&
-                last.role === 'assistant' &&
-                !String(last.content || '').trim() &&
-                !(last.tool_calls && last.tool_calls.length > 0) &&
-                !(last.process_notes && last.process_notes.length > 0),
-              );
-              if (reusablePlaceholder) {
+              if (isAssistantPlaceholder(last)) {
                 targetIndex = lastIndex;
               } else {
                 updated.push({
@@ -751,13 +746,16 @@ export async function sendMessage(message: string, options: SendMessageOptions =
                 });
               }
               if (toolEvent.tool_name && targetSessionId) {
-                upsertToolCallOnAssistant(
-                  toolEvent.tool_name,
-                  toolEvent.tool_args || {},
-                  String(toolEvent.call_id || '').trim() || undefined,
-                  targetSessionId,
+                updateSessionMessages(targetSessionId, prev => applyAssistantToolEvent(
+                  prev,
                   String(toolEvent.message_id || '').trim(),
-                );
+                  {
+                    tool_name: toolEvent.tool_name,
+                    arguments: toolEvent.tool_args || {},
+                    call_id: String(toolEvent.call_id || '').trim() || undefined,
+                    state: 'running',
+                  },
+                ));
               }
             } else if (data.status === 'usage') {
               const usageEvent = data as UsageStatusEvent;
@@ -870,11 +868,8 @@ export async function sendMessage(message: string, options: SendMessageOptions =
                 if (targetIndex < 0) {
                   const lastIndex = updated.length - 1;
                   const last = updated[lastIndex];
-                  if (
-                    last &&
-                    last.role === 'assistant' &&
-                    !String(last.content || '').trim()
-                  ) {
+                  if (isAssistantPlaceholder(last) ||
+                      (!incomingMessageId && last?.role === 'assistant' && !last.content?.trim())) {
                     targetIndex = lastIndex;
                   } else {
                     updated.push({
@@ -932,28 +927,9 @@ export async function sendMessage(message: string, options: SendMessageOptions =
             const sanitizedToolCall = sanitizeToolCall(toolEvent.tool_call);
             if (targetSessionId) {
               if (sanitizedToolCall) {
-                updateSessionMessages(targetSessionId, (prev) => {
-                  const updated = [...prev];
-                  const messageId = String(toolEvent.message_id || '').trim();
-                  let targetIndex = messageId
-                    ? updated.findIndex((item) => item.id === messageId && item.role === 'assistant')
-                    : -1;
-                  if (targetIndex < 0) {
-                    targetIndex = updated.length - 1;
-                    while (targetIndex >= 0 && updated[targetIndex]?.role !== 'assistant') {
-                      targetIndex -= 1;
-                    }
-                  }
-                  const target = updated[targetIndex];
-                  if (!target || target.role !== 'assistant') return updated;
-
-                  const mergedToolCalls = mergeToolCalls(target.tool_calls || [], [sanitizedToolCall]);
-                  updated[targetIndex] = {
-                    ...target,
-                    tool_calls: mergedToolCalls.length > 0 ? mergedToolCalls : undefined,
-                  };
-                  return updated;
-                });
+                updateSessionMessages(targetSessionId, prev => applyAssistantToolEvent(
+                  prev, String(toolEvent.message_id || '').trim(), sanitizedToolCall,
+                ));
               }
               sessionStore.setSessionRunningTool(targetSessionId, null);
             } else if (!targetSessionId) {

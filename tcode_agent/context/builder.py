@@ -12,7 +12,7 @@ from typing import Any, Optional
 
 from ..checkpoint.manager import Checkpoint
 from ..checkpoint.milestone import merge_user_directives
-from ..message_context import is_real_user_message, latest_user_goal
+from ..message_context import commentary_start, is_real_user_message, latest_user_goal
 from ..types import Message
 
 
@@ -373,7 +373,27 @@ class ModelContextBuilder:
                     selected_by_index[index] = mandatory
                     remaining -= _message_chars(mandatory)
 
+        # A sequence of silent tool calls can otherwise evict the question
+        # the assistant last said it would check. Keep only the public text
+        # if its original request no longer fits, never its private metadata.
+        anchor = None
+        anchor_index = commentary_start(messages) if remaining >= 1000 else None
+        if anchor_index is not None:
+            message = messages[anchor_index]
+            if (message.presentation == "commentary" and message.content
+                    and not (message.metadata or {}).get("host_tool_dispatch")):
+                preview = self._trim_text(message.content, min(240, remaining // 10))
+                anchor = Message("assistant", "[此前的公开说明，不代表已完成]\n" + preview,
+                                 id=message.id, presentation="commentary")
+                remaining -= _message_chars(anchor)
+
         for index in range(len(trimmed_messages) - 1, -1, -1):
+            if anchor is not None and index == anchor_index:
+                remaining += _message_chars(anchor)
+                if _message_chars(trimmed_messages[index]) > remaining:
+                    selected_by_index[index] = anchor
+                    remaining -= _message_chars(anchor)
+                    continue
             if index in mandatory_indices or remaining <= 0:
                 continue
             message = trimmed_messages[index]
