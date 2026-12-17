@@ -1,10 +1,15 @@
 import MarkdownContent from './MarkdownContent';
 import EvidenceBookmark from './EvidenceBookmark';
+import { Portal } from 'solid-js/web';
+import WikiSourcePane from './WikiSourcePane';
+import WikiPdfPreview, { type WikiPdfTarget } from './WikiPdfDrawer';
+import { readSize } from '../utils/wikiReader';
+import './WikiArticle.css';
 import { sourceTitle, wikiLocator } from '../utils/wikiSources';
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup } from 'solid-js';
 import { openCitation, type CitationRef } from '../utils/citations';
 import { evidenceKindLabel, graphEdgeTypeLabel, graphNodeTypeLabel, readableSourceLabel, shortDisplayPath, stringifyEvidenceItem } from '../utils/evidenceDisplay';
-import { evidenceImageUrl, evidenceMaintenance, resolveCitation, type CitationRecord, type EvidenceNode, type EvidenceMaintenance } from '../api/evidence';
+import { evidenceCheckLabel, evidenceImageUrl, evidenceMaintenance, resolveCitation, type CitationRecord, type EvidenceNode, type EvidenceMaintenance } from '../api/evidence';
 import ImageLightbox, { type LightboxImageSource } from './ImageLightbox';
 import './EvidencePanel.css';
 import type { SessionReading } from '../stores/sessionPlaces';
@@ -33,11 +38,11 @@ const semanticCopy: Record<EvidenceMaintenance['semantic'], string> = {
   degraded: '语义检索暂不可用，已退回关键词检索', unavailable: '语义索引依赖不可用，当前使用关键词检索',
 };
 const phaseCopy: Record<string, string> = { lexical: '更新检索索引', semantic: '更新语义索引', assets: '校验来源文件', done: '维护完成' };
-const healthCopy = { pass: '基础检查通过', warn: '存在提醒', fail: '检查未通过' };
 const tabs = ['原文', '图片', '关联', '检查'] as const;
 type Tab = typeof tabs[number];
 
 export default function EvidencePanel(props: {
+  active?: boolean;
   reading?: SessionReading;
   request?: { ref: CitationRef; key: number }; workspaceId: string; sessionId?: string; onClose?: () => void; onLoaded?: () => void;
 }) {
@@ -55,6 +60,8 @@ export default function EvidencePanel(props: {
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal('');
   const [record, setRecord] = createSignal<CitationRecord>();
+  const [pdf, setPdf] = createSignal<WikiPdfTarget>();
+  createEffect(() => { if (props.active === false) setPdf(undefined); });
   const [tab, setTab] = createSignal<Tab>('原文');
   const [retry, setRetry] = createSignal(0);
   const [lightbox, setLightbox] = createSignal<LightboxImageSource | null>(null);
@@ -70,6 +77,7 @@ export default function EvidencePanel(props: {
     const request = props.request, workspaceId = props.workspaceId, sessionId = props.sessionId || '';
     retry();
     const current = ++sequence;
+    setPdf(undefined);
     controller?.abort(); setRecord(undefined); setError(''); setLoading(false); setMaintenance(undefined); setMaintenanceError(''); setSubmitting(false);
     setTab('原文'); setLightbox(null); setImageLimit(12); setFailedImages([]);
     if (!request?.ref.id || !workspaceId) return;
@@ -153,12 +161,25 @@ export default function EvidencePanel(props: {
         <Show when={!error()} fallback={<div class="evidence-notice" data-state="fail" role="alert">{error()}<button type="button" onClick={() => setRetry(value => value + 1)}>重试</button></div>}>
           <Show when={record()} fallback={<p class="evidence-empty">当前没有打开的来源。</p>}>
             {item => <>
-              <div class="evidence-notice" data-state={item().state} role="status">{stateCopy[item().state]}</div>
+              <div class="evidence-notice" data-state={item().state} role="status">
+                <Show when={item().support_check} fallback={stateCopy[item().state]}>{scope =>
+                  <>已检查 {scope().checked}/{scope().total} 条关联依据 · 请逐条查看，整页尚未核实</>
+                }</Show>
+              </div>
               <Show when={!['missing', 'forbidden'].includes(item().state)}>
                 <h3 class="evidence-title">{sourceTitle(item(), evidenceKindLabel(item().kind) || '证据原文')}</h3>
-                <Show when={props.request?.ref.kind==='evidence' && item().evidence_id}>{id=>
-                  <EvidenceBookmark id={id()} workspace={props.workspaceId} origin="chat"/>
-                }</Show>
+                <Show when={item().evidence_id}>
+                  <div class="evidence-paper-actions">
+                    <EvidenceBookmark id={item().evidence_id!} workspace={props.workspaceId} origin="chat"/>
+                    <Show when={item().state === 'available' && item().paper_preview}>{preview =>
+                      <button type="button" onClick={() => {
+                        const { doc_id, page, page_span: pages } = preview();
+                        const pageRange = pages && pages.length > 1 ? [pages[0], pages[pages.length - 1]] as const : undefined;
+                        setPdf({docId: doc_id, title: sourceTitle(item()), pageNumber: page || undefined, pageRange});
+                      }}>打开原文 PDF{preview().page ? ' 第 ' + preview().page + ' 页' : ''}</button>
+                    }</Show>
+                  </div>
+                </Show>
                 <Show when={location()}><p class="evidence-locator">{location()}</p></Show>
                 <Show when={item().source_path || item().source_id}><p class="evidence-source">来源：{readableSourceLabel(shortDisplayPath(item().source_path || item().source_id), '已关联的来源资料')}</p></Show>
                 <nav class="evidence-tabs" role="tablist" aria-label="证据详情">
@@ -166,6 +187,17 @@ export default function EvidencePanel(props: {
                 </nav>
                 <div id={`${id}-content`} role="tabpanel" aria-labelledby={`${id}-tab-${tabs.indexOf(tab())}`} tabIndex={0} class="evidence-tab-content">
                   <Show when={tab() === '原文'}>
+                    <Show when={item().supporting?.length}>
+                      <details class="evidence-details" open>
+                        <summary>关联依据 · {item().supporting?.length}</summary>
+                        <For each={item().supporting}>{source =>
+                          <button type="button" class="evidence-related-source" title={source.label}
+                            onClick={event => openCitation({kind: 'knowledge', id: source.reference}, event.currentTarget)}>
+                            {wikiLocator(source.locator || '') || readableSourceLabel(source.label, '查看来源')} ↗
+                          </button>
+                        }</For>
+                      </details>
+                    </Show>
                     <Show when={primaryText()} fallback={<p class="evidence-empty">该记录没有可展示的原文摘录。</p>}><div class="evidence-quote"><MarkdownContent content={primaryText()} allowSessionActions={false}/></div></Show>
                     <Show when={(item().citations || []).length}><details class="evidence-details"><summary>更多定位 · {item().citations?.length}</summary><For each={item().citations || []}>{citation => <pre>{stringifyEvidenceItem(citation)}</pre>}</For></details></Show>
                   </Show>
@@ -198,7 +230,7 @@ export default function EvidencePanel(props: {
                       <Show when={maintenanceError()}><p role="alert">{maintenanceError()}</p></Show>
                     </div>}</Show>
                     <Show when={item().doctor} fallback={<p class="evidence-empty">该来源类型暂不提供证据账本健康检查。</p>}>{doctor => <>
-                      <div class="evidence-notice" data-state={doctor().status} role="status">{healthCopy[doctor().status]} · {doctor().issue_count} 个问题</div>
+                      <div class="evidence-notice" data-state={doctor().status} role="status">{evidenceCheckLabel(doctor())}</div>
                       <p class="evidence-source">已检查 {doctor().checked_record_count} 条证据<Show when={doctor().truncated}> · 本次为部分检查</Show></p>
                       <Show when={doctor().asset_checks?.file_count}><p class="evidence-source">来源文件：已检查 {doctor().asset_checks?.checked_file_count} 个 · 内容已校验 {doctor().asset_checks?.verified_file_count} 个</p></Show>
                       <Show when={doctor().storage_integrity === 'not_checked'}><p class="evidence-source">本次检查针对引用记录，不包含全库完整性扫描。</p></Show>
@@ -213,5 +245,10 @@ export default function EvidencePanel(props: {
       </Show>
     </div>
     <ImageLightbox image={lightbox()} onClose={() => setLightbox(null)} />
+    <Show when={pdf()}>{target =>
+      <Portal><WikiSourcePane anchor={pane} fontSize={readSize()} pdf onClose={() => setPdf(undefined)}>
+        <WikiPdfPreview target={target()} workspaceId={props.workspaceId}/>
+      </WikiSourcePane></Portal>
+    }</Show>
   </section>;
 }

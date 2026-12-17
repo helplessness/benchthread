@@ -1252,7 +1252,7 @@ async def paper_wiki_claim_evidence(
         access = _paper_wiki_access_for_request(
             request, workspace_id, source_id=source_id
         )
-        result = await asyncio.to_thread(access.store.claim_evidence, claim_id)
+        result = await asyncio.to_thread(access.store.claim_evidence, claim_id, expand_source=not access.scope)
         _paper_wiki_require_scoped_page(access, result.get("claim") or {})
         if access.scope and result["claim"].get("page_status") == "archived":
             raise HTTPException(404, "Wiki page not found or no longer shared")
@@ -1540,6 +1540,9 @@ async def paper_wiki_proposals(
                     filtered.pop("applied_operations", None)
                     visible.append(filtered)
             return {"proposals": visible, "count": len(visible), "read_only": True}
+        from . import wiki_review
+        policy = await asyncio.to_thread(wiki_review.read, access.store, wiki_review.POLICY, wiki_review.DEFAULT_POLICY)
+        result["review_mode"] = policy["mode"]
         return result
     except Exception as exc:
         raise _paper_wiki_http_error(exc) from exc
@@ -1563,7 +1566,7 @@ async def paper_wiki_proposal(
             proposal = _paper_wiki_filter_proposal_for_scope(
                 access.store, proposal, access.scope
             )
-        elif proposal.get("status") == "pending_review" and proposal.get("trigger_kind") in ("paper_ingest", "paper_extraction"):
+        elif proposal.get("status") in ("pending_review", "deferred") and proposal.get("trigger_kind") in ("paper_ingest", "paper_extraction"):
             from . import wiki_verification
             await asyncio.to_thread(wiki_verification.module(access.store).review.annotate_pending, access.store, proposal)
         return proposal
@@ -1579,6 +1582,32 @@ async def wiki_review_action(proposal_id: str, payload: dict[str, Any], request:
             raise HTTPException(403, "共享来源仅可阅读")
         store, context = _paper_wiki_store_for_request(request, str(payload.get("workspace_id") or ""))
         action = payload.get("action")
+        if action == "identity_advice":
+            from . import wiki_review_process
+            return await wiki_review_process.advise(store, proposal_id, payload)
+        if action in {"ignore", "clear", "restore", "restore_all", "undo_clear", "adopt"}:
+            result = await asyncio.to_thread(store.review_remainder, proposal_id, context.user_id, payload,
+                                            shared=lambda page: _wiki_page_has_active_share(page, context))
+            if action == "adopt":
+                _schedule_paper_wiki_vector_rebuild(store, actor=context.user_id)
+            return result
+        if action in {"process", "delegate", "retry_held"}:
+            return await wiki_review.start(
+                store, proposal_id, context.user_id, payload, library=_evidence_library(store),
+                shared=lambda page: _wiki_page_has_active_share(page, context))
+        if action == "approve_low":
+            result = await asyncio.to_thread(wiki_review.approve_low, store, proposal_id, context.user_id, payload)
+            _schedule_paper_wiki_vector_rebuild(store, actor=context.user_id)
+            return {k: result.get(k) for k in ("approved_count", "remaining_proposal_id", "applied_page_ids")}
+        if action == "resolve_identity":
+            return await asyncio.to_thread(
+                store.resolve_review_identity, proposal_id, actor=context.user_id,
+                expected_hash=payload.get("hash"), key=payload.get("key"),
+                fingerprint=payload.get("fingerprint"), choice=payload.get("choice"))
+        if action == "resolve_conflicts":
+            return await asyncio.to_thread(
+                store.resolve_review_conflicts, proposal_id, actor=context.user_id,
+                expected_hash=payload.get("hash"), choices=payload.get("choices"))
         if action == "measurements":
             library = _evidence_library(store) if payload.get("mode") == "suggest" else None
             return await wiki_review.measurement_action(store, proposal_id, context.user_id, payload, library=library)
@@ -1595,12 +1624,14 @@ async def wiki_review_action(proposal_id: str, payload: dict[str, Any], request:
             return result
         if action == "read":
             return await asyncio.to_thread(wiki_review.state, store, proposal_id, context.user_id)
+        if action == "progress":
+            return await asyncio.to_thread(wiki_review.progress, store, proposal_id, context.user_id, payload)
         if action == "save":
             return await asyncio.to_thread(wiki_review.save, store, proposal_id, context.user_id, payload)
         if action == "start":
             return await wiki_review.start(store, proposal_id, context.user_id, payload)
         if action == "cancel":
-            return wiki_review.cancel(store, proposal_id)
+            return wiki_review.cancel(store, proposal_id, payload.get("job_id"))
         raise HTTPException(400, "未知审核操作")
     except Exception as exc:
         raise _paper_wiki_http_error(exc) from exc
@@ -1706,12 +1737,13 @@ async def paper_wiki_jobs(
     workspace_id: str = "",
     status: str = "",
     limit: int = 30,
+    include_active_reviews: bool = False,
 ):
     try:
         store, _ = _paper_wiki_store_for_request(request, workspace_id)
         from .wiki_review import reconcile
         def jobs():
-            result = store.list_jobs(status=status, limit=limit)
+            result = store.list_jobs(status=status, limit=limit, include_active_reviews=include_active_reviews)
             refreshed = [reconcile(store, j) for j in result["jobs"]]
             result["jobs"] = [j for j in refreshed if not status or j["status"]==status]
             result["count"] = len(result["jobs"])
@@ -1790,7 +1822,9 @@ async def schedule_document_compile(store, doc_id, actor, cfg, *, subset=None):
                         await wiki_evidence.schedule(store, library, doc_id, visuals=False, actor=actor, automatic=True)
                     except Exception:
                         proposal["coverage"].setdefault("warnings", []).append("后台证据同步未启动，请在证据库中重试。")
-                store.update_job(job_id, status="completed", progress=1, message="抽取完成，请审核",
+                incomplete = proposal["coverage"].get("incomplete_chunks", 0)
+                message = (f"已生成提案，{incomplete} 个片段未完成，可补抽" if incomplete else "抽取完成，请审核")
+                store.update_job(job_id, status="completed", progress=1, message=message,
                                  result={"proposal_id": proposal["proposal_id"], "coverage": proposal["coverage"]})
             except (Exception, asyncio.CancelledError) as exc:
                 store.update_job(job_id, status="failed", progress=1,

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { sourceLayout, sourceWidth } from './wikiReader';
-import { measurementConditions, measurementDetails, paperSource, sourceTitle, wikiLocator } from './wikiSources';
+import { anchorLabel, measurementConditions, measurementDetails, paperSource, sourceTitle, wikiLocator } from './wikiSources';
 import type { WikiClaim, WikiMeasurementScope } from '../api/paperWiki';
 
 describe('Wiki 阅读侧栏', () => {
@@ -51,6 +51,14 @@ describe('Wiki 原文定位', () => {
     expect(paperSource({...source, wiki_anchor:{page:0, page_span:[2,3]}}, claim).pageRange).toEqual([2,3]);
     expect(paperSource({...source, wiki_anchor:{page:3, page_span:[2,3]}}, claim).pageRange).toBeUndefined();
     expect(paperSource({...source, wiki_anchor:{page:0, page_span:[4,2]}}, claim).pageRange).toBeUndefined();
+  });
+  it('已确认跨页的原句显示页码范围，限定同一来源的高亮', () => {
+    const anchor = {precision: 'span', page: 2, page_span: [2, 3]};
+    const record = {...source, wiki_anchor: anchor, wiki_quote: 'The first reading'};
+    expect(anchorLabel(anchor)).toBe('第 2–3 页');
+    expect(paperSource(record, claim)).toMatchObject({pageRange: [2, 3], quote: record.wiki_quote});
+    expect(paperSource(record, claim).pageNumber).toBeUndefined();
+    expect(paperSource({...record, citations:[{doc_id:'other'}]}, claim).quote).toBe('');
   });
   it('只在完整行逐项吻合且可靠时限定高亮列', () => {
     const anchor = {page:2, precision:'cell', column_index:2, row:['Alpha','24','36']};

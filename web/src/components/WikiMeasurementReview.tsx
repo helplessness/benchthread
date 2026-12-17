@@ -222,36 +222,37 @@ export default function WikiMeasurementReview(props: {
               <strong>{row.label || '未注明对象'} · 已选 {checked().length} 条</strong>
               <Show when={row.status === '待归属' && row.label && visible().some(r => sameGroup(row, r) && !checked().includes(r)) && checked().length < 100}>
                 <button type="button" onClick={() => select([row, ...visible().filter(r => r !== row && sameGroup(row, r))].slice(0, 100))}>
-                  选中同名对象（最多 100 条）
+                  选中同名对象
                 </button>
               </Show>
               <button type="button" onClick={() => select([])}>取消选择</button>
             </div>
             <Show when={row.status === '待核实'} fallback={<>
-              <Show when={row.suggested}><p class="wm-help">原始类型建议：{row.suggested}</p></Show>
               <details>
                 <summary>对照摘录</summary>
+                <Show when={row.suggested}><p class="wm-help">建议类型：{row.suggested}</p></Show>
                 <For each={checked()}>{item => <blockquote>{item.quote}</blockquote>}</For>
               </details>
               <div class="wm-options">
                 <button class="wk-action" type="button" aria-pressed={!propose()} onClick={() => setPropose(false)}>选择条目</button>
                 <button class="wk-action" type="button" aria-pressed={propose()} onClick={() => setPropose(true)}>新建条目</button>
                 <Show when={props.allowAgent && !propose()}>
-                  <button type="button" class="wm-side" disabled={asking() || props.disabled} onClick={suggest}>
-                    {asking() ? checking() : '请 Agent 建议归属 · 最多 '+Math.ceil(checked().length/12)+' 次'}
+                  <button type="button" class="wm-side" disabled={asking() || props.disabled}
+                    title={'最多请求模型 '+Math.ceil(checked().length/12)+' 次'} onClick={suggest}>
+                    {asking() ? checking() : '请 Agent 建议归属'}
                   </button>
                   <Show when={asking() && checked().length>12}><button type="button" disabled={stop()} onClick={()=>setStop(true)}>停止后续请求</button></Show>
                 </Show>
               </div>
               <Show when={propose()} fallback={<>
                 <Show when={props.allowAgent && suggestion()}>{s => <div class="wm-suggestion" role="status">
-                  <strong>{s().option?.title || '暂无可靠建议'}</strong> · {s().reason} · {s().calls} 次新请求
+                  <strong title={s().calls+' 次新请求'}>{s().option?.title || '暂无可靠建议'}</strong> · {s().reason}
                   <WikiVerificationContext sources={s().context}/>
                   <Show when={s().option}>{o =>
                     <button type="button" onClick={() => setChoice(o())}>使用建议</button>
                   }</Show>
                 </div>}</Show>
-                <input aria-label="搜索已有条目" type="search" maxLength={200} placeholder="搜索本工作区的条目或别名"
+                <input aria-label="搜索已有条目" type="search" maxLength={200} placeholder="搜索条目或别名"
                   value={search()} onInput={e => { setSearch(e.currentTarget.value); setChoice(); }} />
                 <Show when={options()}>
                   <select aria-label="目标实体" onChange={e => setChoice(available()[Number(e.currentTarget.value)])}>
@@ -259,7 +260,6 @@ export default function WikiMeasurementReview(props: {
                     <For each={available()}>{(o, i) => <option value={i()} selected={o === choice()}>{label(o)}</option>}</For>
                   </select>
                 </Show>
-                <Show when={choice()}>{o => <p>归属到：<strong>{label(o())}</strong></p>}</Show>
               </>}>
                 <div class="wm-fields">
                   <label>条目名称<input required maxLength={200} name="title" value={row.label} /></label>
@@ -268,15 +268,15 @@ export default function WikiMeasurementReview(props: {
                     <For each={Object.entries(options()?.types || {})}>{([id, text]) => <option value={id}>{text}</option>}</For>
                   </select></label>
                 </div>
-                <button class="wm-type" type="button" onClick={props.onTypes}>没有合适的类型？前往实体类型管理</button>
+                <button class="wm-type" type="button" onClick={props.onTypes}>管理类型</button>
               </Show>
               <Show when={loading()}><p role="status">正在读取条目…</p></Show>
               <Show when={lookupError()}><p role="alert">{lookupError()}</p></Show>
             </>}>
               <p class="wm-issue">{row.issue}</p>
               <Show when={props.allowAgent}>
-                <button type="button" class="wm-side" disabled={asking()||props.disabled} onClick={suggest}>
-                  {asking()?checking():'Agent 核对读数 · 最多 1 次'}
+                <button type="button" class="wm-side" disabled={asking()||props.disabled} title="最多请求模型 1 次" onClick={suggest}>
+                  {asking()?checking():'Agent 核对读数'}
                 </button>
                 <Show when={suggestion()}>{answer=><div class="wm-suggestion" role="status">
                   {answer().reason}

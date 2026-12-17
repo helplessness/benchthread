@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import closing
 from copy import deepcopy
 import json
+import re
 
 from . import measurements, provenance
 from .identity import entity_key
@@ -38,7 +39,7 @@ def annotate_pending(store, p):
     """Project live checks onto the owner review view only, not the hashed operations."""
     from tcode_agent.evidence import EvidenceStore
 
-    if p["status"] != "pending_review" or p["trigger_kind"] not in ("paper_ingest", "paper_extraction"):
+    if p["status"] not in ("pending_review", "deferred") or p["trigger_kind"] not in ("paper_ingest", "paper_extraction"):
         return p
     candidates = [c for _, (_, c) in entries(p) if not c["scope"].get("verification_issue")]
     if candidates:
@@ -180,7 +181,7 @@ def destination(store, db, p, target, doc_id):
     return i, dest
 
 
-def revise(store, db, p, ids, target, actor, *, correction=None):
+def revise(store, db, p, ids, target, actor, *, correction=None, automatic=False):
     from tcode_agent.evidence import EvidenceStore
 
     chosen = select(p, ids)
@@ -210,13 +211,13 @@ def revise(store, db, p, ids, target, actor, *, correction=None):
         page = ops[i]["page"]
         claim = next(c for c in page["claims"] if c["claim_id"] == change["claim_id"])
         scope = claim["scope"]
-        issue = provenance.review_problem(claim, records, p["validation"].get("evidence_snapshot"))
+        issue = provenance.review_problem(claim, records, provenance.claim_snapshot(p, claim))
         if issue or not claim.get("evidence_ids"):
             raise WikiConflictError(issue or "原文证据不可用，请重新提取")
         old = claim["statement"]
         if correction is not None:
             scope["verification_issue"] = measurements.current_issue(claim, records)
-            check_correction(scope, correction, records[claim["evidence_ids"][0]])
+            check_correction(scope, correction, records[claim["evidence_ids"][0]], automatic=automatic)
         else:
             issue = measurements.source_issue(scope, records, claim["evidence_ids"])
             if issue:
@@ -229,7 +230,9 @@ def revise(store, db, p, ids, target, actor, *, correction=None):
                          entity={"title": dest["title"], "canonical_key": dest["canonical_key"]},
                          protein_key=dest["canonical_key"] if dest["page_type"] == "protein" else "")
             scope["measurement"]["entity"] = dest["title"]
-        scope["reviewed_edit"] = {"actor": actor, "parent": p["proposal_id"], "original": old}
+        edit = scope.get("reviewed_edit") or {}
+        original = edit.get("original", old) if automatic and edit.get("parent") == p["proposal_id"] else old
+        scope["reviewed_edit"] = {"actor": actor, "parent": p["proposal_id"], "original": original}
         claim["statement"] = statement(scope)
         if ops[i].get("before") and not ops[i].get("generated_content") and (
                 old in (page.get("content") or "") or old in (page.get("summary") or "")):
@@ -260,7 +263,7 @@ def revise(store, db, p, ids, target, actor, *, correction=None):
         p["base_revisions"] = {k: v for k, v in p["base_revisions"].items() if k in remaining}
 
 
-def check_correction(scope, correction, record):
+def check_correction(scope, correction, record, *, automatic=False):
     if not scope.get("verification_issue"):
         raise WikiValidationError("仅支持核实有疑问的测量")
     if set(correction) != {"value", "unit", "metric", "condition", "error", "quote"} or any(
@@ -278,6 +281,29 @@ def check_correction(scope, correction, record):
         raise WikiValidationError("请按原文订正单位与条件，不可清空后跳过核对")
     chunk = record.metadata.get("paper_chunk") or {"text": provenance.source_text(record)}
     previous = provenance.locate_chunk(scope, chunk)
+    if automatic:
+        if scope.get("reviewed_edit"):
+            raise WikiValidationError("保留已确认的原始修订")
+        if scope["measurement"].get("error") and not error:
+            raise WikiValidationError("自动订正不可删除误差")
+        if not previous.get("row_index"):
+            old, new = measurements.text(prior_quote), measurements.text(quote)
+            if (not old or measurements.text(chunk.get("text")).count(new) != 1
+                    or len(new) > len(old) + 360
+                    or (old in new and re.search(r"[。！？;；]|\.\s", new.replace(old, "")))
+                    or (re.search(r"\brespectively\b|分别", old) and new != old)):
+                raise WikiValidationError("原文并列、跨句或重复，不能自动改换引句")
+            before = scope["metrics"][0]
+            original = measurements.parse_number(scope["measurement"].get("raw_value", before["value"]),
+                                                 scope["measurement"].get("error"))
+            if (not original or not list(measurements._observed(old, value, error))
+                    or not list(measurements._observed(value, original[0]))
+                    or measurements.unit_key(before.get("unit")) != measurements.unit_key(unit)):
+                raise WikiValidationError("正文订正不能改换主值或单位")
+            if measurements.text(scope.get("conditions")) != measurements.text(condition):
+                raise WikiValidationError("正文修订不可自动更改条件")
+            if measurements.text(metric) in {measurements.text(unit), measurements.text(scope.get("entity_name"))}:
+                raise WikiValidationError("指标名不能仅为单位或测量对象")
     # A valid value from a different sample in the same table is not a
     # correction of this observation. Keep all unedited assay metadata.
     assay = scope.get("assay")
@@ -289,6 +315,8 @@ def check_correction(scope, correction, record):
                  source_quote=quote, conditions=condition)
     scope["measurement"].update(raw_value=value, error=error)
     location = provenance.locate_chunk(scope, chunk)
+    if automatic and previous.get("value_part") and previous["value_part"] != location.get("value_part"):
+        raise WikiValidationError("自动订正不能改换同一单元格内的另一项读数")
     if any(previous.get(k) and location.get(k) != previous[k] for k in ("row_index", "column_index")):
         raise WikiValidationError("请在原测量所在的行列中核实，不能换成其他单元格")
     old, new = measurements.text(prior_quote), measurements.text(quote)
@@ -297,8 +325,9 @@ def check_correction(scope, correction, record):
     issue = measurements.verify(scope, chunk, location)
     if issue:
         raise WikiValidationError(issue + "，请按原文订正或重新提取")
+    lines = [quote, location.get("header", "")] if location.get("column_index") else [quote]
     if ((not scope.get("attribution_pending") or measurements.mentions(scope.get("entity_name"), prior_quote))
-            and not measurements.mentions(scope.get("entity_name"), quote)):
+            and not any(measurements.mentions(scope.get("entity_name"), line) for line in lines)):
         raise WikiValidationError("引文中没有原始对象，请核对该行")
     scope["provenance"] = [{**{k: v for k, v in location.items() if k not in {"row", "headers"}},
                             "locator": f"表格 {chunk['table_id']}" if chunk.get("table_id") else "正文",

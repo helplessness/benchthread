@@ -63,6 +63,11 @@ class AgentPromptBuilder:
         try:
             session = await SessionManager.get(session_id)
             if session is None:
+                from ..runtime.model_calls import append_model_call, background_call_scope
+                if scope := background_call_scope():
+                    directory, job_id = scope
+                    await asyncio.to_thread(append_model_call, directory, {**record, "job_id": job_id})
+                    return
                 raise RuntimeError("model call session is not persisted")
             metadata = dict(getattr(session, "metadata", {}) or {})
             record = {**record, **{key: metadata[key] for key in

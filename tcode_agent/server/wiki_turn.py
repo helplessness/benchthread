@@ -87,6 +87,8 @@ async def receipt(jobs, notify, *, timeout=600, states=None, review_targets=None
                     label = "结论"
                 state = "待审核" if proposal["status"] == "pending_review" else proposal["status"]
                 title = f"研究 Wiki · {state}：{len(pages)} 项页面修改，{count} 条{label}。"
+                if incomplete := ((job.get("result") or {}).get("coverage") or {}).get("incomplete_chunks"):
+                    title += f"有 {incomplete} 个片段未完成，可在提案中补抽。"
                 warnings = (proposal.get("validation") or {}).get("warnings", [])
                 if compact and proposal["status"] == "pending_review":
                     if warnings:

@@ -51,10 +51,10 @@ async function exercise() {
   await click('.wiki-view-tabs button', '测量核验');
   await find('.wv-scope','已发布条目');
   await click('.wv-screen .we-empty button','查看待审核提案');
-  const first=await find('input[aria-label="选中提案 ' + marker.proposal_id + '"] + button');
+  const first=await find('button[data-review-id="' + marker.proposal_id + '"]');
   check(first.getBoundingClientRect().top<innerHeight*.28,'Proposal hidden by utility controls');
   window.openReview = async () => {
-  await click('input[aria-label="选中提案 ' + marker.proposal_id + '"] + button');
+  await click('button[data-review-id="' + marker.proposal_id + '"]');
   const panel = await find('.wm-toggle','待归属 3');
   const claim=await find('.wr-claim','样品 A');
   const inbox = document.querySelector('.wiki-inbox').getBoundingClientRect();
@@ -109,7 +109,6 @@ async function exercise() {
   await find('.wm-suggestion','薄膜样品');
   check(document.querySelector('.wm-editor [type=submit]').disabled, 'Suggestion selected without review');
   await click('.wm-suggestion button','使用建议');
-  await find('.wm-editor p','归属到');
   await wait(() => document.querySelector('.wm-editor select').selectedOptions[0]?.textContent.includes('薄膜样品'),
     'Suggestion and selected option disagree');
   fits();

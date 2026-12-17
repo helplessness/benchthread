@@ -241,8 +241,40 @@ export type WikiReviewSelection = {
   }>;
 };
 
+export type WikiSourceConflict = {
+  id: string;
+  key: string;
+  title: string;
+  claim: WikiClaim;
+  alternatives: {id: string; title: string; claim: WikiClaim; created_at: string}[];
+};
+
+export type WikiDisposition = {
+  version: string;
+  ignored: string[];
+  accepted: Record<string, string>;
+  reasons: Record<string, string>;
+  action?: string;
+};
+
 export type WikiProposal = {
+  unaccepted?: {version: string; count: number; ignored: number};
+  disposition?: WikiDisposition;
+  hold_reasons?: Record<string, string>;
   display_title?: string;
+  current_proposal_id?: string;
+  source_review?: {
+    kind: string;
+    mode: string;
+    title: string;
+    path?: string;
+    batch_count: number;
+    conflict_count: number;
+    duplicates: number;
+    published: number;
+    batches?: {proposal_id: string; mode: string; created_at: string}[];
+    conflicts?: WikiSourceConflict[];
+  };
   undone?: boolean;
   claim_count?: number;
   claim_change_count?: number;
@@ -356,6 +388,12 @@ export type WikiShareContext = {
   shares: WikiShareGrant[];
 };
 
+export type WikiReviewProgress = {
+  phase?: 'review'|'resolve'|'publish'; published?: number; held?: number; ignored?: number; already_present?: number; pages?: number;
+  total: number; reviewed: number; remaining: number; missing: number;
+  batch: number; batches: number; size?: number; retry?: boolean; cursor?: number;
+};
+
 export type WikiJob = {
   job_id: string;
   job_type: string;
@@ -363,7 +401,10 @@ export type WikiJob = {
   progress: number;
   message: string;
   payload: Record<string, unknown>;
-  result: Record<string, unknown>;
+  result: Record<string, unknown> & {live?: WikiReviewProgress; cursor?: number; remaining?: number;
+    published?: number; held?: number; ignored?: number; already_present?: number; resolved_versions?: number;
+    pages?: number; proposal_id?: string; remaining_proposal_id?: string;
+    approval_hash?: string; undone?: boolean; unchanged?: boolean; stopped?: boolean; failed_groups?: number};
   created_at: string;
   updated_at: string;
 };
@@ -601,7 +642,8 @@ export async function getWikiEvidence(evidenceIds: string[], workspaceId?: strin
   };
   const metrics = claim?.scope?.metrics;
   const preview = !sourceId && claim ? {
-    quote: claim.scope?.source_quote,
+    quote: claim.scope?.source_quote || (claim.origin === 'paper_library' && !claim.scope?.source_fact_id
+      ? claim.statement : undefined),
     metric: Array.isArray(metrics) && metrics.length === 1 ? metrics[0] : undefined,
   } : undefined;
   for (let i=0; i<ids.length; i+=500) {
@@ -800,7 +842,7 @@ export async function listWikiProposals(workspaceId?: string, status = '', sourc
   if (status) params.set('status', status);
   params.set('limit', '100');
   if(offset) params.set('offset',String(offset));
-  return requestJson<{ count: number; proposals: WikiProposal[]; has_more?:boolean }>(`/api/paper-wiki/proposals?${params}`);
+  return requestJson<{ count: number; proposals: WikiProposal[]; has_more?:boolean; review_mode?:ReviewPolicy['mode'] }>(`/api/paper-wiki/proposals?${params}`);
 }
 
 export async function getWikiProposal(proposalId: string, workspaceId?: string, sourceId?: string) {
@@ -811,17 +853,28 @@ export async function getWikiProposal(proposalId: string, workspaceId?: string, 
 }
 
 export type ReviewPolicy = {mode:'manual'|'assist'|'auto'; types:string[]; auto_files?:boolean};
+export type IdentityIssue = {
+  key: string; title: string; fingerprint: string; count: number;
+  options: {canonical_key:string; page_type:string; page_id?:string; revision?:number; title:string;
+    summary?:string; matches:string[]; same_name:boolean; exact_key:boolean; source_doc_ids?:string[]}[];
+};
+export type IdentityAdvice = {choice:string; reason:string};
 export type ReviewState = {
   policy: ReviewPolicy;
+  identities?: IdentityIssue[];
+  processed?: {proposal_id?:string; job_id?:string; checked:number; applied:number; corrections:number; assignments:number;
+    merged:number; failed:number; deferred:number; advice:Record<string, IdentityAdvice>;
+    resolved:number; versions?:Record<string, IdentityAdvice>; review_job_id?:string};
   retry_count?:number;
   draft?: {hash:string; selection:WikiReviewSelection; comment:string; reason:string; query:string;
     type:string; risk:string; group?:string; entry:number; page:number; size:number; claimPage:number; claimSize:number};
   review?: {hash:string; job_id:string; cached:number; model?:string; calls?:number; seconds?:number; tokens?:number; items:Record<string,{risk:string; reason:string; source:string}>};
 };
-export function reviewAction<T=ReviewState>(p: WikiProposal, workspace: string|undefined, action:string, args:Record<string,unknown>={}) {
+export type ReviewDelta = NonNullable<ReviewState['review']> & {offset:number;cursor:number};
+export function reviewAction<T=ReviewState>(p: Pick<WikiProposal,'proposal_id'|'proposal_hash'>, workspace: string|undefined, action:string, args:Record<string,unknown>={}, signal?:AbortSignal) {
   return requestJson<T>(`/api/paper-wiki/proposals/${encodeURIComponent(p.proposal_id)}/review`, {
     method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({workspace_id:workspace || '', hash:p.proposal_hash,action,...args}),
+    body:JSON.stringify({workspace_id:workspace || '', hash:p.proposal_hash,action,...args}), signal,
   });
 }
 
@@ -842,11 +895,12 @@ export function mergeWikiEntities(target: WikiPage, source: {page_id: string; re
   });
 }
 
-export async function listWikiJobs(workspaceId?: string, status = '') {
+export async function listWikiJobs(workspaceId?: string, status = '', signal?: AbortSignal) {
   const params = workspaceQuery(workspaceId);
   if (status) params.set('status', status);
+  else params.set('include_active_reviews', 'true');
   params.set('limit', '30');
-  return requestJson<{ count: number; jobs: WikiJob[] }>(`/api/paper-wiki/jobs?${params}`);
+  return requestJson<{ count: number; jobs: WikiJob[] }>(`/api/paper-wiki/jobs?${params}`, {signal});
 }
 
 export async function approveWikiProposal(

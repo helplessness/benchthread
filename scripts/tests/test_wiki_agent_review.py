@@ -29,6 +29,21 @@ def sample(tmp_path, monkeypatch):
     return store, p
 
 
+def test_alias_overlap_checks_page_type_without_auto_approving(sample):
+    store, p = sample
+    page = p["operations"][2]["page"]
+    page["aliases"] = ["EXAMPLE method"]
+    change = p["review_model"]["operations"][0]["claim_changes"][0]["change_id"]
+    assert not review.inputs(store, p)[change][1]
+    assert {issue["key"] for issue in store.review_identities(p)} == {"method:0", "method:2"}
+    page["page_type"] = "protein"
+    assert not store.review_identities(p)
+    _, reason, literal = review.inputs(store, p)[change]
+    assert not reason and not literal
+    page["aliases"] = ["unrelated"]
+    assert review.inputs(store, p)[change][2]
+
+
 def test_auto_review_with_scope_and_reauthorization(sample):
     store, p = sample
     pid = p["proposal_id"]
@@ -110,6 +125,66 @@ def test_review_one_and_continue(sample):
     assert len(first["items"]) == 2  # one model vote, one deterministic warning
     continued = asyncio.run(review.run(store,p,jid,"owner"))
     assert continued["cached"] == 1 and len(continued["items"]) == 3
+
+
+def test_scoped_review_reports_only_current_entry_and_keeps_other_verdicts(sample, monkeypatch):
+    store, p = sample
+    jid = store.create_job(job_type="wiki_review")["job_id"]
+    asyncio.run(review.run(store, p, jid, "owner"))
+    snapshots = []
+
+    async def timeout(store, batch):
+        snapshots.append(store.get_job(jid)["result"]["live"])
+        raise TimeoutError
+
+    monkeypatch.setattr(review, "judge", timeout)
+    result = asyncio.run(review.run(store, p, jid, "owner", force=True, operation_index=0))
+    assert [s["retry"] for s in snapshots] == [False, True]
+    assert all((s["total"], s["remaining"], s["reviewed"]) == (1, 1, 0) for s in snapshots)
+    assert result["cached"] == 1 and len(result["items"]) == 3
+    assert sum(v["risk"] == "unknown" for v in result["items"].values()) == 1
+
+
+def test_invalid_batch_does_not_count_as_reviewed(sample, monkeypatch):
+    store, p = sample
+    pid = p["proposal_id"]
+    attempts = []
+    monkeypatch.setattr(review, "REVIEW_BATCH", 1)
+
+    async def judge(store, batch):
+        jid = review.TASKS[(str(store.root), pid)][0]
+        attempts.append(store.get_job(jid)["result"]["live"])
+        answer = [] if len(attempts) < 3 else [{"id":batch[0]["id"], "risk":"medium", "reason":"check"}]
+        return answer, {"model":"mock", "tokens":1}
+
+    monkeypatch.setattr(review, "judge", judge)
+
+    async def exercise():
+        job = await review.start(store, pid, "owner", {"hash":p["proposal_hash"]})
+        await review.TASKS[(str(store.root), pid)][1]
+        done = store.get_job(job["job_id"])
+        assert done["result"]["partial"] and done["result"]["remaining"] == 1
+        assert done["result"]["missing"] == 1 and done["progress"] == pytest.approx(2/3)
+        assert [s["missing"] for s in attempts] == [0, 0, 1]
+        assert all((s["reviewed"],s["remaining"]) == (1, 2) for s in attempts)
+        assert not done["result"].get("approved")
+
+    asyncio.run(exercise())
+
+
+def test_large_queue_retains_live_reviews_without_expanding_history(sample):
+    store, _ = sample
+    old = store.create_job(job_type="wiki_review")
+    store.update_job(old["job_id"], status="completed", progress=1)
+    live = store.create_job(job_type="wiki_review")
+    store.update_job(live["job_id"], status="running", progress=.5)
+    for _ in range(35):
+        store.create_job(job_type="wiki_review")
+    assert store.list_jobs()["count"] == 30
+    active = store.list_jobs(include_active_reviews=True)["jobs"]
+    assert len(active) == 36 and active[-1]["job_id"] == live["job_id"]
+    assert old["job_id"] not in {row["job_id"] for row in active}
+    assert store.list_jobs(status="queued", limit=5, include_active_reviews=True)["count"] == 5
 
 
 def test_cancel_before_worker_starts(sample):

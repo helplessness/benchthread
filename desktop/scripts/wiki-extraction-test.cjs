@@ -56,7 +56,7 @@ app.whenReady().then(async () => {
     await files(desktop, [['input[name=extraction]', extraction], ['input[name=pdf]', pdf]]);
     if (example) {
       await ui(desktop, `
-        (await wait(() => find('button', '生成待审 Proposal'))).click();
+        (await wait(() => find('button', '提交审核'))).click();
         const index = await wait(() => document.querySelector('.wr-index'));
         if (!index.getClientRects().length) (await wait(() => find('.wr-jump', ''))).click();
         await wait(() => find('.wr-rows button', 'Alpha'));
@@ -79,8 +79,7 @@ app.whenReady().then(async () => {
         const click = async (selector, label = '') => (await wait(() => find(selector, label))).click();
         await click('.wk-source-header button', '关闭预览');
         await click('.wk-source-header button', '关闭证据');
-        await click('.wk-trigger[aria-label="更多操作"]');
-        await click('.wk-pop button', '实体类型管理');
+        await click('.wiki-view-tabs button', '实体类型');
         await click('.wk-trigger[aria-label="读物的更多操作"]');
         await click('.wk-pop button', '删除类型及页面');
         const input = await wait(() => document.querySelector('.wk-delete-type input'));
@@ -98,7 +97,7 @@ app.whenReady().then(async () => {
       return app.exit(0);
     }
     await ui(desktop, `
-      (await wait(() => find('button', '生成待审 Proposal'))).click();
+      (await wait(() => find('button', '提交审核'))).click();
       const approve = (root, text) => {
         const box = find('label', text, root)?.querySelector('input[type=checkbox]');
         if (!box) throw Error('Missing record: ' + text);
@@ -139,7 +138,7 @@ app.whenReady().then(async () => {
     `);
     await files(desktop, [['input[name=extraction]', extraction], ['input[name=pdf]', pdf]]);
     await ui(desktop, `
-      (await wait(() => find('button', '生成待审 Proposal'))).click();
+      (await wait(() => find('button', '提交审核'))).click();
       await wait(() => find('label', 'M002 · '));
       (await wait(() => find('button', '知识条目'))).click();
     `);

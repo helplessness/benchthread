@@ -283,6 +283,7 @@ class PaperWikiCompiler:
         *,
         doc_id: str,
         operations: list[dict[str, Any]],
+        anchors: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """校验暂存 Claim 的来源，并按需创建 Evidence 记录。"""
 
@@ -307,6 +308,11 @@ class PaperWikiCompiler:
                 chunk_id = str(scope.get("source_chunk_id") or "").strip()
                 if fact_id and fact_id not in fact_ids:
                     fact_ids.append(fact_id)
+                # Keep the fact's versioned excerpt unchanged. Fetch only its
+                # primary source chunk, including hits beyond the ingest cap.
+                if anchors and fact_id and not chunk_id:
+                    chunk_id = next((anchors[k] for k in scope.get("anchor_ids") or []
+                                     if isinstance(k, str) and k in anchors), "")
                 if chunk_id and chunk_id not in chunk_ids:
                     chunk_ids.append(chunk_id)
 
@@ -418,9 +424,12 @@ class PaperWikiCompiler:
 
         subset = options.pop("subset", None)
         failed_chunks = set()
-        task = asyncio.create_task(extract_entity_operations(
-            self.wiki_store, self.library_store, doc_id, progress=report, subset=subset, failed_chunks=failed_chunks,
-        ))
+        from tcode_agent.runtime.model_calls import background_model_calls
+        # create_task inherits this scope; the caller's chat keeps its own event sink.
+        with background_model_calls(self.wiki_store.state_root, job_id or doc_id):
+            task = asyncio.create_task(extract_entity_operations(
+                self.wiki_store, self.library_store, doc_id, progress=report, subset=subset, failed_chunks=failed_chunks,
+            ))
         try:
             while job_id and not (await asyncio.wait([task], timeout=2))[0]:
                 job = await asyncio.to_thread(self.wiki_store.get_job, job_id)
@@ -446,11 +455,13 @@ class PaperWikiCompiler:
             proposal = await asyncio.to_thread(
                 self.wiki_store.stage_proposal, operations=pages, trigger_kind="paper_ingest",
                 trigger_doc_ids=[doc_id], created_by=options["created_by"], parent_proposal_id=subset["parent"],
+                source_mode=subset.get("mode") or "subset",
                 warnings=["局部补抽：仅覆盖所选来源片段，请对照原提案核对，不代表完整论文。",*warnings])
         else:
             proposal = await asyncio.to_thread(self.compile_document, doc_id, extracted=extracted, **options)
         coverage.update(entity_pages=len(extracted[0]), warnings=proposal.get("validation", {}).get("warnings", extracted[2]))
         if failed_chunks:
+            coverage["incomplete_chunks"] = len(failed_chunks)
             import json
             self.wiki_store._set_meta_value("retry:"+proposal["proposal_id"], json.dumps(sorted(failed_chunks)))
         proposal["coverage"] = coverage
@@ -622,6 +633,8 @@ class PaperWikiCompiler:
         evidence_ensure = self._ensure_operation_evidence(
             doc_id=doc_id,
             operations=staged_operations,
+            anchors={str(a["anchor_id"]): str(a.get("chunk_id") or "")
+                     for a in record.get("evidence_anchors") or [] if isinstance(a, dict) and a.get("anchor_id")},
         )
         skipped = len(operations) - len(staged_operations)
         warnings = add_entity_findings(staged_operations, extracted) if extracted is not None else []
@@ -647,6 +660,7 @@ class PaperWikiCompiler:
         )
         proposal["evidence_ensure"] = evidence_ensure
         if (auto_approve_new_pages and not warnings and not any(extracted or ())
+                and not proposal["validation"].get("source_review", {}).get("batches")
                 and not proposal["validation"].get("warnings") and self._creates_only_new_pages(proposal)):
             applied = self.wiki_store.approve_and_apply_proposal(
                 str(proposal["proposal_id"]),

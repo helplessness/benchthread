@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from plugins.paper_research_workflow.wiki import background
 from plugins.paper_research_workflow.wiki.review import build_review_model, default_review_selection
-from tcode_agent.server import wiki_api
+from tcode_agent.server import wiki_api, wiki_review
 from tcode_agent.server.paper_wiki_loader import paper_wiki_module
 
 
@@ -21,6 +21,42 @@ def test_model_background_requires_explicit_review():
     changes = review["operations"][0]["claim_changes"]
     selected = default_review_selection(review)["operations"][0]["accepted_claim_change_ids"]
     assert selected == [changes[1]["change_id"]]
+
+
+def test_uncited_background_is_reviewed_for_content_not_citation(tmp_path, monkeypatch):
+    store = paper_wiki_module().PaperWikiStore(library_root=tmp_path / "library", workdir=str(tmp_path))
+    prepared = {"operations": [{"type": "upsert_page", "page": {
+        "canonical_key": "method:catalog", "title": "Catalog", "page_type": "method",
+    }}]}
+    background.attach_background(prepared, [{"key": "method:catalog", "entries": [
+        {"statement": "A catalog lists entries."}, {"statement": "Conflicting information."},
+    ]}])
+    p = store.stage_proposal(operations=prepared["operations"], trigger_kind="entity_background",
+                             trigger_doc_ids=[], created_by="owner", require_evidence=False)
+    a, b = wiki_review.inputs(store, p)
+    pid = p["proposal_id"]
+    old = {"hash": p["proposal_hash"], "job_id": "old", "items": {
+        a: {"risk": "high", "source": "rule", "reason": "缺少可读取的有效原文证据"},
+        b: {"risk": "high", "source": "rule", "reason": "原文主体待归属"}}}
+    wiki_review.write(store, "review:" + pid, old)
+    shown = wiki_review.state(store, pid, "owner")["review"]["items"]
+    assert shown[a]["risk"] == "medium" and "模型补充" in shown[a]["reason"]
+    assert shown[b]["risk"] == "high" and wiki_review.read(store, "review:" + pid) == old
+
+    async def assess(_, batch):
+        assert all(row["background"] and not row["source"] for row in batch)
+        return [{"id": a, "risk": "low", "reason": "内容自洽"},
+                {"id": b, "risk": "high", "reason": "与条目含义矛盾"}], {"model": "fixture", "tokens": 10}
+
+    monkeypatch.setattr(wiki_review, "judge", assess)
+    result = asyncio.run(wiki_review.run(store, p, store.create_job(job_type="wiki_review")["job_id"], "owner"))
+    assert result["items"][a]["risk"] == "medium" and "模型补充" in result["items"][a]["reason"]
+    assert result["items"][b]["risk"] == "high" and "矛盾" in result["items"][b]["reason"]
+    assert not wiki_review.apply_low(store, p, result, {}, "owner", explicit=True)
+    claims = p["review_model"]["operations"][0]["claim_changes"]
+    claims[0]["after"]["evidence_ids"] = ["unreadable-record"]
+    claims[1]["after"]["origin"] = "paper_library"
+    assert all(reason == "缺少可读取的有效原文证据" for _, reason, _ in wiki_review.inputs(store, p).values())
 
 
 def test_attach_background_appends_reviewable_common_knowledge():

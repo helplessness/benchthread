@@ -11,9 +11,12 @@ from . import provenance
 
 SCHEMA = "tcode.measurement/v1"
 NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
-EXPONENT = r"(?:\s*[×x]\s*10\s*\^?\s*([+-]?\d{1,3}))?"
+MULTIPLIER = r"\s*[×x]\s*10\s*(?:\^\s*|(?=[+-]))([+-]?\d{1,3})"
+EXPONENT = rf"(?:{MULTIPLIER})?"
 VALUE = re.compile(rf"({NUMBER})(?:\s*±\s*({NUMBER}))?{EXPONENT}")
-OCCURRENCE = re.compile(rf"(?<![a-zA-Z0-9_.+/-])({NUMBER})(?:\s*±\s*({NUMBER}))?{EXPONENT}(?!\d)")
+SCALED_PAIR = re.compile(rf"\(\s*({NUMBER})\s*±\s*({NUMBER})\s*\){MULTIPLIER}")
+ERROR = re.compile(rf"(?:±\s*)?({NUMBER}){EXPONENT}")
+OCCURRENCE = re.compile(rf"(?<![a-zA-Z0-9_.+/-])(?:{SCALED_PAIR.pattern}|{VALUE.pattern})(?!\d)")
 # Match a quantitative phrase rather than enumerating the units of one discipline.
 QUANTITY = re.compile(
     rf"(?<![A-Za-z0-9_.]){NUMBER}{EXPONENT}\s*(?:%|‰|°|[倍度克米秒伏瓦帕焦]|"
@@ -42,7 +45,7 @@ def parse_number(raw, error=""):
     value = text(raw)
     if len(value) > 100:
         return None
-    match = VALUE.fullmatch(value)
+    match = VALUE.fullmatch(value) or SCALED_PAIR.fullmatch(value)
     if not match:
         return None
     try:
@@ -55,14 +58,20 @@ def parse_number(raw, error=""):
         uncertainty = text(error)
         if len(uncertainty) > 100:
             return None
+        if uncertainty:
+            separate = ERROR.fullmatch(uncertainty)
+            if not separate:
+                return None
+            # A separate error has its own scale; never silently borrow one
+            # from the value. Both still need to match the original cell.
+            uncertainty = (str(Decimal(separate[1]).scaleb(int(separate[2])))
+                           if separate[2] else separate[1])
         if match[2]:
             printed = Decimal(match[2]).scaleb(power)
             if uncertainty and Decimal(uncertainty) != printed:
                 return None  # never overwrite a printed uncertainty with a conflicting one
             uncertainty = str(printed)
         if uncertainty:
-            if not re.fullmatch(NUMBER, uncertainty):
-                return None
             err = Decimal(uncertainty)
             if err < 0 or not math.isfinite(float(err)) or (err and not float(err)):
                 return None
@@ -79,14 +88,19 @@ def _observed(quote, value, error=""):
         if (prefix.endswith(("±", "^", "×", ">", "<", "≥", "≤"))
                 or re.search(r"\d\s*[-–]$", prefix) or re.search(r"\d\s*[×x]\s*10$", prefix)):
             continue
-        if re.match(r"(?:,\d|\s*[-–]\s*\d|\s*[×x]\s*10)", match.string[match.end():]):
+        if re.match(r"(?:,\d|\s*[-–]\s*\d|\s*\)?\s*[×x]\s*10)", match.string[match.end():]):
+            continue
+        if prefix.endswith("(") and "±" in match[0] and re.search(r"[×x]\s*10", match[0]):
+            continue  # do not silently repair a missing bracket before a scale
+        observed = parse_number(match[0])
+        if not observed:
             continue
         try:
-            if Decimal(match[1]).scaleb(int(match[3] or 0)) != value:
+            if Decimal(observed[0]) != value:
                 continue
-            if bool(text(error)) != bool(match[2]):
+            if bool(text(error)) != bool(observed[1]):
                 continue
-            if match[2] and Decimal(match[2]).scaleb(int(match[3] or 0)) != Decimal(text(error)):
+            if observed[1] and Decimal(observed[1]) != Decimal(text(error)):
                 continue
         except (DecimalException, ValueError, OverflowError):
             continue
@@ -112,9 +126,41 @@ def _follows(match, unit):
 
 
 def mentions(label, line):
-    label = text(label).casefold()
+    def spelling(raw):
+        # A typographic hyphen is not a minus sign. Keep word boundaries.
+        return text(raw).casefold().replace("‐", "-").replace("‑", "-")
+    label = spelling(label)
     return bool(label and re.search(r"(?<![a-z0-9_-])" + re.escape(label) + r"(?![a-z0-9_-])",
-                                    text(line).casefold()))
+                                    spelling(line)))
+
+
+def parallel_reading(scope):
+    """Bind parallel lists only with explicit ordering and a single printed unit."""
+    metric = scope["metrics"][0]
+    unit = text(metric.get("unit"))
+    name = text(scope.get("entity_name"))
+    quote = text(scope.get("source_quote"))
+    if not name or not unit or len(quote) > 1200:
+        return False
+    quoted_unit = re.escape(unit)
+    match = re.fullmatch(r"(?:[^;。!?]*\b(?:of|for)\s+)?([^,;。!?]+(?:,\s+[^,;。!?]+)*?)\s+"
+                         r"(?:were|are)\s+(.+?)\s*" + quoted_unit + r",?\s+respectively[.;]?", quote)
+    if not match:
+        match = re.fullmatch(r"([^。；！？]+?)\s*分别(?:为|是)\s*(.+?)\s*" + quoted_unit + r"[。；]?", quote)
+    if not match:
+        return False
+    def split(part):
+        return [x.strip() for x in re.split(r",\s+(?:and\s+)?|\s+and\s+|[、，和与]", part)]
+    subjects, readings = map(split, match.groups())
+    if (len(subjects) != len(readings) or not 2 <= len(subjects) <= 12
+            or any(not s or len(s) > 120 for s in subjects)
+            or len(set(subjects)) != len(subjects) or name not in subjects
+            or any(not parse_number(x) for x in readings)):
+        return False
+    obs = scope["measurement"]
+    parsed = parse_number(obs.get("raw_value", metric["value"]), obs.get("error"))
+    selected = readings[subjects.index(name)]
+    return bool(parsed and list(_observed(selected, *parsed)))
 
 
 def _condition_mismatch(condition, source):
@@ -152,6 +198,11 @@ def verify(scope, chunk, location):
         return "未在原文引句中核对到该数值或误差"
     matching = [m for m in hits if _follows(m, unit)]
     named = mentions(metric["metric"], quote)
+    if unit and re.search(r"\brespectively\b|分别", text(quote)):
+        if parallel_reading(scope):
+            matching = hits
+        elif len(list(OCCURRENCE.finditer(text(quote)))) > 1:
+            return "并列读数无法与原文对象按顺序唯一对应"
     if not matching:
         # Lists and flattened tables often give a unit only once. An
         # unconfirmed link is not a finding that the recorded unit is wrong.
@@ -288,3 +339,26 @@ def review_warnings(claims):
 
 def blocked(scope):
     return scope.get("schema") == SCHEMA and (scope.get("verification_issue") or scope.get("attribution_pending"))
+
+
+def printed_metric(label, quote):
+    """Match one printed form of an English noun, never stem symbols, names or units."""
+    label, quote = text(label), text(quote)
+    if not label or mentions(label, quote):
+        return ""
+    tail = re.fullmatch(r"(.*?\b)([a-z]{5,})", label)
+    if not tail:
+        return ""
+    prefix, noun = tail.groups()
+    variants = {noun + "s"}
+    if re.search("[^aeiou]y$", noun):
+        variants.add(noun[:-1] + "ies")
+    if noun.endswith(("ch", "sh", "ss", "x", "z")):
+        variants.add(noun + "es")
+    if noun.endswith("ies"):
+        variants.add(noun[:-3] + "y")
+    elif noun.endswith("s") and not noun.endswith(("us", "ss", "is")):
+        variants.add(noun[:-1])
+    hits = [m[0] for name in variants for m in re.finditer(
+        r"(?<![\w-])" + re.escape(prefix + name) + r"(?![\w-])", quote, re.IGNORECASE)]
+    return hits[0] if len(hits) == 1 else ""

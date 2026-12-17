@@ -94,6 +94,53 @@ def pending_on_second_page(wiki):
     )
 
 
+def source_review_fixture(wiki):
+    from copy import deepcopy
+    from plugins.paper_research_workflow.wiki.background import attach_background
+
+    owner = "fixture"
+    page = wiki.save_page({"page_type": "method", "title": "目录索引", "summary": "正式内容保持不变",
+                           "aliases": ["资料目录"]}, actor=owner)
+    items = {"operations": [{"type": "upsert_page", "page": deepcopy(page)}]}
+    attach_background(items, [{"key": page["canonical_key"], "entries": [
+        {"statement": "索引可帮助读者定位目标条目。"}, {"statement": "索引可以按主题组织。"}]}])
+    wiki.stage_proposal(**items, trigger_kind="entity_background", trigger_doc_ids=[], created_by=owner,
+                        require_evidence=False)
+
+    def op(title, key, text):
+        eid = "review:" + key
+        EvidenceStore.add(build_evidence_record(evidence_id=eid, content=title + "：" + text, defer_embedding=True),
+                          workdir=str(wiki.workdir))
+        return {"type": "upsert_page", "page": {
+            "page_type": "method", "title": title, "canonical_key": "method:" + key,
+            "claims": [{"statement": text, "claim_id": "ref-" + key, "origin": "paper_library",
+                        "scope": {"entity_type": "method"}, "evidence_ids": [eid],
+                        "evidence_links": [{"relation": "supports", "evidence_id": eid}]}]}}
+
+    batches = [op("资料目录", "catalog", "资料目录可用于检索条目。"), op("索引检索", "lookup", "按首字母检索已有条目。")]
+    appendix = op("档案附录", "appendix-1", "资料第 1 份已编入索引。")
+    for volume in range(2, 13):
+        entry = op("档案附录", "appendix-" + str(volume), f"资料第 {volume} 份已编入索引。")
+        appendix["page"]["claims"].extend(entry["page"]["claims"])
+    wiki.stage_proposal(operations=[appendix], trigger_kind="paper_ingest", trigger_doc_ids=["appendix"],
+                        created_by=owner)
+    checklist = op("馆藏清单", "entry-1", "馆藏第 1 卷使用纸本目录。")
+    for volume in range(2, 14):
+        extra = op("馆藏清单", "entry-" + str(volume), f"馆藏第 {volume} 卷使用纸本目录。")
+        checklist["page"]["claims"].extend(extra["page"]["claims"])
+    wiki.stage_proposal(operations=[checklist], trigger_kind="paper_ingest", trigger_doc_ids=["inventory"],
+                        created_by=owner)
+    for i, entry in enumerate(batches):
+        wiki.stage_proposal(operations=[entry], trigger_kind="paper_ingest", trigger_doc_ids=["review-example"],
+                            source_mode="entity" if i else "full", created_by=owner)
+    a = op("版本对比", "choice", "初次登记为手写档案。")
+    b = deepcopy(a)
+    b["page"]["claims"][0]["statement"] = "补充登记为手写档案。"
+    for row in (a, b):
+        wiki.stage_proposal(operations=[row], trigger_kind="paper_ingest", trigger_doc_ids=["review-change"],
+                            created_by=owner)
+
+
 if __name__ == "__main__":
     root = Path(sys.argv[1]).resolve()
     marker = root / "test-instance.json"
@@ -111,6 +158,9 @@ if __name__ == "__main__":
             wiki.create_job(job_id=job_id, job_type="compile_document", payload={"doc_id": "e2e-document"})
         wiki.update_job(job_id, status="failed" if failed else "running", progress=.42,
                         message="任务中断" if failed else "校对资料中")
+    elif sys.argv[3:] == ["--source-review"]:
+        source_review_fixture(PaperWikiStore(library_root=dest / ".tcode/plugins/paper_research_workflow/library",
+                                            workdir=str(dest), vector_search_enabled=False))
     elif sys.argv[3:] == ["--pending"]:
         pending_on_second_page(PaperWikiStore(
             library_root=dest / ".tcode/plugins/paper_research_workflow/library",

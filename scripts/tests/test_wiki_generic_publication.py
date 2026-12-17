@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 from plugins.paper_research_workflow import plugin
 from plugins.paper_research_workflow.wiki import PaperWikiCompiler, PaperWikiStore
+from plugins.paper_research_workflow.wiki.store import _apply_statement_corrections
 from tcode_agent.evidence.store import EvidenceStore, build_evidence_record
 
 
@@ -37,6 +38,13 @@ def test_paper_publication_respects_review_and_does_not_merge_bare_mutation_name
     for doc_id in ("paper-one", "paper-two"):
         proposal = compiler.compile_document(doc_id)
         assert any("未提取到结构化表格" in warning for warning in proposal["validation"]["warnings"])
+        if doc_id == "paper-two":
+            issue, = wiki.review_identities(proposal)
+            child = wiki.resolve_review_identity(
+                proposal["proposal_id"], expected_hash=proposal["proposal_hash"], actor="tester",
+                key=issue["key"], fingerprint=issue["fingerprint"], choice="independent",
+            )
+            proposal = wiki.get_proposal(child["proposal_id"])
         result = wiki.approve_and_apply_proposal(
             proposal["proposal_id"], expected_hash=proposal["proposal_hash"], actor="tester",
             selection=_selection(wiki, proposal, skip="UNREVIEWEDTOKEN"),
@@ -97,6 +105,16 @@ def test_conversation_correction_creates_reviewable_diff_and_updates_readable_co
     assert "Independent observation" in page["content"] and len(page["claims"]) == 2
     assert page["source_doc_ids"] == ["paper-doc"]
     assert page["revision"] == 2
+
+
+def test_statement_corrections_keep_link_targets_and_do_not_cascade():
+    page = {
+        "summary": "[Alpha](wiki:Alpha) and Beta",
+        "content": "- Alpha and [Beta](wiki:Alpha-Beta)\n- [Alpha](wiki:item) was first",
+    }
+    _apply_statement_corrections(page, {"Alpha": "Beta", "Beta": "Gamma", "Alpha was first": "Revised"})
+    assert page["summary"] == "[Beta](wiki:Alpha) and Gamma"
+    assert page["content"] == "- Beta and [Gamma](wiki:Alpha-Beta)\n- Revised"
 
 
 def test_article_lists_custom_entities_with_resolved_identity(tmp_path):

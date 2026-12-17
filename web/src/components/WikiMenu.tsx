@@ -33,7 +33,7 @@ export default function WikiMenu(props: {
   };
   return <>
     <button type="button" class="wk-trigger" classList={{'wk-compact':props.compact}} ref={trigger}
-      aria-label={props.label} title={props.label} aria-controls={id} aria-expanded={open()}
+      aria-label={props.label} data-hint={open()?undefined:props.label} aria-controls={id} aria-expanded={open()}
       popovertarget={id}
       onMouseDown={e => { if (panel.matches(':popover-open')) e.preventDefault(); }}
       onClick={e => {

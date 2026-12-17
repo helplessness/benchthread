@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from ..evidence import EvidenceStore
 from . import wiki_review as review
 
-CACHE = "verification:2026-12-v2:"
+CACHE = "verification:2026-12-v3:"
 TTL = 7 * 24 * 3600
 MAX_GROUP = 12
 MAX_PROMPT = 16000
@@ -118,8 +118,8 @@ def packet(store, library, items, options, records):
                 source["headers"] = [str(h)[:100] for h in row["anchor"]["headers"][:24]]
             if source.get("table") and not source.get("headers"):
                 source["head"] = str(chunk.get("text") or "").split("\n", 1)[0][:800]
-        quote = rr.provenance.normalize(row["fields"]["quote"])
-        text = rr.provenance.normalize(rr.provenance.source_text(record))
+        quote = rr.provenance.citation_text(row["fields"]["quote"])
+        text = rr.provenance.citation_text(rr.provenance.source_text(record))
         index = text.casefold().find(quote.casefold())
         if index < 0 or not quote:
             raise HTTPException(409, "未找到原始引文，请先核实来源")
@@ -128,6 +128,9 @@ def packet(store, library, items, options, records):
                   **{k: str(v)[:1200] for k, v in row["fields"].items()}}
         if not source.get("table"):
             values["near"] = text[max(0, index-180):index+len(quote)+180][:850]
+        elif row["anchor"].get("column_index"):
+            values["cell"] = {k: row["anchor"].get(k) for k in (
+                "row_index", "column_index", "value_part", "cell", "header")}
         rows.append(values)
     context = list(sources.values())
     # Mentions in a cited line or caption outweigh incidental names elsewhere
@@ -192,7 +195,7 @@ def _pending(store, p, ids):
     for cid, claim in claims.items():
         scope = claim["scope"]
         doc = scope.get("source_doc_id")
-        problem = rr.provenance.review_problem(claim, records, p["validation"].get("evidence_snapshot"))
+        problem = rr.provenance.review_problem(claim, records, rr.provenance.claim_snapshot(p, claim))
         if problem or len(claim["evidence_ids"]) != 1 or not doc or doc not in p["trigger_doc_ids"]:
             raise HTTPException(409, problem or "缺少同篇原文")
         eid = claim["evidence_ids"][0]
@@ -216,7 +219,7 @@ def _answer(rr, raw, ranked, items, records, claims):
     if (type(index) is not int or not -1 <= index < len(ranked)
             or not isinstance(raw.get("reason"), str) or not raw["reason"].strip()):
         raise HTTPException(502, "Agent 未给出可核对的理由或有效候选，请手动核对")
-    edits = {}
+    edits, rejected, seen = {}, {}, set()
     proposed = raw.get("corrections")
     for candidate in (proposed if isinstance(proposed, list) else [])[:MAX_GROUP]:
         if not isinstance(candidate, dict):
@@ -225,16 +228,25 @@ def _answer(rr, raw, ranked, items, records, claims):
         if type(n) is not int or not 0 <= n < len(items) or not items[n]["issue"]:
             continue
         row = items[n]
+        if n in seen:
+            edits.pop(row["id"], None)
+            rejected[row["id"]] = "同一条记录返回了多个订正版本"
+            continue
+        seen.add(n)
         scope = deepcopy(claims[row["id"]]["scope"])
         scope["verification_issue"] = row["issue"]
         edit = {k: v for k, v in candidate.items() if k != "id"}
         try:
-            rr.review.check_correction(scope, edit, records[row["evidence_id"]])
-        except (rr.WikiValidationError, ValueError, TypeError, KeyError, IndexError):
+            rr.review.check_correction(scope, edit, records[row["evidence_id"]], automatic=True)
+        except rr.WikiValidationError as exc:
+            rejected[row["id"]] = str(exc)[:160]
+            continue
+        except (ValueError, TypeError, KeyError, IndexError):
+            rejected[row["id"]] = "订正字段不完整"
             continue
         edits[row["id"]] = edit
     return {"index": index, "reason": raw["reason"].strip()[:300], "corrections": edits,
-            "tokens": raw.get("_tokens", 0)}
+            "rejected": rejected, "tokens": raw.get("_tokens", 0)}
 
 
 def _named_in_sources(rr, rows, options, choice, batch):
@@ -252,6 +264,73 @@ def _named_in_sources(rr, rows, options, choice, batch):
         if matched != [choice]:
             return False
     return True
+
+
+def _printed_edits(rr, rows, records, claims, result):
+    """Use the original numbers and a unique, literal inflection; still require a new vote."""
+    edits = dict(result["corrections"])
+    for row in rows:
+        cid = row["id"]
+        if not row["issue"] or cid in edits or row["anchor"].get("table_id"):
+            continue
+        fields = row["fields"]
+        metric = rr.m.printed_metric(fields["metric"], fields["quote"])
+        if not metric:
+            continue
+        scope = deepcopy(claims[cid]["scope"])
+        scope["verification_issue"] = row["issue"]
+        edit = {**fields, "metric": metric}
+        try:
+            rr.review.check_correction(scope, edit, records[row["evidence_id"]], automatic=True)
+        except (rr.WikiValidationError, ValueError, TypeError, KeyError, IndexError):
+            continue
+        edits[cid] = edit
+    return edits
+
+
+def _bound_rows(rr, rows, options, choice, records, claims, edits):
+    """A suggestion is actionable only with independent, row-specific subject evidence."""
+    if not choice or not choice.get("same_paper") or len(options) >= 120:
+        return []
+
+    def labels(option):
+        return [option["title"], *(option.get("aliases") or [])]
+
+    bound = []
+    for row in rows:
+        key = row["id"]
+        if not row["pending"] or (row["issue"] and key not in edits):
+            continue
+        scope = deepcopy(claims[key]["scope"])
+        record = records[row["evidence_id"]]
+        if key in edits:
+            scope["verification_issue"] = row["issue"]
+            rr.review.check_correction(scope, edits[key], record, automatic=True)
+        anchor = rr.provenance.locate({"scope": scope}, record)
+        if not anchor.get("quote_match") or anchor.get("issue"):
+            continue
+        name = rr.m.text(scope.get("entity_name"))
+        if len(name) < 2:
+            continue
+        matches = [o for o in options if any(rr.m.text(v) == name for v in labels(o))]
+        if matches != [choice] or scope.get("reviewed_edit"):
+            continue
+        # An unbound type is a suggestion, not an existing page identity.
+        # To correct that suggestion require an exact canonical title (not
+        # just an alias), a unique same-paper candidate and no previous owner.
+        if (scope.get("entity_type") not in (None, "", choice["page_type"])
+                and ((scope.get("entity") or {}).get("canonical_key") or scope.get("attribution_basis")
+                     or name != rr.m.text(choice["title"]))):
+            continue
+        lines = ([anchor["row"][0], anchor["header"]] if anchor.get("column_index")
+                 else [scope.get("source_quote")])
+        if not any(rr.m.mentions(name, line) for line in lines):
+            continue
+        competing = [o for o in options if o != choice and o["page_type"] == choice["page_type"]
+                     and any(rr.m.mentions(v, line) for v in labels(o) for line in lines)]
+        if not competing or (not anchor.get("table_id") and rr.m.parallel_reading(scope)):
+            bound.append(key)
+    return bound
 
 
 async def suggest(store, library, body, *, proposal=None):
@@ -291,7 +370,8 @@ async def suggest(store, library, body, *, proposal=None):
                 raise HTTPException(503, "Agent 暂时无法给出建议，可手动选择或稍后重试。") from exc
             result = _answer(rr, answer, ranked, items, records, claims)
         if proposal:
-            await asyncio.to_thread(review.load, store, proposal["proposal_id"], proposal["proposal_hash"])
+            await asyncio.to_thread(review.load, store, proposal["proposal_id"], proposal["proposal_hash"],
+                                    internal=proposal.get("status")=="rechecking")
         latest, choices, current, _ = await asyncio.to_thread(prepare)
         if (items != latest or choices != options or
                 {k: r.source_version for k, r in current.items()} != {k: r.source_version for k, r in records.items()}):
@@ -301,10 +381,14 @@ async def suggest(store, library, body, *, proposal=None):
         context = [{k: s[k] for k in ("page", "caption", "notes", "headers", "nearby") if s.get(k)}
                    for s in batch["sources"]]
         choice = ranked[result["index"]] if result["index"] >= 0 else None
+        edits = _printed_edits(rr, items, current, claims, result) if proposal else result["corrections"]
         return {"reason": result["reason"], "option": choice,
                 "named_in_sources": _named_in_sources(rr, items, options, choice, batch),
+                "bound_rows": _bound_rows(rr, items, options, choice, current, claims, edits)
+                              if proposal else [],
+                "rejected": {k: v for k, v in result.get("rejected", {}).items() if k not in edits},
                 "context": context,
-                "corrections": result["corrections"], "cached": cached, "calls": int(not cached),
+                "corrections": edits, "cached": cached, "calls": int(not cached),
                 "tokens": 0 if cached else result["tokens"]}
     finally:
         ACTIVE.discard(lock_id)

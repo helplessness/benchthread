@@ -13,6 +13,13 @@ def normalize(value):
     return " ".join(unicodedata.normalize("NFKC", str(value or "")).replace("\u00ad", "").split())
 
 
+def citation_text(value):
+    """Compare PDF glyphs, without flattening exponents, subscripts or unit case."""
+    text = unicodedata.normalize("NFC", str(value or "")).replace("\u00ad", "")
+    text = re.sub("[ﬀ-ﬆµ！-～]", lambda m: unicodedata.normalize("NFKC", m[0]), text)
+    return " ".join(text.split())
+
+
 def ensure_references(ensure, doc_id, *, fact_ids=(), chunk_ids=()):
     """Drain explicitly omitted references, respecting the library's per-call limit."""
     facts, chunks = list(dict.fromkeys(fact_ids)), list(dict.fromkeys(chunk_ids))
@@ -47,6 +54,9 @@ def ensure_references(ensure, doc_id, *, fact_ids=(), chunk_ids=()):
 
 def source_text(record):
     chunk = record.metadata.get("paper_chunk")
+    if record.metadata.get("paper_fact") and not chunk:
+        # The first line of a fact's content is the proposed claim, not its proof.
+        return (record.metadata.get("paper_anchor") or {}).get("excerpt") or ""
     return (chunk.get("text") if isinstance(chunk, dict) else "") or record.content
 
 
@@ -57,24 +67,44 @@ def _integer(value):
         return 0
 
 
-def _quoted_page(chunk, quote):
+def _quoted_pages(chunk, quote):
     """Offsets in older library records are local to a unit, not the whole chunk."""
     pages = {}
     raw = str(chunk.get("text") or "")
     cursor = 0
+    previous = 0
+    declared = [_integer(v) for v in chunk.get("source_pages") or []]
+    span = [_integer(v) for v in chunk.get("page_span") or []]
     for offset in chunk.get("source_offsets") or []:
-        if not isinstance(offset, dict):
-            return 0
+        if not isinstance(offset, dict) or not all(
+                type(offset.get(k)) is int and offset[k] >= 0 for k in ("start_char", "end_char")):
+            return ()
         page = _integer(offset.get("page"))
         end = cursor + _integer(offset.get("end_char")) - _integer(offset.get("start_char"))
-        if not page or end <= cursor or (end < len(raw) and raw[end:end + 2] != "\n\n"):
-            return 0
+        if (not page or page < previous or end <= cursor or end > len(raw)
+                or (end < len(raw) and raw[end:end + 2] != "\n\n")):
+            return ()
+        previous = page
         pages.setdefault(page, []).append(raw[cursor:end])
         cursor = end + 2
-    if cursor != len(raw) + 2:
-        return 0
-    matched = [p for p, parts in pages.items() if quote in normalize(" ".join(parts)).casefold()]
-    return matched[0] if len(matched) == 1 else 0
+    if (cursor != len(raw) + 2 or not quote or not pages
+            or (declared and set(declared) != set(pages))
+            or (span and (min(pages), max(pages)) != (span[0], span[-1]))):
+        return ()
+    lines = [(p, citation_text(" ".join(parts)).casefold()) for p, parts in pages.items()]
+    text = " ".join(line for _, line in lines)
+    first = text.find(quote)
+    if first < 0 or text.find(quote, first + 1) != -1:
+        return ()
+    cursor = 0
+    matched = []
+    for page, line in lines:
+        if cursor < first + len(quote) and cursor + len(line) > first:
+            matched.append(page)
+        cursor += len(line) + 1
+    if any(b != a + 1 for a, b in zip(matched, matched[1:])):
+        return ()
+    return matched
 
 
 def _numeric_match(cell, value):
@@ -128,15 +158,18 @@ def changed(link, record):
 
 
 def locate_chunk(scope, chunk):
-    quote = normalize(scope.get("source_quote")).casefold()
+    quote = citation_text(scope.get("source_quote")).casefold()
     page = _integer(chunk.get("page"))
     span = chunk.get("page_span") or []
     multi = len(set(chunk.get("source_pages") or span)) > 1
-    found = bool(quote and quote in normalize(chunk.get("text")).casefold())
+    found = bool(quote and quote in citation_text(chunk.get("text")).casefold())
     result = {"page": page, "quote_match": found, "precision": "page" if page else "document"}
     if multi:
-        resolved = _quoted_page(chunk, quote) if found else None
-        result.update(page=resolved or 0, page_span=span, precision="page" if resolved else "range")
+        resolved = _quoted_pages(chunk, quote) if found else ()
+        result.update(page=resolved[0] if resolved else 0, page_span=span,
+                      precision="page" if resolved else "range")
+        if resolved and len(resolved) > 1:
+            result.update(page_span=[resolved[0], resolved[-1]], precision="span")
     if quote and not found:
         result["issue"] = "quote_not_found"
     elif quote and multi and not result["page"]:
@@ -188,6 +221,18 @@ def snapshot(workdir, ids):
     records = EvidenceStore.get_many(ids, workdir=str(workdir))
     return {eid: records[eid].source_version if eid in records and records[eid].status == "active" else ""
             for eid in sorted(ids)}
+
+
+def is_background(claim):
+    return (claim.get("origin") == "model_background"
+            and (claim.get("scope") or {}).get("source_kind") == "model_knowledge"
+            and not claim.get("evidence_ids") and not claim.get("evidence_links"))
+
+
+def claim_snapshot(proposal, claim):
+    """A merged proposal can cite different revisions of the same evidence ID."""
+    validation = proposal["validation"]
+    return validation.get("claim_snapshots", {}).get(claim.get("claim_id"), validation.get("evidence_snapshot"))
 
 
 def selected_claims(review, selection=None):
@@ -254,11 +299,12 @@ def review_problem(claim, records, baseline):
     return ""
 
 
-def assess(claim, records):
+def assess(claim, records, *, pool=None):
     """Coverage is independent of support. Do not rewrite the user's reviewed claim."""
     links = {link["evidence_id"]: link for link in claim.get("evidence_links", [])}
     ids = list(dict.fromkeys([*claim.get("evidence_ids", []), *links]))
     missing, inactive, drift, valid, opposed = [], [], [], [], []
+    linked = (claim.get("scope") or {}).get("review_source")
     for eid in ids:
         record = records.get(eid)
         link = links.get(eid, {})
@@ -267,6 +313,8 @@ def assess(claim, records):
         elif record.status != "active":
             inactive.append(eid)
         elif changed(link, record):
+            drift.append(eid)
+        elif linked and pool is not None and _linked_problem(claim, records, pool):
             drift.append(eid)
         elif link.get("relation", "supports") == "supports":
             valid.append(eid)
@@ -300,11 +348,17 @@ WARNING_LABELS = {
     "imported_locator": "导入摘录，需核对原文", "table_alignment": "表格行列未对齐",
     "table_row": "表格行不唯一", "table_value": "数值或列不唯一", "quote_not_found": "未匹配到引文",
     "page_ambiguous": "仅定位到页码范围", "attribution_pending": "对象待归属",
+    "source_chunk_unavailable": "原文片段不可用", "quote_ambiguous": "原文多处出现同一摘录",
     "verification_issue": "数值或单位需复核", "cross_paper_difference": "不同论文的数值有差异，非矛盾判定",
 }
 
 
-def annotate(claims, workdir, *, records=None):
+def _linked_problem(claim, records, pool):
+    from .review_sources import recheck
+    return recheck(claim, records, pool)
+
+
+def annotate(claims, workdir, *, records=None, pool=None):
     """Produce a live, read-only projection, without changing saved review decisions."""
     from tcode_agent.evidence import EvidenceStore
     from .measurements import current_issue
@@ -312,11 +366,20 @@ def annotate(claims, workdir, *, records=None):
     if records is None:
         ids = {eid for claim in claims for eid in claim.get("evidence_ids", [])}
         records = EvidenceStore.get_many(ids, workdir=str(workdir))
+    if pool is None and any((c.get("scope") or {}).get("review_source") for c in claims):
+        from .review_sources import contexts
+        pool = contexts(records, workdir)
     result = []
     for claim in claims:
-        assessment = assess(claim, records)
+        assessment = assess(claim, records, pool=pool)
         scope = claim.get("scope") or {}
         anchors = [locate(claim, records[eid]) for eid in claim.get("evidence_ids", []) if eid in records]
+        if scope.get("review_source") and assessment["evidence_state"] == "complete":
+            from .review_sources import resolve
+            # Keep the page projection small: no extra passage, IDs or notes.
+            anchors = [{k: v for k, v in resolve(claim, records[eid], pool)[2].items()
+                        if k in {"page", "page_span", "precision", "table_id", "row_index", "column_index", "issue"}}
+                       for eid in claim.get("evidence_ids", []) if eid in records]
         issues = list(dict.fromkeys(a["issue"] for a in anchors if a.get("issue")))
         if scope.get("attribution_pending"):
             issues.append("attribution_pending")

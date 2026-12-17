@@ -1,10 +1,12 @@
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from plugins.paper_research_workflow.wiki import PaperWikiCompiler, PaperWikiStore, WikiConflictError
 from plugins.paper_research_workflow.wiki import entity_extraction
+from plugins.paper_research_workflow.wiki.entity_extraction import _extract_measurements as real_measurements
 from tcode_agent.evidence.store import EvidenceStore, build_evidence_record
 from tcode_agent.server import wiki_api
 
@@ -119,8 +121,9 @@ def test_structured_table_measurement_survives_without_entity_match(tmp_path, mo
 
     async def measurements(workdir, rules, pieces, *, table_mode):
         assert table_mode and pieces == {"S1": text}
-        return [{"source": "S1", "type_id": "protein", "entity": "Sample X", "metric": "Result",
-                 "value": "5", "unit": "u", "quote": "| Sample X | 5 |"}]
+        row = {"source": "S1", "type_id": "protein", "entity": "Sample X", "metric": "Result",
+               "value": "5", "unit": "u", "quote": "| Sample X | 5 |"}
+        return [row, dict(row, value="(5 ± 1 × 10⁻³"), dict(row, quote="Not in the table")]
 
     monkeypatch.setattr(entity_extraction, "_extract", empty_entities)
     monkeypatch.setattr(entity_extraction, "_extract_measurements", measurements)
@@ -129,6 +132,7 @@ def test_structured_table_measurement_survives_without_entity_match(tmp_path, mo
     assert claims[0]["scope"]["attribution_pending"]
     assert claims[0]["scope"]["provenance"][0]["page"] == 3
     assert any("待归属" in warning for warning in warnings)
+    assert "2 条测量未暂存：数值或误差格式不明 1 条、引句与原文不符 1 条。" in warnings
 
 
 def test_default_compound_rule_respects_workspace_opt_out(tmp_path):
@@ -143,6 +147,59 @@ def test_ambiguous_table_is_not_sent_for_measurement_extraction():
     chunk = {"chunk_id": "table-1", "kind": "table_chunk", "page": 4,
              "table_alignment_status": "ambiguous", "text": "| Sample | Activity |\n| A | 4 mg |"}
     assert entity_extraction._measurement_batches({"l2_chunks": [chunk]}) == ([], False)
+
+
+def test_aligned_table_wins_over_flattened_numbers_but_not_surrounding_prose():
+    text = "Mass is 9 kg. Speed (m/s) 1 +− 21 0 +− 3 15 +− 1 Temperature is 24 °C."
+    table = "| Sample | A | B | C |\n| --- | --- | --- | --- |\n| Speed (m/s) | 1 ± 2 | 10 ± 3 | 15 ± 1 |"
+    chunk = {"chunk_id": "page", "text": text, "page": 1}
+    original = {"chunk_id": "table", "table_id": "tab", "table_alignment_status": "aligned",
+                "text": table, "page": 1}
+    batches, truncated = entity_extraction._measurement_batches({"l2_chunks": [chunk, original]})
+    assert not truncated
+    assert [v for mode, batch in batches if mode == "table" for v in batch.values()] == [("table", table)]
+    assert [v for mode, batch in batches if mode == "text" for v in batch.values()] == [
+        ("page", "Mass is 9 kg."), ("page", "Temperature is 24 °C.")]
+    assert chunk["text"] == text
+    assert list(entity_extraction._extraction_chunks([chunk, {**original, "page": 2}]))[0] == chunk
+    assert list(entity_extraction._extraction_chunks([chunk])) == [chunk]
+
+
+def test_references_excluded_without_discarding_conclusion_or_appendix():
+    parts = ["Our conclusion. REFERENCES 1. Doe (2005)", "Two (2010) Three (2012)",
+             "Appendix: More data (1999) (2000)"]
+    assert [c["text"] for c in entity_extraction._extraction_chunks(
+        [{"text": part} for part in parts])] == ["Our conclusion.", parts[-1]]
+
+
+def test_short_table_reference_is_local_and_does_not_prove_the_value(monkeypatch):
+    from tcode_agent import agent, providers
+    from plugins.paper_research_workflow.wiki import measurements, provenance
+
+    source = "| Object | Weight (kg) |\n| --- | --- |\n| Sample X | 12 |"
+
+    class Model:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run(self, prompt, **kwargs):
+            assert "[S1:R3] | Sample X | 12 |" in prompt
+            return SimpleNamespace(content=json.dumps({"measurements": [
+                {"source": "S1", "quote": "S1:R3", "value": "13"},
+                {"source": "S2", "quote": "S1:R3", "value": "12"},
+            ]}))
+
+        async def close(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(agent, "Agent", Model)
+    monkeypatch.setattr(providers, "create_provider", lambda **kw: None)
+    one, two = asyncio.run(real_measurements(".", {}, {"S1": source, "S2": "Other"}, True))
+    assert one["quote"] == "| Sample X | 12 |" and two["quote"] == "S1:R3"
+    chunk = {"table_id": "t", "table_alignment_status": "aligned", "text": source}
+    scope = {"source_quote": one["quote"], "metrics": [{"metric": "Weight", "value": 13, "unit": "kg"}],
+             "measurement": {"raw_value": one["value"]}}
+    assert measurements.verify(scope, chunk, provenance.locate_chunk(scope, chunk))
 
 
 def test_extraction_upload_uses_workspace_rule_results(tmp_path, monkeypatch):
@@ -326,7 +383,11 @@ def test_workspace_rules_reach_compile_and_require_review(tmp_path, monkeypatch)
     extra = asyncio.run(PaperWikiCompiler(wiki_store=wiki,library_store=library).compile_ingested_document(
         "paper-demo", subset=subset, created_by="tester"))
     assert extra["parent_proposal_id"] == proposal["proposal_id"]
-    assert extra["status"] == wiki.get_proposal(proposal["proposal_id"])["status"] == "pending_review"
+    assert extra["status"] == "pending_review"
+    assert wiki.get_proposal(proposal["proposal_id"])["superseded_by"] == extra["proposal_id"]
+    assert wiki.list_proposals(status="pending_review")["count"] == 1
+    assert extra["review_model"]["change_count"] == proposal["review_model"]["change_count"]
+    proposal = extra
     selection = {"operations": [
         {"operation_index": item["operation_index"], "include_operation": True, "include_page_fields": True,
          "accepted_claim_change_ids": [change["change_id"] for change in item["claim_changes"]]}
@@ -396,6 +457,105 @@ def test_aliases_merge_one_paper_entity_and_dedupe_paper_metadata(tmp_path, monk
     assert metadata[0]["scope"]["profile_fields"] == {
         "对象": "Test paper", "作者": "Smith", "期刊": "Biochem. J.",
     }
+
+
+def test_table_supplement_only_reuses_cited_identity_not_parent_claims(tmp_path, monkeypatch):
+    wiki = PaperWikiStore(library_root=tmp_path / "library", workdir=str(tmp_path))
+    wiki.save_entity_extraction("protein", {"enabled": True, "standalone": True, "description": "protein",
+                               "fields": [], "relations": []}, actor="tester")
+    quote = "| Wild-type‡ | 7 |"
+    table = {"kind": "table_chunk", "chunk_id": "chunk", "table_id": "T", "page": 1,
+             "table_alignment_status": "aligned", "caption": "Pabc measurements", "footnotes": ["‡ At 10 K."],
+             "text": "| Sample | Width (mm) |\n| --- | --- |\n" + quote}
+    parent = {"status": "pending_review", "trigger_kind": "paper_ingest", "trigger_doc_ids": ["doc"],
+              "operations": [{"page": {"title": "Parent Alpha", "page_type": "protein", "aliases": ["Pabc", "unused"],
+                 "source_doc_ids": ["doc"], "canonical_key": "protein:parent",
+                 "claims": [{"statement": "must not carry over", "evidence_ids": ["old"],
+                    "scope": {"source_doc_id": "doc", "source_quote": "Parent Alpha (Pabc) is the sample."}}]}}]}
+    monkeypatch.setattr(wiki, "get_proposal", lambda pid: parent)
+    library = SimpleNamespace(get_record=lambda *a, **kw: {"l2_chunks": [table]},
+                              ensure_evidence_for_references=lambda *a, **kw: {"chunk_evidence_ids": {"chunk": "new"}})
+
+    async def extract(*args, **kwargs):
+        return []
+
+    async def measure(*args, **kwargs):
+        return [{"source": "S1", "entity": "Wild-type‡", "metric": "Width", "value": "7", "unit": "mm",
+                 "condition": "10 K", "quote": quote}]
+
+    monkeypatch.setattr(entity_extraction, "_extract", extract)
+    monkeypatch.setattr(entity_extraction, "_extract_measurements", measure)
+    subset = {"chunks": [], "mode": "tables", "parent": "parent"}
+    pages, rest, warnings = asyncio.run(entity_extraction.extract_entity_operations(wiki, library, "doc", subset=subset))
+    assert not rest and not warnings and len(pages) == 1
+    page = pages[0]["page"]
+    assert page["canonical_key"] == "protein:parent" and len(page["claims"]) == 1
+    claim = page["claims"][0]
+    assert claim["evidence_ids"] == ["new"] and claim["scope"]["entity_name"] == "Wild-type‡"
+    assert claim["scope"]["attribution_basis"] == "table_caption"
+    assert not entity_extraction._table_identities(parent, "other", {})[1]
+    table["caption"] = "unused measurements"
+    pages, rest, _ = asyncio.run(entity_extraction.extract_entity_operations(wiki, library, "doc", subset=subset))
+    assert not pages and rest[0]["scope"]["attribution_pending"]
+
+
+def test_reference_sample_needs_an_unambiguous_table_and_parent():
+    resolve = entity_extraction._table_reference_protein
+    owners = {("protein", "pabc"): {"A"}, ("protein", "pxyz"): {"B"}}
+    chunk = {"table_alignment_status": "aligned", "caption": "Pabc–ligand complexes"}
+    loc = {"column_index": 2, "row": ["Wild-type‡", "7"], "header": "Length"}
+    assert resolve(owners, "Wild-type", chunk, loc) == "A"
+    assert resolve(owners, "WT", chunk, dict(loc, row=["Length", "7"], header="WT")) == "A"
+    assert not resolve(owners, "WT", chunk, loc)
+    assert not resolve(owners, "Wild-type", chunk, dict(loc, column_index=None))
+    assert not resolve(owners, "Wild-type", chunk, dict(loc, header="Pxyz"))
+    assert not resolve(owners, "Wild-type", dict(chunk, table_alignment_status="ambiguous"), loc)
+    assert not resolve(owners, "Wild-type", dict(chunk, caption="Pabc and Pxyz"), loc)
+    assert not resolve(owners, "Wild-type", dict(chunk, caption="Pabc2"), loc)
+    assert not resolve({("protein", "pabc"): {"A", "B"}}, "Wild-type", chunk, loc)
+
+
+def test_supplement_type_disagreement_requires_an_identical_cell_and_unique_name(tmp_path, monkeypatch):
+    wiki = PaperWikiStore(library_root=tmp_path / "library", workdir=str(tmp_path))
+    for kind in ("protein", "mutation"):
+        wiki.save_entity_extraction(kind, {"enabled": True, "standalone": True, "description": kind,
+                                   "fields": [], "relations": []}, actor="tester")
+    quote = "| Width (mm) | 7 |"
+    table = {"kind": "table_chunk", "chunk_id": "chunk", "table_id": "T", "page": 1,
+             "table_alignment_status": "aligned", "text": "| Test | A12K |\n| --- | --- |\n" + quote}
+    anchor = {"precision": "cell", "table_id": "T", "row_index": 1, "column_index": 2, "header": "A12K", "cell": "7"}
+    scope = {"schema": entity_extraction.MEASUREMENT_SCHEMA, "source_doc_id": "doc", "source_chunk_id": "chunk",
+             "source_quote": "A12K is the sample.", "provenance": [anchor]}
+    sample = {"title": "A12K", "page_type": "mutation", "source_doc_ids": ["doc"], "canonical_key": "mutation:alpha",
+              "claims": [{"scope": scope, "evidence_ids": ["ev"]}]}
+    parent = {"status": "pending_review", "trigger_kind": "paper_ingest", "trigger_doc_ids": ["doc"],
+              "operations": [{"page": sample}]}
+    monkeypatch.setattr(wiki, "get_proposal", lambda pid: parent)
+    library = SimpleNamespace(get_record=lambda *a, **kw: {"l2_chunks": [table]},
+                              ensure_evidence_for_references=lambda *a, **kw: {"chunk_evidence_ids": {"chunk": "ev"}})
+
+    async def extract(*a, **kw):
+        return []
+
+    async def measure(*a, **kw):
+        return [{"source": "S1", "entity": "A12K", "type_id": "protein", "metric": "Width",
+                 "value": "7", "unit": "mm", "quote": quote}]
+
+    monkeypatch.setattr(entity_extraction, "_extract", extract)
+    monkeypatch.setattr(entity_extraction, "_extract_measurements", measure)
+
+    def run():
+        return asyncio.run(entity_extraction.extract_entity_operations(
+            wiki, library, "doc", subset={"chunks": [], "mode": "tables", "parent": "parent"}))
+
+    pages, rest, _ = run()
+    assert not rest and pages[0]["page"]["page_type"] == "mutation"
+    assert pages[0]["page"]["claims"][0]["scope"]["attribution_basis"] == "same_source_cell"
+    anchor["cell"] = "8"
+    assert run()[1][0]["scope"]["attribution_pending"]
+    anchor["cell"] = "7"
+    parent["operations"].append({"page": dict(sample, canonical_key="mutation:beta")})
+    assert run()[1][0]["scope"]["attribution_pending"]
 
 
 def test_measurement_extraction_attaches_kinetic_rows_to_entity(tmp_path, monkeypatch):
@@ -480,6 +640,20 @@ def test_claim_dedupe_collapses_paraphrases_and_keeps_numeric_findings():
     assert any("R242A" in item and "二聚体界面" in item for item in statements)
     assert not any("论文研究了" in item for item in statements)
     assert sum(item["scope"].get("schema") == entity_extraction.RELATION_SCHEMA for item in result) == 1
+
+
+@pytest.mark.parametrize("first,second", [
+    ("温度为 20°C。", "温度为 25°C。"),
+    ("样品质量为 2 mg。", "样品质量为 2 g。"),
+    ("温度为 −20°C。", "温度为 20°C。"),
+    ("压力从 2 增至 3。", "压力从 3 增至 2。"),
+    ("样本的尺寸有改变。", "样本的尺寸没有改变。"),
+    ("The sample changed.", "The sample did not change."),
+    ("样本的长度增加 2 倍。", "样本的长度降低 2 倍。"),
+])
+def test_deduplication_keeps_distinct_observations(first, second):
+    claims = [{"statement": text, "scope": {}, "evidence_ids": ["shared"]} for text in (first, second)]
+    assert entity_extraction._dedupe_claims([*claims, claims[0]]) == claims
 
 
 def test_extra_attributes_capture_unlisted_entity_properties(tmp_path, monkeypatch):

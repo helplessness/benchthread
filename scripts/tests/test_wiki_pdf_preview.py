@@ -79,6 +79,29 @@ def test_preview_preserves_original_and_does_not_highlight_other_pages(pdf, quot
     assert not highlighted_pdf(pdf, 3, quote)
 
 
+def test_library_preview_reports_totals_not_overlapping_views_or_preview_limits(tmp_path, monkeypatch):
+    record = {
+        "metadata": {"doi": "10.1000/example", "pmid": "", "identifiers": {"doi": ""}},
+        "l1_passage_summaries": [{"text": "passage"}] * 130,
+        "l2_facts": [{"value": "fact"}] * 235,
+    }
+    store = SimpleNamespace(
+        get_record=lambda *a, **k: record,
+        _load_registry=lambda: {"documents": [{"doc_id": "paper-test",
+            "fact_counts": {"total_facts": 235, "first_view": 12, "second_view": 24}}]},
+    )
+    monkeypatch.setattr(api, "_store_for_request", lambda *args: (store, tmp_path, True))
+    app = FastAPI()
+    app.include_router(api.router)
+    client = TestClient(app)
+    listing, = client.get("/api/paper-library", params={"q": "10.1000/example"}).json()["items"]
+    detail = client.get("/api/paper-library/paper-test").json()["document"]
+    assert listing["fact_count"] == detail["fact_count"] == 235
+    assert listing["passage_count"] == detail["passage_count"] == 130
+    assert len(detail["passages"]) == 100 and len(detail["facts"]) == 200
+    assert listing["identifiers"] == detail["metadata"]["identifiers"] == {"doi": "10.1000/example"}
+
+
 def test_preview_route_matches_original_access_and_guards_input(pdf, monkeypatch):
     root = pdf.parent
     store = SimpleNamespace(library_root=root, get_record=lambda *a, **k: {"pdf_path": str(pdf)})

@@ -117,7 +117,9 @@ def test_receipt_checks_source_and_terminal_status():
     summary = run()
     assert all(label in summary for label in ("test-id", "待审核", "2 条结论", "待核对"))
     proposal["review_model"] = {"operations": [{"claim_changes": [{"change_id": "new"}]}]}
+    job["result"]["coverage"] = {"incomplete_chunks": 3}
     short = asyncio.run(receipt({"j": store}, None, compact=True))
+    assert "有 3 个片段未完成" in short
     assert "1 条结论变更" in short and "1 项审核提示" in short
     assert "test-id" not in short and "待核对" not in short
     proposal["trigger_doc_ids"] = ["another"]

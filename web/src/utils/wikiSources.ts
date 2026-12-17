@@ -73,7 +73,7 @@ export function paperSource(evidence: Record<string, any>, claim?: WikiClaim) {
   const chunk = evidence.metadata?.paper_chunk;
   const docId = text(citation?.doc_id || evidence.artifact_refs?.doc_id || chunk?.doc_id);
   const page = Number(evidence.wiki_anchor?.page ?? (citation?.page || citation?.page_number || chunk?.page || evidence.metadata?.paper_anchor?.page));
-  const pageNumber = Number.isSafeInteger(page) && page > 0 ? page : undefined;
+  const pageNumber = evidence.wiki_anchor?.precision !== 'span' && Number.isSafeInteger(page) && page > 0 ? page : undefined;
   // A multi-page source is a navigation hint, never an exact match. Do not
   // send the quote to the highlighter for a page we cannot disambiguate.
   const span = evidence.wiki_anchor?.page_span;
@@ -87,7 +87,7 @@ export function paperSource(evidence: Record<string, any>, claim?: WikiClaim) {
     const sameChunk = chunkId && chunkId === scope.source_chunk_id;
     const onlySource = claim?.evidence_ids?.length === 1 && claim.evidence_ids[0] === evidence.evidence_id;
     if (sameChunk || (onlySource && !(chunkId && scope.source_chunk_id))) {
-      quote = text(scope.source_quote);
+      quote = text(evidence.wiki_quote) || text(scope.source_quote);
       if (!quote && Array.isArray(scope.provenance)) {
         const matches = scope.provenance.filter(item => item?.page === pageNumber && text(item.quote));
         if (matches.length === 1) quote = text(matches[0].quote);
@@ -105,7 +105,7 @@ export function paperSource(evidence: Record<string, any>, claim?: WikiClaim) {
 
 export function anchorLabel(anchor?: EvidenceAnchor) {
   if (!anchor) return '';
-  const page = anchor.page ? '第 ' + anchor.page + ' 页'
+  const page = anchor.page && anchor.precision !== 'span' ? '第 ' + anchor.page + ' 页'
     : anchor.page_span?.length ? '第 ' + anchor.page_span.join('–') + ' 页' : '';
   return [page, wikiLocator(anchor.table_id), anchor.row_index ? '第 ' + anchor.row_index + ' 行' : '',
     anchor.column_index ? '第 ' + anchor.column_index + ' 列' : '', anchor.header].filter(Boolean).join(' · ');
@@ -123,6 +123,7 @@ export const issueLabels: Record<string, string> = {
   evidence_pdf_control_code_leak: '证据文字异常', pdf_control_code_leak: '正文文字异常',
   table_alignment: '表格列未对齐', table_row: '无法唯一确定行', table_value: '数值或列待核对',
   attribution_pending: '测量待归属', quote_not_found: '引文与片段不匹配', page_ambiguous: '跨页位置待核对',
+  source_chunk_unavailable: '原文片段不可用或已变化', quote_ambiguous: '摘录在原文多次出现',
   cross_paper_difference: '跨论文数值差异', opposing_evidence: '存在反向证据', contradiction: '存在反向证据',
   inactive: '证据失效', changed: '原文已变化', missing: '引用缺失', partial: '部分引用缺失',
   context_only: '仅作背景', invalid_mutation_entity: '实体名称待核对', orphan_dependency: '孤立的来源关联',

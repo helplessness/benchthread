@@ -155,8 +155,9 @@ agent_workspace/
 /plugins/enzyme_reaction_discovery/examples/ERD-CARD-001-羧乙基精氨酸合酶.md
 /plugins/protein_research/examples/
 /evals/fixtures/enzyme_retrieval_reliability_v1.json
-# 真实论文的本地结构化摘录；公开验收使用合成附件。
+# 真实论文的本地摘录与日常桌面验收记录。公开验收使用合成附件。
 /docs/wiki/example-extraction.json
+/docs/wiki/desktop-live-acceptance-*.md
 /tcode_agent/workflow/templates/private-wfd-*.json
 /docs/dsh/generated/
 

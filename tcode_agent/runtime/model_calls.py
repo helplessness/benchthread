@@ -2,9 +2,28 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 from pathlib import Path
 from uuid import uuid4
+
+
+_job_scope = ContextVar("background_model_call_scope", default=None)
+
+
+@contextmanager
+def background_model_calls(directory, job_id):
+    """Scope non-chat model diagnostics to this job's workspace and child tasks."""
+    token = _job_scope.set((directory, job_id))
+    try:
+        yield
+    finally:
+        _job_scope.reset(token)
+
+
+def background_call_scope():
+    return _job_scope.get()
 
 
 def new_model_call(model, **context):

@@ -15,7 +15,7 @@ type Props = {
   active?: boolean;
   focus?: ResearchFocus;
   onFocused?: () => void;
-  activeJob?: WikiJob;
+  jobs: WikiJob[];
   onQueued: () => void;
   onPage: (pageId: string, claimId?: string) => void;
   onSource: (record: EvidenceDetail['record']) => void;
@@ -164,30 +164,54 @@ export default function WikiEvidenceCenter(props: Props) {
   const pages = () => Math.ceil(total()/pageSize);
   const paper = () => inventory()?.documents.find(d=>d.doc_id===doc());
 
-  createEffect(() => {
-    const active = props.activeJob;
+  const live = (item?: WikiJob) => !!item && ['queued','running'].includes(item.status);
+  const matchesDocument = (item: WikiJob) => !doc() || item.payload?.doc_id === doc();
+  const compiling = () => job()?.job_type==='compile_document' && live(job());
+  const wikiProgress = (event: Event) => {
+    const detail = (event as CustomEvent).detail;
+    if (props.active===false || detail?.workspace!==props.workspace) return;
+    if (!live(job())) {
+      props.onQueued();
+      if (detail.settled) update();
+    }
+  };
+  window.addEventListener('tcode-wiki-progress', wikiProgress);
+  onCleanup(()=>window.removeEventListener('tcode-wiki-progress', wikiProgress));
+  createEffect(on(()=>[props.jobs,doc(),props.active] as const, () => {
+    if (props.active===false) return;
     const local = job();
-    if (active && active.job_id !== local?.job_id &&
-        (!local || !['queued','running'].includes(local.status))) setJob(active);
-  });
+    if (local && live(local) && matchesDocument(local)) return;
+    const active = props.jobs.find(j => live(j) && matchesDocument(j) &&
+      (j.job_type==='wiki_evidence_sync' || j.job_type==='compile_document') && j.job_id!==local?.job_id);
+    if (active) setJob(active);
+    else if (local && !matchesDocument(local)) setJob(undefined);
+  }));
 
   createEffect(() => {
     const current = job();
-    if (!current || !['queued','running'].includes(current.status)) return;
+    if (props.active===false || !current || !live(current) || !matchesDocument(current)) return;
+    const ac = new AbortController();
+    const compile = current.job_type==='compile_document';
     const timer = window.setTimeout(async () => {
       try {
-        const result = await evidenceJob(props.workspace, current.job_id, signal);
+        const result = await evidenceJob(props.workspace, current.job_id, ac.signal);
+        if (ac.signal.aborted) return;
         setJob(result);
         if (result.status === 'completed') {
+          if (compile) {
+            // Compilation may enqueue a separate evidence sync. Refresh the
+            // inventory and job list, without closing an open source preview.
+            update(); props.onQueued(); return;
+          }
           setMessage(result.message);
           clearDetailAfterSync();
           changed();
         } else if (result.status === 'failed' || result.status === 'cancelled') {
           fail(result.message); update();
         }
-      } catch (error) { fail(error); setJob(undefined); }
-    }, 1100);
-    onCleanup(() => clearTimeout(timer));
+      } catch (error) { if (!ac.signal.aborted) { fail(error); setJob(undefined); } }
+    }, compile ? 3000 : 1100);
+    onCleanup(() => {ac.abort(); clearTimeout(timer);});
   });
   function clearDetailAfterSync() {
     if (!action()) { ++detailRequest; setSelected(''); setPinned(''); setDetail(undefined); setLoadingDetail(false); }
@@ -238,7 +262,8 @@ export default function WikiEvidenceCenter(props: Props) {
       setChecked([]); setPage(0); changed();
     });
   };
-  const running = () => ['queued','running'].includes(job()?.status || '');
+  const running = () => live(job());
+  const jobLabel = () => compiling() ? '正在生成 Wiki 提案 · '+Math.round((job()?.progress||0)*100)+'%' : job()?.message;
   const toPage = (index:number) => { clear(); setPage(index); setChecked([]); container.scrollTop=0; };
   const go = (issue:EvidenceIssue) => {
     if(issue.measurement && issue.claim_id) {
@@ -325,7 +350,7 @@ export default function WikiEvidenceCenter(props: Props) {
       <Show when={problem()}><div class="we-alert" ref={errorElement} tabindex="-1" role="alert">
         {problem()} <button class="we-link" disabled={busy()} onClick={reload}>刷新</button></div></Show>
       <Show when={message()||running()||busy()||pending()}>
-        <p role="status" class="we-status">{busy() ? '正在处理…' : running() ? job()?.message : pending() ? '正在读取…' : message()}</p>
+        <p role="status" class="we-status">{busy() ? '正在处理…' : running() ? jobLabel() : pending() ? '正在读取…' : message()}</p>
       </Show>
       <Show when={mode()==='list'}>
         <div class="we-filters">
@@ -364,15 +389,15 @@ export default function WikiEvidenceCenter(props: Props) {
         </Show>
         <Show when={doc()===loadedDoc() && paper() && inventory()?.coverage}>{coverage =>
           <section class="we-paper">
-            <strong>{paper()?.title}</strong>
+            <Show when={filterOpen()}><strong>{paper()?.title}</strong></Show>
             <Show when={!coverage().unavailable && !coverage().reference_only} fallback={<p>原文不可用或仅有书目信息。</p>}>
-              <p>{coverage().on_demand && ['','pending','skipped'].includes(paper()?.stage || '')
+              <p>{compiling() ? '正在整理证据' : coverage().on_demand && ['','pending','skipped'].includes(paper()?.stage || '')
                 ? '按需同步' : stageNames[paper()?.stage || ''] || '可用来源'}
                　片段 {coverage().synced_chunks}/{coverage().chunks}　事实 {coverage().synced_facts}/{coverage().facts}
                　页图 {coverage().pages}/{coverage().expected_pages}　表图 {coverage().tables}　插图 {coverage().figures}</p>
               <Show when={coverage().errors}><p class="we-warning">{coverage().errors} 项图像处理未完成</p></Show>
               <Show when={coverage().inactive}><p class="we-warning">{coverage().inactive} 条已停用，不计入可用来源。</p></Show>
-              <Show when={coverage().truncated}><p>尚未全量同步，其余条目随引用补齐。</p></Show>
+              <Show when={coverage().truncated && !running()}><p>尚未全量同步，其余条目随引用补齐。</p></Show>
               <div class="we-line">
                 <button class="we-link" disabled={busy()||running()} onClick={()=>synchronize(false)}>同步证据</button>
                 <button class="we-link" disabled={busy()||running()} onClick={()=>synchronize(true)}>恢复来源图像</button>
@@ -383,7 +408,8 @@ export default function WikiEvidenceCenter(props: Props) {
 
         <div class="we-count"><span>共 {total()} 条证据</span><button class="we-link" disabled={busy()} onClick={reload}>刷新</button></div>
         <Show when={inventory() && !pending()}>
-          <For each={inventory()?.items} fallback={<p class="we-empty">{savedOnly()?'当前筛选下没有收藏。在 Wiki 或聊天来源中点「收藏」，就能在这里找回。':'没有匹配的记录。请调整筛选条件或选择已入库的论文。'}</p>}>{item=>
+          <For each={inventory()?.items} fallback={<p class="we-empty">{savedOnly()?'当前筛选下没有收藏。在 Wiki 或聊天来源中点「收藏」，就能在这里找回。':
+            running() && !query() && !status()?'证据正在整理，完成后会自动显示。':'没有匹配的记录。请调整筛选条件或选择已入库的论文。'}</p>}>{item=>
             <article class="we-row">
               <div class="we-record">
               <button type="button" class="we-toggle" disabled={busy()} aria-expanded={!pinned() && selected()===item.evidence_id}

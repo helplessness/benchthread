@@ -514,6 +514,8 @@ def _paper_wiki_proposal_matches_scope(
 ) -> bool:
     if scope is None:
         return True
+    if proposal.get("status") in {"deferred", "rechecking"} or proposal.get("validation", {}).get("remainder"):
+        return False
     return any(
         _paper_wiki_operation_matches_scope(store, operation, scope)
         for operation in list(proposal.get("operations") or [])
@@ -596,6 +598,8 @@ def _paper_wiki_filter_proposal_for_scope(
         if _paper_wiki_operation_matches_scope(store, operation, scope)
     ]
     # Free-form validation messages may mention unshared page IDs.
+    result.pop("source_review", None)
+    result.pop("current_proposal_id", None)
     result["validation"] = {
         "valid": bool((proposal.get("validation") or {}).get("valid", False)),
         "errors": [],

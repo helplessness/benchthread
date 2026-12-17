@@ -343,6 +343,8 @@ def auto_append_file(store, page, proposal, item, meta, *, actor, owner, shared,
     """Both the HTTP route and the Agent can only auto-append one low-risk claim."""
     if item.get("review_only") is True or item.get("auto_update") is False:
         return None, "用户选择了提交审核"
+    if proposal.get("source_review", {}).get("batch_count", 0) > 1:
+        return None, "这个来源有多批建议，请确认合并后的内容"
     if not requested:
         return None, "未明确要求写入 Wiki"
     if str(item.get("claim_id") or "").strip():

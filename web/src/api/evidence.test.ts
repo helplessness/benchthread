@@ -1,9 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { evidenceImageUrl, resolveCitation, evidenceMaintenance } from './evidence';
+import { evidenceCheckLabel, evidenceImageUrl, resolveCitation, evidenceMaintenance } from './evidence';
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe('evidence API', () => {
+  it('区分补充信息、提醒和错误，不将信息当作证据损坏', () => {
+    const base = { checked_record_count: 1, record_count: 12, issue_count: 2, issues: [] };
+    expect(evidenceCheckLabel({ ...base, status: 'pass', counts: {error: 0, warn: 0, info: 2} }))
+      .toBe('基础检查通过 · 2 条信息');
+    expect(evidenceCheckLabel({ ...base, status: 'fail', counts: {error: 1, warn: 1, info: 0} }))
+      .toBe('检查未通过 · 1 个错误 · 1 条提醒');
+  });
   it('维护请求绑定工作区并支持取消，不提交内部任务编号', async () => {
     const fetch = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ status: 'queued', processed: 0, total: 30 })));
     vi.stubGlobal('fetch', fetch);

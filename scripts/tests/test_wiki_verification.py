@@ -52,6 +52,44 @@ def test_match_cell_does_not_vote_on_support():
     assert inspect(cell="24", header="长度 (×10⁻² mm)")
 
 
+def test_only_matching_footnotes_are_removed_for_sample_lookup():
+    from plugins.paper_research_workflow.wiki.table_reading import sample_label
+
+    scope, chunk = reading(label="Alpha‡", notes="‡ With 1 g.")
+    location = provenance.locate_chunk(scope, chunk)
+    assert sample_label("Alpha‡", chunk, location) == "Alpha"
+    assert sample_label("Alpha‡", dict(chunk, footnotes=["* With 1 g."]), location) == "Alpha‡"
+    assert sample_label("Alpha‡", chunk, dict(location, issue="table_value")) == "Alpha‡"
+    assert sample_label("Beta‡", chunk, location) == "Beta‡"
+    assert sample_label("Alpha*", chunk, location) == "Alpha*"
+    assert location["row"][0] == scope["entity_name"] == "Alpha‡"
+
+
+def test_header_units_and_marks_are_checked_independently():
+    opts = dict(header="Depth (mm)*", col="Depth (mm)†", metric="Depth†")
+    assert inspect(**opts)
+    assert not inspect(**opts, peer="24")
+    assert inspect(**opts, peer="24", unit="cm")
+    assert not inspect(label="Alpha‡", notes="* At 50 K.\n‡ At 10 K.", condition="10 K")
+    assert inspect(label="Alpha‡", notes="* At 50 K.\n‡ At 10 K.", condition="50 K")
+    assert inspect(label="Alpha", notes="‡ At 10 K.", condition="10 K")
+    assert inspect(condition="16", peer="16")
+
+
+def test_shared_units_and_parentheses_are_scoped_to_metric_and_notes():
+    caption = "Depth (mm) values were recorded at 30 K. Values at 10 K are in parentheses."
+    opts = dict(header="DepthA *", metric="DepthA *", cell="24 (25)", notes="* With 50 mg.")
+    assert not inspect(**opts, caption=caption, condition="30 K, 50 mg")
+    assert not inspect(**opts, caption=caption, value=25, condition="10 K, 50 mg")
+    assert inspect(**opts, caption=caption, condition="10 K, 50 mg")
+    assert inspect(**opts, caption=caption, value=25, condition="50 mg")
+    assert inspect(**opts, caption=caption, value=25, condition="30 K, 50 mg")
+    assert inspect(**opts, caption=caption.replace("Depth", "Width"), condition="30 K")
+    assert inspect(**opts, caption=caption.replace("mm", "mM"), condition="30 K")
+    assert inspect(**opts, caption="Recorded at 30 K with 50 mm reference.", condition="30 K")
+    assert inspect(metric="DepthA", header="DepthA (cm)", caption=caption)
+
+
 @pytest.fixture
 def archive(tmp_path, monkeypatch, offline):
     w = paper_wiki_module().PaperWikiStore(library_root=tmp_path / "library", workdir=str(tmp_path), vector_search_enabled=False)
@@ -274,6 +312,27 @@ def test_answer_does_not_publish_changed_sources(archive):
                                      expected_hash=proposal["proposal_hash"], selection=selected)
     assert not w.get_page(alpha)["claims"]
     assert w.get_proposal(proposal["proposal_id"])["status"] == "pending_review"
+
+
+def test_scaled_measurement_and_error_require_explicit_matching_exponents():
+    pair = "(2.6 ± 0.1) × 10⁻³"
+    expected = ("0.0026", "0.0001")
+    assert m.parse_number(pair) == expected
+    assert m.parse_number(pair, "±0.1 × 10^-3") == expected
+    assert m.parse_number("2.6 × 10−3", "0.1 × 10⁻³") == expected
+    assert m.parse_number(pair, "0.1") is None
+    assert m.parse_number("(2.6 ± 0.1 × 10⁻³") is None
+    assert m.parse_number("2.6 × 103") is None
+    assert m.parse_number("2.6", "0.1 × 10^999") is None
+    assert not inspect(cell=pair, value=0.0026, error="0.0001")
+    assert inspect(cell=pair, value=0.0026, error="0.1")
+    assert inspect(cell="(2.6 ± 0.1 × 10⁻³", value=0.0026, error="0.0001")
+    prose = "Length was " + pair + " mm."
+    match, = m._observed(prose, *expected)
+    assert m._follows(match, "mm")
+    assert not list(m._observed(prose, "2.6", "0.1"))
+    assert not list(m._observed(prose.replace(")", ""), *expected))
+    assert not list(m._observed(prose.replace("⁻³", "3"), "2.6", "0.1"))
 
 
 def test_numeric_and_ownership_edge_cases():

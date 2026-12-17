@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from tcode_agent.sqlite_runtime import connect as sqlite_connect
+
 from .text_safety_bridge import (
     contains_pdf_control_code,
     find_valid_mutations,
@@ -28,7 +30,7 @@ from .markdown_sync import (
 from .review import approval_hash, build_review_model, derive_selected_operations
 from .entity_links import LINK, insert_links, mentions, reading_links
 from .identity import entity_key
-from . import measurements, provenance
+from . import measurements, provenance, review_identity, source_review
 from .vector_index import PaperWikiVectorIndex
 
 
@@ -95,6 +97,30 @@ def _json(value: Any) -> str:
 
 def _pretty_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+
+
+def _apply_statement_corrections(page: dict, replacements: dict[str, str]) -> None:
+    """Replace each original statement once, without rewriting Wiki link targets."""
+    pattern = re.compile("|".join(map(re.escape, sorted(replacements, key=len, reverse=True))))
+
+    def replace(text: str) -> str:
+        return pattern.sub(lambda m: replacements[m[0]], text)
+
+    def correct_line(line: str) -> str:
+        if not LINK.search(line):
+            return replace(line)
+        # Compare with the visible text so a statement spanning a link is
+        # corrected too. Keep the markup when the replacement fits inside it.
+        visible = replace(LINK.sub(r"\1", line))
+        parts, start = [], 0
+        for link in LINK.finditer(line):
+            parts.extend((replace(line[start:link.start()]), f"[{replace(link[1])}](wiki:{link[2]})"))
+            start = link.end()
+        linked = "".join([*parts, replace(line[start:])])
+        return linked if LINK.sub(r"\1", linked) == visible else visible
+
+    page["summary"] = correct_line(page.get("summary") or "")
+    page["content"] = "\n".join(map(correct_line, (page.get("content") or "").splitlines()))
 
 
 def _split_legacy_user_notes(content: str) -> tuple[str, str]:
@@ -273,7 +299,9 @@ class PaperWikiStore:
         return False
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
+        # Review workers and progress polling share the evidence store's
+        # connection lifecycle guard (WAL close vs. Unix VFS open).
+        connection = sqlite_connect(self.db_path, timeout=30, isolation_level=None)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("PRAGMA busy_timeout=30000")
@@ -441,6 +469,9 @@ class PaperWikiStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_wiki_proposals_status
                     ON proposals(status, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_wiki_source_pending
+                    ON proposals(json_extract(validation_json, '$.source_review.key'))
+                    WHERE status='pending_review';
                 CREATE TABLE IF NOT EXISTS events (
                     event_id TEXT PRIMARY KEY,
                     event_type TEXT NOT NULL,
@@ -450,6 +481,8 @@ class PaperWikiStore:
                     payload_json TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_wiki_events_proposal_type
+                    ON events(proposal_id,event_type);
                 CREATE INDEX IF NOT EXISTS idx_wiki_events_page
                     ON events(page_id, created_at DESC);
                 CREATE TABLE IF NOT EXISTS dependencies (
@@ -524,6 +557,7 @@ class PaperWikiStore:
         finally:
             connection.close()
         self._migrate_v4_user_notes()
+        source_review.migrate(self)
 
     def _ensure_schema_columns(self, connection: sqlite3.Connection) -> None:
         migrations = {
@@ -2176,6 +2210,8 @@ class PaperWikiStore:
             base_revisions = dict(proposal.get("base_revisions") or {})
             base_revisions.pop(page_id, None)
             validation = dict(proposal.get("validation") or {})
+            validation.pop("source_review", None)
+            validation.pop("claim_snapshots", None)
             if repair:
                 validation.pop("changes", None)
             warnings = [
@@ -2186,7 +2222,7 @@ class PaperWikiStore:
             warnings.append("A referenced Wiki page was permanently deleted and redacted.")
             validation["warnings"] = warnings
             status = str(proposal.get("status") or "")
-            if status in {"pending_review", "draft"}:
+            if status in {"pending_review", "draft", "deferred", "rechecking"}:
                 status = "superseded"
                 validation["valid"] = False
                 validation["errors"] = [
@@ -2451,7 +2487,7 @@ class PaperWikiStore:
                         evidence_id = str(link.get("evidence_id") or "").strip()
                         if evidence_id and evidence_id not in evidence_ids:
                             evidence_ids.append(evidence_id)
-                    if require_evidence and not evidence_ids:
+                    if require_evidence and not evidence_ids and not provenance.is_background(claim):
                         warnings.append(
                             f"operation[{index}].claims[{claim_index}] has no evidence and will be unverified"
                         )
@@ -2475,6 +2511,8 @@ class PaperWikiStore:
         topic_sources: list | None = None,
         idempotency_key: str = "",
         warnings: Iterable[str] = (),
+        source_mode: str = "",
+        reference_source: tuple | None = None,
     ) -> dict[str, Any]:
         prepared_operations: list[dict[str, Any]] = []
         connection = self._connect()
@@ -2668,6 +2706,9 @@ class PaperWikiStore:
         if import_prefix:
             proposal_id = import_prefix + _digest(base_revisions)[:16]
         trigger_docs = _strings(trigger_doc_ids)
+        info = source_review.describe(trigger_kind, trigger_docs, operations, mode=source_mode, source=reference_source)
+        if info and validation["valid"]:
+            validation["source_review"] = info
         proposal_hash = _digest(
             {
                 "operations": operations,
@@ -2689,7 +2730,7 @@ class PaperWikiStore:
                     "AND base.key=? AND base.value=? LIMIT 1", (page_id, revision),
                 ).fetchone()
                 if pending:
-                    return self._row_proposal(pending)
+                    return self._proposal_detail(connection, pending)
             inserted = connection.execute(
                 "INSERT INTO proposals(proposal_id,status,trigger_kind,trigger_doc_ids_json,"
                 "base_revisions_json,operations_json,validation_json,proposal_hash,compiler_version,"
@@ -2712,10 +2753,11 @@ class PaperWikiStore:
                 ),
             ).rowcount
             if not inserted:
+                proposal_id = source_review.active_id(self, connection, proposal_id)
                 existing = connection.execute(
                     "SELECT * FROM proposals WHERE proposal_id=?", (proposal_id,)
                 ).fetchone()
-                return self._row_proposal(existing)
+                return self._proposal_detail(connection, existing)
             self._event(
                 connection,
                 "proposal_staged",
@@ -2732,7 +2774,13 @@ class PaperWikiStore:
                 ).rowcount
                 if not changed:
                     raise WikiConflictError("整理任务已结束，未重复生成提案")
+            original_id = proposal_id
+            if info and status == "pending_review":
+                proposal_id = source_review.collect(self, connection, proposal_id, info["key"])
         proposal = self.get_proposal(proposal_id)
+        if proposal_id != original_id:
+            for pid in (original_id, proposal["parent_proposal_id"]):
+                self._materialize_proposal(self.get_proposal(pid))
         self._materialize_proposal(proposal)
         return proposal
 
@@ -2762,6 +2810,7 @@ class PaperWikiStore:
             operations=[{"type": "upsert_page", "page": {**page, "claims": [*page["claims"], claim]},
                          "expected_revision": revision, "corrected_claim_id": key}],
             trigger_kind="conversation_correction", trigger_doc_ids=docs, created_by=actor,
+            reference_source=source_review.reference_source(records),
             idempotency_key=digest, warnings=["来自聊天整理；请核对所选引用与结论的关系。"])
 
     def stage_conversation_claim(
@@ -2892,18 +2941,52 @@ class PaperWikiStore:
         payload["applied_operations"] = _loads(payload.pop("applied_operations_json", "[]"), [])
         return payload
 
+    def _proposal_detail(self, connection, row):
+        proposal = self._row_proposal(row)
+        if proposal:
+            source_review.detail(self, connection, proposal)
+            if proposal.get("superseded_by"):
+                proposal["current_proposal_id"] = source_review.active_id(self, connection, proposal["proposal_id"])
+            proposal["review_model"] = build_review_model(list(proposal.get("operations") or []))
+            if proposal["status"] == "deferred":
+                from . import review_remainder
+                proposal["disposition"] = review_remainder.state(connection, proposal["proposal_id"])
+                event = connection.execute("SELECT payload_json FROM events WHERE event_type='review_held' "
+                                           "AND proposal_id=? ORDER BY rowid DESC LIMIT 1",
+                                           (proposal["proposal_id"],)).fetchone()
+                if event:
+                    proposal["hold_reasons"] = _loads(event[0], {}).get("reasons", {})
+        return proposal
+
     def get_proposal(self, proposal_id: str) -> dict[str, Any]:
         connection = self._connect()
         try:
-            proposal = self._row_proposal(
+            proposal = self._proposal_detail(connection,
                 connection.execute("SELECT * FROM proposals WHERE proposal_id=?", (proposal_id,)).fetchone()
             )
         finally:
             connection.close()
         if proposal is None:
             raise WikiNotFoundError(f"Wiki proposal not found: {proposal_id}")
-        proposal["review_model"] = build_review_model(list(proposal.get("operations") or []))
         return proposal
+
+    def interrupted_review_votes(self, proposal):
+        from . import review_remainder
+        return review_remainder.interrupted_votes(self, proposal)
+
+    def review_snapshot(self, proposal_id, *, expected_hash):
+        """Check the open version without rebuilding the (potentially large) review model."""
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                "SELECT m.value FROM proposals p JOIN meta m ON m.key='review:' || p.proposal_id "
+                "WHERE p.proposal_id=? AND p.status='pending_review' AND p.proposal_hash=?",
+                (proposal_id, expected_hash),
+            ).fetchone()
+            result = _loads(row["value"], {}) if row else {}
+            return result if result.get("hash") == expected_hash else {}
+        finally:
+            connection.close()
 
     def pending_changes_for_page(self, page: dict[str, Any]) -> list[dict[str, Any]]:
         connection = self._connect()
@@ -2946,7 +3029,7 @@ class PaperWikiStore:
                 ).fetchall()
             else:
                 rows = connection.execute(
-                    "SELECT * FROM proposals ORDER BY updated_at DESC,proposal_id LIMIT ? OFFSET ?",
+                    "SELECT * FROM proposals WHERE status!='rechecking' ORDER BY (status='pending_review') DESC,updated_at DESC,proposal_id LIMIT ? OFFSET ?",
                     (safe_limit+1, max(0,offset)),
                 ).fetchall()
             proposals: list[dict[str, Any]] = []
@@ -2956,6 +3039,11 @@ class PaperWikiStore:
                 proposal["undone"] = proposal["proposal_id"] in undone
                 pages = [op.get("page") or {} for op in proposal["operations"]]
                 proposal["display_title"] = next((p["title"] for p in pages if p.get("title")), "")
+                source = source_review.summary(proposal)
+                if source:
+                    proposal["source_review"] = source
+                    proposal["display_title"] = source["title"] or proposal["display_title"]
+                    proposal["validation"].pop("source_review", None)
                 proposal["claim_count"] = sum(len(p.get("claims") or []) for p in pages)
                 # A rebased proposal includes the already-published baseline.
                 # Only diff existing pages; new pages have no baseline to diff.
@@ -2967,9 +3055,17 @@ class PaperWikiStore:
                 if proposal["trigger_kind"] == "measurement_repair":
                     proposal["validation"].pop("changes", None)  # full diff is loaded only from history
                 proposal["operation_count"] = len(proposal.get("operations") or [])
+                if proposal["status"] == "deferred":
+                    from . import review_remainder
+                    info = review_remainder.state(connection, proposal["proposal_id"])
+                    proposal["unaccepted"] = review_remainder.summary(info, proposal["claim_change_count"])
+                proposal["validation"].pop("remainder", None)
                 proposal.pop("operations", None)
                 proposal.pop("applied_operations", None)
                 proposal.pop("review_selection", None)
+                # Provenance is needed on the detail/approval path, never for a queue row.
+                proposal["validation"].pop("evidence_snapshot", None)
+                proposal["validation"].pop("claim_snapshots", None)
                 proposals.append(proposal)
             return {"proposals": proposals, "count": len(proposals), "has_more": len(rows)>safe_limit}
         finally:
@@ -3583,6 +3679,33 @@ class PaperWikiStore:
         finally:
             connection.close()
 
+    def resolve_review_conflicts(self, proposal_id, *, actor, expected_hash, choices):
+        return source_review.resolve(self, proposal_id, actor=actor, expected_hash=expected_hash, choices=choices)
+
+    def review_identities(self, proposal):
+        return review_identity.find(self, proposal)
+
+    def process_review_results(self, proposal_id, **options):
+        return review_identity.process(self, proposal_id, **options)
+
+    def verified_review_versions(self, proposal):
+        return source_review.verified_versions(self, proposal)
+
+    def delegated_publication(self, *args):
+        from .review_publication import Publication
+        return Publication(self, *args)
+
+    def review_remainder(self, pid, actor, body, **options):
+        from . import review_remainder
+        return review_remainder.handle(self, pid, actor, body, **options)
+
+    def recover_publication(self, job):
+        from .review_publication import recover
+        return recover(self, job)
+
+    def resolve_review_identity(self, proposal_id, **decision):
+        return review_identity.resolve(self, proposal_id, **decision)
+
     def revise_review_claim(self, proposal_id, *, actor, expected_hash, change_id=None, statement=None, target=None,
                             measurement_ids=None, correction=None):
         """Fork a pending proposal, keeping provenance immutable and the original auditable."""
@@ -3590,6 +3713,13 @@ class PaperWikiStore:
             p = self._row_proposal(db.execute("SELECT * FROM proposals WHERE proposal_id=?", (proposal_id,)).fetchone())
             if not p or p["status"] != "pending_review" or p["proposal_hash"] != expected_hash:
                 raise WikiConflictError("提案已变化，请刷新")
+            if source_review.conflict_keys(p):
+                chosen = set(measurement_ids or [change_id])
+                groups = p["validation"]["source_review"]["conflicts"]
+                held = {group["current"]["claim_id"] for group in groups}
+                if any(c["change_id"] in chosen and c["claim_key"] in held
+                       for row in build_review_model(p["operations"])["operations"] for c in row["claim_changes"]):
+                    raise WikiConflictError("这条记录有多个版本，请先核对来源分歧")
             if measurement_ids is not None or target is not None:
                 from .measurement_review import revise
                 if measurement_ids is None:
@@ -3637,8 +3767,13 @@ class PaperWikiStore:
             child = "wiki-proposal-" + uuid.uuid4().hex[:16]
             if "evidence_snapshot" in p["validation"]:
                 validation["evidence_snapshot"] = p["validation"]["evidence_snapshot"]
+            if "source_review" in p["validation"]:
+                validation["source_review"] = p["validation"]["source_review"]
+            if "claim_snapshots" in p["validation"]:
+                validation["claim_snapshots"] = p["validation"]["claim_snapshots"]
             digest = _digest({"operations": ops, "base_revisions": p["base_revisions"],
-                              "trigger_doc_ids": p["trigger_doc_ids"], "evidence_snapshot": validation.get("evidence_snapshot")})
+                              "trigger_doc_ids": p["trigger_doc_ids"], "evidence_snapshot": validation.get("evidence_snapshot"),
+                              "claim_snapshots": validation.get("claim_snapshots"), "source_review": validation.get("source_review")})
             now = utc_now()
             db.execute("INSERT INTO proposals(proposal_id,status,trigger_kind,trigger_doc_ids_json,base_revisions_json,"
                        "operations_json,validation_json,proposal_hash,compiler_version,created_by,created_at,updated_at,parent_proposal_id)"
@@ -3673,6 +3808,10 @@ class PaperWikiStore:
             ).fetchone():
                 raise WikiConflictError("该批次已撤销或缺少版本记录")
             child = batch.get("remaining_proposal_id")
+            from . import review_remainder
+            if child:
+                review_remainder.guard_undo(connection, child)
+            review_remainder.undo(self, connection, proposal_id, actor)
             if child and connection.execute(
                 "SELECT 1 FROM proposals WHERE proposal_id=? AND status IN ('applied','superseded')", (child,)
             ).fetchone():
@@ -3682,11 +3821,12 @@ class PaperWikiStore:
                 current = self._page_in_connection(connection, pid)
                 if not current or current["revision"] != revision or shared(current):
                     raise WikiConflictError("批次含已变更、已删除或已共享页面，未撤销任何内容")
-                if revision == 1:
+                base = batch.get("base_revisions", {}).get(pid, revision - 1)
+                if base == 0:
                     previous = {**current, "status": "archived"}
                 else:
                     old = connection.execute(
-                        "SELECT snapshot_json FROM revisions WHERE page_id=? AND revision=?", (pid, revision-1)
+                        "SELECT snapshot_json FROM revisions WHERE page_id=? AND revision=?", (pid, base)
                     ).fetchone()
                     if not old:
                         raise WikiConflictError("缺少可恢复的历史版本")
@@ -3707,10 +3847,14 @@ class PaperWikiStore:
                         "target_type,evidence_ids_json,source_doc_id,created_at) VALUES(:relation_id,:source_page_id,"
                         ":predicate,:target_page_id,:target_name,:target_type,:evidence_ids_json,:source_doc_id,:created_at)", rel)
             if child:
-                connection.execute("UPDATE proposals SET status='superseded',updated_at=? WHERE proposal_id=? AND status='pending_review'",
+                connection.execute("UPDATE proposals SET status='superseded',updated_at=? WHERE proposal_id=? AND status IN ('pending_review','deferred')",
                                    (utc_now(), child))
             self._event(connection, "review_batch_undone", actor, proposal_id=proposal_id,
                         payload={"page_ids": list(versions)})
+            if batch.get("job_id"):
+                connection.execute(
+                    "UPDATE jobs SET result_json=json_set(result_json,'$.undone',1) WHERE job_id=?",
+                    (batch["job_id"],))
         for pid in versions:
             self._materialize_page(self.get_page(pid))
         self._materialize_indexes()
@@ -3718,7 +3862,7 @@ class PaperWikiStore:
             self._materialize_proposal(self.get_proposal(child))
         return {"page_ids": list(versions)}
 
-    def _stage_remaining(self, connection, proposal, selection, touched, actor):
+    def _stage_remaining(self, connection, proposal, selection, touched, actor, *, published=None):
         """Rebase only fields actually published by this transaction."""
         remaining, revisions = [], {}
         written = iter(touched)
@@ -3738,10 +3882,11 @@ class PaperWikiStore:
             if original["type"] != "upsert_page":
                 continue
             deferred = [c for c in review["claim_changes"] if c["change_id"] not in accepted]
-            keep_fields = not new and review["page_fields_changed"] and not pick["include_page_fields"]
+            keep_fields = not published and not new and review["page_fields_changed"] and not pick["include_page_fields"]
             if not deferred and not keep_fields:
                 continue
-            current = self._page_in_connection(connection, pid)
+            current = (next(op["page"] for op in published if op["page"]["page_id"] == pid)
+                       if published else self._page_in_connection(connection, pid))
             target = dict(original["page"] if keep_fields else current)
             target["page_id"] = pid
             by_id = {c["claim_id"]: c for c in current["claims"]}
@@ -3760,7 +3905,9 @@ class PaperWikiStore:
         child = "wiki-proposal-" + uuid.uuid4().hex[:16]
         docs = proposal["trigger_doc_ids"]
         digest = _digest({"operations": remaining, "base_revisions": revisions, "trigger_doc_ids": docs,
-                          "evidence_snapshot": proposal["validation"].get("evidence_snapshot")})
+                          "evidence_snapshot": proposal["validation"].get("evidence_snapshot"),
+                          "claim_snapshots": proposal["validation"].get("claim_snapshots"),
+                          "source_review": proposal["validation"].get("source_review")})
         now = utc_now()
         connection.execute(
             "INSERT INTO proposals(proposal_id,status,trigger_kind,trigger_doc_ids_json,base_revisions_json,"
@@ -3792,13 +3939,18 @@ class PaperWikiStore:
         require_new_pages_only: bool = False,
         retain_unselected: bool = False,
         review_policy: dict | None = None,
+        approved_low: bool = False,
         file_policy: dict | None = None,
         entity_links: dict[str, Any] | None = None,
+        publication=None,
     ) -> dict[str, Any]:
         touched: list[str] = []
         with ExitStack() as guards, self._transaction() as connection:
-            row = connection.execute("SELECT * FROM proposals WHERE proposal_id=?", (proposal_id,)).fetchone()
-            proposal = self._row_proposal(row)
+            if publication is None:
+                row = connection.execute("SELECT * FROM proposals WHERE proposal_id=?", (proposal_id,)).fetchone()
+                proposal = self._row_proposal(row)
+            else:
+                proposal, selection = publication.prepare(self, connection)
             if proposal is None:
                 raise WikiNotFoundError(f"Wiki proposal not found: {proposal_id}")
             if proposal["status"] != "pending_review":
@@ -3841,6 +3993,29 @@ class PaperWikiStore:
                 raise WikiValidationError(str(exc)) from exc
             if not applied_operations:
                 raise WikiValidationError("at least one Wiki change must be selected")
+            identities = {issue["key"] for issue in review_identity.find(self, proposal, connection)}
+            if identities:
+                retain_unselected = True
+            if any((op.get("page") or {}).get("canonical_key") in identities for op in applied_operations):
+                raise WikiConflictError("所选条目有同名或别名重合，请先合并或确认独立创建")
+            blocked_keys = source_review.conflict_keys(proposal)
+            if blocked_keys:
+                held = source_review.conflict_claims(proposal)
+                for op, item, pick in zip(proposal["operations"], review["operations"],
+                                         normalized_selection["operations"], strict=True):
+                    if (op.get("page") or {}).get("canonical_key") not in blocked_keys:
+                        continue
+                    ids = set(pick["accepted_claim_change_ids"])
+                    if any(c["claim_key"] in held and c["change_id"] in ids for c in item["claim_changes"]):
+                        raise WikiConflictError("所选结论有来源分歧，请先选择版本")
+                    if (item["is_new"] and pick["include_operation"] and not ids
+                            or not item["is_new"] and pick["include_page_fields"] and publication is None):
+                        raise WikiConflictError("来源分歧解决前，仅可批准没有分歧的结论")
+                retain_unselected = True
+            if proposal["validation"].get("source_review", {}).get("batches"):
+                if file_policy is not None or require_new_pages_only:
+                    raise WikiConflictError("同一来源有多批提案，请先审核归并后的内容")
+                retain_unselected = True
             selected = list(provenance.selected_claims(review, normalized_selection))
             if any(measurements.blocked(c.get("scope") or {}) for c in selected):
                 raise WikiValidationError("请先核实测量数值并确认实体归属，或取消勾选这些记录")
@@ -3852,9 +4027,14 @@ class PaperWikiStore:
 
                 guards.enter_context(EvidenceStore.publication_lock(workdir=str(self.workdir)))
                 live = EvidenceStore.get_many(ids, workdir=str(self.workdir))
+                from . import review_sources
+                automatic = bool(getattr(publication, "job", None))
+                pool = review_sources.contexts(live, self.workdir) if automatic else live
                 for claim in selected:
-                    issue = provenance.review_problem(claim, live, proposal["validation"].get("evidence_snapshot"))
+                    issue = provenance.review_problem(claim, live, provenance.claim_snapshot(proposal, claim))
                     scope = claim.get("scope") or {}
+                    if not issue and automatic and scope.get("review_source"):
+                        issue = review_sources.recheck(claim, live, pool)
                     if (not issue and claim.get("origin") == "configured_entity_extraction"
                             and scope.get("schema") == measurements.SCHEMA):
                         issue = measurements.source_issue(scope, live, claim.get("evidence_ids") or [])
@@ -3863,6 +4043,12 @@ class PaperWikiStore:
                 problem = provenance.document_problem(live.values(), self.workdir)
                 if problem:
                     raise WikiValidationError(problem)
+                if automatic and len(selected) == 1:
+                    before = proposal["operations"][0].get("before") or {}
+                    same = review_sources.existing_passage(selected[0], before.get("claims", []),
+                                                           live, pool, self.workdir)
+                    if same:
+                        return {"existing_claim_id": same}
             if file_policy is not None:
                 auth = connection.execute("SELECT value FROM meta WHERE key='review:policy:v1'").fetchone()
                 dest = applied_operations[0].get("page") if len(applied_operations) == 1 else None
@@ -3876,10 +4062,11 @@ class PaperWikiStore:
                 auth = connection.execute("SELECT value FROM meta WHERE key='review:policy:v1'").fetchone()
                 if not auth or _loads(auth["value"], {}) != review_policy or review_policy.get("mode") != "auto":
                     raise WikiConflictError("自动批准授权已变更")
+            if review_policy is not None or approved_low:
                 for op in applied_operations:
                     page = op.get("page") or {}
                     if (op["type"] != "upsert_page" or page.get("page_id") or not page.get("claims")
-                            or page.get("page_type") not in review_policy["types"]
+                            or (review_policy is not None and page.get("page_type") not in review_policy["types"])
                             or connection.execute("SELECT 1 FROM pages WHERE canonical_key=?", (page["canonical_key"],)).fetchone()):
                         raise WikiConflictError("自动批准只允许创建已授权的新条目")
                     page.update(summary="", content=self._default_content("", page["claims"]), aliases=[],
@@ -3899,7 +4086,18 @@ class PaperWikiStore:
                     and LINK.sub(r"\1", draft.get("content") or "")
                     == self._default_content(draft.get("summary") or "", draft.get("claims") or [])
                 )
-                if proposal["trigger_kind"] == "paper_ingest" and selection is not None and (
+                if publication is not None:
+                    # Publication rebuilt this page from the locked revision,
+                    # not draft fields (including those under dispute).
+                    is_generated = False
+                elif page.get("canonical_key") in blocked_keys:
+                    # A draft summary or generated Markdown may quote disputed material.
+                    # Only generate a new body for new pages, never rewrite existing prose.
+                    prior = original.get("before") or {}
+                    page["summary"] = prior.get("summary", "")
+                    page["content"] = prior.get("content", "")
+                    is_generated = not prior
+                elif proposal["trigger_kind"] == "paper_ingest" and selection is not None and (
                     {c["claim_id"] for c in draft.get("claims", [])} != {c["claim_id"] for c in page.get("claims", [])}
                 ):
                     prior = original.get("before") or {}
@@ -3921,23 +4119,22 @@ class PaperWikiStore:
                         raise WikiValidationError("请明确勾选要发布的更正或补充")
                     from tcode_agent.evidence import EvidenceStore
 
-                    key = original.get("corrected_claim_id")
-                    current = next((item for item in page["claims"] if item["claim_id"] == key), None)
-                    before = next((item for item in original.get("before", {}).get("claims", []) if item["claim_id"] == key), None)
-                    if not current or current == before:
+                    prior = {c["claim_id"]: c for c in original.get("before", {}).get("claims", [])}
+                    changed = [c for c in page["claims"] if c != prior.get(c["claim_id"])]
+                    if not changed:
                         raise WikiValidationError("请明确勾选要发布的更正或补充")
-                    ids = current["evidence_ids"]
+                    ids = {eid for c in changed for eid in c.get("evidence_ids", [])}
                     evidence = EvidenceStore.get_many(ids, workdir=str(self.workdir))
-                    if not ids or any(eid not in evidence or evidence[eid].status != "active" for eid in ids):
+                    if any(not c.get("evidence_ids") for c in changed) or any(
+                        eid not in evidence or evidence[eid].status != "active" for eid in ids
+                    ):
                         raise WikiValidationError("更正所引用的证据不可用")
-                    if before and before["statement"] != current["statement"]:
-                        old, new = before["statement"], current["statement"]
-                        page["summary"] = (page.get("summary") or "").replace(old, new)
-                        lines = (page.get("content") or "").splitlines()
-                        page["content"] = "\n".join(
-                            (line if old in line else LINK.sub(r"\1", line)).replace(old, new)
-                            if old in LINK.sub(r"\1", line) else line for line in lines
-                        )
+                    replacements = {
+                        prior[c["claim_id"]]["statement"]: c["statement"] for c in changed
+                        if c["claim_id"] in prior and prior[c["claim_id"]]["statement"] != c["statement"]
+                    }
+                    if replacements:
+                        _apply_statement_corrections(page, replacements)
                 page["source_doc_ids"] = _strings([
                     *(page.get("source_doc_ids") or []),
                     *((claim.get("scope") or {}).get("source_doc_id") for claim in page.get("claims", [])
@@ -4073,21 +4270,14 @@ class PaperWikiStore:
                     raise WikiConflictError(
                         f"proposal is stale for {page_id}: expected revision {expected}, current {current}"
                     )
-            connection.execute(
-                "UPDATE proposals SET status='approved',reviewed_by=?,review_comment=?,reviewed_at=?,"
-                "updated_at=?,review_selection_json=?,applied_operations_json=?,approval_hash=? "
-                "WHERE proposal_id=?",
-                (
-                    actor,
-                    comment,
-                    utc_now(),
-                    utc_now(),
-                    _json(normalized_selection),
-                    _json(applied_operations),
-                    approved_hash,
-                    proposal_id,
-                ),
-            )
+            if publication is None:
+                connection.execute(
+                    "UPDATE proposals SET status='approved',reviewed_by=?,review_comment=?,reviewed_at=?,"
+                    "updated_at=?,review_selection_json=?,applied_operations_json=?,approval_hash=? "
+                    "WHERE proposal_id=?",
+                    (actor, comment, utc_now(), utc_now(), _json(normalized_selection),
+                     _json(applied_operations), approved_hash, proposal_id),
+                )
             for operation in applied_operations:
                 op_type = str(operation.get("type") or "")
                 if op_type == "upsert_page":
@@ -4100,6 +4290,10 @@ class PaperWikiStore:
                         if page_key else None
                     )
                     if existing_page is None:
+                        if page_payload.get("canonical_key") and connection.execute(
+                            "SELECT 1 FROM pages WHERE canonical_key=?", (page_payload["canonical_key"],)
+                        ).fetchone():
+                            raise WikiConflictError("拟新建的条目已存在，请先合并或刷新提案")
                         page_type = str(page_payload.get("page_type") or DEFAULT_ENTITY_TYPE).strip() or DEFAULT_ENTITY_TYPE
                         type_row = connection.execute(
                             "SELECT status FROM entity_types WHERE type_id=?", (page_type,),
@@ -4139,6 +4333,8 @@ class PaperWikiStore:
             prior_relations = {pid: [dict(r) for r in connection.execute(
                 "SELECT * FROM entity_relations WHERE source_page_id=?", (pid,))] for pid in touched}
             self._sync_entity_relations(connection, proposal, applied_operations)
+            if publication is not None:
+                return publication.record(self, connection, touched[0], prior_relations, actor)
             remaining_id = ""
             if retain_unselected and selection is not None:
                 remaining_id = self._stage_remaining(connection, proposal, normalized_selection, touched, actor)
@@ -4258,7 +4454,7 @@ class PaperWikiStore:
         self._materialize_proposal(proposal)
         return proposal
 
-    def claim_evidence(self, claim_id: str) -> dict[str, Any]:
+    def claim_evidence(self, claim_id: str, *, expand_source: bool = True) -> dict[str, Any]:
         connection = self._connect()
         try:
             row = connection.execute(
@@ -4300,7 +4496,10 @@ class PaperWikiStore:
         from tcode_agent.evidence import EvidenceStore
 
         records = EvidenceStore.get_many(requested_evidence_ids, workdir=str(self.workdir))
-        claim, = provenance.annotate([claim], self.workdir, records=records)
+        from . import review_sources
+        pool = review_sources.contexts(records, self.workdir) if expand_source or (
+            claim.get("scope") or {}).get("review_source") else records
+        claim, = provenance.annotate([claim], self.workdir, records=records, pool=pool)
         assessment = {k: claim[k] for k in ("evidence_state", "effective_support_status", "missing_evidence_ids",
             "inactive_evidence_ids", "changed_evidence_ids", "supporting_evidence_ids", "opposing_evidence_ids")}
         evidence = []
@@ -4313,7 +4512,10 @@ class PaperWikiStore:
             record["wiki_support_strength"] = link.get("support_strength", 1.0)
             record["wiki_note"] = link.get("note", "")
             record["wiki_source_changed"] = eid in assessment["changed_evidence_ids"]
-            record["wiki_anchor"] = provenance.locate(claim, records[eid])
+            if expand_source:
+                review_sources.preview(record, records[eid], claim, pool)
+            else:
+                record["wiki_anchor"] = provenance.locate(claim, records[eid])
             evidence.append(record)
         return {"claim": claim, "links": links, "requested_evidence_ids": requested_evidence_ids,
                 "evidence": evidence, **assessment}
@@ -4325,6 +4527,8 @@ class PaperWikiStore:
         if limit is not None:
             identifiers = identifiers[:max(1, int(limit))]
         records = EvidenceStore.get_many(identifiers, workdir=self.workdir.as_posix())
+        from . import review_sources
+        pool = review_sources.contexts(records, self.workdir) if preview_scope else records
         result = []
         for eid in identifiers:
             if eid not in records:
@@ -4332,7 +4536,7 @@ class PaperWikiStore:
             record = records[eid]
             item = record.to_dict()
             if preview_scope:
-                item["wiki_anchor"] = provenance.locate({"scope": preview_scope}, record)
+                review_sources.preview(item, record, {"scope": preview_scope}, pool)
             result.append(item)
         return result
 
@@ -5074,7 +5278,7 @@ class PaperWikiStore:
         job["result"] = _loads(job.pop("result_json", "{}"), {})
         return job
 
-    def list_jobs(self, *, status: str = "", limit: int = 30) -> dict[str, Any]:
+    def list_jobs(self, *, status: str = "", limit: int = 30, include_active_reviews: bool = False) -> dict[str, Any]:
         safe_limit = max(1, min(100, int(limit)))
         connection = self._connect()
         try:
@@ -5082,6 +5286,14 @@ class PaperWikiStore:
                 rows = connection.execute(
                     "SELECT * FROM jobs WHERE status=? ORDER BY updated_at DESC LIMIT ?",
                     (status, safe_limit),
+                ).fetchall()
+            elif include_active_reviews:
+                # A batch may be larger than the recent history window. Do not
+                # make a long-running review disappear behind newer requests.
+                rows = connection.execute(
+                    "SELECT * FROM jobs WHERE job_id IN (SELECT job_id FROM jobs ORDER BY updated_at DESC LIMIT ?) "
+                    "OR (job_type='wiki_review' AND status IN ('running','queued')) ORDER BY updated_at DESC",
+                    (safe_limit,),
                 ).fetchall()
             else:
                 rows = connection.execute(
@@ -5130,11 +5342,15 @@ class PaperWikiStore:
                 ],
                 workdir=self.workdir.as_posix(),
             )
+            from . import review_sources
+            pool = review_sources.contexts(evidence_map, self.workdir) if any(
+                (c.get("scope") or {}).get("review_source") for group in claims_by_page.values() for c in group
+            ) else evidence_map
             for page in pages:
                 claims = claims_by_page[str(page["page_id"])]
                 comparisons = []
                 for claim in claims:
-                    live = provenance.assess(claim, evidence_map)
+                    live = provenance.assess(claim, evidence_map, pool=pool)
                     item = {"page_id": page["page_id"], "claim_id": claim["claim_id"]}
                     scope = claim.get("scope") or {}
                     if scope.get("attribution_pending"):

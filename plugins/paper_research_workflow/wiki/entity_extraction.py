@@ -13,11 +13,12 @@ import json
 import re
 import unicodedata
 import uuid
+from collections import Counter
 from dataclasses import replace
 from difflib import SequenceMatcher
 
 from .text_safety_bridge import is_valid_mutation
-from . import measurements
+from . import measurements, table_reading
 
 ORIGIN = "configured_entity_extraction"
 MAX_RULES = 12
@@ -147,7 +148,7 @@ DEFAULT_EXTRACTION_DESCRIPTIONS = {
     "paper": "提取论文的研究目标、设计、直接发现与局限。",
     "gene": "提取论文实际研究的基因、物种、符号与原文标识。",
     "protein": "提取论文实际研究的蛋白、分类、功能、结构、机制证据与限定条件。",
-    "mutation": "提取有明确归属的变体、亲本、编号参照、构建和实验观察。",
+    "mutation": "提取有明确归属的具体变体、亲本、编号参照、构建和实验观察。野生型、裸位点或变体统称不是具体突变。",
     "compound": "提取实验实际涉及的化合物、原文标识及底物、产物、配体、辅因子或抑制剂等角色。",
     "method": "提取论文实际使用并明确说明的研究方法及其用途、关键条件和适用范围。",
 }
@@ -228,6 +229,8 @@ async def _extract(workdir, rules, pieces, *, focus=None):
             "按规则识别论文实际研究且有明确出处的对象。规则中的字段类型和单位是输出契约，只填本段文字直接支持的字段。"
             "每条候选给出 source 和该片段内逐字 quote，quote 必须包含对象名称 name。"
             "aliases 列出同一对象在原文中出现的缩写、全名或基因名；没有则空数组。"
+            "优先用具体对象的原名，通用对照、类别、组别和角色不是独立实体，不把简称和全名各建一项。"
+            "严格区分不同反应和实验方向，保留原文术语、否定和未检出，不要按常识改写。"
             "summary 是一到三句中文概述，不得加入原文没有的推断；statement 是这一条资料的中文陈述。"
             "identifier 只允许 quote 中逐字出现的带命名空间标识（例如 CHEBI:15377 / UNIPROT:P12345），没有则空字符串。"
             "fields 只使用规则列出的字段名；数值不要附单位，单位放在规则里。"
@@ -250,11 +253,22 @@ async def _extract(workdir, rules, pieces, *, focus=None):
             pass
 
 
-MEASUREMENT_HINTS = re.compile(
-    r"(?i)(?:\b(?:kcat|k\s*m|k\s*d|k\s*i|ic50|specific activity|activity|units?/mg|"
-    r"expression|yield|turnover|kinetic|phosphorolysis|synthesis)\b|"
-    r"比活|活性|表达|产量|动力学|米氏|抑制|解离常数|磷酸解|合成)"
-)
+
+def _index_table_rows(pieces):
+    """Short references avoid asking the model to retype a long row for every cell."""
+    indexed, rows = {}, {}
+    for key, passage in pieces.items():
+        lines = passage.splitlines()
+        for i, line in enumerate(lines):
+            if not line.lstrip().startswith("|") or not re.search(r"\d", line):
+                continue
+            ref = f"{key}:R{i + 1}"
+            rows[key, ref] = line.strip()
+            lines[i] = f"[{ref}] {line}"
+        indexed[key] = "\n".join(lines)
+    return indexed, rows
+
+
 async def _extract_measurements(workdir, rules, pieces, table_mode: bool = False):
     from tcode_agent.agent import Agent
     from tcode_agent.agent.agents import BuiltinAgents
@@ -273,6 +287,9 @@ async def _extract_measurements(workdir, rules, pieces, table_mode: bool = False
     entity_types = {
         type_id: rule["display_name"] for type_id, rule in rules.items()
     }
+    rows = {}
+    if table_mode:
+        pieces, rows = _index_table_rows(pieces)
     try:
         result = await asyncio.wait_for(agent.run(
             "抽取片段中所有可比较的定量测量，不限定学科、指标名或实验类型。只要原文给出明确的测量指标名和数值，"
@@ -283,16 +300,32 @@ async def _extract_measurements(workdir, rules, pieces, table_mode: bool = False
             "error 写 ± 后的误差；unit 保留原单位、大小写与倍率；participant 写其他参与对象；"
             "condition 写温度、压力、时间、方向等原文限定条件；entity 写原文对象名称，无法明确时写空字符串，不要猜测。"
             "type_id 只用给定类型，不确定或未配置时写空字符串；suggested_type 可写建议类型名称，否则写空字符串。"
-            "quote 必须逐字来自片段：正文包含对象、指标和数值；表格只取完整对应行，不拼接不相邻的表头。"
+            + ("每条数据的 source 填片段键（如 S1），quote 只填对应行的方括号内编号（如 S1:R3），"
+               "不得复制整行、拼接表头或引用其他片段。无编号的行须逐字引用整行。" if rows else
+               "quote 必须逐字来自片段：正文包含对象、指标和数值；表格只取完整对应行，不拼接不相邻的表头。")
             + ("这是一个表格片段。逐行逐列读取：先读行名/列名确定指标，再按表头顺序读取每个实体的数值；"
                "表格文本可能缺少空格或用 +− 表示 ±，按重复的 ± 数值对和表头列顺序对齐，无法可靠对齐的行不要猜。"
-               "区分对象、指标、条件和误差；n.d. 不能当成零。"
+               "指标和对象保留原行列名，不要自行拆分缩写；区分条件和误差，n.d. 不能当成零。"
+               "单元格 (a ± b) × 10^n 的 value 和 error 分别写成 aeN 和 beN，unit 不要重复此倍率；表头倍率仍保留在单位中。"
+               "type_id 指行列标出的具体被测对象，不是其上位类别；无法区分则留空。"
+               "表中明确列出的无单位数值和比值也要逐项摘录，不能自行计算表中未列出的结果。"
+               "括号内外如代表不同条件要分开记录。脚注符号相异的同名列保留符号和区别。"
                if table_mode else "")
             + "没有测量时返回空数组。\n"
             + json.dumps({"entity_types": entity_types, "paper_passages": pieces}, ensure_ascii=False),
             output_format={"type": "json_schema", "schema": _MEASUREMENTS},
         ), timeout=120)
-        return json.loads(result.content or "{}")["measurements"]
+        findings = json.loads(result.content or "{}")["measurements"]
+        if rows and isinstance(findings, list):
+            for item in findings:
+                if isinstance(item, dict):
+                    ref = _text(item.get("quote")).strip("[]")
+                    original = rows.get((_text(item.get("source")), ref))
+                    if original:
+                        # Rehydrate only the source row. Values, headers and ownership
+                        # still have to pass the independent locator and verifier.
+                        item["quote"] = original
+        return findings
     finally:
         try:
             await agent.close(close_shared_mcp=False)
@@ -310,6 +343,65 @@ def _table_like_text(text: str) -> bool:
         or (density >= 0.05 and plus_minus >= 2)
         or text.count("\t") >= 4
     )
+
+
+def _packed_table_text(raw):
+    """Map non-layout characters back to their offsets in the unmodified passage."""
+    parts, offsets = [], []
+    for match in re.finditer(r"\+[−-]|[^\s|]", raw):
+        token = "±" if len(match[0]) == 2 else match[0].replace("−", "-")
+        parts.append(token)
+        offsets.append(match.span())
+    return "".join(parts), offsets
+
+
+def _extraction_chunks(chunks):
+    """Use the aligned table instead of its flattened duplicate, never drop a page."""
+    tables = {}
+    for chunk in chunks:
+        if chunk.get("table_id") and chunk.get("table_alignment_status") == "aligned" and chunk.get("page"):
+            body = str(chunk.get("text") or "").partition("Footnotes:")[0]
+            body = "\n".join(line for line in body.splitlines() if not re.fullmatch(r"[| :\t-]+", line))
+            tables.setdefault(chunk["page"], []).append(_packed_table_text(body)[0])
+    bibliography = False
+    for chunk in chunks:
+        raw = str(chunk.get("text") or "")
+        if not chunk.get("table_id"):
+            if bibliography and re.search(r"(?i)\b(?:appendix|supplementary (?:data|materials?))\b|附录", raw):
+                bibliography = False
+            # The PDF text layer may have collapsed the heading and first citation.
+            heading = re.search(r"(?:\bREFERENCES\b|参考文献)\s*(?=\[?1(?:\]|\.\s|\s))", raw)
+            if heading:
+                raw = raw[:heading.start()].strip()
+                chunk = {**chunk, "text": raw}
+                bibliography = True
+            elif bibliography and len(re.findall(r"\((?:19|20)\d\d[a-z]?\)|\[\d+\]", raw)) >= 2:
+                continue
+            if not raw:
+                continue
+        candidates = tables.get(chunk.get("page"))
+        if not candidates or chunk.get("table_id") or not _table_like_text(raw):
+            yield chunk
+            continue
+        packed, offsets = _packed_table_text(raw)
+        spans = []
+        for table in candidates:
+            if len(packed) * len(table) > 8_000_000:
+                continue
+            for start, _, size in SequenceMatcher(None, packed, table, autojunk=False).get_matching_blocks():
+                if size < 16:
+                    continue
+                run = packed[start:start + size]
+                if run.count("±") >= 3 or (size >= 24 and (run.count("±") >= 2 or len(_NUMBER_RE.findall(run)) >= 6)):
+                    spans.append((offsets[start][0], offsets[start + size - 1][1]))
+        # Do not concatenate non-adjacent text under a new invented quotation.
+        pos = 0
+        for start, end in sorted(spans):
+            if start > pos and raw[pos:start].strip():
+                yield {**chunk, "text": raw[pos:start].strip()}
+            pos = max(pos, end)
+        if raw[pos:].strip():
+            yield {**chunk, "text": raw[pos:].strip()}
 
 
 def _measurement_batches(record, *, limit=12):
@@ -330,7 +422,7 @@ def _measurement_batches(record, *, limit=12):
     }
     ambiguous_pages = {int(chunk.get("page") or 0) for chunk in chunks
                        if chunk.get("table_alignment_status") == "ambiguous"}
-    for chunk in chunks:
+    for chunk in _extraction_chunks(chunks):
         text = str(chunk.get("text") or "").strip()
         numbers = len(_NUMBER_RE.findall(text))
         structured = chunk.get("kind") == "table_chunk" or bool(chunk.get("table_id"))
@@ -352,8 +444,9 @@ def _measurement_batches(record, *, limit=12):
             or (numbers >= 6 and plus_minus >= 1 and not table_like)
         ):
             text_chunks.append(chunk)
-    table_chunks.sort(key=lambda chunk: str(chunk.get("chunk_id") or ""))
-    text_chunks.sort(key=lambda chunk: str(chunk.get("chunk_id") or ""))
+    # Preserve document order (lexical sorting put chunk 100 before chunk 2).
+    table_chunks.sort(key=lambda chunk: int(chunk.get("page") or 0))
+    text_chunks.sort(key=lambda chunk: int(chunk.get("page") or 0))
 
     result: list[tuple[str, dict]] = []
     truncated = False
@@ -420,9 +513,8 @@ def _paper_batches(record):
         chunk for chunk in record.get("l2_chunks") or []
         if str(chunk.get("chunk_id") or "") and _text(chunk.get("text"))
     ]
-    chunks.sort(key=lambda chunk: (int(chunk.get("page") or 0),
-                                  not bool(chunk.get("table_id")), str(chunk.get("chunk_id") or "")))
-    for chunk in chunks:
+    chunks.sort(key=lambda chunk: (int(chunk.get("page") or 0), not bool(chunk.get("table_id"))))
+    for chunk in _extraction_chunks(chunks):
         chunk_id = str(chunk.get("chunk_id"))
         text = _text(chunk.get("text"))
         for start in range(0, len(text), 5000):
@@ -486,11 +578,17 @@ def _normalized_claim_text(claim: dict) -> str:
 def _claim_numbers(claim: dict) -> tuple[str, ...]:
     scope = claim.get("scope") or {}
     fields = scope.get("profile_fields") or {}
-    text = " ".join([
-        str(claim.get("statement") or ""),
-        *(str(value) for key, value in fields.items() if key not in IDENTITY_FIELDS),
-    ]).replace(",", "")
-    return tuple(sorted(set(_NUMBER_RE.findall(text))))
+    statement = str(claim.get("statement") or "")
+    # An identifier may move before or after the conditions in a paraphrase.
+    # Remove only the known subject, not arbitrary identifiers from the text.
+    subject = str(fields.get("对象") or scope.get("entity_name") or "")
+    if subject and re.search(r"[a-zA-Z]", subject):
+        statement = re.sub(r"(?<![a-zA-Z0-9])" + re.escape(subject) + r"(?![a-zA-Z0-9])", "", statement)
+    text = " ".join([statement, *(str(fields[key]) for key in sorted(fields) if key not in IDENTITY_FIELDS)])
+    # Preserve order, sign, exponent and case-sensitive unit. Comparing a
+    # set of bare digits lost both "2 → 3" vs "3 → 2" and "mM" vs "mm".
+    return tuple(re.sub(r"\s+", "", token) for token in
+                 re.findall(rf"{measurements.NUMBER}\s*[%‰°A-Za-zμΩÅ/·^]*", measurements.text(text)))
 
 
 def _identity_only(claim: dict) -> bool:
@@ -512,15 +610,22 @@ def _claims_similar(left: dict, right: dict) -> bool:
     left_text, right_text = _normalized_claim_text(left), _normalized_claim_text(right)
     if not left_text or not right_text:
         return False
-    if left_text == right_text:
-        return True
-    left_numbers, right_numbers = _claim_numbers(left), _claim_numbers(right)
-    if left_numbers != right_numbers and (left_numbers or right_numbers):
+    left_fields = (left.get("scope") or {}).get("profile_fields") or {}
+    right_fields = (right.get("scope") or {}).get("profile_fields") or {}
+    if left_fields.get("对象") != right_fields.get("对象"):
         return False
-    sequence_score = SequenceMatcher(None, left_text, right_text).ratio()
-    left_chars, right_chars = set(left_text), set(right_text)
-    character_score = len(left_chars & right_chars) / len(left_chars | right_chars)
-    return max(sequence_score, character_score) >= 0.72
+    if left_text != right_text and (not left.get("evidence_ids") or left.get("evidence_ids") != right.get("evidence_ids")
+                                    or Counter(left_text) != Counter(right_text)):
+        return False
+    if _claim_numbers(left) != _claim_numbers(right):
+        return False
+    # Similarity alone collapses negatives and opposing findings. Restrict
+    # word-order variants to the same sourced, structured observation.
+    def attributes(fields):
+        return {k: _normalized_claim_text({"statement": str(v)}) for k, v in fields.items() if k not in IDENTITY_FIELDS}
+
+    values = attributes(left_fields)
+    return (left_text == right_text or bool(values)) and values == attributes(right_fields)
 
 
 def _dedupe_claims(claims: list[dict]) -> list[dict]:
@@ -748,6 +853,69 @@ def _coverage_gaps(results):
     return sorted(gaps, key=lambda gap: len(gap[1]), reverse=True)
 
 
+_REFERENCE_LABELS = {"wild-type", "wild type", "wt", "野生型"}
+
+
+def _table_reference_protein(owners, label, chunk, location):
+    """A generic sample label is not an entity. Require a unique, named parent in this table."""
+    if (label.casefold() not in _REFERENCE_LABELS or chunk.get("table_alignment_status") != "aligned"
+            or not location.get("column_index") or location.get("issue")):
+        return ""
+    headings = ((location.get("row") or [""])[0], location.get("header") or "")
+    if not any(measurements.mentions(label, h) for h in headings):
+        return ""
+    caption = chunk.get("caption")
+    if not caption:
+        return ""
+    parents = set()
+    for (kind, term), keys in owners.items():
+        if kind != "protein" or len(term) < 3 or term in _REFERENCE_LABELS:
+            continue
+        if measurements.mentions(term, caption):
+            parents.update(keys)
+        elif any(measurements.mentions(term, h) for h in headings):
+            return ""
+    return next(iter(parents)) if len(parents) == 1 else ""
+
+
+def _cell_key(chunk_id, anchor):
+    return (chunk_id, anchor.get("table_id"), anchor.get("row_index"), anchor.get("column_index"),
+            anchor.get("header"), anchor.get("cell"))
+
+
+def _table_identities(parent, doc_id, rules):
+    """Re-use names, never claims, when table-only excerpts omit the paper's definitions."""
+    owners, pages, cells = {}, {}, {}
+    if (parent.get("trigger_doc_ids") != [doc_id] or parent.get("status") != "pending_review"
+            or parent.get("trigger_kind") != "paper_ingest"):
+        return owners, pages, cells
+    for op in parent["operations"]:
+        page = op.get("page") or {}
+        kind, key, title = page.get("page_type"), page.get("canonical_key"), page.get("title")
+        if (kind in {"paper", "reading"} or not key or not title or not rules.get(kind, {}).get("standalone")
+                or doc_id not in (page.get("source_doc_ids") or [])):
+            continue
+        quotes = [s.get("source_quote") for claim in page.get("claims") or []
+                  if (s := claim.get("scope") or {}).get("source_doc_id") == doc_id and claim.get("evidence_ids")]
+        names = [name for name in [title, *(page.get("aliases") or [])]
+                 if name and any(measurements.mentions(name, q) for q in quotes if q)]
+        if title not in names:
+            continue
+        for name in names:
+            owners.setdefault((kind, name.casefold()), set()).add(key)
+        pages[key] = {"canonical_key": key, "page_type": kind, "title": title, "source_doc_ids": [doc_id],
+                      "origin": ORIGIN, "claims": []}
+        for claim in page.get("claims") or []:
+            scope = claim.get("scope") or {}
+            if (scope.get("schema") != MEASUREMENT_SCHEMA or scope.get("source_doc_id") != doc_id
+                    or not claim.get("evidence_ids") or measurements.blocked(scope)):
+                continue
+            for anchor in scope.get("provenance") or []:
+                if anchor.get("precision") == "cell" and anchor.get("column_index"):
+                    cells.setdefault(_cell_key(scope.get("source_chunk_id"), anchor), set()).add((kind, key))
+    return owners, pages, cells
+
+
 def _measurement_target(owners, kind, identity):
     """Never let rule order decide which of several owners gets a value."""
     term = identity.casefold()
@@ -787,7 +955,11 @@ async def extract_entity_operations(wiki, library, doc_id, *, progress=None, sub
     if any(chunk.get("table_alignment_status") == "ambiguous" for chunk in record.get("l2_chunks") or []):
         warnings.append("部分表格列无法可靠对齐，未从这些表格自动生成测量；请对照 PDF 原表。")
     candidates = {}
-    alias_index: dict[tuple[str, str], str] = {}
+    owners, parent_pages, parent_cells = {}, {}, {}
+    if subset and subset["mode"] == "tables" and subset.get("parent"):
+        parent = await asyncio.to_thread(wiki.get_proposal, subset["parent"])
+        owners, parent_pages, parent_cells = _table_identities(parent, doc_id, rules)
+    alias_index = {term: next(iter(keys)) for term, keys in owners.items() if len(keys) == 1}
     semaphore = asyncio.Semaphore(3)
     measurement_batches, measurement_truncated = _measurement_batches(record)
     measurement_sources = {
@@ -910,6 +1082,8 @@ async def extract_entity_operations(wiki, library, doc_id, *, progress=None, sub
                 continue
             chunk_id, passage = batch[source]
             identity_name = _identity_name(kind, name)
+            if kind in {"mutation", "protein"} and identity_name.casefold() in _REFERENCE_LABELS:
+                continue
             if quote.casefold() not in passage.casefold() or identity_name.casefold() not in quote.casefold():
                 continue
             contract = rules[kind]["fields"]
@@ -1022,7 +1196,6 @@ async def extract_entity_operations(wiki, library, doc_id, *, progress=None, sub
             ))
             if alias_key:
                 relation["target_canonical_key"] = alias_key
-    owners = {}
     for item in candidates.values():
         kind, name, identifier, key = item[:4]
         if kind in {"paper", "reading"} or not rules[kind]["standalone"]:
@@ -1031,30 +1204,36 @@ async def extract_entity_operations(wiki, library, doc_id, *, progress=None, sub
             if term:
                 owners.setdefault((kind, term.casefold()), set()).add(key)
     measurement_rows = []
-    ignored = 0
+    ignored = Counter()
     for number, batch, findings, error in measurement_results:
         if error is not None:
             if failed_chunks is not None:
                 failed_chunks.update(cid for cid, _ in batch.values())
-            warnings.append(f"实验测量抽取有片段未完成：第 {number} 批（{'、'.join(batch)}）。")
+            warnings.append(f"实验测量抽取有片段未完成：第 {number} 批（{'、'.join(batch)}，{type(error).__name__}）。")
             continue
-        ignored += max(0, len(findings) - 400)
+        if len(findings) > 400:
+            ignored["超过批次上限"] += len(findings) - 400
         for item in findings[:400]:
             if not isinstance(item, dict):
-                ignored += 1
+                ignored["记录格式错误"] += 1
                 continue
             source = _text(item.get("source"))
             entity = _text(item.get("entity"))
             metric = _text(item.get("metric"))
             quote = str(item.get("quote") or "").strip()
             parsed = measurements.parse_number(item.get("value"), item.get("error"))
-            if (source not in batch or len(entity) > 240 or not 1 <= len(metric) <= 200
-                    or not parsed or not 1 <= len(quote) <= 1200):
-                ignored += 1
+            if source not in batch:
+                ignored["来源不在本批次"] += 1
+                continue
+            if len(entity) > 240 or not 1 <= len(metric) <= 200 or not 1 <= len(quote) <= 1200:
+                ignored["缺少指标、引句或字段过长"] += 1
+                continue
+            if not parsed:
+                ignored["数值或误差格式不明"] += 1
                 continue
             chunk_id, passage = batch[source]
             if _text(quote).casefold() not in _text(passage).casefold():
-                ignored += 1
+                ignored["引句与原文不符"] += 1
                 continue
             proposed = _text(item.get("type_id"))[:100]
             kind = (proposed if proposed in rules and rules[proposed]["standalone"]
@@ -1068,9 +1247,9 @@ async def extract_entity_operations(wiki, library, doc_id, *, progress=None, sub
                 if token != entity and ("mutation", token.casefold()) in owners and token in quote:
                     kind, key = _measurement_target(owners, "mutation", token)
                     label = token
-                elif kind == "protein":
+                elif kind == "protein" and not measurement_sources.get(chunk_id, {}).get("table_id"):
                     proteins = {k for (t, _), keys in owners.items() if t == "protein" for k in keys}
-                    if entity.casefold() in {"wild-type", "wild type", "wt"} and len(proteins) == 1:
+                    if entity.casefold() in _REFERENCE_LABELS and len(proteins) == 1:
                         key = next(iter(proteins))
             value, error_value = parsed
             unit = str(item.get("unit") or "").strip()[:80]
@@ -1088,7 +1267,8 @@ async def extract_entity_operations(wiki, library, doc_id, *, progress=None, sub
             }
             measurement_rows.append((key, label, chunk_id, scope))
     if ignored:
-        warnings.append(f"{ignored} 条测量缺少有效来源、原文引句、指标或可解析数值，或超过批次或字段上限，未暂存。")
+        detail = "、".join(f"{reason} {count} 条" for reason, count in ignored.items())
+        warnings.append(f"{sum(ignored.values())} 条测量未暂存：{detail}。")
     selected = list(candidates.items())
     if len(selected) > CANDIDATE_LIMIT:
         counts = {}
@@ -1182,6 +1362,27 @@ async def extract_entity_operations(wiki, library, doc_id, *, progress=None, sub
         if source_chunk.get("table_id"):
             row = location.get("row") or [""]
             row_context = row[0] + " | " + str(location.get("header") or "") if location.get("column_index") else ""
+            if not key and label:
+                clean = table_reading.sample_label(label, source_chunk, location)
+                if clean != label:
+                    kind, key = _measurement_target(owners, scope["entity_type"] or "", clean)
+                    label = clean
+                    if key:
+                        scope.update(entity_type=kind, attribution_basis="table_footnote")
+            if not key and not issue and parent_cells and label.casefold() not in _REFERENCE_LABELS:
+                # A table-only pass can emit a broader type than the named
+                # sample. Require *both* a unique name and the same source cell.
+                kind, candidate = _measurement_target(owners, "", label)
+                previous = parent_cells.get(_cell_key(chunk_id, location))
+                if candidate and previous == {(kind, candidate)} and measurements.mentions(label, row_context):
+                    key = candidate
+                    scope.update(entity_type=kind, attribution_basis="same_source_cell")
+            if label.casefold() in _REFERENCE_LABELS and scope["entity_type"] in {None, "protein"}:
+                key = _table_reference_protein(owners, label, source_chunk, location)
+                if key in pages or key in parent_pages:
+                    scope.update(entity_type="protein", attribution_basis="table_caption")
+        if key in parent_pages and key not in pages and measurements.mentions(label, row_context):
+            pages[key] = parent_pages[key]
         if key not in pages or not measurements.mentions(label, row_context):
             key = ""
         if issue:
@@ -1189,7 +1390,8 @@ async def extract_entity_operations(wiki, library, doc_id, *, progress=None, sub
         table_id = source_chunk.get("table_id")
         scope["provenance"] = [{
             **{k: v for k, v in location.items() if k in {
-                "page", "precision", "table_id", "row_index", "column_index", "header", "cell", "unit", "issue"
+                "page", "precision", "table_id", "row_index", "column_index", "header", "cell", "unit",
+                "issue", "value_part"
             }},
             "locator": f"表格 {table_id}" if table_id else "正文",
             "quote": quote,
@@ -1216,7 +1418,8 @@ async def extract_entity_operations(wiki, library, doc_id, *, progress=None, sub
         )
         scope["measurement"].update(id=digest[:12], entity=title)
         metric = scope["metrics"][0]
-        statement = f"{title} {metric['metric']} = {scope['measurement']['raw_value']} {metric['unit']}".strip()
+        subject = f"{title}（{scope['entity_name']}）" if scope.get("attribution_basis") == "table_caption" else title
+        statement = f"{subject} {metric['metric']} = {scope['measurement']['raw_value']} {metric['unit']}".strip()
         if scope["conditions"]:
             statement += f"（{scope['conditions']}）"
         (matched["claims"] if matched else paper_claims).append({
@@ -1227,6 +1430,7 @@ async def extract_entity_operations(wiki, library, doc_id, *, progress=None, sub
     paper_claims = _merge_paper_claims(paper_claims)
     if missing_measurement_evidence:
         warnings.append(f"{missing_measurement_evidence} 条实验测量未能注册原文来源，请核对解析记录。")
+    pages = {key: page for key, page in pages.items() if page["claims"]}
     for page in pages.values():
         page["claims"] = _dedupe_claims(page["claims"])
         page["claims"].sort(key=lambda item: item["scope"].get("schema") == RELATION_SCHEMA)
