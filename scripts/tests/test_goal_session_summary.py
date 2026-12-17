@@ -5,6 +5,36 @@ from tcode_agent.session.manager import Session
 from tcode_agent.types import Message
 
 
+def test_summary_identifies_delivered_replies_but_not_progress_or_cancelled_runs(tmp_path):
+    answer = Message(id="answer", role="assistant", content="结果")
+    turn = {"state": "completed", "final_message_id": "answer"}
+    session = Session(id="task", workdir=str(tmp_path), metadata={"last_turn": turn},
+                      messages=[answer, Message(role="assistant", content="通知", presentation="async_completion")])
+
+    def reply_id():
+        return serialize_session_summary(
+            session, default_workdir=str(tmp_path), session_context=None, workdir_name=lambda *_: "test",
+        )["completed_reply_id"]
+
+    assert reply_id() == "answer"
+    session.title = "改名"
+    assert reply_id() == "answer"
+    answer.metadata = {"native_chat_request_id": "turn-id"}
+    turn["state"] = "cancelled"
+    assert not reply_id()
+    session.metadata.clear()
+    assert reply_id() == "answer"
+    session.status = "idle"
+    answer.metadata = {"source_runtime_id": "external"}
+    assert reply_id() == "answer"
+    for presentation in ("model_output", "commentary", "workflow_narration"):
+        answer.presentation = presentation
+        assert not reply_id()
+    answer.presentation = ""
+    session.messages.append(Message(role="user", content="新任务"))
+    assert not reply_id()
+
+
 @pytest.mark.parametrize(("state", "changes", "expected"), [
     ("waiting_data", {}, "waiting_data"),
     ("needs_input", {"review_wait_started_at":12}, "waiting_review"),

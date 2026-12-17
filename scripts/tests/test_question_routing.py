@@ -269,22 +269,28 @@ def test_cold_session_summary_exposes_only_live_owned_question_ids(monkeypatch):
     session = Session(id="cold", **owner)
     monkeypatch.setattr(api, "serialize_session_summary", lambda *args, **kw: {})
     monkeypatch.setattr(state, "sessions", {"cold":owner.copy()})
+    monkeypatch.setattr(state, "turn_tasks", {})
     monkeypatch.setattr(state, "question_requests", {})
     monkeypatch.setattr(state, "question_futures", {})
     monkeypatch.setattr(state, "permission_futures", {})
     monkeypatch.setattr(state, "permission_requests", {})
     async def verify():
         event = {"request_id":"p1","session_id":"cold","tool_name":"read","arguments":{"path":"example"}}
+        state.turn_tasks["cold"] = asyncio.current_task()
         permission = state.create_permission_future("cold","p1",event)
         summary = api._serialize_session_summary(session)
+        assert summary["chat_running"]
         assert summary["pending_permission_id"] == "p1" and "arguments" not in str(summary)
         assert state.pending_permission_request("cold") == event
         f = state.create_question_future("cold","q1",{"question":"test"})
         assert api._serialize_session_summary(session)["pending_question_ids"] == ["q1"]
         state.sessions["cold"]["user_id"] = "other"
+        assert not api._serialize_session_summary(session).get("chat_running")
         assert not api._serialize_session_summary(session).get("pending_permission_id")
         assert not api._serialize_session_summary(session).get("pending_question_ids")
         state.sessions["cold"]["user_id"] = "u"
+        state.turn_tasks.clear()
+        assert not api._serialize_session_summary(session)["chat_running"]
         assert state.resolve_permission_future("cold","p1","once") and permission.result()=="once"
         assert not state.pending_permission_request("cold") and not api._serialize_session_summary(session)["pending_permission_id"]
         expired = state.create_permission_future("cold","p1",event)

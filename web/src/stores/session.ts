@@ -254,6 +254,9 @@ export interface Session {
   goal_status?: import('../api/generated/protocol').SessionSummary['goal_status'];
   is_archived?: boolean;
   archived_at?: number;
+  chat_running?: boolean;
+  completed_reply_id?: string;
+  viewed_reply_id?: string;
   async_completion_unread_count?: number;
   pending_question_ids?: string[];
   pending_permission_id?: string;
@@ -958,6 +961,9 @@ function createSessionStore() {
         nextById.set(session.session_id, {
           ...existing,
           ...session,
+          // The first snapshot is the baseline. Polls and reloads must not
+          // mark an existing reply as read or light up the entire history.
+          viewed_reply_id: existing?.viewed_reply_id ?? session.completed_reply_id,
           messages:
             session.messages.length > 0
               ? session.messages
@@ -995,6 +1001,20 @@ function createSessionStore() {
         clearCurrentSession();
       }
     }
+  };
+
+  const recordCompletedReply = (sessionId: string, messageId: string) => {
+    setSessions(items => items.map(item => item.session_id === sessionId ? {
+      ...item, completed_reply_id: messageId, viewed_reply_id: item.viewed_reply_id ?? '',
+      chat_running: false, status: item.status === 'running' ? 'idle' : item.status,
+    } : item));
+  };
+
+  const markReplyViewed = (sessionId: string, messageId: string) => {
+    if (currentSessionId() !== sessionId) return;
+    setSessions(items => items.map(item =>
+      item.session_id === sessionId && item.completed_reply_id === messageId
+        ? { ...item, viewed_reply_id: messageId } : item));
   };
 
   const upsertSession = (session: Session) => {
@@ -1642,6 +1662,8 @@ function createSessionStore() {
     deleteSession,
     deleteSessions,
     mergeSessions,
+    recordCompletedReply,
+    markReplyViewed,
     upsertSession,
     markSessionArchived,
     markSessionUnarchived,

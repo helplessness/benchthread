@@ -9,6 +9,7 @@ import { sessionStore, type Message } from '../stores/session';
 import type { SessionPlaceStore } from '../stores/sessionPlaces';
 import { researchLink, SessionPlaces, type SessionTab } from '../utils/sessionPlaces';
 import { sessionWorkspaceId } from '../utils/sessionRuntimeNotices';
+import { unreadReplyId } from '../utils/sessionWorkspaces';
 import MessageItem, { ToolCallItem } from './MessageItem';
 import HumanReviewCard, { reviewReferences } from './HumanReviewCard';
 import MarkdownContent from './MarkdownContent';
@@ -302,6 +303,27 @@ export default function ChatView(props: ChatViewProps) {
   const researchWorkspace = createMemo(() => sessionWorkspaceId(currentSession()));
   const pageVisible = createPageVisibleSignal();
   const presentedTurns = () => props.turns;
+  const unreadReply = createMemo(() => unreadReplyId(currentSession()));
+  createEffect(() => {
+    const replyId = unreadReply();
+    const sessionId = sessionStore.currentSessionId();
+    if (!replyId || !sessionId || !pageVisible() || activeTab() !== 'task') return;
+    if (!presentedTurns().some(turn => turn.result?.id === replyId)) return;
+    const reply = messageListElement()?.querySelector(`[data-message-id="${CSS.escape(replyId)}"]`);
+    if (!reply) return;
+    // Selecting a session can precede loading its messages, or restore a scrolled-up transcript.
+    let visible = false;
+    const markViewed = () => {
+      if (visible && document.hasFocus() && !document.hidden) sessionStore.markReplyViewed(sessionId, replyId);
+    };
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      markViewed();
+    });
+    observer.observe(reply);
+    window.addEventListener('focus', markViewed);
+    onCleanup(() => { observer.disconnect(); window.removeEventListener('focus', markViewed); });
+  });
   const latestAssistantMessageId = createMemo(() => {
     const messages = sessionStore.messages();
     for (let index = messages.length - 1; index >= 0; index -= 1) {

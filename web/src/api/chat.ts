@@ -124,14 +124,15 @@ function stableStringify(value: any): string {
   return JSON.stringify(value);
 }
 
+// A pending connection already owns the new turn. An earlier idle snapshot
+// must not reset its running state while the WebSocket handshake is in flight.
+function isActiveChatSocket(socket?: WebSocket): boolean {
+  return Boolean(socket && (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN));
+}
+
 export function hasActiveChatSocket(sessionId?: string): boolean {
-  if (sessionId) {
-    const socket = activeChatSockets.get(sessionId);
-    return Boolean(socket && socket.readyState === WebSocket.OPEN);
-  }
-  return Array.from(activeChatSockets.values()).some(
-    (socket) => socket.readyState === WebSocket.OPEN,
-  );
+  if (sessionId) return isActiveChatSocket(activeChatSockets.get(sessionId));
+  return Array.from(activeChatSockets.values()).some(isActiveChatSocket);
 }
 
 function unregisterChatSocket(socket: WebSocket) {
@@ -436,17 +437,12 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     throw new Error('Harness 正在切换，请等待交接完成后再发送或继续任务');
   }
 
-  const existingSocket = activeChatSockets.get(sessionId);
-  if (
-    existingSocket &&
-    (existingSocket.readyState === WebSocket.CONNECTING || existingSocket.readyState === WebSocket.OPEN)
-  ) {
+  if (hasActiveChatSocket(sessionId)) {
     throw new Error('当前会话已有请求正在建立连接或执行，请勿重复提交');
   }
-  if (existingSocket) activeChatSockets.delete(sessionId);
+  activeChatSockets.delete(sessionId);
   if (!await confirmModelSwitch(sessionId, selectedModel || currentSession?.model)) throw new Error('已取消使用切换后的模型发送');
-  const latestSocket = activeChatSockets.get(sessionId);
-  if (currentSessionId() !== sessionId || (latestSocket && (latestSocket.readyState === WebSocket.CONNECTING || latestSocket.readyState === WebSocket.OPEN))) throw new Error('会话状态已改变，请重新发送');
+  if (currentSessionId() !== sessionId || hasActiveChatSocket(sessionId)) throw new Error('会话状态已改变，请重新发送');
   if (isDesktopPermissionPending(sessionId, selectedRuntimeId)) throw new Error('请先确认桌面权限设置，再发送消息');
   const clientRequestId = String(options.request_id || generateId()).trim();
   const optimisticUserMessageId = generateId();
@@ -481,6 +477,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     let settled = false;
     let socketErrored = false;
     let requestSent = false;
+    let deliveredReplyId = '';
     let ws: WebSocket;
     try {
       ws = new WebSocket(
@@ -1435,6 +1432,15 @@ export async function sendMessage(message: string, options: SendMessageOptions =
             break;
         }
 
+        // Some harnesses deliver the answer in message.finished and send a
+        // separate, content-free run.finished. Only consider this request's reply.
+        const terminal = adaptedFrame.runtimeEvent;
+        if (data.role === 'assistant' && (data.done
+          || (terminal?.type === 'message.finished' && terminal.run_id === clientRequestId && terminal.session_id === targetSessionId))
+          && !['async_completion', 'outcome_confirmation', 'commentary', 'workflow_narration', 'model_output'].includes(data.presentation)
+          && (String(data.content || '').trim() || data.content_blocks?.length)) {
+          deliveredReplyId = String(data.message_id || '').trim();
+        }
         if (data.done) {
           const outcomeStatus = String(data.outcome_status || '').trim().toLowerCase();
           const verificationSummary = outcomeVerificationSummary(data.outcome_validation);
@@ -1503,16 +1509,21 @@ export async function sendMessage(message: string, options: SendMessageOptions =
               );
             }
           }
-          const terminal = adaptedFrame.runtimeEvent;
           const assistantMessageId = typeof data.message_id === 'string' ? data.message_id : '';
-          const completedNativeReply = !settled && requestSent && currentSessionId() === targetSessionId
+          const finishedRun = terminal?.type === 'run.finished'
+            && terminal.run_id === clientRequestId && terminal.session_id === targetSessionId;
+          const delivered = finishedRun ? terminal.outcome !== 'blocked' : !terminal && data.type === 'message';
+          const finalReply = !settled && !backgroundActive && !data.background_running && !data.child_session_active
+            && remainingGuidance === 0
+            && !Number(data.pending_guidance_count || 0) && !data.guidance_worker_active && !data.question_request;
+          if (finalReply && delivered && deliveredReplyId && targetSessionId
+            && !['failed', 'cancelled', 'interrupted', 'blocked'].includes(outcomeStatus)) {
+            sessionStore.recordCompletedReply(targetSessionId, deliveredReplyId);
+          }
+          const completedNativeReply = finalReply && requestSent && currentSessionId() === targetSessionId
             && selectedRuntimeId === 'tcode-native' && !options.async_continuation_id
-            && terminal?.type === 'run.finished'
-            && terminal.run_id === clientRequestId && terminal.session_id === targetSessionId
-            && data.role === 'assistant' && assistantMessageId && String(data.content || '').trim()
-            && !backgroundActive && !data.background_running && !data.child_session_active
-            && remainingGuidance === 0 && !Number(data.pending_guidance_count || 0)
-            && !data.guidance_worker_active && !data.question_request;
+            && finishedRun
+            && data.role === 'assistant' && assistantMessageId && String(data.content || '').trim();
           ws.close();
           settleResolved();
           if (completedNativeReply) options.onNativeReplyCompleted?.(targetSessionId, assistantMessageId);

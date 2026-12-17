@@ -159,6 +159,8 @@ class SessionSummary(ProtocolModel):
     updated_at: float
     message_count: int
     message_preview: str = ""
+    chat_running: bool = False
+    completed_reply_id: str = ""
     async_completion_unread_count: int = 0
     pending_question_ids: list[str] = Field(default_factory=list)
     pending_permission_id: str = ""

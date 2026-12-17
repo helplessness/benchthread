@@ -157,6 +157,33 @@ def _goal_terminal_status(session: Session, messages) -> str | None:
     return None
 
 
+def _completed_reply_id(session: Session, messages) -> str:
+    """Use stable delivery IDs, since renames and other edits also update last_active_at."""
+    turn = (session.metadata or {}).get("last_turn") or {}
+    final_id = turn.get("final_message_id") if isinstance(turn, dict) and turn.get("state") in {
+        "completed", "partial",
+    } else None
+    for message in reversed(messages):
+        if is_real_user_message(message):
+            break
+        if message.role != "assistant" or message.presentation in {
+            "async_completion", "outcome_confirmation", "commentary", "workflow_narration", "model_output",
+        }:
+            continue
+        if not (str(message.content or "").strip() or message.content_blocks):
+            continue
+        if final_id and message.id == final_id:
+            return message.id
+        metadata = message.metadata or {}
+        if not turn and metadata.get("native_chat_request_id"):
+            return message.id
+        # External harnesses persist the delivered assistant without a native last_turn.
+        source = metadata.get("source_runtime_id")
+        if session.status == "idle" and source and source != "tcode-native":
+            return message.id
+    return ""
+
+
 def serialize_session_summary(
     session: Session,
     *,
@@ -200,6 +227,7 @@ def serialize_session_summary(
         "updated_at": session.last_active_at,
         "message_count": len(visible_messages),
         "message_preview": message_preview,
+        "completed_reply_id": _completed_reply_id(session, visible_messages),
         "async_completion_unread_count": unread_completion_count(session),
         "usage": session_own_usage(session),
         "goal_terminal_status": _goal_terminal_status(session, visible_messages),

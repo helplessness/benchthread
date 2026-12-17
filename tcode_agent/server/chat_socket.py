@@ -406,10 +406,9 @@ async def websocket_chat(websocket: WebSocket):
                 workspace_id=requested_workspace_id,
                 workdir_name=requested_workdir_name,
             )
-            workdir_utils.assert_workspace_active(
-                ServerState.get_workdir(),
-                workspace_context,
-            )
+            cancelling = request.get("action") == "cancel"
+            if not cancelling:
+                workdir_utils.assert_workspace_active(ServerState.get_workdir(), workspace_context)
             session_owner = _session_owner_kwargs(workspace_context)
             session_workspace_owner = _session_owner_kwargs(
                 workspace_context,
@@ -566,6 +565,25 @@ async def websocket_chat(websocket: WebSocket):
             except Exception:
                 resource_workdir = ServerState.get_workdir()
 
+            if cancelling:
+                # Stop frames normally carry only a session ID. Validate the
+                # owner-bound session *before* touching cancellation state;
+                # the user's default workspace may have been purged.
+                bound = str(getattr(resource_persisted, "workspace_id", "")
+                            or (resource_runtime or {}).get("workspace_id") or "").strip()
+                if ((resource_persisted is None and resource_runtime is None)
+                        or (bound and (requested_workspace_id or requested_workdir_name)
+                            and bound != workspace_context.workspace_id)):
+                    await websocket.send_json({"type": "error", "error": "Session not found or inaccessible",
+                                               "session_id": session_id, "done": True})
+                    continue
+                if bound:
+                    workspace_context = workdir_utils.resolve_workspace_context(
+                        **session_owner, workspace_id=bound,
+                    )
+                    session_workspace_owner = _session_owner_kwargs(workspace_context, include_workspace=True)
+                workdir_utils.assert_workspace_active(ServerState.get_workdir(), workspace_context)
+
             if use_protocol_v2:
                 emitter = RuntimeEventEmitter(
                     session_id=session_id,
@@ -588,7 +606,7 @@ async def websocket_chat(websocket: WebSocket):
             # Cancellation is a control message, not a new turn, so it must not
             # compete for the foreground turn claim. The owner-scoped lookup
             # above also prevents a socket from cancelling another tenant's run.
-            if request.get("action") == "cancel":
+            if cancelling:
                 ServerState.mark_session_cancelled(session_id)
                 await run_coordinator.cancel_active(
                     owner_key=f"{workspace_context.tenant_id}:{workspace_context.user_id}",

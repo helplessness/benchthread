@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getSession, resetSessionRequestCache } from '../api/sessions';
 import { sessionStore, type Session } from './session';
 import { createSessionNavigator, sessionFromSummary, sessionTimestamp } from './sessionNavigation';
+import { unreadReplyId } from '../utils/sessionWorkspaces';
 
 const a: Session = {
   session_id:'a', title:'日常事务', workspace_id:'one', mode:'general', messages:[],
@@ -28,6 +29,31 @@ afterEach(() => {
 });
 
 describe('session navigation', () => {
+  it('tracks only new completed replies and ignores selection, older read callbacks and repeated polls', () => {
+    const poll = (id?: string) => sessionStore.mergeSessions([a, sessionFromSummary({
+      session_id:'b', title:'任务', agent_name:'build', created_at:10, updated_at:20, message_count:2,
+      usage:{prompt_tokens:1,completion_tokens:1,total_tokens:2},
+      task_runtime:{session_id:'b',active_total:0,counts:{},active_counts:{},updated_at:20},
+      completed_reply_id:id, chat_running:false,
+    })], 'active');
+    const unread = () => unreadReplyId(sessionStore.sessions().find(session => session.session_id === 'b'));
+    poll('history');
+    expect(unread()).toBeUndefined();
+    sessionStore.recordCompletedReply('b', 'new');
+    sessionStore.markReplyViewed('b', 'new');
+    expect(unread()).toBe('new');
+    poll(); // An older backend without delivery IDs must not erase the local signal.
+    expect(unread()).toBe('new');
+    poll('new');
+    sessionStore.switchSession('b');
+    sessionStore.markReplyViewed('b', 'history');
+    expect(unread()).toBe('new');
+    sessionStore.markReplyViewed('b', 'new');
+    poll('new');
+    expect(unread()).toBeUndefined();
+    poll('another');
+    expect(unread()).toBe('another');
+  });
   it('suppresses an old response even when returning to the same session ID', async () => {
     const old = deferred();
     const fetch = vi.fn().mockReturnValueOnce(old.promise)

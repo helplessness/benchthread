@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { sendMessage, cancelMessage, getChatRuntimeStatus, respondPermission, respondQuestion, respondQuestions } from './client';
+import { sendMessage, cancelMessage, getChatRuntimeStatus, hasActiveChatSocket, respondPermission, respondQuestion, respondQuestions } from './client';
 import { sessionStore } from '../stores/session';
 import { markAsyncCompletionContinued } from './sessions';
 
@@ -163,6 +163,40 @@ it('normalizes detached async work without claiming the chat composer', async ()
   expect(sessionStore.getSessionRuntimeState(id).deliveryTurnRunning).toBe(false);
 });
 
+it('protects a new turn from a stale idle poll even before its socket opens', async () => {
+  const id = 'connecting-turn';
+  const states: boolean[] = [];
+  class Socket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 3;
+    readyState = Socket.CONNECTING;
+    onopen?: () => void;
+    onmessage?: (frame: {data: string}) => void;
+    constructor() {
+      queueMicrotask(() => {
+        states.push(hasActiveChatSocket(id), hasActiveChatSocket('elsewhere'));
+        this.readyState = Socket.OPEN;
+        this.onopen?.();
+      });
+    }
+    send() {
+      states.push(hasActiveChatSocket(id));
+      queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({
+        type: 'message', session_id: id, role: 'assistant', message_id: 'reply', content: '完成', done: true,
+      }) }));
+    }
+    close() { this.readyState = Socket.CLOSED; }
+  }
+  vi.stubGlobal('window', { location: { protocol: 'http:', host: 'localhost' } });
+  vi.stubGlobal('WebSocket', Socket);
+  sessionStore.setCurrentSessionId(id);
+  sessionStore.setMessages([]);
+  await sendMessage('测试');
+  expect(states).toEqual([true, false, true]);
+  expect(hasActiveChatSocket(id)).toBe(false);
+});
+
 it('can send hi after async acceptance and keeps the manual continuation card', async () => {
   const id = 'async-chat-roundtrip';
   const sent: string[] = [];
@@ -209,8 +243,8 @@ it('can send hi after async acceptance and keeps the manual continuation card', 
   expect(sessionStore.messages().find(message => message.id === 'completion-card')?.presentation).toBe('async_completion');
 });
 
-it.each(['completed', 'partial', 'error', 'queued', 'background', 'other-run', 'external'])(
-  'only offers a prediction for a normally ended live Native reply (%s)',
+it.each(['completed', 'partial', 'error', 'queued', 'background', 'other-run', 'external', 'progress', 'cancelled'])(
+  'tracks delivered replies for the originating session and limits predictions to live Native replies (%s)',
   async scenario => {
     const id = `prediction-${scenario}`;
     const complete = vi.fn();
@@ -229,13 +263,15 @@ it.each(['completed', 'partial', 'error', 'queued', 'background', 'other-run', '
           type: 'message', role: 'assistant', session_id: id, content: '回复内容',
           message_id: 'final-reply', done: true, pending_guidance_count: scenario === 'queued' ? 1 : 0,
           background_running: scenario === 'background',
+          presentation: scenario === 'progress' ? 'commentary' : undefined,
         };
         const terminal = {
           protocol: 'tcode.agent.events', protocol_version: '2.0.0',
-          event_id: `${id}-finished`, sequence: 2, type: scenario === 'error' ? 'run.error' : 'run.finished',
+          event_id: `${id}-finished`, sequence: 2,
+          type: scenario === 'error' ? 'run.error' : scenario === 'cancelled' ? 'run.cancelled' : 'run.finished',
           session_id: id, run_id: scenario === 'other-run' ? 'unrelated' : request_id,
           outcome: scenario === 'partial' ? 'partial' : 'completed',
-          metadata: { tcode: { legacy: scenario === 'error'
+          metadata: scenario === 'cancelled' ? {} : { tcode: { legacy: scenario === 'error'
             ? { type: 'error', session_id: id, error: 'fixture error' } : legacy } },
         };
         queueMicrotask(async () => {
@@ -243,6 +279,18 @@ it.each(['completed', 'partial', 'error', 'queued', 'background', 'other-run', '
             ...terminal, event_id: `${id}-started`, sequence: 1, type: 'run.started',
             agent_id: 'build', metadata: {},
           }) });
+          if (scenario === 'external' || scenario === 'progress') {
+            sessionStore.setCurrentSessionId('other');
+            const message = { message_id: 'final-reply', role: 'assistant', content: '回复内容' };
+            await this.onmessage?.({ data: JSON.stringify({
+              ...terminal, type: 'message.started', event_id: `${id}-message-start`, metadata: {}, ...message,
+            }) });
+            await this.onmessage?.({ data: JSON.stringify({
+              ...terminal, type: 'message.finished', event_id: `${id}-message-end`, sequence: 3, message,
+            }) });
+            terminal.sequence = 4;
+            terminal.metadata = {};
+          }
           const frame = { data: JSON.stringify(terminal) };
           await this.onmessage?.(frame);
           await this.onmessage?.(frame);
@@ -252,16 +300,19 @@ it.each(['completed', 'partial', 'error', 'queued', 'background', 'other-run', '
     }
     vi.stubGlobal('window', { location: { protocol: 'http:', host: 'localhost' } });
     vi.stubGlobal('WebSocket', Socket);
+    sessionStore.setSessions([{session_id:id, created_at:1, updated_at:1, messages:[]}]);
     sessionStore.setCurrentSessionId(id);
     sessionStore.setMessages([]);
     const sending = sendMessage('测试', {
       runtime_id: scenario === 'external' ? 'codex-cli' : 'tcode-native',
       onNativeReplyCompleted: complete,
     });
-    if (scenario === 'error') await expect(sending).rejects.toThrow();
+    if (scenario === 'error' || scenario === 'cancelled') await expect(sending).rejects.toThrow();
     else await sending;
     if (scenario === 'completed' || scenario === 'partial') expect(complete).toHaveBeenCalledExactlyOnceWith(id, 'final-reply');
     else expect(complete).not.toHaveBeenCalled();
+    expect(sessionStore.sessions().find(item => item.session_id === id)?.completed_reply_id)
+      .toBe(['completed', 'partial', 'external'].includes(scenario) ? 'final-reply' : undefined);
   },
 );
 

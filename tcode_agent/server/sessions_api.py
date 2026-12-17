@@ -42,6 +42,7 @@ from ._shared import (
     _is_chat_session_busy,
     _is_internal_frontend_message,
     _public_outcome_validation,
+    _workflow_background_task_active,
 )
 from .workspace_scope import (
     _runtime_session_matches_context,
@@ -460,8 +461,14 @@ def _serialize_session_summary(session: Session) -> dict[str, Any]:
     )
     if not session.parent_id:
         summary["agent_name"] = normalize_primary_agent_name(summary.get("agent_name"))
+        summary["chat_running"] = False
         runtime = ServerState.sessions.get(session.id)
         if runtime and _runtime_session_matches_context(runtime, session_context, include_workspace=True):
+            summary["chat_running"] = bool(
+                ServerState.get_turn_task(session.id)
+                or ServerState.get_guidance_task(session.id)
+                or _workflow_background_task_active(session.id)
+            )
             summary["pending_permission_id"] = (ServerState.pending_permission_request(session.id) or {}).get("request_id", "")
             summary["pending_question_ids"] = [
                 question["request_id"] for question in ServerState.pending_question_requests(session.id)

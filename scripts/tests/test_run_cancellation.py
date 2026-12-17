@@ -3,6 +3,40 @@ from types import SimpleNamespace
 import pytest
 
 
+def test_stop_frame_uses_the_owned_session_workspace(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from tcode_agent.server import chat_socket as ws
+    from tcode_agent.session.manager import Session, SessionManager
+
+    session = Session(id="cancel-owned", title="cancel", workdir="/tmp", workspace_id="kept")
+    def lookup(session_id, **owner):
+        return session if session_id == session.id else None
+
+    app = FastAPI()
+    app.include_router(ws.router)
+    active, mark, cancel = Mock(), Mock(), AsyncMock()
+    monkeypatch.setenv("TCODE_AUTH_REQUIRED", "0")
+    monkeypatch.setattr(SessionManager, "get", AsyncMock(side_effect=lookup))
+    monkeypatch.setattr(ws.workdir_utils, "assert_workspace_active", active)
+    monkeypatch.setattr(ws.ServerState, "mark_session_cancelled", mark)
+    monkeypatch.setattr(ws.ServerState, "is_running", Mock(return_value=True))
+    monkeypatch.setattr(ws.ServerState, "cancel_session", AsyncMock())
+    monkeypatch.setattr(ws.run_coordinator, "cancel_active", cancel)
+    with TestClient(app) as client, client.websocket_connect("/ws/chat") as socket:
+        for req in [{"session_id": "outside"}, {"session_id": session.id, "workspace_id": "other"}]:
+            socket.send_json({"action": "cancel", **req})
+            assert socket.receive_json()["type"] == "error"
+        mark.assert_not_called()
+        cancel.assert_not_called()
+        socket.send_json({"action": "cancel", "session_id": session.id})
+        assert socket.receive_json()["status"] == "cancelled"
+        assert active.call_args.args[1].workspace_id == "kept"
+        mark.assert_called_once_with(session.id)
+        cancel.assert_awaited_once()
+
+
 @pytest.mark.parametrize("loss_at", ["plain", "backend", "buffered", "session_lock", "before_ack", "ack_lock", "final_write"])
 def test_worker_lost_cannot_publish_late_results(tmp_path, monkeypatch, loss_at):
     import asyncio

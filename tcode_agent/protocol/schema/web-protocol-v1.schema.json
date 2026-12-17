@@ -1061,6 +1061,16 @@
           "title": "Message Preview",
           "type": "string"
         },
+        "chat_running": {
+          "default": false,
+          "title": "Chat Running",
+          "type": "boolean"
+        },
+        "completed_reply_id": {
+          "default": "",
+          "title": "Completed Reply Id",
+          "type": "string"
+        },
         "async_completion_unread_count": {
           "default": 0,
           "title": "Async Completion Unread Count",

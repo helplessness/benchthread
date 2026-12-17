@@ -1,3 +1,5 @@
+import type { Session } from '../stores/session';
+
 export type WorkspaceListPreferences = { grouped:boolean; order:string[]; pinned:string[]; collapsed:string[]; names:Record<string,string> };
 /** Keep opaque directory keys for API calls; use a human label even while the list loads. */
 export function workspaceDisplayLabel(id: string, label?: string) {
@@ -15,6 +17,45 @@ export function parseWorkspaceList(raw:string|null):WorkspaceListPreferences {
 }
 export function sessionWorkspaceKey(session:{workspace_id?:string;workdir?:string;workdir_name?:string}) {
   return session.workspace_id?`id:${session.workspace_id}`:session.workdir?`path:${session.workdir}`:session.workdir_name?`name:${session.workdir_name}`:'unassigned';
+}
+
+export function unreadReplyId(session?: Session | null) {
+  if (session?.completed_reply_id && session.completed_reply_id !== session.viewed_reply_id) return session.completed_reply_id;
+}
+
+export function sidebarRuntime<T extends { isRunning: boolean; runningTool?: unknown }>(
+  session: Session, runtime: T, live: boolean,
+) {
+  // ChatView stops polling on navigation. Without an open socket, the last
+  // runtime seen in that view can stay "running" long after the turn ended.
+  if (live || session.chat_running === undefined) return runtime;
+  return { ...runtime, isRunning: session.chat_running || session.status === 'running', runningTool: null };
+}
+
+export function sessionIsRunning(session: Session, runtime: { isRunning: boolean; runningTool?: unknown }) {
+  const counts = session.task_runtime?.active_counts;
+  return Boolean(runtime.isRunning || runtime.runningTool
+    || ['ready', 'running', 'recovering', 'waiting_external'].includes(session.goal_status || '')
+    || counts?.running || counts?.waiting_external);
+}
+
+export type SessionActivity = 'running' | 'unread';
+
+export function sessionActivity(session: Session, running: boolean): SessionActivity | undefined {
+  if (session.is_archived) return;
+  if (running) return 'running';
+  if (unreadReplyId(session) || (session.async_completion_unread_count || 0) > 0) return 'unread';
+}
+
+export function workspaceActivity(sessions: Session[], running: (session: Session) => boolean) {
+  const activity = new Map<string, SessionActivity>();
+  for (const session of sessions) {
+    const key = sessionWorkspaceKey(session);
+    if (activity.get(key) === 'running') continue;
+    const state = sessionActivity(session, running(session));
+    if (state) activity.set(key, state);
+  }
+  return activity;
 }
 
 /** Identity-based accent stays stable across aliases, filtering and reordering. */

@@ -5,7 +5,7 @@ import FolderIcon from './FolderIcon';
 import { useClientPlatform } from '../clientPlatform';
 import { For, Show, createSignal, createEffect, createMemo, onMount, onCleanup } from 'solid-js';
 import { Portal } from 'solid-js/web';
-import { sessionStore } from '../stores/session';
+import { sessionStore, type Session } from '../stores/session';
 import { sessionFromSummary, sessionTimestamp as normalizeTimestampMs, type SessionNavigator } from '../stores/sessionNavigation';
 import { researchLink } from '../utils/sessionPlaces';
 import {
@@ -21,6 +21,7 @@ import {
   unbindSessionFromResearch,
   bootstrapSession,
   getChatRuntimeStatus,
+  hasActiveChatSocket,
   createWorkdir,
   deleteWorkdir,
   getDeletedWorkdirs,
@@ -39,8 +40,20 @@ import {
 import { preferenceKeys, readPreference } from '../utils/userPreferences';
 import UsageDetailModal from './UsageDetailModal';
 import { reorderSessions, sessionDragSort } from '../utils/sessionReorder';
-import { parseWorkspaceList, sessionWorkspaceKey, workspaceAccentHue, type WorkspaceListPreferences } from '../utils/sessionWorkspaces';
+import {
+  parseWorkspaceList, sessionActivity, sessionIsRunning, sessionWorkspaceKey, sidebarRuntime,
+  workspaceAccentHue, workspaceActivity, type SessionActivity, type WorkspaceListPreferences,
+} from '../utils/sessionWorkspaces';
 import { watchWorkspaceMenus, watchSessionMenu } from '../utils/workspaceMenu';
+
+function ActivityMenuIcon(props: { state?: SessionActivity }) {
+  return <>
+    <Show when={props.state}>{state =>
+      <span class="session-workspace-activity" aria-hidden="true" data-activity={state()}/>
+    }</Show>
+    <span class="session-workspace-more">⋯</span>
+  </>;
+}
 
 interface SessionListProps {
   navigation: SessionNavigator;
@@ -206,7 +219,8 @@ export default function SessionList(props: SessionListProps) {
         const known = current.get(item.session_id);
         const prior = before.get(item.session_id);
         if (prior && !known || known?.is_archived && !prior?.is_archived) return [];
-        if (known && (!prior || researchLink(known) !== researchLink(prior))) return [known];
+        if (known && (!prior || researchLink(known) !== researchLink(prior)
+          || known.completed_reply_id !== prior.completed_reply_id)) return [known];
         const summary = sessionFromSummary(item, known);
         if (known) {
           summary.updated_at = Math.max(known.updated_at, summary.updated_at);
@@ -698,6 +712,12 @@ export default function SessionList(props: SessionListProps) {
     });
   };
 
+  const rowRuntime = (session: Session) => sidebarRuntime(session, sessionStore.getSessionRuntimeState(session.session_id),
+    sessionStore.currentSessionId() === session.session_id || hasActiveChatSocket(session.session_id));
+  const running = (session: Session) => sessionIsRunning(session, rowRuntime(session));
+  // The status filter can hide a running sibling. A folded folder still represents the whole workspace.
+  const activityByWorkspace = createMemo(() => grouped() && workspacePreferences().collapsed.length && !sessionSearch().trim()
+    ? workspaceActivity(orderedSessions(), running) : undefined);
   const visibleSessions = createMemo(() => {
     if (dragSnapshot()) return dragSnapshot()!;
     const query = sessionSearch().trim().toLocaleLowerCase();
@@ -705,14 +725,13 @@ export default function SessionList(props: SessionListProps) {
     return orderedSessions().filter(session => {
       if (session.is_archived) return false;
       if (query && ![session.title, props.workspaceLabel?.(session.workspace_id || session.workdir_name || ''), session.workdir_name, session.workdir, workspacePreferences().names[sessionWorkspaceKey(session)]].some(value => String(value || '').toLocaleLowerCase().includes(query))) return false;
-      const runtime = sessionStore.getSessionRuntimeState(session.session_id);
-      const active = Boolean(runtime.isRunning || runtime.runningTool || (session.goal_status
-        && ['ready', 'running', 'recovering', 'waiting_external'].includes(session.goal_status)));
+      if (filter === 'all') return true;
+      if (filter === 'active') return running(session);
       const outcome = taskRuntimeSessionOutcomeBadge(session.task_runtime, session.goal_terminal_status, session.goal_status);
       const completed = outcome?.status === 'completed' || (!session.goal_terminal_status && !session.goal_status
         && ['completed', 'complete', 'succeeded', 'success'].includes(String(session.status || '').toLowerCase()));
       const pending = ['waiting_data', 'waiting_answer', 'waiting_review', 'needs_input', 'budget_exhausted'].includes(session.goal_status || '');
-      return filter === 'all' || (filter === 'active' && active) || (filter === 'attention' && (pending || attention(session.session_id))) || (filter === 'completed' && completed);
+      return (filter === 'attention' && (pending || attention(session.session_id))) || (filter === 'completed' && completed);
     });
   });
   const sortGroup = (id:string) => {
@@ -876,12 +895,15 @@ export default function SessionList(props: SessionListProps) {
               const group={id,get title(){return workspaceGroups().find(item=>item.id===id)?.title||'';},get sessions(){return grouped()?workspaceGroups().find(item=>item.id===id)?.sessions||[]:visibleSessions();}};
               const rows = createMemo(() => new Map(group.sessions.map(item => [item.session_id, item] as const)));
               const workspaceId = id.startsWith('id:') ? id.slice(3) : '';
+              const collapsed = () => grouped() && workspacePreferences().collapsed.includes(id) && !sessionSearch().trim();
+              const activity = () => collapsed() ? activityByWorkspace()?.get(id) : undefined;
+              const activityLabel = () => activity() === 'running' ? '有任务正在运行' : activity() === 'unread' ? '有已完成的任务尚未查看' : undefined;
               const archivedOnly = () => group.sessions.length ? 0 : archiveCounts().get(workspaceId) || 0;
               const countLabel = () => archivedOnly() ? `${archivedOnly()} 个已归档会话`
                 : `${group.sessions.length} 个${sessionSearch().trim() ? '匹配' : ''}会话`;
               return <section classList={{'session-workspace-group':grouped()}} style={grouped()?{'--workspace-hue':String(workspaceAccentHue(group.id))}:undefined} data-current={grouped()&&group.sessions.some(session=>session.session_id===sessionStore.currentSessionId())?'true':undefined} data-workspace-sort-id={grouped()?group.id:undefined} data-sort-group={grouped()?String(workspacePreferences().pinned.includes(group.id)):undefined}>
               <Show when={grouped()}>
-                <div class="session-workspace-heading" role="button" tabIndex={0} aria-label={`工作区：${group.title}`} aria-expanded={!workspacePreferences().collapsed.includes(group.id)||!!sessionSearch().trim()} title="点击折叠；长按拖动工作区；Alt + ↑/↓ 排序"
+                <div class="session-workspace-heading" role="button" tabIndex={0} aria-label={`工作区：${group.title}`} aria-description={activityLabel()} aria-expanded={!collapsed()} title={`${activityLabel() ? activityLabel() + ' · ' : ''}点击${collapsed() ? '展开' : '折叠'}，长按拖动工作区，Alt + ↑/↓ 排序`}
                   onClick={()=>toggleWorkspace('collapsed',group.id)} onKeyDown={event=>{if(event.target!==event.currentTarget)return;if(event.altKey&&['ArrowUp','ArrowDown'].includes(event.key)){event.preventDefault();stepWorkspace(group.id,event.key==='ArrowUp'?-1:1);}else if(['Enter',' '].includes(event.key)){event.preventDefault();toggleWorkspace('collapsed',group.id);}}}>
                   <svg class="session-workspace-chevron" aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 5 7 7-7 7"/></svg>
                   <span class="session-workspace-icon" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M3 11h18"/></svg></span>
@@ -892,7 +914,9 @@ export default function SessionList(props: SessionListProps) {
                     <span>{archivedOnly() ? `归档 ${archivedOnly()}` : group.sessions.length}</span>
                   </span>
                   <details class="session-workspace-menu" onClick={event=>event.stopPropagation()} onKeyDown={event=>{event.stopPropagation();if(event.key==='Escape'){event.currentTarget.open=false;event.currentTarget.querySelector('summary')?.focus();}}}>
-                    <summary data-hint="工作区操作" aria-label={`工作区操作：${group.title}`}>⋯</summary>
+                    <summary data-hint="工作区操作" aria-label={`工作区操作：${group.title}`}>
+                      <ActivityMenuIcon state={activity()}/>
+                    </summary>
                     <div onClick={event=>{if((event.target as Element).closest('button'))event.currentTarget.closest('details')!.open=false;}}>
                       <button type="button" onClick={()=>toggleWorkspace('pinned',group.id)}>{workspacePreferences().pinned.includes(group.id)?'取消置顶':'置顶工作区'}</button>
                       <button type="button" onClick={()=>setRenamingWorkspace({id:group.id,name:group.title})}>重命名</button>
@@ -910,16 +934,18 @@ export default function SessionList(props: SessionListProps) {
                   </details>
                 </div>
               </Show>
-              <div class="space-y-1" hidden={grouped()&&workspacePreferences().collapsed.includes(group.id)&&!sessionSearch().trim()}>
+              <div class="space-y-1" hidden={collapsed()}>
             <For each={Array.from(rows().keys())}>
               {sessionId => {
                 // Background refreshes replace records, not tasks. Keep the row and keyboard focus.
                 const session = createMemo<ReturnType<typeof visibleSessions>[number]>(
                   previous => rows().get(sessionId) ?? previous, rows().get(sessionId)!,
                 );
-                const runtime = () => sessionStore.getSessionRuntimeState(sessionId);
+                const runtime = () => rowRuntime(session());
+                const rowActivity = createMemo(() => grouped() && !collapsed()
+                  ? sessionActivity(session(), running(session())) : undefined);
                 const outcomeBadge = () => taskRuntimeSessionOutcomeBadge(session().task_runtime, session().goal_terminal_status, session().goal_status);
-                const runtimeLabel = () => {
+                const runtimeLabel = createMemo(() => {
                   if (sessionFilter() === 'attention') return attention(sessionId)?.label || outcomeBadge()?.label || '';
                   const runtimeStatus = String(runtime().status || '');
                   if (runtime().permissionRequest) return '等待权限';
@@ -932,7 +958,7 @@ export default function SessionList(props: SessionListProps) {
                   }
                   if (runtime().isRunning) return '运行中';
                   return outcomeBadge()?.label || '空闲';
-                };
+                });
                 const runtimeBadgeClass = () => {
                   const runtimeStatus = String(runtime().status || '');
                   if (runtime().permissionRequest) {
@@ -955,7 +981,13 @@ export default function SessionList(props: SessionListProps) {
                 const sessionTitle = () => session().title || session().messages[0]?.content || '新会话';
                 const isResearchSession = () => Boolean(researchLink(session()));
                 const label = () => grouped() ? '' : props.workspaceLabel?.(session().workspace_id || session().workdir_name || '') || session().workdir_name;
-                const sessionDescription = () => [sessionTitle(), isResearchSession() ? '已关联课题' : '', label(), formatTime(getSessionDisplayTimestamp(session())), runtimeLabel()].filter(Boolean).join(' · ');
+                // Keep tool names and actionable statuses. Read results return to a plain timestamp.
+                const showStatus = () => runtimeLabel() !== '空闲'
+                  && !(grouped() && ['运行中', '已完成'].includes(runtimeLabel()));
+                const sessionDescription = () => [sessionTitle(), isResearchSession() ? '已关联课题' : '', label(),
+                  formatTime(getSessionDisplayTimestamp(session())), !rowActivity() || showStatus() ? runtimeLabel() : '',
+                  rowActivity() === 'running' ? '运行中' : rowActivity() === 'unread' ? '已完成，尚未查看' : '',
+                ].filter(Boolean).join(' · ');
 
                 return <div
                   role="button"
@@ -989,7 +1021,7 @@ export default function SessionList(props: SessionListProps) {
                         {sessionTitle()}
                       </div>
                       <div class="session-row-meta mt-1 flex items-center gap-1 text-[10px] text-[#7f8b93]"
-                        data-idle={runtimeLabel() === '空闲'} data-running={runtime().isRunning} title={runtimeLabel()}>
+                        data-idle={!showStatus()} data-running={runtime().isRunning} title={rowActivity() ? undefined : runtimeLabel()}>
                         <Show when={label()}><span class="session-row-workspace truncate">{label()}</span></Show>
                         <span class="session-row-time">{formatTime(getSessionDisplayTimestamp(session()))}</span>
                             <span class={`session-row-status truncate rounded-full border px-1 ${runtimeBadgeClass()}`}>
@@ -1002,7 +1034,7 @@ export default function SessionList(props: SessionListProps) {
                         aria-haspopup="menu" aria-expanded={contextMenu()?.sessionId===sessionId}
                         data-hint="会话操作" title=""
                         onClick={(event) => void openSessionMenu(event, sessionId, sessionTitle())}
-                      >⋯</button>
+                      ><ActivityMenuIcon state={rowActivity()}/></button>
                   </div>
                 </div>;
               }}

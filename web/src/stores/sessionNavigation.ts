@@ -26,6 +26,8 @@ export function sessionFromSummary(item: SessionSummary, known?: Session): Sessi
     agent_name: item.agent_name || '', workspace_id: item.workspace_id || '',
     workdir: item.workdir, workdir_name: item.workdir_name, task_runtime: item.task_runtime,
     goal_terminal_status: item.goal_terminal_status, goal_status: item.goal_status,
+    chat_running: item.chat_running,
+    ...(item.completed_reply_id !== undefined && { completed_reply_id: item.completed_reply_id }),
     async_completion_unread_count: Number(item.async_completion_unread_count || 0),
     pending_question_ids: item.pending_question_ids, pending_permission_id: item.pending_permission_id,
     mode, research_id: researchId, mode_source: item.mode_source || 'default',

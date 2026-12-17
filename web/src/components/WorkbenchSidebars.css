@@ -190,6 +190,32 @@ html.studio-theme :is(.session-context-menu,.settings-nav) :focus-visible {
 }
 .studio-shell .bench-empty-tabs button { color: var(--bench-accent); background-color: var(--bench-active); padding-inline: 15px }
 
+.session-workspace-activity {
+  width: 8px; height: 8px; border-radius: 50%; background: #0086ff;
+}
+.session-workspace-activity[data-activity=running] {
+  width: 12px; height: 12px; background: transparent;
+  border: 1.5px solid var(--bench-subtle); border-top-color: transparent;
+}
+html.studio-theme .studio-shell .studio-sessions .session-row-actions:has(.session-workspace-activity) {
+  opacity: 1; right: 2px; top: 50%; transform: translateY(-50%);
+}
+@media (hover:hover) {
+  .session-row:has(.session-workspace-activity) > div { padding-right: 20px }
+  .session-row-actions:not(:hover,:focus-visible,[aria-expanded=true]) .session-workspace-activity + .session-workspace-more,
+  .session-row-actions:is(:hover,:focus-visible,[aria-expanded=true]) .session-workspace-activity,
+  .session-workspace-menu:not([open]) > summary:not(:hover,:focus-visible) .session-workspace-activity + .session-workspace-more,
+  .session-workspace-menu[open] .session-workspace-activity,
+  .session-workspace-menu > summary:is(:hover,:focus-visible) .session-workspace-activity { display: none }
+}
+@media (hover:none) {
+  .session-workspace-group .session-row { align-content: center }
+  .session-workspace-menu > summary:has(.session-workspace-activity),
+  .session-row-actions:has(.session-workspace-activity) {
+    width: 44px; grid-template-columns: 12px 1fr; gap: 6px; padding-inline: 4px;
+  }
+}
+
 /* Queue, schedule and board: a title and one action group; wrap between
    controls, never between the characters of a control. */
 .studio-shell .bench-panel-head, .bench-title-line, .bench-panel-actions, .bench-board-filter {
@@ -230,7 +256,7 @@ html.studio-theme .studio-shell .bench-action.bench-primary:not(:disabled):hover
 .studio-shell :is(.bench-action,.bench-segments button):disabled { opacity: .6; cursor: not-allowed }
 @media (prefers-reduced-motion:no-preference) {
   html:not([data-reduce-motion=true]) .bench-auto i::after { transition: transform .15s ease-out }
-  html:not([data-reduce-motion=true]) .bench-refresh[aria-busy=true] svg { animation: bench-spin .95s linear infinite }
+  html:not([data-reduce-motion=true]) :is(.bench-refresh[aria-busy=true] svg,.session-workspace-activity[data-activity=running]) { animation: bench-spin .95s linear infinite }
   @keyframes bench-spin { to { transform: rotate(1turn) } }
 }
 .bench-review-panel { background: var(--bench-bg); border-radius: 10px; overflow: hidden }

@@ -166,6 +166,8 @@ export interface SessionSummary {
   updated_at: number;
   message_count: number;
   message_preview?: string;
+  chat_running?: boolean;
+  completed_reply_id?: string;
   async_completion_unread_count?: number;
   pending_question_ids?: Array<string>;
   pending_permission_id?: string;
