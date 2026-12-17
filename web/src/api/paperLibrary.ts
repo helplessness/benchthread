@@ -22,6 +22,8 @@ export type PaperLibraryDocument = {
   title: string;
   metadata: Record<string, any>;
   summary: Record<string, any>;
+  passage_count?: number;
+  fact_count?: number;
   passages: Array<Record<string, any>>;
   facts: Array<Record<string, any>>;
   available_layers: string[];

@@ -26,8 +26,15 @@ _SAVE_PATTERNS = (
     "保存进本地库", "重建索引", "重新索引", "add to library",
     "save to local database", "save into local database", "save to local library",
 )
+_LIBRARY_TARGET = r"(?:收录|添加|加入|存入|保存)(?:到|至|进)?(?:当前工作区|本地|当前)?的?文献库"
+_LIBRARY_REQUEST = re.compile(
+    rf"(?:^|[。；;，,\n])\s*(?:(?:请\s*)?(?:帮我\s*)?(?:把|将)[^。；;，,\n]{{1,96}}?"
+    rf"|请(?:帮我)?|帮我)(?:直接|先)?{_LIBRARY_TARGET}"
+    r"(?=$|[\s。；;，,！!]|并|后|再)"
+)
 _NEGATED_SAVE = re.compile(
-    r"(?:不要|不|别|无需|不需要|不必)[^。；;\n]{0,3}(?:入库|保存|ingest)",
+    rf"(?:不要|不|别|无需|不需要|不必)(?:[^。；;\n]{{0,3}}(?:入库|保存|ingest)"
+    rf"|[^。；;，,\n]{{0,60}}{_LIBRARY_TARGET})",
     re.IGNORECASE,
 )
 _SAVE_OBJECT = re.compile(
@@ -40,7 +47,9 @@ _SAVE_REQUEST = re.compile(
     re.IGNORECASE,
 )
 _QUESTION = re.compile(
-    r"(?:是否|要不要|能否判断).{0,15}(?:入库|保存)|(?:入库|保存).{0,3}[吗？?]",
+    r"(?:是否|要不要|能否判断).{0,15}(?:入库|保存)|(?:入库|保存).{0,3}[吗？?]"
+    rf"|(?:是否|能否|如何|怎么|检查|查询|已|如果|能不能|可以|考虑|解释|翻译|举例|改写)[^。；;\n]{{0,96}}{_LIBRARY_TARGET}"
+    rf"|{_LIBRARY_TARGET}[^。；;\n]{{0,20}}[吗？?]",
     re.IGNORECASE,
 )
 _SAVE_HINT = re.compile(r"入库|保存|ingest|add to library", re.IGNORECASE)
@@ -52,6 +61,7 @@ def _has_save_intent(text):
         value
         and (
             any(pattern in value for pattern in _SAVE_PATTERNS)
+            or (_LIBRARY_REQUEST.search(value) and not _QUESTION.search(value))
             or _SAVE_OBJECT.search(value)
             or _SAVE_REQUEST.search(value)
             or re.fullmatch(r"(?:入库|保存|ingest)[。.!！ ]*", value, re.IGNORECASE)

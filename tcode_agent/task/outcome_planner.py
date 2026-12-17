@@ -33,9 +33,10 @@ _MUTATION_WORDS = re.compile(
 )
 _MARKDOWN_LINK = re.compile(r"\[[^\]]*\]\((?P<target>[^)]+)\)")
 _CODE_SPAN = re.compile(r"`(?P<target>[^`]+)`")
+_BOOK_TITLE_FILE = re.compile(r"《(?P<target>[^《》\r\n]+\.[A-Za-z0-9][A-Za-z0-9._-]{0,15})》")
 _ATTACHMENT_BLOCK = re.compile(
-    r"(?mi)^[ \t]*#{1,6}[ \t]+File:[^\r\n]*"
-    r"(?:\r?\n[ \t]*Path:[^\r\n]*)?"
+    r"(?mi)^[ \t]*#{1,6}[ \t]+File:(?P<name>[^\r\n]*)"
+    r"(?:\r?\n[ \t]*Path:(?P<path>[^\r\n]*))?"
 )
 _RESOURCE_CONTEXT_BLOCK = re.compile(r"(?ms)^# Resource Context\n.*?(?=^# |\Z)")
 _SOURCE_IDENTIFIER = re.compile(
@@ -49,8 +50,8 @@ _WORKSPACE_DOWNLOAD = re.compile(
     re.IGNORECASE,
 )
 _BARE_FILE = re.compile(
-    r"(?P<target>(?:\.\.?/|/)?(?:[^\s，、。；;：:()\[\]{}<>]+/)*"
-    r"[^\s，、。；;：:()\[\]{}<>/]+\.[A-Za-z0-9][A-Za-z0-9._-]{0,15}"
+    r"(?P<target>(?:\.\.?/|/)?(?:[^\s，、。；;：:()\[\]{}<>《》]+/)*"
+    r"[^\s，、。；;：:()\[\]{}<>《》/]+\.[A-Za-z0-9][A-Za-z0-9._-]{0,15}"
     r"(?::\d+(?::\d+)?)?)(?![A-Za-z0-9_.-])"
 )
 _NEGATED_MUTATION = re.compile(r"(?:不要|不能|不得|无需|不必|禁止|勿|do\s+not\b|don't\b|without\b)[^。；;！!？?\n]{0,48}$", re.IGNORECASE)
@@ -649,8 +650,11 @@ class OutcomeContractPlanner:
             match.span() for pattern in (_ATTACHMENT_BLOCK, _RESOURCE_CONTEXT_BLOCK)
             for match in pattern.finditer(text)
         ]
+        attachments = {value.strip().removeprefix("/workspace/")
+                       for block in _ATTACHMENT_BLOCK.finditer(text)
+                       for value in block.groups() if value and value.strip()}
         source_spans = [match.span() for match in _SOURCE_IDENTIFIER.finditer(text)]
-        for pattern in (_MARKDOWN_LINK, _CODE_SPAN):
+        for pattern in (_MARKDOWN_LINK, _CODE_SPAN, _BOOK_TITLE_FILE):
             for match in pattern.finditer(text):
                 if any(start <= match.start() < end for start, end in occupied):
                     continue
@@ -680,6 +684,17 @@ class OutcomeContractPlanner:
             # a Worker or another file. Never demand that sources be changed.
             inputs = list(_INPUT_WORDS.finditer(nearby))
             mutations = mutation_actions(nearby)
+            # A named upload stays an input even when a later clause asks
+            # to generate something else. Direct edits still require proof.
+            if not mutations and attachments:
+                name = raw.removeprefix("/workspace/")
+                source = name in attachments or any(
+                    name.endswith(attached) and not positive_mutation(name[:-len(attached)])
+                    and re.search(r"上传|附件|根据|基于|参考|读取|解析|uploaded|attached", name[:-len(attached)], re.I)
+                    for attached in attachments if attached)
+                after = text[position:].partition(raw)[2].lstrip("》`）) \t")
+                if source and not re.match(r"(?:原地|直接|进行)?(?:修改|编辑|重写|更新|修正|覆盖)", after):
+                    continue
             if inputs and (not mutations or inputs[-1].start() > mutations[-1].start()):
                 continue
             if len(unique_candidates) > 1 and not positive_mutation(nearby):

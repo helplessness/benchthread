@@ -52,4 +52,5 @@ def is_valid_mutation(value: object) -> bool:
     """校验单个值是否恰好是标准氨基酸替换表达式。"""
 
     text = str(value or "").strip()
-    return not contains_pdf_control_code(text) and MUTATION_RE.fullmatch(text) is not None
+    return (not contains_pdf_control_code(text) and text.upper() not in _NON_MUTATION_TOKENS
+            and MUTATION_RE.fullmatch(text) is not None)

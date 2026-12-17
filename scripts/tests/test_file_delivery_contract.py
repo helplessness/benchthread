@@ -105,3 +105,18 @@ def test_json_reply_is_no_substitute_for_the_file(tmp_path):
 ])
 def test_mutation_intent_stays_with_the_file(tmp_path, request_text, files):
     assert Planner.plan(request_text, workspace_root=str(tmp_path)).targets == files
+
+
+@pytest.mark.parametrize(("prompt", "expected"), [
+    ("请把我刚上传的《样例.pdf》从原文解析并收录到当前工作区的文献库，再生成研究 Wiki 的待审核提案。", ()),
+    ("根据附件样例.pdf生成概述。", ()),
+    ("根据《样例.pdf》生成《说明.md》。", ("说明.md",)),
+    ("根据样例.pdf 生成报告。", ()),
+    ("把《样例.pdf》原地修改一下。", ("样例.pdf",)),
+    ("请修改《样例.pdf》。", ("样例.pdf",)),
+    ("Use the attached sample.pdf and generate report.md", ("report.md",)),
+])
+def test_uploaded_sources_are_not_file_deliveries(tmp_path, prompt, expected):
+    name = "sample.pdf" if "sample.pdf" in prompt else "样例.pdf"
+    message = prompt + f"\n\n### File: {name}\nPath: /workspace/upload/{name}"
+    assert Planner.plan(message, workspace_root=str(tmp_path)).targets == expected

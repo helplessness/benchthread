@@ -453,6 +453,14 @@ html[data-reduce-motion=true] .workspace-skeleton i::after{animation:none;displa
 .markdown-file-context-layer{position:fixed;inset:0;z-index:1100}.markdown-file-context-menu{z-index:1101}
 .resource-library-toast{position:fixed;right:20px;bottom:34px;z-index:1001;display:flex;align-items:center;gap:12px;max-width:420px;padding:9px 12px;border:1px solid #3f5d4b;border-radius:8px;background:#17231c;color:#a8e2bd;box-shadow:0 12px 36px #0008;font-size:11px}.resource-library-toast button{border:0;background:transparent;color:inherit;cursor:pointer}
 .resource-library-paper-list{flex:1;border-top:1px solid #252e34;border-right:0}.paper-library-preview{height:100%;min-height:0;display:flex;flex-direction:column;background:#10161a;color:#d7dee4}.paper-library-preview>header{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;padding:13px 15px;border-bottom:1px solid #293238}.paper-library-preview>header>div{min-width:0}.paper-library-preview>header span{font-size:9px;font-weight:700;letter-spacing:.16em;color:#7bd0ff}.paper-library-preview>header h1{margin:2px 0 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;color:#f1f5f8}.paper-library-preview>header small{display:block;margin-top:3px;color:#596873;font-size:9px}.paper-library-preview>header button{flex:0 0 auto;border:1px solid #34414a;border-radius:7px;background:#171e23;padding:6px 9px;color:#b8dff2;font-size:10px;cursor:pointer}.paper-library-preview-body{min-height:0;overflow:auto}.paper-library-preview-pdf{display:block;width:calc(100% - 24px);height:min(62vh,680px);min-height:420px;margin:12px;border:1px solid #30383e;border-radius:8px;background:#fff}.paper-library-preview-body>section{padding:6px 13px 14px}.paper-library-preview-body>section h2{margin:0 0 7px;font-size:11px;color:#b9c5cc}.paper-library-preview-body>section>p{margin:0;color:#9faeb7;font-size:11px;line-height:1.65}
+.paper-library-preview .resource-library-meta {align-items:center}
+.paper-library-preview .paper-evidence-link {
+  color:inherit; background:none; border:0; padding:4px 2px; font-size:12px;
+  cursor:pointer; text-decoration:underline; text-underline-offset:3px;
+}
+.paper-library-preview .paper-evidence-link:hover {text-decoration-thickness:2px}
+.paper-library-preview .paper-evidence-link:focus-visible {outline:2px solid currentColor; outline-offset:2px}
+.paper-library-preview-body>section>p {font-size:13px; line-height:1.7; max-width:76ch; overflow-wrap:anywhere}
 .workflow-dag-contracts {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));

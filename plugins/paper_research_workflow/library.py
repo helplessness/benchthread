@@ -11,6 +11,7 @@ import re
 import shutil
 import tempfile
 import threading
+import unicodedata
 import uuid
 from collections import Counter
 from contextlib import contextmanager
@@ -43,7 +44,9 @@ except ImportError:
 TOKEN_RE = re.compile(r"[\w\u4e00-\u9fff]+", re.UNICODE)
 DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+", re.IGNORECASE)
 PMID_RE = re.compile(r"\bPMID\s*[:#]?\s*(\d{6,9})\b", re.IGNORECASE)
-GENE_TOKEN_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9-]{2,20}\b")
+GENE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9-])[A-Za-z][A-Za-z0-9-]{2,20}(?![A-Za-z0-9-])")
+GENE_BEFORE = re.compile(r"(?:\bgene\b(?:\s+(?:named|called))?|基因(?:名称|名为)?)\s*[:：]?\s*$", re.I)
+GENE_AFTER = re.compile(r"^\s*(?:\bgene\b|基因)", re.I)
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?;。！？])\s+")
 SENTENCE_ABBREVIATION_RE = re.compile(
     r"\b(?:fig|figs|eq|eqs|ref|refs|dr|mr|mrs|ms|vs|al)\.",
@@ -298,6 +301,44 @@ def _matched_excerpt(text: str, match: re.Match[str], limit: int = 260) -> str:
         # Prefer some leading context, but never clip the actual match.
         start = max(start, min(match.start() - limit // 3, end - limit))
     return text[start:min(end, start + limit)].strip()
+
+
+def _abstract_excerpt(title: str, text_payload: dict[str, Any]) -> str:
+    """Use first-page prose, never a lone journal abbreviation as the abstract."""
+    first = next(iter(text_payload.get("pages") or []), {})
+    raw = first.get("text") or str(text_payload.get("full_text") or "")[:8000]
+    raw = strip_pdf_control_codes(raw)
+    heading = re.search(r"(?im)^[ \t]*(?:abstract\b|summary\b|摘\s*要)[ \t:：.—–-]*", raw)
+    body = raw[heading.end():] if heading else raw
+    end = re.search(r"(?im)^[ \t]*(?:key\s*words?\b|关键词|引言|(?:1\.?\s+)?introduction\b)", body)
+    if end:
+        body = body[:end.start()]
+    if not heading:
+        # Untitled abstracts are credible only inside an identifiable front-matter span.
+        title_key = "".join(title.casefold().split())
+        lines = [line.strip() for line in body.splitlines() if line.strip()]
+        prefix = ""
+        if not title_key or not end:
+            return ""
+        for i, line in enumerate(lines):
+            prefix += "".join(line.casefold().split())
+            if prefix.endswith(title_key):
+                lines = lines[i + 1:]
+                break
+        else:
+            return ""
+        affiliation = re.compile(
+            r"(?i)@|\b(?:university|institute|department|faculty|laboratory|doi|received|accepted)\b|大学|研究所"
+        )
+        start = next((i for i, line in enumerate(lines) if len(line) >= 24
+                      and not affiliation.search(line) and (
+                          len(re.findall(r"\b[a-z]{2,}\b", line)) >= 3 or re.search(r"[，。]", line)
+                      )), len(lines))
+        body = " ".join(lines[start:])
+    body = " ".join(body.split())
+    # Expand presentation ligatures without folding superscripts into regular digits.
+    body = re.sub(r"[\ufb00-\ufb06]", lambda m: unicodedata.normalize("NFKC", m[0]), body)
+    return body if len(body) <= 2400 else body[:2397].rstrip() + "..."
 
 
 def _question_types_from_text(text: str) -> list[str]:
@@ -1028,6 +1069,7 @@ class PaperLibraryStore:
             "sha256": sha256,
             "pdf_path": str(entry.get("pdf_path") or path.as_posix()),
             "lookup_path": path.as_posix(),
+            "identifiers": dict(entry.get("identifiers") or {}),
             "title": str(entry.get("title") or ""),
             "record_path": Path(record_path_raw).expanduser().as_posix() if record_path_raw else "",
             "artifacts": dict(entry.get("artifacts") or {}),
@@ -2045,29 +2087,20 @@ class PaperLibraryStore:
                 }
         return anchor_map
 
-    def _nearest_chunk_anchor(self, *, token: str, chunks: list[dict[str, Any]]) -> str:
-        lowered = str(token or "").lower()
-        for chunk in chunks:
-            if lowered and lowered in str(chunk.get("text") or "").lower():
-                return str(chunk.get("chunk_id") or "")
-        return str(chunks[0].get("chunk_id") or "") if chunks else ""
-
-    def _gene_candidates(self, title: str, text_payload: dict[str, Any]) -> list[str]:
-        """从题名和正文中提取候选基因标识，并先清理 PDF 控制码。"""
-
-        counts: Counter[str] = Counter()
-        combined = strip_pdf_control_codes("\n".join(
-            [title, *(str(page.get("text") or "") for page in text_payload.get("pages", []) if isinstance(page, dict))]
-        ))
-        for token in GENE_TOKEN_RE.findall(combined):
-            raw = token.strip()
-            if len(raw) < 3 or raw.lower() in STOPWORDS:
+    @staticmethod
+    def _gene_candidates(text: str) -> Iterable[str]:
+        """Acronyms alone are not evidence of a gene; require local attribution."""
+        if not re.search(r"(?i)\bgene\b|基因", text):
+            return
+        for match in GENE_TOKEN_RE.finditer(text):
+            raw = match[0]
+            if raw.lower() in STOPWORDS or find_valid_mutations(raw):
                 continue
-            uppercase_count = sum(1 for char in raw if char.isupper())
-            if uppercase_count < 2 and not any(char.isdigit() for char in raw):
+            if not any(c.isupper() for c in raw[1:]) and not any(c.isdigit() for c in raw):
                 continue
-            counts[raw] += 1
-        return [value for value, _ in counts.most_common(12)]
+            if (GENE_BEFORE.search(text[max(0, match.start()-30):match.start()])
+                    or GENE_AFTER.match(text[match.end():match.end()+16])):
+                yield raw
 
     def _append_fact(
         self,
@@ -2125,14 +2158,10 @@ class PaperLibraryStore:
 
         facts: dict[str, dict[str, Any]] = {}
 
-        for gene in self._gene_candidates(title, text_payload):
-            self._append_fact(
-                facts,
-                fact_type="gene_alias",
-                label="Gene",
-                value=gene,
-                anchor_id=self._nearest_chunk_anchor(token=gene, chunks=text_chunks),
-            )
+        for chunk in text_chunks:
+            for gene in self._gene_candidates(strip_pdf_control_codes(chunk.get("text") or "")):
+                self._append_fact(facts, fact_type="gene_alias", label="Gene", value=gene,
+                                  anchor_id=str(chunk.get("chunk_id") or ""))
 
         for chunk in [*text_chunks, *table_chunks]:
             chunk_id = str(chunk.get("chunk_id") or "")
@@ -2428,20 +2457,18 @@ class PaperLibraryStore:
     ) -> dict[str, Any]:
         """构建不含 PDF 控制码的文献级摘要、对象和检索字段。"""
 
-        abstract_like = ""
-        for summary in l1_passage_summaries:
-            if str(summary.get("section_hint") or "") == "abstract":
-                abstract_like = str(summary.get("summary_text") or "")
-                break
-        if not abstract_like:
-            abstract_like = _first_sentence(
-                strip_pdf_control_codes(text_payload.get("full_text") or ""),
-                320,
-            )
+        abstract_like = _abstract_excerpt(title, text_payload) or next((
+            str(summary.get("summary_text") or "") for summary in l1_passage_summaries
+            if summary.get("section_hint") == "abstract" and len(str(summary.get("summary_text") or "")) > 20
+        ), "")
 
         primary_objects = []
         for field in ("genes", "mutations", "substrates"):
-            for item in list(materialized_views.get(field) or [])[:3]:
+            items = list(materialized_views.get(field) or [])
+            if field == "substrates":
+                # The substrate search view also contains entire contextual sentences.
+                items = [fact for fact in l2_facts if fact.get("fact_type") == "compound"]
+            for item in items[:3]:
                 value = str(item.get("value") or "").strip()
                 if value and value not in primary_objects:
                     primary_objects.append(value)

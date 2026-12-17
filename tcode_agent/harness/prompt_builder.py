@@ -519,6 +519,12 @@ class AgentPromptBuilder:
             browser = getattr(getattr(self.agent, "_engine", None), "_browser_loop", None)
             if browser:
                 receipt = browser.evidence(tool_call_id, receipt)
+        if tool_names == ["knowledge_search"]:
+            from ..research.citations import knowledge_prompt
+            call = message.tool_calls[0]
+            arguments = call.get("arguments") if isinstance(call, dict) else call.arguments
+            if isinstance(arguments, dict):
+                receipt = knowledge_prompt(receipt, arguments.get("action", "search"))
         raw_content = self._format_tool_result_for_prompt(receipt)
         content, scan = quarantine_untrusted_content(raw_content, source=source)
         if scan.blocked:

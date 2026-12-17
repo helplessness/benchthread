@@ -187,10 +187,20 @@ def present_evidence_record(record: Any) -> dict[str, Any]:
     if anchor.get("page"):
         # Keep original manifest indexes: image URLs are resolved against the
         # unfiltered record, never against the viewer's display order.
-        page = f"page_{anchor['page']}.png"
+        first = last = anchor["page"]
+        span = anchor.get("page_span")
+        if (anchor.get("precision") == "span" and isinstance(span, list) and len(span) == 2
+                and all(type(n) is int for n in span) and 0 < span[0] == first < span[1]):
+            last = span[1]
+
+        def in_span(name):
+            number = name.split("_", 2)[1].partition(".")[0]
+            return (number.isascii() and number.isdigit() and len(number) <= 10
+                    and (str(first) == number or (last != first and first <= int(number) <= last)))
+
         presented["images"] = [item for item in presented["images"]
-            if (item["kind"] != "page" or item["name"] == page or not item["name"].startswith("page_"))
-            and (item["kind"] != "figure" or item["name"].startswith(f"page_{anchor['page']}_"))]
+            if (item["kind"] != "page" or not item["name"].startswith("page_") or in_span(item["name"]))
+            and (item["kind"] != "figure" or (item["name"].startswith("page_") and in_span(item["name"])))]
         if anchor.get("table_id"):
             presented["images"].sort(key=lambda item: item["kind"] != "table")
             presented["images"] = [item for item in presented["images"] if item["kind"] != "figure"]

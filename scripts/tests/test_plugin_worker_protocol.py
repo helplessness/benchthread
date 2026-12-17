@@ -1,9 +1,11 @@
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from tcode_agent.plugin_sdk import worker
+from tcode_agent.plugins.isolation import IsolatedPluginWorker
 from tcode_agent.plugin_sdk.protocol import (
     MAX_PROTOCOL_LINE_BYTES,
     PluginWorkerProtocolError,
@@ -12,6 +14,15 @@ from tcode_agent.plugin_sdk.protocol import (
     request_message,
     response_message,
 )
+
+
+def test_tool_visibility_legacy_and_malformed_worker_descriptors():
+    remote = SimpleNamespace(_tools=[{"name": "example"}])
+    assert IsolatedPluginWorker.tool_definitions(remote)[0].agents == ()
+    for invalid in ("build", "", None, ["*"], ["ok", 1], {}, ["build"] * 65):
+        remote._tools[0]["agents"] = invalid
+        with pytest.raises(ValueError, match="tool agents"):
+            IsolatedPluginWorker.tool_definitions(remote)
 
 
 def test_worker_wire_encoding_matches_json_and_respects_total_bytes(monkeypatch):

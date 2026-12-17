@@ -37,6 +37,28 @@ def _evidence_details(record, workdir: str) -> dict:
     }
 
 
+def _citation_assets(record, source, details):
+    """Use the resolved owner's record, not a locator or path supplied by the chat."""
+    from ..evidence.presentation import present_evidence_record
+    from ..research.knowledge import ResearchKnowledgeManager
+    assets = {key: details[key] for key in ("graph", "doctor", "maintenance")}
+    assets.update(evidence_id=record.evidence_id, images=details["evidence"]["images"])
+    if record.source_type != "paper" or not source.get("original_verified"):
+        return assets
+    doc_id = ResearchKnowledgeManager._evidence_doc_id(record)
+    if not doc_id:
+        return assets
+    from .paper_wiki_loader import paper_wiki_module
+    try:
+        anchor = paper_wiki_module().provenance.locate({}, record)
+    except (ImportError, ValueError, TypeError, KeyError):
+        return assets  # keep verified text available when there is no usable page anchor
+    assets["images"] = present_evidence_record({**record.to_dict(), "wiki_anchor": anchor})["images"]
+    assets["paper_preview"] = {"doc_id": doc_id, "page": anchor.get("page"),
+                               "page_span": anchor.get("page_span") or []}
+    return assets
+
+
 class CitationResolveBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: Literal["evidence", "ontology_assertion", "ontology_evidence", "knowledge"]
@@ -160,10 +182,29 @@ async def resolve_evidence(body: CitationResolveBody, request: Request):
             return {'state': 'forbidden'}
         except LookupError:
             return {'state': 'missing'}
-        return {'state': result['state'],
+        assets = {}
+        if (result.get('object_type') == 'evidence' and result.get('object_id')
+                and result['state'] == 'available'):
+            from ..evidence import EvidenceStore
+            record = await asyncio.to_thread(EvidenceStore.get, result['object_id'], workdir=workdir)
+            if record is None or record.status != 'active':
+                return {'state': 'missing'}
+            if record.source_version != result.get('source_version'):
+                return {'state': 'historical', 'content': '打开过程中来源已变更，请重新核对。'}
+            details = await asyncio.to_thread(_evidence_details, record, workdir)
+            assets = _citation_assets(record, result, details)
+        coverage = {}
+        if result.get('support_check_limited'):
+            coverage['support_check'] = {'checked': len(result['supporting_sources']),
+                                         'total': result['supporting_source_count']}
+        return {**assets, **coverage, 'state': result['state'],
                 'title': result['title'], 'content': result['content'] + '\n\n' + result['notice'],
                 'kind': result['kind'], 'content_hash': result['content_hash'], 'locator': result.get('locator') or '',
-                'citations': [s.get('title', '关联依据') for s in result['supporting_sources']],
+                'supporting': [{'label': s.get('title') or '关联依据', 'locator': s.get('locator'),
+                                'reference': s['citation'][len('[knowledge:'):-1]}
+                               for s in result['supporting_sources']
+                               if s.get('citation') and s.get('usable')
+                               and (result['state'] == 'available' or result.get('support_check_limited'))],
                  'technical': {'source_checked': True, 'changed': result['changed'], 'usable': result['usable'],
                                'supporting_sources_truncated': result['supporting_sources_truncated']}}
     if body.kind == "evidence":
@@ -191,6 +232,8 @@ async def resolve_evidence(body: CitationResolveBody, request: Request):
         if source.get('source_notice'):
             payload['content'] = str(payload.get('content') or '') + '\n\n' + source['source_notice']
         payload["technical"] = {"evidence_id": record.evidence_id, 'original_available': source.get('original_available')}
+        if payload["state"] == "available":
+            payload.update(_citation_assets(record, source, details))
         return payload
 
     from ..ontology_host import open_store, ontology_source_policy

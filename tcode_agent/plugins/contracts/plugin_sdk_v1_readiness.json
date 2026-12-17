@@ -142,11 +142,11 @@
           "line 55: tcode_agent.tools.base",
           "line 56: tcode_agent.tools.path_policy",
           "line 57: tcode_agent.types",
-          "line 2817: tcode_agent.tools.builtin.task",
-          "line 5936: tcode_agent.server.wiki_shares",
-          "line 5944: tcode_agent.server",
-          "line 5945: tcode_agent.server.auth",
-          "line 6946: tcode_agent.server.wiki_shares"
+          "line 2837: tcode_agent.tools.builtin.task",
+          "line 5967: tcode_agent.server.wiki_shares",
+          "line 5975: tcode_agent.server",
+          "line 5976: tcode_agent.server.auth",
+          "line 6981: tcode_agent.server.wiki_shares"
         ],
         "package_errors": [],
         "public_sdk_only": false,

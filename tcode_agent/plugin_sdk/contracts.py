@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
@@ -69,6 +70,15 @@ class ToolDefinition:
     side_effect_level: Literal["none", "read", "write", "process"] = "none"
     result_budget_tokens: int = 2048
     on_demand: bool = False
+    # Optional catalogue filter, not a substitute for execution permissions.
+    agents: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.agents, (tuple, list)) or len(self.agents) > 64
+                or any(not isinstance(a, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", a)
+                       for a in self.agents)):
+            raise ValueError("invalid tool agents")
+        object.__setattr__(self, "agents", tuple(self.agents))
 
 
 @dataclass(frozen=True, slots=True)

@@ -147,7 +147,11 @@ export default function ResourceLibraryWorkspace(props: {workspaceId?: string; a
             <Show when={!loading() && papers().length===0}><div class="resource-library-empty">还没有匹配的入库文献。</div></Show>
             <For each={papers()}>{paper=><article class="resource-library-source">
               <button class="resource-library-row" onClick={()=>openPaper(paper)}>
-              <span class="resource-library-type">PDF</span><span><b>{paper.title}</b><small>{[paper.year, paper.authors.slice(0,3).join('、')].filter(Boolean).join(' · ') || '元数据待完善'}</small><em title={paper.source_path || paper.doc_id}>{paper.source_path || paper.doc_id}</em></span><time>{formatDate(paper.updated_at)}</time>
+              <span class="resource-library-type">PDF</span><span><b>{paper.title}</b>
+                <small>{[paper.year, paper.authors.slice(0,3).join('、')].filter(Boolean).join(' · ')
+                  || (paper.identifiers?.doi ? 'DOI ' + paper.identifiers.doi : '元数据待完善')}</small>
+                <em title={paper.source_path || paper.doc_id}>{paper.passage_count} 个段落摘要 · {paper.fact_count} 条结构化事实</em>
+              </span><time>{formatDate(paper.updated_at)}</time>
               </button>
               <button type="button" aria-label={'查看《'+paper.title+'》的证据'} onClick={()=>openEvidenceLibrary({
                 workspace:props.workspaceId,docId:paper.doc_id,origin:'library'

@@ -81,8 +81,13 @@ class KnowledgeSearch:
         # Bind citations to linked-source state as well as the saved page body.
         digest = sha256_text(canonical_json({**data, 'supporting': [
             [s['evidence_id'], s['content_hash'], s['status']] for s in supporting]}))
-        result = {**data, 'content': str(data['content'])[:20000], 'title': str(data.get('title') or '来源记录')[:300],
-                  'content_hash': digest, 'content_truncated': data.get('content_truncated', False) or len(str(data['content'])) > 20000,
+        # A selective approval may publish only structured claims. Their text
+        # is already in the digest; projecting it must not invalidate old links.
+        content = str(data['content'])
+        if kind == 'wiki' and not content.strip():
+            content = '\n'.join(c['statement'] for c in data['claim_states'] if c.get('statement'))
+        result = {**data, 'content': content[:20000], 'title': str(data.get('title') or '来源记录')[:300],
+                  'content_hash': digest, 'content_truncated': data.get('content_truncated', False) or len(content) > 20000,
                   'supporting_sources': supporting, 'supporting_source_count': len(linked),
                   'supporting_sources_truncated': len(linked) > 8}
         cache[key] = result
@@ -101,7 +106,8 @@ class KnowledgeSearch:
         changed = data['content_hash'] != expected
         supporting = [{**s, 'citation': '[knowledge:' + self._reference('evidence', s['evidence_id'], '', s['content_hash']) + ']'
                        if s['content_hash'] else ''} for s in data['supporting_sources']]
-        support_complete = not data['supporting_sources_truncated'] and all(s['usable'] for s in supporting)
+        checked_ok = all(s['usable'] for s in supporting)
+        support_complete = not data['supporting_sources_truncated'] and checked_ok
         usable = data.get('status') not in self._inactive and support_complete
         state = ('withdrawn' if data.get('status') in {'retracted', 'withdrawn', 'removed', 'deleted'}
                  else 'missing' if data.get('status') == 'missing'
@@ -109,12 +115,21 @@ class KnowledgeSearch:
         notice = '已读取当前保存来源；不等于科研验证。'
         if changed:
             notice += '引用对应的内容、版本或关联依据已变化，请核对当前内容后重新回答。'
-        if not support_complete:
-            notice += '关联依据存在撤回、失效、缺失或尚未检查项，不能把整页内容当作已获当前依据支持。'
-        if not usable:
+        # A bounded check is not a stale version. Keep whole-page use disabled,
+        # but distinguish it from a changed page or a failed source check.
+        limited = (data['supporting_sources_truncated'] and checked_ok
+                   and not changed and data.get('status') not in self._inactive)
+        if data['supporting_sources_truncated']:
+            notice += f"关联依据已检查 {len(supporting)}/{data['supporting_source_count']} 条。"
+        if not checked_ok:
+            notice += '部分关联依据已撤回、失效或缺失，请重新核对。'
+        if limited:
+            notice += '不能把整页作为已核实依据；可逐条核对并引用本次已读取的关联来源。'
+        elif not usable:
             notice += '本记录仅可用于说明历史或当前状态，不能支持新的事实论断。'
         notice += data.get('source_notice', '')
         return {'source_checked': True, 'changed': changed, 'usable': usable, 'state': state,
+                'support_check_limited': limited,
                 'citation': '[knowledge:' + self._reference(kind, identifier, project, data['content_hash']) + ']',
                 **data, 'supporting_sources': supporting,
                 'notice': notice}
@@ -183,7 +198,15 @@ class KnowledgeSearch:
                         add(kind, item.get(id_key), project.research_id,
                             item.get('title') or item.get('statement') or project.title,
                             item.get('statement') or item.get('summary') or item.get('content'), rank)
-        ranked = sorted(hits.values(), key=lambda h: -h['score'])[:limit]
+        ordered = sorted(hits.items(), key=lambda pair: -pair[1]['score'])
+        ranked = [hit for _, hit in ordered[:limit]]
+        # Otherwise even a perfect title match loses to six weak evidence
+        # hits solely because of the source weights. Reserve at most one slot.
+        terms = {q.casefold() for q in queries}
+        exact = next((hit for key, hit in ordered if key[0] == 'wiki'
+                      and hit['title'].strip().casefold() in terms), None)
+        if exact and ranked and exact not in ranked:
+            ranked[-1] = exact
         return {'schema': 'tcode.knowledge-search.v1', 'items': ranked, 'queries': queries,
                 'scope': '当前用户、当前工作区 Wiki、证据和历史课题（含归档课题）',
                 'projects_scanned': min(len(projects), 50),

@@ -803,6 +803,10 @@ class IsolatedPluginWorker:
     def prompt_contributions(self) -> list[PromptContribution]:
         contributions = []
         for descriptor in self._prompts:
+            # Static guidance must not block a chat turn on a busy worker.
+            if descriptor.get("text"):
+                contributions.append(PromptContribution(**descriptor))
+                continue
             async def render(context, *, name=descriptor["name"]):
                 result = await self.request("prompt.render", {"name": name, "agent": context.agent,
                     "workspace_id": context.workspace_id, "variables": dict(context.variables)})
@@ -905,6 +909,7 @@ class IsolatedPluginWorker:
                     ),
                     result_budget_tokens=int(descriptor.get("result_budget_tokens") or 2048),
                     on_demand=descriptor.get("on_demand") is True,
+                    agents=descriptor.get("agents", ()),
                 )
             )
         return definitions

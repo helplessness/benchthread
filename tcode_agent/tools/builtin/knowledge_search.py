@@ -27,9 +27,10 @@ outside conversation context. Pass the user's question plus 2–4 short semantic
 in alternatives: short entity/term queries, synonyms, scientific terminology and English equivalents; preserve entities,
 numbers and negation. Do not guess an answer to use as a search fact. This is read-only;
 it does not require switching agents or delegating to a paper worker.
-Then action=read with an exact returned reference checks current saved content, source state,
-and linked evidence/PDF integrity. Use the returned [knowledge:...] citation after the supported
-claim; copy the complete returned citation verbatim, including its closing ], without shortening the reference.
+Then action=read with the exact 来源读取参数 (short K code) checks saved content, source state,
+and linked evidence/PDF integrity. Cite only a verbatim [knowledge:K...] marker from the 引用
+field of a read in this turn, in plain text without backticks. Never cite search candidates;
+use the source that supports that specific claim.
 The frontend shows a View source button rather than an internal ID. Search snippets
 are NOT checked evidence. Explain unavailable, changed, withdrawn, conflicting or insufficient
 sources. Research judgments and Wiki summaries are not scientific proof.
@@ -58,24 +59,39 @@ Respect explicit requests not to search or use tools. Never claim a search occur
             if context.abort and context.abort.is_set():
                 raise ValueError('检索已取消')
             service = KnowledgeSearch(**identity, workdir=session.workdir)
+            if parsed.action == 'read':
+                from ...research.citations import resolve_read_handle
+                parsed.reference = resolve_read_handle(parsed.reference, context.messages)
             result = await asyncio.to_thread(service.read, parsed.reference) if parsed.action == 'read' else await asyncio.to_thread(
                 service.search, parsed.question, parsed.alternatives, limit=parsed.limit, project_offset=parsed.project_offset)
-            output = json.dumps(self._display(result, parsed.action), ensure_ascii=False)
-            if len(output) > 30000:
-                result['supporting_sources'] = result.get('supporting_sources', [])[:2]
-                for source in result['supporting_sources']:
-                    content = str(source.get('content') or '')
-                    source['content'] = content[:4000]
-                    source['content_truncated'] = len(content) > 4000
-                result['content'] = str(result.get('content') or '')[:10000]
-                result['content_truncated'] = True
-                output = json.dumps(self._display(result, parsed.action), ensure_ascii=False)
-                if len(output) > 30000:
-                    raise ValueError('来源结果过大，请缩小查询范围')
+            output = self._bounded_output(result, parsed.action)
             return ToolResult(title='检索已有知识' if parsed.action == 'search' else '核对知识来源', output=output,
                               metadata={'knowledge_retrieval': {'action': parsed.action, 'source_checked': result.get('source_checked', False)}})
         except (ValueError, LookupError) as exc:
             return ToolResult(title='已有知识检索', output='', error=str(exc))
+
+    @classmethod
+    def _bounded_output(cls, result, action):
+        # Keep checked references addressable. Limit excerpts before dropping
+        # anything: an agent can read a specific linked source again by handle.
+        view = cls._display(result, action)
+        output = json.dumps(view, ensure_ascii=False)
+        if len(output) <= 30000:
+            return output
+        if action == 'read':
+            for body_limit, excerpt_limit, claim_limit in ((10000, 1200, 30), (4000, 600, 10), (2000, 240, 3)):
+                for item in [view, *view['关联依据']]:
+                    limit = body_limit if item is view else excerpt_limit
+                    if len(item['正文']) > limit:
+                        item['正文'] = item['正文'][:limit]
+                        item['内容是否截取'] = True
+                if len(view['知识论断状态']) > claim_limit:
+                    view['知识论断状态'] = view['知识论断状态'][:claim_limit]
+                    view['知识论断已节选'] = True
+                output = json.dumps(view, ensure_ascii=False)
+                if len(output) <= 30000:
+                    return output
+        raise ValueError('来源结果过大，请缩小查询范围')
 
     @staticmethod
     def _display(result, action):
@@ -104,6 +120,7 @@ Respect explicit requests not to search or use tools. Never claim a search occur
                 '当前可用': result['usable'], **source(result),
                 '关联依据': [source(s) for s in result.get('supporting_sources', [])],
                 '关联依据总数': result.get('supporting_source_count', 0),
+                '关联依据已检查数': len(result.get('supporting_sources', [])),
                 '关联依据是否检查完整': not result.get('supporting_sources_truncated', False),
                 '知识论断状态': [{'内容': c.get('statement'), '状态': labels.get(c.get('status'), '状态需核对'),
                     '支持情况': labels.get(c.get('support_status'), '支持情况需核对')} for c in result.get('claim_states', [])],

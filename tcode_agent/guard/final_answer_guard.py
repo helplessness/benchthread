@@ -242,7 +242,8 @@ def check_thin_trace(
     Returns:
         (should_block, hint_message); a nonblocking hint records uncertainty, not failure.
     """
-    results = _collect_tool_results(_latest_guidance_scope(turn_messages))
+    scope = _latest_guidance_scope(turn_messages)
+    results = _collect_tool_results(scope)
     if not results:
         # 没有调用任何工具 → 可能是纯问答任务，放过
         return False, None
@@ -260,6 +261,22 @@ def check_thin_trace(
                 retryable_or_unknown_failures += 1
 
     if productive == 0:
+        # A verified source read is relevant work for a reply, not proof of
+        # an external action. Search snippets alone are not a source read.
+        if (
+            _has_only_message_criteria(contract)
+            and not any(error or meta.get("waiting_for_user") for _, error, _, meta in results)
+            and any(
+                call.tool_name == "knowledge_search"
+                and getattr(call.state, "value", call.state) == "completed"
+                and isinstance(retrieval := (call.metadata or {}).get("knowledge_retrieval"), dict)
+                and retrieval.get("action") == "read"
+                and retrieval.get("source_checked") is True
+                for message in scope if message.role == "tool"
+                for call in message.tool_calls or []
+            )
+        ):
+            return False, None
         # A clarification is input to a chat deliverable, never execution proof.
         # Only defer to content validation for a known response-only contract.
         if (

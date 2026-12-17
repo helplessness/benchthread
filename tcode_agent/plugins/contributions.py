@@ -235,6 +235,9 @@ class SDKToolAdapter(Tool):
     def on_demand(self) -> bool:
         return self.definition.on_demand
 
+    def available_to_agent(self, agent_name: str) -> bool:
+        return not self.definition.agents or agent_name in self.definition.agents
+
     @property
     def parameters(self) -> type[ParameterSchema]:
         """返回由公开 JSON Schema 生成的参数模型。"""

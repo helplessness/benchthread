@@ -62,6 +62,7 @@ from .session_lifecycle import (
     _SESSION_DELETE_TASKS,
     _schedule_session_delete,
 )
+from ..research.citations import project_knowledge_citations
 from .session_presenter import serialize_session_summary
 from .state import ServerState
 from .workspaces_api import _record_targets_hidden_workspace, _record_targets_workspace
@@ -1615,7 +1616,7 @@ async def get_session(session_id: str, request: Request):
                 if m.usage
                 else None,
             }
-            for m in response_messages
+            for m in project_knowledge_citations(response_messages)
             # 过滤掉内部编排提示，避免其作为"用户"消息显示在前端
             if not (
                 _is_internal_frontend_message(m)

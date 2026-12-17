@@ -4530,7 +4530,9 @@ class AgentHarnessEngine:
         completion_state: str = "completed",
     ) -> Message:
         from ..research.citations import repair_knowledge_delimiters
-        final_message.content, citation_repairs = repair_knowledge_delimiters(final_message.content, self.agent.messages)
+        final_message.content, citation_repairs = repair_knowledge_delimiters(
+            final_message.content, turn_messages, require_read=True,
+        )
         if citation_repairs:
             final_message.metadata['citation_format_repairs'] = citation_repairs
         normalized_completion = str(completion_state or "completed").strip().lower()

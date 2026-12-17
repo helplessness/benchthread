@@ -46,6 +46,30 @@ def test_citation_fields_match_between_the_write_and_search_tools(tmp_path):
     asyncio.run(exercise())
 
 
+def test_deferred_paper_hits_do_not_embed_candidates_at_query_time(tmp_path, monkeypatch):
+    workdir = str(tmp_path)
+    paper = build_evidence_record(evidence_id="pending", content="Transit report", defer_embedding=True)
+    local = build_evidence_record(evidence_id="local", content="Transit station")
+    EvidenceStore.upsert_many([paper, local], workdir=workdir, embed=False)
+    monkeypatch.setattr(EmbeddingProvider, "is_enabled", lambda *_: True)
+    monkeypatch.setattr(EmbeddingProvider, "embed", lambda *_: pytest.fail("no compatible model vectors"))
+    monkeypatch.setattr(EmbeddingProvider, "embed_many", lambda *_: pytest.fail("no indexing on read"))
+    for scope in [["pending"], ["pending", "local"]]:
+        hits = EvidenceStore.search(query="Transit", workdir=workdir, allowed_ids=scope)
+        assert {h.evidence_id for h in hits} == set(scope)
+
+
+def test_partial_embedding_index_uses_only_compatible_persisted_vectors(monkeypatch):
+    from tcode_agent.memory import retriever
+    rows = [("First", [], ""), ("Other", [0.0, 1.0], "v1"), ("Best", [0.0, 1.0], "v2")]
+    monkeypatch.setattr(retriever, "build_embedding_with_version", lambda *a, **kw: ([0.0, 1.0], "v2"))
+    monkeypatch.setattr(retriever, "build_embeddings_with_version", lambda *a, **kw: pytest.fail("re-embedded"))
+    ranked = retriever.semantic_rank(
+        query="First", items=rows, text_getter=lambda item: item[0],
+        embedding_getter=lambda item: item[1], embedding_version_getter=lambda item: item[2])
+    assert [item[0] for item in ranked] == ["Best", "First", "Other"]
+
+
 def test_scoped_search_keeps_its_filters_when_fusing_vector_hits(tmp_path, monkeypatch):
     workdir = str(tmp_path)
     records = [build_evidence_record(evidence_id=f"ev-{name}", title=f"Transit {name}",

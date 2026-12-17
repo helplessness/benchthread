@@ -272,6 +272,19 @@ def _split_layout_header(rows: list[list[str]]) -> tuple[list[str], list[list[st
     return header, body, body_start
 
 
+def _table_caption(raw: str) -> str:
+    """Remove page headers and adjacent figures without treating prose references as titles."""
+    starts = list(re.finditer(r"(?im)^[ \t]*TABLE\s*\d+[A-Z]?\b", raw))
+    if starts:
+        raw = raw[starts[-1].start():]
+    # In text-flow order a lowered suffix may occupy its own line directly
+    # between a symbol and its parenthesized unit. Never join ordinary prose.
+    raw = re.sub(r"(?m)^([A-Za-z])\n([a-z]{1,3})\n(?=\()", r"\1\2 ", raw)
+    raw = re.sub(r"(?<=\d)\s*\+\s*−\s*(?=\d)", " ± ", raw)
+    raw = re.sub(r"◦\s*(?=[CF]\b)", "°", raw)
+    return _normalize_pdf_text(raw)
+
+
 def _extract_horizontal_rule_tables(page: Any, page_index: int) -> list[dict[str, Any]]:
     """抽取当前页中由横线分隔、缺少完整网格的科学表格。"""
 
@@ -280,10 +293,11 @@ def _extract_horizontal_rule_tables(page: Any, page_index: int) -> list[dict[str
     for fallback_index, bbox in enumerate(_cluster_horizontal_rule_regions(page), start=1):
         x0, top, x1, _ = bbox
         caption_top = max(page_top, top - 80.0)
-        caption = _normalize_pdf_text(
+        caption = _table_caption(
             page.crop((x0, caption_top, x1, min(page_bottom, top + 3.0))).extract_text(
                 x_tolerance=1,
-                y_tolerance=2,
+                y_tolerance=3,
+                use_text_flow=True,
             )
             or ""
         )

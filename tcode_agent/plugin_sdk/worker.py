@@ -699,12 +699,14 @@ async def _initialize(state: _WorkerState, params: Mapping[str, Any]) -> dict[st
                 "side_effect_level": definition.side_effect_level,
                 "result_budget_tokens": definition.result_budget_tokens,
                 "on_demand": definition.on_demand,
+                "agents": list(definition.agents),
             }
             for definition in tools.definitions.values()
         ],
         "prompts": [{"name": item.name, "version": item.version, "order": item.order,
                      "token_budget": item.token_budget, "required": item.required, "agents": list(item.agents),
-                     "structured_output_safe": item.structured_output_safe}
+                     "structured_output_safe": item.structured_output_safe,
+                     **({"text": item.text} if item.text else {})}
                     for item in getattr(prompts, "definitions", {}).values()],
         "limits": {
             "network": "host-broker",

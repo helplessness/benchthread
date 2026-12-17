@@ -111,7 +111,7 @@ def _list_documents(store: Any, workdir: Path, query: str, offset: int, limit: i
             record = {}
         metadata = dict(record.get("metadata") or {})
         summary = dict(record.get("l0_summary") or raw.get("l0_summary_index") or {})
-        identifiers = dict(metadata.get("identifiers") or raw.get("identifiers") or {})
+        identifiers = _paper_identifiers(metadata, raw.get("identifiers"))
         authors = metadata.get("authors") or metadata.get("author") or []
         if isinstance(authors, str):
             authors = [authors]
@@ -126,7 +126,8 @@ def _list_documents(store: Any, workdir: Path, query: str, offset: int, limit: i
             "keywords": [str(value) for value in list(summary.get("keywords") or [])[:30]],
             "page_span": list(summary.get("page_span") or raw.get("page_span") or []),
             "passage_count": int(raw.get("passage_count") or len(record.get("l1_passage_summaries") or [])),
-            "fact_count": sum(int(value or 0) for value in dict(raw.get("fact_counts") or {}).values()),
+            # Views overlap (a fact may cover both kinetics and activity).
+            "fact_count": int((raw.get("fact_counts") or {}).get("total_facts", len(record.get("l2_facts") or []))),
             "visual_counts": dict(raw.get("visual_counts") or {}),
             "source_path": _relative_source_path(str(raw.get("pdf_path") or record.get("pdf_path") or ""), workdir),
             "pdf_available": Path(str(raw.get("pdf_path") or record.get("pdf_path") or "")).expanduser().is_file(),
@@ -141,6 +142,15 @@ def _list_documents(store: Any, workdir: Path, query: str, offset: int, limit: i
             documents.append(item)
     documents.sort(key=lambda item: item["updated_at"], reverse=True)
     return {"items": documents[offset:offset + limit], "total": len(documents), "offset": offset, "limit": limit}
+
+
+def _paper_identifiers(metadata, fallback=None):
+    identifiers = dict(fallback or {})
+    identifiers.update({k: v for k, v in (metadata.get("identifiers") or {}).items() if str(v or "").strip()})
+    for field in ("doi", "pmid", "source_url"):
+        if not str(identifiers.get(field) or "").strip() and metadata.get(field):
+            identifiers[field] = metadata[field]
+    return {key: value for key, value in identifiers.items() if str(value or "").strip()}
 
 
 @router.get("/api/paper-library")
@@ -164,7 +174,10 @@ async def get_paper_library_document(doc_id: str, request: Request, workspace_id
     except FileNotFoundError as exc:
         raise HTTPException(404, "Paper was not found") from exc
     metadata = dict(record.get("metadata") or {})
+    metadata["identifiers"] = _paper_identifiers(metadata)
     summary = dict(record.get("l0_summary") or {})
+    passages = record.get("l1_passage_summaries") or []
+    facts = record.get("l2_facts") or []
     raw_path = str(record.get("pdf_path") or "")
     return {
         "enabled": enabled,
@@ -173,8 +186,10 @@ async def get_paper_library_document(doc_id: str, request: Request, workspace_id
             "title": str(metadata.get("title") or record.get("title") or doc_id),
             "metadata": metadata,
             "summary": summary,
-            "passages": list(record.get("l1_passage_summaries") or [])[:100],
-            "facts": list(record.get("l2_facts") or [])[:200],
+            "passage_count": len(passages),
+            "fact_count": len(facts),
+            "passages": passages[:100],
+            "facts": facts[:200],
             "available_layers": list(record.get("available_layers") or []),
             "missing_layers": list(record.get("missing_layers") or []),
             "source_path": _relative_source_path(raw_path, workdir),

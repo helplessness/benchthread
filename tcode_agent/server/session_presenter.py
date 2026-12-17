@@ -10,6 +10,7 @@ from typing import Any, Callable
 from ..message_context import is_real_user_message
 from ..protocol import SessionSummary
 from ..protocol.v2 import runtime_message_from_legacy
+from ..research.citations import project_knowledge_citations
 from ..runtime import TaskRuntimeStore
 from ..runtime.async_completion import unread_completion_count
 from ..session.manager import Session, SessionManager
@@ -99,7 +100,7 @@ def public_process_note(note: Any) -> dict[str, Any]:
 def serialize_runtime_messages(session: Session) -> list[dict[str, Any]]:
     """Build a v2 snapshot, skipping legacy messages the protocol cannot decode."""
     messages = []
-    for message in list(getattr(session, "messages", []) or []):
+    for message in project_knowledge_citations(getattr(session, "messages", []) or []):
         try:
             payload = runtime_message_from_legacy(message).model_dump(mode="json", by_alias=True)
             if payload.get("process_notes"):

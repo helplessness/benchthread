@@ -504,6 +504,13 @@ const renderEvidenceMarkerButtons = (container: HTMLElement) => {
       if (start > lastIndex) {
         fragment.append(document.createTextNode(source.slice(lastIndex, start)));
       }
+      // The streaming draft may contain an ephemeral model handle. Only the
+      // finalized, versioned receipt is a resolvable source.
+      if (match[1] === 'knowledge' && /^K[0-9a-f]{10}$/.test(evidenceId)) {
+        fragment.append(document.createTextNode('（正在核对来源）'));
+        lastIndex = start + match[0].length;
+        continue;
+      }
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'evidence-source-btn';

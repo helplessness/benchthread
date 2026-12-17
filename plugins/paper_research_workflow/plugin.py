@@ -468,9 +468,13 @@ class PaperWikiVectorRebuildParameters(ParameterSchema):
     force: bool = True
 
 
-def _research_agent_allowed(agent_name: str, extra_allowed_agents=None) -> bool:
+def _research_agent_names(extra_allowed_agents=None) -> tuple[str, ...]:
     allowed = ALLOWED_RESEARCH_AGENTS | set(extra_allowed_agents or ())
-    return agent_name in allowed or agent_name.removeprefix('worker_') in allowed
+    return tuple(sorted(allowed | {f"worker_{agent}" for agent in allowed}))
+
+
+def _research_agent_allowed(agent_name: str, extra_allowed_agents=None) -> bool:
+    return agent_name in _research_agent_names(extra_allowed_agents)
 
 
 class _ResearchTool(Tool):
@@ -2099,7 +2103,21 @@ class PaperResearchWorkflowPlugin:
                 side_effect_level="read" if tool.capability.readonly else "write",
                 result_budget_tokens=tool.capability.result_budget_tokens or 8000,
                 on_demand=True,
+                agents=_research_agent_names(tool.extra_allowed_agents),
             ))
+        ctx.prompt.contribute(PromptContribution(
+            name="paper_library_handoff", agents=("build",), token_budget=256,
+            text=(
+                "用户明确要求把已上传或工作区内的论文 PDF 收录进文献库时，首步用 task "
+                "委派 paper_library_manager（subagent_type；按需从 capability_catalog 激活 task）。"
+                "一次传清附件的工作区路径、原始请求、Wiki 待审要求与限制。由文献库查重、解析原件、"
+                "提取图表证据并按配置启动 Wiki 抽取；不要先调用通用 PDF 技能、渲染或写脚本，"
+                "不要直接调用受限的 paper_* 工具。委派不可用时说明限制。收到后台任务回执就报告"
+                "实际状态和审核入口，不轮询、不重复提交、不代为批准。临时阅读不代表同意入库。"
+                "文献标识以入库结果为准；未提供不等于原文没有。不要把内部索引或缓存列为交付文件。"
+                "普通知识问答优先用 knowledge_search 检索并读取 Wiki 和证据；需深入查阅论文时才委派 paper_library_retriever。"
+            ),
+        ))
         ctx.prompt.contribute(PromptContribution(
             name="paper_research_policy", renderer=self._render_runtime_policy,
             token_budget=8192, required=True,
@@ -2363,7 +2381,9 @@ class PaperResearchWorkflowPlugin:
             )
         if agent_name in {"paper_auto_coordinator", "paper_library_manager", "paper_synthesis"}:
             shared += (
-                "- 本轮目标是从论文生成待审 Wiki 时，工具或下属返回 pending_review 与 proposal_id 后立即交付并结束。"
+                "- 本轮目标是从论文生成待审 Wiki 时，收到 Wiki 后台抽取已提交、已完成、wiki_job_id 或 "
+                "pending_review 与 proposal_id 就交付当前状态和审核入口，不需要等到提案生成。"
+                "不要再调用 paper_wiki_prepare_compile 或查询提案；只有用户还明确要求总结内容时才需补取摘要。"
                 "不要重复编译、轮询或继续委派。未能对齐的原表标为待人工核对，不猜数值或反应类型；"
                 "同一文档的表格识别回退最多尝试一次，失败不阻塞已有待审提案的交付。\n"
             )
@@ -2377,7 +2397,7 @@ class PaperResearchWorkflowPlugin:
                 "- 新文献入库后通常由后台生成 pending proposal；仅在明确要求重建或后台未生成时调用 "
                 "`paper_wiki_prepare_compile`。入库完成不等于 Wiki 已审核通过，必须分别报告。\n"
                 "- `paper_library_ingest_pdf` 和 `paper_library_get_record` 会明确返回 "
-                "`l0_summary_complete`。用户还要求总结、解析或说明主要研究内容时，只有在 "
+                "`l0_summary_complete`。用户还明确要求总结或说明主要研究内容时，只有在 "
                 "`l0_summary_complete=true` 且最终答复包含完整摘要/研究结论后才能结束；若为 false，"
                 "继续调用 `paper_library_get_record(include_full_l0_summary=true)`，不得把 preview 当作完整摘要。\n"
                 "- 分别报告入库执行状态和内容交付状态；摘要待补充不能改写为入库失败，也不能重复入库。\n"
@@ -4227,6 +4247,12 @@ class PaperWriteArtifactTool(_ResearchTool):
         )
 
 
+def _bibliography_lines(metadata):
+    ids = dict(metadata.get("identifiers") or {})
+    return [f"- {key}: {value}" for key in ("doi", "pmid")
+            if (value := str(metadata.get(key) or ids.get(key) or "").strip())]
+
+
 class PaperLibraryLookupPdfTool(_ResearchTool):
     def __init__(self, plugin: PaperResearchWorkflowPlugin):
         self.plugin = plugin
@@ -4286,6 +4312,8 @@ class PaperLibraryLookupPdfTool(_ResearchTool):
                 f"- figure_images: {visual_counts.get('figure_images', 'NA')}\n"
                 f"- visual_manifest_path: {artifacts.get('visual_manifest_path') or 'NA'}"
             )
+            for line in _bibliography_lines(public_result):
+                output += "\n" + line
             if public_result.get("needs_reindex"):
                 output += (
                     "\n- needs_reindex: true"
@@ -4296,8 +4324,7 @@ class PaperLibraryLookupPdfTool(_ResearchTool):
                 "本地文献库未命中该 PDF。\n"
                 f"- pdf_path: {display_pdf_path}\n"
                 f"- sha256: {public_result.get('sha256') or 'NA'}\n"
-                f"- pmid: {parsed.pmid or 'NA'}\n"
-                f"- doi: {parsed.doi or 'NA'}"
+                "仅查重，尚未解析原文；不能据此判断论文是否有 DOI 或 PMID。"
             )
         return ToolResult(
             title="paper library lookup",
@@ -4467,7 +4494,9 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
                     if auto_approved:
                         job_message = "已自动批准并创建新的 Wiki 页面"
                     elif proposal_status == "pending_review":
-                        job_message = "已生成 Wiki Proposal，等待人工审核"
+                        incomplete = (proposal.get("coverage") or {}).get("incomplete_chunks", 0)
+                        job_message = (f"已生成提案，{incomplete} 个片段未完成，可补抽" if incomplete
+                                       else "已生成 Wiki Proposal，等待人工审核")
                     else:
                         job_message = "已生成 Wiki 草稿，请检查校验问题"
                     await asyncio.to_thread(
@@ -4605,6 +4634,7 @@ class PaperLibraryIngestPdfTool(_ResearchTool):
             "本地文献库入库完成。" if not public_result.get("reused") else "本地文献库已复用现有记录。",
             f"- doc_id: {public_result.get('doc_id')}",
             f"- title: {public_result.get('title') or metadata.get('title') or 'NA'}",
+            *_bibliography_lines(metadata),
             f"- pdf_path: {display_pdf_path}",
             f"- record_path: {artifacts.get('record_path') or 'NA'}",
             f"- page_count: {metadata.get('page_count', 'NA')}",
@@ -5475,6 +5505,7 @@ class PaperLibraryGetRecordTool(_ResearchTool):
             "已读取本地文献记录。",
             f"- doc_id: {record.get('doc_id')}",
             f"- title: {metadata.get('title') or 'NA'}",
+            *_bibliography_lines(metadata),
             f"- pdf_path: {_workspace_relative_path(record.get('pdf_path'), workdir)}",
             f"- level: L{requested_level}",
             f"- layers: {', '.join(requested_layers)}",
@@ -6421,6 +6452,10 @@ def _proposal_slice(proposal, parsed):
     rows = proposal.get("operations") or []
     result = {k: proposal.get(k) for k in ("proposal_id","proposal_hash","status","trigger_kind","trigger_doc_ids")}
     result["operation_count"] = len(rows)
+    if source := proposal.get("source_review"):
+        result["source_review"] = {k: source[k] for k in (
+            "kind", "batch_count", "conflict_count", "duplicates", "published",
+        ) if k in source}
     result["claim_count"] = sum(len((op.get("page") or {}).get("claims") or []) for op in rows)
     result["warnings"] = [str(w)[:240] for w in (proposal.get("validation") or {}).get("warnings", [])[:10]]
     start = parsed.offset

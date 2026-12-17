@@ -128,14 +128,25 @@ def semantic_rank(
         return sorted(materialized, key=lambda _: 0, reverse=True)
 
     query_tokens = set(_tokenize(query_text))
-    query_embedding, query_embedding_version = build_embedding_with_version(
-        query_text,
-        workdir=workdir,
-    )
+    # A versioned index owns its embeddings. Deferred/unversioned records
+    # are lexical candidates, not an instruction to embed the corpus at read
+    # time. The scorer below cannot use those temporary vectors anyway.
+    if embedding_version_getter is not None:
+        versions = {str(embedding_version_getter(item) or "").strip()
+                    for item in materialized if embedding_getter(item)}
+        versions.discard("")
+        if not versions:
+            query_embedding, query_embedding_version = [], ""
+        elif versions == {HASH_EMBEDDING_VERSION}:
+            query_embedding, query_embedding_version = _hashed_embedding(query_text), HASH_EMBEDDING_VERSION
+        else:
+            query_embedding, query_embedding_version = build_embedding_with_version(query_text, workdir=workdir)
+    else:
+        query_embedding, query_embedding_version = build_embedding_with_version(query_text, workdir=workdir)
     missing_items: list[Any] = []
     missing_texts: list[str] = []
     for item in materialized:
-        if embedding_getter(item):
+        if embedding_version_getter is not None or embedding_getter(item):
             continue
         missing_items.append(item)
         missing_texts.append(str(text_getter(item) or ""))

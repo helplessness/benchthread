@@ -1,4 +1,5 @@
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,6 +10,41 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from plugins.paper_research_workflow import plugin as papers
 from plugins.paper_research_workflow.library import PaperLibraryStore
 from plugins.paper_research_workflow.runtime.pdf.extract_pdf_tables import _cluster_horizontal_rule_regions
+from tcode_agent.plugin_sdk import worker
+from tcode_agent.plugins.contributions import SDKToolAdapter
+from tcode_agent.plugins.isolation import IsolatedPluginWorker
+from tcode_agent.tools.registry import ToolRegistry
+
+
+def test_paper_catalogue_preserves_agent_scope_through_desktop_worker(tmp_path, monkeypatch):
+    plugin = papers.PaperResearchWorkflowPlugin()
+    root = Path(papers.__file__).parent
+    manifest = json.loads((root / "plugin.json").read_text())
+    monkeypatch.setattr(worker, "_load_entry", lambda *_: plugin)
+    response = asyncio.run(worker._initialize(worker._WorkerState(bridge=None), {
+        "plugin_root": str(root), "manifest": manifest, "workdir": str(tmp_path),
+        "effective_trust": "trusted-worker", "granted_permissions": manifest["permissions"],
+        "writable_root": str(tmp_path),
+    }))
+    remote = SimpleNamespace(_tools=response["tools"], _prompts=response["prompts"])
+    tools = {
+        d.name: SDKToolAdapter(d, source=manifest["name"], instance_id="test", plugin_version="0.1.0")
+        for d in IsolatedPluginWorker.tool_definitions(remote)
+    }
+    ingest = tools["paper_library_ingest_pdf"]
+    assert ingest.available_to_agent("paper_library_manager")
+    assert ingest.available_to_agent("worker_paper_library_manager")
+    assert not ingest.available_to_agent("manager")
+    assert tools["paper_library_stats"].available_to_agent("manager")
+    assert not any(tool.available_to_agent("build") for tool in tools.values())
+    monkeypatch.setattr(ToolRegistry, "_custom_tools", tools)
+    build = SimpleNamespace(name="build", permission={"*": "allow"})
+    assert not ({t.id for t in ToolRegistry.all(build, discoverable=True)} & tools.keys())
+    prompts = {p.name: p for p in IsolatedPluginWorker.prompt_contributions(remote)}
+    hint = prompts["paper_library_handoff"]
+    assert hint.agents == ["build"] and "paper_library_manager" in hint.text
+    assert not hint.structured_output_safe and hint.renderer is None
+    assert callable(prompts["paper_research_policy"].renderer)
 
 
 @pytest.fixture
@@ -32,6 +68,31 @@ def test_pdf_metadata_title_wins_over_upload_filename(tmp_path):
     writer.add_metadata({"/Title": "A controlled study of document layout"})
     writer.write(pdf)
     assert PaperLibraryStore._resolve_title(None, pdf, {}, pdf.name) == "A controlled study of document layout"
+
+
+def test_front_matter_does_not_become_abstract_or_entities(tmp_path):
+    from plugins.paper_research_workflow.library import _abstract_excerpt
+    from plugins.paper_research_workflow.runtime.pdf.extract_pdf_tables import _table_caption
+    title = "A sample paper on measurement"
+    text = ("Science. J. (2023) 123-135\nA sample paper\non measurement\nJane DOE and Brian SMITH\n"
+            "Department of Research, Example University\nThe ﬁrst results in our study were checked.\n"
+            "Mean values were approx. 1.2 units.\nKey words: sample\nIntroduction\nContext")
+    assert _abstract_excerpt(title, {"pages": [{"text": text}]}) == (
+        "The first results in our study were checked. Mean values were approx. 1.2 units.")
+    assert _abstract_excerpt(title, {"full_text": "刊名\n摘要：这是一段摘要。\n关键词：示例"}) == "这是一段摘要。"
+    assert not _abstract_excerpt(title, {"full_text": "J. Science. 123-135"})
+    assert _table_caption("Fig. 7 See Table 1\nTable 4 Measurements\nValues in seconds") == (
+        "Table 4 Measurements Values in seconds")
+
+
+def test_gene_fact_requires_a_supporting_mention_in_that_chunk(tmp_path):
+    store = PaperLibraryStore(library_root=tmp_path / "library", workdir=str(tmp_path))
+    facts = store._extract_l2_facts(title="New study", text_payload={}, table_payload={}, text_chunks=[
+        {"chunk_id": "a", "text": "PDF DNA BRCA1 K55A G1P WT99. The K55A gene expression."},
+        {"chunk_id": "b", "text": "The BRCA1 gene and gene TP53. 另有EGFR基因。"},
+    ], table_chunks=[], anchor_map={}, doc_id="example")
+    genes = {f["value"]: f["anchor_ids"] for f in facts if f["fact_type"] == "gene_alias"}
+    assert genes == {"BRCA1": ["b"], "TP53": ["b"], "EGFR": ["b"]}
 
 
 def test_fact_excerpt_keeps_trigger_instead_of_unrelated_pdf_header(tmp_path):
@@ -84,7 +145,7 @@ def test_source_ingest_entry_uses_the_worker_and_reuses_the_committed_record(tmp
         }),
     })
     stream = DecodedStreamObject()
-    stream.set_data(b"BT /F1 12 Tf 20 100 Td (Local document fixture) Tj ET")
+    stream.set_data(b"BT /F1 12 Tf 20 100 Td (Local document fixture DOI: 10.1000/example) Tj ET")
     page[NameObject("/Contents")] = stream
     writer.write(source)
 
@@ -97,7 +158,13 @@ def test_source_ingest_entry_uses_the_worker_and_reuses_the_committed_record(tmp
             "confirmed_by_user": True,
             "table_payload": '{"schema_version": 4, "tables": []}',
         }
-        return await paper_tool.execute(arguments, context), await paper_tool.execute(arguments, context)
+        lookup = papers.PaperLibraryLookupPdfTool(paper_tool.plugin)
+        miss = await lookup.execute({"pdf_path": source.name}, context)
+        assert not miss.error and "doi: NA" not in miss.output and "尚未解析" in miss.output
+        first = await paper_tool.execute(arguments, context)
+        hit = await lookup.execute({"pdf_path": source.name}, context)
+        assert "- doi: 10.1000/example" in first.output and "- doi: 10.1000/example" in hit.output
+        return first, await paper_tool.execute(arguments, context)
 
     first, reused = asyncio.run(ingest())
     assert not first.error, first.output
