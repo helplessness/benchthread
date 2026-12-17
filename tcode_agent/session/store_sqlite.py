@@ -1316,8 +1316,30 @@ class SessionSQLiteStore:
             "DELETE FROM messages WHERE session_id = ? AND session_revision = ?",
             (session_id, next_revision),
         )
+        same_scope = current_row is not None and (
+            current_row["tenant_id"], current_row["user_id"], current_row["workspace_id"]
+        ) == (tenant_id, user_id, workspace_id)
         for idx, message in enumerate(messages):
-            search_text, search_terms, search_chunks = _build_message_search_document(message)
+            payload = _json_dumps(message)
+            # Long browser runs persist several revisions per page. Reuse
+            # derived terms only for a byte-identical observation in the
+            # immediately preceding revision. Never share the message itself.
+            prior = None
+            if same_scope and any(isinstance(call, dict) and call.get("tool_name") == "browser"
+                                  and call.get("output") for call in message.get("tool_calls") or []):
+                prior = conn.execute(
+                    """SELECT id, search_text, search_terms FROM messages
+                       WHERE session_id = ? AND session_revision = ? AND message_order = ?
+                         AND message_json = ? AND search_text != '' AND search_terms != ''
+                         AND EXISTS (SELECT 1 FROM message_search_chunks WHERE message_id = messages.id
+                            AND session_id = messages.session_id AND session_revision = messages.session_revision)
+                       LIMIT 1""",
+                    (session_id, current_revision, idx, payload),
+                ).fetchone()
+            if prior is not None:
+                search_text, search_terms = prior["search_text"], prior["search_terms"]
+            else:
+                search_text, search_terms, search_chunks = _build_message_search_document(message)
             cursor = conn.execute(
                 """
                 INSERT INTO messages(
@@ -1341,7 +1363,7 @@ class SessionSQLiteStore:
                     str(message.get("role") or ""),
                     str(message.get("content") or ""),
                     str(message.get("parent_id") or ""),
-                    _json_dumps(message),
+                    payload,
                     search_text,
                     search_terms,
                     str(
@@ -1354,6 +1376,17 @@ class SessionSQLiteStore:
                     else "",
                 ),
             )
+            if prior is not None:
+                conn.execute(
+                    """INSERT INTO message_search_chunks
+                       (message_id, session_id, session_revision, chunk_order, chunk_text, search_terms)
+                       SELECT ?, session_id, ?, chunk_order, chunk_text, search_terms
+                       FROM message_search_chunks
+                       WHERE message_id = ? AND session_id = ? AND session_revision = ?
+                       ORDER BY chunk_order""",
+                    (cursor.lastrowid, next_revision, prior["id"], session_id, current_revision),
+                )
+                continue
             cls._insert_message_chunks_locked(
                 conn,
                 message_id=int(cursor.lastrowid or 0),

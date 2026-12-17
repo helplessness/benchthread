@@ -5,7 +5,9 @@ import asyncio
 import base64
 import hashlib
 import json
+import math
 import os
+import time
 import uuid
 from pathlib import Path
 from datetime import UTC, datetime
@@ -17,6 +19,27 @@ from ..types import ToolResult
 
 _config: dict | None = None
 _pending_login_ids: dict[str, tuple[tuple[str, str, str, str], dict]] = {}
+_PHASES = ("dispatch_ms", "settle_ms", "observation_ms", "target_wait_ms", "capture_ms", "host_ms",
+           "first_byte_ms", "response_end_ms", "interactive_ms", "dom_ready_ms")
+_ACTIONS = {"open", "navigate", "observe", "scroll", "press", "fill", "type", "click", "get",
+            "wait", "snapshot", "screenshot", "text", "back", "forward", "reload"}
+
+
+def _timing(data, action, start):
+    raw = data.pop("_browser_timing", None)
+    if not isinstance(raw, dict) or action not in _ACTIONS:
+        return {}
+    fields = {k: round(raw[k], 2) for k in _PHASES if type(raw.get(k)) in (int, float)
+              and 0 <= raw[k] <= 900000 and math.isfinite(raw[k])}
+    if not fields:
+        return {}
+    fields["total_ms"] = round((time.monotonic() - start) * 1000, 2)
+    # Fixed, numeric-only fields. Never log a URL, title, selector, text or image.
+    try:
+        print("[Browser timing] " + json.dumps({"action": action, **fields}, separators=(",", ":")), flush=True)
+    except (OSError, ValueError):
+        pass  # A closed diagnostics stream cannot turn a dispatched click into an error.
+    return fields
 
 
 def desktop_login_is_pending(state: dict) -> bool:
@@ -65,7 +88,48 @@ async def manage_browser_account(tenant: str, user: str, workspace: str, channel
         await writer.wait_closed()
 
 
+def _preview_jpeg(image: bytes) -> bytes:
+    if not image.startswith(b"\x89PNG\r\n\x1a\n"):
+        return image
+    from io import BytesIO
+    from PIL import Image
+    with Image.open(BytesIO(image), formats=["PNG"]) as bitmap:
+        if bitmap.width * bitmap.height > 24_000_000:
+            raise ValueError("capture too large")
+        out = BytesIO()
+        bitmap.convert("RGB").save(out, "JPEG", quality=65)
+    return out.getvalue()
+
+
+def _bound_observation(data, guard):
+    """Keep requested targets through the second, smaller tool-output limit."""
+    elements = data.pop("elements", [])
+    if data.get("viewport"):
+        names = [guard.get("expected_link"), *(guard.get("upcoming_links") or [])]
+        requested = {" ".join(name.split()).casefold() for name in names if name}
+
+        def priority(el):
+            if el.get("tag") == "a" and " ".join(el.get("text", "").split()).casefold() in requested:
+                return 1 if el.get("excluded") else 0
+            if el.get("kind") and el.get("in_view"):
+                return 2
+            return 3 if el.get("in_view") else 4
+
+        elements.sort(key=priority)
+    data["headings"] = [str(title)[:160] for title in data.get("headings", [])][:20]
+    data["text"] = str(data.get("text", ""))[:4000]
+    data["elements"] = []
+    size = len(json.dumps(data, ensure_ascii=False))
+    for element in elements:
+        size += len(json.dumps(element, ensure_ascii=False)) + (2 if data["elements"] else 0)
+        if size > 9970:
+            data["elements_truncated"] = True
+            break
+        data["elements"].append(element)
+
+
 async def execute_desktop_browser(args: dict, context) -> ToolResult:
+    started = time.monotonic()
     if not _config:
         return ToolResult(title="browser", output="", error="Tcode 内置浏览器未就绪。不会自动切换到本地浏览器。")
     extra = context.extra or {}
@@ -79,6 +143,34 @@ async def execute_desktop_browser(args: dict, context) -> ToolResult:
     requested_session = args.get("session")
     # A model-supplied session name never changes the authenticated owner.
     args = dict(args, session=safe_browser_session_id(args.get("session") or session))
+    args.pop("guard", None)
+    literal = args.get("wait_for_text")
+    if literal is not None:
+        if (not isinstance(literal, str) or not literal.strip() or len(literal) > 160 or not literal.isprintable()
+                or args.get("action") not in {"open", "navigate", "click", "press", "observe", "wait"}
+                or args.get("channel") or args.get("public_read_fallback") or extra.get("__browser_guard__")):
+            return ToolResult(title="browser", output="", error="请在普通公开网页操作中使用简短的可见目标文字。")
+        args["wait_for_text"] = literal.strip()
+    question = str(args.pop("visual_question", "") or "").strip()
+    region = args.pop("visual_region", None)
+    args.pop("lossless_read", None)
+    if question:
+        args["lossless_read"] = True
+    if region is not None and not question:
+        return ToolResult(title="browser", output="", error="局部识图需要明确的截图问题。")
+    if question and (len(question) > 350 or args.get("action") != "screenshot" or args.get("channel")
+                     or args.get("public_read_fallback") or args.get("screenshot_mode") == "never"):
+        return ToolResult(title="browser", output="", error="仅在明确需要识图时使用公开网页的 screenshot 操作。")
+    if guard := extra.get("__browser_guard__"):
+        opening = guard.get("kind") == "open"
+        if (args.get("channel") or args.get("public_read_fallback")
+                or (opening and (args.get("url") != guard.get("url") or requested_session is not None))
+                or (not opening and guard.get("session") != args["session"])
+                or (args["action"] == "open") != opening
+                or args["action"] not in {"open", "click", "press", "fill", "scroll", "back", "forward"}
+                or (args["action"] in {"back", "forward"}) != (guard.get("kind") == "history")):
+            return ToolResult(title="browser", output="", error="待执行步骤与当前浏览器会话不匹配，已停止。")
+        args["guard"] = guard
     if args.get("channel"):
         channel_scope = json.dumps([owner, args["channel"], args["session"]])
         args["session"] = "channel-" + hashlib.sha256(channel_scope.encode()).hexdigest()[:40]
@@ -95,6 +187,9 @@ async def execute_desktop_browser(args: dict, context) -> ToolResult:
             request["profile"] = _account_profile(*scope, args["channel"])
         writer.write((json.dumps(request, ensure_ascii=False) + "\n").encode())
         await writer.drain()
+        if args["action"] == "open" and not args.get("channel") and not args.get("public_read_fallback"):
+            if sent := extra.get("__browser_open_sent__"):
+                sent()
         try:
             while True:
                 line = await asyncio.wait_for(reader.readline(), 12 * 60)
@@ -155,20 +250,39 @@ async def execute_desktop_browser(args: dict, context) -> ToolResult:
         _pending_login_ids.pop(login_id, None)
         writer.close()
         await writer.wait_closed()
+    timing = _timing(data, args["action"], started)
     screenshot = data.pop("screenshot", "")
     image_path = ""
     if screenshot:
         root = Path(str(extra.get("workdir") or workdir)).resolve() / ".tcode" / "browser" / "desktop" / session
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        target = root / f"{uuid.uuid4().hex}.jpg"
-        target.write_bytes(base64.b64decode(screenshot, validate=True))
-        target.chmod(0o600)
-        image_path = str(target)
+        image = base64.b64decode(screenshot, validate=True)
+        # A visual question is for the authorized reader only. Do not offer
+        # the full frame as a second attachment to the main planner on failure.
+        if not question:
+            target = root / f"{uuid.uuid4().hex}.jpg"
+            target.write_bytes(image)
+            target.chmod(0o600)
+            image_path = str(target)
         temp_frame = paths.frame.with_suffix(".tmp")
-        temp_frame.write_bytes(target.read_bytes())
+        temp_frame.write_bytes(await asyncio.to_thread(_preview_jpeg, image) if question else image)
         temp_frame.chmod(0o600)
         temp_frame.replace(paths.frame)
     error = str(data.pop("error", ""))
+    if question and not error:
+        try:
+            if not screenshot or not data.get("visual_read_allowed"):
+                raise ValueError("not a public frame")
+            data["visual_text"], data["visual_reused"] = await extra["__browser_read_image__"](
+                session=args["session"], view=data, image=image, question=question,
+                **({"region": region} if region is not None else {}))
+        except Exception:
+            data["visual_error"] = "未取得 Kimi 视觉证据，无法确认画面。请勿据此推断图片内容。"
+    data.pop("visual_read_allowed", None)
+    data.pop("document_id", None)
+    if not screenshot and not error and args.get("action") != "close":
+        # A skipped or unavailable screenshot cannot attest to this revision.
+        paths.frame.unlink(missing_ok=True)
     error_code = error.split(":", 1)[0]
     if checkpoint_written and error_code != "browser_connection_lost":
         from . import checkpoint
@@ -177,7 +291,10 @@ async def execute_desktop_browser(args: dict, context) -> ToolResult:
         data.update(channel=args["channel"], action=args.get("channel_action", "read"),
                     backend="desktop-browser", fetched_at=datetime.now(UTC).isoformat())
     user_errors = {
+        "browser_history_unavailable": "当前页面没有可用的相邻历史记录，未执行导航。请勿重复同一操作或模拟系统快捷键。",
         "browser_document_http_error": "目标站点主文档返回 HTTP 错误，没有取得可验证的页面内容。",
+        "browser_rate_limited": "目标站点返回 HTTP 429，已停止本次浏览，没有继续请求受限页面。",
+        "ambiguous_selector": "选择器对应多个控件，未执行操作。请用最新页面中的唯一元素编号。",
         "browser_document_not_committed": "未确认目标主文档已成功加载，地址栏不能作为读取证据。",
         "browser_document_empty": "主文档没有可读取的正文或交互元素，未取得页面证据。",
         "browser_connection_lost": "原浏览器连接已失效，无法继续。请重新打开页面并按需登录。",
@@ -199,17 +316,7 @@ async def execute_desktop_browser(args: dict, context) -> ToolResult:
         data.update({"url": previous.get("url", ""), "title": previous.get("title", ""), "page_revision": previous.get("frame_seq", 0),
                      "verified": False, "instruction": "任务未完成。仅报告已经观察到的事实，不得猜测搜索结果顺序或广告属性。"})
     else:
-        # Keep titles and page identity before links, within the tool's text budget.
-        elements = data.pop("elements", [])
-        data["headings"] = [str(title)[:160] for title in data.get("headings", [])][:20]
-        data["text"] = str(data.get("text", ""))[:4000]
-        data["elements"] = []
-        for element in elements:
-            data["elements"].append(element)
-            if len(json.dumps(data, ensure_ascii=False)) > 10000:
-                data["elements"].pop()
-                data["elements_truncated"] = True
-                break
+        _bound_observation(data, args.get("guard") or {})
     if args["action"] == "close":
         paths.frame.unlink(missing_ok=True)
     state = {"desktop_browser": True, "workspace_id": str(extra.get("workspace_id") or ""),
@@ -221,11 +328,12 @@ async def execute_desktop_browser(args: dict, context) -> ToolResult:
     temp_state.write_text(json.dumps(state), encoding="utf-8")
     temp_state.chmod(0o600)
     temp_state.replace(paths.state)
-    terminal_error = error_code in {"browser_human_control_active", "browser_navigation_timeout", "browser_observation_timeout",
+    terminal_error = error_code in {"browser_human_control_active", "browser_navigation_timeout", "browser_observation_timeout", "browser_rate_limited",
                                    "browser_login_required", "browser_login_cancelled", "browser_login_unverified", "browser_login_pending", "browser_connection_lost",
                                    "browser_url_blocked", "browser_channel_target_mismatch", "browser_channel_no_evidence"}
     return ToolResult(title=f"browser {args['action']}", output=json.dumps(data, ensure_ascii=False), error=error or None,
         metadata={"browser": True, "desktop_browser": True, "browser_session_id": args["session"],
+            **({"browser_timing": timing} if timing else {}),
             "error_code": error_code, "verification_status": "UNVERIFIED" if error else "",
             "terminal_tool_error": terminal_error,
             "should_end_turn": terminal_error,

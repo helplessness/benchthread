@@ -58,6 +58,47 @@ COMPUTER_APPROVAL_CAPABLE_OPERATIONS = frozenset({"observe", *COMPUTER_WRITE_OPE
 COMPUTER_OBSERVATION_REF_PATTERN = r"^obs_[a-f0-9]{32}$"
 
 
+@dataclass
+class ComputerCycleTimer:
+    """Measure fresh read → one known input → fresh read across harness steps."""
+
+    target: str = ""
+    observation: str = ""
+    started: float = 0.0
+    last_return: float | None = None
+    input_sent: bool = False
+
+    def note(self, metadata, now):
+        timing = metadata["computer_timing"]
+        if self.last_return is not None:
+            timing["between_tools_ms"] = max(0, round(1000 * (now - self.last_return)) - timing["total_ms"])
+        self.last_return = now
+        audit = metadata.get("computer_audit") or {}
+        action = metadata.get("computer") or {}
+        if audit.get("operation") in COMPUTER_WRITE_OPERATIONS:
+            if (not self.target or self.input_sent or not metadata.get("computer_dispatched")
+                    or action.get("target_ref") != self.target or audit.get("status") != "completed_known"):
+                self.target = ""
+            self.input_sent = True
+        receipt = metadata.get("computer_observation") or metadata
+        read = receipt.get("computer_audit") or {}
+        state = receipt.get("computer") or {}
+        if read.get("operation") != "observe":
+            if not metadata.get("computer_dispatched"):
+                self.target = ""
+            return
+        current = state.get("observation_ref")
+        if read.get("status") != "completed_known" or not current:
+            self.target = ""
+            return
+        if self.input_sent and self.target and self.target == state.get("target_ref") and self.observation != current:
+            timing["observed_cycle_ms"] = round(1000 * (now - self.started))
+        self.target = state.get("target_ref") or ""
+        self.observation = current
+        self.started = now
+        self.input_sent = False
+
+
 class ComputerBrokerError(RuntimeError):
     def __init__(self, code: str, message: str = "") -> None:
         super().__init__(message or code)
@@ -68,6 +109,7 @@ class ComputerBrokerError(RuntimeError):
 class ComputerBrokerConfig:
     socket_path: str
     secret: str
+    background_only: bool = False
 
     def __post_init__(self) -> None:
         if not self.socket_path or len(self.socket_path) > 4096:
@@ -107,7 +149,9 @@ class ComputerBrokerClient:
                 action_id = secrets.token_hex(16)
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_unix_connection(self.config.socket_path), timeout=3
+                # A full AX window may exceed asyncio's default 64 KiB line
+                # limit. Keep the same hard frame bound as the desktop host.
+                asyncio.open_unix_connection(self.config.socket_path, limit=self.MAX_FRAME), timeout=3
             )
             challenge = await self._read(reader)
             if challenge.get("type") != "challenge" or challenge.get("protocol") != 1:
@@ -146,7 +190,7 @@ class ComputerBrokerClient:
             # Host approval can legitimately remain pending for its ten-minute
             # validity window. Do not turn a human wait into a transport
             # timeout; ordinary discovery/status reads retain the short bound.
-            approval_capable = operation in COMPUTER_APPROVAL_CAPABLE_OPERATIONS
+            approval_capable = operation in COMPUTER_APPROVAL_CAPABLE_OPERATIONS and not payload.get("feedback_for")
             response = await asyncio.wait_for(
                 self._read(reader), timeout=max(timeout, COMPUTER_APPROVAL_RESPONSE_SECONDS) if approval_capable else timeout
             )
@@ -233,6 +277,7 @@ def configure_computer_broker(payload: Any) -> None:
     _client = ComputerBrokerClient(ComputerBrokerConfig(
         socket_path=str(payload.get("socket_path") or ""),
         secret=str(payload.get("secret") or ""),
+        background_only=payload.get("background_only") is True,
     ))
 
 

@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from pydantic import Field
+
 from ...browser import browser_live_paths, safe_browser_session_id
 from ..base import ParameterSchema, Tool, ToolContext
 from ...runtime.sandbox import (
@@ -24,6 +26,7 @@ from ...runtime.sandbox import (
 )
 from ...runtime.sandbox.base import SandboxJob
 from ...types import ToolResult
+from ...runtime.visual_region import VisualRegion
 
 
 BrowserAction = Literal[
@@ -89,6 +92,16 @@ class BrowserParameters(ParameterSchema):
     width: int | None = 1440
     height: int | None = 1000
     screenshot_mode: Literal["auto", "always", "never"] | None = "auto"
+
+
+class DesktopBrowserParameters(BrowserParameters):
+    wait_for_text: str | None = Field(default=None, min_length=1, max_length=160,
+                                     description="Wait for one literal visible text fragment on the public page.")
+    delta_y: float | None = Field(default=None, description="Vertical CSS pixels. Scroll down is positive, up is negative.")
+    visual_question: str | None = None
+    visual_region: VisualRegion | None = None
+    action: Literal["open", "navigate", "back", "forward", "reload", "observe", "snapshot", "screenshot",
+                    "fill", "type", "press", "click", "scroll", "wait", "text", "get", "close"]
 
 
 class BrowserActionError(RuntimeError):
@@ -1325,10 +1338,12 @@ class BrowserTool(Tool):
         if os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
             return """Control Tcode's own isolated Chromium browser window, never the user's local browser.
 Supported actions: open/navigate (url required), observe/snapshot/screenshot, fill/type (text plus selector or ref), click (selector or ref), press (key), scroll (delta_y), back/forward/reload, close.
+For a known delayed result on a public page pass wait_for_text on click, press, open, navigate, observe or wait. Use one literal text fragment. Check wait_text_matched, which proves presence only. On timeout observe without repeating the action.
 For login-protected reads, pass verify_selector and verify_text on open/navigate when you know a visible, target-specific content marker; never use generic headers, credentials or guessed text as evidence. After manual return, missing or mismatched evidence stops the read.
 For structured channel reads use action=open and channel/channel_action/channel_value. Read the internet_content channels catalog for available actions. Use canonical HTTPS links for detail/profile/posts/thread, a subreddit name for subreddit, and keywords for search. Use action=close with the same channel and session when finished; it does not log the user out.
-Start with open, inspect returned text/elements and screenshot, then act. Refs require the exact returned page_revision; observe again if stale. Search inputs are supported; sensitive actions require user takeover. Downloads, popups and local/private-network URLs are blocked. Inspect the actual result after every action; never describe a planned action as completed.
-This is a sandboxed Chromium renderer with an isolated temporary profile, not a Linux container. Other actions in the shared schema are unsupported on desktop."""
+Start with open. Use ref for a complete returned element ID with its latest page_revision. The selector field accepts CSS only. Prefer the in_view search control and its matching submit button with the same form number. Inspect the actual result after every action. Use positive delta_y to scroll down and negative to scroll up. Check the measured position before continuing. Do not repeat successful actions or request screenshots merely to verify these values. Sensitive actions require user takeover. Downloads, popups and local/private-network URLs are blocked.
+Keep using the same session. If session was omitted on open, omit it throughout the task. Read text or get the current title/URL when needed. The renderer uses an isolated temporary Chromium profile.
+Only for an explicit visual request on a public page, use screenshot with a short visual_question for the configured Kimi reader. For an explicitly requested, known image area, pass its normalized visual_region. Never infer a location from a crop. Reuse visual_text for the same view. DOM and scroll receipts need no visual confirmation."""
         return """Control a sandboxed browser using Playwright.
 
 Use this for web interaction that needs a real browser: navigate, inspect interactive elements,
@@ -1344,7 +1359,7 @@ This tool is designed for Docker + gVisor browser sandboxes and does not control
 
     @property
     def parameters(self) -> type:
-        return BrowserParameters
+        return DesktopBrowserParameters if os.environ.get("TCODE_DESKTOP_MANAGED") == "1" else BrowserParameters
 
     def _build_live_worker_spec(
         self,
@@ -1581,7 +1596,7 @@ This tool is designed for Docker + gVisor browser sandboxes and does not control
         )
 
     async def execute(self, args: dict[str, Any], context: ToolContext) -> ToolResult:
-        parsed = BrowserParameters(**args)
+        parsed = self.parameters(**args)
         if not _browser_agent_allowed(context):
             return ToolResult(
                 title=f"browser {parsed.action}",

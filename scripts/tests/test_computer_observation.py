@@ -98,7 +98,7 @@ def test_observe_text_fallback_and_required_screenshot(monkeypatch, require_imag
         assert "coordinate_contract" not in delivered and "/synthetic/capture.png" not in result.output
 
 
-@pytest.mark.parametrize("capture", ["present", "deleted", "invalid"])
+@pytest.mark.parametrize("capture", ["present", "deleted", "invalid", "service_change", "mismatched_ref"])
 def test_required_capture_must_reach_actual_model_input(monkeypatch, tmp_path, capture):
     png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jgckAAAAASUVORK5CYII=")
     path = tmp_path / "capture.png"
@@ -125,7 +125,11 @@ def test_required_capture_must_reach_actual_model_input(monkeypatch, tmp_path, c
     elif capture == "invalid":
         path.write_bytes(b"not an image")
 
-    builder = AgentPromptBuilder(SimpleNamespace())
+    builder = AgentPromptBuilder(SimpleNamespace(provider=context.extra["provider"]))
+    if capture == "service_change":
+        builder.agent.provider = SimpleNamespace(provider_id="different", model="vision")
+    elif capture == "mismatched_ref":
+        result.metadata["model_images"][0]["observation_ref"] = "obs_" + "a" * 32
     monkeypatch.setattr(builder, "_configured_image_input_support", lambda: True)
     tool_message = builder._tool_chat_message_for_prompt(SimpleNamespace(
         content=result.output, tool_calls=[{"tool_name": "computer_observe", "metadata": result.metadata}],
@@ -146,6 +150,26 @@ def test_required_capture_must_reach_actual_model_input(monkeypatch, tmp_path, c
     if payload_images:
         assert base64.b64decode(payload_images[0]["data_url"].split(",", 1)[1]) == png
     request.assert_awaited_once()
+
+
+def test_desktop_action_image_supersedes_old_observation_and_survives_skipped_tail():
+    builder = AgentPromptBuilder(SimpleNamespace())
+    names = ["computer_observe", "computer_element_action", "computer_scroll"]
+    images = [{"source": "computer_observation", "observation_ref": "obs_" + str(i) * 32} for i in range(2)]
+    results = [ChatMessage(role="tool", content="done", tool_call_id=str(i),
+                           images=[images[i]] if i < 2 else None, skipped_computer_step=i == 2)
+               for i in range(3)]
+    messages = [ChatMessage(role="assistant", content="", tool_calls=[
+        {"id": str(i), "function": {"name": name, "arguments": {}}} for i, name in enumerate(names)
+    ]), *results]
+    expanded, _, _ = builder._assemble_tool_image_input(messages, results)
+    assert [img for m in expanded for img in m.images or []] == [images[1]]
+    tool = SimpleNamespace(tool_name="computer_element_action", state="error", error="stopped",
+                           metadata={"requires_computer_image": True})
+    msg = SimpleNamespace(tool_calls=[tool], content="prior result")
+    builder._tool_model_images_for_prompt = lambda _: pytest.fail("superseded screenshot loaded")
+    prior = builder._tool_chat_message_for_prompt(msg, tool_call_id="old", superseded_desktop=True)
+    assert not prior.requires_computer_image and not prior.images and prior.is_error and "prior result" in prior.content
 
 
 @pytest.mark.parametrize('latest_present', [True, False])

@@ -14,6 +14,7 @@ from ..atomic_storage import atomic_write_json, file_transaction
 from ..config.manager import ConfigManager
 from ..config.options import resolve_option_value
 from ..providers.opencode_go import opencode_go_headers
+from ..runtime.fast_decisions import ENDPOINTS, Jev, valid_jev
 from .config_files import _load_tcode_config
 from .state import ServerState
 
@@ -25,7 +26,8 @@ def validate_service(payload):
     if not re.fullmatch(r'[a-z0-9-]{1,64}', sid):
         raise HTTPException(400, '服务标识无效')
     kind, protocol = payload.get('kind'), payload.get('protocol')
-    if kind not in {'chat', 'embedding'} or protocol not in {'openai_compatible', 'ollama', 'anthropic'}:
+    protocols = ENDPOINTS if kind == 'decision' else {'openai_compatible', 'ollama', 'anthropic'}
+    if kind not in ('chat', 'embedding', 'decision') or not isinstance(protocol, str) or protocol not in protocols:
         raise HTTPException(400, '请选择有效的模型用途和接口协议')
     if kind == 'embedding' and protocol == 'anthropic':
         raise HTTPException(400, '此协议不支持嵌入模型')
@@ -42,6 +44,8 @@ def validate_service(payload):
     models = list(dict.fromkeys(str(m).strip() for m in models))
     if any(not m or len(m) > 180 or any(ord(c) < 32 for c in m) for m in models):
         raise HTTPException(400, '模型 ID 不能为空或包含控制字符')
+    if kind == 'decision' and (base != ENDPOINTS[protocol][0] or not all(valid_jev(protocol, m) for m in models)):
+        raise HTTPException(400, '请选择对应的 Jev 决策接口并填写有效的 Jev 模型 ID')
     name = str(payload.get('name') or '').strip()
     if not name or len(name) > 100:
         raise HTTPException(400, '请填写服务名称（不超过 100 字）')
@@ -68,12 +72,23 @@ def settings_view(config):
     from ..memory.embedding_provider import EmbeddingProvider
     return {'services': rows, 'embedding_local_only': EmbeddingProvider.local_embedding_enabled(), 'default_chat': config.get('model', ''),
             'default_embedding': config.get('desktop_embedding_default', ''),
+            'default_decision': config.get('decision_model') or '',
             'embedding_enabled': bool(config.get('embeddings', {}).get('enabled'))}
 
 
 async def probe(service, key, model):
     if model not in service['models']:
         raise HTTPException(400, '请选择此服务中的模型')
+    if service['kind'] == 'decision':
+        if not key:
+            raise HTTPException(400, '请填写 Jev 服务密钥')
+        try:
+            async with asyncio.timeout(8):
+                await Jev(service['protocol'], model, key).chat(
+                    state='The page title is Example.', questions={'match': 'Is the title Example?'})
+        except Exception:
+            raise HTTPException(400, 'Jev 测试失败，请检查网络、密钥、模型 ID 和决策接口权限') from None
+        return {'ok': True, 'message': 'Jev 决策接口已返回有效判断'}
     base = service['base_url']
     headers = {'Authorization': f'Bearer {key}'} if key else {}
     if service['kind'] == 'embedding':
@@ -182,7 +197,7 @@ async def model_settings(payload):
         action = payload.get('action')
         if action == 'list':
             return settings_view(_load_tcode_config(workdir))
-        service = validate_service(payload)
+        service = None if action == 'reset_decision' else validate_service(payload)
         key = payload.get('api_key')
         if key is not None and (not isinstance(key, str) or len(key) > 8192 or '\n' in key or '\r' in key):
             raise HTTPException(400, '密钥格式无效')
@@ -194,7 +209,7 @@ async def model_settings(payload):
                     raise HTTPException(400, '地址或协议已改变，请重新填写密钥再测试')
                 key = os.environ.get(secret_name(service['id']), '')
             return await probe(service, key, payload.get('model_id') or service['models'][0])
-        if action not in {'save', 'default'}:
+        if action not in {'save', 'default', 'reset_decision'} or (action != 'save' and key is not None):
             raise HTTPException(400, '未知操作')
         # Only write the desktop config root, never merge and persist workspace
         # overrides or credentials from developer/production configuration.
@@ -206,8 +221,14 @@ async def model_settings(payload):
                 raise HTTPException(409, '无法读取现有模型配置，未覆盖原文件') from exc
             if not isinstance(stored, dict) or not isinstance(stored.get('desktop_model_services', {}), dict):
                 raise HTTPException(409, '现有模型配置格式无效，未覆盖原文件')
+            if action == 'reset_decision':
+                stored.pop('decision_model', None)
+                atomic_write_json(path, stored)
+                return {**settings_view(_load_tcode_config(workdir)), 'message': '快速判断已恢复使用主模型，已保存的 Jev 服务仍可选择。'}
             services = stored.setdefault('desktop_model_services', {})
             prior = services.get(service['id'])
+            if prior and prior['kind'] != service['kind']:
+                raise HTTPException(400, '不能更改已有服务的用途，请添加新服务')
             if action == 'default':
                 if not prior or prior != service:
                     raise HTTPException(400, '请先保存此服务，再设置默认模型')
@@ -223,7 +244,16 @@ async def model_settings(payload):
             model = payload.get('model_id') or service['models'][0]
             if model not in service['models']:
                 raise HTTPException(400, '默认模型不在此服务中')
-            if action == 'default':
+            if service['kind'] == 'decision':
+                prefix = 'desktop-' + service['id'] + '/'
+                if key == '' and prior and action == 'save':
+                    if str(stored.get('decision_model', '')).startswith(prefix):
+                        stored.pop('decision_model', None)
+                elif not (key if key is not None else prior and os.environ.get(secret_name(service['id']))):
+                    raise HTTPException(400, '请填写 Jev 服务密钥后再启用')
+                else:
+                    stored['decision_model'] = prefix + model
+            elif action == 'default':
                 if service['kind'] == 'chat':
                     stored['model'] = 'desktop-' + service['id'] + '/' + model
                 else:

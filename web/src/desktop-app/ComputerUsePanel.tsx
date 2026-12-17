@@ -225,7 +225,7 @@ export default function ComputerUsePanel() {
     setBusy(true); setError('');
     const revision = ++stateRevision;
     try {
-      const response = await desktop.computerGrant({ approval_id: pending.approval_id, task_id: pending.task_id, operation: pending.operation, parameter_digest: pending.parameter_digest, duration, allow_foreground: duration === 'task', local_preview: localPreview(), remember_control: rememberControl(), remember_app: rememberApp(), navigation: navigation(),
+      const response = await desktop.computerGrant({ approval_id: pending.approval_id, task_id: pending.task_id, operation: pending.operation, parameter_digest: pending.parameter_digest, duration, allow_foreground: !summary().background_only && duration === 'task', local_preview: localPreview(), remember_control: rememberControl(), remember_app: rememberApp(), navigation: navigation(),
         ...(singleMessage() ? { single_message: { recipient: recipient(), text: messageText() } } : {}) });
       if (revision === stateRevision) applyState(response.state);
     } catch { setError('授权目标已经变化，请让 Agent 重新观察'); }
@@ -311,10 +311,10 @@ export default function ComputerUsePanel() {
           <Show when={summary().purpose}><span>{readable('purpose')}</span></Show>
           <Show when={summary().exact_action}><ExactComputerAction text={readable('exact_action')} /></Show>
         </>}>
-          <span>{summary().screenshot_recipient ? `窗口画面将发送给 ${readable('screenshot_recipient')}` : '操作期间可随时停止'}。</span>
+          <span>{summary().screenshot_recipient ? `需要看图时，窗口截图和识别问题将发送给 ${readable('screenshot_recipient')}，识别结果交给主模型` : '操作期间可随时停止'}。</span>
         </Show>
         <Show when={summary().navigation_proposal || summary().approval_kind === 'renewal'}>
-          <span>选择「本次任务始终允许」后，需要时会将此应用切到前台。</span>
+          <span>{summary().background_only ? '只在后台操作，不切换前台或接管鼠标。' : '选择「本次任务始终允许」后，需要时会将此应用切到前台。'}</span>
         </Show>
         <button type="button" aria-expanded={safetyOpen()} aria-controls="computer-approval-safety"
           onClick={() => setSafetyOpen(open => !open)}>授权详情</button>

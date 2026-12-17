@@ -23,7 +23,7 @@ from ..presentation import collect_presented_image_blocks, normalize_content_blo
 from ..providers.base import ModelOutputBudgetError, ProviderConnectionError, ProviderRequestError
 from ..session.usage import normalize_usage
 from ..tools.capabilities import get_tool_capability
-from ..runtime.computer import computer_operation, is_computer_tool
+from ..runtime.computer import ComputerCycleTimer, computer_operation, is_computer_tool
 from ..types import Message, ToolCall, ToolResult, ToolState, Usage
 from .turn_driver import TurnDriver
 from ..runtime.asset_history import record_asset_turn
@@ -152,7 +152,7 @@ def _observe_read_progress(tool_name, result, seen, repeats):
     return repeats + 1 if repeated else 0
 
 
-def _observe_computer_action_progress(result, state):
+def _observe_computer_action_progress(result, state, *, requested_click_position=None):
     """Track verified GUI state changes separately from repeated-read liveness.
 
     A successful dispatch is not evidence that the application goal changed.
@@ -179,7 +179,15 @@ def _observe_computer_action_progress(result, state):
         key = (str(pending.get("target_ref") or ""), signature)
         if not signature:
             return int(state.get("unverified", 0)), "unknown"
-        if state.get("last_unverified_key") == key and same_region(state.get("last_unverified_region"), region):
+        # AppKit can reuse an AX index for several successive button names.
+        # Distinguish only exact, separately user-named clicks in user order.
+        # Partial AX evidence still cannot prove a successful state change.
+        prior_position = state.get("last_unverified_control")
+        position = pending.get("requested_click_position")
+        distinct = prior_position is not None and position is not None and position > prior_position
+        state["last_unverified_control"] = position
+        if (not distinct and state.get("last_unverified_key") == key
+                and same_region(state.get("last_unverified_region"), region)):
             state["unverified"] = int(state.get("unverified", 0)) + 1
         else:
             state["last_unverified_key"] = key
@@ -254,9 +262,19 @@ def _observe_computer_action_progress(result, state):
             "target_ref": target_ref,
             "fingerprint": str(fingerprints.get(target_ref) or ""),
             "signature": str(metadata.get("computer_action_signature") or ""),
+            "requested_click_position": requested_click_position if operation == "click_element" else None,
             "region": metadata.get("computer_action_region"),
             "verifiable": bool(metadata.get("computer_progress_binding")),
         }
+        feedback = metadata.get("computer_observation")
+        if isinstance(feedback, dict):
+            observation = feedback["computer"]
+            return _observe_computer_action_progress(ToolResult(
+                title="Desktop feedback", output="", metadata={
+                    **feedback, "result_fingerprint": observation.get("result_fingerprint"),
+                    "computer_progress_evidence": observation.get("progress_evidence"),
+                },
+            ), state)
         return int(state.get("unchanged", 0)), (
             "action_pending" if metadata.get("computer_progress_binding") else "verification_pending"
         )
@@ -1718,7 +1736,55 @@ class AgentHarnessEngine:
         await self._emit_llm_progress("running", iteration=iteration)
         timeout_seconds = self._llm_call_timeout_seconds(iteration=iteration)
         try:
-            call = self.agent._call_llm(tools)
+            async def next_decision():
+                shortcut = getattr(self, "_browser_shortcut", None)
+                if shortcut and not shortcut.disabled:
+                    proposal = await shortcut.propose(tools)
+                    if self.agent._abort_event.is_set():
+                        raise asyncio.CancelledError
+                    if proposal is not None:
+                        return proposal
+                browser = getattr(self, "_browser_loop", None)
+                if browser and not browser.disabled:
+                    proposal = await browser.propose(tools)
+                    if self.agent._abort_event.is_set():
+                        raise asyncio.CancelledError
+                    if proposal is not None:
+                        return proposal
+                if (getattr(self.agent, "_browser_envelope", None)
+                        and not getattr(self.agent, "_browser_allow_handoff", False)):
+                    # A closed program must never fall through to an open-ended
+                    # continuation after a stale page, ambiguity or cancellation.
+                    from ..providers.base import ChatResponse
+                    text = "浏览器流程在未能核验的步骤处停止，未继续执行。"
+                    return text, None, ChatResponse(content=text)
+                if browser and getattr(browser, "deferred_turn", None):
+                    # No abbreviated tool catalog may escape into an ordinary
+                    # model step. Restore compaction and routing on this iteration.
+                    turn_id, user_id = browser.deferred_turn
+                    browser.deferred_turn = None
+                    await self._compact_turn_context(
+                        turn_id=turn_id, user_message_id=user_id, iteration=iteration)
+                    tools[:] = await self._safe_get_tool_definitions()
+                loop = getattr(self, "_computer_loop", None)
+                if loop and not loop.disabled:
+                    suggestion = await loop.decide(tools)
+                    if self.agent._abort_event.is_set():
+                        raise asyncio.CancelledError
+                    if suggestion is not None:
+                        return suggestion
+                    if loop.deferred_catalog:
+                        # The compact planner did not need the main history
+                        # or MCP catalog. Restore both on this same iteration.
+                        await self._compact_turn_context(
+                            turn_id=loop.intent["turn_id"], user_message_id=loop.intent["user_message_id"],
+                            iteration=iteration,
+                        )
+                        tools[:] = await self._safe_get_tool_definitions()
+                        loop.deferred_catalog = False
+                return await self.agent._call_llm(tools)
+
+            call = next_decision()
             if timeout_seconds > 0:
                 result = await asyncio.wait_for(call, timeout=timeout_seconds)
             else:
@@ -2190,9 +2256,11 @@ class AgentHarnessEngine:
         messages = self.agent.messages[turn_start_index:]
         ledger = EvidenceLedger.from_messages(messages, ordinary_source_review=True)
         links = verified_publication_links(contract, ledger, self.agent.workdir)
+        browser = getattr(self, "_browser_loop", None)
         content, has_progress = interruption_summary(
             messages, ledger, reason=reason, stage=stage, publication_links=links,
             draft=draft.content if draft is not None else "", skipped=skipped, pending_check=pending_check,
+            browser_receipts=browser.receipts if browser and browser.user_id == user_msg.id else None,
         )
         final = draft if draft is not None else Message(role="assistant", content=content,
                                                         id=self.agent._generate_id(), parent_id=user_msg.id)
@@ -2383,7 +2451,8 @@ class AgentHarnessEngine:
                 if (
                     seen_failure
                     and is_computer_tool(getattr(existing, "tool_name", ""))
-                    and computer_operation(getattr(existing, "tool_name", ""), arguments) == "observe"
+                    and (computer_operation(getattr(existing, "tool_name", ""), arguments) == "observe"
+                         or (getattr(existing, "metadata", {}) or {}).get("computer_observation"))
                     and str(arguments.get("target_ref") or "") == failed_target
                     and not self._tool_call_failed(existing)
                 ):
@@ -2443,6 +2512,18 @@ class AgentHarnessEngine:
     def _build_terminal_turn_response(self, result: ToolResult) -> str:
         """Public terminal message; diagnostic details stay in tool records."""
         metadata = dict(result.metadata or {})
+        if metadata.get("outcome_unknown") and metadata.get("computer_audit"):
+            return "电脑控制连接中断，无法确认刚才的操作是否生效。已停止操作，没有自动重试。"
+        if metadata.get("computer_feedback_error") and metadata.get("computer_dispatched"):
+            if metadata["computer_feedback_error"] == "screen_locked":
+                return "已向应用发出操作，回读窗口时屏幕已锁定，无法确认结果。已停止操作，没有重复执行。"
+            if metadata["computer_feedback_error"] == "navigation_unverified":
+                return "已向应用发出操作，但无法核实当前页或选中的标签。已停止，未发送这张截图，也没有重复点击。"
+            if metadata["computer_feedback_error"] == "visual_readout_unavailable":
+                return "已向应用发出操作。回读窗口时截图识别失败，无法确认画面中的结果。已停止操作，没有重复执行。"
+            return "已向应用发出操作，未能重新读取原窗口，暂时无法确认结果。已停止电脑控制，没有重复操作。"
+        if result.error == "screen_locked" and metadata.get("computer_audit"):
+            return "屏幕已锁定，这一步未执行。解锁后可重新发起操作。"
         if metadata.get("accepted_async"):
             if metadata.get("identifier_kind") == "local_acceptance_id":
                 return _PUBLIC_QUEUE_RECEIPT
@@ -2765,9 +2846,9 @@ class AgentHarnessEngine:
                     metadata["should_end_turn"] = True
                     metadata["tool_loop_terminal"] = True
                     metadata["computer_recovery_limit_exceeded"] = True
-            elif not str(result.error or "").strip() and operation == "observe":
-                observed = dict(metadata.get("computer") or {})
-                target_ref = str((tool_call.arguments or {}).get("target_ref") or "")
+            elif not result.error and (operation == "observe" or metadata.get("computer_observation") or metadata.get("computer_discovery")):
+                observed = dict((metadata.get("computer_observation") or metadata).get("computer") or {})
+                target_ref = str(observed.get("target_ref") or (tool_call.arguments or {}).get("target_ref") or "")
                 observation_ref = str(observed.get("observation_ref") or "")
                 fresh_for_target = bool(
                     chain.get("awaiting_observe")
@@ -4794,6 +4875,19 @@ class AgentHarnessEngine:
                     yield message
         finally:
             self.agent._improvement = None
+            vision = getattr(self.agent, "_computer_turn_vision", None)
+            self.agent._computer_turn_vision = None
+            if vision is not None:
+                await vision.close()
+            browser = getattr(self, "_browser_loop", None)
+            self._browser_loop = None
+            self._browser_vision_cache = {}
+            if browser is not None:
+                await browser.close()
+            loop = getattr(self, "_computer_loop", None)
+            self._computer_loop = None
+            if loop is not None:
+                await loop.close()
             if heartbeat is not None:
                 heartbeat.cancel()
                 with suppress(asyncio.CancelledError):
@@ -4904,6 +4998,9 @@ class AgentHarnessEngine:
              "user_message_id": user_msg.id, "text": user_message}
             if computer_task_text and computer_task_text == user_message else None
         )
+        if self.agent._computer_task_intent:
+            from ..tools.builtin.computer_vision import TurnVision
+            self.agent._computer_turn_vision = TurnVision()
         self._active_guidance_turn_id = turn_id
         self.agent._research_route_prompt_expected_turn_id = ""
         self.agent._pending_research_route_envelope = {}
@@ -5414,10 +5511,37 @@ class AgentHarnessEngine:
         repeated_read_results = 0
         read_progress_synthesis = False
         computer_action_progress: dict[str, Any] = {}
+        computer_timer = None
+        self._computer_loop = None
+        self._browser_loop = None
+        self._browser_shortcut = None
+        self._browser_vision_cache = {}
+        self.agent._verified_browser_result = None
+        if (getattr(self.agent.agent_info, "name", "") == "build"
+                and not (desktop_read or active_resume.get() or goal_checkpoint_active.get() or goal_id
+                         or goal_preparation or goal_source_followup or queued_browser_read)):
+            from .browser_shortcut import BrowserShortcut
+            self._browser_shortcut = BrowserShortcut.create(self.agent, user_msg)
+        browser_only = (getattr(self.agent.agent_info, "name", "") == "browser"
+            and not (desktop_read or active_resume.get() or goal_checkpoint_active.get()
+                     or getattr(self.agent, "_subtask_continuation", None)
+                     or (getattr(self.agent, "_active_tool_trace_context", {}) or {}).get("workflow_run_id")))
+        if browser_only:
+            from .browser_loop import BrowserExecutionLoop
+            self._browser_loop = BrowserExecutionLoop.explicit_open(self.agent, user_msg)
+        desktop_only = bool(getattr(self.agent, "_computer_task_intent", None)
+            and getattr(self.agent.agent_info, "name", "") == "build"
+            and not goal_checkpoint_active.get() and not active_resume.get()
+            and not getattr(self.agent, "_output_format", None)
+            and not getattr(self.agent, "_active_async_completion_receipt", None)
+            and not getattr(self.agent, "_subtask_continuation", None)
+            and not (getattr(self.agent, "_active_tool_trace_context", {}) or {}).get("workflow_run_id")
+            and os.getenv("TCODE_COMPUTER_LOOP", "1") != "0")
         preparing_local = goal_preparation
         ready_to_finalize = False
 
         while iterations < max_iterations and not self.agent._abort_event.is_set():
+            cycle_start = time.monotonic()
             if goal_preparation and iterations >= self.agent.agent_info.steps:
                 break
             iterations += 1
@@ -5460,9 +5584,41 @@ class AgentHarnessEngine:
             )
             for guidance_message in guidance_messages:
                 yield guidance_message
-            await self._compact_turn_context(
-                turn_id=turn_id, user_message_id=user_msg.id, iteration=iterations,
-            )
+            desktop_tools = None
+            browser_tools = None
+            if self._browser_shortcut and (guidance_messages or terminal_summary_mode or text_repair
+                    or outcome_repair_attempts or read_progress_synthesis or tool_budget_notice_sent
+                    or preparing_local or iterations >= max_iterations - 2):
+                self._browser_shortcut.disabled = True
+            if self._browser_loop and (guidance_messages or terminal_summary_mode or text_repair
+                    or outcome_repair_attempts or read_progress_synthesis or tool_budget_notice_sent
+                    or preparing_local or iterations >= max_iterations - 2):
+                await self._browser_loop.close()
+            if self._browser_loop:
+                self._browser_loop.deferred_turn = None
+                if (browser_only and self._browser_loop.catalog
+                        and not (source_followup or goal_source_followup or goal_recovery_names
+                                 or public_lookup or queued_browser_read or desktop_read)
+                        and os.getenv("TCODE_BROWSER_FAST_STEPS", "1") != "0"
+                        and self._browser_loop.ready(self._browser_loop.catalog)):
+                    # Each tool still crosses the policy, guidance, cancellation
+                    # and persistence boundaries. Only the full prompt setup waits.
+                    browser_tools = list(self._browser_loop.catalog)
+                    self._browser_loop.deferred_turn = (turn_id, user_msg.id)
+            if self._computer_loop and not self._computer_loop.disabled:
+                loop = self._computer_loop
+                if (desktop_only and not (terminal_summary_mode or read_progress_synthesis or text_repair
+                        or preparing_local or source_followup or outcome_repair_attempts or goal_source_followup
+                        or goal_recovery_names or public_lookup or queued_browser_read or desktop_read)
+                        and loop.ready(admitted := loop.admitted_tools())):
+                    desktop_tools = admitted
+                    loop.deferred_catalog = True
+                else:
+                    await loop.close()
+            if desktop_tools is None and browser_tools is None:
+                await self._compact_turn_context(
+                    turn_id=turn_id, user_message_id=user_msg.id, iteration=iterations,
+                )
             show_tool_init_logs = os.getenv(
                 "TCODE_CLI_SHOW_TOOL_INIT_LOGS", "1"
             ).strip().lower() not in {"0", "false", "no", "off", "quiet"}
@@ -5471,11 +5627,16 @@ class AgentHarnessEngine:
                     f"[Agent] Preparing tools: session={self.agent.session_id}, "
                     f"iteration={iterations}"
                 )
-            tools = (
-                []
-                if terminal_summary_mode or read_progress_synthesis or text_repair
-                else await self._safe_get_tool_definitions()
-            )
+            tool_setup = time.monotonic()
+            if terminal_summary_mode or read_progress_synthesis or text_repair:
+                tools = []
+            elif desktop_tools is not None:
+                tools = desktop_tools
+            elif browser_tools is not None:
+                tools = browser_tools
+            else:
+                tools = await self._safe_get_tool_definitions()
+            tool_setup_ms = round((time.monotonic() - tool_setup) * 1000)
             if source_followup:
                 allowed_reads = _evidence_read_names(tools, contract.source_policy) if tool_call_count < max_tool_calls else set()
                 tools = [tool for tool in tools if tool.name in allowed_reads]
@@ -5491,6 +5652,10 @@ class AgentHarnessEngine:
             if preparing_local:
                 tools = [t for t in tools if t.name in preparation_names and t.provider_id == "tcode.builtin"]
             browser_route = "browser" if desktop_read else "task" if queued_browser_read else ""
+            if self._browser_shortcut and not self._browser_shortcut.disabled and not browser_route:
+                admitted = getattr(self.agent, "_discoverable_tool_definitions", lambda: [])()
+                if not any(t.name == "task" for t in tools):
+                    tools = [*tools, *(t for t in admitted if t.name == "task" and t.provider_id == "tcode.builtin")]
             browser_request_block = ""
             browser_request_reused = False
             initially_offered = tools
@@ -5532,6 +5697,7 @@ class AgentHarnessEngine:
                 allowed_alternatives = {t.name for t in tools}
             lookup_active = public_lookup and not (
                 preparing_local or browser_route or text_repair or source_followup or recovering_method or goal_source_followup
+                or (self._browser_shortcut and not self._browser_shortcut.disabled)
                 or terminal_summary_mode or read_progress_synthesis or outcome_repair_attempts
                 or active_resume.get() or getattr(self.agent, "_active_async_completion_receipt", None)
                 or (contract.source_policy or {}).get("scope") == "supplied_only"
@@ -5592,8 +5758,11 @@ class AgentHarnessEngine:
                 or self.agent.provider.__class__.__name__
             )
             model_name = str(getattr(self.agent.provider, "_model", "") or "default")
+            browser_step = (self._browser_shortcut and not self._browser_shortcut.disabled
+                            or self._browser_loop and not self._browser_loop.disabled)
+            phase = "Browser step" if browser_step else "Desktop step" if desktop_tools is not None else "Calling LLM"
             print(
-                f"[Agent] Calling LLM: session={self.agent.session_id}, "
+                f"[Agent] {phase}: session={self.agent.session_id}, "
                 f"iteration={iterations}, provider={provider_name}, "
                 f"model={model_name}, tools={len(tools)}"
             )
@@ -5604,6 +5773,7 @@ class AgentHarnessEngine:
                 iteration=iterations,
             )
             stream_message_id = self.agent._generate_id()
+            decision_start = time.monotonic()
             streamed_text_parts: list[str] = []
             previous_text_delta_handler = getattr(
                 self.agent, "_llm_text_delta_handler", None
@@ -5685,6 +5855,17 @@ class AgentHarnessEngine:
                 if llm_result is None:
                     continue
                 response_content, tool_calls, model_response = llm_result
+                decision_end = time.monotonic()
+                desktop_decision = (dict(self._computer_loop.decision)
+                                    if desktop_tools is not None and not self._computer_loop.disabled else {})
+                if desktop_tools is not None and not desktop_decision:
+                    desktop_decision = {"source": "handoff"}
+                if computer_timer and not tool_calls:
+                    print("[Computer timing] " + json.dumps({
+                        **desktop_decision, "source": desktop_decision.get("source", "finish"),
+                        "model_step_ms": round((decision_end - decision_start) * 1000),
+                        "cycle_ms": round((decision_end - cycle_start) * 1000),
+                    }, separators=(",", ":")))
                 if text_repair and (tool_calls or self._repair_protocol_fallback(response_content, "") is not None):
                     # Providers need not honor an empty tool list. Fail the whole batch
                     # before recording an action, asking for review or dispatching it.
@@ -5809,7 +5990,7 @@ class AgentHarnessEngine:
                 )
                 raise
             print(
-                f"[Agent] LLM response received: session={self.agent.session_id}, "
+                f"[Agent] {'Browser step ready' if browser_step else 'LLM response received'}: session={self.agent.session_id}, "
                 f"iteration={iterations}"
             )
 
@@ -5963,7 +6144,10 @@ class AgentHarnessEngine:
                 user_message_id=user_msg.id,
                 iteration=iterations,
                 goal_chat=goal_chat,
-                host_tool_dispatch=bool(browser_route or followup_action),
+                host_tool_dispatch=bool(browser_route or followup_action
+                                        or (self._browser_shortcut and self._browser_shortcut.pending and not self._browser_shortcut.disabled)
+                                        or (self._browser_loop and self._browser_loop.pending)
+                                        or desktop_decision.get("source") in {"decision", "stream", "conditional"}),
             )
             if browser_route == "task" and goal_id:
                 marker = "browser_search_goal_id" if queued_browser_read.search_engine else "browser_fallback_goal_id"
@@ -6135,6 +6319,13 @@ class AgentHarnessEngine:
                     completion_state = "partial" if validation.verification_status in {"PARTIAL", "UNVERIFIED"} else "completed"
                 if preparing_local and completion_state == "completed":
                     completion_state = "partial"
+                if completion_state == "completed" and (
+                    (self._browser_shortcut and self._browser_shortcut.incomplete)
+                    or (getattr(self.agent, "_browser_envelope", None) and not self.agent._verified_browser_result)
+                ):
+                    completion_state = "partial"
+                if desktop_decision.get("source") == "read_stop":
+                    completion_state = "blocked"
 
                 if assistant_msg.content != previous_content:
                     await self._persist_turn_state(
@@ -6207,6 +6398,20 @@ class AgentHarnessEngine:
                     for guidance_message in guidance_messages:
                         yield guidance_message
                     break
+                if is_computer_tool(tool_call.tool_name) and any(
+                    is_computer_tool(prior.tool_name) and (
+                        (prior.metadata or {}).get("computer_observation")
+                        or (prior.metadata or {}).get("computer_discovery")
+                        or (prior.metadata or {}).get("computer_feedback_error")
+                    )
+                    for prior in assistant_msg.tool_calls[:tool_index]
+                ):
+                    # These calls were authored before the fresh feedback existed.
+                    # Only the desktop loop can rebind a conditional next step.
+                    yield self._append_skipped_tool_result(
+                        tool_call, parent_id=assistant_msg.id, guidance_ids=[], boundary_kind="computer_feedback",
+                        boundary_reason="已跳过按旧画面规划的后续调用，请先检查最新回执。")
+                    continue
                 submit = tool_call.tool_name == "mcp_job-protocol-mcp_submit_job"
                 fingerprint = self._tool_call_fingerprint(tool_call) if submit else ""
                 if preparing_local and tool_call.tool_name not in preparation_names and not (
@@ -6259,9 +6464,8 @@ class AgentHarnessEngine:
                     )
                     continue
                 print(f"└─ 工具: {tool_call.tool_name}")
-                print(
-                    f"参数: {json.dumps(tool_call.arguments, ensure_ascii=False)[:100]}..."
-                )
+                if not is_computer_tool(tool_call.tool_name):
+                    print(f"参数: {json.dumps(tool_call.arguments, ensure_ascii=False)[:100]}...")
                 intercepted = (
                     self._tool_call_limit_result(tool_call, limit=max_tool_calls)
                     if tool_call_count > max_tool_calls
@@ -6347,6 +6551,25 @@ class AgentHarnessEngine:
                     consecutive_tool_failures += 1
                 else:
                     consecutive_tool_failures = 0
+                if is_computer_tool(tool_call.tool_name):
+                    timing = (result.metadata or {}).get("computer_timing")
+                    if timing is not None:
+                        finished = time.monotonic()
+                        elapsed = round((finished - cycle_start) * 1000)
+                        timing.update({
+                            "setup_ms": round((decision_start - cycle_start) * 1000),
+                            "tool_setup_ms": tool_setup_ms,
+                            "model_step_ms": round((decision_end - decision_start) * 1000),
+                            "dispatch_overhead_ms": max(0, round((finished - decision_end) * 1000) - timing["total_ms"]),
+                            "cycle_ms": elapsed, **desktop_decision,
+                        })
+                        computer_timer = computer_timer or ComputerCycleTimer()
+                        computer_timer.note(result.metadata, finished)
+                        tool_call.metadata["computer_timing"] = timing
+                    else:
+                        computer_timer = None
+                else:
+                    computer_timer = None
                 result = self._apply_tool_loop_policy(
                     tool_call,
                     result,
@@ -6370,8 +6593,11 @@ class AgentHarnessEngine:
                 if goal_method_stop:
                     result.metadata["should_end_turn"] = True
                 tool_failed = bool(str(result.error or "").strip())
-                last_completed_tool_name = str(tool_call.tool_name or "")
-                print(self._tool_result_console_line(result))
+                if is_computer_tool(tool_call.tool_name):
+                    if result.metadata.get("computer_timing"):
+                        print("[Computer timing] " + json.dumps(result.metadata["computer_timing"], separators=(",", ":")))
+                else:
+                    print(self._tool_result_console_line(result))
 
                 allow_preparation = _ordinary_queue_receipt(self.agent, tool_call, result)
                 if allow_preparation:
@@ -6400,7 +6626,41 @@ class AgentHarnessEngine:
                 )
                 unchanged_actions, computer_progress = _observe_computer_action_progress(
                     result, computer_action_progress,
+                    requested_click_position=(self._computer_loop.requested_click_position(tool_call)
+                                              if self._computer_loop else None),
                 )
+                if self._browser_shortcut and not self._browser_shortcut.disabled:
+                    self._browser_shortcut.record(tool_call, result)
+                if (self._browser_loop and not self._browser_loop.pending
+                        and len(assistant_msg.tool_calls) == 1 and tool_call.tool_name == "browser"):
+                    self._browser_loop.remember_recovery(tool_call, result)
+                if browser_only:
+                    from .browser_loop import BrowserExecutionLoop, eligible, receipt
+                    browser_only = (len(assistant_msg.tool_calls) == 1 and not result.error
+                                    and tool_call.tool_name == "browser" and not terminal_summary_mode)
+                    if self._browser_loop:
+                        if not browser_only or not self._browser_loop.record(tool_call, result):
+                            await self._browser_loop.close()
+                            browser_only = False
+                    elif (browser_only and eligible(self.agent, user_msg, tool_call, tools)
+                            and (view := receipt(result))):
+                        self._browser_loop = BrowserExecutionLoop(self.agent, user_msg, tool_call, result, view)
+                    else:
+                        browser_only = False
+                if desktop_only:
+                    desktop_only = (len(assistant_msg.tool_calls) == 1 and is_computer_tool(tool_call.tool_name)
+                                    and any(t.name == tool_call.tool_name and t.provider_id == "tcode.builtin" for t in tools)
+                                    and not result.error and not terminal_summary_mode and not outcome_repair_attempts)
+                    if desktop_only and (result.metadata.get("computer_observation")
+                        or (result.metadata.get("computer_audit") or {}).get("operation") == "observe"):
+                        if self._computer_loop is None:
+                            from .computer_loop import ComputerExecutionLoop
+                            self._computer_loop = ComputerExecutionLoop(self.agent, self.agent._computer_task_intent, tools)
+                        self._computer_loop.record(tool_call, result)
+                        if self._computer_loop.disabled:
+                            await self._computer_loop.close()
+                    elif self._computer_loop:
+                        await self._computer_loop.close()
                 if repeated_read_results >= 6 and tool_index + 1 == len(assistant_msg.tool_calls):
                     repeated_read_results = 0
                     if try_method_alternative(result, tool_call, tool_result_msg.id):
@@ -6671,6 +6931,8 @@ class AgentHarnessEngine:
                         break
                     deterministic_control_stop = bool(
                         terminal_metadata.get("tool_call_limit_exceeded")
+                        or (terminal_metadata.get("computer_audit") and terminal_metadata.get("outcome_unknown"))
+                        or (terminal_metadata.get("computer_audit") and result.error == "screen_locked")
                         or terminal_metadata.get(
                             "consecutive_tool_failure_limit_exceeded"
                         )

@@ -1450,6 +1450,11 @@ class TaskTool(Tool):
         # text, resource hints, recovery checkpoints, and scheduler wrappers
         # must never be allowed to silently reclassify the chosen subagent.
         original_prompt = parsed.prompt
+        program = (context.extra or {}).get("__browser_program__")
+        if program is not None and (program != original_prompt or not parsed.wait or parsed.task_id or parsed.goal
+                        or parsed.stop_when or parsed.deliverable or parsed.allowed_tools != ["browser"]
+                        or parsed.subagent_type != "agent-browser" or self._resolve_scheduler_mode(context) != "supervisor"):
+            return ToolResult(title="浏览器流程", output="", error="浏览器任务范围已变化，未执行。")
         contract = self._build_contract(parsed)
         allowed_tools = contract.get("allowed_tools", "all")
         unknown_tools = self._unknown_allowed_tools(allowed_tools)
@@ -1538,6 +1543,8 @@ class TaskTool(Tool):
         resource_context = self._normalize_resource_context(
             (context.extra or {}).get("resource_context") if context.extra else {}
         )
+        if program and (resource_context or requested_subagents != ["browser"] or mcp_route_reassigned):
+            return ToolResult(title="浏览器流程", output="", error="浏览器任务环境已变化，未执行。")
         if resource_context:
             contract = {
                 **contract,
@@ -2284,6 +2291,9 @@ class TaskTool(Tool):
                 "agent_workspace": run_info.get("agent_workspace") or {},
                 "ephemeral_helper": ephemeral_helpers,
                 "tool_trace": run_info.get("tool_trace") or [],
+                **({"verified_browser_answer": run_info["verified_browser_answer"]}
+                   if run_info.get("verified_browser_answer") and session.agent_name == "browser"
+                   and not child_terminal_error and outcome_status == "completed" else {}),
                 **large_result_metadata,
                 # A child may stop at its own permission or capability boundary,
                 # but that terminal signal must not cross the task boundary and
@@ -4684,6 +4694,16 @@ class TaskTool(Tool):
             execution_prompt = (
                 f"{prompt}\n\n{workspace_hint}" if workspace_hint else prompt
             )
+            program = ((event_context.extra or {}).get("__browser_program__")
+                       if event_context and session.agent_name == "browser" and not is_resume else None)
+            if program:
+                from ...browser.program import BrowserProgram
+                from ...browser.title_report import direct_title_task
+                # Keep the full contract in the session. Only the host's exact
+                # user command is eligible. A saved sequence is a closed list,
+                # while a natural browsing request may need the full planner.
+                agent._browser_envelope = (execution_prompt, program)
+                agent._browser_allow_handoff = not BrowserProgram.parse(program) and direct_title_task(program)
             async for item in agent.run_stream(execution_prompt):
                 if item.role == "assistant":
                     final_content = item.content or final_content
@@ -4758,6 +4778,9 @@ class TaskTool(Tool):
             # Return content and tool metadata
             run_result = {
                 "content": final_content,
+                **({"verified_browser_answer": final_content}
+                   if program and outcome_status == "completed" and final_content
+                   and getattr(agent, "_verified_browser_result", None) == (program, final_content) else {}),
                 "tools_used": self._extract_tools_used(agent.messages),
                 "tool_trace": tool_trace,
                 "delegated_execution_environment": delegated_environment,

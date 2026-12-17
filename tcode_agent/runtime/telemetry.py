@@ -42,11 +42,14 @@ def _configured_secret_values() -> tuple[str, ...]:
 
 def redact_telemetry_text(value: Any, *, limit: int = 12_000) -> str:
     """脱敏字符串中的 Bearer、常见凭据赋值和当前进程已配置 Secret。"""
+    return _redact_text(value, limit, _configured_secret_values())
 
+
+def _redact_text(value: Any, limit: int, secrets: tuple[str, ...]) -> str:
     text = str(value or "")
     text = _BEARER_RE.sub("Bearer <redacted>", text)
     text = _INLINE_SECRET_RE.sub(lambda match: match.group(1) + _REDACTED, text)
-    for secret in _configured_secret_values():
+    for secret in secrets:
         text = text.replace(secret, _REDACTED)
     maximum = max(80, int(limit or 12_000))
     return text if len(text) <= maximum else text[: maximum - 24] + " ...[truncated]"
@@ -64,48 +67,41 @@ def redact_telemetry_value(
 ) -> Any:
     """递归脱敏并限制诊断数据规模；所有遥测出口共用这一套规则。"""
 
-    if _SENSITIVE_KEY_RE.search(_normalized_key(key)):
-        return _REDACTED
-    if value is None or isinstance(value, (bool, int, float)):
-        return value
-    if isinstance(value, str):
-        return redact_telemetry_text(value, limit=text_limit)
-    if depth >= max(1, depth_limit):
-        return "<depth-limit>"
-    if isinstance(value, dict):
-        result: dict[str, Any] = {}
-        items = list(value.items())
-        for item_key, item_value in items[: max(1, dict_limit)]:
-            normalized_item_key = redact_telemetry_text(item_key, limit=160)
-            result[normalized_item_key] = redact_telemetry_value(
-                item_value,
-                key=normalized_item_key,
-                depth=depth + 1,
-                text_limit=text_limit,
-                list_limit=list_limit,
-                dict_limit=dict_limit,
-                depth_limit=depth_limit,
-            )
-        if len(items) > dict_limit:
-            result["__truncated_keys__"] = len(items) - dict_limit
-        return result
-    if isinstance(value, (list, tuple, set)):
-        items = list(value)
-        result = [
-            redact_telemetry_value(
-                item,
-                depth=depth + 1,
-                text_limit=text_limit,
-                list_limit=list_limit,
-                dict_limit=dict_limit,
-                depth_limit=depth_limit,
-            )
-            for item in items[: max(1, list_limit)]
-        ]
-        if len(items) > list_limit:
-            result.append(f"...[{len(items) - list_limit} more items]")
-        return result
-    return redact_telemetry_text(repr(value), limit=min(text_limit, 1_024))
+    # A single browser receipt may contain hundreds of fields. Read the
+    # environment once per record. Never cache these values across records.
+    secrets = _configured_secret_values()
+
+    def visit(item: Any, name: str, level: int) -> Any:
+        if _SENSITIVE_KEY_RE.search(_normalized_key(name)):
+            return _REDACTED
+        if item is None or isinstance(item, (bool, int, float)):
+            return item
+        if isinstance(item, str):
+            return _redact_text(item, text_limit, secrets)
+        if level >= max(1, depth_limit):
+            return "<depth-limit>"
+        if isinstance(item, dict):
+            result: dict[str, Any] = {}
+            items = list(item.items())
+            for item_key, child in items[: max(1, dict_limit)]:
+                normalized = _redact_text(item_key, 160, secrets)
+                result[normalized] = visit(child, normalized, level + 1)
+            if len(items) > dict_limit:
+                result["__truncated_keys__"] = len(items) - dict_limit
+            return result
+        if isinstance(item, (list, tuple, set)):
+            values = list(item)
+            output = [visit(child, "", level + 1) for child in values[: max(1, list_limit)]]
+            if len(values) > list_limit:
+                output.append(f"...[{len(values) - list_limit} more items]")
+            return output
+        return _redact_text(repr(item), min(text_limit, 1_024), secrets)
+
+    try:
+        return visit(value, key, depth)
+    finally:
+        # The recursive closure may be collected after this call returns.
+        secrets = ()
 
 
 class TelemetryGateway:

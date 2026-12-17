@@ -369,7 +369,9 @@ class AgentToolExecutor:
             # so normal expiry can return a terminal response instead of
             # abandoning a still-live Host approval.
             env_name = "TCODE_COMPUTER_TOOL_TIMEOUT_SECONDS"
-            default = 1810.0 if normalized == "computer_observe" else 660.0
+            # Discovery may now perform two bounded listing calls before the
+            # first authorized observation. Its approval has its own deadline.
+            default = {"computer_observe": 1810.0, "computer_discover": 710.0}.get(normalized, 660.0)
         else:
             env_name = "TCODE_BUILTIN_TOOL_TIMEOUT_SECONDS"
             default = 540.0
@@ -1184,8 +1186,41 @@ class AgentToolExecutor:
         except Exception:
             pass
 
+    async def _computer_read_image(self, reader, **kwargs):
+        """Record the separate, tool-free recognition call and its usage."""
+        from ..session.usage import normalize_usage
+        from ..types import Usage
+
+        response = await self.agent._prompt_builder._provider_chat(_desktop_provider=reader, **kwargs)
+        if response.usage:
+            self.agent.total_usage = self.agent.total_usage + Usage(**normalize_usage(response.usage))
+        return response
+
+    def _computer_read_allowed(self, context: ToolContext, arguments: dict) -> bool:
+        """Compound desktop steps cannot turn a denied or ask-only read into an implicit one."""
+        name = "computer_observe"
+        tool = ToolRegistry.get(name)
+        if (not tool or not tool.available_to_agent(context.agent)
+                or not self.agent._is_tool_enabled_for_agent(name)):
+            return False
+        decision = ToolPolicyEngine.evaluate(
+            tool_name=name, context=context, tool_arguments=arguments, resolved_tool=tool,
+            execution_profile=getattr(self.agent, "_execution_profile", None),
+            permission_action=self.agent._resolve_permission_action(name),
+            native_sandbox_tools=set(_TOOLS_WITH_NATIVE_SANDBOX_HANDLING),
+        )
+        return decision.action == "allow"
+
     def _build_tool_context(self, tool_call: ToolCall) -> ToolContext:
         # 这里统一拼上下文，避免内建工具和 MCP 工具各自塞一遍运行时字段。
+        loop = getattr(getattr(self.agent, "_engine", None), "_computer_loop", None)
+        read_guard = loop.read_guard(tool_call) if loop and tool_call.tool_name == "computer_element_action" else None
+        browser = getattr(getattr(self.agent, "_engine", None), "_browser_loop", None)
+        shortcut = getattr(getattr(self.agent, "_engine", None), "_browser_shortcut", None)
+        async def read_browser(**kwargs):
+            from ..browser.vision import read_screenshot
+            return await read_screenshot(self.agent, **kwargs)
+
         active_turn_id = str(
             getattr(self.agent, "_active_research_turn_id", "") or ""
         )
@@ -1306,6 +1341,14 @@ class AgentToolExecutor:
             desktop_permissions=self.agent.desktop_permissions,
             extra={
                 "computer_task_intent": getattr(self.agent, "_computer_task_intent", None),
+                "__computer_read_allowed__": self._computer_read_allowed,
+                "__computer_read_image__": self._computer_read_image,
+                "__computer_turn_vision__": getattr(self.agent, "_computer_turn_vision", None),
+                "__computer_read_guard__": read_guard,
+                "__browser_guard__": browser.guard(tool_call) if browser and tool_call.tool_name == "browser" else None,
+                "__browser_program__": shortcut.ticket(tool_call) if shortcut and tool_call.tool_name == "task" else None,
+                "__browser_open_sent__": (lambda: browser.on_open_sent(tool_call)) if browser and tool_call.tool_name == "browser" else None,
+                "__browser_read_image__": read_browser if tool_call.tool_name == "browser" else None,
                 "workdir": self.agent.workdir,
                 "config_snapshot_id": str(
                     getattr(config_snapshot, "snapshot_id", "") or ""

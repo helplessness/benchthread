@@ -24,8 +24,29 @@ def _text(value: object, limit: int) -> str:
     return text
 
 
+def _browser_facts(receipts, completed):
+    """Only verified navigation facts. Never expose search input, raw DOM or URLs."""
+    rows = []
+    for call_id, step in (receipts or {}).items():
+        if call_id not in completed:
+            continue
+        if step.get("kind") == "a" and step.get("url_changed") and step.get("title"):
+            title, label = _text(step["title"], 165), _text(step.get("control") or "", 85)
+            anchor = step.get("anchor") or {}
+            heading = _text(anchor.get("heading") or "", 90) if anchor.get("in_view") else ""
+            if "://" in label:
+                label = ""
+            if "://" not in title and "://" not in heading:
+                rows.append((f"点击「{label}」后" if label else "跳转后") + f"页面标题为「{title}」"
+                            + (f"，当前小节为「{heading}」" if heading else ""))
+        elif (movement := step.get("scroll")) and movement.get("matched"):
+            if type(movement.get("actual")) in (int, float) and type(movement.get("after")) in (int, float):
+                rows.append(f"向{'下' if movement['actual'] > 0 else '上'}滚动 {abs(movement['actual'])} 像素，纵坐标为 {movement['after']}")
+    return rows[-12:]
+
+
 def interruption_summary(messages, ledger, *, reason, stage, publication_links="", draft="", skipped=0,
-                         pending_check=""):
+                         pending_check="", browser_receipts=None):
     completed, accepted, unknown = set(), set(), set()
     seen_jobs, waiting_results = set(), set()
     excerpts = {}
@@ -79,6 +100,8 @@ def interruption_summary(messages, ledger, *, reason, stage, publication_links="
         lines.append("**已确认：**没有可交付的已确认结果。")
     if publication_links:
         lines.append("**已核对完整性的文件：**\n" + publication_links)
+    if facts := _browser_facts(browser_receipts, completed):
+        lines.append("**浏览器已核验的操作记录**\n" + "\n".join("- " + fact for fact in facts))
     if sources:
         rows = []
         for (url, level), record in list(sources.items())[-5:]:

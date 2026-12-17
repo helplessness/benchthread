@@ -183,33 +183,45 @@ def clone_provider(provider: LLMProvider) -> LLMProvider:
     provider_name = str(getattr(provider, "name", "") or "").strip().lower()
     class_name = type(provider).__name__.lower()
 
+    def identified(cloned: LLMProvider) -> LLMProvider:
+        # Keep the configured identity across clients. In particular a browser
+        # worker needs the same short-call options and image recipient policy.
+        # Never infer an identity from an adapter class or a display name.
+        name = getattr(provider, "provider_id", None)
+        model = getattr(cloned, "_model", None)
+        if (name and model and model == getattr(provider, "_model", None)
+                and getattr(provider, "model_ref", None) == f"{name}/{model}"):
+            cloned.provider_id = name
+            cloned.model_ref = provider.model_ref
+        return cloned
+
     if provider_name == "ollama" or "ollama" in class_name:
         from .ollama import OllamaProvider
 
-        return OllamaProvider(
+        return identified(OllamaProvider(
             base_url=getattr(provider, "_base_url", "http://localhost:11434"),
             model=getattr(provider, "_model", "qwen3-coder-next:latest"),
-        )
+        ))
 
     if provider_name == "openai" or "openai" in class_name:
         from .openai import OpenAIProvider
 
-        return OpenAIProvider(
+        return identified(OpenAIProvider(
             api_key=getattr(provider, "_api_key", None),
             base_url=getattr(provider, "_base_url", None),
             model=getattr(provider, "_model", None),
             timeout_seconds=getattr(provider, "_timeout_seconds", None),
             api_mode=getattr(provider, "api_mode", None),
-        )
+        ))
 
     if provider_name == "anthropic" or "anthropic" in class_name:
         from .anthropic import AnthropicProvider
 
-        return AnthropicProvider(
+        return identified(AnthropicProvider(
             api_key=getattr(provider, "_api_key", None),
             model=getattr(provider, "_model", None),
             base_url=getattr(provider, "_base_url", None),
             timeout_seconds=getattr(provider, "_timeout_seconds", None),
-        )
+        ))
 
     return provider

@@ -1,8 +1,8 @@
 import type { DownloadResult } from '../clientPlatform';
 export type DesktopPermissionMode = 'ask' | 'review' | 'full';
 
-export type BrowserCommand = { action: 'attach' | 'detach' | 'close' | 'state' | 'menu' | 'navigate' | 'back' | 'forward' | 'reload' | 'zoom' | 'fit' | 'find' | 'print' | 'screenshot' | 'clear-data' | 'downloads-enabled' | 'reveal-download'; bounds?: { x: number; y: number; width: number; height: number }; url?: string; factor?: number; text?: string; forward?: boolean; enabled?: boolean; preview?: boolean; id?: string };
-export type BrowserState = { url: string; title: string; loading: boolean; error?: string; failedURL?: string; preview?: string; canGoBack: boolean; canGoForward: boolean; zoom: number; fitWidth?: boolean; history?: { url: string; title: string; time: number }[]; downloads?: { id: string; name: string; state: string; received: number; total: number }[]; downloadsEnabled?: boolean; attached?: boolean };
+export type BrowserCommand = { action: 'attach' | 'detach' | 'close' | 'state' | 'menu' | 'navigate' | 'back' | 'forward' | 'reload' | 'zoom' | 'fit' | 'quick' | 'find' | 'print' | 'screenshot' | 'clear-data' | 'downloads-enabled' | 'reveal-download'; bounds?: { x: number; y: number; width: number; height: number }; url?: string; factor?: number; text?: string; pageToken?: string; forward?: boolean; enabled?: boolean; preview?: boolean; id?: string };
+export type BrowserState = { url: string; title: string; loading: boolean; error?: string; failedURL?: string; preview?: string; canGoBack: boolean; canGoForward: boolean; zoom: number; pageToken?: string; quickResult?: string; fitWidth?: boolean; history?: { url: string; title: string; time: number }[]; downloads?: { id: string; name: string; state: string; received: number; total: number }[]; downloadsEnabled?: boolean; attached?: boolean };
 
 interface BrowserBridge {
   panel?: (session: string, command: BrowserCommand) => Promise<BrowserState>;
@@ -34,7 +34,7 @@ type DesktopBridge = {
   chatPermissions?: (sessionId: string, mode?: DesktopPermissionMode) => Promise<{
     mode: DesktopPermissionMode; active_mode: DesktopPermissionMode | null;
   }>;
-  modelSettings?: (payload: Record<string, unknown>) => Promise<{ok?: boolean; text_verified?: boolean; message?: string; services?: DesktopModelService[]; default_chat?: string; default_embedding?: string; secure_storage?: boolean; embedding_local_only?: boolean}>;
+  modelSettings?: (payload: Record<string, unknown>) => Promise<{ok?: boolean; text_verified?: boolean; message?: string; services?: DesktopModelService[]; default_chat?: string; default_embedding?: string; default_decision?: string; secure_storage?: boolean; embedding_local_only?: boolean}>;
   browserPanel?: BrowserBridge['panel'];
   onBrowserNewTab?: BrowserBridge['onNewTab'];
   workspace: (workspaceId: string, action: 'finder' | 'terminal') => Promise<void>;
@@ -65,5 +65,5 @@ type DesktopBridge = {
 };
 declare global { interface Window { tcodeDesktop?: DesktopBridge } }
 export const desktop = typeof window === 'undefined' ? undefined : window.tcodeDesktop;
-export type DesktopModelService = {id:string;name:string;kind:'chat'|'embedding';protocol:'openai_compatible'|'ollama'|'anthropic';base_url:string;models:string[];key_saved?:boolean};
+export type DesktopModelService = {id:string;name:string;kind:'chat'|'embedding'|'decision';protocol:'openai_compatible'|'ollama'|'anthropic'|'typesafe'|'openrouter';base_url:string;models:string[];key_saved?:boolean};
 if (desktop && typeof document !== 'undefined') document.documentElement.dataset.desktop = 'true';

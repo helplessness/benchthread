@@ -62,7 +62,7 @@ for name in ("anatomy", "docx", "pdf"):
                   excluded={"__pycache__", "node_modules"})
 datas.append((str(ROOT / "scripts/shared_tracker_symphony_sidecar.py"), "scripts"))
 
-hiddenimports = collect_submodules("tcode_agent") + ["pdfplumber"]
+hiddenimports = collect_submodules("tcode_agent") + ["pdfplumber", "PIL.PngImagePlugin", "PIL.JpegImagePlugin"]
 
 a = Analysis(
     [str(ROOT / "packaging" / "tcode_backend_entry.py")],

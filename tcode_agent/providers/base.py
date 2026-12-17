@@ -40,6 +40,7 @@ class ChatMessage:
     is_error: Optional[bool] = None
     # Internal prompt-assembly flag; providers only receive assembled images.
     requires_computer_image: bool = False
+    skipped_computer_step: bool = False
 
 
 @dataclass

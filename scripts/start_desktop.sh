@@ -32,7 +32,7 @@ node -e 'const [major,minor]=process.versions.node.split(".").map(Number); if(ma
 check_desktop_python() {
     "$TCODE_DESKTOP_PYTHON" -c 'import sys
 assert sys.version_info >= (3,12), "需要 Python 3.12 或更高版本"
-import tcode_agent, fastapi, uvicorn, anthropic, rdflib, pypdf, fastmcp, typer, pdfplumber'
+import tcode_agent, fastapi, uvicorn, anthropic, rdflib, pypdf, fastmcp, typer, pdfplumber, PIL.Image'
 }
 if [ -z "${TCODE_DESKTOP_PYTHON:-}" ]; then
     export TCODE_DESKTOP_PYTHON="$PROJECT_DIR/.desktop-venv/bin/python"

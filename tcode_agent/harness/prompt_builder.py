@@ -75,16 +75,17 @@ class AgentPromptBuilder:
             import warnings
             warnings.warn("model call provenance persistence failed: " + type(exc).__name__, RuntimeWarning)
 
-    async def _provider_chat(self, **kwargs):
+    async def _provider_chat(self, *, _desktop_provider=None, _desktop_stage="computer", **kwargs):
         """每次实际 Provider 调用单独记录，含既有输入恢复分支；不新增重试。"""
         from ..runtime.model_calls import new_model_call, finish_model_call
-        record = new_model_call(self.agent.provider,
+        provider = _desktop_provider if _desktop_provider is not None else self.agent.provider
+        record = new_model_call(provider,
             session_id=str(getattr(self.agent, "session_id", "") or ""),
-            stage=str(getattr(getattr(self.agent, "agent_info", None), "name", "") or ""))
+            stage=_desktop_stage if _desktop_provider is not None else str(getattr(getattr(self.agent, "agent_info", None), "name", "") or ""))
         await self._record_model_call(record)
         started = monotonic_ns()
         try:
-            response = await self.agent.provider.chat(**kwargs)
+            response = await provider.chat(**kwargs)
         except BaseException as exc:
             await self._record_model_call(finish_model_call(
                 record, error=exc, elapsed_ms=(monotonic_ns() - started) // 1_000_000,
@@ -413,6 +414,14 @@ class AgentPromptBuilder:
                 )
             for item in list(metadata.get("model_images") or [])[:2]:
                 if isinstance(item, dict) and str(item.get("path") or "").strip():
+                    if item.get("source") == "computer_observation":
+                        receipt = metadata.get("computer_observation") or metadata
+                        evidence = receipt.get("computer") or {}
+                        service = getattr(getattr(self.agent, "provider", None), "provider_id", "")
+                        if (not is_computer_tool(tool_name) or not service
+                                or evidence.get("screenshot_service_authorized") != service
+                                or evidence.get("observation_ref") != item.get("observation_ref")):
+                            continue
                     candidates.append(dict(item))
 
         maximum = self._env_int(
@@ -471,11 +480,30 @@ class AgentPromptBuilder:
             "不要输出底层供应商/API 原始报错。"
         )
 
+    @staticmethod
+    def _exported_image_count(message: Any, tool_call_id: str) -> int:
+        """Count image receipts, not paths mentioned in untrusted tool output."""
+        for call in message.tool_calls or []:
+            call_id = call.get("call_id") if isinstance(call, dict) else getattr(call, "call_id", None)
+            if call_id != tool_call_id:
+                continue
+            metadata = call.get("metadata") if isinstance(call, dict) else getattr(call, "metadata", None)
+            outputs = metadata.get("published_outputs") if isinstance(metadata, dict) else None
+            if not isinstance(outputs, list):
+                continue
+            return sum(
+                isinstance(item, dict) and isinstance(item.get("path"), str)
+                and item["path"].lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".tif", ".tiff", ".bmp"))
+                for item in outputs[:256]
+            )
+        return 0
+
     def _tool_chat_message_for_prompt(
         self,
         message: Any,
         *,
         tool_call_id: Optional[str],
+        superseded_desktop: bool = False,
     ) -> ChatMessage:
         tool_names = [
             str(
@@ -485,7 +513,12 @@ class AgentPromptBuilder:
             for tool_call in list(getattr(message, "tool_calls", []) or [])
         ]
         source = "tool_result:" + (",".join(name for name in tool_names if name) or "unknown")
-        raw_content = self._format_tool_result_for_prompt(message.content)
+        receipt = message.content
+        if tool_names == ["browser"]:
+            browser = getattr(getattr(self.agent, "_engine", None), "_browser_loop", None)
+            if browser:
+                receipt = browser.evidence(tool_call_id, receipt)
+        raw_content = self._format_tool_result_for_prompt(receipt)
         content, scan = quarantine_untrusted_content(raw_content, source=source)
         if scan.blocked:
             scans = list(getattr(self.agent, "_last_untrusted_content_scans", []) or [])
@@ -496,12 +529,14 @@ class AgentPromptBuilder:
                 }
             )
             self.agent._last_untrusted_content_scans = scans[-32:]
-        requires_computer_image = any(
+        requires_computer_image = not superseded_desktop and any(
             is_computer_tool(name) and bool((getattr(call, "metadata", None) or
                 (call.get("metadata") if isinstance(call, dict) else {}) or {}).get("requires_computer_image"))
             for name, call in zip(tool_names, message.tool_calls or [])
         )
-        images = self._tool_model_images_for_prompt(message)
+        images = [] if superseded_desktop else self._tool_model_images_for_prompt(message)
+        if superseded_desktop and not scan.blocked:
+            content += "\n这是先前的桌面记录。旧截图、坐标和控件令牌均已失效。"
         if images and self._configured_image_input_support() is not True:
             if requires_computer_image:
                 images = []
@@ -525,6 +560,15 @@ class AgentPromptBuilder:
         if tool_call_id and not scan.blocked and not is_error:
             from ..runtime.source_receipts import LABELS, observed_source_records
 
+            # Export receipts are not visual observations. Keep the boundary
+            # on this result even if a later tool reads unrelated text.
+            exported = self._exported_image_count(message, tool_call_id)
+            if exported > len(images):
+                boundary = "没有附带可见图像" if not images else "附带的图像少于导出的图片，不能据此确认全部图片的内容"
+                content += (
+                    f"\n\n[本次回执包含图片文件路径，{boundary}。"
+                    "若结论依赖图中内容，须另行查看或取得对应的比对结果，否则说明尚未核对。]"
+                )
             labels = dict.fromkeys(
                 f"[{LABELS[row['level']]}]({row['url']})"
                 for call in message.tool_calls or []
@@ -546,6 +590,8 @@ class AgentPromptBuilder:
             images=images or None,
             is_error=is_error,
             requires_computer_image=requires_computer_image,
+            skipped_computer_step=bool((getattr(message, "metadata", None) or {}).get("skipped")
+                                       and any(is_computer_tool(name) for name in tool_names)),
         )
 
     def _assemble_tool_image_input(
@@ -579,10 +625,11 @@ class AgentPromptBuilder:
             call.get("id")
             for message in messages
             for call in list(getattr(message, "tool_calls", None) or [])
-            if dict(call.get("function") or {}).get("name") in {"computer_observe", "computer"}
+            if is_computer_tool(dict(call.get("function") or {}).get("name", ""))
         }
         latest_observation = next((message for message in reversed(messages)
-                                   if message.role == "tool" and message.tool_call_id in observation_calls), None)
+                                    if message.role == "tool" and message.tool_call_id in observation_calls
+                                    and not message.skipped_computer_step), None)
         if latest_observation is not None and not any(
             image.get("source") == "computer_observation" for image in latest_observation.images or []
         ):
@@ -2448,6 +2495,14 @@ class AgentPromptBuilder:
             system_content += "\n\n# Side Chat Context\n\n" + side_chat_context
 
         handoffs = pending_guidance_handoff(self.agent.messages)
+        read_intent = getattr(self.agent, "_computer_task_intent", None)
+        if read_intent and not handoffs and self.agent.messages:
+            from .computer_read_sequence import with_read_choice
+            from ..prompt.templates import load_prompt_template as desktop_template
+            offered = with_read_choice(tools, read_intent, self.agent.messages[-1])
+            if offered is not tools:
+                tools = offered
+                system_content += "\n\n" + desktop_template("desktop-read-plan.md")
         if handoffs:
             facts = [msg.metadata["guidance_handoff"] for msg in handoffs]
             system_content += (
@@ -2498,6 +2553,11 @@ class AgentPromptBuilder:
             except ValueError:
                 pass
         context_builder = ModelContextBuilder(compression=compression)
+        intent = getattr(self.agent, "_computer_task_intent", None)
+        if isinstance(intent, dict) and intent.get("turn_id"):
+            saved_goal = (getattr(checkpoint, "state_snapshot", None) or {}).get("goal") or {}
+            self._desktop_directives = (intent["turn_id"], (saved_goal.get("user_directives") or [])
+                                        if isinstance(saved_goal, dict) else [])
         latest_user = next((m for m in reversed(durable_messages) if m.role == "user"), None)
         acceptance_hint = self._turn_acceptance_hint(latest_user)
         from ..runtime.async_resume import resume_context_json
@@ -2617,6 +2677,22 @@ class AgentPromptBuilder:
         goal_anchor_position = len(messages_for_api)
         current_tool_results: list[ChatMessage] = []
         host_tool_call_ids: set[str] = set()
+        # Each desktop dispatch invalidates the previous frame, even when
+        # feedback failed or was AX-only. Host-dispatched tool results become
+        # context messages below, so filter before role conversion or disk I/O.
+        def desktop_result(message):
+            return message.role == "tool" and not (message.metadata or {}).get("skipped") and any(
+                is_computer_tool(c.get("tool_name") if isinstance(c, dict) else getattr(c, "tool_name", ""))
+                for c in message.tool_calls or [])
+
+        latest_desktop = None
+        for candidate in reversed(context_assembly.messages):
+            if (candidate.role == "user" and not (candidate.metadata or {}).get("internal")
+                    and not getattr(candidate, "_internal", False)):
+                break
+            if desktop_result(candidate):
+                latest_desktop = candidate
+                break
         for msg in context_assembly.messages:
             if msg.role == "user":
                 if acceptance_hint and (msg is latest_user or (msg.id and msg.id == latest_user.id)):
@@ -2706,7 +2782,9 @@ class AgentPromptBuilder:
                     tool_call_id = (
                         tc.call_id if hasattr(tc, "call_id") else tc.get("id", "")
                     )
-                tool_message = self._tool_chat_message_for_prompt(msg, tool_call_id=tool_call_id)
+                tool_message = self._tool_chat_message_for_prompt(
+                    msg, tool_call_id=tool_call_id, superseded_desktop=msg is not latest_desktop and desktop_result(msg),
+                )
                 current_tool_results.append(tool_message)
                 messages_for_api.append(self._tool_message_as_context(tool_message, host_dispatched=True)
                                         if tool_call_id in host_tool_call_ids else tool_message)
@@ -2755,6 +2833,9 @@ class AgentPromptBuilder:
             response = None
         if response is None:
             provider_chat_kwargs: dict[str, Any] = {}
+            browser = getattr(getattr(self.agent, "_engine", None), "_browser_loop", None)
+            if browser:
+                provider_chat_kwargs.update(browser.recovery_options())
             from ..learning.feedback import before_request, sent
             sent_study = await before_request(self.agent, safe_messages_for_api, max_input_chars - preflight_chars)
             configured_max_output_tokens = self._configured_max_output_tokens()
