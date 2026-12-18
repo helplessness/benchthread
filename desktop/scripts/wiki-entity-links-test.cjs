@@ -1,10 +1,10 @@
 // Run Electron against the isolated Wiki acceptance fixture.
-const { app, BrowserWindow } = require('electron');
+const { app, createTestWindow } = require('./test-electron.cjs');
 const assert = require('node:assert/strict');
 
 app.whenReady().then(async () => {
   const web = process.argv.includes('--narrow-web');
-  const window = new BrowserWindow({ show: false, width: web ? 375 : 1100, height: 780 });
+  const window = createTestWindow({ width: web ? 375 : 1100, height: 780 });
   const timer = setTimeout(() => app.exit(1), 30000);
   try {
     const base = process.env.TCODE_WIKI_FIXTURE_UI || 'http://127.0.0.1:5189';

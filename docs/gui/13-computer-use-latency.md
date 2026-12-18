@@ -118,16 +118,18 @@ macOS 预览中打开 12 页测试 PDF，依次前往第 3 页、第 1 页，读
 
 ## 本地复测
 
-单独验证后台输入可运行 `npm --prefix desktop run test:computer-field`。需要 macOS 辅助功能权限和已准备好的驱动。该脚本创建禁止激活、忽略鼠标的临时 AppKit 测试窗口，只允许读写该测试进程，覆盖回读、过期引用、密码字段及次数限制，不连接模型。
+实时预览、点击反馈、字段输入依赖真实屏幕窗口，默认标记为 `SKIP`。仅在需要查看测试窗口时，给对应命令加 `--show-test-ui`。
+
+单独验证后台输入可运行 `npm --prefix desktop run test:computer-field -- --show-test-ui`。需要 macOS 辅助功能权限和已准备好的驱动。该脚本创建禁止激活、忽略鼠标的临时 AppKit 测试窗口，只允许读写该测试进程，覆盖回读、过期引用、密码字段及次数限制，不连接模型。
 
 ```sh
 .venv/bin/python -m pytest -q scripts/tests/test_computer*.py
 .venv/bin/python -m pytest -q -s scripts/tests/test_computer_step.py -k full_turn
 .venv/bin/python -m pytest -q scripts/tests/test_computer_step.py -k ordered_read_turn
 npm --prefix desktop test
-npm --prefix desktop run test:computer-preview
-npm --prefix desktop run test:computer-feedback
-TCODE_COMPUTER_NATIVE_IDENTITY=0 npm --prefix desktop run test:computer-feedback
+npm --prefix desktop run test:computer-preview -- --show-test-ui
+npm --prefix desktop run test:computer-feedback -- --show-test-ui
+TCODE_COMPUTER_NATIVE_IDENTITY=0 npm --prefix desktop run test:computer-feedback -- --show-test-ui
 ```
 
 前三项包含真实 Python 执行器和经过认证的 Node 宿主通信，使用可重复的模拟模型和测试控件。对照任务从发现窗口开始，依次点击两个按钮并读回最终状态。显式调用、自动回读、条件批次分别期望 8、4、3 次模型请求，宿主都应只执行 2 次点击。顺序读表测试要求两次模型请求、两次后台切表且不调用识图。未切到目标时只允许一次操作，锁屏时不允许执行操作。

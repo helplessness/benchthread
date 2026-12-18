@@ -1,6 +1,6 @@
 // Run after building web/dist. This starts the source app, local server and
 // database under a fresh profile. No real credentials, providers or jobs.
-const { app } = require('electron');
+const { app } = require('./test-electron.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -263,11 +263,8 @@ app.on('browser-window-created', (_, win) => {
   wc.on('did-finish-load', async () => {
     if (started || !wc.getURL().endsWith('/desktop.html')) return;
     started = true;
-    // Exercise the visible-window session poll without taking focus or input.
-    win.setOpacity(0);
-    win.setIgnoreMouseEvents(true);
-    win.showInactive();
-    wc.setBackgroundThrottling(false);
+    // The desktop already runs with backgroundThrottling disabled. Keep the
+    // native window hidden while the renderer polls for session updates.
     const run = (fn, ...args) => wc.executeJavaScript('(' + fn + ')(...' + JSON.stringify(args) + ')');
     try {
       assert.equal(profile.root, app.getPath('userData'));

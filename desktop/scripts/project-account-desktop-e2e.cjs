@@ -1,6 +1,6 @@
 // Run using desktop/node_modules/.bin/electron. Actual renderer, auth cookies, IPC and backend;
 // only the macOS file selector and confirmation answers are automated.
-const {app, dialog} = require('electron');
+const {app, dialog} = require('./test-electron.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');

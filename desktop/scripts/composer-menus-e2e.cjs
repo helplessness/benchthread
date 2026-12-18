@@ -1,5 +1,5 @@
 // Built desktop UI, fresh local profile; no model, remote job or user files needed.
-const { app } = require('electron');
+const { app } = require('./test-electron.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');

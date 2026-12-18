@@ -1,5 +1,6 @@
 /* Real desktop component, isolated fixture APIs: no models or computations run. */
-const {app,BrowserWindow}=require('electron');
+if (process.env.TCODE_GOAL_FIXTURE_MANUAL === '1') process.argv.push('--show-test-ui');
+const {app,createTestWindow,background}=require('./test-electron.cjs');
 const path=require('node:path');
 const assert=require('node:assert/strict');
 app.whenReady().then(async()=>{
@@ -35,9 +36,9 @@ app.whenReady().then(async()=>{
         });
       });}
     }]});await server.listen();
-    window=new BrowserWindow({show:process.env.TCODE_GOAL_FIXTURE_MANUAL==='1',title:'Goal mode regression fixture',webPreferences:{backgroundThrottling:false}});
+    window=createTestWindow({title:'Goal mode regression fixture',webPreferences:{backgroundThrottling:false}});
     await window.loadURL(`http://127.0.0.1:${server.httpServer.address().port}/__goal_fixture`);
-    if(process.env.TCODE_GOAL_FIXTURE_MANUAL==='1'){
+    if(!background && process.env.TCODE_GOAL_FIXTURE_MANUAL==='1'){
       console.log('Manual fixture ready: first read fails once; use native UI to verify retry and draft cancellation.');
       await new Promise(resolve=>window.once('closed',resolve));return;
     }

@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { app } = require('electron');
+const { app } = require('./test-electron.cjs');
 const instances = require('../test-instance.cjs');
 const create = instances.createTestInstance;
 let fixture;

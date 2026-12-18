@@ -1,4 +1,5 @@
 // Real AppKit, real Cua, ephemeral test app. Never attach to an existing app.
+if (require('./test-electron.cjs').skipUnlessVisible()) return;
 const { app, systemPreferences } = require('electron');
 const { spawn, execFileSync } = require('node:child_process');
 const { once } = require('node:events');

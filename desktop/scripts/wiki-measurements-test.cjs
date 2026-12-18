@@ -1,5 +1,5 @@
 // Run only against a fresh TCODE_WIKI_FIXTURE_MATERIALS=1 temporary workspace.
-const { app, BrowserWindow } = require('electron');
+const { app, createTestWindow } = require('./test-electron.cjs');
 const assert = require('node:assert/strict');
 
 async function exercise() {
@@ -165,7 +165,7 @@ async function exercise() {
 
 app.whenReady().then(async () => {
   const narrow = process.argv.includes('--narrow-web');
-  const window = new BrowserWindow({ show: false, width: narrow ? 375 : 1100, height: 820 });
+  const window = createTestWindow({ width: narrow ? 375 : 1100, height: 820 });
   const timer = setTimeout(() => app.exit(1), 35000);
   try {
     const base = process.env.TCODE_WIKI_FIXTURE_UI || 'http://127.0.0.1:5279';

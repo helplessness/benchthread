@@ -1,10 +1,10 @@
 // Offline regression for the real positioning helper; no visible test window.
-const { app, BrowserWindow } = require('electron');
+const { app, createTestWindow } = require('./test-electron.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 app.whenReady().then(async () => {
-  const win = new BrowserWindow({ show:false, width:800, height:700 });
+  const win = createTestWindow({ width:800, height:700 });
   try {
     const web = path.resolve(__dirname,'../../web');
     const ts = require(path.join(web,'node_modules/typescript'));

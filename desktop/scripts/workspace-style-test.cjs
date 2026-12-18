@@ -1,10 +1,10 @@
 // Offline visual regression. No visible window, backend, profile or real sessions.
-const { app, BrowserWindow } = require('electron');
+const { app, createTestWindow } = require('./test-electron.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 app.whenReady().then(async () => {
-  const win = new BrowserWindow({ show: false, width: 760, height: 600 });
+  const win = createTestWindow({ width: 760, height: 600 });
   try {
     const css = fs.readFileSync(path.join(__dirname, '../../web/src/interface.css'), 'utf8');
     const groups = [210, 280, 150, 30].map((hue, i) => `<section class="session-workspace-group" style="--workspace-hue:${hue}" ${i === 1 ? 'data-current="true"' : ''}><div class="session-workspace-heading" role="button" tabindex="0" aria-expanded="false"><svg class="session-workspace-chevron" width="14" height="14" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7" fill="none" stroke="currentColor"/></svg><span class="session-workspace-icon">◇</span><span class="session-workspace-name">${['蛋白结构与功能研究','很长的项目名称测试折叠后仍能正常展示','文献与实验记录','分子动力学'][i]}</span><span class="session-workspace-count"><svg width="12" height="12" viewBox="0 0 24 24"><path d="M4 4h16v12H8l-4 4Z" fill="none" stroke="currentColor"/></svg><span>${[12, 9999, 3, 86][i]}</span></span><details class="session-workspace-menu"><summary>⋯</summary><div><button>重命名</button></div></details></div></section>`).join('');

@@ -1,12 +1,12 @@
 // Real Electron renderer with deterministic HTTPS responses; no live credentials.
 const assert = require('node:assert/strict');
-const {app, BrowserWindow, WebContentsView, session} = require('electron');
+const {app, BrowserWindow, WebContentsView, session, background} = require('./test-electron.cjs');
 const {DesktopBrowser} = require('../browser.cjs');
 app.commandLine.appendSwitch('disable-background-networking');
 app.on('window-all-closed', () => {}); // Keep the fixture alive between isolated phases.
 
 app.whenReady().then(async () => {
-  const browser = new DesktopBrowser({BrowserWindow, WebContentsView, session});
+  const browser = new DesktopBrowser({BrowserWindow, WebContentsView, session, background});
   const deadline = setTimeout(() => app.exit(1), 25000);
   // IP literal avoids DNS; all requests in this renderer are intercepted below.
   const origin = 'https://93.184.216.34';

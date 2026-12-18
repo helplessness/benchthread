@@ -1,10 +1,10 @@
 // Hidden offline UI fixture. Uses no real credentials, connections or chat data.
-const { app, BrowserWindow } = require('electron');
+const { app, createTestWindow } = require('./test-electron.cjs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const assert = require('node:assert/strict');
 app.whenReady().then(async () => {
-  const win = new BrowserWindow({show:false,width:1100,height:1000});
+  const win = createTestWindow({width:1100,height:1000});
   win.webContents.on('console-message',d=>{if(d.level==='error')console.error(d.message);});
   try {
     const web=path.resolve(__dirname,'../../web');

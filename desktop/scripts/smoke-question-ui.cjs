@@ -1,5 +1,5 @@
 // Run with: desktop/node_modules/.bin/electron desktop/scripts/smoke-question-ui.cjs
-const { app, BrowserWindow } = require('electron');
+const { app, createTestWindow } = require('./test-electron.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -32,7 +32,7 @@ app.whenReady().then(async () => {
     const { createServer } = await import(pathToFileURL(path.join(root, 'node_modules/vite/dist/node/index.js')).href);
     server = await createServer({root, server:{host:'127.0.0.1',port:0}});
     await server.listen();
-    window = new BrowserWindow({show:false, width:1000, height:800, webPreferences:{contextIsolation:true, nodeIntegration:false}});
+    window = createTestWindow({width:1000, height:800, webPreferences:{contextIsolation:true, nodeIntegration:false}});
     await window.loadURL(`${server.resolvedUrls.local[0]}${name}.html`);
     for (let attempt = 0; attempt < 100; attempt++) {
       if (await window.webContents.executeJavaScript("Boolean(document.querySelector('[data-question-batch]'))")) break;

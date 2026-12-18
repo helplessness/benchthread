@@ -1,10 +1,10 @@
 // Hidden, offline component regression; never reads or writes real chat data.
-const { app, BrowserWindow } = require('electron');
+const { app, createTestWindow } = require('./test-electron.cjs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const assert = require('node:assert/strict');
 app.whenReady().then(async () => {
-  const win = new BrowserWindow({ show: false, width: 1000, height: 800 });
+  const win = createTestWindow({ width: 1000, height: 800 });
   win.webContents.on('console-message', details => { if (details.level === 'error') console.error(details.message); });
   try {
     const web = path.resolve(__dirname, '../../web');

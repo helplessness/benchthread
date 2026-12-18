@@ -1,6 +1,6 @@
 // The desktop renderer, WebSocket, session storage, and prediction API are real.
 // Only the model provider is replaced by a loopback fixture.
-const { app } = require('electron');
+const { app } = require('./test-electron.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');

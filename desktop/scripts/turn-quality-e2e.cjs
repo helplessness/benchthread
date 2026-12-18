@@ -26,7 +26,7 @@ if (process.argv.includes('--check-cases')) {
   console.log('PASS: endpoint, comparison and survey checks');
   process.exit(0);
 }
-const {app} = require('electron');
+const {app} = require('./test-electron.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const instances = require('../test-instance.cjs');

@@ -1,11 +1,11 @@
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const { app, BrowserWindow, WebContentsView, session } = require('electron');
+const { app, BrowserWindow, WebContentsView, session, background, createTestWindow } = require('./test-electron.cjs');
 const { DesktopBrowser } = require('../browser.cjs');
 
 app.whenReady().then(async () => {
-  const browser = new DesktopBrowser({ BrowserWindow, WebContentsView, session });
-  const host = new BrowserWindow({ show: true, width: 1000, height: 700 });
+  const browser = new DesktopBrowser({ BrowserWindow, WebContentsView, session, background });
+  const host = createTestWindow({ width: 1000, height: 700 });
   const deadline = setTimeout(() => { console.error('FAIL: switching exceeded 30 seconds'); app.exit(1); }, 30000);
   try {
     await host.loadURL('data:text/html,<h1>Browser switch test</h1>');

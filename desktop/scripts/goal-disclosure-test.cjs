@@ -1,12 +1,12 @@
 // Isolated native DOM regression using the production disclosure setup.
-const { app, BrowserWindow } = require('electron');
+const { app, createTestWindow } = require('./test-electron.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const ts = require('../../web/node_modules/typescript');
 app.setPath('userData', fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'tcode-goal-disclosure-')));
 app.whenReady().then(async () => {
-  const window = new BrowserWindow({ show: false });
+  const window = createTestWindow();
   try {
     await window.loadURL('data:text/html,<div class="composer-input-card" style="width:500px"><details><summary>Goal</summary><button>Inside</button></details></div><button id="outside">Outside</button>');
     const source = fs.readFileSync(path.resolve(__dirname, '../../web/src/components/MessageInput.tsx'), 'utf8');

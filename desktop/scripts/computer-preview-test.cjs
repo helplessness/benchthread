@@ -1,4 +1,5 @@
 // Native streaming acceptance against an animated fixture, without model calls.
+if (require('./test-electron.cjs').skipUnlessVisible()) return;
 const { app, BrowserWindow, WebContentsView, ipcMain, desktopCapturer } = require('electron');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');

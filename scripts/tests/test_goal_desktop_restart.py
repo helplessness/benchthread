@@ -394,13 +394,16 @@ def test_goal_survives_real_desktop_restart(tmp_path, short_desktop_profile, mon
                 verifyComparison=scenario == "improvement_verified",
                 paperGoal=paper_goal, paperPage=paper_page, paperExcerpt=paper_excerpt, paperStage=paper_stage, paperFinal=paper_final,
                 releaseModel=base + "/fixture-release-model")))
-            env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "LANG", "USER", "LOGNAME") if key in os.environ}
+            env = {key: os.environ[key] for key in (
+                "PATH", "HOME", "TMPDIR", "LANG", "USER", "LOGNAME", "TCODE_DESKTOP_SHOW_TEST_UI",
+            ) if key in os.environ}
             env.update(TCODE_DESKTOP_PYTHON=sys.executable, HOME=str(home))
             if scenario in ("settings", "improvement"):
                 env["TCODE_TEST_REVIEW_SHOT"] = str(tmp_path / "review.png")
             async def desktop(phase):
-                process = await asyncio.create_subprocess_exec(str(electron),
-                    str(repo / "desktop/scripts/goal-restart-e2e.cjs"), phase, str(profile),
+                process = await asyncio.create_subprocess_exec(
+                    "node", str(repo / "desktop/scripts/launch-test.cjs"),
+                    "--fixture", "goal-restart-e2e.cjs", phase, str(profile),
                     env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
                 try:
                     output, _ = await asyncio.wait_for(process.communicate(), timeout=125)

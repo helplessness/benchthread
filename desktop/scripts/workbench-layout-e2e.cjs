@@ -1,7 +1,7 @@
 // After npm --prefix web run build, run from desktop with
 // ./node_modules/.bin/electron scripts/workbench-layout-e2e.cjs
 // Native pointer events, real local backend and a disposable desktop profile.
-const { app, nativeTheme } = require('electron');
+const { app, nativeTheme, createTestWindow } = require('./test-electron.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -171,8 +171,7 @@ async function exercise(win, webURL) {
   fs.writeFileSync(path.join(workspace, '记录说明.md'), '# 记录说明\n\n本地预览测试。', {flag:'wx'});
   if (webAccount) {
     // Same temporary server and cookies, but load the actual Web entry with no Desktop bridge.
-    const { BrowserWindow } = require('electron');
-    const browser = new BrowserWindow({width:1280,height:800,webPreferences:{session:wc.session,sandbox:true,contextIsolation:true}});
+    const browser = createTestWindow({width:1280,height:800,webPreferences:{session:wc.session,sandbox:true,contextIsolation:true}});
     try {
       return await exercise(browser,new URL('/',wc.getURL()).href);
     } catch (error) {
@@ -447,6 +446,15 @@ async function exercise(win, webURL) {
     await click('.studio-rail [aria-label="浏览器"]');
     const attached = () => win.contentView.children.some(view => view.webContents === contents);
     await until(() => destinations.length && attached(), 'manual browser homepage');
+    // A hidden host can finish navigation before the compositor submits the
+    // first page frame. Wait for one before testing the actual detach preview.
+    await until(async () => {
+      try { return !(await contents.capturePage(undefined, { stayHidden: true })).isEmpty(); }
+      catch (error) {
+        if (error.message !== 'UnknownVizError') throw error;
+        return false; // Chromium has not created the first compositor surface yet.
+      }
+    }, 'manual browser first frame');
     await hover('.desktop-browser-address [aria-label="刷新"]');
     assert.ok((await visible('.workbench-hint','刷新')).inside);
     const menuOverBrowser = async (trigger, panel, lastAction, label) => {
@@ -484,7 +492,6 @@ app.on('browser-window-created',(_,win)=>{
   wc.on('did-finish-load',async()=>{
     if (started || !wc.getURL().endsWith('/desktop.html')) return;
     started=true;
-    win.show();
     try { await exercise(win); }
     catch (error) {
       process.exitCode=1;

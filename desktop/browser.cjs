@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { hiddenWindow } = require('./test-ui.cjs');
 const browserPage = require('./browser-page.cjs');
 const {pageToken, quickCommand} = require('./browser-quick.cjs');
 
@@ -134,7 +135,8 @@ function publicSearchResult(row, engine, pageURL) {
 }
 
 class DesktopBrowser {
-  constructor({ BrowserWindow, WebContentsView, session, dialog, shell, Menu }) {
+  constructor({ BrowserWindow, WebContentsView, session, dialog, shell, Menu, background = false }) {
+    this.background = background;
     this.dialog = dialog; this.shell = shell; this.Menu = Menu;
     this.BrowserWindow = BrowserWindow; this.WebContentsView = WebContentsView; this.session = session;
     this.pages = new Map(); this.accountSessions = new Map(); this.accountBusy = new Set(); this.secret = crypto.randomBytes(32).toString('hex');
@@ -254,6 +256,7 @@ class DesktopBrowser {
   }
   async manageAccount({account, profile, url}) {
     if (!/^[a-f0-9]{64}$/.test(profile) || !['login','logout'].includes(account)) throw new Error('invalid_browser_account');
+    if (this.background && account === 'login') throw new Error('interactive_login_unavailable_in_background_test');
     if (this.accountBusy.has(profile)) throw new Error('browser_account_busy');
     this.accountBusy.add(profile);
     try {
@@ -308,7 +311,7 @@ class DesktopBrowser {
     isolated.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
     isolated.setPermissionCheckHandler(() => false);
     if (!existing) isolated.on('will-download', (event, item) => {
-      if (profile) return event.preventDefault();
+      if (this.background || profile) return event.preventDefault();
       if (!page.takenOver || !page.downloadsEnabled) return event.preventDefault();
       const record = { id: crypto.randomUUID(), name: item.getFilename(), state: 'progressing', received: 0, total: item.getTotalBytes() };
       page.downloads.unshift(record); page.downloads.length = Math.min(page.downloads.length, 50);
@@ -330,9 +333,10 @@ class DesktopBrowser {
       });
     });
     const window = new this.BrowserWindow({ title: 'Tcode 浏览器', width: 1200, height: 850, show: false,
+      ...(this.background ? hiddenWindow : {}),
       webPreferences: { session: isolated, sandbox: true, contextIsolation: true, nodeIntegration: false,
-        webSecurity: true, allowRunningInsecureContent: false, devTools: false } });
-    const view = this.WebContentsView ? new this.WebContentsView({ webPreferences: { session: isolated, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, devTools: false, backgroundThrottling: false } }) : null;
+        webSecurity: true, allowRunningInsecureContent: false, devTools: false, disableDialogs: this.background } });
+    const view = this.WebContentsView ? new this.WebContentsView({ webPreferences: { session: isolated, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, devTools: false, backgroundThrottling: false, disableDialogs: this.background } }) : null;
     const contents = view ? view.webContents : window.webContents;
     if (view) { window.contentView.addChildView(view); view.setBounds({ x: 0, y: 0, width: 1200, height: 850 }); }
     contents.on('will-attach-webview', event => event.preventDefault());
@@ -419,6 +423,7 @@ class DesktopBrowser {
   async panel(sessionName, host, payload) {
     const page = [...this.pages.values()].reverse().find(item => item.session === sessionName && !item.closed);
     const action = payload.action;
+    if (this.background && ['print', 'menu', 'reveal-download'].includes(action)) throw new Error('native_ui_unavailable_in_background_test');
     if (!page || !page.view || (!page.takenOver && !['state', 'detach', 'close'].includes(action))) throw new Error('browser_human_control_required');
     const wc = page.contents;
     let preview;

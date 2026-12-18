@@ -19,6 +19,7 @@ files:
   - native.cjs
   - recovery.cjs
   - test-instance.cjs
+  - test-ui.cjs
   - project-create.cjs
   - model-secrets.cjs
   - computer.cjs

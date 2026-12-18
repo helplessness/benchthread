@@ -1,5 +1,5 @@
 // Use the isolated fixture documented in docs/wiki/reader-sources.md.
-const { app, BrowserWindow } = require('electron');
+const { app, createTestWindow } = require('./test-electron.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -55,8 +55,8 @@ async function drag(window, offset) {
 }
 
 app.whenReady().then(async () => {
-  const window = new BrowserWindow({
-    width:1100, height:780, show:false, webPreferences:{partition:'wiki-source-test', backgroundThrottling:false},
+  const window = createTestWindow({
+    width:1100, height:780, webPreferences:{partition:'wiki-source-test', backgroundThrottling:false},
   });
   setTimeout(() => app.exit(1), 45000);
   try {

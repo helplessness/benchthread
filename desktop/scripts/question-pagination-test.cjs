@@ -1,10 +1,10 @@
 // Real Solid components in a hidden, offline window; no backend or real profile.
-const { app, BrowserWindow } = require('electron');
+const { app, createTestWindow } = require('./test-electron.cjs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const assert = require('node:assert/strict');
 app.whenReady().then(async () => {
-  const win = new BrowserWindow({ show: false, width: 900, height: 700 });
+  const win = createTestWindow({ width: 900, height: 700 });
   win.webContents.on('console-message', details => { if (details.level === 'error') console.error(details.message); });
   try {
     const web = path.resolve(__dirname, '../../web');

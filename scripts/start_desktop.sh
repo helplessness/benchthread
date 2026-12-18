@@ -73,11 +73,16 @@ if [ ! -f web/dist/desktop.html ] || [ -n "$(find packages/tcode-panel-sdk/index
 fi
 if [ "$MANAGED_E2E" = 1 ]; then
     node desktop/scripts/prepare-preview-input.cjs
-    exec node desktop/scripts/managed-e2e.cjs
+    exec node desktop/scripts/managed-e2e.cjs "$@"
 fi
 # Desktop loads its own service configuration and an isolated runtime root.
 # No existing Web process is reused or terminated.
 if [ "${#DESKTOP_ARGS[@]}" -gt 0 ]; then
+    for argument in "${DESKTOP_ARGS[@]}"; do
+        if [ "$argument" = "--test-instance" ] || [ "$argument" = "--smoke-test" ]; then
+            exec npm --prefix desktop run dev:test -- "${DESKTOP_ARGS[@]}"
+        fi
+    done
     exec npm --prefix desktop run dev -- "${DESKTOP_ARGS[@]}"
 fi
 exec npm --prefix desktop run dev

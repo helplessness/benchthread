@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { launchManagedDesktop } = require('../managed-launch.cjs');
+const { showTestUI } = require('../test-ui.cjs');
 
 const projectRoot = path.resolve(__dirname, '../..');
 const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-desktop-e2e-'));
@@ -11,7 +12,7 @@ const electron = path.join(projectRoot, 'desktop/node_modules/electron/dist/Elec
 const append = event => fs.appendFileSync(logPath, `${JSON.stringify({ at: new Date().toISOString(), ...event })}\n`, { mode: 0o600 });
 const launch = launchManagedDesktop({
   executable: electron,
-  args: [path.join(projectRoot, 'desktop')],
+  args: [path.join(projectRoot, 'desktop'), showTestUI() ? '--show-test-ui' : '--start-hidden'],
   cwd: projectRoot,
   env: { ...process.env, TCODE_DESKTOP_MANAGED_E2E: '1', TCODE_DESKTOP_LIFECYCLE_LOG: logPath },
   onEvent: event => { append(event); if (event.type === 'stderr') process.stderr.write(event.line); },

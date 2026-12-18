@@ -1,13 +1,12 @@
 // Invoked twice by test_goal_desktop_restart.py. Each invocation runs the real desktop.
-const { app } = require('electron');
+const { app, background, args } = require('./test-electron.cjs');
 // This fixture uses only an environment credential, never the operator's macOS Keychain.
 app.commandLine.appendSwitch('use-mock-keychain');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const fixtures = require('../test-instance.cjs');
-const [phase, profile] = process.argv.slice(2);
-if (['delivery', 'read_retry'].includes(phase) || phase.startsWith('goal_inputs') || phase.startsWith('verification_')) require('./rsi-background-e2e.cjs');
+const [phase, profile] = args;
 const fixture = JSON.parse(fs.readFileSync(path.join(profile, 'fixture.json'), 'utf8'));
 let articleVisits = 0;
 if (phase === 'paper_browser') {
@@ -32,6 +31,10 @@ fixtures.createTestInstance = () => ({ root: profile, environment: fixture.envir
 const statePath = path.join(profile, 'restart-checkpoint.json');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 let started = false;
+const windowEvents = [];
+if (background) app.on('browser-window-created', (_, win) => {
+  for (const event of ['show', 'focus']) win.on(event, () => windowEvents.push(event));
+});
 const timer = setTimeout(() => { console.error('Desktop did not complete phase:', phase); app.quit(); process.exitCode = 1; }, 110000);
 
 app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load', async () => {
@@ -121,6 +124,15 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
   const getGoal = async scope => (await api('/api/sessions/' + scope.sid + '/goal?workspace_id=' + encodeURIComponent(scope.workspace))).goal;
   const completions = async scope => (await api('/api/async-completions?session_id=' + scope.sid)).events;
   try {
+    if (background) {
+      // Cover reactivation as well as the initial window state. Hiding an
+      // already shown window would still have interrupted the foreground app.
+      app.emit('activate', {}, true);
+      app.emit('second-instance', {}, [], process.cwd(), {});
+      assert(!win.isVisible(), 'The isolated desktop must stay hidden');
+      assert(!win.isFocused(), 'The isolated desktop must not take focus');
+      assert.equal(win.isFocusable(), false);
+    }
     await until('desktop', () => button('新建任务'));
     if (phase.startsWith('verification_') ||
         ['before', 'settings', 'stream', 'stage', 'paper_browser', 'improvement', 'delivery', 'read_retry', 'poll_switch', 'goal_inputs', 'goal_inputs_ask'].includes(phase)) {
@@ -175,7 +187,6 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       return;
     }
     if (phase === 'read_retry') {
-      assert(!win.isVisible());
       const workspace = 'restart-fixture';
       const dir = path.join(profile, 'runtime/workdirs/admin_tenant/local-user', workspace);
       const file = path.join(dir,'counts.json');
@@ -203,7 +214,6 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       return;
     }
     if (phase.startsWith('goal_inputs')) {
-      assert(!win.isVisible());
       const workspace = 'restart-fixture';
       const dir = path.join(profile, 'runtime/workdirs/admin_tenant/local-user', workspace);
       fs.writeFileSync(path.join(dir, 'count.ts'), '// ' + 'x'.repeat(1700) + '\nexport const rank = n => n + 3;\n');
@@ -254,7 +264,6 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       return;
     }
     if (phase.startsWith('verification_')) {
-      assert(!win.isVisible());
       const expected = phase === 'verification_failed' ? '验收未通过' : '验收暂不可用';
       await select('enable goal mode', toggle);
       await until('goal armed', () => run(s => document.querySelector(s)?.checked, toggle));
@@ -284,7 +293,6 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       return;
     }
     if (phase === 'delivery') {
-      assert(!win.isVisible());
       const workspace = 'restart-fixture';
       const dir = path.join(profile, 'runtime/workdirs/admin_tenant/local-user', workspace);
       await select('settings search', '.studio-command-trigger');
@@ -839,6 +847,10 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
     process.exitCode = 1;
   } finally {
     clearTimeout(timer);
+    if (windowEvents.length) {
+      console.error('Unexpected background window events:', windowEvents);
+      process.exitCode = 1;
+    }
     app.quit();
   }
 }));

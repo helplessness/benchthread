@@ -1,5 +1,5 @@
 // Real Electron renderer, isolated fixture routes; no user profile or backend.
-const { app, BrowserWindow } = require('electron');
+const { app, createTestWindow, args } = require('./test-electron.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -13,9 +13,9 @@ const workspace = 'file-preview-fixture';
 
 app.whenReady().then(async () => {
   let server;
-  const win = new BrowserWindow({ show: false, webPreferences: { sandbox: true } });
+  const win = createTestWindow({ webPreferences: { sandbox: true } });
   try {
-    const [docx, xlsx, pptx] = process.argv.slice(-3).map(file => fs.readFileSync(file));
+    const [docx, xlsx, pptx] = args.slice(-3).map(file => fs.readFileSync(file));
     const samples = { 'a.docx': docx, 'a.xlsx': xlsx, 'a.pptx': pptx };
     const text = { 'a.md': '# Preview heading\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\n<img src="bad" onerror="window.markdownRan=true">', 'a.csv': 'name,note\n"a,b",hello' };
     const { createServer } = await import(pathToFileURL(path.join(web, 'node_modules/vite/dist/node/index.js')));

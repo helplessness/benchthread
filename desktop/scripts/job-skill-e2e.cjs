@@ -1,5 +1,5 @@
 // Run with Electron from this source checkout. No user profile or compute is used.
-const { app } = require('electron');
+const { app } = require('./test-electron.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -84,13 +84,15 @@ fixture.listen(0, '127.0.0.1', () => {
     if (started || !wc.getURL().includes('/desktop.html')) return;
     started = true;
     try {
-      let catalog;
+      let skill;
       for (let i = 0; i < 30; i++) {
-        catalog = await wc.executeJavaScript("fetch('/api/skills').then(r => r.json())");
-        if (catalog.skills?.some(s => s.name === 'desktop-fixture-skill')) break;
+        const catalog = await wc.executeJavaScript("fetch('/api/skills').then(r => r.json())");
+        // A hidden window can load before gateway discovery finishes. The
+        // direct resource with the same name can already be in the catalog.
+        skill = catalog.skills?.find(s => s.name === 'desktop-fixture-skill');
+        if (skill?.source === 'mcp:job-protocol-mcp') break;
         await new Promise(resolve => setTimeout(resolve, 300));
       }
-      const skill = catalog.skills?.find(s => s.name === 'desktop-fixture-skill');
       assert(skill, 'Missing forwarded skill in desktop catalog');
       assert.equal(skill.source, 'mcp:job-protocol-mcp');
       const run = (fn, ...args) => wc.executeJavaScript('(' + fn + ')(...' + JSON.stringify(args) + ')');

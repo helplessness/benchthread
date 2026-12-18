@@ -18,12 +18,12 @@ async function main() {
     fs.writeFileSync(path.join(root,'page/index.html'), `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self' data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'none'"><meta name="viewport" content="width=device-width,initial-scale=1">${styles}<style>body{margin:16px;font-family:system-ui;background:#f7f5fa}main{max-width:1080px;margin:auto}</style></head><body><div id="root"></div><script type="module" src="entry.js"></script></body></html>`);
     const env = {...process.env,TCODE_OFFLINE_RENDER_ROOT:root};
     delete env.ELECTRON_RUN_AS_NODE;
-    const child = require('node:child_process').spawnSync(require('../node_modules/electron'),[__filename],{env,stdio:'inherit',timeout:60000});
+    const child = require('node:child_process').spawnSync(process.execPath,[path.join(__dirname,'launch-test.cjs'), '--fixture', path.basename(__filename), ...process.argv.slice(2)],{env,stdio:'inherit',timeout:60000});
     assert.equal(child.status,0,child.error?.message || 'Offline renderer failed');
     console.log(`Offline screenshots: ${root}/desktop.png, ${root}/narrow.png`);
     return;
   }
-  const {app,BrowserWindow,session} = require('electron');
+  const {app,createTestWindow,session} = require('./test-electron.cjs');
   const root = process.env.TCODE_OFFLINE_RENDER_ROOT;
   assert.ok(root);
   app.setPath('userData',path.join(root,'profile'));
@@ -31,7 +31,7 @@ async function main() {
   await app.whenReady();
   let blocked = 0;
   session.defaultSession.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*','ws://*/*','wss://*/*']},(_details,done)=>{blocked++;done({cancel:true});});
-  const win = new BrowserWindow({show:false,width:1100,height:1000,webPreferences:{nodeIntegration:false,contextIsolation:true,backgroundThrottling:false}});
+  const win = createTestWindow({width:1100,height:1000,webPreferences:{nodeIntegration:false,contextIsolation:true,backgroundThrottling:false}});
   win.webContents.on('console-message', event => console.error('Renderer:',event.message));
   const evaluate = script => win.webContents.executeJavaScript(script);
   const wait = (script, run = evaluate) => run(`new Promise((resolve,reject)=>{const start=Date.now();const poll=()=>{if(${script})resolve(true);else if(Date.now()-start>5000)reject(new Error('Offline condition timed out: '+${JSON.stringify(script)}));else setTimeout(poll,20)};poll()})`);

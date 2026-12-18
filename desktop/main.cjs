@@ -1,4 +1,5 @@
-const { app, BrowserWindow, WebContentsView, protocol, Menu, Tray, nativeImage, nativeTheme, dialog, shell, session, ipcMain, Notification, desktopCapturer, globalShortcut, powerMonitor, clipboard, systemPreferences, safeStorage, screen } = require('electron');
+const { app, BrowserWindow, WebContentsView, protocol, Menu, Tray, nativeImage, nativeTheme, dialog: nativeDialog, shell, session, ipcMain, Notification, desktopCapturer, globalShortcut, powerMonitor, clipboard, systemPreferences, safeStorage, screen } = require('electron');
+const { configureTestUI, hiddenWindow } = require('./test-ui.cjs');
 const { spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
@@ -25,8 +26,11 @@ const projectRoot = app.isPackaged ? process.resourcesPath : path.resolve(__dirn
 const computerNativePath = app.isPackaged ? path.join(process.resourcesPath, 'computer/preview-input.node')
   : path.join(__dirname, 'vendor/preview-input.node');
 const smoke = process.argv.includes('--smoke-test');
-const startHidden = process.argv.includes('--start-hidden');
-const testInstance = process.argv.includes('--test-instance') ? createTestInstance(app.getPath('temp'), process.env,
+const isolated = process.argv.includes('--test-instance');
+const managedE2E = !isolated && process.env.TCODE_DESKTOP_MANAGED_E2E === '1';
+const { background: backgroundTest, dialog, windowOptions } = configureTestUI(
+  { app, dialog: nativeDialog }, isolated || smoke || managedE2E);
+const testInstance = isolated ? createTestInstance(app.getPath('temp'), process.env,
   process.env.TCODE_DESKTOP_TEST_LOGIN_CONFIG ? readTestLogin(process.env.TCODE_DESKTOP_TEST_LOGIN_CONFIG) : undefined) : undefined;
 if (testInstance) {
   app.setName('TCode Desktop Test');
@@ -69,7 +73,6 @@ let pendingComputerPanelRequest = 0;
 let pendingComputerPanelApproval = '';
 let presentedComputerApproval = '';
 let computerStart;
-const managedE2E = !testInstance && process.env.TCODE_DESKTOP_MANAGED_E2E === '1';
 const lifecycleLog = managedE2E ? process.env.TCODE_DESKTOP_LIFECYCLE_LOG : '';
 let quitReason = '';
 
@@ -116,7 +119,7 @@ function requestComputerPanelOpen(approvalKey = '') {
   // A passive approval request must not move focus away from the user's work.
   // The explicit menu shortcut still opens the window normally.
   if (!approvalKey) showWindow();
-  else if (window && !window.isDestroyed() && !window.isFocused()) window.flashFrame(true);
+  else if (!backgroundTest && window && !window.isDestroyed() && !window.isFocused()) window.flashFrame(true);
   pendingComputerPanelRequest = ++computerPanelRequest;
   pendingComputerPanelApproval = String(approvalKey || '');
   if (window && !window.isDestroyed()) {
@@ -133,7 +136,7 @@ function requestComputerPermissionGuidance() {
   requestComputerPanelOpen('permissions');
   // Request a native prompt once per app launch, never on status polling.
   // The user's decision remains authoritative; this does not grant permission.
-  if (process.platform === 'darwin' && state?.enabled && state.permissions?.identity_verified
+  if (!backgroundTest && process.platform === 'darwin' && state?.enabled && state.permissions?.identity_verified
       && state.permissions.accessibility === false && !accessibilityPromptRequested) {
     accessibilityPromptRequested = true;
     try { systemPreferences.isTrustedAccessibilityClient(true); }
@@ -205,6 +208,10 @@ async function projectRequests(confirmation = false) {
   return Object.assign(request, {check});
 }
 const folderRoute = id => '/api/desktop/project-roots?' + new URLSearchParams({workspace_id:id});
+
+function requireInteractiveDesktop() {
+  if (backgroundTest) throw new Error('后台测试不打开系统界面。需要交互时请使用 --show-test-ui。');
+}
 
 function installNativeHandlers() {
   ipcMain.handle('desktop:set-theme', (event, theme) => {
@@ -307,6 +314,7 @@ function installNativeHandlers() {
   });
   ipcMain.handle('desktop:workspace', async (event, payload) => {
     assertSender(event, window, origin);
+    requireInteractiveDesktop();
     if (!payload || !['finder', 'terminal'].includes(payload.action) || typeof payload.workspaceId !== 'string' || !payload.workspaceId.trim()) throw new Error('请选择工作区');
     const cookies = await window.webContents.session.cookies.get({ url: origin });
     const response = await fetch(`${origin}/api/desktop/workspace?${new URLSearchParams({ workspace_id: payload.workspaceId })}`, {
@@ -332,6 +340,7 @@ function installNativeHandlers() {
   });
   ipcMain.handle('desktop:open-file', async (event, payload) => {
     assertSender(event, window, origin);
+    requireInteractiveDesktop();
     const file = await resolveWorkspaceFile(payload);
     if (payload.chooseApp) {
       const choice = await dialog.showOpenDialog(window, {
@@ -350,6 +359,7 @@ function installNativeHandlers() {
   });
   ipcMain.handle('desktop:reveal-file', async (event, payload) => {
     assertSender(event, window, origin);
+    requireInteractiveDesktop();
     shell.showItemInFolder(await resolveWorkspaceFile(payload));
     return { success: true };
   });
@@ -377,7 +387,7 @@ function installNativeHandlers() {
   ipcMain.handle('desktop:notify', (event, value) => {
     assertSender(event, window, origin);
     if (!value || typeof value.id !== 'string' || value.id.length > 256 || typeof value.title !== 'string' || typeof value.body !== 'string') throw new Error('无效通知');
-    if (!Notification.isSupported() || notified.has(value.id)) return false;
+    if (backgroundTest || !Notification.isSupported() || notified.has(value.id)) return false;
     notified.add(value.id);
     if (notified.size > 1000) notified.delete(notified.values().next().value);
     const notification = new Notification({ title: value.title.slice(0, 100), body: value.body.slice(0, 300) });
@@ -397,6 +407,7 @@ function installNativeHandlers() {
   });
   ipcMain.handle('desktop:computer-permission', async (event, permission) => {
     assertSender(event, window, origin);
+    requireInteractiveDesktop();
     const urls = {
       accessibility: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
       screen_recording: 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
@@ -480,7 +491,7 @@ function installNativeHandlers() {
 }
 
 function showWindow() {
-  if (!window || window.isDestroyed()) return;
+  if (backgroundTest || !window || window.isDestroyed()) return;
   if (window.isMinimized()) window.restore();
   window.show();
   window.focus();
@@ -510,7 +521,7 @@ function showStatus(title, detail, { calibration = false } = {}) {
 }
 
 async function openExternal(url) {
-  if (!isExternalLink(url)) return;
+  if (backgroundTest || !isExternalLink(url)) return;
   const { response } = await dialog.showMessageBox(window, {
     type: 'question', message: '在系统应用中打开链接？', detail: url,
     buttons: ['打开', '取消'], defaultId: 0, cancelId: 1,
@@ -534,8 +545,12 @@ async function start({ coldStart = false } = {}) {
     if (!fs.existsSync(runtimeEntry)) throw new Error(app.isPackaged
       ? '安装包中的 TCode 后端缺失，请重新安装应用。'
       : '未找到桌面 Python 环境。请先运行 scripts/start_desktop.sh，或设置 TCODE_DESKTOP_PYTHON。');
-    if (!browser) { browser = new DesktopBrowser({ BrowserWindow, WebContentsView, session, dialog, shell, Menu }); await browser.start(); }
-    backend = startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecutable, environment: {...(testInstance?.environment || process.env), ...secrets.read()}, computer: computer?.startupPayload(), browser: browser.startupPayload(), onExit: (code, signal) => {
+    if (!browser) { browser = new DesktopBrowser({ BrowserWindow, WebContentsView, session, dialog, shell, Menu, background: backgroundTest }); await browser.start(); }
+    const environment = { ...(testInstance?.environment || process.env), ...secrets.read() };
+    // The gateway opens its database while Python imports the server package,
+    // before desktop_launcher configures the runtime directory.
+    if (testInstance || smoke) environment.TCODE_WORKDIR = runtimeRoot;
+    backend = startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecutable, environment, computer: computer?.startupPayload(), browser: browser.startupPayload(), onExit: (code, signal) => {
       recordLifecycle('backend_exit', { expected: quitting, code, signal });
       if (!starting && !quitting) {
         origin = undefined;
@@ -557,6 +572,7 @@ async function start({ coldStart = false } = {}) {
       })`).catch(() => {});
     }
     await window.loadURL(`${origin}/desktop.html`);
+    if (backgroundTest && testInstance) console.log('独立测试工作台已在后台加载。');
     // Loading a large session history can take a while. Do not reclaim focus
     // from an application the user switched to in the meantime.
     if (window.isVisible() && window.isFocused()) showWindow();
@@ -636,16 +652,19 @@ async function start({ coldStart = false } = {}) {
     if (backend) await backend.stop();
     origin = undefined;
     await showStatus('TCode 启动失败', `${error.message}\n\n日志：${logPath}\n可从应用菜单查看日志或重试。`);
-    if (smoke) { console.error(error.message); process.exitCode = 1; app.quit(); }
+    if (backgroundTest || smoke) console.error(error.message);
+    if (smoke) { process.exitCode = 1; app.quit(); }
     else if (!quitting) recovery?.schedule('startup-failure');
     return false;
   } finally { starting = false; }
 }
 
-if (!app.requestSingleInstanceLock()) {
+if (!app.requestSingleInstanceLock({ backgroundTest })) {
   app.quit();
 } else {
-  app.on('second-instance', showWindow);
+  app.on('second-instance', (_event, _args, _cwd, data) => {
+    if (!data?.backgroundTest) showWindow();
+  });
   app.on('activate', () => {
     // A tray popup already owns focus; raising the main window would dismiss it.
     if (!trayPanel?.isVisible()) showWindow();
@@ -751,10 +770,10 @@ if (!app.requestSingleInstanceLock()) {
       throw error;
     });
     window = new BrowserWindow({
-      show: !startHidden,
+      ...windowOptions,
       title: testInstance ? 'TCode Desktop · 独立测试' : 'TCode Desktop', width: 1440, height: 960, minWidth: 980, minHeight: 680,
       backgroundColor: '#f7f8f7',
-      webPreferences: { session: desktopSession, preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, backgroundThrottling: false },
+      webPreferences: { session: desktopSession, preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, backgroundThrottling: false, disableDialogs: backgroundTest },
     });
     if (testInstance) window.on('page-title-updated', event => event.preventDefault());
     window.on('focus', () => window.flashFrame(false));
@@ -766,15 +785,25 @@ if (!app.requestSingleInstanceLock()) {
       window.webContents.send('desktop:computer-panel-outside');
     });
     installNativeHandlers();
-    desktopSession.on('will-download', (_event, item, contents) => {
+    desktopSession.on('will-download', (event, item, contents) => {
       // Chromium owns the file picker and streaming write. Do not accept a
       // renderer-provided local destination or buffer entire artifacts in IPC.
-      item.setSaveDialogOptions({ title: '保存到本地', buttonLabel: '保存' });
       const downloadUrl = item.getURL();
       const owner = contents === window.webContents ? contents : undefined;
-      item.once('done', async (_done, state) => {
+      const report = state => {
         if (owner && !owner.isDestroyed()) owner.send('desktop:download-result', { url: downloadUrl, state });
-        if (state === 'cancelled') return;
+      };
+      // Only a main-process fixture may supply a destination in a hidden test.
+      // preventDefault cancels the item without emitting its "done" event.
+      if (backgroundTest && !item.getSavePath()) {
+        event.preventDefault();
+        report('cancelled');
+        return;
+      }
+      if (!backgroundTest) item.setSaveDialogOptions({ title: '保存到本地', buttonLabel: '保存' });
+      item.once('done', async (_done, state) => {
+        report(state);
+        if (backgroundTest || state === 'cancelled') return;
         if (state !== 'completed') {
           await dialog.showMessageBox(window, { type: 'error', message: '文件未能保存', detail: '请检查网络和目标目录后重试。' });
           return;
@@ -793,14 +822,15 @@ if (!app.requestSingleInstanceLock()) {
     window.webContents.setWindowOpenHandler(({ url, frameName, referrer }) => {
       const target = servicePreviewTarget(url);
       if (target) {
-        void projectRequests().then(request => openServicePreview({ BrowserWindow, session, request, target, parent: window }))
+        void projectRequests().then(request => openServicePreview({ BrowserWindow, session, request, target, parent: window, background: backgroundTest }))
           .catch(() => dialog.showMessageBox(window, { type: 'warning', message: '无法打开沙箱服务预览' }));
         return { action: 'deny' };
       }
       // 仅允许主界面的只读研究地图空窗口；不继承原生能力桥。
       if (isResearchMapPopup({ url, frameName, referrer }, origin)) {
         return { action: 'allow', overrideBrowserWindowOptions: { title: '研究地图', width: 1280, height: 900,
-          webPreferences: { preload: '', nodeIntegration: false, contextIsolation: true, sandbox: true } } };
+          ...(backgroundTest ? hiddenWindow : {}),
+          webPreferences: { preload: '', nodeIntegration: false, contextIsolation: true, sandbox: true, disableDialogs: backgroundTest } } };
       }
       void openExternal(url); return { action: 'deny' };
     });
@@ -842,17 +872,19 @@ if (!app.requestSingleInstanceLock()) {
     powerMonitor.on('suspend', () => { computer?.revoke('system_suspend'); emitComputerState(); });
     powerMonitor.on('lock-screen', () => { lockEvent = true; computer?.revoke('screen_locked'); emitComputerState(); });
     powerMonitor.on('unlock-screen', () => { lockEvent = false; });
-    const icon = nativeImage.createFromPath(path.join(__dirname, 'assets/tcodeTemplate.png')).resize({ width: 18, height: 18 });
-    icon.setTemplateImage(true);
-    tray = new Tray(icon);
-    trayPanel = createTrayPanel({ BrowserWindow, ipcMain, screen, tray, nativeImage,
-      getState: () => computer?.publicState(), getPreview: computerPreview,
-      showWindow, quit: () => requestQuit('tray_quit') });
+    if (!backgroundTest) {
+      const icon = nativeImage.createFromPath(path.join(__dirname, 'assets/tcodeTemplate.png')).resize({ width: 18, height: 18 });
+      icon.setTemplateImage(true);
+      tray = new Tray(icon);
+      trayPanel = createTrayPanel({ BrowserWindow, ipcMain, screen, tray, nativeImage,
+        getState: () => computer?.publicState(), getPreview: computerPreview,
+        showWindow, quit: () => requestQuit('tray_quit') });
+    }
     computerPreviewPanel = createComputerPreview({ host: window, WebContentsView, ipcMain, desktopCapturer,
       getState: () => computer?.publicState(), getTargets: () => computer?.previewTargets() || [],
       stop: () => { computer?.revoke('emergency_stop'); emitComputerState(); } });
     if (computer) computer.watchWindow = key => computerPreviewPanel?.watchWindow(key);
-    Menu.setApplicationMenu(Menu.buildFromTemplate([
+    Menu.setApplicationMenu(backgroundTest ? null : Menu.buildFromTemplate([
       { label: 'TCode Desktop', submenu: [
         { label: '关于 TCode Desktop', click: () => dialog.showMessageBox(window, { message: 'TCode Desktop · 本地开发版', detail: '关闭窗口后任务继续运行。系统唤醒或本地服务异常退出后会自动恢复；远程任务沿用原任务编号继续跟踪。' }) },
         { label: '打开运行数据目录', click: () => shell.openPath(runtimeRoot) },

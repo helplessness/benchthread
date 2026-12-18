@@ -9,15 +9,15 @@ const identity = {email:'fixture@example.invalid', password:'desktop-fixture-onl
 if (!process.versions.electron) {
   const {spawnSync} = require('node:child_process');
   const f = create(require('node:os').tmpdir(),process.env,identity);
-  const electron = path.resolve(__dirname,'../node_modules/electron/dist/Electron.app/Contents/MacOS/Electron');
+  const launcher = path.join(__dirname, 'launch-test.cjs');
   for (const phase of ['create','reopen']) {
-    const child = spawnSync(electron,[__filename],{stdio:'inherit',timeout:90000,
+    const child = spawnSync(process.execPath,[launcher, '--fixture', path.basename(__filename), ...process.argv.slice(2)],{stdio:'inherit',timeout:90000,
       env:{...process.env,BENCHTHREAD_FIXTURE_PHASE:phase,BENCHTHREAD_FIXTURE:JSON.stringify(f)}});
     if(child.status !== 0) process.exit(child.status || 1);
   }
   console.log('PASS: isolated Electron relaunched with the same project state'); return;
 }
-const { app, dialog } = require('electron');
+const { app, dialog } = require('./test-electron.cjs');
 const resume = process.env.BENCHTHREAD_FIXTURE_PHASE === 'reopen';
 const http = require('node:http');
 let marker = '验收样本' + require('node:crypto').randomBytes(6).toString('hex');

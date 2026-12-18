@@ -1,5 +1,6 @@
 // Isolated real Cua + Python test. Only the child AppKit process may receive
 // input. Never use a user's existing permissions database or model service.
+if (require('./test-electron.cjs').skipUnlessVisible()) return;
 const { app, systemPreferences } = require('electron');
 const { spawn, execFileSync } = require('node:child_process');
 const { once } = require('node:events');

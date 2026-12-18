@@ -1,5 +1,5 @@
 // Run with Electron from the desktop directory. Only provider replies and the native dialog answer are fixtures.
-const { app, dialog, ipcMain } = require('electron');
+const { app, dialog, ipcMain } = require('./test-electron.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -410,12 +410,7 @@ app.on('browser-window-created', (_event, win) => win.webContents.on('did-finish
     marker('CHILD_FULL','child-full');
     console.log('PASS: Native task child inherits Ask or Full, with interactive approvals shown on the parent');
     await selectMode('ask');
-    await until('side chat button', () => run(() => {
-      const open = [...document.querySelectorAll('button')].find(b =>
-        b.getClientRects().length && !b.disabled && b.textContent.trim() === '侧边聊天');
-      if (open) open.click();
-      return !!open;
-    }));
+    await click('button[aria-label="打开侧边聊天"]');
     await until('side chat composer', () => run(() => {
       const input = document.querySelector('textarea[aria-label="侧聊问题"]');
       if (!input || input.disabled) return false;

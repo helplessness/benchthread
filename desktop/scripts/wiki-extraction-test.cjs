@@ -1,16 +1,15 @@
 // Run against the real Wiki acceptance routes with an isolated library.
-const { app, BrowserWindow } = require('electron');
+const { app, createTestWindow, args } = require('./test-electron.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const args = process.argv.slice(2);
 const example = args[0] === '--example';
 const [extraction, pdf] = args.slice(example ? 1 : 0).map(file => path.resolve(file));
 if (!extraction || !pdf) throw new Error('Pass [--example] extraction.json source.pdf');
 
 app.whenReady().then(async () => {
-  const desktop = new BrowserWindow({ show: false, width: 1140, height: 840 });
+  const desktop = createTestWindow({ width: 1140, height: 840 });
   const url = `${process.env.TCODE_WIKI_FIXTURE_UI || 'http://127.0.0.1:5189'}/tests/acceptance/wiki-entity-links.html`;
   assert.equal(new URL(url).hostname, '127.0.0.1');
   const timer = setTimeout(() => app.exit(1), 90000);
@@ -204,7 +203,7 @@ app.whenReady().then(async () => {
       await wait(() => find('button', 'CcStP H334N', entitiesSection));
     `);
     const downloadPath = path.join(app.getPath('temp'), 'measurements-' + process.pid + '.xlsx');
-    const download = new Promise(resolve => desktop.webContents.session.once('will-download', (_event, item) => {
+    const download = new Promise(resolve => desktop.webContents.session.prependOnceListener('will-download', (_event, item) => {
       item.setSavePath(downloadPath);
       item.once('done', (_event, status) => resolve(status));
     }));
@@ -228,7 +227,7 @@ app.whenReady().then(async () => {
       (await wait(() => find('#wiki-page-directory button', 'CcStP H334A'))).click();
       await wait(() => find('article button', '2 条待审核资料'));
     `);
-    const narrow = new BrowserWindow({ show: false, width: 390, height: 780 });
+    const narrow = createTestWindow({ width: 390, height: 780 });
     await narrow.loadURL(url);
     await ui(narrow, reading + `
       const table = document.querySelector('table');

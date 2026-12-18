@@ -128,7 +128,21 @@ Agent 浏览器的连续操作、并行判断、按需识图和可选的 Jev 设
 npm --prefix desktop run dev:test
 ```
 
-窗口标题带“独立测试”，可以与正式实例同时运行。每次启动新建系统临时目录 `tcode-isolated-*`，终端会打印准确路径；数据库、工作区、Cookie、浏览器缓存、HOME/XDG 目录、日志和服务配置均独立，不复制现有数据，也不加载开发环境的服务或模型配置。
+独立实例默认在后台加载工作台，可与正式实例同时运行。测试窗口不会显示或抢焦点，也不会注册托盘、发送系统通知或弹出原生确认框。测试脚本可以提供模拟的对话框回答，未提供时按取消处理。按 Ctrl+C 退出手动启动的实例。
+
+只有需要亲眼查看测试界面时，才给本次启动加上 `--show-test-ui`。窗口标题带“独立测试”。
+
+```bash
+npm --prefix desktop run dev:test -- --show-test-ui
+```
+
+自动化脚本也默认在后台渲染，可以照常操作页面和截图。推荐通过统一入口运行，在 macOS 上会在 Electron 加载前就隐藏测试应用的 Dock 图标。下例运行工作台布局测试。
+
+```bash
+npm --prefix desktop run test:electron -- workbench-layout-e2e.cjs
+```
+
+每次运行 `dev:test` 都会新建系统临时目录 `tcode-isolated-*`，终端会打印准确路径。数据库、工作区、Cookie、浏览器缓存、HOME/XDG 目录、日志和服务配置均独立，不复制现有数据，也不加载开发环境的服务或模型配置。
 
 独立测试实例默认也直接进入工作台。专门测试账号认证时，可显式指定 `TCODE_DESKTOP_TEST_LOGIN_CONFIG` 读取测试账号配置。
 
@@ -198,7 +212,9 @@ Node 测试使用仓库内公开的合成样本，不依赖根目录的私有 `t
 TCODE_RUN_DESKTOP_RESTART_E2E=1 .venv/bin/python -m pytest -q -s scripts/tests/test_goal_desktop_restart.py
 ```
 
-三个场景可独立运行：在上述路径后加 `::test_goal_survives_real_desktop_restart[settings]`（整个测试路径用引号包住）只测快捷草稿与模型选择；使用 `[restart]` 测目标恢复；使用 `[stream]` 测等待提示、聊天连接断开后恢复已落库结果及下一条普通消息。恢复场景先后启动两次 Electron，复用同一临时档案，检查待审核刷新、退出期间结果回传、暂停时查看结果与补充指导、手动继续及切回普通聊天。所有场景均使用本机模拟服务，不读取正式配置、不提交 GPU 任务。
+默认会检查窗口从创建到退出是否发生过显示或获取焦点的事件。需要查看重启过程时，可以仅在这条命令前加 `TCODE_DESKTOP_SHOW_TEST_UI=1`，同一次测试启动的各个进程都会显示。请勿将这个开关写入长期环境配置。日常桌面端仍正常显示，原有的 `--start-hidden` 仍支持稍后手动唤起日常窗口。
+
+各场景均可单独运行。例如，将上述测试路径替换为 `'scripts/tests/test_goal_desktop_restart.py::test_goal_survives_real_desktop_restart[settings]'` 只测快捷草稿与模型选择。使用 `[restart]` 测目标恢复，使用 `[stream]` 测等待提示、聊天连接断开后恢复已落库结果及下一条普通消息。恢复场景先后启动两次 Electron，复用同一临时档案，检查待审核刷新、退出期间结果回传、暂停时查看结果与补充指导、手动继续及切回普通聊天。所有场景均使用本机模拟服务，不读取正式配置、不提交 GPU 任务。
 
 ## 五步实施与当前边界
 
@@ -276,4 +292,4 @@ TCODE_RUN_DESKTOP_RESTART_E2E=1 .venv/bin/python -m pytest -q -s scripts/tests/t
 
 模型操作仍以获准的单次观察为依据。坐标凭证超过 45 秒或窗口平移时，输入前最多执行一次本地窗口核验：完整像素、窗口尺寸、图像尺寸必须保持一致，使用新凭证交由原生驱动映射坐标；不延长原凭证的 60 秒寿命，也不重放已执行或结果未知的操作。缩放、内容变化或核验期间停止会阻断输入。动态界面可能需要模型重新观察；连续恢复失败两次后停止自动输入，避免无限循环。
 
-验证命令：`npm --prefix desktop test` 和 `env -u ELECTRON_RUN_AS_NODE npm --prefix desktop run test:computer-preview`。后者用真实 Electron 视频轨道验证持续更新、收起/关闭/停止/结束释放、重新打开及失败后重连；不调用模型，也不代表真实业务任务已完成。
+运行 `npm --prefix desktop test` 可执行常规单元测试。实时预览、原生点击反馈、原生字段输入三项专项检查依赖真实屏幕窗口，默认输出 `SKIP`。需要查看时运行 `env -u ELECTRON_RUN_AS_NODE npm --prefix desktop run test:computer-preview -- --show-test-ui`，可将脚本名换成 `test:computer-feedback` 或 `test:computer-field`。预览检查用真实 Electron 视频轨道验证持续更新、收起、关闭、停止、结束释放、重新打开及失败后重连。测试不调用模型。

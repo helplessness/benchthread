@@ -1,4 +1,5 @@
 const { randomUUID } = require('node:crypto');
+const { hiddenWindow } = require('./test-ui.cjs');
 
 const previewHost = 'tcode-service.invalid';
 const previewScheme = 'tcode-service';
@@ -25,7 +26,7 @@ function registerServicePreviewProtocol(protocol) {
   }]);
 }
 
-async function openServicePreview({ BrowserWindow, session, request, target, parent }) {
+async function openServicePreview({ BrowserWindow, session, request, target, parent, background = false }) {
   const {path, ...scope} = target;
   const isolated = session.fromPartition(`service-preview-${randomUUID()}`, { cache: false });
   const isPreviewURL = raw => {
@@ -64,7 +65,8 @@ async function openServicePreview({ BrowserWindow, session, request, target, par
   });
   const preview = new BrowserWindow({
     parent, width: 1024, height: 760, title: `沙箱服务 · ${scope.port}`,
-    webPreferences: { session: isolated, nodeIntegration: false, contextIsolation: true, sandbox: true, webviewTag: false },
+    ...(background ? hiddenWindow : {}),
+    webPreferences: { session: isolated, nodeIntegration: false, contextIsolation: true, sandbox: true, webviewTag: false, disableDialogs: background },
   });
   preview.on('page-title-updated', event => event.preventDefault());
   preview.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));

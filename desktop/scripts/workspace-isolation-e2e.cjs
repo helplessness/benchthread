@@ -1,5 +1,5 @@
 // Real Electron + local backend. Only provider and native dialog answers are fixtures.
-const {app,dialog}=require('electron');
+const {app,dialog,background}=require('./test-electron.cjs');
 const fs=require('node:fs'), path=require('node:path'), http=require('node:http'), assert=require('node:assert/strict');
 const instances=require('../test-instance.cjs');
 const identity={email:'isolation@example.invalid',password:require('node:crypto').randomUUID(),userId:'fixture'};
@@ -36,6 +36,8 @@ app.on('browser-window-created',(_,win)=>win.webContents.on('did-finish-load',as
  const file=(id,p)=>'/api/files/content?'+new URLSearchParams({workspace_id:id,path:p});
  try{
   await ui("await wait(()=>button('新建任务'))");
+  assert(fs.existsSync(path.join(fixture.root, 'runtime', '.tcode', 'agent-gateway.sqlite3')),
+    'the gateway must initialize inside the isolated runtime');
   const spaces=[];
   for(let i=0;i<2;i++){
    picker=roots[i];const opened=await invoke('openProject');const id=opened.name;spaces.push(id);
@@ -81,7 +83,18 @@ app.on('browser-window-created',(_,win)=>win.webContents.on('did-finish-load',as
   }
   pass('actual sidebar switching A to B and back restores the correct chat and file preview');
   const download=path.join(evidence,'downloaded-A.txt');
-  const completed=new Promise((resolve,reject)=>win.webContents.session.once('will-download',(_e,item)=>{item.setSavePath(download);item.once('done',(_e,state)=>state==='completed'?resolve():reject(Error(state)))}));
+  if (background) {
+    const state = await run(`new Promise((resolve, reject) => {
+      const unsubscribe = window.tcodeDesktop.onDownloadResult(result => {
+        unsubscribe();
+        resolve(result.state);
+      });
+      window.tcodeDesktop.saveFile({workspaceId:${j(a)}, path:'upload/same.txt'}).catch(reject);
+    })`);
+    assert.equal(state, 'cancelled');
+    pass('background download without a fixture destination is cancelled');
+  }
+  const completed=new Promise((resolve,reject)=>win.webContents.session.prependOnceListener('will-download',(_e,item)=>{item.setSavePath(download);item.once('done',(_e,state)=>state==='completed'?resolve():reject(Error(state)))}));
   await invoke('saveFile',{workspaceId:a,path:'upload/same.txt'});await completed;assert.equal(fs.readFileSync(download,'utf8'),'FILE_A_PRIVATE');pass('native Electron download saved exact A bytes');
   assert.equal((await api('/api/files/entry',{workspace_id:a,path:'upload/same.txt',name:'renamed-A.txt'},'PATCH')).status,409);
   await ok('/api/files/entry',{workspace_id:a,path:'@roots/primary/project-only.txt',name:'renamed-A.txt'},'PATCH');
