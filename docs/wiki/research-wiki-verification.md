@@ -134,7 +134,7 @@
 .desktop-venv/bin/python -B -m pytest -q -p no:cacheprovider scripts/tests/test_evidence_*.py scripts/tests/test_wiki*.py scripts/tests/test_paper*.py scripts/tests/test_topic_wiki_review.py scripts/tests/test_platform_compat.py scripts/tests/test_research_read_scope.py --tb=short --disable-warnings
 npm --prefix web test
 npm --prefix web run build
-desktop/node_modules/.bin/electron desktop/scripts/wiki-evidence-e2e.cjs
+node desktop/scripts/launch-test.cjs --fixture wiki-evidence-e2e.cjs
 ```
 
 - 完整源码 Desktop：使用 `desktop/main.cjs` 和本地后端、独立临时用户数据、合成 PDF/表格与本机回环测试模型。检查首屏位置，搜索、收藏、撤回、恢复、缺失修复、双向跳转、原表、PDF 高亮、发布后预览与撤销、缓存与草稿、资料库及会话入口。

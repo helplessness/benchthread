@@ -110,8 +110,8 @@ TCODE_WIKI_FIXTURE_READER=1 TCODE_WIKI_FIXTURE_PORT=8194 python -m scripts.tests
 TCODE_DEV_PROXY=http://127.0.0.1:8194 npm --prefix web run dev -- --host 127.0.0.1 --port 5198 --strictPort
 
 # 终端 3：桌面、窄屏 Web 两种布局
-TCODE_WIKI_FIXTURE_UI=http://127.0.0.1:5198 desktop/node_modules/.bin/electron desktop/scripts/wiki-entity-links-test.cjs --review
-TCODE_WIKI_FIXTURE_UI=http://127.0.0.1:5198 desktop/node_modules/.bin/electron desktop/scripts/wiki-entity-links-test.cjs --review --narrow-web
+TCODE_WIKI_FIXTURE_UI=http://127.0.0.1:5198 node desktop/scripts/launch-test.cjs --fixture wiki-entity-links-test.cjs --review
+TCODE_WIKI_FIXTURE_UI=http://127.0.0.1:5198 node desktop/scripts/launch-test.cjs --fixture wiki-entity-links-test.cjs --review --narrow-web
 ```
 
 `--review` 先验证临时工作区和模拟模型标记，再检查取消不发请求、再次生成只发一次、重新打开后仍可查看待审建议、驳回后可再生成。新建测试环境中，两个宽度还会分别对一个没有基础知识的条目执行首次生成、勾选批准、重新打开，验证再次生成前要求确认。两个命令**依次执行**，以免同时操作临时建议。省略该参数只验证阅读、搜索、跳转和取消。

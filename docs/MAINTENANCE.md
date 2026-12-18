@@ -26,7 +26,7 @@ TCode 的 Web 与 Electron 桌面共用主要界面和 Python 后端；基本聊
 
 - `.venv/bin/python -m pytest -q scripts/tests/test_turn_acceptance.py`：离线检查简单问答、复合请求、验收草案的作用域及隔离。
 - `node desktop/scripts/turn-quality-e2e.cjs --check-cases`：离线检查评分断言和真实模型测试的凭据发送地址；无需模型 Key。该桌面测试仅接受 DeepSeek 官方 HTTPS 地址，不影响产品的自定义模型配置。
-- `desktop/node_modules/.bin/electron desktop/scripts/turn-quality-e2e.cjs`：可选的真实模型桌面验收，需要已构建的桌面前端、后端及本地已配置的 DeepSeek。会消耗模型额度，只用独立工作区的合成数据。覆盖简单问答、故障诊断、约束比较、双来源调研、精确修改和材料缺失。结果及工具回执摘要保存在终端显示的独立实例目录的 `turn-quality-results.json`。这是功能回归，不是跨模型或跨 Harness 的质量排名。
+- `node desktop/scripts/launch-test.cjs --fixture turn-quality-e2e.cjs`：可选的真实模型桌面验收，需要已构建的桌面前端、后端及本地已配置的 DeepSeek。会消耗模型额度，只用独立工作区的合成数据。覆盖简单问答、故障诊断、约束比较、双来源调研、精确修改和材料缺失。结果及工具回执摘要保存在终端显示的独立实例目录的 `turn-quality-results.json`。这是功能回归，不是跨模型或跨 Harness 的质量排名。
 
 ## 数据边界
 

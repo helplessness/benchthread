@@ -1,4 +1,5 @@
-// Run using desktop/node_modules/.bin/electron. Actual renderer, auth cookies, IPC and backend;
+// node desktop/scripts/launch-test.cjs --fixture project-account-desktop-e2e.cjs
+// Actual renderer, auth cookies, IPC and backend;
 // only the macOS file selector and confirmation answers are automated.
 const {app, dialog} = require('./test-electron.cjs');
 const assert = require('node:assert/strict');

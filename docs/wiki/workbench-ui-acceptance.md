@@ -74,7 +74,7 @@
 npm --prefix web run build
 npm --prefix web test
 .desktop-venv/bin/python -B -m pytest -q -p no:cacheprovider scripts/tests/test_evidence_*.py scripts/tests/test_wiki*.py scripts/tests/test_paper*.py scripts/tests/test_topic_wiki_review.py scripts/tests/test_platform_compat.py scripts/tests/test_research_read_scope.py --tb=short --disable-warnings
-desktop/node_modules/.bin/electron desktop/scripts/wiki-evidence-e2e.cjs
+node desktop/scripts/launch-test.cjs --fixture wiki-evidence-e2e.cjs
 ```
 
 本次：生产构建及 TypeScript 通过，前端 167 个文件、747 项通过；后端 256 项及 8 个子测试通过。有构建的体积和依赖提示以及 Python 警告，未作为测试失败。独立桌面脚本 37 个交互场景通过，另有模型请求和缓存断言。包括明暗色来源、切换会话、收藏、审核、单条应用、笔记、归档、来源缺失、后台中断、定位第 17 个条目、仅书目信息和 103 份提案时的刷新。
@@ -89,8 +89,8 @@ TCODE_EVIDENCE_BACKGROUND_INDEX=0 TCODE_EVIDENCE_SEMANTIC_SEARCH=0 TCODE_WIKI_FI
 # 终端 B
 TCODE_DEV_PROXY=http://127.0.0.1:8217 npm --prefix web run dev -- --host 127.0.0.1 --port 5199 --strictPort
 # 终端 C：一次一种
-TCODE_WIKI_FIXTURE_UI=http://127.0.0.1:5199 desktop/node_modules/.bin/electron desktop/scripts/wiki-measurements-test.cjs
-TCODE_WIKI_FIXTURE_UI=http://127.0.0.1:5199 desktop/node_modules/.bin/electron desktop/scripts/wiki-measurements-test.cjs --narrow-web
+TCODE_WIKI_FIXTURE_UI=http://127.0.0.1:5199 node desktop/scripts/launch-test.cjs --fixture wiki-measurements-test.cjs
+TCODE_WIKI_FIXTURE_UI=http://127.0.0.1:5199 node desktop/scripts/launch-test.cjs --fixture wiki-measurements-test.cjs --narrow-web
 ```
 
 测试条件：375 和 1100 像素宽，检查首屏呈现、横向溢出、切换测量时隐藏批准入口、滚动位置恢复、未核实项不可全选、编辑、确认后才发布，以及发布后读取证据。两种宽度均通过。这是 Web 渲染兼容性检查，不是手机真机测试。
@@ -101,9 +101,9 @@ TCODE_WIKI_FIXTURE_UI=http://127.0.0.1:5199 desktop/node_modules/.bin/electron d
 # 终端 A
 TCODE_EVIDENCE_BACKGROUND_INDEX=0 TCODE_EVIDENCE_SEMANTIC_SEARCH=0 TCODE_WIKI_FIXTURE_PORT=8217 TCODE_WIKI_FIXTURE_READER=1 TCODE_WIKI_FIXTURE_SOURCES=1 .desktop-venv/bin/python -B -m scripts.tests.wiki_extraction_fixture
 # 终端 C
-TCODE_WIKI_FIXTURE_UI=http://127.0.0.1:5199 desktop/node_modules/.bin/electron desktop/scripts/wiki-reader-sources-test.cjs
-TCODE_WIKI_FIXTURE_UI=http://127.0.0.1:5199 desktop/node_modules/.bin/electron desktop/scripts/wiki-entity-links-test.cjs --narrow-web
-TCODE_WIKI_FIXTURE_UI=http://127.0.0.1:5199 desktop/node_modules/.bin/electron desktop/scripts/wiki-entity-links-test.cjs --review
+TCODE_WIKI_FIXTURE_UI=http://127.0.0.1:5199 node desktop/scripts/launch-test.cjs --fixture wiki-reader-sources-test.cjs
+TCODE_WIKI_FIXTURE_UI=http://127.0.0.1:5199 node desktop/scripts/launch-test.cjs --fixture wiki-entity-links-test.cjs --narrow-web
+TCODE_WIKI_FIXTURE_UI=http://127.0.0.1:5199 node desktop/scripts/launch-test.cjs --fixture wiki-entity-links-test.cjs --review
 ```
 
 实际检查了键盘和鼠标调整预览宽度、字号、Markdown、可验证的 PDF 高亮与原件、横竖屏、跳转返回、已有基础知识再生成提示及审核。主要入口：前端 PaperWikiWorkspace、WikiMeasurementReview、WikiVerification、WikiEvidenceCenter、WikiSaveAnswerDialog；后台 wiki_turn、wiki_api、session_presenter、文献库和 Wiki 存储。配套参考：[提案审核与会话](review-inbox-and-session.md)、[证据库](evidence-center.md)、[来源阅读](reader-sources.md)、[测量审核](generic-measurement-review.md)。

@@ -1,5 +1,5 @@
 // Opt-in: real Electron, Python backend and configured DeepSeek model. Synthetic inputs only.
-// Run with desktop/node_modules/.bin/electron desktop/scripts/turn-quality-e2e.cjs.
+// Run with node desktop/scripts/launch-test.cjs --fixture turn-quality-e2e.cjs.
 const assert = require('node:assert/strict');
 // These synthetic fixtures specify a compact answer format so the oracle can
 // check each value in its role, not just the presence of the correct keywords.

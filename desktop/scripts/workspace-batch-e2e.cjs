@@ -1,5 +1,5 @@
 // From the repository root after building web/dist:
-// desktop/node_modules/.bin/electron desktop/scripts/workspace-batch-e2e.cjs
+// node desktop/scripts/launch-test.cjs --fixture workspace-batch-e2e.cjs
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');

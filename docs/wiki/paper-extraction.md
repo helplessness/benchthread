@@ -80,7 +80,7 @@
 TCODE_DEV_PROXY=http://127.0.0.1:8091 npm --prefix web run dev -- --host 127.0.0.1 --port 5189 --strictPort
 
 # 终端 3
-desktop/node_modules/.bin/electron desktop/scripts/wiki-extraction-test.cjs --example \
+node desktop/scripts/launch-test.cjs --fixture wiki-extraction-test.cjs --example \
   /tmp/tcode-wiki-demo/reading.json /tmp/tcode-wiki-demo/reading.pdf
 ```
 

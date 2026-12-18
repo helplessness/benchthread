@@ -59,14 +59,14 @@
 ```sh
 npm --prefix web run build
 npm --prefix web test
-desktop/node_modules/.bin/electron desktop/scripts/workbench-layout-e2e.cjs
-desktop/node_modules/.bin/electron desktop/scripts/workbench-layout-e2e.cjs --sidebars
-desktop/node_modules/.bin/electron desktop/scripts/workbench-layout-e2e.cjs --populated-sidebars
-desktop/node_modules/.bin/electron desktop/scripts/workbench-layout-e2e.cjs --web-sidebars
-desktop/node_modules/.bin/electron desktop/scripts/session-menu-bounds-test.cjs
-desktop/node_modules/.bin/electron desktop/scripts/session-workspace-e2e.cjs
-desktop/node_modules/.bin/electron desktop/scripts/composer-menus-e2e.cjs
-desktop/node_modules/.bin/electron desktop/scripts/wiki-evidence-e2e.cjs
+node desktop/scripts/launch-test.cjs --fixture workbench-layout-e2e.cjs
+node desktop/scripts/launch-test.cjs --fixture workbench-layout-e2e.cjs --sidebars
+node desktop/scripts/launch-test.cjs --fixture workbench-layout-e2e.cjs --populated-sidebars
+node desktop/scripts/launch-test.cjs --fixture workbench-layout-e2e.cjs --web-sidebars
+node desktop/scripts/launch-test.cjs --fixture session-menu-bounds-test.cjs
+node desktop/scripts/launch-test.cjs --fixture session-workspace-e2e.cjs
+node desktop/scripts/launch-test.cjs --fixture composer-menus-e2e.cjs
+node desktop/scripts/launch-test.cjs --fixture wiki-evidence-e2e.cjs
 node desktop/scripts/computer-canvas-offline-test.cjs
 .desktop-venv/bin/python -B -m pytest -q scripts/tests/test_human_review_submit_scope.py scripts/tests/test_async_completion_file_preview.py scripts/tests/test_wiki_turn.py tests/test_plugin_panels.py
 ```

@@ -107,7 +107,7 @@
   scripts/tests/test_knowledge_citations.py scripts/tests/test_finding_reviews.py scripts/tests/test_learning_runtime.py
 npm --prefix web test -- --maxWorkers=2
 npm --prefix web run build
-desktop/node_modules/.bin/electron desktop/scripts/wiki-evidence-e2e.cjs
+node desktop/scripts/launch-test.cjs --fixture wiki-evidence-e2e.cjs
 ```
 
 最后一项是独立的离线 Electron 测试，使用临时工作区和模拟模型，不操作日常 Desktop 的资料。用例覆盖单次确认、审核与停止、断线恢复、缓存续审、自动入库、整批撤销、基础知识、只读和人工审核等路径。除了正常路径，还要检查重复点击、漏答、来源变化、策略变化、进程退出、单条事务回滚、跨条目目标晚于来源创建等情况。

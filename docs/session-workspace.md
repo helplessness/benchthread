@@ -40,5 +40,5 @@
 ```sh
 (cd web && npm run build && npm test -- --maxWorkers=4)
 .venv/bin/python -m pytest -q scripts/tests/test_session_excerpts.py scripts/tests/test_finding_reviews.py
-(cd desktop && ./node_modules/.bin/electron scripts/session-workspace-e2e.cjs)
+node desktop/scripts/launch-test.cjs --fixture session-workspace-e2e.cjs
 ```

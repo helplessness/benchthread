@@ -88,8 +88,8 @@ TCODE_WIKI_FIXTURE_MATERIALS=1 TCODE_WIKI_FIXTURE_PORT=8194 .desktop-venv/bin/py
 TCODE_DEV_PROXY=http://127.0.0.1:8194 npm --prefix web run dev -- --host 127.0.0.1 --port 5279 --strictPort
 
 # 终端三：桌面宽度；重启终端一后再执行窄屏
-desktop/node_modules/.bin/electron desktop/scripts/wiki-measurements-test.cjs
-desktop/node_modules/.bin/electron desktop/scripts/wiki-measurements-test.cjs --narrow-web
+node desktop/scripts/launch-test.cjs --fixture wiki-measurements-test.cjs
+node desktop/scripts/launch-test.cjs --fixture wiki-measurements-test.cjs --narrow-web
 ```
 
 本次回归：桌面 Python 环境 175 项相关测试、前端 703 项测试通过，前端生产构建通过。

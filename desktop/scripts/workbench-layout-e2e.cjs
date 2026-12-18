@@ -1,5 +1,5 @@
 // After npm --prefix web run build, run from desktop with
-// ./node_modules/.bin/electron scripts/workbench-layout-e2e.cjs
+// node scripts/launch-test.cjs --fixture workbench-layout-e2e.cjs
 // Native pointer events, real local backend and a disposable desktop profile.
 const { app, nativeTheme, createTestWindow } = require('./test-electron.cjs');
 const assert = require('node:assert/strict');

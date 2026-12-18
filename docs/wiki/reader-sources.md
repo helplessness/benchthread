@@ -55,7 +55,7 @@ npm --prefix web run build
 ```bash
 TCODE_WIKI_FIXTURE_SOURCES=1 TCODE_WIKI_FIXTURE_READER=1 TCODE_WIKI_FIXTURE_PORT=8194 .desktop-venv/bin/python -m scripts.tests.wiki_extraction_fixture
 TCODE_DEV_PROXY=http://127.0.0.1:8194 npm --prefix web run dev -- --host 127.0.0.1 --port 5198 --strictPort
-desktop/node_modules/.bin/electron desktop/scripts/wiki-reader-sources-test.cjs
+node desktop/scripts/launch-test.cjs --fixture wiki-reader-sources-test.cjs
 ```
 
 验收脚本用独立 Electron 窗口加载实际 Wiki 组件，对接临时 API。检查鼠标拖动、复位、键盘操作、字号和宽度记忆、Markdown 安全渲染、证据管理详情、栏目名称、预览切换、高亮不可用时的原页回退及窄屏。结束后停止两个临时服务。

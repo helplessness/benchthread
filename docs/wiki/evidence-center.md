@@ -136,7 +136,7 @@ Agent 仍使用现有的 `paper_wiki_get_page`。读取结论时会得到当前�
 .desktop-venv/bin/python -B -m pytest -q -p no:cacheprovider scripts/tests/test_evidence_*.py scripts/tests/test_wiki*.py scripts/tests/test_paper_ingest*.py scripts/tests/test_topic_wiki_review.py scripts/tests/test_platform_compat.py scripts/tests/test_research_read_scope.py --tb=short --disable-warnings
 npm --prefix web test
 npm --prefix web run build
-desktop/node_modules/.bin/electron desktop/scripts/wiki-evidence-e2e.cjs
+node desktop/scripts/launch-test.cjs --fixture wiki-evidence-e2e.cjs
 ```
 
 仅跑专项测试可使用 `.desktop-venv/bin/python -B -m pytest -q scripts/tests/test_wiki_evidence_center.py`。桌面脚本强制使用隔离测试实例，示例生成器会拒绝日常工作区；如需保存截图，将环境变量 `TCODE_WIKI_CAPTURE_DIR` 指向已存在的空目录。

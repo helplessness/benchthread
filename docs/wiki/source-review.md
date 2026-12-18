@@ -123,5 +123,5 @@ Agent 判断仅比较必要的标题、类型、别名、摘要和是否同源�
 .desktop-venv/bin/python -B -m pytest -q scripts/tests/test_wiki_source_review.py scripts/tests/test_wiki_agent_review.py scripts/tests/test_wiki_background.py
 npm --prefix web test
 npm --prefix web run build
-desktop/node_modules/.bin/electron desktop/scripts/wiki-evidence-e2e.cjs
+node desktop/scripts/launch-test.cjs --fixture wiki-evidence-e2e.cjs
 ```

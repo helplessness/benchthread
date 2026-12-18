@@ -1,4 +1,4 @@
-// Run with: desktop/node_modules/.bin/electron desktop/scripts/smoke-question-ui.cjs
+// node desktop/scripts/launch-test.cjs --fixture smoke-question-ui.cjs
 const { app, createTestWindow } = require('./test-electron.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
