@@ -630,16 +630,26 @@ class SessionManager:
         cls._reconcile_legacy_delete_tombstones(raw_sessions)
 
         # Event Log 是权威来源：无论 SQLite 是否为空，都以可重放投影覆盖查询行。
+        known_deletions = SessionSQLiteStore.verified_deleted_logs()
+        verified = known_deletions.copy()
         for session_id in SessionEventStore.session_ids():
-            projection = SessionEventStore.project(session_id)
+            # Existing rows always require full replay, even on a cache hit.
+            if session_id in raw_sessions:
+                projection = SessionEventStore.project(session_id)
+            else:
+                projection = SessionEventStore.project_for_startup(session_id, verified)
             if bool(projection.get("deleted")):
-                raw_sessions.pop(session_id, None)
-                SessionSQLiteStore.delete(session_id)
+                if session_id in raw_sessions:
+                    raw_sessions.pop(session_id)
+                    SessionSQLiteStore.delete(session_id)
                 continue
             snapshot = projection.get("session")
             if isinstance(snapshot, dict) and snapshot:
                 raw_sessions[session_id] = dict(snapshot)
                 SessionSQLiteStore.upsert(dict(snapshot))
+        SessionSQLiteStore.remember_deleted_logs({
+            sid: digest for sid, digest in verified.items() if known_deletions.get(sid) != digest
+        })
         cls._sessions = {}
         for session_id, data in raw_sessions.items():
             if isinstance(data, dict):
@@ -768,7 +778,6 @@ class SessionManager:
 
         from .events import SessionEventStore
 
-        SessionSQLiteStore.ensure_initialized()
         target_ids = session_ids or list(cls._sessions.keys())
         for session_id in target_ids:
             session = staged_session if staged_session is not None and staged_session.id == session_id else cls._sessions.get(session_id)
@@ -787,10 +796,11 @@ class SessionManager:
                     (related_events_by_session or {}).get(session.id) or []
                 ),
             )
-            SessionSQLiteStore.upsert(snapshot)
-            persisted = SessionSQLiteStore.get(session_id)
-            if persisted:
-                session.current_revision = int(persisted.get("current_revision", 0) or 0)
+            # upsert checks the database identity/schema on every write.
+            # Use the revision of this commit without reloading the full chat.
+            revision = SessionSQLiteStore.upsert(snapshot)
+            if revision is not None:
+                session.current_revision = revision
 
     @classmethod
     async def _save_to_disk_async(

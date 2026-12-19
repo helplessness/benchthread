@@ -357,6 +357,8 @@ class EvidenceLedger:
         extended_sections = 0
         for score, _, entry in selected:
             payload = entry.to_dict()
+            # Local diagnostic logs are not evidence available to the verifier.
+            payload["references"].pop("tool_execution_log_paths", None)
             preview = str(payload.get("content_preview") or "")
             limit = max(preview_chars, 16_000) if entry.tool_name in {"intelligent_page", "canvas", "knowledge_search"} or entry.references.get("hypothesis_map") or entry.references.get("research_changes") else preview_chars
             if entry.references.get("requested_read"):

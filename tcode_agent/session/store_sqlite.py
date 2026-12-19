@@ -618,6 +618,11 @@ class SessionSQLiteStore:
                 current_revision INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS verified_deleted_logs (
+                session_id TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT NOT NULL,
@@ -1148,6 +1153,32 @@ class SessionSQLiteStore:
                 conn.close()
 
     @classmethod
+    def verified_deleted_logs(cls) -> dict[str, str]:
+        """Read startup hints after ensure_initialized, without holding a lock during replay."""
+        with _LOCK:
+            conn = cls._connect()
+            try:
+                return dict(conn.execute("SELECT session_id, fingerprint FROM verified_deleted_logs"))
+            finally:
+                conn.close()
+
+    @classmethod
+    def remember_deleted_logs(cls, updates: dict[str, str]) -> None:
+        if not updates:
+            return
+        with _LOCK:
+            conn = cls._connect()
+            try:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO verified_deleted_logs(session_id, fingerprint) VALUES (?, ?)",
+                        updates.items(),
+                    )
+            finally:
+                conn.close()
+
+    @classmethod
     def load_all(
         cls,
         workdir: Optional[str] = None,
@@ -1212,12 +1243,19 @@ class SessionSQLiteStore:
                 conn.close()
 
     @classmethod
-    def upsert(cls, session_data: dict[str, Any], workdir: Optional[str] = None) -> None:
+    def upsert(cls, session_data: dict[str, Any], workdir: Optional[str] = None) -> Optional[int]:
+        """Commit one complete projection, returning its revision after commit."""
         cls.ensure_initialized(workdir, force_migration=False)
         with _LOCK:
             conn = cls._connect(workdir)
             try:
-                cls._upsert_locked(conn, session_data, storage_workdir=workdir)
+                # _connect uses autocommit. A single browser observation can
+                # update dozens of messages and FTS chunks. Readers must not
+                # see the revision pointer until all its rows are durable.
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    revision = cls._upsert_locked(conn, session_data, storage_workdir=workdir)
+                return revision
             finally:
                 conn.close()
 
@@ -1228,7 +1266,7 @@ class SessionSQLiteStore:
         session_data: dict[str, Any],
         *,
         storage_workdir: Optional[str] = None,
-    ) -> None:
+    ) -> Optional[int]:
         session_id = str(session_data.get("id") or "").strip()
         if not session_id:
             return
@@ -1310,7 +1348,7 @@ class SessionSQLiteStore:
             ),
         )
         if not messages_changed:
-            return
+            return next_revision
 
         conn.execute(
             "DELETE FROM messages WHERE session_id = ? AND session_revision = ?",
@@ -1405,6 +1443,7 @@ class SessionSQLiteStore:
                 max_revisions=_revision_prune_batch(),
                 workdir=storage_workdir,
             )
+        return next_revision
 
     @classmethod
     def _historical_revision_candidates_locked(

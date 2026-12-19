@@ -2294,6 +2294,9 @@ class TaskTool(Tool):
                 **({"verified_browser_answer": run_info["verified_browser_answer"]}
                    if run_info.get("verified_browser_answer") and session.agent_name == "browser"
                    and not child_terminal_error and outcome_status == "completed" else {}),
+                **({"blocked_browser_open": True}
+                   if run_info.get("blocked_browser_open") is True and session.agent_name == "browser"
+                   and child_terminal_error and outcome_status == "blocked" else {}),
                 **large_result_metadata,
                 # A child may stop at its own permission or capability boundary,
                 # but that terminal signal must not cross the task boundary and
@@ -4781,6 +4784,9 @@ class TaskTool(Tool):
                 **({"verified_browser_answer": final_content}
                    if program and outcome_status == "completed" and final_content
                    and getattr(agent, "_verified_browser_result", None) == (program, final_content) else {}),
+                **({"blocked_browser_open": True}
+                   if program and outcome_status == "blocked" and final_content
+                   and getattr(agent, "_blocked_browser_open", None) == (program, final_content) else {}),
                 "tools_used": self._extract_tools_used(agent.messages),
                 "tool_trace": tool_trace,
                 "delegated_execution_environment": delegated_environment,

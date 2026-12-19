@@ -21,7 +21,7 @@ from ..context.builder import ModelContextAssembly, ModelContextBuilder, UserDir
 from ..checkpoint.manager import CheckpointManager
 from ..checkpoint.milestone import save_milestone_checkpoint
 from ..message_context import commentary_start
-from ..providers.base import ChatMessage, ChatResponse, ModelOutputBudgetError, ToolDefinition
+from ..providers.base import ChatMessage, ChatResponse, ToolDefinition
 from ..prompt.builder import ProjectPromptAssembler, latest_user_goal
 from ..prompt.complete import CompletePromptRegistry
 from ..prompt.composer import PromptComposer
@@ -39,6 +39,9 @@ from ..runtime.execution_profile import (
 )
 from ..vision import configured_model_supports_images
 from ..runtime.computer import is_computer_tool
+from ..types import Message, ToolCall, ToolState
+from .model import provider as model_provider
+from .model import response as model_response
 
 
 class AgentPromptBuilder:
@@ -173,8 +176,6 @@ class AgentPromptBuilder:
         if not content:
             return
 
-        from ..types import Message
-
         msg = Message(
             role="system",
             content=content,
@@ -207,6 +208,36 @@ class AgentPromptBuilder:
         if len(text) <= limit:
             return text
         return text[: max(0, limit - 24)] + " ...[truncated]"
+
+    @staticmethod
+    def _is_checkpoint_display_copy(messages: list[Message], index: int) -> bool:
+        """Omit only the host's verbatim display of a completed checkpoint.
+
+        Replaying this as another model answer loses the original call's
+        reasoning continuity on providers that require it across tool turns.
+        """
+        if index < 2:
+            return False
+        caller, receipt, display = messages[index - 2:index + 1]
+        if not all(isinstance(item, Message) for item in (caller, receipt, display)):
+            return False
+        if (display.role != "assistant" or display.tool_calls or display.metadata
+                or display.content_blocks or display.process_notes or display.usage
+                or not display.parent_id or display.parent_id != caller.parent_id
+                or not display.content or display.content != receipt.content
+                or receipt.role != "tool" or caller.role != "assistant"
+                or len(caller.tool_calls or []) != 1 or len(receipt.tool_calls or []) != 1):
+            return False
+        request, result = caller.tool_calls[0], receipt.tool_calls[0]
+        if not isinstance(request, ToolCall) or not isinstance(result, ToolCall):
+            return False
+        checkpoint = (result.metadata or {}).get("goal_checkpoint")
+        return (
+            request.tool_name == result.tool_name == "goal_checkpoint"
+            and bool(request.call_id) and request.call_id == result.call_id
+            and result.state == ToolState.COMPLETED and not result.error
+            and isinstance(checkpoint, dict) and checkpoint.get("state") in ("continue", "complete")
+        )
 
     @staticmethod
     def _assistant_content_for_prompt(message: Any) -> str:
@@ -888,30 +919,11 @@ class AgentPromptBuilder:
 
     @staticmethod
     def _reject_truncated_response(response: Any) -> None:
-        """Never execute partial calls or synthesize success from a cut-off response."""
-
-        reason = str(getattr(response, "finish_reason", "") or "").strip().lower()
-        if reason in {"length", "max_tokens"}:
-            raise ModelOutputBudgetError(
-                "LLM output budget exhausted "
-                f"(finish_reason={reason}); no tool from this response was executed. "
-                "Check reasoning effort and output size before rerunning; "
-                "do not repeat the unchanged request."
-            )
+        model_response.reject_truncated_response(response)
 
     @staticmethod
     def _append_without_repeated_boundary(current: str, continuation: str) -> str:
-        """Join continuation text without duplicating an exact boundary."""
-
-        left = str(current or "")
-        right = str(continuation or "")
-        overlap_limit = min(2_000, len(left), len(right))
-        for size in range(overlap_limit, 0, -1):
-            if left[-size:] == right[:size]:
-                return left + right[size:]
-        if left and right and not left.endswith(("\n", " ")) and not right.startswith(("\n", " ")):
-            return left + "\n" + right
-        return left + right
+        return model_response.append_without_repeated_boundary(current, continuation)
 
     async def _continue_truncated_text(
         self,
@@ -920,75 +932,8 @@ class AgentPromptBuilder:
         messages_for_api: list[ChatMessage],
         max_input_chars: int,
     ) -> ChatResponse:
-        """Continue cut-off prose; partial tool calls remain forbidden."""
-
-        reason = str(getattr(response, "finish_reason", "") or "").strip().lower()
-        if reason not in {"length", "max_tokens"}:
-            return response
-        if getattr(response, "tool_calls", None):
-            self._reject_truncated_response(response)
-
-        rounds = self._env_int("TCODE_LLM_OUTPUT_CONTINUATION_ROUNDS", 2, minimum=0)
-        rounds = min(rounds, 5)
-        max_chars = self._env_int("TCODE_LLM_OUTPUT_CONTINUATION_MAX_CHARS", 80_000, minimum=4_000)
-        combined = str(getattr(response, "content", "") or "")
-        usage = dict(getattr(response, "usage", None) or {})
-        latest = response
-
-        for _ in range(rounds):
-            if len(combined) >= max_chars:
-                break
-            continuation_input = self._trim_chat_messages_for_retry(
-                [
-                    *messages_for_api[-8:],
-                    ChatMessage(role="assistant", content=combined[-16_000:]),
-                    ChatMessage(
-                        role="user",
-                        content=(
-                            "Continue exactly where the previous answer stopped. "
-                            "Do not repeat earlier text. Do not call tools. Finish the answer concisely."
-                        ),
-                    ),
-                ],
-                max_total_chars=max(4_000, int(max_input_chars * 0.65)),
-            )
-            latest = await self._provider_chat(
-                messages=self._ensure_user_role_for_provider(continuation_input),
-                tools=None,
-                temperature=self.agent.agent_info.temperature,
-                reasoning_effort=self.agent._reasoning_effort,
-                max_tokens=self._configured_max_output_tokens() or None,
-            )
-            if getattr(latest, "tool_calls", None):
-                raise ModelOutputBudgetError(
-                    "LLM returned a tool call while continuing truncated prose; "
-                    "no tool from this response was executed."
-                )
-            combined = self._append_without_repeated_boundary(
-                combined,
-                str(getattr(latest, "content", "") or ""),
-            )[:max_chars]
-            for key, value in dict(getattr(latest, "usage", None) or {}).items():
-                if isinstance(value, (int, float)):
-                    usage[key] = int(usage.get(key, 0) or 0) + int(value)
-            if str(getattr(latest, "finish_reason", "") or "").strip().lower() not in {"length", "max_tokens"}:
-                return ChatResponse(
-                    content=combined,
-                    tool_calls=None,
-                    finish_reason=getattr(latest, "finish_reason", None),
-                    usage=usage or None,
-                    reasoning_content=getattr(response, "reasoning_content", None),
-                    reasoning_blocks=getattr(response, "reasoning_blocks", None),
-                )
-
-        marker = "\n\n[输出因累计预算达到上限而停止；以上为已保留的部分结果。]"
-        return ChatResponse(
-            content=combined.rstrip() + marker,
-            tool_calls=None,
-            finish_reason="partial_output_budget",
-            usage=usage or None,
-            reasoning_content=getattr(response, "reasoning_content", None),
-            reasoning_blocks=getattr(response, "reasoning_blocks", None),
+        return await model_response.continue_truncated_text(
+            self, response, messages_for_api=messages_for_api, max_input_chars=max_input_chars,
         )
 
     @staticmethod
@@ -1028,39 +973,9 @@ class AgentPromptBuilder:
         messages_for_api: list[ChatMessage],
         max_input_chars: int,
     ):
-        degraded_system = ChatMessage(
-            role="system",
-            content=(
-                "Context is too large. Temporarily disable tool calls for this turn. "
-                "Respond concisely, ask user to narrow scope or request specific files."
-            ),
+        return await model_provider.degraded_chat(
+            self, messages_for_api=messages_for_api, max_input_chars=max_input_chars,
         )
-        retry_budget = max(4_000, int(max_input_chars * 0.65))
-        goal_anchor = self._missing_goal_anchor([])
-        if goal_anchor:
-            retry_budget -= len(goal_anchor[0].content)
-            if retry_budget <= 0:
-                raise RuntimeError("Active goal instructions exceed the context retry budget; cannot continue with partial instructions")
-        degraded_messages = [
-            degraded_system,
-            *goal_anchor,
-            *self._trim_chat_messages_for_retry(
-                [message for message in messages_for_api[-12:] if message not in goal_anchor],
-                max_total_chars=retry_budget,
-                per_message_limit=min(self._retry_per_message_chars(), max(2_000, retry_budget // 4)),
-            ),
-        ]
-        response = await self._provider_chat(
-            messages=self._ensure_user_role_for_provider(degraded_messages),
-            tools=None,
-            temperature=self.agent.agent_info.temperature,
-            reasoning_effort=self.agent._reasoning_effort,
-            max_tokens=self._configured_max_output_tokens() or None,
-        )
-        await self._append_runtime_system_notice(
-            "[LLM_INPUT_GUARD] Oversized input detected; this turn was retried in degraded mode without tools."
-        )
-        return response
 
     def _missing_goal_anchor(self, messages: list[ChatMessage]) -> list[ChatMessage]:
         from ..tools.builtin.goal_checkpoint import goal_checkpoint_active
@@ -1366,8 +1281,6 @@ class AgentPromptBuilder:
                 break
         if snippet_count == 0:
             summary_lines.append("- [system] 早期消息已压缩（无可用摘要片段）。")
-
-        from ..types import Message
 
         summary_msg = Message(
             role="system",
@@ -2740,7 +2653,7 @@ class AgentPromptBuilder:
             if desktop_result(candidate):
                 latest_desktop = candidate
                 break
-        for msg in context_assembly.messages:
+        for index, msg in enumerate(context_assembly.messages):
             if msg.role == "user":
                 if acceptance_hint and (msg is latest_user or (msg.id and msg.id == latest_user.id)):
                     messages_for_api.append(ChatMessage(role="user", content=acceptance_hint))
@@ -2755,6 +2668,8 @@ class AgentPromptBuilder:
                 # message. A parallel tool result may still follow it.
                 if (getattr(msg, "presentation", None) == "commentary"
                         and assistant_metadata.get("public_commentary") and not msg.tool_calls):
+                    continue
+                if self._is_checkpoint_display_copy(context_assembly.messages, index):
                     continue
                 if (
                     not str(getattr(msg, "content", "") or "").strip()
@@ -2843,12 +2758,11 @@ class AgentPromptBuilder:
             return capture_failure, None, ChatResponse(content=capture_failure)
         self.agent._dump_prompt_payload(messages_for_api=messages_for_api, tools=tools)
 
-        llm_tools = tools
         safe_messages_for_api = self._ensure_user_role_for_provider(messages_for_api)
         max_input_chars = self._provider_max_input_chars()
         preflight_chars = self._estimate_chat_payload_chars(
             safe_messages_for_api,
-            llm_tools,
+            tools,
         )
         if restoration_context and preflight_chars > max_input_chars:
             raise RuntimeError("async_resume_context_exceeds_model_budget: restoration context cannot be silently truncated")
@@ -2858,178 +2772,13 @@ class AgentPromptBuilder:
                          if message.role in {"user", "assistant"} and message.content and message.content not in (restoration_context, subtask_context, acceptance_hint)],
             "checkpoint": context_assembly.checkpoint_context,
         }
-        if preflight_chars > max_input_chars:
-            if required_capture:
-                return capture_failure, None, ChatResponse(content=capture_failure)
-            if not _preflight_rebuilt:
-                compacted = await self._emergency_compact_agent_messages()
-                if compacted:
-                    await self._append_runtime_system_notice(
-                        "[LLM_INPUT_GUARD] Oversized input detected before provider call; emergency context compaction was applied."
-                    )
-                    return await self.call_llm(
-                        tools,
-                        _preflight_rebuilt=True,
-                        _tool_arguments_retried=_tool_arguments_retried,
-                    )
-            response = await self._call_degraded_llm(
-                messages_for_api=safe_messages_for_api,
-                max_input_chars=max_input_chars,
-            )
-        else:
-            response = None
-        if response is None:
-            provider_chat_kwargs: dict[str, Any] = {}
-            browser = getattr(getattr(self.agent, "_engine", None), "_browser_loop", None)
-            if browser:
-                provider_chat_kwargs.update(browser.recovery_options())
-            from ..learning.feedback import before_request, sent
-            sent_study = await before_request(self.agent, safe_messages_for_api, max_input_chars - preflight_chars)
-            configured_max_output_tokens = self._configured_max_output_tokens()
-            if configured_max_output_tokens:
-                provider_chat_kwargs["max_tokens"] = configured_max_output_tokens
-            text_delta_handler = getattr(
-                self.agent, "_llm_text_delta_handler", None
-            )
-            if callable(text_delta_handler) and bool(
-                getattr(self.agent.provider, "supports_text_delta_stream", False)
-            ) and not str(
-                getattr(self.agent, "_research_route_prompt_expected_turn_id", "")
-                or ""
-            ).strip():
-                provider_chat_kwargs["on_text_delta"] = text_delta_handler
-            try:
-                response = await self._provider_chat(
-                    messages=safe_messages_for_api,
-                    tools=llm_tools,
-                    temperature=self.agent.agent_info.temperature,
-                    reasoning_effort=self.agent._reasoning_effort,
-                    **provider_chat_kwargs,
-                )
-            except Exception as exc:
-                if self._is_missing_user_role_error(exc):
-                    response = await self._provider_chat(
-                        messages=self._ensure_user_role_for_provider(safe_messages_for_api),
-                        tools=llm_tools,
-                        temperature=self.agent.agent_info.temperature,
-                        reasoning_effort=self.agent._reasoning_effort,
-                        **provider_chat_kwargs,
-                    )
-                    await self._append_runtime_system_notice(
-                        "[LLM_INPUT_GUARD] Provider required at least one user-role message; fallback user prompt was injected."
-                    )
-                else:
-                    if not self._is_input_too_large_error(exc):
-                        raise
-                    if required_capture:
-                        return capture_failure, None, ChatResponse(content=capture_failure)
-
-                    compacted = await self._emergency_compact_agent_messages()
-                    if compacted:
-                        await self._append_runtime_system_notice(
-                            "[LLM_INPUT_GUARD] Oversized input detected and emergency context compaction was applied."
-                        )
-                        # 紧急压缩后重建 prompt 并重试一次。
-                        return await self.call_llm(
-                            tools,
-                            _preflight_rebuilt=True,
-                            _tool_arguments_retried=_tool_arguments_retried,
-                        )
-
-                    response = await self._call_degraded_llm(
-                        messages_for_api=safe_messages_for_api,
-                        max_input_chars=max_input_chars,
-                    )
-                    sent_study = None  # No proof that a shortened prompt retained the advice.
-            await sent(self.agent, sent_study)
-
-        response = await self._continue_truncated_text(
-            response,
-            messages_for_api=safe_messages_for_api,
+        return await model_provider.complete(
+            self,
+            tools=tools,
+            messages=safe_messages_for_api,
             max_input_chars=max_input_chars,
+            preflight_chars=preflight_chars,
+            capture_failure=capture_failure if required_capture else None,
+            preflight_rebuilt=_preflight_rebuilt,
+            tool_arguments_retried=_tool_arguments_retried,
         )
-
-        if response.usage:
-            try:
-                from ..types import Usage
-                from ..session.usage import normalize_usage
-
-                normalized_usage = normalize_usage(response.usage)
-                usage = Usage(**normalized_usage)
-                self.agent.total_usage.prompt_tokens += usage.prompt_tokens
-                self.agent.total_usage.completion_tokens += usage.completion_tokens
-                self.agent.total_usage.total_tokens += usage.total_tokens
-
-                print(
-                    f"\n💰 This turn: {usage} | Total: {self.agent.total_usage} "
-                    f"(est. cost: ${self.agent.total_usage.cost:.4f})\n"
-                )
-            except Exception as exc:
-                print(f"\n⚠️  Usage tracking error: {exc}\n")
-
-        self._reject_truncated_response(response)
-        tool_calls = None
-        if response.tool_calls:
-            tool_calls = []
-            malformed_calls: list[dict[str, Any]] = []
-            for tc in response.tool_calls:
-                func = (
-                    tc.function
-                    if hasattr(tc, "function")
-                    else tc.get("function", {})
-                )
-                args = (
-                    func.get("arguments", {})
-                    if isinstance(func, dict)
-                    else func.arguments
-                )
-                call_id = tc.id if hasattr(tc, "id") else tc.get("id", "")
-                tool_name = (
-                    func.get("name", "")
-                    if isinstance(func, dict)
-                    else func.name
-                )
-                parameters = next((tool.parameters for tool in tools if tool.name == tool_name), None)
-                normalized_args, argument_error = self._normalize_tool_arguments(args, schema=parameters)
-                normalized_call = {
-                    "id": call_id,
-                    "function": {
-                        "name": tool_name,
-                        "arguments": normalized_args,
-                    },
-                }
-                if argument_error is not None:
-                    normalized_call["_tcode_argument_parse_error"] = argument_error
-                    malformed_calls.append(
-                        {
-                            "call_id": str(call_id or ""),
-                            "tool_name": str(tool_name or ""),
-                            **argument_error,
-                        }
-                    )
-                tool_calls.append(normalized_call)
-
-            if malformed_calls and not _tool_arguments_retried:
-                summaries = [
-                    {
-                        "tool_name": item.get("tool_name", ""),
-                        "code": item.get("code", ""),
-                        "line": item.get("line", 0),
-                        "column": item.get("column", 0),
-                    }
-                    for item in malformed_calls[:8]
-                ]
-                await self._append_runtime_system_notice(
-                    "[TOOL_ARGUMENT_JSON_GUARD] The provider returned malformed tool "
-                    "arguments, so no tool from that response was executed. Regenerate "
-                    "the intended tool call once with one complete JSON object per call. "
-                    "Do not copy a truncated argument fragment. Diagnostics: "
-                    + json.dumps(summaries, ensure_ascii=False)
-                )
-                return await self.call_llm(
-                    tools,
-                    _preflight_rebuilt=_preflight_rebuilt,
-                    _tool_arguments_retried=True,
-                )
-
-        return response.content, tool_calls, response

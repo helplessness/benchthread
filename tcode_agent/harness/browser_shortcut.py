@@ -80,6 +80,7 @@ class BrowserShortcut:
         self.pending = self.response = None
         self.disabled = False
         self.incomplete = False
+        self.blocked_open = ""
         self.notice = ""
         if natural:
             return
@@ -168,6 +169,15 @@ class BrowserShortcut:
         if (not result.error and metadata.get("outcome_status") == "completed"
                 and metadata.get("subagent") == "browser" and metadata.get("verified_browser_answer")):
             self.response = metadata["verified_browser_answer"]
+        elif (result.error and metadata.get("blocked_browser_open") is True
+              and metadata.get("subagent") == "browser" and metadata.get("outcome_status") == "blocked"
+              and metadata.get("child_outcome_status") == "blocked" and not metadata.get("verified_browser_answer")):
+            # Only an attested first-open denial for this exact ticket. Do
+            # not use page or error text as a signal, or save a failed run.
+            from .browser_loop import BLOCKED_OPEN
+            self.blocked_open = BLOCKED_OPEN + ("未保存新流程。" if self.operation == _SAVE else "")
+            self.incomplete = True
+            self.response = ""
         elif self.natural:
             # An ordinary task can need a longer plan or a qualified answer.
             # The parent now has the actual child transcript and tool result.
@@ -197,7 +207,7 @@ class BrowserShortcut:
                         self.incomplete = True
                         text += "\n本次操作已完成，流程保存失败。"
             else:
-                text = "浏览器操作未能逐步核实，已停止。未保存新流程，也未自动重试。"
+                text = self.blocked_open or "浏览器操作未能逐步核实，已停止。未保存新流程，也未自动重试。"
         elif last.role != "user" or last.id != self.user_id:
             return None
         elif not text and self.operation == _DELETE:

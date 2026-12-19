@@ -79,6 +79,16 @@ def _named_file(root, relative, sandbox):
     return re.compile(left + prefix + re.escape(relative.as_posix()) + r"(?![A-Za-z0-9_/\\-]|\.[A-Za-z0-9_])")
 
 
+def partial_read(call):
+    meta = call.metadata or {}
+    args = call.arguments or {}
+    incomplete = ("prefixOmitted", "hasMore", "truncated", "lineLimitTruncated", "columnOffset",
+                  "charTruncated", "partialLineTruncated")
+    return (getattr(call, "truncated", False) or any(meta.get(k) for k in incomplete)
+            or bool(args.get("columnOffset")) or args.get("offset", 1) not in (None, 0, 1)
+            or meta.get("offset", 1) not in (None, 0, 1))
+
+
 class NamedReads:
     """Only a complete set of explicitly named, unambiguous, in-workspace reads qualifies."""
 
@@ -93,8 +103,7 @@ class NamedReads:
         # Strict sandbox reads expose the two cursors and truncation instead of a line count.
         whole = (all(meta.get(k) is False for k in ("prefixOmitted", "hasMore", "truncated"))
                  if sandbox else meta.get("totalLinesKnown") is True)
-        incomplete = ("prefixOmitted", "hasMore", "truncated", "lineLimitTruncated", "columnOffset", "external_directory")
-        if not whole or getattr(call, "truncated", False) or any(meta.get(k) for k in incomplete):
+        if not whole or partial_read(call) or meta.get("external_directory"):
             return None
         path = _workspace_path(self.root, Path(str((call.arguments or {}).get("filePath") or "")), meta)
         if not path or not _SUFFIX.fullmatch(path.suffix):

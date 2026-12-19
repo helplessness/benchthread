@@ -25,6 +25,9 @@ from ..runtime.execution_profile import profile_allows_tool
 from ..runtime.fast_decisions import decide, plan_while_checking, primary_options, should_stop, stop_target
 from ..session.usage import normalize_usage
 from ..types import Usage
+from .gui_recovery import propose_text, transport_failure
+
+BLOCKED_OPEN = "内置浏览器无法确认目标地址可公开访问，已拦截打开请求。页面未打开，后续步骤未执行。"
 
 log = logging.getLogger(__name__)
 
@@ -247,6 +250,20 @@ class BrowserExecutionLoop:
                 or call.tool_name != "browser" or self.pending["args"] != call.arguments):
             return {"invalid": True}
         return self.pending.get("guard")
+
+    def blocked_open_notice(self, call, result):
+        """No planner can complete a fixed, single-site path without its first page."""
+        step, meta = self.pending, result.metadata or {}
+        if (not self.local or not self.open_url or self.receipts or not step or not step.get("opening")
+                or not result.error or meta.get("error_code") != "browser_url_blocked"
+                or meta.get("desktop_browser") is not True or meta.get("terminal_tool_error") is not True
+                or meta.get("should_end_turn") is not True or meta.get("human_review_required")
+                or meta.get("permission_denied") or meta.get("retryable")):
+            return None
+        guard = self.guard(call) or {}
+        if guard.get("kind") == "open" and guard.get("url") == self.open_url:
+            return BLOCKED_OPEN
+        return None
 
     def record(self, call, result):
         step, self.pending = self.pending, None

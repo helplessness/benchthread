@@ -6,9 +6,10 @@ import json
 import re
 from pathlib import Path
 
-from .read_material import MAX_MATERIAL, NamedReads, extra_goal_context, local_receipt_path
+from .read_material import MAX_MATERIAL, NamedReads, extra_goal_context, local_receipt_path, partial_read
 
 _OPEN = re.compile(r'(?im)^\s*<goal_evidence\b[^>\n]*>')
+_UNWRAPPED = re.compile(r'(?m)^[ \t]*\[\s*\{\s*"(?:claim|call_id|quote)"\s*:')
 _CLOSE = '</goal_evidence>'
 _MAX_ROWS = 12
 _MAX_BLOCK = 16_000
@@ -65,24 +66,38 @@ def _contains_json_field(fields, claim):
     return False
 
 
-def split_goal_evidence(content: str) -> tuple[str, list[dict[str, str]], bool]:
+def split_goal_evidence(content: str, *, observed_ids=()) -> tuple[str, list[dict[str, str]], bool]:
     """Remove the private suffix before emitting or persisting the reply."""
     start = _OPEN.search(content)
+    unwrapped = not start
+    if unwrapped:
+        # Some models omit both tags. Only recognise a separate, trailing array
+        # after prose, bound to real tool IDs. Never eat a requested JSON reply.
+        if not observed_ids or '"call_id"' not in content:
+            return content, [], False
+        start = _UNWRAPPED.search(content, max(0, len(content) - _MAX_BLOCK))
     if not start:
         return content, [], False
     visible = content[:start.start()].rstrip()
-    tail = content[start.end():].strip()
-    if len(tail) > _MAX_BLOCK or not tail.endswith(_CLOSE):
+    tail = content[start.start() if unwrapped else start.end():].strip()
+    if len(tail) > _MAX_BLOCK or (not unwrapped and not tail.endswith(_CLOSE)):
         return visible, [], True
     try:
-        rows = json.loads(tail[:-len(_CLOSE)])
+        rows = json.loads(tail if unwrapped else tail[:-len(_CLOSE)])
     except (ValueError, RecursionError):
-        return visible, [], True
+        return (content, [], False) if unwrapped else (visible, [], True)
+    if unwrapped and (not visible or not isinstance(rows, list) or not rows
+                      or not all(isinstance(row, dict) and row.keys() == {'claim', 'call_id', 'quote'}
+                                 and isinstance(row['call_id'], str) and row['call_id'] in observed_ids
+                                 for row in rows)):
+        return content, [], False
     if not isinstance(rows, list) or not 1 <= len(rows) <= _MAX_ROWS:
-        return visible, [], True
+        return (content, [], False) if unwrapped else (visible, [], True)
     valid = [row for row in rows if isinstance(row, dict) and row.keys() == {'claim', 'call_id', 'quote'}
              and all(isinstance(row[key], str) and 0 < len(row[key].strip()) <= limit
                      for key, limit in (('claim', 240), ('call_id', 160), ('quote', 480)))]
+    if unwrapped and len(valid) != len(rows):
+        return content, [], False
     return visible, valid, len(valid) != len(rows)
 
 
@@ -312,7 +327,79 @@ def read_only_chat_requested(objective, *, ordinary=False):
                               objective, re.I))
 
 
-def _requested_reads(goal, messages, root, *, ordinary=False, file_delivery=False):
+def _repeated_window(previous, call, text, *, is_input):
+    """Require a literal consecutive window or the first empty page after a full receipt."""
+    if not partial_read(call):
+        return text == previous
+    args, meta = call.arguments or {}, call.metadata or {}
+    # Older host input receipts may have line numbers but no cursor.
+    # Keep supporting literal excerpts, never an empty probe or an output.
+    legacy = (is_input and text and not meta.get("sandbox") and meta.get("totalLinesKnown") is True
+              and "offset" not in args and "offset" not in meta and "truncated" not in meta)
+    numbered = re.match(r"([1-9][0-9]{0,5}): ", text) if legacy else None
+    offset = int(numbered[1]) if numbered else args.get("offset", meta.get("offset", 1))
+    limit = args.get("limit", meta.get("limit"))
+    if (type(offset) is not int or offset < 1 or meta.get("offset", offset) != offset
+            or meta.get("prefixOmitted", bool(numbered)) is not (offset > 1)
+            or getattr(call, "truncated", False) or args.get("columnOffset")
+            or any(meta.get(k) for k in ("columnOffset", "charTruncated", "partialLineTruncated"))
+            or (limit is not None and (type(limit) is not int or limit < 1))):
+        return False
+    lines = previous.removesuffix("\n").split("\n")
+    if (not all(line.startswith(f"{n}: ") for n, line in enumerate(lines, 1))
+            or meta.get("totalLines") not in (None, len(lines))):
+        return False
+    window = text.removesuffix("\n").split("\n") if text else []
+    start = offset - 1
+    more = start + len(window) < len(lines)
+    return (start <= len(lines) and (bool(window) or start == len(lines))
+            and lines[start:start + len(window)] == window
+            and (limit is None or len(window) == min(limit, len(lines) - start))
+            and (numbered is not None or meta.get("hasMore") is more and meta.get("truncated") is more)
+            and (more or not meta.get("lineLimitTruncated")))
+
+
+def _without_duplicate_reads(messages, root, output, eof_reads=None):
+    """Never carry a read across a write or allow a partial read to seed a full one."""
+    from ..learning.observations import receipt_state
+
+    full = {}
+    written = False
+    for message in messages:
+        calls = message.tool_calls if message.role == "tool" else None
+        for item in calls or ():
+            if item.tool_name in {"write", "edit", "multiedit"}:
+                full.pop(output, None)
+                if eof_reads is not None:
+                    eof_reads.clear()
+                written = receipt_state(item) == "completed"
+        call = calls[0] if calls and len(calls) == 1 else None
+        if not (call and call.tool_name == "read" and call.call_id and receipt_state(call) == "completed"):
+            if call and call.tool_name == "read":
+                full.pop(local_receipt_path(root, call), None)
+            yield message
+            continue
+        path = local_receipt_path(root, call)
+        text = message.content
+        if (not path or (path == output and not written) or not isinstance(text, str)
+                or len(text) > MAX_MATERIAL or getattr(call, "output", None) not in (None, text)):
+            yield message
+            continue
+        previous = full.get(path)
+        if previous and _repeated_window(previous[1], call, text, is_input=path != output):
+            # Keep the separate action visible without treating an empty
+            # page as a complete file or adding it to the learning sample.
+            if path == output and not text and eof_reads is not None:
+                # _repeated_window has checked this offset against the full body.
+                offset = (call.arguments or {}).get("offset", (call.metadata or {}).get("offset"))
+                eof_reads[previous[0]] = (call.call_id, offset)
+            continue
+        if text and not partial_read(call):
+            full[path] = (call.call_id, text)
+        yield message
+
+
+def _requested_reads(goal, messages, root, *, ordinary=False, file_delivery=False, eof_reads=None):
     """Resolve only complete, explicit current-revision reads. Keep host paths private."""
     from ..learning.observations import receipt_state
 
@@ -324,6 +411,18 @@ def _requested_reads(goal, messages, root, *, ordinary=False, file_delivery=Fals
     reads = {}
     size = 0
     named = NamedReads(Path(root).resolve(), objective)
+    if file_delivery and not ordinary:
+        # The per-turn verifier and the supervisor must see the same set of
+        # proven reads. Reject ambiguous IDs before filtering any repetitions.
+        messages = list(messages)
+        ids = [c.call_id for m in messages if m.role == "tool" for c in m.tool_calls or () if c.call_id]
+        if len(ids) != len(set(ids)):
+            return {}
+        outputs = {local_receipt_path(named.root, c) for m in messages if m.role == "tool"
+                   for c in m.tool_calls or () if c.tool_name in {"write", "edit", "multiedit"}
+                   and receipt_state(c) == "completed"}
+        if len(outputs) == 1 and None not in outputs:
+            messages = _without_duplicate_reads(messages, named.root, outputs.pop(), eof_reads)
     pending = {}
     for message in messages:
         if message.role != 'tool':
@@ -352,6 +451,7 @@ def _requested_reads(goal, messages, root, *, ordinary=False, file_delivery=Fals
                 name = named.add(call)
                 body = message.content
                 if (not name or not call.call_id or call.call_id in reads or len(message.tool_calls) != 1
+                        or (file_delivery and not ordinary and getattr(call, "output", None) not in (None, body))
                         or not isinstance(body, str) or not body.strip() or '[truncated]' in body.lower()):
                     return {}
                 size += len(body)
@@ -393,8 +493,8 @@ def matches_goal_round(meta, goal):
             and meta.get('goal_guidance_version') == goal.get('guidance_version', 0))
 
 
-def attach_goal_turn_reads(ledger, messages, session):
-    """Give the turn validator the same current-round inputs the goal supervisor can see."""
+def attach_goal_turn_reads(ledger, messages, session, *, file_history=None):
+    """Let file review see named inputs read in preceding rounds of the same goal."""
     goal = (getattr(session, 'metadata', None) or {}).get('goal_mode')
     if not isinstance(goal, dict) or goal.get('status') != 'running' or not messages:
         return
@@ -404,7 +504,38 @@ def attach_goal_turn_reads(ledger, messages, session):
             or meta.get('goal_source_followup') or getattr(user, 'input_images', None)
             or any(m.role == 'user' for m in messages[1:])):
         return
-    attach_requested_reads(ledger, goal, messages, getattr(session, 'workdir', None))
+    root = getattr(session, 'workdir', None)
+    if file_history is None:
+        attach_requested_reads(ledger, goal, messages, root)
+        return
+
+    # Only import read receipts, never earlier writes, approvals or chat prose.
+    # Walk contiguous, host-bound rounds backwards. A revision or unrelated
+    # user turn is a hard boundary, even if it mentions the very same path.
+    from .evidence_ledger import EvidenceLedger
+
+    end = len(file_history)
+    runs = goal["run_ids"][:-1]
+    for i in range(end - 1, -1, -1):
+        if not runs:
+            break
+        if file_history[i].role != 'user':
+            continue
+        prior = file_history[i].metadata or {}
+        if (not matches_goal_round(prior, {**goal, "run_ids": runs}) or prior.get('superseded_by_guidance')
+                or prior.get('goal_source_followup') or getattr(file_history[i], 'input_images', None)):
+            break
+        end = i
+        runs = runs[:-1]
+    earlier = file_history[end:]
+    eof_reads = {}
+    reads = _requested_reads(goal, [*earlier, *messages], root, file_delivery=True, eof_reads=eof_reads)
+    if not reads:
+        return
+    previous = [e for e in EvidenceLedger.from_messages(earlier).entries if e.call_id in reads]
+    combined = EvidenceLedger(entries=[*previous, *ledger.entries])
+    if _attach_reads(combined, reads, eof_reads=eof_reads):
+        ledger.entries[:0] = previous
 
 
 def attach_requested_reads(ledger, goal, messages, root):
@@ -412,7 +543,7 @@ def attach_requested_reads(ledger, goal, messages, root):
     return _attach_reads(ledger, reads)
 
 
-def _attach_reads(ledger, reads):
+def _attach_reads(ledger, reads, *, eof_reads=None):
     """Keep the bounded set of requested inputs intact in the verifier view.
 
     Only restore a matching, complete receipt. A label is not a claim binding.
@@ -430,6 +561,18 @@ def _attach_reads(ledger, reads):
         entry.references['requested_read'] = name
         entry.content_preview = body
         entry.truncated = False
+        if eof_reads and entry.call_id in eof_reads:
+            # The empty entry alone has no words for the verifier's
+            # relevance filter. Bind its receipt to the preceding full read.
+            call_id, offset = eof_reads[entry.call_id]
+            tail = [e for e in ledger.entries if e.call_id == call_id]
+            if (len(tail) == 1 and tail[0].tool_name == 'read' and tail[0].status == 'completed'
+                    and not tail[0].truncated and not tail[0].content_preview
+                    and tail[0].content_hash == hashlib.sha256(b'').hexdigest()
+                    and ledger.entries.index(entry) < ledger.entries.index(tail[0])):
+                entry.references['subsequent_eof_read'] = {
+                    'call_id': call_id, 'offset': offset, 'lines_returned': 0, 'has_more': False,
+                }
     return frozenset(reads)
 
 

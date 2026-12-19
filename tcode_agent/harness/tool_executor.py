@@ -40,6 +40,7 @@ from ..tools.capabilities import get_tool_capability
 from ..tools.registry import ToolRegistry
 from ..types import ToolCall, ToolResult, ToolState
 from .policy import ToolPolicyDecision, ToolPolicyEngine
+from .tools import dispatch
 
 
 _TOOLS_WITH_NATIVE_SANDBOX_HANDLING = {
@@ -222,15 +223,7 @@ def _truthy(value: Any) -> bool:
 
 
 def _inner_timeout_message(exc: BaseException) -> str:
-    text = str(exc or "").strip()
-    lowered = text.lower()
-    if text and (
-        "llm request timed out" in lowered
-        or "subagent turn timed out" in lowered
-        or "provider request timed out" in lowered
-    ):
-        return text
-    return ""
+    return dispatch.inner_timeout_message(exc)
 
 
 def _text_value(*values: Any) -> str:
@@ -2593,180 +2586,9 @@ class AgentToolExecutor:
             policy = replace(policy, action="route_sandbox" if route_sandbox else "allow")
             self._set_tool_policy_metadata(tool_call, policy)
 
-        # Approval must precede every sandbox body, including generic routing.
-        if policy.action == "route_sandbox":
-            # Non-command tools retain their own validated execution semantics.
-            if self._extract_tool_command(tool_call):
-                advance_tool_pipeline_stage(ToolPipelineStage.ROUTE_SELECTED, route="sandbox")
-                sandbox_result = await self._execute_in_sandbox(tool_call, context)
-                if sandbox_result is not None:
-                    return sandbox_result
-            policy = replace(policy, action="allow", source="policy",
-                             metadata={**policy.metadata, "native_tool_handling": True})
-            self._set_tool_policy_metadata(tool_call, policy)
-
-        self.agent._emit_agent_hook("tool.validate.before", {
-            "agent": self.agent.agent_info.name,
-            "session_id": self.agent.session_id,
-            "tool": tool_call.tool_name,
-            "call_id": tool_call.call_id,
-        })
-
-        tool = local_tool
-        if mcp_tool is not None:
-            advance_tool_pipeline_stage(ToolPipelineStage.ROUTE_SELECTED, route="mcp")
-            return await self._execute_mcp_tool(
-                tool_call=tool_call, server_name=mcp_tool.server_name,
-                mcp_tool_name=mcp_tool._tool_name, description=mcp_tool.description,
-                input_schema=mcp_tool._input_schema, metadata=mcp_tool._metadata,
-                context=context,
-            )
-
-        if not tool:
-            advance_tool_pipeline_stage(
-                ToolPipelineStage.ROUTE_SELECTED,
-                route="missing",
-                outcome="not-found",
-            )
-            return await self._finalize_and_record(
-                tool_call=tool_call,
-                result=ToolResult(
-                    title="",
-                    output="",
-                    error=f"Tool not found: {tool_call.tool_name}",
-                ),
-                context=context,
-                source="missing",
-            )
-
-        advance_tool_pipeline_stage(
-            ToolPipelineStage.ROUTE_SELECTED,
-            route="builtin",
+        return await dispatch.execute_approved(
+            self, tool_call, context, policy=policy, local_tool=local_tool, mcp_tool=mcp_tool,
         )
-        body_entered = False
-        body_completed = False
-        try:
-            tool_call.state = ToolState.RUNNING
-            tool_call.start_time = self.agent._current_time()
-            self._append_research_tool_event(
-                tool_call=tool_call,
-                context=context,
-                event_type="tool.started",
-                source="builtin",
-            )
-            self._record_tool_runtime(
-                tool_call=tool_call,
-                context=context,
-                status="running",
-                phase="execute",
-                source="builtin",
-            )
-            await self._emit_realtime_tool_progress(
-                tool_call=tool_call,
-                status="running",
-            )
-            timeout_seconds = self._builtin_tool_timeout_seconds(tool_call.tool_name)
-            try:
-                advance_tool_pipeline_stage(
-                    ToolPipelineStage.TOOL_BODY_ENTERED,
-                    route="builtin",
-                )
-                body_entered = True
-                self._mark_approved_tool_started(tool_call, context)
-                if timeout_seconds > 0:
-                    result = await asyncio.wait_for(
-                        tool.execute(tool_call.arguments, context),
-                        timeout=timeout_seconds,
-                    )
-                else:
-                    result = await tool.execute(tool_call.arguments, context)
-            except asyncio.TimeoutError as exc:
-                inner_timeout_text = _inner_timeout_message(exc)
-                timeout_text = inner_timeout_text or (
-                    f"Tool execution timed out after {timeout_seconds:g}s: "
-                    f"{tool_call.tool_name}"
-                )
-                tool_call.state = ToolState.ERROR
-                tool_call.error = timeout_text
-                tool_call.end_time = self.agent._current_time()
-                metadata = {
-                    "tool_timeout": not bool(inner_timeout_text),
-                    "timeout_seconds": timeout_seconds,
-                    "terminal_tool_error": True,
-                    "retryable": bool(inner_timeout_text),
-                    "should_end_turn": True,
-                }
-                if inner_timeout_text:
-                    metadata["upstream_timeout"] = True
-                body_completed = True
-                advance_tool_pipeline_stage(
-                    ToolPipelineStage.TOOL_BODY_COMPLETED,
-                    route="builtin",
-                    outcome="timeout",
-                    failure_type=type(exc).__name__,
-                )
-                return await self._finalize_and_record(
-                    tool_call=tool_call,
-                    result=ToolResult(
-                        title=tool_call.tool_name,
-                        output="",
-                        error=timeout_text,
-                        metadata=metadata,
-                    ),
-                    context=context,
-                    source="builtin",
-                )
-            body_completed = True
-            advance_tool_pipeline_stage(
-                ToolPipelineStage.TOOL_BODY_COMPLETED,
-                route="builtin",
-                outcome="error" if result.error else "completed",
-            )
-            if result.error:
-                tool_call.state = ToolState.ERROR
-                tool_call.error = str(result.error)
-            else:
-                tool_call.state = ToolState.COMPLETED
-            tool_call.output = result.output
-            tool_call.end_time = self.agent._current_time()
-            return await self._finalize_and_record(
-                tool_call=tool_call,
-                result=result,
-                context=context,
-                source="builtin",
-            )
-        except Exception as exc:
-            if body_entered and not body_completed:
-                advance_tool_pipeline_stage(
-                    ToolPipelineStage.TOOL_BODY_COMPLETED,
-                    route="builtin",
-                    outcome="error",
-                    failure_type=type(exc).__name__,
-                )
-            inner_timeout_text = _inner_timeout_message(exc)
-            tool_call.state = ToolState.ERROR
-            tool_call.error = inner_timeout_text or str(exc)
-            tool_call.end_time = self.agent._current_time()
-            metadata = None
-            if inner_timeout_text:
-                metadata = {
-                    "tool_timeout": False,
-                    "upstream_timeout": True,
-                    "terminal_tool_error": True,
-                    "retryable": True,
-                    "should_end_turn": True,
-                }
-            return await self._finalize_and_record(
-                tool_call=tool_call,
-                result=ToolResult(
-                    title="",
-                    output="",
-                    error=inner_timeout_text or str(exc),
-                    metadata=metadata,
-                ),
-                context=context,
-                source="builtin",
-            )
 
     async def _execute_mcp_tool(
         self,

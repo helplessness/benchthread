@@ -13,7 +13,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, BinaryIO, Callable, Iterator, Optional
 
 from ..file_lock import lock_state_file as lock_file, state_thread_lock, unlock_file
 
@@ -40,6 +40,27 @@ def _event_archive_keep() -> int:
 
 class SessionEventIntegrityError(RuntimeError):
     """表示事件序列、摘要或 Owner 信息无法通过完整性检查。"""
+
+
+def _hashed_lines(handle: BinaryIO, update: Callable[[bytes], None]) -> Iterator[str]:
+    """Hash the exact JSONL bytes while retaining universal newline support."""
+    for raw in handle:
+        update(raw)
+        if b"\r" in raw:
+            for line in raw.splitlines(keepends=True):
+                yield line.decode("utf-8")
+        else:
+            yield raw.decode("utf-8")
+
+
+@contextmanager
+def _event_lines(path: Path, update_digest: Optional[Callable[[bytes], None]]):
+    if update_digest is None:
+        with path.open("r", encoding="utf-8") as text:
+            yield text
+    else:
+        with path.open("rb") as binary:
+            yield _hashed_lines(binary, update_digest)
 
 
 class SessionEventStore:
@@ -249,6 +270,7 @@ class SessionEventStore:
         session_id: str,
         *,
         workdir: Optional[str] = None,
+        update_digest: Optional[Callable[[bytes], None]] = None,
     ) -> list[dict[str, Any]]:
         """读取可解析的原始事件，不在这里隐藏完整性错误。"""
 
@@ -258,8 +280,8 @@ class SessionEventStore:
             if not path.exists():
                 return []
             events: list[dict[str, Any]] = []
-            with path.open("r", encoding="utf-8") as handle:
-                for line_number, line in enumerate(handle, start=1):
+            with _event_lines(path, update_digest) as lines:
+                for line_number, line in enumerate(lines, start=1):
                     if not line.strip():
                         continue
                     try:
@@ -321,6 +343,18 @@ class SessionEventStore:
     ) -> list[dict[str, Any]]:
         """用落盘事务日志整批追加相关事件，崩溃后自动补齐或回滚半批。"""
 
+        return cls._append_batch(session_id=session_id, events=events, owner=owner, workdir=workdir)
+
+    @classmethod
+    def _append_batch(
+        cls,
+        *,
+        session_id: str,
+        events: list[dict[str, Any]],
+        owner: Optional[dict[str, Any]],
+        workdir: Optional[str],
+        locked_events: Optional[list[dict[str, Any]]] = None,
+    ) -> list[dict[str, Any]]:
         normalized_session_id = str(session_id or "").strip()
         if not normalized_session_id:
             raise ValueError("session_id is required")
@@ -328,7 +362,8 @@ class SessionEventStore:
         if not specifications:
             return []
         with state_thread_lock(_LOCK), cls._process_lock(normalized_session_id, workdir=workdir):
-            existing = cls._read_raw(normalized_session_id, workdir=workdir)
+            existing = locked_events if locked_events is not None else cls._read_raw(
+                normalized_session_id, workdir=workdir)
             existing_by_key = {
                 str(item.get("idempotency_key") or ""): item
                 for item in existing
@@ -443,7 +478,10 @@ class SessionEventStore:
         with state_thread_lock(_LOCK), cls._process_lock(session_id, workdir=workdir):
             normalized_snapshot = dict(snapshot or {})
             digest = hashlib.sha256(cls._json_bytes(normalized_snapshot)).hexdigest()
-            projection = cls.project(session_id, workdir=workdir)
+            # The same thread and process locks cover the entire read/append.
+            # Recover and verify once per save. Never cache across lock scopes.
+            existing = cls.list(session_id, workdir=workdir)
+            projection = cls._project_events(session_id, existing)
             previous = projection.get("session")
             snapshot_event: Optional[dict[str, Any]] = None
             if projection.get("deleted"):
@@ -495,11 +533,12 @@ class SessionEventStore:
                 dict(item or {}) for item in list(related_events or [])
             ]
             if batch:
-                appended = cls.append_batch(
+                appended = cls._append_batch(
                     session_id=session_id,
                     events=batch,
                     owner=owner,
                     workdir=workdir,
+                    locked_events=existing,
                 )
                 threshold = _event_compact_bytes()
                 path = cls.path_for(session_id, workdir=workdir)
@@ -511,8 +550,7 @@ class SessionEventStore:
                         workdir=workdir,
                     )
                 return appended[0]
-            events = cls.list(session_id, workdir=workdir, limit=1)
-            return dict(events[-1]) if events else {}
+            return dict(existing[-1]) if existing else {}
 
     @classmethod
     def list(
@@ -587,6 +625,36 @@ class SessionEventStore:
             index += transaction_size
 
     @classmethod
+    def project_for_startup(
+        cls, session_id: str, verified_deletions: dict[str, str],
+    ) -> dict[str, Any]:
+        """Only for logs missing from SQLite. Reuse a verified deletion, never live state."""
+        with state_thread_lock(_LOCK), cls._process_lock(session_id):
+            cls._recover_pending_transaction(session_id)
+            path = cls.path_for(session_id)
+            if not path.exists():
+                return {}
+            # Bind the proof to the expected ID, verifier version and every byte.
+            # Bump the prefix if verification or tombstone semantics change.
+            prefix = f"deleted-v1:{SESSION_EVENT_SCHEMA_VERSION}:{session_id}\0".encode()
+            previous = verified_deletions.get(session_id)
+            if previous:
+                with path.open("rb") as handle:
+                    digest = hashlib.file_digest(handle, lambda: hashlib.sha256(prefix))
+                if previous == digest.hexdigest():
+                    return {"deleted": True}
+
+            # First startup: hash while reading, never scan the log twice just
+            # to populate the cache. Changed files also take this verified path.
+            digest = hashlib.sha256(prefix)
+            events = cls._read_raw(session_id, update_digest=digest.update)
+            cls.verify(events, expected_session_id=session_id)
+            projection = cls._project_events(session_id, events)
+            if projection.get("deleted"):
+                verified_deletions[session_id] = digest.hexdigest()
+            return projection
+
+    @classmethod
     def project(
         cls,
         session_id: str,
@@ -595,6 +663,10 @@ class SessionEventStore:
     ) -> dict[str, Any]:
         """从事件重放出最新 Session Snapshot 和 Turn 状态。"""
 
+        return cls._project_events(session_id, cls.list(session_id, workdir=workdir))
+
+    @staticmethod
+    def _project_events(session_id: str, events: list[dict[str, Any]]) -> dict[str, Any]:
         projection: dict[str, Any] = {
             "session_id": str(session_id or ""),
             "session": {},
@@ -603,7 +675,7 @@ class SessionEventStore:
             "last_turn": {},
             "last_sequence": 0,
         }
-        for event in cls.list(session_id, workdir=workdir):
+        for event in events:
             payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
             event_type = str(event.get("event_type") or "")
             projection["last_sequence"] = int(event.get("sequence", 0) or 0)
