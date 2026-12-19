@@ -7,8 +7,10 @@
 在 **设置 → 模型与执行 → 管理模型供应商 → 快速决策模型服务** 查看当前选择。
 
 1. 显示“当前跟随主模型”时，使用已选主模型。以 DeepSeek V4 Flash 为例，复杂规划沿用完整上下文，简短的判断请求只带问题与文字证据、禁用工具，使用[聊天接口](https://api-docs.deepseek.com/api/create-chat-completion/)关闭该次思考。不会自动发现其他服务的密钥或启用其他模型。
-2. 需要专用判断时，点 **配置 Jev**。选择 [TypeSafe](https://api.typesafe.ai/redoc) 的 `jev-latest` 或 [OpenRouter](https://openrouter.ai/typesafe/jev-1.14/) 的 `typesafe/jev-1.14`，填写所选服务的密钥。**测试连接** 会发出固定测试请求，可能产生费用。确认后点 **保存并启用**。密钥由桌面主进程通过系统加密存储保存。切换接口需重新填写密钥。
-3. **恢复跟随主模型** 会停用独立判断，保留已保存的服务。也可以在编辑时清除密钥并停用。已开始的任务不会自动改用新服务。已停用的服务不会因旧任务的配置快照重新启用。
+2. 点 **配置 Jev**。使用 [TypeSafe](https://api.typesafe.ai/redoc) 的 `jev-latest` 或 [OpenRouter](https://openrouter.ai/typesafe/jev-1.14/) 的 `typesafe/jev-1.14` 时，填写对应密钥。密钥由桌面主进程通过系统加密存储保存。
+3. 使用 [vjev-serve](https://github.com/BubbleCal/vjev-serve) 时选择 **自托管 vJev**，填写本机或局域网 IPv4 地址和端口，如 `http://127.0.0.1:8800/v1`。模型 ID 使用服务实际返回的名称，如 `vjev-vision`。该选项不使用密钥，不经过环境代理，不跟随重定向。HTTP 会明文传输判断内容，只在可信网络使用。切换云端和自托管服务时请分别添加。
+4. **测试连接** 会发送固定问题，可能产生费用。确认后点 **保存并启用**。如需在[目标模式的 RSI](../research-goal-mode.md#rsi-自我改进)中也使用所选服务，另行勾选 **允许 Jev 辅助目标模式的 RSI**。这项授权默认关闭。开启后会发送任务特征、核对问题、步骤类型及结果类别。
+5. **恢复跟随主模型** 会停用独立判断，保留已保存的服务。也可以在编辑云端服务时清除密钥并停用。已停用的服务不会因旧任务的配置快照重新启用。
 
 通过配置文件部署时，可在受信任的桌面配置根目录的 `tcode.json` 设置 `decision_model` 为 `typesafe/jev-latest` 或 `openrouter/typesafe/jev-1.14`。使用对应的 `TYPESAFE_API_KEY`、`OPENROUTER_API_KEY` 环境变量，或在该服务的 `provider.<服务名>.options.apiKeyEnv` 指定变量名。桌面界面保存的配置使用 `desktop-<服务 ID>/<模型 ID>`。无需同时设置两种方式。单个工作区不能自行指定第三方收件方。
 
@@ -70,7 +72,8 @@
 在仓库根目录运行下面的测试。Jev 网络请求使用模拟响应，不需要真实密钥。
 
 ```sh
-.desktop-venv/bin/python -m pytest -q scripts/tests/test_fast_decisions.py scripts/tests/test_browser*.py scripts/tests/test_computer_loop.py
+.desktop-venv/bin/python -m pytest -q tests/test_runtime_boundaries.py -k vjev
+npm --prefix desktop run test:browser-ready
 node --test desktop/test/browser*.test.cjs
 npm --prefix web test -- src/desktop-app/DesktopModelSettings.test.tsx src/desktop-app/BrowserToolbar.test.tsx
 .desktop-venv/bin/python scripts/computer_latency.py --browser --last 100

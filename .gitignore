@@ -97,6 +97,7 @@ mcp.*.local.json
 !/tests/test_goal_research.py
 !/tests/test_goal_tool_review.py
 !/tests/test_tool_execution_safety.py
+!/tests/test_runtime_boundaries.py
 # 生产运行配置可能包含密码、Token 和代理凭据，只提交 examples 下的模板。
 config/sandbox_production.env
 

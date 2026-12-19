@@ -95,7 +95,6 @@
 后端使用临时 SQLite 测试 Proposal 应用、新建目标未选中、部分 Claim 选择、旧页版本冲突与回滚、类型筛选、Agent 工具补读和共享权限。浏览验收使用真实 Wiki 路由与临时数据，覆盖两种显示宽度、内链颜色、同名与失效链接、逐级返回、键盘焦点和滚动位置。没有自动批准真实用户的提案。
 
 ```sh
-python -m pytest -q scripts/tests/test_wiki_entity_links.py
 npm --prefix web test -- wiki
 npm --prefix web run build
 ```

@@ -6,7 +6,7 @@ This directory contains a small, project-native evaluation harness for TCode age
 
 Run `python evals/run_improvement_eval.py --out /tmp/tcode-comparison.json` for a local comparison of tool recovery, memory selection, Skill recommendations and source checks. Use `--export-cases FILE` to inspect the example format. The optional `--model provider/model` adds 12 requests per trial on six fictional pairs of abstracts.
 
-Run `python -m pytest -q scripts/tests/test_learning_*.py scripts/tests/test_improvement_eval.py` for offline regression tests. The tests use synthetic inputs without personal workspaces, archived desktop runs or paid model calls. See the [user guide](../docs/research-goal-mode.md#rsi-自我改进) for account settings and costs.
+Run `python -m pytest -q tests/test_goal_mode.py tests/test_runtime_boundaries.py -k "rsi or vjev"` for offline regression tests. The tests use synthetic inputs without personal workspaces, archived desktop runs or paid model calls. See the [user guide](../docs/research-goal-mode.md#rsi-自我改进) for account settings and costs.
 
 ## Running existing fixtures
 

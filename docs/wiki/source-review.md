@@ -120,7 +120,6 @@ Agent 判断仅比较必要的标题、类型、别名、摘要和是否同源�
 在 `tcode` 仓库根目录，已安装桌面和前端依赖时可复跑以下核心检查。桌面测试会创建独立测试实例，不要改指向日常用户目录。
 
 ```sh
-.desktop-venv/bin/python -B -m pytest -q scripts/tests/test_wiki_source_review.py scripts/tests/test_wiki_agent_review.py scripts/tests/test_wiki_background.py
 npm --prefix web test
 npm --prefix web run build
 node desktop/scripts/launch-test.cjs --fixture wiki-evidence-e2e.cjs

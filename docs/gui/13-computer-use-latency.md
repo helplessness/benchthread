@@ -123,16 +123,13 @@ macOS 预览中打开 12 页测试 PDF，依次前往第 3 页、第 1 页，读
 单独验证后台输入可运行 `npm --prefix desktop run test:computer-field -- --show-test-ui`。需要 macOS 辅助功能权限和已准备好的驱动。该脚本创建禁止激活、忽略鼠标的临时 AppKit 测试窗口，只允许读写该测试进程，覆盖回读、过期引用、密码字段及次数限制，不连接模型。
 
 ```sh
-.venv/bin/python -m pytest -q scripts/tests/test_computer*.py
-.venv/bin/python -m pytest -q -s scripts/tests/test_computer_step.py -k full_turn
-.venv/bin/python -m pytest -q scripts/tests/test_computer_step.py -k ordered_read_turn
 npm --prefix desktop test
 npm --prefix desktop run test:computer-preview -- --show-test-ui
 npm --prefix desktop run test:computer-feedback -- --show-test-ui
 TCODE_COMPUTER_NATIVE_IDENTITY=0 npm --prefix desktop run test:computer-feedback -- --show-test-ui
 ```
 
-前三项包含真实 Python 执行器和经过认证的 Node 宿主通信，使用可重复的模拟模型和测试控件。对照任务从发现窗口开始，依次点击两个按钮并读回最终状态。显式调用、自动回读、条件批次分别期望 8、4、3 次模型请求，宿主都应只执行 2 次点击。顺序读表测试要求两次模型请求、两次后台切表且不调用识图。未切到目标时只允许一次操作，锁屏时不允许执行操作。
+桌面单测使用模拟控件。若要单独检查 Chromium 和原生窗口中的密码遮挡，可运行 `npm --prefix desktop run test:computer-privacy`。原生窗口检查需要 macOS 辅助功能与录屏权限。
 
 最后两项使用真实 macOS 辅助功能和屏幕录制权限，并依赖 Xcode 命令行工具、Electron、项目锁定的 Cua 驱动和 Python 虚拟环境。测试创建临时 AppKit 窗口，只允许对新进程后台点击，校验 5 次状态变化后清理。脚本不调用在线模型。可用 `TCODE_TEST_PYTHON` 指定替代解释器。原生测试耗时只衡量本地执行和回读，不能直接推算任意实际任务的时长。
 

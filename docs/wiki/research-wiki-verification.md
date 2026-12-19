@@ -131,7 +131,6 @@
 在 `tcode` 根目录，已安装桌面和前端依赖并准备好 `.desktop-venv` 后执行：
 
 ```bash
-.desktop-venv/bin/python -B -m pytest -q -p no:cacheprovider scripts/tests/test_evidence_*.py scripts/tests/test_wiki*.py scripts/tests/test_paper*.py scripts/tests/test_topic_wiki_review.py scripts/tests/test_platform_compat.py scripts/tests/test_research_read_scope.py --tb=short --disable-warnings
 npm --prefix web test
 npm --prefix web run build
 node desktop/scripts/launch-test.cjs --fixture wiki-evidence-e2e.cjs

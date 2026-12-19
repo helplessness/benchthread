@@ -130,9 +130,8 @@ SOURCE_GATES = (
     ),
     ReadinessGate(
         "job_owner_cursor", "Job Owner、Cursor 与取消结算",
-        "现有回归覆盖任务所有权和部分取消路径，Provider 的完整 Cursor 和结算契约仍待核对。",
-        ("tcode_agent/runtime/jobs.py", "tcode_agent/server/job_runtime_api.py",
-         "scripts/tests/test_managed_job_protocol.py", "scripts/tests/test_run_cancellation.py"),
+        "任务所有权、取消路径和 Provider 的完整 Cursor 与结算契约仍待核对。",
+        ("tcode_agent/runtime/jobs.py", "tcode_agent/server/job_runtime_api.py"),
         required_for_freeze=False,
     ),
     ReadinessGate(

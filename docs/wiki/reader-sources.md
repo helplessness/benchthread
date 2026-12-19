@@ -45,7 +45,6 @@
 在 `tcode/` 根目录运行。Python 使用桌面环境。离线测试生成的两页 PDF 需要测试环境有 `reportlab`，正式预览不依赖它。测试使用临时工作区，勿把审核测试脚本指向日常工作区。
 
 ```bash
-.desktop-venv/bin/python -m pytest -q scripts/tests/test_wiki_pdf_preview.py
 npm --prefix web test
 npm --prefix web run build
 ```

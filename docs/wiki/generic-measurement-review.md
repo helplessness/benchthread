@@ -73,7 +73,6 @@
 在 `tcode/` 下运行，使用已有的桌面端 Python 环境和前端依赖：
 
 ```sh
-.desktop-venv/bin/python -m pytest -q scripts/tests/test_*wiki*.py scripts/tests/test_paper_ingest*.py
 npm --prefix web test
 npm --prefix web run build
 ```

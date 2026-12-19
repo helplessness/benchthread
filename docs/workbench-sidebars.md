@@ -68,7 +68,7 @@ node desktop/scripts/launch-test.cjs --fixture session-workspace-e2e.cjs
 node desktop/scripts/launch-test.cjs --fixture composer-menus-e2e.cjs
 node desktop/scripts/launch-test.cjs --fixture wiki-evidence-e2e.cjs
 node desktop/scripts/computer-canvas-offline-test.cjs
-.desktop-venv/bin/python -B -m pytest -q scripts/tests/test_human_review_submit_scope.py scripts/tests/test_async_completion_file_preview.py scripts/tests/test_wiki_turn.py tests/test_plugin_panels.py
+.desktop-venv/bin/python -B -m pytest -q tests/test_plugin_panels.py
 ```
 
 - 默认布局脚本验证真实窗口鼠标拖动、合并和分栏、宽度持久化、深色主题、文件预览及内置浏览器与菜单的遮挡关系。鼠标悬停在工作区分组按钮上时，输入框失去焦点不会误关该按钮的提示。

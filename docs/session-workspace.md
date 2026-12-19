@@ -39,6 +39,6 @@
 
 ```sh
 (cd web && npm run build && npm test -- --maxWorkers=4)
-.venv/bin/python -m pytest -q scripts/tests/test_session_excerpts.py scripts/tests/test_finding_reviews.py
+.venv/bin/python -m pytest -q tests/test_runtime_boundaries.py
 node desktop/scripts/launch-test.cjs --fixture session-workspace-e2e.cjs
 ```

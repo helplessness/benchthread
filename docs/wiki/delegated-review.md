@@ -101,13 +101,16 @@
 ## 本地回归
 
 ```sh
-.desktop-venv/bin/python -B -m pytest -q -p no:cacheprovider --tb=short \
-  scripts/tests/test*wiki*.py scripts/tests/test_evidence_*.py scripts/tests/test_paper*.py \
-  scripts/tests/test_platform_compat.py scripts/tests/test_research_read_scope.py \
-  scripts/tests/test_knowledge_citations.py scripts/tests/test_finding_reviews.py scripts/tests/test_learning_runtime.py
+.desktop-venv/bin/python -B -m pytest -q tests/test_runtime_boundaries.py
 npm --prefix web test -- --maxWorkers=2
 npm --prefix web run build
 node desktop/scripts/launch-test.cjs --fixture wiki-evidence-e2e.cjs
 ```
 
 最后一项是独立的离线 Electron 测试，使用临时工作区和模拟模型，不操作日常 Desktop 的资料。用例覆盖单次确认、审核与停止、断线恢复、缓存续审、自动入库、整批撤销、基础知识、只读和人工审核等路径。除了正常路径，还要检查重复点击、漏答、来源变化、策略变化、进程退出、单条事务回滚、跨条目目标晚于来源创建等情况。
+
+### 桌面重启与历史引用
+
+后端日志中的 `[startup] session projection ready` 记录了等待 `SessionManager._load_from_disk` 的时间。曾观察到一次 98,874 ms，单行日志无法还原当次各阶段的占比。桌面等待后端就绪后才加载页面。会话详情和 WebSocket 快照在此后按轮次恢复知识引用，原始消息中的短编号保持不变。
+
+在含大量已删除会话的隔离副本上，主要耗时来自反复解析和校验这些会话的事件日志。首次恢复仍完整校验，在 SQLite 的 `verified_deleted_logs` 中记录已确认删除且查询行已不存在的会话 ID 和摘要。后续启动先处理未完成事务，再核对完整文件摘要。文件变化、缓存缺失或查询行仍存在时均重新校验并重放。复测时应区分首次建缓存与后续重启，保留事件、版本和 SQLite 数据，分别核对恢复后的消息、工作区归属和引用。
