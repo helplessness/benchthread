@@ -158,7 +158,10 @@ Use this for any task domain to discover registered capabilities. query optional
             _template_summary(template, include_stages=bool(parsed.include_stages))
             for template in page
         ]
-        discovery = await discover_workflow(parsed.query, provider=(context.extra or {}).get("provider")) if parsed.query else None
+        from ...runtime.verification import tool_usage_session
+
+        discovery = await discover_workflow(parsed.query, provider=(context.extra or {}).get("provider"),
+                                            usage_session=await tool_usage_session(context)) if parsed.query else None
         if discovery and discovery.template_key:
             selected = WorkflowTemplateRegistry.get(discovery.template_key)
             if selected and not any(item["template_key"] == selected.template_key for item in summaries):

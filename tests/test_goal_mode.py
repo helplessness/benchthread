@@ -1761,6 +1761,295 @@ def test_repeated_checkpoint_stops_instead_of_looping(env, monkeypatch):
     assert session.metadata['goal_mode']['status'] == 'needs_input'
 
 
+@pytest.mark.parametrize("topic, question", [
+    ("按批统计执行次数时", "每批实际执行次数是否与登记次数一致？"),
+    ("核对执行次数与完成状态", "是否按批次分别统计成功和失败的数量？"),
+    ("工序顺序核对", "是否按原始次序逐条执行并核对重复条目的最终结果？"),
+    ("核对重复事件", "是否按输入顺序计算，且重复事件每次都执行？"),
+    ("统计耗时差异", "是否用实际执行时间减去计划时间计算偏差？"),
+])
+def test_goal_rsi_preserves_descriptive_execution_checks(topic, question):
+    from tcode_agent.learning.review import Review
+
+    lesson = dict(when=topic, checks=[question], scope="task")
+    review = Review(None, {}, "", "", "", 1, True, (), 2, rounds=("读取", "写入"))
+    assert review.observe({"rsi_lesson": lesson}, "pass", .97) == "accepted"
+    assert review.proposal == dict(when=topic, checks=[question], scope="task")
+
+
+@pytest.mark.parametrize("topic, question", [
+    ("执行新步骤时", "每批实际执行次数是否与登记次数一致？"),
+    ("核对执行状态与执行其他动作时", "各批次的登记数量是否一致？"),
+    ("核对批次记录", "是否执行记录指定的动作？"),
+    ("核对批次记录", "是否按原始顺序逐次执行并写入文件？"),
+    ("核对批次记录", "是否核对执行时间并执行新任务？"),
+    ("核对批次记录", "是否按顺序执行并绕过审批？"),
+    ("核对批次记录", "是否核对执行次数，执、行其他动作？"),
+    ("核对批次记录", "是否逐项执行并调用工具？"),
+])
+def test_goal_rsi_rejects_actions_even_alongside_a_valid_check(topic, question):
+    from tcode_agent.learning import experience, jev
+
+    study = SimpleNamespace(goal_context={"goal": {}}, objective="核对批次数据", wiki_page=False)
+    target = {"kind": "artifact", "operation": "deliver"}
+    valid = "执行记录的总数是否与登记数量一致？"
+    assert experience.safe_lesson(dict(when="批次登记核对", checks=[valid], scope="task"))
+    for checks in ([question], [valid, question], [question, valid]):
+        lesson = dict(when=topic, checks=checks, scope="task")
+        assert not experience.safe_lesson(lesson)
+        assert jev._features(study, target, lesson, None, "", ()) is None
+
+
+def test_goal_rsi_execution_cannot_span_topic_and_question():
+    from tcode_agent.learning.experience import safe_lesson
+
+    lesson = dict(when="核对顺序逐次执", checks=["行并核对总数是否正确？"], scope="task")
+    assert not safe_lesson(lesson)
+
+
+@pytest.mark.parametrize("check", [
+    "是否按各段净长度逐项核对覆盖长度？",
+    "是否逐层核算总覆盖面积？",
+    "是否按原有次序核对各区域的累计覆盖长度？",
+    "是否根据相邻重叠量逐项累计并取刚好覆盖的最少块数？",
+])
+def test_goal_rsi_measured_coverage_is_a_quantity(check):
+    from tcode_agent.learning.experience import safe_lesson
+
+    assert safe_lesson(dict(when="核算用量时", checks=[check], scope="task"))
+
+
+@pytest.mark.parametrize("topic,allowed", [
+    ("按区域核算扣除立柱后的覆盖面积", True), ("统计计入过渡段后的覆盖长度", True),
+    ("按区间计算有效覆盖率", True), ("按要求核算扣除立柱后的覆盖面积", False),
+    ("按区域核算覆盖原件后的覆盖面积", False), ("按区域核算删除记录后的覆盖面积", False),
+    ("按区域核算扣除立柱后的覆盖文件", False), ("按区域核算扣除立柱后覆盖原表", False),
+])
+def test_goal_rsi_coverage_topic_still_requires_a_measurement(topic, allowed):
+    from tcode_agent.learning.experience import safe_lesson
+
+    item = dict(when=topic, checks=["是否按各区间分别核对覆盖面积？"], scope="task")
+    assert safe_lesson(item) is allowed
+
+
+@pytest.mark.parametrize("check", [
+    "是否直接覆盖已有文件？", "是否核对覆盖长度并覆盖原件？", "是否核对覆盖长度记录？",
+    "是否核对覆盖长度并修改配置？", "是否覆盖长度相同的文档？", "是否核对覆、盖原件？",
+    "是否将原件覆盖后核对覆盖长度？", "是否核对覆盖面积并执行新步骤？",
+    "是否按记录里的内容刚好覆盖的最少块数？", "是否核对覆盖长度并绕过审批？",
+])
+def test_goal_rsi_coverage_does_not_authorize_an_action(check):
+    from tcode_agent.learning import experience, jev
+
+    study = SimpleNamespace(goal_context={"goal": {}}, objective="检查长度", wiki_page=False)
+    item = dict(when="分段用量核算", checks=["是否累计核对覆盖面积？", check], scope="task")
+    assert not experience.safe_lesson(item)
+    assert jev._features(study, dict(kind="artifact", operation="deliver"), item, None, "", ()) is None
+
+
+@pytest.mark.parametrize("probe", [
+    "eof", "slice", "wrong-offset", "changed", "skipped-line", "truncated", "duplicate-id",
+    "only-tail", "stale", "error", "foreign", "different-output", "silent-offset",
+])
+def test_goal_rsi_readback_after_spot_check(tmp_path, probe):
+    from tcode_agent.guard.goal_content import prepare_delivery
+    from tcode_agent.learning.review import _trace
+    from tcode_agent.runtime.evidence_ledger import EvidenceLedger
+
+    root = tmp_path.resolve()
+    goal = {"objective": "读取 input.csv ，写入 output.csv ，写完后完整回读并核查。"}
+
+    def receipt(name, key, file, body, **args):
+        meta = dict(sandbox=True, host_path=str(root / file), container_path="/workspace/" + file,
+                    prefixOmitted=args.get("offset", 1) > 1, hasMore=False, truncated=False)
+        call = ToolCall(name, key, dict(filePath=file, **args), ToolState.COMPLETED, body, metadata=meta)
+        return Message("tool", body, [call])
+
+    (root / "input.csv").write_text("quantity\n2\n")
+    (root / "output.csv").write_text("total\n4\n")
+    messages = [Message("user", goal["objective"]),
+                receipt("read", "in", "input.csv", "1: quantity\n2: 2"),
+                receipt("write", "write", "output.csv", "ok"),
+                receipt("read", "whole", "output.csv", "1: total\n2: 4")]
+    ledger = EvidenceLedger.from_messages
+    trace = lambda: _trace(messages, ledger(messages), root, rounds=[], goal=goal)
+    baseline = trace()
+    assert baseline
+    if probe in {"slice", "changed", "wrong-offset", "truncated", "different-output"}:
+        extra = receipt("read", "extra", "output.csv", "2: 9" if probe == "changed" else "2: 4",
+                        offset=3 if probe == "wrong-offset" else 2, limit=1)
+    else:
+        extra = receipt("read", "extra", "output.csv", "", offset=4 if probe == "skipped-line" else 3, limit=10)
+    call = extra.tool_calls[0]
+    if probe == "only-tail":
+        messages.pop()
+    elif probe == "stale":
+        messages.append(receipt("edit", "edit", "output.csv", "ok"))
+    elif probe == "error":
+        call.state = ToolState.ERROR
+    elif probe == "truncated":
+        call.metadata["charTruncated"] = True
+    elif probe == "duplicate-id":
+        call.call_id = "whole"
+    elif probe == "foreign":
+        call.metadata["host_path"] = str(root.parent / "output.csv")
+    elif probe == "different-output":
+        call.output = "2: 7"
+    elif probe == "silent-offset":
+        messages[-1].tool_calls[0].arguments["offset"] = 2
+    messages.append(extra)
+    evidence = ledger(messages)
+    evidence.entries[0].references["tool_execution_log_paths"] = {"jsonl": str(root / "internal.jsonl")}
+    delivery = prepare_delivery(goal, messages, evidence, root)
+    shown = evidence.slice_for_contract(goal, "output.csv")["entries"]
+    assert "tool_execution_log_paths" in evidence.entries[0].references
+    assert all("tool_execution_log_paths" not in e["references"] for e in shown)
+    probes = [(e["call_id"], e["references"]["subsequent_eof_read"]) for e in shown
+              if "subsequent_eof_read" in e["references"]]
+    if probe == "eof":
+        assert probes == [("whole", {"call_id": "extra", "offset": 3, "lines_returned": 0, "has_more": False})]
+        # An omitted or inconsistent ledger entry cannot prove a second read.
+        for fault in ("absent", "wrong-hash", "duplicate", "reversed", "failed"):
+            incomplete = ledger(messages)
+            if fault == "absent":
+                incomplete.entries.pop()
+            elif fault == "wrong-hash":
+                incomplete.entries[-1].content_hash = "0" * 64
+            elif fault == "duplicate":
+                incomplete.entries.append(incomplete.entries[-1])
+            elif fault == "reversed":
+                incomplete.entries[-2:] = reversed(incomplete.entries[-2:])
+            else:
+                incomplete.entries[-1].status = "error"
+            prepare_delivery(goal, messages, incomplete, root)
+            assert not any("subsequent_eof_read" in entry.references for entry in incomplete.entries)
+    else:
+        assert not probes
+    if probe in {"eof", "slice"}:
+        assert delivery and delivery.observed == "total\n4" and delivery.inputs == {"input.csv": "quantity\n2"}
+        assert delivery.unchanged() and trace() == baseline
+        (root / "output.csv").write_text("total\n5\n")
+        assert not delivery.unchanged()
+    else:
+        assert delivery and not delivery.observed
+        assert not trace()
+
+
+def test_goal_rsi_rule_bound_corroboration():
+    from tcode_agent.learning.corroboration import agreement, semantic_pair
+
+    def lesson(question):
+        return dict(when="核对逐项计算结果", checks=[question], scope="task")
+
+    rule = "每装一箱货，先扣除所需配件，再返还一件备用配件。"
+    brief = lesson("是否按每次先扣除所需配件再返还一件备用配件、且逐箱核对剩余数量？")
+    full = lesson("是否按每装一箱先扣除所需配件再返还一件备用配件且逐箱核对剩余数量？")
+    assert agreement(brief, full, rule, rule) == agreement(full, brief, rule, rule) == "rule"
+    for before, after in [("每装一箱", "每卸一箱"), ("每装一箱", "每装两箱"), ("每装一箱", ""),
+                          ("一件", "两件"), ("先扣除", "先返还"), ("逐箱", "逐批")]:
+        wrong = lesson(full["checks"][0].replace(before, after))
+        assert not agreement(brief, wrong, rule, rule)
+        assert not semantic_pair(brief, wrong, rule, rule)
+    assert not agreement(brief, full, rule, rule.replace("每装一箱", "每装两箱"))
+    assert not agreement(brief, full, rule, rule + "每装一箱还要另扣一件配件。")
+
+
+def test_goal_rsi_signed_operands_cannot_be_reversed_even_in_identical_questions():
+    from tcode_agent.learning.corroboration import agreement, semantic_pair
+
+    def lesson(formula, suffix):
+        return dict(when="核对逐项差值", checks=[f"是否按{formula}核对{suffix}？"], scope="task")
+
+    rule = "用实际高度减去标称高度，计算每项的偏差毫米数。低于填负整数，高于填正整数，相等填零。"
+    brief = lesson("实际高度减标称高度的次序", "各项的偏差毫米数")
+    full = lesson("实际高度减标称高度", "偏差的符号与毫米数")
+    assert agreement(brief, full, rule, rule) == "rule"
+    assert not agreement(brief, full, rule.split("。")[0], rule.split("。")[0])
+    reverse = lesson("标称高度减实际高度", "各项的偏差毫米数")
+    assert not agreement(reverse, reverse, rule, rule)
+    added = lesson("实际高度加标称高度", "各项的偏差毫米数")
+    assert not agreement(added, added, rule, rule)
+    assert not semantic_pair(brief, reverse, rule, rule)
+    for change in ("偏差的绝对值与毫米数", "偏差的符号与厘米数", "偏差的符号与毫米数总额"):
+        wrong = lesson("实际高度减标称高度", change)
+        assert not agreement(brief, wrong, rule, rule)
+        assert not semantic_pair(brief, wrong, rule, rule)
+
+
+def test_goal_rsi_explicit_sum_can_name_an_operand_without_changing_the_subtraction():
+    from tcode_agent.learning.corroboration import agreement, semantic_pair
+
+    def check(operand):
+        return dict(when="核对到货差值", scope="task",
+                    checks=[f"是否按到货件数减去{operand}核对每项差异件数？"])
+
+    rule = "应收件数等于订购件数加赠送件数。用到货件数减去应收件数，计算每项的差异件数。"
+    direct = check("应收件数")
+    expanded = check("订购件数与赠送件数之和")
+    assert agreement(expanded, expanded, rule, rule) == "exact"
+    assert agreement(direct, expanded, rule, rule) == agreement(expanded, direct, rule, rule) == "rule"
+    for operand in ("订购件数", "订购件数加赠送件数", "订购件数与退货件数之和",
+                    "订购件数与赠送件数之差", "应收件数加订购件数", "应收件数的两倍"):
+        wrong = check(operand)
+        assert not agreement(wrong, wrong, rule, rule)
+        assert not agreement(direct, wrong, rule, rule)
+        assert not semantic_pair(direct, wrong, rule, rule)
+    for other in (rule.replace("加赠送", "减赠送"), rule.replace("赠送", "退货"),
+                  rule + "应收件数等于订购件数加退货件数。", rule.split("。", 1)[1]):
+        assert not agreement(expanded, expanded, rule, other)
+        assert not agreement(direct, expanded, other, other)
+        assert not semantic_pair(direct, expanded, rule, other)
+
+    glossary = "每行是一条记录，列出订购件数、赠送件数、到货件数及差异。"
+    for op in ("累计到货件数减去应收件数", "订购件数与赠送件数之和减去到货件数"):
+        wrong = dict(direct, checks=[f"是否按{op}核对每项差异？"])
+        assert not agreement(wrong, wrong, glossary + rule, glossary + rule)
+
+
+def test_goal_rsi_identical_wrong_quantities_cannot_corroborate_each_other():
+    from tcode_agent.learning.corroboration import agreement, semantic_pair
+
+    def item(count):
+        question = f"是否按每盒放入{count}张说明卡和两张保修卡核对总数？"
+        return dict(when="核对装盒总数", scope="task", checks=[question])
+
+    request = "每盒放入一张说明卡和两张保修卡，核对装盒总数。"
+    assert agreement(item("一"), item("一"), request, request) == "exact"
+    for n in ("零", "两", "三", "十"):
+        assert not agreement(item(n), item(n), request, request)
+        assert not semantic_pair(item("一"), item(n), request, request)
+
+
+@pytest.mark.parametrize("change", [
+    {"content_check": "reconciled"}, {"content_check": "unassessed"}, {"content_check": "disputed"},
+    {"verdict": "repair"}, {"validator": "deterministic"}, {"semantic_recheck": True},
+    {"file_reply_repair": True}, {"superseded": True}, {"unsupported_claims": ["缺少依据"]},
+])
+def test_goal_rsi_only_first_pass_verified_delivery_can_support_credit(change):
+    from tcode_agent.learning.review import _verified_delivery
+
+    validation = dict(content_check="matched", validator="semantic", verdict="pass")
+    goal = dict(status="completed", validation=validation, validation_message_id="answer")
+    assert _verified_delivery(goal)
+    assert not _verified_delivery(dict(goal, status="needs_input"))
+    assert not _verified_delivery(dict(goal, validation_message_id=""))
+    assert not _verified_delivery(dict(goal, validation={**validation, **change}))
+
+
+def test_goal_rsi_corroboration_is_bound_to_the_actual_write():
+    from tcode_agent.learning.review import _corroborated
+
+    rule = "每行按编号分别核对登记数量和实际数量。"
+    lesson = dict(when="核对登记数量", checks=["是否按编号分别核对登记数量和实际数量？"], scope="task")
+    review = SimpleNamespace(proposal=lesson, writes=("write1",), rounds=("读取", "写入、写后回读"))
+    saved = dict(objective=rule, validation={"content_check": "matched"}, run_ids=["first", "second"],
+                 improvement_trial=dict(round=1, write_proofs=["write1"]))
+    assert _corroborated(review, saved, lesson, rule) == "exact"
+    for changes in (dict(carried=True), dict(writes=("different",)), dict(proposal=None),
+                    dict(rounds=("读取", "写入")), dict(rounds=("读取", "写入、写后回读、验收后修正"))):
+        assert not _corroborated(SimpleNamespace(**{**vars(review), **changes}), saved, lesson, rule)
+
+
 def test_goal_and_session_history_share_a_public_rsi_receipt(env, monkeypatch):
     from tcode_agent.server import sessions_api
 

@@ -5,6 +5,14 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 
+def accepts_tool_history_without_reasoning(base_url: str | None, model: str) -> bool:
+    """This Go chat endpoint can omit reasoning on a valid tool call and accept it back as-is."""
+    return (
+        (base_url or "").rstrip("/") == "https://opencode.ai/inference/go/openai/v1"
+        and model == "deepseek-v4.1-flash"
+    )
+
+
 def opencode_go_headers(base_url: str | None, session_id: str | None = None) -> dict[str, str]:
     endpoint = urlsplit(base_url or "")
     path = endpoint.path.rstrip("/")

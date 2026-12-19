@@ -11,7 +11,7 @@ const choices: {value:RsiMode; description:string}[] = [
 const message = (error:unknown) => error instanceof Error ? error.message : '操作未完成，请重试';
 const experienceLabels = {trial:'试用中', verified:'多次通过', reduced:'已降权', retired:'已停用'};
 
-export default function RsiSettings(props: {workspace?:string; session?:string; onLearningEnabled:()=>void}) {
+export default function RsiSettings(props: {workspace?:string; session?:string; onLearningEnabled:()=>void; onShowDecisions?:()=>void}) {
   const [saved,setSaved] = createSignal<RsiPreference>();
   const [draft,setDraft] = createSignal<RsiMode>('off');
   const [local,setLocal] = createSignal<ImprovementState>();
@@ -82,7 +82,7 @@ export default function RsiSettings(props: {workspace?:string; session?:string; 
   const reload = () => setRefresh(n=>n+1);
   return <div class="settings-page rsi-page">
     <h2>RSI 自我改进</h2>
-    <p>选择一次，适用于当前账号的普通聊天和新目标。各工作区的经验分开保存。</p>
+    <p>选择一次，适用于当前账号的普通聊天和新目标。目标模式会结合多轮执行记录学习，普通聊天按单次请求学习。各工作区的经验分开保存。</p>
     <Show when={saved()} fallback={!error() && <p role="status">正在读取设置…</p>}>{data => <>
       <div class="rsi-heading">
         <h3>运行方式</h3>
@@ -100,7 +100,7 @@ export default function RsiSettings(props: {workspace?:string; session?:string; 
               <span id={'rsi-info-'+choice.value}>
                 <small>{choice.description}</small>
                 <Show when={choice.value==='auto'}>
-                  <small>复用已有验收，不单独调用模型。核对问题会随相似任务发给模型，可能增加 token 和耗时。</small>
+                  <small>提炼经验复用已有验收。相似任务会把核对问题发给模型。目标完成后，若两次核对方法表述不同，最多再请主模型判断一次，可能增加 token 和耗时。</small>
                 </Show>
               </span>
             </span>
@@ -123,6 +123,11 @@ export default function RsiSettings(props: {workspace?:string; session?:string; 
         <span role="status">{status()}</span>
       </div>
       <p class="rsi-note">不改变审批和工具权限。学习新经验需要本地反思和标准或严格验收。生成的技能草稿需人工审核。</p>
+      <Show when={data().mode === 'auto' && !hasChanged() && props.onShowDecisions}>
+        <p class="rsi-note">目标模式可选用 Jev 筛选经验，每个目标最多额外请求两次。未配置或连接失败时，自动沿用本地判断。
+          <button type="button" class="rsi-link" onClick={props.onShowDecisions}>管理 Jev 辅助判断</button>
+        </p>
+      </Show>
       <Show when={local()?.enabled && data().mode === 'auto' && local()?.measured}>{stats =>
         <section class="rsi-observations">
           <div class="rsi-heading"><b>当前工作区 · 最近 30 天</b><button type="button" class="rsi-link" disabled={busy()} onClick={()=>void loadWorkspace(generation)}>刷新记录</button></div>
@@ -130,7 +135,10 @@ export default function RsiSettings(props: {workspace?:string; session?:string; 
             <Show when={bank().recent.length} fallback={<p>还没有可复用的经验。出现有参考价值的结果时，这里会显示学到的核对方法。</p>}>
               <p>{bank().trial} 条经验试用中，{bank().verified} 条多次通过，{bank().reduced} 条已降权，{bank().retired} 条已停用。</p>
               <Show when={stats().reused}>
-                <p>历史核对问题已送达 {stats().reused} 次。按不同材料计，随后验收通过 {bank().helpful} 次，未通过 {bank().harmful} 次。</p>
+                <p>历史核对问题已送达 {stats().reused} 次。按不同材料计，正向反馈 {bank().helpful} 次，负向反馈 {bank().harmful} 次。</p>
+                <Show when={stats().write_bound !== undefined}>
+                  <p>其中，目标写入时带有提醒且首次复算一致 {stats().write_bound} 次。独立验收也提出了相同方法并记入反馈 {stats().corroborated ?? 0} 次。仅凭这些记录还无法判断提醒让多少任务从失败变为成功。</p>
+                </Show>
               </Show>
               <details class="rsi-examples">
                 <summary>最近学到了什么</summary>
@@ -138,7 +146,7 @@ export default function RsiSettings(props: {workspace?:string; session?:string; 
                   <div class="rsi-example">
                     <b>{item.when}</b> · {experienceLabels[item.status]}
                     <For each={item.checks}>{q => <p>{q}</p>}</For>
-                    <small>{item.origin === 'unresolved' ? '来自未通过的任务' : '来自通过验收的任务'} · 后续通过 {item.helpful} 次，未通过 {item.harmful} 次</small>
+                    <small>{item.origin === 'unresolved' ? '来自未通过的任务' : '来自通过验收的任务'} · 正向反馈 {item.helpful} 次，负向反馈 {item.harmful} 次</small>
                     <Show when={item.draft_path}>{path =>
                       <p>已生成技能草稿，待人工审核，尚未安装。<br/>
                         <small>工作区内的文件路径</small><code class="rsi-draft-path">{path()}</code>
@@ -148,18 +156,39 @@ export default function RsiSettings(props: {workspace?:string; session?:string; 
                 }</For>
               </details>
             </Show>
-            <Show when={bank().shared_reviews}>
+            <Show when={bank().jev}>{usage =>
+              <details class="rsi-examples">
+                <summary>Jev 辅助判断 · {usage().calls} 次</summary>
+                <Show when={usage().recall !== undefined}>
+                  <p>提供历史经验前检查 {usage().recall} 次，验收后检查 {usage().review} 次。判断不明确时沿用本地结果，共 {usage().abstained} 次。</p>
+                </Show>
+                <p>筛去不适用的建议或反馈 {usage().filtered} 次。请求失败后使用本地判断 {usage().fallback} 次，暂停请求期间跳过 {usage().skipped} 次。</p>
+                <p>已知用量 {usage().tokens.toLocaleString()} token，耗时 {(usage().ms/1000).toFixed(2)} 秒。{usage().unknown ? usage().unknown+' 次用量不完整。' : ''}</p>
+                <p>{usage().unknown_cost < usage().calls ? '已知费用 $'+usage().cost.toFixed(6)+'。' : ''}{usage().unknown_cost ? usage().unknown_cost+' 次没有费用数据。' : ''}</p>
+              </details>
+            }</Show>
+            <Show when={bank().shared_reviews || stats().semantic_calls}>
               <details class="rsi-examples">
                 <summary>查看学习用量</summary>
                 <Show when={bank().proposals}>{stats => <>
                   <p>提炼出 {stats().accepted || 0} 次候选，{stats().declined || 0} 次没有可总结的方法，{stats().omitted || 0} 次模型未返回建议。</p>
+                  <Show when={stats().incompatible}>
+                    <p>本地已筛掉 {stats().incompatible} 条与本次要求冲突或方向不明确的建议。这些建议没有发给 Jev。</p>
+                  </Show>
                   <p>内容检查未通过 {stats().rejected || 0} 次，证据或结论不足 {(stats().ineligible || 0) + (stats().unavailable || 0)} 次。只有交付记录核对一致后才会保存，重复建议会合并。</p>
                 </>}</Show>
                 <p>学习与验收共用 {bank().shared_reviews} 次请求，已知用量 {bank().shared_tokens.toLocaleString()} token，用时 {(bank().shared_ms/1000).toFixed(2)} 秒。{bank().unknown ? bank().unknown+' 次用量不完整。' : ''}</p>
                 <p>这里统计整次验收，已计入任务总量。服务商未单列学习增加的用量。</p>
+                <Show when={stats().semantic_calls}>
+                  <p>目标完成后，另请主模型比对核对方法 {stats().semantic_calls} 次，其中 {stats().semantic_credits ?? 0} 次记入正向反馈。判断不明确时不加分。</p>
+                  <p>比对已知用量 {(stats().semantic_tokens ?? 0).toLocaleString()} token，用时 {((stats().semantic_ms ?? 0)/1000).toFixed(2)} 秒，已计入任务总量。{stats().semantic_unknown ? stats().semantic_unknown+' 次用量不完整。' : ''}</p>
+                </Show>
               </details>
             </Show>
           </>}</Show>
+          <Show when={stats().unrated}>
+            <p>有 {stats().unrated} 次交付需要补交、复核或证据不足，未用于评价建议。</p>
+          </Show>
           <Show when={stats().verified + stats().unresolved + (stats().pending ?? 0) > stats().reused}>
             <p>包括本地提醒在内，全部建议送达后有 {stats().verified} 次通过验收，{stats().unresolved} 次未解决，{stats().pending ?? 0} 次尚无结论。</p>
           </Show>

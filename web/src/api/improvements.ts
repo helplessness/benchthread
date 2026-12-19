@@ -32,11 +32,18 @@ type ComparisonReport = {
 export type ImprovementState = {
   revision: number; enabled: boolean; effective_active: string;
   learning_enabled: boolean; adaptive_enabled: boolean; editable: boolean;
-  measured?: {compared:number; reused:number; verified:number; unresolved:number; pending?:number; calls:number};
+  measured?: {
+    compared:number; reused:number; verified:number; unresolved:number; pending?:number; unrated?:number; calls:number;
+    write_bound?:number; corroborated?:number;
+    semantic_calls?:number; semantic_credits?:number; semantic_tokens?:number; semantic_ms?:number; semantic_unknown?:number;
+  };
   reasoning?: {
     trial:number; verified:number; reduced:number; retired:number; from_failure:number;
     helpful:number; harmful:number; shared_reviews:number; shared_tokens:number; unknown:number; shared_ms:number;
-    proposals?: Partial<Record<'accepted'|'omitted'|'declined'|'rejected'|'ineligible'|'unavailable'|'legacy',number>>;
+    jev?: {calls:number; skipped:number; fallback:number; filtered:number; tokens:number; ms:number;
+      recall?:number; review?:number; abstained?:number; off_topic?:number;
+      unknown:number; cost:number; unknown_cost:number};
+    proposals?: Partial<Record<'accepted'|'omitted'|'declined'|'rejected'|'incompatible'|'ineligible'|'unavailable'|'legacy',number>>;
     recent: Array<{when:string; checks:string[]; status:'trial'|'verified'|'reduced'|'retired';
       helpful:number; harmful:number; origin:'verified'|'unresolved'; draft_path?:string}>;
   };
@@ -109,7 +116,7 @@ export function trialSummary(trial: Trial, requested?: ImprovementMode) {
         ? (trial.result === 'tie' ? '两份答案未分出优劣，沿用原流程'
           : trial.result === 'expensive' ? '新做法成本过高，沿用原流程' : '沿用原流程')
         : trialStates[trial.state] || '状态未确认';
-    const cost = trial.state === 'reserved' ? '' : trial.calls ? '，额外调用模型 '+trial.calls+' 次' : '，未额外调用模型';
+    const cost = trial.state === 'reserved' ? '' : trial.calls ? '，额外调用模型 '+trial.calls+' 次' : '，未额外调用主模型';
     return '第 '+trial.round+' 轮（'+trigger+'）'+detail+cost+'。';
   }
   const calls = trial.kind === 'model' && trial.state !== 'reserved' ? '，模型规划 ' + trial.calls + ' 次'

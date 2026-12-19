@@ -1614,7 +1614,7 @@ def _protein_route_should_switch_agent(
 
 async def _refine_workflow_route_with_model(
     *, workdir: str, session_id: str, message: str, requested_agent_name: str,
-    heuristic_decision: WorkflowRouteDecision, resource_context=None,
+    heuristic_decision: WorkflowRouteDecision, resource_context=None, usage_session=None,
 ) -> WorkflowRouteDecision:
     """Select from registered capabilities; execution still requires approval."""
     from ..workflow.discovery import discover_workflow
@@ -1633,7 +1633,7 @@ async def _refine_workflow_route_with_model(
     provider = None
     try:
         provider = create_provider(workdir=workdir)
-        discovery = await discover_workflow(message, provider=provider)
+        discovery = await discover_workflow(message, provider=provider, usage_session=usage_session)
     except Exception:
         discovery = await discover_workflow(message, provider=None)
     finally:

@@ -428,7 +428,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
         if (!summary.parentElement.open) summary.click();
         summary.scrollIntoView({block: 'center'}); return true;
       }));
-      await until('local recovery persisted', () => ui('已使用本地建议，未额外调用模型'));
+      await until('local recovery persisted', () => ui('已使用本地建议，未额外调用主模型'));
       assert.deepEqual((await getGoal(scope)).improvement_trial, goal.improvement_trial);
       if (process.env.TCODE_TEST_REVIEW_SHOT) {
         await sleep(200);
@@ -571,18 +571,45 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       await click('测试连接', '.model-service-form');
       await until('named non-stream probe receipt', () => ui('fixture-secondary · Restart fixture：文本响应正常；流式和工具调用未验证'));
       await click('取消', '.model-service-form');
+      await click('配置 Jev', '.model-settings');
+      await until('separate Jev consent, off by default', () => run(() => {
+        const box = [...document.querySelectorAll('.model-service-form input[type=checkbox]')]
+          .find(el=>el.closest('label')?.textContent.includes('目标模式的 RSI'));
+        return !!box && !box.checked && box.getClientRects().length>0;
+      }));
+      await run(() => {
+        const select = document.querySelector('select[aria-label="决策接口"]');
+        select.value = 'vjev'; select.dispatchEvent(new Event('change', {bubbles:true}));
+      });
+      await until('editable self-hosted endpoint without a credential', () => run(() => {
+        const address = document.querySelector('.model-service-form [aria-label="接口地址"]');
+        return address?.value === 'http://127.0.0.1:8800/v1' && !address.readOnly
+          && !document.querySelector('input[aria-label="模型服务 API Key"]')
+          && document.querySelector('select[aria-label="本次测试模型"]')?.value === 'vjev-vision';
+      }));
+      await select('enable goal decisions', '.model-service-form input[type=checkbox]');
+      await click('取消', '.model-service-form');
+      await click('放弃更改', 'dialog.feedback-dialog');
+      await until('discarded vJev changes', () => ui('当前跟随主模型'));
       await until('RSI settings', () => run(() => {
         const tab = [...document.querySelectorAll('.settings-nav button')].find(b => b.textContent.includes('RSI 自我改进'));
         tab?.click(); return !!tab;
       }));
       await until('RSI default off', () => ui('当前 · 关闭'));
-      assert(await ui('复用已有验收，不单独调用模型'));
-      assert(await ui('核对问题会随相似任务发给模型'));
+      assert(await ui('提炼经验复用已有验收'));
+      assert(await ui('相似任务会把核对问题发给模型'));
+      assert(await ui('最多再请主模型判断一次'));
       assert(!await ui('额外调用 3 次'));
       await chooseRsi('observe', '仅观察');
       await until('shadow counters', () => ui('还没有观察记录'));
       await chooseRsi('auto', '自动改进');
       await until('experience empty state', () => ui('还没有可复用的经验'));
+      await click('管理 Jev 辅助判断', '.rsi-page');
+      await until('links directly to optional desktop decisions', () => run(() =>
+        document.querySelector('.settings-provider-details')?.open &&
+        !!document.querySelector('[data-service-kind="decision"]')?.getClientRects().length));
+      await click('RSI 自我改进', '.settings-nav');
+      await until('saved automatic mode', () => ui('当前 · 自动改进'));
       if (process.env.TCODE_TEST_REVIEW_SHOT) {
         await sleep(200);
         fs.writeFileSync(process.env.TCODE_TEST_REVIEW_SHOT, (await win.webContents.capturePage()).toPNG());

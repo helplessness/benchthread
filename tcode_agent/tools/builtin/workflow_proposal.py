@@ -41,7 +41,10 @@ Use this for multi-step requests in any domain. It discovers capabilities from t
         extra = dict(context.extra or {})
         discovery = None
         if not detect_workflow_route(message).should_start:
-            discovery = await discover_workflow(message, provider=extra.get("provider"))
+            from ...runtime.verification import tool_usage_session
+
+            discovery = await discover_workflow(message, provider=extra.get("provider"),
+                                                usage_session=await tool_usage_session(context))
         composite_plan = (
             dict(parsed.composite_plan)
             if isinstance(parsed.composite_plan, dict)

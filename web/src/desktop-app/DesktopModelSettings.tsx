@@ -13,6 +13,7 @@ const presets = [
 const jevPresets = {
   typesafe: {name:'TypeSafe Jev',url:'https://api.typesafe.ai/v1',model:'jev-latest'},
   openrouter: {name:'OpenRouter Jev',url:'https://openrouter.ai/api/v1',model:'typesafe/jev-1.14'},
+  vjev: {name:'自托管 vJev',url:'http://127.0.0.1:8800/v1',model:'vjev-vision'},
 } as const;
 const labels = {chat:'聊天', decision:'快速决策', embedding:'嵌入'} as const;
 type ModelKind = DesktopModelService['kind'];
@@ -24,6 +25,8 @@ export default function DesktopModelSettings(props:{onChanged:()=>void}) {
   const [defaultEmbedding,setDefaultEmbedding]=createSignal('');
   const [draft,setDraft]=createSignal<DesktopModelService>();
   const [original,setOriginal]=createSignal<DesktopModelService>();
+  const localJev=()=>draft()?.protocol==='vjev';
+  const savedService=()=>services().some(s=>s.id===draft()?.id);
   let editorForm!: HTMLFormElement;
   const [modelText,setModelText]=createSignal('');
   const [testSelection,setTestSelection]=createSignal('');
@@ -70,11 +73,11 @@ export default function DesktopModelSettings(props:{onChanged:()=>void}) {
   const update=(field:Partial<DesktopModelService>)=>setDraft(value=>value?{...value,...field}:value);
   const selectJev=(protocol:keyof typeof jevPresets)=>{
     const preset=jevPresets[protocol];
-    update({protocol,name:preset.name,base_url:preset.url});
+    update({protocol,name:preset.name,base_url:preset.url,goal_rsi:false});
     setTestSelection(preset.model);setModelText(preset.model);
     setKey('');setClearKey(false);setShowKey(false);
   };
-  const credential=()=>key()?{api_key:key()}:clearKey()||!draft()?.key_saved?{api_key:''}:{};
+  const credential=()=>localJev()?{}:key()?{api_key:key()}:clearKey()||!draft()?.key_saved?{api_key:''}:{};
   const run=async(action:'save'|'test')=>{
     if (busy()) return;
     const value=draft();if(!value)return;
@@ -110,15 +113,16 @@ export default function DesktopModelSettings(props:{onChanged:()=>void}) {
     <Show when={message()&&!draft()}><p role="status" class="model-settings-feedback" data-success={success()}>{message()}</p></Show>
     <Show when={!ready()&&message()}><button type="button" onClick={load}>重新加载模型配置</button></Show>
     <Show when={!ready() && !message()}><p>正在加载模型服务…</p></Show>
-    <For each={['chat','decision','embedding'] as const}>{kind=><section class="settings-section">
+    <For each={['chat','decision','embedding'] as const}>{kind=><section class="settings-section" data-service-kind={kind}>
       <div class="model-service-heading">
         <h3>{labels[kind]}模型服务</h3>
         <button type="button" disabled={busy()||!ready()} onClick={()=>edit(undefined,kind)}>{kind==='decision'?'配置 Jev':'添加'+labels[kind]+'服务'}</button>
       </div>
       <Show when={kind==='decision'}>
-        <p class="model-service-description">能在本地核实的步骤不会调用模型。其余快速判断默认使用主模型，也可以交给 Jev。Jev 只接收判断问题和必要的文字片段，不接收截图或整段对话。</p>
+        <p class="model-service-description">能在本地核实的步骤不会调用模型。其余快速判断默认使用主模型，也可以交给 Jev。Jev 只接收判断问题和必要的文字片段，不接收截图或整段对话。可在编辑服务时单独允许 Jev 辅助目标模式的 RSI。</p>
         <div class="model-service-actions">
           <span>{defaultDecision()?'当前使用 '+defaultDecision().split('/').slice(1).join('/'):'当前跟随主模型'}</span>
+          <Show when={defaultDecision()}><span>{services().some(s=>s.kind==='decision' && s.goal_rsi && defaultDecision().startsWith('desktop-'+s.id+'/'))?'已允许辅助目标 RSI':'未用于目标 RSI'}</span></Show>
           <Show when={defaultDecision()}><button type="button" disabled={busy()} onClick={()=>void resetDecision()}>恢复跟随主模型</button></Show>
         </div>
       </Show>
@@ -141,23 +145,33 @@ export default function DesktopModelSettings(props:{onChanged:()=>void}) {
       <Show when={value().kind==='decision'} fallback={
         <label>服务预设<select aria-label="服务预设" value="custom" onChange={e=>{const p=presets[Number(e.currentTarget.value)];if(p)update({name:p.name,protocol:p.protocol,base_url:p.url});}}><option value="custom">选择预设或自行填写</option><For each={presets.filter(p=>value().kind==='chat'||p.protocol!=='anthropic')}>{p=><option value={presets.indexOf(p)}>{p.name}</option>}</For></select></label>
       }>
-        <label>决策接口<select aria-label="决策接口" value={value().protocol} onChange={e=>selectJev(e.currentTarget.value as keyof typeof jevPresets)}>
-          <option value="typesafe">TypeSafe</option><option value="openrouter">OpenRouter</option>
+        <label>决策接口<select aria-label="决策接口" value={draft()?.protocol} onChange={e=>selectJev(e.currentTarget.value as keyof typeof jevPresets)}>
+          <option value="typesafe" disabled={savedService()&&localJev()}>TypeSafe</option>
+          <option value="openrouter" disabled={savedService()&&localJev()}>OpenRouter</option>
+          <option value="vjev" disabled={savedService()&&!localJev()}>自托管 vJev</option>
         </select></label>
       </Show>
       <label>服务名称<input aria-label="服务名称" required maxLength={100} value={draft()?.name || ''} onInput={e=>update({name:e.currentTarget.value})}/></label>
       <Show when={value().kind!=='decision'}>
         <label>接口协议<select aria-label="接口协议" value={draft()?.protocol} onChange={e=>update({protocol:e.currentTarget.value as DesktopModelService['protocol']})}><option value="openai_compatible">OpenAI 兼容</option><option value="ollama">Ollama</option><Show when={value().kind==='chat'}><option value="anthropic">Anthropic</option></Show></select></label>
       </Show>
-      <label>接口地址<input aria-label="接口地址" readOnly={value().kind==='decision'} required type="url" value={draft()?.base_url || ''} placeholder="https://服务商地址/v1" onInput={e=>update({base_url:e.currentTarget.value})}/></label>
+      <label>接口地址<input aria-label="接口地址" readOnly={value().kind==='decision'&&!localJev()} required type="url" value={draft()?.base_url || ''} placeholder="https://服务商地址/v1" onInput={e=>update({base_url:e.currentTarget.value})}/></label>
+      <Show when={localJev()}><p>请填写运行 vjev-serve 的本机或局域网 IPv4 地址和端口。无需密钥。HTTP 会以明文传输判断内容，仅在可信网络使用。</p></Show>
       <label>模型 ID（每行一个）<textarea aria-label="模型 ID" required rows={3} value={modelText()} placeholder="填写服务商提供的模型 ID" onInput={e=>setModelText(e.currentTarget.value)}/></label>
-      <label>API Key<input aria-label="模型服务 API Key" type={showKey()?'text':'password'} autocomplete="off" value={key()} placeholder={value().key_saved?'已安全保存；留空保留原密钥':(value().kind==='decision'?'填写所选决策接口的密钥':'本地无密钥服务可留空')} onInput={e=>setKey(e.currentTarget.value)}/></label>
-      <div class="model-key-options"><label><input type="checkbox" checked={showKey()} onChange={e=>setShowKey(e.currentTarget.checked)}/>显示本次输入</label><Show when={value().key_saved}><label><input type="checkbox" checked={clearKey()} onChange={e=>setClearKey(e.currentTarget.checked)}/>清除原密钥</label></Show></div>
+      <Show when={!localJev()}>
+        <label>API Key<input aria-label="模型服务 API Key" type={showKey()?'text':'password'} autocomplete="off" value={key()} placeholder={value().key_saved?'已安全保存；留空保留原密钥':(value().kind==='decision'?'填写所选决策接口的密钥':'本地无密钥服务可留空')} onInput={e=>setKey(e.currentTarget.value)}/></label>
+        <div class="model-key-options"><label><input type="checkbox" checked={showKey()} onChange={e=>setShowKey(e.currentTarget.checked)}/>显示本次输入</label><Show when={value().key_saved}><label><input type="checkbox" checked={clearKey()} onChange={e=>setClearKey(e.currentTarget.checked)}/>清除原密钥</label></Show></div>
+      </Show>
       <label>{value().kind==='decision'?'测试及启用的模型':'本次测试模型'}<select aria-label="本次测试模型" disabled={!draftModels().length} onChange={e=>{setTestSelection(e.currentTarget.value);setMessage('');}}>
         <Show when={!draftModels().length}><option>请先填写模型 ID</option></Show>
         <For each={draftModels()}>{id=><option value={id} selected={id===testModel()}>{id}</option>}</For>
       </select></label>
-      <Show when={value().kind==='decision'}><p>保存后自动启用当前选择的 Jev。主模型仍负责规划，视觉模型仍负责识图。</p></Show>
+      <Show when={value().kind==='decision'}>
+        <p>保存后启用当前选择的 Jev。主模型仍负责规划，视觉模型仍负责识图。</p>
+        <div class="model-key-options"><label><input type="checkbox" checked={draft()?.goal_rsi===true}
+          onChange={e=>update({goal_rsi:e.currentTarget.checked})}/>允许 Jev 辅助目标模式的 RSI</label></div>
+        <p>仅在 RSI 自动改进时，向此服务发送任务特征、核对问题和步骤类型。每个目标最多两次，可能产生费用。连接失败时自动沿用本地判断。</p>
+      </Show>
       <p>测试会向所填地址发送固定测试请求，可能产生少量费用。请确认地址属于你的服务商。</p>
       <Show when={message()}><p role="status" class="model-settings-feedback" data-success={success()}>{message()}</p></Show>
       <footer class="feedback-dialog-actions"><button type="button" disabled={!testModel()} onClick={()=>void run('test')}>测试连接</button><button type="button" onClick={requestClose}>取消</button><button type="submit" class="feedback-primary">{value().kind==='decision'?(clearKey()&&!key()?'清除密钥并停用':'保存并启用'):'保存服务'}</button></footer>

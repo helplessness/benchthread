@@ -225,6 +225,7 @@ async def run_native_turn(*, agent, run_input, context, question_handler, emit_m
     try:
         decision = await discover_workflow(
             workdir=context.workdir, session_id=context.session_id,
+            owner_kwargs=owner_scope(context),
             message=run_input.latest_user_text(), requested_agent_name=session["agent_name"],
             resource_context=session.get("resource_context") or {},
         ) if discover_workflows else None

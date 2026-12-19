@@ -173,4 +173,8 @@ async def complete(
             _tool_arguments_retried=True,
         )
 
+    if sent_study and tool_calls:
+        from ...learning.feedback import observe_writes
+
+        observe_writes(sent_study, tool_calls)
     return response.content, tool_calls, response

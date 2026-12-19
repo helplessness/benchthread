@@ -77,6 +77,12 @@ Examples:
         from ...runtime.sandbox.base import file_isolation_enabled
 
         mode = write_mode_after_read(context, decision)
+        if mode == "read_required":
+            return ToolResult(
+                title=decision.display_path, output="",
+                error="本次未写入。目标要求先直接读取同一路径，只有确认文件不存在后才能新建。若已存在请保留原件并停止。",
+                metadata={**decision.metadata, "target_read_required": True},
+            )
         if mode is None:
             return ToolResult(title=decision.display_path, output="", error="目标路径已变化，未覆盖已有内容。",
                               metadata=decision.metadata)

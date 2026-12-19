@@ -7,7 +7,7 @@ import logging
 import time
 
 from ..learning.manager import LearningManager
-from ..learning.observations import digest
+from ..learning.observations import digest, unrated_delivery
 from ..learning.runtime import start_study
 from ..session.manager import SessionManager
 from .goal_research import input_revision
@@ -146,6 +146,7 @@ async def still_ready(session, goal, run_id, scope):
 
 def _binding(study, goal):
     return digest([goal["id"], goal.get("revision", 1), goal.get("guidance_version", 0),
+                   goal.get("objective"), goal.get("criteria"), goal.get("guidance", []),
                    input_revision(goal), study.environment, study.version, study.state["revision"],
                    study.inputs.task, study.library.key, study.shadow, study.state.get("rsi_revision", 0)])
 
@@ -155,14 +156,22 @@ def receipt(study, goal):
     if not study or not study.managed:
         return {}
     trial = dict(study.trial)
+    writes = study.experience.get("write_proofs")
     if not trial.get("key") and trial.get("state") != "shadow":
-        return {}
-    if (trial.get("recipe") or trial.get("experience_id")) and "recipe" not in study.delivered:
+        if not writes:
+            return {}
+        from ..learning.feedback import _prior_advice
+        trial = dict(_prior_advice(study))
+        if not trial:
+            return {}
+    elif (trial.get("recipe") or trial.get("experience_id")) and "recipe" not in study.delivered:
         trial.update(state="unused")
+    if writes and trial.get("state") == "adopted":
+        trial["write_proofs"] = [*trial.get("write_proofs", []), *writes][:16]
     return {"improvement_trial": trial}
 
 
-async def finish(study, session, goal, saved):
+async def finish(study, session, goal, saved, provider=None):
     """Label a comparison only after the supervisor has committed its own verdict."""
     from ..guard.proof_levels import proof_level_satisfies
     from .goal_mode import goal_completion_verified
@@ -190,6 +199,13 @@ async def finish(study, session, goal, saved):
         return
     if study.shadow:
         return
+    if unrated_delivery(validation):
+        # A disagreement (even a later reconciliation) is not a labelled
+        # example for either the local recovery policy or the experience bank.
+        if trial.get("key") and saved["status"] in {"completed", "needs_input"}:
+            await asyncio.to_thread(study.library.settle, study.state, trial["key"], trial["binding"],
+                                    outcome="unrated", delivered=trial.get("state") == "adopted")
+        return
     # Advisory controls delivery. Even an advisory review must have the
     # independent supervisor's verified verdict and the required proof.
     if (goal_completion_verified(saved) and validation.get("validator") in {"deterministic", "semantic"}
@@ -206,12 +222,17 @@ async def finish(study, session, goal, saved):
     else:
         return
     if trial.get("key"):
-        await asyncio.to_thread(study.library.settle, study.state, trial["key"], trial["binding"],
-                                outcome=outcome, delivered=trial.get("state") == "adopted")
+        from ..learning.review import bound_writes
+        bound = outcome == "verified" and trial.get("experience_id") and bound_writes(study.experience.get("review"), saved)
+        settled = await asyncio.to_thread(study.library.settle, study.state, trial["key"], trial["binding"],
+                                          outcome=outcome, delivered=trial.get("state") == "adopted",
+                                          **({"write_bound": True} if bound else {}))
+        if not settled:
+            return
     if study.experience.get("review") and saved["status"] in {"completed", "needs_input"}:
         from ..learning.review import commit
         if saved["status"] == "completed" or saved.get("pause_cause") == "verification_failed":
-            await commit(study, outcome, saved=saved)
+            await commit(study, outcome, saved=saved, provider=provider)
 
 
 async def optional(action, *args):

@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from ..providers.base import is_deepseek_v4
 from ..session.events import SessionEventStore
 from ..sqlite_runtime import SQLITE_CONNECTION_LOCK, connect
 
@@ -78,7 +79,7 @@ def verification_policy(mode: str, *, model: str = "") -> dict:
     policy = dict(VERIFICATION_POLICIES[mode])
     # DeepSeek V4 counts thinking and the final JSON in the same output cap.
     # Use the existing independent-review allowance unless explicitly capped.
-    thinking_output = str(model).lower().rsplit("/", 1)[-1].startswith("deepseek-v4-")
+    thinking_output = is_deepseek_v4(model)
     if thinking_output:
         policy["max_tokens"] = 65536
     for key, env, default, low, high in (
@@ -193,6 +194,16 @@ class VerificationCall:
             "error_type": type(exc).__name__ if exc else "",
             "finish_reason": str(getattr(self.response, "finish_reason", "") or "")})
         return False
+
+
+async def tool_usage_session(context):
+    """Bind an auxiliary tool request to its host session, never a tool argument."""
+    from ..session.manager import SessionManager
+
+    extra = context.extra or {}
+    owner = {k: extra.get(k) for k in ("tenant_id", "user_id", "workspace_id")}
+    if context.session_id and extra.get("provider") is not None and all(owner.values()):
+        return await SessionManager.get(context.session_id, **owner)
 
 
 async def verification_chat(provider: Any, *, source: str, session: Any = None,

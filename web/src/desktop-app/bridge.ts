@@ -65,5 +65,5 @@ type DesktopBridge = {
 };
 declare global { interface Window { tcodeDesktop?: DesktopBridge } }
 export const desktop = typeof window === 'undefined' ? undefined : window.tcodeDesktop;
-export type DesktopModelService = {id:string;name:string;kind:'chat'|'embedding'|'decision';protocol:'openai_compatible'|'ollama'|'anthropic'|'typesafe'|'openrouter';base_url:string;models:string[];key_saved?:boolean};
+export type DesktopModelService = {id:string;name:string;kind:'chat'|'embedding'|'decision';protocol:'openai_compatible'|'ollama'|'anthropic'|'typesafe'|'openrouter'|'vjev';base_url:string;models:string[];key_saved?:boolean;goal_rsi?:boolean};
 if (desktop && typeof document !== 'undefined') document.documentElement.dataset.desktop = 'true';

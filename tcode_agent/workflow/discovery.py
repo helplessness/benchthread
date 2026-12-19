@@ -35,7 +35,7 @@ class WorkflowDiscovery:
         return asdict(self)
 
 
-async def discover_workflow(message: str, *, provider: Any = None) -> WorkflowDiscovery:
+async def discover_workflow(message: str, *, provider: Any = None, usage_session=None) -> WorkflowDiscovery:
     cards = workflow_routing_cards(limit=None)
     count = len(cards)
     if not cards:
@@ -69,7 +69,10 @@ async def discover_workflow(message: str, *, provider: Any = None) -> WorkflowDi
         + json.dumps({"user_request": request, "workflow_catalog": catalog}, ensure_ascii=False)
     )
     try:
-        response = await asyncio.wait_for(provider.chat(
+        from ..runtime.verification import verification_chat
+
+        response = await asyncio.wait_for(verification_chat(
+            provider, source="workflow_discovery", session=usage_session,
             messages=[ChatMessage(role="system", content="你是只读的通用 Workflow 选择器。"),
                       ChatMessage(role="user", content=prompt)],
             tools=None, temperature=0, max_tokens=500,

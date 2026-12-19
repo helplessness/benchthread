@@ -27,6 +27,8 @@ from .outcome_contract import OutcomeContract, _message_requests_json
 
 _MUTATION_WORDS = re.compile(
     r"(?:修改|更新|编辑|重写|写入|写进|修正|写(?=\s|`|到|成|入)|创建|新建|生成|保存|落地|实现|修复|"
+    # The global scan sees the filename. The per-candidate prefix ends just before it.
+    r"输出(?:到|至|为)(?=\s*(?:$|[`《]?[^\s，、。；;：:<>《》]+\.[a-z0-9][a-z0-9._-]{0,15}(?![a-z0-9_.-])))|"
     r"(?<![A-Za-z0-9_])(?:modify|update|edit|rewrite|write|create|generate|save|"
     r"implement|fix)(?![A-Za-z0-9_]))",
     re.IGNORECASE,

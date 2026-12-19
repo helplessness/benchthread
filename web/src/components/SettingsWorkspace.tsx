@@ -49,6 +49,16 @@ export default function SettingsWorkspace(props: {
     else setLocalSection(next);
   };
   const [query, setQuery] = createSignal('');
+  let providers: HTMLDetailsElement | undefined;
+  const showDecisions = () => {
+    setQuery('');
+    setSection('models');
+    queueMicrotask(() => {
+      if (!providers?.isConnected) return;
+      providers.open = true;
+      providers.querySelector<HTMLElement>('[data-service-kind="decision"]')?.scrollIntoView({block:'center'});
+    });
+  };
   let settingsSearch!: HTMLInputElement;
   const clearSearch = () => { setQuery(''); settingsSearch.focus(); };
   createEffect(() => {
@@ -549,7 +559,7 @@ export default function SettingsWorkspace(props: {
           <p class="settings-footnote">Workflow 最终追加验证仅在流程声明完成验收时触发。主动委派和 Workflow 指定审核仍保留。状态未知时请刷新设置页面。</p>
         </section><p class="settings-footnote">三个档位均只提供参考，不阻塞继续使用。自动修复只利用已有结果，并受任务自身上限约束，不自动重跑计算。设置保存到当前账户，已发出的请求不会被中断。</p></div>
         <button class="settings-save" disabled={busy() || !resultVerificationReady()} onClick={()=>void saveExecution()}>保存更改</button>
-        <details class="settings-service-details settings-provider-details">
+        <details ref={providers} class="settings-service-details settings-provider-details">
           <summary>管理模型供应商</summary>
           {ModelSettings && <ModelSettings onChanged={()=>{void getModels(sessionStore.currentSessionId() || undefined, props.workspaceId).then(data=>{setModels(data.models);setSelectedModel(data.current_model);announcePreferenceChange();});}}/>}
           <Show when={!desktop}><WebModelSettings onChanged={()=>{
@@ -586,6 +596,7 @@ export default function SettingsWorkspace(props: {
       </div></Show>
       <Show when={section()==='rsi'}>
         <RsiSettings workspace={props.workspaceId} session={sessionStore.currentSessionId() || undefined}
+          onShowDecisions={desktop && ModelSettings ? showDecisions : undefined}
           onLearningEnabled={() => setLearningEnabled(true)} />
       </Show>
       <Show when={section()==='knowledge'}><div class="settings-page"><h2>本体知识</h2><p>选择当前工作区允许 Agent 检索的已发布本体知识。</p>

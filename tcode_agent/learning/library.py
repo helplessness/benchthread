@@ -29,6 +29,21 @@ class Conflict(ValueError):
     pass
 
 
+def _equivalence_proof(record, origin, target, sample, proposal, goal_ref):
+    # An affirmative decision is for this exact pair, delivery and material.
+    return digest([record["key"], record["binding"], record["experience_id"], origin,
+                   target, sample, proposal, goal_ref])
+
+
+def _valid_equivalence(item):
+    return (isinstance(item, dict) and set(item) == {"proof", "status", "tokens", "ms"}
+            and isinstance(item["proof"], str) and len(item["proof"]) == 64
+            and item["status"] in {"started", "unknown", "agreed", "different"}
+            and type(item["ms"]) is int and item["ms"] >= 0
+            and (type(item["tokens"]) is int and item["tokens"] > 0
+                 or item["tokens"] is None and item["status"] in {"started", "unknown"}))
+
+
 @lru_cache(maxsize=1)
 def tested_release() -> tuple[str, dict]:
     """Pin the built-in candidate, labels and procedure text, never a model proposal."""
@@ -112,10 +127,13 @@ class Library:
             for record in data.get("experiments", ()):
                 self._check_record(record)
             experience.check_records(data.get("experience", []))
+            from .jev import check_receipts
+            check_receipts(data.get("jev", []))
             costs = data.get("review_costs", [])
             if (not isinstance(costs, list) or len(costs) > 1024 or any(
                     not isinstance(row, dict) or not isinstance(row["version"], str)
                     or row.get("decision", "legacy") not in experience.DECISIONS
+                    or ("direction_conflict" in row and (row["direction_conflict"] is not True or row.get("decision") != "rejected"))
                     or type(row["at"]) not in (int, float) or type(row["ms"]) is not int or row["ms"] < 0
                     or not isinstance(row["key"], str) or (row["tokens"] is not None and
                     (type(row["tokens"]) is not int or row["tokens"] < 0)) for row in costs)):
@@ -144,7 +162,15 @@ class Library:
                 or record["phase"] not in {"discover", "validate", "reuse", "local", "experience"}
                 or record["result"] not in {"reserved", "win", "tie", "loss", "expensive", "unknown",
                                              "local", "reused", "shadow"}
-                or record["outcome"] not in {"pending", "verified", "unresolved"}
+                or record["outcome"] not in {"pending", "verified", "unresolved", "unrated"}
+                or ("write_bound" in record and (record["write_bound"] is not True or not memory
+                                                   or not record["delivered"] or record["outcome"] != "verified"))
+                or ("equivalence" in record and (not record.get("write_bound")
+                                                 or not _valid_equivalence(record["equivalence"])))
+                or ("corroboration" in record and (not record.get("write_bound")
+                                                   or record["corroboration"] not in {"exact", "rule", "semantic"}))
+                or (record.get("corroboration") == "semantic"
+                    and record.get("equivalence", {}).get("status") != "agreed")
                 or type(record["delivered"]) is not bool or type(record["at"]) not in (int, float)
                 or not all(isinstance(record[k], str) for k in
                            ("key", "version", "environment", "task", "cue", "sample", "binding"))
@@ -190,7 +216,73 @@ class Library:
                 data["review_costs"] = [*costs[-1023:], dict(receipt, version=state["active"], at=time.time())]
                 self._save(data)
 
-    def learn(self, state, *, target, sample, outcome, proposal, key="", binding="", reflection_id="", goal_ref=None):
+    def reserve_equivalence(self, state, trial, applied, target, sample, proposal, goal_ref):
+        """Do not spend a second request on the same trial, even after a restart."""
+        self.read()
+        with file_transaction(self.path):
+            data, rows = self._live_records(state)
+            record = next((r for r in rows if r["key"] == trial["key"] and r["binding"] == trial["binding"]
+                           and r.get("experience_id") == applied["id"] == trial["experience_id"]
+                           and r["version"] == state["active"] and r["environment"] == target["environment"]
+                           and r["task"] == target["task"]), None)
+            if (not record or not record.get("write_bound") or "equivalence" in record or "corroboration" in record
+                    or not applied.get("goal_ref") or applied.get("origin") != "verified"
+                    or applied not in data.get("experience", ())
+                    or not experience._compatible(applied, target) or not experience._live(applied, time.time())
+                    or not sample or sample in applied["samples"] or target["session"] in applied["sessions"]):
+                return ""
+            proof = _equivalence_proof(record, applied["goal_ref"], target, sample, proposal, goal_ref)
+            record["equivalence"] = dict(proof=proof, status="started", tokens=None, ms=0)
+            self._save(data)
+            return proof
+
+    def finish_equivalence(self, state, key, proof, receipt):
+        self.read()
+        with file_transaction(self.path):
+            data, rows = self._live_records(state)
+            record = next((r for r in rows if r["key"] == key), None)
+            item = record.get("equivalence", {}) if record else {}
+            if item.get("proof") != proof or item.get("status") != "started":
+                return False
+            item.update(receipt)
+            self._check_record(record)
+            self._save(data)
+            return True
+
+    def reserve_jev(self, state, key, phase, service, fingerprint):
+        """One slot per goal and phase, even after a restart. No lock across network I/O."""
+        from .jev import cooling_down
+        self.read()
+        with file_transaction(self.path):
+            data, _ = self._live_records(state)
+            rows = data.get("jev", [])
+            prior = next((row for row in rows if row["key"] == key), None)
+            if prior:
+                if phase == "recall" and prior["status"] == "filtered" and prior.get("fingerprint") == fingerprint:
+                    return "filtered"
+                return "skip"
+            now = time.time()
+            skip = cooling_down(rows, service, now)
+            row = {"key": key, "phase": phase, "service": service, "fingerprint": fingerprint,
+                   "at": now, "version": state["active"], "status": "circuit" if skip else "started",
+                   "tokens": None, "ms": 0, "cost": None}
+            data["jev"] = [*rows[-511:], row]
+            self._save(data)
+            return "skip" if skip else "call"
+
+    def finish_jev(self, state, key, status, ms, tokens, cost, *, reason=None, scores=None):
+        self.read()
+        with file_transaction(self.path):
+            data, _ = self._live_records(state)
+            row = next((r for r in data.get("jev", []) if r["key"] == key), None)
+            if row and row["status"] == "started":
+                row.update(status=status, ms=ms, tokens=tokens, cost=cost)
+                if scores is not None:
+                    row.update(reason=reason, scores=scores)
+                self._save(data)
+
+    def learn(self, state, *, target, sample, outcome, proposal, key="", binding="", reflection_id="", goal_ref=None,
+              corroboration=""):
         """Only committed native reviews may issue feedback. An experiment is optional."""
         self.read()
         with file_transaction(self.path):
@@ -205,9 +297,28 @@ class Library:
                 if not record or not record["delivered"] or record["outcome"] != outcome:
                     return None
                 applied = record.get("experience_id", "")
+                if goal_ref and applied:
+                    prior = next((r for r in data.get("experience", ()) if r["id"] == applied), None)
+                    if (not record.get("write_bound") or "corroboration" in record or not prior
+                            or prior["origin"] != "verified" or not prior["goal_ref"]
+                            or prior["goal_ref"][0] == goal_ref[0] or not experience.safe_lesson(proposal)):
+                        return None
+                    if corroboration == "semantic":
+                        item = record.get("equivalence", {})
+                        if (item.get("status") != "agreed" or item["proof"] != _equivalence_proof(
+                                    record, prior["goal_ref"], target, sample, proposal, goal_ref)):
+                            return None
+                    elif corroboration not in {"exact", "rule"} or "equivalence" in record:
+                        return None
+                if applied and any(r["id"] == applied and bool(r.get("goal_ref")) != bool(goal_ref)
+                                   for r in data.get("experience", ())):
+                    # Sharing a reminder between modes cannot transfer a vote.
+                    applied = ""
             rows = data.setdefault("experience", [])
             changed = experience.update(rows, target, sample, applied=applied, outcome=outcome,
                                         proposal=proposal, reflection_id=reflection_id, goal_ref=goal_ref)
+            if changed and applied and goal_ref and outcome == "verified":
+                record["corroboration"] = corroboration
             experience.check_records(rows)
             self._save(data)
             return changed
@@ -259,7 +370,7 @@ class Library:
             data["missed_replies"] = {**{k: misses[k] for k in newest}, scope: {"at": now, "sample": sample}}
             self._save(data)
 
-    def settle(self, state, key, binding, *, result=None, costs=(), delivered=False, outcome=None):
+    def settle(self, state, key, binding, *, result=None, costs=(), delivered=False, outcome=None, write_bound=False):
         """Record a measured contrast once. Only a bound native verdict may close it."""
         self.read()
         with file_transaction(self.path):
@@ -275,8 +386,10 @@ class Library:
                 usage = [{k: int(v) if v is not None else None for k, v in cost.items()
                           if k in {"tokens", "ms", "arm"}} for cost in costs]
                 row.update(result=result, calls=len(usage), costs=usage, delivered=delivered)
-            elif outcome in {"verified", "unresolved"} and row["result"] != "reserved":
+            elif outcome in {"verified", "unresolved", "unrated"} and row["result"] != "reserved":
                 row.update(outcome=outcome, delivered=row["delivered"] or delivered)
+                if write_bound:
+                    row["write_bound"] = True
             elif delivered and outcome is None and row["result"] in {"win", "reused", "local"}:
                 if row["delivered"]:
                     return False
@@ -292,10 +405,19 @@ class Library:
         """Counts for this active version only. Eligibility is not a task success rate."""
         rows = [r for r in state.get("experiments", ()) if r["version"] == state["active"]
                 and r["at"] >= time.time() - RETENTION]
+        checks = [r["equivalence"] for r in rows if "equivalence" in r]
         return {
             "compared": sum(r["result"] in {"win", "loss", "tie", "expensive"} for r in rows),
             "reused": sum(r["result"] == "reused" and r["delivered"] for r in rows),
+            "write_bound": sum(bool(r.get("write_bound")) for r in rows),
+            "corroborated": sum(bool(r.get("corroboration")) for r in rows),
+            "semantic_credits": sum(r.get("corroboration") == "semantic" for r in rows),
+            "semantic_calls": len(checks),
+            "semantic_tokens": sum(r["tokens"] or 0 for r in checks),
+            "semantic_ms": sum(r["ms"] for r in checks),
+            "semantic_unknown": sum(r["tokens"] is None for r in checks),
             "pending": sum(r["delivered"] and r["outcome"] == "pending" for r in rows),
+            "unrated": sum(r["delivered"] and r["outcome"] == "unrated" for r in rows),
             "verified": sum(r["delivered"] and r["outcome"] == "verified" for r in rows),
             "unresolved": sum(r["delivered"] and r["outcome"] == "unresolved" for r in rows),
             "calls": sum(r["calls"] for r in rows),

@@ -85,7 +85,11 @@ def select_runtime_model(
     available = tuple(dict.fromkeys(str(item).strip() for item in available_models if str(item).strip()))
     requested = normalize_model_alias(requested_model)
     default = normalize_model_alias(default_model)
-    selected = requested or (PREFERRED_MODEL if PREFERRED_MODEL in available else default)
+    # A configured native model also selects a provider and billing route.
+    # A catalogue hint must not silently switch it to a different service.
+    selected = requested or (default if runtime_id == "tcode-native" else "")
+    if not selected:
+        selected = PREFERRED_MODEL if PREFERRED_MODEL in available else default
     if not selected and available:
         selected = available[0]
     if selected and available and selected not in available:

@@ -14,7 +14,7 @@ from ..atomic_storage import atomic_write_json, file_transaction
 from ..config.manager import ConfigManager
 from ..config.options import resolve_option_value
 from ..providers.opencode_go import opencode_go_headers
-from ..runtime.fast_decisions import ENDPOINTS, Jev, valid_jev
+from ..runtime.fast_decisions import ENDPOINTS, Jev, valid_jev, vjev_base
 from .config_files import _load_tcode_config
 from .state import ServerState
 
@@ -32,11 +32,16 @@ def validate_service(payload):
     if kind == 'embedding' and protocol == 'anthropic':
         raise HTTPException(400, '此协议不支持嵌入模型')
     base = str(payload.get('base_url') or '').strip().rstrip('/')
+    if protocol == 'vjev':
+        try:
+            base = vjev_base(base)
+        except ValueError:
+            raise HTTPException(400, '请填写本机或局域网 IPv4 地址和端口，如 http://127.0.0.1:8800/v1') from None
     parsed = urlsplit(base)
     if (parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.username
             or parsed.password or parsed.query or parsed.fragment):
         raise HTTPException(400, '请填写不含凭据、查询参数的 HTTP(S) 接口地址')
-    if parsed.scheme == 'http' and parsed.hostname not in {'localhost', '127.0.0.1', '::1'}:
+    if protocol != 'vjev' and parsed.scheme == 'http' and parsed.hostname not in {'localhost', '127.0.0.1', '::1'}:
         raise HTTPException(400, '远程模型服务必须使用 HTTPS；本地服务可使用 HTTP')
     models = payload.get('models')
     if not isinstance(models, list) or not 1 <= len(models) <= 50:
@@ -44,12 +49,19 @@ def validate_service(payload):
     models = list(dict.fromkeys(str(m).strip() for m in models))
     if any(not m or len(m) > 180 or any(ord(c) < 32 for c in m) for m in models):
         raise HTTPException(400, '模型 ID 不能为空或包含控制字符')
-    if kind == 'decision' and (base != ENDPOINTS[protocol][0] or not all(valid_jev(protocol, m) for m in models)):
+    if kind == 'decision' and ((protocol != 'vjev' and base != ENDPOINTS[protocol][0])
+                               or not all(valid_jev(protocol, m) for m in models)):
         raise HTTPException(400, '请选择对应的 Jev 决策接口并填写有效的 Jev 模型 ID')
     name = str(payload.get('name') or '').strip()
     if not name or len(name) > 100:
         raise HTTPException(400, '请填写服务名称（不超过 100 字）')
-    return dict(id=sid, name=name, kind=kind, protocol=protocol, base_url=base, models=models)
+    service = dict(id=sid, name=name, kind=kind, protocol=protocol, base_url=base, models=models)
+    if 'goal_rsi' in payload:
+        if kind != 'decision' or type(payload['goal_rsi']) is not bool:
+            raise HTTPException(400, '只有决策模型可以辅助目标模式的经验学习')
+        if payload['goal_rsi']:
+            service['goal_rsi'] = True
+    return service
 
 
 def secret_name(sid):
@@ -68,7 +80,8 @@ def provider(service):
 
 def settings_view(config):
     services = config.get('desktop_model_services', {})
-    rows = [{**s, 'key_saved': bool(os.environ.get(secret_name(s['id'])))} for s in services.values()]
+    rows = [{**s, 'key_saved': s.get('protocol') != 'vjev' and bool(os.environ.get(secret_name(s['id'])))}
+            for s in services.values()]
     from ..memory.embedding_provider import EmbeddingProvider
     return {'services': rows, 'embedding_local_only': EmbeddingProvider.local_embedding_enabled(), 'default_chat': config.get('model', ''),
             'default_embedding': config.get('desktop_embedding_default', ''),
@@ -80,13 +93,16 @@ async def probe(service, key, model):
     if model not in service['models']:
         raise HTTPException(400, '请选择此服务中的模型')
     if service['kind'] == 'decision':
-        if not key:
+        local = service['protocol'] == 'vjev'
+        if not local and not key:
             raise HTTPException(400, '请填写 Jev 服务密钥')
         try:
             async with asyncio.timeout(8):
-                await Jev(service['protocol'], model, key).chat(
+                await Jev(service['protocol'], model, key or '', service['base_url']).chat(
                     state='The page title is Example.', questions={'match': 'Is the title Example?'})
         except Exception:
+            if local:
+                raise HTTPException(400, 'vJev 测试失败，请检查局域网连接、端口及服务实际提供的模型 ID') from None
             raise HTTPException(400, 'Jev 测试失败，请检查网络、密钥、模型 ID 和决策接口权限') from None
         return {'ok': True, 'message': 'Jev 决策接口已返回有效判断'}
     base = service['base_url']
@@ -199,11 +215,14 @@ async def model_settings(payload):
             return settings_view(_load_tcode_config(workdir))
         service = None if action == 'reset_decision' else validate_service(payload)
         key = payload.get('api_key')
+        local_jev = service is not None and service['protocol'] == 'vjev'
+        if local_jev and key is not None:
+            raise HTTPException(400, '自托管 vJev 使用无密钥连接，请勿填写密钥')
         if key is not None and (not isinstance(key, str) or len(key) > 8192 or '\n' in key or '\r' in key):
             raise HTTPException(400, '密钥格式无效')
         if action == 'test':
             # Never use another saved service's key for an edited endpoint.
-            if key is None:
+            if key is None and not local_jev:
                 old = _load_tcode_config(workdir).get('desktop_model_services', {}).get(service['id'])
                 if not old or old['base_url'] != service['base_url'] or old['protocol'] != service['protocol']:
                     raise HTTPException(400, '地址或协议已改变，请重新填写密钥再测试')
@@ -229,10 +248,12 @@ async def model_settings(payload):
             prior = services.get(service['id'])
             if prior and prior['kind'] != service['kind']:
                 raise HTTPException(400, '不能更改已有服务的用途，请添加新服务')
+            if prior and (prior['protocol'] == 'vjev') != local_jev:
+                raise HTTPException(400, '切换自托管和云端服务时，请添加新服务')
             if action == 'default':
                 if not prior or prior != service:
                     raise HTTPException(400, '请先保存此服务，再设置默认模型')
-            elif prior and (prior['base_url'] != service['base_url'] or prior['protocol'] != service['protocol']) and key is None:
+            elif prior and not local_jev and (prior['base_url'] != service['base_url'] or prior['protocol'] != service['protocol']) and key is None:
                 raise HTTPException(400, '地址或协议已改变，请重新填写密钥（本地无密钥服务可留空并选择清除密钥）')
             services[service['id']] = service
             if service['kind'] == 'chat':
@@ -249,7 +270,7 @@ async def model_settings(payload):
                 if key == '' and prior and action == 'save':
                     if str(stored.get('decision_model', '')).startswith(prefix):
                         stored.pop('decision_model', None)
-                elif not (key if key is not None else prior and os.environ.get(secret_name(service['id']))):
+                elif not local_jev and not (key if key is not None else prior and os.environ.get(secret_name(service['id']))):
                     raise HTTPException(400, '请填写 Jev 服务密钥后再启用')
                 else:
                     stored['decision_model'] = prefix + model

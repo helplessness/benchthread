@@ -11,8 +11,11 @@ from dataclasses import dataclass, replace
 from importlib import import_module
 from typing import Any
 
+from ..session.manager import Session
 
-async def discover_workflow(*, workdir, session_id, message, requested_agent_name="", resource_context=None):
+
+async def discover_workflow(*, workdir, session_id, message, requested_agent_name="", resource_context=None,
+                            owner_kwargs=None):
     runtime = import_module("tcode_agent.server.app")
     from ..runtime.workspace_registry import bind_plugin_workspace
 
@@ -29,6 +32,9 @@ async def discover_workflow(*, workdir, session_id, message, requested_agent_nam
             workdir=workdir, session_id=session_id, message=message,
             requested_agent_name=requested_agent_name,
             heuristic_decision=decision, resource_context=resource_context,
+            # The first Web turn can precede SessionManager.create. Use the
+            # authenticated scope without creating a second conversation.
+            usage_session=Session(id=session_id, workdir=workdir, **owner_kwargs) if owner_kwargs else None,
         )
     else:
         decision.should_start = False
@@ -92,6 +98,7 @@ async def prepare_workflow(*, session_id, workdir, message, decision, agent,
         assessment = await runtime.assess_workflow_applicability(
             template, user_request=str(message or "").strip(),
             input_payload=dict(decision.input_payload or {}), provider=getattr(agent, "provider", None),
+            usage_session=Session(id=session_id, workdir=workdir, **owner_kwargs) if owner_kwargs else None,
         )
         applicability = assessment.to_dict()
     else:

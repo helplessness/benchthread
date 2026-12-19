@@ -49,12 +49,43 @@ def missing_read_metadata(decision: WorkspacePathDecision) -> dict[str, object]:
             "user_error": f"读取时工作区文件{display}不存在。此结果仅说明读取时的状态。"}
 
 
+def _conditional_create_start(messages, request_id, paths):
+    """Only accept reads from the current host-bound goal and instruction revision."""
+    if not request_id:
+        return None
+    start = boundary = None
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if getattr(message, "role", "") != "user":
+            continue
+        meta = getattr(message, "metadata", None) or {}
+        if meta.get("internal") is not True:
+            break
+        if meta.get("purpose") in {"turn_budget_boundary", "tool_budget_boundary"}:
+            continue
+        if (meta.get("purpose") != "goal_continuation" or not meta.get("goal_id")
+                or not meta.get("goal_round_id") or meta.get("superseded_by_guidance")
+                or not meta.get("goal_read_before_create") or meta["goal_read_before_create"] not in paths):
+            break
+        key = (meta["goal_id"], meta.get("goal_revision"), meta.get("goal_guidance_version"),
+               meta["goal_read_before_create"])
+        if (start is None and meta["goal_round_id"] != request_id) or (start is not None and key != boundary):
+            break
+        start, boundary = index, key
+    return start
+
+
 def write_mode_after_read(context: ToolContext, decision: WorkspacePathDecision) -> str | None:
-    """Use exclusive creation after a missing read. Refuse a redirected path."""
+    """Return w/x for permitted writes, read_required for a missing step, None for redirection."""
     if decision.blocked:
         return None
     requested = _requested_workspace_relative_path(decision.raw_path, _workdir_from_context(context))
-    for message in reversed(getattr(context, "messages", None) or []):
+    messages = getattr(context, "messages", None) or []
+    start = _conditional_create_start(messages, (getattr(context, "extra", None) or {}).get("request_id"),
+                                      (requested, decision.relative_path))
+    if start is not None and requested and requested != decision.relative_path:
+        return None
+    for message in reversed(messages if start is None else messages[start:]):
         role = getattr(message, "role", "")
         if role == "user" and not (getattr(message, "metadata", None) or {}).get("internal"):
             break
@@ -71,10 +102,14 @@ def write_mode_after_read(context: ToolContext, decision: WorkspacePathDecision)
                 ("workspace", "host_path", "container_path", "desktop_root_id", "desktop_grant_id"))
             state = getattr(call.state, "value", call.state)
             if same_target and call.tool_name == "write" and state == "completed" and not call.error:
-                return "w"
+                return "w" if start is None else "read_required"
             if call.tool_name == "read" and state == "error" and metadata.get("read_error_kind") == "not_found":
+                if start is not None and (not call.error or not call.call_id or metadata.get("human_review_required")):
+                    return "read_required"
                 return "x" if same_target else None
-    return "w"
+            if start is not None and call.tool_name == "read":
+                return "read_required"
+    return "w" if start is None else "read_required"
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -581,10 +616,44 @@ def resolve_workspace_io_path(
     )
 
 
+def _current_goal_write_rules(context: ToolContext) -> dict | None:
+    """A write restriction belongs to the active host-issued goal round only."""
+    request_id = (getattr(context, "extra", None) or {}).get("request_id")
+    if not request_id:
+        return None
+    for message in reversed(getattr(context, "messages", None) or []):
+        if getattr(message, "role", "") != "user":
+            continue
+        meta = getattr(message, "metadata", None) or {}
+        if meta.get("internal") is not True:
+            return None
+        if meta.get("purpose") in {"turn_budget_boundary", "tool_budget_boundary"}:
+            continue
+        if (meta.get("purpose") == "goal_continuation" and meta.get("goal_id")
+                and meta.get("goal_round_id") == request_id and not meta.get("superseded_by_guidance")):
+            return meta
+        return None
+    return None
+
+
 async def authorize_workspace_io_path(
     raw_path: str, context: ToolContext, *, tool_id: str, operation: str, arguments: dict | None = None,
 ) -> WorkspacePathDecision:
     decision = resolve_workspace_io_path(raw_path, context, tool_id=tool_id, operation=operation)
+    if operation in {"write", "edit", "delete"} and (not decision.blocked or decision.needs_approval):
+        rules = _current_goal_write_rules(context) or {}
+        target = rules.get("goal_write_target")
+        create_only = rules.get("goal_read_before_create")
+        if target or create_only:
+            requested = _requested_workspace_relative_path(raw_path, _workdir_from_context(context))
+            reason = ""
+            if target and (decision.relative_path != target or requested != target):
+                reason = "本目标只允许改动指定的输出文件。请勿创建其他文件，记录进度可使用目标检查点。"
+            elif operation != "write" and create_only and create_only in (requested, decision.relative_path):
+                reason = "本目标要求确认文件不存在后才能新建，不能编辑或删除已有文件。"
+            if reason:
+                return replace(decision, blocked=True, reason=reason, needs_approval=False,
+                               metadata={**decision.metadata, "goal_write_out_of_scope": True, "user_error": reason})
     if not decision.needs_approval:
         return decision
     prompt = (context.extra or {}).get("__permission_prompt__")

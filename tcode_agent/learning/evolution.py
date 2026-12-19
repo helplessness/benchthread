@@ -129,6 +129,8 @@ def choose(rows, cue, material, *, structured=False, local=False):
     rejected, ties = set(), set()
     parent = ()
     for row in rows:
+        if row["outcome"] == "unrated":
+            continue
         candidate = tuple(row["recipe"])
         if not candidate or ("contract" in candidate) != structured:
             continue

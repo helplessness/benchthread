@@ -3205,6 +3205,8 @@ async def create_workflow_run(payload: WorkflowRunCreateRequest, request: Reques
             user_request=original_user_request,
             input_payload=input_payload,
             provider=getattr(runtime_agent, "provider", None),
+            usage_session=await SessionManager.get(str(payload.session_id or "").strip(),
+                **_session_owner_kwargs(workspace_context, include_workspace=True)) if runtime_agent else None,
         )
         confirmation = dict(
             request_metadata.get("workflow_applicability_confirmation") or {}

@@ -254,6 +254,7 @@ class OutcomeContract:
         *,
         output_format: Optional[dict[str, Any]] = None,
         supplied: Optional[dict[str, Any]] = None,
+        file_delivery: bool = False,
     ) -> "OutcomeContract":
         """Build a generic contract without classifying the task by domain."""
 
@@ -272,7 +273,7 @@ class OutcomeContract:
             for item in (raw_deliverables or [])
             if isinstance(item, dict)
         ]
-        wants_json = bool(schema) or _message_requests_json(user_message)
+        wants_json = bool(schema) or _message_requests_json(user_message, file_delivery=file_delivery)
 
         if not deliverables:
             deliverables = [

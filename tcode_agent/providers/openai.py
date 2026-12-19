@@ -9,8 +9,8 @@ import openai
 import httpx
 
 from . import openai_responses as responses_wire
-from .base import LLMProvider, ChatMessage, ChatResponse, ProviderConnectionError, ProviderRequestError, ToolDefinition
-from .opencode_go import opencode_go_headers
+from .base import LLMProvider, ChatMessage, ChatResponse, ProviderConnectionError, ProviderRequestError, ToolDefinition, is_deepseek_v4
+from .opencode_go import accepts_tool_history_without_reasoning, opencode_go_headers
 
 
 class OpenAIProvider(LLMProvider):
@@ -145,10 +145,9 @@ class OpenAIProvider(LLMProvider):
             return False
         # DeepSeek V4 supports this OpenAI-compatible field. Dropping an
         # explicit low effort silently selects the provider's default high.
-        model_id = normalized.rsplit("/", 1)[-1]
         return (
             normalized.startswith(("gpt-5", "o1", "o3", "o4"))
-            or model_id.startswith("deepseek-v4-")
+            or is_deepseek_v4(normalized)
         )
 
     @staticmethod
@@ -479,11 +478,13 @@ class OpenAIProvider(LLMProvider):
             {key: value for key, value in extra.items() if value is not None}
         )
         self._normalize_sampling(request_kwargs, target_model)
-        if target_model.lower().rsplit("/", 1)[-1].startswith("deepseek-v4-") and openai_tools:
-            # Legacy history predating reasoning-content persistence cannot be
-            # replayed in DeepSeek thinking mode with tools.
+        if is_deepseek_v4(target_model) and openai_tools:
+            # Protect legacy replies. Some hosted models legitimately return
+            # tool calls without a reasoning field, even in a fresh session.
+            optional_for_calls = accepts_tool_history_without_reasoning(self._base_url, target_model)
             missing_reasoning = any(
                 message.get("role") == "assistant" and "reasoning_content" not in message
+                and not (optional_for_calls and message.get("tool_calls"))
                 for message in openai_messages
             )
             if missing_reasoning:

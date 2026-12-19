@@ -94,13 +94,13 @@ it('separates measured answer comparisons, local actions and reuse from final ac
   const trial: Trial = {state:'adopted',round:1,kind:'replay',phase:'discover',calls:3,signals:['aggregate']};
   expect(trialSummary(trial)).toContain('仍需在新材料上复验，额外调用模型 3 次');
   expect(trialSummary({...trial, state:'unchanged', result:'tie', calls:2})).toContain('沿用原流程');
-  expect(trialSummary({...trial,phase:'local',calls:0})).toContain('本地建议，未额外调用模型');
+  expect(trialSummary({...trial,phase:'local',calls:0})).toContain('本地建议，未额外调用主模型');
   expect(trialSummary({...trial,phase:'reuse',calls:0})).toContain('已复用');
 });
 
 it('shows delivery of an experience without treating it as verified', () => {
   const line = trialSummary({state:'adopted',round:2,kind:'local',phase:'experience',calls:0,signals:['experience']});
   expect(line).toContain('相似任务经验');
-  expect(line).toContain('已向模型提供历史核对问题，未额外调用模型');
+  expect(line).toContain('已向模型提供历史核对问题，未额外调用主模型');
   expect(line).not.toContain('通过');
 });

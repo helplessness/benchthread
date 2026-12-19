@@ -33,6 +33,12 @@ def digest(value: Any) -> str:
     ).encode()).hexdigest()
 
 
+def unrated_delivery(validation: dict) -> bool:
+    """A dispute or recovery cannot label either the execution or a recalled lesson."""
+    return bool(validation.get("file_reply_repair") or validation.get("semantic_recheck")
+                or validation.get("content_check") not in (None, "matched"))
+
+
 def owner_of(session) -> dict[str, str]:
     return {key: str(getattr(session, key)) for key in ("tenant_id", "user_id", "workspace_id")
             if getattr(session, key, None)}
@@ -100,6 +106,8 @@ def observe(messages, answer: str = "") -> dict:
                 unchanged = repeated and observation == attempted[signature]
                 attempted[signature] = observation
             events.append({"tool": name, "state": state, "repeat": repeated, "unchanged": unchanged})
+            if (name == "read" and state == "error" and (call.metadata or {}).get("read_error_kind") == "not_found"):
+                events[-1]["not_found"] = True
             if state != "completed":
                 continue
             if name == "skill" and isinstance(args, dict):

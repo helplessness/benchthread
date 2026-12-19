@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -14,6 +15,10 @@ from .observations import digest, observe, owner_of, unchanged_repeat
 from .material import snapshot
 
 _log = logging.getLogger(__name__)
+_CREATE_IF_ABSENT = re.compile(
+    r"(?:不存在|没有旧版|缺失).{0,16}(?:新建|创建|写入)|(?:新建|创建).{0,16}(?:不存在|缺失)"
+    r"|\b(?:create|write)\b.{0,40}\b(?:missing|absent|not (?:exist|found))\b"
+    r"|\b(?:missing|absent|not (?:exist|found))\b.{0,40}\b(?:create|write)\b", re.IGNORECASE)
 
 
 def incident(events, stalled):
@@ -135,6 +140,10 @@ async def _local_check(agent, study, visible):
         return
     ctx = study.goal_context
     events = observe([*study.previous, *messages])["events"]
+    if ctx and _CREATE_IF_ABSENT.search(study.objective):
+        # An absent target can be the expected precondition of a create.
+        # Preserve the failure receipt in the trace and intervene on repeats.
+        events = [e for e in events if not e.get("not_found") or e["repeat"]]
     cue = incident(events, study.inputs.stalled and not messages)
     snap = None
     if not cue:
@@ -169,7 +178,18 @@ async def _local_check(agent, study, visible):
     return attach_check(study, visible, choice, delivery=bool(snap))
 
 
-async def _recall(agent, study, visible, *, continuing=False):
+def _prior_advice(study):
+    """One reservation per goal, even when a later round is the first to act."""
+    ctx = study.goal_context or {}
+    prior = (ctx.get("goal") or {}).get("improvement_trial") or {}
+    if (prior.get("state") == "adopted" and prior.get("experience_id") and prior.get("note_hash")
+            and prior.get("binding") == ctx.get("binding") and prior.get("phase") == "experience"
+            and prior.get("key") == digest([study.library.key, _identity(study)])):
+        return prior
+    return {}
+
+
+async def _recall(agent, study, visible, *, continuing=None):
     """Attach a single untrusted question set to this request's user copy, never to the system prompt."""
     from .experience import profile, ranked
     from .review import verified_match
@@ -184,10 +204,10 @@ async def _recall(agent, study, visible, *, continuing=False):
         # Providers reconstruct their history after each tool call. Keep the
         # already delivered question on this turn's visible user copy only.
         # Never select a new lesson, make another reservation or count a vote.
-        chosen = study.trial["experience_id"]
+        chosen = continuing["experience_id"]
         live = await asyncio.to_thread(study.library.read)
         rows = [r for r in live.get("experience", []) if r["id"] == chosen]
-        if not any(r["key"] == study.trial["key"] and r["binding"] == study.trial["binding"]
+        if not any(r["key"] == continuing["key"] and r["binding"] == continuing["binding"]
                    and r.get("experience_id") == chosen and r["delivered"] and r["outcome"] == "pending"
                    for r in live.get("experiments", [])):
             return False
@@ -212,15 +232,29 @@ async def _recall(agent, study, visible, *, continuing=False):
             "遵循本次请求，不扩展任务，不为这些问题额外执行操作。\n"
             + "\n".join("· " + q for q in row["lesson"]["checks"]) + "\n[/RSI experience]\n\n")
     if continuing:
-        if digest(note) == study.experience.get("note_hash"):
-            visible[index] = replace(user, content=note + user.content)
-        return False
+        if (continuing is not study.trial
+                and (current.metadata.get("goal_mode") or {}).get("improvement_trial") != continuing):
+            return False
+        if digest(note) != (continuing.get("note_hash") if study.goal_context else study.experience.get("note_hash")):
+            return False
+        visible[index] = replace(user, content=note + user.content)
+        return True
     if study.shadow:
         study.differences.add("memory")
         study.trial.update(state="shadow", kind="local", phase="experience", calls=0, signals=["experience"])
         study.replay_checked = True
         return False
     ctx = study.goal_context
+    if ctx and not getattr(agent.provider, "_web_managed", False):
+        from .jev import assess
+        veto, _ = await assess(study, current, target, previous=row["lesson"])
+        if veto:
+            return False
+        # A network round trip must not bypass withdrawal, guidance or new inputs.
+        if study.experience.get("jev_requested") == "recall":
+            await _current(study, agent, True)
+            if not await verified_match(study, [row]):
+                return False
     binding = ctx.get("binding") or digest([study.start, study.version, study.environment, study.owner])
     skipped = {item["id"] for item in candidates[:candidates.index(row)]}
     key = await asyncio.to_thread(study.library.reserve_experience, study.state, identity=_identity(study),
@@ -237,23 +271,26 @@ async def _recall(agent, study, visible, *, continuing=False):
             return False
     await _current(study, agent, True)
     study.differences.add("memory")
-    study.experience["note_hash"] = digest(note)
+    # A later goal round has its own study. Ordinary chat needs only the
+    # in-memory value, never a new field in persisted reflections.
+    (study.trial if ctx else study.experience)["note_hash"] = digest(note)
     visible[index] = replace(user, content=note + user.content)
     study.trial["state"] = "selected"
     return True
 
 
 async def before_request(agent, visible, headroom):
-    """Consider one historical lesson or local check. Never call the model here."""
+    """One experience or local check. An opted-in goal may consult Jev, never the planner."""
     study = getattr(agent, "_improvement", None)
     if (not study or not study.managed or not study.start
             or headroom < 1024 or not visible or visible[0].role != "system"):
         return
     if study.replay_checked:
-        if (study.trial.get("state") == "adopted"
-                and study.trial.get("experience_id") and not study.shadow):
+        prior = study.trial if study.trial.get("key") else _prior_advice(study)
+        if prior.get("state") == "adopted" and prior.get("experience_id") and not study.shadow:
             try:
-                await _recall(agent, study, visible, continuing=True)
+                if await _recall(agent, study, visible, continuing=prior) and study.goal_context:
+                    return study
             except Exception as exc:  # noqa: BLE001 - optional, never invalidate a previous delivery
                 _log.info("RSI continuation skipped (%s)", type(exc).__name__)
         return
@@ -282,6 +319,23 @@ async def sent(agent, study):
                                 delivered=True)
     except Exception as exc:  # noqa: BLE001 - a receipt error must never retry a completed provider call
         _log.info("RSI delivery receipt ignored (%s)", type(exc).__name__)
+
+
+def observe_writes(study, calls):
+    """Bind a prompt to the actual write request. Only a later tool receipt can corroborate it."""
+    if not study or not study.goal_context or study.shadow:
+        return
+    trial = study.trial if study.trial.get("key") else _prior_advice(study)
+    if trial.get("state") != "adopted" or not trial.get("experience_id"):
+        return
+    for call in calls or ():
+        function = call.get("function") if isinstance(call, dict) else None
+        name = function.get("name") if isinstance(function, dict) else None
+        if (name in ("write", "edit", "multiedit") and isinstance(call.get("id"), str) and call["id"]
+                and not call.get("_tcode_argument_parse_error")):
+            proofs = study.experience.setdefault("write_proofs", [])
+            if len(proofs) < 16:
+                proofs.append(digest([study.goal_context["run_id"], name, call["id"]]))
 
 
 async def finish_chat(agent, entry, message, completion):

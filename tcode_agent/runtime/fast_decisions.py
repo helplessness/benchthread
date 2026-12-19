@@ -7,20 +7,23 @@ import math
 import os
 import re
 from dataclasses import dataclass, field
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 
 import httpx
 
 from ..config.manager import ConfigManager
 from ..config.options import resolve_option_value
-from ..providers.base import ChatMessage, ChatResponse
+from ..providers.base import ChatMessage, ChatResponse, is_deepseek_v4
 from ..session.usage import normalize_usage
 from ..types import Usage
 
 ENDPOINTS = {
     "typesafe": ("https://api.typesafe.ai/v1", "/systemone"),
     "openrouter": ("https://openrouter.ai/api/v1", "/decisions"),
+    "vjev": ("http://127.0.0.1:8800/v1", "/systemone"),
 }
+_LOCAL = tuple(map(IPv4Network, ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 
 _STOP = re.compile(
     r'(?:直到|一旦|当|如果|若|一)?(?:看到|出现|找到|显示)\s*[“「"](?P<target>[^"”」\n]{1,96})[”」]\s*'
@@ -69,9 +72,22 @@ def validate_input(state, questions):
 
 
 def valid_jev(protocol, model):
+    if protocol == "vjev":
+        return isinstance(model, str) and bool(re.fullmatch(r"vjev(?:-[a-zA-Z0-9._-]+)?", model))
     return bool(isinstance(model, str) and protocol in ENDPOINTS and re.fullmatch(
         (r"~?typesafe/" if protocol == "openrouter" else "") + r"jev(?:-[a-zA-Z0-9._-]+)?", model,
     ))
+
+
+def vjev_base(value):
+    """Keyless vjev-serve on an explicitly selected loopback or LAN address."""
+    match = re.fullmatch(r"(https?://)(localhost|[0-9.]+):([1-9][0-9]{0,4})(?:/v1)?/?", value)
+    if not match or int(match[3]) > 65535:
+        raise ValueError("invalid vJev endpoint")
+    host = IPv4Address("127.0.0.1" if match[2] == "localhost" else match[2])
+    if not any(host in network for network in _LOCAL):
+        raise ValueError("vJev requires a private IP")
+    return f"{match[1]}{host}:{match[3]}/v1"
 
 
 def parse_scores(result, names):
@@ -82,33 +98,67 @@ def parse_scores(result, names):
     return result
 
 
+def _jev_usage(raw):
+    """Keep missing fields unknown, including when the API only reports a charge."""
+    if not isinstance(raw, dict):
+        return None
+    result = {}
+    for key, native in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens"),
+                        ("total_tokens", "total_tokens")):
+        value = raw.get(key, raw.get(native))
+        if type(value) is int and value >= 0:
+            result[key] = value
+    if "prompt_tokens" in result and "completion_tokens" in result:
+        result.setdefault("total_tokens", result["prompt_tokens"] + result["completion_tokens"])
+    charge = raw.get("cost")
+    if type(charge) in (float, int) and math.isfinite(charge) and charge >= 0:
+        result["cost"] = charge
+    return result or None
+
+
 @dataclass(frozen=True)
 class Jev:
     protocol: str
     model: str
     key: str = field(repr=False)
+    base_url: str = ""
+
+    @property
+    def name(self):
+        return self.protocol
 
     async def chat(self, *, state, questions):
-        if not valid_jev(self.protocol, self.model) or not self.key:
+        local = self.protocol == "vjev"
+        if not valid_jev(self.protocol, self.model) or (local and self.key) or (not local and not self.key):
             raise ValueError("invalid decision configuration")
         base, route = ENDPOINTS[self.protocol]
+        if local:
+            base = vjev_base(self.base_url)
         validate_input(state, questions)
         body = {"model": self.model, "state": state,
                 "questions": {name: {"type": "noul", "instructions": query} for name, query in questions.items()}}
-        async with httpx.AsyncClient(timeout=5, follow_redirects=False) as client:
-            reply = await client.post(base + route, headers={"Authorization": "Bearer " + self.key}, json=body)
+        headers = {} if local else {"Authorization": "Bearer " + self.key}
+        async with httpx.AsyncClient(timeout=5, follow_redirects=False, trust_env=not local) as client:
+            reply = await client.post(base + route, headers=headers, json=body)
             reply.raise_for_status()
             data = json.loads(reply.content, object_pairs_hook=duplicate_free)
-        answers = data["answers"]
-        if not isinstance(answers, dict) or any(item.get("type") != "noul" for item in answers.values()):
-            raise ValueError("invalid Jev response")
-        scores = parse_scores({name: item["noul"] for name, item in answers.items()}, questions)
-        usage = data.get("usage") or {}
+        usage = _jev_usage(data.get("usage")) if isinstance(data, dict) else None
+        try:
+            if local and data.get("model") != self.model:
+                raise ValueError("unexpected vJev model")
+            answers = data["answers"]
+            if not isinstance(answers, dict) or any(item.get("type") != "noul" for item in answers.values()):
+                raise ValueError("invalid Jev response")
+            scores = parse_scores({name: item["noul"] for name, item in answers.items()}, questions)
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            error = ValueError("invalid Jev response")
+            error.usage = usage
+            raise error from exc
         return ChatResponse(content=json.dumps(scores), reported_model=data.get("model"), finish_reason="stop",
-                            usage=normalize_usage(usage) if usage else None)
+                            usage=usage)
 
 
-def configured_jev(workdir):
+def configured_jev(workdir, *, goal_rsi=False):
     """Only an explicit, trusted desktop setting may introduce another recipient.
 
     Do not let a workspace override redirect an existing key or opt into Jev.
@@ -116,6 +166,8 @@ def configured_jev(workdir):
     """
     if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
         return None
+    if goal_rsi and not os.environ.get("TCODE_CONFIG_ROOT", "").strip():
+        return None  # Never treat a project directory as the desktop settings store.
     cfg = ConfigManager.get_config_copy()
     ref = cfg.get("decision_model")
     if not ref:
@@ -131,12 +183,20 @@ def configured_jev(workdir):
         if (not re.fullmatch("[a-z0-9-]{1,64}", sid) or row.get("kind") != "decision"
                 or row.get("id") != sid or model not in row.get("models", [])):
             raise ValueError("unavailable decision service")
+        if goal_rsi and row.get("goal_rsi") is not True:
+            return None
         protocol = row["protocol"]
         base = row["base_url"]
+        if protocol == "vjev":
+            if not os.environ.get("TCODE_CONFIG_ROOT", "").strip() or not valid_jev(protocol, model):
+                raise ValueError("invalid vJev selection")
+            return Jev(protocol, model, "", vjev_base(base))
         key = os.getenv("TCODE_DESKTOP_MODEL_" + sid.replace("-", "_").upper() + "_KEY", "")
     else:
+        if goal_rsi:
+            return None  # Only the trusted desktop service editor has a consent switch.
         protocol = service
-        if protocol not in ENDPOINTS:
+        if protocol == "vjev" or protocol not in ENDPOINTS:
             raise ValueError("unsupported decision service")
         opts = own.get("provider", {}).get(service, {}).get("options", {})
         base = opts.get("baseURL") or ENDPOINTS[protocol][0]
@@ -147,8 +207,7 @@ def configured_jev(workdir):
 
 
 def primary_options(provider):
-    model = str(getattr(provider, "model_ref", "")).split("/")[-1]
-    if getattr(provider, "provider_id", "") == "deepseek" or model.startswith("deepseek-v4-"):
+    if getattr(provider, "provider_id", "") == "deepseek" or is_deepseek_v4(getattr(provider, "model_ref", "")):
         # DeepSeek's Responses endpoint can spend the entire small output
         # budget on reasoning. Keep this override local to short text calls.
         return {"api_mode": "chat_completions", "extra_body": {"thinking": {"type": "disabled"}}}

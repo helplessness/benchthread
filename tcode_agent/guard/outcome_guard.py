@@ -9,7 +9,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Optional
 
-from ..providers.base import ChatMessage
+from ..providers.base import ChatMessage, is_deepseek_v4
 from ..runtime.evidence_ledger import EvidenceLedger
 from ..task.outcome_contract import OutcomeContract
 from .deterministic_verifiers import (
@@ -65,11 +65,15 @@ class OutcomeValidationResult:
     # Ephemeral handoff for goal chat only; never project private source excerpts.
     goal_repair_sources: list = field(default_factory=list, repr=False)
     evidence_gap: str = field(default="", repr=False)
+    # Advisory mode suppresses confirmation prompts. This must not turn the
+    # underlying uncertainty into permission to automatically overturn a failure.
+    confirmation_requested: bool = field(default=False, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         value = asdict(self)
         value.pop("goal_repair_sources")
         value.pop("evidence_gap")
+        value.pop("confirmation_requested")
         return value
 
 
@@ -713,7 +717,7 @@ def _semantic_provider_options(provider: Any) -> dict[str, Any]:
             # This model rejects the judge's fixed zero temperature. Omit the
             # sampling override, as ordinary turns do; acceptance stays strict.
             options["temperature"] = None
-        if model.rsplit("/", 1)[-1].startswith(("deepseek-v4-", "kimi-k2.6")):
+        if is_deepseek_v4(model) or model.rsplit("/", 1)[-1].startswith("kimi-k2.6"):
             # Default thinking can spend the entire bounded
             # completion budget before emitting the tiny JSON verdict.
             options["extra_body"] = {"thinking": {"type": "disabled"}}
@@ -1183,6 +1187,7 @@ def advisory_outcome_validation(result: OutcomeValidationResult, mode: str) -> O
     result.advisory = True
     result.verification_mode = mode
     result.max_repair_attempts = verification_repair_limit(mode)
+    result.confirmation_requested |= result.needs_user_confirmation
     result.needs_user_confirmation = False
     if result.verdict == "blocked":
         result.verdict = "partial"

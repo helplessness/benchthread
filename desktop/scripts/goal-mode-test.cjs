@@ -16,6 +16,7 @@ app.whenReady().then(async()=>{
         const url=new URL(req.url,'http://local');
         const send=(data,status=200)=>{res.statusCode=status;res.setHeader('Content-Type','application/json');res.end(JSON.stringify(data));};
         if(url.pathname==='/__goal_fixture'){res.setHeader('Content-Type','text/html');res.end('<div id="root"></div><script type="module" src="/__goal_fixture.tsx"></script>');return;}
+        if(url.pathname==='/api/config/rsi'&&req.method==='GET'){send({mode:'off',revision:0,history:[]});return;}
         if(url.pathname==='/api/fixture/mcp-wait'){const start=Date.now()/1000-43200;Object.assign(goal,{status:'waiting_external',mcp_wait_started_at:start,deadline:start+900,rounds_used:1,max_rounds:2});send({});return;}
         if(url.pathname==='/api/fixture/exhaust'){delete goal.mcp_wait_started_at;goal.deadline=Date.now()/1000+1800;goal.status='budget_exhausted';goal.rounds_used=goal.max_rounds=100;goal.verification_gaps=['待核对开放时间'];send({});return;}
         if(url.pathname==='/api/fixture/complete'){goal.status='completed';goal.completion_verified=false;goal.validation={validator:'disabled'};send({});return;}

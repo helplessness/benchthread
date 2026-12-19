@@ -9,6 +9,11 @@ if TYPE_CHECKING:
     from ..types import Usage
 
 
+def is_deepseek_v4(model: str) -> bool:
+    """Match the model ID, independent of a direct or hosted provider prefix."""
+    return str(model or "").strip().lower().rsplit("/", 1)[-1].startswith(("deepseek-v4-", "deepseek-v4.1-"))
+
+
 class ProviderRequestError(Exception):
     """A model provider rejected or failed to complete a request."""
 

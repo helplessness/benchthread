@@ -1011,6 +1011,7 @@ async def websocket_chat(websocket: WebSocket):
             workflow_route_decision = await discover_workflow(
                 message=message,
                 session_id=str(request.get("session_id") or uuid.uuid4()),
+                owner_kwargs=session_workspace_owner,
                 resource_context=incoming_resource_context,
                 requested_agent_name=str(requested_agent_name or ""),
                 workdir=resource_workdir,

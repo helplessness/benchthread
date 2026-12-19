@@ -232,11 +232,14 @@ Use this only when the user explicitly selected a workflow template or an existi
                     return ToolResult(title="Workflow 启动确认参数无效", output=message, error=message,
                         metadata={"error": "invalid_applicability_confirmation", "status": "not_started",
                                   "workflow_run_not_started": True, "retryable": True})
+            from ...runtime.verification import tool_usage_session
+
             assessment = await assess_workflow_applicability(
                 template,
                 user_request=original_user_request,
                 input_payload=input_payload,
                 provider=(context.extra or {}).get("provider"),
+                usage_session=await tool_usage_session(context),
             )
             applicability = assessment.to_dict()
             preconfirmed = bool(

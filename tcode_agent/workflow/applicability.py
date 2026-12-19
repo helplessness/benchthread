@@ -262,6 +262,7 @@ async def assess_workflow_applicability(
     user_request: str,
     input_payload: Optional[dict[str, Any]] = None,
     provider: Any = None,
+    usage_session=None,
 ) -> WorkflowApplicabilityAssessment:
     """Assess semantic fit; fail safely to the deterministic routing contract."""
 
@@ -315,8 +316,11 @@ async def assess_workflow_applicability(
         + json.dumps(prompt_payload, ensure_ascii=False, default=str)
     )
     try:
+        from ..runtime.verification import verification_chat
+
         response = await asyncio.wait_for(
-            provider.chat(
+            verification_chat(
+                provider, source="workflow_applicability", session=usage_session,
                 messages=[
                     ChatMessage(
                         role="system",

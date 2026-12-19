@@ -25,7 +25,7 @@ from typing import Any, Optional
 
 from ..config.manager import ConfigManager
 from ..atomic_storage import atomic_write_json, atomic_write_text, file_transaction
-from .observations import digest, observe, owner_of, successful_path
+from .observations import digest, observe, owner_of, successful_path, unrated_delivery
 from ..memory.indexing import (
     ensure_vector_index,
     persistent_memory_record,
@@ -686,7 +686,7 @@ class LearningManager:
             return {}
         result = goal.get("validation") or {}
         if (not isinstance(result, dict) or result.get("validator") not in {"deterministic", "semantic"}
-                or result.get("superseded")):
+                or result.get("superseded") or unrated_delivery(result)):
             return {}
         if goal.get("status") == "needs_input" and goal.get("pause_cause") == "verification_failed":
             return result if result.get("failed_criteria") and result.get("verdict") in ("repair", "partial") else {}
