@@ -10,7 +10,7 @@ let retryTimer = null, retries = 0;
 const sample = typeof OffscreenCanvas === 'function'
   ? new OffscreenCanvas(64, 40).getContext('2d', { willReadFrequently: true }) : null;
 let previous = null, sampledAt = 0;
-function sampleFrame(targetKey, stamp) {
+function sampleFrame(targetKey, streamId, stamp, metadata) {
   if (!sample || stamp - sampledAt < 83) return;
   sampledAt = stamp;
   sample.drawImage(video, 0, 0, 64, 40);
@@ -22,7 +22,12 @@ function sampleFrame(targetKey, stamp) {
         + Math.abs(current[i + 2] - previous[i + 2]) >= 36 && ++changed >= 3) break;
     }
   }
-  if (changed >= 3) window.computerPreview.changed(targetKey);
+  // Older video tracks publish presentationTime only. It is still a hint,
+  // never evidence that the requested operation succeeded.
+  const at = metadata.captureTime ?? metadata.presentationTime;
+  if (changed >= 3 && Number.isFinite(at) && at >= 0 && at <= stamp) {
+    window.computerPreview.changed(targetKey, streamId, performance.timeOrigin + at);
+  }
   previous = current;
 }
 function stopVideo() {
@@ -43,7 +48,7 @@ async function startVideo(targetKey) {
     const source = await window.computerPreview.source(targetKey);
     if (attempt !== generation) return;
     const next = await navigator.mediaDevices.getUserMedia({ audio: false, video: { mandatory: {
-      chromeMediaSource: 'desktop', chromeMediaSourceId: source,
+      chromeMediaSource: 'desktop', chromeMediaSourceId: source.id,
       maxWidth: 960, maxHeight: 720, maxFrameRate: 30,
     } } });
     if (attempt !== generation) { next.getTracks().forEach(track => track.stop()); return; }
@@ -53,10 +58,10 @@ async function startVideo(targetKey) {
     const track = next.getVideoTracks()[0];
     track.onended = () => unavailable(attempt);
     track.onmute = () => { video.hidden = true; status.textContent = '画面暂不可用'; status.hidden = false; };
-    function onFrame() {
+    function onFrame(_now, metadata) {
       if (attempt !== generation) return;
       lastFrame = performance.now(); frames++;
-      try { sampleFrame(targetKey, lastFrame); } catch { previous = null; }
+      try { sampleFrame(targetKey, source.stream, lastFrame, metadata); } catch { previous = null; }
       retries = 0;
       if (frames % 50 === 0 || frames === 1) console.debug(`TCODE_LOCAL_PREVIEW live frames=${frames}`);
       video.hidden = false; status.hidden = true;

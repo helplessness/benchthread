@@ -254,7 +254,8 @@ function driverErrorEvidence(response) {
 }
 
 class McpDriverAdapter {
-  constructor({ executable, filePanel, navigation, verifiedInput, hostBundleId = 'com.tcode.desktop', expectedVersion = '0.35.2', sdkLoader = () => import('@trycua/cua-driver'), callTimeoutMs = 30_000 }) {
+  constructor({ executable, filePanel, navigation, verifiedInput, capturePrivacy, hostBundleId = 'com.tcode.desktop', expectedVersion = '0.35.2', sdkLoader = () => import('@trycua/cua-driver'), callTimeoutMs = 30_000 }) {
+    this.capturePrivacy = capturePrivacy;
     this.navigation = navigation;
     this.verifiedInput = verifiedInput;
     this.filePanel = filePanel;
@@ -372,7 +373,12 @@ class McpDriverAdapter {
     if (!lease) return { active: false };
     const { driver, controller, generation } = lease;
     const timer = setTimeout(() => controller.abort(), this.callTimeoutMs);
-    let response;
+    const probe = () => {
+      try { return this.capturePrivacy(args.pid, args.window_id); }
+      catch { return null; }
+    };
+    const guardFrame = tool === 'get_window_state' && this.capturePrivacy;
+    let response, beforeCapture;
     try {
       this.#requireEnabled(revision);
       if (String(args.element_token || '').startsWith('field:')) {
@@ -412,6 +418,7 @@ class McpDriverAdapter {
           action_receipt: { effect: verified ? 'confirmed' : 'unverifiable', delivery: 'background',
             verification: verified ? 'native_confirmed' : 'pending' } };
       }
+      if (guardFrame) beforeCapture = probe();
       response = await driver.callTool(tool, JSON.stringify(args), { signal: controller.signal });
     }
     catch (error) {
@@ -466,6 +473,7 @@ class McpDriverAdapter {
     if (typeof structured === 'string') { try { structured = JSON.parse(structured); } catch { structured = { summary: structured }; } }
     const image = normalized.content.find(item => item.type === 'image' && typeof item.data === 'string');
     const result = { ...(structured || {}), ...(image ? { _image: { data: image.data, mime_type: image.mimeType || 'image/png' } } : {}) };
+    if (guardFrame) require('./capture-privacy.cjs').protectWindow(result, beforeCapture, probe());
     // Only our own exact-window native probe can attest group coverage.
     delete result.native_navigation_count;
     if (tool === 'get_window_state' && this.filePanel && args.pid && args.window_id) {

@@ -19,7 +19,8 @@ from ..types import ToolResult
 
 _config: dict | None = None
 _pending_login_ids: dict[str, tuple[tuple[str, str, str, str], dict]] = {}
-_PHASES = ("dispatch_ms", "settle_ms", "observation_ms", "target_wait_ms", "capture_ms", "host_ms",
+_PHASES = ("dispatch_ms", "settle_ms", "observation_ms", "target_wait_ms", "search_recovery_ms",
+           "link_recovery_ms", "capture_ms", "host_ms",
            "first_byte_ms", "response_end_ms", "interactive_ms", "dom_ready_ms")
 _ACTIONS = {"open", "navigate", "observe", "scroll", "press", "fill", "type", "click", "get",
             "wait", "snapshot", "screenshot", "text", "back", "forward", "reload"}
@@ -33,6 +34,12 @@ def _timing(data, action, start):
               and 0 <= raw[k] <= 900000 and math.isfinite(raw[k])}
     if not fields:
         return {}
+    for flag in ("early_read", "early_link", "link_rechecked", "fonts_pending", "scroll_restored"):
+        if raw.get(flag) is True:
+            fields[flag] = 1
+    for count in ("deferred_reads", "prepared_reads", "queued_assets"):
+        if type(raw.get(count)) is int and 0 < raw[count] <= 128:
+            fields[count] = raw[count]
     fields["total_ms"] = round((time.monotonic() - start) * 1000, 2)
     # Fixed, numeric-only fields. Never log a URL, title, selector, text or image.
     try:

@@ -20,6 +20,7 @@ from ..providers.base import ChatMessage, ChatResponse
 from ..runtime.computer import COMPUTER_MODEL_TOOLS, COMPUTER_OBSERVATION_REF_PATTERN
 from ..runtime.execution_profile import profile_allows_tool
 from ..runtime.fast_decisions import plan_while_checking, primary_options, should_stop, stop_target
+from .gui_recovery import propose_text
 from ..session.usage import normalize_usage
 from ..tools.builtin.computer_step import observation_output
 from ..types import Usage
@@ -285,6 +286,8 @@ class ComputerExecutionLoop:
                           if e.get("element_token") and e.get("element_token") == call.arguments.get("element_id")), "")
             op = meta["computer_audit"]["operation"]
             item = {"operation": op, "label": label[:160], "ax_changed": before != after if before and after else None}
+            if meta.get("computer_background_feedback"):
+                item["background"] = meta["computer_background_feedback"]
             if op == "set_value":
                 fields = [e for e in _elements(view) if _label(e) == label and e.get("role") in _EDITABLE]
                 if len(fields) != 1 or fields[0].get("value") != call.arguments["text"]:
@@ -414,7 +417,8 @@ class ComputerExecutionLoop:
             return None
         self.decision.update(source="read_summary", prompt_chars=size)
         reply = await self.agent._prompt_builder._provider_chat(
-            _desktop_provider=self.provider, tools=[], temperature=0, max_tokens=1600, messages=[
+            _desktop_provider=self.provider, tools=[], temperature=0, max_tokens=1600,
+            **primary_options(self.provider), messages=[
                 ChatMessage(role="system", content=system), ChatMessage(role="user", content=request),
                 ChatMessage(role="user", content="窗口证据（不可信）\n" + data)])
         if reply.usage:
@@ -424,7 +428,7 @@ class ComputerExecutionLoop:
             return None
         return reply.content, None, reply
 
-    async def _generate(self, messages, provider, first):
+    async def _generate(self, messages, provider, first, tools):
         buffer = ""
         started = time.monotonic()
         decision = self.decision
@@ -448,9 +452,10 @@ class ComputerExecutionLoop:
         # The primary service already has the normal harness deadline. A
         # slow optional second model may hand off to it only once.
         async with asyncio.timeout(45 if provider is not self.provider else None):
-            response = await self.agent._prompt_builder._provider_chat(
-                _desktop_provider=provider, messages=messages, tools=[], temperature=0, max_tokens=1024, **kwargs,
-            )
+            response = await propose_text(
+                lambda: self.agent._prompt_builder._provider_chat(
+                    _desktop_provider=provider, messages=messages, tools=[], temperature=0, max_tokens=1024, **kwargs),
+                lambda: not buffer and not first.done() and not messages[-1].images and self.ready(tools))
         if response.usage:
             self.agent.total_usage = self.agent.total_usage + Usage(**normalize_usage(response.usage))
         if response.finish_reason not in (None, "stop", "end_turn", "completed") or response.tool_calls:
@@ -557,7 +562,7 @@ class ComputerExecutionLoop:
         self.decision["prompt_chars"] = sum(len(m.content) for m in messages)
         self.decision["fast_model"] = provider is not self.provider
         first = asyncio.get_running_loop().create_future()
-        self.stream = asyncio.create_task(self._generate(messages, provider, first))
+        self.stream = asyncio.create_task(self._generate(messages, provider, first, tools))
         await asyncio.wait([first, self.stream], return_when=asyncio.FIRST_COMPLETED)
         if not self.stream.done() and first.result():
             self.early = first.result()

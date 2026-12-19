@@ -6,10 +6,11 @@ const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { startBackend } = require('../backend.cjs');
-const { createTestInstance } = require('../test-instance.cjs');
+const { createTestInstance, createTestRun } = require('../test-instance.cjs');
 const projectRoot = path.resolve(__dirname, '../..');
 const credentials = { email: 'workspace-lifecycle@example.invalid', password: randomUUID(), userId: 'fixture' };
-const instance = createTestInstance(os.tmpdir(), process.env, credentials);
+const run = createTestRun(os.tmpdir(), process.env);
+const instance = createTestInstance(os.tmpdir(), run.env, credentials);
 // Deliberately reproduce a missing gateway without touching any running service.
 instance.environment.TCODE_DESKTOP_PAUSE_REMOTE_SERVICES = '1';
 const runtimeRoot = path.join(instance.root, 'runtime');
@@ -66,5 +67,8 @@ SharedTracker.record_result(task_id=t['id'],status=status,job_ref={'job_id':'old
     console.log(JSON.stringify({ passed: true, isolatedRoot: instance.root,
       checks: ['fixture login', 'gateway intentionally unavailable', 'finished history purged', 'same name recreated',
         'active remote job safely blocked with readable error', 'files retained', 'new workspace after failed purge'] }));
-  } finally { await backend.stop(); }
+  } finally {
+    await backend.stop();
+    run.cleanup();
+  }
 })().catch(error => { console.error(error); process.exitCode = 1; });

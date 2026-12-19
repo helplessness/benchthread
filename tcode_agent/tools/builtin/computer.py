@@ -843,6 +843,9 @@ class ComputerTool(Tool):
             image_path = ""
             public.pop("coordinate_contract", None)
             audit["timing"] = {**(audit.get("timing") or {}), "native_table_hit": 1}
+        if public.get("capture_privacy") == "withheld":
+            image_path = ""
+            public.pop("coordinate_contract", None)
         if parsed.require_image and not image_path and not error_code:
             if parsed.wait_for:
                 return local_wait_result("unavailable", "任务状态已达到等待条件，但未取得最终画面，无法核实视觉结果。")
@@ -859,6 +862,9 @@ class ComputerTool(Tool):
                 "evidence is essential, report the limitation instead of claiming visual verification."
                 if ax_available else "本次观察未取得所需截图，无法核实视觉信息；不要猜测坐标或自动重复观察。"
             )
+            if public.get("capture_privacy") == "withheld":
+                public["_note"] = ("无法确认敏感字段的遮挡范围，已拦截截图。不要重复截图或猜测坐标。"
+                                   + ("可使用当前窗口的原生控件核实非视觉信息。" if ax_available else "无法核实视觉信息。"))
             return ToolResult(title="Computer Use 未取得截图",
                 output=json.dumps(public, ensure_ascii=False, separators=(",", ":")),
                 error="screenshot_unavailable", metadata={"computer": public, "computer_audit": audit, "model_images": [],
@@ -939,6 +945,8 @@ class ComputerTool(Tool):
         receipt = dict(public.get("action_receipt") or {})
         waiting = bool(not error_code and result.get("status") == "completed_known" and receipt.get("verification") == "pending")
         if waiting:
+            if receipt.get("delivery") == "background":
+                public.update(target_reobserved=False, foreground_change_expected=False, replay_allowed=False)
             foreground_hint = not background_only and dict(public.get("escalation") or {}).get("recommended") == "foreground"
             recovery = {"retryable": False, "verification_required": True, "recovery": {
                 "action": "observe_then_replan", "operation": operation, "max_attempts": 0,

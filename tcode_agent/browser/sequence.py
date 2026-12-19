@@ -89,30 +89,37 @@ def signed_pixels(match):
     return int(match['pixels']) * (-1 if direction in ("上", "up") else 1)
 
 
-def explicit_search_prefix(task, view):
-    """Match a complete literal input and submission independently of a planner."""
-    if unsupported_request(task) or CONDITIONAL.search(task):
-        return None
+def search_pair(text):
+    """Parse one complete query + named submit. No authority to bind a form."""
     start = re.match(
-        r"^\s*(?:请)?(?:打开|访问|open|visit)\s*https?://[^\s，。；,;]+[\s，。；,;]+"
         r"(?P<prefix>[^，。；,;\n]{0,24}?)(?:搜索框|检索框|search box|quick search)\s*(?:中|内)?\s*"
         r"(?:完整)?(?:输入|键入|type|fill)\s*(?:英文\s+)?"
         r'(?:"([^"\n]{1,150})"|“([^”\n]{1,150})”|([a-z0-9_+.-]+(?: [a-z0-9_+.-]+)*))'
-        r"\s*[,，]\s*(?:再)?(?:点击|点|click)\s*(?:普通)?(?P<button>搜索|检索|go|search)(?:按钮)?[\s。；;，,]+", task, re.I)
+        r"\s*[,，]\s*(?:再)?(?:点击|点|click)\s*(?:普通)?(?P<button>搜索|检索|go|search)(?:按钮)?(?:[\s。；;，,]+|$)", text, re.I)
     if (not start or not re.fullmatch(
         r"(?:(?:在|该|主|页|网|面|顶部|页首|上方|中央|中间|左侧|右侧|的|quick search|in the|top|main)\s*)*",
         start["prefix"], re.I)):
         return None
     query = next(s for s in start.groups()[1:4] if s)
+    return query, start["button"].casefold(), text[start.end():]
+
+
+def explicit_search_prefix(task, view):
+    """Match a complete literal input and submission independently of a planner."""
+    if unsupported_request(task) or CONDITIONAL.search(task):
+        return None
+    opening = re.match(r"^\s*(?:请)?(?:打开|访问|open|visit)\s*https?://[^\s，。；,;]+[\s，。；,;]+", task, re.I)
+    if not opening or not (pair := search_pair(task[opening.end():])):
+        return None
+    query, requested, rest = pair
     field = one(controls(view, "search"))
     button = field and one([e for e in controls(view, "submit") if e["form"] == field["form"]])
     if not button or field.get("value") or not parse_plan(json.dumps({"search": query}), task):
         return None
     label = (button.get("text") or button.get("value", "")).casefold()
-    requested = start["button"].casefold()
     if requested != label and not ({requested, label} <= {"搜索", "search", "检索", "搜尋"}):
         return None
-    return {"search": query}, task[start.end():]
+    return {"search": query}, rest
 
 
 def _search_requested(prefix, trailing, enter):

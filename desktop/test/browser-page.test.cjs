@@ -2,8 +2,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const {script, observe, interact, scrollSample, waitForContent} = require('../browser-page.cjs');
+const {script, observe, interact, scrollSample, waitForContent, readableDocument, captureLayout} = require('../browser-page.cjs');
 const {DesktopBrowser} = require('../browser.cjs');
+const {scrollLanding} = require('../browser-loading.cjs');
 
 function fixture() {
   const location = new URL('https://docs.example.org/');
@@ -35,6 +36,207 @@ function fixture() {
   const send = args => vm.runInContext(script(interact, args), context);
   return {view, send, location, field, button, form, link, document, context, clicks:() => clicks};
 }
+
+test('only HTTP/2 and HTTP/3 navigation timings select native stream scheduling', () => {
+  const f = fixture();
+  for (const protocol of ['h2','h3','http/1.1','',undefined]) {
+    f.context.performance = {getEntriesByType:() => [{nextHopProtocol:protocol}]};
+    assert.equal(f.view().documentTiming.multiplexed,protocol === 'h2' || protocol === 'h3');
+  }
+});
+
+test('a parser wakeup rechecks identity and visibility and always removes its listener', async () => {
+  for (const outcome of ['interactive','redirect','hidden','timeout','already-complete']) {
+    const f = fixture();
+    const listeners = new Set();
+    Object.assign(f.context, {setTimeout, clearTimeout});
+    Object.assign(f.document, {
+      title:'Guide', readyState:'loading', contentType:'text/html',
+      addEventListener(name, fn) { assert.equal(name,'readystatechange'); listeners.add(fn); },
+      removeEventListener(name, fn) { assert.equal(name,'readystatechange'); listeners.delete(fn); },
+      querySelector: selector => selector === 'h1' ? f.link : null,
+    });
+    const reading = vm.runInContext(script(readableDocument, {
+      url:f.location.href, scroll:300, waitMs:outcome === 'timeout' ? 10 : 1000,
+    }), f.context);
+    assert.equal(listeners.size, 1);
+    if (outcome !== 'timeout') {
+      f.document.readyState = outcome === 'already-complete' ? 'complete' : 'interactive';
+      if (outcome === 'redirect') f.location.pathname = '/elsewhere';
+      if (outcome === 'hidden') f.link.checkVisibility = () => false;
+      for (const fn of listeners) fn();
+    }
+    const sample = await reading;
+    if (outcome === 'interactive') assert.equal(sample.h1,'Guide');
+    else assert.equal(sample,null);
+    assert.equal(listeners.size, 0);
+    assert.equal(f.clicks(), 0);
+  }
+});
+
+test('an early scroll needs a stable rendered document and rechecks it at dispatch', () => {
+  for (const change of ['loading','wrong_url','busy','hidden','title','height','offset','modal','target',
+      'resize','resizeWidth','reloading','ok']) {
+    const f = fixture();
+    const url = f.location.href;
+    Object.assign(f.document,{title:'Guide',readyState:'interactive',contentType:'text/html'});
+    f.document.querySelector = selector => selector === 'h1' ? f.link : null;
+    const read = () => vm.runInContext(script(readableDocument,{url,scroll:320}),f.context);
+    const early = read();
+    assert.equal(early.h1,'Guide');
+    if (change === 'loading') f.document.readyState = 'loading';
+    if (change === 'wrong_url') f.location.pathname = '/new';
+    if (change === 'hidden') f.link.checkVisibility = () => false;
+    if (['loading','wrong_url','hidden'].includes(change)) {
+      assert.equal(read(),null);
+      continue;
+    }
+    if (change === 'busy') f.link.innerText = 'Loading…';
+    if (change === 'title') f.document.title = 'Different page';
+    if (change === 'height') f.document.scrollingElement.scrollHeight++;
+    if (change === 'resize') f.context.innerHeight++;
+    if (change === 'resizeWidth') f.context.innerWidth++;
+    if (change === 'reloading') f.document.readyState = 'loading';
+    if (change === 'offset') f.context.scrollY++;
+    if (change === 'modal') f.document.querySelector = () => f.field;
+    if (change === 'target') f.link.innerText = 'New heading';
+    const before = f.context.scrollY;
+    const sent = f.send({action:'scroll',guard:{url,kind:'scroll'},early,delta_y:320});
+    assert.equal(f.context.scrollY,before + (change === 'ok' ? 320 : 0),change);
+    assert.equal(sent.error, change === 'ok' ? undefined : 'stale_ref',change);
+    assert.equal(f.clicks(),0);
+  }
+});
+
+test('only the same plain public link may follow a provisional scroll, even during hydration', () => {
+  for (const change of ['ok','wrongName','duplicate','otherOrigin','fragment','query','same','handler','disabled',
+      'replace','lateDuplicate','lateURL','lateLabel','lateHeading','lateLayout','lateOffset','missingBinding','lateDialog',
+      'lateResize','lateWidth','lateHidden','lostHeading']) {
+    const f = fixture();
+    const url = f.location.href;
+    const heading = {...f.link, innerText:'Manual'};
+    const links = [f.link];
+    f.link.matches = selector => change === 'disabled' && selector.includes('[aria-disabled');
+    f.link.closest = selector => change === 'handler' && selector.includes('[onclick]') ? f.link : null;
+    f.document.querySelector = selector => selector === 'h1' ? heading : null;
+    f.document.querySelectorAll = selector => selector.startsWith('a') ? links : [];
+    Object.assign(f.document,{title:'Guide',readyState:'interactive',contentType:'text/html'});
+    if (change === 'otherOrigin') f.link.href = 'https://other.example.org/guide';
+    if (change === 'fragment') f.link.href += '#x';
+    if (change === 'same') f.link.href = url;
+    if (change === 'query') f.link.href += '?a=b';
+    if (change === 'wrongName') f.link.innerText = 'Different';
+    const duplicate = () => links.push({...f.link, href:url+'other'});
+    if (change === 'duplicate') duplicate();
+    const early = vm.runInContext(script(readableDocument,{url,link:'guide'}), f.context);
+    if (['wrongName','duplicate','otherOrigin','fragment','query','same','handler'].includes(change)) {
+      assert.equal(early,null,change);
+      continue;
+    }
+    assert.equal(early.href,f.link.href);
+    const ref = f.view({revision:1,expected:'guide'}).elements[0].ref;
+    const guard = {kind:'link',url,href:f.link.href};
+    if (change === 'lateDuplicate') duplicate();
+    if (change === 'lateURL') f.link.href = url+'other';
+    if (change === 'lateLabel') f.link.innerText = 'New';
+    if (change === 'lateHeading') heading.innerText = 'Other';
+    if (change === 'lateResize') f.context.innerHeight++;
+    if (change === 'lateWidth') f.context.innerWidth++;
+    if (change === 'lateHidden') heading.checkVisibility = () => false;
+    if (change === 'lostHeading') f.document.querySelector = () => null;
+    if (change === 'lateOffset') f.context.scrollY++;
+    if (change === 'lateLayout') f.document.scrollingElement.scrollHeight++;
+    if (change === 'replace') f.link.isConnected = false;
+    if (change === 'missingBinding') delete guard.href;
+    if (change === 'lateDialog') f.document.querySelector = () => heading;
+    const result = f.send({action:'click',ref,guard,early});
+    assert.equal(result.error, change === 'ok' ? undefined : 'stale_ref',change);
+    assert.equal(f.clicks(),change === 'ok' ? 1 : 0,change);
+  }
+});
+
+test('only one pre-dispatch recheck can admit a settled height change on a bound link', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(() => fs.rmSync(browser.root, {recursive:true,force:true}));
+  browser.settle = async () => {};
+  browser.feedback = async () => ({});
+  for (const scenario of ['stable','complete','unchanged','tooFar','takeover','loading','newDocument','moved',
+    'replaced','offset','double','renamed','destination','duplicate','modal','busy','ambiguousResult']) {
+    const f = fixture();
+    const url = f.location.href;
+    const heading = {...f.link, innerText:'Manual'};
+    const links = [f.link];
+    f.document.querySelector = selector => selector === 'h1' ? heading : null;
+    f.document.querySelectorAll = selector => selector.startsWith('a') ? links : [];
+    Object.assign(f.document,{title:'Guide',readyState:'interactive',contentType:'text/html'});
+    const early = vm.runInContext(script(readableDocument,{url,link:'guide'}), f.context);
+    Object.assign(early,{revision:1,id:'d',url});
+    const ref = f.view({revision:1,expected:'guide'}).elements[0].ref;
+    const page = {revision:1, documentId:'d', httpStatus:200, loadingDocument:true, earlyRead:early, navigationSequence:2,
+      contents:{getURL:()=>url, getTitle:()=>f.document.title}};
+    const args = {action:'click',ref,page_revision:1,screenshot_mode:'never',guard:{kind:'link',url,href:f.link.href}};
+    if (scenario !== 'unchanged' && scenario !== 'ambiguousResult')
+      f.document.scrollingElement.scrollHeight -= scenario === 'tooFar' ? 501 : 140;
+    let checks = 0;
+    browser.evaluate = async (p, code, current) => {
+      if (!current()) return null;
+      checks++;
+      const result = vm.runInContext(code, f.context);
+      if (scenario === 'ambiguousResult') return null;
+      if (!result.reflow) return result;
+      assert.equal(f.clicks(),0,scenario);
+      if (scenario === 'complete') {
+        p.earlyRead = null;
+        p.loadingDocument = false;
+        f.document.readyState = 'complete';
+      }
+      if (scenario === 'takeover') p.takenOver = true;
+      if (scenario === 'loading') p.navigationSequence++;
+      if (scenario === 'newDocument') p.documentId = 'other';
+      if (scenario === 'moved') f.link.getBoundingClientRect = () => ({left:11,top:10,width:50,height:20});
+      if (scenario === 'replaced') f.link.isConnected = false;
+      if (scenario === 'offset') f.context.scrollY++;
+      if (scenario === 'double') f.document.scrollingElement.scrollHeight++;
+      if (scenario === 'renamed') f.link.innerText = 'Help';
+      if (scenario === 'destination') f.link.href += '/changed';
+      if (scenario === 'duplicate') links.push({...f.link, href:url+'other'});
+      if (scenario === 'modal') f.document.querySelector = () => heading;
+      if (scenario === 'busy') f.document.querySelectorAll = s => s.startsWith('a') ? links : [{...heading, innerText:'Loading'}];
+      return result;
+    };
+    if (['stable','complete','unchanged'].includes(scenario)) {
+      const { _browser_timing:timing } = await browser.action(page,args);
+      assert.equal(timing.early_link,true);
+      assert.equal(!!timing.link_rechecked,scenario !== 'unchanged');
+      assert.equal(checks,scenario === 'unchanged' ? 1 : 2);
+      assert.equal(f.clicks(),1);
+    } else {
+      await assert.rejects(browser.action(page,args),/stale_ref/,scenario);
+      assert.equal(f.clicks(),scenario === 'ambiguousResult' ? 1 : 0,scenario);
+      assert(checks <= (['tooFar','ambiguousResult'].includes(scenario) ? 1 : 2));
+    }
+  }
+});
+
+test('capture geometry includes open shadow roots, private text fields and embedded frames without values', () => {
+  const f = fixture();
+  f.context.visualViewport = {scale:1};
+  f.context.getComputedStyle = () => ({webkitTextSecurity:'none'});
+  const box = selector => ({
+    matches: query => query.includes(selector),
+    getBoundingClientRect: () => ({x:30,y:10,width:120,height:25}),
+    getAttribute: () => null,
+    get value() { throw new Error('a geometry probe must never read field text'); },
+  });
+  const card = Object.assign(box('input'),{autocomplete:'section-office cc-number'});
+  const embedded = box('iframe');
+  const shadow = Object.assign(box('span'),{shadowRoot:{querySelectorAll:()=>[card]}});
+  f.document.querySelectorAll = () => [shadow,embedded];
+  const read = () => vm.runInContext(script(captureLayout,null),f.context);
+  assert.equal(read().rects.length,2);
+  f.context.visualViewport.scale = 1.25;
+  assert.equal(read(), null);
+});
 
 test('only the current search field, value and submit target may be used', () => {
   for (const mutation of ['field', 'form', 'button', 'recipient', 'page', 'modal', 'visibility', 'password', 'ok']) {
@@ -109,6 +311,7 @@ test('stale frames during a redirect cause only one fresh read and no new input'
   t.after(() => fs.rmSync(browser.root, {recursive:true, force:true}));
   const p = {revision:1, httpStatus:200, contents:{getURL:()=> 'https://docs.example.org/'+p.revision, getTitle:()=> 'Title'}};
   let reads = 0, captures = 0;
+  browser.evaluate = async () => ({width:100,height:100,rects:[]});
   browser.observePage = async () => ({text:String(++reads), viewport:{y:0}});
   browser.command = async (_page, method) => {
     assert.equal(method, 'Page.captureScreenshot');
@@ -181,6 +384,33 @@ test('a pending scroll never corrects after the user took control', async t=>{
   assert.equal(calls,1);
 });
 
+test('large layout resets require a stable, unchanged, guarded document and an exact initial scroll',async t=>{
+  const browser = new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  for (const condition of ['ok','noGuard','input','moved','noReflow','missed','clamped','redirect','loading','modal','tooFar','manual']) {
+    const f = fixture();
+    const page = {revision:4,contents:{},manual:condition==='manual'};
+    const effect = {before:861,delta:-320,expected:541,initial:541,height:4000,guardedURL:f.location.href};
+    if (condition === 'noGuard') delete effect.guardedURL;
+    if (condition === 'missed') effect.initial = 609;
+    if (condition === 'clamped') effect.delta = -500;
+    if (condition === 'tooFar') f.context.innerHeight = 200;
+    if (condition === 'redirect') f.location.pathname = '/other';
+    if (condition === 'modal') f.document.querySelector = () => ({});
+    f.document.readyState = condition === 'loading' ? 'interactive' : 'complete';
+    f.document.images = [];
+    f.document.scrollingElement.scrollHeight = condition === 'noReflow' ? 4000 : 4659;
+    f.context.scrollY = condition === 'moved' ? 820 : 860;
+    const targets = [];
+    f.context.window.scrollTo = args => { targets.push(args.top); f.context.scrollY = args.top; };
+    f.context.window.scrollBy = () => assert.fail('never replay the scroll');
+    browser.evaluate = async (_,expr,current) => current() ? vm.runInContext(expr,f.context) : null;
+    await browser.settle(page,'scroll',effect,3,condition !== 'input');
+    assert.deepEqual(targets,condition==='ok' ? [541] : [],condition);
+    assert.equal(Boolean(effect.restored),condition==='ok',condition);
+  }
+});
+
 test('an intermediate scroll can settle on reserved images, but not on unknown sizes or a visual read', () => {
   const image = {complete:false,getClientRects:()=>[1],getAttribute:key=>key==='width'?'200':'100',
     getBoundingClientRect:()=>({top:10,bottom:110,left:0,right:200,width:200,height:100})};
@@ -196,6 +426,38 @@ test('an intermediate scroll can settle on reserved images, but not on unknown s
   assert.equal(probe(false).pending,false);
   context.document.fonts.status = 'loading';
   assert.equal(probe(true).pending,true);
+  const box = {top:1,left:10,width:120,height:300};
+  context.document.elementFromPoint = () => ({getBoundingClientRect:()=>box});
+  const layout = probe(true).layout;
+  assert(layout && probe(true).pending);
+  assert(!probe(false).layout);
+  box.top++;
+  assert.notEqual(layout,probe(true).layout);
+  image.getClientRects = () => [1];
+  assert(!probe(true).layout);
+  context.document.images = [];
+  context.document.readyState = 'loading';
+  assert(!probe(true).layout);
+});
+
+test('font settling requires five equal viewport samples at the requested offset on the same page', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  const url = 'https://example.org/';
+  for (const kind of ['stable','moved','visual','wrongUrl','noGuard','wrongY']) {
+    const page = {revision:4, httpStatus:200, contents:{getURL:()=>kind==='wrongUrl' ? url+'new' : url}};
+    const effect = {guardedURL:url,initial:200,expected:200,before:0,delta:200,height:6000};
+    if (kind === 'noGuard') delete effect.guardedURL;
+    let n = 0;
+    browser.evaluate = async () => {
+      n++;
+      return {y:kind==='wrongY' && n<=7 ? 220 : 200, height:6000, pending:n<=7,
+        layout:n<=7 ? (kind==='moved' && n===2 ? 'b' : 'a') : undefined};
+    };
+    await browser.settle(page,'scroll',effect,3,kind!=='visual');
+    assert.equal(n,kind==='stable' ? 5 : kind==='moved' ? 7 : 10,kind);
+    assert.equal(!!effect.fontsPending,kind==='stable'||kind==='moved',kind);
+  }
 });
 
 test('an observation following a DOM mutation is evaluated again, without repeating the click', async t => {
@@ -308,6 +570,78 @@ test('explicit text timeout reports missing evidence, never repeats the interact
     assert.equal((await browser.action(p,{...args,...bad})).error,'invalid_browser_wait_target');
   }
   assert.equal(sends,1);
+});
+
+test('only consecutive verified steps can carry a history landing across scrolls', () => {
+  const page = {documentId:'d', revision:5, httpStatus:200};
+  const state = {history_matched:true, page_revision:5, url:'https://docs.example.org/',
+    history_index:1, title:'Docs', h1:'Guide', viewport:{height:850,y:550,max_y:4150}};
+  const args = {guard:{kind:'history'}};
+  const landing = scrollLanding(page,args,state);
+  assert.equal(landing.y,550);
+  assert.equal(landing.height,5000);
+  for (const change of [{history_matched:false},{restricted:true},{error:'timeout'},
+    {page_revision:6},{url:'https://docs.example.org/login'}])
+    assert.equal(scrollLanding(page,args,{...state,...change}),null);
+  for (const change of [{manual:true},{takenOver:true},{closed:true},{profile:'persistent'},
+    {loadingDocument:true},{navigationError:'blocked'},{httpStatus:403}])
+    assert.equal(scrollLanding({...page,...change},args,state),null);
+  page.revision++;
+  const scrolled = {...state,page_revision:6,viewport:{...state.viewport,y:1190},scroll:{matched:true}};
+  const scroll = {action:'scroll',guard:{kind:'scroll'}};
+  const carried = scrollLanding(page,scroll,scrolled,{landing});
+  assert.deepEqual(carried,{...landing,last:1190,revision:6});
+  for (const change of [{title:'New'},{h1:'New'},{history_index:2},{scroll:{matched:false}},
+    {viewport:{...scrolled.viewport,max_y:4550}}])
+    assert.equal(scrollLanding(page,scroll,{...scrolled,...change},{landing}),null);
+  assert.equal(scrollLanding(page,scroll,scrolled,{landing,restored:true}),null);
+  assert.equal(scrollLanding(page,scroll,scrolled,{landing:{...landing,until:0}}),null);
+});
+
+test('post-capture recheck corrects one exact history reset and rejects unrelated movement', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(() => fs.rmSync(browser.root, {recursive:true,force:true}));
+  const f = fixture(), url = f.location.href;
+  const landing = {url,title:'Page',h1:'Guide',index:2,id:'d',height:5000,viewport:850,
+    y:550,last:1190,until:performance.now()+8000};
+  const effect = {landing,guardedURL:url,delta:-330,before:1190,initial:860,expected:860};
+  const state = {viewport:{height:850,y:860},history_index:2,h1:'Guide',scroll:{matched:true}};
+  const page = {revision:7,documentId:'d',httpStatus:200,contents:{getURL:()=>url,
+    getTitle:()=>f.document.title,navigationHistory:{getActiveIndex:()=>2}}};
+  Object.assign(f.document,{title:'Page',readyState:'complete',images:[],
+    querySelector:selector=>selector==='h1'?f.link:null});
+  Object.assign(f.context,{scrollY:550,innerHeight:850});
+  f.document.scrollingElement.scrollHeight = 4400;
+  let moves = 0;
+  f.context.window.scrollTo = ({top}) => { f.context.scrollY = top; moves++; };
+  browser.evaluate = async (_,expr,current) => current() ? vm.runInContext(expr,f.context) : null;
+  const check = (changes={},p=page,s=state) => browser.checkScrollPosition(p,{...effect,...changes},s,7,1);
+  for (const change of [{revision:8},{documentId:'other'},{manual:true},{takenOver:true},
+    {loadingDocument:true},{profile:'personal'}]) assert.equal(await check({},{...page,...change}),false);
+  for (const change of [{adjusted:true},{restored:true},{landing:null},{initial:870},
+    {delta:-500},{landing:{...landing,height:4400}},{landing:{...landing,until:0}}])
+    assert.equal(await check(change),false);
+  f.context.scrollY = 551.5;
+  assert.equal(await check(),false);
+  f.context.scrollY = 862;
+  assert.equal(await check({},page,{...state,viewport:{height:850,y:861}}),false);
+  f.context.scrollY = 550;
+  f.document.fonts = {status:'loading'};
+  assert.equal(await check(),false);
+  f.document.fonts.status = 'loaded';
+  f.document.readyState = 'interactive';
+  assert.equal(await check(),false);
+  f.document.readyState = 'complete';
+  f.link.innerText = 'Different';
+  assert.equal(await check(),false);
+  f.link.innerText = 'Guide';
+  assert.equal(moves,0);
+  assert.equal(await browser.checkScrollPosition(page,effect,state,7,1),'restored');
+  assert.equal(f.context.scrollY,860);
+  assert.equal(await browser.checkScrollPosition(page,effect,state,7,0),true);
+  f.context.scrollY = 550;
+  assert.equal(await browser.checkScrollPosition(page,effect,state,7,0),false);
+  assert.equal(moves,1);
 });
 
 test('guarded history only moves to the exact adjacent entry and verifies the restored page', async t => {

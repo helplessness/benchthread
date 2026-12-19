@@ -13,7 +13,10 @@ MARKER = "[Computer timing] "
 BROWSER_MARKER = "[Browser timing] "
 _BROWSER_ACTIONS = {"open", "navigate", "observe", "scroll", "press", "fill", "type", "click",
                     "get", "wait", "snapshot", "screenshot", "text", "back", "forward", "reload"}
-_BROWSER_PHASES = ("total_ms", "host_ms", "dispatch_ms", "settle_ms", "observation_ms", "target_wait_ms", "capture_ms",
+_BROWSER_FLAGS = ("early_read", "early_link", "link_rechecked", "fonts_pending", "scroll_restored")
+_BROWSER_COUNTS = ("deferred_reads", "prepared_reads", "queued_assets")
+_BROWSER_PHASES = ("total_ms", "host_ms", "dispatch_ms", "settle_ms", "observation_ms", "target_wait_ms",
+                   "search_recovery_ms", "link_recovery_ms", "capture_ms",
                    "first_byte_ms", "response_end_ms", "interactive_ms", "dom_ready_ms")
 DEFAULT_LOG = Path.home() / "Library/Application Support/TCode Desktop/logs/backend.log"
 _OPERATIONS = {
@@ -41,7 +44,14 @@ def timing_rows(lines, *, browser=False):
         if browser:
             if (isinstance(row, dict) and isinstance(row.get("action"), str)
                     and row["action"] in _BROWSER_ACTIONS and type(row.get("total_ms")) in (int, float)):
-                yield {key: row[key] for key in (*_BROWSER_PHASES, "action") if key in row} | {"source": "browser"}
+                sample = {key: row[key] for key in (*_BROWSER_PHASES, "action") if key in row}
+                for flag in _BROWSER_FLAGS:
+                    if type(row.get(flag)) is int and row[flag] == 1:
+                        sample[flag] = 1
+                for count in _BROWSER_COUNTS:
+                    if type(row.get(count)) is int and 0 < row[count] <= 128:
+                        sample[count] = row[count]
+                yield {**sample, "source": "browser"}
         elif isinstance(row, dict) and any(key in row for key in _PHASES):
             yield row
 
@@ -62,6 +72,12 @@ def summary(rows):
     for item in rows:
         if item.get("source") == "browser" and isinstance(item.get("action"), str) and item["action"] in _BROWSER_ACTIONS:
             sources["browser"] += 1
+            for flag in _BROWSER_FLAGS:
+                if type(item.get(flag)) is int and item[flag] == 1:
+                    readouts[flag] += 1
+            for count in _BROWSER_COUNTS:
+                if type(item.get(count)) is int and 0 < item[count] <= 128:
+                    readouts[count] += item[count]
             collect("all", item, _BROWSER_PHASES)
             collect(item["action"], item, _BROWSER_PHASES)
             continue
@@ -135,7 +151,7 @@ def main():
         if not args.browser:
             print("宿主操作结果", report["operations"])
         if report["readouts"]:
-            print("窗口读数统计", report["readouts"])
+            print("页面读取统计" if args.browser else "窗口读数统计", report["readouts"])
         print(f"{'metric':<38} {'n':>6} {'p50 ms':>12} {'p95 ms':>12}")
         for key, sample in report["timings"].items():
             print(f"{key:<38} {sample['n']:>6} {sample['p50_ms']:>12.1f} {sample['p95_ms']:>12.1f}")

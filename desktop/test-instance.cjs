@@ -18,9 +18,35 @@ function readTestLogin(file, inherited = process.env) {
   return credentials;
 }
 
+// Only the launcher owns this directory. Never accept cleanup paths from a
+// fixture, which may supply an existing profile for a restart test.
+function createTestRun(temp, inherited) {
+  const root = fs.mkdtempSync(path.join(temp, 'tc-run-'));
+  const original = fs.lstatSync(root);
+  return {
+    env: { ...inherited, TCODE_DESKTOP_TEST_RUN_DIR: root },
+    cleanup() {
+      if (inherited.TCODE_DESKTOP_KEEP_TEST_DATA === '1') {
+        console.log(`已保留独立测试目录：${root}`);
+        return;
+      }
+      try {
+        const current = fs.lstatSync(root, { throwIfNoEntry: false });
+        if (!current) return;
+        if (!current.isDirectory() || current.dev !== original.dev || current.ino !== original.ino) {
+          throw new Error('目录已被替换');
+        }
+        fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+      } catch (error) {
+        console.warn(`未能清理独立测试目录 ${root}：${error.message}`);
+      }
+    },
+  };
+}
+
 // A fresh profile, not a copy of the normal account or developer configuration.
 function createTestInstance(temp, inherited, credentials) {
-  const root = fs.mkdtempSync(path.join(temp, 'tcode-isolated-'));
+  const root = fs.mkdtempSync(path.join(inherited.TCODE_DESKTOP_TEST_RUN_DIR || temp, 'tcode-isolated-'));
   fs.chmodSync(root, 0o700);
   const environment = {};
   for (const key of ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'USER', 'LOGNAME', 'SystemRoot', 'WINDIR']) {
@@ -41,4 +67,4 @@ function createTestInstance(temp, inherited, credentials) {
   return { root, environment };
 }
 
-module.exports = { createTestInstance, readTestLogin };
+module.exports = { createTestRun, createTestInstance, readTestLogin };

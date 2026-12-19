@@ -402,6 +402,8 @@ function installNativeHandlers() {
     return computerPreview();
   });
   ipcMain.handle('desktop:computer-status', async event => {
+    // A final renderer poll can arrive while the window and driver are closing.
+    if (quitting || window?.isDestroyed()) return { available: false, status: 'unavailable' };
     assertSender(event, window, origin);
     return computer ? computer.refreshPermissions() : { available: false, status: 'unavailable' };
   });
@@ -744,6 +746,7 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
       driver: fs.existsSync(computerDriverPath) ? new McpDriverAdapter({
         executable: computerDriverPath,
         ...(process.platform === 'darwin' ? {
+          capturePrivacy: (...args) => JSON.parse(require(computerNativePath).capturePrivacy(...args)),
           filePanel: (...args) => JSON.parse(require(computerNativePath).filePanel(...args)),
           navigation: (...args) => JSON.parse(require(computerNativePath).navigation(...args)),
           verifiedInput: (...args) => require(computerNativePath).verifiedInput(...args),

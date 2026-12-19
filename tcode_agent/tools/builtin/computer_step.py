@@ -101,7 +101,7 @@ def observation_output(public: dict) -> dict:
         "screenshot_height", "image_attached_to_model_input", "app_name", "window_title",
         "text_observation_available", "actionable_elements_available", "actionable_element_count",
         "progress_evidence", "degraded_reason", "truncated", "elements_complete", "nodes_pending",
-        "file_panel", "image_contract_error", "visual_readout", "_note",
+        "file_panel", "image_contract_error", "capture_privacy", "visual_readout", "_note",
     ) if key in public}
     freshness = ((public.get("background_input") or {}).get("observation") or {}).get("frame_freshness")
     if freshness:
@@ -212,6 +212,11 @@ def _attach_observation(result, read, target, previous=None):
         "requested_chars", "delivered_chars", "synthesized_chars", "app_target_ref", "window_target_ref",
     ) if k in primary}
     dispatched["operation"] = write_audit["operation"]
+    if (primary.get("action_receipt") or {}).get("delivery") == "background":
+        dispatched.update(target_reobserved=True, foreground_change_expected=False, replay_allowed=False)
+        meta["computer_background_feedback"] = {
+            "target_reobserved": True, "foreground_change_expected": False, "replay_allowed": False,
+        }
     result.output = _json({
         "dispatched": dispatched,
         "feedback": "Fresh observation below. Check the requested effect. Dispatch alone does not verify it. Never blindly replay.",

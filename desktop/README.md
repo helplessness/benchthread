@@ -146,7 +146,7 @@ npm --prefix desktop run test:electron -- workbench-layout-e2e.cjs
 
 独立测试实例默认也直接进入工作台。专门测试账号认证时，可显式指定 `TCODE_DESKTOP_TEST_LOGIN_CONFIG` 读取测试账号配置。
 
-测试数据保留在打印的临时目录中，退出后不会写回正式实例；下一次测试默认重新创建空目录。测试实例不继承远程服务地址或密钥，只启动自己的本地后端与 Job Protocol。
+通过 `dev:test` 或 `test:electron` 启动时，启动器在 Electron 退出后自动删除本次新建的隔离目录，包括数据库、工作区、日志和缓存。需要在退出后排查问题时，运行 `TCODE_DESKTOP_KEEP_TEST_DATA=1 npm --prefix desktop run dev:test`，自动化测试也支持同一环境变量。历史目录和外部传入的重启测试数据由原调用方管理。测试实例不继承远程服务地址或密钥，只启动自己的本地后端与 Job Protocol。
 
 ### 远程服务配置（正式实例）
 
@@ -206,15 +206,13 @@ npm --prefix desktop test
 
 Node 测试使用仓库内公开的合成样本，不依赖根目录的私有 `tests/`。smoke 在 macOS 图形会话启动真实 Electron 和 Python，业务数据写入 `tmp/desktop-smoke/runtime/`，检查健康接口、未授权/跨域阻断、页面渲染、关闭隐藏和退出；截图在 `tmp/desktop-smoke/desktop.png`。默认只验证登录页或本地工作台，不请求模型；不要提交测试截图或其中的账号信息。
 
-在 macOS 图形会话、已构建 `web/dist` 且安装 Electron 和 Python 测试依赖后，可从仓库根目录运行目标模式重启回归：
+在 macOS 图形会话中，安装 Web 和桌面依赖后，可从仓库根目录运行目标模式界面回归。测试使用模拟接口，检查暂停、继续、预算确认、停止、切换工作区和实验输入。
 
 ```bash
-TCODE_RUN_DESKTOP_RESTART_E2E=1 .venv/bin/python -m pytest -q -s scripts/tests/test_goal_desktop_restart.py
+npm --prefix desktop run test:electron -- goal-mode-test.cjs
 ```
 
-默认会检查窗口从创建到退出是否发生过显示或获取焦点的事件。需要查看重启过程时，可以仅在这条命令前加 `TCODE_DESKTOP_SHOW_TEST_UI=1`，同一次测试启动的各个进程都会显示。请勿将这个开关写入长期环境配置。日常桌面端仍正常显示，原有的 `--start-hidden` 仍支持稍后手动唤起日常窗口。
-
-各场景均可单独运行。例如，将上述测试路径替换为 `'scripts/tests/test_goal_desktop_restart.py::test_goal_survives_real_desktop_restart[settings]'` 只测快捷草稿与模型选择。使用 `[restart]` 测目标恢复，使用 `[stream]` 测等待提示、聊天连接断开后恢复已落库结果及下一条普通消息。恢复场景先后启动两次 Electron，复用同一临时档案，检查待审核刷新、退出期间结果回传、暂停时查看结果与补充指导、手动继续及切回普通聊天。所有场景均使用本机模拟服务，不读取正式配置、不提交 GPU 任务。
+默认隐藏窗口。需要观察界面时可在命令末尾加 `--show-test-ui`。跨进程重启脚本 `goal-restart-e2e.cjs` 另需外部测试服务和可复用的临时档案，上述界面用例不覆盖重启恢复。
 
 ## 五步实施与当前边界
 

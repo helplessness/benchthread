@@ -86,9 +86,18 @@ def with_read_choice(tools, intent, last):
                 or tool.name != "computer_discover" or "read_sequence" not in tool.parameters.get("properties", {})):
             continue
         schema = dict(tool.parameters)
+        # A nullable *required* choice with a default of null was routinely
+        # omitted by soft-schema providers. Keep null as an explicit opt-out
+        # and put the decision before optional image/pagination parameters.
+        props = dict(schema["properties"])
+        sequence = dict(props.pop("read_sequence"))
+        sequence.pop("default", None)
+        schema["properties"] = {"read_sequence": sequence, **props}
         schema["required"] = sorted(set(schema.get("required", ())) | {"read_sequence"})
         result = list(tools)
-        result[i] = replace(tool, parameters=schema)
+        result[i] = replace(tool, parameters=schema, description=(
+            "Start with read_sequence: give all ordered read targets (label and visual_question) "
+            "or explicit null when inapplicable. " + tool.description))
         return result
     return tools
 
@@ -149,11 +158,33 @@ def _group(view, audit):
     return identity, items, selected, page
 
 
+def named_table(rows, task):
+    """Separate the header from records only with independent column evidence.
+
+    Called after complete_table. Keep every cell, in order. Never infer a
+    header from a row number alone or from a model-generated question.
+    """
+    if not rows or len(rows) < 2 or re.search(r"表头|标题行|物理行|工作表第\s*\d+\s*行|[A-Z]+\d+[:：][A-Z]+\d+", task):
+        return None
+    fields = rows[0]["cells"]
+    if (len(fields) < 2 or not all(isinstance(c, str) and c == c.strip() and 0 < len(c) <= 64
+                                    and re.search(r"[^\W\d_]", c) for c in fields)
+            or len(set(c.casefold() for c in fields)) != len(fields)):
+        return None
+    # Require a pair of distinct, complete column names in the user's list.
+    names = "|".join(map(re.escape, sorted(fields, key=len, reverse=True)))
+    pair = re.search(rf"({names})\s*(?:、|，|,|和|及|与|\band\b)\s*({names})", task)
+    if not pair or pair[1] == pair[2]:
+        return None
+    return {"columns": fields, "data_rows": [row["cells"] for row in rows[1:]]}
+
+
 class NavigationRead:
-    def __init__(self, identity, items, selected, targets, page, prefer_table):
+    def __init__(self, identity, items, selected, targets, page, prefer_table, task=""):
         self.identity, self.items, self.selected = identity, items, selected
         self.targets, self.page = targets, page
         self.prefer_table = prefer_table
+        self.task = task
         self.visits = []
         self.failed = False
 
@@ -207,7 +238,7 @@ class NavigationRead:
             e.get("role") == "AXTable" for e in view["elements"])
         if any(not t[2] for t in targets) and not complete_table(view["elements"]):
             return None
-        return cls(identity, items, selected, targets, page, prefer_table)
+        return cls(identity, items, selected, targets, page, prefer_table, text)
 
     @property
     def done(self):
@@ -268,7 +299,11 @@ class NavigationRead:
         if not self.page:
             table = observation_output(view).get("observed_table_rows")
             if table and (native or visual):
-                evidence["observed_table_rows"] = table
+                grid = named_table(table, self.task) if native or complete_table(view.get("elements")) else None
+                if grid:
+                    evidence["observed_table"] = grid
+                else:
+                    evidence["observed_table_rows"] = table
             elif not visual:
                 return False
         self.visits.append(evidence)

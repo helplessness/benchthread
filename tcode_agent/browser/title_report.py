@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from .program import public_entry
 from .trail import verified_returns
-from .sequence import CONDITIONAL, HISTORY, SCROLL, UNSAFE, history_direction, parse_plan, signed_pixels, unsupported_request
+from .sequence import CONDITIONAL, HISTORY, SCROLL, UNSAFE, history_direction, parse_plan, search_pair, signed_pixels, unsupported_request
 
 _REQUEST = re.compile(r"(?:告诉我|请?回答|请?返回|请?报告|给出|列出|显示|反馈)(?![的，,])([^。！？!?\n]{1,80})(?=[。！？!?\n]|$)")
 _TITLE = re.compile(r"(?:(?:[一二两三四五六七八九十0-9]+个?)|请|按|依次|顺序|实际|到达|访问|打开|"
@@ -74,7 +74,7 @@ def direct_title_task(task):
 
 
 def literal_title_plan(task):
-    """A closed list of named links, distances and single-entry moves.
+    """A closed list of named links, search pairs, distances and single-entry moves.
 
     Every clause must match. An extra qualifier, an unknown form, a condition
     or a missing title request leaves the entire plan to normal planning.
@@ -83,10 +83,20 @@ def literal_title_plan(task):
     if not request or not direct_title_task(task):
         return []
     actions = re.sub(r"^(?:请)?(?:打开|访问)\s*https://[^\s，。；,;]+[\s，。；,;]+", "", request[0], flags=re.I)
-    rows, headings = [], {}
-    for part in re.split(r"[，。；、,;\n]+", actions.strip(" ，。；、,;\n")):
+    rows, headings, buttons = [], {}, {}
+    parts = iter(re.split(r"[，。；、,;\n]+", actions.strip(" ，。；、,;\n")))
+    for part in parts:
         part = re.sub(r"^(?:先|再|然后|依次|接着|随后|最后)\s*", "", part.strip())
-        if scroll := SCROLL.fullmatch(part):
+        if re.match(r"^(?:在)?(?:页首|顶部)?\s*(?:quick search\s*)?(?:搜索框|检索框)", part, re.I):
+            pair = search_pair(part + "，" + next(parts, "").strip())
+            # A multi-word input needs explicit quote boundaries to take
+            # the entire task off the planner, including later navigation.
+            if (not pair or pair[2] or UNSAFE.search(pair[0]) or
+                    (" " in pair[0] and not part.endswith(('”', '"')))):
+                return []
+            buttons[len(rows)] = pair[1]
+            rows.append({"search": pair[0]})
+        elif scroll := SCROLL.fullmatch(part):
             rows.append({"scroll": signed_pixels(scroll)})
         elif link := re.fullmatch(r'点击\s*(链接)?\s*[“「"]([^”」"\n]{1,150})[”」"]\s*(链接)?', part):
             if bool(link[1]) == bool(link[3]) or UNSAFE.search(link[2]):
@@ -104,6 +114,8 @@ def literal_title_plan(task):
         return []
     for i, heading in headings.items():
         rows[i]["return_heading"] = heading
+    for i, button in buttons.items():
+        rows[i]["button"] = button
     return rows
 
 
@@ -159,6 +171,8 @@ def render_titles(task, plan, receipts):
             if i >= len(rows):
                 return ""
             submit = rows[i]
+            if "button" in step and _plain(submit.get("control")).casefold() != step["button"]:
+                return ""
             if (not submit.get("url_changed") or (submit["action"], submit.get("kind")) != (
                     ("press", "search") if step.get("enter") else ("click", "submit"))):
                 return ""

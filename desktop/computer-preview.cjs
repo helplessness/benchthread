@@ -1,6 +1,43 @@
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
+// Renderer frame metadata and the dispatch clock are relative to different
+// time origins. Compare monotonic timestamps in epoch milliseconds, never the
+// time an IPC message happened to arrive. This can only wake a new driver read.
+function motionClock(now = () => performance.timeOrigin + performance.now()) {
+  let stream = 0, last = -Infinity;
+  const listeners = new Set();
+  function reset() {
+    stream++;
+    last = -Infinity;
+    for (const notify of listeners) notify();
+    return stream;
+  }
+  function record(id, at) {
+    if (!stream || stream !== id || !Number.isFinite(at) || at <= last || at > now()) return;
+    last = at;
+    for (const notify of listeners) notify();
+  }
+  function watch(valid) {
+    if (!stream) return null;
+    const id = stream, start = now();
+    return () => new Promise(resolve => {
+      let timer;
+      const finish = value => { clearTimeout(timer); listeners.delete(check); resolve(value); };
+      const check = () => {
+        if (stream !== id || !valid()) finish('unavailable');
+        else if (last > start) finish('changed');
+        else if (now() - start >= 280) finish('timeout');
+      };
+      // The action and its receipt already consumed part of the wait budget.
+      timer = setTimeout(() => finish('timeout'), Math.max(0, 280 - (now() - start)));
+      listeners.add(check);
+      check();
+    });
+  }
+  return { reset, record, watch };
+}
+
 // Local-only video of the exact broker-selected window. No model/driver capture calls.
 function createComputerPreview({ host, WebContentsView, ipcMain, desktopCapturer, getState, getTargets, stop }) {
   const file = path.join(__dirname, 'computer-preview.html');
@@ -42,27 +79,16 @@ function createComputerPreview({ host, WebContentsView, ipcMain, desktopCapturer
   const trusted = event => event.sender === panel.webContents && event.senderFrame === panel.webContents.mainFrame && event.senderFrame.url === url;
   // A timing hint only. Neither a preview nor motion is an observation or
   // permission. The broker still retrieves and binds a fresh Driver snapshot.
-  let changes = 0;
-  const listeners = new Set();
-  function changed(event, key) {
+  const motion = motionClock();
+  function changed(event, key, stream, at) {
     if (!trusted(event) || !activeTarget || key !== activeTarget.key || collapsed || !hostVisible()) return;
-    changes++;
-    for (const notify of listeners) notify();
+    motion.record(stream, at);
   }
   ipcMain.on('computer-preview:changed', changed);
   function watchWindow(key) {
     if (destroyed || !activeTarget || key !== activeTarget.key || !hostVisible() || collapsed) return null;
-    const target = activeTarget, baseline = changes;
-    return () => new Promise(resolve => {
-      const check = () => {
-        if (destroyed || activeTarget !== target || !hostVisible() || collapsed) finish('unavailable');
-        else if (changes > baseline) finish('changed');
-      };
-      const finish = value => { clearTimeout(timer); listeners.delete(check); resolve(value); };
-      const timer = setTimeout(() => finish('timeout'), 280);
-      listeners.add(check);
-      check();
-    });
+    const target = activeTarget;
+    return motion.watch(() => !destroyed && activeTarget === target && hostVisible() && !collapsed);
   }
   const mediaSession = panel.webContents.session;
   mediaSession.setPermissionCheckHandler((contents, permission) => contents === panel.webContents && permission === 'media' && Boolean(activeTarget));
@@ -84,7 +110,7 @@ function createComputerPreview({ host, WebContentsView, ipcMain, desktopCapturer
     if (activeTarget !== target) throw new Error('Preview changed');
     const source = windows.get(target.window_id);
     if (!source) throw new Error('Window unavailable');
-    return source.id;
+    return { id: source.id, stream: motion.reset() };
   });
   function publish(value) {
     const signature = JSON.stringify(value);
@@ -104,14 +130,14 @@ function createComputerPreview({ host, WebContentsView, ipcMain, desktopCapturer
     }
     const cards = all.filter(card => !dismissedTasks.has(taskKey(card)));
     if (!cards.length || !hostVisible()) {
-      activeTarget = null;
+      if (activeTarget) { activeTarget = null; motion.reset(); }
       if (!cards.length && state?.status !== 'waiting_for_approval') { pinned = ''; collapsed = false; }
       publish(null); setVisible(false); return;
     }
     const selected = cards.find(card => card.bundle_id === pinned) || cards[0];
     if (pinned !== selected.bundle_id) pinned = '';
-    if (collapsed) activeTarget = null;
-    else if (activeTarget?.key !== selected.key) activeTarget = selected;
+    if (collapsed && activeTarget) { activeTarget = null; motion.reset(); }
+    else if (!collapsed && activeTarget?.key !== selected.key) { activeTarget = selected; motion.reset(); }
     extraRows = collapsed ? 0 : Math.min(2, cards.length - 1);
     // The integrated browser can attach another child view after the preview.
     if (host.contentView.children.at(-1) !== panel) host.contentView.addChildView(panel);
@@ -161,11 +187,11 @@ function createComputerPreview({ host, WebContentsView, ipcMain, desktopCapturer
     destroy() {
       destroyed = true; activeTarget = null; clearInterval(timer);
       ipcMain.removeListener('computer-preview:changed', changed);
-      for (const notify of listeners) notify();
+      motion.reset();
       for (const event of hostEvents) host.off(event, update);
       ipcMain.removeHandler('computer-preview:source'); ipcMain.removeHandler('computer-preview:action');
       if (!host.isDestroyed()) { setVisible(false); host.contentView.removeChildView(panel); }
       if (!panel.webContents.isDestroyed()) panel.webContents.close();
     } };
 }
-module.exports = { createComputerPreview };
+module.exports = { createComputerPreview, motionClock };

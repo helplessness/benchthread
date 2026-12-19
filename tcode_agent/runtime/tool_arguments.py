@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 from jsonschema import Draft202012Validator
@@ -56,6 +58,13 @@ def _tool_schema(tool: Any) -> dict[str, Any] | None:
     return dict(schema) if isinstance(schema, dict) else None
 
 
+@lru_cache(maxsize=16)
+def _check_gui_schema(validator: type, encoded: str) -> None:
+    # Cache only the successful meta-schema check for an exact built-in
+    # declaration. Never keep user arguments, validators or permission results.
+    validator.check_schema(json.loads(encoded))
+
+
 def validate_tool_arguments(tool: Any, arguments: Any) -> ToolArgumentValidation:
     """使用真实执行 Schema 校验 post-hook 参数但不写回默认值。
 
@@ -89,7 +98,10 @@ def validate_tool_arguments(tool: Any, arguments: Any) -> ToolArgumentValidation
         if callable(normalizer):
             arguments = normalizer(arguments)
         validator = validator_for(schema, default=Draft202012Validator)
-        validator.check_schema(schema)
+        if type(tool).__module__ in {"tcode_agent.tools.builtin.browser", "tcode_agent.tools.builtin.computer"}:
+            _check_gui_schema(validator, json.dumps(schema, ensure_ascii=False, separators=(",", ":")))
+        else:
+            validator.check_schema(schema)
         # MCP schemas are untrusted: local $defs work, but validation must not
         # fetch external references (network I/O or internal-service access).
         errors = list(validator(schema, registry=Registry()).iter_errors(arguments))

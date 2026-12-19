@@ -1,5 +1,6 @@
 #import "file-panel.m"
 #import "navigation.m"
+#import "capture-privacy.m"
 #include <libproc.h>
 
 // Read one process, including its kernel start time at microsecond resolution.
@@ -98,6 +99,9 @@ static napi_value mouseButtonDown(napi_env env, napi_callback_info info) {
 }
 
 static napi_value initialize(napi_env env, napi_value exports) {
+  napi_value privacyFunction;
+  napi_create_function(env, "capturePrivacy", NAPI_AUTO_LENGTH, capturePrivacy, NULL, &privacyFunction);
+  napi_set_named_property(env, exports, "capturePrivacy", privacyFunction);
   napi_value listFunction;
   napi_create_function(env, "runningApplications", NAPI_AUTO_LENGTH, runningApplications, NULL, &listFunction);
   napi_set_named_property(env, exports, "runningApplications", listFunction);

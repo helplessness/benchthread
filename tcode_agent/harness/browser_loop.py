@@ -321,10 +321,12 @@ class BrowserExecutionLoop:
         options = primary_options(self.provider)
         if first is not None and getattr(self.provider, "supports_text_delta_stream", False):
             options["on_text_delta"] = delta
-        response = await self.agent._prompt_builder._provider_chat(
-            _desktop_provider=self.provider, _desktop_stage="browser_plan",
-            messages=messages, tools=[], temperature=0, max_tokens=650, **options,
-        )
+        response = await propose_text(
+            lambda: self.agent._prompt_builder._provider_chat(
+                _desktop_provider=self.provider, _desktop_stage="browser_plan",
+                messages=messages, tools=[], temperature=0, max_tokens=650, **options),
+            lambda: not buffer and first is not None and not first.done() and not self.disabled
+            and not self.actions and not self.early_search and self.same_request())
         if response.usage:
             self.agent.total_usage = self.agent.total_usage + Usage(**normalize_usage(response.usage))
         if response.tool_calls or response.finish_reason not in (None, "stop", "end_turn", "completed"):
@@ -386,7 +388,9 @@ class BrowserExecutionLoop:
             staged = self.actions > 0
             try:
                 plan = await asyncio.wait_for(self.stream, 3 if staged else 6)
-            except TimeoutError:
+            except Exception as exc:
+                if not isinstance(exc, TimeoutError) and not (transport_failure(exc) and self.actions == 2):
+                    raise
                 recovery = (self.early_search[:2] if self.early_search and self.actions == 2
                             else None if staged else explicit_search_prefix(self.request, self.view))
                 if not recovery:
@@ -420,8 +424,9 @@ class BrowserExecutionLoop:
             return None
         step = self.queue.pop(0)
         if "search" in step:
-            self.queue.insert(0, {"submit": step["search"], "enter": step.get("enter", False)})
-            return {"fill": step["search"]}
+            constraint = {"button": step["button"]} if "button" in step else {}
+            self.queue.insert(0, {"submit": step["search"], "enter": step.get("enter", False), **constraint})
+            return {"fill": step["search"], **constraint}
         # A split fill + named submit is equivalent only if this exact form
         # still contains the verified value and has one matching control.
         previous = self.receipts[self.last]
@@ -505,6 +510,11 @@ class BrowserExecutionLoop:
             if not field:
                 return None
             target, guard["kind"] = field, "search"
+            if "button" in step:
+                button = one([row for row in controls(view, "submit") if row["form"] == field["form"]])
+                if (not button or (button.get("text") or button.get("value", "")).casefold() != step["button"]
+                        or ("fill" in step and field.get("value"))):
+                    return None
             if "fill" in step:
                 args = {"action": "fill", "text": step["fill"]}
             elif field.get("value") != step["submit"]:
@@ -524,6 +534,11 @@ class BrowserExecutionLoop:
                 return None
             guard["kind"] = "link"
             step["href"] = target["href"]
+            # Carry the complete, freshly bound destination to the host.
+            # A label or a truncated URL must never authorize an early click.
+            if (not target.get("href_truncated") and len(target["href"]) < 180
+                    and target["text"].strip().casefold() == step["link"].strip().casefold()):
+                guard["href"] = target["href"]
             args = {"action": "click"}
         else:
             return None
@@ -555,14 +570,14 @@ class BrowserExecutionLoop:
             if not queue:
                 query = self.early_search[0]["search"]
                 rest = re.sub(r"^等(?:到)?(?:搜索)?结果出现[，,]\s*", "", self.early_search[1].strip())
-                clause = re.split(r"[，。；,;\n]", rest, 1)[0]
+                clause = re.split(r"[，。；,;\n]", rest, maxsplit=1)[0]
                 if clause.startswith("点击") and "链接" in clause and query in clause:
                     guard["expected_link"] = query
         if queue and "link" in queue[0]:
             guard["expected_link"] = queue[0]["link"]
         elif queue and ("search" in queue[0] or "fill" in queue[0]):
             guard["expected_search"] = True
-        elif queue and "scroll" in queue[0] and guard["kind"] in ("open", "link", "submit", "history"):
+        elif queue and "scroll" in queue[0] and guard["kind"] in ("open", "link", "submit", "history", "scroll"):
             guard["expected_scroll"] = queue[0]["scroll"]
         elif guard["kind"] == "history" and queue and "history" in queue[0]:
             guard["next_history"] = True

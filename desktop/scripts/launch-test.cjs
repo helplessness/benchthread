@@ -36,7 +36,10 @@ if (process.platform === 'darwin' && (!visible || independent)) {
   executable = path.join(bundle, 'Contents/MacOS/Electron');
 }
 if (independent && !visible) console.log('独立测试在后台运行。按 Ctrl+C 退出，启动时加 --show-test-ui 可查看界面。');
-const child = spawn(executable, args, { stdio: 'inherit' });
+const run = independent || fixture ? require('../test-instance.cjs').createTestRun(os.tmpdir(), process.env) : null;
+const child = spawn(executable, args, { stdio: 'inherit', env: run?.env ?? process.env });
+// 'close' also fires after a failed spawn. Wait until Electron releases its profile.
+if (run) child.once('close', run.cleanup);
 child.on('error', error => { console.error(error.message); process.exitCode = 1; });
 let stopping;
 child.on('exit', (code, signal) => { process.exitCode = code ?? (stopping === signal ? 0 : 1); });

@@ -3,7 +3,32 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createTestInstance, readTestLogin } = require('../test-instance.cjs');
+const { createTestRun, createTestInstance, readTestLogin } = require('../test-instance.cjs');
+
+test('cleanup only removes fresh profiles in this run and leaves external profiles intact', t => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-clean-test-'));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const external = createTestInstance(temp, {});
+  const run = createTestRun(temp, { TCODE_DESKTOP_TEST_RUN_DIR: external.root });
+  const first = createTestInstance(temp, run.env);
+  const second = createTestInstance(temp, run.env);
+  assert.equal(first.environment.TCODE_DESKTOP_TEST_RUN_DIR, undefined);
+  fs.symlinkSync(external.root, path.join(first.root, 'linked'), 'junction');
+  run.cleanup();
+  run.cleanup();
+  assert(!fs.existsSync(first.root));
+  assert(!fs.existsSync(second.root));
+  assert(fs.existsSync(path.join(external.root, 'test-instance.json')));
+});
+
+test('debug opt-in preserves the profile after cleanup', t => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-keep-test-'));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const run = createTestRun(temp, { TCODE_DESKTOP_KEEP_TEST_DATA: '1' });
+  const instance = createTestInstance(temp, run.env);
+  run.cleanup();
+  assert(fs.existsSync(path.join(instance.root, 'test-instance.json')));
+});
 
 test('test profiles have independent storage, credentials and no inherited service configuration', () => {
   const credentials = { email: 'test@example.com', password: 'test-only-strong-password', userId: 'test' };

@@ -1,7 +1,511 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const net = require('node:net');
-const { DesktopBrowser, publicAddress, allowedURL } = require('../browser.cjs');
+const { EventEmitter } = require('node:events');
+const { DesktopBrowser, publicAddress, allowedURL, prioritizeLink, awaitSearchScript } = require('../browser.cjs');
+const {prepareLink, assetBudget, noteTransport, awaitNavigation, scriptBodyBudget} = require('../browser-loading.cjs');
+
+test('only a large, uncached 200 script in the same public main document qualifies', () => {
+  const {page,contents,read} = departingPage();
+  page.loadingDocument = true;
+  page.scriptRequests = new Set([10]);
+  const response = {...read,id:10,resourceType:'script',statusCode:200,fromCache:false,
+    responseHeaders:{'Content-Length':['262144']}};
+  assert.equal(scriptBodyBudget(page,response),20000);
+  for (const [size,ms] of [[655360,20000],[655361,21000],[879931,27000],[1048576,32000],[9999999999,32000]]) {
+    assert.equal(scriptBodyBudget(page,{...response,responseHeaders:{'content-length':[String(size)]}}),ms);
+  }
+  for (const change of [{id:2},{method:'POST'},{resourceType:'xhr'},{statusCode:304},{fromCache:true},
+      {frame:null},{frame:{url:contents.getURL()}},{url:'https://static.example.net/script.js'},
+      {responseHeaders:null},{responseHeaders:{'content-length':['262143']}},
+      {responseHeaders:{'Content-Length':['300000','5']}},{responseHeaders:{'content-length':['1e9']}}])
+    assert(!scriptBodyBudget(page,{...response,...change}));
+  for (const change of [{profile:'private'},{manual:true},{closed:true},{takenOver:true},
+    {loadingDocument:false},{awaitingCommit:true},{navigationError:'blocked'},{httpStatus:401}])
+    assert(!scriptBodyBudget({...page,...change},response));
+});
+
+test('search body extension waits for exactly one confirmed script and requires real readiness', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const state of ['ready','timeout','small','otherId','several','takeover','changed','failed','slow','stalled']) {
+    const contents = Object.assign(new EventEmitter(), {getURL:()=>'https://example.org/search?q=lime'});
+    const bodyMs = ({slow:27000,stalled:32000})[state] ?? 20000;
+    const page = {contents,documentNumber:2,documentId:'current',httpStatus:200,loadingDocument:true,
+      scriptRequests:new Set(state==='several'?[1,2]:[1]),
+      largeScripts:new Map(state==='small'?[]:[[state==='otherId'?2:1,bodyMs]])};
+    const args = {action:'click', screenshot_mode:'never', guard:{kind:'submit',url:'https://example.org/',
+      input:'r1-e0',text:'lime',expected_link:'Lime'}};
+    const waiting = awaitSearchScript(page,args,1);
+    t.mock.timers.tick(8000);
+    await Promise.resolve();
+    const extra = !['small','otherId','several'].includes(state);
+    assert.equal(contents.listenerCount('dom-ready'),Number(extra),state);
+    if (extra) {
+      t.mock.timers.tick(bodyMs-1);
+      assert.equal(contents.listenerCount('dom-ready'),1,state);
+      if (state === 'timeout' || state === 'stalled') t.mock.timers.tick(1);
+      else {
+        if (state === 'takeover') page.takenOver = true;
+        if (state === 'changed') page.documentId = 'other';
+        if (state === 'failed') page.httpStatus = 503;
+        page.loadingDocument = false;
+        contents.emit('dom-ready');
+      }
+    }
+    assert.equal(await waiting,state==='ready'||state==='slow',state);
+    assert.equal(contents.eventNames().length,0);
+  }
+});
+
+test('search timeout recovery is bounded and bound to a committed public query and document', async () => {
+  for (const exit of ['done','timeout','takeover','redirect','wrongQuery','loading','account','noScript','login','error']) {
+    const url = 'https://example.org/results?q=orange';
+    const contents = Object.assign(new EventEmitter(), {getURL:()=>url});
+    const page = {contents, documentNumber:2, documentId:'second', httpStatus:200, loadingDocument:true,
+      scriptRequests:new Set([1])};
+    const args = {action:'click', guard:{kind:'submit',url:'https://example.org/',input:'r1-e0',text:'orange',
+      expected_link:'Orange'},screenshot_mode:'never'};
+    if (exit === 'wrongQuery') args.guard.text = 'apple';
+    if (exit === 'account') page.profile = 'private';
+    if (exit === 'loading') page.awaitingCommit = true;
+    if (exit === 'noScript') page.scriptRequests.clear();
+    if (exit === 'login') contents.getURL = () => 'https://example.org/login?q=orange';
+    if (exit === 'error') page.httpStatus = 503;
+    const waiting = awaitSearchScript(page,args,1,15);
+    if (exit === 'takeover') page.takenOver = true;
+    if (exit === 'redirect') page.documentId = 'third';
+    if (exit !== 'timeout') {
+      page.loadingDocument = false;
+      contents.emit('dom-ready');
+    }
+    assert.equal(await waiting, exit === 'done', exit);
+    assert.equal(contents.eventNames().length,0);
+  }
+});
+
+test('a completed transfer at the search deadline can drain dom-ready once, without assuming success', async () => {
+  for (const exit of ['done','pending','replaced','takenOver','closed','stalled']) {
+    const contents = Object.assign(new EventEmitter(), {getURL:()=>'https://example.org/results?q=lime'});
+    const page = {contents, documentNumber:2, documentId:'current', httpStatus:200,
+      loadingDocument:true, scriptRequests:new Set([1])};
+    const args = {action:'click', screenshot_mode:'never', guard:{kind:'submit',url:'https://example.org/',
+      input:'r1-e0',text:'lime',expected_link:'Lime'}};
+    const waiting = awaitSearchScript(page,args,1,10);
+    if (exit !== 'pending') page.scriptRequests.clear();
+    const notify = setTimeout(() => {
+      if (exit === 'stalled') return;
+      if (exit === 'replaced') page.documentId = 'replacement';
+      if (exit === 'takenOver' || exit === 'closed') page[exit] = true;
+      page.loadingDocument = false;
+      contents.emit('dom-ready');
+    }, 30);
+    try {
+      assert.equal(await waiting, exit === 'done', exit);
+      assert.equal(contents.eventNames().length, 0, exit);
+    } finally { clearTimeout(notify); }
+  }
+});
+
+function departingPage() {
+  const source = 'https://example.org/search?q=tools';
+  const contents = Object.assign(new EventEmitter(), {getURL:()=>source, mainFrame:{url:source}});
+  const page = {contents, httpStatus:200, documentId:'old', dataRequests:new Set([1,2])};
+  const args = {action:'click', guard:{kind:'link', url:source}, screenshot_mode:'never'};
+  const read = {method:'GET', resourceType:'xhr', url:'https://example.org/item', frame:contents.mainFrame, referrer:source};
+  const start = (extra = {}) => {
+    page.awaitingCommit = true;
+    contents.emit('did-start-navigation', {isMainFrame:true, isSameDocument:false, url:read.url, ...extra});
+  };
+  return {page, contents, args, read, start};
+}
+
+test('only an exact result can hold outgoing reads before the next click', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const reason of ['match','clock','navigation','ambiguous','other','truncated','pending','private','stale','loading']) {
+    const {page, contents, args, read} = departingPage();
+    page.revision = 3;
+    const href = 'https://example.org/article';
+    const el = {tag:'a',text:'A guide',href};
+    const state = {url:args.guard.url, page_revision:3, restricted:false, elements:[el]};
+    args.guard.expected_link = 'a    Guide';
+    if (reason === 'ambiguous') state.ambiguous_links = ['a guide'];
+    if (reason === 'other') state.elements.push({...el,href:href+'2'});
+    if (reason === 'truncated') el.href_truncated = true;
+    if (reason === 'pending') state.target_pending = true;
+    if (reason === 'private') page.profile = 'private';
+    if (reason === 'stale') state.page_revision = 1;
+    if (reason === 'loading') page.loadingDocument = true;
+    prepareLink(page, args, state);
+    if (!['match','clock','navigation'].includes(reason)) {
+      assert(!page.preparedLink,reason);
+      continue;
+    }
+    const gate = page.preparedLink;
+    assert.equal(gate.href,href);
+    assert.equal(gate.defer({...read, method:'POST'}),undefined);
+    assert.equal(gate.defer({...read, frame:null}),undefined);
+    const held = gate.defer(read);
+    assert(held instanceof Promise);
+    assert.equal(gate.count,1);
+    page.revision++;
+    assert(!gate.defer(read));
+    t.mock.timers.tick(649);
+    assert.equal(page.preparedLink,gate);
+    if (reason === 'clock') t.mock.timers.tick(1);
+    else if (reason === 'navigation') contents.emit('did-start-navigation',{isMainFrame:true});
+    else gate.release();
+    await held;
+    assert.equal(page.preparedLink,null);
+    assert.deepEqual(contents.eventNames(),[]);
+  }
+});
+
+test('only concurrent reads on a verified page can bridge a slow handoff, for at most 1.5 s', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const state of ['burst','one','revision','page','url','navigation','takeover','closed','error']) {
+    const {page, contents, args, read} = departingPage();
+    page.revision = 3;
+    args.guard.expected_link = 'Guide';
+    prepareLink(page,args,{url:args.guard.url,page_revision:3,restricted:false,
+      elements:[{tag:'a',text:'Guide',href:'https://example.org/article'}]});
+    const gate = page.preparedLink;
+    const held = gate.defer({...read,id:1});
+    if (state !== 'one') assert.equal(gate.defer({...read,id:2}),held);
+    if (state === 'revision') page.revision++;
+    if (state === 'page') page.documentId = 'replacement';
+    if (state === 'url') contents.getURL = () => 'https://example.org/other';
+    if (state === 'takeover') page.takenOver = true;
+    if (state === 'closed') page.closed = true;
+    if (state === 'error') page.navigationError = 'blocked';
+    t.mock.timers.tick(650);
+    if (state === 'navigation') {
+      assert.equal(page.preparedLink,gate);
+      contents.emit('did-start-navigation',{isMainFrame:true});
+    } else if (state === 'burst') {
+      t.mock.timers.tick(849);
+      assert.equal(page.preparedLink,gate);
+      t.mock.timers.tick(1);
+    }
+    assert.equal(page.preparedLink,null,state);
+    await held;
+    assert.deepEqual(contents.eventNames(),[]);
+  }
+});
+
+test('a visual burst is bounded to the same temporary document and frees slots on completion', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {page,args,read} = departingPage();
+  assert(!assetBudget(page,args));
+  args.guard.expected_scroll = 500;
+  for (const change of [{channel:'x'},{public_read_fallback:true},{screenshot_mode:'auto'},{action:'scroll'}])
+    assert(!assetBudget(page,{...args,...change}));
+  for (const change of [{profile:'private'},{manual:true},{takenOver:true},{closed:true}])
+    assert(!assetBudget({...page,...change},args));
+  const pool = assetBudget(page,args);
+  const image = {...read,resourceType:'image'};
+  pool.commit();
+  for (const id of [1,2,3]) assert(!pool.defer({...image,id,url:image.url+'?id='+id}));
+  for (const change of [{method:'POST'},{frame:null},{url:'https://example.net/pic'},
+    {resourceType:'script'},{resourceType:'stylesheet'},{resourceType:'xhr'},{resourceType:'mainFrame'}])
+    assert(!pool.defer({...image,id:4,...change}));
+  const next = pool.defer({...image,id:4});
+  const last = pool.defer({...image,resourceType:'font',id:5,url:image.url+'?font'});
+  assert(next instanceof Promise && last instanceof Promise);
+  assert.equal(pool.count,2);
+  pool.finish(1);
+  await next;
+  page.awaitingCommit = true;
+  pool.finish(2);
+  assert(!pool.defer({...image,id:6}));
+  page.awaitingCommit = false;
+  page.documentId = 'new';
+  assert(!pool.defer({...image,id:7}));
+  t.mock.timers.tick(699);
+  assert.equal(page.assets,pool);
+  t.mock.timers.tick(1);
+  assert.equal(page.assets,null);
+  await last;
+});
+
+test('multiplexed transport frees the visual queue only for the current guarded source',async()=>{
+  const {page,args,read} = departingPage();
+  args.guard.expected_scroll = 240;
+  const pool = assetBudget(page,args);
+  pool.commit();
+  const image = i => ({...read,id:i,resourceType:'image',url:read.url+'?id='+i});
+  for (let i=0;i<3;i++) assert(!pool.defer(image(i)));
+  const pending = pool.defer(image(3));
+  assert(pending instanceof Promise);
+  noteTransport(page,{multiplexed:false});
+  assert.equal(page.assets,pool);
+  noteTransport(page,{multiplexed:true});
+  assert.equal(page.assets,null);
+  await pending;
+  assert(!assetBudget(page,args));
+  assert(assetBudget(page,{...args,guard:{...args.guard,url:'https://other.example.org/'}}));
+  page.documentId = 'replacement';
+  assert(assetBudget(page,args));
+  noteTransport(page,{multiplexed:true});
+  noteTransport(page,{multiplexed:false});
+  assert(assetBudget(page,args));
+});
+
+test('cross-page visual scheduling does not delay a repeated URL or store it in plain text',async()=>{
+  const {page,args,read} = departingPage();
+  args.guard.expected_scroll = 240;
+  const request = id=>({...read,resourceType:'image',url:read.url+'?id='+id,id});
+  const first = assetBudget(page,args);
+  first.commit();
+  for (let i=1;i<=3;i++) assert(!first.defer(request(i)));
+  const held = first.defer(request(4));
+  assert(held instanceof Promise);
+  first.release();
+  await held;
+  page.documentId = 'another';
+  const next = assetBudget(page,args);
+  next.commit();
+  try {
+    for (let i=5;i<=7;i++) assert(!next.defer(request(i)));
+    assert(!next.defer({...request(4),id:8}));
+    assert(next.defer(request(9)) instanceof Promise);
+    assert.equal(next.count,1);
+    assert.equal(page.scheduledAssets.size,8);
+    for (const key of page.scheduledAssets) assert.match(key,/^[a-f0-9]{64}$/);
+    for(let i=10;i<=300;i++) next.defer(request(i));
+    assert.equal(page.scheduledAssets.size,256);
+    assert.equal(next.count,128);
+  } finally {next.release();}
+});
+
+test('queued images can yield only to the confirmed outgoing navigation and always drain',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const exit of ['success','timeout','failed','unknown','finished']) {
+    const {page,args,read,contents,start} = departingPage();
+    args.guard.expected_scroll = 400;
+    args.guard.href = read.url;
+    const assets = assetBudget(page,args);
+    assets.commit();
+    const image = {...read,resourceType:'image'};
+    for (let id=1;id<=3;id++) assets.defer({...image,id,url:image.url+'?id='+id});
+    t.mock.timers.tick(1200); // an isolated preload must not exhaust the queue budget
+    const held = assets.defer({...image,id:4});
+    const priority = prioritizeLink(page,args);
+    contents.isLoadingMainFrame = () => true;
+    start();
+    page.mainRead = {url:read.url,allowed:exit!=='unknown',finished:exit==='finished'};
+    t.mock.timers.tick(700);
+    if (!['unknown','finished'].includes(exit)) {
+      assert.equal(page.assets,assets);
+      if (exit==='success') contents.emit('dom-ready');
+      else if (exit==='failed') contents.emit('did-fail-load');
+      else {
+        t.mock.timers.tick(2299);
+        assert.equal(page.assets,assets);
+        t.mock.timers.tick(1);
+      }
+    }
+    assert.equal(page.assets,null);
+    await held;
+    priority.release();
+    assert.equal(contents.eventNames().length,0);
+  }
+});
+
+test('passive navigation wait accepts only the original live GET and a matching committed document', async () => {
+  for (const exit of ['done','back','forward','script','timeout','idle','redirect','replacement','blocked',
+      'post','login','foreign','mismatch','wrongAction','channel','closed','profile','manual','takenOver',
+      'failed','busy','finished','stale','second','untrusted','detached','wrongTitlePage']) {
+    const {page, contents, args} = departingPage();
+    const url = exit === 'login' ? 'https://example.org/login' :
+      exit === 'foreign' ? 'https://example.net/doc' : 'https://example.org/detail';
+    const effect = {linkURL:url};
+    args.guard.href = url;
+    if (exit === 'back' || exit === 'forward') {
+      args.action = exit;
+      args.guard = {kind:'history',url:args.guard.url,visit:{url}};
+      effect.destination = url;
+    }
+    Object.assign(page,{documentNumber:5, awaitingCommit:true, loadingDocument:true,
+      mainRead:{id:4,url,sequence:10,allowed:true}});
+    contents.isLoadingMainFrame = () => exit !== 'idle';
+    if (exit === 'post') page.mainRead = null;
+    if (exit === 'blocked') page.mainRead.allowed = false;
+    if (exit === 'stale') page.mainRead.sequence++;
+    if (exit === 'mismatch') args.guard.href += '2';
+    if (exit === 'channel') args.channel = 'private';
+    if (exit === 'wrongAction') args.action = 'press';
+    if (exit === 'untrusted') args.screenshot_mode = 'auto';
+    if (exit === 'finished') page.mainRead.finished = true;
+    function commit() {
+      page.documentNumber++;
+      page.documentId = 'next';
+      page.awaitingCommit = false;
+      contents.getURL = () => url;
+      contents.emit('did-navigate');
+    }
+    if (exit === 'script' || exit === 'busy') {
+      commit();
+      page.mainRead.finished = true;
+      page.scriptRequests = new Set(exit === 'script' ? [3] : []);
+    }
+    const waiting = awaitNavigation(page,args,effect,{number:5,sequence:9},exit==='timeout'?5:100);
+    if (['takenOver','closed','profile','manual'].includes(exit)) page[exit] = true;
+    if (exit === 'detached') contents.isDestroyed = () => true;
+    if (exit === 'replacement') page.mainRead = {...page.mainRead};
+    if (exit === 'redirect') page.mainRead = null;
+    if (exit !== 'timeout') {
+      if (page.awaitingCommit) commit();
+      if (exit === 'failed') page.httpStatus = 500;
+      if (exit === 'second') page.documentNumber++;
+      if (exit === 'wrongTitlePage') contents.getURL = () => url + '-other';
+      page.loadingDocument = false;
+      contents.emit('dom-ready');
+    }
+    assert.equal(await waiting,['done','back','forward','script'].includes(exit),exit);
+    assert.equal(contents.eventNames().length,0);
+  }
+});
+
+test('fragment navigation accepts a network URL with or without the fragment but not a different target', async () => {
+  for (const mode of ['full','stripped','other','same-document','wrong-location','query','redirect']) {
+    const {page,contents,args,start} = departingPage();
+    const source = args.guard.url;
+    const base = mode === 'same-document' ? source : 'https://example.org/article?view=full';
+    const dest = base+'#guide';
+    args.guard.href = dest;
+    const read = {id:1,allowed:true,sequence:2,url:mode === 'stripped' ? base : mode === 'other' ? base+'#other' :
+      mode === 'query' ? 'https://example.org/article?view=short#guide' : dest};
+    const priority = prioritizeLink(page,args);
+    contents.isLoadingMainFrame = () => true;
+    start({url:dest});
+    Object.assign(page,{documentNumber:3,loadingDocument:true,mainRead:read});
+    assert.equal(priority.waitingForDestination(),!['other','query','same-document'].includes(mode),mode);
+    Object.assign(page,{documentNumber:4,documentId:'new',awaitingCommit:false,scriptRequests:new Set([2])});
+    read.finished = true;
+    contents.getURL = () => mode === 'wrong-location' ? base+'#wrong' : dest;
+    const result = awaitNavigation(page,args,{linkURL:dest},{number:3,sequence:1},200);
+    if (mode === 'redirect') page.mainRead = null;
+    page.loadingDocument = false;
+    contents.emit('dom-ready');
+    assert.equal(await result,['full','stripped'].includes(mode),mode);
+    priority.release();
+    assert.deepEqual(contents.eventNames(),[]);
+  }
+});
+
+test('only concurrent reads from the outgoing public main frame can yield to a link', async () => {
+  const {page, args, read, start, contents} = departingPage();
+  for (const arg of [{action:'press'}, {guard:{kind:'submit', url:args.guard.url}}, {screenshot_mode:'auto'},
+      {channel:'x'}, {public_read_fallback:true}])
+    assert.equal(prioritizeLink(page,{...args,...arg}), undefined);
+  for (const change of [{profile:'account'}, {manual:true}, {takenOver:true}, {httpStatus:403}, {loadingDocument:true}])
+    assert.equal(prioritizeLink({...page,...change},args), undefined);
+  const p = prioritizeLink(page,args);
+  try {
+    assert(!p.defer(read));
+    start();
+    for (const change of [{method:'POST'}, {resourceType:'mainFrame'}, {resourceType:'script'}, {frame:null},
+        {frame:{url:read.referrer}}, {referrer:''}, {url:'https://elsewhere.example.org/item'}])
+      assert(!p.defer({...read,...change}));
+    page.dataRequests.clear();
+    assert(!p.defer(read));
+    page.dataRequests = new Set([1,2]);
+    const first = p.defer(read);
+    assert(first instanceof Promise);
+    assert.equal(p.defer(read), first);
+    assert.equal(p.count,2);
+    page.documentId = 'new';
+    assert(!p.defer(read));
+    contents.emit('dom-ready');
+    await first;
+    assert.equal(contents.eventNames().length,0);
+    assert.equal(page.linkPriority,null);
+  } finally { p.release(); }
+});
+
+test('slow navigation protects a burst of reads only while waiting for the same main frame', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const state of ['slow','loaded','cancel','one','mainIdle','changed','url','destroyed','manual','takenOver','closed','profile','committed']) {
+    const {page,args,contents,read,start} = departingPage();
+    const priority = prioritizeLink(page,args);
+    start();
+    contents.isLoadingMainFrame = () => state !== 'mainIdle';
+    const held = priority.defer(read);
+    if (state !== 'one') assert.equal(priority.defer(read), held);
+    t.mock.timers.tick(2999);
+    assert.equal(page.linkPriority,priority);
+    if (['closed','manual','takenOver','profile'].includes(state)) page[state] = true;
+    if (state === 'url') contents.getURL = () => 'https://example.org/different';
+    if (state === 'changed') page.documentId = 'replaced';
+    if (state === 'destroyed') contents.isDestroyed = () => true;
+    if (state === 'committed') page.awaitingCommit = false;
+    t.mock.timers.tick(1);
+    if (['slow','loaded','cancel'].includes(state)) {
+      assert.equal(page.linkPriority,priority,state);
+      if (state === 'loaded') contents.emit('dom-ready');
+      else if (state === 'cancel') priority.release();
+      else {
+        t.mock.timers.tick(4999);
+        assert.equal(page.linkPriority,priority);
+        t.mock.timers.tick(1);
+      }
+    }
+    assert.equal(page.linkPriority,null,state);
+    assert.equal(contents.eventNames().length,0,state);
+    await held;
+  }
+});
+
+test('redirection, failed load, closure and cancellation release pending reads', async () => {
+  for (const event of ['redirect','did-stop-loading','did-fail-load','destroyed','cancel']) {
+    const {page, args, read, start, contents} = departingPage();
+    const p = prioritizeLink(page,args);
+    start();
+    const pending = p.defer(read);
+    if (event === 'redirect') start({url:'https://another.example/'});
+    else if (event === 'cancel') p.release();
+    else contents.emit(event);
+    assert.equal(page.linkPriority,null);
+    assert.equal(contents.eventNames().length,0);
+    await pending;
+  }
+  for (const change of [{url:'https://another.example/'},{url:'https://example.org/login'},{isSameDocument:true}]) {
+    const {page,args,start} = departingPage();
+    prioritizeLink(page,args);
+    start(change);
+    assert.equal(page.linkPriority,null);
+  }
+});
+
+test('a large backlog stays paused only for a live authorized navigation to the exact destination', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const reason of ['live','committed','changed','finished','blocked','unknown','untracked','takeover','small']) {
+    const {page,args,read,start,contents} = departingPage();
+    args.guard.href = read.url;
+    const p = prioritizeLink(page,args);
+    start();
+    contents.isLoadingMainFrame = () => true;
+    if (reason !== 'untracked') page.mainRead = {allowed:reason!=='blocked', url:read.url,finished:reason==='finished'};
+    const reads = Array.from({length:reason==='small'?7:14},()=>p.defer(read));
+    t.mock.timers.tick(3000);
+    if (reason === 'changed') page.mainRead.url += 'other';
+    if (reason === 'unknown') page.mainRead = null;
+    if (reason === 'takeover') page.takenOver = true;
+    t.mock.timers.tick(5000);
+    if (reason === 'live' || reason === 'committed') {
+      assert.equal(page.linkPriority,p);
+      if (reason === 'committed') contents.emit('dom-ready');
+      else {
+        t.mock.timers.tick(7999);
+        assert.equal(page.linkPriority,p);
+        t.mock.timers.tick(1);
+      }
+    }
+    assert.equal(page.linkPriority,null,reason);
+    await Promise.all(reads);
+    assert.deepEqual(contents.eventNames(),[]);
+  }
+});
 
 test('login prompt waits for explicit return and verifies the original URL in the same page', async () => {
   const browser = new DesktopBrowser({});
@@ -65,6 +569,40 @@ test('desktop browser denies local, metadata, non-web and encoded IP destination
   for (const ip of ['10.1.2.3', '172.16.1.1', '192.168.1.2', '100.64.1.2', '::ffff:127.0.0.1', '2001:db8::1', '2001:2::1', '3fff::1']) assert.equal(publicAddress(ip), false);
   assert.equal(publicAddress('8.8.8.8'), true);
   assert.equal(publicAddress('2606:4700:4700::1111'), true);
+});
+
+test('a page can share pending resource lookups but never a settled answer or URL authorization', async t => {
+  const pending = new Map();
+  const waiters = [];
+  t.mock.method(require('node:dns').promises, 'lookup', () => new Promise(resolve => waiters.push(resolve)));
+  const resource = url => allowedURL(url, undefined, pending);
+  const first = resource('https://example.org/style.css');
+  const second = resource('https://example.org/script.js');
+  const separate = allowedURL('https://example.org/', undefined, new Map());
+  assert.equal(waiters.length, 2);
+  await assert.rejects(resource('https://user@example.org/script.js'), /browser_url_blocked/);
+  waiters[0]([{address:'8.8.8.8'}]);
+  waiters[1]([{address:'127.0.0.1'}]);
+  await assert.rejects(separate, /browser_url_blocked/);
+  assert.deepEqual(await Promise.all([first, second]), ['https://example.org/style.css', 'https://example.org/script.js']);
+  assert.equal(pending.size, 0);
+  const later = resource('https://example.org/style.css');
+  assert.equal(waiters.length, 3);
+  waiters[2]([{address:'8.8.8.8'}, {address:'127.0.0.1'}]);
+  await assert.rejects(later, /browser_url_blocked/);
+  assert.equal(pending.size, 0);
+});
+
+test('a failed shared resource lookup is discarded without passing the request through', async t => {
+  const pending = new Map();
+  const dns = t.mock.method(require('node:dns').promises, 'lookup', async () => { throw new Error('lookup_failed'); });
+  const check = () => allowedURL('https://example.org/', undefined, pending);
+  const calls = [check(), check()];
+  await Promise.all(calls.map(call => assert.rejects(call, /lookup_failed/)));
+  assert.equal(dns.mock.callCount(), 1);
+  assert.equal(pending.size, 0);
+  await assert.rejects(check(), /lookup_failed/);
+  assert.equal(dns.mock.callCount(), 2);
 });
 
 test('manual Bing can delegate a synthetic DNS answer only to an existing proxy without direct fallback', async t => {
