@@ -50,7 +50,7 @@ from ..types import AgentMode, Message
 from ..team.catalog import TeamCatalog
 from ..team.routing import TeamRouteRequest, TeamRouteRule, TeamRoutingPolicy
 from ..team.registry import WorkerRegistry
-from ..team.channel import TeamChannel
+from ..team.channel import TeamChannel as TeamChannel
 from ..team.peer_comm import get_team_peer_settings, list_peer_threads, set_team_peer_enabled
 from ..team.memory import TeamMemoryManager
 from ..team.profile import worker_profile_summary
@@ -1161,18 +1161,43 @@ _PROTEIN_TASK_KEYWORDS = [
 ]
 
 
-async def _cleanup_fixed_team_state(session_id: str) -> dict[str, Any]:
-    cancelled_team_tasks = await cancel_team_background_tasks(session_id)
-    deleted_child_sessions = await _delete_child_sessions(session_id)
-    removed_workers = await WorkerRegistry.delete_for_team(session_id)
-    try:
-        TeamChannel.get_or_create(session_id, ServerState.get_workdir()).clear()
-    except Exception:
-        pass
+async def _cleanup_fixed_team_state(session_id: str, *, owner_kwargs=None) -> dict[str, Any]:
+    """Detach the outgoing team without deleting user history or unrelated child runs."""
+    owner = dict(owner_kwargs or {})
+    parent = await SessionManager.get(session_id, **owner)
+    if not parent:
+        raise HTTPException(404, "Session not found")
+    owner = _session_owner_kwargs_from_session(parent)
+    registered = {worker.session_id for worker in WorkerRegistry.list_for_team(session_id)}
+    workers = set()
+    rows = []
+    for child in await SessionManager.list(parent_id=session_id, **owner):
+        meta = child.metadata or {}
+        if child.id in registered:
+            rows.append(child.id)
+        if meta.get("team_worker_detached") or WorkerRegistry.has_other_purpose(meta):
+            continue
+        if child.id in registered or meta.get("team_worker_registration"):
+            workers.add(child.id)
+
+    cancelled = await cancel_team_background_tasks(session_id, worker_in_scope=workers.__contains__)
+
+    def detach(current):
+        if current.parent_id == session_id and not WorkerRegistry.has_other_purpose(current.metadata):
+            current.metadata["team_worker_detached"] = True
+
+    for child_id in workers:
+        await SessionManager.mutate(child_id, detach, **owner)
+    # Stale registrations alone cannot authorize changing or cancelling a task.
+    removed = []
+    for child_id in rows:
+        current = WorkerRegistry.get(child_id)
+        if current and current.team_id == session_id and await WorkerRegistry.delete(child_id):
+            removed.append(child_id)
     return {
-        "cancelled_team_tasks": cancelled_team_tasks,
-        "deleted_child_sessions": deleted_child_sessions,
-        "removed_workers": removed_workers,
+        "cancelled_team_tasks": cancelled,
+        "deleted_child_sessions": [],
+        "removed_workers": removed,
     }
 
 
@@ -4917,8 +4942,9 @@ def _descendant_session_ids_sync(parent_session_id: str) -> list[str]:
     return descendants
 
 
-def _descendant_session_active(parent_session_id: str) -> bool:
-    descendant_ids = _descendant_session_ids_sync(parent_session_id)
+def _descendant_session_active(parent_session_id: str, descendant_ids: list[str] | None = None) -> bool:
+    if descendant_ids is None:
+        descendant_ids = _descendant_session_ids_sync(parent_session_id)
     for child_id in descendant_ids:
         if _direct_session_turn_active(child_id):
             return True
@@ -4945,9 +4971,19 @@ def _descendant_session_active(parent_session_id: str) -> bool:
     return False
 
 
+async def _chat_runtime_status_async(session_id: str, *, direct_running_override: Optional[bool] = None):
+    # Only journal reads belong in a worker. Task handles and live flags are
+    # inspected and reconciled on the owning event loop.
+    descendants = await asyncio.to_thread(_descendant_session_ids_sync, session_id)
+    return _chat_runtime_status_payload(
+        session_id, direct_running_override=direct_running_override, descendant_ids=descendants,
+    )
+
+
 def _chat_runtime_status_payload(
     session_id: str,
     *,
+    descendant_ids: list[str] | None = None,
     direct_running_override: Optional[bool] = None,
 ) -> dict[str, Any]:
     direct_running = (
@@ -4962,7 +4998,7 @@ def _chat_runtime_status_payload(
     except Exception:
         harness_running = False
     workflow_background_active = _workflow_background_task_active(session_id)
-    child_session_active = _descendant_session_active(session_id)
+    child_session_active = _descendant_session_active(session_id, descendant_ids)
     guidance_counts = GuidanceSQLiteStore.active_counts(session_id=session_id, workdir=_guidance_store_workdir()).get(session_id, {})
     return {
         "session_id": session_id,
@@ -5138,7 +5174,9 @@ async def _get_or_create_subagent_runtime_agent(
     parent_session_id: str,
     sub_session: Session,
 ) -> tuple[Agent, dict[str, Any]]:
-    agent_info = BuiltinAgents.get(sub_session.agent_name)
+    from ..team.worker_scoper import WorkerScoper
+
+    agent_info = WorkerScoper.for_session(sub_session)
     if not agent_info:
         raise RuntimeError(f"Unknown subagent: {sub_session.agent_name}")
 
@@ -5200,6 +5238,7 @@ async def _get_or_create_subagent_runtime_agent(
         ServerState.providers[sub_session.id] = provider
 
     agent = ServerState.agents[sub_session.id]
+    agent.agent_info = agent_info
     agent._existing_session = sub_session
     if (not agent.messages) and getattr(sub_session, "messages", None):
         agent.messages = list(sub_session.messages)
@@ -5353,11 +5392,15 @@ async def _run_subagent_turn_background(
     previous_frontend_stream = getattr(agent, "_frontend_stream", False)
     if side_chat:
         agent._frontend_stream = True
+    if not side_chat:
+        agent.agent_info = BuiltinAgents.with_delegation_rules(
+            agent.agent_info, sub_session.workdir or ServerState.get_workdir(), sub_session.metadata
+        )
     if allowed_tools not in (None, "", "all"):
-        agent.agent_info = BuiltinAgents.apply_allowed_tools(agent.agent_info, allowed_tools)
+        agent.agent_info = BuiltinAgents.apply_allowed_tools(agent.agent_info, allowed_tools, workflow=True)
 
-    async def _auto_allow_permission(_tool_name: str, _arguments: Dict[str, Any]):
-        return "allow"
+    prior_permission_handler = getattr(agent, "_permission_handler", None)
+    parent_agent = ServerState.agents.get(parent_session_id)
 
     async def _bridge_question_to_parent(payload: Dict[str, Any]):
         return await _forward_subagent_question_to_parent(
@@ -5444,7 +5487,7 @@ async def _run_subagent_turn_background(
         from .desktop_permissions import turn_permissions
         desktop_permissions = turn_permissions(sub_session, use_chat_setting=False)
     agent.desktop_permissions = desktop_permissions
-    agent.set_permission_handler(_auto_allow_permission)
+    agent.set_permission_handler(getattr(parent_agent, "_permission_handler", None) or prior_permission_handler)
     agent.set_question_handler(_bridge_question_to_parent)
     agent.set_agent_event_emitter(_subagent_agent_event_emitter)
     previous_trace_context = dict(
@@ -5685,7 +5728,7 @@ async def _run_subagent_turn_background(
         agent.agent_info = original_agent_info
         agent._frontend_stream = previous_frontend_stream
         agent.desktop_permissions = None
-        agent.set_permission_handler(None)
+        agent.set_permission_handler(prior_permission_handler)
         agent.set_question_handler(None)
         agent.set_agent_event_emitter(None)
         agent._active_tool_trace_context = previous_trace_context

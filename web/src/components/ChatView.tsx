@@ -18,6 +18,9 @@ import { collectProcessTools, processElapsedLabel, type PresentedChatTurn } from
 import { mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
 import { chatPollDelayMs } from '../utils/chatSocketLifecycle';
 import { createPageVisibleSignal } from '../utils/pageVisibility';
+import { agentDisplayLabel } from './composer/executionLabels';
+import { isDelegationTool, processStepState } from '../utils/delegation';
+import { delegationHeading } from './SwarmRunSummary';
 import BrowserLivePanel from './BrowserLivePanel';
 import InteractionPanel from './composer/InteractionPanel';
 import ResearchSessionPanel, { type ResearchSessionTab } from './ResearchSessionPanel';
@@ -107,12 +110,14 @@ export function MainProcessGroup(props: {
     onCleanup(() => window.clearTimeout(timer));
   });
 
+  const delegation = createMemo(() => delegationHeading(tools()));
   const sectionHeader = (
     title: string,
     collapsed: () => boolean,
     toggle: () => void,
     live = false,
     count?: number,
+    summary?: ReturnType<typeof delegationHeading>,
   ) => (
     <button
       type="button"
@@ -126,6 +131,10 @@ export function MainProcessGroup(props: {
         </svg>
         <Show when={live}><span class="h-2 w-2 rounded-full bg-[#38bdf8] animate-pulse" /></Show>
         {`${title}${count !== undefined ? ` · ${count}` : ''}`}
+        <Show when={collapsed() && summary}>{item =>
+          <span class="text-xs font-medium" classList={{'text-[var(--tcode-danger)]': item().failed, 'text-[var(--tcode-warning-text)]': item().attention}}
+            data-delegation-status>{item().label}</span>
+        }</Show>
       </span>
       <span class="process-disclosure-hint">{collapsed() ? '展开' : '收起'}</span>
     </button>
@@ -142,6 +151,7 @@ export function MainProcessGroup(props: {
             () => sessionStore.setMessageToolsCollapsed(toolsKey(), !toolsCollapsed()),
             false,
             tools().length,
+            delegation(),
           )}
           <Show when={canReplay() && processElapsedLabel(tools())}>{duration =>
             <span class="process-duration" title="从首个工具启动到最后一个工具结束">{duration()}</span>
@@ -167,8 +177,8 @@ export function MainProcessGroup(props: {
             <div ref={timeline} class="process-scroll process-timeline max-h-[min(36rem,60vh)] overflow-y-auto overscroll-x-contain overscroll-y-auto space-y-2 border-t border-[#2a3136] px-3 py-3"
               role="region" aria-label="工具调用记录" tabIndex={0}>
               <For each={tools()}>
-                {(entry, index) => <div class="process-step" data-state={entry.tool.state}
-                  data-branch={entry.tool.tool_name === 'task'}
+                {(entry, index) => <div class="process-step" data-state={processStepState(entry.tool)}
+                  data-branch={isDelegationTool(entry.tool.tool_name)}
                   data-replay={playhead() < 0 ? undefined : playhead() === index() ? 'current' : playhead() > index() ? 'past' : 'next'}>
                   <i class="process-node" aria-hidden="true" />
                   <ToolCallItem messageId={entry.messageId} tool={entry.tool} index={entry.index}
@@ -333,16 +343,6 @@ export default function ChatView(props: ChatViewProps) {
     }
     return '';
   });
-  const agentDisplayLabel = (agentName: string) => {
-    const labels: Record<string, string> = {
-      build: '构建模式',
-      manager: '团队编排',
-      paper_auto: '文献自动协作',
-      protein_orchestrator: '蛋白设计团队',
-    };
-    return labels[agentName] || agentName;
-  };
-
   // 离开底部即暂停跟随，避免小幅向上滚动后又被内容更新拉回。
   const [userScrolledUp, setUserScrolledUp] = createSignal(false);
   let appliedSearchKey: number | undefined;
@@ -355,6 +355,8 @@ export default function ChatView(props: ChatViewProps) {
     const list = messageListElement();
     if (!request || !list || activeTab() !== 'task' || request.key === appliedSearchKey || request.sessionId !== sessionStore.currentSessionId()) return;
     if (request.messageId && !searchTargetReady()) return;
+    let highlighted: HTMLElement | undefined;
+    let clearHighlight: number | undefined;
     const timer = window.setTimeout(() => {
       cancelRestore();
       if (!request.messageId) {
@@ -368,10 +370,18 @@ export default function ChatView(props: ChatViewProps) {
         setUserScrolledUp(true);
         target.scrollIntoView({block: 'start'});
         target.tabIndex = -1; target.focus({preventScroll: true});
+        // Keep the destination visible even when the desktop window is unfocused.
+        highlighted = target;
+        target.setAttribute('data-turn-target', '');
+        clearHighlight = window.setTimeout(() => target.removeAttribute('data-turn-target'), 2400);
         appliedSearchKey = request.key;
       }
     }, 60);
-    onCleanup(() => window.clearTimeout(timer));
+    onCleanup(() => {
+      window.clearTimeout(timer);
+      window.clearTimeout(clearHighlight);
+      highlighted?.removeAttribute('data-turn-target');
+    });
   });
   type ReadingPosition = { top: number; message?: string; offset?: number };
   const positions = new SessionPlaces<Partial<Record<SessionTab, ReadingPosition>>>();
@@ -700,7 +710,9 @@ export default function ChatView(props: ChatViewProps) {
               </button>
             </div>
             <small>
-              <span>{agentDisplayLabel(sessionStore.selectedAgentName())}</span>
+              <Show when={(sessionStore.currentSession()?.metadata?.harness?.runtime_id || 'tcode-native') === 'tcode-native'}>
+                <span>{agentDisplayLabel(sessionStore.selectedAgentName())}</span>
+              </Show>
               <Show when={sessionStore.currentSession()?.workdir_name}>{name =>
                 <span title={name()}><StudioGlyph name="assets" size={13}/>{name()}</span>
               }</Show>

@@ -600,7 +600,8 @@ html[data-reduce-motion=true] .session-list-scroll .session-row { transition: no
 .task-phase-menu>summary::-webkit-details-marker { display:none; }
 .task-phase-menu>summary:hover,.task-phase-menu[open]>summary { background:var(--tcode-surface-muted); }
 .task-phase-dot { width:6px;height:6px;border-radius:50%;background:var(--tcode-primary); }
-.task-phase-menu:is([data-phase=blocked],[data-phase=failed]) .task-phase-dot { background:var(--tcode-danger); }
+.task-phase-menu:is([data-phase=blocked],[data-phase=failed],[data-phase=delegation_failed],[data-phase=delegation_blocked]) .task-phase-dot { background:var(--tcode-danger); }
+.task-phase-menu:is([data-phase=delegation_partial],[data-phase=delegation_awaiting_input],[data-phase=delegation_cancelled]) .task-phase-dot { background:#d38c25; }
 .task-phase-menu>.task-lifecycle { position:absolute;top:calc(100% + 8px);left:0;z-index:50;width:max-content;max-width:calc(100vw - 32px);padding:16px!important;background:var(--tcode-surface)!important;border:1px solid var(--tcode-border);border-radius:12px;box-shadow:0 10px 28px color-mix(in srgb,var(--tcode-text) 14%,transparent); }
 .studio-theme .main-chat-transcript { max-width:88rem;padding-inline:20px; }
 .studio-theme [data-composer] { padding-top:0;padding-bottom:10px; }

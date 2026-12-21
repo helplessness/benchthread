@@ -19,8 +19,10 @@ def readable_verification_text(value, fallback="现有信息还不足以确认�
         return "这部分检查尚未完成，暂时无法判断。"
     if re.search(r"source_coverage_missing|缺少.*来源", lowered):
         return "还没有足够的来源支持这部分结论。"
-    if re.search(r"validator.*(invalid|empty)|缺少明确的逐项", lowered):
+    if re.search(r"semantic_uncertain|validator.*(invalid|empty)|缺少明确的逐项", lowered):
         return "这项要求还没有可用的核对说明，暂时无法判断。"
+    if "semantic_fail" in lowered:
+        return "回答与这项要求不符，需根据原始材料修正。"
     if re.search(r"read.?back|读回|重新.*核对", lowered):
         return "报告保存后还没有重新打开核对，内容暂未确认。"
     if re.search(r"tool.*(missing|required|evidence)|tool_evidence", lowered):

@@ -177,22 +177,28 @@ async def _record_agent_mode_switch(
         "team_summary": _team_member_switch_summary(current),
     }
 
+    if persisted is not None:
+        def switch(session):
+            session.agent_name = current
+            session.metadata["plan_mode"] = current == "plan"
+            session.metadata.pop("plan_mode_source", None)
+            if TeamCatalog.uses_forced_scheduler(current):
+                session.metadata["scheduler_mode"] = "supervisor"
+            session.metadata["last_mode_switch"] = dict(switch_metadata)
+            session.messages = _without_mode_switch_messages(session.messages or base_messages)
+            return list(session.messages)
+
+        base_messages = await SessionManager.mutate(session_id, switch, **owner)
+        if base_messages is None:
+            raise HTTPException(404, "Session not found")
+        if previous != current and TeamCatalog.is_team_mode_agent(previous):
+            from ._shared import _cleanup_fixed_team_state
+            await _cleanup_fixed_team_state(session_id, owner_kwargs=owner)
+
     if runtime is not None:
         runtime["agent_name"] = current
+        if TeamCatalog.uses_forced_scheduler(current):
+            runtime["scheduler_mode"] = "supervisor"
         runtime["messages"] = list(base_messages)
-
-    try:
-        if persisted is not None:
-            metadata = dict(getattr(persisted, "metadata", {}) or {})
-            metadata["last_mode_switch"] = dict(switch_metadata)
-            await SessionManager.update(
-                session_id,
-                **owner,
-                agent_name=current,
-                messages=list(base_messages),
-                metadata=metadata,
-            )
-    except Exception:
-        pass
 
     return switch_metadata

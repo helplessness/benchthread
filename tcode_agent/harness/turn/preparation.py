@@ -8,7 +8,7 @@ import time
 from ...runtime.async_resume import active_resume
 from ...tools.builtin.goal_checkpoint import goal_checkpoint_active
 from ...types import Message
-from . import recovery, sources
+from . import delegation, recovery, sources
 from .policy import (
     _PREPARATION_TOOLS,
     _evidence_read_names,
@@ -258,4 +258,13 @@ async def prepare_tools(turn: TurnState, step: Iteration, guidance_messages: lis
     sources.route(turn, step)
     recovery.restrict_catalog(turn, step)
     sources.offer_lookup(turn, step)
+    if goal_checkpoint_active.get() and not step.browser_route:
+        # The host may still issue a tightly scoped public browser read using
+        # step.initially_offered. Ordinary delegation is denied in goal rounds.
+        step.tools = [
+            tool for tool in step.tools
+            if tool.name not in {"task", "assign_task", "create_worker", "subagent_guide", "terminate_worker"}
+        ]
+    if not guidance_messages and not goal_checkpoint_active.get():
+        delegation.prepare(turn, step)
     turn.progress.synthesis = False

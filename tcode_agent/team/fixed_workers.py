@@ -66,118 +66,57 @@ async def ensure_fixed_worker(spec: FixedWorkerSpec) -> bool:
         },
     }
 
-    duplicates = [
-        worker
-        for worker in WorkerRegistry.list_for_team(spec.team_id)
-        if worker.name == spec.name
-    ]
-    existing = next(
-        (worker for worker in duplicates if worker.session_id == spec.session_id),
-        None,
-    )
-    if existing is None and duplicates:
-        existing = duplicates[0]
+    # A matching title, display name or agent type is never proof of ownership.
+    # Rebind only the deterministic slot. A stale registry row must not take
+    # another session's history with it when it is removed.
+    existing = WorkerRegistry.get(spec.session_id)
+    if existing and (existing.team_id != spec.team_id or existing.name != spec.name.lower()):
+        raise ValueError("Fixed worker registration belongs to a different team")
+    session = await SessionManager.get(spec.session_id, **owner_kwargs)
+    if not session and await SessionManager.get(spec.session_id):
+        raise ValueError("Fixed worker session belongs to a different owner")
+    if session:
+        metadata = session.metadata or {}
+        if (session.parent_id != spec.team_id or session.agent_name != spec.agent_name
+                or WorkerRegistry.has_other_purpose(metadata)):
+            raise ValueError("Fixed worker session does not match this team role")
 
-    for worker in duplicates:
-        if existing and worker.session_id == existing.session_id:
+        def reactivate(current):
+            current.title = spec.title
+            current.workdir = spec.workdir
+            current.metadata.pop("team_worker_detached", None)
+            current.metadata.update(session_metadata)
+
+        await SessionManager.mutate(spec.session_id, reactivate, **owner_kwargs)
+    else:
+        await SessionManager.create(
+            session_id=spec.session_id, parent_id=spec.team_id, agent_name=spec.agent_name,
+            title=spec.title, workdir=spec.workdir, **owner_kwargs, metadata=session_metadata,
+        )
+
+    for worker in WorkerRegistry.list_for_team(spec.team_id):
+        if worker.name != spec.name.lower() or worker.session_id == spec.session_id:
             continue
+        from .coordinator import worker_task_active
+        if worker_task_active(worker.session_id):
+            raise RuntimeError("A worker with this name is still running")
+        previous = await SessionManager.get(worker.session_id, **owner_kwargs)
+        if (previous and previous.parent_id == spec.team_id
+                and not WorkerRegistry.has_other_purpose(previous.metadata or {})
+                and (previous.metadata or {}).get("team_worker_registration")):
+            await SessionManager.mutate(worker.session_id, lambda item: item.metadata.update(team_worker_detached=True), **owner_kwargs)
         await WorkerRegistry.delete(worker.session_id)
-        await SessionManager.delete(worker.session_id, **owner_kwargs)
-
-    # Older builds could leave child Session rows without a WorkerRegistry row.
-    # If left around, the UI may show two fixed workers with the same title.
-    keep_session_id = existing.session_id if existing else spec.session_id
-    try:
-        child_sessions = await SessionManager.list(parent_id=spec.team_id, **owner_kwargs)
-    except Exception:
-        child_sessions = []
-    for child in child_sessions:
-        child_id = str(getattr(child, "id", "") or "").strip()
-        if not child_id or child_id == keep_session_id:
-            continue
-        child_title = str(getattr(child, "title", "") or "").strip()
-        child_agent = str(getattr(child, "agent_name", "") or "").strip()
-        if child_title == spec.title or child_agent == spec.agent_name:
-            await SessionManager.delete(child_id, **owner_kwargs)
 
     if existing:
-        stale_busy = False
-        if str(getattr(existing, "status", "") or "").strip().lower() in {
-            "busy",
-            "running",
-        }:
-            try:
-                from .coordinator import worker_task_active
-
-                stale_busy = not worker_task_active(existing.session_id)
-            except Exception:
-                stale_busy = False
-        session = await SessionManager.get(existing.session_id, **owner_kwargs)
-        if session:
-            merged_metadata = dict(getattr(session, "metadata", {}) or {})
-            merged_metadata.update(session_metadata)
-            await SessionManager.update(
-                existing.session_id,
-                **owner_kwargs,
-                agent_name=spec.agent_name,
-                title=spec.title,
-                workdir=spec.workdir,
-                metadata=merged_metadata,
-            )
-        else:
-            stale_session = await SessionManager.get(existing.session_id)
-            if stale_session and str(getattr(stale_session, "parent_id", "") or "") == spec.team_id:
-                await SessionManager.delete(existing.session_id)
-            await SessionManager.create(
-                session_id=existing.session_id,
-                parent_id=spec.team_id,
-                agent_name=spec.agent_name,
-                title=spec.title,
-                workdir=spec.workdir,
-                **owner_kwargs,
-                metadata=session_metadata,
-            )
+        from .coordinator import worker_task_active
+        stale_busy = existing.status in {"busy", "running"} and not worker_task_active(existing.session_id)
         await WorkerRegistry.update(
-            existing.session_id,
-            role=spec.role,
-            permission_preset=spec.permission_preset,
-            deletable=spec.deletable,
-            memory_key=spec.memory_key or None,
-            skill_tags=list(spec.skill_tags or []),
-            peer_whitelist=list(spec.peer_whitelist or []),
-            **(
-                {"status": "idle", "current_task": None}
-                if stale_busy
-                else {}
-            ),
+            existing.session_id, role=spec.role, permission_preset=spec.permission_preset,
+            deletable=spec.deletable, memory_key=spec.memory_key or None,
+            skill_tags=list(spec.skill_tags or []), peer_whitelist=list(spec.peer_whitelist or []),
+            **({"status": "idle", "current_task": None} if stale_busy else {}),
         )
         return False
-
-    session = await SessionManager.get(spec.session_id, **owner_kwargs)
-    if not session:
-        stale_session = await SessionManager.get(spec.session_id)
-        if stale_session and str(getattr(stale_session, "parent_id", "") or "") == spec.team_id:
-            await SessionManager.delete(spec.session_id)
-        await SessionManager.create(
-            session_id=spec.session_id,
-            parent_id=spec.team_id,
-            agent_name=spec.agent_name,
-            title=spec.title,
-            workdir=spec.workdir,
-            **owner_kwargs,
-            metadata=session_metadata,
-        )
-    else:
-        merged_metadata = dict(getattr(session, "metadata", {}) or {})
-        merged_metadata.update(session_metadata)
-        await SessionManager.update(
-            spec.session_id,
-            **owner_kwargs,
-            agent_name=spec.agent_name,
-            title=spec.title,
-            workdir=spec.workdir,
-            metadata=merged_metadata,
-        )
 
     await WorkerRegistry.create_worker(
         team_id=spec.team_id,

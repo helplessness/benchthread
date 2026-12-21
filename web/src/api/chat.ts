@@ -464,6 +464,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
   });
 
   browserLiveStore.beginObservationTurn(sessionId);
+  sessionStore.setSessionDeliveryTurnRunning(sessionId, true);
   setIsRunning(true);
   setStatus('思考中');
   if (sessionId) contextCompactingSessions.delete(sessionId);
@@ -535,14 +536,14 @@ export async function sendMessage(message: string, options: SendMessageOptions =
         stream,
         output_format: options.output_format,
         outcome_contract: options.outcome_contract,
-        agent_name: agentName,
         model: selectedModel || undefined,
         runtime_id: selectedRuntimeId,
         execution_profile: executionProfile || undefined,
-        reasoning_effort: reasoningEffort,
         route_symphony_on_mcp_tool: routeSymphonyOnMcpTool,
         // These settings belong to TCode Native's task tool, not external backends.
         ...(selectedRuntimeId === 'tcode-native' ? {
+          agent_name: agentName,
+          reasoning_effort: reasoningEffort,
           scheduler_mode: schedulerMode,
           use_swarms: options.use_swarms,
           swarm_topology: options.swarm_topology,
@@ -660,7 +661,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
               ) {
                 sessionStore.setCurrentSessionId(incomingSessionId);
               }
-              if (data.agent_name) {
+              if (data.agent_name && selectedRuntimeId === 'tcode-native') {
                 sessionStore.updateSessionAgent(data.session_id, data.agent_name);
               }
               if (data.model) {
@@ -924,6 +925,11 @@ export async function sendMessage(message: string, options: SendMessageOptions =
             const sanitizedToolCall = sanitizeToolCall(toolEvent.tool_call);
             if (targetSessionId) {
               if (sanitizedToolCall) {
+                const plan = sanitizedToolCall.metadata?.plan_mode;
+                if (typeof plan === 'boolean' && ['plan_enter', 'plan_exit'].includes(sanitizedToolCall.tool_name)) {
+                  sessionStore.setSessions(list => list.map(s => s.session_id === targetSessionId
+                    ? { ...s, metadata: { ...s.metadata, plan_mode: plan } } : s));
+                }
                 updateSessionMessages(targetSessionId, prev => applyAssistantToolEvent(
                   prev, String(toolEvent.message_id || '').trim(), sanitizedToolCall,
                 ));
@@ -2060,7 +2066,7 @@ export async function getChatRuntimeStatus(sessionId: string): Promise<ChatRunti
   // Callers may start polling inside a Solid effect: this snapshot must not
   // subscribe that effect to the runtime state it is about to update.
   const questionAtStart = untrack(() => sessionStore.getSessionRuntimeState(sessionId).questionRequest);
-  const {permissionRequest:permissionAtStart,permissionRevision} = untrack(() => sessionStore.getSessionRuntimeState(sessionId));
+  const {permissionRequest:permissionAtStart,permissionRevision,runningRevision} = untrack(() => sessionStore.getSessionRuntimeState(sessionId));
   const identity = untrack(composerIdentity);
   const pollKey = JSON.stringify([identity, sessionId]);
   const poll = Symbol();
@@ -2104,9 +2110,13 @@ export async function getChatRuntimeStatus(sessionId: string): Promise<ChatRunti
       pending_steer_count: Math.max(0, Number(data.pending_steer_count || 0)),
       pending_queue_count: Math.max(0, Number(data.pending_queue_count || 0)),
     };
-    sessionStore.setSessionDeliveryTurnRunning(sessionId, Boolean(
-      (data.direct_running ?? data.running) || data.harness_running || data.pending_guidance_count,
-    ));
+    // A request started before a socket opened or finished cannot own the next turn.
+    if (latestPermissionPoll.get(pollKey) === poll && !hasActiveChatSocket(sessionId)
+        && sessionStore.getSessionRuntimeState(sessionId).runningRevision === runningRevision) {
+      sessionStore.setSessionDeliveryTurnRunning(sessionId, Boolean(
+        (data.direct_running ?? data.running) || data.harness_running || data.pending_guidance_count,
+      ));
+    }
     // Do not overwrite a newer socket event/answer with an in-flight HTTP snapshot.
     if ('question_request' in data && sessionStore.getSessionRuntimeState(sessionId).questionRequest === questionAtStart) {
       if (normalized.question_requests) {

@@ -191,6 +191,13 @@ class WorkerRegistry:
                 return w
         return None
 
+    @staticmethod
+    def has_other_purpose(metadata: dict[str, Any]) -> bool:
+        """An ordinary delegation or side session cannot be adopted as a team worker."""
+        return any(metadata.get(key) for key in (
+            "side_question", "scheduled_task_session", "delegation_scope", "supervisor_task", "delegation_identity",
+        ))
+
     @classmethod
     async def reconcile_team_sessions(
         cls,
@@ -213,6 +220,8 @@ class WorkerRegistry:
             if not session_id or cls.get(session_id) is not None:
                 continue
             metadata = dict(getattr(session, "metadata", {}) or {})
+            if metadata.get("team_worker_detached") or cls.has_other_purpose(metadata):
+                continue
             registration = metadata.get("team_worker_registration")
             registration = dict(registration) if isinstance(registration, dict) else {}
             agent_name = str(getattr(session, "agent_name", "") or "").strip()

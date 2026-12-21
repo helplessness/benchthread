@@ -39,6 +39,12 @@ async def deliver_draft(turn: TurnState, step: Iteration, reply: Reply) -> Messa
 
 def _restrict_calls(turn: TurnState, step: Iteration, reply: Reply) -> None:
     engine = turn.engine
+    if step.direct_only and reply.calls:
+        # Providers can emit calls to schemas not offered for this turn.
+        reply.calls = [call for call in reply.calls if (call.get("function") or {}).get("name") != "task"] or None
+        if not reply.calls and not reply.content:
+            reply.content = "本轮未执行委派，尚未得到可交付的结果。"
+            reply.partial = True
     if (
         turn.preparing_local
         and not turn.terminal_summary
@@ -115,6 +121,7 @@ async def publish(turn: TurnState, step: Iteration, reply: Reply) -> Message | N
         turn_start_index=turn.start,
         host_tool_dispatch=bool(
             step.browser_route
+            or step.team_request
             or step.followup_action
             or (getattr(engine, "_gui_plan", None) and engine._gui_plan.pending and not engine._gui_plan.disabled)
             or (
@@ -126,6 +133,11 @@ async def publish(turn: TurnState, step: Iteration, reply: Reply) -> Message | N
             or step.desktop_decision.get("source") in {"decision", "stream", "conditional"}
         ),
     )
+    if step.team_request:
+        for call in assistant_msg.tool_calls or []:
+            if call.tool_name == "task" and call.arguments == step.team_request:
+                # Transient host provenance. Never accept this flag from tool arguments or history.
+                call._host_team_request = True
     if step.browser_route == "task" and turn.goal_id:
         marker = (
             "browser_search_goal_id" if turn.sources.queued_read.search_engine else "browser_fallback_goal_id"

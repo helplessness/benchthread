@@ -151,6 +151,19 @@ it('separates background orchestration from an answer that is still generating',
   }
 });
 
+it('does not restore a running badge from a poll that predates the final reply', async () => {
+  const id = 'finished-delegation';
+  let finish!: (response: Response) => void;
+  vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(resolve => { finish = resolve; })));
+  sessionStore.setSessionIsRunning(id, true);
+  sessionStore.setSessionDeliveryTurnRunning(id, true);
+  const poll = getChatRuntimeStatus(id);
+  sessionStore.setSessionIsRunning(id, false);
+  finish(new Response(JSON.stringify({session_id:id, running:true, direct_running:true})));
+  await poll;
+  expect(sessionStore.getSessionRuntimeState(id).deliveryTurnRunning).toBe(false);
+});
+
 it('normalizes detached async work without claiming the chat composer', async () => {
   const id = 'chat-while-computing';
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({

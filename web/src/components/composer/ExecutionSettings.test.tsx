@@ -2,6 +2,18 @@ import { renderToString } from 'solid-js/web';
 import { expect, it } from 'vitest';
 import ExecutionSettings from './ExecutionSettings';
 
+it('keeps the native reasoning control out of external and active-goal requests', () => {
+  const fields = (runtime: string, guiding: boolean) => renderToString(() =>
+    <ExecutionSettings agents={() => []} handleAgentChange={async () => {}}
+      handleReasoningEffortChange={() => {}} guidingGoal={() => guiding}
+      runtime={{selected: () => runtime, available: () => [], error: () => '', pending: () => false, onChange: async () => {}}}
+      model={{selected: () => '', visible: () => [], available: () => [], error: () => '', pending: () => false, onChange: async () => {}}}
+    />);
+  expect(fields('tcode-native', false)).toContain('aria-label="推理强度"');
+  expect(fields('tcode-native', true)).not.toContain('aria-label="推理强度"');
+  expect(fields('external', false)).not.toContain('aria-label="推理强度"');
+});
+
 it('shows service names without putting the stored model reference in visible text or the tooltip', () => {
   const selected = 'desktop-ab1234/text';
   const models = [

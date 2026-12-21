@@ -215,7 +215,7 @@ class Agent:
             else:
                 task_child_policy = "persistent"
         self._task_child_policy = task_child_policy
-        self._plan_mode: bool = bool(session_metadata.get("plan_mode", False))
+        self._plan_mode: bool = agent_info.name == "plan" or bool(session_metadata.get("plan_mode", False))
         self._plan_mode_source: str = str(
             session_metadata.get("plan_mode_source")
             or agent_info.name
@@ -415,11 +415,11 @@ class Agent:
         if not normalized:
             return None
 
+        if getattr(self.agent_info, "tool_scopes", ()) and not self.agent_info.permits_tool_name(normalized):
+            return "deny"
         if self._plan_mode:
             if normalized == "plan_enter":
                 return "deny"
-            if normalized == "plan_exit":
-                return "allow"
             if normalized.startswith("mcp_"):
                 return "deny"
 
@@ -442,7 +442,9 @@ class Agent:
                 "team_memory_read",
                 "list_workers",
             }
-            return "allow" if normalized in allowed_in_plan else "deny"
+            # A plan can narrow a role. It must not override role denials
+            # (or suppress approval) merely because an operation is read-only.
+            return None if normalized in allowed_in_plan else "deny"
 
         if normalized == "plan_exit":
             return "deny"
@@ -595,26 +597,6 @@ class Agent:
         # Average ~4 characters per token
         return len(text) // 4
 
-    # 用途：为权限检查生成工具名及其兼容别名候选。
-    @staticmethod
-    def _permission_alias_candidates(tool_name: str) -> list[str]:
-        normalized = str(tool_name or "").strip()
-        if not normalized:
-            return []
-
-        alias_map = {
-            "write": "edit",
-            "todo_write": "todowrite",
-            "todo_read": "todoread",
-            "todowrite": "todo_write",
-            "todoread": "todo_read",
-        }
-        candidates = [normalized]
-        alias = alias_map.get(normalized)
-        if alias and alias not in candidates:
-            candidates.append(alias)
-        return candidates
-
     # 用途：判断工具名是否符合通配符权限规则。
     @staticmethod
     def _matches_permission_pattern(pattern: str, candidate: str) -> bool:
@@ -708,24 +690,14 @@ class Agent:
         if mode_override == "allow":
             return True
 
-        permissions = dict(self.agent_info.permission or {})
-        action: Optional[str] = None
-        for pattern, value in permissions.items():
-            if isinstance(value, dict):
-                continue
-            if pattern == "*":
-                action = str(value)
-                continue
-            if "*" in pattern or "?" in pattern:
-                if fnmatch.fnmatch(tool_name, pattern):
-                    action = str(value)
-                continue
-            if pattern == tool_name:
-                action = str(value)
-        return action != "deny"
+        return all(ToolRegistry.rules_enable_tool(tool_name, permissions) for permissions in (
+            self.agent_info.permission or {}, *getattr(self.agent_info, "permission_layers", ()),
+        ))
 
     # 用途：判断当前 Agent 是否通过权限配置明确禁用了全部工具。
     def _agent_declares_no_tools(self) -> bool:
+        if () in getattr(self.agent_info, "tool_scopes", ()):
+            return True
         permissions = dict(self.agent_info.permission or {})
         if str(permissions.get("*", "") or "").strip().lower() != "deny":
             return False
@@ -762,6 +734,8 @@ class Agent:
 
     # 用途：根据 Agent 权限判断是否启用默认 Skill 自动加载能力。
     def _default_skill_enabled(self) -> bool:
+        if getattr(self.agent_info, "tool_scopes", ()) and not self.agent_info.permits_tool_name("skill"):
+            return False
         permission = dict(self.agent_info.permission or {})
         return str(permission.get("default_skill", "") or "").strip().lower() == "allow"
 
@@ -2045,8 +2019,13 @@ class Agent:
         for tool in regular_tools:
             if not self._is_tool_enabled_for_agent(tool.id if hasattr(tool, "id") else tool.name):
                 continue
-            description = tool.description
             tool_name = tool.id if hasattr(tool, "id") else tool.name
+            if tool_name == "task" and hasattr(tool, "description_for_scheduler"):
+                description = tool.description_for_scheduler(
+                    getattr(self, "_scheduler_mode", "supervisor"), getattr(self, "_swarm_topology", "concurrent")
+                )
+            else:
+                description = tool.description
             if not intelligent_ui_enabled and tool_name in {"canvas", "intelligent_page"}:
                 continue
             if tool_name == "skill":
@@ -2162,7 +2141,8 @@ class Agent:
         self._tool_definition_candidates = definitions
         # 目录保留完整候选，但专用工具只有激活后才送入模型，避免首轮膨胀。
         activated = self._discovered_tool_ids()
-        if getattr(self, "_subtask_continuation", None):
+        if (getattr(self, "_subtask_continuation", None)
+                or (getattr(self, "_scheduler_mode", "supervisor") != "supervisor" and not goal_routing)):
             activated = list(dict.fromkeys([*activated, "task"]))
         if goal_routing:
             activated = list(dict.fromkeys([*activated, "goal_checkpoint"]))
@@ -2546,11 +2526,18 @@ class Agent:
         mode_override = self._mode_tool_override(tool_name)
         if mode_override in {"allow", "deny"}:
             return mode_override
-        return self._configured_permission_action(tool_name, self.agent_info.permission or {}, patterns, mode_override)
+        action = self._configured_permission_action(tool_name, self.agent_info.permission or {}, patterns, mode_override)
+        for rules in getattr(self.agent_info, "permission_layers", ()):
+            if action == "deny":
+                break
+            override = self._configured_permission_action(tool_name, rules, patterns)
+            if override == "deny" or (override == "ask" and action == "allow"):
+                action = override
+        return action
 
     @classmethod
     def _configured_permission_action(cls, tool_name, rules, patterns=None, fallback=None) -> str:
-        alias_candidates = cls._permission_alias_candidates(tool_name)
+        alias_candidates = ToolRegistry.permission_names(tool_name)
 
         # Safe presentation tools are globally available even for narrowly
         # scoped agents that use `"*": "deny"`. A specific tool/wildcard rule
@@ -2595,14 +2582,14 @@ class Agent:
         self, permission: str, patterns: list[str]
     ) -> bool:
         review_read = permission == 'read' and getattr(self, '_review_read_permissions', False)
+        action = self._resolve_permission_action(permission, patterns)
+        if action == "deny":
+            return False
         if not review_read and permission in self._always_allowed_tools:
             return True
         if not review_read and self._permission_patterns_always_allowed(permission, patterns):
             return True
 
-        action = self._resolve_permission_action(permission, patterns)
-        if action == "deny":
-            return False
         if action == "ask":
             decision = await self._request_permission_decision(
                 permission,
@@ -3058,13 +3045,7 @@ class Agent:
 
         agent_config = ConfigManager.get_agent(resolved_name)
         mcp_agent_config = BuiltinAgents.get_agent_mcp_config(resolved_name, workdir)
-        merged_agent_config: dict[str, Any] = {}
-        if isinstance(agent_config, dict):
-            merged_agent_config.update(agent_config)
-        if isinstance(mcp_agent_config, dict):
-            merged_agent_config.update(mcp_agent_config)
-        if merged_agent_config:
-            agent_info = BuiltinAgents.apply_config(agent_info, merged_agent_config)
+        agent_info = BuiltinAgents.apply_config(agent_info, agent_config, mcp_agent_config)
 
         agent = cls(agent_info, provider, session_id, workdir)
         if initial_plan_mode:

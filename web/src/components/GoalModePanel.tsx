@@ -299,6 +299,7 @@ export default function GoalModePanel(props: {
       }
       if (active()) return send({action: 'guide', goal_id: goal()!.id, ...sources, note: text}, true);
       return send({...sources, objective: text, from_chat: true, max_rounds: rounds(), max_minutes: minutes(),
+        reasoning_effort: sessionStore.selectedReasoningEffort(),
         auto_approve_reviews: autoReviews(), max_auto_computations: autoLimit(),
         ...(experiment() ? {experiment_id:experiment()} : {}),
         ...(criteria().trim() ? {criteria: criteria().trim()} : {})});

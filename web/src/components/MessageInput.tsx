@@ -22,7 +22,7 @@ import SlashCommandMenu from './composer/SlashCommandMenu';
 import { builtinCommands, filterCommands, findCommandTrigger, parseBuiltinCommand, skillCommandItems, type CommandItem } from './composer/slashCommands';
 import { compactSession, getSkillCatalog, type SkillCatalogItem } from '../api/client';
 import { createSignal, createUniqueId, Show, For, onMount, createEffect, onCleanup, createMemo, on, untrack } from 'solid-js';
-import { sendMessage, hasActiveChatSocket, isDesktopPermissionPending, cancelMessage, getAgents, getModels, getChatRuntimes, selectModel, getPluginCommands, pluginPanelQuery, bootstrapSession, closeSessionSubagents, guideRunningSession, askSideQuestion, chatWithSubagent, getTeamCatalog, type ChatRuntimeOption, type PluginCommand } from '../api/client';
+import { sendMessage, hasActiveChatSocket, isDesktopPermissionPending, cancelMessage, getAgents, getModels, getChatRuntimes, selectModel, getPluginCommands, pluginPanelQuery, bootstrapSession, guideRunningSession, askSideQuestion, chatWithSubagent, getTeamCatalog, type ChatRuntimeOption, type PluginCommand } from '../api/client';
 import { sessionWorkspaceId } from '../utils/sessionRuntimeNotices';
 import { getHarnessState, HarnessSwitchApiError, switchHarness, type HarnessStateProjection } from '../api/harness';
 import { sessionStore } from '../stores/session';
@@ -207,6 +207,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   const [modelsLoading, setModelsLoading] = createSignal(false);
   const [nativeModelCatalogSession, setNativeModelCatalogSession] = createSignal<string>();
   const [modelChangePending, setModelChangePending] = createSignal(false);
+  const [agentChangePending, setAgentChangePending] = createSignal(false);
   const [runtimeOptions, setRuntimeOptions] = createSignal<ChatRuntimeOption[]>([
     {
       runtime_id: 'tcode-native',
@@ -1032,78 +1033,31 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     void loadComposerSkills();
   }));
 
-  const cleanupFixedTeamIfNeeded = async (
-    existingSessionId: string | null,
-    previousAgentName: string,
-    nextAgentName: string,
-  ) => {
-    if (
-      !existingSessionId ||
-      !isFixedTeamBootstrapAgent(previousAgentName) ||
-      previousAgentName === nextAgentName
-    ) {
-      return;
-    }
-
-    const result = await closeSessionSubagents(existingSessionId);
-    const removedSessionIds = new Set<string>([
-      ...(result.deleted_session_ids || []),
-      ...((result.removed_worker_session_ids || []).map((item) => String(item || '').trim()).filter(Boolean)),
-    ]);
-
-    for (const sessionId of removedSessionIds) {
-      sessionStore.removeSubagentSession(sessionId);
-    }
-    sessionStore.refreshSubagents();
-  };
-
   const handleAgentChange = async (agentName: string) => {
-    const existingSessionId = sessionStore.currentSessionId();
-    const previousAgentName = sessionStore.currentSession()?.agent_name || sessionStore.selectedAgentName();
-
-    sessionStore.setSelectedAgentName(agentName);
-
-    if (usesFixedScheduler(agentName)) {
-      sessionStore.setSelectedSchedulerMode('supervisor');
-    }
-
-    if (existingSessionId) {
-      sessionStore.updateSessionAgent(existingSessionId, agentName);
-      if (usesFixedScheduler(agentName)) {
-        sessionStore.updateSessionSchedulerMode(existingSessionId, 'supervisor');
-      }
-    }
-
-    if (
-      existingSessionId &&
-      isFixedTeamBootstrapAgent(previousAgentName) &&
-      previousAgentName !== agentName
-    ) {
-      try {
-        await cleanupFixedTeamIfNeeded(existingSessionId, previousAgentName, agentName);
-      } catch (e) {
-        console.error('Failed to close fixed team on agent switch:', e);
-        sessionStore.setStatus('关闭固定团队失败');
-      }
-    }
-
+    if (agentChangePending() || runtimeChangePending() || modelChangePending() || sessionStore.isRunning() || selectedRuntimeId() !== 'tcode-native') return;
+    const sessionId = sessionStore.currentSessionId();
     const fixedTeam = isFixedTeamBootstrapAgent(agentName);
-    if (!existingSessionId) {
+    if (!sessionId) {
+      sessionStore.setSelectedAgentName(agentName);
       if (fixedTeam) sessionStore.setStatus('请先创建并选择一个工作目录会话');
       return;
     }
+    setAgentChangePending(true);
     try {
-      const resp = await bootstrapSession(agentName, existingSessionId);
-      sessionStore.updateSessionAgent(existingSessionId, resp.agent_name || agentName);
-      if (fixedTeam) {
-        sessionStore.refreshSubagents();
-        window.dispatchEvent(new CustomEvent('tcode-open-team-workspace'));
-      }
+      // Bootstrap commits the switch and retires only the outgoing team's workers.
+      const resp = await bootstrapSession(agentName, sessionId);
+      sessionStore.updateSessionAgent(sessionId, resp.agent_name || agentName);
+      if (sessionId !== sessionStore.currentSessionId()) return;
+      sessionStore.setSelectedAgentName(agentName);
+      if (usesFixedScheduler(agentName)) sessionStore.updateSessionSchedulerMode(sessionId, 'supervisor');
+      sessionStore.refreshSubagents();
+      if (fixedTeam) window.dispatchEvent(new CustomEvent('tcode-open-team-workspace'));
     } catch (e) {
       console.error('Failed to switch agent:', e);
-      sessionStore.setStatus(fixedTeam ? '固定团队初始化失败' : '模式切换同步失败');
+      sessionStore.setSessionStatus(sessionId, fixedTeam ? '固定团队初始化失败' : '模式切换同步失败');
+    } finally {
+      setAgentChangePending(false);
     }
-
   };
 
   const handleReasoningEffortChange = (value: 'minimal' | 'low' | 'medium' | 'high') => {
@@ -1127,7 +1081,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   });
 
   const handleRuntimeChange = async (runtimeId: string) => {
-    if (runtimeChangePending()) return;
+    if (runtimeChangePending() || agentChangePending() || modelChangePending() || sessionStore.isRunning()) return;
     const target = runtimeOptions().find(item => item.runtime_id === runtimeId);
     if (!target?.available || !target.enabled) {
       setRuntimeLoadError(target?.diagnostics?.[0] || '该 Harness 未安装或未启用');
@@ -1205,7 +1159,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
 
   const handleModelChange = async (model: string) => {
     if (sessionStore.isRunning()) { sessionStore.setStatus('任务运行中不能切换模型，请等待结束或先停止任务'); return; }
-    if (modelChangePending() || runtimeChangePending() || model === activeModel()) return;
+    if (modelChangePending() || runtimeChangePending() || agentChangePending() || model === activeModel()) return;
     setModelChangePending(true);
     // Invalidate a model-list response that started before this selection.
     modelLoadGeneration += 1;
@@ -1354,6 +1308,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     e.preventDefault();
     const finalMessage = buildFinalMessage();
     if (!finalMessage) return;
+    if (agentChangePending()) { sessionStore.setStatus('正在切换运行模式，请稍后发送'); return; }
     if ((!sessionStore.isRunning() || goalMode()) && permissionPending()) return;
     if (!sessionStore.isRunning() && modelTurnBlock()) return;
     const submittedExcerpts = hasExcerpts();
@@ -2131,6 +2086,9 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
             </details>
             <ExecutionSettings
               agents={agents}
+              agentPending={agentChangePending}
+              goalMode={goalMode}
+              guidingGoal={guidingExistingGoal}
               handleAgentChange={handleAgentChange}
               handleReasoningEffortChange={handleReasoningEffortChange}
               runtime={{selected:selectedRuntimeId,available:runtimeOptions,error:runtimeLoadError,pending:runtimeChangePending,onChange:handleRuntimeChange}}
@@ -2209,6 +2167,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                   disabled={
                     Boolean(modelTurnBlock())
                     || permissionPending()
+                    || agentChangePending()
                     || runtimeChangePending()
                     || modelChangePending()
                     || (!input().trim() && attachedFiles().length === 0)

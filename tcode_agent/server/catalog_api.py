@@ -208,7 +208,8 @@ async def list_agents(
             from .harness_api import _owned_session, harness_projection_for_session
             session = await _owned_session(session_id, request)
             external = harness_projection_for_session(session)["runtime_id"] != "tcode-native"
-        excluded = PluginRegistry.agent_names() if external else set()
+        if external:
+            return {"agents": []}
         hidden_agent_names = {
             agent_name
             for entry in TeamCatalog.list(available_only=True)
@@ -224,14 +225,11 @@ async def list_agents(
             for agent in BuiltinAgents.list()
             if (
                 not agent.hidden
-                and agent.name not in excluded
                 and agent.mode in {AgentMode.PRIMARY, AgentMode.MANAGER}
                 and agent.name not in hidden_agent_names
             )
         ]
         for entry in TeamCatalog.visible_alias_entries():
-            if entry.runtime_agent in excluded:
-                continue
             agents.append(
                 {
                     "name": entry.visible_agent_name,

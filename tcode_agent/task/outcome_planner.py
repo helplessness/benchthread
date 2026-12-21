@@ -71,6 +71,33 @@ _HIGH_RISK_WORDS = re.compile(
     r"delete|purge|overwrite|publish|deploy|send|payment|transfer|authorize|production)",
     re.IGNORECASE,
 )
+# Explicit read-only file constraints are common in delegation briefs.
+# Recognize only a complete prohibition, not a wide window after "don't":
+# a later positive action in the same request must still trigger the floor.
+_PROHIBITED_FILE_MUTATION = re.compile(
+    r"(?:不得|不要|禁止|不允许|严禁|切勿)\s*"
+    r"(?:(?:修改|新建|创建|写入|编辑|移动|删除|覆盖)\s*(?:、|或|和|及|以及)\s*)*"
+    r"(?:修改|新建|创建|写入|编辑|移动|删除|覆盖)\s*(?:任何|任意|原始?|已有|现有|其他|其它|本地)?文件"
+    r"(?=[，。；！、,.!; \t\n]|$)|"
+    r"\b(?:do not|don't|never|must not)\s+"
+    r"(?:(?:modify|create|write|edit|move|delete|overwrite)(?:,?\s+(?:or |and )?))*"
+    r"(?:modify|create|write|edit|move|delete|overwrite)\s+(?:any |existing |other |local )?files?\b(?=[.,!;\s]|$)",
+    re.IGNORECASE,
+)
+
+
+_PRE_RELEASE_REVIEW = re.compile(
+    r"发布前(?:的)?(?:代码|质量|上线)?(?:审查|审核|评审|检查|复核)"
+    r"|\bpre-(?:deployment|release) (?:code )?(?:review|audit|check)\b", re.I,
+)
+
+
+def _requests_high_risk_action(text: str) -> bool:
+    # A review milestone alone is not permission to publish. Preserve any
+    # separate request to deploy, send or otherwise affect external state.
+    return bool(_HIGH_RISK_WORDS.search(_PROHIBITED_FILE_MUTATION.sub("", _PRE_RELEASE_REVIEW.sub("", text))))
+
+
 _DELIVERY_LINK = re.compile(
     r"文件链接|下载链接|产物链接|可打开的[^。；;]{0,20}链接|"
     r"可(?:直接)?(?:点击)?(?:打开|预览|下载)的(?:文件|附件|产物)|"
@@ -83,8 +110,59 @@ _CLEAR_SIMPLE_CHAT = re.compile(
     r"解释|介绍|什么是|为什么|为何|如何|怎么|怎样|(?:explain|what\s+is|why|how\s+to)\b)",
     re.IGNORECASE,
 )
+_DIRECT_TRANSFORM = re.compile(
+    r"^(?:把|将)?(?:[「“『\"《][^”」』\"》\n]{1,600}[”」』\"》]|(?:这|以下|下面|下)(?:段|句|些|文|面)?(?:文字|文本|话|词语|内容)?)?"
+    r"(?:翻译|译成|润色|改写|缩写|改短|转成大写|转成小写)|^(?:translate|rephrase|paraphrase|proofread)\b", re.I,
+)
+_POLITE_PREFIX = re.compile(
+    r"^(?:(?:请问|请|麻烦|帮我|帮忙|简单|简要|简短|用一句话|please\b|briefly\b)\s*)+", re.I,
+)
+_WORKSPACE = re.compile(
+    r"工作区|项目(?:中|里|的|下|代码)|仓库|本地文件|源代码|源码|代码库|目录下|日志文件|现有(?:实现|代码|项目)|"
+    r"\b(?:repository|repo|codebase|workspace|project files|source files|source code)\b|"
+    r"[\w/-]+\.(?:txt|md|csv|tsv|jsonl?|ya?ml|py|[jt]sx?|log|sql|go|rs|java|cpp)\b", re.I,
+)
+# Independent facets, not raw length, token count, or a single "complex" verb.
+_FACETS = tuple(re.compile(pattern, re.I) for pattern in (
+    r"对照|核对|核清|查阅|通读|梳理|逐项|交叉|比对|比较|对比|\b(?:compare|reconcile|cross-check|trace|inspect)\b",
+    r"计算|算出|核算|汇总|估算|统计|推导|\b(?:compute|calculate|aggregate|estimate|derive)\b",
+    r"排查|分析|审查|评估|诊断|根因|定位|差异|偏差|异常|不对|风险|\b(?:analy[sz]e|debug|review|audit|investigate|risks?|root causes?)\b",
+    r"方案|建议|取舍|优化|最优|最划算|决策|优先级|设计|修复|实现|重构|改进|\b(?:fix|implement|refactor|design|optimi[sz]e|recommend\w*|trade-offs?|prioriti[sz]e)\b",
+    r"验证|复核|回归|复现|测试用例|补.{0,4}测试|验算|反例|\b(?:verify|validate|regression|reproduce|test cases?)\b",
+))
+_FOLLOW_ON = re.compile(r"再(?:给|把|做|根据|分析)|然后|最后|据此|根据.{0,12}结果|\b(?:then|based on|followed by)\b", re.I)
+_SIMPLE_CALCULATION = re.compile(
+    r"(?:请|帮我|算一下|算算|计算|一下|what is|calculate|\s)*"
+    r"-?[\d.]+(?:\s*(?:加|减|乘以?|除以?|[+*/×÷−-])\s*-?[\d.]+)+"
+    r"(?:是多少|等于多少|是多少呢|[=？?。！.,，\s]|请|只|回复|回答|数字|结果|answer only|the number)*",
+    re.I,
+)
+_SUPPLIED_MATERIAL = re.compile(
+    r"(?:只|仅|限)(?:能|可|允许)?(?:使用|根据|依据|参考|看|分析|用|基于|从|按)(?:我|本次|本条|这条)?"
+    r"(?:提供|给出|粘贴|贴出|发来|下文|下面|以下|上述|上面|已有|给定|消息|正文|原文|所给|本段|当前对话)|"
+    r"(?:禁止|不要|不能|不用|无需|不得|不允许|别)(?:访问|打开|检索|读取|查看|查阅|搜索|用|使用)(?:任何|本地|项目)?(?:工作区|文件|目录|仓库|工具)|"
+    r"\b(?:(?:use|from|based on) only (?:the )?(?:following|given|supplied|provided|pasted|inline)|"
+    r"(?:do not|don't|without|no) (?:read\w*|open\w*|access\w*|us\w*)? ?(?:any )?(?:files?|tools?|workspace))\b", re.I,
+)
+_WORKSPACE_REQUEST = re.compile(
+    r"工作区(?:中|的|里|下)|(?:通读|查阅|检查|分析|阅读|排查|查看|梳理|核对|审查|对照).{0,22}"
+    r"(?:工作区|仓库|项目(?:的|里|中|下)|代码库|代码文件)|"
+    r"\b(?:read|inspect|review|audit|analy[sz]e|check)\b.{0,32}\b(?:repository|repo|workspace|codebase)\b", re.I,
+)
 _LEVEL_RANK = {"V0": 0, "V1": 1, "V2": 2, "V3": 3}
 _RISK_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+
+
+def work_signals(text: str) -> tuple[str, int, bool, bool]:
+    """Share the conservative multi-step fallback with native task routing."""
+    # Ignore pasted examples and code when the instruction itself is simple.
+    brief = re.split(r"\n\s*\n|^\x60{3}", text.strip(), maxsplit=1, flags=re.M)[0]
+    # Quoted terms are often the object of a translation or definition.
+    # Keep filenames in scope even if they were quoted by the user.
+    actions = re.sub(r'“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|"[^"\n]*"', "", brief)
+    facets = sum(bool(pattern.search(actions)) for pattern in _FACETS)
+    workspace = bool(_WORKSPACE.search(brief)) and not _SUPPLIED_MATERIAL.search(text)
+    return brief, facets, workspace, bool(_FOLLOW_ON.search(actions))
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,15 +410,24 @@ class OutcomeContractPlanner:
         text = str(user_message or "")
         if OutcomeContractPlanner._clearly_simple_chat(text):
             return "V0"
-        if _HIGH_RISK_WORDS.search(text) or _WORKFLOW_WORDS.search(text):
+        if _requests_high_risk_action(text) or _WORKFLOW_WORDS.search(text):
             return "V3"
-        if _COMPLEX_TASK_WORDS.search(text):
+        _, facets, workspace, sequential = work_signals(text)
+        if (_COMPLEX_TASK_WORDS.search(text) or facets >= 3
+                or (facets >= 2 and (workspace or sequential))):
             return "V2"
         return "V0"
 
     @staticmethod
     def _clearly_simple_chat(user_message: str) -> bool:
         text = str(user_message or "").strip()
+        if _SIMPLE_CALCULATION.fullmatch(text):
+            return True
+        text = _POLITE_PREFIX.sub("", text)
+        if _DIRECT_TRANSFORM.match(text):
+            brief, facets, workspace, sequential = work_signals(text)
+            return not (workspace or sequential or facets >= 2 or _requests_high_risk_action(brief)
+                        or _WORKFLOW_WORDS.search(brief) or _MUTATION_WORDS.search(brief))
         opening = _CLEAR_SIMPLE_CHAT.match(text)
         if not opening:
             return False
@@ -354,6 +441,9 @@ class OutcomeContractPlanner:
                     r"(?:请)?只(?:回复|回答)[：:\s]*[^，,。.！？!?；;\n]{1,40}[。.!！]?", rest
                 ) and not any(p.search(rest) for p in (_COMPLEX_TASK_WORDS, _HIGH_RISK_WORDS, _WORKFLOW_WORDS)))
             text = rest
+        _, facets, workspace, sequential = work_signals(text)
+        if facets >= 2 and (workspace or sequential):
+            return False
         clauses = re.split(r"[，,.。！？!?；;\n]+|然后|再帮我|\bthen\b", text, flags=re.I)
         for clause in clauses[1:]:
             action = re.sub(r"^(?:然后|再|请|帮我|please\b|then\b|and\b|\s)+", "", clause, flags=re.I)
@@ -382,8 +472,12 @@ class OutcomeContractPlanner:
             "Classify the user's task for result verification. Do not execute the task. "
             "Return exactly one JSON object with: level (V0|V1|V2|V3), confidence "
             "(0..1), risk_level (low|medium|high|critical), requires_tool_evidence "
-            "(boolean), source_scope (optional: supplied_only when the user limits evidence to material "
-            "already supplied; do not turn that restriction into a tool requirement), published_origin (optional HTTPS repository URL "
+            "(boolean), work_split (direct|parallel|sequential: only propose splitting substantial work "
+            "with distinct investigations or dependent stages. Keep a single question, lookup, "
+            "small edit or simple transformation direct), source_scope (optional: supplied_only when the user limits evidence to material "
+            "already supplied in the message. Files that the user asks you to read in their workspace "
+            "require observation, even if the user forbids edits or outside sources. Do not treat a "
+            "filename as file contents), published_origin (optional HTTPS repository URL "
             "only if the user explicitly requests a checkout of that origin), reason_code (short string), and success_criteria (array of 1-6 "
             "plain-language requirements taken only from the user's intent). V0 is only "
             "for simple conversational answers with no tools or persistent effects; V1 "
@@ -394,7 +488,10 @@ class OutcomeContractPlanner:
             "A tool name, shell capability, strict step ordering or the number of steps "
             "is not in itself a high-risk effect. Bounded local inspection, offline tests "
             "and commands that only print results normally require V2/tool evidence but "
-            "have low consequence. Keep high/critical for material effects such as "
+            "have low consequence. For read-only reviews, distinguish advising whether to "
+            "take a later action from being asked to take it now. A review milestone or the "
+            "importance of a decision alone does not authorize that action. "
+            "Keep high/critical for material effects such as "
             "irreversible changes, sensitive data disclosure, or privileged/shared systems; "
             "do not assume unknown or unbounded execution is safe. Require tool evidence "
             "for actual execution requests. Keep the scope small, not the quality bar: "
@@ -454,13 +551,21 @@ class OutcomeContractPlanner:
         # Verification depth and consequence are different: a workflow can need
         # deeper verification without any irreversible action. Preserve the
         # host's existing conservative floor for hazardous requests.
-        risk_floor = "high" if _HIGH_RISK_WORDS.search(user_message) else "low"
+        risk_floor = "high" if _requests_high_risk_action(user_message) else "low"
         proposed_risk = max((proposed_risk, risk_floor), key=_RISK_RANK.__getitem__)
         if proposed_risk in {"high", "critical"}:
             level = "V3"
         requires_tool_evidence = bool(decision.get("requires_tool_evidence", False)) or (
             not decision and bool(re.search(r"下载|克隆|拉取|\bclone\b|\bdownload\b", user_message, re.I))
         )
+        # A model may call files "supplied" just because their names appear
+        # in the request. Resolve only an explicit workspace instruction here.
+        # User restrictions and caller-supplied contracts retain precedence.
+        brief, facets, workspace, _ = work_signals(user_message)
+        local_review = workspace and facets >= 2 and bool(_WORKSPACE_REQUEST.search(brief))
+        supplied_only = decision.get("source_scope") == "supplied_only" and not local_review
+        if local_review:
+            requires_tool_evidence = True
         # The async completion turn consumes evidence produced outside the current
         # turn.  A turn-local tool_success criterion can never prove that earlier
         # execution and used to force otherwise successful continuations to 5%.
@@ -526,7 +631,7 @@ class OutcomeContractPlanner:
                 "required_proof_level": "P1",
                 "risk_level": proposed_risk,
                 "semantic_validation": "always",
-                "source_policy": {"scope": "supplied_only"} if decision.get("source_scope") == "supplied_only" else {},
+                "source_policy": {"scope": "supplied_only"} if supplied_only else {},
                 "max_repair_attempts": 2,
                 "success_criteria": success_criteria,
                 "metadata": {
@@ -536,6 +641,9 @@ class OutcomeContractPlanner:
                         "level": level,
                         "host_minimum_level": minimum_level,
                         "host_risk_floor": risk_floor,
+                        "work_split": decision.get("work_split") if decision.get("work_split") in (
+                            "direct", "parallel", "sequential",
+                        ) else "",
                     }
                 },
             },

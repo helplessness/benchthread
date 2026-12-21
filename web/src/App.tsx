@@ -593,7 +593,8 @@ export default function App(props: AppProps) {
         sessionStore.setSelectedSchedulerMode(
           getEffectiveSchedulerMode(visibleRestoredAgentName || restoredAgentName, currentSession.scheduler_mode)
         );
-        if (restoredAgentName && isFixedTeamBootstrapAgent(restoredAgentName)) {
+        if (restoredAgentName && isFixedTeamBootstrapAgent(restoredAgentName)
+            && (currentSession.metadata?.harness?.runtime_id || 'tcode-native') === 'tcode-native') {
           void (async () => {
             try {
               const resp = await bootstrapSession(restoredAgentName, currentSession.session_id);

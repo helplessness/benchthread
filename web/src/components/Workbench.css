@@ -548,7 +548,7 @@ html.studio-theme .process-transcript .process-disclosure>span:first-child {
 }
 .process-step[data-state=error] { --step: var(--bench-danger) }
 .process-step:is([data-state=pending],[data-state=skipped]) { --step: var(--bench-subtle) }
-.process-step[data-state=interrupted] { --step: var(--bench-warn) }
+.process-step:is([data-state=interrupted],[data-state=attention]) { --step: var(--bench-warn) }
 .process-step>.process-node {
   position:absolute; left:var(--branch); top:10px; height:14px; width:14px;
   background:color-mix(in srgb,var(--step) 13%,var(--bench-bg)); border-radius:50%;

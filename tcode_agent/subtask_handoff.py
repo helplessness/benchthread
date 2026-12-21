@@ -143,6 +143,8 @@ def validate_async_submission_claim(
         tool_name = str(item.get("tool_name") or "").strip()
         tool_name_lower = tool_name.lower()
         metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        if tool_execution_skipped(state, metadata):
+            continue
         route_mode = str(metadata.get("route_mode") or "").strip().lower()
         is_submission_evidence = bool(
             "submit_job" in tool_name_lower
@@ -278,6 +280,12 @@ def compact_subtask_tool_metadata(metadata: Any) -> dict[str, Any]:
         "tracker",
         "workdir",
         "permission_denied",
+        "synthetic",
+        "execution_skipped",
+        "human_review_required",
+        "goal_action_confirmation_required",
+        "sandbox_policy_blocked",
+        "mcp_sandbox_blocked",
         "denied_tool",
         "policy_source",
         "terminal_tool_error",
@@ -310,6 +318,36 @@ def compact_subtask_tool_metadata(metadata: Any) -> dict[str, Any]:
     }
 
 
+def tool_execution_skipped(state, metadata: dict) -> bool:
+    return getattr(state, "value", state) in ("pending", "skipped") or any(metadata.get(key) for key in (
+        "synthetic", "execution_skipped", "permission_denied", "human_review_required",
+        "goal_action_confirmation_required", "sandbox_policy_blocked", "mcp_sandbox_blocked",
+    ))
+
+
+def compact_delegated_trace(trace: list, *, details: int = 40) -> list[dict]:
+    """Bound detailed receipts, retaining one payload-free later attempt per tool and outcome."""
+    rows = [row for row in trace[:details] if isinstance(row, dict)]
+    attempts = {}
+    for index in range(details, len(trace)):
+        row = trace[index]
+        if not isinstance(row, dict):
+            continue
+        name, state = str(row.get("tool_name") or "").strip(), str(row.get("state") or "")
+        metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        if not name or tool_execution_skipped(state, metadata):
+            continue
+        receipt = {k: row[k] for k in ("tool_name", "call_id", "state", "session_id", "agent", "attempt") if k in row}
+        if row.get("error_preview"):
+            receipt["state"] = "error"
+        if not details and row.get("observed_source_records") and index >= len(trace) - 40:
+            receipt["observed_source_records"] = row["observed_source_records"]
+            rows.append(receipt)
+        else:
+            attempts[name, receipt.get("state") == "error" or state == "failed"] = receipt
+    return rows + list(attempts.values())
+
+
 def build_subtask_tool_trace(
     messages: list[Any],
     *,
@@ -319,6 +357,7 @@ def build_subtask_tool_trace(
 
     trace: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
+    nested_seen: set[tuple[str, str]] = set()
     for message in messages or []:
         message_id = str(getattr(message, "id", "") or "").strip()
         for tool_call in getattr(message, "tool_calls", None) or []:
@@ -375,41 +414,35 @@ def build_subtask_tool_trace(
             )
             if not isinstance(nested_trace, list):
                 continue
-            for nested_raw in nested_trace[:40]:
-                if not isinstance(nested_raw, dict):
-                    continue
+            for nested_raw in compact_delegated_trace(nested_trace):
                 nested = json_safe_handoff_value(nested_raw)
                 if not isinstance(nested, dict):
                     continue
                 if tool_name not in DELEGATED_SOURCE_TOOLS:
                     nested.pop("observed_source_records", None)
                 nested_tool = str(nested.get("tool_name") or "").strip()
-                nested_call_id = str(nested.get("call_id") or "").strip()
-                nested_key = (message_id, nested_call_id, nested_tool)
-                if not nested_tool or nested_key in seen:
-                    continue
-                seen.add(nested_key)
                 if attempt is not None and nested.get("attempt") in (None, ""):
                     nested["attempt"] = max(1, int(attempt))
+                nested_key = (message_id, _trace_identity(nested))
+                if not nested_tool or nested_key in nested_seen:
+                    continue
+                nested_seen.add(nested_key)
                 trace.append(nested)
     return trace
 
 
 def _trace_identity(item: dict[str, Any]) -> str:
-    attempt = str(item.get("attempt") or "").strip()
-    attempt_prefix = f"attempt:{attempt}:" if attempt else ""
+    # Call IDs are scoped to a provider conversation, not the parent swarm.
+    scope = [str(item.get(key) or "").strip() for key in ("session_id", "agent", "attempt", "tool_name")]
     call_id = str(item.get("call_id") or "").strip()
     if call_id:
-        return f"{attempt_prefix}call:{call_id}"
+        return json.dumps([*scope, "call", call_id])
     arguments = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
     try:
         args_key = json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=str)
     except Exception:
         args_key = str(arguments)
-    return (
-        f"{attempt_prefix}"
-        f"tool:{str(item.get('tool_name') or '').strip()}:{args_key}"
-    )
+    return json.dumps([*scope, "args", args_key])
 
 
 def _trace_richness(item: dict[str, Any]) -> tuple[int, int]:
@@ -520,7 +553,7 @@ def completed_subtask_work(
         output_preview = str(item.get("output_preview") or "").strip()
         error_preview = str(item.get("error_preview") or "").strip()
         metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-        if bool(metadata.get("awaiting_input") or metadata.get("waiting_for_user")):
+        if tool_execution_skipped(state, metadata) or metadata.get("awaiting_input") or metadata.get("waiting_for_user"):
             continue
         if not tool_name or error_preview:
             continue

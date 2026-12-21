@@ -5,7 +5,12 @@ export interface VerificationSettings {
   effective?: {
     state: 'disabled' | 'partial' | 'enabled';
     stages: Record<string, { enabled: boolean; reason: string }>;
-    policy: { max_tokens: number; timeout: number; repairs: number };
+    policy: {
+      max_tokens: number;
+      timeout: number;
+      repairs: number;
+      deepseek_v4_source_review?: { max_tokens: number; timeout: number };
+    };
   };
 }
 

@@ -297,13 +297,7 @@ def _resolve_agent_info(requested_name: str, workdir: str) -> tuple[Any, str, bo
 
     agent_config = ConfigManager.get_agent(effective_name)
     mcp_agent_config = BuiltinAgents.get_agent_mcp_config(effective_name, workdir)
-    merged_agent_config: dict[str, Any] = {}
-    if isinstance(agent_config, dict):
-        merged_agent_config.update(agent_config)
-    if isinstance(mcp_agent_config, dict):
-        merged_agent_config.update(mcp_agent_config)
-    if merged_agent_config:
-        agent_info = BuiltinAgents.apply_config(agent_info, merged_agent_config)
+    agent_info = BuiltinAgents.apply_config(agent_info, agent_config, mcp_agent_config)
 
     return agent_info, selector or agent_info.name, initial_plan_mode
 

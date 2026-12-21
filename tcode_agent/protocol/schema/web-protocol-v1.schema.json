@@ -1207,6 +1207,25 @@
           "title": "Session Outcome Status",
           "type": "string"
         },
+        "last_delegation_status": {
+          "anyOf": [
+            {
+              "enum": [
+                "failed",
+                "partial",
+                "cancelled",
+                "blocked",
+                "awaiting_input"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last Delegation Status"
+        },
         "session_outcome_updated_at": {
           "default": 0,
           "title": "Session Outcome Updated At",

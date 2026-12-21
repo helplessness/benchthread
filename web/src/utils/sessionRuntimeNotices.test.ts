@@ -55,6 +55,13 @@ const summary: SessionTaskRuntimeSummary = {
 };
 
 describe('session runtime notices', () => {
+  it('shows partial delegation in an otherwise completed chat', () => {
+    const current = {...summary, session_outcome_status: 'completed', last_delegation_status: 'partial' as const};
+    expect(taskRuntimeSessionOutcomeBadge({...current, last_delegation_status: 'awaiting_input'})?.label).toBe('委派等待输入');
+    expect(taskRuntimeSessionOutcomeBadge({...current, last_delegation_status: 'blocked'})?.label).toBe('委派受阻');
+    expect(taskRuntimeSessionOutcomeBadge(current)).toMatchObject({status: 'partial', label: '委派部分完成'});
+    expect(taskRuntimeSessionOutcomeBadge({...current, session_outcome_status:'failed'})?.status).toBe('failed');
+  });
   it('projects the final goal badge without changing ordinary turn badges', () => {
     const partial = { ...summary, session_outcome_status: 'partial' };
     expect(taskRuntimeSessionOutcomeBadge(partial, 'completed')).toMatchObject({ status: 'completed', label: '已完成验收' });

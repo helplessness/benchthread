@@ -295,6 +295,10 @@ _DESKTOP_TERMS = (
 _ORCHESTRATION_TERMS = (
     "委派",
     "协作",
+    "分工",
+    "蜂群",
+    "群体",
+    "swarm",
     "成员",
     "团队",
     "子代理",
@@ -634,6 +638,8 @@ class ToolDefinitionRouter:
         if not self.enabled or result.categories == ["text"] or result.estimated_tokens <= self.budget_tokens:
             return result
         protected = set(required) | {"capability_catalog", "skill", "question", "task_wait", "read", "inspect_file"}
+        if "orchestration" in result.categories:
+            protected.update({"task", "assign_task", "create_worker"})
         from ..runtime.computer import COMPUTER_MODEL_TOOLS
         if COMPUTER_MODEL_TOOLS.intersection(tool.name for tool in result.tools):
             # Keep the admitted observe/action/input/control loop intact. Dropping

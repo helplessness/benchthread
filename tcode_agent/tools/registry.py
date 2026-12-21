@@ -387,10 +387,14 @@ class ToolRegistry(metaclass=WorkspaceRegistryMeta):
 
         if agent:
             tools = [t for t in tools if t.available_to_agent(agent.name)]
+            if getattr(agent, "tool_scopes", ()):
+                tools = [t for t in tools if agent.permits_tool_name(t.id)]
             disabled = cls._get_disabled_tools(agent.permission)
             for tool_id in cls._globally_safe_tool_ids:
                 if cls._explicit_permission_action(agent, tool_id) != "deny":
                     disabled.discard(tool_id)
+            for rules in getattr(agent, "permission_layers", ()):
+                disabled.update(cls._get_disabled_tools(rules))
             tools = [t for t in tools if t.id not in disabled]
 
         if execution_profile:
@@ -562,52 +566,38 @@ class ToolRegistry(metaclass=WorkspaceRegistryMeta):
         """Get all tool IDs"""
         return [t.id for t in cls.all(agent, execution_profile=execution_profile)]
 
+    @staticmethod
+    def permission_names(tool_name: str) -> tuple[str, ...]:
+        """Aliases apply to permission rules only. Task allowlists use exact tool names."""
+        name = str(tool_name or "").strip()
+        alias = {
+            "write": "edit",
+            "todo_write": "todowrite", "todo_read": "todoread",
+            "todowrite": "todo_write", "todoread": "todo_read",
+        }.get(name)
+        return (name, alias) if alias else (name,)
+
+    @classmethod
+    def rules_enable_tool(cls, tool_name: str, permissions: dict[str, Any]) -> bool:
+        # Visibility is conservative for path rules. At execution time the
+        # actual path must still pass the agent's permission decision.
+        names = cls.permission_names(tool_name)
+        enabled = True
+        for pattern, value in permissions.items():
+            if not any(fnmatch.fnmatch(name, str(pattern)) for name in names):
+                continue
+            if isinstance(value, dict):
+                enabled = any(str(v).strip().lower() in {"allow", "ask"} for v in value.values())
+            elif isinstance(value, str):
+                enabled = value.strip().lower() != "deny"
+        return enabled
+
     @classmethod
     def _get_disabled_tools(cls, permissions: dict[str, Any]) -> set[str]:
-        """Get set of disabled tool IDs based on permissions
-
-        Supports:
-        - Simple allow/deny: {"tool_name": "deny"}
-        - Wildcard patterns: {"*": "allow", "specific_tool": "deny"}
-        - Nested permissions: {"bash": {"git*": "allow", "*": "deny"}}
-        """
-        disabled = set()
-        tool_ids = set(cls._tools.keys()) | set(cls._custom_tools.keys())
-        if not tool_ids:
-            return disabled
-
-        rules: list[tuple[str, str]] = []
-        for key, value in permissions.items():
-            if isinstance(value, dict):
-                nested_actions = {
-                    str(action or "").strip().lower()
-                    for action in value.values()
-                    if isinstance(action, str)
-                }
-                rules.append(
-                    (key, "allow" if nested_actions.intersection({"allow", "ask"}) else "deny")
-                )
-                continue
-            if isinstance(value, str):
-                rules.append((key, value))
-
-        for tool_id in tool_ids:
-            action: Optional[str] = None
-            for pattern, value in rules:
-                if pattern == "*":
-                    action = value
-                    continue
-                if "*" in pattern or "?" in pattern:
-                    if fnmatch.fnmatch(tool_id, pattern):
-                        action = value
-                    continue
-                if pattern == tool_id:
-                    action = value
-
-            if action == "deny":
-                disabled.add(tool_id)
-
-        return disabled
+        if not permissions:
+            return set()
+        return {name for name in cls._tools.keys() | cls._custom_tools.keys()
+                if not cls.rules_enable_tool(name, permissions)}
 
     @classmethod
     def clear(cls):

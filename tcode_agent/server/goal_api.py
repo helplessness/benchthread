@@ -39,6 +39,7 @@ class GoalSources(BaseModel):
 
 
 class GoalStart(GoalSources):
+    reasoning_effort: Literal["minimal", "low", "medium", "high"] = "medium"
     objective: str = Field(min_length=1, max_length=4000)
     criteria: str = Field(default='完成用户研究目标中的要求，结论必须有可核验证据；不明确时先询问用户，不得虚构实验结果。', min_length=1, max_length=4000)
     from_chat: bool = False
@@ -194,6 +195,7 @@ async def _create_goal(session_id, body, request):
     now = time.time()
     goal = dict(schema='tcode.goal-mode.v1', id='goal-' + uuid.uuid4().hex, objective=body.objective.strip(), criteria=body.criteria.strip(),
                 max_rounds=body.max_rounds, steps_per_round=body.steps_per_round, rounds_used=0,
+                reasoning_effort=body.reasoning_effort,
                 deadline=now + body.max_minutes * 60, created_at=now, updated_at=now,
                 status='ready', progress='', next_step='', reason='', run_ids=[],
                 auto_approve_reviews=body.auto_approve_reviews, max_auto_computations=body.max_auto_computations)

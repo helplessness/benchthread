@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..agent.agents import BuiltinAgents
+from ..types import AgentMode
 from ..session.manager import SessionManager
 from ..workspace.manager import AgentWorkspaceManager
 from ..session.revision_archive import RevisionArchiveStore
@@ -326,7 +327,8 @@ async def list_subagents(request: Request, parent_session_id: str = Query(...)):
     sub_sessions = [
         session
         for session in descendants
-        if _session_matches_active_fixed_team(
+        if not (session.metadata or {}).get("team_worker_detached")
+        and _session_matches_active_fixed_team(
             session.id,
             team_key=active_team_key,
             worker_name=str(getattr(WorkerRegistry.get(session.id), "name", "") or ""),
@@ -423,8 +425,20 @@ async def bootstrap_session(payload: BootstrapSessionRequest, request: Request):
         timeout=plugin_bootstrap_wait_seconds(),
     )
     agent_name = TeamCatalog.resolve_bootstrap_agent_name(requested_agent_name) or "build"
+    target = BuiltinAgents.get(agent_name)
+    if target is None or target.mode not in {AgentMode.PRIMARY, AgentMode.MANAGER}:
+        raise HTTPException(400, "请选择可用的主 Agent 或团队模式")
     session_id = str(payload.session_id or uuid.uuid4())
     persisted = await SessionManager.get(session_id, **session_owner)
+    if not persisted and payload.session_id and await SessionManager.get(session_id):
+        raise HTTPException(404, "Session not found")
+    if persisted:
+        if persisted.parent_id:
+            raise HTTPException(409, "子会话不能切换主会话模式")
+        session_workspace_owner = _session_owner_kwargs_from_session(persisted)
+        from .harness_api import harness_projection_for_session
+        if harness_projection_for_session(persisted)["runtime_id"] != "tcode-native":
+            raise HTTPException(409, "请切回 TCode 后再选择原生运行模式")
     previous_agent_name = str(
         (
             ServerState.sessions.get(session_id, {}).get("agent_name")
@@ -453,16 +467,18 @@ async def bootstrap_session(payload: BootstrapSessionRequest, request: Request):
     else:
         resolved_workdir = await _resolve_session_workdir(session_id, workspace_context)
 
-    session = ServerState.get_or_create_session(
-        session_id,
-        agent_name,
-        workdir=resolved_workdir,
-    )
-    session["agent_name"] = agent_name
+    if persisted and previous_agent_name != agent_name and _is_chat_session_busy(session_id):
+        raise HTTPException(409, "会话正在运行，请在本轮完成后切换模式")
+    if persisted and persisted.workdir and persisted.workdir != resolved_workdir:
+        raise HTTPException(409, "session workdir is immutable")
+    scheduler = (persisted.metadata.get("scheduler_mode") if persisted else payload.scheduler_mode) or "supervisor"
+    if TeamCatalog.uses_forced_scheduler(agent_name):
+        scheduler = "supervisor"
+    session = ServerState.get_or_create_session(session_id, workdir=resolved_workdir, scheduler_mode=scheduler)
     session["workdir"] = resolved_workdir
     session["tenant_id"] = workspace_context.tenant_id
     session["user_id"] = workspace_context.user_id
-    session["workspace_id"] = workspace_context.workspace_id
+    session["workspace_id"] = session_workspace_owner.get("workspace_id", workspace_context.workspace_id)
 
     if not persisted:
         await SessionManager.create(
@@ -471,20 +487,13 @@ async def bootstrap_session(payload: BootstrapSessionRequest, request: Request):
             title="New Chat",
             agent_name=agent_name,
             workdir=resolved_workdir,
+            metadata={"scheduler_mode": scheduler, "plan_mode": agent_name == "plan"},
             tenant_id=workspace_context.tenant_id,
             user_id=workspace_context.user_id,
             workspace_id=workspace_context.workspace_id,
         )
-    else:
-        existing_workdir = str(getattr(persisted, "workdir", "") or "").strip()
-        if existing_workdir and existing_workdir != resolved_workdir:
-            raise HTTPException(409, "session workdir is immutable")
-        await SessionManager.update(
-            session_id,
-            **session_workspace_owner,
-            agent_name=agent_name,
-            workdir=existing_workdir or resolved_workdir,
-        )
+    elif not persisted.workdir:
+        await SessionManager.update(session_id, **session_workspace_owner, workdir=resolved_workdir)
 
     if previous_agent_name and previous_agent_name != agent_name:
         await _record_agent_mode_switch(
@@ -511,16 +520,18 @@ async def bootstrap_session(payload: BootstrapSessionRequest, request: Request):
                 owner_kwargs=session_workspace_owner,
             )
 
+    session["agent_name"] = agent_name
     created_count = await _bootstrap_fixed_team_workers(session_id, agent_name)
 
     return {
         "session_id": session_id,
         "agent_name": agent_name,
+        "scheduler_mode": session["scheduler_mode"],
         "workdir": resolved_workdir,
         "workdir_name": _workdir_name_from_path(resolved_workdir, workspace_context),
         "tenant_id": workspace_context.tenant_id,
         "user_id": workspace_context.user_id,
-        "workspace_id": workspace_context.workspace_id,
+        "workspace_id": session["workspace_id"],
         "workers_created": created_count,
     }
 
@@ -555,12 +566,14 @@ async def chat_with_subagent(payload: SubagentChatRequest, request: Request):
         raise HTTPException(409, "Subagent session has no execution parent")
     sub_session_owner = _session_owner_kwargs_from_session(sub_session)
 
-    if _is_chat_session_busy(sub_session.id):
+    if _is_chat_session_busy(sub_session.id) or ServerState.get_session_lock(sub_session.id).locked():
         raise HTTPException(409, "Subagent is already busy; use guidance to continue")
 
     metadata = getattr(sub_session, "metadata", {}) or {}
     if not isinstance(metadata, dict):
         metadata = {}
+    if metadata.get("team_worker_detached"):
+        raise HTTPException(409, "该成员已退出团队，可查看历史记录")
     if metadata.get("side_question"):
         # The tab may have been opened before the main conversation advanced.
         # Refresh its background at each turn without copying raw tool history.

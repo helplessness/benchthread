@@ -6,7 +6,6 @@ import os
 import re
 import time
 import uuid
-from dataclasses import replace
 from datetime import datetime
 from typing import Any, Callable, Dict, Optional
 
@@ -1564,15 +1563,13 @@ def _fresh_worker_messages(previous_messages: list[Any], result_summary: str = "
     if not previous_messages:
         return []
     summary = _truncate_for_prompt(result_summary, 480, label="previous worker summary")
-    if not summary:
-        return []
     return [
         Message(
-            role="system",
+            role="system", summary=True, id=str(uuid.uuid4()),
             content=(
                 "[Worker context reset]\n"
                 "历史消息已归档，避免上下文累积过大。当前任务请只依据最新 Task Contract、Resource Context 和 Worker Memory。\n"
-                f"上一任务摘要：{summary}"
+                + (f"上一任务摘要：{summary}" if summary else "")
             ),
         )
     ]
@@ -1586,13 +1583,14 @@ async def _reset_worker_session_for_new_task(session, worker) -> Any:
     )
     if existing_messages == next_messages:
         return session
-    session.messages = list(next_messages)
+    # Keep the complete UI transcript via the existing compaction projection.
+    # Do not overwrite the live object before SessionManager preserves it.
     await SessionManager.update(
         worker.session_id,
         messages=list(next_messages),
         last_active_at=float(datetime.now().timestamp()),
     )
-    return session
+    return await SessionManager.get(worker.session_id)
 
 
 def _build_retry_prompt(
@@ -1885,13 +1883,7 @@ def _retry_reason_summary(review: dict[str, Any]) -> str:
 
 
 def _apply_allowed_tools_to_worker_agent(agent_info, allowed_tools: Any):
-    normalized = _normalize_allowed_tools(allowed_tools)
-    if normalized == "all":
-        return agent_info
-    permission = {"*": "deny"}
-    for tool_name in normalized:
-        permission[str(tool_name)] = "allow"
-    return replace(agent_info, permission=permission)
+    return BuiltinAgents.apply_allowed_tools(agent_info, _normalize_allowed_tools(allowed_tools))
 
 
 async def _build_worker_agent(
@@ -1909,16 +1901,12 @@ async def _build_worker_agent(
 ):
     """Prepare session + Agent for a worker. Returns (session, agent)."""
     session = await SessionManager.get(worker.session_id)
-    if not session:
-        session = await SessionManager.create(
-            session_id=worker.session_id,
-            parent_id=team_id,
-            agent_name=f"worker_{worker.name}",
-            title=f"Worker: {worker.name} ({worker.role})",
-            workdir=workdir,
-        )
-    else:
-        session = await _reset_worker_session_for_new_task(session, worker)
+    if not session or session.parent_id != team_id or SessionManager.is_archived_session(session):
+        raise ValueError("无法恢复当前团队的成员会话，未启动任务")
+    scoper_info = WorkerScoper.for_session(session, worker)
+    if not scoper_info:
+        raise ValueError("该团队成员的角色不可用，未启动任务")
+    session = await _reset_worker_session_for_new_task(session, worker)
 
     handoff_payload = dict(handoff or {}) if isinstance(handoff, dict) else {}
     if handoff_payload or workspace_metadata:
@@ -1935,16 +1923,7 @@ async def _build_worker_agent(
         session.metadata = metadata
         await SessionManager.update(worker.session_id, metadata=metadata)
 
-    scoper_info = BuiltinAgents.get(getattr(session, "agent_name", "") or "")
-    if not scoper_info:
-        scoper_info = WorkerScoper.build_worker_agent_info(
-            worker.name,
-            worker.role,
-            worker.permission_preset,
-            peer_whitelist=worker.peer_whitelist,
-        )
-        BuiltinAgents.register_custom(scoper_info, source="team")
-
+    scoper_info = BuiltinAgents.with_delegation_rules(scoper_info, workdir)
     if handoff_payload:
         contract = dict(handoff_payload.get("contract") or {}) if isinstance(handoff_payload.get("contract"), dict) else {}
         scoper_info = _apply_allowed_tools_to_worker_agent(

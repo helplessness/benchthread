@@ -75,17 +75,26 @@ def _call_rows(session: Any, payload: dict | None = None) -> list[dict]:
             conn.close()
 
 
-def verification_policy(mode: str, *, model: str = "") -> dict:
+def verification_policy(mode: str, *, model: str = "", deepseek_source_review: bool = False) -> dict:
     policy = dict(VERIFICATION_POLICIES[mode])
     # DeepSeek V4 counts thinking and the final JSON in the same output cap.
     # Use the existing independent-review allowance unless explicitly capped.
-    thinking_output = is_deepseek_v4(model)
+    deepseek_source_review = deepseek_source_review and mode != 'light'
+    thinking_output = is_deepseek_v4(model) or deepseek_source_review
     if thinking_output:
         policy["max_tokens"] = 65536
+    # Only the final multi-source judge uses thinking for reconciliation.
+    # Honour an explicit longer operator timeout there without extending
+    # the defaults or any worker, retry, or light-mode budget.
+    timeout_default = 90
+    if deepseek_source_review:
+        timeout_default = policy["timeout"]
+        policy["timeout"] = 180
+        policy["max_tokens"] = 8192
     for key, env, default, low, high in (
         ("max_tokens", "TCODE_OUTCOME_VALIDATOR_MAX_TOKENS",
          65536 if thinking_output else 2048, 512, 65536 if thinking_output else 4096),
-        ("timeout", "TCODE_OUTCOME_VALIDATOR_TIMEOUT_SECONDS", 90, 5, 300),
+        ("timeout", "TCODE_OUTCOME_VALIDATOR_TIMEOUT_SECONDS", timeout_default, 5, 300),
     ):
         try:
             cap = int(os.environ.get(env, str(default))) if key == "max_tokens" else float(os.environ.get(env, str(default)))
@@ -120,6 +129,9 @@ def effective_verification_settings(settings: dict) -> dict:
     eligible = [value for key, value in stages.items() if not (key == "planner" and mode == "light")]
     state = "disabled" if not enabled else "enabled" if all(item["enabled"] for item in eligible) else "partial"
     policy = verification_policy(mode)
+    if stages["guard"]["enabled"] and mode != "light":
+        limits = verification_policy(mode, deepseek_source_review=True)
+        policy["deepseek_v4_source_review"] = {k: limits[k] for k in ("max_tokens", "timeout")}
     return {"state": state, "stages": stages, "policy": policy,
             "workflow_condition": "requires_explicit_confirmation",
             "advisory": True, "worker_execution_retries": 0}

@@ -34,6 +34,7 @@ from .tools import execution, loop_guard
 from ..types import Message, ToolCall, ToolResult, ToolState, Usage
 from .turn_driver import TurnDriver
 from ..runtime.asset_history import record_asset_turn
+from ..runtime.task_runtime import TERMINAL_TURN_STATES
 
 # Preserve the original engine import paths for goal mode, adapters and plugins.
 from .turn.policy import (  # noqa: F401
@@ -60,14 +61,20 @@ from .turn.policy import (  # noqa: F401
 
 TURN_STATE_METADATA_KEY = "active_turn"
 LAST_TURN_METADATA_KEY = "last_turn"
-TERMINAL_TURN_STATES = {
-    "completed",
-    "partial",
-    "blocked",
-    "failed",
-    "interrupted",
-    "cancelled",
-}
+
+
+async def _turn_io(operation, *args, **kwargs):
+    """Wait off-loop for the journal lock, including when a member is cancelled."""
+    task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            with suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(task)
+        if not task.cancelled():
+            task.exception()
+        raise
 
 
 class AgentHarnessEngine:
@@ -436,8 +443,8 @@ class AgentHarnessEngine:
                 "running",
                 repair_attempt=repair_attempt,
             )
-            self._append_session_event(
-                "outcome.goal.verification_requested",
+            await _turn_io(
+                self._append_session_event, "outcome.goal.verification_requested",
                 payload={
                     "contract_id": contract.contract_id,
                     "goal_id": contract.goal_id,
@@ -514,9 +521,12 @@ class AgentHarnessEngine:
         self.agent._last_outcome_status = validation.verdict
         self.agent._last_outcome_validation = payload
         self.agent._last_outcome_contract = contract.to_dict()
+        # Keep all results of one validation together. Appending each criterion
+        # separately rereads the entire journal and can race a sibling's write.
+        events = []
         for criterion_result in validation.criterion_results:
-            self._append_session_event(
-                "outcome.criterion.verification_completed",
+            events.append(dict(
+                event_type="outcome.criterion.verification_completed",
                 payload={
                     "contract_id": contract.contract_id,
                     "goal_id": contract.goal_id,
@@ -529,9 +539,9 @@ class AgentHarnessEngine:
                     "criterion_id": str(criterion_result.get("criterion_id") or ""),
                     "status": str(criterion_result.get("status") or ""),
                 },
-            )
-        self._append_session_event(
-            "turn.outcome_validation",
+            ))
+        events.append(dict(
+            event_type="turn.outcome_validation",
             payload={
                 "validation": payload,
                 "contract": contract.to_dict(),
@@ -541,10 +551,10 @@ class AgentHarnessEngine:
                 "repair_attempt": repair_attempt,
             },
             metadata={"verdict": validation.verdict},
-        )
+        ))
         if guard_is_enabled:
-            self._append_session_event(
-                (
+            events.append(dict(
+                event_type=(
                     "outcome.goal.satisfied"
                     if validation.goal_status == "SATISFIED"
                     else "outcome.goal.verification_failed"
@@ -559,7 +569,9 @@ class AgentHarnessEngine:
                     "repair_attempt": repair_attempt,
                 },
                 metadata={"goal_status": validation.goal_status},
-            )
+            ))
+        await _turn_io(self._append_session_events, events, session=session)
+        if guard_is_enabled:
             await self._emit_outcome_progress(
                 validation.verdict,
                 validation=payload,
@@ -2003,25 +2015,27 @@ class AgentHarnessEngine:
         session: Optional[Any] = None,
     ) -> None:
         """向中央 Canonical Session Log 追加一条 Owner 约束事件。"""
+        self._append_session_events([{
+            "event_type": event_type, "payload": payload or {}, "metadata": metadata or {},
+            "causation_id": str((payload or {}).get("turn_id") or ""),
+        }], session=session)
 
+    def _append_session_events(self, events: list[dict[str, Any]], *, session=None) -> None:
         try:
             from ..session.events import SessionEventStore
 
-            SessionEventStore.append(
+            SessionEventStore.append_batch(
                 session_id=str(
                     getattr(self.agent, "session_id", "")
                     or getattr(session, "id", "")
                     or ""
                 ),
-                event_type=event_type,
-                payload=payload or {},
-                metadata=metadata or {},
+                events=events,
                 owner={
                     "tenant_id": str(getattr(session, "tenant_id", "") or ""),
                     "user_id": str(getattr(session, "user_id", "") or ""),
                     "workspace_id": str(getattr(session, "workspace_id", "") or ""),
                 },
-                causation_id=str((payload or {}).get("turn_id") or ""),
             )
         except Exception:
             pass
@@ -2120,12 +2134,14 @@ class AgentHarnessEngine:
             snapshot["error"] = str(error)[:2000]
 
         terminal = snapshot["state"] in TERMINAL_TURN_STATES or clear_active
-        if normalized_state in {"interrupted", "cancelled"} and user_message_id:
-            for message in self.agent.messages:
+        if normalized_state in TERMINAL_TURN_STATES and user_message_id:
+            for message in reversed(self.agent.messages):
                 if message.id == user_message_id and message.role == "user":
-                    message.metadata = {**(message.metadata or {}), "turn_interruption": {
-                        "turn_id": turn_id, "state": normalized_state,
-                    }}
+                    message.metadata = {**(message.metadata or {}), "outcome_status": normalized_state}
+                    if normalized_state in {"interrupted", "cancelled"}:
+                        message.metadata["turn_interruption"] = {
+                            "turn_id": turn_id, "state": normalized_state,
+                        }
                     break
         if terminal:
             metadata[LAST_TURN_METADATA_KEY] = snapshot
@@ -3221,6 +3237,7 @@ class AgentHarnessEngine:
         if normalized_completion not in TERMINAL_TURN_STATES:
             normalized_completion = "completed"
         self.agent._last_outcome_status = normalized_completion
+        final_message.metadata = {**(final_message.metadata or {}), "outcome_status": normalized_completion}
         if turn_id:
             await self._capture_research_turn_route(
                 user_message=user_message,
@@ -3366,8 +3383,8 @@ class AgentHarnessEngine:
 
         reflection = None
         try:
-            reflection = LearningManager.capture_turn(
-                agent=self.agent,
+            reflection = await _turn_io(
+                LearningManager.capture_turn, agent=self.agent,
                 user_message=user_message,
                 final_message=final_message,
                 turn_messages=turn_messages,
@@ -3643,8 +3660,8 @@ class AgentHarnessEngine:
             or deterministic_verifier_enabled()
             or proof_pack_enabled()
         ):
-            self._append_session_event(
-                "outcome.contract.created",
+            await _turn_io(
+                self._append_session_event, "outcome.contract.created",
                 payload={
                     "turn_id": turn_id,
                     "contract": contract.to_v2_dict(),

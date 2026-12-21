@@ -218,6 +218,10 @@ class BrowserShortcut:
             return None
         elif not text and self.operation == _DELETE:
             text = f"已删除本会话的浏览器流程「{self.name}」。" if await self._update() else "流程未删除。"
+        elif not text and getattr(self.agent, "_scheduler_mode", "supervisor") != "supervisor":
+            # Every browser program requires its own supervised child.
+            self.incomplete = True
+            text = "浏览器快捷流程仅支持监督式调度。本次未执行，请切换到监督式后再试。"
         elif not text:
             if (not any(t.name == "task" and t.provider_id == "tcode.builtin" for t in tools)
                     or not self.agent._is_tool_enabled_for_agent("task")

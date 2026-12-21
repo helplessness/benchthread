@@ -116,7 +116,7 @@ class DesktopGate:
         return await self.app(scope, receive, send)
 
 
-def configure_environment(project: Path, runtime: Path, port: int) -> None:
+def configure_environment(project: Path, runtime: Path, port: int | None) -> None:
     os.environ["TCODE_DESKTOP_MANAGED"] = "1"
     # Explicit login fixtures start at the login screen, like an authenticated Web deployment.
     account_fixture = os.environ.get("TCODE_DESKTOP_TEST_INSTANCE") == "1" and os.environ.get("TCODE_AUTH_REQUIRED") == "1"
@@ -132,18 +132,21 @@ def configure_environment(project: Path, runtime: Path, port: int) -> None:
     os.environ["TCODE_USER_WORKDIRS_ROOT"] = str(runtime / "workdirs")
     os.environ["TCODE_PROCESS_REGISTRY_FILE"] = str(runtime / ".tcode/processes.json")
     config_root = runtime / "config" if getattr(sys, "frozen", False) or os.environ.get("TCODE_DESKTOP_TEST_INSTANCE") == "1" else project / ".tcode-local"
-    config_root.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("TCODE_CONFIG_ROOT", str(config_root))
     os.environ.setdefault("TCODE_PROJECT_ROOT", str(project))
+    os.environ["TCODE_TRACKER_API_TOKEN_FILE"] = str(runtime / ".tcode/tracker-api.token")
+    if port is not None:
+        _configure_port(port)
+
+
+def _configure_port(port: int) -> None:
+    # Authentication is selected once, before reserving the runtime. At this
+    # point TCODE_AUTH_REQUIRED is true for both automatic and named sessions.
+    Path(os.environ["TCODE_CONFIG_ROOT"]).mkdir(parents=True, exist_ok=True)
     # These URLs belong to this launch, not a separately running Web server.
     os.environ["TCODE_TRACKER_API_BASE"] = f"http://127.0.0.1:{port}"
     if os.environ.get("HUMAN_REVIEW_ENABLED", "").lower() == "true" or os.environ.get("TCODE_HUMAN_REVIEW_API_BASE"):
         os.environ["TCODE_HUMAN_REVIEW_API_BASE"] = f"http://127.0.0.1:{port}"
-    os.environ["TCODE_TRACKER_API_TOKEN_FILE"] = str(runtime / ".tcode/tracker-api.token")
-
-
-
-
 
 
 def start_optional_job_protocol(project: Path, runtime: Path, stack: ExitStack) -> str:

@@ -142,7 +142,7 @@ export function createSessionNavigator(
           ? { ...item, async_completion_unread_count: 0 } : item));
       }
       const agent = session.agent_name;
-      if (agent && isFixedTeamBootstrapAgent(agent)) {
+      if (agent && isFixedTeamBootstrapAgent(agent) && (session.metadata?.harness?.runtime_id || 'tcode-native') === 'tcode-native') {
         void bootstrapSession(agent, id).then(result => {
           if (!valid() || sessionStore.currentSessionId() !== id) return;
           sessionStore.updateSessionAgent(id, result.agent_name || agent);

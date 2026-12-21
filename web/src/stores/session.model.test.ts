@@ -3,6 +3,16 @@ import { describe, expect, it, vi } from 'vitest';
 import { sanitizeToolCall, sessionStore } from './session';
 
 describe('session model state', () => {
+  it('refreshes outcomes exactly once when a chat leaves running state', () => {
+    const version = sessionStore.finishedTurnVersion();
+    sessionStore.setSessionIsRunning('mode-test', false);
+    sessionStore.setSessionIsRunning('mode-test', true);
+    expect(sessionStore.finishedTurnVersion()).toBe(version);
+    sessionStore.setSessionIsRunning('mode-test', false);
+    sessionStore.setSessionIsRunning('mode-test', false);
+    expect(sessionStore.finishedTurnVersion()).toBe(version + 1);
+  });
+
   it('retains valid start and end timestamps for the execution timeline', () => {
     const tool = {tool_name: 'read', start_time: 1700000000, end_time: 1700000001.25};
     expect(sanitizeToolCall(tool)).toMatchObject(tool);

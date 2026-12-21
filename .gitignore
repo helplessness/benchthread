@@ -98,6 +98,8 @@ mcp.*.local.json
 !/tests/test_goal_tool_review.py
 !/tests/test_tool_execution_safety.py
 !/tests/test_runtime_boundaries.py
+!/tests/test_agent_scheduling.py
+!/tests/test_proactive_scheduling.py
 !/tests/test_parallel_browser.py
 !/tests/test_gui_parallel.py
 !/tests/test_gui_dataflow.py

@@ -3,7 +3,7 @@ import FeedbackDialog, { confirmAction, showFeedback } from './FeedbackDialog';
 import WorkspaceBatchDialog from './WorkspaceBatchDialog';
 import FolderIcon from './FolderIcon';
 import { useClientPlatform } from '../clientPlatform';
-import { For, Show, createSignal, createEffect, createMemo, onMount, onCleanup } from 'solid-js';
+import { For, Show, createSignal, createEffect, createMemo, on, onMount, onCleanup } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import { sessionStore, type Session } from '../stores/session';
 import { sessionFromSummary, sessionTimestamp as normalizeTimestampMs, type SessionNavigator } from '../stores/sessionNavigation';
@@ -239,6 +239,13 @@ export default function SessionList(props: SessionListProps) {
       console.error('Failed to refresh session runtime summaries:', e);
     }
   };
+
+  // Refresh the authoritative outcome for foreground and background chats
+  // after the final reply is recorded. Coalesce simultaneous completions.
+  createEffect(on(sessionStore.finishedTurnVersion, () => {
+    const refresh = setTimeout(() => void refreshTaskRuntimeSummaries(), 150);
+    onCleanup(() => clearTimeout(refresh));
+  }, { defer: true }));
 
   onMount(() => {
     const poll = async (key: string, action: () => Promise<void>) => {
@@ -728,7 +735,7 @@ export default function SessionList(props: SessionListProps) {
       if (filter === 'all') return true;
       if (filter === 'active') return running(session);
       const outcome = taskRuntimeSessionOutcomeBadge(session.task_runtime, session.goal_terminal_status, session.goal_status);
-      const completed = outcome?.status === 'completed' || (!session.goal_terminal_status && !session.goal_status
+      const completed = outcome?.status === 'completed' || (!outcome && !session.goal_terminal_status && !session.goal_status
         && ['completed', 'complete', 'succeeded', 'success'].includes(String(session.status || '').toLowerCase()));
       const pending = ['waiting_data', 'waiting_answer', 'waiting_review', 'needs_input', 'budget_exhausted'].includes(session.goal_status || '');
       return (filter === 'attention' && (pending || attention(session.session_id))) || (filter === 'completed' && completed);

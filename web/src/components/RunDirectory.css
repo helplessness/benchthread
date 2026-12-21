@@ -33,7 +33,9 @@
 .run-directory-copy time, .run-directory-copy > span, .run-directory-index, .run-directory footer > span, .run-directory-empty { color: var(--tcode-text-muted); font-size: 12px; }
 .run-directory-index { font-variant-numeric: tabular-nums; }
 .run-directory-status { padding: 3px 8px; border-radius: 999px; background: var(--tcode-surface-muted); font-size: 12px; white-space: nowrap; }
-.run-directory-status[data-status="failed"] { color: var(--tcode-danger); }
+.run-directory-status:is([data-status="blocked"],[data-status="failed"],[data-status="delegation_failed"],[data-status="delegation_blocked"]) { color: var(--tcode-danger); }
+.run-directory-status:is([data-status="partial"],[data-status="revision_requested"]) { color: var(--tcode-warning, var(--tcode-text-muted)); }
+.run-directory-status:is([data-status="delegation_partial"],[data-status="delegation_awaiting_input"],[data-status="delegation_cancelled"]) { color: var(--tcode-text-muted); }
 .run-directory-status[data-status="running"] { color: var(--tcode-success); }
 .run-directory-empty { padding: 16px 20px; }
 .run-directory footer { padding-block: 8px; }

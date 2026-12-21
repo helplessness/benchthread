@@ -200,6 +200,7 @@ from ._shared import (
     _bootstrap_fixed_team_workers as _bootstrap_fixed_team_workers,
     _cancel_symphony_issues_for_session as _cancel_symphony_issues_for_session,
     _candidate_human_review_store_workdirs as _candidate_human_review_store_workdirs,
+    _chat_runtime_status_async,
     _chat_runtime_status_payload as _chat_runtime_status_payload,
     _cleanup_disconnected_chat_session as _cleanup_disconnected_chat_session,
     _confirm_workflow_auto_route as _confirm_workflow_auto_route,
@@ -468,14 +469,14 @@ async def chat_status(session_id: str, request: Request):
             counts.get("pending_queue_count", 0)
         )
         return {
-            **_chat_runtime_status_payload(session_id),
+            **(await _chat_runtime_status_async(session_id)),
             **live_permissions(),
             "pending_guidance_count": pending_total,
             "pending_guidance_interrupt": bool(counts.get("pending_steer_count", 0)),
             "guidance_worker_active": pending_total > 0,
             **counts,
         }
-    return {**_chat_runtime_status_payload(session_id), **live_permissions()}
+    return {**(await _chat_runtime_status_async(session_id)), **live_permissions()}
 
 
 app.include_router(workspaces_api.router)

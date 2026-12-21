@@ -12,6 +12,7 @@ from ..protocol import SessionSummary
 from ..protocol.v2 import runtime_message_from_legacy
 from ..research.citations import project_knowledge_citations
 from ..runtime import TaskRuntimeStore
+from ..runtime.task_runtime import TERMINAL_TURN_STATES
 from ..runtime.async_completion import unread_completion_count
 from ..session.manager import Session, SessionManager
 from ..session.transcript import without_legacy_native_agui_user_echoes
@@ -157,6 +158,27 @@ def _goal_terminal_status(session: Session, messages) -> str | None:
     return None
 
 
+def _last_delegation_status(session: Session, messages) -> str | None:
+    """A delivered explanation of failed work is not a successful delegation."""
+    accepted = (session.metadata or {}).get("delivery_acceptance") or {}
+    for message in reversed(messages):
+        if is_real_user_message(message):
+            break
+        if (message.id and accepted.get("state") == "accepted"
+                and accepted.get("message_id") == message.id):
+            break
+        for call in reversed(message.tool_calls or []):
+            if call.tool_name not in ("task", "task_wait"):
+                continue
+            metadata = call.metadata or {}
+            status = metadata.get("result_status") or metadata.get("status")
+            if status == "waiting_for_user":
+                return "awaiting_input"
+            if status:
+                return status if status in ("failed", "partial", "cancelled", "blocked", "awaiting_input") else None
+    return None
+
+
 def _completed_reply_id(session: Session, messages) -> str:
     """Use stable delivery IDs, since renames and other edits also update last_active_at."""
     turn = (session.metadata or {}).get("last_turn") or {}
@@ -235,6 +257,7 @@ def serialize_session_summary(
         "task_runtime": {
             "session_id": task_runtime["session_id"],
             "session_outcome_status": task_runtime["session_outcome_status"],
+            "last_delegation_status": _last_delegation_status(session, visible_messages),
             "session_outcome_updated_at": task_runtime["session_outcome_updated_at"],
             "active_total": task_runtime["active_total"],
             "counts": task_runtime["counts"],
@@ -277,13 +300,40 @@ def _serialize_frontend_tool_call(tool_call: Any) -> dict[str, Any]:
     }
 
 
-def _public_frontend_message_metadata(message: Any) -> dict[str, Any]:
+def _public_frontend_message_metadata(message: Any, *, session_metadata=None) -> dict[str, Any]:
     """Project only supported display and guidance fields."""
 
-    raw = getattr(message, "metadata", None)
+    raw = getattr(message, "metadata", None) or {}
     if not isinstance(raw, dict):
         return {}
     public: dict[str, Any] = {}
+    role = getattr(message, "role", None)
+    if role in {"assistant", "user"}:
+        state = raw.get("outcome_status")
+        interruption = raw.get("turn_interruption")
+        if not state and role == "user" and isinstance(interruption, dict):
+            if interruption.get("state") in ("interrupted", "cancelled"):
+                state = interruption["state"]
+        # Older transcripts only stored a session-wide snapshot for the last turn.
+        last = (session_metadata or {}).get("last_turn")
+        key = "final_message_id" if role == "assistant" else "user_message_id"
+        if isinstance(last, dict) and last.get(key) and last[key] == getattr(message, "id", None):
+            # Later acceptance or a resolved async receipt supersedes the
+            # snapshot for this turn, never for an unrelated earlier turn.
+            current, _ = TaskRuntimeStore._session_outcome_context(session_metadata)
+            if current in TERMINAL_TURN_STATES:
+                state = current
+        if isinstance(state, str) and state in TERMINAL_TURN_STATES:
+            public["outcome_status"] = state
+    # The tool-use guard is independent of optional outcome scoring. Expose
+    # only known public tool names, never model text or internal diagnostics.
+    warning = raw.get("unverified_tool_use")
+    if getattr(message, "role", None) == "assistant" and isinstance(warning, str):
+        match = re.fullmatch(r"本轮未找到 ([\w.、-]{1,512}) 的调用记录，相关操作尚未核实。", warning)
+        if match:
+            names = [name for name in match[1].split("、") if name in _PUBLIC_PROCESS_TOOLS]
+            label = "、".join(names[:8]) or "相关工具"
+            public["unverified_tool_use"] = f"本轮未找到 {label} 的调用记录，相关操作尚未核实。"
     if raw.get("goal_stage_result") is True and getattr(message, "role", None) == "assistant":
         public["goal_stage_result"] = True
     # A Wiki receipt proves the state of its own jobs, not the quality of the

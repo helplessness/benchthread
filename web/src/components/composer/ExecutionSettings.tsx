@@ -1,8 +1,8 @@
 import { For, Show, createEffect, createSignal, createUniqueId, onMount, onCleanup, type Accessor } from 'solid-js';
 import { sessionStore } from '../../stores/session';
-import { isWorkflowModeAgent } from '../../utils/teamRegistry';
+import { isWorkflowModeAgent, usesFixedScheduler } from '../../utils/teamRegistry';
 import { agentDisplayLabel, reasoningEffortLabel, reasoningEffortOptions } from './executionLabels';
-import { autoSwarmAvailability } from '../../utils/schedulerCapabilities';
+import { autoSwarmAvailability, schedulerHelp } from '../../utils/schedulerCapabilities';
 import SchedulerOptions from './SchedulerOptions';
 import { modelDisplayLabel } from './modelSelection';
 import type { ModelOption } from '../../api/catalog';
@@ -11,6 +11,9 @@ type RuntimeOption = { runtime_id: string; display_name: string; available: bool
 
 type ExecutionSettingsProps = {
   goalControlRef?: (element: HTMLDivElement) => void;
+  goalMode?: Accessor<boolean>;
+  guidingGoal?: Accessor<boolean>;
+  agentPending?: Accessor<boolean>;
   agents: Accessor<Array<{ name: string; description: string; mode: string }>>;
   handleAgentChange: (name: string) => Promise<void>;
   handleReasoningEffortChange: (effort: 'minimal' | 'low' | 'medium' | 'high') => void;
@@ -77,19 +80,27 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
     const option = props.model.visible().find(item => item.id === id);
     return option ? modelLabel(option) : id ? modelDisplayLabel({ id, name: id }) : '选择模型';
   };
+  const switching = () => props.runtime.pending() || props.model.pending() || props.agentPending?.() || sessionStore.isRunning();
+  const planning = () => sessionStore.selectedAgentName() === 'plan' || sessionStore.currentSession()?.metadata?.plan_mode === true;
   const showScheduler = () => {
     const name = sessionStore.selectedAgentName();
     const agent = props.agents().find(item => item.name === name);
-    return isNativeHarness() && name !== 'manager' && agent?.mode !== 'manager' && !isWorkflowModeAgent(name);
+    return isNativeHarness() && !props.goalMode?.() && !planning()
+      && agent?.mode !== 'manager' && !usesFixedScheduler(name) && !isWorkflowModeAgent(name);
   };
   const nativeCapabilities = () => props.runtime.available().find(item => item.runtime_id === 'tcode-native')?.capabilities;
   const autoSwarm = () => autoSwarmAvailability(nativeCapabilities());
-  const [schedulerReset, setSchedulerReset] = createSignal(false);
+  const [schedulerReset, setSchedulerReset] = createSignal<string | null>(null);
+  const selectScheduler = (mode: ReturnType<typeof sessionStore.selectedSchedulerMode>) => {
+    const id = sessionStore.currentSessionId();
+    if (id) sessionStore.updateSessionSchedulerMode(id, mode);
+    else sessionStore.setSelectedSchedulerMode(mode);
+  };
   createEffect(() => {
     if (nativeCapabilities()?.schedulerModes && showScheduler() && !sessionStore.isRunning()
       && !autoSwarm().available && sessionStore.selectedSchedulerMode() === 'auto_swarm_builder') {
-      sessionStore.setSelectedSchedulerMode('supervisor');
-      setSchedulerReset(true);
+      selectScheduler('supervisor');
+      setSchedulerReset(sessionStore.currentSessionId());
     }
   });
 
@@ -108,25 +119,27 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
           value={props.model.selected()}
           onFocus={() => props.model.onRefresh?.()}
           onChange={(event) => void props.model.onChange(event.currentTarget.value)}
-          disabled={sessionStore.isRunning() || props.model.pending() || !sessionStore.currentSessionId() || props.model.available().length === 0}
+          disabled={switching() || !sessionStore.currentSessionId() || props.model.available().length === 0}
         >
           <For each={props.model.visible().length > 0 ? props.model.visible() : [{ id: '', provider_id: '', model_id: '', name: props.model.error() ? '模型加载失败' : '无可用模型' }]}>
             {(model) => <option value={model.id}>{modelLabel(model)}</option>}
           </For>
         </select>
 
-        <select
-          aria-label="推理强度"
-          class="select select-sm h-8 w-[96px] px-2 text-[11px] backdrop-blur-md"
-          style={{ background: 'color-mix(in srgb, var(--tcode-surface) 72%, transparent)', color: 'var(--tcode-text)', 'border-color': 'var(--tcode-border)' }}
-          value={sessionStore.selectedReasoningEffort()}
-          onChange={(event) => props.handleReasoningEffortChange(event.currentTarget.value as 'minimal' | 'low' | 'medium' | 'high')}
-          disabled={sessionStore.isRunning()}
-        >
-          <For each={reasoningEffortOptions}>
-            {(effort) => <option value={effort}>{reasoningEffortLabel(effort)}</option>}
-          </For>
-        </select>
+        <Show when={isNativeHarness() && !props.guidingGoal?.()}>
+          <select
+            aria-label="推理强度"
+            class="select select-sm h-8 w-[96px] px-2 text-[11px] backdrop-blur-md"
+            style={{ background: 'color-mix(in srgb, var(--tcode-surface) 72%, transparent)', color: 'var(--tcode-text)', 'border-color': 'var(--tcode-border)' }}
+            value={sessionStore.selectedReasoningEffort()}
+            onChange={(event) => props.handleReasoningEffortChange(event.currentTarget.value as 'minimal' | 'low' | 'medium' | 'high')}
+            disabled={switching()}
+          >
+            <For each={reasoningEffortOptions}>
+              {(effort) => <option value={effort}>{reasoningEffortLabel(effort)}</option>}
+            </For>
+          </select>
+        </Show>
 
           </div>
         </details>
@@ -159,12 +172,17 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
               data-testid="harness-runtime-select"
               class="select select-sm w-full border-[#2a3136] bg-[#0b1013] text-[#e6edf3]"
               value={props.runtime.selected()}
-              onChange={(event) => void props.runtime.onChange(event.currentTarget.value)}
-              disabled={sessionStore.isRunning() || props.runtime.pending()}
+              onChange={async (event) => {
+                const select = event.currentTarget;
+                await props.runtime.onChange(select.value);
+                select.value = props.runtime.selected();
+              }}
+              disabled={switching()}
             >
               <For each={props.runtime.available()}>
                 {(runtime) => (
-                  <option value={runtime.runtime_id} disabled={!runtime.available || !runtime.enabled}>
+                  <option value={runtime.runtime_id} selected={runtime.runtime_id === props.runtime.selected()}
+                    disabled={!runtime.available || !runtime.enabled}>
                     {runtime.display_name}{!runtime.available ? '（未安装）' : !runtime.enabled ? '（未启用）' : ''}
                   </option>
                 )}
@@ -172,37 +190,60 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
             </select>
           </label>
 
-          <label class="min-w-0">
-            <span class="mb-1 block text-[10px] uppercase tracking-[0.14em] text-[#7f8b93]">模式</span>
-            <select
-              class="select select-sm w-full border-[#2a3136] bg-[#0b1013] text-[#e6edf3]"
-              value={sessionStore.selectedAgentName()}
-              onChange={(event) => void props.handleAgentChange(event.currentTarget.value)}
-              disabled={sessionStore.isRunning()}
-            >
-              <For each={props.agents().length > 0 ? props.agents() : [{ name: 'build', description: '', mode: 'primary' }]}>
-                {(agent) => <option value={agent.name}>{agentDisplayLabel(agent.name)}</option>}
-              </For>
-            </select>
-          </label>
-
-          <Show when={showScheduler()}>
+          <Show when={isNativeHarness()} fallback={
+            <p class="self-center text-xs leading-5 text-[var(--tcode-text-muted)] md:col-span-2">
+              运行模式由当前 Harness 管理，切回 TCode 后可设置原生模式和调度器。
+            </p>
+          }>
             <label class="min-w-0">
-              <span class="mb-1 block text-[10px] uppercase tracking-[0.14em] text-[#7f8b93]">调度器</span>
+              <span class="mb-1 block text-[10px] uppercase tracking-[0.14em] text-[#7f8b93]">模式</span>
               <select
+                aria-label="运行模式"
                 class="select select-sm w-full border-[#2a3136] bg-[#0b1013] text-[#e6edf3]"
-                value={sessionStore.selectedSchedulerMode()}
-                onChange={(event) => sessionStore.setSelectedSchedulerMode(event.currentTarget.value as 'supervisor' | 'chain' | 'swarm' | 'auto_swarm_builder')}
-                disabled={sessionStore.isRunning()}
+                value={sessionStore.selectedAgentName()}
+                onChange={async (event) => {
+                  const select = event.currentTarget;
+                  await props.handleAgentChange(select.value);
+                  select.value = sessionStore.selectedAgentName();
+                }}
+                disabled={switching()}
               >
-                <SchedulerOptions autoSwarm={autoSwarm()} />
+                <For each={props.agents().length > 0 ? props.agents() : [{ name: 'build', description: '', mode: 'primary' }]}>
+                  {(agent) => <option value={agent.name} selected={agent.name === sessionStore.selectedAgentName()}>
+                    {agentDisplayLabel(agent.name)}
+                  </option>}
+                </For>
               </select>
-              <Show when={!autoSwarm().available}>
-                <span class="mt-1 block text-[11px] leading-5 text-[#9faeb7]">
-                  自动群体构建不可用：{autoSwarm().reason}{schedulerReset() && sessionStore.selectedSchedulerMode() === 'supervisor' ? ' 已切换为监督式。' : ''}
-                </span>
-              </Show>
             </label>
+
+            <Show when={showScheduler()} fallback={
+              <p class="self-center text-xs leading-5 text-[var(--tcode-text-muted)]">
+                {props.goalMode?.() ? '目标模式不支持普通子任务调度。'
+                  : planning() ? '退出计划阶段后可调度子任务。' : '由团队分配任务。'}
+              </p>
+            }>
+              <label class="min-w-0">
+                <span class="mb-1 block text-[10px] uppercase tracking-[0.14em] text-[#7f8b93]">调度器</span>
+                <select
+                  aria-label="调度器"
+                  class="select select-sm w-full border-[#2a3136] bg-[#0b1013] text-[#e6edf3]"
+                  value={sessionStore.selectedSchedulerMode()}
+                  onChange={(event) => {
+                    selectScheduler(event.currentTarget.value as ReturnType<typeof sessionStore.selectedSchedulerMode>);
+                    setSchedulerReset(null);
+                  }}
+                  disabled={switching()}
+                >
+                  <SchedulerOptions autoSwarm={autoSwarm()} />
+                </select>
+                <span class="mt-1 block text-[11px] leading-5 text-[var(--tcode-text-muted)]">{schedulerHelp[sessionStore.selectedSchedulerMode()]}</span>
+                <Show when={!autoSwarm().available}>
+                  <span class="mt-1 block text-[11px] leading-5 text-[#9faeb7]">
+                    自动群体构建不可用：{autoSwarm().reason}{schedulerReset() && schedulerReset() === sessionStore.currentSessionId() && sessionStore.selectedSchedulerMode() === 'supervisor' ? ' 已切换为监督式。' : ''}
+                  </span>
+                </Show>
+              </label>
+            </Show>
           </Show>
 
           <Show when={props.runtime.error()}>

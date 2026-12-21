@@ -1090,17 +1090,22 @@ def test_internal_prompt_hidden_at_ingress_and_context_restored(env, monkeypatch
 
 def test_round_reuses_native_entry_and_restores_ordinary_agent(env, monkeypatch):
     session, service, client = env
-    goal = create(client)
-    session.metadata.update(model='old/model', harness={'model_id': 'selected/model'})
+    goal = create(client, reasoning_effort='high')
+    session.metadata.update(model='old/model', harness={'model_id': 'selected/model'},
+                            scheduler_mode='chain', reasoning_effort='low')
     agent, runner, info = fake_agent(monkeypatch, session)
     asyncio.run(service._round(session, deepcopy(goal)))
     assert runner.call_args.kwargs['discover_workflows'] is True
     assert runner.call_args.kwargs['run_input'].model_id == 'selected/model'
+    options = runner.call_args.kwargs['run_input'].forwarded_props['tcode']
+    assert options == {'schedulerMode': 'supervisor', 'reasoningEffort': 'high'}
     assert session.metadata['goal_mode']['status'] == 'ready'
     assert session.metadata['goal_mode']['rounds_used'] == 1
     assert agent.agent_info is info and agent._goal_checkpoint_callback is None
+    session.metadata.update(scheduler_mode='swarm', reasoning_effort='minimal')
     asyncio.run(service._round(session, deepcopy(session.metadata['goal_mode'])))
     assert runner.call_args.kwargs['discover_workflows'] is False
+    assert runner.call_args.kwargs['run_input'].forwarded_props['tcode'] == options
 
 
 @pytest.mark.parametrize('verdict,status,expected',[('pass','SATISFIED','completed'),('partial','WAITING','needs_input')])

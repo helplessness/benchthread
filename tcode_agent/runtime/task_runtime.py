@@ -17,6 +17,9 @@ from . import task_runtime_db as storage
 
 
 TASK_RUNTIME_TERMINAL_STATUSES = {"completed", "failed", "cancelled", "blocked"}
+TERMINAL_TURN_STATES = frozenset({
+    "completed", "partial", "blocked", "failed", "interrupted", "cancelled",
+})
 TASK_RUNTIME_INSIGHT_STATUSES = (
     "waiting_user",
     "waiting_review",

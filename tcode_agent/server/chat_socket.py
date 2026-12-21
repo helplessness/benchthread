@@ -47,9 +47,9 @@ from ._shared import (
     _bind_guidance_v2_to_agent,
     _bootstrap_fixed_team_workers,
     _build_websocket_question_handler,
+    _chat_runtime_status_async,
     _chat_runtime_status_payload,
     _cleanup_disconnected_chat_session,
-    _cleanup_fixed_team_state,
     _delegated_session_lock,
     _ensure_delegated_agent_session,
     _ensure_delegated_team_session,
@@ -717,6 +717,8 @@ async def websocket_chat(websocket: WebSocket):
                 from ..plugins.registry import PluginRegistry
                 if requested_agent_name in PluginRegistry.agent_names():
                     raise RuntimeError("插件 Agent 仅在 TCode harness 中可用")
+                if requested_agent_name and requested_agent_name not in {"build", "default"}:
+                    raise RuntimeError("当前 Harness 不支持 TCode 原生模式，请切回 TCode 后再执行。")
                 if selected_skills:
                     raise RuntimeError('当前 Harness 不支持 TCode Skill 选择')
                 if not use_protocol_v2 or transport.adapter is None:
@@ -775,7 +777,7 @@ async def websocket_chat(websocket: WebSocket):
                 normalized_run = NormalizedRunInput(
                     thread_id=session_id,
                     run_id=client_request_id,
-                    agent_id=str(requested_agent_name or "default"),
+                    agent_id="default",
                     runtime_id=requested_runtime_id,
                     model_id=runtime_model.model_id,
                     messages=persisted_messages,
@@ -1146,22 +1148,9 @@ async def websocket_chat(websocket: WebSocket):
                 message=message,
             )
             normalized_requested_agent = str(requested_agent_name or "").strip()
+            if TeamCatalog.uses_forced_scheduler(normalized_requested_agent):
+                requested_scheduler_mode = "supervisor"
             mode_switch_record = None
-            if (
-                session_id
-                and TeamCatalog.is_team_mode_agent(existing_agent_name)
-                and existing_agent_name != normalized_requested_agent
-            ):
-                cleanup_summary = await _cleanup_fixed_team_state(session_id)
-                try:
-                    print(
-                        f"[WS] Fixed-team mode switch for {session_id}: "
-                        f"{existing_agent_name} -> {normalized_requested_agent} "
-                        f"(deleted_children={len(cleanup_summary['deleted_child_sessions'])}, "
-                        f"removed_workers={len(cleanup_summary['removed_workers'])})"
-                    )
-                except Exception:
-                    pass
             if session_id and existing_agent_name != normalized_requested_agent and normalized_requested_agent:
                 mode_switch_record = await _record_agent_mode_switch(
                     session_id,
@@ -1250,7 +1239,7 @@ async def websocket_chat(websocket: WebSocket):
             agent._next_selected_skills = selected_skills
             effective_execution_profile = configure_native_agent(
                 agent, session, execution_profile=requested_execution_profile,
-                reasoning_effort=requested_reasoning_effort,
+                reasoning_effort=requested_reasoning_effort, persisted=persisted_existing,
             )
             await prepare_chat_project(agent, effective_execution_profile, os.environ.get("TCODE_WORKDIR", session_workdir), workspace_context, session_id)
             agent.set_use_swarms(requested_use_swarms)
@@ -1758,7 +1747,7 @@ async def websocket_chat(websocket: WebSocket):
                         from ..runtime.async_resume import commit_resume
                         await commit_resume(resume_scope, session_id=session_id, **session_workspace_owner)
                         resume_completed = True
-                    done_runtime = _chat_runtime_status_payload(
+                    done_runtime = await _chat_runtime_status_async(
                         session_id,
                         direct_running_override=False,
                     )
@@ -2348,7 +2337,7 @@ async def websocket_chat(websocket: WebSocket):
                 if usage_data:
                     await websocket.send_json(usage_status_event(usage_data))
 
-                message_runtime = _chat_runtime_status_payload(
+                message_runtime = await _chat_runtime_status_async(
                     session_id,
                     direct_running_override=False,
                 )

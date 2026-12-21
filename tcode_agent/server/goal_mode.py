@@ -918,6 +918,8 @@ class GoalModeService:
                             await SessionManager.mutate(session.id, bind_snapshot, **scope)
                     run_input = NormalizedRunInput(thread_id=session.id, run_id=run_id, agent_id=context.agent_id,
                                                    model_id=selected_model,
+                                                   forwarded_props={'tcode': {'schedulerMode': 'supervisor',
+                                                       'reasoningEffort': goal.get('reasoning_effort') or 'medium'}},
                                                    messages=[NormalizedMessage(id=run_id, role='user', content=prompt)])
                     await SessionManager.mutate(session.id, flush_goal_guidance, **scope)
                     agent, _ = await open_native_agent(run_input, context)

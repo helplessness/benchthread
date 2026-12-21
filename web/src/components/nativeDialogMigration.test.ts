@@ -10,7 +10,11 @@ describe('native dialog migration safety boundaries',()=>{
       const file=resolve(folder,entry.name);
       if(entry.isDirectory()){scan(file);continue;}
       if(!/\.tsx?$/.test(file)||/\.test\./.test(file))continue;
-      const source=ts.createSourceFile(file,readFileSync(file,'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
+      const text=readFileSync(file,'utf8');
+      // The assertion below requires the literal receiver text "window".
+      // Keep escaped property names in scope for TypeScript to decode.
+      if(!text.includes('window') || !/confirm|alert|prompt|\\u/.test(text))continue;
+      const source=ts.createSourceFile(file,text,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
       const visit=(node:ts.Node)=>{
         if(ts.isCallExpression(node)&&ts.isPropertyAccessExpression(node.expression)&&node.expression.expression.getText(source)==='window'&&['confirm','alert','prompt'].includes(node.expression.name.text))violations.push(file);
         ts.forEachChild(node,visit);

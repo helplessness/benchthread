@@ -79,6 +79,12 @@ def _host_decision(turn: TurnState, step: Iteration) -> ModelResult | None:
             ChatResponse(content=notice),
         )
 
+    if step.team_request:
+        notice = step.team_request["description"] + "。"
+        return notice, [{
+            "id": engine.agent._generate_id(),
+            "function": {"name": "task", "arguments": step.team_request},
+        }], ChatResponse(content=notice)
     return None
 
 

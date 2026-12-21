@@ -8,7 +8,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from .source_receipts import checked_citations, observed_source_records
+from .source_receipts import DELEGATED_SOURCE_TOOLS, checked_citations, observed_source_records
 
 
 _EVIDENCE_TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+|[\u4e00-\u9fff]{2,}")
@@ -20,6 +20,82 @@ def _evidence_tokens(value: Any) -> set[str]:
         for token in _EVIDENCE_TOKEN_RE.findall(str(value or ""))
         if len(token.strip()) >= 2
     }
+
+
+def _delegation_evidence(metadata: dict) -> dict:
+    """Keep the current delegation's outcomes and reads visible past the parent preview."""
+    from ..subtask_handoff import tool_execution_skipped
+    from ..swarm.outcomes import member_reports
+    from .telemetry import redact_telemetry_value
+
+    if tool_execution_skipped("completed", metadata) or metadata.get("semantic_disposition") == "superseded_neutral":
+        return {}
+    facts = {key: metadata[key] for key in (
+        "scheduler_mode", "effective_scheduler_mode", "engine", "topology", "status", "participant_count",
+        "successful_count", "failed_count", "communication_rounds_run", "peer_review_run",
+    ) if isinstance(metadata.get(key), (str, int))}
+    for key in ("subagents", "skipped_subagents", "failed_subagents", "partial_subagents", "cancelled_subagents"):
+        names = metadata.get(key)
+        if isinstance(names, list) and names:
+            facts[key] = [name for name in names[:12] if isinstance(name, str)]
+    facts = redact_telemetry_value(facts, text_limit=96)
+    auto = metadata.get("engine") == "swarms_auto_swarm_builder"
+    tasks = metadata.get("member_reports" if auto else "tasks")
+    if metadata.get("scheduler_mode") in {"chain", "swarm", "auto_swarm_builder"} and isinstance(tasks, list):
+        reports = member_reports(
+            (item.get("agent"), item.get("excerpt" if auto else "content")) for item in tasks
+            if isinstance(item, dict) and (auto or item.get("status") == "completed") and item.get("attempted", True)
+            and not item.get("error") and not tool_execution_skipped("completed", item)
+        )
+        if reports:
+            facts["member_reports"] = reports
+
+    # Retain the first receipt per member, then prefer distinct source files
+    # over duplicate reads. Fill any remaining space with other observations.
+    first_reads, distinct, extra = {}, {}, []
+    for row in delegated_reads(metadata):
+        if row["agent"] not in first_reads:
+            first_reads[row["agent"]] = row
+        elif row["path"] not in distinct and len(distinct) < 8:
+            distinct[row["path"]] = row
+        elif len(extra) < 8:
+            extra.append(row)
+        if len(first_reads) == 8:
+            break
+    if first_reads:
+        seen = {r["path"] for r in first_reads.values()}
+        reads = [*first_reads.values(), *(v for k, v in distinct.items() if k not in seen),
+                 *(v for k, v in distinct.items() if k in seen), *extra]
+        facts["observed_reads"] = redact_telemetry_value(reads[:8], text_limit=700)
+    return facts
+
+
+def delegated_reads(metadata: dict):
+    """Iterate over successful reads performed in this specific invocation."""
+    from ..subtask_handoff import tool_execution_skipped
+
+    if tool_execution_skipped("completed", metadata) or metadata.get("semantic_disposition") == "superseded_neutral":
+        return
+    # Use only receipts in this tool result. The child session may already
+    # contain older reads, and reopening a file would observe a different time.
+    trace = metadata.get("tool_trace")
+    for row in trace if isinstance(trace, list) else ():
+        if (not isinstance(row, dict) or row.get("tool_name") != "read" or row.get("state") != "completed"
+                or row.get("error_preview") or row.get("error")):
+            continue
+        meta = row.get("metadata") or {}
+        if (not isinstance(meta, dict) or tool_execution_skipped("completed", meta)
+                or meta.get("semantic_disposition") == "superseded_neutral"):
+            continue
+        args = row.get("arguments")
+        preview = row.get("output_preview")
+        if not isinstance(args, dict) or not isinstance(preview, str) or not preview.strip():
+            continue
+        path = args.get("filePath") or args.get("file_path")
+        if not isinstance(path, str) or not path.strip():
+            continue
+        yield {"agent": str(row.get("agent") or metadata.get("subagent") or ""),
+               "call_id": str(row.get("call_id") or ""), "path": path, "excerpt": preview}
 
 
 def _call_facts(tool_name: str, arguments: dict, metadata: dict) -> dict[str, Any]:
@@ -176,6 +252,9 @@ class EvidenceLedger:
                 # unrelated successful read/style or another drawing.
                 arguments = getattr(tool_call, "arguments", {}) or {}
                 if ordinary_source_review and state_value == "completed" and not error and not metadata.get("execution_skipped"):
+                    if tool_name in DELEGATED_SOURCE_TOOLS and not getattr(tool_call, "compacted_at", None):
+                        if delegation := _delegation_evidence(metadata):
+                            refs["delegation"] = delegation
                     if sources := observed_source_records(tool_call):
                         refs["source_records"] = sources
                     if tool_name == "webfetch" and arguments.get("view") == "sections":

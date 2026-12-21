@@ -150,7 +150,7 @@ app.whenReady().then(async()=>{
     assert.equal(writes[0].from_chat,true);assert.equal(writes[1].note,'面向初学者');
     assert.deepEqual(writes.slice(1,-1).map(v=>v.action),['guide','pause','edit','resume','resume','stop','stop']);
     assert.equal(writes[4].note,'这次只核对时间');assert.equal(writes[5].note,'');
-    assert.deepEqual(writes.at(-1),{workspace_id:'workspace-b',objective:'工作区 B 的新目标',from_chat:true,max_rounds:8,max_minutes:30,auto_approve_reviews:false,max_auto_computations:3});
+    assert.deepEqual(writes.at(-1),{workspace_id:'workspace-b',objective:'工作区 B 的新目标',from_chat:true,reasoning_effort:'medium',max_rounds:8,max_minutes:30,auto_approve_reviews:false,max_auto_computations:3});
     assert.equal(writes[5].extra_rounds,4);assert.equal(writes[5].extra_minutes,15);
     console.log('PASS: desktop goal opt-in, pause/resume, budget confirmation, stop and hidden IDs');
     window.setSize(440,760);

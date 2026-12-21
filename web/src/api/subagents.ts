@@ -1,5 +1,7 @@
 /** Subagent conversations and session bootstrapping. */
 import type { TeamWorkerCatalogEntry } from '../utils/teamRegistry';
+import { preferenceKeys, readPreference } from '../utils/userPreferences';
+import { restoredSchedulerMode } from '../utils/schedulerCapabilities';
 import { invalidateSessionGetCache, withShortLivedGetCache } from './cache';
 import type { SendMessageOptions } from './chat';
 
@@ -90,6 +92,9 @@ export async function bootstrapSession(
       agent_name: agentName,
       session_id: sessionId,
       workdir_name: workdirName,
+      scheduler_mode: sessionId ? undefined : restoredSchedulerMode({
+        scheduler_mode: readPreference(preferenceKeys.scheduler, 'supervisor'),
+      }),
     }),
   });
 

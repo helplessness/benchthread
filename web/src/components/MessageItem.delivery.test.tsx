@@ -14,6 +14,16 @@ vi.mock('../api/client', () => ({hasActiveChatSocket: () => false}));
 vi.mock('./MarkdownContent', () => ({default: (props: any) => <p>{props.content}</p>}));
 import MessageItem from './MessageItem';
 
+it('shows missing tool evidence without a verification score or a change to the answer', () => {
+  const note = '本轮未找到 read 的调用记录，相关操作尚未核实。';
+  const message = {id:'receipt', role:'assistant' as const, content:'核对完成。', metadata:{unverified_tool_use:note}};
+  const html = renderToString(() => <MessageItem message={message}/>);
+  expect(html).toContain('缺少调用证据');
+  expect(html).toContain(note);
+  expect(message.content).toBe('核对完成。');
+  expect(renderToString(() => <MessageItem message={{...message, metadata:{}}}/>)).not.toContain('缺少调用证据');
+});
+
 it('opens a specific pending Wiki proposal only in an actionable session', () => {
   const wiki_execution = {total:1, completed:1, failed:0, cancelled:0, proposal_id:'wiki-proposal-'+'a'.repeat(16)};
   const render = (actions:boolean) => renderToString(() => <MessageItem allowSessionActions={actions} message={{

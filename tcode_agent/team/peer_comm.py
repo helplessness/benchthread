@@ -331,9 +331,15 @@ async def _auto_answer_question(
         from ..agent.agents import BuiltinAgents
         from ..providers import create_provider
 
-        agent_info = BuiltinAgents.get(session.agent_name)
+        from .worker_scoper import WorkerScoper
+
+        if session.parent_id != team_id:
+            return
+        agent_info = WorkerScoper.for_session(session, target_worker)
         if not agent_info:
             return
+        agent_info = BuiltinAgents.with_delegation_rules(agent_info, workdir, session.metadata)
+        agent_info = BuiltinAgents.apply_allowed_tools(agent_info, ["answer_peer_question"])
 
         threads = _load_threads(team_id, workdir)
         thread = next((item for item in threads if str(item.get("request_id", "")) == request_id), None)

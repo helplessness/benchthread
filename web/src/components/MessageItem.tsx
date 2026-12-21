@@ -6,7 +6,8 @@ import UserMessageText from './UserMessageText';
 import { displayWorkspacePath } from '../utils/filePreview';
 import { confirmModelSwitch } from '../utils/modelSwitchNotice';
 import WorkflowReply from './WorkflowReply';
-import SwarmRunSummary from './SwarmRunSummary';
+import { isDelegationTool } from '../utils/delegation';
+import SwarmRunSummary, { delegationStatusLabel } from './SwarmRunSummary';
 import StructuredContentBlocks from './StructuredContentBlocks';
 import {
   confirmOutcomeResult,
@@ -1151,10 +1152,13 @@ export function ToolCallItem(props: {
           </span>
         </span>
         <Show when={props.timeline && toolElapsedLabel(props.tool)}>{elapsed => <span class="process-duration">{elapsed()}</span>}</Show>
-        <span class="flex-shrink-0 rounded-full border border-[#3e484f] bg-[#171c20] px-2 py-1 text-[10px] text-[#9faeb7]">{getToolVerificationLabel(props.tool) || formatToolState(props.tool.state)}</span>
+        <span class="flex-shrink-0 rounded-full border border-[#3e484f] bg-[#171c20] px-2 py-1 text-[10px] text-[#9faeb7]">
+          {(isDelegationTool(props.tool.tool_name) && delegationStatusLabel(props.tool.metadata))
+            || getToolVerificationLabel(props.tool) || formatToolState(props.tool.state)}
+        </span>
       </button>
 
-      <Show when={props.allowSessionActions !== false && props.tool.tool_name === 'task'}>
+      <Show when={isDelegationTool(props.tool.tool_name)}>
         <SwarmRunSummary metadata={props.tool.metadata} />
       </Show>
 
@@ -1972,6 +1976,12 @@ function MessageItem(props: MessageItemProps) {
                 class={props.message.content ? 'mt-3' : ''}
               />
               {props.renderResultContent?.()}
+              <Show when={props.message.role === 'assistant' && props.message.metadata?.unverified_tool_use}>
+                {note => <div role="status" data-tool-evidence-warning
+                  class="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs leading-5 text-[var(--tcode-text)]">
+                  <strong class="mr-2 font-medium">缺少调用证据</strong>{note()}
+                </div>}
+              </Show>
               <Show when={needsWorkflowReportRecovery(props.message) && recoveredReport()}>
                 <button
                   type="button"

@@ -8,6 +8,7 @@ import {
 } from '../api/client';
 import { sessionStore } from '../stores/session';
 import { isFixedTeamBootstrapAgent } from '../utils/teamRegistry';
+import { restoredSchedulerMode } from '../utils/schedulerCapabilities';
 
 interface ArchivedSessionsModalProps {
   onClose?: () => void;
@@ -101,12 +102,14 @@ export default function ArchivedSessionsModal(props: ArchivedSessionsModalProps)
         agent_name: sessionData.agent_name || '',
         workdir: String(sessionData.workdir || ''),
         workdir_name: String(sessionData.workdir_name || ''),
-        scheduler_mode: 'supervisor',
+        scheduler_mode: restoredSchedulerMode(sessionData.metadata),
+        metadata: sessionData.metadata || {},
       });
       sessionStore.switchSession(sessionId);
 
       const sessionAgentName = sessionData.agent_name || '';
-      if (sessionAgentName && isFixedTeamBootstrapAgent(sessionAgentName)) {
+      if (sessionAgentName && isFixedTeamBootstrapAgent(sessionAgentName)
+          && (sessionData.metadata?.harness?.runtime_id || 'tcode-native') === 'tcode-native') {
         try {
           const resp = await bootstrapSession(sessionAgentName, sessionId);
           sessionStore.updateSessionAgent(

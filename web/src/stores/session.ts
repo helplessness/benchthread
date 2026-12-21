@@ -1,4 +1,4 @@
-import { createSignal, createRoot, createEffect } from 'solid-js';
+import { createSignal, createRoot, createEffect, untrack } from 'solid-js';
 import { browserLiveStore } from './browserLive';
 import { generateId } from '../utils/id';
 import { toVisibleTeamAgentName, usesFixedScheduler } from '../utils/teamRegistry';
@@ -313,6 +313,7 @@ export interface SubagentChatEntry {
 type SessionRuntimeState = {
   isRunning: boolean;
   deliveryTurnRunning?: boolean;
+  runningRevision?: number;
   status: string;
   runningTool: RunningTool | null;
   permissionRequest: PermissionRequest | null;
@@ -660,6 +661,7 @@ function createSessionStore() {
   const [subagentStates, setSubagentStates] = createSignal<SubagentState[]>([]);
   const [subagentChats, setSubagentChats] = createSignal<SubagentChatEntry[]>([]);
   const [subagentsVersion, setSubagentsVersion] = createSignal(0);
+  const [finishedTurnVersion, setFinishedTurnVersion] = createSignal(0);
   let subagentRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   const [messageToolsCollapsed, setMessageToolsCollapsedState] = createSignal<Record<string, boolean>>({});
   const [messageToolDetailsCollapsed, setMessageToolDetailsCollapsedState] = createSignal<Record<string, boolean>>({});
@@ -740,7 +742,14 @@ function createSessionStore() {
   };
 
   const setSessionIsRunning = (sessionId: string, value: boolean) => {
-    patchSessionRuntime(sessionId, { isRunning: Boolean(value) });
+    const previous = untrack(() => getSessionRuntime(sessionId));
+    const finished = !value && previous.isRunning;
+    patchSessionRuntime(sessionId, {
+      isRunning: Boolean(value),
+      runningRevision: (previous.runningRevision || 0) + Number(previous.isRunning !== value),
+      ...(!value && {deliveryTurnRunning: false}),
+    });
+    if (finished) setFinishedTurnVersion(version => version + 1);
     if (currentSessionId() === sessionId) {
       setIsRunningSignal(Boolean(value));
     }
@@ -1180,6 +1189,7 @@ function createSessionStore() {
         ...s,
         agent_name: agentName,
         scheduler_mode: nextSchedulerMode,
+        metadata: s.agent_name === agentName ? s.metadata : { ...s.metadata, plan_mode: agentName === 'plan' },
       };
     }));
     if (currentSessionId() === sessionId) {
@@ -1637,6 +1647,7 @@ function createSessionStore() {
     requestFilePreview,
     subagentStates,
     subagentsVersion,
+    finishedTurnVersion,
     refreshSubagents,
     upsertSubagentState,
     subagentChats,

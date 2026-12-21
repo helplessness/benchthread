@@ -586,7 +586,8 @@ async def get_session_usage_summary(
         workspace_id=str(workspace_id or ""),
     )
     filter_workspace = str(workspace_id or "").strip()
-    sessions = _sessions_with_runtime_usage_overlay(
+    sessions = await asyncio.to_thread(
+        _sessions_with_runtime_usage_overlay,
         workspace_context,
         include_workspace=bool(filter_workspace),
         include_archived=bool(include_archived),
@@ -1295,7 +1296,7 @@ async def delete_session_subagents(session_id: str, request: Request):
     )
     if not parent:
         raise HTTPException(404, "Session not found")
-    cleanup_summary = await _cleanup_fixed_team_state(session_id)
+    cleanup_summary = await _cleanup_fixed_team_state(session_id, owner_kwargs=_session_owner_kwargs(workspace_context))
     return {
         "status": "ok",
         "parent_session_id": session_id,
@@ -1505,7 +1506,7 @@ async def get_session(session_id: str, request: Request):
                      for event in matching_events(session, past_runs, past_jobs)}
 
     def message_metadata(message):
-        metadata = _public_frontend_message_metadata(message) or {}
+        metadata = _public_frontend_message_metadata(message, session_metadata=session.metadata) or {}
         if message.role == "assistant" and message.id in stage_message_ids:
             return {**metadata, "goal_stage_result": True}
         if (message.role == "assistant" and message.id in goal_completions

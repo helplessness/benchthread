@@ -9,6 +9,13 @@ const session = (outcome = '', messages: any[] = []) => ({
 });
 
 describe('deriveTaskLifecyclePhase', () => {
+  it('distinguishes an answered chat from an unsuccessful delegation', () => {
+    const current = session('completed');
+    const details = {...current, task_runtime: {...current.task_runtime!, last_delegation_status: 'failed' as const}};
+    expect(deriveTaskLifecyclePhase({session: details})).toBe('delegation_failed');
+    expect(deriveTaskLifecyclePhase({session: details, isRunning: true})).toBe('executing');
+    expect(deriveTaskLifecyclePhase({session: {...details, goal_terminal_status: 'completed'}})).toBe('completed');
+  });
   it('uses goal acceptance without overriding active asynchronous work or user input', () => {
     const goal = { ...session('partial'), goal_terminal_status: 'completed' as const };
     expect(deriveTaskLifecyclePhase({ session: goal })).toBe('completed');

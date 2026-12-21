@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Optional, Callable, Awaitable
 
 from .observability import SwarmTraceStore
+from .outcomes import group_status, member_status
 
 
 class ExternalSwarmRuntimeError(RuntimeError):
@@ -170,6 +171,7 @@ class AgentTurnResult:
     converged: bool
     latency_ms: float
     used_fallback: bool = False
+    status: str = "completed"
     handoff_target: str = ""
     broadcast_count: int = 0
 
@@ -355,9 +357,11 @@ class ExternalSwarmAgent:
 
         started = time.perf_counter()
 
+        outcome = None
         if self.executor is not None:
             exec_result = await self.executor(self.name, self.session_id, prompt, round_index)
             raw = str(exec_result.get("content", "") or "")
+            outcome = exec_result.get("outcome_status")
         else:
             if self.swarms_agent is None:
                 raise ExternalSwarmRuntimeError(
@@ -398,7 +402,7 @@ class ExternalSwarmAgent:
                 )
 
         pheromone_updates = self._parse_pheromone_updates(pheromone_block)
-        answer = updated_answer or raw
+        answer = updated_answer if "<updated_answer>" in raw else raw
         converged = converged_text in {"1", "true", "yes", "y"}
 
         self.state["last_answer"] = answer
@@ -412,6 +416,7 @@ class ExternalSwarmAgent:
             converged=converged,
             latency_ms=latency_ms,
             used_fallback=False,
+            status=member_status(outcome, answer),
             handoff_target=handoff_target,
             broadcast_count=(len(self._parse_broadcast_message(broadcast_block, candidates, round_index)) if broadcast_block else 0),
         )
@@ -454,7 +459,7 @@ class AgentPool:
                 swarms_agent=swarms_agent,
                 executor=executor,
                 behavior_rules=[
-                    "Only send strict TO:<agent> MESSAGE:<text> messages",
+                    "Peer message format: TO:<agent> MESSAGE:<text>",
                     "Respect global constraints and minimize noise",
                     "Improve answer quality each round",
                 ],
@@ -577,23 +582,28 @@ class ExternalSwarmRuntime:
         self,
         *,
         agent: ExternalSwarmAgent,
+        statuses: dict[str, str],
         prompt: str,
         round_index: int,
     ) -> str:
-        if agent.executor is not None:
-            result = await agent.executor(agent.name, agent.session_id, prompt, round_index)
-            return str(result.get("content", "") or "")
+        try:
+            if agent.executor is not None:
+                result = await asyncio.wait_for(
+                    agent.executor(agent.name, agent.session_id, prompt, round_index),
+                    timeout=self.agent_timeout_seconds,
+                )
+                content = str(result.get("content") or "")
+                statuses[agent.name] = member_status(result.get("outcome_status"), content)
+                return content
 
-        if agent.swarms_agent is None:
-            raise ExternalSwarmRuntimeError(
-                f"No executor or swarms agent available for subagent {agent.name}"
-            )
-
-        def _run() -> str:
-            output = agent.swarms_agent.run(prompt)
+            if agent.swarms_agent is None:
+                raise ExternalSwarmRuntimeError("Missing member executor")
+            output = await asyncio.to_thread(agent.swarms_agent.run, prompt)
+            statuses[agent.name] = member_status("completed", output)
             return "" if output is None else str(output)
-
-        return await asyncio.to_thread(_run)
+        except Exception as exc:
+            statuses[agent.name] = "failed"
+            return f"成员执行失败（{type(exc).__name__}）"
 
     def _extract_vote_target(self, text: str, candidates: list[str]) -> str:
         content = str(text or "")
@@ -634,6 +644,7 @@ class ExternalSwarmRuntime:
         pool: AgentPool,
         task: str,
         outputs: dict[str, str],
+        statuses: dict[str, str],
         round_index: int,
     ) -> dict[str, Any]:
         candidates = list(outputs.keys())
@@ -658,10 +669,13 @@ class ExternalSwarmRuntime:
                 f"Candidates:\n{candidate_text}"
             )
             vote_output = await self._run_agent_text(
-                agent=agent,
+                agent=agent, statuses=statuses,
                 prompt=vote_prompt,
                 round_index=round_index,
             )
+            if statuses[agent.name] != "completed":
+                outputs[agent.name] = vote_output
+                return {}
             voted = self._extract_vote_target(vote_output, candidates)
             if voted:
                 votes[voted] = votes.get(voted, 0) + 1
@@ -689,6 +703,7 @@ class ExternalSwarmRuntime:
         pool: AgentPool,
         task: str,
         outputs: dict[str, str],
+        statuses: dict[str, str],
         round_index: int,
     ) -> dict[str, Any]:
         candidates = list(outputs.keys())
@@ -708,10 +723,13 @@ class ExternalSwarmRuntime:
             f"Current outputs:\n{candidate_text}"
         )
         order_output = await self._run_agent_text(
-            agent=planner,
+            agent=planner, statuses=statuses,
             prompt=order_prompt,
             round_index=round_index,
         )
+        if statuses[planner.name] != "completed":
+            outputs[planner.name] = order_output
+            return {}
         ordered_names = self._extract_rearrange_order(order_output, candidates)
 
         refined_outputs: dict[str, str] = {}
@@ -731,10 +749,13 @@ class ExternalSwarmRuntime:
                 + "Refine your answer considering the current rearranged execution order."
             )
             refined = await self._run_agent_text(
-                agent=agent,
+                agent=agent, statuses=statuses,
                 prompt=rearrange_prompt,
                 round_index=round_index,
             )
+            if statuses[agent.name] != "completed":
+                outputs[agent.name] = refined
+                return {}
             refined_outputs[name] = refined
 
         for name in candidates:
@@ -779,6 +800,7 @@ class ExternalSwarmRuntime:
         agent_specs: list[dict[str, str]],
         workdir: str,
         constraints: Optional[dict[str, str]] = None,
+        defer_finish: bool = False,
     ) -> dict[str, Any]:
         swarms_agent_cls: Optional[Any] = None
         if self.execute_agent_turn is None:
@@ -806,6 +828,7 @@ class ExternalSwarmRuntime:
 
         names = pool.names()
         outputs: dict[str, str] = {name: "" for name in names}
+        statuses: dict[str, str] = {}
         SwarmTraceStore.start(
             run_id=self.run_id,
             session_id=self.session_id,
@@ -832,10 +855,9 @@ class ExternalSwarmRuntime:
             for agent_name in names:
                 turn_inputs[agent_name] = await self.message_bus.consume(agent_name)
 
-            if self.topology == "sequential":
-                ordered_names = names
-            else:
-                ordered_names = names
+            ordered_names = [name for name in names if statuses.get(name, "completed") == "completed"]
+            if not ordered_names:
+                break
 
             async def _run_one(agent_name: str) -> tuple[str, AgentTurnResult]:
                 agent = pool.agents[agent_name]
@@ -858,21 +880,14 @@ class ExternalSwarmRuntime:
                         last_exc = exc
                         continue
 
-                if not self.fallback_on_error:
-                    raise ExternalSwarmRuntimeError(
-                        f"agent {agent_name} failed after retries: {last_exc}"
-                    )
-
                 fallback = AgentTurnResult(
-                    answer=(
-                        f"[fallback] {agent_name} failed this round. "
-                        f"Reason: {last_exc}. Keep previous answer and continue swarm."
-                    ),
+                    answer=f"{agent_name} 执行失败，重试已用尽（{type(last_exc).__name__}）。",
                     outbound_messages=[],
                     pheromone_updates={},
                     converged=False,
                     latency_ms=0.0,
-                    used_fallback=True,
+                    used_fallback=self.fallback_on_error,
+                    status="failed",
                 )
                 return (agent_name, fallback)
 
@@ -880,6 +895,8 @@ class ExternalSwarmRuntime:
                 turn_results: list[tuple[str, AgentTurnResult]] = []
                 for agent_name in ordered_names:
                     turn_results.append(await _run_one(agent_name))
+                    if turn_results[-1][1].status != "completed":
+                        break
             else:
                 turn_results = await asyncio.gather(*[_run_one(agent_name) for agent_name in ordered_names])
 
@@ -894,6 +911,7 @@ class ExternalSwarmRuntime:
 
             for agent_name, result in turn_results:
                 outputs[agent_name] = result.answer
+                statuses[agent_name] = result.status
                 env.apply_pheromone_updates(result.pheromone_updates)
                 outbound_count += len(result.outbound_messages)
                 converged_count += 1 if result.converged else 0
@@ -912,6 +930,7 @@ class ExternalSwarmRuntime:
                         "converged": result.converged,
                         "latency_ms": result.latency_ms,
                         "used_fallback": result.used_fallback,
+                        "status": result.status,
                         "handoff_target": result.handoff_target,
                     }
                 )
@@ -952,30 +971,39 @@ class ExternalSwarmRuntime:
                 workdir=workdir,
             )
 
-            if self.monitor.is_converged(agent_count=len(names)):
+            if (self.topology == "sequential" and any(status != "completed" for status in statuses.values())
+                    or "awaiting_input" in statuses.values() or "cancelled" in statuses.values()
+                    or not self.fallback_on_error and "failed" in statuses.values()
+                    or self.monitor.is_converged(agent_count=len(names))):
                 break
 
         topology_metrics: dict[str, Any] = {}
-        if self.topology == "voting":
+        status = group_status(list(statuses.values()))
+        if self.topology == "voting" and status == "completed":
             topology_metrics = await self._run_voting_phase(
                 pool=pool,
                 task=task,
                 outputs=outputs,
+                statuses=statuses,
                 round_index=self.max_rounds + 1,
             )
-        elif self.topology == "rearrange":
+        elif self.topology == "rearrange" and status == "completed":
             topology_metrics = await self._run_rearrange_phase(
                 pool=pool,
                 task=task,
                 outputs=outputs,
+                statuses=statuses,
                 round_index=self.max_rounds + 1,
             )
 
+        status = group_status(list(statuses.values()))
         monitor_root = Path(workdir) / "agent_workspace" / "swarms" / "ExternalSwarmRuntime"
         self.monitor.dump(monitor_root)
 
         result = {
             "outputs": outputs,
+            "statuses": statuses,
+            "status": status,
             "metrics": {
                 "rounds": len(self.monitor.round_logs),
                 "logs": self.monitor.round_logs,
@@ -991,10 +1019,11 @@ class ExternalSwarmRuntime:
                 "session_id": self.session_id,
             },
         }
-        SwarmTraceStore.finish(
-            self.run_id,
-            status="completed",
-            metrics=result["metrics"],
-            workdir=workdir,
-        )
+        if not defer_finish:
+            SwarmTraceStore.finish(
+                self.run_id,
+                status=status,
+                metrics=result["metrics"],
+                workdir=workdir,
+            )
         return result

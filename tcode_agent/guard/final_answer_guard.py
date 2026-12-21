@@ -14,6 +14,8 @@ import os
 import re
 from typing import TYPE_CHECKING
 
+from ..subtask_handoff import tool_execution_skipped
+
 if TYPE_CHECKING:
     from ..task.outcome_contract import OutcomeContract
     from ..tools.capabilities import ToolCapability
@@ -104,10 +106,7 @@ def _collect_tool_results(
             raw_metadata = getattr(tc, "metadata", None) or {}
             metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
             state = getattr(tc, "state", None)
-            if attempted_only and (getattr(state, "value", state) in ("pending", "skipped") or any(metadata.get(key) for key in (
-                "synthetic", "execution_skipped", "permission_denied", "human_review_required",
-                "goal_action_confirmation_required", "sandbox_policy_blocked", "mcp_sandbox_blocked",
-            ))):
+            if attempted_only and tool_execution_skipped(state, metadata):
                 continue
             results.append((name, error, call_id, metadata))
 
@@ -115,35 +114,26 @@ def _collect_tool_results(
             # tool trace. Count those calls as evidence so a truthful parent
             # summary such as "browser completed" is not flagged merely
             # because the browser ran inside a dedicated subagent.
-            nested_seen: set[str] = set()
-            nested_names = metadata.get("tools_used")
-            if isinstance(nested_names, list):
-                for nested_name in nested_names[:64]:
-                    normalized = str(nested_name or "").strip()
-                    if not normalized or normalized in nested_seen:
-                        continue
-                    nested_seen.add(normalized)
-                    results.append((normalized, False, str(call_id or "") or None, {}))
             tool_trace = metadata.get("tool_trace")
             if isinstance(tool_trace, list):
-                for item in tool_trace[:64]:
+                # A name-only summary cannot turn a denied or skipped trace
+                # into evidence. Preserve different attempts for the same tool.
+                for item in tool_trace:
                     if not isinstance(item, dict):
                         continue
                     normalized = str(item.get("tool_name") or "").strip()
-                    if not normalized or normalized in nested_seen:
+                    nested = item.get("metadata")
+                    nested = nested if isinstance(nested, dict) else {}
+                    if not normalized or (attempted_only and tool_execution_skipped(item.get("state"), nested)):
                         continue
-                    nested_seen.add(normalized)
-                    nested_error = bool(str(item.get("error_preview") or "").strip())
+                    nested_error = bool(item.get("error_preview")) or item.get("state") in ("error", "failed")
                     nested_call_id = str(item.get("call_id") or call_id or "").strip()
-                    nested_metadata = item.get("metadata")
-                    results.append(
-                        (
-                            normalized,
-                            nested_error,
-                            nested_call_id or None,
-                            dict(nested_metadata) if isinstance(nested_metadata, dict) else {},
-                        )
-                    )
+                    results.append((normalized, nested_error, nested_call_id or None, dict(nested)))
+            elif isinstance(metadata.get("tools_used"), list):
+                for nested_name in metadata["tools_used"]:
+                    normalized = str(nested_name or "").strip()
+                    if normalized:
+                        results.append((normalized, False, str(call_id or "") or None, {}))
     return results
 
 

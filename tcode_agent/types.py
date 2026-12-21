@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from enum import Enum
+from fnmatch import fnmatchcase
 import time
 from typing import Any, Optional
 
@@ -134,6 +135,12 @@ class AgentInfo:
     prompt: Optional[str] = None
     options: dict[str, Any] = field(default_factory=dict)
     steps: Optional[int] = None
+    # Each delegation can narrow a role, never replace its deny/ask/path rules.
+    tool_scopes: tuple[tuple[str, ...], ...] = ()
+    permission_layers: tuple[dict[str, Any], ...] = ()
+
+    def permits_tool_name(self, name: str) -> bool:
+        return all(any(fnmatchcase(name, pattern) for pattern in scope) for scope in self.tool_scopes)
 
 
 @dataclass

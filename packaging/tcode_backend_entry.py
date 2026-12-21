@@ -15,6 +15,10 @@ def resource_root() -> Path:
 def main() -> None:
     if len(sys.argv) >= 3 and sys.argv[1] == "--tcode-sidecar":
         name = sys.argv[2]
+        if name == "auto-swarm-builder":
+            from tcode_agent.swarm.builder import main as builder_main
+            builder_main()
+            return
         if name == "job-protocol-mcp":
             import asyncio
             from tcode_agent.server.job_protocol import serve

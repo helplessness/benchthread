@@ -1002,6 +1002,7 @@ class AgentToolExecutor:
                 "workflow_run_id": result_metadata.get("run_id")
                 or result_metadata.get("workflow_run_id"),
                 "review_id": result_metadata.get("id"),
+                "id": result_metadata.get("task_id") if tool_call.tool_name == "task" and result_metadata.get("background") else None,
             }.items()
             if str(value or "").strip()
         }
@@ -1069,6 +1070,12 @@ class AgentToolExecutor:
                 ),
                 workdir=self._task_runtime_workdir(context),
             )
+            if (tool_call.tool_name == "task" and status == "waiting_external"
+                    and result and result.metadata.get("background")):
+                from ..tools.builtin.task import track_background_completion
+                track_background_completion(
+                    str(result.metadata["task_id"]), context.session_id, self._task_runtime_workdir(context),
+                )
         except Exception:
             pass
 
@@ -1340,6 +1347,7 @@ class AgentToolExecutor:
                 "__computer_read_guard__": read_guard,
                 "__browser_guard__": browser.guard(tool_call) if browser and tool_call.tool_name == "browser" else None,
                 "__browser_program__": shortcut.ticket(tool_call) if shortcut and tool_call.tool_name == "task" else None,
+                "__host_team_request__": getattr(tool_call, "_host_team_request", False) is True,
                 "__browser_open_sent__": (lambda: browser.on_open_sent(tool_call)) if browser and tool_call.tool_name == "browser" else None,
                 "__browser_read_image__": read_browser if tool_call.tool_name == "browser" else None,
                 "workdir": self.agent.workdir,
@@ -1428,6 +1436,7 @@ class AgentToolExecutor:
                 "__question_policy__": getattr(self.agent, "_question_policy", "ask"),
                 "__set_plan_mode__": self.agent._set_plan_mode,
                 "agent_permission": dict(self.agent.agent_info.permission or {}),
+                "__agent_permission_layers__": getattr(self.agent.agent_info, "permission_layers", ()),
                 "shared_memory_key": getattr(self.agent, "_shared_memory_key", ""),
                 "shared_memory_source": getattr(
                     self.agent, "_shared_memory_source", ""

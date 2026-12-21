@@ -1684,7 +1684,7 @@ class SessionManager:
         cls._load_from_disk()
         return {
             session_id: session
-            for session_id, session in cls._sessions.items()
+            for session_id, session in tuple(cls._sessions.items())
             if cls._matches_owner(
                 session,
                 tenant_id=tenant_id,

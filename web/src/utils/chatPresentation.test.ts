@@ -10,6 +10,37 @@ const message = (id: string, role: Message['role'], content: string): Message =>
 });
 
 describe('chat presentation', () => {
+  it('uses the terminal state of each turn even if the assistant sent a generic reply', () => {
+    const turns = presentChatTurns([
+      message('first', 'user', '查资料'),
+      { ...message('reply1', 'assistant', '未能继续'), metadata: { outcome_status: 'blocked' } },
+      { ...message('second', 'user', '复核'), metadata: { outcome_status: 'partial' } },
+      message('reply2', 'assistant', '初步结果'),
+      message('third', 'user', '重新计算'),
+      { ...message('reply3', 'assistant', '有待补充'), metadata: { outcome_status: 'failed' } },
+      { ...message('fourth', 'user', '停止'), metadata: { outcome_status: 'cancelled' } },
+    ], false);
+    expect(chatRunDirectory(turns, '', 'all').map(row => row.status)).toEqual(['interrupted', 'failed', 'partial', 'blocked']);
+    expect(chatRunDirectory(turns, '', 'failed').map(row => row.id)).toEqual(['third', 'first']);
+    expect(chatRunDirectory(turns, '', 'interrupted').map(row => row.id)).toEqual(['fourth']);
+    const reply = turns[1].result!;
+    reply.verification = {verification_status: 'PARTIAL', confidence: .4, advisory: true, delivery_state: 'modification_requested'};
+    expect(chatRunDirectory(turns, '复核', 'all')[0].status).toBe('revision_requested');
+    reply.verification.delivery_state = 'accepted';
+    expect(chatRunDirectory(turns, '复核', 'all')[0].status).toBe('completed');
+  });
+
+  it('keeps failures visible on unverified legacy replies without overriding successful recovery', () => {
+    const turns = presentChatTurns([
+      message('user', 'user', '读取'),
+      { ...message('call', 'assistant', ''), tool_calls: [{ tool_name: 'read', state: 'error', arguments: {} }] },
+      { ...message('reply', 'assistant', '未能读取'), verification: { verification_status: 'UNVERIFIED', confidence: 0 } },
+    ], false);
+    expect(chatRunDirectory(turns, '', 'all')[0].status).toBe('failed');
+    turns[0].result!.metadata = { outcome_status: 'completed' };
+    expect(chatRunDirectory(turns, '', 'all')[0].status).toBe('completed');
+  });
+
   it('formats goal durations without a live clock or invalid time labels', () => {
     expect(goalElapsedLabel(.3)).toBe('不到 1 秒');
     expect(goalElapsedLabel(59.9)).toBe('1 分');
@@ -38,6 +69,38 @@ describe('chat presentation', () => {
     ], false);
     expect(turn.result).toMatchObject({id: 'report', content: report});
     expect(turn.processMessages.map(item => item.id)).toEqual(['checkpoint', 'checkpoint-result']);
+  });
+
+  it('keeps a failed delegation visible after a reply, then recognizes successful retries', () => {
+    const task = (id: string, status: string): Message => ({ ...message(id, 'assistant', ''), tool_calls: [{
+      tool_name: 'task', call_id: id, arguments: {}, state: 'completed', metadata: {result_status: status},
+    }] });
+    const turns = presentChatTurns([
+      message('one', 'user', '委派检查'), task('t1', 'failed'), message('a1', 'assistant', '未获得答案'),
+      message('two', 'user', '再试一次'), task('t2', 'failed'), task('t3', 'completed'), message('a2', 'assistant', '完成'),
+      message('three', 'user', '同时检查两项'), task('t4', 'partial'), message('a3', 'assistant', '收到一项'),
+      message('four', 'user', '随后停止'), task('t5', 'cancelled'), message('a4', 'assistant', '已停止'),
+      message('five', 'user', '继续原任务'), task('t6', 'blocked'), message('a5', 'assistant', '无法恢复'),
+      message('six', 'user', '继续检查'), task('t7', 'awaiting_input'), message('a6', 'assistant', '等待答复'),
+    ], false);
+    expect(chatRunDirectory(turns, '', 'all').map(row => row.status)).toEqual([
+      'delegation_awaiting_input', 'delegation_blocked', 'delegation_cancelled', 'delegation_partial', 'completed', 'delegation_failed',
+    ]);
+    expect(chatRunDirectory(turns, '', 'failed').map(row => row.id)).toEqual(['five', 'one']);
+    expect(chatRunDirectory(turns, '', 'interrupted').map(row => row.id)).toEqual(['four']);
+  });
+
+  it('indexes failed background results after the task was accepted', () => {
+    const calls = ['task', 'task_wait'].map((tool_name, i): Message => ({
+      ...message(String(i), 'assistant', ''), tool_calls: [{
+        tool_name, call_id: String(i), arguments: {}, state: 'completed',
+        metadata: {status: i ? 'failed' : 'running'},
+      }],
+    }));
+    const turns = presentChatTurns([
+      message('user', 'user', '后台检查'), ...calls, message('answer', 'assistant', '后台检查失败'),
+    ], false);
+    expect(chatRunDirectory(turns, '', 'failed').map(row => row.status)).toEqual(['delegation_failed']);
   });
 
   it('indexes instructions once and keeps terminal filters scoped to the turn', () => {

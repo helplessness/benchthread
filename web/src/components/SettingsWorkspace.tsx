@@ -555,7 +555,13 @@ export default function SettingsWorkspace(props: {
           <div class="settings-select-row"><span><strong>{verificationEffectiveLabel(savedVerification())}</strong><small>以下为服务端已保存配置，不代表每个任务都会调用验证模型。</small></span></div>
           <For each={Object.entries(verificationStageLabels)}>{([key, label]) => <div class="settings-select-row"><span>{label}</span><span>{verificationStageStatus(savedVerification()?.effective?.stages[key])}</span></div>}</For>
           <Show when={savedVerification() && (savedVerification()!.enabled !== resultVerification() || savedVerification()!.mode !== verificationMode())}><p class="settings-footnote">有未保存的更改，实际生效状态将在保存后更新。</p></Show>
-          <Show when={savedVerification()?.effective?.policy}>{policy => <p class="settings-footnote">Guard、Worker 和重试审核单次判断输出上限 {policy().max_tokens} Token；Worker 审查阶段最长 {policy().timeout} 秒，最多修订 {policy().repairs} 次。Worker 只修订回答文字，不重跑工具或改派；部署或任务限制可能进一步降低预算。</p>}</Show>
+          <Show when={savedVerification()?.effective?.policy}>{policy => <p class="settings-footnote">
+            常规验证单次输出上限为 {policy().max_tokens} Token。Worker 审查最长 {policy().timeout} 秒，最多修订回答文字 {policy().repairs} 次，不重跑工具或改派。
+            <Show when={policy().deepseek_v4_source_review}>{limits =>
+              <>使用 DeepSeek V4 交叉核对多份材料或复算记录时，每次最多 {limits().max_tokens} Token，最长 {limits().timeout} 秒。</>
+            }</Show>
+            部署或任务限制可能进一步降低预算。
+          </p>}</Show>
           <p class="settings-footnote">Workflow 最终追加验证仅在流程声明完成验收时触发。主动委派和 Workflow 指定审核仍保留。状态未知时请刷新设置页面。</p>
         </section><p class="settings-footnote">三个档位均只提供参考，不阻塞继续使用。自动修复只利用已有结果，并受任务自身上限约束，不自动重跑计算。设置保存到当前账户，已发出的请求不会被中断。</p></div>
         <button class="settings-save" disabled={busy() || !resultVerificationReady()} onClick={()=>void saveExecution()}>保存更改</button>

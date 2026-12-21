@@ -189,6 +189,8 @@ class Iteration:
     lookup_names: set[str] = field(default_factory=set)
     followup_action: tuple[str, dict[str, Any]] | None = None
     browser_route: str = ""
+    team_request: dict[str, Any] | None = None
+    direct_only: bool = False
     browser_block: str = ""
     browser_reused: bool = False
     browser_step: bool = False

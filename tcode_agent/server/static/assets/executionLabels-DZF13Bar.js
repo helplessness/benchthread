@@ -1,0 +1,1 @@
+const n=["minimal","low","medium","high"],s=a=>({minimal:"极简",low:"低",medium:"中",high:"高"})[a]||a,o=a=>({build:"构建模式",plan:"计划模式",manager:"团队编排",paper_auto:"文献自动协作",protein_orchestrator:"蛋白设计团队"})[a]||a;export{o as a,s as b,n as r};

@@ -97,10 +97,17 @@ def prepare_async_artifacts(persisted, session, agent, run_input):
             raise ValueError('Completed async artifacts are missing or unavailable in isolation')
 
 
-def configure_native_agent(agent, session, *, execution_profile=None, reasoning_effort=None):
+def configure_native_agent(agent, session, *, execution_profile=None, reasoning_effort=None, persisted=None):
     from ..runtime.execution_profile import normalize_execution_profile
 
     profile = normalize_execution_profile(execution_profile or session.get("execution_profile")) or "standard"
+    selected = session.get("agent_name")
+    metadata = getattr(persisted, "metadata", {}) or {}
+    if selected == "plan":
+        agent._plan_mode = True
+    elif persisted is not None:
+        # Restore an in-turn plan_enter only on its own originating role.
+        agent._plan_mode = bool(metadata.get("plan_mode") and metadata.get("plan_mode_source") == selected)
     agent.set_session_resource_context(session.get("resource_context") or {})
     agent.set_scheduler_mode(session.get("scheduler_mode", "supervisor"))
     agent.set_execution_profile(profile)
@@ -138,7 +145,8 @@ async def open_native_agent(run_input, context):
         raise ValueError("Native session workspace mismatch")
     metadata = dict(persisted.metadata or {})
     goal = metadata.get("goal_mode") or {}
-    if run_input.run_id in goal.get("run_ids", []):
+    goal_turn = run_input.run_id in goal.get("run_ids", [])
+    if goal_turn:
         # The goal uses the selection it captured. Never replace the live chat's
         # newer selection when the native entry isn't already snapshot-fenced.
         persisted = copy.copy(persisted)
@@ -183,7 +191,7 @@ async def open_native_agent(run_input, context):
     persisted.metadata = metadata
     prepare_async_artifacts(persisted, session, agent, run_input)
     runtime._bind_guidance_v2_to_agent(agent, persisted)
-    profile = configure_native_agent(agent, session)
+    profile = configure_native_agent(agent, session, persisted=persisted)
     await prepare_chat_project(agent, profile, os.environ.get("TCODE_WORKDIR", context.workdir), context, context.session_id)
     agent._active_client_request_id = context.request_id
     agent._native_server_session = context.session_id
@@ -193,6 +201,10 @@ async def open_native_agent(run_input, context):
             "execution_profile", "scheduler_mode", "reasoning_effort", "resource_context",
         ) if key in session
     }
+    if goal_turn:
+        # A background goal must not overwrite the live chat's preferences.
+        updates.pop("scheduler_mode", None)
+        updates.pop("reasoning_effort", None)
     metadata.update(updates)
     persisted.metadata = metadata
     await SessionManager.update(context.session_id, agent_snapshot=True, **owner_scope(context),

@@ -23,6 +23,29 @@ vi.mock('./composer/InteractionPanel', () => ({ default: () => null }));
 
 import { MainChatTurn, MainProcessGroup } from './ChatView';
 
+it.each([
+  ['partial', 'attention'], ['awaiting_input', 'attention'], ['failed', 'error'],
+  ['blocked', 'error'], ['cancelled', 'interrupted'], ['completed', 'completed'],
+])('renders the actual delegation outcome %s on the timeline', (status, state) => {
+  const html = renderToString(() => <MainProcessGroup preferenceId="result" running={false}
+    messages={[{ id: 'task-result', role: 'tool', content: '', tool_calls: [{
+      tool_name: 'task', arguments: {}, state: 'completed', metadata: {scheduler_mode: 'swarm', result_status: status},
+    }] }]} />);
+  expect(html).toContain(`data-state="${state}"`);
+});
+
+it('keeps delegation failures and fallbacks visible when receipts are collapsed', () => {
+  preferences.collapsed = true;
+  const html = renderToString(() => <MainProcessGroup preferenceId="fallback" running={false}
+    messages={[{ id: 'task-result', role: 'tool', content: '', tool_calls: [{
+      tool_name: 'task', arguments: {}, state: 'error', metadata: {
+        scheduler_mode: 'auto_swarm_builder', effective_scheduler_mode: 'swarm', status: 'failed',
+      },
+    }] }]} />);
+  expect(html).toContain('自动群体构建 → 群体 · 失败');
+  expect(html).not.toContain('aria-label="工具调用记录"');
+});
+
 it.each(['找到以下文件：', ''])('renders the Artifact directory inside the final result with or without a summary: %s', (summary) => {
   const output = JSON.stringify({ service_id: 'internal-service', directory: 'results',
     entries: [{ kind: 'file', path: 'results/report.csv', size: 12, artifact_id: 'internal-file' }], next_offset: null });

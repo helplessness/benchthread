@@ -9,7 +9,6 @@ from ..registry import WorkerRegistry
 from ..channel import TeamChannel
 from ..worker_scoper import WorkerScoper
 from ...session.manager import SessionManager
-from ...agent.agents import BuiltinAgents
 
 
 class CreateWorkerParameters(ParameterSchema):
@@ -57,7 +56,8 @@ class CreateWorkerTool(Tool):
             if tag.strip()
         ]
         if preset not in WorkerScoper.VALID_PRESETS:
-            preset = "developer"
+            return ToolResult(title=f"create_worker: {name}", output="",
+                              error="未知的权限预设，请使用 readonly、developer 或 full。未创建成员。")
 
         team_id = context.session_id
         workdir = (context.extra or {}).get("workdir", "") or ""
@@ -101,6 +101,7 @@ class CreateWorkerTool(Tool):
             workdir=workdir or None,
             metadata={
                 "team_worker_registration": {
+                    "dynamic": True,
                     "name": name,
                     "role": role,
                     "permission_preset": preset,
@@ -140,15 +141,6 @@ class CreateWorkerTool(Tool):
                     "deduplicated": True,
                 },
             )
-
-        # Pre-register the worker's AgentInfo so it can be looked up
-        scoper_info = WorkerScoper.build_worker_agent_info(
-            name,
-            role,
-            preset,
-            peer_whitelist=peer_whitelist,
-        )
-        BuiltinAgents.register_custom(scoper_info, source="team")
 
         # Write to TeamChannel
         if workdir:

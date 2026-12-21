@@ -11,6 +11,7 @@ export const reasoningEffortLabel = (effort: string) => {
 export const agentDisplayLabel = (agentName: string) => {
   const labels: Record<string, string> = {
     build: '构建模式',
+    plan: '计划模式',
     manager: '团队编排',
     paper_auto: '文献自动协作',
     protein_orchestrator: '蛋白设计团队',

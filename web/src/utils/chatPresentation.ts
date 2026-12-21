@@ -1,4 +1,5 @@
 import type { Message, ToolCall } from '../stores/session';
+import { delegationLabels, delegationPhase, isDelegationTool } from './delegation';
 import { publicNarrationText, userFacingTitle } from './userFacingLabels';
 
 export function taskStepTitle(tool: Pick<ToolCall, 'tool_name' | 'arguments'>) {
@@ -47,18 +48,35 @@ export type PresentedChatTurn = {
 
 export const runDirectoryLabels = {
   completed: '已完成', running: '运行中', failed: '失败', interrupted: '已中断', incomplete: '未完成',
+  blocked: '已阻塞', partial: '待验收', revision_requested: '待修改',
+  ...delegationLabels,
 } as const;
 
 export function chatRunStatus(turn: PresentedChatTurn): keyof typeof runDirectoryLabels {
   if (turn.running) return 'running';
   const last = turn.result ?? turn.processMessages[turn.processMessages.length - 1];
-  const status = last?.metadata?.outcome_status;
+  const status = turn.result?.metadata?.outcome_status ?? turn.user?.metadata?.outcome_status
+    ?? last?.metadata?.outcome_status;
+  const verification = turn.result?.verification;
   const content = last?.content.trim() ?? '';
   if (['interrupted', 'cancelled', 'canceled'].includes(status)
       || content === '已中止' || content.endsWith('\n\n[已中止]')) return 'interrupted';
-  if (['failed', 'error', 'blocked'].includes(status) || /^发生错误[:：]/.test(content)) return 'failed';
-  if (turn.result) return 'completed';
+  if (status === 'blocked') return 'blocked';
+  if (['failed', 'error'].includes(status) || /^发生错误[:：]/.test(content)) return 'failed';
+  if (verification?.delivery_state === 'modification_requested' || verification?.confirmation_state === 'modification_requested')
+    return 'revision_requested';
+  if (verification?.delivery_state === 'accepted' || verification?.confirmation_state === 'accepted'
+      || verification?.user_confirmed) return 'completed';
+  if (status === 'partial' || verification?.confirmation_state === 'pending' || verification?.needs_user_confirmation
+      || (!status && verification?.verification_status === 'PARTIAL')) return 'partial';
   const tools = collectProcessTools(turn.processMessages);
+  const latest = tools.reverse().find(({tool}) => isDelegationTool(tool.tool_name) &&
+    (tool.metadata?.result_status || tool.metadata?.status))?.tool.metadata;
+  const delegation = delegationPhase(latest?.result_status || latest?.status);
+  if (delegation) return delegation;
+  if (status === 'completed') return 'completed';
+  if (turn.result && !(verification?.verification_status === 'UNVERIFIED'
+      && tools.length && tools.every(({tool}) => tool.state === 'error' || tool.state === 'interrupted'))) return 'completed';
   if (tools.some(({tool}) => tool.state === 'interrupted')) return 'interrupted';
   if (tools.some(({tool}) => tool.state === 'error')) return 'failed';
   return 'incomplete';
@@ -72,7 +90,9 @@ export function chatRunDirectory(turns: PresentedChatTurn[], query: string, filt
     if (!user?.id || user.presentation === 'async_hidden_prompt') return [];
     index += 1;
     const status = chatRunStatus(turn);
-    if (filter !== 'all' && status !== filter) return [];
+    const category = ['blocked', 'delegation_failed', 'delegation_blocked'].includes(status)
+      ? 'failed' : status === 'delegation_cancelled' ? 'interrupted' : status;
+    if (filter !== 'all' && category !== filter) return [];
     const instruction = user.content.trim();
     if (terms.length) {
       const searchable = [instruction, turn.result?.content, ...turn.processMessages.map(message => message.content)]

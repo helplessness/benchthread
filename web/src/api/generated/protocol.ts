@@ -138,6 +138,7 @@ export interface LegacyRuntimeSummary {
 export interface SessionTaskRuntimeSummary {
   session_id: string;
   session_outcome_status?: string;
+  last_delegation_status?: "failed" | "partial" | "cancelled" | "blocked" | "awaiting_input" | null;
   session_outcome_updated_at?: number;
   total?: number;
   active_total: number;

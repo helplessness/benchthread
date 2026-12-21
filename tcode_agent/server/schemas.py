@@ -215,6 +215,7 @@ class TrackerExecutionReportRequest(BaseModel):
 
 class BootstrapSessionRequest(BaseModel):
     agent_name: str
+    scheduler_mode: Literal["supervisor", "chain", "swarm", "auto_swarm_builder"] | None = None
     session_id: Optional[str] = None
     workdir_name: Optional[str] = None
     workdir_path: Optional[str] = None

@@ -1,5 +1,6 @@
 """Worker permission scoping - least-privilege isolation for Workers"""
 
+from dataclasses import replace
 from typing import Optional
 
 from ..types import AgentInfo, AgentMode
@@ -47,7 +48,39 @@ class WorkerScoper:
 
     @classmethod
     def get_preset(cls, name: str) -> dict:
-        return dict(cls.PRESETS.get(name, cls.PRESETS["developer"]))
+        if name not in cls.VALID_PRESETS:
+            raise ValueError("未知的 Worker 权限预设")
+        return dict(cls.PRESETS[name])
+
+    @classmethod
+    def for_session(cls, session, worker=None) -> Optional[AgentInfo]:
+        """Resolve the role from this team's registration, never another team's display name."""
+        from ..agent.agents import BuiltinAgents
+        from .registry import WorkerRegistry
+
+        metadata = session.metadata or {}
+        registration = metadata.get("team_worker_registration") or {}
+        if worker is not None and (worker.session_id != session.id or worker.team_id != session.parent_id):
+            raise ValueError("成员不属于当前团队")
+        if not registration and not worker:
+            return BuiltinAgents.get(session.agent_name)
+        if metadata.get("team_worker_detached") or WorkerRegistry.has_other_purpose(metadata):
+            raise ValueError("该会话不是当前团队成员")
+
+        # Existing dynamic worker sessions predate the explicit marker.
+        name = str(registration.get("name") or getattr(worker, "name", "")).strip().lower()
+        preset = registration.get("permission_preset") or getattr(worker, "permission_preset", None)
+        if registration.get("dynamic") or (session.id.startswith("worker-") and session.agent_name == f"worker_{name}"):
+            if not name or session.agent_name != f"worker_{name}":
+                raise ValueError("成员角色与登记信息不一致")
+            return cls.build_worker_agent_info(
+                name, registration.get("role") or getattr(worker, "role", name),
+                preset, peer_whitelist=registration.get("peer_whitelist", getattr(worker, "peer_whitelist", [])),
+            )
+        info = BuiltinAgents.get(session.agent_name)
+        if info and preset == "readonly":
+            info = replace(info, permission_layers=(*info.permission_layers, cls.get_preset(preset)))
+        return info
 
     @classmethod
     def _build_mcp_tool_advisory(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional
 
@@ -83,12 +84,33 @@ Never turn an unverified candidate title into a confirmed first result or first 
     )
 
     @classmethod
+    def _with_permission_layers(cls, agent: AgentInfo, *configs: Optional[dict]) -> AgentInfo:
+        layers = tuple(c["permission"] for c in configs if isinstance(c, dict)
+                       and isinstance(c.get("permission"), dict) and c["permission"])
+        return replace(agent, permission_layers=(*agent.permission_layers, *layers)) if layers else agent
+
+    @classmethod
     def apply_config(
-        cls, agent: AgentInfo, config: Optional[dict[str, Any]]
+        cls, agent: AgentInfo, config: Optional[dict[str, Any]], mcp_config: Optional[dict[str, Any]] = None,
     ) -> AgentInfo:
-        """Apply configuration overrides to an agent"""
-        if not config:
+        """Overlay settings, but keep team and delegated role restrictions independent."""
+        config = config if isinstance(config, dict) else {}
+        mcp_config = mcp_config if isinstance(mcp_config, dict) else {}
+        if not config and not mcp_config:
             return agent
+        if agent.mode in {AgentMode.MANAGER, AgentMode.WORKER, AgentMode.SUBAGENT} or agent.tool_scopes:
+            agent = cls._with_permission_layers(agent, config, mcp_config)
+            config = {**config, **mcp_config}
+            config.pop("permission", None)
+        else:
+            # Keep explicit primary-agent settings visible to discovery (e.g.
+            # workflow_run), but a partial override must not erase the build
+            # role's approval requirements or grant manager-only operations.
+            if agent.name == "build" and ("permission" in config or "permission" in mcp_config):
+                agent = cls._with_permission_layers(agent, {"permission": agent.permission})
+            if "permission" in mcp_config:
+                agent = cls._with_permission_layers(agent, config)
+            config = {**config, **mcp_config}
 
         mode_value = config.get("mode", agent.mode.value)
         try:
@@ -112,6 +134,8 @@ Never turn an unverified candidate title into a confirmed first result or first 
             prompt=config.get("prompt", agent.prompt),
             options=config.get("options", agent.options),
             steps=config.get("steps", agent.steps),
+            tool_scopes=agent.tool_scopes,
+            permission_layers=agent.permission_layers,
         )
 
     @classmethod
@@ -197,30 +221,31 @@ Never turn an unverified candidate title into a confirmed first result or first 
         return list(dict.fromkeys(patterns))
 
     @classmethod
-    def apply_allowed_tools(cls, agent: AgentInfo, allowed_tools: Any) -> AgentInfo:
-        patterns = cls._normalize_allowed_tool_patterns(allowed_tools)
+    def with_delegation_rules(cls, agent: AgentInfo, workdir: str, metadata: Optional[dict] = None) -> AgentInfo:
+        """Keep the role, workspace and handoff restrictions independent."""
+        config = (ConfigManager.get_agent(agent.name) if ConfigManager.get_active_snapshot_id()
+                  else ConfigManager.read_current_agent_config(agent.name, workdir))
+        agent = cls._with_permission_layers(agent, config, cls.get_agent_mcp_config(agent.name, workdir))
+        metadata = metadata or {}
+        handoff = metadata.get("handoff")
+        for source in (metadata, handoff):
+            contract = source.get("contract") if isinstance(source, dict) else None
+            if isinstance(contract, dict) and "allowed_tools" in contract:
+                agent = cls.apply_allowed_tools(agent, contract["allowed_tools"])
+        return agent
+
+    @classmethod
+    def apply_allowed_tools(cls, agent: AgentInfo, allowed_tools: Any, *, workflow: bool = False) -> AgentInfo:
+        """Keep role permissions intact, even for wildcard and dynamically loaded tools."""
+        if allowed_tools == "all":
+            return agent
+        # Only workflow stages also accept MCP server aliases. A task's "read"
+        # must never authorize unrelated MCP tools containing the word read.
+        patterns = cls._normalize_allowed_tool_patterns(allowed_tools) if workflow else allowed_tools
         if patterns is None:
             return agent
-        permission = {"*": "deny"}
-        for pattern in patterns:
-            permission[pattern] = "allow"
-
-        return AgentInfo(
-            name=agent.name,
-            description=agent.description,
-            mode=agent.mode,
-            native=agent.native,
-            hidden=agent.hidden,
-            temperature=agent.temperature,
-            top_p=agent.top_p,
-            color=agent.color,
-            permission=permission,
-            model=agent.model,
-            variant=agent.variant,
-            prompt=agent.prompt,
-            options=agent.options,
-            steps=agent.steps,
-        )
+        scope = tuple(patterns) if isinstance(patterns, list) else ()
+        return replace(agent, tool_scopes=(*agent.tool_scopes, scope))
 
     PLAN = AgentInfo(
         name="plan",

@@ -131,6 +131,7 @@ class LegacyRuntimeSummary(ProtocolModel):
 class SessionTaskRuntimeSummary(ProtocolModel):
     session_id: str
     session_outcome_status: str = ""
+    last_delegation_status: Literal["failed", "partial", "cancelled", "blocked", "awaiting_input"] | None = None
     session_outcome_updated_at: float = 0
     total: int = 0
     active_total: int

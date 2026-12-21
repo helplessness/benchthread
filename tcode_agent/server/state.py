@@ -219,7 +219,8 @@ class ServerState:
         session["config_summary"] = dict(snapshot.summary)
         cached_agent = cls.agents.get(session_id)
         cached_name = str(
-            getattr(getattr(cached_agent, "agent_info", None), "name", "") or ""
+            getattr(cached_agent, "_requested_agent_name", "")
+            or getattr(getattr(cached_agent, "agent_info", None), "name", "") or ""
         ).strip()
         cached_workdir = str(getattr(cached_agent, "workdir", "") or "").strip()
         cached_model_ref = str(getattr(cached_agent, "_model_ref", "") or "").strip()
@@ -269,6 +270,9 @@ class ServerState:
                     workdir=execution_workdir,
                 )
             agent.bind_config_snapshot(snapshot)
+            # Plan uses the underlying primary agent's role. Cache by the
+            # requested mode as well, so leaving plan restores its tools.
+            agent._requested_agent_name = target_agent_name
             setattr(agent, "_model_ref", session_model_ref)
             cls.agents[session_id] = agent
             cls.providers[session_id] = provider

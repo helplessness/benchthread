@@ -1,3 +1,4 @@
+import { delegationLabels, delegationPhase } from './delegation';
 import { goalLabels } from './goalStatus';
 import type { SessionTaskRuntimeSummary, TaskRuntimeItem } from '../api/client';
 import type { ReviewNoticeItem, SymphonyLocalIssue, WorkflowRun } from '../api/client';
@@ -239,6 +240,12 @@ export function taskRuntimeSessionOutcomeBadge(
     };
   }
   const outcomeStatus = String(summary?.session_outcome_status || '').trim().toLowerCase();
+  const delegated = summary?.last_delegation_status;
+  const phase = delegationPhase(delegated);
+  if (outcomeStatus === 'completed' && delegated && phase) {
+    const style = delegated === 'awaiting_input' ? STATUS_BADGE_CLASSES.waiting_user : SESSION_OUTCOME_BADGES[delegated]?.class;
+    return { status: delegated, label: delegationLabels[phase], class: style };
+  }
   if (!outcomeStatus) return null;
   const badge = SESSION_OUTCOME_BADGES[outcomeStatus];
   return badge ? { status: outcomeStatus, ...badge } : null;
