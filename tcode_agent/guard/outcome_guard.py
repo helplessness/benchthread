@@ -22,6 +22,7 @@ from .proof_levels import (
     calculate_achieved_proof_level,
     proof_level_satisfies,
 )
+from .reproduction_review import REPRODUCTION_REQUEST, ReproductionReview
 from .verifier_registry import VerifierRegistry
 
 
@@ -949,8 +950,8 @@ def _paired_claims(candidate: str) -> list[list[str]]:
         r"\x60([^\x60\n]{2,60})\x60", re.ASCII | re.I,
     )
     negative = re.compile(
-        r"无法|永远|不可(?:能|达)|从不|不会|未能|取不到|不存在|不能|缺失|"
-        r"\b(?:never|cannot|impossible|unreachable|not available)\b", re.I,
+        r"无法|永远不|永不|不可(?:能|达)|从不|不会|未能|取不到|到不了|不存在|不能|缺失|"
+        r"\b(?:never|cannot|can't|impossible|unreachable|not (?:available|reachable))\b", re.I,
     )
     grouped: dict[str, list[str]] = {}
     for clause in re.split(r"[。\n；;!?！？]|(?<=\.)\s+", candidate):
@@ -1062,8 +1063,9 @@ async def _semantic_validation(
     # Multi-source work can have individually plausible, mutually exclusive
     # claims. Use the existing final review call, never an extra team or tool.
     cross_check = bool(balances)
-    if (mode != "light" and assessment_format and ledger.ordinary_source_review
-            and not getattr(usage_session, "parent_id", None)):
+    ordinary_review = (mode != "light" and ledger.ordinary_source_review
+                       and not getattr(usage_session, "parent_id", None))
+    if ordinary_review and assessment_format:
         sources = set()
         for entry in payload["evidence_ledger"]["entries"]:
             refs = entry.get("references") or {}
@@ -1075,9 +1077,19 @@ async def _semantic_validation(
                 if row.get("path"):
                     sources.add(row["path"])
         cross_check |= len(sources) > 1
-    pairs = _paired_claims(compact_candidate) if cross_check and not source else []
-    if pairs:
-        assessment_format += ',"claim_consistency":"pass|fail|uncertain"'
+    # Check requested reproductions even with only one source or no repeated
+    # identifier. A pair is a hint to inspect, never proof of a contradiction.
+    reproduction_ids = {
+        c.criterion_id for c in contract.success_criteria
+        if c.criterion_id in reviewed_ids and REPRODUCTION_REQUEST.search(c.description)
+    }
+    check_reproduction = ordinary_review and bool(reviewed_ids) and (
+        bool(reproduction_ids) or any(REPRODUCTION_REQUEST.search(text)
+                                      for text in (contract.goal, *ledger.applied_user_guidance))
+    )
+    pairs = _paired_claims(compact_candidate) if check_reproduction or (cross_check and not source) else []
+    reproduction = ReproductionReview(compact_candidate, pairs) if check_reproduction else None
+    review_format = ',"claim_consistency":"pass|fail|uncertain"' if pairs and not reproduction else ""
     prompt = (
         "Evaluate whether the candidate is a completed deliverable for the user's task. "
         + guidance_instructions
@@ -1133,11 +1145,14 @@ async def _semantic_validation(
         "when useful deliverables exist but required criteria remain unresolved; blocked "
         "only when completion requires unavailable input or authority. Keep every list "
         "short. Required JSON shape (choose a single value for each enum): "
-        "{\"verdict\":\"pass|repair|partial|blocked\",\"failed_criteria\":[],"
+        "{"
+        + (reproduction.response_format() if reproduction else "")
+        + "\"verdict\":\"pass|repair|partial|blocked\",\"failed_criteria\":[],"
         "\"unsupported_claims\":[],\"missing_deliverables\":[],"
         "\"repair_instructions\":[],\"warnings\":[],\"confidence\":0.9,"
         "\"needs_user_confirmation\":false"
         + assessment_format
+        + review_format
         + numeric_format
         + (ledger.learning_review.example_field if ledger.learning_review is not None else "")
         + "}.\n\n"
@@ -1201,7 +1216,7 @@ async def _semantic_validation(
     if learning is not None:
         prompt += learning.instruction
     system = "You are an independent outcome acceptance validator."
-    if pairs:
+    if pairs and not reproduction:
         system += (
             " First check the paired claims at the end independently of the overall conclusion. "
             "Start your JSON with claim_consistency and a brief reason grounded in what actually happens, "
@@ -1216,6 +1231,15 @@ async def _semantic_validation(
             "pass|fail|uncertain and report specific conflicts in failed_criteria. "
             + json.dumps(pairs, ensure_ascii=False)
         )
+    if reproduction:
+        system += (
+            " Start the JSON with reproduction_checks. Consider the numbered claims first. Judge the "
+            "literal steps only. Omitted prerequisites fail even if the recommendation stands. If a "
+            "contradiction is clear, report the decisive evidence and the smallest correction once, mark "
+            "remaining unchecked criteria uncertain, and finish. Do not speculate about alternative "
+            "interpretations or try to solve the task again."
+        )
+        prompt += reproduction.instructions()
     options = _semantic_provider_options(provider, reasoning=cross_check)
     if cross_check and is_deepseek_v4(model):
         policy = verification_policy(mode, deepseek_source_review=True)
@@ -1256,20 +1280,27 @@ async def _semantic_validation(
         if learning is not None and response is None:
             await learning.account(None, started, "unavailable")
 
-    parsed = _extract_json_object(getattr(response, "content", "") or "")
+    finish_reason = str(getattr(response, "finish_reason", "") or "unknown")
+    truncated = reproduction is not None and finish_reason.strip().lower() in {
+        "length", "max_tokens", "max_output_tokens", "partial_output_budget",
+    }
+    # The tolerant extractor can recover a nested object from a cut-off
+    # response. It cannot certify that all reproduction checks finished.
+    parsed = None if truncated else _extract_json_object(getattr(response, "content", "") or "")
     if not parsed:
         if learning is not None and response is not None:
             await learning.account(response, started, "unavailable")
         response_text = str(getattr(response, "content", "") or "")
-        finish_reason = str(getattr(response, "finish_reason", "") or "unknown")
-        diagnostic = (
-            f"semantic validator returned empty content (finish_reason={finish_reason}); no automatic retry"
-            if not response_text.strip()
-            else "semantic validator returned invalid JSON" if learning is not None else response_text[:1000]
-        )
+        if truncated:
+            diagnostic = f"semantic validator reached output limit (finish_reason={finish_reason})"
+        elif not response_text.strip():
+            diagnostic = f"semantic validator returned empty content (finish_reason={finish_reason}); no automatic retry"
+        else:
+            diagnostic = "semantic validator returned invalid JSON" if learning is not None else response_text[:1000]
         return OutcomeValidationResult(
             verdict="partial",
-            failed_criteria=["semantic validator returned an invalid result"],
+            failed_criteria=["验收输出达到上限，复现条件尚未核实。" if truncated
+                             else "semantic validator returned an invalid result"],
             warnings=[diagnostic],
             validator="semantic_unavailable",
             needs_user_confirmation=True,
@@ -1278,15 +1309,27 @@ async def _semantic_validation(
     verdict = str(parsed.get("verdict") or "partial").strip().lower()
     if verdict not in {"pass", "repair", "partial", "blocked"}:
         verdict = "partial"
-    if verdict == "pass" and pairs and parsed.get("claim_consistency") != "pass":
-        conflict = parsed.get("claim_consistency") == "fail"
-        verdict = "repair" if conflict else "partial"
-        reason = ("同一对象的结论与复现条件存在冲突，请区分当前行为和假设条件。"
-                  if conflict else "尚未核实同一对象在不同段落的结论是否一致。")
-        parsed["failed_criteria"] = [reason, *_normalize_string_list(parsed.get("failed_criteria"))]
-        if conflict:
-            parsed["repair_instructions"] = [reason, *_normalize_string_list(parsed.get("repair_instructions"))]
-        parsed["criterion_assessments"] = {}
+    if (verdict == "pass" and pairs) or (reproduction and verdict in ("pass", "repair")):
+        outcome, reason = reproduction.verdict(parsed.get("reproduction_checks")) if reproduction else ("pass", "")
+        if pairs and outcome != "repair" and parsed.get("claim_consistency") != "pass":
+            conflict = parsed.get("claim_consistency") == "fail"
+            outcome = "repair" if conflict else "partial"
+            reason = ("同一对象的结论与复现条件存在冲突，请区分当前行为和假设条件。"
+                      if conflict else "尚未核实同一对象在不同段落的结论是否一致。")
+        if outcome == "repair" or (verdict == "pass" and outcome == "partial"):
+            verdict = outcome
+            if reproduction and reproduction_ids:
+                assessments = parsed.get("criterion_assessments")
+                if isinstance(assessments, dict):
+                    for key in reproduction_ids:
+                        if assessments.get(key) != "fail":
+                            assessments[key] = "fail" if verdict == "repair" else "uncertain"
+            elif verdict != parsed.get("verdict"):
+                parsed["criterion_assessments"] = {}
+            if not _normalize_string_list(parsed.get("failed_criteria")):
+                parsed["failed_criteria"] = [reason]
+            if verdict == "repair" and not _normalize_string_list(parsed.get("repair_instructions")):
+                parsed["repair_instructions"] = [reason]
     if verdict == "pass" and source:
         verdict, reason = check_reports(balances, parsed, compact_candidate)
         if reason:

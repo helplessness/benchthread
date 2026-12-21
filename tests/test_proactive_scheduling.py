@@ -424,13 +424,14 @@ def test_structured_failures_do_not_leak_as_object_dumps_or_identifiers():
     assert "不符" in readable_verification_text("semantic_fail")
 
 
-def _review_with_sources(case, monkeypatch, tmp_path, *, answer="原始记录 first.ts，复现步骤和结论已复核。", **fields):
+def _review_with_sources(case, monkeypatch, tmp_path, *, answer="原始记录 first.ts，复现步骤和结论已复核。",
+                         request="检查复现步骤和结论的依据", guidance=(), finish_reason=None, **fields):
     from tcode_agent.types import ToolCall, ToolState
 
     monkeypatch.setenv("TCODE_OUTCOME_VALIDATOR_MAX_TOKENS", "1456")
-    text = "对照原始记录，检查复现步骤和结论的依据。"
+    text = f"对照原始记录，{request}。"
     contract = Planner._compile_agent_decision(
-        text, decision={"level": "V2", "success_criteria": ["检查原始记录", "验证复现步骤"]}, minimum_level="V2",
+        text, decision={"level": "V2", "success_criteria": ["检查原始记录", request]}, minimum_level="V2",
     ).contract
     messages = []
     for i in range(2):
@@ -450,16 +451,17 @@ def _review_with_sources(case, monkeypatch, tmp_path, *, answer="原始记录 fi
             break
     ledger = EvidenceLedger.from_messages(messages, ordinary_source_review=True)
     ledger.ordinary_source_review = True
+    ledger.applied_user_guidance = list(guidance)
     review = {"verdict": "pass", "confidence": .95,
               "criterion_assessments": {c.criterion_id: "pass" for c in contract.success_criteria}}
     review.update(fields)
-    provider = SimpleNamespace(name="openai", _model="deepseek-v4.1-flash",
-                               chat=AsyncMock(return_value=ChatResponse(content=json.dumps(review))))
+    response = ChatResponse(content=json.dumps(review), finish_reason=finish_reason)
+    provider = SimpleNamespace(name="openai", _model="deepseek-v4.1-flash", chat=AsyncMock(return_value=response))
     verdict = asyncio.run(validate_outcome(answer, contract, ledger, provider=provider,
                                  usage_session=(SimpleNamespace(id="test-child", parent_id="parent",
                                                                 workdir=str(tmp_path), metadata={})
                                                 if case == "child" else None),
-                                 verification_mode="light" if case == "light" else "standard"))
+                                 verification_mode=case if case in {"light", "strict"} else "standard"))
     assert provider.chat.await_count == 1
     return verdict, provider.chat.await_args.kwargs
 
@@ -491,11 +493,191 @@ def test_unresolved_claim_pair_cannot_hide_behind_global_pass(monkeypatch, tmp_p
     answer = "缓存行 X42 在当前条件下无法到达。"
     answer += "单独传入 X42 时返回空值。" if status == "pass" else "按相同条件重复访问就能拿到 X42。"
     fields = {"claim_consistency": status} if status else {}
-    result, options = _review_with_sources("delegated", monkeypatch, tmp_path, answer=answer, **fields)
+    result, options = _review_with_sources(
+        "delegated", monkeypatch, tmp_path, answer=answer, request="检查结论的依据", **fields,
+    )
     request = options["messages"][-1].content
+    assert "reproduction_checks" not in request
     assert '"claim_consistency"' in request and '["X42"' in request
     assert result.verdict == expected
     assert (result.verification_status == "VERIFIED") is (expected == "pass")
+
+
+@pytest.mark.parametrize("scope,condition,expected", [
+    ("missing", "", "repair"),
+    ("unreachable", "", "repair"),
+    ("conditional", "", "repair"),
+    ("conditional", "直接向解析器传入这段内容时", "partial"),
+    ("uncertain", "", "partial"),
+    ("invalid", "", "partial"),
+])
+def test_reproduction_checks_override_an_optimistic_vote(monkeypatch, tmp_path, scope, condition, expected):
+    result, options = _review_with_sources(
+        "delegated", monkeypatch, tmp_path,
+        answer="按当前入口，帧 P24 无法进入解析器。解析器会把 P24 解析成空行。",
+        claim_consistency="pass", warnings=["原始入口拿不到这段内容，只在额外输入下成立。"],
+        reproduction_checks={"overall": "pass", "pairs": {"1.1": {"scope": scope, "condition": condition}}},
+    )
+    assert "reproduction_checks" in options["messages"][-1].content
+    assert result.verdict == expected
+    assert result.verification_status == "PARTIAL"
+    assert any("复现" in why for why in result.failed_criteria)
+    projection = public_outcome_projection(result.to_dict())
+    assert projection["criteria_passed"] == 1 and projection["criteria_total"] == 2
+    assert projection["criteria_failed"] == int(expected == "repair")
+    assert projection["criteria_unverified"] == int(expected == "partial")
+    assert projection["confidence"] < .7
+    assert bool(result.repair_instructions) is (expected == "repair")
+
+
+@pytest.mark.parametrize("check", [None, True, {}, {"overall": "pass"}, {"overall": "pass", "pairs": []},
+                                  {"overall": "pass", "pairs": [True]}])
+def test_global_consistency_is_no_proof_of_reachability(monkeypatch, tmp_path, check):
+    result, _ = _review_with_sources(
+        "distinct", monkeypatch, tmp_path, answer="队列 M17 对普通请求不可达。M17 会收到消息。",
+        claim_consistency="pass", reproduction_checks=check,
+    )
+    assert result.verdict == "partial"
+    assert result.verification_status != "VERIFIED"
+
+
+@pytest.mark.parametrize("finish_reason", ["length", "max_tokens", "max_output_tokens", "partial_output_budget"])
+def test_truncated_reproduction_review_cannot_verify_a_complete_looking_vote(monkeypatch, tmp_path, finish_reason):
+    result, _ = _review_with_sources(
+        "delegated", monkeypatch, tmp_path, finish_reason=finish_reason,
+        reproduction_checks={"overall": "pass"},
+    )
+    view = public_outcome_projection(result.to_dict())
+    assert result.verdict == "partial" and view["verification_status"] == "PARTIAL"
+    assert view["criteria_passed"] == 0
+    assert any("上限" in issue and "复现" in issue for issue in view["issues"])
+
+
+@pytest.mark.parametrize("answer", ["初始化后关闭窗口。", "普通入口不会写入 S21。S21 会更新。"])
+def test_reproduction_schema_matches_the_requested_review_order(monkeypatch, tmp_path, answer):
+    _, options = _review_with_sources("delegated", monkeypatch, tmp_path, answer=answer)
+    prompt = options["messages"][-1].content
+    schema, _ = json.JSONDecoder().raw_decode(prompt.split("Required JSON shape", 1)[1].split(": ", 1)[1])
+    assert next(iter(schema)) == "reproduction_checks"
+    assert ("claim_consistency" in schema) == ("S21" in answer)
+    assert "criterion_assessments" in schema and "verdict" in schema
+
+
+@pytest.mark.parametrize("scope,qualifier,description", [
+    ("conditional", "模拟器直接注入信号后", "模拟器直接注入信号后，R12 才会闪烁。"),
+    ("conditional", "绕过默认的连接，向备用接口注入信号", "绕过该连接，向备用接口注入信号，R12 才会发亮。"),
+    ("conditional", "直接调用 send(R12) 时", "直接调用 `send(R12)` 时，R12 才会发亮。"),
+    ("conditional", "If a test injects the signal", "If a test injects the signal, R12 flashes."),
+    ("independent", "", "修复后的回归预期是 R12 始终熄灭。"),
+    ("independent", "", "诊断表只列出了 R12 的序列号。"),
+])
+def test_explicit_alternative_and_non_reproduction_mentions_can_pass(
+        monkeypatch, tmp_path, scope, qualifier, description):
+    result, _ = _review_with_sources(
+        "distinct", monkeypatch, tmp_path, answer="正常启动时 R12 不会收到信号。" + description,
+        claim_consistency="pass", warnings=["本次仅基于静态材料给出结论。"],
+        reproduction_checks={"overall": "pass", "pairs": {"1.1": {"scope": scope, "condition": qualifier}}},
+    )
+    assert result.verdict == "pass" and result.verification_status == "VERIFIED"
+
+
+@pytest.mark.parametrize("vote,expected", [("fail", "repair"), ("uncertain", "partial"), ("pass", "pass")])
+def test_reproduction_is_checked_even_without_repeated_identifiers(monkeypatch, tmp_path, vote, expected):
+    result, options = _review_with_sources(
+        "distinct", monkeypatch, tmp_path, answer="启动后关闭窗口，随后会收到通知。",
+        reproduction_checks={"overall": vote},
+    )
+    assert "reproduction_checks" in options["messages"][-1].content
+    assert result.verdict == expected
+
+
+@pytest.mark.parametrize("counts,expected", [
+    ([1, 2, 3], "repair"), ([0, 1, 2], "pass"), ([2, 2, 2], "pass"), ([4, 3, 2], "pass"),
+    ([1, 2], "partial"), ([1, 2, 3, 2], "partial"), ([False, 1, 2], "partial"),
+    ([0, -1, 2], "partial"), ([0, 1, "2"], "partial"), (None, "partial"),
+])
+def test_reproduction_compares_each_transition_to_the_claimed_result(monkeypatch, tmp_path, counts, expected):
+    result, options = _review_with_sources(
+        "delegated", monkeypatch, tmp_path,
+        answer="初始化后执行 await pump(); await pump() → buffer = [alpha, beta]。",
+        reproduction_checks={"overall": "pass", "counts": {"seq1": counts}},
+    )
+    assert '"counts"' in options["messages"][-1].content
+    assert result.verdict == expected
+    assert (result.verification_status == "VERIFIED") == (expected == "pass")
+    if expected == "repair":
+        assert "3" in result.repair_instructions[0] and "2" in result.repair_instructions[0]
+
+
+@pytest.mark.parametrize("case,request_text,guidance", [
+    ("strict", "Provide steps to reproduce the problem", ()),
+    ("repeated", "说明触发路径及重现条件", ()),
+    ("distinct", "检查结论的依据", ("也给出最小复现步骤",)),
+])
+def test_reproduction_from_criteria_or_guidance_uses_existing_judge(monkeypatch, tmp_path, case, request_text, guidance):
+    result, options = _review_with_sources(
+        case, monkeypatch, tmp_path, request=request_text, guidance=guidance,
+        answer="The listener cannot see S9. It forwards S9.",
+        claim_consistency="pass", reproduction_checks={"overall": "pass", "pairs": {
+            "1.1": {"scope": "missing", "condition": ""},
+        }},
+    )
+    assert "reproduction_checks" in options["messages"][-1].content
+    assert "S9" in options["messages"][-1].content
+    assert result.verdict == "repair" and result.verification_status != "VERIFIED"
+
+
+def test_sequences_are_bound_to_their_own_claim_and_require_all_steps(monkeypatch, tmp_path):
+    answer = "flush();flush() => out=[]\nworker.next(); worker.next(); worker.next() // state.items=['A', 'B', 'C']"
+    for second, expected in (([0, 1, 2, 3], "pass"), ([1, 2, 3, 4], "repair"), (None, "partial")):
+        counts = {"seq1": [1, 0, 0], "unknown": [0, 1, 2, 3]}
+        if second is not None:
+            counts["seq2"] = second
+        result, _ = _review_with_sources(
+            "delegated", monkeypatch, tmp_path, answer=answer,
+            reproduction_checks={"overall": "pass", "counts": counts},
+        )
+        assert result.verdict == expected
+
+
+def test_sequence_hints_are_bounded_and_skip_ambiguous_counts():
+    from tcode_agent.guard.reproduction_review import ReproductionReview
+
+    for answer in ("test(); test() => output = [x, ...]", "test(); test() => out=[[1], [2]]",
+                   "pop();" * 9 + " => out=[]", "test(); test() => output = [x, y,]",
+                   "run(1); run(2) -> out=[1,2]", "a();b() => items = ['a,b']", "async([a(),a()]) => out=[]"):
+        assert not ReproductionReview(answer, []).sequences
+    seq = ReproductionReview("pop();pop() => values = [x]\n" * 100, []).sequences
+    assert len(seq) == 3
+
+
+def test_reproduction_never_accepts_a_shared_result_as_its_premise(monkeypatch, tmp_path):
+    result, _ = _review_with_sources(
+        "delegated", monkeypatch, tmp_path,
+        answer="该连接不会收到 R12。打开仪表，R12 会亮起红灯。",
+        claim_consistency="pass", reproduction_checks={"overall": "pass", "pairs": {
+            "1.1": {"scope": "conditional", "condition": "向备用接口注入信号，R12 会亮起红灯"},
+        }},
+    )
+    assert result.verdict == "partial"
+
+
+def test_qualifier_from_another_statement_is_not_a_premise(monkeypatch, tmp_path):
+    result, _ = _review_with_sources(
+        "delegated", monkeypatch, tmp_path,
+        answer="当前队列无法收到 X13。另行注入时，X13 会发出信号。当前队列处理 X13 后也会重置。",
+        claim_consistency="pass", reproduction_checks={"overall": "pass", "pairs": {
+            key: {"scope": "conditional", "condition": "另行注入时"} for key in ("1.1", "1.2")
+        }},
+    )
+    assert result.verdict == "partial"
+
+
+@pytest.mark.parametrize("case", ["child", "light"])
+def test_reproduction_does_not_expand_child_or_light_review(monkeypatch, tmp_path, case):
+    _, options = _review_with_sources(case, monkeypatch, tmp_path, answer="A7 不可达。A7 随后会被重置。")
+    assert "reproduction_checks" not in options["messages"][-1].content
+    assert "claim_consistency" not in options["messages"][-1].content
 
 
 def test_claim_comparison_is_bounded_and_cannot_fail_on_identifier_frequency():
