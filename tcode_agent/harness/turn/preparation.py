@@ -32,10 +32,11 @@ async def initialize(turn: TurnState) -> None:
     engine._computer_loop = None
     engine._browser_loop = None
     engine._browser_shortcut = None
+    engine._gui_plan = None
     engine._browser_vision_cache = {}
     engine.agent._verified_browser_result = None
     engine.agent._blocked_browser_open = None
-    if getattr(engine.agent.agent_info, "name", "") == "build" and not (
+    direct_build = getattr(engine.agent.agent_info, "name", "") == "build" and not (
         turn.sources.desktop_read
         or active_resume.get()
         or goal_checkpoint_active.get()
@@ -43,7 +44,8 @@ async def initialize(turn: TurnState) -> None:
         or turn.goal_preparation
         or turn.sources.followup
         or turn.sources.queued_read
-    ):
+    )
+    if direct_build:
         from ..browser_shortcut import BrowserShortcut
 
         engine._browser_shortcut = BrowserShortcut.create(engine.agent, turn.user)
@@ -69,6 +71,10 @@ async def initialize(turn: TurnState) -> None:
         and not (getattr(engine.agent, "_active_tool_trace_context", {}) or {}).get("workflow_run_id")
         and os.getenv("TCODE_COMPUTER_LOOP", "1") != "0"
     )
+    if direct_build and not engine._browser_shortcut and not turn.text_repair:
+        from ..gui_parallel import ParallelGui
+
+        engine._gui_plan = ParallelGui.create(turn)
     turn.preparing_local = turn.goal_preparation
 
 
@@ -115,6 +121,7 @@ async def _load_catalog(turn: TurnState, step: Iteration, guidance_messages: lis
     engine = turn.engine
     desktop_tools = None
     browser_tools = None
+    gui_tools = None
     retire_browser = (
         guidance_messages
         or turn.terminal_summary
@@ -127,6 +134,10 @@ async def _load_catalog(turn: TurnState, step: Iteration, guidance_messages: lis
     )
     if engine._browser_shortcut and retire_browser:
         engine._browser_shortcut.disabled = True
+    gui = getattr(engine, "_gui_plan", None)
+    if gui and not gui.disabled and (guidance_messages or turn.terminal_summary or turn.text_repair or turn.repair.attempts
+                or turn.progress.synthesis or turn.preparing_local or turn.sources.queued_read):
+        await gui.close()
     if engine._browser_loop and retire_browser:
         await engine._browser_loop.close()
     if engine._browser_loop:
@@ -172,7 +183,17 @@ async def _load_catalog(turn: TurnState, step: Iteration, guidance_messages: lis
             loop.deferred_catalog = True
         else:
             await loop.close()
-    if desktop_tools is None and browser_tools is None:
+    if gui and not gui.disabled:
+        gui.deferred_catalog = False
+        if (desktop_tools is None and browser_tools is None and not retire_browser
+                and not turn.repair.source_followup and not turn.sources.followup
+                and not turn.recovery.names and not turn.sources.lookup and not turn.sources.desktop_read):
+            # A verified GUI wave only uses the local tools from its first
+            # admission. No history compaction or remote catalog rebuild is
+            # needed until a general model step. Still check policy per call.
+            gui_tools = gui.step_tools()
+            gui.deferred_catalog = gui_tools is not None
+    if desktop_tools is None and browser_tools is None and gui_tools is None:
         await engine._compact_turn_context(
             turn_id=turn.turn_id,
             user_message_id=turn.user.id,
@@ -194,6 +215,8 @@ async def _load_catalog(turn: TurnState, step: Iteration, guidance_messages: lis
         step.tools = desktop_tools
     elif browser_tools is not None:
         step.tools = browser_tools
+    elif gui_tools is not None:
+        step.tools = gui_tools
     else:
         step.tools = await engine._safe_get_tool_definitions()
     step.tool_setup_ms = round((time.monotonic() - tool_setup) * 1000)

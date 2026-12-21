@@ -221,6 +221,52 @@ test('concurrent permission refreshes all return state and distinguish host/driv
   } finally { await broker.stop(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+class BackgroundHost {
+  static withOptions(options) {
+    assert.deepEqual(options, {
+      binaryPath: options.binaryPath, hostBundleId: options.hostBundleId, noOverlay: true,
+      approveCapabilityManifest: false, approveSessionPolicy: false, dangerouslyBypassApprovals: false,
+      environment: [], inheritStderr: true,
+    });
+    return new this(options.binaryPath, options.hostBundleId);
+  }
+}
+
+test('Driver adapter never falls back to an activating constructor', async () => {
+  let created = false;
+  const adapter = new McpDriverAdapter({ executable: __filename, sdkLoader: async () => ({
+    EmbeddedCuaDriverHost: class { constructor() { created = true; } },
+  }) });
+  await assert.rejects(adapter.start(), { code: 'driver_unavailable' });
+  assert.equal(created, false);
+});
+
+test('Driver adapter refuses a second AppKit run loop before launch', { skip: process.platform !== 'darwin' }, async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-pip-'));
+  const old = process.env.HOME;
+  t.after(() => {
+    if (old === undefined) delete process.env.HOME;
+    else process.env.HOME = old;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  process.env.HOME = home;
+  fs.mkdirSync(path.join(home, '.cua-driver'));
+  const config = path.join(home, '.cua-driver', 'config.json');
+  let starts = 0;
+  const adapter = new McpDriverAdapter({ executable: __filename, sdkLoader: async () => ({
+    EmbeddedCuaDriverHost: { withOptions() { starts++; throw Error('launched'); } },
+  }) });
+  for (const setting of ['{"experimental_pip":true}', '{']) {
+    fs.writeFileSync(config, setting);
+    await assert.rejects(adapter.start(), { code: 'driver_unavailable' });
+    assert.equal(fs.readFileSync(config, 'utf8'), setting);
+  }
+  assert.equal(starts, 0);
+  fs.writeFileSync(config, '{"experimental_pip":false}');
+  await assert.rejects(adapter.start(), /launched/);
+  assert.equal(starts, 1);
+});
+
 test('Driver adapter delegates lifecycle and calls to the official embedded SDK', async () => {
   const executable = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-embedded-')), 'cua-driver');
   fs.writeFileSync(executable, 'fixture');
@@ -234,8 +280,8 @@ test('Driver adapter delegates lifecycle and calls to the official embedded SDK'
     }),
     uniffiDestroy: () => { destroyed += 1; },
   };
-  class EmbeddedCuaDriverHost {
-    constructor(binary, bundle) { assert.equal(binary, executable); assert.equal(bundle, 'com.tcode.test'); }
+  class EmbeddedCuaDriverHost extends BackgroundHost {
+    constructor(binary, bundle) { super(); assert.equal(binary, executable); assert.equal(bundle, 'com.tcode.test'); }
     async start() { starts += 1; return { socketPath: '/tmp/fixture.sock', pid: 77, generation: 'generation', driverVersion: '0.35.2', contractVersion: '0.8.0' }; }
     waitForExit() { return exit; }
     async stop() { stops += 1; resolveExit({ generation: 'generation', success: true }); }
@@ -272,7 +318,7 @@ test('Driver adapter rejects incompatible embedded daemon versions before connec
   fs.writeFileSync(executable, 'fixture');
   let connected = false; let stopped = false;
   const adapter = new McpDriverAdapter({ executable, sdkLoader: async () => ({
-    EmbeddedCuaDriverHost: class {
+    EmbeddedCuaDriverHost: class extends BackgroundHost {
       async start() { return { driverVersion: '0.35.0' }; }
       async stop() { stopped = true; }
       uniffiDestroy() {}
@@ -302,7 +348,7 @@ test('native navigation is exact-window, single-action, background only with no 
     actions++;
     return {state:token === 'nav:page' ? 'delivered' : token === 'nav:old' ? 'stale' : 'unknown'};
   }, sdkLoader: async () => ({
-    EmbeddedCuaDriverHost: class {
+    EmbeddedCuaDriverHost: class extends BackgroundHost {
       async start() { return {socketPath:'/tmp/nav-fixture.sock',pid:77,generation:'g',driverVersion:'0.35.2',contractVersion:'0.8.0'}; }
       waitForExit() { return new Promise(() => {}); }
       async stop() {}
@@ -320,6 +366,9 @@ test('native navigation is exact-window, single-action, background only with no 
   elements = [{role:'AXPage', label:'page'}];
   assert.equal((await adapter.call('get_window_state', target)).native_navigation_count, undefined);
   const args = {...target, element_token:'nav:page', delivery_mode:'background'};
+  await assert.rejects(adapter.call('click', args, () => 'background_unavailable'),
+    e => e.safeCode === 'background_unavailable' && e.evidence.effect === 'Refused');
+  assert.equal(actions, 0);
   for (const fields of [{delivery_mode:'foreground'}, {count:2}, {action:'pick'}]) {
     await assert.rejects(adapter.call('click', {...args, ...fields}), e => e.safeCode === 'stale_observation');
   }
@@ -352,7 +401,7 @@ test('Driver adapter preserves native action effects instead of treating deliver
   ];
   let exitResolve;
   const adapter = new McpDriverAdapter({ executable, sdkLoader: async () => ({
-    EmbeddedCuaDriverHost: class {
+    EmbeddedCuaDriverHost: class extends BackgroundHost {
       async start() { return { socketPath: '/tmp/effects.sock', pid: 88, generation: 'effects', driverVersion: '0.35.2', contractVersion: '0.8.0' }; }
       waitForExit() { return new Promise(resolve => { exitResolve = resolve; }); }
       async stop() { exitResolve?.({ generation: 'effects', success: true }); }
@@ -379,8 +428,8 @@ test('Driver adapter serializes start, stop, and a subsequent restart', async ()
   let starts = 0; let firstStartRelease;
   const firstStart = new Promise(resolve => { firstStartRelease = resolve; });
   const events = [];
-  class Host {
-    constructor() { this.number = ++starts; }
+  class Host extends BackgroundHost {
+    constructor() { super(); this.number = ++starts; }
     async start() { if (this.number === 1) await firstStart; return { socketPath: `/tmp/${this.number}.sock`, pid: 90 + this.number, generation: `g${this.number}`, driverVersion: '0.35.2', contractVersion: '0.8.0' }; }
     waitForExit() { return new Promise(() => {}); }
     async stop() { events.push(`stop:${this.number}`); }
@@ -409,8 +458,8 @@ test('Driver adapter serializes start, stop, and a subsequent restart', async ()
 test('stop aborts an active call promptly and a late callback cannot revive the old generation', async () => {
   const executable = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-abort-')), 'cua-driver');
   fs.writeFileSync(executable, 'fixture');
-  let starts = 0; let releaseLate; let firstSignal;
-  class Host {
+  let starts = 0; let releaseLate; const destroyed = [];
+  class Host extends BackgroundHost {
     async start() { this.number = ++starts; return { socketPath: `/tmp/abort-${this.number}.sock`, pid: 110 + this.number, generation: `abort-g${this.number}`, driverVersion: '0.35.2', contractVersion: '0.8.0' }; }
     waitForExit() { return new Promise(() => {}); }
     async stop() {}
@@ -422,32 +471,34 @@ test('stop aborts an active call promptly and a late callback cannot revive the 
       metadata: async () => ({ embedded: true, pid: 110 + Number(socket.match(/(\d+)\.sock$/)[1]), driverVersion: '0.35.2', hostBundleId: 'com.tcode.desktop' }),
       callTool: async (_tool, _args, options) => {
         if (socket.endsWith('1.sock')) {
-          firstSignal = options.signal;
+          assert.equal(options?.signal, undefined, 'native cancellation can block the UI');
           await new Promise(resolve => { releaseLate = resolve; });
         }
         return { text: '', images: [], structuredJson: JSON.stringify({ socket }), isError: false, degraded: false, rawJson: '{}' };
       },
-      uniffiDestroy() {},
+      uniffiDestroy() { destroyed.push(socket); },
     }) },
   }) });
   const oldCall = adapter.call('click', {});
   const oldRejected = assert.rejects(oldCall, error => error.code === 'outcome_unknown');
-  while (!firstSignal) await new Promise(resolve => setImmediate(resolve));
-  const stop = adapter.stop();
-  while (!firstSignal.aborted) await new Promise(resolve => setImmediate(resolve));
-  assert.equal(firstSignal.aborted, true);
-  releaseLate();
+  while (!releaseLate) await new Promise(resolve => setImmediate(resolve));
+  await adapter.stop();
   await oldRejected;
-  await stop;
+  assert.deepEqual(destroyed, [], 'old future is still in the SDK');
   assert.equal((await adapter.call('list_apps', {})).socket, '/tmp/abort-2.sock');
+  releaseLate();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(destroyed, ['/tmp/abort-1.sock']);
   await adapter.stop();
 });
 
 test('a dispatched SDK timeout is outcome unknown and not a known action effect', async () => {
   const executable = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-timeout-')), 'cua-driver');
   fs.writeFileSync(executable, 'fixture');
-  const adapter = new McpDriverAdapter({ executable, callTimeoutMs: 5, sdkLoader: async () => ({
-    EmbeddedCuaDriverHost: class {
+  const events = [];
+  let calls = 0;
+  const adapter = new McpDriverAdapter({ executable, callTimeoutMs: 15, sdkLoader: async () => ({
+    EmbeddedCuaDriverHost: class extends BackgroundHost {
       async start() { return { socketPath: '/tmp/timeout.sock', pid: 121, generation: 'timeout-g', driverVersion: '0.35.2', contractVersion: '0.8.0' }; }
       waitForExit() { return new Promise(() => {}); }
       async stop() {}
@@ -455,11 +506,22 @@ test('a dispatched SDK timeout is outcome unknown and not a known action effect'
     },
     CuaDriver: { connect: () => ({
       metadata: async () => ({ embedded: true, pid: 121, driverVersion: '0.35.2', hostBundleId: 'com.tcode.desktop' }),
-      callTool: async (_tool, _args, { signal }) => new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })),
+      callTool: async (_tool, _args, options) => {
+        assert.equal(options?.signal, undefined);
+        calls++;
+        return new Promise(() => {});
+      },
       uniffiDestroy() {},
     }) },
   }) });
-  await assert.rejects(adapter.call('click', {}), error => error.code === 'outcome_unknown' && !error.evidence);
+  adapter.setLifecycleListener(e => events.push(e.type));
+  const uncertain = error => error.code === 'outcome_unknown' && !error.evidence;
+  await Promise.all([assert.rejects(adapter.call('click', {}), uncertain),
+    assert.rejects(adapter.call('get_window_state', {}), uncertain)]);
+  assert.equal(calls, 2);
+  assert.deepEqual(events, ['ready', 'driver_timeout']);
+  assert.equal(adapter.activeCalls.size, 0);
+  assert.equal(adapter.connection, null);
   await adapter.stop();
 });
 
@@ -467,7 +529,7 @@ test('an unexpected official host exit is reported and the next call gets a fres
   const executable = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-exit-')), 'cua-driver');
   fs.writeFileSync(executable, 'fixture');
   let starts = 0; const exits = new Map(); const events = [];
-  class Host {
+  class Host extends BackgroundHost {
     async start() {
       this.number = ++starts;
       return { socketPath: `/tmp/exit-${this.number}.sock`, pid: 100 + this.number, generation: `exit-g${this.number}`, driverVersion: '0.35.2', contractVersion: '0.8.0' };
@@ -1846,7 +1908,7 @@ test('native background replacement requires matching reads and never falls back
       writes++;
       return state;
     }, sdkLoader:async () => ({
-      EmbeddedCuaDriverHost:class {
+      EmbeddedCuaDriverHost:class extends BackgroundHost {
         async start() { return {socketPath:'/tmp/fixture',pid:77,generation:'g',driverVersion:'0.35.2',contractVersion:'0.8.0'}; }
         waitForExit() { return new Promise(() => {}); }
         async stop() {}
@@ -1940,7 +2002,7 @@ test('element tokens are collected from nested driver snapshots', async () => {
   assert.equal((await written).status, 'completed_known');
 });
 
-async function feedbackFixture(t) {
+async function feedbackFixture(t, nav = null) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-cu-feedback-'));
   const app = { bundle_id: 'fixture.app', name: 'Fixture', pid: 42, running: true };
   const fixture = { lists: 0, writes: 0, reads: 0, current: { ...app, process_start_identity: 'mac:1000:1234' } };
@@ -1948,34 +2010,92 @@ async function feedbackFixture(t) {
     driver: {call: async tool => {
       if (tool === 'check_permissions') return permissions;
       if (tool === 'list_apps') { fixture.lists++; return {apps: [app]}; }
-      if (tool === 'list_windows') return {windows: [{pid: 42, window_id: 7}, {pid: 42, window_id: 8}]};
+      if (tool === 'list_windows') return {windows: [{pid: 42, window_id: 7, title: nav?.window_title},
+        {pid: 42, window_id: 8, title: nav?.window_title}]};
       if (tool === 'get_window_state') {
         fixture.reads++;
         if (fixture.onRead) await fixture.onRead();
+        if (nav) return {...nav};
         return { elements: [{role: 'AXButton', label: 'Next', enabled: true, element_token: 'frame-' + fixture.reads}],
           snapshot: { elements: [{role: 'AXMenu', element_token: 'menu-outside-target'}] } };
       }
       if (tool === 'click') {
         fixture.writes++;
+        if (nav) return {route:'accessibility_navigation', action_receipt:{effect:'unverifiable', verification:'pending', delivery:'background'}};
         return { action_receipt: {effect: 'unverifiable', verification: 'pending'} };
       }
       return {};
     }}}));
   t.after(async () => { await broker.stop(); fs.rmSync(root, {recursive:true, force:true}); });
-  const intent = {task_id: 'task', text: '测试目标 Next', turn_id: 'turn-m', user_message_id: 'm'};
+  const taskId = nav ? 'gui_' + 'd'.repeat(32) : 'task';
+  const intent = {task_id: taskId, text: '测试目标 Next', turn_id: 'turn-m', user_message_id: 'm'};
   const proof = crypto.createHmac('sha256', Buffer.from(broker.secret, 'hex')).update(JSON.stringify(intent)).digest('hex');
-  const request = (op, args = {}) => ({...message(broker, op, {task_id: 'task', task_intent: intent,
+  const request = (op, args = {}) => ({...message(broker, op, {task_id: taskId, task_intent: intent,
     task_intent_proof: proof, screenshot_service: 'fixture', delivery_mode: 'background', ...args}),
     request_id: crypto.randomBytes(16).toString('hex')});
   const apps = await broker.handle(request('list_apps'));
   const windows = await broker.handle(request('list_windows', {target_ref: apps.result.apps[0].target_ref}));
   const [target, other] = windows.result.windows.map(row => row.target_ref);
-  const first = await requestAndApprove(broker, request('observe', {target_ref: target}), 'task', 'observe');
+  const first = await requestAndApprove(broker, request('observe', {target_ref: target}), taskId, 'observe');
   const click = () => broker.handle(request('click_element', {target_ref: target,
-    observation_id: first.result.observation_ref, element_id: 'frame-1'}));
+    observation_id: first.result.observation_ref, element_id: nav?.elements[1].element_token || 'frame-1'}));
   const read = (action, extra) => broker.handle(request('observe', {target_ref: target, feedback_for: action.action_id, ...extra}));
   return Object.assign(fixture, {broker, click, read, target, other, request, first});
 }
+
+test('navigation feedback binds the delivered token to fresh AX state or falls back to one full read', async t => {
+  for (const fault of ['', 'receipt', 'incomplete', 'selection', 'window', 'title', 'token', 'duplicate', 'modal']) {
+    const tabs = (id, selected) => ['Start', 'Next'].map((label, i) => ({
+      label, role:'AXRadioButton', actions:['AXPress'], selected: i === selected, element_token:'nav:' + id + ':' + i,
+    }));
+    const old = tabs(crypto.randomUUID(), 0);
+    const initial = {window_title:'Book', screenshot_frame_valid:true, native_navigation_count:2,
+      elements:[...old, {role:'AXWindow', label:'Book'}]};
+    if (fault === 'modal') initial.elements.push({role:'AXDialog'});
+    const f = await feedbackFixture(t, initial);
+    const fresh = tabs(crypto.randomUUID(), fault === 'selection' ? 0 : 1);
+    if (fault === 'token') fresh[1].element_token = old[1].element_token;
+    if (fault === 'duplicate') fresh[0].label = 'Next';
+    Object.assign(f.broker.driver, {
+      driver: {}, navigationFeedback: McpDriverAdapter.prototype.navigationFeedback,
+      navigation(pid, wid) {
+        assert.deepEqual([pid, wid], [42, 7]);
+        return {state:'observed', elements:fresh, complete_group:fault !== 'incomplete',
+          feedback:{token:old[fault === 'receipt' ? 0 : 1].element_token, caption:fault === 'title' ? 'Other' : 'Book'}};
+      },
+    });
+    const sent = await f.click();
+    assert.equal(sent.status, 'completed_known');
+    if (fault === 'window') {
+      const call = f.broker.driver.call;
+      f.broker.driver.call = async (tool, args) => tool === 'list_windows' ? {windows:[]} : call(tool, args);
+    }
+    const read = await f.read(sent);
+    assert.equal(read.status, 'completed_known', fault);
+    assert.equal(f.reads, fault ? 2 : 1, fault);
+    assert.equal(read.result.native_navigation_only, fault ? undefined : true);
+    if (!fault) {
+      assert.equal(read.result.elements[1].element_token, fresh[1].element_token);
+      assert.ok(!read.result.screenshot_frame_valid && !read.result.coordinate_contract && !read.result.model_image_path);
+    }
+    assert.equal((await f.read(sent)).error_code, 'feedback_unavailable');
+    assert.equal(f.writes, 1);
+  }
+});
+
+test('native PDF navigation checks the new page, document title and total without a screenshot', () => {
+  const { navigationView } = require('../navigation-feedback.cjs');
+  const rows = id => [1,2].map(i => ({role:'AXPage', element_token:'nav:' + id + ':' + (i-1),
+    actions:['AXScrollToVisible'], label:'第 ' + i + ' 页'}));
+  const controls = rows(crypto.randomUUID()).map(r => [r.element_token, r.label]);
+  const input = {pid:7, window_id:12}, win = {...input, title:'Doc'};
+  const source = {title:'Doc', role:'AXPage', controls, token:controls[1][0]};
+  const read = caption => navigationView(input, source, win, {state:'observed', complete_group:true,
+    elements:rows(crypto.randomUUID()), feedback:{caption, token:source.token}});
+  assert.equal(read('Doc — 页码 2/2').native_navigation_count, 2);
+  assert.equal(read('Doc Page 2 of 2').native_navigation_only, true);
+  for (const title of ['Doc', 'Other Page 2 of 2', 'Doc Page 1 of 2', 'Doc 页码 2/3']) assert.equal(read(title), undefined);
+});
 
 test('feedback never releases a stale frame if the process changes while the driver reads', async t => {
   const f = await feedbackFixture(t);
@@ -2969,7 +3089,7 @@ test('official Driver refusal preserves bounded recovery without exposing native
   let reply;
   let resolveExit;
   const exit = new Promise(resolve => { resolveExit = resolve; });
-  class EmbeddedCuaDriverHost {
+  class EmbeddedCuaDriverHost extends BackgroundHost {
     async start() { return { socketPath: '/tmp/fixture.sock', pid: 77, generation: 'generation', driverVersion: '0.35.2', contractVersion: '0.8.0' }; }
     waitForExit() { return exit; }
     async stop() { resolveExit({ success: true }); }
@@ -3190,7 +3310,7 @@ test('local preview stacks only exact, authorized windows and releases them with
   assert.deepEqual(keys(), [b, a], 'the local feed keeps its existing consent');
   assert.deepEqual(broker.taskGrants.get('one').allowed_apps, ['music.app']);
   const other = await observe('two', apps[0], false, false);
-  assert.deepEqual(keys(), [other, b], 'one card per application across concurrent tasks');
+  assert.deepEqual(keys(), [other, b], 'one card per shared window across concurrent tasks');
   await request('two', 'end_task', { terminal_id: 'second-finished' });
   assert.deepEqual(keys(), [b, a], 'ending a different task keeps both live windows');
   const scope = broker.taskGrants.get('one');

@@ -2254,6 +2254,9 @@ class AgentToolExecutor:
             self.agent._unwrap_tool_argument_envelope(tool_call, mcp_tool)
 
         context = self._build_tool_context(tool_call)
+        gui = getattr(getattr(self.agent, "_engine", None), "_gui_plan", None)
+        if gui is not None:
+            gui.bind(tool_call, context)
         advance_tool_pipeline_stage(ToolPipelineStage.CONTEXT_BUILT)
 
         argument_parse_error = dict(

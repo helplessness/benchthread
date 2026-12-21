@@ -102,6 +102,11 @@ async def run(
     name = str(tool_call.tool_name or "").strip()
     behavior = str(capability_for(name).interrupt_behavior or "best_effort")
     detachable = behavior == "async_job" or name in interrupt.ORCHESTRATION_TOOLS
+    # Managed navigation has one cancellation boundary for the whole wave.
+    # Its hidden pages must not outlive the turn as detached work.
+    gui = getattr(engine, "_gui_plan", None)
+    if gui and tool_call.call_id in gui.pending:
+        detachable = False
     execution_call = _execution_copy(tool_call) if detachable and enabled else tool_call
     execution_task = asyncio.create_task(engine.agent._execute_tool(execution_call))
     detached = False

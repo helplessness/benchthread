@@ -134,8 +134,8 @@ function createComputerPreview({ host, WebContentsView, ipcMain, desktopCapturer
       if (!cards.length && state?.status !== 'waiting_for_approval') { pinned = ''; collapsed = false; }
       publish(null); setVisible(false); return;
     }
-    const selected = cards.find(card => card.bundle_id === pinned) || cards[0];
-    if (pinned !== selected.bundle_id) pinned = '';
+    const selected = cards.find(card => card.key === pinned) || cards[0];
+    if (pinned !== selected.key) pinned = '';
     if (collapsed && activeTarget) { activeTarget = null; motion.reset(); }
     else if (!collapsed && activeTarget?.key !== selected.key) { activeTarget = selected; motion.reset(); }
     extraRows = collapsed ? 0 : Math.min(2, cards.length - 1);
@@ -143,7 +143,7 @@ function createComputerPreview({ host, WebContentsView, ipcMain, desktopCapturer
     if (host.contentView.children.at(-1) !== panel) host.contentView.addChildView(panel);
     resize();
     setVisible(true);
-    publish({ key: selected.key, app: selected.app, observed_at: selected.observed_at, collapsed,
+    publish({ key: selected.key, app: selected.app, observed_at: selected.observed_at, collapsed, pointers: selected.pointers,
       cards: cards.map(card => ({ key: card.key, app: card.app, icon: icons.get(card.key) })) });
   }
   function resize(dx = 0, dy = 0) {
@@ -167,7 +167,7 @@ function createComputerPreview({ host, WebContentsView, ipcMain, desktopCapturer
     if (action === 'select') {
       const target = available().find(card => card.key === detail);
       if (!target) throw new Error('Preview revoked');
-      pinned = target.bundle_id;
+      pinned = target.key;
       update();
     } else if (action === 'move') {
       if (panel.getVisible() && hostVisible() && Number.isFinite(detail?.dx) && Number.isFinite(detail?.dy)) {

@@ -108,6 +108,33 @@ test('an early scroll needs a stable rendered document and rechecks it at dispat
   }
 });
 
+test('one early scroll can recheck bounded reflow without duplicating input', () => {
+  for (const change of ['stable','twice','oversize','offset','content','modal']) {
+    const f = fixture();
+    const url = f.location.href;
+    Object.assign(f.document, {title:'Guide', readyState:'interactive', contentType:'text/html'});
+    f.document.querySelector = selector => selector === 'h1' ? f.link : null;
+    const early = vm.runInContext(script(readableDocument,{url,scroll:320}),f.context);
+    const args = {action:'scroll',guard:{url,kind:'scroll'},early,delta_y:320,cursor:true};
+    f.document.scrollingElement.scrollHeight += change === 'oversize' ? 800 : 35;
+    const before = f.context.scrollY;
+    const first = f.send(args);
+    assert.equal(first.error, 'stale_ref');
+    assert.equal(f.context.scrollY, before);
+    if (change === 'oversize') { assert.equal(first.reflow, undefined); continue; }
+    assert.equal(first.reflow.remeasured, true);
+    if (change === 'twice') f.document.scrollingElement.scrollHeight++;
+    if (change === 'offset') f.context.scrollY++;
+    if (change === 'content') f.document.title = 'Another page';
+    if (change === 'modal') f.document.querySelector = () => f.field;
+    const current = f.context.scrollY;
+    const second = f.send({...args, early:{...early,...first.reflow}});
+    assert.equal(second.reflow, undefined);
+    assert.equal(second.pointer?.scroll, change === 'stable' ? true : undefined);
+    assert.equal(f.context.scrollY-current, change === 'stable' ? 320 : 0);
+  }
+});
+
 test('only the same plain public link may follow a provisional scroll, even during hydration', () => {
   for (const change of ['ok','wrongName','duplicate','otherOrigin','fragment','query','same','handler','disabled',
       'replace','lateDuplicate','lateURL','lateLabel','lateHeading','lateLayout','lateOffset','missingBinding','lateDialog',

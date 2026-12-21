@@ -680,7 +680,20 @@ class ComputerTool(Tool):
         payload["task_id"] = context.session_id
         payload["task_consent_required"] = True
         intent = (getattr(context, "extra", None) or {}).get("computer_task_intent")
-        if isinstance(intent, dict) and intent.get("task_id") == context.session_id:
+        lane = (context.extra or {}).get("__computer_lane__")
+        if lane is not None:
+            # The host allocates an isolated broker scope for this direct turn.
+            # Tool authorization, history and storage keep the real session id.
+            if (not isinstance(lane, dict) or not isinstance(intent, dict)
+                    or {**lane, "task_id": context.session_id} != intent
+                    or not re.fullmatch(r"gui_[a-f0-9]{32}", str(lane.get("task_id", "")))
+                    or context.agent != "build" or operation not in {"list_apps", "list_windows", "observe", "click_element"}
+                    or parsed.delivery_mode != "background" or parsed.require_image
+                    or (operation == "click_element" and not str(parsed.element_id).startswith("nav:"))):
+                return ToolResult(title="后台任务范围变化", output="", error="invalid_computer_lane",
+                                  metadata={"execution_skipped": True, "retryable": False})
+            payload["task_id"], payload["task_intent"] = lane["task_id"], dict(lane)
+        elif isinstance(intent, dict) and intent.get("task_id") == context.session_id:
             payload["task_intent"] = dict(intent)
         payload["call_id"] = str(context.call_id or "")
         if feedback_for:

@@ -331,12 +331,24 @@ function interact(args, getProbe = contentProbe) {
     const before = scrollY;
     const delta = args.delta_y == null ? (args.delta_x ? 0 : 600) : Number(args.delta_y);
     if (!Number.isFinite(delta)) return {error:'invalid_scroll_delta'};
-    if (args.early && (before !== args.early.y || args.early.height !== document.scrollingElement.scrollHeight ||
-        !getProbe().identity(args.early) || getProbe().busy() || !getProbe().canScroll(delta))) return {error:'stale_ref'};
+    if (args.early) {
+      const proof = args.early, probe = getProbe();
+      if (before !== proof.y || !probe.identity(proof) || probe.busy() || !probe.canScroll(delta))
+        return {error:'stale_ref'};
+      const height = document.scrollingElement.scrollHeight;
+      if (height !== proof.height) {
+        // Hydration can resize the same document between the read and the
+        // first scroll. Only return a new measurement BEFORE scrollBy.
+        if (!proof.remeasured && Math.abs(height - proof.height) <= innerHeight)
+          return {error:'stale_ref', reflow:{height, remeasured:true}};
+        return {error:'stale_ref'};
+      }
+    }
     const max = Math.max(0, document.scrollingElement.scrollHeight - innerHeight);
     const expected = Math.max(0, Math.min(before + delta, max));
     window.scrollBy({left:Number(args.delta_x) || 0, top:delta, behavior:'instant'});
     const result = {before, delta, expected, initial:scrollY, height:document.scrollingElement.scrollHeight};
+    if (args.cursor) result.pointer = { x: 0.96, y: 0.5, scroll: true };
     if (guard?.kind === 'scroll' && !args.delta_x) result.guardedURL = guard.url;
     return result;
   }
@@ -375,6 +387,13 @@ function interact(args, getProbe = contentProbe) {
     }
   }
   const result = {beforeURL: location.href};
+  if (args.cursor) {
+    const rect = el.getBoundingClientRect();
+    const x = (rect.left + rect.width / 2) / innerWidth;
+    const y = (rect.top + rect.height / 2) / innerHeight;
+    if (rect.width > 0 && rect.height > 0 && x >= 0 && x < 1 && y >= 0 && y < 1)
+      result.pointer = { x, y };
+  }
   if (guard && (action === 'click' || action === 'press')) result.previousContent = getProbe().route();
   if (action === 'click') {
     if (guard?.kind === 'link' && el.tagName === 'A') result.linkURL = el.href;

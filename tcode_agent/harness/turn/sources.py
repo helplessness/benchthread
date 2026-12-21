@@ -74,6 +74,12 @@ def route(turn: TurnState, step: Iteration) -> None:
                 *step.tools,
                 *(t for t in admitted if t.name == "task" and t.provider_id == "tcode.builtin"),
             ]
+    gui = getattr(engine, "_gui_plan", None)
+    if gui and not gui.disabled and not step.browser_route:
+        missing = gui.needed - {t.name for t in step.tools}
+        if missing:
+            admitted = getattr(engine.agent, "_discoverable_tool_definitions", list)()
+            step.tools = [*step.tools, *(t for t in admitted if t.name in missing and t.provider_id == "tcode.builtin")]
     step.initially_offered = step.tools
     if turn.sources.followup and not step.browser_route:
         _offer_followup(turn, step)
@@ -152,6 +158,7 @@ def offer_lookup(turn: TurnState, step: Iteration) -> None:
         or step.recovering
         or turn.sources.followup
         or (engine._browser_shortcut and not engine._browser_shortcut.disabled)
+        or (getattr(engine, "_gui_plan", None) and not engine._gui_plan.disabled)
         or turn.terminal_summary
         or turn.progress.synthesis
         or turn.repair.attempts

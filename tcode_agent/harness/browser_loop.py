@@ -13,6 +13,7 @@ import re
 from urllib.parse import urlsplit
 
 from ..browser.program import BrowserProgram
+from ..browser.parallel import current_lane
 from ..browser.trail import BrowserTrail
 from ..browser.title_report import accepts_title_report, literal_title_plan, render_titles
 from ..browser.sequence import (CONDITIONAL, REF, UNSAFE, controls, explicit_search_prefix, links,
@@ -52,8 +53,10 @@ def eligible(agent, user, call, tools):
         return False
     # The compact loop cannot reconstruct an earlier conversation.
     requests = [m for m in agent.messages if m.role == "user"]
+    lane = current_lane.get()
     return (len(requests) == 1 and requests[0].id == user.id
-            and bool(re.search(r"搜索|检索|查询|点击|滚动|下滚|上滚|输入|\b(search|scroll|click|type|fill)\b", task, re.I)))
+            and bool((lane and lane.instruction == task) or
+                     re.search(r"搜索|检索|查询|点击|滚动|下滚|上滚|输入|\b(search|scroll|click|type|fill)\b", task, re.I)))
 
 
 def receipt(result):
@@ -101,15 +104,17 @@ class BrowserExecutionLoop:
         self.pending = None
         self.stream = None
         self.first = None
-        self.program = BrowserProgram.parse(self.request) if url else None
+        lane = current_lane.get()
+        self.program = (lane.program if lane and lane.instruction == self.request and lane.program.url == url
+                        else BrowserProgram.parse(self.request) if url else None)
         self.title_plan = None
         self.catalog = []
         self.deferred_turn = None
         self.queue = self.program.plan if self.program else literal_plan(self.request)
-        if url and not self.queue and (titles := literal_title_plan(self.request)):
+        if url and not self.program and not self.queue and (titles := literal_title_plan(self.request)):
             self.queue = titles
             self.title_plan = [dict(item) for item in titles]
-        self.local = bool(self.queue)
+        self.local = bool(self.queue or self.program)
         self.remaining = ""
         self.early_search = self.recovered_search = None
         self.stop = stop_target(self.request)
@@ -553,7 +558,9 @@ class BrowserExecutionLoop:
         if guard["kind"] in ("link", "submit", "history"):
             self.trail.remember_targets(view, self.queue)
         self._observation_hints(guard)
-        if self.queue or self.stream or self.remaining:
+        # A closed program verifies its last receipt locally, too. Do not
+        # re-enable automatic screenshots when the last step leaves the queue.
+        if self.program or self.queue or self.stream or self.remaining:
             args["screenshot_mode"] = "never"
         return args, guard
 
@@ -602,7 +609,7 @@ class BrowserExecutionLoop:
                     self.pending = {"id": uid, "args": dict(args), "opening": True}
                     hints = {"kind": "open", "url": self.open_url}
                     self._observation_hints(hints)
-                    if len(hints) > 2:
+                    if len(hints) > 2 or current_lane.get():
                         self.pending["guard"] = hints
                     return "", [{"id": uid, "function": {"name": "browser", "arguments": args}}], ChatResponse(content="")
                 step = await self._checked_step()
@@ -613,10 +620,12 @@ class BrowserExecutionLoop:
                         self.agent._verified_browser_result = (self.request, text)
                         await self.close()
                         return text, None, ChatResponse(content=text)
-                if (step is None and self.program and not self.queue and self.actions and self.ready(tools)
+                if (step is None and self.program and not self.queue and (self.actions or not self.program.steps) and self.ready(tools)
                         and len(self.receipts) == self.actions + 1):
                     text = self.program.report(self.receipts.values())
                     if text:
+                        if lane := current_lane.get():
+                            lane.capture(self.program, self.session, self.receipts, text)
                         self.agent._verified_browser_result = (self.request, text)
                         await self.close()
                         return text, None, ChatResponse(content=text)

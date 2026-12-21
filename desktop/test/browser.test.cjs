@@ -703,6 +703,65 @@ test('browser session cannot be selected across owners or replay an input', asyn
   } finally { browser.pages.clear(); require('node:fs').rmSync(browser.root, { recursive: true, force: true }); }
 });
 
+test('parallel public cleanup protects a user takeover even while it is queued', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(() => require('node:fs').rmSync(browser.root, {recursive:true,force:true}));
+  const hash = session => require('node:crypto').createHash('sha256').update('owner:'+session).digest('hex');
+  let start,release;
+  const entered = new Promise(done => {start = done;});
+  const finish = new Promise(done => {release = done;});
+  const actions = [];
+  browser.action = async (_page,args) => {
+    actions.push(args.action); start(); await finish; return {};
+  };
+  const page = {session:'first', parallelPublic:true, closed:false, takenOver:false,
+    window:{isDestroyed:()=>false,destroy:()=>assert.fail('destroyed user page')}, results:new Map(),tail:Promise.resolve()};
+  const other = {...page,session:'second',results:new Map()};
+  browser.pages.set(hash('first'), page);
+  browser.pages.set(hash('second'), other);
+  const close = () => browser.execute({owner:'owner',call_id:'cleanup',args:{
+    action:'close',session:'first',close_parallel:true}});
+  const abort = new AbortController();
+  const action = browser.execute({owner:'owner',call_id:'first',args:{
+    action:'scroll',delta_y:23,session:'first',parallel_public:true}}, undefined, abort.signal);
+  await entered;
+  const queued = close();
+  const take = browser.control('first','takeover');
+  abort.abort();
+  release();
+  await action;
+  assert.equal((await queued).error,'browser_human_control_active');
+  assert.equal((await take).control_mode,'human');
+  assert.equal((await close()).error,'browser_human_control_active');
+  assert.deepEqual(actions,['scroll']);
+  assert.equal(browser.pages.size,2);
+  assert.equal(other.takenOver,false);
+});
+
+test('parallel session abort removes only the owned hidden page and blocks a late input', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(() => require('node:fs').rmSync(browser.root, {recursive:true,force:true}));
+  const hash = session => require('node:crypto').createHash('sha256').update('scope:'+session).digest('hex');
+  let destroyed = 0;
+  const page = {session:'one',parallelPublic:true,closed:false,window:{
+    isDestroyed:()=>false,destroy:()=>{destroyed++;}},results:new Map(),tail:Promise.resolve()};
+  const other = {...page,session:'two',parallelPublic:false};
+  browser.pages.set(hash('one'), page);
+  browser.pages.set(hash('two'), other);
+  browser.action = async () => assert.fail('unexpected input');
+  const cancel = new AbortController();
+  const request = {owner:'scope',call_id:'call',args:{action:'scroll',session:'one',parallel_public:true}};
+  const next = browser.execute(request, undefined, cancel.signal);
+  cancel.abort();
+  assert.equal((await next).error,'browser_session_closed');
+  assert.equal(destroyed,1);
+  assert.equal(browser.pages.size,1);
+  const close = session => browser.execute({owner:'scope',call_id:'close',args:{session,action:'close',close_parallel:true}});
+  assert.equal((await close('one')).closed,true);
+  assert.equal((await close('two')).error,'browser_human_control_active');
+  assert.equal(other.closed,false);
+});
+
 test('desktop browser serializes sidebar takeover and accepts input only while controlled', async () => {
   const browser = new DesktopBrowser({});
   const calls = [];

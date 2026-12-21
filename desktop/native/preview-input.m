@@ -1,6 +1,7 @@
 #import "file-panel.m"
 #import "navigation.m"
 #import "capture-privacy.m"
+#import "task-cursor.m"
 #include <libproc.h>
 
 // Read one process, including its kernel start time at microsecond resolution.
@@ -29,6 +30,8 @@ static napi_value runningProcess(napi_env env, napi_callback_info info) {
     napi_set_named_property(env, result, "process_start_identity", value);
     napi_create_int32(env, pid, &value);
     napi_set_named_property(env, result, "pid", value);
+    napi_get_boolean(env, app.active, &value);
+    napi_set_named_property(env, result, "active", value);
   }
   return result;
 }
@@ -99,6 +102,9 @@ static napi_value mouseButtonDown(napi_env env, napi_callback_info info) {
 }
 
 static napi_value initialize(napi_env env, napi_value exports) {
+  napi_value cursorFunction;
+  napi_create_function(env, "taskCursor", NAPI_AUTO_LENGTH, taskCursor, NULL, &cursorFunction);
+  napi_set_named_property(env, exports, "taskCursor", cursorFunction);
   napi_value privacyFunction;
   napi_create_function(env, "capturePrivacy", NAPI_AUTO_LENGTH, capturePrivacy, NULL, &privacyFunction);
   napi_set_named_property(env, exports, "capturePrivacy", privacyFunction);

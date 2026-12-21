@@ -44,6 +44,20 @@ def timeout_seconds(provider: Any, *, iteration: int) -> float:
 
 async def _next_decision(engine: AgentHarnessEngine, tools: list[Any], iteration: int) -> ModelResult:
     """Restore any deferred compaction and catalog in place before a general model step."""
+    gui = getattr(engine, "_gui_plan", None)
+    if gui and not gui.disabled:
+        proposal = await gui.propose(tools)
+        if engine.agent._abort_event.is_set():
+            raise asyncio.CancelledError
+        if proposal is not None:
+            gui.deferred_catalog = False
+            return proposal
+    if gui and getattr(gui, "deferred_catalog", False):
+        # A new instruction or lost scope can invalidate the lane between
+        # preparation and dispatch. Never pass its restricted catalog on.
+        gui.deferred_catalog = False
+        await engine._compact_turn_context(turn_id=gui.turn_id, user_message_id=gui.user_id, iteration=iteration)
+        tools[:] = await engine._safe_get_tool_definitions()
     shortcut = getattr(engine, "_browser_shortcut", None)
     if shortcut and not shortcut.disabled:
         proposal = await shortcut.propose(tools)

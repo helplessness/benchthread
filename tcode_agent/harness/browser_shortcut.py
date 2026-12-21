@@ -7,6 +7,7 @@ import os
 import re
 
 from ..browser.program import BrowserProgram
+from ..browser.parallel import parallel_requests
 from ..browser.title_report import direct_title_task
 from ..prompt.builder import ProjectPromptAssembler
 from ..providers.base import ChatResponse
@@ -60,7 +61,7 @@ class BrowserShortcut:
         command = _SAVE.fullmatch(text) or _RUN.fullmatch(text) or _DELETE.fullmatch(text)
         natural = False
         if not command and text not in _LIST and not re.match(r"^(?:保存|删除|执行|运行)浏览器流程", text):
-            if not BrowserProgram.parse(text):
+            if not BrowserProgram.parse(text) and not parallel_requests(text):
                 if (not direct_title_task(text)
                         or any(m.role == "user" and m.id != user.id for m in agent.messages)):
                     return None
@@ -76,6 +77,7 @@ class BrowserShortcut:
         self.owner = _owner(self.session) if self.session else None
         self.name, self.operation = (command[1], command.re) if command else ("", None)
         self.request = text
+        self.parallel = parallel_requests(text) if not command else ()
         self.natural = natural
         self.pending = self.response = None
         self.disabled = False
@@ -85,7 +87,7 @@ class BrowserShortcut:
         if natural:
             return
         if not command and text not in _LIST:
-            if not BrowserProgram.parse(text):
+            if not self.parallel and not BrowserProgram.parse(text):
                 self.notice = _INVALID
             return
         if not self.session or self.session.id != self.agent.session_id:
@@ -166,6 +168,10 @@ class BrowserShortcut:
             self.disabled = True
             return
         metadata = result.metadata or {}
+        if self.parallel and result.error and metadata.get("partial_browser_report"):
+            self.incomplete = True
+            self.response = metadata["partial_browser_report"]
+            return
         if (not result.error and metadata.get("outcome_status") == "completed"
                 and metadata.get("subagent") == "browser" and metadata.get("verified_browser_answer")):
             self.response = metadata["verified_browser_answer"]
@@ -220,6 +226,8 @@ class BrowserShortcut:
                 return None if self.operation is None else self._answer("当前没有可用的浏览器任务入口，未执行操作。")
             args = {"description": "按顺序核验公开网页操作", "subagent_type": "agent-browser",
                     "prompt": self.request, "wait": True, "allowed_tools": ["browser"]}
+            if self.parallel:
+                args["description"] = f"并行核验 {len(self.parallel)} 路公开网页"
             uid = self.agent._generate_id()
             self.pending = (uid, {**args, "allowed_tools": ["browser"]})
             return "", [{"id": uid, "function": {"name": "task", "arguments": args}}], ChatResponse(content="")

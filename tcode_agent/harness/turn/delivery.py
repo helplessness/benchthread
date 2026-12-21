@@ -112,6 +112,7 @@ def _completion_state(
         state = "partial"
     if state == "completed" and (
         (engine._browser_shortcut and engine._browser_shortcut.incomplete)
+        or (getattr(engine, "_gui_plan", None) and engine._gui_plan.incomplete)
         or (getattr(engine.agent, "_browser_envelope", None) and not engine.agent._verified_browser_result)
     ):
         state = "partial"

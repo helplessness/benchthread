@@ -23,6 +23,9 @@ files:
   - project-create.cjs
   - model-secrets.cjs
   - computer.cjs
+  - computer-dispatch.cjs
+  - navigation-feedback.cjs
+  - task-cursors.cjs
   - capture-privacy.cjs
   - browser.cjs
   - browser-loading.cjs

@@ -64,7 +64,9 @@ async function startVideo(targetKey) {
       try { sampleFrame(targetKey, source.stream, lastFrame, metadata); } catch { previous = null; }
       retries = 0;
       if (frames % 50 === 0 || frames === 1) console.debug(`TCODE_LOCAL_PREVIEW live frames=${frames}`);
+      const starting = !status.hidden;
       video.hidden = false; status.hidden = true;
+      if (starting) renderPointers();
       document.body.dataset.previewState = 'live';
       document.body.dataset.frameCount = String(frames);
       video.requestVideoFrameCallback(onFrame);
@@ -124,6 +126,25 @@ function renderCards(state) {
     stack.append(button);
   }
 }
+// Paint above the video, never into the sampled frame. Account for letterboxing.
+let pointers = [];
+function renderPointers() {
+  frame.querySelectorAll('.action-tip').forEach(node => node.remove());
+  if (!video.videoWidth || !video.videoHeight || !status.hidden || frame.hidden) return;
+  const scale = Math.min(video.clientWidth / video.videoWidth, video.clientHeight / video.videoHeight);
+  for (const { x, y, color, number } of pointers) {
+    const marker = document.createElement('span');
+    marker.className = 'action-tip' + (x > 0.85 ? ' right' : '') + (y > 0.8 ? ' low' : '');
+    marker.style.setProperty('--tint', color);
+    marker.style.left = (video.clientWidth / 2 + (x - 0.5) * video.videoWidth * scale) + 'px';
+    marker.style.top = (video.clientHeight / 2 + (y - 0.5) * video.videoHeight * scale) + 'px';
+    marker.textContent = String(number);
+    marker.setAttribute('aria-hidden', 'true');
+    frame.append(marker);
+  }
+}
+video.addEventListener('resize', renderPointers);
+video.addEventListener('playing', renderPointers);
 window.computerPreview.onState(state => {
   renderCards(state);
   document.getElementById('app').textContent = state?.app || 'TCode';
@@ -134,6 +155,8 @@ window.computerPreview.onState(state => {
     key = next; retries = 0; if (key) void startVideo(key); else stopVideo();
   }
   observation = state?.observed_at;
+  pointers = state?.pointers || [];
+  renderPointers();
   collapse.setAttribute('aria-expanded', String(!state?.collapsed));
   collapse.title = state?.collapsed ? '展开预览' : '收起预览';
   collapse.setAttribute('aria-label', collapse.title);

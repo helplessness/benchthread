@@ -62,7 +62,7 @@ def _skip_before_budget(batch: ToolBatch, tool_index: int, tool_call: ToolCall) 
     return None
 
 
-async def _dispatch(batch: ToolBatch, tool_call: ToolCall) -> tuple[ToolResult, ToolResult | None]:
+async def _dispatch(batch: ToolBatch, tool_call: ToolCall, *, checkpointed=False) -> tuple[ToolResult, ToolResult | None]:
     turn, step, assistant_msg = batch.turn, batch.step, batch.assistant
     engine = turn.engine
     print(f"└─ 工具: {tool_call.tool_name}")
@@ -119,13 +119,17 @@ async def _dispatch(batch: ToolBatch, tool_call: ToolCall) -> tuple[ToolResult, 
             fallback_token = desktop_public_read.set(turn.sources.fallback)
             turn.sources.queued_read = None
         try:
-            result = await engine._execute_turn_tool(
-                tool_call,
-                assistant_msg=assistant_msg,
-                turn_id=turn.turn_id,
-                user_message_id=turn.user.id,
-                iteration=turn.iteration,
-            )
+            if checkpointed:
+                # The complete wave already owns a single pending checkpoint.
+                result = await engine._execute_tool_with_heartbeat(tool_call, iteration=turn.iteration)
+            else:
+                result = await engine._execute_turn_tool(
+                    tool_call,
+                    assistant_msg=assistant_msg,
+                    turn_id=turn.turn_id,
+                    user_message_id=turn.user.id,
+                    iteration=turn.iteration,
+                )
         finally:
             if fallback_token is not None:
                 desktop_public_read.reset(fallback_token)
@@ -153,6 +157,13 @@ async def execute(batch: ToolBatch, tool_index: int, tool_call: ToolCall) -> Rec
         )
 
     result, intercepted = await _dispatch(batch, tool_call)
+    return await commit(batch, tool_index, tool_call, result, intercepted, origin)
+
+
+async def commit(batch, tool_index, tool_call, result, intercepted, origin):
+    """Apply policies, append and checkpoint in declaration order, including concurrent calls."""
+    turn, step, assistant_msg = batch.turn, batch.step, batch.assistant
+    engine = turn.engine
     sources.record_result(turn, step, tool_call, result, intercepted=intercepted, origin=origin)
     if tool_call.tool_name == "task":
         turn.consecutive_failures = 0

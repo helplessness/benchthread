@@ -44,6 +44,9 @@ static BOOL hasNavAction(id node, NSString *action) {
 // Keep only the last bounded set per exact window. The host also checks the
 // owning task, process start time, window, epoch, observation and permission.
 static NSMutableDictionary *navBindings;
+// One read can attest the post-action window. Never keep an actionable
+// binding here, or infer success from delivery alone.
+static NSMutableDictionary *navReceipts;
 
 static napi_value navigation(napi_env env, napi_callback_info info) {
   @autoreleasepool {
@@ -54,17 +57,24 @@ static napi_value navigation(napi_env env, napi_callback_info info) {
     if (argc < 2 || napi_get_value_int32(env, args[0], &pid) != napi_ok ||
         napi_get_value_uint32(env, args[1], &wid) != napi_ok) return NULL;
     if (!navBindings) navBindings = [NSMutableDictionary dictionary];
+    if (!navReceipts) navReceipts = [NSMutableDictionary dictionary];
     if (!fieldBindings) fieldBindings = [NSMutableDictionary dictionary];
     NSString *key = [NSString stringWithFormat:@"%d:%u", pid, wid];
+    NSArray *receipt = navReceipts[key];
+    [navReceipts removeObjectForKey:key];
+    NSDictionary *feedback = nil;
     NSString *state = @"stale";
     NSMutableArray *rows = [NSMutableArray array];
     NSMutableArray *fields = [NSMutableArray array];
     NSMutableDictionary *inputs = [NSMutableDictionary dictionary];
     NSArray *binding = nil;
+    NSString *requested = nil;
     if (argc == 3) {
       char token[96] = {0}; size_t length = 0;
-      if (napi_get_value_string_utf8(env, args[2], token, sizeof(token), &length) == napi_ok)
-        binding = navBindings[key][[NSString stringWithUTF8String:token]];
+      if (napi_get_value_string_utf8(env, args[2], token, sizeof(token), &length) == napi_ok) {
+        requested = [NSString stringWithUTF8String:token];
+        if (requested) binding = navBindings[key][requested];
+      }
     }
     [navBindings removeObjectForKey:key];
     [fieldBindings removeObjectForKey:key];
@@ -79,6 +89,7 @@ static napi_value navigation(napi_env env, napi_callback_info info) {
       NSMutableDictionary *entries = [NSMutableDictionary dictionary];
       NSString *nonce = NSUUID.UUID.UUIDString;
       NSUInteger groups = 0;
+      BOOL obstructed = NO;
       CFIndex groupSize = 0;
       NSTimeInterval end = NSProcessInfo.processInfo.systemUptime + 0.25;
       for (NSUInteger i = 0; i < queue.count && i < 64 && rows.count < 40; i++) {
@@ -87,6 +98,8 @@ static napi_value navigation(napi_env env, napi_callback_info info) {
         if ([seen containsObject:parent]) continue;
         [seen addObject:parent];
         NSString *role = attribute(parent, @"AXRole");
+        if (receipt && (!role || [@[@"AXSheet", @"AXDialog", @"AXAlert", @"AXPopover", @"AXMenu"] containsObject:role]))
+          obstructed = YES;
         if (fieldRole(role)) {
           if (background && fields.count < 12) bindField(parent, window, inputs, fields);
           continue;
@@ -131,6 +144,10 @@ static napi_value navigation(napi_env env, napi_callback_info info) {
           NSMutableDictionary *row = [@{@"role":expectedRole, @"label":label,
               @"element_token":token, @"actions":@[action]} mutableCopy];
           if (tabs && enabled) row[@"enabled"] = @YES;
+          if (tabs) {
+            NSDictionary *frame = fieldFrame(item);
+            if (frame) row[@"frame"] = frame;
+          }
           if (tabs) row[@"selected"] = @([attribute(item, @"AXValue") boolValue]);
           [rows addObject:row];
         }
@@ -138,6 +155,17 @@ static napi_value navigation(napi_env env, napi_callback_info info) {
       // This is coverage of the navigation group alone, never of the window.
       completeGroup = groups == 1 && groupSize > 1 && groupSize == (CFIndex)rows.count
                       && background && windowTitle && !application.active;
+      // No pixels or cached selection. Recheck the exact window and its
+      // title after reading the group, including the current PDF page.
+      if (receipt && completeGroup && !obstructed && [receipt[0] isEqual:window]
+          && [windowTitle isKindOfClass:NSString.class] && [windowTitle length] > 0
+          && [navigationWindow(pid, wid) isEqual:window]
+          && [attribute(window, @"AXRole") isEqual:@"AXWindow"]
+          && [attribute(window, @"AXTitle") isEqual:windowTitle]
+          && [(attribute(window, @"AXDocument") ?: NSNull.null) isEqual:receipt[2]]
+          && fieldBackground(pid)) {
+        feedback = @{@"token":receipt[1], @"caption":windowTitle};
+      }
       if (navBindings.count >= 8) [navBindings removeObjectForKey:navBindings.allKeys.firstObject];
       if (entries.count) navBindings[key] = entries;
       if (fieldBindings.count >= 8) [fieldBindings removeObjectForKey:fieldBindings.allKeys.firstObject];
@@ -150,6 +178,7 @@ static napi_value navigation(napi_env env, napi_callback_info info) {
       NSArray *items = navChildren(parent, 40);
       NSUInteger index = [binding[6] unsignedIntegerValue];
       id enabled = attribute(item, @"AXEnabled");
+      id document = attribute(window, @"AXDocument") ?: NSNull.null;
       if ((![binding[9] boolValue] || background)
           && (binding[7] == NSNull.null || [windowTitle isEqual:binding[7]])
           && (binding[8] == NSNull.null || [attribute(binding[8], @"AXValue") boolValue])
@@ -158,13 +187,19 @@ static napi_value navigation(napi_env env, napi_callback_info info) {
           && (page ? [attribute(parent, @"AXSubrole") isEqual:@"AXSharedDocumentContainer"]
                    : ([attribute(parent, @"AXRole") isEqual:@"AXTabGroup"] && [attribute(item, @"AXTitle") isEqual:binding[4]]))
           && (page || !enabled || [enabled boolValue]) && hasNavAction(item, binding[5])
-          && [navigationWindow(pid, wid) isEqual:window] && (![binding[9] boolValue] || !application.active)) {
+          && [navigationWindow(pid, wid) isEqual:window] && (![binding[9] boolValue] || fieldBackground(pid))) {
         AXError status = AXUIElementPerformAction((__bridge AXUIElementRef)item, (__bridge CFStringRef)binding[5]);
         state = status == kAXErrorSuccess ? @"delivered" : @"unknown";
+        if (status == kAXErrorSuccess && [binding[9] boolValue]) {
+          if (navReceipts.count >= 8) [navReceipts removeObjectForKey:navReceipts.allKeys.firstObject];
+          navReceipts[key] = @[window, requested, document];
+        }
       }
     }
-    NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"state":state, @"elements":rows, @"fields":fields,
-                     @"complete_group":@(completeGroup)} options:0 error:nil];
+    NSMutableDictionary *output = [@{@"state":state, @"elements":rows, @"fields":fields,
+                                     @"complete_group":@(completeGroup)} mutableCopy];
+    if (feedback) output[@"feedback"] = feedback;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:output options:0 error:nil];
     napi_create_string_utf8(env, json.bytes, json.length, &result);
     return result;
   }

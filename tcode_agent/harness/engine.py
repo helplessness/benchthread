@@ -2041,12 +2041,19 @@ class AgentHarnessEngine:
         error: str = "",
         clear_active: bool = False,
     ) -> None:
+        normalized_state = str(state or "").strip().lower()
+        # A parallel GUI wave must not dispatch, or unlock another lane,
+        # without a durable checkpoint of its pending calls and receipts.
+        required = normalized_state in {"executing_tool", "tool_result_recorded"} and bool(
+            getattr(getattr(self, "_gui_plan", None), "pending", None)
+        )
         session = await self._turn_session()
         if session is None:
+            if required:
+                raise RuntimeError("无法保存并行任务的恢复点，已停止后续操作。")
             return
 
         metadata = dict(getattr(session, "metadata", {}) or {})
-        normalized_state = str(state or "").strip().lower()
         self._guidance_lease_phase = normalized_state
         if turn_id:
             try:
@@ -2126,6 +2133,7 @@ class AgentHarnessEngine:
         else:
             metadata[TURN_STATE_METADATA_KEY] = snapshot
 
+        saved = False
         try:
             session.metadata = metadata
             session.messages = list(getattr(self.agent, "messages", []) or [])
@@ -2158,9 +2166,11 @@ class AgentHarnessEngine:
             )
             timeout_seconds = self._session_persistence_timeout_seconds()
             if timeout_seconds > 0:
-                await asyncio.wait_for(update_coro, timeout=timeout_seconds)
+                saved = await asyncio.wait_for(update_coro, timeout=timeout_seconds)
             else:
-                await update_coro
+                saved = await update_coro
+            if required and not saved:
+                raise RuntimeError("Session checkpoint was not committed")
             self._append_research_turn_snapshot(
                 snapshot,
                 terminal=terminal,
@@ -2169,8 +2179,9 @@ class AgentHarnessEngine:
             if terminal:
                 self.agent._active_research_turn_id = ""
                 self.agent._active_research_trace_id = ""
-        except Exception:
-            pass
+        except Exception as exc:
+            if required and not saved:
+                raise RuntimeError("无法保存并行任务的恢复点，已停止后续操作。") from exc
 
         port = getattr(self.agent, "_guidance_port", None)
         owner_id = str(getattr(self.agent, "_guidance_owner_id", "") or "")
@@ -3472,6 +3483,10 @@ class AgentHarnessEngine:
                     yield message
         finally:
             self.agent._improvement = None
+            gui = getattr(self, "_gui_plan", None)
+            self._gui_plan = None
+            if gui is not None:
+                await gui.close()
             vision = getattr(self.agent, "_computer_turn_vision", None)
             self.agent._computer_turn_vision = None
             if vision is not None:

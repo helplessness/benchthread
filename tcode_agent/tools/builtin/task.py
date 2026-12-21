@@ -1451,7 +1451,11 @@ class TaskTool(Tool):
         # must never be allowed to silently reclassify the chosen subagent.
         original_prompt = parsed.prompt
         program = (context.extra or {}).get("__browser_program__")
-        if program is not None and (program != original_prompt or not parsed.wait or parsed.task_id or parsed.goal
+        turn_page = None
+        if program and not parsed.wait:
+            from ...browser.parallel import TurnPage
+            turn_page = TurnPage.ticket(context, program)
+        if program is not None and (program != original_prompt or (not parsed.wait and not turn_page) or parsed.task_id or parsed.goal
                         or parsed.stop_when or parsed.deliverable or parsed.allowed_tools != ["browser"]
                         or parsed.subagent_type != "agent-browser" or self._resolve_scheduler_mode(context) != "supervisor"):
             return ToolResult(title="浏览器流程", output="", error="浏览器任务范围已变化，未执行。")
@@ -1545,6 +1549,10 @@ class TaskTool(Tool):
         )
         if program and (resource_context or requested_subagents != ["browser"] or mcp_route_reassigned):
             return ToolResult(title="浏览器流程", output="", error="浏览器任务环境已变化，未执行。")
+        if program:
+            from ...browser.parallel import parallel_requests, run_parallel
+            if lanes := parallel_requests(program):
+                return await run_parallel(lanes, self.execute, args, context)
         if resource_context:
             contract = {
                 **contract,
@@ -1594,6 +1602,7 @@ class TaskTool(Tool):
                     provider,
                     contract,
                     selected_subagents=requested_subagents,
+                    turn_page=turn_page,
                 )
             return await self._execute_supervisor(
                 parsed,
@@ -1649,6 +1658,7 @@ class TaskTool(Tool):
         contract: dict[str, Any],
         *,
         selected_subagents: Optional[list[str]] = None,
+        turn_page=None,
     ) -> ToolResult:
         parent_session_id = str(context.session_id or "").strip()
         active = sum(
@@ -1694,8 +1704,17 @@ class TaskTool(Tool):
                 )
             finally:
                 started.set()
+                if turn_page is not None:
+                    try:
+                        await turn_page.close()
+                    except (OSError, ValueError, RuntimeError, TimeoutError):
+                        pass
 
         task = asyncio.create_task(_run(), name=background_task_id)
+        if turn_page is not None:
+            # Register before the first suspension, including cancellation
+            # during session allocation. Only the owning turn drains this job.
+            turn_page.handle, turn_page.job = background_task_id, task
         # Retrieve failures eagerly so a completed, uncollected handle does not
         # produce an asyncio "exception was never retrieved" warning. Calling
         # result() later from task_wait remains valid.
@@ -4701,12 +4720,15 @@ class TaskTool(Tool):
                        if event_context and session.agent_name == "browser" and not is_resume else None)
             if program:
                 from ...browser.program import BrowserProgram
+                from ...browser.parallel import current_lane
                 from ...browser.title_report import direct_title_task
                 # Keep the full contract in the session. Only the host's exact
                 # user command is eligible. A saved sequence is a closed list,
                 # while a natural browsing request may need the full planner.
                 agent._browser_envelope = (execution_prompt, program)
-                agent._browser_allow_handoff = not BrowserProgram.parse(program) and direct_title_task(program)
+                agent._browser_allow_handoff = (
+                    current_lane.get() is None and not BrowserProgram.parse(program) and direct_title_task(program)
+                )
             async for item in agent.run_stream(execution_prompt):
                 if item.role == "assistant":
                     final_content = item.content or final_content

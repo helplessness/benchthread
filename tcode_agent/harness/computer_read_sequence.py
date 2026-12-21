@@ -102,13 +102,22 @@ def with_read_choice(tools, intent, last):
     return tools
 
 
-def _group(view, audit):
+def _group(view, audit, *, navigation_feedback=False):
     """Require an independently complete native group even on a partial Cua tree."""
     n = view.get("native_navigation_count")
     title = view.get("window_title")
+    if view.get("native_navigation_only") is True:
+        # A post-click AX receipt only proves selection. It cannot discover a
+        # target, attest a frame, supply coordinates, or answer a visual query.
+        if (not navigation_feedback or not re.fullmatch(r"gui_[a-f0-9]{32}", str(audit.get("task_id", "")))
+                or any(k in view for k in ("screenshot_frame_valid", "capture_id", "coordinate_contract",
+                                          "visual_readout", "model_image", "model_image_path"))):
+            return None
+    elif view.get("screenshot_frame_valid") is not True:
+        return None
     if (type(n) is not int or not 2 <= n <= 40 or not isinstance(title, str) or not title.strip()
             or view.get("degraded_reason") or view.get("file_panel") or view.get("image_contract_error")
-            or view.get("screenshot_frame_valid") is not True or view.get("on_current_space") is False
+            or view.get("on_current_space") is False
             or ((view.get("background_input") or {}).get("observation") or {}).get("frame_freshness") == "unknown"
             or not re.fullmatch(r"(?:target|window)_[a-f0-9]{32}", str(view.get("target_ref") or ""))
             or not re.fullmatch(COMPUTER_OBSERVATION_REF_PATTERN, str(view.get("observation_ref") or ""))
@@ -261,7 +270,7 @@ class NavigationRead:
                 or audit.get("status") != "completed_known"
                 or view.get("observation_ref") == previous.get("observation_ref")):
             return None
-        group = _group(view, audit)
+        group = _group(view, audit, navigation_feedback=not self.targets[len(self.visits)][2])
         args, _ = self.bind(previous)
         if (not group or group[0] != self.identity or call.tool_name != "computer_element_action"
                 or call.arguments != args):
@@ -273,8 +282,8 @@ class NavigationRead:
             return None
         return current
 
-    def verify(self, previous, call, meta, view, audit):
-        """Only the full, verified action and observation can advance the sequence."""
+    def verified_navigation(self, previous, call, meta, view, audit):
+        """Check the background delivery and fresh selection, without inferring any content."""
         write = meta.get("computer_audit") or {}
         sent = meta.get("computer") or {}
         current = self.matched_controls(previous, call, view, audit)
@@ -284,6 +293,13 @@ class NavigationRead:
                 or any(write.get(k) != audit.get(k) for k in ("epoch", "generation", "task_id"))
                 or sent.get("route") != "accessibility_navigation"
                 or (sent.get("action_receipt") or {}).get("delivery") != "background"):
+            return None
+        return current
+
+    def verify(self, previous, call, meta, view, audit):
+        """Only the full, verified action and observation can advance the sequence."""
+        current = self.verified_navigation(previous, call, meta, view, audit)
+        if not current:
             return False
         key, _, question, area = self.targets[len(self.visits)]
         evidence = {"verified_document": view["window_title"], "verified_target": current[key]["label"]}

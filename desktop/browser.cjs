@@ -128,7 +128,8 @@ function publicSearchResult(row, engine, pageURL) {
 }
 
 class DesktopBrowser {
-  constructor({ BrowserWindow, WebContentsView, session, dialog, shell, Menu, background = false }) {
+  constructor({ BrowserWindow, WebContentsView, session, dialog, shell, Menu, cursors, background = false }) {
+    this.cursors = cursors;
     this.background = background;
     this.dialog = dialog; this.shell = shell; this.Menu = Menu;
     this.BrowserWindow = BrowserWindow; this.WebContentsView = WebContentsView; this.session = session;
@@ -197,10 +198,13 @@ class DesktopBrowser {
       return Promise.resolve({ success: true, control_mode: 'agent' });
     }
     if (action === 'takeover' && page.takenOver) return Promise.resolve({ success: true, control_mode: 'human' });
+    if (action === 'takeover' && page.parallelPublic) page.takeoverPending = true;
     const run = () => {
       if (page.closed || page.window.isDestroyed()) throw new Error('browser_session_closed');
       page.takenOver = action === 'takeover';
       if (page.takenOver) {
+        page.takeoverPending = false;
+        this.cursors?.hide(page);
         page.preparedLink?.release();
         page.assets?.release();
         page.linkPriority?.release();
@@ -307,7 +311,7 @@ class DesktopBrowser {
     isolated.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
     isolated.setPermissionCheckHandler(() => false);
     if (!existing) isolated.on('will-download', (event, item) => {
-      if (this.background || profile) return event.preventDefault();
+      if (this.background || profile || args.parallel_public) return event.preventDefault();
       if (!page.takenOver || !page.downloadsEnabled) return event.preventDefault();
       const record = { id: crypto.randomUUID(), name: item.getFilename(), state: 'progressing', received: 0, total: item.getTotalBytes() };
       page.downloads.unshift(record); page.downloads.length = Math.min(page.downloads.length, 50);
@@ -395,15 +399,17 @@ class DesktopBrowser {
       });
     });
     const window = new this.BrowserWindow({ title: 'Tcode 浏览器', width: 1200, height: 850, show: false,
-      ...(this.background ? hiddenWindow : {}),
+      ...(this.background || args.parallel_public ? hiddenWindow : {}),
       webPreferences: { session: isolated, sandbox: true, contextIsolation: true, nodeIntegration: false,
-        webSecurity: true, allowRunningInsecureContent: false, devTools: false, disableDialogs: this.background } });
-    const view = this.WebContentsView ? new this.WebContentsView({ webPreferences: { session: isolated, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, devTools: false, backgroundThrottling: false, disableDialogs: this.background } }) : null;
+        webSecurity: true, allowRunningInsecureContent: false, devTools: false, disableDialogs: this.background || !!args.parallel_public } });
+    const view = this.WebContentsView ? new this.WebContentsView({ webPreferences: { session: isolated, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, devTools: false, backgroundThrottling: false, disableDialogs: this.background || !!args.parallel_public } }) : null;
     const contents = view ? view.webContents : window.webContents;
     if (view) { window.contentView.addChildView(view); view.setBounds({ x: 0, y: 0, width: 1200, height: 850 }); }
     contents.on('will-attach-webview', event => event.preventDefault());
     const page = { window, view, contents, profile, host: null, session: args.session, revision: 0, context: null, closed: false, takenOver: false, forceClose: false, fitWidth: false, history: [], downloads: [], downloadsEnabled: false, navigationPending: false, navigationError: '', agentControl: Promise.resolve(), resumeAgent: null, results: new Map(), tail: Promise.resolve() };
-    contents.setWindowOpenHandler(({ url }) => this.openInNewPage(page, url));
+    page.parallelPublic = !!args.parallel_public;
+    if (page.parallelPublic) contents.setAudioMuted(true);
+    contents.setWindowOpenHandler(({ url }) => page.parallelPublic ? { action: 'deny' } : this.openInNewPage(page, url));
     window.on('close', event => {
       if (page.forceClose) return;
       event.preventDefault();
@@ -412,8 +418,10 @@ class DesktopBrowser {
       window.hide();
     });
     window.on('closed', () => {
+      this.cursors?.remove(page);
       page.assets?.release();
-      page.closed = true; this.pages.delete(key);
+      page.closed = true;
+      if (this.pages.get(key) === page) this.pages.delete(key);
       if (!profile) { void isolated.clearStorageData(); void isolated.clearCache?.(); }
     });
     page.dataRequests = dataRequests;
@@ -469,12 +477,31 @@ class DesktopBrowser {
     });
     contents.debugger.attach('1.3');
     this.pages.set(key, page);
+    // A slow page must retain its own identity even if its first pointer
+    // action comes after a faster sibling has already finished.
+    if (page.parallelPublic) this.cursors?.reserve(page);
     return page;
   }
   detach(page) {
+    this.cursors?.hide(page);
     page.quickLast = null;
     if (page.host && !page.host.isDestroyed()) page.host.contentView.removeChildView(page.view);
     page.host = null;
+  }
+  showActionPoint(page, point) {
+    if (!this.cursors || page.takenOver || page.manual || page.profile || page.closed) return;
+    const host = page.host;
+    if (!point || !host || host.isDestroyed() || !host.isVisible() || !page.view) {
+      this.cursors.move(page, null, point);
+      return;
+    }
+    try {
+      const windowId = Number(host.getMediaSourceId().split(':')[1]);
+      const frame = host.getBounds(), content = host.getContentBounds(), view = page.view.getBounds();
+      const x = (content.x - frame.x + view.x + point.x * view.width) / frame.width;
+      const y = (content.y - frame.y + view.y + point.y * view.height) / frame.height;
+      this.cursors.move(page, { pid: process.pid, windowId }, { x, y });
+    } catch { this.cursors.hide(page); }
   }
   async fit(page) {
     page.contents.setZoomFactor(1);
@@ -719,13 +746,24 @@ class DesktopBrowser {
     }
     let page = this.pages.get(key);
     if (!page) {
+      if (args.close_parallel && args.action === 'close') return { closed: true };
       if (!['open', 'navigate'].includes(args.action)) throw new Error('browser_session_missing: open first');
       await allowedURL(args.url);
       if (profile && this.accountBusy.has(profile)) throw new Error('browser_account_busy');
-      page = await this.create(key, args, profile);
+      // A second open can finish DNS validation first. Reuse its queue,
+      // never replace the page under a still-running call.
+      if (signal?.aborted) return { error: 'browser_session_closed' };
+      page = this.pages.get(key) || await this.create(key, args, profile);
     }
+    const controlled = () => page.takenOver || page.takeoverPending || page.manual;
+    if (page.parallelPublic && !args.parallel_public && !args.close_parallel) return { error: 'browser_session_missing' };
+    if ((args.parallel_public || args.close_parallel) &&
+        (!page.parallelPublic || controlled() || (args.close_parallel && args.action !== 'close')))
+      return { error: 'browser_human_control_active' };
     if (page.loginBlocking) return { error: 'browser_login_pending' };
     const run = async () => {
+      if (page.parallelPublic && controlled()) return { error: 'browser_human_control_active' };
+      if (page.parallelPublic && signal?.aborted) return { error: 'browser_session_closed' };
       if (page.loginBlocking) return { error: 'browser_login_pending' };
       if (page.closed || page.window.isDestroyed()) throw new Error('browser_session_closed');
       if (!callId || typeof callId !== 'string') throw new Error('browser_call_id_required');
@@ -756,17 +794,28 @@ class DesktopBrowser {
     const next = page.tail.then(run, run); page.tail = next.catch(() => {});
     let timer;
     let result;
+    const discard = () => {
+      if (this.pages.get(key) !== page || page.closed || controlled()) return;
+      page.closed = true;
+      this.detach(page);
+      this.pages.delete(key);
+      if (page.view && !page.contents.isDestroyed()) page.contents.close();
+      if (!page.window.isDestroyed()) page.window.destroy();
+    };
+    if (page.parallelPublic && signal?.aborted) discard();
+    else if (page.parallelPublic) signal?.addEventListener('abort', discard, { once: true });
     try {
       result = await Promise.race([next, new Promise((_, reject) => {
         timer = setTimeout(() => {
           const error = new Error('browser_observation_timeout: 浏览器操作超时，未能确认结果；本次浏览器会话已停止');
-          page.closed = true; this.detach(page); this.pages.delete(key);
-          if (page.view && !page.contents.isDestroyed()) page.contents.close();
-          if (!page.window.isDestroyed()) page.window.destroy();
+          discard();
           reject(error);
         }, 11 * 60 * 1000);
       })]);
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+      if (page.parallelPublic) signal?.removeEventListener('abort', discard);
+    }
     if (!result.login_required || !progress || !['open', 'navigate'].includes(args.action)) return result;
     const target = new URL(args.url);
     const cancel = () => page.loginWait?.(false);
@@ -1102,19 +1151,23 @@ class DesktopBrowser {
           (!ref && action !== 'scroll'))) throw new Error('stale_ref');
       const interact = early => this.evaluate(page, browserPage.script(browserPage.interact, {
         action, ref, selector:args.selector, text:args.text, delta_x:args.delta_x, delta_y:args.delta_y, guard:args.guard,
-        early,
+        early, cursor: Boolean(this.cursors && !page.profile && !page.manual && !args.channel && !args.public_read_fallback),
       }), args.guard ? () => !page.takenOver && page.revision === revision && !page.closed &&
         (early ? page.navigationSequence === previousSequence && readStillValid(page, proof) : !page.loadingDocument) : undefined);
       effect = await interact(earlyScroll || earlyLink ? proof : undefined);
-      if (earlyLink && effect?.error === 'stale_ref' && effect.reflow) {
+      if ((earlyLink || earlyScroll) && effect?.error === 'stale_ref' && effect.reflow) {
         // Only the explicit pre-dispatch result can take this path. Do not
-        // repeat a click on a timeout, missing response or changed target.
+        // repeat input on a timeout, missing response or changed target.
         await new Promise(resolve => setTimeout(resolve, 65));
         effect = await interact({...proof, ...effect.reflow});
-        if (effect && !effect.error) effect.linkRechecked = true;
+        if (earlyLink && effect && !effect.error) effect.linkRechecked = true;
       }
       if (args.guard && !effect) throw new Error('stale_ref');
       if (effect?.error) throw new Error(effect.error + ': action was not dispatched');
+      if (effect?.pointer) {
+        this.showActionPoint(page, effect.pointer);
+        delete effect.pointer;
+      }
       if (landing && action === 'scroll' && landing.revision === revisionBefore &&
           effect.guardedURL === landing.url && Math.abs(effect.before - landing.last) <= 1 &&
           effect.height === landing.height && performance.now() < landing.until) effect.landing = landing;

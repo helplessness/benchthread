@@ -116,6 +116,7 @@ async def publish(turn: TurnState, step: Iteration, reply: Reply) -> Message | N
         host_tool_dispatch=bool(
             step.browser_route
             or step.followup_action
+            or (getattr(engine, "_gui_plan", None) and engine._gui_plan.pending and not engine._gui_plan.disabled)
             or (
                 engine._browser_shortcut
                 and engine._browser_shortcut.pending

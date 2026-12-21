@@ -570,22 +570,24 @@ class SessionSQLiteStore:
         cls, workdir: Optional[str] = None, *, force_migration: bool = True,
     ) -> Path:
         """Explicit initialization repairs legacy rows; routine queries reuse it."""
-        path = cls.db_path(workdir).resolve()
         with _LOCK:
             conn = cls._connect(workdir)
             try:
-                stat = path.stat()
-                identity = (stat.st_dev, stat.st_ino,
-                            int(conn.execute("PRAGMA schema_version").fetchone()[0]))
-                if not force_migration and cls._initialized.get(path) == identity:
-                    return path
-                cls._create_schema(conn, workdir=workdir)
-                cls._initialized[path] = (
-                    stat.st_dev, stat.st_ino,
-                    int(conn.execute("PRAGMA schema_version").fetchone()[0]),
-                )
+                return cls._initialize_connection(conn, workdir, force_migration=force_migration)
             finally:
                 conn.close()
+
+    @classmethod
+    def _initialize_connection(cls, conn, workdir, *, force_migration: bool) -> Path:
+        """Check the file and schema on the connection that will do the write."""
+        path = cls.db_path(workdir).resolve()
+        stat = path.stat()
+        identity = (stat.st_dev, stat.st_ino, int(conn.execute("PRAGMA schema_version").fetchone()[0]))
+        if force_migration or cls._initialized.get(path) != identity:
+            cls._create_schema(conn, workdir=workdir)
+            cls._initialized[path] = (
+                stat.st_dev, stat.st_ino, int(conn.execute("PRAGMA schema_version").fetchone()[0]),
+            )
         return path
 
     @classmethod
@@ -1245,10 +1247,10 @@ class SessionSQLiteStore:
     @classmethod
     def upsert(cls, session_data: dict[str, Any], workdir: Optional[str] = None) -> Optional[int]:
         """Commit one complete projection, returning its revision after commit."""
-        cls.ensure_initialized(workdir, force_migration=False)
         with _LOCK:
             conn = cls._connect(workdir)
             try:
+                cls._initialize_connection(conn, workdir, force_migration=False)
                 # _connect uses autocommit. A single browser observation can
                 # update dozens of messages and FTS chunks. Readers must not
                 # see the revision pointer until all its rows are durable.
@@ -1292,11 +1294,12 @@ class SessionSQLiteStore:
             existing_row=current_row,
             storage_workdir=storage_workdir,
         )
+        payloads = [_json_dumps(message) for message in messages]
         messages_changed = cls._messages_changed_locked(
             conn,
             session_id,
             current_revision,
-            messages,
+            payloads,
         )
         next_revision = current_revision + 1 if messages_changed else current_revision
         conn.execute(
@@ -1357,14 +1360,17 @@ class SessionSQLiteStore:
         same_scope = current_row is not None and (
             current_row["tenant_id"], current_row["user_id"], current_row["workspace_id"]
         ) == (tenant_id, user_id, workspace_id)
-        for idx, message in enumerate(messages):
-            payload = _json_dumps(message)
-            # Long browser runs persist several revisions per page. Reuse
-            # derived terms only for a byte-identical observation in the
+        for idx, (message, payload) in enumerate(zip(messages, payloads)):
+            # GUI tasks persist both direct observations and worker receipts.
+            # Reuse derived terms only for a byte-identical tool result in the
             # immediately preceding revision. Never share the message itself.
             prior = None
-            if same_scope and any(isinstance(call, dict) and call.get("tool_name") == "browser"
-                                  and call.get("output") for call in message.get("tool_calls") or []):
+            if same_scope and any(
+                isinstance(call, dict) and call.get("output")
+                and (call.get("tool_name") in ("browser", "task", "task_wait")
+                     or str(call.get("tool_name") or "").startswith("computer_"))
+                for call in message.get("tool_calls") or []
+            ):
                 prior = conn.execute(
                     """SELECT id, search_text, search_terms FROM messages
                        WHERE session_id = ? AND session_revision = ? AND message_order = ?
@@ -1712,10 +1718,10 @@ class SessionSQLiteStore:
         conn: sqlite3.Connection,
         session_id: str,
         current_revision: int,
-        messages: list[dict[str, Any]],
+        payloads: list[str],
     ) -> bool:
         if current_revision <= 0:
-            return bool(messages)
+            return bool(payloads)
 
         existing_rows = conn.execute(
             """
@@ -1731,8 +1737,7 @@ class SessionSQLiteStore:
             for row in existing_rows
             if row["message_json"] not in (None, "")
         ]
-        new_payloads = [_json_dumps(message) for message in messages]
-        return existing_payloads != new_payloads
+        return existing_payloads != payloads
 
     @classmethod
     def _insert_message_chunks_locked(

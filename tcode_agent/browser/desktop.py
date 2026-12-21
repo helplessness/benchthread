@@ -151,6 +151,7 @@ async def execute_desktop_browser(args: dict, context) -> ToolResult:
     # A model-supplied session name never changes the authenticated owner.
     args = dict(args, session=safe_browser_session_id(args.get("session") or session))
     args.pop("guard", None)
+    args.pop("parallel_public", None)
     literal = args.get("wait_for_text")
     if literal is not None:
         if (not isinstance(literal, str) or not literal.strip() or len(literal) > 160 or not literal.isprintable()
@@ -178,6 +179,11 @@ async def execute_desktop_browser(args: dict, context) -> ToolResult:
                 or (args["action"] in {"back", "forward"}) != (guard.get("kind") == "history")):
             return ToolResult(title="browser", output="", error="待执行步骤与当前浏览器会话不匹配，已停止。")
         args["guard"] = guard
+    from .parallel import current_lane
+    if lane := current_lane.get():
+        if not lane.accepts(owner, args, context):
+            return ToolResult(title="并行浏览", output="", error="网页流程与当前独立会话不匹配，已停止。")
+        args["parallel_public"] = True
     if args.get("channel"):
         channel_scope = json.dumps([owner, args["channel"], args["session"]])
         args["session"] = "channel-" + hashlib.sha256(channel_scope.encode()).hexdigest()[:40]
@@ -188,7 +194,7 @@ async def execute_desktop_browser(args: dict, context) -> ToolResult:
     login_id = uuid.uuid4().hex
     try:
         request = {"token": _config["secret"], "owner": owner, "call_id": str(getattr(context, "call_id", "") or uuid.uuid4()), "args": args,
-                   "login_confirmation": not args.get("public_read_fallback") and (bool(args.get("channel_read")) or os.environ.get("TCODE_DESKTOP_BROWSER_LOGIN_PREVIEW") == "1")
+                   "login_confirmation": not lane and not args.get("public_read_fallback") and (bool(args.get("channel_read")) or os.environ.get("TCODE_DESKTOP_BROWSER_LOGIN_PREVIEW") == "1")
                    and callable(extra.get("__agent_event_emit__"))}
         if args.get("channel") and (args.get("channel_read") or args["action"] == "close") and all(scope):
             request["profile"] = _account_profile(*scope, args["channel"])
@@ -276,6 +282,9 @@ async def execute_desktop_browser(args: dict, context) -> ToolResult:
         temp_frame.chmod(0o600)
         temp_frame.replace(paths.frame)
     error = str(data.pop("error", ""))
+    if error and args.get("close_parallel"):
+        # Do not replace the live view of a page the user took over.
+        return ToolResult(title="browser close", output="", error=error)
     if question and not error:
         try:
             if not screenshot or not data.get("visual_read_allowed"):

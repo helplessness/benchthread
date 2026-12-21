@@ -62,6 +62,8 @@ async def run(batch: ToolBatch) -> AsyncIterator[Message]:
         assistant_message_id=assistant_msg.id,
     )
     if guidance:
+        if gui := getattr(engine, "_gui_plan", None):
+            await gui.close()
         if step.browser_route == "task":
             turn.sources.queued_read = None
         for message in guidance:
@@ -70,6 +72,13 @@ async def run(batch: ToolBatch) -> AsyncIterator[Message]:
 
     print(f"\n🔧 第 {turn.iteration} 轮工具调用:")
     turn.progress.gui_rounds.skip_tail = False
+    gui = getattr(engine, "_gui_plan", None)
+    if gui and gui.pending:
+        from .gui_batch import run_wave
+
+        for message in await run_wave(batch, gui):
+            yield message
+        return
     for tool_index, tool_call in enumerate(assistant_msg.tool_calls):
         guidance = await turn.pending(
             GuidanceSafePoint.BEFORE_NEXT_TOOL if tool_index else GuidanceSafePoint.BEFORE_FIRST_TOOL,

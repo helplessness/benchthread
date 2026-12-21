@@ -1119,10 +1119,10 @@ class SessionManager:
         agent_snapshot: bool = False,
         metadata_keys: Optional[Iterable[str]] = None,
         **kwargs,
-    ):
+    ) -> bool:
         """更新 Session Projection，并在消息变化时保存同工作区恢复点。
 
-        Owner 过滤失败时不产生写入；消息、元数据和 Checkpoint 都在同一 Session
+        Session 不存在或 Owner 过滤失败时返回 False。消息、元数据和 Checkpoint 都在同一 Session
         锁内按顺序提交，Canonical Snapshot 由 ``_save_to_disk`` 统一追加。
         """
         async with cls._get_lock():
@@ -1225,6 +1225,8 @@ class SessionManager:
                         )
                     except Exception:
                         pass
+                return True
+            return False
 
     @classmethod
     async def mutate(

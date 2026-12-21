@@ -5,12 +5,15 @@ from __future__ import annotations
 import hashlib
 import base64
 import gzip
+import io
 import json
 import os
 import re
 import threading
 import time
 import uuid
+from collections import OrderedDict
+from copy import deepcopy
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator, Optional
@@ -22,6 +25,14 @@ SESSION_EVENT_SCHEMA_VERSION = 1
 _LOCK = threading.RLock()
 _FILE_LOCK_STATE = threading.local()
 _OWNER_FIELDS = ("tenant_id", "user_id", "workspace_id")
+
+# Private to writers under _LOCK. Never hand an event from this table to a
+# caller. Limit both retained bytes and the number of active histories.
+_WRITE_HEADS: OrderedDict[tuple[Path, str], tuple[bytes, list[dict[str, Any]]]] = OrderedDict()
+# Shared budget for raw prefixes, including simultaneous desktop and web
+# workers. Parsed records are evicted with their corresponding bytes.
+_HEAD_BYTES = 4 * 1024 * 1024
+_HEAD_LIMIT = 4
 
 
 def _event_compact_bytes() -> int:
@@ -271,17 +282,36 @@ class SessionEventStore:
         *,
         workdir: Optional[str] = None,
         update_digest: Optional[Callable[[bytes], None]] = None,
+        _for_write: bool = False,
     ) -> list[dict[str, Any]]:
         """读取可解析的原始事件，不在这里隐藏完整性错误。"""
 
         with state_thread_lock(_LOCK), cls._process_lock(session_id, workdir=workdir):
             cls._recover_pending_transaction(session_id, workdir=workdir)
             path = cls.path_for(session_id, workdir=workdir)
+            key = (path.absolute(), str(session_id))
             if not path.exists():
+                _WRITE_HEADS.pop(key, None)
                 return []
+            from . import preflight
+            stamp = preflight._stamp(path) if _for_write else None
             events: list[dict[str, Any]] = []
-            with _event_lines(path, update_digest) as lines:
-                for line_number, line in enumerate(lines, start=1):
+            raw = None
+            source = None
+            if _for_write and update_digest is None:
+                prior = _WRITE_HEADS.pop(key, None)
+                if stamp[2] <= _HEAD_BYTES and not (path.parent / "archive" / path.stem).exists():
+                    raw = path.read_bytes()
+                    offset = 0
+                    # Only exact bytes, including the line boundary, prove
+                    # that a previously verified transaction is unchanged.
+                    if prior and raw.startswith(prior[0]):
+                        offset = len(prior[0])
+                        events = list(prior[1])
+                    source = io.TextIOWrapper(io.BytesIO(raw[offset:]), encoding="utf-8")
+            prefix = len(events)
+            with source or _event_lines(path, update_digest) as lines:
+                for line_number, line in enumerate(lines, start=prefix + 1):
                     if not line.strip():
                         continue
                     try:
@@ -295,6 +325,19 @@ class SessionEventStore:
                             f"session event line {line_number} is not an object"
                         )
                     events.append(event)
+            if _for_write:
+                try:
+                    preflight._validate_history(session_id, events, workdir, prefix, stamp)
+                except (KeyError, ValueError, TypeError, AttributeError, OSError, EOFError) as exc:
+                    raise SessionEventIntegrityError("invalid_session_history") from exc
+            if raw and raw.endswith(b"\n") and all(
+                e.get("event_type") in ("session.snapshot", "session.patch", "turn.state", "model.call")
+                for e in events
+            ):
+                _WRITE_HEADS[key] = (raw, events)
+                while _WRITE_HEADS and (len(_WRITE_HEADS) > _HEAD_LIMIT or
+                                        sum(len(row[0]) for row in _WRITE_HEADS.values()) > _HEAD_BYTES):
+                    _WRITE_HEADS.popitem(last=False)
             return events
 
     @classmethod
@@ -375,7 +418,7 @@ class SessionEventStore:
             ]
             found = [key in existing_by_key for key in normalized_keys if key]
             if found and all(found) and len(found) == len(specifications):
-                return [dict(existing_by_key[key]) for key in normalized_keys]
+                return [deepcopy(existing_by_key[key]) for key in normalized_keys]
             if any(found):
                 raise SessionEventIntegrityError(
                     "session event transaction was only partially committed"
@@ -431,6 +474,15 @@ class SessionEventStore:
             path = cls.path_for(normalized_session_id, workdir=workdir)
             batch = b"".join(cls._json_bytes(event) + b"\n" for event in prepared)
             current = path.read_bytes() if path.exists() else b""
+            key = (path.absolute(), normalized_session_id)
+            head = _WRITE_HEADS.get(key)
+            if head and head[1] is locked_events and head[0] != current:
+                _WRITE_HEADS.pop(key, None)
+                raise SessionEventIntegrityError("session_log_changed_before_append")
+            if len(current) + len(batch) > _HEAD_BYTES or any(
+                event["event_type"] == "session.deleted" for event in prepared
+            ):
+                _WRITE_HEADS.pop(key, None)
             transaction_path = cls._transaction_path(
                 normalized_session_id,
                 workdir=workdir,
@@ -479,8 +531,8 @@ class SessionEventStore:
             normalized_snapshot = dict(snapshot or {})
             digest = hashlib.sha256(cls._json_bytes(normalized_snapshot)).hexdigest()
             # The same thread and process locks cover the entire read/append.
-            # Recover and verify once per save. Never cache across lock scopes.
-            existing = cls.list(session_id, workdir=workdir)
+            # Only the writer may reuse an exact, previously verified prefix.
+            existing = cls._read_raw(session_id, workdir=workdir, _for_write=True)
             projection = cls._project_events(session_id, existing)
             previous = projection.get("session")
             snapshot_event: Optional[dict[str, Any]] = None
@@ -550,7 +602,7 @@ class SessionEventStore:
                         workdir=workdir,
                     )
                 return appended[0]
-            return dict(existing[-1]) if existing else {}
+            return deepcopy(existing[-1]) if existing else {}
 
     @classmethod
     def list(
@@ -584,9 +636,16 @@ class SessionEventStore:
         expected_session_id: str = "",
     ) -> None:
         """验证事件版本、Session、单调序列和 checksum。"""
+        cls._verify_records(events, expected_session_id, 0)
 
-        previous_sequence = 0
-        for event in events:
+    @classmethod
+    def _verify_records(
+        cls, events: list[dict[str, Any]], expected_session_id: Optional[str], prefix: int,
+    ) -> None:
+        # Even with a byte-identical prefix, check transaction groups across
+        # the full history so a duplicate transaction spanning the cut fails.
+        previous_sequence = prefix
+        for event in (events[prefix:] if prefix else events):
             version = int(event.get("schema_version", 0) or 0)
             if version != SESSION_EVENT_SCHEMA_VERSION:
                 raise SessionEventIntegrityError(f"unsupported session event schema: {version}")
@@ -600,6 +659,7 @@ class SessionEventStore:
                 raise SessionEventIntegrityError("session event checksum mismatch")
             previous_sequence = sequence
 
+        transactions: set[str] = set()
         index = 0
         while index < len(events):
             event = events[index]
@@ -607,6 +667,9 @@ class SessionEventStore:
             if not transaction_id:
                 index += 1
                 continue
+            if transaction_id in transactions:
+                raise SessionEventIntegrityError("duplicate session transaction")
+            transactions.add(transaction_id)
             try:
                 transaction_size = int(event.get("transaction_size", 0) or 0)
             except Exception as exc:
@@ -801,6 +864,7 @@ class SessionEventStore:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, path)
+            _WRITE_HEADS.pop((path.absolute(), normalized_session_id), None)
             cls._fsync_directory(path.parent)
 
             keep = _event_archive_keep()

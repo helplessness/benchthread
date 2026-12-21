@@ -11,6 +11,7 @@ const { createRecoveryController } = require('./recovery.cjs');
 const { ComputerBroker, McpDriverAdapter, approvalPresentation, resolvedApprovalPanelRequest } = require('./computer.cjs');
 const { createTrayPanel } = require('./tray-panel.cjs');
 const { createComputerPreview } = require('./computer-preview.cjs');
+const { TaskCursors } = require('./task-cursors.cjs');
 const { DesktopBrowser } = require('./browser.cjs');
 const { createTestInstance, readTestLogin } = require('./test-instance.cjs');
 const { installProjectCreationHandlers } = require('./project-create.cjs');
@@ -58,6 +59,7 @@ let window;
 let tray;
 let trayPanel;
 let computerPreviewPanel;
+const cursors = new TaskCursors();
 let backend;
 let origin;
 let quitting = false;
@@ -547,7 +549,7 @@ async function start({ coldStart = false } = {}) {
     if (!fs.existsSync(runtimeEntry)) throw new Error(app.isPackaged
       ? '安装包中的 TCode 后端缺失，请重新安装应用。'
       : '未找到桌面 Python 环境。请先运行 scripts/start_desktop.sh，或设置 TCODE_DESKTOP_PYTHON。');
-    if (!browser) { browser = new DesktopBrowser({ BrowserWindow, WebContentsView, session, dialog, shell, Menu, background: backgroundTest }); await browser.start(); }
+    if (!browser) { browser = new DesktopBrowser({ BrowserWindow, WebContentsView, session, dialog, shell, Menu, cursors, background: backgroundTest }); await browser.start(); }
     const environment = { ...(testInstance?.environment || process.env), ...secrets.read() };
     // The gateway opens its database while Python imports the server package,
     // before desktop_launcher configures the runtime directory.
@@ -732,12 +734,13 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
       try {
         const native = require(computerNativePath);
         screenLocked = native.screenLocked;
+        if (!backgroundTest) cursors.draw = native.taskCursor;
         if (process.env.TCODE_COMPUTER_NATIVE_IDENTITY !== '0') ({runningProcess, runningApplications} = native);
       }
       catch { console.warn('Computer Use will verify processes with the driver.'); }
     }
     computer = new ComputerBroker({
-      runtimeRoot,
+      runtimeRoot, cursors,
       backgroundOnly: true,
       waitTextExecutable: path.join(path.dirname(computerNativePath), 'wait-text'),
       runningProcess, runningApplications,
