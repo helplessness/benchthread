@@ -33,6 +33,7 @@ import {
   type WorkdirItem,
 } from '../api/client';
 import { listResearchProjects } from '../api/research';
+import { reviewDecisions } from '../api/humanReview';
 import {
   taskRuntimeSessionOutcomeBadge,
   pendingQuestionSessions, sessionAttention, sessionWorkspaceId, type RuntimeNotice,
@@ -41,7 +42,7 @@ import { preferenceKeys, readPreference } from '../utils/userPreferences';
 import UsageDetailModal from './UsageDetailModal';
 import { reorderSessions, sessionDragSort } from '../utils/sessionReorder';
 import {
-  parseWorkspaceList, sessionActivity, sessionIsRunning, sessionWorkspaceKey, sidebarRuntime,
+  activityLabels, parseWorkspaceList, sessionActivity, sessionIsRunning, sessionWorkspaceKey, sidebarRuntime,
   workspaceAccentHue, workspaceActivity, type SessionActivity, type WorkspaceListPreferences,
 } from '../utils/sessionWorkspaces';
 import { watchWorkspaceMenus, watchSessionMenu } from '../utils/workspaceMenu';
@@ -49,7 +50,22 @@ import { watchWorkspaceMenus, watchSessionMenu } from '../utils/workspaceMenu';
 function ActivityMenuIcon(props: { state?: SessionActivity }) {
   return <>
     <Show when={props.state}>{state =>
-      <span class="session-workspace-activity" aria-hidden="true" data-activity={state()}/>
+      <span class="session-workspace-activity" aria-hidden="true" data-activity={state()}>
+        <Show when={state() === 'question'}>
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+            <circle cx="8" cy="8" r="7"/>
+            <path d="M5.9 6a2.1 2.1 0 0 1 4.2 0c0 1.8-2.1 1.8-2.1 3.2" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round"/>
+            <circle cx="8" cy="11.7" r=".95" fill="white"/>
+          </svg>
+        </Show>
+        <Show when={state() === 'review' || state() === 'permission'}>
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M8 .6 14.5 3v4.2c0 4.2-3.7 7-6.5 8.2-2.8-1.2-6.5-4-6.5-8.2V3Z"/>
+            <path d="M8 4.5v4" stroke="white" stroke-width="1.7" stroke-linecap="round"/>
+            <circle cx="8" cy="11" r=".95" fill="white"/>
+          </svg>
+        </Show>
+      </span>
     }</Show>
     <span class="session-workspace-more">⋯</span>
   </>;
@@ -240,14 +256,17 @@ export default function SessionList(props: SessionListProps) {
     }
   };
 
-  // Refresh the authoritative outcome for foreground and background chats
-  // after the final reply is recorded. Coalesce simultaneous completions.
-  createEffect(on(sessionStore.finishedTurnVersion, () => {
-    const refresh = setTimeout(() => void refreshTaskRuntimeSummaries(), 150);
-    onCleanup(() => clearTimeout(refresh));
-  }, { defer: true }));
+  // A review can close without a new chat turn. Reconcile its active count
+  // with the queue and coalesce decisions and replies arriving together.
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleSummaryRefresh = () => {
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => void refreshTaskRuntimeSummaries(), 150);
+  };
+  createEffect(on(sessionStore.finishedTurnVersion, scheduleSummaryRefresh, { defer: true }));
 
   onMount(() => {
+    reviewDecisions.addEventListener('resolved', scheduleSummaryRefresh);
     const poll = async (key: string, action: () => Promise<void>) => {
       if (disposed || document.hidden || inFlight.has(key)) return;
       inFlight.add(key);
@@ -279,6 +298,8 @@ export default function SessionList(props: SessionListProps) {
     void poll('usage', loadUsageSummary);
     onCleanup(() => {
       disposed = true;
+      reviewDecisions.removeEventListener('resolved', scheduleSummaryRefresh);
+      clearTimeout(refreshTimer);
       clearInterval(mcpInterval);
       clearInterval(runtimeInterval);
       clearInterval(usageInterval);
@@ -704,13 +725,17 @@ export default function SessionList(props: SessionListProps) {
       (rank.get(a.session_id) ?? -1)-(rank.get(b.session_id) ?? -1) ||
       normalizeTimestampMs(b.created_at,0)-normalizeTimestampMs(a.created_at,0) || a.session_id.localeCompare(b.session_id));
   });
-  const pendingQuestions = createMemo(() => pendingQuestionSessions(sessionStore.sessions(), sessionStore.questionHistory()));
+  const isLive = (id: string) => sessionStore.currentSessionId() === id || hasActiveChatSocket(id);
+  const rowRuntime = (session: Session) => sidebarRuntime(session, sessionStore.getSessionRuntimeState(session.session_id),
+    isLive(session.session_id));
+  const pendingQuestions = createMemo(() => pendingQuestionSessions(sessionStore.sessions(), sessionStore.questionHistory(), isLive));
   const reviewsBySession = createMemo(() => new Map(props.reviewNotices.map(n => [n.sessionId, n])));
-  const pendingPermissions = createMemo(() => new Set(sessionStore.sessions().filter(s => s.pending_permission_id).map(s => s.session_id)));
-  const attention = (id: string) => sessionAttention(id, sessionStore.getSessionRuntimeState(id),
-    pendingQuestions().has(id), reviewsBySession().get(id), pendingPermissions().has(id));
-  const openSessionRow = (id: string) => {
-    const action = sessionFilter() === 'attention' ? attention(id) : null;
+  const attention = (session: Session) => sessionAttention(session.session_id, rowRuntime(session),
+    pendingQuestions().has(session.session_id), reviewsBySession().get(session.session_id), Boolean(session.pending_permission_id));
+  const pendingAction = (session: Session) => attention(session)?.kind;
+  const openSessionRow = (session: Session) => {
+    const id = session.session_id;
+    const action = sessionFilter() === 'attention' ? attention(session) : null;
     if (action?.kind === 'review') return props.onOpenReview(action.notice);
     void handleSelectSession(id).then(async opened => {
       if (!opened || !action || sessionStore.currentSessionId() !== id) return;
@@ -719,12 +744,10 @@ export default function SessionList(props: SessionListProps) {
     });
   };
 
-  const rowRuntime = (session: Session) => sidebarRuntime(session, sessionStore.getSessionRuntimeState(session.session_id),
-    sessionStore.currentSessionId() === session.session_id || hasActiveChatSocket(session.session_id));
   const running = (session: Session) => sessionIsRunning(session, rowRuntime(session));
   // The status filter can hide a running sibling. A folded folder still represents the whole workspace.
   const activityByWorkspace = createMemo(() => grouped() && workspacePreferences().collapsed.length && !sessionSearch().trim()
-    ? workspaceActivity(orderedSessions(), running) : undefined);
+    ? workspaceActivity(orderedSessions(), running, pendingAction) : undefined);
   const visibleSessions = createMemo(() => {
     if (dragSnapshot()) return dragSnapshot()!;
     const query = sessionSearch().trim().toLocaleLowerCase();
@@ -738,7 +761,7 @@ export default function SessionList(props: SessionListProps) {
       const completed = outcome?.status === 'completed' || (!outcome && !session.goal_terminal_status && !session.goal_status
         && ['completed', 'complete', 'succeeded', 'success'].includes(String(session.status || '').toLowerCase()));
       const pending = ['waiting_data', 'waiting_answer', 'waiting_review', 'needs_input', 'budget_exhausted'].includes(session.goal_status || '');
-      return (filter === 'attention' && (pending || attention(session.session_id))) || (filter === 'completed' && completed);
+      return (filter === 'attention' && (pending || attention(session))) || (filter === 'completed' && completed);
     });
   });
   const sortGroup = (id:string) => {
@@ -904,7 +927,10 @@ export default function SessionList(props: SessionListProps) {
               const workspaceId = id.startsWith('id:') ? id.slice(3) : '';
               const collapsed = () => grouped() && workspacePreferences().collapsed.includes(id) && !sessionSearch().trim();
               const activity = () => collapsed() ? activityByWorkspace()?.get(id) : undefined;
-              const activityLabel = () => activity() === 'running' ? '有任务正在运行' : activity() === 'unread' ? '有已完成的任务尚未查看' : undefined;
+              const activityLabel = () => {
+                const state = activity();
+                return state && activityLabels[state].workspace;
+              };
               const archivedOnly = () => group.sessions.length ? 0 : archiveCounts().get(workspaceId) || 0;
               const countLabel = () => archivedOnly() ? `${archivedOnly()} 个已归档会话`
                 : `${group.sessions.length} 个${sessionSearch().trim() ? '匹配' : ''}会话`;
@@ -921,7 +947,7 @@ export default function SessionList(props: SessionListProps) {
                     <span>{archivedOnly() ? `归档 ${archivedOnly()}` : group.sessions.length}</span>
                   </span>
                   <details class="session-workspace-menu" onClick={event=>event.stopPropagation()} onKeyDown={event=>{event.stopPropagation();if(event.key==='Escape'){event.currentTarget.open=false;event.currentTarget.querySelector('summary')?.focus();}}}>
-                    <summary data-hint="工作区操作" aria-label={`工作区操作：${group.title}`}>
+                    <summary data-hint={activityLabel() ? `${activityLabel()} · 工作区操作` : '工作区操作'} aria-label={`工作区操作：${group.title}`}>
                       <ActivityMenuIcon state={activity()}/>
                     </summary>
                     <div onClick={event=>{if((event.target as Element).closest('button'))event.currentTarget.closest('details')!.open=false;}}>
@@ -950,10 +976,16 @@ export default function SessionList(props: SessionListProps) {
                 );
                 const runtime = () => rowRuntime(session());
                 const rowActivity = createMemo(() => grouped() && !collapsed()
-                  ? sessionActivity(session(), running(session())) : undefined);
+                  ? sessionActivity(session(), running(session()), pendingAction(session())) : undefined);
+                const rowActivityLabel = () => {
+                  const state = rowActivity();
+                  return state && activityLabels[state].session;
+                };
                 const outcomeBadge = () => taskRuntimeSessionOutcomeBadge(session().task_runtime, session().goal_terminal_status, session().goal_status);
                 const runtimeLabel = createMemo(() => {
-                  if (sessionFilter() === 'attention') return attention(sessionId)?.label || outcomeBadge()?.label || '';
+                  const state = rowActivity();
+                  if (state && state !== 'running' && state !== 'unread') return activityLabels[state].session;
+                  if (sessionFilter() === 'attention') return attention(session())?.label || outcomeBadge()?.label || '';
                   const runtimeStatus = String(runtime().status || '');
                   if (runtime().permissionRequest) return '等待权限';
                   if (runtime().questionRequest) return '等待回答';
@@ -988,12 +1020,13 @@ export default function SessionList(props: SessionListProps) {
                 const sessionTitle = () => session().title || session().messages[0]?.content || '新会话';
                 const isResearchSession = () => Boolean(researchLink(session()));
                 const label = () => grouped() ? '' : props.workspaceLabel?.(session().workspace_id || session().workdir_name || '') || session().workdir_name;
-                // Keep tool names and actionable statuses. Read results return to a plain timestamp.
+                // Keep tool names, but don't repeat the indicator as a second badge.
                 const showStatus = () => runtimeLabel() !== '空闲'
+                  && runtimeLabel() !== rowActivityLabel()
                   && !(grouped() && ['运行中', '已完成'].includes(runtimeLabel()));
                 const sessionDescription = () => [sessionTitle(), isResearchSession() ? '已关联课题' : '', label(),
                   formatTime(getSessionDisplayTimestamp(session())), !rowActivity() || showStatus() ? runtimeLabel() : '',
-                  rowActivity() === 'running' ? '运行中' : rowActivity() === 'unread' ? '已完成，尚未查看' : '',
+                  rowActivityLabel(),
                 ].filter(Boolean).join(' · ');
 
                 return <div
@@ -1007,7 +1040,7 @@ export default function SessionList(props: SessionListProps) {
                   aria-current={sessionStore.currentSessionId() === sessionId ? 'true' : undefined}
                   data-research-session={isResearchSession() ? 'true' : undefined}
                   data-context-focused={contextMenu()?.sessionId === sessionId}
-                  onClick={() => openSessionRow(sessionId)}
+                  onClick={() => openSessionRow(session())}
                   onContextMenu={(event) => void openSessionMenu(event, sessionId, sessionTitle())}
                   onKeyDown={(event) => {
                     if (event.target === event.currentTarget && event.altKey && ['ArrowUp','ArrowDown'].includes(event.key)) {
@@ -1015,7 +1048,7 @@ export default function SessionList(props: SessionListProps) {
                     }
                     if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
                       event.preventDefault();
-                      openSessionRow(sessionId);
+                      openSessionRow(session());
                     }
                   }}
                   class={`session-row group w-full rounded-md border p-2 text-left transition-colors ${sessionStore.currentSessionId() === sessionId ? 'border-[#38bdf8]/38 bg-[#132028]' : 'border-transparent hover:border-[#3e484f] hover:bg-[#171f24]'}`}
@@ -1039,7 +1072,7 @@ export default function SessionList(props: SessionListProps) {
                     <button class="session-row-actions"
                         aria-label={`会话操作：${sessionTitle()}`}
                         aria-haspopup="menu" aria-expanded={contextMenu()?.sessionId===sessionId}
-                        data-hint="会话操作" title=""
+                        data-hint={rowActivityLabel() ? `${rowActivityLabel()} · 会话操作` : '会话操作'} title=""
                         onClick={(event) => void openSessionMenu(event, sessionId, sessionTitle())}
                       ><ActivityMenuIcon state={rowActivity()}/></button>
                   </div>

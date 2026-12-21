@@ -26,10 +26,11 @@ export function unreadReplyId(session?: Session | null) {
 export function sidebarRuntime<T extends { isRunning: boolean; runningTool?: unknown }>(
   session: Session, runtime: T, live: boolean,
 ) {
-  // ChatView stops polling on navigation. Without an open socket, the last
-  // runtime seen in that view can stay "running" long after the turn ended.
+  // ChatView stops polling on navigation. The old turn and its prompts may
+  // have finished elsewhere. The sidebar reads pending IDs from the summary.
   if (live || session.chat_running === undefined) return runtime;
-  return { ...runtime, isRunning: session.chat_running || session.status === 'running', runningTool: null };
+  return { ...runtime, isRunning: session.chat_running || session.status === 'running',
+    runningTool: null, questionRequest: null, permissionRequest: null };
 }
 
 export function sessionIsRunning(session: Session, runtime: { isRunning: boolean; runningTool?: unknown }) {
@@ -39,21 +40,40 @@ export function sessionIsRunning(session: Session, runtime: { isRunning: boolean
     || counts?.running || counts?.waiting_external);
 }
 
-export type SessionActivity = 'running' | 'unread';
+export const activityLabels = {
+  unread: { priority: 1, session: '已完成，尚未查看', workspace: '有已完成的任务尚未查看' },
+  running: { priority: 2, session: '运行中', workspace: '有任务正在运行' },
+  review: { priority: 3, session: '等待审核', workspace: '有任务等待人工审核' },
+  question: { priority: 4, session: '等待回答', workspace: '有问题等待回答' },
+  permission: { priority: 5, session: '等待授权', workspace: '有操作等待授权' },
+} as const;
+export type SessionActivity = keyof typeof activityLabels;
+type PendingAction = Exclude<SessionActivity, 'running' | 'unread'>;
 
-export function sessionActivity(session: Session, running: boolean): SessionActivity | undefined {
+export function sessionActivity(session: Session, running: boolean, action?: PendingAction): SessionActivity | undefined {
   if (session.is_archived) return;
+  // A turn can stay alive while a question or approval is blocking it.
+  // Use the reconciled action, not raw question IDs from an older poll.
+  if (action === 'permission') return 'permission';
+  if (action === 'question' || session.goal_status === 'waiting_answer') return 'question';
+  if (action === 'review' || session.goal_status === 'waiting_review' || session.task_runtime?.active_counts?.waiting_review) return 'review';
   if (running) return 'running';
   if (unreadReplyId(session) || (session.async_completion_unread_count || 0) > 0) return 'unread';
 }
 
-export function workspaceActivity(sessions: Session[], running: (session: Session) => boolean) {
+export function workspaceActivity(
+  sessions: Session[],
+  running: (session: Session) => boolean,
+  pendingAction?: (session: Session) => PendingAction | undefined,
+) {
   const activity = new Map<string, SessionActivity>();
   for (const session of sessions) {
     const key = sessionWorkspaceKey(session);
-    if (activity.get(key) === 'running') continue;
-    const state = sessionActivity(session, running(session));
-    if (state) activity.set(key, state);
+    const current = activity.get(key);
+    const state = sessionActivity(session, running(session), pendingAction?.(session));
+    if (state && (!current || activityLabels[state].priority > activityLabels[current].priority)) {
+      activity.set(key, state);
+    }
   }
   return activity;
 }

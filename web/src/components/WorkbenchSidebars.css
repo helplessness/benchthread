@@ -190,13 +190,19 @@ html.studio-theme :is(.session-context-menu,.settings-nav) :focus-visible {
 }
 .studio-shell .bench-empty-tabs button { color: var(--bench-accent); background-color: var(--bench-active); padding-inline: 15px }
 
-.session-workspace-activity {
+.session-workspace-activity[data-activity=unread] {
   width: 8px; height: 8px; border-radius: 50%; background: #0086ff;
 }
 .session-workspace-activity[data-activity=running] {
-  width: 12px; height: 12px; background: transparent;
+  width: 12px; height: 12px; border-radius: 50%;
   border: 1.5px solid var(--bench-subtle); border-top-color: transparent;
 }
+.session-workspace-activity:is([data-activity=question],[data-activity=review],[data-activity=permission]) {
+  display: grid; place-items: center; width: 16px; height: 16px; color: #bd5b08;
+}
+.session-workspace-activity[data-activity=question] { color: #7950c8 }
+.studio-shell[data-tone=dark] .session-workspace-activity:is([data-activity=review],[data-activity=permission]) { color: #d66b0a }
+.studio-shell[data-tone=dark] .session-workspace-activity[data-activity=question] { color: #9568df }
 html.studio-theme .studio-shell .studio-sessions .session-row-actions:has(.session-workspace-activity) {
   opacity: 1; right: 2px; top: 50%; transform: translateY(-50%);
 }

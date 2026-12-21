@@ -4,6 +4,7 @@ import {
   workspaceAccentHue, workspaceActivity, workspaceDisplayLabel,
 } from './sessionWorkspaces';
 import type {Session} from '../stores/session';
+import {pendingQuestionSessions, sessionAttention} from './sessionRuntimeNotices';
 import {reorderSessions} from './sessionReorder';
 it('uses human names without exposing generated keys while loading or after restore',()=>{
   const id='ws-'+ 'a'.repeat(24);
@@ -69,12 +70,79 @@ it('shows a single running indicator ahead of unread replies in either order, th
   expect(workspaceActivity([{...pending,viewed_reply_id:'result'},{...active,is_archived:true}],running).size).toBe(0);
 });
 
+it('keeps a question visible until answered even on a live turn, then ignores an older summary', () => {
+  const session: Session = {session_id:'a',created_at:1,updated_at:1,messages:[],
+    pending_question_ids:['q1'],completed_reply_id:'previous'};
+  const request = {session_id:'a', request_id:'q1'};
+  const pending = pendingQuestionSessions([session], []);
+  const live = sessionAttention('a', {questionRequest:request}, false);
+  const restored = sessionAttention('a', {}, pending.has('a'));
+  expect(sessionActivity(session, true, live?.kind)).toBe('question');
+  expect(sessionActivity({...session, viewed_reply_id:'previous'}, false, restored?.kind)).toBe('question');
+  const answered = pendingQuestionSessions([session], [{...request, status:'answered'}]);
+  expect(sessionActivity(session, true, sessionAttention('a', {}, answered.has('a'))?.kind)).toBe('running');
+});
+
+it('prioritizes human actions across a folder independently of order and reveals the next state on resolution', () => {
+  const base: Session = {session_id:'a',workspace_id:'lab',created_at:1,updated_at:1,messages:[]};
+  const sessions: Session[] = [base, {...base,session_id:'b'}, {...base,session_id:'c',completed_reply_id:'result'},
+    {...base,session_id:'d',workspace_id:'other',goal_status:'waiting_review'},
+    {...base,session_id:'archived',is_archived:true}];
+  const actions = new Map<string, 'question'|'review'|'permission'>([
+    ['a','question'], ['b','review'], ['archived','permission'],
+  ]);
+  const pendingAction = (s: Session) => actions.get(s.session_id);
+  const activity = (running: boolean) => workspaceActivity(sessions, s => s.session_id === 'a' && running, pendingAction);
+  for (const order of [sessions, [...sessions].reverse()]) {
+    const folded = workspaceActivity(order, () => true, pendingAction);
+    expect(folded.get('id:lab')).toBe('question');
+    expect(folded.get('id:other')).toBe('review');
+  }
+  actions.set('c','permission');
+  expect(activity(true).get('id:lab')).toBe('permission');
+  actions.delete('c');
+  actions.delete('a');
+  expect(activity(true).get('id:lab')).toBe('review');
+  actions.delete('b');
+  expect(activity(true).get('id:lab')).toBe('running');
+  expect(activity(false).get('id:lab')).toBe('unread');
+});
+
+it('uses current goals and active reviews, never historical counts or unrelated waits', () => {
+  const session: Session = {session_id:'a',created_at:1,updated_at:1,messages:[]};
+  const task = {session_id:'a',active_total:1,counts:{waiting_review:1},updated_at:10};
+  expect(sessionActivity({...session,goal_status:'waiting_answer'},true,'review')).toBe('question');
+  expect(sessionActivity({...session,goal_status:'waiting_review'},true)).toBe('review');
+  expect(sessionActivity({...session,task_runtime:{...task,active_counts:{waiting_review:1}}},true)).toBe('review');
+  expect(sessionActivity({...session,task_runtime:{...task,active_counts:{waiting_review:0}}},false)).toBeUndefined();
+  expect(sessionActivity({...session,goal_status:'waiting_data'},false)).toBeUndefined();
+  expect(sessionActivity(session,true,'permission')).toBe('permission');
+  expect(sessionActivity({...session,is_archived:true},true,'review')).toBeUndefined();
+});
+
 it('prefers live chat updates, then lets the server release a stale background spinner after a reload', () => {
   const session: Session = {session_id:'s',created_at:1,updated_at:2,messages:[],chat_running:false};
   const local = {isRunning:true,runningTool:{tool_name:'read'}};
   expect(sidebarRuntime(session, local, true)).toBe(local);
   expect(sidebarRuntime(session, local, false)).toMatchObject({isRunning:false,runningTool:null});
   expect(sidebarRuntime({...session,chat_running:true}, {isRunning:false}, false).isRunning).toBe(true);
+});
+
+it('releases stale questions and permissions when an inactive chat finishes in another window', () => {
+  const session: Session = {session_id:'s',created_at:1,updated_at:2,messages:[],chat_running:false,
+    pending_question_ids:[],pending_permission_id:'',completed_reply_id:'result'};
+  const request = {session_id:'s',request_id:'old'};
+  const history = [{...request,status:'pending' as const}];
+  const stale = {isRunning:true,questionRequest:request,permissionRequest:request};
+  const runtime = sidebarRuntime(session,stale,false);
+  const pending = pendingQuestionSessions([session],history,() => false);
+  const action = sessionAttention('s',runtime,pending.has('s'));
+  expect(action).toBeNull();
+  expect(sessionActivity(session,sessionIsRunning(session,runtime),action?.kind)).toBe('unread');
+  expect(pendingQuestionSessions([session],history,() => true).has('s')).toBe(true);
+  expect(sidebarRuntime(session,stale,true)).toBe(stale);
+  const next = {...session,pending_question_ids:['new']};
+  expect(pendingQuestionSessions([next],history,() => false).has('s')).toBe(true);
 });
 
 it('distinguishes active work from a pending review, blocked task or idle history', () => {

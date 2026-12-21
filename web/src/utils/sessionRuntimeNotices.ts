@@ -17,14 +17,19 @@ export type RuntimeNotice = {
   revision?: string;
 };
 
-export function pendingQuestionSessions(sessions: Pick<Session, 'session_id' | 'pending_question_ids'>[],
-  history: Pick<QuestionHistoryItem,'session_id' | 'request_id' | 'status'>[]) {
-  const pending = new Set<string>();
+export function pendingQuestionSessions(
+  sessions: Pick<Session, 'session_id' | 'pending_question_ids' | 'chat_running'>[],
+  history: Pick<QuestionHistoryItem,'session_id' | 'request_id' | 'status'>[],
+  isLive?: (sessionId: string) => boolean,
+) {
+  const pending = new Set(history.filter(q => q.status === 'pending').map(q => q.session_id));
   const resolved = new Set(history.filter(q => q.status !== 'pending').map(q => JSON.stringify([q.session_id, q.request_id])));
   for (const s of sessions) {
+    // A background chat no longer receives interaction updates. Prefer the
+    // server's pending IDs once we have a snapshot, even if that list is empty.
+    if (s.chat_running !== undefined && pending.has(s.session_id) && !isLive?.(s.session_id)) pending.delete(s.session_id);
     if (s.pending_question_ids?.some(id => id && !resolved.has(JSON.stringify([s.session_id, id])))) pending.add(s.session_id);
   }
-  for (const q of history) if (q.status === 'pending') pending.add(q.session_id);
   return pending;
 }
 
