@@ -43,6 +43,18 @@ from .model import provider as model_provider
 from .model import response as model_response
 
 
+def _scheduled_observation_start(agent, messages: list[Message]) -> int | None:
+    """Limit model input, never the saved transcript, to this periodic check."""
+    session = getattr(agent, "_existing_session", None)
+    if not (getattr(session, "metadata", None) or {}).get("scheduled_task_session"):
+        return None
+    for index in range(len(messages) - 1, -1, -1):
+        msg = messages[index]
+        if msg.role == "user" and not (msg.metadata or {}).get("internal"):
+            return index if (msg.metadata or {}).get("scheduled_observation") else None
+    return None
+
+
 class AgentPromptBuilder:
     """把 Agent 的上下文整理成一次稳定的 LLM 调用。"""
 
@@ -2495,16 +2507,23 @@ class AgentPromptBuilder:
         session_id = str(getattr(self.agent, "session_id", "") or "")
         workdir = str(getattr(self.agent, "workdir", "") or "") or None
         durable_messages = list(getattr(self.agent, "messages", []) or [])
-        try:
-            checkpoint = await asyncio.to_thread(
-                CheckpointManager.load,
-                session_id,
-                workdir=workdir,
-            )
-        except Exception:
-            # Context projection is an optimization; an unavailable checkpoint
-            # directory must not prevent the underlying model call.
+        observation_start = _scheduled_observation_start(self.agent, durable_messages)
+        if observation_start is not None:
+            # Prior tool results and checkpoints can masquerade as today's
+            # observation. The scheduler owns the comparison across runs.
+            durable_messages = durable_messages[observation_start:]
             checkpoint = None
+        else:
+            try:
+                checkpoint = await asyncio.to_thread(
+                    CheckpointManager.load,
+                    session_id,
+                    workdir=workdir,
+                )
+            except Exception:
+                # Context projection is an optimization; an unavailable checkpoint
+                # directory must not prevent the underlying model call.
+                checkpoint = None
         compression = None
         # A capsule must never be shown when the agent cannot call its reader.
         if compression_policy.mode == "shadow" or (compression_policy.mode == "enforce" and any(getattr(t, "name", "") == "context_expand" for t in tools or [])):

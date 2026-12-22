@@ -3314,6 +3314,7 @@ class AgentHarnessEngine:
         if not validation_payload:
             plan = getattr(self.agent, "_active_outcome_plan", None)
             validation_payload = {
+                "validator": "terminal_fallback",
                 "verdict": (
                     "pass" if normalized_completion == "completed" else normalized_completion
                 ),

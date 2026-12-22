@@ -620,8 +620,24 @@ module.exports = async function populated({wc,run,until,box,visible,click,captur
   await press('.bench-schedule button','新建任务');
   const instruction = '.schedule-editor textarea';
   await field(instruction,'核对本地工作台说明文档的章节数。');
-  await click('dialog .feedback-primary','生成确认预览');
-  await visible('.schedule-preview');
+  const policy = '.schedule-notification-policy input[type="radio"]';
+  assert.equal(await count(policy), 0);
+  await run(() => {
+    const type = document.querySelector('.schedule-editor select');
+    type.value = 'daily';
+    type.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await visible(policy);
+  assert.equal(await run(s => document.querySelector(s+':checked').value,policy),'always');
+  await press(policy+'[value="on_change"]');
+  await press('dialog .feedback-primary','生成确认预览');
+  await visible('.schedule-preview','有变化时通知');
+  await press(policy+'[value="on_error"]');
+  await gone('.schedule-preview');
+  await press('dialog .feedback-primary','生成确认预览');
+  await visible('.schedule-preview','仅异常时通知');
+  await noXOverflow('.schedule-notification-policy');
+  console.log('PASS recurring notification policy, preview and invalidation');
   await capture('pop-schedule-preview');
   await field(instruction,'只列出工作台说明文档。');
   await gone('.schedule-preview');

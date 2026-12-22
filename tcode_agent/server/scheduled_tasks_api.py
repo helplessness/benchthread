@@ -115,20 +115,12 @@ def _prepare_payload(
 
 
 def _combined_update_spec(task: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-    combined = {
-        "name": task.get("name"),
-        "instruction": task.get("instruction"),
-        "schedule_type": task.get("schedule_type"),
-        "schedule": task.get("schedule"),
-        "timezone": task.get("timezone"),
-        "source_session_id": task.get("source_session_id"),
-        "agent_name": task.get("agent_name"),
-        "workdir": task.get("workdir"),
-        "created_via": task.get("created_via"),
-    }
-    for key in combined:
-        if key in payload:
-            combined[key] = payload[key]
+    keys = ("name", "instruction", "notification_policy", "schedule_type",
+            "schedule", "timezone", "source_session_id", "agent_name", "workdir", "created_via")
+    combined = {key: payload.get(key, task.get(key)) for key in keys}
+    if combined["schedule_type"] in {"at", "delay"}:
+        if "notification_policy" not in payload:
+            combined["notification_policy"] = "always"
     return normalize_task_spec(combined)
 
 

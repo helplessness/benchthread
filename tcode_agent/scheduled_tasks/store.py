@@ -10,7 +10,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from ..sqlite_runtime import connect as sqlite_connect
-from .schedule import ScheduleValidationError, compute_next_run
+from .schedule import ScheduleValidationError, compute_next_run, notification_policy
+from .notifications import ResultEvidence, notification_decision
 
 
 def _dumps(value: Any) -> str:
@@ -138,6 +139,17 @@ class ScheduledTaskStore:
                 );
                 """
             )
+            conn.execute("BEGIN IMMEDIATE")
+            # Old tasks continue to deliver every run. Leave legacy history unclassified.
+            for table, columns in (
+                ("scheduled_tasks", {"notification_policy": "TEXT NOT NULL DEFAULT 'always'",
+                                     "last_observation": "TEXT"}),
+                ("scheduled_task_runs", {"notification_sent": "INTEGER", "notification_reason": "TEXT"}),
+            ):
+                existing = {column["name"] for column in conn.execute(f"PRAGMA table_info({table})")}
+                for name, kind in columns.items():
+                    if name not in existing:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
             conn.commit()
 
     @staticmethod
@@ -145,6 +157,7 @@ class ScheduledTaskStore:
         if row is None:
             return None
         item = dict(row)
+        item.pop("last_observation", None)
         item["schedule"] = _loads(item.pop("schedule_json", "{}"), {})
         item["claimed"] = bool(item.get("claimed_at"))
         return item
@@ -288,6 +301,7 @@ class ScheduledTaskStore:
             str(spec.get("agent_name") or "build"),
             str(spec.get("workdir") or ""),
             str(spec.get("created_via") or "api"),
+            notification_policy(spec.get("notification_policy"), spec.get("schedule_type")),
             now,
             now,
         )
@@ -297,8 +311,8 @@ class ScheduledTaskStore:
                 id, tenant_id, user_id, workspace_id, name, instruction,
                 schedule_type, schedule_json, timezone, status, next_run_at,
                 source_session_id, execution_session_id, agent_name, workdir,
-                created_via, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)
+                created_via, notification_policy, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             values,
         )
@@ -364,7 +378,12 @@ class ScheduledTaskStore:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT * FROM scheduled_tasks
+                SELECT *, (
+                    SELECT r.notification_reason FROM scheduled_task_runs AS r
+                    WHERE r.task_id = scheduled_tasks.id AND r.finished_at IS NOT NULL
+                    ORDER BY r.started_at DESC LIMIT 1
+                ) AS last_notification_reason
+                FROM scheduled_tasks
                 WHERE {' AND '.join(clauses)}
                 ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END,
                          COALESCE(next_run_at, 99999999999), created_at DESC
@@ -387,13 +406,25 @@ class ScheduledTaskStore:
             raise KeyError("任务不存在")
         if task.get("claimed_at"):
             raise RuntimeError("任务正在执行，暂时不能修改")
+        policy = notification_policy(spec.get("notification_policy", task["notification_policy"]),
+                                     spec.get("schedule_type", task["schedule_type"]))
+        only_policy = task["schedule_type"] not in {"at", "delay"} and all(
+            (spec.get(key) or task[key]) == task[key] for key in (
+                "name", "instruction", "schedule_type", "schedule", "timezone", "source_session_id",
+                "agent_name", "workdir",
+            )
+        )
+        if only_policy and policy == task["notification_policy"]:
+            return task
         now = time.time()
         with self._lock, self._connect() as conn:
             changed = conn.execute(
                 """
                 UPDATE scheduled_tasks SET
                     name = ?, instruction = ?, schedule_type = ?, schedule_json = ?,
-                    timezone = ?, status = 'active', next_run_at = ?, last_error = NULL,
+                    notification_policy = ?,
+                    last_observation = CASE WHEN ? THEN last_observation ELSE NULL END,
+                    timezone = ?, status = ?, next_run_at = ?, last_error = ?,
                     source_session_id = ?, agent_name = ?, workdir = ?,
                     updated_at = ?
                 WHERE id = ? AND updated_at = ? AND claimed_at IS NULL AND deleted_at IS NULL
@@ -403,8 +434,11 @@ class ScheduledTaskStore:
                     str(spec.get("instruction") or task["instruction"]),
                     str(spec.get("schedule_type") or task["schedule_type"]),
                     _dumps(spec.get("schedule") or task["schedule"]),
+                    policy, only_policy and policy == task["notification_policy"],
                     str(spec.get("timezone") or task["timezone"]),
-                    spec.get("next_run_at"),
+                    task["status"] if only_policy else "active",
+                    task["next_run_at"] if only_policy else spec.get("next_run_at"),
+                    task["last_error"] if only_policy else None,
                     str(spec.get("source_session_id") or task.get("source_session_id") or ""),
                     str(spec.get("agent_name") or task.get("agent_name") or "build"),
                     str(spec.get("workdir") or task.get("workdir") or ""),
@@ -484,13 +518,13 @@ class ScheduledTaskStore:
             conn.commit()
         return True
 
-    def recover_interrupted(self) -> int:
+    def recover_interrupted(self, *, completions: list | None = None) -> int:
         now = time.time()
         reason = "服务重启时执行尚未确认结束；请先核对原会话或远程任务，本次不会自动重跑。"
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             running = conn.execute(
-                "SELECT task_id, trigger FROM scheduled_task_runs WHERE status = 'running'"
+                "SELECT id, task_id, trigger FROM scheduled_task_runs WHERE status = 'running'"
             ).fetchall()
             scheduled_ids = {row["task_id"] for row in running if row["trigger"] == "scheduled"}
             for task_id in {row["task_id"] for row in running}:
@@ -513,9 +547,26 @@ class ScheduledTaskStore:
                         status, next_run = "interrupted", None
                 conn.execute(
                     """UPDATE scheduled_tasks SET status = ?, next_run_at = ?, last_status = 'interrupted',
-                       last_error = ?, last_run_at = ?, claimed_at = NULL, updated_at = ? WHERE id = ?""",
+                       last_error = ?, last_run_at = ?, last_observation = NULL,
+                       claimed_at = NULL, updated_at = ? WHERE id = ?""",
                     (status, next_run, reason, now, now, task_id),
                 )
+                for run in running:
+                    if run["task_id"] != task_id:
+                        continue
+                    notification_id = self._insert_notification(
+                        conn, task, run["id"], "task_interrupted", f"任务中断：{task['name']}", reason, now,
+                    )
+                    conn.execute(
+                        """UPDATE scheduled_task_runs SET notification_sent = 1,
+                           notification_reason = 'exception' WHERE id = ?""", (run["id"],),
+                    )
+                    if completions is not None:
+                        completions.append((self._task_from_row(task), {
+                            "run_id": run["id"], "trigger": run["trigger"], "status": "interrupted",
+                            "success": False, "error": reason, "notification_id": notification_id,
+                            "notification_sent": True, "notification_reason": "exception",
+                        }))
             conn.execute(
                 """
                 UPDATE scheduled_task_runs
@@ -633,6 +684,7 @@ class ScheduledTaskStore:
         error: str = "",
         next_run_at: float | None = None,
         preserve_schedule: bool = False,
+        evidence: ResultEvidence | None = None,
     ) -> dict[str, Any]:
         now = time.time()
         with self._lock, self._connect() as conn:
@@ -655,13 +707,19 @@ class ScheduledTaskStore:
             terminal_status = "completed" if success else run_status
             safe_output = str(output or "")[:100_000]
             safe_error = str(error or "")[:20_000]
+            notify, reason, baseline = notification_decision(
+                task["notification_policy"], run_status,
+                evidence if safe_output.strip() and not safe_error else None,
+                task["last_observation"],
+            )
             conn.execute(
                 """
                 UPDATE scheduled_task_runs
-                SET status = ?, output = ?, error = ?, finished_at = ?
+                SET status = ?, output = ?, error = ?, finished_at = ?,
+                    notification_sent = ?, notification_reason = ?
                 WHERE id = ?
                 """,
-                (run_status, safe_output, safe_error, now, run_id),
+                (run_status, safe_output, safe_error, now, notify, reason, run_id),
             )
 
             recurring = str(task["schedule_type"]) not in {"at", "delay"}
@@ -681,7 +739,7 @@ class ScheduledTaskStore:
                 """
                 UPDATE scheduled_tasks SET
                     status = ?, next_run_at = ?, last_run_at = ?, last_status = ?,
-                    last_error = ?, claimed_at = NULL, updated_at = ?
+                    last_error = ?, last_observation = ?, claimed_at = NULL, updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -690,12 +748,17 @@ class ScheduledTaskStore:
                     now,
                     run_status,
                     safe_error if not success else None,
+                    baseline,
                     now,
                     task["id"],
                 ),
             )
-            notification_id = str(uuid.uuid4())
-            if success:
+            notification_id = None
+            if reason == "uncertain":
+                title = f"任务结果待核对：{task['name']}"
+                content = safe_output or "本次执行结果尚未确认，请查看执行记录。"
+                kind = "task_uncertain"
+            elif success:
                 title = f"任务完成：{task['name']}"
                 content = safe_output or "任务已执行完成。"
                 kind = "task_succeeded"
@@ -708,24 +771,8 @@ class ScheduledTaskStore:
                 title = f"任务失败：{task['name']}"
                 content = safe_error or "任务执行失败，可在任务中心手动重试。"
                 kind = "task_failed"
-            conn.execute(
-                """
-                INSERT INTO scheduled_notifications
-                (id, tenant_id, user_id, task_id, run_id, kind, title, content, is_read, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                """,
-                (
-                    notification_id,
-                    task["tenant_id"],
-                    task["user_id"],
-                    task["id"],
-                    run_id,
-                    kind,
-                    title,
-                    content,
-                    now,
-                ),
-            )
+            if notify:
+                notification_id = self._insert_notification(conn, task, run_id, kind, title, content, now)
             conn.commit()
         updated = self.get_task(
             str(task["id"]),
@@ -737,8 +784,24 @@ class ScheduledTaskStore:
             "task": updated,
             "run_id": run_id,
             "notification_id": notification_id,
+            "notification_sent": notify,
+            "notification_reason": reason,
             "status": run_status,
         }
+
+    @staticmethod
+    def _insert_notification(conn, task, run_id, kind, title, content, now) -> str:
+        notification_id = str(uuid.uuid4())
+        conn.execute(
+            """
+            INSERT INTO scheduled_notifications
+            (id, tenant_id, user_id, task_id, run_id, kind, title, content, is_read, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (notification_id, task["tenant_id"], task["user_id"], task["id"],
+             run_id, kind, title, content, now),
+        )
+        return notification_id
 
     def list_runs(
         self,
@@ -764,7 +827,13 @@ class ScheduledTaskStore:
                 """,
                 (task_id, max(1, min(int(limit), 1000))),
             ).fetchall()
-        return [dict(row) for row in rows]
+        result = []
+        for row in rows:
+            item = dict(row)
+            if item["notification_sent"] is not None:
+                item["notification_sent"] = bool(item["notification_sent"])
+            result.append(item)
+        return result
 
     def list_notifications(
         self,

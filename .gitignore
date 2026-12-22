@@ -97,6 +97,7 @@ mcp.*.local.json
 !/tests/test_plugin_panels.py
 !/tests/test_turn_model_calls.py
 !/tests/test_temporary_workflow.py
+!/tests/test_scheduled_notifications.py
 !/tests/test_async_resume.py
 !/tests/test_goal_mode.py
 !/tests/test_goal_research.py

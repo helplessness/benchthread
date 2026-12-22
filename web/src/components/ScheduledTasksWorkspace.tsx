@@ -8,7 +8,7 @@ import {
   getScheduledTaskPreferences,
   listScheduledNotifications,
   listScheduledTaskRuns,
-  listScheduledTasks,
+  getScheduledTaskList,
   markAllScheduledNotificationsRead,
   markScheduledNotificationRead,
   prepareScheduledTask,
@@ -17,6 +17,7 @@ import {
   updateScheduledTaskPreferences,
   type AuthUser,
   type ScheduledNotification,
+  type NotificationPolicy,
   type ScheduledTask,
   type ScheduledTaskInput,
   type ScheduledTaskPreview,
@@ -33,6 +34,17 @@ type Props = {
 };
 
 const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+
+const notificationLabels: Record<NotificationPolicy, string> = {
+  always: '每次执行后通知', on_change: '有变化时通知', on_error: '仅异常时通知',
+};
+
+const notificationReasons: Record<string, string> = {
+  always: '站内已通知', first: '站内已通知 · 首次取得可比较的结果', changed: '站内已通知 · 检查结果有变化',
+  unchanged: '仅记历史 · 检查结果无变化', normal: '仅记历史 · 正常完成',
+  exception: '站内已通知 · 执行异常', uncertain: '站内已通知 · 结果尚未确认',
+  no_comparison: '站内已通知 · 缺少可靠的对比依据',
+};
 
 function defaultDateTimeLocal(): string {
   const date = new Date(Date.now() + 60 * 60 * 1000);
@@ -75,7 +87,8 @@ function scheduleSummary(task: ScheduledTask): string {
   }
 }
 
-function statusLabel(status: string): string {
+function statusLabel(status: string, reason?: string | null): string {
+  if (reason === 'uncertain') return '结果待核对';
   return ({
     active: '运行中',
     paused: '已暂停',
@@ -130,6 +143,9 @@ export default function ScheduledTasksWorkspace(props: Props) {
   const [name, setName] = createSignal('');
   const [instruction, setInstruction] = createSignal('');
   const [scheduleType, setScheduleType] = createSignal<ScheduleType>('delay');
+  const [notification, setNotification] = createSignal<NotificationPolicy>('always');
+  const recurring = () => !['at', 'delay'].includes(scheduleType());
+  const policy = () => recurring() ? notification() : 'always';
   const [timezone, setTimezone] = createSignal('Asia/Shanghai');
   const [personalTimezone, setPersonalTimezone] = createSignal('Asia/Shanghai');
   const [runAt, setRunAt] = createSignal(defaultDateTimeLocal());
@@ -150,12 +166,12 @@ export default function ScheduledTasksWorkspace(props: Props) {
     if (showLoading) setLoading(true);
     try {
       const [taskItems, messageData] = await Promise.all([
-        listScheduledTasks(adminScope()),
+        getScheduledTaskList(adminScope()),
         listScheduledNotifications(),
       ]);
       if (request !== loadVersion) return;
       // Stable rows preserve expanded instructions, menus and keyboard focus.
-      setTasks(previous => preserveRows(previous,taskItems));
+      setTasks(previous => preserveRows(previous,taskItems.tasks || []));
       setNotifications(previous => preserveRows(previous,messageData.notifications));
       setUnreadCount(messageData.unread_count);
     } catch (e) {
@@ -174,17 +190,26 @@ export default function ScheduledTasksWorkspace(props: Props) {
         if (!editorOpen()) setTimezone(value);
       })
       .catch(() => undefined);
-    const timer = window.setInterval(() => void load(false), 5000);
+    const timer = window.setInterval(() => {
+      void load(false);
+      const task = historyTask();
+      if (task && !loadingRuns() && runs().some(r => r.status === 'running')) {
+        void openHistory(task, true);
+      }
+    }, 5000);
     onCleanup(() => { loadVersion++; historyRequest++; window.clearInterval(timer); });
   });
 
-  const formSnapshot = () => JSON.stringify([
+  const formContent = () => JSON.stringify([
     name(), instruction(), scheduleType(), timezone(), runAt(), delayAmount(), delayUnit(),
     clock(), weekdays(), monthDay(), cronExpression(),
   ]);
+  const formSnapshot = () => JSON.stringify([formContent(), policy()]);
   let initialForm = '';
+  let initialContent = '';
   const openEditor = () => {
     initialForm = formSnapshot();
+    initialContent = formContent();
     setEditorOpen(true);
   };
   const resetForm = () => {
@@ -194,6 +219,7 @@ export default function ScheduledTasksWorkspace(props: Props) {
     setName('');
     setInstruction('');
     setScheduleType('delay');
+    setNotification('always');
     setTimezone(personalTimezone());
     setRunAt(defaultDateTimeLocal());
     setDelayAmount(1);
@@ -241,12 +267,16 @@ export default function ScheduledTasksWorkspace(props: Props) {
     return {
       name: name().trim() || undefined,
       instruction: instruction().trim(),
+      notification_policy: policy(),
       schedule_type: scheduleType(),
       schedule,
       timezone: timezone().trim() || 'Asia/Shanghai',
-      source_session_id: editingTask()?.source_session_id || props.sourceSessionId || undefined,
-      workspace_id: editingTask()?.workspace_id || props.workspaceId || undefined,
-      workdir: editingTask()?.workdir || props.workdir || undefined,
+      // The server already owns the task's original (possibly empty) source and directory.
+      ...(!editingTask() && {
+        source_session_id: props.sourceSessionId || undefined,
+        workspace_id: props.workspaceId || undefined,
+        workdir: props.workdir || undefined,
+      }),
     };
   };
 
@@ -272,8 +302,14 @@ export default function ScheduledTasksWorkspace(props: Props) {
     setBusy(true);
     try {
       if (editingId()) {
-        await updateScheduledTask(editingId(), buildInput(), adminScope());
-        setNotice('任务已更新，下一次执行时间已重新计算。');
+        const onlyPolicy = recurring() && formContent() === initialContent;
+        const input = buildInput();
+        await updateScheduledTask(editingId(), {
+          ...(onlyPolicy ? {
+            notification_policy: policy(),
+          } : input),
+        }, adminScope());
+        setNotice(onlyPolicy ? '通知方式已保存，原执行计划不变。' : '任务已更新。');
         resetForm();
         await load(false);
       } else {
@@ -317,6 +353,7 @@ export default function ScheduledTasksWorkspace(props: Props) {
     setName(task.name);
     setInstruction(task.instruction);
     setScheduleType(task.schedule_type);
+    setNotification(task.notification_policy || 'always');
     setTimezone(task.timezone || 'Asia/Shanghai');
     const schedule = task.schedule || {};
     if (task.schedule_type === 'at' && task.next_run_at_local) {
@@ -358,15 +395,17 @@ export default function ScheduledTasksWorkspace(props: Props) {
     }
   };
 
-  const openHistory = async (task: ScheduledTask) => {
+  const openHistory = async (task: ScheduledTask, refresh = false) => {
     const request = ++historyRequest;
     setHistoryTask(task);
-    setRuns([]);
-    setLoadingRuns(true);
+    if (!refresh) {
+      setRuns([]);
+      setLoadingRuns(true);
+    }
     setHistoryError('');
     try {
       const result = await listScheduledTaskRuns(task.id, adminScope());
-      if (request === historyRequest) setRuns(result);
+      if (request === historyRequest) setRuns(previous => preserveRows(previous, result));
     } catch (e) {
       if (request === historyRequest) setHistoryError(e instanceof Error ? e.message : '加载执行记录失败');
     } finally {
@@ -490,10 +529,28 @@ export default function ScheduledTasksWorkspace(props: Props) {
             </Show>
 
 
+            <Show when={recurring()}>
+              <fieldset class="schedule-notification-policy">
+                <legend>结果通知</legend>
+                <div>
+                  <For each={Object.keys(notificationLabels) as NotificationPolicy[]}>{option =>
+                    <label><input type="radio" name="notification_policy" value={option}
+                      checked={policy() === option} onChange={() => setNotification(option)} />
+                      {notificationLabels[option]}</label>
+                  }</For>
+                </div>
+                <Show when={policy() !== 'always'}>
+                  <p>{policy() === 'on_change'
+                    ? '首次和变化时通知。完整读取或检索的结果与上次相同，只记历史。无法比较时仍通知。'
+                    : '正常完成时只记历史。失败、中断、受阻、部分完成或结果不确定时仍通知。'}</p>
+                </Show>
+              </fieldset>
+            </Show>
             <Show when={preview()}>
               {(value) => (
                 <div class="schedule-preview mt-4 rounded-xl border border-[#f1a02b]/35 bg-[#f1a02b]/8 p-4 text-sm">
                   <div class="font-semibold text-[#ffc176]">创建前确认</div>
+                  <Show when={recurring()}><div class="mt-2">{notificationLabels[value().preview.notification_policy || 'always']}</div></Show>
                   <div class="mt-3 space-y-1 text-[#bdc8d1]"><div>名称：{value().preview.name || instruction().slice(0, 30)}</div><div>类型：{scheduleTypeLabel(value().preview.schedule_type)}</div><div>时区：{value().preview.timezone}</div><div>首次执行：{value().preview.next_run_at ? formatTimestamp(value().preview.next_run_at) : '—'}</div></div>
                   <div class="mt-3 whitespace-pre-wrap rounded-lg bg-[#0f1418] p-3 text-xs text-[#dee3e8]">{value().preview.instruction}</div>
                   <div class="mt-3 flex gap-2"><button type="button" class="inline-flex h-9 flex-1 items-center justify-center rounded-lg border border-[#22c55e]/35 bg-[#22c55e]/12 font-semibold text-[#9ee6bb]" disabled={busy()} onClick={() => void confirmCreate()}>确认创建</button><button type="button" class={buttonClass} onClick={() => setPreview(null)}>返回修改</button></div>
@@ -517,14 +574,18 @@ export default function ScheduledTasksWorkspace(props: Props) {
                     <article class="rounded-2xl border border-[#2a3136] bg-[#151b1f]/92 p-4">
                       <div class="flex flex-wrap items-start justify-between gap-3">
                         <div class="min-w-0"><div class="flex flex-wrap items-center gap-2"><h3 class="font-semibold text-[#eef3f6]">{task.name}</h3><span class={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${statusClass(task.status)}`}>{task.claimed ? '执行中' : statusLabel(task.status)}</span><Show when={adminScope()}><span class="rounded-full border border-[#3e484f] px-2 py-0.5 text-[10px] text-[#9faeb7]">{task.user_id}</span></Show></div><div class="mt-1 text-xs text-[#8ed5ff]">{scheduleSummary(task)}</div></div>
-                        <div class="text-right text-[11px] text-[#7f8b93]"><div>下次：{formatTimestamp(task.next_run_at)}</div><div>上次：{task.last_status ? statusLabel(task.last_status) : '尚未执行'}</div></div>
+                        <div class="text-right text-[11px] text-[#7f8b93]"><div>下次：{formatTimestamp(task.next_run_at)}</div><div>上次：{task.last_status ? statusLabel(task.last_status, task.last_notification_reason) : '尚未执行'}</div></div>
                       </div>
+                      <Show when={task.notification_policy && task.notification_policy !== 'always'}>
+                        <p class="mt-1 text-xs text-[var(--tcode-text-muted)]">{notificationLabels[task.notification_policy || 'always']}</p>
+                      </Show>
                       <Show when={task.instruction.length > 68 || task.instruction.includes('\n')} fallback={<p class="schedule-summary">{task.instruction}</p>}>
                         <details class="schedule-instructions"><summary>查看完整指令</summary><p>{task.instruction}</p></details>
                       </Show>
                       <Show when={task.last_error}><div class="mt-3 rounded-lg border border-[#ef4444]/25 bg-[#ef4444]/8 px-3 py-2 text-xs text-[#fca5a5]">{task.last_error}</div></Show>
                       <div class="schedule-actions">
-                        <button class={buttonClass} disabled={task.claimed} onClick={() => beginEdit(task)}>编辑</button>
+                        <button class={buttonClass} disabled={task.claimed}
+                          onClick={() => beginEdit(task)}>编辑</button>
                         <button class={buttonClass} onClick={() => void openHistory(task)}>执行记录</button>
                         <Show when={['failed', 'blocked', 'partial'].includes(task.last_status || task.status)}><button class={`${buttonClass} !border-[#f1a02b]/35 !text-[#ffc176]`} disabled={task.claimed} onClick={() => void runAction(task, 'retry')}>手动重试</button></Show>
                         <details onKeyDown={event => {
@@ -565,7 +626,10 @@ export default function ScheduledTasksWorkspace(props: Props) {
             <Show when={historyError()}><p role="alert">{historyError()} <button type="button" onClick={() => void openHistory(task())}>重试</button></p></Show>
             <Show when={!loadingRuns() && !historyError() && !runs().length}><p>尚无执行记录。</p></Show>
             <For each={runs()}>{run => <article>
-              <header><strong>{statusLabel(run.status)}</strong><span>{formatTimestamp(run.started_at)} · {run.trigger === 'manual' ? '手动执行' : run.trigger === 'retry' ? '重试' : run.trigger === 'scheduled' ? '定时执行' : run.trigger}</span></header>
+              <header><strong>{statusLabel(run.status, run.notification_reason)}</strong><span>{formatTimestamp(run.started_at)} · {run.trigger === 'manual' ? '手动执行' : run.trigger === 'retry' ? '重试' : run.trigger === 'scheduled' ? '定时执行' : run.trigger}</span></header>
+              <Show when={run.notification_reason && notificationReasons[run.notification_reason]}>{reason =>
+                <span class="text-xs text-[var(--tcode-text-muted)]">{reason()}</span>}
+              </Show>
               <Show when={run.output}><p>{run.output}</p></Show>
               <Show when={run.error}><p role="alert">{run.error}</p></Show>
             </article>}</For>

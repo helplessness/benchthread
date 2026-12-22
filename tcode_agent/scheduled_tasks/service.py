@@ -7,6 +7,7 @@ import sqlite3
 import time
 from typing import Any, Awaitable, Callable
 
+from .notifications import ResultEvidence
 from .schedule import compute_next_run
 from .store import ScheduledTaskStore, get_scheduled_task_store
 
@@ -56,7 +57,10 @@ class ScheduledTaskService:
         if self.running:
             return
         self.store.ensure_initialized()
-        self.store.recover_interrupted()
+        interrupted = []
+        self.store.recover_interrupted(completions=interrupted)
+        for task, result in interrupted:
+            await self._notify(task, result)
         self._stopping = False
         self._loop_task = asyncio.create_task(
             self._run_loop(), name="tcode-scheduled-task-loop"
@@ -176,6 +180,7 @@ class ScheduledTaskService:
                     trigger=trigger,
                     status=status if status in {"blocked", "partial"} else "succeeded",
                     output=output,
+                    evidence=result.get("evidence") if isinstance(result, dict) and not result.get("error") else None,
                     next_run_at=next_run_at,
                     preserve_schedule=preserve_schedule,
                 )
@@ -214,6 +219,7 @@ class ScheduledTaskService:
         error: str = "",
         next_run_at: float | None = None,
         preserve_schedule: bool = False,
+        evidence: ResultEvidence | None = None,
     ) -> dict[str, Any]:
         finished = self.store.finish_run(
             run_id,
@@ -222,6 +228,7 @@ class ScheduledTaskService:
             error=error,
             next_run_at=next_run_at,
             preserve_schedule=preserve_schedule,
+            evidence=evidence,
         )
         payload = {
             **dict(finished or {}),
@@ -231,13 +238,17 @@ class ScheduledTaskService:
             "output": str(output or ""),
             "error": str(error or ""),
         }
+        if finished.get("notification_sent"):
+            await self._notify(task, payload)
+        return finished
+
+    async def _notify(self, task: dict[str, Any], payload: dict[str, Any]) -> None:
         if self._completion_notifier is not None:
             try:
                 await self._completion_notifier(dict(task), payload)
             except Exception:
-                # Notification delivery must not turn a completed run into a failure.
-                pass
-        return finished
+                # The inbox record was committed. Never rerun a completed task on delivery failure.
+                logger.warning("Failed to notify scheduled run %s", payload.get("run_id"), exc_info=True)
 
 
 _SERVICE: ScheduledTaskService | None = None

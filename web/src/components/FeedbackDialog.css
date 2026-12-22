@@ -97,6 +97,12 @@
 .feedback-dialog .schedule-editor+.feedback-dialog-actions { flex:none; margin:0; padding:12px 4px; gap:8px }
 .feedback-dialog .schedule-editor+.feedback-dialog-actions button { min-width:0; min-height:36px; padding:6px 12px; font-size:13px; white-space:nowrap }
 .schedule-history { min-height:0; padding:0 4px; font-size:14px; overflow-wrap:anywhere; line-height:1.6 }
+.schedule-notification-policy { min-width:0; border:0; padding:0; margin:4px 0 0; font-size:13px }
+.schedule-notification-policy legend { font-size:12px; font-weight:600; padding:0 }
+.schedule-notification-policy>div { display:flex; flex-wrap:wrap; gap:2px 16px; margin-top:4px }
+.schedule-notification-policy label { display:inline-flex; gap:6px; align-items:center; cursor:pointer; min-height:30px }
+.schedule-notification-policy input { accent-color:var(--tcode-primary); margin:0 }
+.schedule-notification-policy p { margin:4px 0; line-height:1.55; font-size:12px; color:var(--tcode-text-muted) }
 .schedule-history article { padding:14px 0 }
 .schedule-history article+article { border-top:1px solid var(--tcode-border) }
 .schedule-history header { display:flex; flex-wrap:wrap; justify-content:space-between; gap:6px; font-size:12px; color:var(--tcode-text-muted) }

@@ -194,6 +194,7 @@ from ._shared import (
     WorkflowVersionConflictError as WorkflowVersionConflictError,
     _active_workflow_run_for_session as _active_workflow_run_for_session,
     _append_message_to_session as _append_message_to_session,
+    _store_background_message,
     _async_issue_auto_resume_loop as _async_issue_auto_resume_loop,
     _attempt_server_side_workflow_auto_route as _attempt_server_side_workflow_auto_route,
     _bind_guidance_v2_to_agent as _bind_guidance_v2_to_agent,
@@ -551,7 +552,7 @@ from . import ontology_api
 app.include_router(ontology_api.router)
 
 
-async def _execute_scheduled_agent_task(task: dict[str, Any]) -> str | dict[str, str]:
+async def _execute_scheduled_agent_task(task: dict[str, Any]) -> str | dict[str, Any]:
     """Run a confirmed scheduled instruction in its isolated persistent session."""
 
     instruction = str(task.get("instruction") or "").strip()
@@ -618,9 +619,13 @@ async def _execute_scheduled_agent_task(task: dict[str, Any]) -> str | dict[str,
     if not agent.messages and getattr(persisted, "messages", None):
         agent.messages = list(persisted.messages)
 
+    conditional = task.get("notification_policy") in {"on_change", "on_error"}
     context_lines: list[str] = []
     if source_session is not None:
         for message in list(getattr(source_session, "messages", []) or [])[-12:]:
+            # A previous scheduled result in the source chat is not current evidence.
+            if conditional and str(getattr(message, "id", "")).startswith("scheduled-run-"):
+                continue
             role = str(getattr(message, "role", "") or "")
             content = str(getattr(message, "content", "") or "").strip()
             if role in {"user", "assistant"} and content:
@@ -639,6 +644,8 @@ async def _execute_scheduled_agent_task(task: dict[str, Any]) -> str | dict[str,
     ]
     if source_context:
         prompt_parts.extend(["创建任务时关联会话的近期上下文：", source_context])
+    if conditional:
+        prompt_parts.append("本次为周期检查。请按用户指令读取本次的实际数据，不沿用前次结果。通知由系统处理。")
     prompt = "\n\n".join(prompt_parts)
 
     async def _reject_background_permission(_tool_name: str, _arguments: Dict[str, Any]):
@@ -673,6 +680,12 @@ async def _execute_scheduled_agent_task(task: dict[str, Any]) -> str | dict[str,
     agent.set_agent_event_emitter(None)
     try:
         await _initialize_chat_turn_runtime(runtime, fallback_workdir=workdir)
+        observed_turn = ""
+        if conditional:
+            observed_turn = str(uuid.uuid4())
+            agent.set_next_user_message_context(
+                message_id=observed_turn, metadata={"scheduled_observation": True},
+            )
         result = await agent.run(prompt)
         outcome = agent._last_outcome_status
         await SessionManager.update(
@@ -684,6 +697,11 @@ async def _execute_scheduled_agent_task(task: dict[str, Any]) -> str | dict[str,
             last_active_at=datetime.now().timestamp(),
         )
         output = str(getattr(result, "content", "") or "").strip()
+        if observed_turn and outcome == "completed":
+            from ..scheduled_tasks.notifications import agent_evidence
+
+            evidence = agent_evidence(agent, observed_turn, instruction=instruction, workdir=workdir, output=output)
+            return {"status": outcome, "output": output, "evidence": evidence}
         return {"status": outcome, "output": output}
     finally:
         agent.agent_info = original_agent_info
@@ -697,6 +715,8 @@ async def _notify_scheduled_task_completion(
     completion: dict[str, Any],
 ) -> None:
     """Persist one scheduled result in the originating user chat."""
+    if completion.get("notification_sent") is False:
+        return
     source_session_id = str(task.get("source_session_id") or "").strip()
     if not source_session_id:
         return
@@ -705,17 +725,8 @@ async def _notify_scheduled_task_completion(
         "user_id": str(task.get("user_id") or "local-user"),
         "workspace_id": str(task.get("workspace_id") or "workspace-1"),
     }
-    persisted = await SessionManager.get(source_session_id, **owner)
-    if persisted is None:
-        return
-
     run_id = str(completion.get("run_id") or "").strip()
     message_id = f"scheduled-run-{run_id}" if run_id else str(uuid.uuid4())
-    if any(
-        str(getattr(message, "id", "") or "") == message_id
-        for message in list(getattr(persisted, "messages", []) or [])
-    ):
-        return
 
     success = bool(completion.get("success"))
     task_name = str(task.get("name") or "定时任务").strip() or "定时任务"
@@ -723,18 +734,23 @@ async def _notify_scheduled_task_completion(
     if not body:
         body = "任务已执行完成。" if success else "任务执行失败，请前往定时任务中心查看详情。"
     heading = f"⏰ 定时任务完成：{task_name}" if success else f"⚠️ 定时任务失败：{task_name}"
+    if completion.get("notification_reason") == "uncertain":
+        heading = f"⚠️ 定时任务结果待核对：{task_name}"
+    if completion.get("status") == "interrupted":
+        heading = f"⚠️ 定时任务中断：{task_name}"
     if completion.get("status") in {"blocked", "partial"}:
         label = "受阻" if completion["status"] == "blocked" else "部分完成"
         heading = f"⚠️ 定时任务{label}：{task_name}"
         body = str(completion.get("output") or f"本次任务{label}，未提供详细说明。")
-    await _append_message_to_session(
+    await _store_background_message(
         source_session_id,
         Message(
             role="assistant",
             content=f"{heading}\n\n{body}",
             id=message_id,
+            presentation="async_completion",
         ),
-        owner_kwargs=owner,
+        owner=owner,
     )
 
 

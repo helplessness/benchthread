@@ -13,6 +13,7 @@ from ...scheduled_tasks import (
     get_scheduled_task_store,
     normalize_task_spec,
 )
+from ...scheduled_tasks.schedule import NOTIFICATION_LABELS
 from ...types import ToolResult
 from ..base import ParameterSchema, Tool, ToolContext
 
@@ -25,6 +26,10 @@ class ScheduledTaskParameters(ParameterSchema):
     name: str | None = None
     instruction: str | None = None
     schedule_type: str | None = None
+    notification_policy: str | None = Field(
+        default=None,
+        description="Recurring only. always (default), on_change (skip unchanged checks), on_error (exceptions only).",
+    )
     schedule: dict[str, Any] | None = None
     timezone: str | None = None
     limit: int = Field(default=50, ge=1, le=200)
@@ -45,7 +50,8 @@ def _owner(context: ToolContext) -> tuple[str, str, str]:
 def _task_line(task: dict[str, Any]) -> str:
     return (
         f"- {task.get('name')} (id={task.get('id')}, status={task.get('status')}, "
-        f"type={task.get('schedule_type')}, next_run_at={task.get('next_run_at_local') or task.get('next_run_at')})"
+        f"type={task.get('schedule_type')}, notification_policy={task.get('notification_policy', 'always')}, "
+        f"next_run_at={task.get('next_run_at_local') or task.get('next_run_at')})"
     )
 
 
@@ -92,6 +98,7 @@ Other actions: `list`, `get`, `history`, `pause`, `resume`, `run`, `retry`, and 
                     {
                         "name": parsed.name,
                         "instruction": parsed.instruction,
+                        "notification_policy": parsed.notification_policy,
                         "schedule_type": parsed.schedule_type,
                         "schedule": parsed.schedule or {},
                         "timezone": timezone_name,
@@ -115,6 +122,7 @@ Other actions: `list`, `get`, `history`, `pause`, `resume`, `run`, `retry`, and 
                     f"- 类型：{spec['schedule_type']}\n"
                     f"- 规则：{json.dumps(spec['schedule'], ensure_ascii=False)}\n"
                     f"- 时区：{spec['timezone']}\n"
+                    f"- 结果通知：{NOTIFICATION_LABELS[spec['notification_policy']]}\n"
                     f"- 首次执行时间戳：{spec['next_run_at']}\n"
                     f"确认令牌：{draft['token']}"
                 )
@@ -240,6 +248,8 @@ Other actions: `list`, `get`, `history`, `pause`, `resume`, `run`, `retry`, and 
                     "schedule_type": parsed.schedule_type if parsed.schedule_type is not None else task["schedule_type"],
                     "schedule": parsed.schedule if parsed.schedule is not None else task["schedule"],
                     "timezone": parsed.timezone or task["timezone"],
+                    "notification_policy": (parsed.notification_policy if parsed.notification_policy is not None
+                        else "always" if parsed.schedule_type in {"at", "delay"} else task.get("notification_policy")),
                     "source_session_id": task.get("source_session_id"),
                     "agent_name": task.get("agent_name"),
                     "workdir": task.get("workdir"),

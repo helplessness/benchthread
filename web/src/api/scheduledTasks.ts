@@ -4,6 +4,8 @@ const API_BASE = '';
 
 export type ScheduleType = 'at' | 'delay' | 'daily' | 'weekly' | 'monthly' | 'weekdays' | 'cron';
 
+export type NotificationPolicy = 'always' | 'on_change' | 'on_error';
+
 export type ScheduledTask = {
   id: string;
   tenant_id: string;
@@ -11,15 +13,17 @@ export type ScheduledTask = {
   workspace_id: string;
   name: string;
   instruction: string;
+  notification_policy?: NotificationPolicy;
   schedule_type: ScheduleType;
   schedule: Record<string, any>;
   timezone: string;
-  status: 'active' | 'paused' | 'completed' | 'failed' | 'blocked' | 'partial' | 'deleted';
+  status: 'active' | 'paused' | 'completed' | 'failed' | 'blocked' | 'partial' | 'interrupted' | 'deleted';
   next_run_at?: number | null;
   next_run_at_iso?: string | null;
   next_run_at_local?: string | null;
   last_run_at?: number | null;
   last_status?: string | null;
+  last_notification_reason?: string | null;
   last_error?: string | null;
   source_session_id?: string;
   agent_name?: string;
@@ -36,7 +40,9 @@ export type ScheduledTaskRun = {
   scheduled_for: number;
   scheduled_for_iso?: string;
   trigger: string;
-  status: 'running' | 'succeeded' | 'failed' | 'blocked' | 'partial';
+  status: 'running' | 'succeeded' | 'failed' | 'blocked' | 'partial' | 'interrupted';
+  notification_sent?: boolean | null;
+  notification_reason?: string | null;
   output?: string;
   error?: string;
   started_at: number;
@@ -62,6 +68,7 @@ export type ScheduledNotification = {
 export type ScheduledTaskInput = {
   name?: string;
   instruction: string;
+  notification_policy?: NotificationPolicy;
   schedule_type: ScheduleType;
   schedule: Record<string, any>;
   timezone: string;
@@ -87,11 +94,10 @@ async function scheduledApi<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
-export async function listScheduledTasks(admin = false): Promise<ScheduledTask[]> {
-  const data = await scheduledApi<{ tasks: ScheduledTask[] }>(
+export async function getScheduledTaskList(admin = false) {
+  return scheduledApi<{ tasks: ScheduledTask[] }>(
     admin ? '/api/admin/scheduled-tasks' : '/api/scheduled-tasks',
   );
-  return data.tasks || [];
 }
 
 export async function getScheduledTaskPreferences(): Promise<{ timezone: string; updated_at?: number | null }> {
@@ -125,7 +131,7 @@ export async function confirmScheduledTask(confirmationToken: string): Promise<S
 
 export async function updateScheduledTask(
   taskId: string,
-  input: ScheduledTaskInput,
+  input: Partial<ScheduledTaskInput>,
   admin = false,
 ): Promise<ScheduledTask> {
   const prefix = admin ? '/api/admin/scheduled-tasks' : '/api/scheduled-tasks';

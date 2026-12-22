@@ -113,4 +113,5 @@ testpaths = [
   "tests/test_runtime_boundaries.py",
   "tests/test_turn_model_calls.py",
   "tests/test_temporary_workflow.py",
+  "tests/test_scheduled_notifications.py",
 ]

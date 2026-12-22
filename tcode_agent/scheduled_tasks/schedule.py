@@ -25,6 +25,23 @@ class ScheduleValidationError(ValueError):
     pass
 
 
+NOTIFICATION_LABELS = {
+    "always": "每次执行后通知",
+    "on_change": "有变化时通知",
+    "on_error": "仅异常时通知",
+}
+
+
+def notification_policy(value: Any, schedule_type: str) -> str:
+    if value is None:
+        return "always"
+    if not isinstance(value, str) or value not in NOTIFICATION_LABELS:
+        raise ScheduleValidationError("请选择有效的结果通知方式")
+    if schedule_type in {"at", "delay"} and value != "always":
+        raise ScheduleValidationError("一次性任务执行后会通知，请选择每次执行后通知")
+    return value
+
+
 def _zone(value: Any) -> ZoneInfo:
     name = str(value or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
     try:
@@ -343,6 +360,7 @@ def normalize_task_spec(
     normalized = {
         "name": name,
         "instruction": instruction,
+        "notification_policy": notification_policy(payload.get("notification_policy"), schedule_type),
         "schedule_type": schedule_type,
         "schedule": schedule,
         "timezone": timezone_name,
