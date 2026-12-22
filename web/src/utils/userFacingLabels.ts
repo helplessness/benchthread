@@ -1,4 +1,29 @@
 import {readableResearchMarkdown} from './researchMarkdown';
+
+export function jobStatusLabel(value?: string) {
+  const raw = String(value || '').trim();
+  const labels: Record<string, string> = {
+    completed: '已完成',
+    done: '已完成',
+    closed: '已关闭',
+    failed: '失败',
+    error: '失败',
+    timeout: '超时',
+    timed_out: '超时',
+    cancelled: '已取消',
+    canceled: '已取消',
+    terminated: '已终止',
+    running: '运行中',
+    queued: '排队中',
+    pending: '待处理',
+    reviewing: '审核中',
+    pending_review: '待审核',
+    waiting_review: '待审核',
+    blocked: '已阻塞',
+  };
+  return labels[raw.toLowerCase()] || raw || '-';
+}
+
 /** Presentation only: never use these labels as API identifiers. */
 export function userFacingTitle(value: unknown, fallback: string): string {
   const text = String(value ?? '').trim();

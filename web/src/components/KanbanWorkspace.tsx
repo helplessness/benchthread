@@ -20,6 +20,8 @@ import { createPageVisibleSignal } from '../utils/pageVisibility';
 import { formatAsyncResultSummary } from '../utils/asyncResultSummary';
 import { bridgeWorkerWarning } from '../utils/bridgeWorkerHealth';
 import JobWorkspacePanel from './JobWorkspacePanel';
+import ExecutionQuestionButton from './ExecutionQuestionButton';
+import { taskQuestion } from './composer/executionReference';
 import { openCardDetail } from '../utils/cardTransition';
 
 type KanbanColumn = {
@@ -439,6 +441,13 @@ export default function KanbanWorkspace(props: KanbanWorkspaceProps = {}) {
                   )}
                 </For>
               </div>
+              <Show when={!loadingCardDetail() && selectedCard()}>{card =>
+                <ExecutionQuestionButton question={taskQuestion({
+                  id: card().async_task_id || card().id, title: card().title, status: card().status,
+                  workspaceId: card().workspace_id, sessionId: card().session_id || card().root_session_id,
+                  workspace: card().workspace, updatedAt: card().updated_at, error: card().error_summary,
+                })} onAttached={closeCard}/>
+              }</Show>
               <Show when={selectedCard()?.result_summary}>
                 <div>
                   <div class="mb-2 text-xs font-semibold text-[#9ee6bb]">结果摘要</div>
@@ -494,7 +503,7 @@ export default function KanbanWorkspace(props: KanbanWorkspaceProps = {}) {
                 <Show when={workspacePanelOpen()}>
                   <div class="mt-4">
                     <JobWorkspacePanel
-                      workspace={selectedCard()?.workspace}
+                      workspace={selectedCard()?.workspace} hideQuestion
                       title="任务工作区"
                       onActionComplete={() => void loadCards(true)}
                     />

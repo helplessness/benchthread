@@ -2,7 +2,15 @@ import { createMemo, createSignal, createUniqueId, For, Show } from 'solid-js';
 import { passVerticalScrollToParent } from '../utils/scrollBoundary';
 import { layoutWorkflowDag, type WorkflowDagStage } from '../utils/workflowDag';
 
-type Props = { stages: WorkflowDagStage[]; label?: string; onStageSelect?: (stageId: string) => void };
+import ExecutionQuestionButton from './ExecutionQuestionButton';
+import type { ExecutionQuestion } from './composer/executionReference';
+
+type Props = {
+  stages: WorkflowDagStage[];
+  label?: string;
+  onStageSelect?: (stageId: string) => void;
+  question?: (stage: WorkflowDagStage) => ExecutionQuestion | undefined;
+};
 const labels: Record<string, string> = {
   queued: '待执行', running: '执行中', committed: '已完成', completed: '已完成',
   review_pending: '待确认', waiting_review: '待确认', blocked: '阻塞', failed: '失败',
@@ -22,7 +30,8 @@ function nodeLabel(text: string, limit: number) {
 
 function contractSummary(value?: Record<string, unknown>) {
   if (!value || !Object.keys(value).length) return '未声明';
-  const required = Array.isArray(value.required) ? value.required.map(String) : [];
+  const required = Array.isArray(value.required) ? value.required.map(field =>
+    typeof field === 'string' ? field : field?.field || field?.name || field?.key).filter(Boolean) : [];
   return required.length ? `必需：${required.join('、')}` : Object.keys(value).join('、');
 }
 
@@ -113,8 +122,10 @@ export default function WorkflowDag(props: Props) {
           <header><span>节点详情</span><button type="button" onClick={closeStage}>返回流程图</button></header>
           <div class="workflow-dag-contract">
           <h3>{stage().label || stage().stage_id}</h3>
+          <ExecutionQuestionButton question={props.question?.(stage())}/>
           <Show when={stage().description}><p>{stage().description}</p></Show>
           <dl>
+            <Show when={stage().status}><div><dt>执行状态</dt><dd>{labels[stage().status!] || stage().status}</dd></div></Show>
             <div><dt>负责人</dt><dd>{stage().owner || '未指定 Agent'}</dd></div>
             <div><dt>前置依赖</dt><dd>{stage().depends_on?.join('、') || '无'}</dd></div>
             <div><dt>输入</dt><dd>{contractSummary(stage().input_contract)}</dd></div>

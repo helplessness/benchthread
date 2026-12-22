@@ -1,5 +1,5 @@
 import { Show, For, createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
-import { toolDisplayLabel } from '../utils/userFacingLabels';
+import { jobStatusLabel, toolDisplayLabel } from '../utils/userFacingLabels';
 import { localJobResultRoot } from '../utils/jobResultLocation';
 import {
   cancelRuntimeJob,
@@ -22,6 +22,8 @@ import {
 } from '../api/client';
 import FileBrowser from './FileBrowser';
 import JobActionControls from './JobActionControls';
+import ExecutionQuestionButton from './ExecutionQuestionButton';
+import { taskQuestion, type TaskSnapshot } from './composer/executionReference';
 import { sessionStore, type FilePreviewRequest } from '../stores/session';
 
 interface JobWorkspacePanelProps {
@@ -29,6 +31,9 @@ interface JobWorkspacePanelProps {
   title?: string;
   onBrowserOpenChange?: (open: boolean) => void;
   onActionComplete?: () => void;
+  questionContext?: TaskSnapshot;
+  onQuestionAttached?: () => void;
+  hideQuestion?: boolean;
 }
 
 function formatPath(value?: string) {
@@ -65,29 +70,7 @@ function formatTimestamp(value?: string) {
 }
 
 function describeLifecycleStatus(workspace: JobWorkspace) {
-  const raw = String(
-    workspace.lifecycle_status ||
-    workspace.status ||
-    workspace.issue_state ||
-    ''
-  ).trim();
-  const labels: Record<string, string> = {
-    completed: '已完成',
-    done: '已完成',
-    closed: '已关闭',
-    failed: '失败',
-    cancelled: '已取消',
-    canceled: '已取消',
-    terminated: '已终止',
-    running: '运行中',
-    queued: '排队中',
-    pending: '待处理',
-    reviewing: '审核中',
-    pending_review: '待审核',
-    waiting_review: '待审核',
-    blocked: '已阻塞',
-  };
-  return labels[raw.toLowerCase()] || raw || '-';
+  return jobStatusLabel(workspace.lifecycle_status || workspace.status || workspace.issue_state || workspace.tracker_status);
 }
 
 function relativePathFromRoot(path: string, root: string) {
@@ -654,6 +637,11 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
         <div class="space-y-3 p-4 text-[11px] text-[#c9d1d9]">
           <div>操作: {toolDisplayLabel(effectiveWorkspace().tool || effectiveWorkspace().task_type)}</div>
           <div>状态: {describeLifecycleStatus(effectiveWorkspace())}</div>
+          <Show when={!props.hideQuestion && !loadingWorkspace()}>
+            <ExecutionQuestionButton question={taskQuestion({
+              ...props.questionContext, workspace: effectiveWorkspace(), runtime: runtimeJob(),
+            })} onAttached={props.onQuestionAttached}/>
+          </Show>
           <Show when={isBuiltInJob(effectiveJobId(), effectiveWorkspace()) && effectiveWorkspace().lifecycle_status === 'completed'}>
             <div role="status">{effectiveWorkspace().transfer_state === 'ready' ? '结果已就绪' : '计算已完成，结果待取回，无需重新提交。'}</div>
           </Show>

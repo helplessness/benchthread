@@ -503,6 +503,10 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
     setIssuePanelOpen(true);
   };
 
+  const questionContext = (issue?: SymphonyLocalIssue | null) => ({
+    id: issue?.identifier || issue?.id, title: issue?.title, status: issue?.state,
+    error: issue?.error_summary, updatedAt: issue?.updated_at,
+  });
   const closeIssuePanel = () => {
     setIssuePanelOpen(false);
     setExpandedIssue(null);
@@ -1218,6 +1222,8 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                                     </Show>
                                     <JobWorkspacePanel
                                       workspace={issue().workspace}
+                                      questionContext={questionContext(issue())}
+                                      onQuestionAttached={closeIssuePanel}
                                       title="任务工作区"
                                       onBrowserOpenChange={setWorkspaceBrowserOpen}
                                       onActionComplete={() => {
@@ -1301,6 +1307,8 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
               </Show>
               <JobWorkspacePanel
                 workspace={selectedIssueModal()?.workspace}
+                questionContext={questionContext(selectedIssueModal())}
+                onQuestionAttached={() => { setSelectedIssueModal(null); closeIssuePanel(); }}
                 title="任务工作区"
                 onBrowserOpenChange={setWorkspaceBrowserOpen}
                 onActionComplete={() => {

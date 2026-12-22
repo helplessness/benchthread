@@ -29,6 +29,7 @@ export type WorkflowStageTemplate = {
 };
 
 export type WorkflowTemplate = {
+  version?: number;
   template_key: string;
   display_name: string;
   domain: string;
@@ -169,6 +170,7 @@ export type WorkflowDraft = {
     json_text?: string;
     error?: string;
   };
+  desktop_scope?: { workspace_id: string; generation: number };
   draft_id: string;
   owner_user_id: string;
   session_id: string;

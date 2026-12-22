@@ -91,6 +91,8 @@ import {
 import { sessionStore } from '../stores/session';
 import { createPageVisibleSignal } from '../utils/pageVisibility';
 import WorkflowDag from './WorkflowDag';
+import ExecutionQuestionButton from './ExecutionQuestionButton';
+import { workflowQuestion } from './composer/executionReference';
 import type { WorkflowDagStage } from '../utils/workflowDag';
 
 type WorkflowWorkspacePanelProps = {
@@ -528,6 +530,18 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
       return { ...template, ...stage, depends_on: template?.depends_on || [] };
     });
   });
+  const dagQuestion = (stage: WorkflowDagStage) => {
+    if (draftScope() !== scopeKey(currentScope())) return;
+    const temporary = catalogMode() === 'temporary';
+    const draft = temporary ? selectedDraft() : null;
+    const run = temporary ? selectedDraftRun() : selectedTemplateRun();
+    if (temporary && (!draft || draftConflict() || (draft.source_run_id && !run))) return;
+    return workflowQuestion(stage, {
+      draft, run, templateKey: selectedTemplate()?.template_key,
+      templateVersion: temporary ? undefined : selectedTemplate()?.version,
+      sessionId: currentScope().session_id, workspaceId: currentSession()?.workspace_id || currentScope().workdir_name,
+    });
+  };
   const selectedRunAllowsHistoryMutation = createMemo(() => (
     workflowRunAllowsHistoryMutation(selectedRun())
   ));
@@ -1821,6 +1835,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                 ? `${selectedDraft()?.name || '临时 Workflow'} · ${selectedDraftStatus() ? statusLabel(selectedDraftStatus()) : '待生成'}`
                 : (selectedTemplateRun() ? '工作流执行图' : `${selectedTemplate()?.display_name || '工作流'} 计划图`)}
               onStageSelect={stageId => setSelectedStageId(stageId)}
+              question={dagQuestion}
             />
             <div
               class="workflow-primary-dag__resize-handle"
@@ -1994,7 +2009,9 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                     <dl><dt>判断原因</dt><dd>{assessment().reason || '匹配信息不足'}</dd></dl>
                     <dl><dt>计划标识</dt><dd>{pending().planHash ? pending().planHash.slice(0, 12) : '未提供'}</dd></dl>
                     <Show when={(assessment().gaps || []).length}><dl><dt>已知限制</dt><dd>{assessment().gaps!.slice(0, 4).join('；')}</dd></dl></Show>
-                    <WorkflowDag stages={stages()} label="等待确认的 Workflow DAG" />
+                    <WorkflowDag stages={stages()} label="等待确认的 Workflow DAG" question={stage =>
+                      workflowQuestion(stage, {templateKey: pending().templateKey, planRevision: pending().revision,
+                        sessionId: pending().scope.session_id, workspaceId: pending().scope.workdir_name})} />
                     <div class="workflow-confirmation-actions">
                       <button onClick={() => void handleConfirmedCreateRun()} disabled={creating()}>{creating() ? '启动中…' : '确认并启动'}</button>
                       <button onClick={() => { setPendingCreationConfirmation(null); setActionFeedback('已取消创建，未产生 Workflow 运行记录'); }} disabled={creating()}>取消</button>
@@ -2785,6 +2802,9 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                               </div>
                             </summary>
                             <div class="mt-3">
+                              <ExecutionQuestionButton question={workflowQuestion(stage, {
+                                run: selectedRun(), workspaceId: currentSession()?.workspace_id || currentScope().workdir_name,
+                              })}/>
                               <Show when={stage.result_summary}>
                                 <div class="rounded-2xl border border-[#2a3136] bg-[#13191d] px-3 py-2">
                                   <MarkdownContent
