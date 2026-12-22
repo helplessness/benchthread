@@ -1,4 +1,4 @@
-"""Check session history before reusing a verified GUI checkpoint."""
+"""Side-effect-free checks shared by startup, foreground and background access."""
 
 from __future__ import annotations
 
@@ -8,10 +8,19 @@ import json
 import os
 import sqlite3
 import stat
+import threading
 from contextlib import closing
 from pathlib import Path
 
-from .events import SessionEventIntegrityError, SessionEventStore
+from ..file_lock import StateLockBusy, state_thread_lock
+from .events import SessionEventIntegrityError, SessionEventStore, _LOCK
+
+# A detected conflict stays quarantined for this process, even if someone removes
+# the journal while it is running. A new instance rechecks the sealed boundary.
+_blocked: dict[Path, str] = {}
+_checked: dict[Path, tuple] = {}
+_deleted: set[Path] = set()
+_guard = threading.RLock()
 
 
 def _stamp(path: Path) -> tuple:
@@ -21,8 +30,31 @@ def _stamp(path: Path) -> tuple:
     return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns
 
 
+def _digest(path: Path) -> str:
+    _stamp(path)
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
 def _path(sid, workdir):
     return SessionEventStore.path_for(sid, workdir, create=False).absolute()
+
+
+def isolate(sid: str, reason: str) -> None:
+    _blocked[_path(sid, None)] = reason
+
+
+def sidecars(path: Path) -> None:
+    if path in _blocked:
+        raise SessionEventIntegrityError(_blocked[path])
+    if path.parent.is_symlink() or path.is_symlink():
+        raise SessionEventIntegrityError("unsafe_session_file")
+    journal = path.with_suffix(".jsonl.txn")
+    if (os.path.lexists(journal) or next(path.parent.glob(journal.name + ".tmp*"), None)
+            or next(path.parent.glob(path.name + ".*.tmp"), None)
+            or os.path.lexists(path.with_suffix(".jsonl.tmp"))):
+        _blocked[path] = "session_transaction_pending"
+        raise SessionEventIntegrityError(_blocked[path])
 
 
 def _archive_check(path: Path, sid: str, first: dict, collect: tuple[str, list] | None = None) -> None:
@@ -73,6 +105,10 @@ def _archive_check(path: Path, sid: str, first: dict, collect: tuple[str, list] 
         raise SessionEventIntegrityError("archive_index_mismatch")
 
 
+def validate(sid: str, events: list, workdir=None) -> None:
+    _validate_history(sid, events, workdir, 0, None)
+
+
 def _validate_history(sid: str, events: list, workdir, prefix: int, stamp_before, *, collect=None) -> None:
     path = _path(sid, workdir)
     if not events:
@@ -96,11 +132,97 @@ def _validate_history(sid: str, events: list, workdir, prefix: int, stamp_before
     stamp = _stamp(path)
     if stamp_before is not None and stamp != stamp_before:
         raise SessionEventIntegrityError("session_log_changed_during_read")
+    if projection["deleted"]:
+        _deleted.add(path)
+    _checked[path] = (stamp, events[0].get("event_type") == "session.baseline")
 
 
 def check(sid: str, workdir=None, *, creating: bool = False) -> None:
-    """Read-only checks never populate the writer cache."""
-    if creating:
-        SessionEventStore._read_raw(sid, workdir=workdir, _for_write=True)
-    else:
-        SessionEventStore.list(sid, workdir=workdir)
+    if not sid:
+        return
+    path = _path(sid, workdir)
+    with state_thread_lock(_LOCK), _guard:
+        try:
+            sidecars(path)
+            if path.exists():
+                if (_checked.get(path) != (_stamp(path), False)
+                        or (path.parent / "archive" / path.stem).exists()):
+                    SessionEventStore._read_raw(sid, workdir=workdir, _for_write=creating)
+            elif path in _checked or (path.parent / "archive" / path.stem).exists():
+                raise SessionEventIntegrityError("session_log_missing")
+        except StateLockBusy:
+            # Transient contention is not evidence of a damaged journal.
+            raise
+        except (ValueError, TypeError, KeyError, AttributeError, OSError, EOFError,
+                sqlite3.Error, SessionEventIntegrityError) as exc:
+            _blocked[path] = "session_recovery_required"
+            raise SessionEventIntegrityError(_blocked[path]) from exc
+        if creating and path in _deleted:
+            raise SessionEventIntegrityError("deleted_session")
+
+
+def deleted(sid: str, workdir=None) -> bool:
+    check(sid, workdir)
+    return _path(sid, workdir) in _deleted
+
+
+def visible(sid: str, workdir=None, *, include_deleted: bool = False) -> bool:
+    try:
+        return not deleted(sid, workdir) or include_deleted
+    except SessionEventIntegrityError:
+        return False
+
+
+def candidates(workdir=None) -> set[str]:
+    base = SessionEventStore._base_dir(workdir, create=False)
+    if not base.is_dir():
+        return set()
+    if base.is_symlink():
+        raise SessionEventIntegrityError("linked_event_directory")
+    ids = {p.name.rsplit(".jsonl", 1)[0] for p in base.glob("*.jsonl*")
+           if not p.name.endswith(".jsonl.lock")}
+    archive = base / "archive"
+    if archive.exists():
+        if archive.is_symlink():
+            raise SessionEventIntegrityError("linked_archive_directory")
+        ids.update(p.name for p in archive.iterdir())
+    return ids
+
+
+def scan(workdir=None, *, boundary: dict | None = None) -> dict[str, str]:
+    """Return reasons by ID to trusted callers. Never expose IDs in health."""
+    ids = candidates(workdir)
+    failed = {}
+    for sid in ids | set(boundary or {}):
+        path = _path(sid, workdir)
+        try:
+            if (boundary and sid in boundary and (
+                    not path.exists() or boundary[sid] != _digest(path))):
+                raise SessionEventIntegrityError("session_boundary_mismatch")
+            if not path.is_file():
+                raise SessionEventIntegrityError("missing_event_log")
+            check(sid, workdir)
+        except StateLockBusy:
+            raise
+        except (OSError, SessionEventIntegrityError) as exc:
+            failed[sid] = _blocked[path] = str(exc) if isinstance(exc, SessionEventIntegrityError) else "unreadable_session"
+    return failed
+
+
+def seal(workdir, previous: dict) -> dict:
+    """Retain older evidence for unresolved IDs instead of blessing current bytes."""
+    result = dict(previous)
+    failed = scan(workdir)
+    for sid in candidates(workdir) | set(failed):
+        path = _path(sid, workdir)
+        if path not in _blocked and path.is_file():
+            result[sid] = _digest(path)
+        else:
+            result.setdefault(sid, None)
+    # Remember orphans even when the offending sidecar disappeared before
+    # shutdown. An unproved deletion must not make the identifier reusable.
+    folder = SessionEventStore._base_dir(workdir, create=False).absolute()
+    for path in tuple(_blocked):
+        if path.parent == folder:
+            result.setdefault(path.stem, None)
+    return result

@@ -1,0 +1,58 @@
+"""Prevent a named installation's managed services being auto-imported as direct tools."""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+def _local_port(url):
+    spec = urlsplit(str(url or ""))
+    host = (spec.hostname or "").lower().rstrip(".")
+    if host in ("localhost", "localhost.localdomain"):
+        return spec.port
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    return (
+        spec.port
+        if (
+            address.is_loopback
+            or address.is_unspecified
+            or (getattr(address, "ipv4_mapped", None) and address.ipv4_mapped.is_loopback)
+        )
+        else None
+    )
+
+
+def reserved(name="", url=""):
+    """Match the immutable operator ID or the local service, including disabled entries.
+
+    The site directory is independent of personal installations, the desktop's
+    configured tools, and third parties on other machines with the same port.
+    """
+    raw = os.getenv("TCODE_SITE_COMPUTE")
+    if not raw or not os.getenv("TCODE_SITE_ORIGIN") or os.getenv("TCODE_DESKTOP_MANAGED") == "1":
+        return False
+    from ..server.compute.catalog import Rejected, _read
+
+    try:
+        port = _local_port(url)
+        rows = _read(Path(raw))["targets"]
+        for row in rows:
+            if (name and str(name).lower() == row["id"].lower()) or (
+                port and port == _local_port(row.get("url"))
+            ):
+                return True
+    except (OSError, TypeError, KeyError, ValueError, AttributeError, Rejected, RecursionError):
+        # An unavailable operator directory cannot authorize a bypass.
+        return True
+    return False
+
+
+def standalone(name="", url=""):
+    if reserved(name, url):
+        raise ValueError("请使用本站的远程计算入口，原有第三方连接请使用独立服务地址")

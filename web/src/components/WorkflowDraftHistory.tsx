@@ -24,7 +24,7 @@ export default function WorkflowDraftHistory(props: {
   const [selected, select] = createSignal(0);
   const [preview, setPreview] = createSignal<WorkflowVersion>();
   const [error, setError] = createSignal('');
-  const key = createMemo(() => JSON.stringify([props.scope, props.draft.owner_user_id,
+  const key = createMemo(() => JSON.stringify([props.scope, props.draft.desktop_scope, props.draft.owner_user_id,
     props.draft.draft_id, props.draft.revision, open(), retry()]));
   const copying = () => props.draft.status !== 'editing';
   createEffect(on(key, () => {

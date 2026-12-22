@@ -94,6 +94,9 @@ async def scoped_session(request, session_id, workspace, *, native=False):
     if not session or SessionManager.is_archived_session(session):
         raise HTTPException(404, '会话不存在、已归档或无法访问')
     metadata = session.metadata or {}
+    if native:
+        from .desktop_inference import require_local_model
+        require_local_model(session)
     if native and (metadata.get('harness') or {}).get('runtime_id', 'tcode-native') != 'tcode-native':
         raise HTTPException(409, '目标模式目前仅支持 TCode 原生 Agent，请先切换到原生模式')
     return session, scope
@@ -177,7 +180,19 @@ async def download_table(session_id: str, goal_id: str, batch_id: str, request: 
 async def start_goal(session_id: str, body: GoalStart, request: Request):
     from ._shared import _delegated_session_lock
     async with _delegated_session_lock(f'goal-control:{session_id}'):
+        if request.headers.get("x-tcode-draft-context"):
+            return await _submit_editor_goal(session_id, body, request, _create_goal, body.objective)
         return await _create_goal(session_id, body, request)
+
+
+async def _submit_editor_goal(session_id, body, request, run, message):
+    from .desktop_drafts import claim_aux, accept_aux
+    session, _ = await scoped_session(request, session_id, body.workspace_id, native=True)
+    ticket = await asyncio.to_thread(claim_aux, request, session, "goal", message)
+    result = await run(session_id, body, request)
+    goal = result["goal"]
+    await asyncio.to_thread(accept_aux, request, session, ticket, goal["id"], goal.get("revision") or 1)
+    return result
 
 
 async def _create_goal(session_id, body, request):
@@ -343,6 +358,8 @@ async def _add_batch(session, scope, goal, body):
 async def goal_action(session_id: str, body: GoalAction, request: Request):
     from ._shared import _delegated_session_lock
     async with _delegated_session_lock(f'goal-control:{session_id}'):
+        if body.action == "guide" and request.headers.get("x-tcode-draft-context"):
+            return await _submit_editor_goal(session_id, body, request, _apply_goal_action, body.note)
         return await _apply_goal_action(session_id, body, request)
 
 

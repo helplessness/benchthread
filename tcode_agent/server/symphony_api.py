@@ -10,7 +10,6 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from ..runtime import TaskRuntimeStore
 from ..runtime.shared_tracker import SharedTracker, TrackerIssueConflict
 from . import workdirs as workdir_utils
 from ._shared import (
@@ -23,7 +22,6 @@ from ._shared import (
     _trigger_symphony_refresh,
 )
 from .workspace_scope import (
-    _resolve_session_workdir,
     _workspace_context_from_request,
 )
 from .issue_records import (
@@ -144,73 +142,6 @@ async def create_symphony_local_issue(
     }
 
 
-async def _reconcile_terminal_symphony_runtimes(
-    issues: list[dict[str, Any]],
-    *,
-    fallback_workdir: str = "",
-) -> None:
-    groups: dict[tuple[str, str, str], dict[str, set[str]]] = {}
-    resolved_workdirs: dict[str, str] = {}
-    for issue in issues:
-        state = str(issue.get("state", "") or "").strip().lower()
-        status = {
-            "done": "collecting",
-            "closed": "collecting",
-            "completed": "collecting",
-            "failed": "failed",
-            "error": "failed",
-            "cancelled": "cancelled",
-            "canceled": "cancelled",
-        }.get(state)
-        if not status:
-            continue
-
-        workspace = (
-            issue.get("workspace")
-            if isinstance(issue.get("workspace"), dict)
-            else {}
-        )
-        resume_data = (
-            issue.get("resume_data")
-            if isinstance(issue.get("resume_data"), dict)
-            else {}
-        )
-        session_id = str(
-            workspace.get("session_id")
-            or resume_data.get("session_id")
-            or ""
-        ).strip()
-        runtime_workdir = str(
-            workspace.get("workdir") or fallback_workdir or ""
-        ).strip()
-        if not runtime_workdir and session_id:
-            if session_id not in resolved_workdirs:
-                resolved_workdirs[session_id] = await _resolve_session_workdir(session_id)
-            runtime_workdir = resolved_workdirs[session_id]
-
-        group = groups.setdefault(
-            (runtime_workdir, session_id, status),
-            {"references": set(), "states": set()},
-        )
-        for value in (issue.get("id"), issue.get("identifier")):
-            text = str(value or "").strip()
-            if text:
-                group["references"].add(text)
-        group["states"].add(state)
-
-    for (runtime_workdir, session_id, status), group in groups.items():
-        await asyncio.to_thread(
-            TaskRuntimeStore.transition_linked_open,
-            group["references"],
-            status=status,
-            phase="terminal_issue_observed",
-            source="symphony_issue_reconcile",
-            session_id=session_id,
-            workdir=runtime_workdir or None,
-            metadata={"issue_states": sorted(group["states"])},
-        )
-
-
 @router.get("/api/symphony/local-issues")
 async def list_symphony_local_issues(
     request: Request,
@@ -235,7 +166,7 @@ async def list_symphony_local_issues(
         **({"query": q} if q else {}),
     )
     enriched = await asyncio.to_thread(_enrich_issue_timelines, selected)
-    await _reconcile_terminal_symphony_runtimes(enriched)
+    # The watcher publishes terminal transitions. Reading a timeline must never claim work.
 
     return {
         "count": len(enriched),

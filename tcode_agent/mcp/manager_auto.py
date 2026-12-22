@@ -321,6 +321,10 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
 
     @classmethod
     def _is_direct_call_allowed(cls, server_name: str) -> bool:
+        from .site_targets import reserved
+        config = cls._server_configs.get(server_name) or {}
+        if reserved(server_name, config.get("url")):
+            return False
         # Explicit bypass for job-protocol runner subprocess.
         if os.getenv("SYMPHONY_ALLOW_NON_DIRECT_MCP", "").strip() == "1":
             return True
@@ -507,6 +511,9 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
 
     @classmethod
     async def initialize(cls, workdir: str = None):
+        from ..maintenance.runtime import background_allowed
+        if not background_allowed():
+            return
         if cls._initialized:
             return
 
@@ -604,6 +611,10 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             raise PermissionError("当前账号或租户不能使用该个人 MCP 绑定")
         if remote_services_paused():
             cls._status[name] = MCPStatus(status='disabled', error='桌面远端服务已暂停')
+            return
+        from .site_targets import reserved
+        if reserved(name, config.get("url")):
+            cls._status[name] = MCPStatus(status="disabled", error="本站受管服务仅通过远程计算入口访问")
             return
         current = cls._clients.get(name)
         if (only_if_missing and config.get("enabled") is not False
@@ -1464,6 +1475,9 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         progress_token: Optional[str] = None,
         _job_worker_token: str | None = None,
     ) -> Any:
+        from ..maintenance.runtime import background_allowed
+        if not background_allowed():
+            raise PermissionError("capability_disabled")
         from ..runtime.async_resume import assert_submission_allowed
         assert_submission_allowed(server_name, tool_name)
         boundary_error = mcp_sandbox_boundary_error(server_name, tool_name)
@@ -1506,6 +1520,8 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             detail = f": {status.error}" if status and status.error else ""
             raise Exception(f"MCP server '{server_name}' not found{detail}")
 
+        from .site_targets import standalone
+        standalone(server_name, client.url)
         # Use header-based session (SDK behavior)
         headers = {
             "Content-Type": "application/json",
@@ -1586,6 +1602,8 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         from fastmcp import Client
         from fastmcp.client.transports import StreamableHttpTransport, SSETransport
         from .dynamic_headers import render
+        from .site_targets import standalone
+        standalone(server_name, cls._server_configs[server_name].get('url'))
         config = cls._server_configs[server_name]
         if config.get('enabled') is False:
             raise ValueError('MCP 服务已停用，未发送请求')

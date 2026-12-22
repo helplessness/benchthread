@@ -1,4 +1,5 @@
 import { preserveRows } from '../utils/preserveRows';
+import { namedSite } from '../siteSession';
 import { RefreshButton } from './PanelToolbar';
 import FeedbackDialog, { confirmAction } from './FeedbackDialog';
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount } from 'solid-js';
@@ -157,7 +158,7 @@ export default function ScheduledTasksWorkspace(props: Props) {
   // Capture the binding the user selected, independently of the five-second refresh.
   let selectedBinding = '';
   const ownTask = (task: ScheduledTask | null) => !task || task.user_id === props.currentUser.user_id;
-  const useFeishu = () => recurring() && ownTask(editingTask()) && notifyFeishu();
+  const useFeishu = () => recurring() && !namedSite && ownTask(editingTask()) && notifyFeishu();
   const feishuHint = () => {
     const info = channel();
     if (!info) return '暂未获取飞书连接状态，请刷新定时任务。';
@@ -571,7 +572,7 @@ export default function ScheduledTasksWorkspace(props: Props) {
                     ? '首次和变化时通知。完整读取或检索的结果与上次相同，只记历史。无法比较时仍通知。'
                     : '正常完成时只记历史。失败、中断、受阻、部分完成或结果不确定时仍通知。'}</p>
                 </Show>
-                <Show when={ownTask(editingTask())}>
+                <Show when={!namedSite && ownTask(editingTask())}>
                   <div class="schedule-feishu-channel">
                     <label><input type="checkbox" name="notify_feishu" checked={useFeishu()}
                       aria-describedby={formId + '-feishu-hint'}

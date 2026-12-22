@@ -47,7 +47,8 @@ def pin_input_file_contract(context, server: str, tool: str, payload: dict) -> d
         if (not isinstance(pointer, str) or not pointer.startswith("/") or len(pointer) > 2048
             or re.search(r"~(?![01])", pointer)
             or field.get("kind") not in {"file", "directory", "file_or_directory"}
-            or field.get("transport") != "artifact" or pointer in pointers):
+            or field.get("transport") != "artifact" or pointer in pointers
+            or any(pointer.startswith(p + "/") or p.startswith(pointer + "/") for p in pointers)):
             raise ValueError("TMCP文件声明字段无效或重复")
         pointers.add(pointer)
     encoded = json.dumps({"files": files}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -74,7 +75,9 @@ def pin_input_file_contract(context, server: str, tool: str, payload: dict) -> d
 
 
 async def prepare_input_file_contract(server: str, tool: str, arguments: dict, context) -> None:
+    from ..mcp.site_targets import standalone
     server, tool, _, _ = _target_arguments(server, tool, arguments)
+    standalone(server)
     from ..mcp.personal_binding import async_entry
     if ((server, tool) not in PUBLISHED_INPUT_TARGETS and not async_entry(server)) or input_file_contract(context, server, tool) is not None:
         return
@@ -174,6 +177,8 @@ def declared_resource_paths(
 ) -> dict[tuple, str] | None:
     """Parse one pinned declaration for both snapshots and transport."""
     server, tool, values, prefix = _target_arguments(server, tool, arguments)
+    from ..mcp.site_targets import standalone
+    standalone(server)
     fields = NATIVE_INPUT_FILES.get((server, tool))
     from ..mcp.personal_binding import async_entry
     if ((server, tool) in PUBLISHED_INPUT_TARGETS or async_entry(server)) and not legacy:

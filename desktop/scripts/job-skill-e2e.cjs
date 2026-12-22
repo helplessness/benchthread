@@ -64,7 +64,7 @@ fixture.listen(0, '127.0.0.1', () => {
   const create = instances.createTestInstance;
   instances.createTestInstance = (...args) => {
     const f = create(...args);
-    const root = f.environment.TCODE_CONFIG_ROOT;
+    const root = f.environment.TCODE_DESKTOP_FIXTURE_DIR;
     fs.mkdirSync(root, { recursive: true });
     fs.writeFileSync(path.join(root, 'tcode.json'), JSON.stringify({
       model:'fixture/desktop-fixture', provider:{fixture:{npm:'@ai-sdk/openai-compatible',

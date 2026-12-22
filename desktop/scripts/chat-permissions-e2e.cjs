@@ -63,7 +63,7 @@ const provider = http.createServer(async (req, res) => {
       if (name === 'review.txt') await heldAutomaticReview;
       text = JSON.stringify({decision: name === 'review-deny.txt' ? 'deny' : 'approve', reason: 'Fixture decision for the named test file.'});
     } else if (tools.length) {
-      const cases = ['ASK_PATH', 'REVIEW_PATH', 'REVIEW_DENY', 'FULL_PATH', 'FULL_CMD',
+      const cases = ['DENY_PATH', 'ASK_PATH', 'REVIEW_PATH', 'REVIEW_DENY', 'FULL_PATH', 'FULL_CMD',
         'HELD_TURN', 'STEER_PATH', 'QUEUED_PATH', 'CHILD_PATH', 'DELEGATE_PATH',
         'CHILD_FULL', 'DELEGATE_FULL', 'ASK_NET', 'REVIEW_NET', 'FULL_NET', 'LIVE_REVIEW', 'SIDE_PATH',
         'PROJECT_READ', 'PROJECT_EXEC', 'GOAL_AUTH', 'HELD_FULL_TURN'];
@@ -104,7 +104,7 @@ const provider = http.createServer(async (req, res) => {
           : tools.includes('bash') ? ['bash', {command:'/usr/bin/curl -fsS '+url}]
           : ['capability_catalog',{action:'activate',tool_ids:['exec']}];
       } else if (label && tools.includes('read')) {
-        const file = {ASK_PATH:'ask', REVIEW_PATH:'review', REVIEW_DENY:'review-deny', FULL_PATH:'full',
+        const file = {DENY_PATH:'ask', ASK_PATH:'ask', REVIEW_PATH:'review', REVIEW_DENY:'review-deny', FULL_PATH:'full',
           STEER_PATH:'steer', QUEUED_PATH:'queued', CHILD_PATH:'child', CHILD_FULL:'child-full', SIDE_PATH:'side'}[label];
         if (label === 'PROJECT_READ') call = ['read', {filePath:'project.txt'}];
         else if (file) call = ['read', {filePath:path.join(external, file+'.txt')}];
@@ -135,7 +135,6 @@ const provider = http.createServer(async (req, res) => {
   }
 });
 
-instances.readTestLogin = () => ({email:'permission@example.invalid',password:'fixture-password-only',userId:'fixture'});
 instances.createTestInstance = (...args) => {
   fixture = createInstance(...args);
   external = path.join(fs.realpathSync(fixture.root), 'external-files');
@@ -146,8 +145,7 @@ instances.createTestInstance = (...args) => {
   for (const name of ['ask','review','review-deny','full','full-cmd','steer','queued','child','child-full','live-review','side']) {
     fs.writeFileSync(path.join(external,name+'.txt'), 'STORED_MARKER_'+name);
   }
-  fixture.environment.TCODE_AUTH_REQUIRED = '0';
-  const config = fixture.environment.TCODE_CONFIG_ROOT;
+  const config = fixture.environment.TCODE_DESKTOP_FIXTURE_DIR;
   fs.mkdirSync(config,{recursive:true});
   fs.writeFileSync(path.join(config,'tcode.json'),JSON.stringify({
     model:'fixture/permissions-fixture',
@@ -241,7 +239,7 @@ app.on('browser-window-created', (_event, win) => win.webContents.on('did-finish
   },modeSelector,full));
   const done = label => until('done '+label, () => run(value => document.body.innerText.includes('DONE_'+value) &&
     !document.querySelector('button[title="中止当前回合及其执行中的工作"]'),label));
-  const approve = (file, child=false, scope='body') => until('manual approval '+file, () => run((target, isChild, root) => {
+  const approve = (file, child=false, scope='body', choice='仅一次') => until('manual approval '+file, () => run((target, isChild, root, decision) => {
     const panel = document.querySelector(root)?.querySelector('.permission-request');
     if (!panel) return false;
     const args = JSON.parse(panel.querySelector('pre').textContent);
@@ -251,9 +249,9 @@ app.on('browser-window-created', (_event, win) => win.webContents.on('did-finish
     if (isChild && !args.source_session_id) throw Error('Missing child approval source');
     const buttons = [...panel.querySelectorAll('button')];
     if (buttons.some(item => item.textContent.trim() === '始终允许')) throw Error('Escalation can only be approved once');
-    buttons.find(item => item.textContent.trim() === '仅一次').click();
+    buttons.find(item => item.textContent.trim() === decision).click();
     return true;
-  },file,child,scope));
+  },file,child,scope,choice));
   const marker = (label, name) => assert.match(toolResults.get(label) || '', new RegExp('STORED_MARKER_'+name));
   try {
     await button('新建任务');
@@ -301,6 +299,13 @@ app.on('browser-window-created', (_event, win) => win.webContents.on('did-finish
     await approve('ask');
     await done('ASK_PATH');
     marker('ASK_PATH','ask');
+    const hidden = !win.isVisible();
+    await send('DENY_PATH');
+    await approve('ask',false,'body','拒绝');
+    await done('DENY_PATH');
+    assert(toolResults.has('DENY_PATH') && !toolResults.get('DENY_PATH').includes('STORED_MARKER_ask'));
+    if (hidden) assert(!win.isVisible());
+    console.log('PASS: same external path, once=1 reject=1, denied marker=0, completion rendered, hidden=' + hidden);
     await send('ASK_NET 用 exec 或 bash 访问测试 HTTP 端点。');
     await approve('ASK_NET');
     await done('ASK_NET');

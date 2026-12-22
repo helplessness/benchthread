@@ -14,6 +14,7 @@ services:
     environment:
       TCODE_CONFIG_ROOT: /config
       TCODE_WORKDIR: /workspace
+      TCODE_SITE_PROFILE: chat
       TCODE_ENV_FILE: /dev/null
       TCODE_MCP_CONFIG: /config/mcp.json
       TCODE_ENTERPRISE_MODE: "1"
@@ -29,6 +30,9 @@ services:
         bind:
           create_host_path: false
       - workspace:/workspace
+      # Keep the independent approval and control DB across container replacement.
+      - operations:/home/tcode
 
 volumes:
   workspace:
+  operations:

@@ -41,6 +41,10 @@ const formatFileSize = (size: number) => {
   return `${(size / 1024 / 1024).toFixed(1)} MB`;
 };
 
+import { namedSite } from '../siteSession';
+
+const packageKey = (s?: SkillCatalogItem | null) => (namedSite ? s?.skill_id : s?.name) || '';
+
 export default function SkillLibrary(props: SkillLibraryProps) {
   const [agents, setAgents] = createSignal<SkillCatalogAgent[]>([]);
   const [skills, setSkills] = createSignal<SkillCatalogItem[]>([]);
@@ -122,7 +126,7 @@ export default function SkillLibrary(props: SkillLibraryProps) {
     setView('active');
     setQuery('');
     const first = skills().find((skill) => stateFor(skill, agentName).enabled);
-    void openSkill(first?.name || '');
+    void openSkill(packageKey(first));
   };
 
   const loadCatalog = async () => {
@@ -140,7 +144,7 @@ export default function SkillLibrary(props: SkillLibraryProps) {
       const first = catalog.skills.find((skill) => skill.agent_states?.[initial]?.enabled);
       if (props.initialSkill && catalog.skills.some(skill => skill.name === props.initialSkill)) {
         setView('all'); setQuery(props.initialSkill); await openSkill(props.initialSkill);
-      } else await openSkill(first?.name || '');
+      } else await openSkill(packageKey(first));
     } catch (err) {
       setError(err instanceof Error ? err.message : '无法加载技能目录');
     } finally {
@@ -154,7 +158,13 @@ export default function SkillLibrary(props: SkillLibraryProps) {
     setMutating(skill.name);
     setError('');
     try {
-      const result = await setSkillActivation(skill.name, agentName, enabled, props.workspaceId);
+      const result = await setSkillActivation(packageKey(skill), agentName, enabled, props.workspaceId);
+      if (namedSite) {
+        const updated = await getSkillCatalog(props.workspaceId);
+        setSkills(updated.skills);
+        await openSkill(enabled ? packageKey(skill) : '');
+        return;
+      }
       setSkills((current) => current.map((item) => (
         item.name === skill.name
           ? { ...item, agent_states: result.agent_states }
@@ -166,11 +176,11 @@ export default function SkillLibrary(props: SkillLibraryProps) {
           : current
       ));
 
-      if (!enabled && view() === 'active' && selectedSkill() === skill.name) {
+      if (!enabled && view() === 'active' && selectedSkill() === packageKey(skill)) {
         const next = skills().find((item) => (
           item.name !== skill.name && stateFor(item, agentName).enabled
         ));
-        await openSkill(next?.name || '');
+        await openSkill(packageKey(next));
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : '无法更新技能状态');
@@ -188,7 +198,7 @@ export default function SkillLibrary(props: SkillLibraryProps) {
       if (nextView === 'disabled') return !state.enabled;
       return true;
     });
-    void openSkill(first?.name || '');
+    void openSkill(packageKey(first));
   };
 
   onMount(() => {
@@ -218,7 +228,7 @@ export default function SkillLibrary(props: SkillLibraryProps) {
           </div>
         </div>
         <div class="flex items-center gap-2 text-xs text-[#8b99a3]">
-          <button type="button" onClick={()=>setInstallOpen(value=>!value)} class="skill-install-button rounded-lg border border-[#486442] bg-[#486442] px-3 py-2 font-semibold text-white hover:bg-[#375532]">从网址安装</button>
+          <Show when={!namedSite}><button type="button" onClick={()=>setInstallOpen(value=>!value)} class="skill-install-button rounded-lg border border-[#486442] bg-[#486442] px-3 py-2 font-semibold text-white hover:bg-[#375532]">从网址安装</button></Show>
           <span class="rounded-full border border-[#2f3a41] bg-[#151b1f] px-3 py-1.5">
             {skills().length} 个技能
           </span>
@@ -325,17 +335,17 @@ export default function SkillLibrary(props: SkillLibraryProps) {
                         <div class="relative">
                           <button
                             type="button"
-                            onClick={() => void openSkill(skill.name)}
-                            aria-current={selectedSkill() === skill.name ? 'true' : undefined}
+                            onClick={() => void openSkill(packageKey(skill))}
+                            aria-current={selectedSkill() === packageKey(skill) ? 'true' : undefined}
                             class={`group w-full rounded-2xl border p-3 pr-16 text-left transition ${
-                              selectedSkill() === skill.name
+                              selectedSkill() === packageKey(skill)
                                 ? 'border-[#38bdf8]/40 bg-[#17232a] shadow-[0_10px_30px_rgba(0,0,0,0.2)]'
                                 : 'border-[#293137] bg-[#13191d] hover:border-[#3b4a53] hover:bg-[#171e22]'
                             }`}
                           >
                             <div class="flex items-start justify-between gap-3">
                               <div class="min-w-0">
-                                <div class="truncate text-sm font-bold text-[#eaf0f4]">{skill.name}</div>
+                                <div class="truncate text-sm font-bold text-[#eaf0f4]">{skill.name}<Show when={namedSite}> · {skill.source} · {skill.version}</Show></div>
                                 <div class="mt-1 line-clamp-2 text-xs leading-5 text-[#8f9da6]">{skill.description || '暂无描述'}</div>
                               </div>
                             </div>

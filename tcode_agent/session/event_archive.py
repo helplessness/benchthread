@@ -10,16 +10,18 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Optional
 
+from . import preflight
+
 
 class EventArchiveStore:
     @classmethod
     def _root(cls, workdir: Optional[str] = None) -> Path:
         root = Path(workdir or os.environ.get("TCODE_WORKDIR") or os.getcwd()) / ".tcode" / "session_events"
-        root.mkdir(parents=True, exist_ok=True)
         return root
 
     @classmethod
     def _connect(cls, workdir: Optional[str] = None) -> sqlite3.Connection:
+        cls._root(workdir).mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(cls._root(workdir) / "archive_index.sqlite3")
         connection.row_factory = sqlite3.Row
         connection.executescript(
@@ -128,6 +130,7 @@ class EventArchiveStore:
     def search(cls, session_id: str, *, query: str = "", event_type: str = "", owner: Optional[dict[str, Any]] = None,
                created_from: Optional[float] = None, created_to: Optional[float] = None, limit: int = 50,
                workdir: Optional[str] = None) -> list[dict[str, Any]]:
+        preflight.check(session_id, workdir)
         if not (cls._root(workdir) / "archive_index.sqlite3").exists():
             return []
         clauses, params, join = ["e.session_id = ?"], [session_id], ""
@@ -145,14 +148,25 @@ class EventArchiveStore:
             value = str((owner or {}).get(field) or "").strip()
             if value:
                 clauses.append(f"e.{field} = ?"); params.append(value)
-        params.append(min(200, max(1, int(limit))))
+        from ..server.server_discovery import configured
+        if not configured():
+            params.append(min(200, max(1, int(limit))))
         connection = cls._connect(workdir)
         try:
             rows = connection.execute(
-                f"SELECT e.* FROM events e{join} WHERE {' AND '.join(clauses)} ORDER BY e.created_at DESC,e.sequence DESC LIMIT ?", params
+                f"SELECT e.* FROM events e{join} WHERE {' AND '.join(clauses)} ORDER BY e.created_at DESC,e.sequence DESC"
+                + ("" if configured() else " LIMIT ?"), params
             ).fetchall()
         finally:
             connection.close()
+        if configured():
+            visible = []
+            for row in rows:
+                if cls.read(row["id"], session_id=session_id, owner=owner, workdir=workdir):
+                    visible.append(row)
+                    if len(visible) >= limit:
+                        break
+            rows = visible
         return [{"archive_event_id": int(row["id"]), "session_id": row["session_id"], "sequence": int(row["sequence"]),
                  "event_type": row["event_type"], "created_at": float(row["created_at"]), "snippet": str(row["search_text"])[:240]}
                 for row in rows]
@@ -160,6 +174,7 @@ class EventArchiveStore:
     @classmethod
     def read(cls, archive_event_id: int, *, session_id: str, owner: Optional[dict[str, Any]] = None,
              workdir: Optional[str] = None) -> Optional[dict[str, Any]]:
+        preflight.check(session_id, workdir)
         if not (cls._root(workdir) / "archive_index.sqlite3").exists():
             return None
         clauses, params = ["id = ?", "session_id = ?"], [int(archive_event_id), session_id]
@@ -181,6 +196,9 @@ class EventArchiveStore:
             event = json.loads(next(line for number, line in enumerate(handle, 1) if number == int(row["line_number"])))
         if event.get("checksum") != row["checksum"] or event.get("checksum") != cls._checksum(event):
             raise RuntimeError("session event archive checksum mismatch")
+        from ..server import site_history
+        if not site_history.archive_allowed(event, session_id, owner):
+            return None
         return event
 
     @classmethod
@@ -193,6 +211,7 @@ class EventArchiveStore:
     ) -> list[dict[str, Any]]:
         """Recover the transcript immediately before the first physical compaction."""
 
+        preflight.check(session_id, workdir)
         index_path = cls._root(workdir) / "archive_index.sqlite3"
         if not index_path.exists():
             return []

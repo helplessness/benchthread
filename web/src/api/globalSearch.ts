@@ -1,5 +1,6 @@
 import type { ResearchProject } from './research';
 import { userFacingTitle } from '../utils/userFacingLabels';
+import { namedSite, pageAvailable } from '../siteSession';
 export type SearchKind = 'session' | 'message' | 'file' | 'protein-run' | 'workflow' | 'paper' | 'wiki' | 'skill' | 'research' | 'scheduled' | 'job';
 export type SearchHit = {
   kind: SearchKind; id: string; title: string; snippet: string;
@@ -102,6 +103,9 @@ export async function searchWorkspace(query: string, workspaceId: string, signal
   const hits: SearchHit[] = [], warnings: string[] = [];
   const found = new Map<number, SearchHit[]>();
   await Promise.all(sources.map(async (source, index) => {
+    if (namedSite && (['远程计算', '蛋白 Run', '文献'].includes(source.label)
+        || (source.label === 'Wiki' && !pageAvailable('wiki'))
+        || (source.label === '定时任务' && !pageAvailable('scheduled')))) return;
     try {
       const result = await source.run();
       found.set(index, result.hits);

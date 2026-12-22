@@ -1,5 +1,7 @@
+import { namedSite, workspaceStorage } from '../siteSession';
 import { createSignal } from 'solid-js';
 import type { SessionExcerpt } from '../api/sessionExcerpt';
+import { desktopPrincipal, editorFor } from './desktopDraft';
 import { generateId } from '../utils/id';
 
 export type AttachedFile = {
@@ -28,6 +30,7 @@ export type StagedGuidance = ComposerDraft & { id: string; mode: 'steer' | 'queu
 type GuidanceSubmission = ComposerDraft & { id: string; mode: 'steer' | 'queue' };
 type ComposerPrediction = { messageId: string; text: string };
 type Entry = ComposerDraft & {
+  sendRevision?: number;
   failed?: FailedSubmission;
   guidance?: GuidanceSubmission;
   stagedGuidance?: StagedGuidance[];
@@ -37,7 +40,8 @@ const [entries, setEntries] = createSignal<Record<string, Entry>>({});
 const prefix = 'tcode-composer-v1:';
 
 export function composerIdentity(): string {
-  try { return localStorage.getItem('tcode_agent_identity_scope') || 'local'; }
+  if (desktopPrincipal()) return desktopPrincipal();
+  try { return workspaceStorage().getItem('tcode_agent_identity_scope') || 'local'; }
   catch { return 'local'; }
 }
 
@@ -88,8 +92,9 @@ export const composerDrafts = {
   get(key: string): Entry {
     const cached = entries()[key];
     if (cached) return cached;
+    if (desktopPrincipal() || key.startsWith('["desktop/')) return { text: '', files: [], structureRefs: [] };
     try {
-      const value = JSON.parse(localStorage.getItem(prefix + key) || '{}');
+      const value = JSON.parse(workspaceStorage().getItem(prefix + key) || '{}');
       return {
         text: typeof value.text === 'string' ? value.text : '',
         roundRef: value.roundRef && ['experiment_id','run_id','research_id'].every(k => typeof value.roundRef[k] === 'string') ? value.roundRef : undefined,
@@ -108,16 +113,31 @@ export const composerDrafts = {
       };
     } catch { return { text: '', files: [], structureRefs: [] }; }
   },
-  update(key: string, patch: Partial<Entry>): void {
-    const value = { ...this.get(key), ...patch };
+  restoreText(key: string, text: string) {
+    if (JSON.parse(key)[0] !== desktopPrincipal()) return;
+    const value = { ...this.get(key), text };
     setEntries(previous => ({ ...previous, [key]: value }));
+  },
+  update(key: string, patch: Partial<Entry>): void {
+    if ((desktopPrincipal() || key.startsWith('["desktop/')) && JSON.parse(key)[0] !== desktopPrincipal()) return;
+    const previous = this.get(key);
+    const value = { ...previous, ...patch };
+    if (namedSite && ['text', 'files', 'roundRef', 'selectedSkills', 'structureRefs'].some(k => k in patch)) {
+      value.sendRevision = (previous.sendRevision || 0) + 1;
+    }
+    setEntries(previous => ({ ...previous, [key]: value }));
+    if (desktopPrincipal()) {
+      if (typeof patch.text === 'string') editorFor(key)?.edit(patch.text);
+      return;
+    }
     try {
       // Binary File objects stay in memory; durable references are revalidated
       // by the session-owned file/artifact boundary when submitted.
-      localStorage.setItem(prefix + key, JSON.stringify(value, (name, field) => name === 'file' ? undefined : field));
+      workspaceStorage().setItem(prefix + key, JSON.stringify(value, (name, field) => name === 'file' ? undefined : field));
     } catch { /* A full/disabled browser store must not erase the live draft. */ }
   },
   accepted(key: string, sent: ComposerDraft): void {
+    if (desktopPrincipal()) return;
     const current = this.get(key);
     if (current.text === sent.text && JSON.stringify(current.files) === JSON.stringify(sent.files)
       && JSON.stringify(current.structureRefs || []) === JSON.stringify(sent.structureRefs || [])) {

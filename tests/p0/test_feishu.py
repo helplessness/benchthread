@@ -340,6 +340,37 @@ def test_stopped_service_and_old_schema(station):
     asyncio.run(m.close())
 
 
+def test_desktop_owner_is_not_an_enterprise_account(station, monkeypatch):
+    from tcode_agent.maintenance.runtime import running
+    from tcode_agent.server import auth, desktop_identity
+    from tcode_agent.server.desktop_launcher import configure_environment
+    from tcode_agent.server.feishu_runtime import TCodeBackend
+
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    configure_environment(station.parent, station, None)
+    backend = TCodeBackend()
+    with running(station, desktop=lambda owner, _: desktop_identity.prepare(owner)):
+        user = auth.desktop_local_user()
+        auth.ensure_auth_store()
+        binding = Binding(tenant_id=user.tenant_id, user_id=user.user_id, workspace_id="w")
+        request = backend.request({"binding": binding.model_dump_json()})
+        assert auth.require_current_user(request) == user
+        for change in (dict(user_id="other"), dict(tenant_id="other")):
+            other = binding.model_copy(update=change)
+            with pytest.raises(HTTPException) as denied:
+                backend.request({"binding": other.model_dump_json()})
+            assert denied.value.status_code == 403
+        with auth._connect() as db:
+            db.execute("UPDATE tenants SET status='disabled'")
+            db.commit()
+            with pytest.raises(HTTPException):
+                backend.request({"binding": binding.model_dump_json()})
+    with pytest.raises(HTTPException):
+        backend.request({"binding": binding.model_dump_json()})
+    monkeypatch.setenv("TCODE_DESKTOP_SINGLE_USER", "0")
+    assert not auth.desktop_local_identity(user.tenant_id, user.user_id)
+
+
 def test_connection_check_does_not_assume_event_delivery(service):
     async def run():
         s = service

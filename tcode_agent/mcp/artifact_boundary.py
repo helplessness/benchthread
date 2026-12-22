@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import mimetypes
 import os
 import copy
 from pathlib import Path
@@ -10,6 +9,7 @@ from typing import Any, Optional
 
 import httpx
 
+from ..artifact_sdk import sdk
 from ..tools.base import ToolContext
 from ..workspace.async_protein_run import (
     _argument_value_may_be_path,
@@ -80,60 +80,19 @@ def _directory_entries(path: Path, *, _open_file=None) -> dict[Path, os.stat_res
     return files
 
 
-class _BoundedMember:
-    """Keep a growing file from sending more than its enumerated size."""
-
-    def __init__(self, stream, size):
-        self.stream = stream
-        self.remaining = size
-
-    def fileno(self):
-        return self.stream.fileno()
-
-    def read(self, size=-1):
-        # Look one byte past the boundary but never pass that byte to HTTPX.
-        size = self.remaining + 1 if size < 0 else min(size, self.remaining + 1)
-        chunk = self.stream.read(size)
-        if len(chunk) > self.remaining or (size and not chunk and self.remaining):
-            raise ArtifactBoundaryError('目录成员大小在上传期间发生变化；未完成文件包')
-        self.remaining -= len(chunk)
-        return chunk
-
-
 async def _upload_directory(path, workspace_id, *, _open_file=None, _check_directory=None, service_id='', _endpoint=None):
     if _check_directory:
         _check_directory()
     files = _directory_entries(path, _open_file=_open_file)
-    from .custom_targets import file_identity
     from ..artifact_transport import _artifact_endpoint
     selected, base, headers = _endpoint or _artifact_endpoint(service_id)
-    async with httpx.AsyncClient(timeout=900, headers=headers, **({"trust_env":False, "follow_redirects":False} if _endpoint else {})) as client:
-        if _check_directory:
-            _check_directory()
-        response = await client.post(base + '/api/v1/bundles', json={'name': path.name, 'workspace_id': workspace_id})
-        response.raise_for_status()
-        from ..artifact_services import bind_artifact_source
-        identifier = bind_artifact_source(response.json(), selected)['bundle_id']
-        for item, expected in files.items():
-            with (_open_file(item) if _open_file else item.open('rb')) as stream:
-                body = stream
-                if _open_file:
-                    if file_identity(os.fstat(stream.fileno())) != file_identity(expected):
-                        raise ArtifactBoundaryError('目录成员在检查后发生变化；未完成文件包')
-                    body = _BoundedMember(stream, expected.st_size)
-                response = await client.put(f'{base}/api/v1/bundles/{identifier}/files',
-                                            params={'relative_path': item.relative_to(path).as_posix()},
-                                            files={'file': (item.name, body)})
-                response.raise_for_status()
-                if _open_file and (body.remaining or
-                                   file_identity(os.fstat(stream.fileno())) != file_identity(expected)):
-                    raise ArtifactBoundaryError('目录成员在上传期间发生变化；未完成文件包')
-        if _check_directory:
-            _check_directory()
-        response = await client.post(f'{base}/api/v1/bundles/{identifier}/complete', json={'expected_files': len(files)})
-        response.raise_for_status()
-        bind_artifact_source(response.json(), selected)
-    return {'kind': 'artifact_bundle', 'bundle_id': identifier, **({'service_id': selected} if selected else {})}
+    sdk()
+    from tcode_artifacts.v1 import send_directory
+    async with httpx.AsyncClient(timeout=900, headers=headers, trust_env=not _endpoint, follow_redirects=False) as client:
+        try:
+            return await send_directory(client, base, selected, path, files, workspace_id, _open_file, _check_directory)
+        except (OSError, ValueError) as exc:
+            raise ArtifactBoundaryError('目录成员或服务身份发生变化，未完成文件包') from exc
 
 
 def _portable_artifact_servers() -> set[str]:
@@ -195,16 +154,11 @@ async def upload_file_as_artifact(
     from ..artifact_transport import _artifact_endpoint
     selected, base, headers = _endpoint or _artifact_endpoint(service_id)
     timeout = float(os.environ.get("TMCP_ARTIFACT_PROXY_TIMEOUT_SECONDS", "900") or 900)
-    media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    sdk()
+    from tcode_artifacts.v1 import send_file
     try:
-        async with httpx.AsyncClient(timeout=timeout, **({"trust_env":False, "follow_redirects":False} if _endpoint else {})) as client:
-            with (_open_file(path) if _open_file else path.open("rb")) as stream:
-                response = await client.post(
-                    f"{base}/api/v1/artifacts",
-                    data={"workspace_id": workspace_id},
-                    files={"file": (path.name, stream, media_type)},
-                    headers=headers,
-                )
+        async with httpx.AsyncClient(timeout=timeout, trust_env=not _endpoint, follow_redirects=False) as client:
+            response = await send_file(client, base, headers, path, workspace_id, _open_file)
     except Exception as exc:
         raise ArtifactBoundaryError(
             f"无法在 MCP 调用前上传本地输入文件 {path.name}: {exc}"
@@ -232,17 +186,19 @@ async def upload_file_as_artifact(
     return {"kind": "artifact", "artifact_id": artifact_id, **({'service_id': selected} if selected else {})}
 
 
-def _reference_services(value):
+def _reference_services(value, *, personal=False):
     if isinstance(value, list):
         for item in value:
-            yield from _reference_services(item)
+            yield from _reference_services(item, personal=personal)
     elif isinstance(value, dict):
         if ((value.get('kind') == 'artifact' and value.get('artifact_id'))
                 or (value.get('kind') in ('artifact_bundle', 'bundle') and value.get('bundle_id'))):
+            if ('space_id' in value or 'version' in value) and not personal:
+                raise ArtifactBoundaryError("请选择与原账号匹配的文件服务，站点引用不能交给共享连接")
             yield value.get('service_id', '')
         else:
             for item in value.values():
-                yield from _reference_services(item)
+                yield from _reference_services(item, personal=personal)
 
 
 async def prepare_mcp_artifact_arguments(
@@ -283,7 +239,7 @@ async def prepare_mcp_artifact_arguments(
         if target_server not in _mapping('TMCP_ARTIFACT_TARGET_SERVICES'):
             artifact_target = configured_alias(target_server, context)
     if artifact_target:
-        for source in _reference_services(arguments):
+        for source in _reference_services(arguments, personal=bool(personal_endpoint)):
             if personal_endpoint:
                 if source != personal_endpoint[0]:
                     raise ArtifactBoundaryError("输入引用与绑定文件服务不匹配")

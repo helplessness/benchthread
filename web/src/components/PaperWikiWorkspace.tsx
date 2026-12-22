@@ -1,3 +1,4 @@
+import { namedSite } from '../siteSession';
 import { confirmAction } from './FeedbackDialog';
 import { installWikiNavigationGuard } from '../utils/wikiNavigationGuard';
 import { restoreWikiPosition, wikiPosition } from '../utils/wikiReadingPosition';
@@ -1035,7 +1036,8 @@ export default function PaperWikiWorkspace(props: Props) {
 
   const loadSharedSources = async () => {
     const scope=scopeKey();
-    const result = await listWikiSharedSources();
+    // Named sites isolate shared reading from chat selection and plugin workspaces.
+    const result = namedSite ? {sources: []} : await listWikiSharedSources();
     if(scope!==scopeKey())return [];
     setSharedSources(result.sources || []);
     if (sourceId() && !(result.sources || []).some((item) => item.source_id === sourceId())) {

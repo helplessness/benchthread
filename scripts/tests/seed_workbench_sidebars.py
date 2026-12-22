@@ -211,8 +211,17 @@ async def seed(root):
             not (runtime / ".tcode/sessions.sqlite").exists() and
             Path.home().resolve() == root / "home" and os.environ.get("TCODE_DESKTOP_TEST_INSTANCE") == "1"):
         raise ValueError("Only disposable Desktop profiles are accepted")
-    os.environ["TCODE_WORKDIR"] = str(runtime)
-    os.environ["TCODE_USER_WORKDIRS_ROOT"] = str(runtime / "workdirs")
+    from tcode_agent.maintenance.runtime import running
+    from tcode_agent.server import desktop_identity
+    from tcode_agent.server.desktop_launcher import configure_environment
+    configure_environment(Path(__file__).resolve().parents[2], runtime, None)
+    with running(runtime, desktop=lambda owner, _: desktop_identity.prepare(owner)) as owner:
+        tenant, user = desktop_identity.verify(owner)
+        os.environ.update(TCODE_DEFAULT_USER_ID=user, TCODE_DEFAULT_TENANT_ID=tenant)
+        return await populate(runtime)
+
+
+async def populate(runtime):
     entry = workdirs.create_user_workdir(str(runtime), workdirs.default_workspace_id())
     workspace = Path(entry["path"]).resolve()
     if not workspace.is_relative_to(runtime / "workdirs"):
@@ -225,6 +234,13 @@ async def seed(root):
     library.mkdir()
     upload = workspace / "upload"
     upload.mkdir(exist_ok=True)
+    # Desktop only discovers skills within the profile and its workspace.
+    skill = workspace / ".tcode/skills/sidebar-reading"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: sidebar-reading\ndescription: 整理阅读材料的章节信息\n---\n列出文档中的章节标题。\n",
+        encoding="utf-8",
+    )
     plugin = workspace / ".tcode/plugins/evidence-assistant"
     shutil.copytree(DOCS.parents[1] / "examples/plugins/evidence-assistant", plugin)
     with (workspace / ".tcode/plugins.json").open("x", encoding="utf-8") as stream:
@@ -270,7 +286,7 @@ async def seed(root):
                           "target_tool": "document_check", "delivery_status": "delivered"})
     project = study(workspace, session_id, owner, docs)
     registry = tasks(workspace, session_id, owner, docs)
-    with (root / "sidebar-registry.json").open("x", encoding="utf-8") as f:
+    with (runtime.parent / "sidebar-registry.json").open("x", encoding="utf-8") as f:
         json.dump(registry, f)
     blocks = [reading_canvas(workspace, owner, session_id, docs), comparison(workspace, session_id, docs),
               reading_page(workspace, owner, session_id, docs)]

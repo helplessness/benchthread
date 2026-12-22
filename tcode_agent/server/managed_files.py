@@ -41,7 +41,9 @@ def opened(root, path):
         except OSError as exc:
             raise HTTPException(404, 'Workspace file unavailable') from exc
         with os.fdopen(fd, 'rb') as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            from .server_discovery import configured
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or configured() and info.st_nlink != 1:
                 raise HTTPException(400, 'Expected a regular file')
             yield stream
 

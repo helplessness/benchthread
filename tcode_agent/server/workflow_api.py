@@ -8,6 +8,10 @@ import hashlib
 import json
 import logging
 import os
+from ..maintenance.runtime import background_allowed
+from .. import desktop_scope
+from . import desktop_workflows as local_flow
+from ..research.config import load_research_settings
 import re
 import time
 import uuid
@@ -265,6 +269,13 @@ async def list_workflow_drafts(
     scope = Scope()
     scope.session_id, scope.workdir_name, scope.workdir_path = session_id, workdir_name, workdir_path
     context, workdir = await _workflow_draft_scope(scope, request)
+    if desktop_scope.managed():
+        def read_drafts():
+            drafts = WorkflowDraftStore.list(user_id=context.user_id, workdir=workdir)
+            return local_flow.actions.listing(drafts, workdir, session_id)
+
+        drafts = await asyncio.to_thread(read_drafts)
+        return {"drafts": drafts, "count": len(drafts), "workdir": workdir}
     drafts = WorkflowDraftStore.list(user_id=context.user_id, workdir=workdir, session_id=session_id)
     # A draft's lifecycle follows its run after confirmation.  Persist the
     # derived state here so closing/reopening the desktop cannot leave a
@@ -311,6 +322,10 @@ async def create_workflow_draft(payload: WorkflowDraftCreateRequest, request: Re
     goal = str(payload.goal or "").strip()
     if not goal:
         raise HTTPException(400, "workflow draft goal is required")
+    if not payload.template:
+        from . import site_policy
+        if site_policy.configured() and not site_policy.isolated():
+            raise HTTPException(403, "本站未启用工作流规划，可编辑已有草稿")
     model = str(payload.model or "").strip()
     try:
         template = dict(payload.template or {}) or await _generate_temporary_workflow(
@@ -349,6 +364,9 @@ async def _edit_workflow_draft(draft_id: str, payload: Any, request: Request, ac
     context, workdir = await _workflow_draft_scope(payload, request)
 
     def write():
+        if desktop_scope.managed():
+            with local_flow.errors():
+                return local_flow.actions.edit(workdir, draft_id, payload.expected_revision, payload, action=action)
         with WorkflowDraftStore.locked(draft_id, user_id=context.user_id, workdir=workdir,
                                        expected_revision=payload.expected_revision) as draft:
             WorkflowDraftStore.edit_locked(draft, payload, workdir=workdir, action=action)
@@ -375,6 +393,9 @@ async def workflow_draft_versions(
     context, workdir = await _workflow_draft_scope(scope, request)
 
     def read():
+        if desktop_scope.managed():
+            with local_flow.errors():
+                return local_flow.actions.read_draft(workdir, draft_id)
         return WorkflowDraftStore.load_record(draft_id, user_id=context.user_id, workdir=workdir)
 
     try:
@@ -402,6 +423,10 @@ async def delete_workflow_draft(
     scope = Scope()
     scope.session_id, scope.workdir_name, scope.workdir_path = session_id, workdir_name, workdir_path
     context, workdir = await _workflow_draft_scope(scope, request)
+    if desktop_scope.managed():
+        with local_flow.errors():
+            local_flow.actions.edit(workdir, draft_id, expected_revision)
+            return {"deleted": True, "draft_id": draft_id}
     try:
         if not WorkflowDraftStore.delete(draft_id, user_id=context.user_id, workdir=workdir,
                                         expected_revision=expected_revision):
@@ -424,6 +449,8 @@ async def _run_workflow_draft(
     draft_id: str, payload: WorkflowDraftRunRequest, request: Request, *, restart: bool,
 ):
     context, workdir = await _workflow_draft_scope(payload, request)
+    if desktop_scope.managed():
+        return await local_flow.perform(workdir, draft_id, "restart" if restart else "confirm", payload)
     try:
         # No await between checking the displayed revision and linking the run.
         with WorkflowDraftStore.locked(
@@ -500,6 +527,8 @@ async def save_temporary_workflow_as_private_draft(
     draft_id: str, payload: WorkflowDraftActionRequest, request: Request,
 ):
     context, workdir = await _workflow_draft_scope(payload, request)
+    if desktop_scope.managed():
+        return await local_flow.perform(workdir, draft_id, "save", payload)
     draft = WorkflowDraftStore.get(draft_id, user_id=context.user_id, workdir=workdir)
     if draft is None:
         raise HTTPException(404, f"workflow draft not found: {draft_id}")
@@ -547,6 +576,8 @@ async def publish_private_workflow_draft(
     draft_id: str, payload: WorkflowDraftActionRequest, request: Request,
 ):
     context, workdir = await _workflow_draft_scope(payload, request)
+    if desktop_scope.managed():
+        return await local_flow.perform(workdir, draft_id, "publish", payload)
     draft = WorkflowDraftStore.get(draft_id, user_id=context.user_id, workdir=workdir)
     if draft is None:
         raise HTTPException(404, f"workflow draft not found: {draft_id}")
@@ -589,6 +620,38 @@ async def publish_private_workflow_draft(
     }
 
 
+
+@router.get("/api/workflow/drafts/{draft_id}/operations/{operation_id}")
+async def workflow_draft_decision(draft_id: str, operation_id: str, request: Request,
+                                   session_id: str, workdir_name: str):
+    if not desktop_scope.managed():
+        raise HTTPException(404)
+    context = _workspace_context_from_request(request, workdir_name=workdir_name)
+    workdir = await _resolve_workflow_workdir(session_id=session_id, workdir_name=workdir_name, context=context)
+    return local_flow.decision(workdir, draft_id, operation_id)
+
+
+@router.post("/api/workflow/drafts/{draft_id}/operations/{operation_id}/{action}")
+async def resolve_workflow_decision(draft_id: str, operation_id: str, action: str, request: Request,
+                                     session_id: str, workdir_name: str):
+    if not desktop_scope.managed() or action not in {"continue", "abandon"}:
+        raise HTTPException(404)
+    context = _workspace_context_from_request(request, workdir_name=workdir_name)
+    workdir = await _resolve_workflow_workdir(session_id=session_id, workdir_name=workdir_name, context=context)
+    return await local_flow.perform(workdir, draft_id, action, operation_id)
+
+
+@router.get("/api/workflow/templates/{template_key}")
+async def get_private_template(template_key: str, request: Request, session_id: str, workdir_name: str):
+    if not desktop_scope.managed():
+        raise HTTPException(404)
+    data = await list_workflow_templates(request, False, session_id, workdir_name, "")
+    for item in data["templates"]:
+        if item["template_key"] == template_key:
+            return {"template": item}
+    raise HTTPException(404, "template_unavailable")
+
+
 @router.get("/api/workflow/templates")
 async def list_workflow_templates(
     request: Request,
@@ -604,6 +667,8 @@ async def list_workflow_templates(
         session_id=session_id, workdir_name=workdir_name,
         workdir_path=workdir_path, context=context,
     )
+    if desktop_scope.managed():
+        return local_flow.template_list(workdir, include_disabled)
     with registry_workspace(workdir):
         await PluginManager.get_global(workdir=workdir, ensure_configured=False)
         templates = []
@@ -659,7 +724,13 @@ def _active_workflow_template_run_refs(template_key: str) -> list[dict[str, str]
 
 @router.post("/api/workflow/templates")
 async def create_workflow_template(payload: WorkflowTemplateUpsertRequest, request: Request):
-    _require_tenant_admin(request)
+    if not getattr(request.state, "site_principal", None):
+        _require_tenant_admin(request)
+    if desktop_scope.managed():
+        _, workdir = await _workflow_draft_scope(payload, request)
+        key = str(payload.template.get("template_key") or "").strip()
+        return local_flow.change_template(workdir, key, payload.operation_id, payload.expected_template_version,
+                                          value=payload.template, overwrite=bool(payload.overwrite))
     try:
         template = WorkflowTemplateRegistry.save_template(
             payload.template,
@@ -682,7 +753,15 @@ async def update_workflow_template(
     payload: WorkflowTemplateUpsertRequest,
     request: Request,
 ):
-    _require_tenant_admin(request)
+    if not getattr(request.state, "site_principal", None):
+        _require_tenant_admin(request)
+    if desktop_scope.managed():
+        _, workdir = await _workflow_draft_scope(payload, request)
+        key = str(payload.template.get("template_key") or "").strip()
+        if key != template_key:
+            raise HTTPException(400, {"code": "invalid_request"})
+        return local_flow.change_template(workdir, key, payload.operation_id, payload.expected_template_version,
+                                          value=payload.template, overwrite=bool(payload.overwrite))
     requested_key = str(template_key or "").strip()
     body_key = str((payload.template or {}).get("template_key") or "").strip()
     if requested_key and body_key and requested_key != body_key:
@@ -709,8 +788,15 @@ async def delete_workflow_template(
     template_key: str,
     request: Request,
     force: bool = Query(default=False),
+    session_id: str = "", workdir_name: str = "", operation_id: str = "",
+    expected_template_version: Optional[int] = None,
 ):
-    _require_tenant_admin(request)
+    if not getattr(request.state, "site_principal", None):
+        _require_tenant_admin(request)
+    if desktop_scope.managed():
+        context = _workspace_context_from_request(request, workdir_name=workdir_name)
+        workdir = await _resolve_workflow_workdir(session_id=session_id, workdir_name=workdir_name, context=context)
+        return local_flow.change_template(workdir, template_key, operation_id, expected_template_version, force=force)
     normalized = str(template_key or "").strip()
     try:
         path = WorkflowTemplateRegistry.template_path(normalized)
@@ -1587,6 +1673,8 @@ def _recover_workflow_interrupted_stages(
     *,
     process_restarted: bool = False,
 ) -> WorkflowRun:
+    if not background_allowed():
+        return run
     if (
         run.status == "blocked"
         and dict((run.metadata or {}).get("runtime_applicability") or {}).get("status")
@@ -1617,9 +1705,11 @@ def _recover_workflow_interrupted_stages(
 def recover_desktop_workflows_on_startup(server_workdir: str) -> int:
     """Recover and continue durable local workflows after a desktop restart."""
 
-    if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
+    if not background_allowed() or os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
         return 0
-    root = Path(server_workdir).expanduser().resolve(strict=False)
+    from ..maintenance.paths import require_root
+    settings = load_research_settings()
+    root = require_root(server_workdir)
     workdirs = {root}
     for item in SessionSQLiteStore.list_workspace_metadata(str(root)):
         raw = str(item.get("workdir") or "").strip()
@@ -1634,7 +1724,16 @@ def recover_desktop_workflows_on_startup(server_workdir: str) -> int:
 
     scheduled = 0
     for target in workdirs:
+        if desktop_scope.managed():
+            try:
+                local_flow.actions.recover(str(target), _temporary_workflow_inputs)
+            except (ValueError, OSError):
+                continue
         for run in WorkflowRunManager.list_runs(workdir=str(target)):
+            if desktop_scope.managed() and run.metadata.get("workflow_draft_id"):
+                # A previous device/tool invocation is not known to be repeatable.
+                if run.status != "queued" or not local_flow.actions.visible(run, str(target), writable=True):
+                    continue
             status = str(getattr(run, "status", "") or "").strip().lower()
             if status not in {"queued", "running", "validating"}:
                 continue
@@ -1648,6 +1747,8 @@ def recover_desktop_workflows_on_startup(server_workdir: str) -> int:
                     scheduled += 1
             except Exception as exc:
                 print(f"[workflow] desktop startup recovery failed for {run.run_id}: {exc}")
+        if not settings.continuation_active or not settings.database_path(str(target)).is_file():
+            continue
         try:
             from ..research import ResearchContinuationStore
             for run in ResearchContinuationStore.advance_all(str(target)):
@@ -1659,6 +1760,8 @@ def recover_desktop_workflows_on_startup(server_workdir: str) -> int:
 
 
 def _sync_workflow_async_waiting_run(run: WorkflowRun, workdir: str) -> WorkflowRun:
+    if not background_allowed():
+        return run
     run = _recover_workflow_interrupted_stages(run, workdir)
     return workflow_runtime.sync_workflow_async_waiting_run(
         run,
@@ -1905,6 +2008,9 @@ async def _start_workflow_auto_continue_background(
         ready, _reason = _workflow_run_ready_for_auto_continue(run, workdir=workdir)
         if not ready:
             return
+        if not local_flow.actions.claim_dispatch(run, workdir):
+            final_run = None
+            return
 
         try:
             # Stage execution owns its own bootstrap. Agent stages create only
@@ -1964,7 +2070,8 @@ async def _start_workflow_auto_continue_background(
         if final_run is not None and str(status_text).lower() in {"completed", "failed", "error", "cancelled", "canceled", "terminated"}:
             research_id = str(dict(final_run.metadata or {}).get("research_id") or "")
             owner = dict(final_run.metadata or {})
-            if research_id and all(owner.get(key) for key in ("tenant_id", "user_id", "workspace_id")):
+            if (research_id and load_research_settings().continuation_active
+                    and all(owner.get(key) for key in ("tenant_id", "user_id", "workspace_id"))):
                 try:
                     from ..research import ResearchContinuationStore, ResearchDerivationEngine, ResearchExperimentStore
                     experiments = ResearchExperimentStore.list_experiments(
@@ -2011,6 +2118,12 @@ def _schedule_workflow_auto_continue(
     run_id: str,
     workdir: str,
 ) -> bool:
+    if not background_allowed():
+        return False
+    if desktop_scope.managed():
+        current = WorkflowRunManager.get(run_id, workdir=workdir)
+        if not current or current.session_id != session_id or not local_flow.actions.visible(current, workdir, writable=True):
+            return False
     runtime = ServerState.sessions.get(session_id)
     if not isinstance(runtime, dict):
         # A workflow can be created from the workspace panel before the parent
@@ -2027,6 +2140,13 @@ def _schedule_workflow_auto_continue(
             return False
         if not isinstance(runtime, dict):
             return False
+
+    if desktop_scope.managed() and not desktop_scope.managed():
+        binding = desktop_scope.scope(workdir)
+        fields = {k: binding[k] for k in ("tenant_id", "user_id", "workspace_id")}
+        if any(runtime.get(k) and runtime[k] != v for k, v in fields.items()):
+            return False
+        runtime.update(fields)
 
     tasks = runtime.setdefault("workflow_auto_continue_tasks", {})
     if not isinstance(tasks, dict):
@@ -2076,6 +2196,10 @@ def _schedule_workflow_auto_continue(
 
 
 def _schedule_workflow_auto_continue_for_run(run: WorkflowRun, *, workdir: str) -> bool:
+    if not background_allowed():
+        return False
+    if desktop_scope.managed() and not local_flow.actions.visible(run, workdir, writable=True):
+        return False
     try:
         run = _recover_workflow_interrupted_stages(run, workdir)
     except Exception:
@@ -3061,6 +3185,7 @@ async def list_workflow_runs(
     sync: bool = Query(default=False),
     auto_continue: bool = Query(default=False),
 ):
+    local_flow.query_only(sync, auto_continue)
     workspace_context = _workspace_context_from_request(request, workdir_name=workdir_name)
     target_workdir = await _resolve_workflow_workdir(
         session_id=session_id,
@@ -3068,18 +3193,30 @@ async def list_workflow_runs(
         workdir_path=workdir_path,
         context=workspace_context,
     )
-    runs = await asyncio.to_thread(
-        WorkflowRunManager.list_runs,
-        session_id=str(session_id or "").strip() or None,
-        template_key=str(template_key or "").strip() or None,
-        status=str(status or "").strip() or None,
-        workdir=target_workdir,
-    )
+    def read_runs():
+        rows = WorkflowRunManager.list_runs(
+            session_id=str(session_id or "").strip() or None,
+            template_key=str(template_key or "").strip() or None,
+            status=str(status or "").strip() or None,
+            workdir=target_workdir,
+        )
+        if not desktop_scope.managed():
+            return rows
+        # Session verification may contend with a journal write. Keep it in the
+        # read worker where it can wait for the same lock without blocking UI calls.
+        hidden = {
+            sid for sid in {row.session_id for row in rows if row.session_id}
+            if desktop_scope.session_record(sid, directory=target_workdir)[2].get("side_question")
+        }
+        return [row for row in rows if row.session_id not in hidden]
+
+    runs = await asyncio.to_thread(read_runs)
     response_runs: list[WorkflowRun] = []
     for item in runs:
-        actor = await SessionManager.get(item.session_id)
-        if actor and (actor.metadata or {}).get("side_question"):
-            continue
+        if not desktop_scope.managed():
+            actor = await SessionManager.get(item.session_id)
+            if actor and (actor.metadata or {}).get("side_question"):
+                continue
         current = item
         # Completion already delivers the chat summary. Listing historical drafts
         # must not queue behind that model call or regenerate it on every refresh.
@@ -3374,6 +3511,7 @@ async def get_workflow_run(
     sync: bool = Query(default=False),
     auto_continue: bool = Query(default=False),
 ):
+    local_flow.query_only(sync, auto_continue)
     workspace_context = _workspace_context_from_request(request, workdir_name=workdir_name)
     target_workdir = await _resolve_workflow_workdir(
         session_id=session_id,
@@ -3473,6 +3611,8 @@ async def delete_workflow_run(
     except ValueError as exc:
         raise HTTPException(409, str(exc))
     for draft in WorkflowDraftStore.list(user_id=workspace_context.user_id, workdir=target_workdir):
+        if desktop_scope.managed():
+            break
         if str(draft.get("source_run_id") or "") == run_id:
             WorkflowDraftStore.transition(
                 str(draft.get("draft_id") or ""), status="terminated",

@@ -191,7 +191,8 @@ def configured_jev(workdir, *, goal_rsi=False):
             if not os.environ.get("TCODE_CONFIG_ROOT", "").strip() or not valid_jev(protocol, model):
                 raise ValueError("invalid vJev selection")
             return Jev(protocol, model, "", vjev_base(base))
-        key = os.getenv("TCODE_DESKTOP_MODEL_" + sid.replace("-", "_").upper() + "_KEY", "")
+        from ..config.options import model_key
+        key = model_key("TCODE_DESKTOP_MODEL_" + sid.replace("-", "_").upper() + "_KEY", base_url=base)
     else:
         if goal_rsi:
             return None  # Only the trusted desktop service editor has a consent switch.

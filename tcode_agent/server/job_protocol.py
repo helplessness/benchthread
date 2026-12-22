@@ -105,12 +105,21 @@ def _unwrap(result):
     raise ValueError("远端任务工具必须返回 JSON 对象")
 
 
-def _client(target, context=None, timeout=20):
+def _client_dependencies():
+    """Import client dependencies without credentials, discovery or network activity."""
     from fastmcp import Client
     from fastmcp.client.transports import StreamableHttpTransport
     from ..mcp.manager_auto import MCPManager
     from ..mcp.personal_binding import personal_http_transport_options
 
+    return Client, StreamableHttpTransport, MCPManager, personal_http_transport_options
+
+
+def _client(target, context=None, timeout=20, *, station=False):
+    if not station:
+        from ..mcp.site_targets import standalone
+        standalone(target.get('server'),target.get('url'))
+    Client, StreamableHttpTransport, MCPManager, personal_http_transport_options = _client_dependencies()
     headers = MCPManager._resolve_header_environment(target.get("headers", {}))
     if target.get("token"):
         headers["Authorization"] = "Bearer " + target["token"]
@@ -121,7 +130,14 @@ def _client(target, context=None, timeout=20):
         raise ValueError("异步调用上下文与已批准的 Header 规则不一致")
     if context is not None:
         headers.update(render(rules, supplied.get("values", {})))
-    transport = StreamableHttpTransport(target["url"], headers=headers, **personal_http_transport_options(target))
+    options = personal_http_transport_options(target)
+    if station:
+        # Operator-pinned local MCPs must never forward a task credential on a redirect or proxy.
+        import httpx
+        def direct(**kw):
+            return httpx.AsyncClient(**{**kw, "follow_redirects": False, "trust_env": False})
+        options = {"httpx_client_factory": direct}
+    transport = StreamableHttpTransport(target["url"], headers=headers, **options)
     return Client(transport, timeout=timeout, init_timeout=20)
 
 
@@ -319,7 +335,7 @@ class JobProtocol:
                 raise ValueError("不支持的工具结果契约")
             for field in tool.get("files", []):
                 if (not isinstance(field, dict) or not str(field.get("pointer", "")).startswith("/")
-                        or field.get("kind") not in {"file", "directory"} or field.get("transport") != "artifact"):
+                        or field.get("kind") not in {"file", "directory", "file_or_directory"} or field.get("transport") != "artifact"):
                     raise ValueError("文件字段只允许已声明的 Artifact 引用")
         if not all(isinstance(method, str) and IDENTIFIER.fullmatch(method) for method in methods):
             raise ValueError("远端异步任务方法无效")
@@ -340,6 +356,8 @@ class JobProtocol:
         server, name = data.get("target_server") or data.get("server"), data.get("target_tool") or data.get("tool")
         if not isinstance(server, str) or not isinstance(name, str):
             raise ValueError("缺少计算目标或工具")
+        from ..mcp.site_targets import standalone
+        standalone(server)
         if server.startswith("plugin-"):
             scope = self.scope(data)
             active = self.registration(server)
@@ -412,8 +430,12 @@ class JobProtocol:
                       "required": schema.get("required", []), "validation": {"valid": not errors, "errors": errors}}
             if data.get("detail") == "full":
                 result["input_schema"] = schema
+            if "files" in tool or "credential_binding" in target:
+                # Site-managed entries already require an explicit list at admission. Legacy
+                # personal connections have historically omitted files for JSON-only tools.
+                files = tool["files"] if "files" in tool else []
+                result.update(_file_contract(target["server"], tool["name"], files))
             if "credential_binding" in target:
-                result.update(_file_contract(target["server"], tool["name"], tool.get("files", [])))
                 result["binding_fingerprint"] = target["credential_fingerprint"]
             rules = target.get("dynamic_headers")
             if rules:
@@ -429,10 +451,17 @@ class JobProtocol:
 
     def load(self, db, job_id):
         row = db.execute("SELECT data FROM jobs WHERE id=?", (job_id,)).fetchone()
-        return json.loads(row[0]) if row else None
+        job = json.loads(row[0]) if row else None
+        if job and job.get("managed"):
+            raise ValueError("本站受管任务请使用站点任务接口")
+        return job
 
     def save(self, db, job):
-        db.execute("INSERT OR REPLACE INTO jobs VALUES (?, ?)", (job["job_id"], _json(job)))
+        if job.get("managed") or not db.execute(
+            "INSERT INTO jobs(id,data) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data "
+            "WHERE coalesce(json_extract(jobs.data,'$.managed'),0)=0", (job["job_id"], _json(job))
+        ).rowcount:
+            raise ValueError("站点任务不能由普通连接改写")
 
     @staticmethod
     def receipt(job):
@@ -448,7 +477,7 @@ class JobProtocol:
     def lookup_submission(self, data):
         with self.db() as db:
             job = self.load(db, self.submission_id(data))
-        if not job:
+        if not job or job.get("managed"):
             return {"submission_state": "unknown"}
         return {**self.receipt(job), "job_token": job["job_token"]}
 
@@ -461,7 +490,7 @@ class JobProtocol:
 
         def existing(db):
             job = self.load(db, job_id)
-            if job and job["digest"] != digest:
+            if job and (job.get("managed") or job["digest"] != digest):
                 raise ValueError("同一任务标识不可改动获批参数")
             return job
 
@@ -503,7 +532,7 @@ class JobProtocol:
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             job = self.load(db, identifier)
-            if job["status"] != "queued":
+            if job.get("managed") or job["status"] != "queued":
                 return
             job["status"] = "running"
             self.save(db, job)
@@ -590,7 +619,7 @@ class JobProtocol:
         with self.db() as db:
             job = self.load(db, identifier) if isinstance(identifier, str) else None
         token = data.get("job_token")
-        if (not job or not isinstance(token, str) or not hmac.compare_digest(token.encode(), job["job_token"].encode())
+        if (not job or job.get("managed") or not isinstance(token, str) or not hmac.compare_digest(token.encode(), job["job_token"].encode())
                 or data.get("process_id") not in (None, "", job["process_id"])
                 or any(value and value != expected for value, expected in zip(self.scope(data), job["scope"]))):
             raise ValueError("任务不存在或凭据不匹配")
@@ -698,6 +727,14 @@ class JobProtocol:
         return receipt
 
 
+async def submit_authorized(protocol, data):
+    """submit_job after checking a worker credential or the station's private owner lease."""
+    try:
+        return await protocol.submit(data)
+    except ValueError as exc:
+        return {"submission_state": "not_sent", "error": str(exc)}
+
+
 def create_app(protocol, token, registry_token, host, worker_token):
     from fastmcp import FastMCP
     from fastmcp.server.dependencies import get_http_headers
@@ -782,10 +819,7 @@ def create_app(protocol, token, registry_token, host, worker_token):
     async def submit_job(input: dict) -> dict:
         """Submit an authorized asynchronous task with a stable run ID."""
         require_worker()
-        try:
-            return await protocol.submit(input)
-        except ValueError as exc:
-            return {"submission_state": "not_sent", "error": str(exc)}
+        return await submit_authorized(protocol, input)
 
     @server.tool
     async def lookup_job_submission(input: dict) -> dict:
@@ -812,6 +846,12 @@ def create_app(protocol, token, registry_token, host, worker_token):
 
 
 async def serve():
+    from ..maintenance.runtime import running
+    with running(os.environ.get("TCODE_WORKDIR"), worker=True):
+        await _serve_owned()
+
+
+async def _serve_owned():
     import threading
     import uvicorn
 

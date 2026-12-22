@@ -297,6 +297,8 @@ module.exports = async function populated({wc,run,until,box,visible,click,captur
   await press(reload,'重新读取');
   await click('dialog[data-tone=warning] .feedback-primary','放弃并重新读取');
   await gone(candidatePick+' input:checked');
+  // The comparison form unmounts while the saved selection is fetched.
+  await visible(reason);
   assert.equal(await run(s=>document.querySelector(s).value,reason),'');
   await press(candidatePick);
   await field(reason,'保存在临时会话中的选择');

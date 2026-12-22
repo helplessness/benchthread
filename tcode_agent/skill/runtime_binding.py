@@ -51,6 +51,13 @@ def skill_allowed_for_agent(
     agent_name: str,
     workdir: Optional[str] = None,
 ) -> bool:
+    from ..server.server_discovery import configured
+    if configured():
+        from .site_catalog import current
+        info = current(skill_name, workdir, agent_name)
+        if not info or not agent_name:
+            return False
+        skill_name = info.name
     binding = skill_runtime_binding(skill_name)
     normalized_agent = str(agent_name or "").strip().lower()
     if binding is not None and binding.agent.lower() != normalized_agent:

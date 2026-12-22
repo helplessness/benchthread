@@ -14,6 +14,9 @@ const args = fixture
   ? [path.join(__dirname, process.argv[3]), ...process.argv.slice(4)]
   : [path.resolve(__dirname, '..'), ...process.argv.slice(2)];
 if (independent && !args.includes('--test-instance')) args.push('--test-instance');
+// Select Chromium's test key before Electron starts, including fixtures
+// that do not import main.cjs. This launcher is never used by the daily app.
+if (process.platform === 'darwin') args.unshift('--use-mock-keychain');
 let executable = require('electron');
 if (process.platform === 'darwin' && (!visible || independent)) {
   // A private bundle can opt out of the Dock even before Electron loads JS.

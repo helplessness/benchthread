@@ -1,3 +1,6 @@
+import { desktopPrincipal } from '../stores/desktopDraft';
+import { siteScope } from '../siteSession';
+const workflowPrincipal = () => desktopPrincipal() || siteScope();
 import {
   invalidateWorkflowRunCache,
   invalidateWorkflowTemplateCache,
@@ -29,6 +32,7 @@ export type WorkflowStageTemplate = {
 };
 
 export type WorkflowTemplate = {
+  source?: 'private' | 'builtin' | 'plugin';
   version?: number;
   template_key: string;
   display_name: string;
@@ -152,6 +156,12 @@ export type WorkflowStageEvidence = {
   counts: { evidence: number; validation_checks: number; artifacts: number };
 };
 
+type WorkflowDecision = { operation_id: string; revision: number; action: string; status: string; run_id?: string };
+type ActionVersion = {
+  expected_revision?: number; operation_id?: string; expected_run_version?: number;
+  previous_run_id?: string; source_run_id?: string; saved_template_digest?: string;
+  expected_template_version?: number;
+};
 export type WorkflowDefinition = {
   revision: number;
   kind: 'initial' | 'manual' | 'auto' | 'restore';
@@ -171,6 +181,11 @@ export type WorkflowDraft = {
     error?: string;
   };
   desktop_scope?: { workspace_id: string; generation: number };
+  check_state?: 'unknown';
+  pending?: { operation_id: string; action: string; binding: string };
+  last_decision?: WorkflowDecision;
+  source_run_version?: number;
+  saved_template_digest?: string;
   draft_id: string;
   owner_user_id: string;
   session_id: string;
@@ -191,9 +206,13 @@ export class WorkflowDraftConflict extends Error {}
 async function workflowDraftRequest(path: string, init?: RequestInit) {
   const resp = await fetch(`${API_BASE}${path}`, init);
   const data = await resp.json().catch(() => ({}));
+  if (resp.status === 404 && data?.detail?.code === 'operation_unknown' && !init?.method) {
+    return {code: 'operation_unknown'};
+  }
   if (!resp.ok) {
     const message = workflowApiError(data, '临时 Workflow 操作失败');
-    if (resp.status === 409 && data?.detail?.error === 'workflow_draft_revision_conflict') throw new WorkflowDraftConflict(message);
+    if (resp.status === 409 && (data?.detail?.error === 'workflow_draft_revision_conflict'
+      || data?.detail?.code === 'version_conflict')) throw new WorkflowDraftConflict(message);
     throw new Error(message);
   }
   return data;
@@ -264,7 +283,7 @@ export function restoreWorkflowDraft(draftId: string, payload: WorkflowScope & {
   });
 }
 
-export async function confirmWorkflowDraft(draftId: string, payload: WorkflowScope & {
+export async function confirmWorkflowDraft(draftId: string, payload: WorkflowScope & ActionVersion & {
   expected_revision: number;
   input_payload?: Record<string, any>;
 }): Promise<{ draft: WorkflowDraft; run: WorkflowRun; auto_continue_scheduled: boolean }> {
@@ -274,7 +293,7 @@ export async function confirmWorkflowDraft(draftId: string, payload: WorkflowSco
   });
 }
 
-export async function restartWorkflowDraft(draftId: string, payload: WorkflowScope & {
+export async function restartWorkflowDraft(draftId: string, payload: WorkflowScope & ActionVersion & {
   expected_revision: number;
   input_payload?: Record<string, any>;
 }): Promise<{ draft: WorkflowDraft; run: WorkflowRun; auto_continue_scheduled: boolean }> {
@@ -284,14 +303,14 @@ export async function restartWorkflowDraft(draftId: string, payload: WorkflowSco
   });
 }
 
-export async function deleteWorkflowDraft(draftId: string, scope: WorkflowScope & { expected_revision?: number } = {}) {
+export async function deleteWorkflowDraft(draftId: string, scope: WorkflowScope & ActionVersion = {}) {
   const params = new URLSearchParams(workflowScopeQuery(scope));
   if (scope.expected_revision) params.set('expected_revision', String(scope.expected_revision));
   const query = params.toString();
   return workflowDraftRequest(`/api/workflow/drafts/${encodeURIComponent(draftId)}${query ? `?${query}` : ''}`, { method: 'DELETE' });
 }
 
-export async function saveWorkflowDraftAsTemplateDraft(draftId: string, payload: WorkflowScope & {
+export async function saveWorkflowDraftAsTemplateDraft(draftId: string, payload: WorkflowScope & ActionVersion & {
   template_key: string; display_name: string; description?: string;
 }): Promise<{ draft: WorkflowDraft; template: WorkflowTemplate }> {
   return workflowDraftRequest(`/api/workflow/drafts/${encodeURIComponent(draftId)}/save-template-draft`, {
@@ -299,13 +318,22 @@ export async function saveWorkflowDraftAsTemplateDraft(draftId: string, payload:
   });
 }
 
-export async function publishWorkflowDraft(draftId: string, payload: WorkflowScope & {
+export async function publishWorkflowDraft(draftId: string, payload: WorkflowScope & ActionVersion & {
   template_key?: string; display_name?: string; overwrite?: boolean;
 }): Promise<{ draft: WorkflowDraft; template: WorkflowTemplate; workflow_maturity?: 'experimental' | 'verified' }> {
   invalidateWorkflowTemplateCache();
   return workflowDraftRequest(`/api/workflow/drafts/${encodeURIComponent(draftId)}/publish`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
   });
+}
+
+export async function workflowDraftDecision(scope: WorkflowScope, draftId: string, op: string,
+  action?: 'continue' | 'abandon'): Promise<{ decision?: WorkflowDecision; code?: string }> {
+  const suffix = action ? '/' + action : '';
+  if (action) { invalidateWorkflowRunCache(); invalidateWorkflowTemplateCache(); }
+  return workflowDraftRequest('/api/workflow/drafts/' + encodeURIComponent(draftId)
+    + '/operations/' + encodeURIComponent(op) + suffix + '?' + workflowScopeQuery(scope),
+    action ? {method:'POST'} : undefined);
 }
 
 export type WorkflowApplicabilityAssessment = {
@@ -340,6 +368,7 @@ export class WorkflowApplicabilityConfirmationRequired extends Error {
 
 export async function getWorkflowTemplates(options: WorkflowScope & { includeDisabled?: boolean } = {}): Promise<{
   count: number;
+  deleted_versions?: Record<string, number>;
   templates: WorkflowTemplate[];
 }> {
   const includeDisabled = Boolean(options.includeDisabled);
@@ -358,6 +387,7 @@ export async function getWorkflowTemplates(options: WorkflowScope & { includeDis
     }
     return {
       count: Number(data.count || 0),
+      ...(data.deleted_versions ? { deleted_versions: data.deleted_versions } : {}),
       templates: Array.isArray(data.templates) ? data.templates : [],
     };
   });
@@ -365,12 +395,13 @@ export async function getWorkflowTemplates(options: WorkflowScope & { includeDis
 
 export async function saveWorkflowTemplate(
   template: Record<string, any>,
-  options: { overwrite?: boolean } = {},
+  options: WorkflowScope & ActionVersion & { overwrite?: boolean } = {},
 ): Promise<{ count: number; template: WorkflowTemplate }> {
   const resp = await fetch(`${API_BASE}/api/workflow/templates`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
+      ...(workflowPrincipal() ? options : {}),
       template,
       overwrite: Boolean(options.overwrite ?? false),
     }),
@@ -388,9 +419,13 @@ export async function saveWorkflowTemplate(
 
 export async function deleteWorkflowTemplate(
   templateKey: string,
-  options: { force?: boolean } = {},
+  options: WorkflowScope & ActionVersion & { force?: boolean } = {},
 ): Promise<{ count: number; deleted: boolean; template_key: string; active_runs?: any[] }> {
-  const suffix = options.force ? '?force=true' : '';
+  const params = new URLSearchParams(workflowPrincipal() ? workflowScopeQuery(options) : '');
+  if (options.force) params.set('force', 'true');
+  if (options.operation_id) params.set('operation_id', options.operation_id);
+  if (options.expected_template_version !== undefined) params.set('expected_template_version', String(options.expected_template_version));
+  const suffix = params.size ? '?' + params.toString() : '';
   const resp = await fetch(`${API_BASE}/api/workflow/templates/${encodeURIComponent(templateKey)}${suffix}`, {
     method: 'DELETE',
   });
@@ -411,6 +446,10 @@ function workflowApiError(data: any, fallback: string): string {
   const detail = data?.detail;
   if (typeof detail === 'string') return detail;
   if (detail && typeof detail === 'object') {
+    if (detail.code === 'version_conflict') return '记录已变化，请刷新后核对版本。';
+    if (detail.code === 'installation_read_only') return '内建及插件流程只读，请换一个标识保存个人副本。';
+    if (detail.code === 'operation_pending' || detail.code === 'outcome_unknown') return '操作结果待核实，请先刷新并查询原操作。';
+    if (detail.code === 'idempotency_conflict') return '本次输入与原操作不一致，请核对原决定。';
     if (detail.error === 'workflow_version_conflict') {
       return `流程运行已被更新，请刷新后重试（当前版本 ${detail.actual_version}）`;
     }
@@ -437,8 +476,8 @@ export async function listWorkflowRuns(params: WorkflowScope & {
   if (params.workdir_path) search.set('workdir_path', params.workdir_path);
   if (params.template_key) search.set('template_key', params.template_key);
   if (params.status) search.set('status', params.status);
-  if (params.sync) search.set('sync', 'true');
-  if (params.auto_continue) search.set('auto_continue', 'true');
+  if (!workflowPrincipal() && params.sync) search.set('sync', 'true');
+  if (!workflowPrincipal() && params.auto_continue) search.set('auto_continue', 'true');
   const cacheKey = `workflow:runs:${search.toString()}`;
   const cacheTtlMs = params.sync || params.auto_continue ? 0 : 1500;
   return withShortLivedGetCache(cacheKey, cacheTtlMs, async () => {
@@ -506,8 +545,8 @@ export async function getWorkflowRun(runId: string, params: WorkflowScope & {
   if (params.session_id) search.set('session_id', params.session_id);
   if (params.workdir_name) search.set('workdir_name', params.workdir_name);
   if (params.workdir_path) search.set('workdir_path', params.workdir_path);
-  if (params.sync) search.set('sync', 'true');
-  if (params.auto_continue) search.set('auto_continue', 'true');
+  if (!workflowPrincipal() && params.sync) search.set('sync', 'true');
+  if (!workflowPrincipal() && params.auto_continue) search.set('auto_continue', 'true');
   const suffix = search.toString() ? `?${search.toString()}` : '';
   const resp = await fetch(`${API_BASE}/api/workflow/runs/${encodeURIComponent(runId)}${suffix}`);
   const data = await resp.json().catch(() => ({}));

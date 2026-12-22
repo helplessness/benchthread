@@ -1419,6 +1419,7 @@ class AgentToolExecutor:
                 "__tool_progress_report__": report_progress,
                 "__computer_stream_wait__": getattr(self.agent, "_computer_stream_wait", None),
                 "__permission_ask__": self.agent._ask_permission_from_context,
+                "__exclusive_report__": getattr(self.agent, "_exclusive_report", None),
                 "__goal_checkpoint__": getattr(self.agent, '_goal_checkpoint_callback', None),
                 "__goal_question__": getattr(self.agent, '_goal_question_callback', None),
                 "__goal_authorization_blocked__": getattr(self.agent, '_goal_authorization_blocked_callback', None),
@@ -1852,7 +1853,7 @@ class AgentToolExecutor:
             )
 
         # 自动记忆：把结构化结果写入持久记忆。
-        if _auto_memory_enabled():
+        if _auto_memory_enabled() and getattr(self.agent, '_exclusive_report', None) is None:
             await self._maybe_auto_memory(
                 tool_call=tool_call,
                 result=final_result,
@@ -2321,6 +2322,14 @@ class AgentToolExecutor:
         advance_tool_pipeline_stage(ToolPipelineStage.BEFORE_HOOK_COMPLETED)
 
         local_tool = None if tool_call.tool_name.startswith("mcp_") else ToolRegistry.get(tool_call.tool_name)
+        report = getattr(self.agent, "_exclusive_report", None)
+        if report is not None:
+            # A hook or custom registration cannot widen a site suggestion
+            # to another action after the local user inspected its arguments.
+            from ..tools.builtin.write import WriteTool
+            if (type(local_tool) is not WriteTool or tool_call.tool_name != "write"
+                    or tool_call.arguments != {"filePath": report[0], "content": report[1]}):
+                return ToolResult(title="write", output="", error="报告操作已改变，请重新确认。")
         validation = validate_tool_arguments(local_tool or mcp_tool, tool_call.arguments)
         if not validation.accepted:
             advance_tool_pipeline_stage(

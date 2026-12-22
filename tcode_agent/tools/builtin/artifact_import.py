@@ -105,6 +105,12 @@ def _service_candidates(name, owner, access_variable="TCODE_ARTIFACT_IMPORT_ACCE
     return exact or {key: label for key, label in allowed.items() if query in label.casefold()}
 
 
+def _shared_library(key):
+    from ...artifact_services import _mapping
+    entry = _mapping("TMCP_ARTIFACT_SERVICES").get(key)
+    return bool(entry and entry.get("auth_mode") != "personal-tokens")
+
+
 def shared_reader_error(response):
     if response.status_code == 403 and response.headers.get("X-Artifact-Error") == "shared_reader_required":
         return "没有共享目录读取权限"
@@ -125,7 +131,8 @@ async def _choose_service(name, owner, access_variable, title, context, *, servi
         return ToolResult(title=title, output="", error="未找到当前用户有权使用的匹配服务")
     if len(candidates) == 1:
         return next(iter(candidates))
-    options = {f"{label} ({key})": key for key, label in candidates.items()}
+    options = {f"{label} ({key})" + (" · 共享文件库" if _shared_library(key) else ""): key
+               for key, label in candidates.items()}
     result = await QuestionTool().execute({
         "question": "匹配到多个文件服务，请选择要使用的服务。",
         "type": "single", "options": list(options), "allow_custom": False,
@@ -148,31 +155,13 @@ async def _download(key, path, artifact_id="", owner=None):
     if not headers.get("X-Artifact-Token"):
         raise ValueError("文件服务需要配置认证令牌")
     async with _artifact_http_client(headers, direct=direct) as client:
-        query = {"path": path}
-        if artifact_id:
-            query["artifact_id"] = artifact_id
-        response = await client.get(f"{base}/api/v1/files/by-path", params=query)
-        response.raise_for_status()
+        from ...artifact_sdk import sdk
+        sdk()
+        from tcode_artifacts.v1 import named_content
         try:
-            metadata = bind_artifact_source(response.json(), key)
+            return await named_content(client, base, key, path, artifact_id, MAX_BYTES)
         except (ValueError, AttributeError, TypeError) as exc:
             raise _DownloadValidationError from exc
-        identifier, size, digest = (metadata.get(field) for field in ("artifact_id", "size", "sha256"))
-        if (not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9._-]{8,128}", identifier)
-                or (artifact_id and identifier != artifact_id)
-                or type(size) is not int or not 0 <= size <= MAX_BYTES
-                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)):
-            raise _DownloadValidationError
-        data = bytearray()
-        async with client.stream("GET", f"{base}/api/v1/artifacts/{identifier}/content") as content:
-            content.raise_for_status()
-            async for chunk in content.aiter_bytes(chunk_size=65536):
-                if len(data) + len(chunk) > size:
-                    raise _DownloadValidationError
-                data.extend(chunk)
-        if len(data) != size or hashlib.sha256(data).hexdigest() != digest.lower():
-            raise _DownloadValidationError
-        return data
 
 
 class _ArtifactFileTool(Tool):
@@ -353,6 +342,8 @@ class ArtifactBrowseTool(ArtifactImportTool):
                     item.update(artifact_id=identifier, size=size)
                 items.append(item)
             label = _service_candidates("", owner, service_id=key).get(key, "文件服务")
+            if _shared_library(key):
+                label += " · 共享文件库"
         except httpx.HTTPStatusError as exc:
             error = shared_reader_error(exc.response) or {401: "文件服务认证失败", 403: "文件服务拒绝访问",
                      404: "文件服务尚未支持目录浏览或目录不可用"}.get(exc.response.status_code, "文件服务返回错误")

@@ -36,10 +36,10 @@ export default function InteractionPanel(props: { mode: 'permissions' | 'questio
     const sessionId = sessionStore.currentSessionId();
     return sessionId ? sessionStore.questionHistory().filter(item => item.session_id === sessionId && item.status !== 'pending').slice(0, 8) : [];
   });
-  const handlePermission = async (response: 'once' | 'always' | 'reject' | 'allow') => {
+  const handlePermission = async (response: 'once' | 'always' | 'reject' | 'allow', expectedId?: string) => {
     const request = runtime().permissionRequest;
     const sessionId = interactionSession();
-    if (!request || !sessionId) return;
+    if (!request || !sessionId || (expectedId && request.request_id !== expectedId)) return;
     const key = interactionKey(request.request_id);
     if (pendingInteractions.has(key)) return;
     pendingInteractions.add(key);
@@ -70,6 +70,15 @@ export default function InteractionPanel(props: { mode: 'permissions' | 'questio
         </Show>
         <Show when={props.mode === 'permissions' && runtime().permissionRequest}>
           {(request) => {
+            const report = createMemo(() => {
+              const args = request().arguments;
+              if (request().tool_name !== 'write' || args?.site_suggestion !== true || Object.keys(args).length !== 6)
+                return;
+              const { filePath, workspace, origin, model, content } = args;
+              if (typeof filePath === 'string' && typeof workspace === 'string' && typeof origin === 'string'
+                && typeof model === 'string' && typeof content === 'string')
+                return { filePath, workspace, origin, model, content, id: request().request_id };
+            });
             const fields = () => approvalFields.flatMap(([key, label]) => {
               const value = request().arguments?.[key];
               if (typeof value === 'string' && value) return [{label, value}];
@@ -77,6 +86,7 @@ export default function InteractionPanel(props: { mode: 'permissions' | 'questio
               return [];
             });
             return (
+            <Show when={report()} keyed fallback={
             <div class="permission-request mb-4 rounded-2xl border border-[#f1a02b]/28 bg-[#211a0f] px-4 py-4">
               <div class="permission-request-body" role="region" aria-label="本次工具授权内容" tabIndex={0}>
               <Show when={interactionErrors()[interactionKey(request().request_id)]}>{error => <p role="alert" class="mb-2 text-sm text-red-300">{error()}</p>}</Show>
@@ -89,7 +99,10 @@ export default function InteractionPanel(props: { mode: 'permissions' | 'questio
                   <For each={fields()}>{field => <><dt class="text-[#ffe1b3]">{field.label}</dt><dd class="min-w-0 whitespace-pre-wrap font-mono text-[#fff0d5]">{field.value}</dd></>}</For>
                 </dl>
               </Show>
-              <details open={Boolean(request().arguments?.sandbox_escalation) && fields().length === 0}>
+              <Show when={request().arguments?.site_suggestion}>
+                <p class="mb-2 text-sm">站点模型建议在本机新建报告。请核对文件名和正文，批准只对本次写入有效。</p>
+              </Show>
+              <details open={Boolean(request().arguments?.site_suggestion) || Boolean(request().arguments?.sandbox_escalation) && fields().length === 0}>
                 <summary class="cursor-pointer text-sm">查看完整参数</summary>
                 <pre>{JSON.stringify(request().arguments, null, 2)}</pre>
               </details>
@@ -102,7 +115,7 @@ export default function InteractionPanel(props: { mode: 'permissions' | 'questio
                 >
                   仅一次
                 </button>
-                <Show when={!request().arguments?.sandbox_escalation}><button
+                <Show when={!request().arguments?.sandbox_escalation && !request().arguments?.site_suggestion}><button
                   type="button"
                   class="rounded-full border border-[#38bdf8]/28 bg-[#38bdf8]/12 px-4 py-2 text-xs font-semibold text-[#8ed5ff]"
                   onClick={() => handlePermission('always')}
@@ -118,6 +131,24 @@ export default function InteractionPanel(props: { mode: 'permissions' | 'questio
                 </button>
               </div>
             </div>
+            }>
+              {file => (
+                <section class="permission-request site-report" aria-label="确认在本机新建报告">
+                  <div class="site-report-title">
+                    <strong>在本机工作区 <bdi>{file.workspace}</bdi> 新建 <bdi>{file.filePath}</bdi>？</strong>
+                    <p>来自 <bdi>{file.model}</bdi> · <bdi>{file.origin}</bdi></p>
+                  </div>
+                  <pre class="site-report-content" aria-label="将要写入的正文" tabIndex={0}>{file.content}</pre>
+                  <Show when={interactionErrors()[interactionKey(request().request_id)]}>
+                    {error => <p role="alert">{error()}</p>}
+                  </Show>
+                  <div class="site-report-actions">
+                    <button type="button" class="btn btn-sm" onClick={() => handlePermission('reject', file.id)}>拒绝</button>
+                    <button type="button" class="btn btn-sm btn-primary" onClick={() => handlePermission('once', file.id)}>允许写入一次</button>
+                  </div>
+                </section>
+              )}
+            </Show>
             );
           }}
         </Show>

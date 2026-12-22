@@ -11,6 +11,8 @@ from typing import Any, Callable, Optional
 
 from fastapi import HTTPException
 
+from ..runtime.remote_cancel import continuation_gate
+from ..artifact_delivery import local_ready
 from ..runtime.shared_tracker import SharedTracker
 from ..workflow import (
     WorkflowCandidate,
@@ -1267,9 +1269,9 @@ def workflow_async_ref_status(
     task = workflow_async_ref_task(ref, workdir)
     if task:
         workspace = task.get("workspace") or {}
-        if (workspace.get("cancellation") or {}).get("request_id"):
-            return "cancelled", {"task": task}
-        if (task.get("job_ref") or {}).get("job_id") and str(task.get("status") or "").lower() == "completed" and workspace.get("transfer_state") != "ready":
+        if gate := continuation_gate(task):
+            return gate, {"task": task, "continuation": gate}
+        if (task.get("job_ref") or {}).get("job_id") and str(task.get("status") or "").lower() == "completed" and not local_ready(workspace):
             return "collecting", {"task": task}
         # 优先用 state（issue 业务状态：Done/In Progress/...），
         # tracker_status 是 Symphony 执行通道内部状态（claimed/running/...），

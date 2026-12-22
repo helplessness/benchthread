@@ -9,6 +9,7 @@ from typing import Any
 
 from fastapi import HTTPException, Request
 
+from .server_discovery import configured as named_site
 from .paper_wiki_loader import paper_wiki_module
 from .wiki_shares import WikiShareScope, WikiShareStore
 from ._shared import (
@@ -53,6 +54,10 @@ def _paper_wiki_store_for_context(
 
     workdir_utils.assert_workspace_active(ServerState.get_workdir(), context)
     target_workdir = _resolve_user_workdir_path(context.workspace_id, context)
+    if named_site():
+        from ..desktop_scope import scope, checked
+        scope(target_workdir)
+        checked(target_workdir / ".tcode/plugins/paper_research_workflow/library/wiki/state/wiki.sqlite3")
     config = _paper_wiki_plugin_config(target_workdir)
     enabled = bool(config.get("__plugin_enabled__", False)) and bool(
         config.get("library_wiki_enabled", True)
@@ -97,6 +102,10 @@ def _paper_wiki_access_for_actor(
     require_write: bool = False,
 ) -> _PaperWikiAccess:
     normalized_source = str(source_id or "").strip()
+    if normalized_source and named_site():
+        # Browser-only reads are projected separately. No derived use by
+        # service, agent tools, external model or background search.
+        raise HTTPException(403, "只读分享不可用于此操作")
     if normalized_source:
         if require_write:
             raise HTTPException(403, "Shared Wiki sources are read-only")
@@ -169,6 +178,9 @@ def _paper_wiki_store_for_request(
 
 
 def _paper_wiki_plugin_config(workdir: Path) -> dict[str, Any]:
+    if named_site():
+        return {"__plugin_enabled__": os.getenv("TCODE_SITE_WIKI") == "1",
+                "library_wiki_vector_search_enabled": False, "library_wiki_markdown_sync_enabled": False}
     path = Path(
         ConfigManager.get_config_root_file_path(
             "plugins.json",
@@ -626,16 +638,22 @@ def _paper_wiki_source_payload(
     }
 
 
-def _paper_wiki_accessible_sources(actor: CurrentUserContext) -> list[dict[str, Any]]:
-    scopes = WikiShareStore(ServerState.get_workdir()).list_accessible_sources(
+def _paper_wiki_accessible_sources(actor: CurrentUserContext, *, visible=None) -> list[dict[str, Any]]:
+    from . import site_wiki
+    scopes = visible if visible is not None else (
+        site_wiki.sources(actor) if named_site() else WikiShareStore(ServerState.get_workdir()).list_accessible_sources(
         tenant_id=actor.tenant_id,
         grantee_user_id=actor.user_id,
-    )
+    ))
     labels = tenant_user_summaries(
         tenant_id=actor.tenant_id,
         user_ids=[scope.owner_user_id for scope in scopes],
     )
-    return [_paper_wiki_source_payload(scope, labels) for scope in scopes]
+    rows = [_paper_wiki_source_payload(scope, labels) for scope in scopes]
+    if named_site():
+        for row in rows:
+            row.update(page_ids=[], page_types=[], share_ids=[])
+    return rows
 
 
 async def _paper_wiki_search_accessible_for_actor(
@@ -645,6 +663,7 @@ async def _paper_wiki_search_accessible_for_actor(
     query: str,
     limit: int,
     include_archived: bool = False,
+    browser=None,
 ) -> dict[str, Any]:
     """Bounded fan-out search over the actor's own and explicitly shared Wikis."""
 
@@ -715,8 +734,15 @@ async def _paper_wiki_search_accessible_for_actor(
         grantee_user_id=actor.user_id,
     )[:max_sources]
 
+    if named_site():
+        from . import site_wiki
+        scopes = site_wiki.sources(actor)[:max_sources] if browser else []
+
     async def search_shared(scope: WikiShareScope) -> tuple[WikiShareScope, dict[str, Any]]:
         async with semaphore:
+            if named_site():
+                return scope, await asyncio.to_thread(site_wiki.read, browser, scope.source_id,
+                                                      search=True, q=query, limit=per_source_limit)
             access = _paper_wiki_access_for_actor(
                 actor,
                 source_id=scope.source_id,

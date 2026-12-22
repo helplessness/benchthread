@@ -2359,7 +2359,8 @@ class ResearchPackRecoveryManager:
             "user_id": str(user_id or "").strip(),
             "workspace_id": str(workspace_id or "").strip(),
         }
-        self.workdir = Path(workdir).expanduser().resolve(strict=False)
+        from ..maintenance.paths import require_root
+        self.workdir = require_root(workdir)
         self.settings = settings or load_research_settings()
 
     def _remove_staged(self, item: ResearchPackImport, report: ResearchPackRecoveryReport) -> None:
@@ -2507,7 +2508,8 @@ class ResearchPackRecoveryManager:
 
     def run(self, *, recover_importing: bool = True) -> ResearchPackRecoveryReport:
         report = ResearchPackRecoveryReport()
-        if not self.settings.research_pack_import_recovery_enabled:
+        if (not self.settings.import_recovery_active or not all(self.owner.values())
+                or not self.settings.database_path(self.workdir.as_posix()).is_file()):
             return report
         items = ResearchPackImportStore.list_recoverable(
             **self.owner,

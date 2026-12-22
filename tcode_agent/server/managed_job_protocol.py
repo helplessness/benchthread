@@ -121,7 +121,8 @@ def managed_job_protocol(runtime: Path, *, configs=()):
                "TCODE_JOB_PROTOCOL_CONFIGS": json.dumps([str(p) for p in configs if p])}
         command = ([sys.executable, "--tcode-sidecar", NAME] if getattr(sys, "frozen", False)
                    else [sys.executable, "-m", "tcode_agent.server.job_protocol"])
-        child = subprocess.Popen(command, stdin=subprocess.PIPE, env=env)
+        from ..maintenance.runtime import child_options
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, **child_options(env))
         prior = {}
         prior_worker = _worker_token
         try:
@@ -165,8 +166,9 @@ def enabled_flag():
 def configured_async_targets(config):
     from ..workspace.async_protein_run import _configured_servers
     from ..workspace.input_resources import PUBLISHED_INPUT_TARGETS
+    from ..mcp.site_targets import reserved
     protected = _configured_servers() | {server for server, _ in PUBLISHED_INPUT_TARGETS}
     return {name: entry for name, entry in config.items()
             if name.lower() not in protected | {NAME} and not name.startswith(("$", "plugin-"))
             and isinstance(entry, dict) and entry.get("enabled", True) is not False
-            and entry.get("invocation_mode") == "async"}
+            and entry.get("invocation_mode") == "async" and not reserved(name, entry.get("url"))}

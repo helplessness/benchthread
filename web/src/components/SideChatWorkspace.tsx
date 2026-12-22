@@ -14,6 +14,8 @@ import {
 } from '../api/client';
 import { sessionStore, type Message, type QuestionRequest, type ToolCall } from '../stores/session';
 import { composerDrafts, type AttachedFile } from '../stores/composer';
+import { desktopPrincipal, openSessionEditor, type TextReservation } from '../stores/desktopDraft';
+import { PendingDrafts, SaveState } from './composer/LocalDrafts';
 import FileUpload from './FileUpload';
 import { buildFinalMessage } from './composer/messagePayload';
 import { ComposerAttachmentButton, ComposerInputCard, ComposerSendButton, ComposerTextArea } from './composer/ComposerInput';
@@ -440,6 +442,19 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
   const parentSessionId = () => String(sessionStore.currentSessionId() || '').trim();
   const requestedSelectedId = () => String(props.selectedSessionId ?? localSelectedId()).trim();
   const draftKey = () => sideChatDraftKey(parentSessionId(), requestedSelectedId());
+  function sideEditor(id: string) {
+    const sid = parentSessionId(), session = sessionStore.currentSession();
+    const workspace = session?.workspace_id || session?.workdir_name;
+    if (!props.sideOnly || !desktopPrincipal() || !workspace || !sid || session?.session_id !== sid) return;
+    const key = sideChatDraftKey(sid, id);
+    return untrack(() => openSessionEditor(key, workspace, sid,
+      text => composerDrafts.restoreText(key, text), composerDrafts.get(key).text, 'side.' + (id || 'new')));
+  }
+  const newEditor = createMemo(() => sideEditor(''));
+  const editor = createMemo(() => requestedSelectedId() ? sideEditor(requestedSelectedId()) : newEditor());
+  createEffect(() => {
+    if (editor()) setDraft(composerDrafts.get(draftKey()).text);
+  });
   const updateDraft = (text: string) => {
     setDraft(text); composerDrafts.update(draftKey(), {text});
   };
@@ -728,35 +743,55 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
 
     if (props.sideOnly) {
       const originalKey = draftKey();
-      const requestId = predictionsEnabled() ? generateId() : '';
+      const local = editor();
+      const requestId = local || predictionsEnabled() ? generateId() : '';
+      let ticket: TextReservation | undefined;
       setSending(true); setError(''); setLastFailedText(''); setInjectionFeedback('');
       try {
+        if (desktopPrincipal() && !local) throw new Error('本机侧聊尚未就绪');
+        if (local) ticket = await local.prepare('side', text, requestId,
+          () => !disposed && draftKey() === originalKey && editor() === local && draft() === originalDraft);
         if (!subSessionId) {
           const created = await askSideQuestion(parentId, text, sessionStore.currentSession()?.agent_name || 'general', {
             createOnly: true, sourceMessageId: sourceMessageId(),
           });
           if (!created) throw new Error('创建侧聊失败');
           subSessionId = created.session_id;
-          if (disposed || parentId !== parentSessionId()) return;
+          if (disposed || parentId !== parentSessionId() || draftKey() !== originalKey) {
+            if (ticket) await local?.settle(ticket, 'unsent');
+            return;
+          }
           selectSession(subSessionId, false);
           setItems(current=>[...current,{session_id:subSessionId,parent_session_id:parentId,agent_name:created.agent_name,title:`侧边聊天 · ${text.slice(0,36)}`,status:'idle',created_at:Date.now()/1000,message_count:0,last_message:text,side_question:true}]);
         }
         if (requestId) prediction.beginTurn(requestId, sideChatDraftKey(parentId, subSessionId));
         if (subSessionId === requestedSelectedId()) setRuntime({running:true});
-        await chatWithSubagent(parentId, subSessionId, text, {integrateToParent:false, background:true, requestId});
-        composerDrafts.update(originalKey, {text:'', files:[]});
-        composerDrafts.update(sideChatDraftKey(parentId, subSessionId), {text:'', files:[]});
+        await chatWithSubagent(parentId, subSessionId, text, {
+          integrateToParent:false, background:true, requestId, draftHeaders: ticket?.headers,
+        });
+        if (local && ticket) {
+          void local.confirmSide(ticket);
+          composerDrafts.update(originalKey, {files:[]});
+        } else {
+          composerDrafts.update(originalKey, {text:'', files:[]});
+          composerDrafts.update(sideChatDraftKey(parentId, subSessionId), {text:'', files:[]});
+        }
         if (disposed || parentId !== parentSessionId() || subSessionId !== requestedSelectedId()) return;
-        setDraft(''); setAttachedFiles([]); setShowUpload(false);
+        if (!local) setDraft('');
+        setAttachedFiles([]); setShowUpload(false);
         setMessages(current => latestReply()?.metadata?.native_chat_request_id === requestId || current.some(m=>m.role==='user' && m.content===text)
           ? current : [...current,{id:`local-side-user-${Date.now()}`,role:'user',content:text}]);
         setUserScrolledUp(false); scheduleScrollToBottom();
         sessionStore.refreshSubagents();
       } catch (err) {
         if (requestId) prediction.forgetTurn(requestId, sideChatDraftKey(parentId, subSessionId));
-        composerDrafts.update(sideChatDraftKey(parentId, subSessionId), {text:originalDraft, files});
+        if (local && ticket) await local.settle(ticket, 'unsent');
+        if (!local) composerDrafts.update(sideChatDraftKey(parentId, subSessionId), {text:originalDraft, files});
         if (!disposed && parentId === parentSessionId() && subSessionId === requestedSelectedId()) {
-          setDraft(originalDraft); setAttachedFiles(files); setRuntime({running:false}); setLastFailedText(originalDraft);
+          if (!local) {
+            setDraft(originalDraft); setAttachedFiles(files); setLastFailedText(originalDraft);
+          }
+          setRuntime({running:false});
           setError(err instanceof Error ? err.message : '侧聊发送失败');
         }
       } finally { setSending(false); }
@@ -1200,6 +1235,13 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
           }</Show>
         </div>
         <form class="side-chat-composer" onSubmit={event=>{event.preventDefault();void sendSideMessage();}}>
+          <Show when={editor()} keyed>{active => <div class="text-xs" data-side-drafts>
+            <Show when={active !== newEditor() && newEditor()} keyed>{unsent =>
+              <PendingDrafts editor={unsent}/>
+            }</Show>
+            <PendingDrafts editor={active}/>
+            <SaveState editor={active}/>
+          </div>}</Show>
           <ComposerInputCard compact>
             <Show when={attachedFiles().length}><ul class="side-chat-attachments" aria-label="侧聊附件">
               <For each={attachedFiles()}>{file=><li><span title={file.path}>{file.name}</span><button type="button" aria-label={`移除附件 ${file.name}`} disabled={sending() || uploading() || selectedRunning()} onClick={()=>updateFiles(attachedFiles().filter(item=>item.id!==file.id))}>×</button></li>}</For>

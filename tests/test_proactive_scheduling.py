@@ -309,14 +309,14 @@ def test_port_binding_preserves_desktop_entry_mode(tmp_path, monkeypatch):
     import os
     from tcode_agent.server.desktop_launcher import configure_environment, _configure_port
 
-    for login, single_user in (("0", "1"), ("1", "0")):
+    for login in ("0", "1"):
         with monkeypatch.context() as patch:
             patch.setattr(os, "environ", {
                 "TCODE_DESKTOP_TEST_INSTANCE": "1", "TCODE_AUTH_REQUIRED": login,
             })
             configure_environment(tmp_path, tmp_path / "runtime", None)
             _configure_port(23456)
-            assert os.environ["TCODE_DESKTOP_SINGLE_USER"] == single_user
+            assert os.environ["TCODE_DESKTOP_SINGLE_USER"] == "1"
             assert os.environ["TCODE_AUTH_REQUIRED"] == "1"
             assert os.environ["TCODE_TRACKER_API_BASE"] == "http://127.0.0.1:23456"
 

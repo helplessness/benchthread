@@ -5,10 +5,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const instances = require('../test-instance.cjs');
 const create = instances.createTestInstance;
-const identity = {email:'fixture@example.invalid', password:'desktop-fixture-only', userId:'fixture'};
 if (!process.versions.electron) {
   const {spawnSync} = require('node:child_process');
-  const f = create(require('node:os').tmpdir(),process.env,identity);
+  const f = create(require('node:os').tmpdir(),process.env);
   const launcher = path.join(__dirname, 'launch-test.cjs');
   for (const phase of ['create','reopen']) {
     const child = spawnSync(process.execPath,[launcher, '--fixture', path.basename(__filename), ...process.argv.slice(2)],{stdio:'inherit',timeout:90000,
@@ -27,11 +26,13 @@ const snapshotRel = 'project-inputs/'+digest('scripts')+'/same.txt';
 const jobRel = 'artifacts/jobs/0123456789abcdefabcd/same.txt';
 const received = new Map();
 const calls = [];
+const artifactKey = 'tc-invalid-file-' + require('node:crypto').randomUUID();
 let sawOriginalTrashPath = false;
 let shellReceipt;
 const provider = http.createServer(async (req,res) => {
   try {
     if (req.method === 'PUT' && req.url.startsWith('/api/v1/files/by-path?')) {
+      assert(req.headers['x-artifact-token'] === artifactKey, 'Artifact credential missing or wrong');
       const parts=[]; for await(const part of req) parts.push(part);
       const form=await new Response(Buffer.concat(parts),{headers:{'content-type':req.headers['content-type']}}).formData();
       const bytes=Buffer.from(await form.get('file').arrayBuffer());
@@ -42,6 +43,7 @@ const provider = http.createServer(async (req,res) => {
     }
     if (!req.url.endsWith('/chat/completions')) { res.writeHead(404);res.end();return; }
     let body=''; for await(const chunk of req) body+=chunk;
+    assert(!body.includes(artifactKey) && !Object.values(req.headers).includes(artifactKey));
     const request=JSON.parse(body);
     const tools=(request.tools||[]).map(t=>t.function?.name);
     const contents=JSON.stringify(request.messages);
@@ -50,9 +52,15 @@ const provider = http.createServer(async (req,res) => {
     let call, text='已完成本地文件验证。';
     if (!resume && contents.includes('普通 Bash 托管验收')) {
       const outputs=request.messages.filter(m=>m.role==='tool').map(m=>JSON.stringify(m.content));
-      shellReceipt=outputs.join('\n').match(/\/workspace\/artifacts\/local\/native-[a-f0-9]+\/same\.txt/)?.[0];
+      const receipt=outputs.join('\n').match(/\/workspace\/artifacts\/local\/native-[a-f0-9]+\/same\.txt/)?.[0];
       if (outputs.some(s=>s.includes('1: managed-shell-'+marker))) text='已从托管回执读取：managed-shell-'+marker;
-      else if (shellReceipt) call=['read',{filePath:shellReceipt}];
+      else if (receipt) {
+        // Only the tool round that issues the read owns the path. Background
+        // requests can contain the same prompt without the original tool result.
+        if (shellReceipt) assert.equal(receipt,shellReceipt,'unexpected different managed file');
+        shellReceipt=receipt;
+        call=['read',{filePath:receipt}];
+      }
       else call=['bash',{command:'printf %s managed-shell-'+marker+' > same.txt'}];
     } else if (resume && contents.includes('重启回读验收') && calls.includes('bash') && contents.includes('项目目录授权已变更')) {
       text='重启回读通过：'+marker+'\n\n[查看快照](/workspace/'+snapshotRel+') · [查看异步产物](/workspace/'+jobRel+')';
@@ -90,16 +98,19 @@ const provider = http.createServer(async (req,res) => {
     }
   } catch(error) {console.error('Fixture provider:',error.message);res.end();}
 });
-instances.readTestLogin = () => identity;
 instances.createTestInstance = (...args) => {
   fixture = process.env.BENCHTHREAD_FIXTURE ? JSON.parse(process.env.BENCHTHREAD_FIXTURE) : create(...args);
   assert.equal(JSON.parse(fs.readFileSync(path.join(fixture.root,'test-instance.json'),'utf8')).isolated,true);
-  fixture.environment.TCODE_AUTH_REQUIRED = '0';
-  Object.assign(fixture.environment,{
-    TMCP_ARTIFACT_SERVICE_ID:'fixture',TMCP_ARTIFACT_SERVICES:JSON.stringify({fixture:{name:'fixture',url:'http://127.0.0.1:'+provider.address().port,token_env:'FIXTURE_ARTIFACT_TOKEN'}}),
-    FIXTURE_ARTIFACT_TOKEN:require('node:crypto').randomUUID(),TCODE_ARTIFACT_UPLOAD_ACCESS:JSON.stringify({fixture:{admin_tenant:['local-user']}}),
-  });
-  const config = fixture.environment.TCODE_CONFIG_ROOT;
+  // The fixture provisions a synthetic loopback artifact service under the
+  // *actual* owner and redirects Trash into this isolated profile.
+  const wrapper = path.join(fixture.root,'fixture-backend');
+  if (!resume) fs.writeFileSync(wrapper, '#!/bin/bash\nexec ' + JSON.stringify(process.env.TCODE_DESKTOP_PYTHON ||
+    path.resolve(__dirname, '../../.desktop-venv/bin/python')) + ' -B -m scripts.tests.desktop_project_backend\n', {mode:0o700,flag:'wx'});
+  process.env.TCODE_DESKTOP_PYTHON = wrapper;
+  const serviceEnv = path.join(fixture.root, 'desktop.env');
+  fs.writeFileSync(serviceEnv, 'FIXTURE_ARTIFACT_TOKEN=' + artifactKey + '\n', {mode:0o600});
+  fixture.environment.TCODE_ENV_FILE = serviceEnv;
+  const config = fixture.environment.TCODE_DESKTOP_FIXTURE_DIR;
   fs.mkdirSync(config,{recursive:true});
   fs.writeFileSync(path.join(config,'tcode.json'),JSON.stringify({
     model:'fixture/desktop-fixture', provider:{fixture:{npm:'@ai-sdk/openai-compatible',name:'离线验收模型',
@@ -208,7 +219,7 @@ app.on('browser-window-created', (_event, win) => {
       assert.deepEqual(picks,[]); assert.deepEqual(permissions,[]);
       if (!resume) {
         // Opening the primary same.txt above issued a real content-addressed snapshot.
-        const managed=path.join(fixture.root,'runtime','workdirs','admin_tenant','local-user',result.wid);
+        const managed=await instances.testWorkspace(fixture.root, result.wid, win.webContents);
         assert.equal(fs.readFileSync(path.join(managed,snapshotRel),'utf8'),'scripts');
         for(const [dir,rel,bytes] of [[managed,jobRel,'recovered:'+marker],[folders[2],jobRel,'wrong job'],[folders[2],snapshotRel,'wrong snapshot']]){
           const dest=path.join(dir,rel);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,bytes);
@@ -276,7 +287,7 @@ app.on('browser-window-created', (_event, win) => {
           }
           console.log('PASS: revoked during curl confirmation; refused before publication and both managed previews matched');
           assert.deepEqual([...received],[['selected.txt','scripts'],['result.txt','recovered:'+marker]]);
-          console.log('PASS: desktop chat read both managed files; local Artifact receiver verified both uploaded bodies, not default-directory namesakes');
+          console.log('PASS: desktop chat read both managed files; local Artifact receiver verified both uploaded bodies and current service credential, no credential in model requests');
           await run(`(async()=>{const wid=${JSON.stringify(result.wid)},desktop=window.tcodeDesktop;
             let p=await desktop.projectFolders(wid);const id=p.default_id;
             p=await desktop.projectFolders(wid,{action:'default',id:'primary',revision:p.revision});
@@ -288,6 +299,7 @@ app.on('browser-window-created', (_event, win) => {
           console.log('PASS: fresh chat after restart read the exact report; removing its grant preserved the file');
           return;
         }
+        assert.equal(fs.readFileSync(path.join(fixture.root,'test-trash.txt'),'utf8'),'reports');
         assert(sawOriginalTrashPath,'shortcut result lost the originally confirmed path');
         console.log('PASS: switched the default during confirmation; only the originally confirmed file was trashed and its full path returned');
         await run(`(async()=>{const id=${JSON.stringify(result.wid)}, desktop=window.tcodeDesktop;
@@ -312,7 +324,8 @@ app.on('browser-window-created', (_event, win) => {
         })()`);
         assert.equal(fs.readFileSync(path.join(folders[0],'same.txt'),'utf8'),'scripts');
         assert.equal(fs.readFileSync(path.join(folders[2],'same.txt'),'utf8'),'reports');
-        assert.equal(fs.readFileSync(path.join(fixture.root,'runtime','workdirs','admin_tenant','local-user',result.wid,shellReceipt.slice('/workspace/'.length)),'utf8'),'managed-shell-'+marker);
+        assert.ok(shellReceipt,'managed file was never read from the command receipt');
+        assert.equal(fs.readFileSync(path.join(await instances.testWorkspace(fixture.root, result.wid, win.webContents),shellReceipt.slice('/workspace/'.length)),'utf8'),'managed-shell-'+marker);
         console.log('PASS: ordinary Bash receipt read through desktop chat; writable primary and read-only default namesakes unchanged');
       }
     } catch (error) { console.error(error, await win.webContents.executeJavaScript('document.body.innerText.slice(-2200)')); process.exitCode=1; }
@@ -320,4 +333,9 @@ app.on('browser-window-created', (_event, win) => {
   });
 });
 process.argv.push('--test-instance');
-provider.listen(0,'127.0.0.1',()=>require('../main.cjs'));
+const portRecord = process.env.BENCHTHREAD_FIXTURE
+  ? path.join(JSON.parse(process.env.BENCHTHREAD_FIXTURE).root,'fixture-port') : undefined;
+provider.listen(resume ? Number(fs.readFileSync(portRecord,'utf8')) : 0, '127.0.0.1', () => {
+  if (!resume && portRecord) fs.writeFileSync(portRecord, String(provider.address().port), {flag:'wx'});
+  require('../main.cjs');
+});

@@ -1,6 +1,8 @@
 """Authenticated adapters for the shared SVG canvas service."""
 from __future__ import annotations
 
+from ..runtime.deferred import deferred
+
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -17,7 +19,7 @@ from ..presentation.canvas_research import association_state, associate, handoff
 from ..presentation.intelligent_page import PageStore
 
 router = APIRouter(prefix="/api/intelligent-ui/v1", tags=["IntelligentUI"])
-rate_limiter = GatewayRateLimiter()
+rate_limiter = deferred(GatewayRateLimiter)
 
 
 class StylePreference(BaseModel):

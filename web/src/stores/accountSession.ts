@@ -1,20 +1,31 @@
+import { namedSite, siteUser, siteScope } from '../siteSession';
 import { batch, createMemo, createSignal, onMount } from 'solid-js';
 import { getCurrentUser, type AuthUser } from '../api/auth';
 import { resetSessionRequestCache } from '../api/sessions';
+import { bindDesktopEditor } from './desktopDraft';
 import { sessionStore } from './session';
 
-export function createAccountSession() {
+export function createAccountSession(surface: 'desktop' | 'web' = 'web') {
   const [user, setUser] = createSignal<AuthUser | null>(null);
   const [checking, setChecking] = createSignal(true);
   const [failed, setFailed] = createSignal(false);
   const scope = createMemo(() => {
     const current = user();
-    return current ? `${current.user_id}:${current.tenant_id}` : '';
+    return current ? siteScope() || `${current.user_id}:${current.tenant_id}` : '';
   });
 
   function bindUser(next: AuthUser, freshLogin: boolean) {
+    if (surface === 'desktop') {
+      if (next.desktop_default !== true || next.tenant_id !== 'local' || next.tenant_status !== 'active'
+          || next.role !== 'owner' || !/^local-[a-f0-9]{32}$/.test(next.user_id)) {
+        throw Error('无法确认本机身份');
+      }
+    } else if (next.desktop_default) {
+      throw Error('请从桌面工作台打开本机工作区');
+    }
     batch(() => {
-      if (sessionStore.bindIdentityScope(`${next.user_id}:${next.tenant_id}`, freshLogin)) {
+      bindDesktopEditor(next.desktop_default ? 'desktop/' + next.user_id + ':' + next.tenant_id : '');
+      if (sessionStore.bindIdentityScope(siteScope() || `${next.user_id}:${next.tenant_id}`, freshLogin)) {
         resetSessionRequestCache();
       }
       setUser(next);
@@ -23,6 +34,7 @@ export function createAccountSession() {
 
   function leave() {
     batch(() => {
+      bindDesktopEditor('');
       setUser(null);
       resetSessionRequestCache();
       sessionStore.setSessions([]);
@@ -32,7 +44,7 @@ export function createAccountSession() {
 
   onMount(async () => {
     try {
-      const current = await getCurrentUser();
+      const current = namedSite ? siteUser() : await getCurrentUser();
       if (current) bindUser(current, false);
     } catch (error) {
       setFailed(true);

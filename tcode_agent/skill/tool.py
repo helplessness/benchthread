@@ -552,6 +552,12 @@ Relative paths in this skill are relative to this base directory.
                     error=error,
                 )
 
+        if skill.source_kind == "approved":
+            from .site_catalog import current
+            pinned = current(skill.skill_id, workdir, context.agent)
+            if not pinned or pinned.content_hash != skill.content_hash:
+                return ToolResult(title="Skill unavailable", output="", error="Skill approval changed")
+            skill = pinned
         output, metadata = self.render_skill_content(skill, context)
         activate = extra.get("__tool_discovery_activate__")
         if skill.actions and callable(activate) and "skill_run" not in (extra.get("current_tool_ids") or ()):

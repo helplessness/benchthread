@@ -1,3 +1,4 @@
+import { workspaceStorage, namedSite, pageAvailable } from './siteSession';
 import { useClientPlatform } from './clientPlatform';
 import { getWorkdirs, type WorkdirItem } from './api/workdirs';
 import {hypothesisMapLink,type HypothesisFocus} from './api/hypothesisMap';
@@ -68,6 +69,7 @@ const CommandPalette = lazy(() => import('./components/CommandPalette'));
 const FileBrowser = lazy(() => import('./components/FileBrowser'));
 const CollaborationPanel = lazy(() => import('./components/CollaborationPanel'));
 const SideChatWorkspace = lazy(() => import('./components/SideChatWorkspace'));
+const ComputeWorkspace = lazy(() => import('./components/ComputeWorkspace'));
 const SymphonyWorkspace = lazy(() => import('./components/SymphonyWorkspace'));
 const PluginPanel = lazy(() => import('./components/PluginPanel'));
 const ArchivedSessionsModal = lazy(() => import('./components/ArchivedSessionsModal'));
@@ -111,7 +113,8 @@ export default function App(props: AppProps) {
   const { SettingsWindow } = props;
   let sessionInfoDetails!: HTMLDetailsElement;
   onMount(() => onCleanup(dismissDetailsOnOutsideClick(() => sessionInfoDetails)));
-  const initialPage = studioPageFromHash(window.location.hash);
+  const requestedPage = studioPageFromHash(window.location.hash);
+  const initialPage = pageAvailable(requestedPage) ? requestedPage : "console";
   let startupSettingsPage = (initialPage === 'mcp' || initialPage === 'settings') ? initialPage : undefined;
   const [mainSection, setMainSection] = createSignal<StudioPage>(startupSettingsPage ? 'console' : initialPage);
   const [excerpt, setExcerpt] = createSignal<ExcerptPreview>();
@@ -281,8 +284,8 @@ export default function App(props: AppProps) {
     queueMicrotask(() => citationTrigger?.isConnected && citationTrigger.focus());
   };
   onMount(() => {
-    document.documentElement.dataset.compact = localStorage.getItem('tcode.settings.compact') === '1' ? 'true' : 'false';
-    document.documentElement.dataset.reduceMotion = localStorage.getItem('tcode.settings.reduceMotion') === '1' ? 'true' : 'false';
+    document.documentElement.dataset.compact = workspaceStorage().getItem('tcode.settings.compact') === '1' ? 'true' : 'false';
+    document.documentElement.dataset.reduceMotion = workspaceStorage().getItem('tcode.settings.reduceMotion') === '1' ? 'true' : 'false';
     const open = (event: Event) => {
       const detail = (event as CustomEvent<CitationOpenDetail>).detail;
       if (!detail?.ref?.id) return;
@@ -315,7 +318,7 @@ export default function App(props: AppProps) {
   };
   createEffect(on(companionStorageKey, key => {
     if (!key || key === restoredCompanionScope) return;
-    const saved = parseCompanionState(localStorage.getItem(key), page => page !== 'settings');
+    const saved = parseCompanionState(workspaceStorage().getItem(key), page => page !== 'settings');
     const unrelated = restoreSideChatTabs(saved, []);
     restoredCompanionScope = key;
     setCompanionTabs(unrelated.tabs); setCompanionView(unrelated.active); setClosedCompanionTabs(unrelated.closed);
@@ -329,7 +332,7 @@ export default function App(props: AppProps) {
       tabs: companionTabs(), active: companionView(), closed: closedCompanionTabs(),
     };
     const stored = restoreSideChatTabs(state, []);
-    localStorage.setItem(key, JSON.stringify(stored));
+    workspaceStorage().setItem(key, JSON.stringify(stored));
   });
   const [workflowAlertRuns, setWorkflowAlertRuns] = createSignal<WorkflowRun[] | null>(null);
   const [reviewAlerts, setReviewAlerts] = createSignal<ReviewNoticeItem[] | null>(null);
@@ -476,7 +479,8 @@ export default function App(props: AppProps) {
     const activeSession = sessionStore.currentSession();
 
     const [skillsResult, teamsResult] = await Promise.allSettled([
-      fetch('/api/skills', { signal }).then((response) => {
+      namedSite && !activeSession?.workdir_name ? Promise.resolve({ skills: [] }) :
+      fetch(namedSite ? '/api/skills?workspace_id=' + encodeURIComponent(activeSession!.workdir_name!) : '/api/skills', { signal }).then((response) => {
         if (!response.ok) throw new Error(`Skills status failed: ${response.status}`);
         return response.json();
       }),
@@ -735,6 +739,7 @@ export default function App(props: AppProps) {
   );
 
   const navigate = (page: StudioPage, section?: SettingsSection) => {
+    if (!pageAvailable(page)) return;
     if (page === 'mcp' || page === 'settings') {
       const next = section ?? (page === 'mcp' ? 'mcp' : undefined);
       props.openSettings?.(next);
@@ -984,7 +989,7 @@ export default function App(props: AppProps) {
     panelRevision();
     const query = panelQuery();
     setPluginPanels([]);
-    if (!query) {
+    if (namedSite || !query) {
       if (currentSession()?.metadata?.harness?.runtime_id && currentSession()?.metadata?.harness?.runtime_id !== 'tcode-native') untrack(() => removeUnavailablePluginTabs([]));
       return;
     }
@@ -1044,8 +1049,8 @@ export default function App(props: AppProps) {
       try {
         const results = await Promise.allSettled([
           listWorkflowRuns({ workdir_name: workspace }),
-          getPendingReviewNotices(),
-          getSymphonyLocalIssues(500, '', { workspaceId: workspace }),
+          namedSite ? { reviews: [] } : getPendingReviewNotices(),
+          namedSite ? { issues: [] } : getSymphonyLocalIssues(500, '', { workspaceId: workspace }),
         ]);
         if (disposed) return;
         if (results[0].status === 'fulfilled') setWorkflowAlertRuns(results[0].value.runs);
@@ -1215,7 +1220,7 @@ export default function App(props: AppProps) {
   const openSkillCenter = () => {setSearchSkill('');setShowSkillLibrary(true);};
   const openSessionLauncher = () => setSessionLauncherRequest(previous=>previous+1);
   const commandItems = createMemo(() => [
-    ...studioPages.map(item => ({id:`page:${item.id}`,label:`打开${item.label}`,detail:item.group,run:()=>navigate(item.id)})),
+    ...studioPages.filter(page => pageAvailable(page.id)).map(item => ({id:`page:${item.id}`,label:`打开${item.label}`,detail:item.group,run:()=>navigate(item.id)})),
     ...availableSettingsSections(isDesktop || Boolean(currentUser()?.password_mode), Boolean(currentWorkspaceId()))
       .map(({id, label, detail, group}) => ({
         id: `settings:${id}`, label: `设置：${label}`, detail, keywords: `settings ${id} ${group}`, run: () => navigate('settings', id),
@@ -1427,7 +1432,9 @@ export default function App(props: AppProps) {
             <For each={companionTabs().filter(isPageView)}>{tab => {
               const page=()=>companionPage(tab);
               return <>
-                <WorkspaceSlot active={companionView()===tab && page()==='jobs'}><Suspense fallback={<LazyPanelFallback/>}><SymphonyWorkspace jobsOnly active={companionView()===tab} focusRequest={searchRecordFocus()?.kind==='job'?searchRecordFocus():undefined}/></Suspense></WorkspaceSlot>
+                <WorkspaceSlot active={companionView()===tab && page()==='jobs'}><Suspense fallback={<LazyPanelFallback/>}><ComputeWorkspace desktop={isDesktop} active={companionView()===tab && page()==='jobs'}
+                  workspace={currentWorkspaceId() || ''} session={sessionStore.currentSessionId() || ''}
+                  focus={searchRecordFocus()?.kind==='job'?searchRecordFocus():undefined}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='symphony'}><Suspense fallback={<LazyPanelFallback/>}><SymphonyWorkspace active={companionView()===tab}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='review'} scroll><Suspense fallback={<LazyPanelFallback/>}><HumanReviewPanel active={companionView()===tab} focusRequest={reviewRequest()}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='runtime-workflow'} scroll><Suspense fallback={<LazyPanelFallback/>}><WorkflowWorkspacePanel mode="temporary" active={companionView()===tab} focusRequest={workflowRequest()}/></Suspense></WorkspaceSlot>

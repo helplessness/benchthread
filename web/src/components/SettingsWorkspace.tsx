@@ -1,3 +1,4 @@
+import { capabilities, namedSite, siteUser } from '../siteSession';
 import { SettingsFormDialog, confirmAction } from './FeedbackDialog';
 import { verificationStageLabels, verificationStageStatus, verificationEffectiveLabel, type VerificationSettings } from '../utils/verificationSettings';
 import { For, Index, Show, createEffect, createSignal, onMount } from 'solid-js';
@@ -43,7 +44,12 @@ export default function SettingsWorkspace(props: {
   const ModelSettings = platform.ModelSettings;
   const InternetContentSettings = platform.InternetContentSettings;
   const [localSection, setLocalSection] = createSignal<SettingsSection>(props.initialSection || 'mcp');
-  const section = () => props.section ?? localSection();
+  const permitted = (key: SettingsSection) => !namedSite || (
+    !['feishu', 'rsi'].includes(key) &&
+    (key !== 'mcp' || capabilities()?.execution === true) &&
+    (siteUser()?.site_admin || !['mcp', 'websearch', 'desktop', 'internet-content'].includes(key))
+  );
+  const section = () => permitted(props.section ?? localSection()) ? (props.section ?? localSection()) : 'general';
   const setSection = (next: SettingsSection) => {
     if (props.onSectionChange) props.onSectionChange(next);
     else setLocalSection(next);
@@ -184,23 +190,26 @@ export default function SettingsWorkspace(props: {
       setSchedulerCapabilities(undefined);
       if (scheduler() === 'auto_swarm_builder') setScheduler('supervisor');
     });
-    void fetch('/api/config/result-verification').then(async response => {
-      const data = await response.json();
-      if (!response.ok) throw new Error('结果验证设置加载失败');
-      setResultVerification(data.enabled); setVerificationMode(data.mode || 'standard'); setResultVerificationReady(true);
-      setSavedVerification(data);
-    }).catch(error => setStatus(error instanceof Error ? error.message : '结果验证设置加载失败'));
-    void canvasPreference().then(value => {
-      setGenerateIntelligentUI(value.enabled);
-      setCanvasStyle(value.style || 'default'); setCanvasDefault(value.default_style); setCanvasPreferenceReady(true);
-    }).catch(error => setStatus(error instanceof Error ? error.message : '智能 UI 设置加载失败'));
-    void loadMcp();
+    if (!namedSite) {
+      void fetch('/api/config/result-verification').then(async response => {
+        const data = await response.json();
+        if (!response.ok) throw new Error('结果验证设置加载失败');
+        setResultVerification(data.enabled); setVerificationMode(data.mode || 'standard'); setResultVerificationReady(true);
+        setSavedVerification(data);
+      }).catch(error => setStatus(error instanceof Error ? error.message : '结果验证设置加载失败'));
+      void canvasPreference().then(value => {
+        setGenerateIntelligentUI(value.enabled);
+        setCanvasStyle(value.style || 'default'); setCanvasDefault(value.default_style); setCanvasPreferenceReady(true);
+      }).catch(error => setStatus(error instanceof Error ? error.message : '智能 UI 设置加载失败'));
+    } else setCanvasPreferenceReady(true);
+    if (permitted('mcp')) void loadMcp();
     void getModels(sessionStore.currentSessionId() || undefined, props.workspaceId).then(data => { setModels(data.models); setSelectedModel(data.current_model); }).catch(() => setStatus('模型配置暂不可用'));
     void getAgents(sessionStore.currentSessionId() || undefined, props.workspaceId).then(data => {
       const available = Array.isArray(data) ? data.filter(item => item?.name) : [];
       setAgents(available);
       if (!available.some(item => item.name === defaultAgent())) setDefaultAgent(available.some(item => item.name === 'build') ? 'build' : (available[0]?.name || 'build'));
     }).catch(() => setStatus('Agent 列表暂不可用'));
+    if (!permitted('desktop')) return;
     fetch(artifactConfigUrl).then(async response => {
       if (!response.ok) throw new Error('配置接口不可用');
       const data = await response.json();
@@ -240,9 +249,11 @@ export default function SettingsWorkspace(props: {
     setBusy(true);
     setStatus('正在保存…');
     try {
-    const saved = await canvasPreference({ style: canvasStyle() === 'default' ? null : canvasStyle() as CanvasStyle, enabled: generateIntelligentUI() });
-    setGenerateIntelligentUI(saved.enabled);
-    setCanvasDefault(saved.default_style);
+    if (!namedSite) {
+      const saved = await canvasPreference({ style: canvasStyle() === 'default' ? null : canvasStyle() as CanvasStyle, enabled: generateIntelligentUI() });
+      setGenerateIntelligentUI(saved.enabled);
+      setCanvasDefault(saved.default_style);
+    }
     localStorage.setItem('tcode.settings.compact', compact() ? '1' : '0');
     localStorage.setItem('tcode.settings.reduceMotion', reduceMotion() ? '1' : '0');
     document.documentElement.dataset.compact = compact() ? 'true' : 'false';
@@ -418,7 +429,10 @@ export default function SettingsWorkspace(props: {
   const selectRow = (label: string, detail: string, control: unknown, tipText = '') => <label class="settings-select-row"><span><b>{label}{tipText ? tip(tipText) : null}</b><small>{detail}</small></span>{control as any}</label>;
   const visibleSections = () => {
     const value = query().trim().toLowerCase();
-    const available = availableSettingsSections(Boolean(props.account), Boolean(props.workspaceId));
+    const available = availableSettingsSections(Boolean(props.account), Boolean(props.workspaceId))
+      .filter(item => permitted(item.id))
+      .map(item => item.id === 'account' && props.account?.desktop_default
+        ? { ...item, label: '本机工作区', detail: '本机数据与当前系统用户' } : item);
     return value ? available.filter(item => `${item.label}${item.detail}${item.group}`.toLowerCase().includes(value)) : available;
   };
   const ontologyMode = () => ontologyPolicy().public ? ontologyPolicy().private ? 'both' : 'public' : ontologyPolicy().private ? 'private' : 'none';
@@ -520,23 +534,36 @@ export default function SettingsWorkspace(props: {
           <div class="settings-section">
             <h3>外观</h3>
             <section class="settings-group">
-              {toggle('生成智能 UI','关闭后，新请求以普通方式回答，已有图解和交互页面仍可查看。',generateIntelligentUI(),setGenerateIntelligentUI,!canvasPreferenceReady() || busy())}
-              {selectRow('智能 UI 风格','应用于图解和交互页面；不会重写已有图的配色或几何。',<select aria-label="智能 UI 风格" value={canvasStyle()} disabled={!canvasPreferenceReady() || busy()} onChange={event => setCanvasStyle(event.currentTarget.value as CanvasStyle | 'default')}><option value="default">跟随默认（{canvasDefault() === 'clay' ? '粘土拟态' : '清爽说明书'}）</option><option value="clay">粘土拟态</option><option value="manual">清爽说明书</option></select>)}
+              <Show when={!namedSite}>
+                {toggle('生成智能 UI','关闭后，新请求以普通方式回答，已有图解和交互页面仍可查看。',generateIntelligentUI(),setGenerateIntelligentUI,!canvasPreferenceReady() || busy())}
+                {selectRow('智能 UI 风格','应用于图解和交互页面；不会重写已有图的配色或几何。',<select aria-label="智能 UI 风格" value={canvasStyle()} disabled={!canvasPreferenceReady() || busy()} onChange={event => setCanvasStyle(event.currentTarget.value as CanvasStyle | 'default')}><option value="default">跟随默认（{canvasDefault() === 'clay' ? '粘土拟态' : '清爽说明书'}）</option><option value="clay">粘土拟态</option><option value="manual">清爽说明书</option></select>)}
+              </Show>
               {toggle('紧凑布局','缩小导航、列表与面板的间距，在同一屏显示更多内容。',compact(),setCompact)}
               {toggle('减少界面动效','关闭非必要的过渡与动画，状态反馈仍会保留。',reduceMotion(),setReduceMotion,false,'同时影响办公室人物动画、侧边栏悬停放大和页面过渡，不会隐藏任务运行状态。')}
             </section>
             <button class="settings-save" disabled={busy() || !canvasPreferenceReady()} onClick={saveLocal}>保存更改</button>
           </div>
-          <div class="settings-section">
-            <h3>聊天输入</h3>
-            <section class="settings-group">
-              {toggle('显示下一条消息建议','普通聊天回复后，当前模型可生成一条建议。按 Tab 填入草稿。此开关立即生效。',composerPredictions(),saveComposerPredictions)}
-            </section>
-          </div>
+          <Show when={!namedSite}>
+            <div class="settings-section">
+              <h3>聊天输入</h3>
+              <section class="settings-group">
+                {toggle('显示下一条消息建议','普通聊天回复后，当前模型可生成一条建议。按 Tab 填入草稿。此开关立即生效。',composerPredictions(),saveComposerPredictions)}
+              </section>
+            </div>
+          </Show>
         </div>
       </Show>
       <Show when={section()==='notifications'}><div class="settings-page"><h2>通知</h2><div class="settings-section"><h3>任务提醒</h3><section class="settings-group"><Show when={desktop}>{toggle('系统通知','异步任务完成、失败或取消时发送桌面系统通知。',notify(),setNotify,false,'需要操作系统授予 TCode 通知权限，仅桌面端可用。')}</Show>{toggle('应用内提醒','在窗口右下角显示最多三条任务完成卡片。',inAppNotify(),setInAppNotify)}</section></div><button class="settings-save" onClick={saveNotifications}>保存更改</button></div></Show>
-      <Show when={section()==='models'}><div class="settings-page"><h2>模型与执行</h2><p>设置当前任务和后续新任务的默认模型与运行方式。</p>
+      <Show when={section()==='models'}><div class="settings-page"><h2>模型与执行</h2>
+        <Show when={!namedSite} fallback={
+          <section class="settings-section">
+            <p>可用模型由本站管理员配置。不同空间的权限分别生效。</p>
+            <ul><For each={models()} fallback={<li>暂无可用模型，请联系本站管理员。</li>}>{model =>
+              <li>{modelDisplayLabel(model)}</li>
+            }</For></ul>
+          </section>
+        }>
+        <p>设置当前任务和后续新任务的默认模型与运行方式。</p>
         <div class="settings-section"><h3>模型</h3><section class="settings-group">
           <Show when={models().length}>{selectRow('默认文本模型','保存后立即切换当前任务，并写入当前工作区配置。',<select value={selectedModel()} disabled={busy()} onChange={event=>setSelectedModel(event.currentTarget.value)}><For each={models()}>{model=><option value={model.id}>{modelDisplayLabel(model)}</option>}</For></select>,'切换模型不会中断正在生成的回复，下一次发送开始使用新模型。')}</Show>
           {selectRow('默认推理强度','可在聊天输入框旁为单次任务覆盖。',<select value={reasoning()} onChange={event=>setReasoning(event.currentTarget.value as any)}><option value="minimal">最低</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select>,'推理强度越高，复杂任务通常更稳，但响应时间和 token 消耗可能增加。')}
@@ -565,15 +592,18 @@ export default function SettingsWorkspace(props: {
           <p class="settings-footnote">Workflow 最终追加验证仅在流程声明完成验收时触发。主动委派和 Workflow 指定审核仍保留。状态未知时请刷新设置页面。</p>
         </section><p class="settings-footnote">三个档位均只提供参考，不阻塞继续使用。自动修复只利用已有结果，并受任务自身上限约束，不自动重跑计算。设置保存到当前账户，已发出的请求不会被中断。</p></div>
         <button class="settings-save" disabled={busy() || !resultVerificationReady()} onClick={()=>void saveExecution()}>保存更改</button>
+        </Show>
+        <Show when={!namedSite || siteUser()?.site_admin}>
         <details ref={providers} class="settings-service-details settings-provider-details">
           <summary>管理模型供应商</summary>
           {ModelSettings && <ModelSettings onChanged={()=>{void getModels(sessionStore.currentSessionId() || undefined, props.workspaceId).then(data=>{setModels(data.models);setSelectedModel(data.current_model);announcePreferenceChange();});}}/>}
-          <Show when={!desktop}><WebModelSettings onChanged={()=>{
+          <Show when={!desktop && (!namedSite || siteUser()?.site_admin)}><WebModelSettings onChanged={()=>{
             void getModels(sessionStore.currentSessionId() || undefined, props.workspaceId)
               .then(data => { setModels(data.models); setSelectedModel(data.current_model); announcePreferenceChange(); })
               .catch(() => setStatus('模型列表刷新失败，请重新打开设置'));
           }}/></Show>
         </details>
+        </Show>
       </div></Show>
       <Show when={section()==='feishu'}><FeishuSettings workspaceId={props.workspaceId}/></Show>
       <Show when={section()==='websearch'}><WebSearchSettings/></Show>

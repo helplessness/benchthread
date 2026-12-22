@@ -28,7 +28,7 @@ test('untrusted navigation cannot inherit desktop privileges', () => {
 test('backend readiness and shutdown work with a real owned process', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-desktop-test-'));
   fs.mkdirSync(path.join(root, 'desktop'));
-  fs.writeFileSync(path.join(root, 'desktop/backend.sh'), '#!/bin/bash\ntrap "exit 0" TERM\nprintf \'{"type":"ready","protocol":1,"port":54321}\\n\' >&3\nsleep 60 &\nwait\n');
+  fs.writeFileSync(path.join(root, 'desktop/backend.sh'), '#!/bin/bash\ntrap "exit 0" TERM\necho \'{"type":"identity","protocol":2,"instance":"12345678123456781234567812345678","background":true,"root":"\'"$(pwd -P)"\'"}\' >&3\nread -r payload\nprintf \'{"type":"ready","protocol":1,"port":54321}\\n\' >&3\nsleep 60 &\nwait\n');
   const backend = startBackend({ projectRoot: root, runtimeRoot: root, logPath: path.join(root, 'backend.log'), python: '/unused' });
   try {
     assert.equal(await backend.ready, 'http://127.0.0.1:54321');
@@ -58,7 +58,7 @@ test('a backend that exits before ready fails promptly', async () => {
 test('packaged backend executable starts without bash or Python', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-packaged-backend-test-'));
   const executable = path.join(root, 'backend');
-  fs.writeFileSync(executable, '#!/bin/bash\nprintf \'{"type":"ready","protocol":1,"port":54322}\\n\' >&3\nsleep 60 &\nwait\n', { mode: 0o755 });
+  fs.writeFileSync(executable, '#!/bin/bash\necho \'{"type":"identity","protocol":2,"instance":"12345678123456781234567812345678","background":true,"root":"\'"$(pwd -P)"\'"}\' >&3\nread -r payload\nprintf \'{"type":"ready","protocol":1,"port":54322}\\n\' >&3\nsleep 60 &\nwait\n', { mode: 0o755 });
   const backend = startBackend({
     projectRoot: '/path/that/does/not/exist',
     runtimeRoot: root,
@@ -68,4 +68,25 @@ test('packaged backend executable starts without bash or Python', async () => {
   });
   assert.equal(await backend.ready, 'http://127.0.0.1:54322');
   await backend.stop();
+});
+
+
+test('only the isolated desktop can supply a loopback job registry', () => {
+  const { backendEnvironment } = require('../backend.cjs');
+  const registry = { TMCP_JOB_PROTOCOL_API_BASE: 'http://127.0.0.1:43210', TMCP_JOB_PROTOCOL_API_TOKEN: 'fixture' };
+  const isolated = { TCODE_DESKTOP_TEST_INSTANCE: '1' };
+  assert.deepEqual(backendEnvironment(registry), {});
+  assert.deepEqual(backendEnvironment({ ...isolated, ...registry }), { ...isolated, ...registry });
+  assert.deepEqual(backendEnvironment({ ...isolated, ...registry, TMCP_JOB_PROTOCOL_API_BASE: 'https://other.invalid' }), isolated);
+});
+
+test('scheduling switches are confined to the isolated desktop fixture', () => {
+  const { backendEnvironment } = require('../backend.cjs');
+  const flags = {
+    TCODE_USE_SWARMS: '0', TCODE_HARNESS_ALLOWED_RUNTIME_IDS: 'opencode',
+    TCODE_EXTERNAL_HARNESSES_ENABLED: '1', TCODE_AUTO_MEMORY_ENABLED: '0',
+  };
+  assert.deepEqual(backendEnvironment(flags), {});
+  const isolated = { ...flags, TCODE_DESKTOP_TEST_INSTANCE: '1' };
+  assert.deepEqual(backendEnvironment({ ...isolated, TCODE_OTHER_KEY: 'unsafe' }), isolated);
 });

@@ -33,6 +33,7 @@ dependencies = [
   "httpx>=0.27.0",
   "PyYAML>=6.0.0",
   "jsonschema>=4.23.0",
+  "rfc8785==0.1.4",
   "rdflib>=7.0.0",
   "pypdf>=5.0.0",
   "packaging>=24.0",
@@ -82,6 +83,9 @@ Source = "https://github.com/helplessness/benchthread"
 # builds too. Do not discover arbitrary local plugins in a developer checkout.
 include = [
   "tcode_agent*",
+  # Carry the exact public source as a private fallback, without installing a
+  # second distribution into the top-level tcode_artifacts import namespace.
+  "packages.artifact-sdk.src.tcode_artifacts",
   "plugins.paper_research_workflow",
   "plugins.paper_research_workflow.wiki",
   "plugins.paper_research_workflow.scripts",
@@ -101,8 +105,9 @@ include-package-data = true
 
 [tool.pytest.ini_options]
 testpaths = [
-  "tests/p0/test_feishu.py",
-  "tests/p0/test_scheduled_feishu.py",
+  "tests/p0",
+  "tests/p1a",
+  "tests/p1b",
   "tests/test_agent_scheduling.py",
   "tests/test_proactive_scheduling.py",
   "tests/test_async_resume.py",
@@ -112,7 +117,7 @@ testpaths = [
   "tests/test_plugin_panels.py",
   "tests/test_tool_execution_safety.py",
   "tests/test_runtime_boundaries.py",
-  "tests/test_turn_model_calls.py",
   "tests/test_temporary_workflow.py",
   "tests/test_scheduled_notifications.py",
+  "tests/test_turn_model_calls.py",
 ]

@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Request
 from ..atomic_storage import atomic_write_json, file_transaction
 from .. import websearch_settings as config
 from ..tools.builtin.websearch import WebSearchParameters, WebSearchTool
+from .site_identity import is_admin as site_admin
 from .auth import auth_required, require_current_user, workdir_utils
 
 router = APIRouter(prefix="/api/config/websearch")
@@ -19,7 +20,7 @@ router = APIRouter(prefix="/api/config/websearch")
 def _authorize(request: Request) -> None:
     user = require_current_user(request)
     if auth_required() and (
-        user.role not in {"owner", "admin"} or user.tenant_id != workdir_utils.default_tenant_id()
+        not site_admin(user)
     ):
         raise HTTPException(403, "需要实例管理员权限")
 

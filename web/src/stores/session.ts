@@ -1,3 +1,4 @@
+import { workspaceStorage } from '../siteSession';
 import { createSignal, createRoot, createEffect, untrack } from 'solid-js';
 import { browserLiveStore } from './browserLive';
 import { generateId } from '../utils/id';
@@ -478,8 +479,8 @@ function loadSessionsFromStorage(): Session[] {
   try {
     // Never parse the legacy value: it can contain years of messages and large
     // tool outputs. The server will repopulate summaries and selected messages.
-    localStorage.removeItem(LEGACY_STORAGE_KEY);
-    const stored = localStorage.getItem(STORAGE_KEY);
+    workspaceStorage().removeItem(LEGACY_STORAGE_KEY);
+    const stored = workspaceStorage().getItem(STORAGE_KEY);
     if (stored) {
       const parsed = JSON.parse(stored);
       if (!Array.isArray(parsed)) return [];
@@ -507,7 +508,7 @@ export function serializeSessionsForStorage(sessions: Session[]): string {
 function saveSessionsToStorage(sessions: Session[]) {
   if (typeof localStorage === 'undefined') return;
   try {
-    localStorage.setItem(STORAGE_KEY, serializeSessionsForStorage(sessions));
+    workspaceStorage().setItem(STORAGE_KEY, serializeSessionsForStorage(sessions));
   } catch (e) {
     console.error('Failed to save sessions to storage:', e);
   }
@@ -516,7 +517,7 @@ function saveSessionsToStorage(sessions: Session[]) {
 function loadCurrentSessionFromStorage(): string | null {
   if (typeof localStorage === 'undefined') return null;
   try {
-    return localStorage.getItem(STORAGE_CURRENT_KEY);
+    return workspaceStorage().getItem(STORAGE_CURRENT_KEY);
   } catch (e) {
     console.error('Failed to load current session from storage:', e);
   }
@@ -527,9 +528,9 @@ function saveCurrentSessionToStorage(sessionId: string | null) {
   if (typeof localStorage === 'undefined') return;
   try {
     if (sessionId) {
-      localStorage.setItem(STORAGE_CURRENT_KEY, sessionId);
+      workspaceStorage().setItem(STORAGE_CURRENT_KEY, sessionId);
     } else {
-      localStorage.removeItem(STORAGE_CURRENT_KEY);
+      workspaceStorage().removeItem(STORAGE_CURRENT_KEY);
     }
   } catch (e) {
     console.error('Failed to save current session to storage:', e);
@@ -543,7 +544,7 @@ function sanitizeAsyncJobIdentifier(identifier: string): string {
 function loadContinuedAsyncJobsFromStorage(): ContinuedAsyncJobsState {
   if (typeof localStorage === 'undefined') return {};
   try {
-    const stored = localStorage.getItem(STORAGE_CONTINUED_ASYNC_JOBS_KEY);
+    const stored = workspaceStorage().getItem(STORAGE_CONTINUED_ASYNC_JOBS_KEY);
     if (!stored) return {};
     const parsed = JSON.parse(stored);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
@@ -571,7 +572,7 @@ function loadContinuedAsyncJobsFromStorage(): ContinuedAsyncJobsState {
 function saveContinuedAsyncJobsToStorage(value: ContinuedAsyncJobsState) {
   if (typeof localStorage === 'undefined') return;
   try {
-    localStorage.setItem(STORAGE_CONTINUED_ASYNC_JOBS_KEY, JSON.stringify(value || {}));
+    workspaceStorage().setItem(STORAGE_CONTINUED_ASYNC_JOBS_KEY, JSON.stringify(value || {}));
   } catch (e) {
     console.error('Failed to save continued async jobs to storage:', e);
   }
@@ -584,7 +585,7 @@ function sanitizeWorkflowProposalKey(value: string): string {
 function loadWorkflowProposalRunsFromStorage(): WorkflowProposalRunState {
   if (typeof localStorage === 'undefined') return {};
   try {
-    const stored = localStorage.getItem(STORAGE_WORKFLOW_PROPOSAL_RUNS_KEY);
+    const stored = workspaceStorage().getItem(STORAGE_WORKFLOW_PROPOSAL_RUNS_KEY);
     if (!stored) return {};
     const parsed = JSON.parse(stored);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
@@ -620,7 +621,7 @@ function loadWorkflowProposalRunsFromStorage(): WorkflowProposalRunState {
 function saveWorkflowProposalRunsToStorage(value: WorkflowProposalRunState) {
   if (typeof localStorage === 'undefined') return;
   try {
-    localStorage.setItem(STORAGE_WORKFLOW_PROPOSAL_RUNS_KEY, JSON.stringify(value || {}));
+    workspaceStorage().setItem(STORAGE_WORKFLOW_PROPOSAL_RUNS_KEY, JSON.stringify(value || {}));
   } catch (e) {
     console.error('Failed to save workflow proposal runs to storage:', e);
   }
@@ -671,9 +672,9 @@ function createSessionStore() {
     const normalized = String(identityScope || '').trim();
     if (!normalized) return false;
     try {
-      const previous = String(localStorage.getItem(STORAGE_IDENTITY_SCOPE_KEY) || '').trim();
+      const previous = String(workspaceStorage().getItem(STORAGE_IDENTITY_SCOPE_KEY) || '').trim();
       if (previous === normalized && !reset) return false;
-      localStorage.setItem(STORAGE_IDENTITY_SCOPE_KEY, normalized);
+      workspaceStorage().setItem(STORAGE_IDENTITY_SCOPE_KEY, normalized);
     } catch (error) {
       console.error('Failed to bind browser identity scope:', error);
     }

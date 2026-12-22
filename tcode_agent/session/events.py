@@ -124,7 +124,7 @@ class SessionEventStore:
         session_id: str,
         workdir: Optional[str] = None,
     ) -> Path:
-        return cls.path_for(session_id, workdir=workdir).with_suffix(".jsonl.txn")
+        return cls.path_for(session_id, workdir=workdir, create=False).with_suffix(".jsonl.txn")
 
     @classmethod
     @contextmanager
@@ -133,10 +133,25 @@ class SessionEventStore:
         session_id: str,
         *,
         workdir: Optional[str] = None,
+        reading: bool = False,
     ):
         """跨进程串行化同一 Session；同线程嵌套调用复用同一把文件锁。"""
 
-        lock_path = cls.path_for(session_id, workdir=workdir).with_suffix(".jsonl.lock")
+        from .preflight import sidecars
+        path = cls.path_for(session_id, workdir=workdir, create=False)
+        sidecars(path.absolute())
+        lock_path = path.with_suffix(".jsonl.lock")
+        if lock_path.is_symlink() or (lock_path.exists() and lock_path.stat().st_nlink != 1):
+            raise SessionEventIntegrityError("unsafe_event_lock")
+        if not reading and not lock_path.exists():
+            from .preflight import check
+            check(session_id, workdir)
+        if reading and not lock_path.exists():
+            yield
+            sidecars(path.absolute())
+            return
+        if not reading and not path.parent.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
         key = str(lock_path)
         held = getattr(_FILE_LOCK_STATE, "held", None)
         if held is None:
@@ -151,12 +166,13 @@ class SessionEventStore:
                 existing[1] -= 1
             return
 
-        handle = lock_path.open("a+b")
+        handle = lock_path.open("rb" if reading and os.name != "nt" else "a+b")
         acquired = False
         try:
             lock_file(handle)
             acquired = True
             held[key] = [handle, 1]
+            sidecars(path.absolute())
             yield
         finally:
             held.pop(key, None)
@@ -189,57 +205,12 @@ class SessionEventStore:
             os.fsync(handle.fileno())
 
     @classmethod
-    def _recover_pending_transaction(
-        cls,
-        session_id: str,
-        *,
-        workdir: Optional[str] = None,
-    ) -> None:
-        """发现未提交完的批次时，恢复为“整批存在”，绝不保留半批事件。"""
-
-        transaction_path = cls._transaction_path(session_id, workdir=workdir)
-        if not transaction_path.exists():
-            return
-        try:
-            journal = json.loads(transaction_path.read_text(encoding="utf-8"))
-            base_size = int(journal.get("base_size", -1))
-            base_checksum = str(journal.get("base_checksum") or "")
-            batch = base64.b64decode(str(journal.get("batch_base64") or ""), validate=True)
-            batch_checksum = str(journal.get("batch_checksum") or "")
-        except Exception as exc:
-            raise SessionEventIntegrityError("session event transaction journal is invalid") from exc
-        if base_size < 0 or hashlib.sha256(batch).hexdigest() != batch_checksum:
-            raise SessionEventIntegrityError("session event transaction journal checksum mismatch")
-
-        path = cls.path_for(session_id, workdir=workdir)
-        current = path.read_bytes() if path.exists() else b""
-        if len(current) < base_size:
-            raise SessionEventIntegrityError("session event log is shorter than transaction base")
-        if hashlib.sha256(current[:base_size]).hexdigest() != base_checksum:
-            raise SessionEventIntegrityError("session event transaction base mismatch")
-        suffix = current[base_size:]
-        if suffix.startswith(batch):
-            transaction_path.unlink(missing_ok=True)
-            cls._fsync_directory(transaction_path.parent)
-            return
-        if suffix and not batch.startswith(suffix):
-            raise SessionEventIntegrityError("session event transaction tail mismatch")
-
-        with path.open("r+b" if path.exists() else "wb") as handle:
-            handle.truncate(base_size)
-            handle.flush()
-            os.fsync(handle.fileno())
-        cls._append_transaction_bytes(path, batch)
-        transaction_path.unlink(missing_ok=True)
-        cls._fsync_directory(transaction_path.parent)
-
-    @classmethod
     def session_ids(cls, *, workdir: Optional[str] = None) -> list[str]:
         """列出事件根目录中拥有 Canonical Log 的安全 Session ID。"""
 
         return sorted(
             path.stem
-            for path in cls._base_dir(workdir).glob("*.jsonl")
+            for path in cls._base_dir(workdir, create=False).glob("*.jsonl")
             if path.is_file()
         )
 
@@ -287,16 +258,14 @@ class SessionEventStore:
     ) -> list[dict[str, Any]]:
         """读取可解析的原始事件，不在这里隐藏完整性错误。"""
 
-        with state_thread_lock(_LOCK), cls._process_lock(session_id, workdir=workdir):
-            cls._recover_pending_transaction(session_id, workdir=workdir)
-            path = cls.path_for(session_id, workdir=workdir)
+        with state_thread_lock(_LOCK), cls._process_lock(session_id, workdir=workdir, reading=True):
+            path = cls.path_for(session_id, workdir=workdir, create=False)
             key = (path.absolute(), str(session_id))
             if not path.exists():
                 _WRITE_HEADS.pop(key, None)
                 return []
             from . import preflight
-            validate = _for_write or _archive_matches is not None
-            stamp = preflight._stamp(path) if validate else None
+            stamp = preflight._stamp(path)
             events: list[dict[str, Any]] = []
             raw = None
             source = None
@@ -327,11 +296,10 @@ class SessionEventStore:
                             f"session event line {line_number} is not an object"
                         )
                     events.append(event)
-            if validate:
-                try:
-                    preflight._validate_history(session_id, events, workdir, prefix, stamp, collect=_archive_matches)
-                except (KeyError, ValueError, TypeError, AttributeError, OSError, EOFError) as exc:
-                    raise SessionEventIntegrityError("invalid_session_history") from exc
+            try:
+                preflight._validate_history(session_id, events, workdir, prefix, stamp, collect=_archive_matches)
+            except (KeyError, ValueError, TypeError, AttributeError, OSError, EOFError) as exc:
+                raise SessionEventIntegrityError("invalid_session_history") from exc
             if raw and raw.endswith(b"\n") and all(
                 e.get("event_type") in ("session.snapshot", "session.patch", "turn.state", "model.call")
                 for e in events
@@ -386,7 +354,7 @@ class SessionEventStore:
         owner: Optional[dict[str, Any]] = None,
         workdir: Optional[str] = None,
     ) -> list[dict[str, Any]]:
-        """用落盘事务日志整批追加相关事件，崩溃后自动补齐或回滚半批。"""
+        """整批追加事件。残留事务须在隔离副本核验，读取不补写或回滚。"""
 
         return cls._append_batch(session_id=session_id, events=events, owner=owner, workdir=workdir)
 
@@ -533,7 +501,7 @@ class SessionEventStore:
             normalized_snapshot = dict(snapshot or {})
             digest = hashlib.sha256(cls._json_bytes(normalized_snapshot)).hexdigest()
             # The same thread and process locks cover the entire read/append.
-            # Only the writer may reuse an exact, previously verified prefix.
+            # Pending transactions require an offline decision before another write.
             existing = cls._read_raw(session_id, workdir=workdir, _for_write=True)
             projection = cls._project_events(session_id, existing)
             previous = projection.get("session")
@@ -627,8 +595,6 @@ class SessionEventStore:
         """按 sequence 返回事件，并可执行摘要与连续性校验。"""
 
         events = cls._read_raw(session_id, workdir=workdir)
-        if verify:
-            cls.verify(events, expected_session_id=session_id)
         filtered = [
             dict(event)
             for event in events
@@ -702,16 +668,15 @@ class SessionEventStore:
         cls, session_id: str, verified_deletions: dict[str, str],
     ) -> dict[str, Any]:
         """Only for logs missing from SQLite. Reuse a verified deletion, never live state."""
-        with state_thread_lock(_LOCK), cls._process_lock(session_id):
-            cls._recover_pending_transaction(session_id)
-            path = cls.path_for(session_id)
+        with state_thread_lock(_LOCK), cls._process_lock(session_id, reading=True):
+            path = cls.path_for(session_id, create=False)
             if not path.exists():
                 return {}
             # Bind the proof to the expected ID, verifier version and every byte.
             # Bump the prefix if verification or tombstone semantics change.
             prefix = f"deleted-v1:{SESSION_EVENT_SCHEMA_VERSION}:{session_id}\0".encode()
             previous = verified_deletions.get(session_id)
-            if previous:
+            if previous and not (path.parent / "archive" / path.stem).exists():
                 with path.open("rb") as handle:
                     digest = hashlib.file_digest(handle, lambda: hashlib.sha256(prefix))
                 if previous == digest.hexdigest():
@@ -721,7 +686,6 @@ class SessionEventStore:
             # to populate the cache. Changed files also take this verified path.
             digest = hashlib.sha256(prefix)
             events = cls._read_raw(session_id, update_digest=digest.update)
-            cls.verify(events, expected_session_id=session_id)
             projection = cls._project_events(session_id, events)
             if projection.get("deleted"):
                 verified_deletions[session_id] = digest.hexdigest()

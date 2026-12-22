@@ -50,6 +50,8 @@ export type RuntimeJob = {
   created_at: number;
   updated_at: number;
   cancellation_supported: boolean;
+  attempt?: number;
+  revision?: number;
   metadata: Record<string, any>;
 };
 
@@ -83,7 +85,8 @@ export type JobWorkspace = {
   output_abs_path?: string;
   cancellation?: { state?: string; requested_at?: string; error?: string; remote_status?: string };
   recovery?: { state?: string; error?: string; next_retry_at?: number };
-  transfer_state?: 'pending' | 'downloading' | 'retry_wait' | 'ready';
+  transfer_state?: 'pending' | 'downloading' | 'retry_wait' | 'ready' | 'catalog';
+  artifact_catalog?: { source?: string; total_files?: number };
   last_observed_at?: string;
   tenant_id?: string;
   user_id?: string;
@@ -282,6 +285,7 @@ export async function cancelRuntimeJob(
   sessionId: string,
   workspaceId: string,
   expectedCursor: number,
+  action?: { expected_revision: number; attempt: number; operation_id: string },
 ): Promise<RuntimeJob> {
   const resp = await fetch(`${API_BASE}/api/runtime/jobs/${encodeURIComponent(jobId)}/cancel`, {
     method: 'POST',
@@ -290,6 +294,7 @@ export async function cancelRuntimeJob(
       session_id: sessionId,
       workspace_id: workspaceId,
       expected_cursor: expectedCursor,
+      ...action,
     }),
   });
   const data = await resp.json().catch(() => ({}));

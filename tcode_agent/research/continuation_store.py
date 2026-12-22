@@ -215,6 +215,10 @@ class ResearchContinuationStore:
 
     @classmethod
     def advance_all(cls, workdir: str | None = None) -> list[Any]:
+        from .config import load_research_settings
+        settings = load_research_settings()
+        if not settings.continuation_active or not settings.database_path(workdir).is_file():
+            return []
         conn=cls._connect(workdir)
         try: rows=conn.execute("SELECT research_id,tenant_id,user_id,workspace_id FROM research_continuations WHERE status='running'").fetchall()
         finally: conn.close()

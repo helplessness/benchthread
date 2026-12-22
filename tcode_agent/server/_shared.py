@@ -39,6 +39,7 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from ..file_lock import StateLockBusy
+from ..maintenance import runtime as _maintenance
 from fastapi.staticfiles import StaticFiles
 import uvicorn
 
@@ -328,7 +329,8 @@ def _load_runtime_env_file() -> None:
         pass
 
 
-_load_runtime_env_file()
+# Launchers have already resolved the environment before reserving paths.
+# Direct ASGI startup reads the file at lifespan entry, never at import.
 
 
 app = FastAPI(title="Tcode Agent API")
@@ -356,7 +358,7 @@ def _is_public_auth_path(path: str) -> bool:
         return True
     if normalized.startswith("/assets/"):
         return True
-    if normalized.startswith("/api/auth/"):
+    if normalized in {"/api/auth/login", "/api/auth/logout", "/api/auth/me", "/api/auth/password", "/api/auth/context"}:
         return True
     if normalized in {"/api/health", "/health"}:
         return True
@@ -382,6 +384,30 @@ def _request_has_valid_wiki_service_token(request: Request) -> bool:
 
 @app.middleware("http")
 async def _auth_middleware(request: Request, call_next):
+    path = request.url.path.rstrip("/")
+    if getattr(request.state, "site_checked", False):
+        from ..runtime.workspace_registry import bind_plugin_workspace
+        caller = getattr(request.state, "current_user", None)
+        if caller and caller.tenant_id:
+            context = _workspace_context_from_request(request)
+            bind_plugin_workspace(_resolve_user_workdir_path(context.workspace_id, context))
+        return await call_next(request)
+    if path.startswith("/api/") and not _maintenance.background_allowed():
+        # Explicitly supported basic-site surfaces. Uninstalled recovery and
+        # compute providers must not be initialized by dashboard polling.
+        families = {"auth", "tenants", "files", "media", "models", "agents", "teams"}
+        allowed = (
+            path.split("/", 3)[2] in families
+            or path in {"/api/health", "/api/admin/users", "/api/workdirs", "/api/sessions",
+                        "/api/sessions/bootstrap", "/api/mcp/status", "/api/mcp/tools",
+                        "/api/chat/runtimes", "/api/config/web-models"}
+            or path.startswith(("/api/config/web-models/", "/api/chat/status/"))
+            or (path.startswith("/api/sessions/") and path.count("/") == 3
+                and request.method in {"GET", "PATCH"})
+        )
+        if not allowed:
+            return Response('{"reason_code":"capability_disabled"}', status_code=403,
+                            media_type="application/json")
     from ..runtime.workspace_registry import bind_plugin_workspace
     bind_plugin_workspace(ServerState.get_workdir())
     public_agent_api = str(request.url.path or "").startswith(
@@ -566,6 +592,8 @@ def _guidance_owner_scope_from_session(session: Session) -> OwnerScope:
 
 
 async def _clear_session_guidance(session: Session) -> None:
+    if not _maintenance.background_allowed():
+        return
     await _migrate_session_guidance_v2(session)
     await asyncio.to_thread(
         GuidanceSQLiteStore.cancel_all_for_session,
@@ -588,6 +616,8 @@ def _guidance_store_workdir() -> str:
 
 
 def _bind_guidance_v2_to_agent(agent: Agent, session: Session) -> None:
+    if not _maintenance.background_allowed():
+        return
     from .guidance_runtime import guidance_runtime
 
     owner_scope = _guidance_owner_scope_from_session(session)
@@ -605,6 +635,8 @@ def _bind_guidance_v2_to_agent(agent: Agent, session: Session) -> None:
 async def _migrate_session_guidance_v2(session: Session) -> int:
     """Idempotently import the legacy metadata queue into SQLite Guidance v2."""
 
+    if not _maintenance.background_allowed():
+        return 0
     metadata = dict(getattr(session, "metadata", {}) or {})
     legacy_items = metadata.get(_GUIDANCE_QUEUE_METADATA_KEY) or []
     queue = _normalize_guidance_items(legacy_items)
@@ -2667,6 +2699,8 @@ TeamRoutingPolicy.register_rule(
 
 
 async def _bootstrap_fixed_team_workers(session_id: str, agent_name: str) -> int:
+    if not _maintenance.background_allowed():
+        return 0
     persisted_session = await SessionManager.get(session_id)
     persisted_workdir = str(
         getattr(persisted_session, "workdir", "") or ""
@@ -3403,6 +3437,9 @@ def _resolve_job_artifact_access(
     root: str = "",
     path: str = "",
 ) -> tuple[dict[str, Any], Optional[Path], str]:
+    from ..artifact_delivery import site_managed
+    if site_managed(workspace):
+        raise HTTPException(409, "请在原站点的个人文件中查看和保存结果")
     artifact_source = workspace.get("artifact_source")
     artifact_entries = (
         workspace.get("artifact_entries")
@@ -4647,6 +4684,8 @@ async def _process_async_issue_auto_resumes(
 
 async def _run_async_issue_auto_resume_once() -> bool:
     global _ASYNC_ISSUE_AUTO_RESUME_LOCK
+    if not _maintenance.background_allowed():
+        return False
     if _ASYNC_ISSUE_AUTO_RESUME_LOCK is None:
         _ASYNC_ISSUE_AUTO_RESUME_LOCK = asyncio.Lock()
     if _ASYNC_ISSUE_AUTO_RESUME_LOCK.locked():
@@ -4655,7 +4694,7 @@ async def _run_async_issue_auto_resume_once() -> bool:
         changed = False
         workdirs = await asyncio.to_thread(_discover_local_issue_store_workdirs)
         for workdir in workdirs:
-            store = await asyncio.to_thread(_load_symphony_memory_issue_store, workdir)
+            store = await asyncio.to_thread(_load_symphony_memory_issue_store, workdir, reconcile=True)
             if await _process_async_issue_auto_resumes(store, workdir=workdir):
                 changed = True
         return changed
@@ -5043,15 +5082,22 @@ def _chat_runtime_status_payload(
         if direct_running_override is None
         else bool(direct_running_override)
     )
-    try:
-        from ..runtime.gateway import run_coordinator as _agent_run_coordinator
+    # Even constructing the run coordinator recovers stale leases. A status
+    # poll on a basic site must never activate dormant work.
+    harness_running = workflow_background_active = child_session_active = False
+    guidance_counts = {}
+    if _maintenance.background_allowed():
+        try:
+            from ..runtime.gateway import run_coordinator as _agent_run_coordinator
 
-        harness_running = _agent_run_coordinator.store.is_session_active(session_id)
-    except Exception:
-        harness_running = False
-    workflow_background_active = _workflow_background_task_active(session_id)
-    child_session_active = _descendant_session_active(session_id, descendant_ids)
-    guidance_counts = GuidanceSQLiteStore.active_counts(session_id=session_id, workdir=_guidance_store_workdir()).get(session_id, {})
+            harness_running = _agent_run_coordinator.store.is_session_active(session_id)
+        except Exception:
+            harness_running = False
+        workflow_background_active = _workflow_background_task_active(session_id)
+        child_session_active = _descendant_session_active(session_id, descendant_ids)
+        guidance_counts = GuidanceSQLiteStore.active_counts(
+            session_id=session_id, workdir=_guidance_store_workdir(),
+        ).get(session_id, {})
     return {
         "session_id": session_id,
         "running": direct_running or harness_running or workflow_background_active or child_session_active,
@@ -5366,6 +5412,7 @@ async def _run_subagent_turn_background(
     desktop_permissions: Any = None,
     direct_side_chat: bool = False,
     side_chat_request_id: str = "",
+    desktop_draft_message_id: str | None = None,
 ) -> dict[str, Any]:
     owner = dict(owner_kwargs or {})
     sub_session = await SessionManager.get(session_id, **owner)
@@ -5593,6 +5640,8 @@ async def _run_subagent_turn_background(
         await MCPManager.initialize(ServerState.get_workdir())
         await SkillManager.load(workdir=ServerState.get_workdir())
         agent.set_next_user_input_images(input_images)
+        if direct_side_chat and desktop_draft_message_id:
+            agent.set_next_user_message_context(metadata={}, message_id=desktop_draft_message_id)
         # Only the authenticated side-chat API can pass a direct user request.
         agent._next_computer_task_text = message if computer_turn_id else ""
         async for item in agent.run_stream(
@@ -6295,6 +6344,8 @@ async def _guidance_message_persisted(
 async def _drain_session_guidance_v2(session_id: str) -> None:
     """Consume queued and external restart-turn guidance one at a time."""
 
+    if not _maintenance.background_allowed():
+        return
     from ..runtime.gateway import run_coordinator
     from ..runtime.guidance import EXTERNAL_RESTART_READY
     from .guidance_runtime import guidance_runtime
@@ -6517,6 +6568,8 @@ async def _drain_session_guidance_v2(session_id: str) -> None:
 
 
 def _ensure_session_guidance_drain_v2(session_id: str) -> bool:
+    if not _maintenance.background_allowed():
+        return False
     if ServerState.get_guidance_task(session_id):
         return False
     try:
@@ -6534,20 +6587,13 @@ def _discover_local_issue_store_workdirs() -> list[str]:
     candidates = [str(server_root)]
     seen = {server_root}
 
-    workdirs_root = workdir_utils.workspace_storage_root(server_workdir)
-    if workdirs_root.is_dir():
-        for tenant_dir in sorted(item for item in workdirs_root.iterdir() if item.is_dir()):
-            for user_dir in sorted(item for item in tenant_dir.iterdir() if item.is_dir()):
-                for workspace in sorted(item for item in user_dir.iterdir() if item.is_dir()):
-                    if not (workspace / "tmp" / "shared_tracker.sqlite").is_file():
-                        continue
-                    try:
-                        resolved = workspace.resolve()
-                    except (OSError, RuntimeError):
-                        resolved = workspace
-                    if resolved not in seen:
-                        seen.add(resolved)
-                        candidates.append(str(workspace))
+    for workspace in workdir_utils.managed_workspace_paths(server_workdir):
+        if not SharedTracker.db_path(str(workspace)).is_file():
+            continue
+        resolved = workspace.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            candidates.append(str(workspace))
 
     return candidates
 
@@ -7303,7 +7349,10 @@ def _reconcile_symphony_artifact_results(
     return refreshed
 
 
-def _load_symphony_memory_issue_store(workdir: Optional[str] = None) -> dict[str, Any]:
+def _load_symphony_memory_issue_store(
+    workdir: Optional[str] = None, *, reconcile: bool = False,
+) -> dict[str, Any]:
+    """A list, search or notification never commits an observation from output files."""
     resolved_workdir = str(workdir or ServerState.get_workdir()).strip() or ServerState.get_workdir()
     try:
         if not SharedTracker.db_path(resolved_workdir).is_file():
@@ -7314,7 +7363,9 @@ def _load_symphony_memory_issue_store(workdir: Optional[str] = None) -> dict[str
             issues = []
         for issue in issues:
             _hydrate_symphony_issue_view(issue)
-        return {"issues": _reconcile_symphony_artifact_results(issues, resolved_workdir)}
+        if reconcile:
+            issues = _reconcile_symphony_artifact_results(issues, resolved_workdir)
+        return {"issues": issues}
     except Exception as load_error:
         print(f"[symphony-issues] load failed: {load_error}")
         return {"issues": []}
@@ -7484,7 +7535,15 @@ def uvicorn_log_config(*, desktop: bool = False) -> dict[str, Any]:
 
 
 @app.get("/")
+@app.get("/desktop-authorize", include_in_schema=False)
 async def root():
+    from .server_discovery import configured
+    if configured():
+        page = (frontend_dist / "index.html").read_text(encoding="utf-8")
+        if "<head>" not in page:
+            raise HTTPException(503, "站点页面未就绪")
+        return Response(page.replace("<head>", '<head><meta name="tcode-site" content="1">', 1),
+                        media_type="text/html")
     return _web_index_response(frontend_dist / "index.html")
 
 

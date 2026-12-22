@@ -7,7 +7,8 @@ describe('goal composer attachment wiring', () => {
   const branch = source.slice(start, source.indexOf('const submittedSessionId', start));
 
   it('sends the shared attachment payload without an attachment prohibition', () => {
-    expect(branch).toContain('submitGoalMessage(finalMessage, {...sources, round_ref: submittedRound})');
+    expect(branch).toContain('submitGoalMessage(finalMessage, {...sources, round_ref: submittedRound,');
+    expect(branch).toContain('ticket ? { draftHeaders: ticket.headers } : {}');
     for (const field of ['research_context:', 'wiki_context:', 'file_refs: fileRefs']) expect(branch).toContain(field);
     expect(branch).not.toContain('attachedFiles().length');
     expect(branch).toContain('selectedSkills().length');
@@ -15,7 +16,11 @@ describe('goal composer attachment wiring', () => {
   });
 
   it('clears only the successful unchanged draft in its original session', () => {
-    expect(branch).toContain('if (await submitGoalMessage(finalMessage, {...sources, round_ref: submittedRound})) {');
+    expect(branch).toContain("ticket = await reserve('goal', finalMessage, generateId())");
+    expect(branch).toContain('const done = await submitGoalMessage(finalMessage');
+    expect(branch).toContain("if (ticket) await local?.settle(ticket, done ? 'confirm' : 'unsent')");
+    expect(branch).toContain('if (done) {');
+    expect(branch).toContain('if (!ticket && sessionId === sessionStore.currentSessionId()');
     expect(branch).toContain('sessionId === sessionStore.currentSessionId()');
     expect(branch).toContain('buildFinalMessage() === finalMessage) resetComposer()');
     const panel = readFileSync(new URL('./GoalModePanel.tsx', import.meta.url), 'utf8');

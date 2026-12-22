@@ -46,7 +46,9 @@ describe('temporary workflow revision protocol', () => {
     const request = () => confirmWorkflowDraft('draft', { expected_revision: 1 });
     for (const [status, detail, message, isConflict] of [
       [409, {error: 'workflow_draft_revision_conflict', message: '修订过期'}, '修订过期', true],
+      [409, {code: 'version_conflict'}, '记录已变化', true],
       [409, '状态正在被其他操作占用', '状态正在被其他操作占用', false],
+      [409, {code: 'operation_pending'}, '操作结果待核实', false],
       [400, {message: '缺少 input_csv'}, '缺少 input_csv', false],
     ] as const) {
       vi.stubGlobal('fetch', async () => ({ ok: false, status, json: async () => ({ detail }) }));

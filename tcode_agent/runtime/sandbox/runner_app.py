@@ -234,6 +234,38 @@ class RunnerJobRegistry:
         return jobs
 
 
+async def _site_runtime_ready(config) -> bool:
+    """Observe the actual daemon and installed image. Never pull, run or start a container."""
+    async def inspect(*args):
+        env = {k: os.environ[k] for k in ("HOME", "PATH", "DOCKER_HOST", "DOCKER_CONTEXT",
+                                         "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "DOCKER_CONFIG")
+               if k in os.environ}
+        process = await asyncio.create_subprocess_exec(
+            config.docker_binary, *args, env=env,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            data, _ = await asyncio.wait_for(process.communicate(), timeout=4)
+        finally:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+        if process.returncode or len(data) > 65536:
+            raise ValueError("runtime unavailable")
+        return data.decode().strip()
+
+    try:
+        runtimes = json.loads(await inspect("info", "--format", "{{json .Runtimes}}"))
+        if not isinstance(runtimes, dict) or "runsc" not in runtimes:
+            return False
+        image = await inspect("image", "inspect", "--format", "{{.Id}}", config.image)
+        return bool(re.fullmatch(r"sha256:[a-f0-9]{64}", image))
+    except (OSError, ValueError, TimeoutError):
+        return False
+
+
 def create_runner_app() -> FastAPI:
     config = load_sandbox_config()
     if strict_isolation_enabled() and (config.docker_runtime != "runsc" or not config.workspace_snapshots):
@@ -403,6 +435,32 @@ def create_runner_app() -> FastAPI:
     @runner.get("/health")
     async def health():
         return {"status": "ok"}
+
+    @runner.get("/v1/site-policy", dependencies=[Depends(require_auth)])
+    async def site_policy():
+        # No command or VM is started. The caller must match its operator-owned
+        # storage and require strict settings on BOTH sides of the runner API.
+        paths = (state_path, Path(config.runtime_state_file), Path(config.snapshot_root),
+                 Path(config.conflict_root), Path(config.job_log_root))
+        if not (require_token and token and strict_isolation_enabled() and config.enabled and config.read_only
+                and config.image in policy.allowed_images and policy.allowed_users == (config.user,)
+                and re.fullmatch(r"[1-9][0-9]*(?::[1-9][0-9]*)?", config.user)
+                and config.container_workspace == "/workspace" and not config.extra_env
+                and not config.static_mounts and not policy.allow_container_root
+                and not policy.allow_writable_root and not policy.root_runtime_enabled
+                and not policy.trusted_mount_roots and not policy.allowed_mount_roots
+                and policy.allowed_networks == ("none",) and policy.require_owner_metadata
+                and all(p.is_absolute() and p.resolve() == p and not p.is_relative_to(policy.workspace_root)
+                        and not p.is_relative_to("/tmp/tcode-sandbox-runner")
+                        and not p.is_relative_to(Path("/tmp/tcode-sandbox-runner").resolve()) for p in paths)):
+            raise HTTPException(503, "site isolation is not configured")
+        if not await _site_runtime_ready(config):
+            raise HTTPException(503, "site runtime is not available")
+        return {"policy": 1, "runtime": "runsc", "image": config.image, "user": config.user, "tmpfs": config.tmpfs,
+                "workspace": hashlib.sha256(str(policy.workspace_root).encode()).hexdigest(),
+                "memory": policy.max_memory_bytes, "cpus": policy.max_cpus, "pids": policy.max_pids,
+                "timeout": policy.max_timeout_seconds, "shm": policy.max_shm_bytes,
+                "log_bytes": config.persisted_log_max_bytes}
 
     @runner.post("/v1/run", dependencies=[Depends(require_auth)])
     async def run_once(payload: dict[str, Any]):

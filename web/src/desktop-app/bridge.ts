@@ -21,6 +21,7 @@ export type ComputerState = {
 };
 export type ProjectFolderSet = {revision: number; default_id: string | null; roots: {id: string; path: string; name: string; access: 'ro'|'rw'; available: boolean}[]};
 export type ProjectFolderChoice = { id: string; path: string; name: string };
+import type { SiteAction, SiteResult } from './SiteConnections';
 type DesktopBridge = {
   setTheme?: (theme: 'light' | 'dark') => Promise<void>;
   openProject?: () => Promise<{ name: string } | null>;
@@ -34,6 +35,7 @@ type DesktopBridge = {
   chatPermissions?: (sessionId: string, mode?: DesktopPermissionMode) => Promise<{
     mode: DesktopPermissionMode; active_mode: DesktopPermissionMode | null;
   }>;
+  siteAccount?: (payload: SiteAction) => Promise<SiteResult>;
   modelSettings?: (payload: Record<string, unknown>) => Promise<{ok?: boolean; text_verified?: boolean; message?: string; services?: DesktopModelService[]; default_chat?: string; default_embedding?: string; default_decision?: string; secure_storage?: boolean; embedding_local_only?: boolean}>;
   browserPanel?: BrowserBridge['panel'];
   onBrowserNewTab?: BrowserBridge['onNewTab'];

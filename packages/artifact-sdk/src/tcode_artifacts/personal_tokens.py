@@ -67,7 +67,10 @@ class PersonalTokens:
         return path
 
     def __init__(self, data_dir):
+        from .integrity import personal_root
+        personal_root(data_dir)
         self.db = self._path(data_dir, create=True)
+        self._uri = self.db.absolute().as_uri() + '?mode=rw'
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute('CREATE TABLE IF NOT EXISTS users '
                        '(name TEXT PRIMARY KEY, owner TEXT UNIQUE NOT NULL, digest TEXT UNIQUE)')
@@ -77,7 +80,7 @@ class PersonalTokens:
 
     def can_submit(self):
         """Provider-side account permission; never take an owner from tool arguments."""
-        with closing(sqlite3.connect(self.db)) as db:
+        with closing(sqlite3.connect(self._uri, uri=True)) as db:
             return db.execute('SELECT 1 FROM compute_accounts WHERE owner=?', (current_owner(),)).fetchone() is not None
 
     @classmethod
@@ -87,12 +90,16 @@ class PersonalTokens:
             return db.execute('SELECT u.name, u.digest IS NOT NULL, c.owner IS NOT NULL FROM users u '
                               'LEFT JOIN compute_accounts c ON c.owner=u.owner ORDER BY u.name').fetchall()
 
-    def delegate_files(self, permissions, output):
+    def delegate_files(self, permissions, output, *, credential=None):
         """Called locally on authenticated submit, never an HTTP or model-facing tool."""
         owner = current_owner()
         # Expiry is covered by the stored digest, so a caller cannot extend it.
         token = f'job.{int(time.time()) + 86400}.' + secrets.token_urlsafe(32)
-        with closing(sqlite3.connect(self.db)) as db, db:
+        with closing(sqlite3.connect(self._uri, uri=True)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            if credential is not None and not db.execute('SELECT 1 FROM users WHERE owner=? AND digest=?',
+                    (owner, hashlib.sha256(credential.encode()).hexdigest())).fetchone():
+                raise PermissionError('personal file authorization changed')
             db.execute('INSERT INTO job_grants VALUES (?,?,?,?)', (
                 hashlib.sha256(token.encode()).hexdigest(), owner, json.dumps(sorted(permissions)), output))
         return token
@@ -103,17 +110,17 @@ class PersonalTokens:
         parts = token.split('.')
         if len(parts) != 3 or not parts[1].isascii() or not parts[1].isdecimal() or int(parts[1]) <= time.time():
             return None
-        with closing(sqlite3.connect(self.db)) as db:
+        with closing(sqlite3.connect(self._uri, uri=True)) as db:
             row = db.execute('SELECT owner,permissions,output FROM job_grants WHERE digest=?',
                              (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
             return (row[0], set(json.loads(row[1])), row[2]) if row else None
 
     def finish_grant(self, token):
-        with closing(sqlite3.connect(self.db)) as db, db:
+        with closing(sqlite3.connect(self._uri, uri=True)) as db, db:
             db.execute('DELETE FROM job_grants WHERE digest=?',(hashlib.sha256(token.encode()).hexdigest(),))
 
     def manage(self, action, name=None):
-        with closing(sqlite3.connect(self.db)) as db, db:
+        with closing(sqlite3.connect(self._uri, uri=True)) as db, db:
             if action == 'list':
                 return db.execute('SELECT name, digest IS NOT NULL FROM users ORDER BY name').fetchall()
             if not name or len(name) > 128 or not name.isprintable() or name.strip() != name:
@@ -138,6 +145,7 @@ class PersonalTokens:
                 if not db.execute('UPDATE users SET digest=? WHERE name=?',
                                   (digest if action == 'rotate' else None, name)).rowcount:
                     raise ValueError('unknown user')
+                db.execute('DELETE FROM job_grants WHERE owner=(SELECT owner FROM users WHERE name=?)', (name,))
             else:
                 raise ValueError('unknown operation')
             return token if action != 'revoke' else None
@@ -145,7 +153,7 @@ class PersonalTokens:
     def identity(self, token):
         if not token or len(token) > 512:
             return None
-        with closing(sqlite3.connect(self.db)) as db:
+        with closing(sqlite3.connect(self._uri, uri=True)) as db:
             return db.execute('SELECT owner,name FROM users WHERE digest=?',
                               (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
 

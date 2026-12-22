@@ -54,6 +54,9 @@ class ScheduledTaskService:
         return bool(self._loop_task and not self._loop_task.done())
 
     async def start(self) -> None:
+        from ..maintenance.runtime import background_allowed
+        if not background_allowed():
+            return
         if self.running:
             return
         self.store.ensure_initialized()
@@ -95,6 +98,9 @@ class ScheduledTaskService:
         task.add_done_callback(self._inflight.discard)
 
     async def run_due_once(self, *, now_ts: float | None = None) -> list[str]:
+        from ..maintenance.runtime import background_allowed
+        if self._stopping or not background_allowed():
+            return []
         claims = self.store.claim_due(now_ts=now_ts, limit=self.max_concurrency * 4)
         run_ids: list[str] = []
         for claim in claims:
@@ -114,6 +120,9 @@ class ScheduledTaskService:
         user_id: str | None,
         trigger: str = "manual",
     ) -> str:
+        from ..maintenance.runtime import background_allowed
+        if self._stopping or not background_allowed():
+            raise RuntimeError("scheduled tasks are paused")
         claim = self.store.claim_now(
             task_id,
             tenant_id=tenant_id,
@@ -132,11 +141,18 @@ class ScheduledTaskService:
         return await self._execute_claim(claim)
 
     async def _execute_claim(self, claim: dict[str, Any]) -> dict[str, Any]:
+        from ..maintenance.runtime import background_allowed
+        if self._stopping or not background_allowed():
+            raise RuntimeError("scheduled tasks are paused")
         run_id = str(claim["run_id"])
         task = dict(claim["task"])
         trigger = str(claim.get("trigger") or "scheduled")
         preserve_schedule = trigger != "scheduled"
         async with self._semaphore:
+            if self._stopping or not background_allowed():
+                raise RuntimeError("scheduled tasks are paused")
+            if not self.store.authorized_claim(run_id, task):
+                raise RuntimeError("计划授权已撤销")
             if self._executor is None:
                 error = "定时任务执行器尚未初始化"
                 return await self._finish_and_notify(
@@ -148,7 +164,21 @@ class ScheduledTaskService:
                     preserve_schedule=preserve_schedule,
                 )
             try:
-                result = await self._executor(task)
+                from ..server.server_discovery import configured
+                if configured():
+                    from ..server.site_identity import job_owner
+                    from ..server.site_policy import authority
+                    tenant, user = task["tenant_id"], task["user_id"]
+                    epoch = authority(tenant, user)
+                    if not epoch or not self.store.authorized_claim(run_id, task):
+                        return {"status": "interrupted"}
+                    guard = job_owner.set((tenant, user, epoch))
+                    try:
+                        result = await self._executor(task)
+                    finally:
+                        job_owner.reset(guard)
+                else:
+                    result = await self._executor(task)
                 status = "completed"
                 if isinstance(result, dict):
                     status = str(result.get("status") or "").strip().lower()
@@ -187,6 +217,8 @@ class ScheduledTaskService:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if not self.store.authorized_claim(run_id, task):
+                    return {"status": "interrupted"}
                 next_run_at = None
                 if task.get("schedule_type") not in {"at", "delay"} and not preserve_schedule:
                     try:
@@ -245,7 +277,19 @@ class ScheduledTaskService:
     async def _notify(self, task: dict[str, Any], payload: dict[str, Any]) -> None:
         if self._completion_notifier is not None:
             try:
-                await self._completion_notifier(dict(task), payload)
+                from ..server.server_discovery import configured
+                if not configured():
+                    await self._completion_notifier(dict(task), payload)
+                    return
+                from ..server.site_identity import job_owner
+                from ..server.site_policy import schedules_enabled
+                epoch = self.store.notification_epoch(task, payload["run_id"])
+                if epoch and schedules_enabled():
+                    mark = job_owner.set((task["tenant_id"], task["user_id"], epoch))
+                    try:
+                        await self._completion_notifier(dict(task), payload)
+                    finally:
+                        job_owner.reset(mark)
             except Exception:
                 # The inbox record was committed. Never rerun a completed task on delivery failure.
                 logger.warning("Failed to notify scheduled run %s", payload.get("run_id"), exc_info=True)

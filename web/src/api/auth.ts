@@ -1,10 +1,16 @@
 /** Authentication and tenant membership requests. */
 
+import { namedSite, leavePage } from '../siteSession';
 const API_BASE = '';
 
 export interface AuthUser {
+  context_version?: string;
+  tenant_name?: string;
+  instance_id?: string;
+  site_admin?: boolean;
+  registration?: 'invite' | 'admin';
   desktop_default?: boolean;
-  password_mode?: 'setup' | 'change';
+  password_mode?: 'change';
   user_id: string;
   tenant_id: string;
   email: string;
@@ -129,32 +135,6 @@ export async function deleteTenant(tenantId: string, confirmation: string): Prom
   });
 }
 
-export interface DesktopAccounts {
-  accounts: string[];
-  local_workspace: boolean;
-  can_register: boolean;
-}
-
-export async function getDesktopAccounts(): Promise<DesktopAccounts> {
-  const response = await fetch('/api/auth/desktop-accounts', { cache: 'no-store' });
-  if (response.status === 404) return { accounts: [], local_workspace: false, can_register: false };
-  if (!response.ok) throw new Error('无法读取本机登录记录');
-  return response.json();
-}
-
-export async function registerDesktopAccount(email: string, password: string): Promise<void> {
-  const response = await fetch('/api/auth/desktop-accounts', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, password }),
-  });
-  if (!response.ok) {
-    const { detail } = await response.json().catch(() => ({}));
-    if (detail === 'User id or email already exists') throw new Error('这个邮箱已注册，请返回登录');
-    throw new Error(typeof detail === 'string' ? detail : '注册失败，请重试');
-  }
-}
-
 export async function changeAccountPassword(currentPassword: string, newPassword: string): Promise<void> {
   const response = await fetch('/api/auth/password', {
     method: 'POST',
@@ -165,11 +145,7 @@ export async function changeAccountPassword(currentPassword: string, newPassword
     const { detail } = await response.json().catch(() => ({}));
     throw new Error(typeof detail === 'string' ? detail : '保存密码失败，请重试');
   }
-}
-
-export async function enterLocalWorkspace(): Promise<void> {
-  const response = await fetch('/api/auth/local-workspace', { method: 'POST' });
-  if (!response.ok) throw new Error('无法进入本机工作区，请重试');
+  if (namedSite) leavePage();
 }
 
 export async function login(email: string, password: string): Promise<AuthUser> {

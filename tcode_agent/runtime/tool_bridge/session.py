@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import tempfile
+import hmac
+import re
+import secrets
+import socket
+import sys
+
+from ..local_ipc import check_peer, socket_directory, socket_identity
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +20,7 @@ from ..platform_capabilities.tokens import (
     BridgeTokenStore,
 )
 from .audit import append_bridge_audit
+from .transports.stdio_mcp import action_proof
 from .tools import BridgeToolError, BridgeTools, TOOL_CAPABILITIES, visible_tool_definitions
 
 
@@ -28,32 +34,65 @@ class PlatformBridgeRuntime:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._socket_path = ""
         self._lock = asyncio.Lock()
+        self._identity = None
+        self._clients = set()
+        self._issued: dict[str, tuple[str, set[str]]] = {}
 
     @property
     def socket_path(self) -> str:
         return self._socket_path
 
+    def _owned(self) -> bool:
+        if not self._socket_path or not self._identity:
+            return False
+        try:
+            return socket_identity(Path(self._socket_path)) == self._identity
+        except OSError:
+            return False
+
+    def close(self) -> None:
+        if self._server:
+            self._server.close()
+            self._server = None
+        for client in tuple(self._clients):
+            client.close()
+        if self._owned():
+            path = Path(self._socket_path)
+            path.unlink()
+            try:
+                path.parent.rmdir()  # Never remove any other contents.
+            except OSError:
+                pass
+        self.tokens = BridgeTokenStore()
+        self._issued.clear()
+        self._socket_path = ""
+        self._identity = None
+
     async def ensure_started(self) -> str:
         loop = asyncio.get_running_loop()
         async with self._lock:
-            if self._server is not None and self._loop is loop and self._socket_path:
+            if self._server and self._server.is_serving() and self._loop is loop:
+                if not self._owned():
+                    raise PermissionError("Local bridge replaced")
                 return self._socket_path
-            if self._server is not None:
-                self._server.close()
-                self._server = None
-            if self._socket_path:
-                Path(self._socket_path).unlink(missing_ok=True)
-            base = Path(tempfile.gettempdir())
-            path = base / f"tcode-platform-bridge-{os.getpid()}-{id(loop):x}.sock"
-            path.unlink(missing_ok=True)
-            self._server = await asyncio.start_unix_server(
-                self._handle_connection,
-                path=path.as_posix(),
-                limit=2_100_000,
-            )
-            os.chmod(path, 0o600)
+            self.close()
+            path = socket_directory() / "bridge.sock"
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                # Pre-bind. start_unix_server(path=...) can unlink an existing socket.
+                listener.bind(str(path))
+                path.chmod(0o600)
+                self._identity = socket_identity(path)
+                self._socket_path = str(path)
+                options = {"cleanup_socket": False} if sys.version_info >= (3, 13) else {}
+                self._server = await asyncio.start_unix_server(
+                    self._handle_connection, sock=listener, limit=2_100_000, **options,
+                )
+            except BaseException:
+                listener.close()
+                self.close()
+                raise
             self._loop = loop
-            self._socket_path = path.as_posix()
             return self._socket_path
 
     async def issue(
@@ -84,6 +123,7 @@ class PlatformBridgeRuntime:
                 "max_calls": snapshot.max_calls,
             },
         )
+        self._issued[record.token_id] = token, set()
         return token, socket_path
 
     def revoke(self, token: str, reason: str) -> bool:
@@ -92,6 +132,7 @@ class PlatformBridgeRuntime:
         except Exception:
             record = None
         changed = self.tokens.revoke(token, reason)
+        self._issued.pop(self.tokens.token_id(token), None)
         if record is not None:
             append_bridge_audit(
                 record.context.workdir,
@@ -175,15 +216,43 @@ class PlatformBridgeRuntime:
     async def _handle_connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        if len(self._clients) >= 32 or not self._owned():
+            writer.close()
+            return
+        self._clients.add(writer)
+        try:
+            check_peer(writer)
+            await self._exchange(reader, writer)
+        finally:
+            self._clients.discard(writer)
+            writer.close()
+
+    async def _exchange(self, reader, writer):
         response: dict[str, Any]
         try:
-            line = await asyncio.wait_for(reader.readline(), timeout=30)
+            nonce = secrets.token_hex(24)
+            writer.write((nonce + "\n").encode())
+            await writer.drain()
+            line = await asyncio.wait_for(reader.readline(), timeout=10)
             if not line or len(line) > 2_000_000:
                 raise BridgeToolError("Bridge request exceeds the size limit", code="bridge_request_too_large")
-            request = json.loads(line)
-            if not isinstance(request, dict):
+            packet = json.loads(line)
+            if not isinstance(packet, dict) or not isinstance(packet.get("request"), dict):
                 raise BridgeToolError("Bridge request must be an object", code="bridge_request_invalid")
-            response = {"ok": True, **await self.dispatch(request)}
+            request = packet["request"]
+            request_id = str(packet.get("request_id", ""))
+            lease = self._issued.get(str(packet.get("key", "")))
+            if (writer not in self._clients or writer.is_closing() or not self._owned() or not lease
+                    or not re.fullmatch("[a-f0-9]{32}", request_id) or request_id in lease[1]
+                    or not hmac.compare_digest(str(packet.get("proof", "")).encode(),
+                                               action_proof(lease[0], nonce, request_id, request).encode())):
+                raise PermissionError("Invalid local bridge challenge")
+            # Only a caller with a current grant can add a request to this set.
+            self.tokens.validate(lease[0])
+            if len(lease[1]) >= 100_000:
+                raise PermissionError("Bridge request limit")
+            lease[1].add(request_id)
+            response = {"ok": True, **await self.dispatch({**request, "token": lease[0]})}
         except Exception as exc:
             response = {
                 "ok": False,
@@ -197,7 +266,7 @@ class PlatformBridgeRuntime:
                 json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode()
                 + b"\n"
             )
-            await writer.drain()
+            await asyncio.wait_for(writer.drain(), 10)
         finally:
             writer.close()
             await writer.wait_closed()

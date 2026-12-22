@@ -1,0 +1,1703 @@
+"""P4-A fault boundary tests. Real ASGI admission, durable supervisor and Job Protocol.
+Only the far end of the MCP transport and the two clocks are controlled here.
+"""
+
+import asyncio
+import json
+import shutil
+import sqlite3
+from contextlib import contextmanager
+
+import pytest
+from test_compute import (
+    EXAMPLES,
+    action,
+    call,
+    config,
+    data,
+    filedata,
+    select,
+    set_target,
+)
+from test_devices import Device
+
+from tcode_agent.maintenance import runtime
+from tcode_agent.server.compute import storage
+from tcode_agent.server.compute.catalog import Rejected
+from tcode_agent.server.compute.dispatch import Dispatcher
+from tcode_agent.server.compute.gateway import Gateway
+
+
+class PowerCut(Exception):
+    pass
+
+
+class Lab:
+    t = 0
+    begin = 0
+    remote = "running"
+    stop = "cancelled"
+    timeout = None
+    hook = None
+    real_files = False
+
+    def __init__(self, home, sites):
+        self.home, self.sites = home, sites
+        self.events = []
+        self.sent = {}
+        self.results = {}
+        self.cfg = config(home)
+        self.path = home / "compute.json"
+
+    def setup(self, cancel=True, lookup=True, **kw):
+        decl = json.loads((EXAMPLES / "json-async/plugin/async-targets.json").read_bytes())
+        target = decl["targets"][0]
+        if cancel:
+            target["execution"]["cancelTool"] = "test_cancel"
+        if lookup:
+            target["execution"]["lookupTool"] = "test_lookup"
+        else:
+            target["execution"].pop("lookupTool", None)
+        self.declaration = self.home / "declaration.json"
+        self.declaration.write_text(json.dumps(decl))
+        set_target(self.home, declaration=str(self.declaration), **kw)
+
+    def count(self, name):
+        return len([r for r in self.events if r[0] == name])
+
+    @contextmanager
+    def server(self, name="lab", **kwargs):
+        with self.sites(name, **{**self.cfg, **kwargs}) as s:
+            self.site = s
+            self.svc = getattr(runtime.current(), "compute", None)
+            if self.svc:
+                self.svc.clock = lambda: self.t
+            self.station = s.root / storage.STATION
+            self.gateway = s.root / storage.GATEWAY
+            yield s
+
+    def jobs(self):
+        return [json.loads(r["data"]) for r in select(self.gateway, "SELECT * FROM jobs")]
+
+    def rows(self):
+        return select(self.station, storage.JOIN + "ORDER BY r.rowid")
+
+    def usage(self):
+        return select(self.station, "SELECT * FROM station_usage")
+
+    def held(self):
+        return len(select(self.station, "SELECT * FROM reservation WHERE released_ms IS NULL"))
+
+    def run(self, cut="", *, required=True, step=0, only=None):
+        self.t += step
+        service = self.svc
+        lease = service.claim(only=only)
+        if not required and not lease:
+            return False
+        assert lease
+        old = service.before
+
+        def stop(name, key):
+            if self.hook:
+                self.hook(name, key)
+            if name == cut:
+                raise PowerCut(name)
+
+        service.before = stop
+        try:
+            portal = self.site.client().portal
+            if cut:
+                with pytest.raises(PowerCut, match=cut):
+                    portal.call(service.advance, lease)
+            else:
+                portal.call(service.work, lease)
+            return lease
+        finally:
+            service.before = old
+
+    def tick(self, n=1, step=1000):
+        for _ in range(n):
+            self.run(required=False, step=step)
+
+    def trace(self, case):
+        print(
+            "P4_CASE",
+            json.dumps(
+                dict(
+                    case=case,
+                    clock=self.t,
+                    held=self.held(),
+                    usage=len(self.usage()),
+                    receipts=[
+                        {
+                            k: r[k]
+                            for k in (
+                                "execution_id",
+                                "run_id",
+                                "execution_state",
+                                "check_state",
+                                "stop_origin",
+                                "handoff_state",
+                                "reason_code",
+                                "revision",
+                                "queue_state",
+                            )
+                        }
+                        for r in self.rows()
+                    ],
+                    gateway=[
+                        {
+                            k: r.get(k)
+                            for k in (
+                                "job_id",
+                                "remote_id",
+                                "intent_ms",
+                                "started_ms",
+                                "run_deadline_ms",
+                                "status",
+                                "send_phase",
+                                "stop_phase",
+                                "stop_origin",
+                            )
+                        }
+                        for r in self.jobs()
+                    ],
+                    calls=[(e[0], e[1]) for e in self.events],
+                )
+            ),
+        )
+
+
+@pytest.fixture
+def rig(sites, tmp_path, monkeypatch):
+    test = Lab(tmp_path, sites)
+    test.setup()
+
+    async def idle(service):
+        await asyncio.Future()
+
+    invoke = Gateway.invoke
+
+    async def remote(gateway, target, context, timeout, method, args, *, headers=None, before=None):
+        if getattr(test, "live", False) or test.real_files and target.files:
+            return await invoke(gateway, target, context, timeout, method, args, headers=headers, before=before)
+        if before:
+            before()
+        test.events.append((method, test.t, args, context, timeout))
+        if method == "describe":
+            return target.info
+        if method == "submitTool":
+            rid = args["request_id"]
+            assert rid not in test.sent
+            test.sent[rid] = "remote-" + rid
+            test.results[test.sent[rid]] = sum(args["arguments"].get("numbers", []))
+        if test.timeout == method:
+            raise TimeoutError("lost response")
+        if method in ("submitTool", "lookupTool"):
+            rid = args["request_id"]
+            if rid not in test.sent:
+                raise ValueError("no received order")
+            return dict(request_id=rid, job_id=test.sent[rid], status="queued")
+        assert args["job_id"] in test.sent.values()
+        if method == "resultTool":
+            return {"sum": test.results[args["job_id"]]}
+        assert method in ("cancelTool", "statusTool")
+        flag = test.stop if method == "cancelTool" else test.remote
+        return dict(
+            job_id=args["job_id"],
+            executions=1,
+            started_ms=test.begin,
+            **(flag if isinstance(flag, dict) else dict(status=flag)),
+        )
+
+    monkeypatch.setattr(Dispatcher, "run", idle)
+    monkeypatch.setattr(Gateway, "invoke", remote)
+    return test
+
+
+@pytest.mark.parametrize("cut", ["accepted", "leased", "prepared", "intent", "responded", "ack", "terminal"])
+def test_recover_from_cut_without_client(rig, cut):
+    rig.remote = "completed"
+    with rig.server() as s:
+        who = s.owner()
+        body = data(who)
+        rig.svc.before = lambda name, key: (
+            (_ for _ in ()).throw(PowerCut("accepted")) if (name == "accepted" and cut == name) else None
+        )
+        if cut == "accepted":
+            with pytest.raises(PowerCut):
+                call(who, "jobs", body, 201)
+        else:
+            call(who, "jobs", body, 201)
+            if cut == "terminal":
+                rig.run()
+                rig.t = 500
+            rig.run(cut)
+        old = rig.svc
+        [row] = rig.rows()
+    with rig.server() as s:
+        with pytest.raises(Rejected):
+            old.claim()
+        rig.tick(4)
+        rig.trace("cut-" + cut)
+        [end] = rig.rows()
+        assert row["run_id"] == end["run_id"] and end["execution_id"] == row["execution_id"]
+        if cut == "intent":
+            assert rig.count("submitTool") == 0 and rig.held() == 1 and end["check_state"] == "unknown"
+            assert not rig.usage()
+        else:
+            assert rig.count("submitTool") == len(rig.jobs()) == len(rig.usage()) == 1
+            assert end["execution_state"] == "succeeded" and rig.held() == 0
+        assert call(s.owner(), "jobs", body)["execution_id"] == row["execution_id"]
+
+
+@pytest.mark.parametrize(
+    "origin,total,start,end,can_stop",
+    [
+        ("started", 40, 29, 40, True),
+        ("started", 90, 29, 52, True),
+        ("intent", 90, 29, 49, True),
+        ("intent", 40, 30, 30, True),
+        ("started", 40, 29, 40, False),
+    ],
+)
+def test_deadlines_persist(rig, origin, total, start, end, can_stop):
+    rig.setup(cancel=can_stop, run_origin=origin)
+    limits = dict(queue_ms=30000, run_ms=20000, total_ms=total * 1000)
+    with rig.server() as s:
+        device = Device(s, s.owner()).connect()
+        body = data(device, time_limits=limits)
+        row = call(device, "jobs", body, 201)
+        assert row["accepted_ms"] == 0
+        device.adopt(device.refresh())
+        assert call(device, "jobs", body) == row
+        rig.run("prepared", step=25000)
+        assert rig.jobs()[0]["submitted_at"] == 25000
+    set_target(rig.home, time_limits={"queue_ms": 5, "run_ms": 3, "total_ms": 6})
+    with rig.server() as s:
+        user = s.owner()
+        assert call(user, "jobs", body)["time_limits"] == row["time_limits"]
+        call(user, "jobs", {**body, "time_limits": {"run_ms": 500}}, 409)
+        call(user, "jobs", {**body, "request_id": "new"}, 422)
+        for bad in (
+            None,
+            {},
+            [],
+            {"hi": 1},
+            {"queue_ms": True},
+            {"total_ms": 0},
+            {"run_ms": 3.2},
+            {"run_ms": 2**53},
+        ):
+            call(user, "jobs", {**body, "request_id": "invalid", "time_limits": bad}, 400)
+        rig.t = start * 1000
+        rig.run()
+        if start == 30:
+            assert rig.count("submitTool") == 0 and rig.jobs()[0]["send_phase"] == "not_sent"
+            assert rig.rows()[0]["reason_code"] == "expired_before_send"
+            assert rig.held() == len(rig.usage()) == 0
+        else:
+            rig.t = 34000
+            rig.begin = 32000
+            rig.run()
+            [active] = rig.rows()
+            assert active["execution_state"] == "running" and active["check_state"] == "known"
+            assert active["run_deadline_ms"] == (52000 if origin == "started" else 49000)
+            rig.t = end * 1000 - 500
+            rig.run()
+            assert not rig.count("cancelTool")
+            rig.t = end * 1000
+            rig.run()
+            if can_stop:
+                assert rig.jobs()[0]["stop_requested_ms"] == rig.t
+                assert (
+                    rig.rows()[0]["execution_state"] == "cancelled"
+                    and rig.rows()[0]["stop_origin"] == "deadline"
+                )
+                assert len(rig.usage()) == rig.count("submitTool") == rig.count("cancelTool") == 1
+                assert rig.held() == 0
+            else:
+                assert rig.count("cancelTool") == 0 and rig.held() == 1
+                assert rig.rows()[0]["reason_code"] == "deadline_unconfirmed"
+                rig.remote = "completed"
+                rig.tick()
+                assert rig.rows()[0]["execution_state"] == "succeeded"
+                assert rig.held() == 0 and len(rig.usage()) == 1
+        rig.trace(f"{origin}-{total}-{start}-{end}-{can_stop}")
+
+
+@pytest.mark.parametrize(
+    "gap", ["network", "no_lookup", "old_time", "late_start", "not_started", "status_lost"]
+)
+def test_deadline_gaps(rig, gap):
+    rig.setup(lookup=gap != "no_lookup", run_origin="started")
+    with rig.server() as s:
+        a = s.owner()
+        body = data(a, time_limits={"queue_ms": 30000, "run_ms": 20000, "total_ms": 40000})
+        call(a, "jobs", body, 201)
+        rig.t = 29000
+        if gap in ("network", "no_lookup"):
+            rig.timeout = "submitTool"
+        if gap == "not_started":
+            rig.t = 45000
+        rig.run()
+        if gap == "not_started":
+            assert not rig.jobs() and not rig.usage() and not rig.held()
+            assert rig.rows()[0]["reason_code"] == "expired_before_send"
+            return
+        rig.timeout = "statusTool" if gap == "status_lost" else None
+        rig.t = 34000 if gap != "old_time" else 20000
+        rig.begin = 32000 if gap != "late_start" else 0
+        if gap == "old_time":
+            assert not rig.run(required=False)
+        else:
+            rig.run()
+        if gap in ("status_lost", "no_lookup", "late_start"):
+            assert rig.rows()[0]["check_state"] == "unknown"
+        if gap == "network":
+            assert rig.rows()[0]["started_ms"] == 32000
+            assert rig.count("lookupTool") == 1
+        assert rig.held() == 1 and not rig.usage()
+    with rig.server():
+        rig.t = 41000
+        rig.timeout = None
+        rig.stop = "timed_out"
+        rig.tick(3)
+        assert rig.held() == 1 and not rig.usage() and rig.count("submitTool") == 1
+        assert rig.count("cancelTool") == int(gap != "no_lookup")
+        rig.begin = 32000
+        rig.remote = "completed"
+        rig.tick(5)
+        rig.trace("deadline-" + gap)
+        assert rig.held() == int(gap == "no_lookup") and len(rig.usage()) == int(gap != "no_lookup")
+        assert rig.count("submitTool") == 1
+
+
+@pytest.mark.parametrize("gap", ["leased", "prepared", "not_sent", "ack", "responded", "terminal"])
+def test_cancel_lost_acceptance(rig, gap):
+    with rig.server() as s:
+        a = s.owner()
+        device = Device(s, a).connect()
+        body = data(a)
+        receipt = call(a, "jobs", body, 201)
+        if gap == "terminal":
+            rig.run()
+            rig.remote = "completed"
+            rig.t = 500
+        lease = rig.run("prepared" if gap == "not_sent" else gap)
+        row = call(a, "requests/req-1")
+        route = "jobs/" + row["execution_id"] + "/actions"
+        decision = action(row)
+        if gap == "leased":
+            assert receipt == row
+        else:
+            assert rig.held() == 1
+        prior = call(a, route, decision)
+        assert prior == call(device, route, decision)
+        assert prior["decision"] == ("confirmed" if gap == "leased" else "pending")
+        assert rig.held() == int(gap != "leased")
+        call(a, route, {**decision, "expected_revision": 100}, 409)
+        if gap == "not_sent":
+            # Old gateway: lost cancel response after not_sent committed.
+            with pytest.raises(PowerCut):
+                rig.svc.before = lambda name, k: (
+                    (_ for _ in ()).throw(PowerCut()) if name == "not_sent" else None
+                )
+                s.client().portal.call(rig.svc.advance, lease)
+    with rig.server() as s:
+        rig.tick(4)
+        rig.trace("lost-cancel-" + gap)
+        [row] = rig.rows()
+        assert row["execution_state"] == ("succeeded" if gap == "terminal" else "cancelled")
+        assert not rig.held()
+        assert rig.count("cancelTool") == int(gap in ("ack", "responded"))
+        assert rig.count("submitTool") == len(rig.usage()) == int(gap in ("terminal", "ack", "responded"))
+        if gap in ("prepared", "not_sent"):
+            assert rig.jobs()[0]["send_phase"] == "not_sent"
+        who = s.owner()
+        assert call(who, route, decision) == call(who, route + "/op-1")
+        assert call(who, route, decision)["decision"] == (
+            "already_finished" if gap == "terminal" else "confirmed"
+        )
+
+
+@pytest.mark.parametrize("origin", ["deadline", "user"])
+@pytest.mark.parametrize(
+    "gap,reply",
+    [
+        ("stop_intent", "cancelled"),
+        ("stop_responded", "cancelled"),
+        ("pending", "cancelled"),
+        ("pending", "completed"),
+        ("pending", "timed_out"),
+        ("timeout", "completed"),
+    ],
+)
+def test_mixed_cancel(rig, gap, reply, origin):
+    rig.stop = "running"
+    with rig.server() as s:
+        a = s.owner()
+        b = Device(s, a).connect()
+        body = data(b, time_limits={"run_ms": 10000})
+        row = call(b, "jobs", body, 201)
+        route = "jobs/" + row["execution_id"] + "/actions"
+        rig.run()
+        rig.run(step=500)
+        # A stale business snapshot cannot override a later state, but a heartbeat does not invalidate it.
+        call(b, route, action(row), 409)
+        current = call(a, "requests/req-1")
+        assert current["revision"] > row["revision"]
+        rig.tick()
+        assert current == call(b, "requests/req-1")
+        op = action(current)
+        if origin == "user":
+            pending = call(a, route, op)
+            assert pending == call(b, route, op) and pending["decision"] == "pending"
+        else:
+            rig.t = 10000
+        if gap == "timeout":
+            rig.timeout = "cancelTool"
+        lease = rig.run(gap if gap.startswith("stop_") else "")
+        service = rig.svc
+        assert rig.held() == 1 and not rig.usage()
+        if origin == "deadline":
+            call(a, route, op, 409)
+        else:
+            assert call(b, route, op) == pending
+        assert rig.count("cancelTool") == int(gap != "stop_intent")
+    with rig.server() as s:
+        with pytest.raises(Rejected):
+            service.current(lease)
+        rig.t = 15000
+        rig.timeout = None
+        rig.tick()
+        who = s.owner()
+        prior = list(rig.events)
+        for _ in range(3):
+            current = call(who, "requests/req-1")
+            assert current["stop_origin"] == origin and current["execution_state"] == "running"
+            assert current["check_state"] == "unknown" and not current["allowed_actions"]
+            assert call(who, "jobs")["jobs"] == [current]
+            if origin == "user":
+                assert call(who, route, op) == pending
+            call(who, route, action(current, op="other"), 409)
+        assert rig.events == prior
+        rig.remote = reply
+        rig.tick(4)
+        rig.trace(f"stop-{origin}-{gap}-{reply}")
+        [one] = rig.rows()
+        [job] = rig.jobs()
+        assert one["stop_origin"] == job["stop_origin"] == origin
+        assert rig.count("submitTool") == 1 and rig.count("cancelTool") == int(gap != "stop_intent")
+        assert len(select(rig.station, "SELECT * FROM station_action")) == 1
+        assert rig.held() == int(reply == "timed_out") and len(rig.usage()) == 1 - rig.held()
+        assert (
+            one["execution_state"]
+            == {"cancelled": "cancelled", "completed": "succeeded", "timed_out": "running"}[reply]
+        )
+
+
+@pytest.mark.parametrize("resolution", ["late", "absent", "unknown", "cancel", "close_cut", "late_cancel"])
+def test_gap_never_resubmitted(rig, resolution):
+    from tcode_agent.maintenance.compute import approve
+
+    rig.remote = "completed"
+    with rig.server() as s:
+        user = s.owner()
+        row = call(user, "jobs", data(user), 201)
+        key = row["execution_id"]
+        lease = rig.run("handoff")
+        old = rig.svc
+    with rig.server() as s:
+        user = s.owner()
+        rig.tick(10, 65000)
+        before = list(rig.events)
+        for _ in range(3):
+            now = call(user, "requests/req-1")
+            assert now["execution_state"] == "queued" and now["check_state"] == "unknown"
+            assert now["handoff_state"] == "unknown"
+        assert not rig.jobs() and rig.held() == 1 and before == rig.events
+        with pytest.raises(Rejected):
+            old.current(lease)
+        if resolution in ("cancel", "late_cancel"):
+            assert call(user, "jobs/" + key + "/actions", action(now))["decision"] == "pending"
+            assert rig.held() == 1
+        ref = json.loads(rig.rows()[0]["downstream_ref"])
+        if resolution.startswith("late"):
+            # A committed acceptance arrives late. Use an independent clock inside the original window.
+            rig.svc.gateway._create(ref, 25)
+            # The late receipt arrived after the persisted retry budget was exhausted.
+            rig.svc.owner.compute_review = True
+            assert approve(rig.svc, key, rig.rows()[0]["revision"], "ops") == "confirmed"
+        else:
+            review = rig.rows()[0]["revision"]
+            with pytest.raises(Rejected):
+                approve(rig.svc, key, review, "ops", absence="sha256:" + "0" * 64)
+            rig.svc.owner.compute_review = True
+            with pytest.raises(Rejected):
+                approve(rig.svc, key, review, "ops", absence="wrong")
+            if resolution == "unknown":
+                rig.trace("gap-hold")
+                assert not rig.jobs()
+                return
+            if resolution == "close_cut":
+
+                def crash(*args):
+                    raise PowerCut()
+
+                rig.svc.before = crash
+                with pytest.raises(PowerCut):
+                    approve(rig.svc, key, review, "ops", absence="sha256:" + "0" * 64)
+            else:
+                assert approve(rig.svc, key, review, "ops", absence="sha256:" + "0" * 64) == "confirmed"
+                assert approve(rig.svc, key, review, "ops", absence="sha256:" + "0" * 64) == "lookup_only"
+            assert rig.svc.gateway._create(ref, rig.t)["send_phase"] == "not_sent"
+    with rig.server():
+        rig.tick(5)
+        rig.trace("gap-" + resolution)
+        assert len(rig.jobs()) == 1 and rig.count("submitTool") == 0
+        assert not rig.held() and not rig.usage()
+        assert rig.rows()[0]["execution_state"] == (
+            "cancelled" if resolution in ("cancel", "late_cancel") else "failed"
+        )
+
+
+def test_gap_late_delivery_once(rig):
+    rig.remote = "completed"
+    with rig.server() as s:
+        user = s.owner()
+        call(user, "jobs", data(user), 201)
+        rig.run("handoff")
+    with rig.server():
+        rig.tick()
+        assert not rig.jobs() and rig.held()
+        rig.svc.gateway._create(json.loads(rig.rows()[0]["downstream_ref"]), 25)
+        rig.tick(5)
+        assert rig.count("submitTool") == len(rig.usage()) == 1 and not rig.held()
+        rig.trace("late-receipt-before-expiry")
+
+
+def test_reject_missing_gateway_or_stale_authority(rig):
+    with rig.server() as s:
+        user = s.owner()
+        call(user, "jobs", data(user), 201)
+        rig.run("prepared")
+    tmp = rig.home / "gateway-offline"
+    rig.gateway.rename(tmp)
+    with rig.server() as s:
+        user = s.owner()
+        assert call(user, "requests/req-1")["check_state"] == "unknown"
+        call(user, "jobs", data(user, "req-2"), 503)
+        assert not rig.gateway.exists()
+    tmp.rename(rig.gateway)
+    set_target(rig.home, members={"lab": []})
+    with rig.server() as s:
+        rig.tick()
+        user = s.owner()
+        call(user, "requests/req-1", status=404)
+        assert not call(user, "jobs")["jobs"]
+        assert not rig.sent and rig.held()
+        rig.trace("authority-withdrawn")
+
+
+def maintenance_env(rig, monkeypatch):
+    for k, v in {**rig.cfg, "TCODE_SITE_ORIGIN": rig.site.origin, "TCODE_WORKDIR": str(rig.site.root)}.items():
+        monkeypatch.setenv(k, v)
+
+
+def freeze_and_reopen(rig, monkeypatch, *, verify=None):
+    from tcode_agent.maintenance.__main__ import _chat_probe
+    from tcode_agent.maintenance.guard import Control
+    from tcode_agent.maintenance.snapshot import capture, inspect_snapshot, restore_copy
+
+    maintenance_env(rig, monkeypatch)
+    candidate = rig.home / "candidate"
+    with Control(rig.site.root).hold() as owner:
+        frozen = capture(owner, freeze=True)
+        report = inspect_snapshot(owner, frozen)
+        assert not report["issues"], report
+        assert owner.state["mode"] == "R0"
+        restore_copy(owner, candidate, frozen)
+        if verify:
+            verify(owner, candidate / "data", report)
+        _chat_probe(owner, candidate, "reviewer")
+        assert owner.scope["profile"] == "chat"
+        print("P4_FREEZE", json.dumps(dict(snapshot=frozen, counts=report["counts"], issues=report["issues"])))
+        return frozen
+
+
+def review(rig, cmd, **kwargs):
+    from tcode_agent.maintenance.compute import main
+
+    args = [cmd, "--entry", "direct", "--workdir", str(rig.site.root), "--reviewer", "reviewer"]
+    for k, v in kwargs.items():
+        args.extend(["--" + k, str(v)])
+    return main(args)
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_probe_reuses_real_limit(rig, monkeypatch, limit):
+    rig.cfg = config(rig.home, queue=limit, per_user=limit)
+    with rig.server() as s:
+        user = s.owner()
+        call(user, "jobs", data(user, "old"), 201)
+        call(user, "jobs", data(user, "probe-unapproved"), 403)
+    snap = freeze_and_reopen(rig, monkeypatch)
+    args = dict(snapshot=snap, tenant=user.tid, user=user.uid, target="numbers")
+    rig.remote = "completed"
+    assert review(rig, "probe", **args) == (2 if limit == 1 else 0)
+    assert review(rig, "probe", **args) == (2 if limit == 1 else 0)
+    assert rig.held() == 1 and len(rig.rows()) == limit
+    assert rig.count("submitTool") == len(rig.usage()) == limit - 1
+    with rig.server() as s:
+        if limit == 1:
+            assert not rig.svc
+        else:
+            assert rig.svc and not rig.svc.claim()
+            assert call(s.owner(), "requests/old")["handoff_state"] == "unknown"
+        rig.trace("capacity-" + str(limit))
+
+
+def test_recovery_s0_coexistence_real_publication(rig, monkeypatch):
+    """E73. A/B before S0. Q1-Q4 after S0, with an autonomous real file target for Q3/Q4."""
+    import time
+
+    from test_compute import file_config, file_relay, published, service, wait
+
+    from tcode_agent.maintenance.guard import Control
+    from tcode_agent.maintenance.snapshot import capture, verified
+
+    with file_relay() as relay, service(rig.home, relay) as (port, worker):
+        rig.real_files = True
+        rig.t = int(time.time() * 1000)
+        rig.remote = "completed"
+        config(rig.home, queue=12, per_user=10, parallel=6, user_parallel=5)
+        rig.setup()
+        manifest = json.loads(rig.path.read_bytes())
+        rig.cfg = file_config(rig.home, relay, port)
+        manifest["targets"].extend(json.loads(rig.path.read_bytes())["targets"])
+        rig.path.write_text(json.dumps(manifest))
+        bodies, keys = {}, {}
+
+        def create(user, name, *, files=False):
+            body = filedata(user, name, 0) if files else data(user, name)
+            bodies[name] = body
+            keys[name] = call(user, "jobs", body, 201)["execution_id"]
+
+        with rig.server() as s:
+            user = s.owner()
+            create(user, "A")
+            create(user, "B")
+        maintenance_env(rig, monkeypatch)
+        with Control(s.root).hold() as owner:
+            base = capture(owner, freeze=False)
+            initial, _ = verified(owner, base)
+            original = initial / "data" / storage.STATION
+        with rig.server() as s:
+            relay.client = s.client()
+            actor = s.owner()
+            other = Device(s, actor).connect()
+            create(actor, "Q1")
+            create(actor, "Q2")
+            rig.run("responded", only=keys["Q2"])
+            assert rig.rows()[3]["remote_id"] is None
+            create(other, "Q4", files=True)
+            rig.run(only=keys["Q4"])
+            wait(lambda: select(worker, "SELECT 1 FROM jobs WHERE status='completed'"))
+            # The public file worker uses wall time. Never interpret a real
+            # computation stamped later than our fake clock as a completed one.
+            rig.t = max(rig.t + 550, int(time.time() * 1000))
+            rig.run(only=keys["Q4"])
+            assert published(s, keys["Q4"])
+            rig.t = int(time.time() * 1000)
+            relay.block = "part"
+            create(other, "Q3", files=True)
+            rig.run(only=keys["Q3"])
+            wait(lambda: select(worker, "SELECT 1 FROM jobs WHERE status='publishing'"))
+            # The public file worker uses wall time. Never interpret a real
+            # computation stamped later than our fake clock as a completed one.
+            rig.t = max(rig.t + 550, int(time.time() * 1000))
+            rig.run(only=keys["Q3"])
+            assert not published(s, keys["Q3"])
+            assert len(rig.usage()) == 2 and rig.held() == 4
+            relay.client = None
+        # Old acceptance file with current gateway, file space and independent guard.
+        saved = rig.home / "latest"
+        rig.station.rename(saved)
+        shutil.copy2(original, rig.station)
+        assert [r["request_id"] for r in rig.rows()] == ["A", "B"]
+        with rig.server() as s:
+            assert not rig.svc
+            call(s.owner(), "jobs", bodies["Q1"], 503)
+            assert len(rig.jobs()) == 3 and len(rig.sent) == 1
+        rig.station.unlink()
+        saved.rename(rig.station)
+
+        def inspect(owner, root, report):
+            assert report["counts"]["held_jobs"] == 4
+            assert report["counts"]["accepted_jobs"] == 6
+            assert report["counts"]["gateway_jobs"] == 3
+            assert len(select(root / storage.STATION, "SELECT * FROM station_usage")) == 2
+
+        snap = freeze_and_reopen(rig, monkeypatch, verify=inspect)
+        with rig.server():
+            assert rig.svc is None
+        args = dict(snapshot=snap, tenant=actor.tid, user=actor.uid, target="numbers")
+        assert review(rig, "probe", **args) == 0
+        rig.t = int(time.time() * 1000) + 16000
+        with rig.server() as s:
+            assert not rig.svc.claim()
+            user = s.owner()
+            d = Device(s, user).connect()
+            for name, body in bodies.items():
+                reply = call(d, "requests/" + name)
+                assert reply == call(user, "jobs", body) and reply["execution_id"] == keys[name]
+            assert len(rig.sent) == 2 and len(rig.usage()) == 3
+
+        def allow(name):
+            row = next(r for r in rig.rows() if r["execution_id"] == keys[name])
+            params = dict(revision=row["revision"], execution=keys[name])
+            assert review(rig, "release", **params) == 0
+            assert review(rig, "release", **params) == 0
+
+        allow("A")
+        with rig.server():
+            rig.tick(3)
+            assert rig.rows()[0]["execution_state"] == "succeeded" and len(rig.sent) == 3
+            assert all(r["downstream_ref"] is None for r in rig.rows()[1:3])
+        allow("Q1")
+        allow("Q2")
+        with rig.server():
+            rig.tick(6)
+            assert len(rig.sent) == 4 and rig.count("lookupTool") == 1
+            assert rig.rows()[1]["downstream_ref"] is None
+            assert rig.rows()[2]["execution_state"] == rig.rows()[3]["execution_state"] == "succeeded"
+            assert not published(s, keys["Q3"])
+        allow("Q3")
+        with rig.server() as s:
+            relay.client = s.client()
+            relay.block = None
+            wait(lambda: len(select(worker, "SELECT 1 FROM jobs WHERE status='completed'")) == 2)
+            rig.tick(3)
+            assert published(s, keys["Q3"])
+            assert rig.held() == 1 and len(rig.usage()) == 6
+            assert select(worker, "SELECT executions FROM activity") == [{"executions": 1}] * 2
+            assert sum(t[0] == "seal" for t in relay.traffic) == 2
+            assert len(rig.sent) == 4 and len(rig.jobs()) == 6
+            rig.trace("E73-recovered")
+            print(
+                "P4_E73",
+                json.dumps(
+                    dict(
+                        original=base,
+                        latest=snap,
+                        keys=keys,
+                        usage=rig.usage(),
+                        worker=select(worker, "SELECT * FROM activity"),
+                        seals=2,
+                    )
+                ),
+            )
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "concurrent",
+        "gap",
+        "terminal",
+        "change",
+        "attempt",
+        "handler",
+        "withdrawal",
+        "mixed",
+        "input",
+        "backwards",
+        "unsupported",
+    ],
+)
+def test_session_cancel_through_original_route(rig, condition):
+    import concurrent.futures
+
+    from test_site_workflows import prepare, signed
+
+    from tcode_agent.protocol.compute import ROOT
+    from tcode_agent.runtime import task_runtime_db as index
+    from tcode_agent.runtime.task_runtime import (
+        TaskRuntimeStore,
+        task_runtime_id_for_external_job,
+    )
+
+    if condition == "unsupported":
+        rig.setup(cancel=False)
+    with rig.server() as s:
+        user = s.owner()
+        other = s.owner()
+        workspace = prepare(s, user)
+        body = data(user)
+        initial = user.client.post(
+            ROOT + "/jobs", json=body, headers={**user.headers, "x-tcode-session": "one"}
+        )
+        assert initial.status_code == 201 and not initial.json().get("link_pending"), initial.text
+        key = initial.json()["execution_id"]
+        rig.run()
+        rig.tick()
+        runtime_id = task_runtime_id_for_external_job(key)
+        path = "runtime/jobs/" + key
+        detail = path + "?session_id=one&workspace_id=demo"
+        before = user.get(detail)["job"]
+        assert before["cursor"] == 1 and before["status"] == "running"
+        assert before["cancellation_supported"] == (condition != "unsupported")
+
+        def event(phase="heartbeat", status="queued", kind="mcp_job", **kw):
+            with signed(user):
+                TaskRuntimeStore.record_event(
+                    runtime_id=runtime_id,
+                    session_id="one",
+                    runtime_kind=kind,
+                    phase=phase,
+                    status=status,
+                    metadata=kw,
+                    workdir=str(workspace),
+                )
+
+        event(heartbeat=10)
+        assert other.get(detail)["job"]["cursor"] == 2
+        event("lease_renewed", lease_until=60)
+        event("log", message="example")
+        current = user.get(detail)["job"]
+        assert current["cursor"] == 4 and current["revision"] == before["revision"]
+        payload = dict(
+            session_id="one",
+            workspace_id="demo",
+            expected_cursor=1,
+            operation_id="cancel-1",
+            expected_revision=before["revision"],
+            attempt=before["attempt"],
+        )
+        expected = 409
+        if condition == "gap":
+            with signed(user), index.connection(str(workspace), write=True) as (db, scope):
+                db.execute(
+                    "DELETE FROM task_runtime_events WHERE scope_id=? AND runtime_id=? AND seq=2",
+                    (scope, runtime_id),
+                )
+            assert not user.get(detail)["job"]["cancellation_supported"]
+        elif condition == "terminal":
+            rig.remote = "completed"
+            rig.tick()
+        elif condition == "attempt":
+            event(attempt=2)
+        elif condition == "change":
+            event("unrecognized")
+        elif condition == "handler":
+            event(kind="unknown")
+            expected = 404
+        elif condition == "input":
+            event(inputs=["changed"])
+        elif condition == "backwards":
+            payload["expected_cursor"] = 5
+        elif condition == "withdrawal":
+            set_target(rig.home, members={})
+            user.get(detail, status=404)
+            user.get(path + "/events?session_id=one&workspace_id=demo", status=404)
+            expected = 404
+        elif condition == "mixed":
+            decision = call(user, "jobs/" + key + "/actions", action(call(user, "requests/req-1")))
+            assert decision["decision"] == "pending"
+        if condition == "concurrent":
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                replies = list(pool.map(lambda who: who.call(path + "/cancel", **payload), (user, other)))
+            assert all(
+                r["job"]["phase"] == "cancel_pending" and r["job"]["status"] == "running" for r in replies
+            )
+            assert not rig.count("cancelTool")
+            user.call(path + "/cancel", status=409, **{**payload, "expected_cursor": 3})
+            rig.tick()
+            assert other.call(path + "/cancel", **payload)["job"]["status"] == "cancelled"
+            assert not user.get(detail)["job"]["cancellation_supported"]
+            assert (
+                rig.count("cancelTool") == 1 and len(select(rig.station, "SELECT * FROM station_action")) == 1
+            )
+            print(
+                "P4_SESSION",
+                json.dumps(
+                    dict(
+                        cursor=[1, 2, 4],
+                        before=before["revision"],
+                        after=current["revision"],
+                        results=[x["job"]["phase"] for x in replies],
+                        stops=rig.count("cancelTool"),
+                    )
+                ),
+            )
+        else:
+            user.call(path + "/cancel", status=expected, **payload)
+            assert rig.count("cancelTool") == 0
+            assert len(select(rig.station, "SELECT * FROM station_action")) == int(condition == "mixed")
+
+
+def records_digest(path):
+    import hashlib
+    from contextlib import closing
+
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        tables = [r[0] for r in db.execute('SELECT name FROM sqlite_schema WHERE type="table"')]
+        return {
+            t: hashlib.sha256(repr(db.execute('SELECT * FROM "' + t + '"').fetchall()).encode()).hexdigest()
+            for t in tables
+        }
+
+
+def test_repeated_nonempty_gets_never_progress_and_chat_never_dispatches(rig):
+    rig.cfg = config(rig.home, queue=8, per_user=5, user_parallel=3)
+    rig.setup()
+    with rig.server() as s:
+        a = s.owner()
+        d = Device(s, a).connect()
+        rig.remote = "completed"
+        for name in ["finished", "timeout", "queue", "running"]:
+            reply = call(d, "jobs", data(d, name), 201)
+            key = reply["execution_id"]
+            if name != "queue":
+                rig.run(only=key)
+                if name == "timeout":
+                    rig.remote = "timed_out"
+                if name == "running":
+                    rig.remote = "processing"
+                rig.run(step=500, only=key)
+        rig.svc.paused = True
+        first = [records_digest(p) for p in (rig.station, rig.gateway)]
+        counts = list(rig.events)
+        for _ in range(5):
+            for who in (a, d):
+                page = call(who, "jobs?limit=2")
+                rows = page["jobs"] + call(who, "jobs?after=" + str(page["next"]))["jobs"]
+                assert len(rows) == 4
+                assert [r["execution_state"] for r in rows] == ["running", "queued", "dispatching", "succeeded"]
+                for row in rows:
+                    group = "jobs/" + row["execution_id"]
+                    assert call(who, "jobs?q=" + row["execution_id"])["jobs"] == [row]
+                    assert call(who, group) == call(who, "requests/" + row["request_id"]) == row
+                    events = call(who, group + "/events")
+                    assert (
+                        events["event_cursor"] == row["revision"] and len(events["events"]) == row["revision"]
+                    )
+                    tail = call(who, group + "/events?after=1")
+                    assert events["events"][1:] == tail["events"]
+                    call(who, group + "/events?after=1234", status=409)
+        assert first == [records_digest(p) for p in (rig.station, rig.gateway)]
+        assert counts == rig.events
+        call(a, "jobs", data(a, "disabled"), 503)
+        for path in ("async-completions", "symphony/local-issues", "notifications"):
+            a.get(path, 403)
+        print("P4_STATION_GET", json.dumps(dict(repeats=5, hashes=first, downstream_delta=0)))
+    with rig.server(TCODE_SITE_PROFILE="chat") as s:
+        assert rig.svc is None
+        call(s.owner(), "jobs", status=503)
+        assert first == [records_digest(p) for p in (rig.station, rig.gateway)] and counts == rig.events
+
+
+def test_permissions_capacity_and_per_user_slots(rig, monkeypatch):
+    rig.cfg = config(rig.home, queue=3, per_user=2, parallel=2, user_parallel=1)
+    rig.setup()
+    with rig.server() as s:
+        a = s.owner()
+        a.create("b@example.test")
+        b = s.web("b@example.test")
+        one = data(a)
+        with monkeypatch.context() as m:
+            from collections import namedtuple
+
+            m.setattr(shutil, "disk_usage", lambda _: namedtuple("Disk", "free")(16))
+            assert call(a, "jobs", one, 429)["reason_code"] == "capacity_exceeded"
+        assert not rig.rows() and not rig.jobs() and not rig.held()
+        set_target(rig.home, members={"lab": [b.uid]})
+        call(a, "jobs", one, 403)
+        assert not call(a, "targets")["targets"]
+        set_target(rig.home, members={"lab": ["*"]})
+        a1 = call(a, "jobs", one, 201)
+        call(a, "jobs", data(a, "req-2"), 201)
+        call(a, "jobs", data(a, "req-3"), 429)
+        b1 = call(b, "jobs", one, 201)
+        assert b1["execution_id"] != a1["execution_id"]
+        assert b1["request_digest"] != a1["request_digest"]
+        call(b, "jobs", data(b, "req-2"), 429)
+        rig.run()
+        rig.run()
+        assert not rig.svc.claim()
+        assert len(rig.jobs()) == rig.count("submitTool") == 2 and rig.held() == 3
+        assert [r["execution_state"] for r in rig.rows()] == ["dispatching", "queued", "dispatching"]
+        assert call(a, "jobs", one)["execution_id"] == a1["execution_id"]
+        rig.trace("queue-limits")
+
+
+def test_file_access_independent_immutable_inputs_and_revoke(rig, monkeypatch):
+    from test_site_files import operation
+
+    policy = rig.home / "policy.json"
+    rig.cfg = config(rig.home, files=True)
+    set_target(rig.home, token_env="TCODE_COMPUTE_DEMO")
+    with rig.server(TCODE_SITE_FILES="lab", TCODE_COMPUTE_DEMO="isolated-test-secret") as s:
+        a = s.owner()
+        d = Device(s, a).connect()
+        body = filedata(d)
+        info = body["inputs"][0]
+        for delta in (
+            {"size": 10},
+            {"sha256": "sha256:" + "a" * 64},
+            {"ref": {**info["ref"], "version": "invalid"}},
+        ):
+            call(d, "jobs", {**body, "inputs": [{**info, **delta}]}, 404 if "ref" in delta else 409)
+        set_target(rig.home, members={"lab": []})
+        call(d, "jobs", body, 403)
+        set_target(rig.home, members={"lab": ["*"]})
+        policy.write_text(json.dumps({"lab": {a.uid: dict(access="read", revision="r0")}}))
+        monkeypatch.setenv("TCODE_SITE_FILE_POLICY", str(policy))
+        assert len(call(d, "targets")["targets"]) == 1
+        call(d, "jobs", body, 403)
+        assert not rig.rows() and not rig.held()
+        policy.write_text(json.dumps({"lab": {a.uid: dict(access="owner", revision="r1")}}))
+        first = call(d, "jobs", body, 201)
+        d.adopt(d.refresh())
+        assert call(d, "jobs", body) == first
+        retained = operation(a, "open")["binding"]
+        operation(a, "delete", 409, binding=retained, ref=info["ref"])
+        policy.write_text("{}")
+        assert not rig.run(required=False) and rig.rows()[0]["fence"] == 0
+        rig.tick()
+        assert rig.held() and not rig.sent and not rig.jobs()
+        policy.write_text(json.dumps({"lab": {a.uid: dict(access="owner", revision="r1")}}))
+        rig.tick(4)
+        assert not rig.sent
+        rig.trace("file-withdrawal")
+
+
+def test_two_sites_scope_and_external_switch(rig):
+    with rig.server("s1") as a:
+        web = a.owner()
+        device = Device(a, web).connect()
+        body = data(device)
+        first = call(device, "jobs", body, 201)
+        set_target(rig.home, external=False)
+        call(device, "jobs", {**body, "request_id": "new"}, 403)
+        assert not call(device, "targets")["targets"]
+        inner = call(web, "jobs", {**body, "request_id": "new"}, 201)
+        assert inner["source"] == "site" and first["source"] == "desktop"
+        assert not rig.run(only=first["execution_id"], required=False)
+        assert rig.rows()[0]["fence"] == 0
+        rig.run(only=inner["execution_id"])
+        assert rig.held() == 2 and rig.count("submitTool") == 1
+    set_target(rig.home, external=True)
+    with rig.server("s2") as b:
+        device = Device(b, b.owner()).connect()
+        second = call(device, "jobs", body, 201)
+        assert second["instance_id"] != first["instance_id"] and second["execution_id"] != first["execution_id"]
+        assert second["request_digest"] != first["request_digest"]
+        call(device, "jobs/" + first["execution_id"], status=404)
+        rig.run()
+        assert rig.count("submitTool") == 2
+        rig.trace("s2")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "missing",
+        "null",
+        "wrong_type",
+        "files_hash",
+        "schema_hash",
+        "contract_digest",
+        "version",
+        "disabled",
+        "target",
+        "parameters",
+        "both",
+        "malformed",
+        "output",
+        "operator",
+        "no_key",
+    ],
+)
+def test_contract_rechecked_at_first_and_last_boundary(rig, failure):
+    with rig.server() as s:
+        user = s.owner()
+        request = data(user)
+        accepted = call(user, "jobs", request, 201)
+        trial = {**request, "request_id": "trial"}
+        if failure in ("missing", "null", "wrong_type", "both", "malformed", "output"):
+            raw = json.loads(rig.declaration.read_bytes())
+            tool = raw["targets"][0]["tools"][0]
+            if failure == "missing":
+                del tool["files"]
+            elif failure == "output":
+                tool["output"]["contract"] = "artifact-bundle-v1"
+            else:
+                tool["files"] = {
+                    "null": None,
+                    "wrong_type": "",
+                    "both": [dict(kind="file", pointer="/numbers", transport="artifact")] * 2,
+                    "malformed": [{}],
+                }[failure]
+            rig.declaration.write_text(json.dumps(raw))
+        elif failure in ("files_hash", "schema_hash", "contract_digest"):
+            set_target(rig.home, **{failure: "broken"})
+        elif failure == "disabled":
+            set_target(rig.home, enabled=False)
+        elif failure == "version":
+            set_target(rig.home, revision="r2")
+        elif failure == "target":
+            set_target(rig.home, url="http://127.0.0.1:11111/mcp")
+        elif failure == "operator":
+            set_target(rig.home, url="http://192.0.2.1:12345/mcp")
+        elif failure == "no_key":
+            set_target(rig.home, token_env="BAD_VALUE")
+        else:
+            trial["parameters"] = {"numbers": [0], "_tcode_context": {"anything": 1}}
+            call(user, "jobs", trial, 400)
+            assert call(user, "jobs", request) == accepted
+            return
+        call(user, "jobs", trial, 409)
+        rig.tick()
+        assert len(rig.rows()) == 1 and not rig.jobs() and rig.count("submitTool") == 0
+        assert rig.rows()[0]["check_state"] == "unknown"
+
+
+def test_dynamic_context_frozen_and_owned(rig):
+    target = json.loads(rig.declaration.read_bytes())
+    target["targets"][0]["dynamic_headers"] = {"X-Project": dict(variable="project", description="project")}
+    rig.declaration.write_text(json.dumps(target))
+    set_target(rig.home, values={"project": ["p1", "p2"]}, context_revision="r1")
+
+    def ctx(value, revision="r1"):
+        return dict(context_revision=revision, values={"project": value})
+
+    with rig.server() as s:
+        d = Device(s, s.owner()).connect()
+        original = data(d, call_context=ctx("p1"))
+        first = call(d, "jobs", original, 201)
+        d.adopt(d.refresh())
+        assert call(d, "jobs", original) == first
+        for value in [ctx("p2"), ctx("p1", "r2")]:
+            assert (
+                call(d, "jobs", {**original, "call_context": value}, 409)["reason_code"]
+                == "idempotency_conflict"
+            )
+        new = {**original, "request_id": "new"}
+        call(d, "jobs", {**new, "call_context": ctx("x")}, 403)
+        call(d, "jobs", {**new, "call_context": ctx("p1", "r0")}, 409)
+        call(d, "jobs", {**new, "call_context": {**ctx("p1"), "url": "local"}}, 400)
+        call(d, "jobs", {**new, "call_context": ctx("p2")}, 201)
+        rig.run("prepared")
+    with rig.server() as s:
+        rig.remote = "completed"
+        rig.tick(6)
+        assert [e[3]["values"]["project"] for e in rig.events if e[0] == "submitTool"] == ["p1", "p2"]
+        assert len(rig.usage()) == 2 and len({j["digest"] for j in rig.jobs()}) == 2
+        assert call(s.owner(), "jobs", original)["request_digest"] == first["request_digest"]
+        rig.trace("project-context")
+
+
+def test_file_quota_and_transaction_rollback(rig, monkeypatch):
+    """A file pin, output reservation and acceptance have one commit or none."""
+    from test_site_files import operation
+
+    rig.cfg = config(rig.home, files=True)
+    set_target(rig.home, token_env="TCODE_COMPUTE_DEMO")
+    values = dict(TCODE_SITE_FILES="lab", TCODE_COMPUTE_DEMO="fixture")
+    with rig.server(**values) as s:
+        a = s.owner()
+        body = filedata(a)
+        [db] = list((s.root / ".tcode/site-files/owners").glob("*/artifacts.sqlite3"))
+
+        def totals():
+            return [
+                len(select(db, "SELECT * FROM " + table))
+                for table in ("space_pins", "space_reservations", "space_jobs")
+            ] + [len(rig.rows()), rig.held()]
+
+        assert totals() == [0, 0, 0, 0, 0]
+        from tcode_artifacts import space_store
+
+        with monkeypatch.context() as m:
+            m.setattr(space_store, "capacity", lambda *a, **kw: (0, 999999))
+            assert call(a, "jobs", body, 429)["reason_code"] == "capacity_exceeded"
+        assert totals() == [0, 0, 0, 0, 0]
+
+        def drop(name, key):
+            if name == "reserved":
+                raise OSError("simulated pre-commit interruption")
+
+        rig.svc.before = drop
+        call(a, "jobs", body, 503)
+        assert totals() == [0, 0, 0, 0, 0] and not rig.jobs()
+        rig.svc.before = lambda *_: None
+        accepted = call(a, "jobs", body, 201)
+        assert totals() == [1, 1, 1, 1, 1]
+        assert accepted == call(a, "jobs", body)
+        assert totals() == [1, 1, 1, 1, 1]
+        path = "jobs/" + accepted["execution_id"] + "/actions"
+        with monkeypatch.context() as m:
+            fn = rig.svc.unpin
+
+            def cut(*args):
+                fn(*args)
+                raise OSError("simulated cancel interruption")
+
+            m.setattr(rig.svc, "unpin", cut)
+            call(a, path, action(accepted), 503)
+        assert totals() == [1, 1, 1, 1, 1]
+        assert accepted == call(a, "requests/r1")
+        assert not select(rig.station, "SELECT * FROM station_action")
+        held = operation(a, "open")["binding"]
+        operation(a, "delete", 409, binding=held, ref=body["inputs"][0]["ref"])
+    with rig.server(**values) as s:
+        a = s.owner()
+        assert totals() == [1, 1, 1, 1, 1]
+        result = call(a, path, action(accepted))
+        assert result == call(a, path, action(accepted))
+        assert call(a, "requests/r1")["execution_state"] == "cancelled"
+        assert totals() == [0, 0, 1, 1, 0] and not rig.jobs()
+        assert select(db, "SELECT state FROM space_jobs") == [{"state": "revoked"}]
+        operation(a, "delete", binding=operation(a, "open")["binding"], ref=body["inputs"][0]["ref"])
+        rig.trace("reservation-atomic")
+
+
+def test_site_directory_is_not_an_alternate_direct_transport(rig, monkeypatch):
+    from tcode_agent.mcp.custom_targets import discover
+    from tcode_agent.mcp.manager_auto import MCPManager
+    from tcode_agent.mcp.site_targets import reserved
+    from tcode_agent.server.job_protocol import _client
+    from tcode_agent.server.managed_job_protocol import configured_async_targets
+    from tcode_agent.workspace.input_resources import (
+        declared_resource_paths,
+        prepare_input_file_contract,
+    )
+
+    with rig.server() as s:
+        server = json.loads(rig.path.read_bytes())["targets"][0]
+        name = server["id"]
+        entries = {
+            name: dict(url=server["url"], invocation_mode="direct"),
+            "alias": dict(url="http://localhost:10231/mcp", invocation_mode="async"),
+            "external": dict(url="https://third-party.test:10231/mcp", invocation_mode="async"),
+        }
+        monkeypatch.setattr(MCPManager, "_server_configs", entries)
+        monkeypatch.setenv("SYMPHONY_ALLOW_NON_DIRECT_MCP", "1")
+        assert not MCPManager._is_direct_call_allowed(name)
+        assert not MCPManager._is_direct_call_allowed("alias")
+        assert not reserved("external", entries["external"]["url"])
+        assert list(configured_async_targets(entries)) == ["external"]
+        for checked in (name, "alias"):
+            with pytest.raises(ValueError):
+                _client({**entries[checked], "_station": True})
+            with pytest.raises(ValueError):
+                asyncio.run(discover(entries[checked]))
+        with pytest.raises(ValueError):
+            asyncio.run(prepare_input_file_contract(name, "sum_numbers", {}, None))
+        with pytest.raises(ValueError):
+            declared_resource_paths(name, "sum_numbers", {}, legacy=True)
+        assert not rig.events
+        user = s.owner()
+        call(user, "jobs", data(user), 201)
+        rig.run()
+        assert rig.count("submitTool") == 1
+        set_target(rig.home, enabled=False)
+        assert reserved("alias", "http://127.0.0.1:10231/mcp")
+        monkeypatch.delenv("TCODE_SITE_ORIGIN")
+        assert not reserved(name, server["url"])
+        assert MCPManager._is_direct_call_allowed(name)
+        assert "alias" in configured_async_targets(entries)
+
+
+def test_standalone_gateway_and_registered_jobs_share_storage_without_reassignment(rig):
+    from tcode_agent.server.job_protocol import JobProtocol
+
+    with rig.server(TCODE_SITE_COMPUTE="") as s:
+        assert rig.svc is None
+        path = s.root / storage.GATEWAY
+        path.parent.mkdir(mode=0o700)
+        ordinary = JobProtocol(path.parent)
+        prior = dict(job_id="legacy", status="completed", result={"sum": 25})
+        with ordinary.db() as db:
+            ordinary.save(db, prior)
+        original = select(path, "SELECT * FROM jobs")
+    with rig.server() as s:
+        user = s.owner()
+        accepted = call(user, "jobs", data(user), 201)
+        rig.run()
+        gateway = select(path, "SELECT id FROM jobs WHERE id<>?", "legacy")[0]["id"]
+        with ordinary.db() as db:
+            assert ordinary.load(db, "legacy") == prior
+            with pytest.raises(ValueError):
+                ordinary.load(db, gateway)
+            with pytest.raises(ValueError):
+                ordinary.save(db, dict(job_id=gateway, status="failed"))
+            ordinary.save(db, dict(job_id="second", status="queued"))
+        assert call(user, "requests/req-1")["execution_id"] == accepted["execution_id"]
+    with rig.server() as s:
+        rig.remote = "completed"
+        rig.tick()
+        assert call(s.owner(), "requests/req-1")["execution_state"] == "succeeded"
+        assert select(path, "SELECT * FROM jobs WHERE id='legacy'") == original
+        assert len(select(path, "SELECT 1 FROM jobs")) == 3
+        assert rig.count("submitTool") == 1
+
+
+def test_pending_protection_requires_intact_owned_commit_and_never_dispatches_early(rig, monkeypatch):
+    rig.remote = "completed"
+    with rig.server() as s:
+        who = s.owner()
+        who.create("other@example.test")
+        body = data(who)
+
+        def drop(_):
+            raise OSError("guard publication interrupted")
+
+        with monkeypatch.context() as m:
+            m.setattr(rig.svc.store, "_confirm", drop)
+            reply = call(who, "jobs", body, 202)
+        route = "requests/" + body["request_id"]
+        for result in (reply, call(who, route, status=202), call(who, "jobs", body, 202)):
+            assert result["request_id"] == body["request_id"]
+            assert result["acceptance"] == "pending" and result["handoff_state"] == "unknown"
+            assert result["reason_code"] == "protection_pending" and result["next_action"] == "lookup"
+            assert not result["retryable"] and len(result["trace_id"]) == 32
+            assert "execution_id" not in result
+        other = call(s.web("other@example.test"), route, status=404)
+        assert other["reason_code"] == "resource_unavailable" and "request_id" not in other
+        assert call(who, "jobs")["jobs"] == [] and not rig.svc.claim()
+        assert rig.held() == 1 and not rig.sent
+    with rig.server() as s:
+        rig.tick(4)
+        result = call(s.owner(), route)
+        assert result["execution_state"] == "succeeded" and len(rig.rows()) == 1
+        assert not rig.held() and rig.count("submitTool") == 1
+        rig.trace("protection-pending")
+
+
+def test_disabled_entry_allows_only_authorized_lookup(rig):
+    with rig.server() as s:
+        who = s.owner()
+        body = data(who)
+        row = call(who, "jobs", body, 201)
+        key = "jobs/" + row["execution_id"]
+        set_target(rig.home, enabled=False)
+        assert not call(who, "targets")["targets"]
+        for prior in (call(who, key), call(who, "jobs", body), call(who, "jobs")["jobs"][0]):
+            assert prior["execution_id"] == row["execution_id"] and not prior["allowed_actions"]
+            assert prior["check_state"] == "unknown"
+        assert call(who, key + "/actions", action(row), 409)["reason_code"] == "contract_changed"
+        call(who, "jobs", {**body, "request_id": "new"}, 409)
+        set_target(rig.home, members={})
+        call(who, key, status=404)
+        call(who, "jobs", body, 404)
+        assert not call(who, "jobs")["jobs"]
+        assert not rig.sent and len(rig.rows()) == 1 and rig.held() == 1
+
+
+@pytest.mark.parametrize("missing", ["space_pins", "space_reservations", "space_jobs"])
+def test_lost_file_authority_blocks_inventory_and_handoff(rig, missing):
+    from collections import Counter
+
+    from tcode_agent.maintenance.compute import inventory
+
+    rig.cfg = config(rig.home, files=True)
+    set_target(rig.home, token_env="TCODE_COMPUTE_DEMO")
+    with rig.server(TCODE_SITE_FILES="lab", TCODE_COMPUTE_DEMO="fixture") as s:
+        a = s.owner()
+        body = filedata(a)
+        call(a, "jobs", body, 201)
+        [path] = list((s.root / ".tcode/site-files/owners").glob("*/artifacts.sqlite3"))
+
+        def check():
+            # Inventory runs against independent copies only, even in this test.
+            target = rig.home / "offline"
+            for file in (path, rig.station, rig.gateway):
+                clone = target / file.relative_to(s.root)
+                clone.parent.mkdir(exist_ok=True, parents=True)
+                shutil.copyfile(file, clone)
+            issues = set()
+            inventory(target, rig.svc.owner, Counter(), issues)
+            return issues
+
+        assert not check()
+        from contextlib import closing
+
+        with closing(sqlite3.connect(path)) as db, db:
+            assert db.execute("DELETE FROM " + missing).rowcount == 1
+        assert check() == {"compute_receipts_unverified"}
+        assert not rig.run(required=False) and rig.rows()[0]["fence"] == 0
+        rig.tick(2)
+        assert not rig.jobs() and not rig.sent and rig.held() == 1
+        assert rig.rows()[0]["check_state"] == "unknown"
+
+
+def test_lease_heartbeat_fence_and_late_response(rig):
+    with rig.server() as s:
+        user = s.owner()
+        original = call(user, "jobs", data(user), 201)
+        svc = rig.svc
+        first = svc.claim()
+        assert first and svc.claim() is None
+        rig.t = first["lease_until_ms"] // 3
+        svc.renew(first)
+        renewed = rig.rows()[0]
+        assert renewed["lease_until_ms"] > first["lease_until_ms"]
+        assert first["revision"] == renewed["revision"] == original["revision"]
+        assert renewed["dispatch_revision"] > first["dispatch_revision"]
+        assert call(user, "requests/req-1") == original
+        rig.t = first["lease_until_ms"]
+        assert svc.claim() is None
+        rig.t = renewed["lease_until_ms"]
+        second = svc.claim()
+        assert second["fence"] == first["fence"] + 1 and second["holder"] != first["holder"]
+        for fn in (svc.renew, svc.current, lambda v: svc.terminal(v, "failed", "stale")):
+            with pytest.raises(Rejected):
+                fn(first)
+        before = rig.rows()
+        s.client().portal.call(svc.work, first)
+        assert before == rig.rows() and not rig.sent and not rig.jobs()
+        s.client().portal.call(svc.work, second)
+        # The original queue deadline still applies even if a valid lease was renewed.
+        assert rig.rows()[0]["execution_state"] == "failed"
+        assert rig.rows()[0]["reason_code"] == "expired_before_send"
+        assert not rig.sent and not rig.usage()
+        rig.trace("lease-fence")
+
+
+@pytest.mark.parametrize("permanent", [True, False])
+def test_dead_letter_and_persisted_retry_budget(rig, monkeypatch, permanent):
+    """A permanently invalid envelope cannot starve the next owner or retry on restart."""
+    rig.cfg = config(rig.home, queue=4, per_user=2, parallel=1, user_parallel=1)
+    rig.setup(time_limits=dict(queue_ms=300000, run_ms=300000, total_ms=600000))
+    rig.remote = "completed"
+    original = Gateway.invoke
+    failures = []
+
+    async def fault(self, target, context, timeout, method, args, **kwargs):
+        if method == "submitTool" and args["arguments"]["numbers"] == [1]:
+            failures.append(rig.t)
+            if permanent:
+                raise Rejected(422, "invalid_contract")
+            raise TimeoutError("connection before send")
+        return await original(self, target, context, timeout, method, args, **kwargs)
+
+    monkeypatch.setattr(Gateway, "invoke", fault)
+    with rig.server() as s:
+        who = s.owner()
+        who.create("b@example.test")
+        bad = call(who, "jobs", data(who, parameters={"numbers": [1]}), 201)
+        key = bad["execution_id"]
+        b = s.web("b@example.test")
+        ok = call(b, "jobs", data(b, "clean"), 201)
+        rig.run(only=key)
+        [first, _] = rig.rows()
+        if not permanent:
+            assert first["queue_state"] == "reconcile" and first["retries"] == 1
+            assert 250 <= first["next_ms"] <= 500
+        assert rig.jobs()[0]["send_phase"] == "prepared"
+    with rig.server():
+        from tcode_agent.server.compute.dispatch import RETRY_LIMIT
+
+        if not permanent:
+            assert not rig.run(only=key, required=False) and rig.rows()[0]["next_ms"] == first["next_ms"]
+            for _ in range(2 * RETRY_LIMIT):
+                row = rig.rows()[0]
+                if row["queue_state"] == "dead":
+                    break
+                assert row["next_ms"] > rig.t
+                rig.t = row["next_ms"]
+                rig.run(only=key)
+        dead = rig.rows()[0]
+        assert dead["queue_state"] == "dead" and dead["next_ms"] is None
+        assert len(failures) == dead["retries"] == (1 if permanent else RETRY_LIMIT)
+        assert not rig.sent
+        rig.tick(3)
+        assert rig.count("submitTool") == 1 and len(rig.usage()) == 1
+        assert rig.usage()[0]["execution_id"] == ok["execution_id"] and rig.held() == 1
+    with rig.server() as s:
+        rig.tick(3, 65000)
+        assert not rig.run(only=key, required=False)
+        assert rig.rows()[0] == dead and rig.count("submitTool") == 1
+        frozen = call(s.owner(), "requests/req-1")
+        assert frozen["check_state"] == "unknown" and not frozen["allowed_actions"]
+        print(
+            "P4_DLQ",
+            json.dumps(
+                dict(
+                    permanent=permanent,
+                    attempts=failures,
+                    blocked=key,
+                    other_completed=ok["execution_id"],
+                    held=rig.held(),
+                    state=dead["queue_state"],
+                )
+            ),
+        )
+
+
+def test_real_probe_resumes_original_acceptance_before_reopening(rig, monkeypatch):
+    from test_compute import service
+
+    from tcode_agent.maintenance import compute
+
+    rig.live = True
+    with service(rig.home) as (port, worker):
+        rig.cfg = config(rig.home, port)
+        with rig.server() as s:
+            who = s.owner()
+        snap = freeze_and_reopen(rig, monkeypatch)
+        args = dict(snapshot=snap, tenant=who.tid, user=who.uid, target="numbers")
+        original = compute.probe
+
+        async def broken(station, *values):
+            def interrupt(name, key):
+                if name == "accepted":
+                    raise Rejected(503, "site_unavailable")
+
+            station.before = interrupt
+            return await original(station, *values)
+
+        with monkeypatch.context() as m:
+            m.setattr(compute, "probe", broken)
+            assert review(rig, "probe", **args) == 2
+        [prior] = rig.rows()
+        assert not rig.jobs() and not select(worker, "SELECT * FROM jobs")
+        with rig.server() as s:
+            assert rig.svc is None
+        assert review(rig, "probe", **args) == 0
+        assert review(rig, "probe", **args) == 0
+        [row] = rig.rows()
+        [job] = rig.jobs()
+        [actual] = select(worker, "SELECT * FROM executions")
+        assert (
+            row["execution_id"] == prior["execution_id"] and row["run_id"] == prior["run_id"] == job["run_id"]
+        )
+        assert actual["job_id"] == job["remote_id"]
+        assert not rig.held() and len(rig.usage()) == 1 and row["execution_state"] == "succeeded"
+        print(
+            "P4_REAL_PROBE",
+            json.dumps(
+                dict(
+                    request=row["request_id"],
+                    run=row["run_id"],
+                    execution=row["execution_id"],
+                    remote=actual["job_id"],
+                    accepted=1,
+                    computed=1,
+                    usage=1,
+                )
+            ),
+        )
+
+
+def test_missing_optional_compute_dependency_only_disables_compute(rig, monkeypatch):
+    from tcode_agent.server.compute import api
+
+    with monkeypatch.context() as m:
+        m.setattr(api, "find_spec", lambda name: None)
+        with rig.server() as s:
+            assert not rig.svc and not rig.station.exists() and not rig.gateway.exists()
+            user = s.owner()
+            call(user, "jobs", status=503)
+            assert user.get("auth/me")["user"]["user_id"] == user.uid
+    with rig.server() as s:
+        member = s.owner()
+        task = data(member)
+        accepted = call(member, "jobs", task, 201)
+    with monkeypatch.context() as m:
+        m.setattr(api, "find_spec", lambda name: None)
+        with rig.server() as s:
+            user = s.owner()
+            assert not call(user, "targets")["targets"]
+            receipt = call(user, "requests/req-1")
+            assert receipt["execution_id"] == accepted["execution_id"] and not receipt["allowed_actions"]
+            call(user, "jobs", {**task, "request_id": "new"}, 503)
+            assert not rig.sent and rig.held() == 1
+
+
+def test_same_session_post_can_finish_an_interrupted_link_without_reassigning(rig, monkeypatch):
+    from test_site_workflows import prepare
+
+    from tcode_agent.protocol.compute import ROOT
+    from tcode_agent.server.compute import sessions
+
+    def interrupted(*_):
+        raise OSError("interrupted after acceptance")
+
+    with rig.server() as s:
+        user = s.owner()
+        prepare(s, user)
+        body = data(user)
+
+        def submit(sid, status):
+            response = user.client.post(
+                ROOT + "/jobs", json=body, headers={**user.headers, "x-tcode-session": sid}
+            )
+            assert response.status_code == status, response.text
+            return response.json()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sessions, "index_receipt", interrupted)
+            initial = submit("one", 201)
+        key = initial["execution_id"]
+        assert initial["link_pending"]
+        submit("another", 409)
+        assert call(user, "requests/req-1")["execution_id"] == key
+        for _ in range(2):
+            again = submit("one", 200)
+            assert again["execution_id"] == key and not again.get("link_pending")
+        assert user.get(f"runtime/jobs/{key}?session_id=one&workspace_id=demo")["job"]["cursor"] == 1
+        rig.run()
+        assert rig.count("submitTool") == 1
+
+
+@pytest.mark.parametrize(
+    "task_status,receipt,workflow,step",
+    [
+        ("running", {}, "running", "in_progress"),
+        ("completed", {}, "completed", "completed"),
+        ("completed", {"state": "pending"}, "collecting", "in_progress"),
+        ("running", {"state": "pending"}, "collecting", "in_progress"),
+        ("cancelled", {"state": "confirmed"}, "cancelled", "failed"),
+        ("completed", {"state": "already_terminal", "remote_status": "completed"}, "completed", "completed"),
+        ("failed", {"state": "already_terminal", "remote_status": "failed"}, "failed", "failed"),
+        ("completed", {"state": "already_terminal"}, "cancelled", "failed"),
+    ],
+)
+def test_local_continuation_uses_receipt_not_request(monkeypatch, task_status, receipt, workflow, step):
+    import copy
+
+    from tcode_agent.server import workflow_runtime
+    from tcode_agent.task.orchestration import _continuation_step
+
+    task = {
+        "status": task_status,
+        "job_ref": {"job_id": "job-1"},
+        "workspace": {"transfer_state": "ready", "cancellation": {"request_id": "asked", **receipt}},
+    }
+    before = copy.deepcopy(task)
+    monkeypatch.setattr(workflow_runtime, "workflow_async_ref_task", lambda *a: task)
+    state, details = workflow_runtime.workflow_async_ref_status({}, workdir="", deps=None)
+    assert (state, _continuation_step(task).value) == (workflow, step)
+    assert task == details["task"] == before
+
+
+def test_preflight_timeout_refuses_this_attempt_only(rig, monkeypatch):
+    async def offline(*a, **kw):
+        raise TimeoutError()
+
+    with rig.server() as s:
+        user = s.owner()
+        body = data(user)
+        with monkeypatch.context() as patch:
+            patch.setattr(Gateway, "invoke", offline)
+            refusal = call(user, "jobs", body, 503)
+        assert refusal["acceptance"] == "rejected" and refusal["request_id"] == body["request_id"]
+        assert refusal["retryable"] is False
+        assert not rig.rows() and not rig.held() and not rig.jobs()
+        assert call(user, "jobs", body, 201)["execution_id"] == call(user, "jobs", body)["execution_id"]
+        rig.run()
+        assert len(rig.jobs()) == rig.count("submitTool") == 1

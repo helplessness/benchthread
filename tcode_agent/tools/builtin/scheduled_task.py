@@ -88,6 +88,19 @@ Other actions: `list`, `get`, `history`, `pause`, `resume`, `run`, `retry`, and 
         parsed = ScheduledTaskParameters(**args)
         action = str(parsed.action or "").strip().lower()
         tenant_id, user_id, workspace_id = _owner(context)
+        from ...server.server_discovery import configured
+        if configured():
+            from ...server.site_identity import principal, job_owner
+            from ...server.site_policy import schedules_enabled
+            from ... import desktop_scope
+            who = principal.get()
+            try:
+                if not (schedules_enabled() and who and not job_owner.get() and who.valid()):
+                    raise desktop_scope.Unavailable()
+                desktop_scope.session_record(context.session_id, tenant_id=tenant_id, user_id=user_id,
+                                             workspace_id=workspace_id, directory=(context.extra or {}).get("workdir"))
+            except desktop_scope.Unavailable:
+                return ToolResult(title="Scheduled Task", output="", error="本站计划不可用或未获授权")
         store = get_scheduled_task_store()
 
         try:

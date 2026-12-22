@@ -1,3 +1,5 @@
+import SiteFiles from './SiteFiles';
+import { stations, type Station } from '../api/space';
 import { StudioGlyph } from './StudioGlyph';
 import { dismissDetailsOnOutsideClick } from '../utils/dismissDetails';
 import { For, Show, createSignal, createEffect, createMemo, on, onCleanup, onMount } from 'solid-js';
@@ -49,6 +51,8 @@ export default function FileBrowser(props: FileBrowserProps) {
   const platform = useClientPlatform();
   const desktop = platform.surface === 'desktop';
   const { WorkspaceFileActions, FileLocationActions, ProjectFolders } = platform;
+  const [fileSites, setFileSites] = createSignal<Station[]>([]);
+  const [inSpace, setInSpace] = createSignal(false);
   const [showHistory, setShowHistory] = createSignal(props.mode === 'changes' || Boolean(props.initialHistory));
   const [currentPath, setCurrentPath] = createSignal('');
   const [files, setFiles] = createSignal<FileItem[]>([]);
@@ -87,7 +91,7 @@ export default function FileBrowser(props: FileBrowserProps) {
       if (generation === scopeGeneration) setUploadErrors([String(error)]);
     }
   };
-  const canUpload = () => !props.jobId && Boolean(props.workspaceId?.trim());
+  const canUpload = () => !inSpace() && !props.jobId && Boolean(props.workspaceId?.trim());
 
   const isArtifactMode = () => Boolean(props.jobId && props.artifactRoot);
   const hasFileScope = () => isArtifactMode() || Boolean(!props.jobId && (props.workspaceId?.trim() || props.workdir?.trim()));
@@ -293,7 +297,7 @@ export default function FileBrowser(props: FileBrowserProps) {
     event.stopPropagation();
     dragDepth = 0;
     setDragOver(false);
-    if (uploading()) return;
+    if (inSpace() || uploading()) return;
     const items = Array.from(event.dataTransfer?.items || []);
     if (items.some(item => item.webkitGetAsEntry?.()?.isDirectory)) {
       setUploadErrors(['暂不支持拖入文件夹，请选择其中的文件上传。']);
@@ -370,6 +374,8 @@ export default function FileBrowser(props: FileBrowserProps) {
   ]));
 
   createEffect(on(browserScopeKey, () => {
+    setInSpace(false);
+    setFileSites([]);
     scopeGeneration++;
     uploadVersion += 1;
     uploadController?.abort();
@@ -394,6 +400,22 @@ export default function FileBrowser(props: FileBrowserProps) {
     setPreviewError('');
     setPreviewLoading(false);
     void loadFiles(initialPath);
+  }));
+
+  createEffect(on(browserScopeKey, () => {
+    const workspace = props.workspaceId;
+    if (props.mode === 'changes' || props.jobId || !workspace) return;
+    let revision = 0;
+    const reload = async () => {
+      const attempt = ++revision;
+      const result = await stations(workspace, desktop).catch(() => []);
+      if (revision !== attempt || JSON.stringify(result) === JSON.stringify(fileSites())) return;
+      setInSpace(false);
+      setFileSites(result);
+    };
+    void reload();
+    window.addEventListener('tcode:site-connections', reload);
+    onCleanup(() => { revision++; window.removeEventListener('tcode:site-connections', reload); });
   }));
 
   const stopPaneResize = () => {
@@ -431,7 +453,7 @@ export default function FileBrowser(props: FileBrowserProps) {
   });
 
   let uploadTarget!: HTMLDivElement;
-  onMount(() => onCleanup(installUploadFeedback(uploadTarget, event => canUpload() && !uploading() && !Array.from(event?.dataTransfer?.items || []).some(item => item.webkitGetAsEntry?.()?.isDirectory))));
+  onMount(() => onCleanup(installUploadFeedback(uploadTarget, event => !inSpace() && canUpload() && !uploading() && !Array.from(event?.dataTransfer?.items || []).some(item => item.webkitGetAsEntry?.()?.isDirectory))));
 
   onCleanup(() => {
     scopeGeneration++;
@@ -453,6 +475,7 @@ export default function FileBrowser(props: FileBrowserProps) {
   createEffect(() => {
     const req = props.previewRequest;
     if (req?.path) {
+      setInSpace(false);
       setShowHistory(false);
       openFileAtPath(req.path);
     }
@@ -462,11 +485,15 @@ export default function FileBrowser(props: FileBrowserProps) {
 
   return (
     <div ref={uploadTarget} class="file-browser-panel upload-drop-panel relative flex h-full min-h-0 flex-col bg-[#11171b]" data-testid="asset-browser" data-mode={props.mode || 'files'}
-      onDragEnter={event => { if (isFileDrag(event)) { event.preventDefault(); dragDepth += 1; setDragOver(true); } }}
-      onDragOver={event => { if (isFileDrag(event)) { event.preventDefault(); event.stopPropagation(); if (event.dataTransfer) event.dataTransfer.dropEffect = canUpload() && !uploading() ? 'copy' : 'none'; } }}
+      onDragEnter={event => { if (isFileDrag(event)) { event.preventDefault(); if (inSpace()) return; dragDepth += 1; setDragOver(true); } }}
+      onDragOver={event => { if (isFileDrag(event)) { event.preventDefault(); event.stopPropagation(); if (event.dataTransfer) event.dataTransfer.dropEffect = !inSpace() && canUpload() && !uploading() ? 'copy' : 'none'; } }}
       onDragLeave={event => { if (isFileDrag(event)) { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) setDragOver(false); } }}
       onDrop={handleFileDrop}
     >
+      <Show when={!inSpace()} fallback={
+        <SiteFiles desktop={desktop} sites={fileSites()} workspace={props.workspaceId!}
+          leave={() => { setInSpace(false); handleRefresh(); }}/>
+      }>
       <Show when={dragOver()}>
         <div class="absolute inset-0 z-50 flex items-center justify-center border-2 border-dashed p-6 text-center text-sm" style={{ background: 'var(--tcode-surface, #fffdf7)', color: 'var(--tcode-primary, #586641)', 'border-color': 'currentColor', opacity: '.95' }}>
           {uploading() ? '正在上传，请等待当前批次完成' : canUpload() ? `松开即可上传到 ${props.workspaceId}/upload/` : props.jobId ? '任务产物只读，请切回工作区资产库上传' : '请先选择工作区'}
@@ -502,6 +529,12 @@ export default function FileBrowser(props: FileBrowserProps) {
         </div>
         <div class="file-browser-actions flex flex-wrap items-center gap-2">
           <Show when={!showHistory() && !props.jobId}>
+            <Show when={fileSites().length}>
+              <button type="button" class="bench-action" disabled={uploading() || !!folderPlan()}
+                onClick={() => { setDragOver(false); setInSpace(true); }}>
+                <StudioGlyph name="cloud" size={15}/>个人文件
+              </button>
+            </Show>
             <input ref={uploadInput} type="file" multiple hidden aria-label="选择资产文件" disabled={!canUpload() || uploading()}
               onChange={event => { const selected = Array.from(event.currentTarget.files || []); event.currentTarget.value = ''; void uploadFiles(selected); }} />
             <button type="button" class="bench-action bench-primary" disabled={!canUpload() || uploading()}
@@ -742,6 +775,7 @@ export default function FileBrowser(props: FileBrowserProps) {
           </Show>
         </div>
       </div>
+      </Show>
       </Show>
       </Show>
     </div>

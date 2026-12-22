@@ -47,8 +47,16 @@ def _open_file(path):
             yield stream
         return
     with _parent(path) as (parent, name):
+        before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if stat.S_ISLNK(before.st_mode):
+            raise OSError('symlink source denied')
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise ValueError('expected a regular file with one link')
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         with os.fdopen(fd, 'rb') as stream:
+            after = os.fstat(fd)
+            if not os.path.samestat(before, after) or after.st_nlink != 1 or not stat.S_ISREG(after.st_mode):
+                raise ValueError('upload source changed')
             yield stream
 
 
@@ -183,7 +191,7 @@ class ArtifactIO:
         url, headers = self._endpoint(service_id)
         return httpx.Client(base_url=url + '/', headers=headers, timeout=self.timeout,
                             follow_redirects=False, transport=self.transport,
-                            trust_env=not (self._personal or str(self.token).startswith('job.')))
+                            trust_env=not (self._personal or str(self.token).startswith(('job.', 'work.'))))
 
     def _request(self, method, path, *, service_id, **kwargs):
         with self._client(service_id) as client:
@@ -235,14 +243,44 @@ class ArtifactIO:
         return self._request('GET', f'/api/v1/{collection}/{_identifier(ref.get(field))}',
                              service_id=ref.get('service_id') or self.service_id)
 
-    def delegate_job(self, data_dir, inputs):
+    def space(self, *, exchange=None):
+        """Open the authenticated HTTP space for this exact credential and route."""
+        from .transfers import SpaceClient
+        return SpaceClient(self, exchange=exchange)
+
+    def delegate_job(self, *args, inputs=None, execution=None, attempt=1, output=None, data_dir=None):
+        """Issue a narrow worker credential at the file service. Never expose it as a tool result."""
+        if execution is None and output is None and attempt == 1:
+            if len(args) == 2 and data_dir is None and inputs is None:
+                data_dir, inputs = args
+            elif len(args) == 1 and data_dir is None and inputs is not None:
+                data_dir = args[0]
+            elif args:
+                raise TypeError('execution required')
+            if data_dir is not None and inputs is not None:
+                return self._delegate_v1(data_dir, inputs)
+        if execution is None or data_dir is not None or len(args) > 1 or args and inputs is not None:
+            raise TypeError('expected input references and execution')
+        inputs = args[0] if args else inputs
+        with self.space() as space:
+            return space.call('delegate', execution=execution, attempt=attempt, inputs=inputs, output=output)
+
+    def _delegate_v1(self, data_dir, inputs):
         """Local combined-service worker only. Keep returned credential out of MCP results."""
         from .personal_tokens import PersonalTokens, current_owner
-        current_owner()
+        owner = current_owner()
         if not self._personal:
             raise ValueError('personal request required')
+        # Old callers explicitly requested the combined v1 interface.
+        # An HTTP error on the new API can never select this adapter.
+        PersonalTokens._path(data_dir, create=False)
+        tokens = PersonalTokens(data_dir)
+        if tokens.owner(self.token) != owner:
+            raise ValueError('wrong file owner')
         reads = set()
         for ref in inputs:
+            if 'space_id' in ref or 'version' in ref:
+                raise ValueError('versioned inputs require an HTTP job grant')
             metadata = self.check_input(ref)
             if ref['kind'] == 'artifact_bundle':
                 if metadata.get('state') != 'ready':
@@ -255,9 +293,12 @@ class ArtifactIO:
                 path = '/api/v1/artifacts/' + _identifier(key)
                 reads.update((path, path+'/content'))
         bundle = self.request('POST', '/api/v1/bundles', json={})
-        return PersonalTokens(data_dir).delegate_files(reads, _identifier(bundle['bundle_id']))
+        return tokens.delegate_files(reads, _identifier(bundle['bundle_id']), credential=self.token)
 
     def materialize(self, ref, destination):
+        if isinstance(ref, dict) and (ref.get('space_id') or str(self.token).startswith('work.')):
+            with self.space() as space:
+                return space.materialize(ref, destination)
         if not isinstance(ref, dict):
             raise ValueError('expected ArtifactRef or BundleRef')
         if not isinstance(ref.get('service_id', ''), str):

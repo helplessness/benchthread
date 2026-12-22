@@ -621,6 +621,9 @@ class GoalModeService:
             self.wake(session.id, goal['id'], 'result:' + identifier)
 
     async def start(self):
+        from ..maintenance.runtime import background_allowed
+        if not background_allowed():
+            return
         if self.loop and not self.loop.done():
             return
         async with self._start_lock:
@@ -669,6 +672,9 @@ class GoalModeService:
                 logging.getLogger(__name__).exception('Goal supervision tick failed')
 
     async def tick(self, target=None):
+        from ..maintenance.runtime import background_allowed
+        if not background_allowed():
+            return
         sessions = [await SessionManager.get(target[0])] if target else await SessionManager.list(include_archived=False)
         for session in sessions:
             goal = public_goal(session)

@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
+from .. import desktop_scope as desktop
+from ..maintenance.paths import write_json
 from ..atomic_storage import atomic_write_json, file_transaction
 from .clarifications import contract_items
 from .input_bindings import request_binding_field
@@ -31,6 +33,7 @@ class WorkflowDraftStore:
 
     @staticmethod
     def definition(draft: dict[str, Any]) -> dict[str, Any]:
+        # The desktop also advances revision for reservations, dispatch and acceptance.
         # A pre-history draft starts with the one definition we can actually prove.
         return draft.get("definition") or {
             "revision": draft["revision"], "saved_at": draft["updated_at"], "kind": "initial",
@@ -68,6 +71,9 @@ class WorkflowDraftStore:
     @classmethod
     def _root(cls, workdir: str | Path) -> Path:
         root = Path(workdir).expanduser().resolve() / ".tcode" / "workflow" / "drafts"
+        if desktop.managed():
+            desktop.scope(workdir)
+            desktop.checked(root)
         return root
 
     @classmethod
@@ -76,7 +82,7 @@ class WorkflowDraftStore:
         if not cls._ID.fullmatch(normalized):
             raise ValueError("invalid workflow draft_id")
         path = cls._root(workdir) / f"{normalized}.json"
-        return path
+        return desktop.checked(path) if desktop.managed() else path
 
     @staticmethod
     def _owner_matches(draft: dict[str, Any], user_id: str) -> bool:
@@ -118,14 +124,25 @@ class WorkflowDraftStore:
             "created_at": now,
             "updated_at": now,
         }
-        cls._write(draft, workdir)
+        if desktop.managed():
+            from .desktop_actions import writing
+            with writing(workdir) as owner:
+                desktop.require(user_id == owner["user_id"] and not cls._path(draft["draft_id"], workdir).exists())
+                desktop.session_record(session_id, directory=workdir)
+                draft["desktop_scope"] = owner
+                cls._write(draft, workdir)
+        else:
+            cls._write(draft, workdir)
         return draft
 
     @classmethod
     def _write(cls, draft: dict[str, Any], workdir: str | Path) -> None:
         path = cls._path(str(draft.get("draft_id") or ""), workdir)
         path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(path, draft, trailing_newline=True)
+        if desktop.managed():
+            write_json(path, draft)
+        else:
+            atomic_write_json(path, draft, trailing_newline=True)
 
     @classmethod
     def get(cls, draft_id: str, *, user_id: str, workdir: str | Path) -> Optional[dict[str, Any]]:
@@ -139,6 +156,9 @@ class WorkflowDraftStore:
             draft = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
+        if desktop.managed() and (not isinstance(draft, dict) or draft.get("draft_id") != draft_id
+                or draft.get("desktop_scope") != desktop.scope(workdir) or draft.get("deleted")):
+            return None
         return draft if (isinstance(draft, dict) and draft.get("draft_id") == draft_id
                          and cls._owner_matches(draft, user_id)) else None
 
@@ -148,6 +168,8 @@ class WorkflowDraftStore:
                expected_revision: int | None = None) -> Iterator[dict[str, Any]]:
         """Hold the same sidecar across the version check, snapshot and write."""
         path = cls._path(draft_id, workdir)
+        if desktop.managed():
+            raise ValueError("desktop_action_required")
         if not path.parent.is_dir():
             raise KeyError(f"workflow draft not found: {draft_id}")
         with file_transaction(path):
@@ -208,7 +230,8 @@ class WorkflowDraftStore:
     def check_editable(cls, draft: dict[str, Any], expected_revision: int) -> None:
         if expected_revision != draft["revision"]:
             raise WorkflowDraftConflict(expected_revision, draft["revision"])
-        if (draft.get("source_run_id") or draft["status"] not in cls._EDITABLE):
+        if (draft.get("reservation") or draft.get("source_run_id") or draft.get("deleted")
+                or draft["status"] not in cls._EDITABLE):
             raise ValueError("草稿已确认，无法继续保存编辑。")
 
     @classmethod
@@ -309,6 +332,8 @@ class WorkflowDraftStore:
     def transition_locked(
         cls, draft: dict[str, Any], *, status: str, workdir: str | Path, source_run_id: str = "",
     ) -> dict[str, Any]:
+        if desktop.managed():
+            raise ValueError("desktop_action_required")
         draft.setdefault("definition", cls.definition(draft))
         if status != "editing":
             draft.pop("_editors", None)

@@ -690,6 +690,12 @@ async def main() -> int:
 
 
 def run():
+    from ..maintenance.runtime import running
+    with running(os.environ.get("TCODE_WORKDIR"), worker=True):
+        _run_owned()
+
+
+def _run_owned():
     from ..server.managed_job_protocol import WORKER_TOKEN
     # Keep the process-only credential out of downstream header expansion.
     global _local_worker_token

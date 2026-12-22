@@ -16,11 +16,18 @@ files:
   - startup-meter.js
   - preload.cjs
   - backend.cjs
+  - bridge-ipc.cjs
   - native.cjs
   - recovery.cjs
   - test-instance.cjs
   - test-ui.cjs
   - project-create.cjs
+  - server-connections.cjs
+  - site-store.cjs
+  - site-callback.cjs
+  - site-transport.cjs
+  - site-inference.cjs
+  - inference-channel.cjs
   - model-secrets.cjs
   - computer.cjs
   - computer-dispatch.cjs

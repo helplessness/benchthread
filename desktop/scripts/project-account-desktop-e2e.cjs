@@ -1,87 +1,189 @@
-// node desktop/scripts/launch-test.cjs --fixture project-account-desktop-e2e.cjs
-// Actual renderer, auth cookies, IPC and backend;
-// only the macOS file selector and confirmation answers are automated.
-const {app, dialog} = require('./test-electron.cjs');
+// Run using node desktop/scripts/p1a-restart.cjs. Real Electron, fresh roots,
+// locally stored workspaces. No account, provider, or cloud is required.
+const { app, dialog } = require('./test-electron.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const {randomUUID} = require('node:crypto');
-const instances = require('../test-instance.cjs');
-const a = {email:'a@example.invalid',password:randomUUID(),userId:'account-a'};
-const b = {email:'b@example.invalid',password:randomUUID(),user_id:'account-b'};
-const instance = instances.createTestInstance(app.getPath('temp'),process.env,a);
-instances.createTestInstance = () => instance;
-instances.readTestLogin = () => a;
-const dirs = ['main','reports'].map(name => {
-  const dir=path.join(fs.realpathSync(instance.root),name); fs.mkdirSync(dir);
-  fs.writeFileSync(path.join(dir,'same.txt'),name); return dir;
-});
-let picker, duringConfirm, started=false;
-dialog.showOpenDialog = async () => ({canceled:false,filePaths:[picker]});
-dialog.showMessageBox = async (_,opts) => {
-  if (duringConfirm) { const change = duringConfirm; duringConfirm = null; await change(); }
-  assert.ok(['允许这个项目访问所选文件夹？','将此文件夹设为只读','设为默认工作目录','解除此文件夹的关联'].includes(opts.message));
-  return {response:1};
+const { createHash, randomUUID } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
+const { P1A_PROFILE: root, P1A_PHASE: phase } = process.env;
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+assert.ok(process.argv.includes('--test-instance') && root && path.dirname(root) === process.env.HOME);
+assert.ok(path.basename(root).startsWith('tcode-isolated-') && path.basename(process.env.HOME).startsWith('p1a-cold-'));
+assert.ok(JSON.parse(fs.readFileSync(path.join(root, 'test-instance.json'))).isolated);
+const environment = JSON.parse(fs.readFileSync(path.join(root, 'instance.json')));
+require('../test-instance.cjs').createTestInstance = () => ({ root, environment });
+const launcher = require('../backend.cjs');
+const start = launcher.startBackend;
+let service, prior, running = false;
+launcher.startBackend = options => {
+  prior = service;
+  service = start(options);
+  return service;
 };
-const timeout=setTimeout(()=>{console.error('FAIL: account fixture timed out');app.exit(1);},90000);
-app.on('browser-window-created',(_,win)=>win.webContents.on('did-finish-load',async()=>{
-  if(started || !win.webContents.getURL().endsWith('/desktop.html')) return;
-  started=true;
-  const run = js => win.webContents.executeJavaScript(js);
-  const pause = ms=>new Promise(r=>setTimeout(r,ms));
-  const wait = async js=>{for(let i=0;i<150;i++){if(await run(js))return;await pause(100);}throw Error('UI not ready: '+js);};
-  const json = JSON.stringify;
-  const api = (url,body)=>run(`(async()=>{const r=await fetch(${json(url)},${body===undefined?'{}':json({method:'POST',headers:{'Content-Type':'application/json'},body:json(body)})});if(!r.ok)throw Error('HTTP '+r.status+': '+await r.text());return r.json()})()`);
-  const invoke=(method,...args)=>run(`window.tcodeDesktop[${json(method)}](...${json(args)})`);
-  const loginUI=async who=>{
-    await wait("!!document.querySelector('input[type=email]')");
-    await run(`(()=>{const email=document.querySelector('input[type=email]'), pw=document.querySelector('#login-password');
-      for(const [input,value] of [[email,${json(who.email)}],[pw,${json(who.password)}]]){input.value=value;input.dispatchEvent(new Event('input',{bubbles:true}));}
-      email.form.requestSubmit();})()`);
-    await wait("document.body.innerText.includes('新建任务')");
-    assert.equal((await api('/api/auth/me')).user.email,who.email);
-  };
-  try {
-    await loginUI(a);
-    const tenant=(await api('/api/auth/me')).user.tenant_id;
-    await api('/api/admin/users',b); await api('/api/tenants',{tenant_id:'fixture-other',name:'Fixture Other'});
-    picker=dirs[0]; const {name:id}=await invoke('openProject');
-    picker=dirs[1]; await invoke('addProjectFolder',id);
-    const folders=()=>invoke('projectFolders',id);
-    const change=async (root,action)=>invoke('projectFolders',id,{id:root,action,revision:(await folders()).revision});
-    const report=(await folders()).roots.find(r=>r.name==='reports').id;
-    await change(report,'default');
-    for(const [index,root] of [[0,'primary'],[1,report]]){
-      picker=path.join(dirs[index],'same.txt');const ref=await invoke('projectInput',id);
-      assert.equal(ref,'@roots/'+root+'/same.txt');
-      assert.equal((await api('/api/files/content?'+new URLSearchParams({workspace_id:id,path:ref}))).content,path.basename(dirs[index]));
+app.commandLine.appendSwitch('host-resolver-rules', 'MAP * ~NOTFOUND, EXCLUDE 127.0.0.1');
+app.commandLine.appendSwitch('disable-background-networking');
+let picker;
+dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [picker] });
+dialog.showMessageBox = async () => ({ response: 1 });
+const fail = error => {
+  console.error('P1-A desktop failed', error.stack?.slice(-860) || error.message);
+  process.exitCode = 1;
+  app.once('will-quit', () => app.exit(1));
+  app.quit();
+};
+const timer = setTimeout(() => fail(Error('timeout')), 105000);
+app.on('browser-window-created', (_, window) => {
+  const web = window.webContents;
+  let messages = 0, uploads = 0;
+  web.session.webRequest.onBeforeRequest((request, done) => {
+    const url = new URL(request.url);
+    if (url.pathname === '/ws/chat') messages++;
+    if (url.pathname === '/api/files/upload') uploads++;
+    done({ cancel: /^(https?|wss?):$/.test(url.protocol) && url.hostname !== '127.0.0.1' });
+  });
+  web.on('did-finish-load', async () => {
+    if (running || !/^http:\/\/127\.0\.0\.1:\d+\/desktop\.html$/.test(web.getURL())) return;
+    running = true;
+    const step = prior ? 'backend-only' : phase;
+    const js = text => web.executeJavaScript(text);
+    const invoke = (method, ...args) => js('window.tcodeDesktop[' + JSON.stringify(method) + '](...' + JSON.stringify(args) + ')');
+    const call = (url, data) => js('(' + (async (target, body) => {
+      const options = {};
+      if (typeof body === 'string') {
+        options.method = 'POST';
+        options.body = new FormData();
+        options.body.append('file', new File([body], 'same.txt'));
+      } else if (body) {
+        options.method = 'POST';
+        options.headers = { 'Content-Type': 'application/json' };
+        options.body = JSON.stringify(body);
+      }
+      const r = await fetch(target, options);
+      if (!r.ok) throw Error('HTTP ' + r.status + ' ' + target);
+      return r.json();
+    }).toString() + ')(' + JSON.stringify(url) + ',' + JSON.stringify(data) + ')');
+    async function until(code) {
+      for (let i = 0; i < 220; i++) { if (await js(code)) return; await delay(80); }
+      throw Error('UI timeout ' + code + ' ' + (await js('document.body.innerText')).slice(-350));
     }
-    await change('primary','ro');
-    const receipt=await run(`(async()=>{const f=new FormData();f.append('file',new Blob(['A private attachment']),'a.txt');
-      const r=await fetch('/api/files/upload?workspace_id='+${json(id)},{method:'POST',body:f});if(!r.ok)throw Error(await r.text());return r.json()})()`);
-    assert.equal((await api('/api/files/content?'+new URLSearchParams({workspace_id:id,path:receipt.relative_path}))).content,'A private attachment');
-    assert.ok(!fs.existsSync(path.join(dirs[0],'upload','a.txt')));
-    duringConfirm=()=>api('/api/tenants/fixture-other/switch',{});
-    await assert.rejects(change(report,'ro'),/账号或租户已切换/);
-    await assert.rejects(folders(),/请先打开一个项目/);
-    await api('/api/tenants/'+encodeURIComponent(tenant)+'/switch',{});
-    assert.equal((await folders()).roots.find(r=>r.id===report).access,'rw');
-    duringConfirm=async()=>{await api('/api/auth/logout',{});await api('/api/auth/login',b);};
-    await assert.rejects(change('primary','remove'),/账号或租户已切换/);
-    assert.equal((await api('/api/auth/me')).user.email,b.email);
-    await assert.rejects(folders(),/请先打开一个项目/);
-    await api('/api/auth/logout',{}); await win.webContents.loadURL(win.webContents.getURL()); await loginUI(b);
-    picker=dirs[0]; assert.equal((await invoke('openProject')).name,id);
-    assert.deepEqual((await folders()).roots.map(r=>[r.id,r.access]),[['primary','rw']]);
-    await assert.rejects(api('/api/files/content?'+new URLSearchParams({workspace_id:id,path:'@roots/'+report+'/same.txt'})),/HTTP 404/);
-    await assert.rejects(api('/api/files/content?'+new URLSearchParams({workspace_id:id,path:receipt.relative_path})),/HTTP 404/);
-    await change('primary','remove'); assert.equal((await folders()).roots.length,0);
-    await api('/api/auth/logout',{}); await win.webContents.loadURL(win.webContents.getURL()); await loginUI(a);
-    const p=await folders(); assert.equal(p.default_id,report);assert.equal(p.roots.length,2);
-    assert.equal(p.roots.find(r=>r.id==='primary').access,'ro');
-    console.log('PASS: two desktop logins; same-name picker; read-only attachment; pending account/tenant changes cancelled; B cannot read A grants or attachments; per-folder unlink leaves A intact.');
-  } catch(e){console.error(e.message);process.exitCode=1;}
-  finally{clearTimeout(timeout);app.quit();}
-}));
-process.argv.push('--test-instance');
+    try {
+      const location = new URL(web.getURL());
+      const { user } = await call('/api/auth/me');
+      assert.ok(user.desktop_default && !user.email);
+      await until('document.body.innerText.includes("新建任务")');
+      assert.equal(await js('!!document.querySelector("input[type=password]")'), false);
+      if (prior) {
+        const old = await fetch(location.origin + '/api/auth/me', { headers: { Cookie: 'tcode_desktop_gate=' + prior.token } });
+        assert.equal(old.status, 403);
+      }
+      if (['seed', 'other'].includes(step)) {
+        await call('/api/workdirs', { name: 'demo' });
+        await call('/api/sessions/bootstrap', { session_id: 'same', agent_name: 'build', workdir_name: 'demo' });
+      }
+      const drafts = (data = {}) => call('/api/desktop/drafts', { workspace_id: 'demo', session_id: 'same', ...data });
+      const health = await call('/api/health');
+      const report = { step, main: process.pid, backend: service.child.pid, epoch: health.maintenance.dispatch_epoch,
+        owner: digest(user.user_id), gate: digest(service.token).slice(0, 12), port: Number(location.port) };
+      if (step === 'other') {
+        const doc = await drafts();
+        assert.equal(doc.text, '');
+        assert.deepEqual(doc.drafts, []);
+        await assert.rejects(call('/api/files/content?workspace_id=demo&path=upload/same.txt'), /HTTP 404/);
+        console.log('P1A ' + JSON.stringify({ ...report, drafts: 0 }));
+        clearTimeout(timer);
+        return app.quit();
+      }
+      const marker = 'attachment-private';
+      if (step === 'seed') {
+        await call('/api/files/upload?workspace_id=demo', marker);
+        const dirs = ['primary', 'reports'].map(name => {
+          const dir = path.join(root, name);
+          fs.mkdirSync(dir);
+          fs.writeFileSync(path.join(dir, 'same.txt'), name);
+          return fs.realpathSync(dir);
+        });
+        picker = dirs[0];
+        const { name } = await invoke('openProject');
+        picker = dirs[1];
+        await invoke('addProjectFolder', name);
+        const folders = () => invoke('projectFolders', name);
+        const change = async (id, action) => invoke('projectFolders', name, { id, action, revision: (await folders()).revision });
+        const ref = (await folders()).roots.find(r => r.name === 'reports').id;
+        await change(ref, 'default');
+        await change('primary', 'ro');
+        for (const [i, id] of [[0, 'primary'], [1, ref]]) {
+          picker = path.join(dirs[i], 'same.txt');
+          assert.equal(await invoke('projectInput', name), '@roots/' + id + '/same.txt');
+        }
+        assert.equal((await folders()).default_id, ref);
+        await change('primary', 'remove');
+        assert.deepEqual((await folders()).roots.map(r => r.id), [ref]);
+        for (const text of ['one', 'two']) {
+          const { draft_id, context, generation } = await drafts({ session_id: '' });
+          await drafts({ session_id: '', action: 'save', draft_id, context, generation, text, operation_id: randomUUID() });
+        }
+        // Bring the new session into the normal sidebar after bootstrap.
+        await web.loadURL(location.href);
+      }
+      const selector = 'document.querySelector("[data-session-id=same]")';
+      await until('!!' + selector);
+      await js(selector + '.click()');
+      const input = 'document.querySelector("[data-composer] textarea[aria-label=消息输入]")';
+      await until('!!document.querySelector("[data-local-drafts]") && !!' + input);
+      if (step === 'seed') {
+        await js('(' + (function (field) {
+          field.value = '本机离线文字';
+          field.dispatchEvent(new Event('input', { bubbles: true }));
+        }).toString() + ')(' + input + ')');
+      }
+      await until(input + '.value==="本机离线文字" && document.querySelector("[data-draft-status]").innerText==="已保存到本机"');
+      const doc = await drafts();
+      assert.equal(doc.text, '本机离线文字');
+      assert.equal(doc.drafts.length, 2);
+      assert.equal(doc.pending.length, 0);
+      const texts = await Promise.all(doc.drafts.map(async draft_id => (await drafts({ session_id: '', draft_id })).text));
+      assert.deepEqual(texts.sort(), ['one', 'two']);
+      const file = await call('/api/files/content?workspace_id=demo&path=upload/same.txt');
+      assert.equal(file.sha256, digest(marker));
+      assert.equal(await js('Object.values(localStorage).some(value => value.includes("本机离线文字"))'), false);
+      const entry = await js('Array.from(document.querySelectorAll(\'script[src],link[rel="stylesheet"],link[rel="modulepreload"]\'), tag => new URL(tag.src || tag.href).pathname)');
+      const requested = await js('performance.getEntriesByType("resource").map(r => new URL(r.name).pathname)');
+      assert.ok(entry.length > 2 && entry.every(name => requested.includes(name)));
+      const resources = requested.filter(url => entry.includes(url)
+        || /^\/assets\/(MessageInput-.*\.js|[^/]+\.css)$/.test(url));
+      const fromSource = fs.existsSync(path.resolve(__dirname, '../../web/dist/index.html'));
+      const dir = path.resolve(__dirname, fromSource ? '../../web/dist' : '../../tcode_agent/server/static');
+      const source = fromSource ? 'web/dist' : 'server/static';
+      if (process.env.P1A_RESOURCE_DIR) assert.equal(dir, path.resolve(process.env.P1A_RESOURCE_DIR));
+      const assets = {};
+      for (const url of ['/desktop.html', ...new Set(resources)]) {
+        const file = await fetch(location.origin + url, { headers: { Cookie: 'tcode_desktop_gate=' + service.token } });
+        assert.equal(file.status, 200);
+        assets[url] = digest(Buffer.from(await file.arrayBuffer()));
+        assert.equal(assets[url], digest(fs.readFileSync(path.join(dir, url))));
+      }
+      assert.ok(resources.some(p => p.includes('desktop-') && p.endsWith('.js')));
+      assert.ok(resources.some(p => p.includes('MessageInput-')));
+      assert.ok(resources.some(p => p.endsWith('.css')));
+      assert.equal(messages, 0);
+      assert.equal(uploads, phase === 'seed' ? 1 : 0);
+      fs.writeFileSync(path.join(root, step + '.png'), (await web.capturePage()).toPNG());
+      console.log('P1A ' + JSON.stringify({ ...report, drafts: 3, texts: [doc.text, ...texts].map(digest),
+        revision: doc.revision, attachment: file.sha256, source, assets, messages, uploads, oldGateDenied: !!prior }));
+      if (step === 'seed') {
+        running = false;
+        // An external, orderly process stop exercises the real onExit recovery path.
+        assert.ok(service.child.kill('SIGTERM'));
+        return;
+      }
+      if (step === 'changed-port') {
+        await web.session.clearCache();
+        await web.session.clearStorageData();
+      }
+      clearTimeout(timer);
+      app.quit();
+    } catch (error) { fail(error); }
+  });
+});
 require('../main.cjs');

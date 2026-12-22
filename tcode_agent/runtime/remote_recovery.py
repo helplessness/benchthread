@@ -130,6 +130,10 @@ def _materialize_recovery_outputs(raw: dict, task: dict, workdir: str) -> dict:
     from ..mcp.custom_targets import owner_alias
     from ..server.workdirs import assert_workspace_active, resolve_user_workdir_path, resolve_workspace_context
 
+    from ..artifact_delivery import manifest_only, site_managed
+    routed = task.get("workspace") or {}
+    if site_managed(routed):
+        return manifest_only(routed.get("site_delivery"))
     if not find_output_bundle(raw):
         return {}
     workspace = task.get("workspace") or {}
@@ -176,6 +180,14 @@ async def reconcile_task(task_id: str, workdir: str) -> None:
     diagnostic_error = ""
     interrupted = False
     try:
+        from ..artifact_delivery import site_managed, manifest_only
+        if site_managed(workspace):
+            if cancellation.get("state") == "pending":
+                recovery.update(state="observed", collected=False, error="等待原站点确认取消")
+                return
+            patch.update(manifest_only(workspace.get("site_delivery")))
+            recovery.update(state="observed", collected=True, error="", attempt=0)
+            return
         if not job_ref.get("job_id") and workspace.get("local_submission"):
             approved = task.get("submit_input") or {}
             key = {field: approved[field] for field in ("run_id", "tenant_id", "user_id", "workspace_id") if field in approved}
@@ -244,7 +256,8 @@ async def reconcile_task(task_id: str, workdir: str) -> None:
                     workspace_patch={**patch, "recovery": recovery}, workdir=workdir, source="recovery",
                 )
                 patch.update(await asyncio.to_thread(_materialize_recovery_outputs, raw, task, workdir))
-                patch["transfer_state"] = "ready"
+                if patch.get("transfer_state") != "catalog":
+                    patch["transfer_state"] = "ready"
             if status in TERMINAL and ((task.get('metadata') or {}).get('async_watcher') or {}).get('sync_status') != 'discarded':
                 metadata = {"async_watcher": {**dict((task.get("metadata") or {}).get("async_watcher") or {}), "sync_status": "retry_wait", "retry_count": 0}}
             recovery.update(state="observed", error="", attempt=0, next_retry_at=time.time() + 5)

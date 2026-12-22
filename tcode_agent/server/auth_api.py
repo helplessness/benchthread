@@ -6,7 +6,6 @@ Routes retain their original paths and are registered by app.py.
 import asyncio
 import json
 import shutil
-from uuid import uuid4
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -21,9 +20,6 @@ from .auth import (
     auth_cookie_name,
     auth_required,
     change_account_password,
-    desktop_password_setup_pending,
-    current_user_from_request,
-    previously_used_desktop_accounts,
     CurrentUserContext,
     add_tenant_member,
     authenticate,
@@ -46,6 +42,9 @@ from .auth import (
     validate_tenant_deletion,
 )
 from .kanban import KanbanHiddenStore
+from .server_discovery import configured
+from . import registration, site_identity, site_policy
+from .auth import _connect as auth_store
 from .state import ServerState
 from .wiki_shares import WikiShareStore
 
@@ -60,18 +59,15 @@ def _session_user(user: CurrentUserContext) -> dict[str, Any]:
 
 
 @router.post("/api/auth/login")
-async def auth_login(payload: dict[str, Any], request: Request):
+async def auth_login(payload: dict[str, Any], request: Request, response: Response):
+    if configured():
+        return await asyncio.to_thread(registration.login, request, payload, response)
     email = str(payload.get("email") or "").strip()
     password = str(payload.get("password") or "")
     if not email or not password:
         raise HTTPException(400, "email and password are required")
-    gate = getattr(request.state, "desktop_gate", None)
-    if gate and current_user_from_request(request) and email.lower() not in previously_used_desktop_accounts():
-        raise HTTPException(409, "请先退出当前账号，再登录其他账号")
     user = authenticate(email, password)
     session_id = create_login_session(user)
-    if gate:
-        gate.set_automatic_entry(False)
     clear_login_session(str(request.cookies.get(auth_cookie_name()) or ""))
     response = Response(
         content=json.dumps({"user": _session_user(user)}),
@@ -82,10 +78,9 @@ async def auth_login(payload: dict[str, Any], request: Request):
 
 
 @router.post("/api/auth/logout")
-async def auth_logout(request: Request):
-    gate = getattr(request.state, "desktop_gate", None)
-    if gate:
-        gate.set_automatic_entry(False)
+async def auth_logout(request: Request, response: Response):
+    if configured():
+        return registration.logout(request, response)
     clear_login_session(str(request.cookies.get(auth_cookie_name()) or ""))
     response = Response(
         content=json.dumps({"status": "ok"}),
@@ -95,61 +90,10 @@ async def auth_logout(request: Request):
     return response
 
 
-@router.get("/api/auth/desktop-accounts")
-async def desktop_accounts(request: Request):
-    gate = getattr(request.state, "desktop_gate", None)
-    if not gate:
-        raise HTTPException(404)
-    return {
-        "accounts": previously_used_desktop_accounts(),
-        "local_workspace": gate.local_user is not None and not gate.local_user.email,
-        "can_register": gate.local_user is not None and current_user_from_request(request) is None,
-    }
-
-
-@router.post("/api/auth/desktop-accounts", status_code=201)
-async def register_desktop_account(payload: dict[str, Any], request: Request):
-    gate = getattr(request.state, "desktop_gate", None)
-    if not gate:
-        raise HTTPException(404)
-    if current_user_from_request(request):
-        raise HTTPException(409, "请先退出当前账号")
-    email = payload.get("email")
-    password = payload.get("password")
-    if not isinstance(email, str) or not isinstance(password, str):
-        raise HTTPException(400, "请填写邮箱和密码")
-    account = create_user_account(
-        tenant_id=gate.local_user.tenant_id,
-        user_id=f"local-{uuid4().hex}",
-        email=email,
-        password=password,
-        role="member",
-    )
-    return {"user": serialize_user(account)}
-
-
-@router.post("/api/auth/local-workspace")
-async def enter_local_workspace(request: Request):
-    gate = getattr(request.state, "desktop_gate", None)
-    if not gate or gate.local_user.email:
-        raise HTTPException(404)
-    if current_user_from_request(request):
-        raise HTTPException(409, "请先退出当前账号")
-    gate.set_automatic_entry(True)
-    response = Response(status_code=204)
-    clear_auth_cookie(response)
-    return response
-
-
-@router.post("/api/auth/desktop-password", status_code=204)
-async def desktop_password(payload: dict[str, Any], request: Request):
-    if not getattr(request.state, "desktop_gate", None):
-        raise HTTPException(404)
-    return await account_password(payload, request)
-
-
-@router.post("/api/auth/password", status_code=204)
-async def account_password(payload: dict[str, Any], request: Request):
+@router.post("/api/auth/password")
+async def account_password(payload: dict[str, Any], request: Request, response: Response):
+    if configured():
+        return await asyncio.to_thread(registration.password, request, payload, response)
     if not auth_required():
         raise HTTPException(403, "请先登录账号")
     user = require_current_user(request)
@@ -157,23 +101,21 @@ async def account_password(payload: dict[str, Any], request: Request):
     current_password = payload.get("current_password", "")
     if not isinstance(new_password, str) or not isinstance(current_password, str):
         raise HTTPException(400, "请填写有效的密码")
-    automatic_identity = bool(getattr(request.state, "desktop_gate", None)
-                              and getattr(request.state, "desktop_default_identity", False))
-    change_account_password(user, new_password, current_password, automatic_identity=automatic_identity,
+    change_account_password(user, new_password, current_password,
                             session_id=request.cookies.get(auth_cookie_name(), ""))
     return Response(status_code=204)
 
 
 @router.get("/api/auth/me")
 async def auth_me(request: Request):
+    if configured():
+        with auth_store() as db:
+            value = site_identity.actor(request, db, web=False)
+            return {"user": site_identity.viewer(db, value)}
     user = require_current_user(request)
     result = _session_user(user)
-    if getattr(request.state, "desktop_default_identity", False):
+    if getattr(request.state, "desktop_gate", None):
         result["desktop_default"] = True
-    if getattr(request.state, "desktop_gate", None) and user.email and user.tenant_status == "active":
-        initial_setup = result.get("desktop_default") and desktop_password_setup_pending(user)
-        result["password_mode"] = "setup" if initial_setup else "change"
-        result["desktop_password_mode"] = result["password_mode"]
     return {"user": result}
 
 
@@ -188,6 +130,8 @@ async def tenant_list(request: Request):
 
 @router.post("/api/tenants")
 async def tenant_create(payload: dict[str, Any], request: Request):
+    if configured():
+        return registration.create_tenant(request, payload)
     actor = require_current_user(request)
     tenant = create_tenant(
         actor_user_id=actor.user_id,
@@ -199,6 +143,8 @@ async def tenant_create(payload: dict[str, Any], request: Request):
 
 @router.patch("/api/tenants/{tenant_id}")
 async def tenant_update(tenant_id: str, payload: dict[str, Any], request: Request):
+    if configured():
+        return registration.rename(request, tenant_id, payload)
     actor = require_current_user(request)
     tenant = update_tenant_name(
         actor_user_id=actor.user_id,
@@ -210,6 +156,8 @@ async def tenant_update(tenant_id: str, payload: dict[str, Any], request: Reques
 
 @router.post("/api/tenants/{tenant_id}/disable")
 async def tenant_disable(tenant_id: str, request: Request):
+    if configured():
+        return await site_policy.pause(request, tenant_id)
     actor = require_current_user(request)
     tenant = set_tenant_status(
         actor_user_id=actor.user_id,
@@ -266,6 +214,8 @@ async def tenant_disable(tenant_id: str, request: Request):
 
 @router.post("/api/tenants/{tenant_id}/restore")
 async def tenant_restore(tenant_id: str, request: Request):
+    if configured():
+        return site_policy.restore(request, tenant_id)
     actor = require_current_user(request)
     tenant = set_tenant_status(
         actor_user_id=actor.user_id,
@@ -280,7 +230,9 @@ async def tenant_restore(tenant_id: str, request: Request):
 
 
 @router.post("/api/tenants/{tenant_id}/switch")
-async def tenant_switch(tenant_id: str, request: Request):
+async def tenant_switch(tenant_id: str, request: Request, response: Response):
+    if configured():
+        return registration.switch(request, tenant_id, response)
     actor = require_current_user(request)
     user = switch_login_session_tenant(
         session_id=str(request.cookies.get(auth_cookie_name()) or ""),
@@ -293,6 +245,8 @@ async def tenant_switch(tenant_id: str, request: Request):
 
 @router.get("/api/tenants/{tenant_id}/members")
 async def tenant_member_list(tenant_id: str, request: Request):
+    if configured():
+        site_identity.require(site_identity.actor(request).user.tenant_id == tenant_id)
     actor = require_current_user(request)
     return {
         "members": list_tenant_members(
@@ -308,6 +262,8 @@ async def tenant_member_add(
     payload: dict[str, Any],
     request: Request,
 ):
+    if configured():
+        raise HTTPException(403, "请发送邀请，由本人登录并接受")
     actor = require_current_user(request)
     member = add_tenant_member(
         actor_user_id=actor.user_id,
@@ -328,6 +284,8 @@ async def tenant_member_update(
     payload: dict[str, Any],
     request: Request,
 ):
+    if configured():
+        return await site_policy.edit_member(request, tenant_id, user_id, payload)
     actor = require_current_user(request)
     member = update_tenant_member_role(
         actor_user_id=actor.user_id,
@@ -340,6 +298,8 @@ async def tenant_member_update(
 
 @router.delete("/api/tenants/{tenant_id}/members/{user_id}")
 async def tenant_member_remove(tenant_id: str, user_id: str, request: Request):
+    if configured():
+        return await site_policy.edit_member(request, tenant_id, user_id)
     actor = require_current_user(request)
     remove_tenant_member(
         actor_user_id=actor.user_id,
@@ -435,6 +395,8 @@ async def _delete_tenant_runtime_data(tenant_id: str) -> dict[str, Any]:
 
 @router.delete("/api/tenants/{tenant_id}")
 async def tenant_delete(tenant_id: str, payload: dict[str, Any], request: Request):
+    if configured():
+        raise HTTPException(403, "本站尚未开放永久删除")
     actor = require_current_user(request)
     if str(payload.get("confirm_tenant_id") or "") != tenant_id:
         raise HTTPException(400, "confirm_tenant_id must exactly match tenant_id")
@@ -457,6 +419,8 @@ def _require_tenant_admin(request: Request) -> CurrentUserContext:
 
 @router.post("/api/admin/users")
 async def admin_create_user(payload: dict[str, Any], request: Request):
+    if configured():
+        return await asyncio.to_thread(registration.admin_create, request, payload)
     actor = _require_tenant_admin(request)
     created = create_user_account(
         tenant_id=actor.tenant_id,

@@ -3,7 +3,7 @@
   "targets": [{
     "id": "sum",
     "connection": {"transport": "streamable-http", "urlConfig": "compute_url", "bearerTokenConfig": "compute_token_env"},
-    "execution": {"mode": "remote-job", "submitTool": "submit_sum", "statusTool": "get_sum_status", "resultTool": "get_sum_result"},
+    "execution": {"mode": "remote-job", "submitTool": "submit_sum", "lookupTool": "lookup_sum", "statusTool": "get_sum_status", "resultTool": "get_sum_result"},
     "tools": [{
       "name": "sum_numbers",
       "summary": "后台计算整数列表之和，返回 JSON",
@@ -16,6 +16,7 @@
         "required": ["numbers"],
         "additionalProperties": false
       },
+      "files": [],
       "output": {"contract": "json"}
     }]
   }]

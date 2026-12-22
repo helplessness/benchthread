@@ -316,11 +316,9 @@ class SmokeEnvironment:
     config_root: Path
     cli_config_root: Path
     server_root: Path
-    server_workspace: Path
     cli_workspace: Path
     mcp_config: Path
     empty_mcp_config: Path
-    empty_env_file: Path
 
 
 def _iso_now() -> str:
@@ -353,15 +351,12 @@ def _prepare_environment(root: Path, stub: StubServices) -> SmokeEnvironment:
     config_root = root / "config-root"
     cli_config_root = root / "cli-config-root"
     server_root = root / "server-runtime"
-    server_workspace = (
-        server_root / "workdirs" / "admin_tenant" / "local-user" / "workspace-1"
-    )
     cli_workspace = root / "cli-workspace"
     for directory in (
         config_root,
         cli_config_root,
         server_root,
-        server_workspace,
+        root / "home",
         cli_workspace,
     ):
         directory.mkdir(parents=True, exist_ok=True)
@@ -415,18 +410,17 @@ def _prepare_environment(root: Path, stub: StubServices) -> SmokeEnvironment:
         },
     )
     empty_mcp_config = config_root / "mcp-empty.json"
-    empty_env_file = config_root / "empty.env"
-    empty_env_file.write_text("", encoding="utf-8")
+    for folder in (config_root, cli_config_root):
+        _write_json(folder / "mcp-empty.json", {})
+        (folder / "empty.env").write_text("", encoding="utf-8")
     return SmokeEnvironment(
         root=root,
         config_root=config_root,
         cli_config_root=cli_config_root,
         server_root=server_root,
-        server_workspace=server_workspace,
         cli_workspace=cli_workspace,
         mcp_config=mcp_config,
         empty_mcp_config=empty_mcp_config,
-        empty_env_file=empty_env_file,
     )
 
 
@@ -437,12 +431,16 @@ def _base_env(
 ) -> dict[str, str]:
     """返回显式关闭外部依赖和生产 Canary 的隔离子进程环境。"""
 
-    child_env = os.environ.copy()
+    # The real entry point owns first-time initialization. Keep its approval,
+    # account data and user-level configuration inside the disposable fixture.
+    child_env = {k: v for k, v in os.environ.items() if not k.startswith("TCODE_")}
     child_env.update(
         {
+            "HOME": str(environment.root / "home"),
+            "USERPROFILE": str(environment.root / "home"),
             "PYTHONPATH": PROJECT_ROOT.as_posix(),
             "TCODE_CONFIG_ROOT": (config_root or environment.config_root).as_posix(),
-            "TCODE_ENV_FILE": environment.empty_env_file.as_posix(),
+            "TCODE_ENV_FILE": str((config_root or environment.config_root) / "empty.env"),
             "TCODE_AUTH_REQUIRED": "0",
             "TCODE_ENTERPRISE_MODE": "0",
             "TCODE_ASYNC_WATCHER_ENABLED": "0",
@@ -531,10 +529,15 @@ def _json_request(
     *,
     timeout: float,
     method: str = "GET",
+    body: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """向真实 Server 发出有界 JSON HTTP 请求。"""
 
-    request = Request(url, method=method, headers={"accept": "application/json"})
+    headers = {"accept": "application/json"}
+    if body is not None:
+        headers["content-type"] = "application/json"
+    request = Request(url, method=method, headers=headers,
+                      data=None if body is None else json.dumps(body).encode())
     try:
         with urlopen(request, timeout=max(0.1, timeout)) as response:
             payload = json.loads(response.read().decode("utf-8"))
@@ -564,7 +567,10 @@ def _wait_for_health(process: subprocess.Popen[str], base_url: str, timeout: flo
     raise SmokeFailure(f"Server 健康检查超时: {last_error or 'no response'}")
 
 
-async def _websocket_turn(base_url: str, session_id: str, timeout: float) -> dict[str, Any]:
+async def _websocket_turn(
+    base_url: str, session_id: str, timeout: float,
+    *, request_id: str = "dsh-002-websocket-smoke",
+) -> dict[str, Any]:
     """通过真实 `/ws/chat` 完成一轮非流式对话并等待 done 终态。"""
 
     ws_url = base_url.replace("http://", "ws://", 1) + "/ws/chat"
@@ -576,7 +582,7 @@ async def _websocket_turn(base_url: str, session_id: str, timeout: float) -> dic
                 {
                     "message": "执行 DSH-002 WebSocket smoke",
                     "session_id": session_id,
-                    "request_id": "dsh-002-websocket-smoke",
+                    "request_id": request_id,
                     "agent_name": "build",
                     "model": "smoke/smoke-model",
                     "stream": False,
@@ -692,7 +698,7 @@ def _server_websocket_plugin_scenario(
     scenario_error: Exception | None = None
     openai_before = stub.state.openai_calls
     try:
-        health = _wait_for_health(process, base_url, min(timeout, 20.0))
+        health = _wait_for_health(process, base_url, timeout)
         plugins = _json_request(f"{base_url}/api/plugins/list", timeout=min(timeout, 10.0))
         loaded_names = {
             str(item.get("name") or "")
@@ -705,6 +711,10 @@ def _server_websocket_plugin_scenario(
             raise SmokeFailure("插件真实入口存在加载错误")
 
         session_id = "dsh-002-websocket-smoke"
+        _json_request(
+            f"{base_url}/api/workdirs", method="POST", body={"name": "workspace-1"},
+            timeout=min(timeout, 10.0),
+        )
         elapsed = time.monotonic() - started
         websocket_result = asyncio.run(
             _websocket_turn(base_url, session_id, max(1.0, timeout - elapsed))
@@ -766,7 +776,7 @@ def _cli_turn_scenario(
     child_env.update(
         {
             "TCODE_WORKDIR": environment.cli_workspace.as_posix(),
-            "TCODE_MCP_CONFIG": environment.empty_mcp_config.as_posix(),
+            "TCODE_MCP_CONFIG": str(environment.cli_config_root / "mcp-empty.json"),
         }
     )
     session_id = "dsh-002-cli-smoke"

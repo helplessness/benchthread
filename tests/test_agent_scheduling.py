@@ -1327,6 +1327,64 @@ def test_risk_detected_by_one_member_keeps_normal_verification_for_entire_review
     assert "__member_risks__" not in ctx.extra
 
 
+def test_parallel_members_wait_for_journal_without_blocking_loop(env):
+    import threading
+
+    from tcode_agent.session.events import _LOCK
+
+    acquired = threading.Event()
+    release = threading.Event()
+
+    def hold_write():
+        with _LOCK:
+            acquired.set()
+            assert release.wait(3)
+
+    async def exercise():
+        worker = asyncio.create_task(asyncio.to_thread(hold_write))
+        assert await asyncio.to_thread(acquired.wait, 1)
+        try:
+            tasks = [
+                asyncio.create_task(SessionManager.get(env.parent.id)),
+                asyncio.create_task(SessionManager.list()),
+                *(asyncio.create_task(SessionManager.create(parent_id=env.parent.id, agent_name=role))
+                  for role in ("explore", "general")),
+            ]
+            await asyncio.sleep(0.04)
+            # A busy log does not authorize an unchecked read, fail a member
+            # immediately or stall unrelated work on the event loop.
+            assert not any(task.done() for task in tasks)
+        finally:
+            release.set()
+            await worker
+        parent, sessions, first, second = await asyncio.gather(*tasks)
+        assert parent.id in {s.id for s in sessions}
+        assert first.id != second.id
+        assert {s.id for s in await SessionManager.list(parent_id=parent.id)} == {first.id, second.id}
+
+    asyncio.run(exercise())
+
+
+def test_temporarily_busy_log_is_not_quarantined(env, monkeypatch):
+    from tcode_agent.file_lock import StateLockBusy
+    from tcode_agent.session import preflight
+    from tcode_agent.session.events import SessionEventStore
+
+    sid = env.parent.id
+    with monkeypatch.context() as patch:
+        patch.setattr(preflight, "_checked", {})
+        # Preflight and the public list API share a journal lock, but a
+        # verified prefix may let preflight read the journal directly.
+        busy = Mock(side_effect=StateLockBusy())
+        patch.setattr(SessionEventStore, "_process_lock", busy)
+        with pytest.raises(StateLockBusy):
+            preflight.check(sid)
+        with pytest.raises(StateLockBusy):
+            preflight.scan()
+        assert busy.call_count == 2
+    assert preflight.visible(sid)
+
+
 @pytest.mark.parametrize("design", ["valid", "empty", "duplicate", "unavailable"])
 def test_designed_or_fallback_members_keep_the_same_read_only_scope(env, monkeypatch, design):
     assignments = [{"role": "证据核对员", "brief": "追溯每份记录"},

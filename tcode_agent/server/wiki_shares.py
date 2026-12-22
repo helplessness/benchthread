@@ -15,6 +15,8 @@ from ..sqlite_runtime import connect as sqlite_connect
 
 from fastapi import HTTPException
 
+from .server_discovery import configured as named_site
+from ..maintenance.runtime import current
 from . import workdirs as workdir_utils
 
 
@@ -112,6 +114,13 @@ class WikiShareStore:
     def __init__(self, server_workdir: str):
         self.server_workdir = str(server_workdir)
         self.path = wiki_share_db_path(server_workdir)
+        if named_site():
+            from ..desktop_scope import checked
+            if not current() or current().root != Path(server_workdir):
+                raise HTTPException(403, "不可用的分享来源")
+            checked(self.path)
+            if not self.path.exists() and current().scope.get("site_shares"):
+                raise HTTPException(503, "分享版本不可用")
         self._ensure_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -127,7 +136,26 @@ class WikiShareStore:
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA busy_timeout=30000")
         connection.execute("PRAGMA foreign_keys=ON")
+        if named_site():
+            expected = current().scope.get("site_shares")
+            try:
+                prior = connection.execute("SELECT 1 FROM sqlite_master WHERE name='site_share_stamp'").fetchone()
+                row = connection.execute("SELECT stamp FROM site_share_stamp").fetchone() if prior else None
+                if expected != (row[0] if row else None):
+                    raise HTTPException(503, "分享版本不匹配")
+                if not prior and connection.execute("SELECT 1 FROM sqlite_master WHERE name='wiki_shares'").fetchone():
+                    raise HTTPException(503, "原分享授权尚未核实")
+            except BaseException:
+                connection.close()
+                raise
         return connection
+
+    def _commit(self, connection):
+        if named_site() and connection.in_transaction and connection.total_changes:
+            stamp = uuid.uuid4().hex
+            connection.execute("INSERT OR REPLACE INTO site_share_stamp VALUES (1,?)", (stamp,))
+            current().change(scope={"site_shares": stamp})
+        connection.commit()
 
     def _ensure_schema(self) -> None:
         with _LOCK, closing(self._connect()) as connection:
@@ -191,6 +219,8 @@ class WikiShareStore:
                     ON wiki_share_events(tenant_id, owner_user_id, workspace_id, created_at);
                 """
             )
+            if named_site():
+                connection.execute("CREATE TABLE IF NOT EXISTS site_share_stamp(id INTEGER PRIMARY KEY,stamp TEXT)")
             connection.commit()
 
     def _event(
@@ -295,7 +325,7 @@ class WikiShareStore:
                 target_id=collection_id,
                 payload={"name": normalized_name, "page_ids": sorted(set(identifiers))},
             )
-            connection.commit()
+            self._commit(connection)
         return self.get_collection(
             tenant_id=tenant_id,
             owner_user_id=owner_user_id,
@@ -397,7 +427,7 @@ class WikiShareStore:
                 target_id=collection_id,
                 payload={"name": normalized_name, "page_ids": sorted(set(identifiers))},
             )
-            connection.commit()
+            self._commit(connection)
         return self.get_collection(
             tenant_id=tenant_id,
             owner_user_id=owner_user_id,
@@ -455,7 +485,7 @@ class WikiShareStore:
                 target_id=collection_id,
                 payload={"revoked_share_ids": [str(row["share_id"]) for row in shares]},
             )
-            connection.commit()
+            self._commit(connection)
 
     def grant(
         self,
@@ -557,7 +587,7 @@ class WikiShareStore:
                     target_id=normalized_target,
                     grantee_user_id=grantee,
                 )
-            connection.commit()
+            self._commit(connection)
         return self.list_owner_shares(
             tenant_id=tenant_id,
             owner_user_id=owner_user_id,
@@ -607,7 +637,7 @@ class WikiShareStore:
                 target_id=str(row["target_id"]),
                 grantee_user_id=str(row["grantee_user_id"]),
             )
-            connection.commit()
+            self._commit(connection)
 
     def page_is_shared(self, page, *, tenant_id: str, owner_user_id: str, workspace_id: str) -> bool:
         owner = dict(tenant_id=tenant_id, owner_user_id=owner_user_id, workspace_id=workspace_id)
@@ -938,7 +968,7 @@ class WikiShareStore:
                     "deleted_collection_ids": deleted_collection_ids,
                 },
             )
-            connection.commit()
+            self._commit(connection)
 
         return {
             "revoked_direct_shares": len(revoked_direct_share_ids),
@@ -996,7 +1026,7 @@ class WikiShareStore:
                 """,
                 (tenant_id, owner_user_id, workspace_id),
             )
-            connection.commit()
+            self._commit(connection)
         return {
             "shares": share_count,
             "collections": collection_count,
@@ -1037,7 +1067,7 @@ class WikiShareStore:
                 "DELETE FROM wiki_share_collections WHERE tenant_id=? AND owner_user_id=?",
                 (tenant_id, user_id),
             )
-            connection.commit()
+            self._commit(connection)
         return {"received_shares": received, "owned_shares": owned, "collections": collections}
 
     def delete_tenant_data(self, tenant_id: str) -> dict[str, int]:
@@ -1062,5 +1092,5 @@ class WikiShareStore:
                 "DELETE FROM wiki_share_collections WHERE tenant_id=?", (tenant_id,)
             )
             connection.execute("DELETE FROM wiki_share_events WHERE tenant_id=?", (tenant_id,))
-            connection.commit()
+            self._commit(connection)
         return {"shares": shares, "collections": collections, "events": events}

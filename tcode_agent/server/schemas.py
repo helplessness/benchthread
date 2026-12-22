@@ -226,6 +226,11 @@ class WorkdirCreateRequest(BaseModel):
 
 
 class WorkflowTemplateUpsertRequest(BaseModel):
+    session_id: Optional[str] = None
+    workdir_name: Optional[str] = None
+    workdir_path: Optional[str] = None
+    operation_id: Optional[str] = Field(None, max_length=128, pattern=r"^[a-zA-Z0-9._-]+$")
+    expected_template_version: Optional[int] = Field(None, ge=0, strict=True)
     template: dict[str, Any]
     overwrite: Optional[bool] = False
 
@@ -266,6 +271,8 @@ class WorkflowDraftRestoreRequest(WorkflowDraftEditorRequest):
 
 
 class WorkflowDraftRunRequest(BaseModel):
+    operation_id: Optional[str] = Field(None, max_length=128, pattern=r"^[a-zA-Z0-9._-]+$")
+    previous_run_id: Optional[str] = None
     expected_revision: int = Field(ge=1, strict=True)
     session_id: Optional[str] = None
     workdir_name: Optional[str] = None
@@ -274,6 +281,12 @@ class WorkflowDraftRunRequest(BaseModel):
 
 
 class WorkflowDraftActionRequest(BaseModel):
+    operation_id: Optional[str] = Field(None, max_length=128, pattern=r"^[a-zA-Z0-9._-]+$")
+    expected_revision: Optional[int] = Field(None, ge=1, strict=True)
+    source_run_id: Optional[str] = None
+    expected_run_version: Optional[int] = Field(None, ge=1, strict=True)
+    saved_template_digest: Optional[str] = None
+    expected_template_version: Optional[int] = Field(None, ge=0, strict=True)
     session_id: Optional[str] = None
     workdir_name: Optional[str] = None
     workdir_path: Optional[str] = None

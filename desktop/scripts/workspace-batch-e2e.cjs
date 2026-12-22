@@ -10,7 +10,6 @@ let fixture;
 instances.createTestInstance = (temp, env) => {
   fixture = create(temp, env);
   assert.equal(JSON.parse(fs.readFileSync(path.join(fixture.root, 'test-instance.json'))).isolated, true);
-  fixture.environment.TCODE_AUTH_REQUIRED = '0';
   fixture.environment.TCODE_DESKTOP_PAUSE_REMOTE_SERVICES = '1';
   return fixture;
 };

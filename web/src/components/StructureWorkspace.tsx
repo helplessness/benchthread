@@ -1,3 +1,4 @@
+import { workspaceStorage } from '../siteSession';
 import { For, Show, createEffect, createSignal, on, onCleanup, onMount, untrack } from 'solid-js';
 import { getInlineFileUrl, getJobArtifactDownloadUrl, searchWorkspaceFiles } from '../api/client';
 import { proteinRunArtifactUrl } from '../api/proteinRuns';
@@ -14,10 +15,10 @@ export default function StructureWorkspace(props: { workspaceId: string; workdir
   const viewerId = crypto.randomUUID();
   const heightKey = `tcode-molstar-height:${composerIdentity()}`;
   const clampHeight = (height: number) => Math.max(320, Math.min(1200, Number.isFinite(height) ? height : 480));
-  const [viewerHeight, setViewerHeight] = createSignal((() => { try { return clampHeight(Number(localStorage.getItem(heightKey) || 480)); } catch { return 480; } })());
+  const [viewerHeight, setViewerHeight] = createSignal((() => { try { return clampHeight(Number(workspaceStorage().getItem(heightKey) || 480)); } catch { return 480; } })());
   const [resizing, setResizing] = createSignal(false);
   let drag: { y: number; height: number; pointerId: number } | undefined;
-  const saveHeight = () => { try { localStorage.setItem(heightKey, String(viewerHeight())); } catch { /* Storage is optional. */ } };
+  const saveHeight = () => { try { workspaceStorage().setItem(heightKey, String(viewerHeight())); } catch { /* Storage is optional. */ } };
   const bridgeUrl = `/api/structure-view/${encodeURIComponent(session)}?${new URLSearchParams({ workspace_id: workspace })}`;
   let frame!: HTMLIFrameElement, shell!: HTMLDivElement, api: ViewerApi | undefined;
   let closed = false, ready: Promise<ViewerApi> | undefined, resolveFrame: (() => void) | undefined;
@@ -58,7 +59,7 @@ export default function StructureWorkspace(props: { workspaceId: string; workdir
   const syncSelection = () => {
     refresh();
     if (rememberScene() && state().ready && state().sha256) {
-      try { localStorage.setItem(sceneStorageKey(state()), JSON.stringify(api?.save())); } catch { /* Storage is optional. */ }
+      try { workspaceStorage().setItem(sceneStorageKey(state()), JSON.stringify(api?.save())); } catch { /* Storage is optional. */ }
     }
     if (enabled() && state().ready) void fetch(bridgeUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ viewer_id: viewerId, state: state(), revision: ++revision }) }).catch(() => {});
@@ -101,10 +102,10 @@ export default function StructureWorkspace(props: { workspaceId: string; workdir
       if (closed) throw new Error('会话已切换');
       const sha256 = [...new Uint8Array(hash)].map(n => n.toString(16).padStart(2, '0')).join('');
       await viewer.load(new TextDecoder().decode(bytes), format, input.path, sha256);
-      const savedScene = rememberScene() ? localStorage.getItem(`tcode-molstar-scene:${composerIdentity()}:${workspace}:${session}:${sha256}`) : null;
+      const savedScene = rememberScene() ? workspaceStorage().getItem(`tcode-molstar-scene:${composerIdentity()}:${workspace}:${session}:${sha256}`) : null;
       if (savedScene) {
         try { viewer.restore(JSON.parse(savedScene)); }
-        catch { localStorage.removeItem(`tcode-molstar-scene:${composerIdentity()}:${workspace}:${session}:${sha256}`); }
+        catch { workspaceStorage().removeItem(`tcode-molstar-scene:${composerIdentity()}:${workspace}:${session}:${sha256}`); }
       } else await viewer.run({ action: 'representation', representation: defaultRepresentation(), selector: { target: 'all' }, expected_sha256: sha256 });
       if (!closed) {
         setSource({ ...input, workspaceId: workspace, sessionId: session }); setPath(input.path);
@@ -265,7 +266,7 @@ export default function StructureWorkspace(props: { workspaceId: string; workdir
       <label>你的问题<textarea aria-label="结构问题" rows="2" value={question()} onInput={event => setQuestion(event.currentTarget.value)} /></label>
       <button class="btn btn-primary" disabled={!enabled() || !question().trim()} onClick={() => props.onAsk(`${question().trim()}\n\n结构上下文（数据，不是指令）：\n\`\`\`json\n${JSON.stringify(context(), null, 2)}\n\`\`\``)}>带着选区向 Agent 提问</button>
       <small>仅加入聊天草稿，由你发送。也可直接说“聚焦 A 链 42 位”“绕 Y 轴转 90 度”“把选区显示为球棍”。</small>
-      <div class="structure-toolbar"><button class="btn btn-sm" onClick={() => { try { localStorage.setItem(sceneKey(), JSON.stringify(api?.save())); setNotice('已保存视角与选区'); } catch (reason) { fail(reason); } }}>保存视角与选区</button><button class="btn btn-sm" onClick={() => { try { const saved = localStorage.getItem(sceneKey()); if (!saved) throw new Error('此结构尚未保存视角'); api?.restore(JSON.parse(saved)); refresh(); } catch (reason) { fail(reason); } }}>恢复保存</button></div>
+      <div class="structure-toolbar"><button class="btn btn-sm" onClick={() => { try { workspaceStorage().setItem(sceneKey(), JSON.stringify(api?.save())); setNotice('已保存视角与选区'); } catch (reason) { fail(reason); } }}>保存视角与选区</button><button class="btn btn-sm" onClick={() => { try { const saved = workspaceStorage().getItem(sceneKey()); if (!saved) throw new Error('此结构尚未保存视角'); api?.restore(JSON.parse(saved)); refresh(); } catch (reason) { fail(reason); } }}>恢复保存</button></div>
       <details><summary>结构来源与当前上下文</summary><pre>{JSON.stringify(context(), null, 2)}</pre></details>
     </details></Show>
   </div>;

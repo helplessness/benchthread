@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 from ..atomic_storage import atomic_write_json, file_transaction
+from ..config.options import service_credential
 from ..browser.channel_reads import CHANNEL_READS, EXPERIMENTAL_CHANNELS
 
 REVISION = "c70ae6da5d39bc90e09ad2ae0575ccc89f31e284"
@@ -119,7 +120,7 @@ def read_public_channel(channel: str, action: str, value: str = "", limit: int =
         if not match:
             return failure("BAD_INPUT")
         value = match[1]
-    transcription_key = os.environ.get("TCODE_GROQ_API_KEY", "").strip() if action == "transcribe" else ""
+    transcription_key = service_credential("transcription", "TCODE_GROQ_API_KEY").strip() if action == "transcribe" else ""
     if action == "transcribe" and not transcription_key:
         return failure("NEED_SETUP")
     configured = Path(os.environ.get("TCODE_AGENT_REACH_PYTHON", ""))

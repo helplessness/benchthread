@@ -18,7 +18,8 @@ export async function confirmModelSwitch(sessionId: string, model?: string): Pro
   confirming.add(sessionId);
   try {
     const accepted = await confirmAction(
-      `模型已从 ${change.fromLabel} 切换为 ${change.toLabel}。\n不同模型的回答质量、速度和工具调用能力可能不同，部分任务可能出现效果下降或兼容性问题。已有会话记录会保留。\n是否使用新模型发送本次请求？`,
+      `模型已从 ${change.fromLabel} 切换为 ${change.toLabel}。\n${change.from.startsWith('site:') ?
+        '将恢复自有模型的上下文与工具设置，之前的对话可能随请求发送给自有模型。若不希望发送历史，可取消并新建空会话。\n' : ''}不同模型的回答质量、速度和工具调用能力可能不同，部分任务可能出现效果下降或兼容性问题。已有会话记录会保留。\n是否使用新模型发送本次请求？`,
       { title: '使用已切换的模型？', tone: 'warning', confirmLabel: '使用新模型发送' },
     );
     if (!accepted || changes.get(sessionId) !== change) return false;

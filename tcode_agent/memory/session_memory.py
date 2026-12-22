@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 
+from ..memory import lineage
+
 from ..team.memory import TeamMemoryEntry, TeamMemoryManager
 
 
@@ -19,8 +21,8 @@ class SessionMemoryManager(TeamMemoryManager):
 
     @classmethod
     def _path(cls, team_id: str, workdir: str) -> str:
-        base = workdir or os.getcwd()
-        safe_key = str(team_id or "").replace(":", "__")
+        base = lineage.root(workdir)
+        safe_key = lineage.scope_key(team_id)
         return os.path.join(base, ".tcode", "sessions", f"{safe_key}_memory.json")
 
     @classmethod

@@ -11,6 +11,7 @@ from typing import Any, Optional
 
 from ..runtime.registrations import RegistrationDisposer, RegistrationToken
 from ..runtime.workspace_registry import WorkspaceRegistryMeta
+from .. import desktop_scope as desktop
 from .models import WorkflowTemplate
 from .input_bindings import request_binding_field
 
@@ -113,6 +114,11 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
         """合并内建和插件来源，并返回稳定排序的可见模板。"""
 
         by_key = cls._builtin_templates()
+        if desktop.managed():
+            from .private_templates import visible
+            by_key = {k: v for k, v in by_key.items() if not v.metadata.get("private")}
+            for k, template in visible().items():
+                by_key.setdefault(k, template)
         by_key.update(cls._plugin_templates)
         return [
             template
@@ -142,6 +148,12 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
             template = cls.load_from_path(path)
             if template is not None and template.template_key == normalized:
                 matched = template
+        if desktop.managed():
+            if matched is not None and matched.metadata.get("private"):
+                return None
+            if matched is None:
+                from .private_templates import visible
+                matched = visible().get(normalized)
         if matched is not None:
             if matched.enabled or include_disabled:
                 return matched
@@ -637,6 +649,12 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
     def save_template(cls, payload: dict, *, overwrite: bool = False) -> WorkflowTemplate:
         """校验并持久化一个宿主内建 Workflow 模板。"""
 
+        from ..maintenance.runtime import background_allowed
+        from ..atomic_storage import atomic_write_json
+        if not background_allowed():
+            raise RuntimeError("workflow template writes are paused")
+        if desktop.managed():
+            raise ValueError("installation_read_only")
         template = cls.validate_payload(payload)
         if template.template_key in cls._plugin_templates:
             raise FileExistsError(
@@ -646,16 +664,18 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
         if path.exists() and not overwrite:
             raise FileExistsError(f"workflow template already exists: {template.template_key}")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(template.to_dict(), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(path, template.to_dict(), trailing_newline=True)
         return template
 
     @classmethod
     def delete_template(cls, template_key: str) -> bool:
         """Delete one workflow template JSON file if it exists."""
 
+        from ..maintenance.runtime import background_allowed
+        if not background_allowed():
+            raise RuntimeError("workflow template writes are paused")
+        if desktop.managed():
+            raise ValueError("installation_read_only")
         normalized = cls._normalize_template_key(template_key)
         root = cls.template_root().resolve()
         flat_path = (root / f"{normalized}.json").resolve()

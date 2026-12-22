@@ -1,0 +1,322 @@
+// Native account connections only. No renderer HTTP proxy or embedded remote UI.
+const { transport, canonical, SiteError, expect } = require('./site-transport.cjs');
+const { id, isId, label, principal, same, store } = require('./site-store.cjs');
+const { listen, digest, token } = require('./site-callback.cjs');
+
+const DISCOVERY = '/.well-known/tcode-configuration';
+const AUTHORIZE = '/desktop-authorize';
+// Set only in the distribution. A site cannot declare itself official.
+const OFFICIAL = null;
+const now = () => Math.floor(Date.now() / 1000);
+const identity = row => ({ instance_id: row.instance, issuer: row.origin, audience: row.origin });
+const keyOf = row => new URL(row.origin).hostname;
+const invalid = '此操作已失效，请重新核对站点';
+
+function describe(origin, data) {
+  expect(data?.origin === origin && data.issuer === origin && isId(data.instance_id) &&
+    data.authorization_path === AUTHORIZE && ['invite', 'admin'].includes(data.registration),
+  '站点来源或身份无法核实');
+  expect(Number.isInteger(data.protocol_min) && data.protocol_min === 1 &&
+    Number.isInteger(data.protocol_max) && data.protocol_max >= 1, '不支持此站点版本，请联系管理员升级');
+  return { origin, instance: data.instance_id, name: label(data.display_name, 60) || new URL(origin).hostname,
+    registration: data.registration };
+}
+
+function connections({ root, profile, secure, open, confirm, official = OFFICIAL,
+  send = transport(root), storage = store(root, profile, secure), timeout, clock = now }) {
+  const rows = new Map(storage.load().map(row => [row.id, row]));
+  const drafts = new Map();
+  const opening = new Set();
+  const pending = new Map();
+  const checking = new Map();
+  const officialUrl = official && canonical(official.origin);
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const installation = row => digest([profile, row.id, row.origin, row.instance].join('\n'));
+  let closed = false;
+
+  function unique(row) {
+    expect(!closed, invalid);
+    if (officialUrl) {
+      expect(keyOf(row) !== keyOf({ origin: officialUrl }) || row.origin === officialUrl, '官方地址需要独立主机名');
+      if (row.instance) expect((row.origin === officialUrl) === (row.instance === official.instance),
+        '官方站点身份不匹配');
+    }
+    for (const other of [...rows.values(), ...drafts.values()]) {
+      if (row.id === other.id && row.origin === other.origin) continue;
+      expect(keyOf(other) !== keyOf(row), '该主机名已绑定其他端口，请为第二个站点配置独立域名');
+      expect(!row.instance || row.instance !== other.instance, '已有站点的服务器地址发生变化，请先核对并移除原连接');
+    }
+  }
+  function write(row, replacement) {
+    expect(!closed && (rows.get(row.id) || drafts.get(row.id)) === row, invalid);
+    const next = new Map(rows);
+    if (replacement) next.set(row.id, replacement);
+    else next.delete(row.id);
+    expect(next.size <= 64, '本机已保存的站点过多');
+    storage.save([...next.values()]);
+    drafts.delete(row.id);
+    if (replacement) rows.set(row.id, replacement);
+    else rows.delete(row.id);
+  }
+  function invalidate(row, patch = {}) {
+    inference.detach(row.id);
+    const cleared = { ...row, sealed: undefined, live: undefined, offline: false, ...patch };
+    try { write(row, cleared); }
+    catch (err) {
+      if (rows.get(row.id) === row) rows.set(row.id, cleared);
+      throw err;
+    }
+    return cleared;
+  }
+  function summary(row) {
+    const { id, name, origin, registration, alias, subject } = row;
+    const status = row.review ? 'review' : pending.has(id) ? 'authorizing' : row.offline ? 'offline' :
+      row.live && row.live.expires > clock() ? 'online' : row.sealed ? 'checking' : 'reauth';
+    return { id, name, origin, registration, alias, status, subject,
+      remember: !!row.sealed, warning: !!row.warning, official: origin === officialUrl && row.instance === official?.instance };
+  }
+  // Reading status (including startup, focus and timer checks) must not
+  // open a keychain dialog. Probe when offering persistence or using it.
+  let vaultReady;
+  function probeVault() {
+    vaultReady = storage.available();
+    return vaultReady;
+  }
+  const snapshot = () => ({ sites: [...rows.values()].map(summary), secure: vaultReady === true, official: officialUrl || '' });
+
+  async function verify(row, guard = signal) {
+    unique(row);
+    const data = await send(row.origin, DISCOVERY, { signal: guard });
+    try {
+      const details = describe(row.origin, data);
+      expect(!row.instance || details.instance === row.instance, '服务器实例已变更，请核对后移除并重新添加');
+      unique({ ...row, ...details });
+      return details;
+    } catch (error) {
+      if (rows.get(row.id) === row) invalidate(row, { review: true, warning: !!row.device });
+      throw error;
+    }
+  }
+
+  async function discover(value, alias = '') {
+    const origin = canonical(value.trim());
+    const hostname = new URL(origin).hostname;
+    const known = [...rows.values(), ...drafts.values()].find(row => row.origin === origin);
+    const row = known || { origin, id: id(), alias: label(alias, 50) };
+    expect(!opening.has(hostname) && !pending.has(row.id), '正在核对该站点，请稍候');
+    expect(!row.review, '请核对地址后移除原连接并重新添加');
+    expect(known || drafts.size < 8, '请先完成其他站点的授权');
+    opening.add(hostname);
+    try {
+      const details = await verify(row);
+      if (known) {
+        expect((rows.get(row.id) || drafts.get(row.id)) === known, invalid);
+        return summary({ ...row, ...details });
+      }
+      Object.assign(row, details);
+      drafts.set(row.id, row);
+      return summary(row);
+    } finally { opening.delete(hostname); }
+  }
+
+  async function inspect(row, bearer, device, user, guard = signal) {
+    const options = { bearer, signal: guard };
+    const me = (await send(row.origin, '/api/auth/me', options)).user;
+    expect(me?.instance_id === row.instance && me.device_id === device && same(principal(me), user), '账号或设备已变化');
+    guard.throwIfAborted();
+    const membership = await send(row.origin, '/api/tenants', options);
+    expect(membership.current_tenant_id === user.tenant && membership.tenants.some(t =>
+      t.tenant_id === user.tenant && t.membership_status === 'active' && t.status === 'active'), '原空间不再可用');
+    return principal(me);
+  }
+
+  async function pair(row, reply, user, remember, gen, guard) {
+    expect(reply?.issuer === row.origin && reply.audience === row.origin && reply.instance_id === row.instance &&
+      reply.scope === 'account' && reply.generation === gen && isId(reply.device_id) &&
+      (gen === 1 || reply.device_id === row.device) &&
+      token(reply.access_token) && token(reply.refresh_token) && reply.access_token !== reply.refresh_token &&
+      Number.isFinite(reply.expires_at) && reply.expires_at > clock() && reply.expires_at <= clock() + 360 &&
+      Number.isFinite(reply.refresh_until) && reply.refresh_until >= reply.expires_at &&
+      reply.refresh_until <= clock() + 31 * 86400 && same(principal(reply.user), user));
+    const subject = await inspect(row, reply.access_token, reply.device_id, user, guard);
+    const next = { ...row, subject, device: reply.device_id, sealed: undefined, offline: false,
+      live: { access: reply.access_token, expires: reply.expires_at, refresh: reply.refresh_token, generation: gen } };
+    guard.throwIfAborted();
+    if (remember) next.sealed = storage.seal(next, reply);
+    return next;
+  }
+
+  async function revoke(row) {
+    if (!row.live || row.review) return false;
+    try {
+      await verify(row);
+      return (await send(row.origin, '/api/devices/' + row.device,
+        { method: 'DELETE', bearer: row.live.access, signal })).revoked === true;
+    } catch { return false; }
+  }
+
+  async function authorize(row, remember, invite) {
+    expect(!row.review && !pending.has(row.id) && !checking.has(row.id), '正在核对站点，请稍后重试');
+    const cancel = new AbortController();
+    const guard = AbortSignal.any([signal, cancel.signal]);
+    inference.detach(row.id);
+    pending.set(row.id, cancel);
+    function active() {
+      expect(!guard.aborted && (rows.get(row.id) || drafts.get(row.id)) === row && pending.get(row.id) === cancel, invalid);
+    }
+    const request = (route, payload) => {
+      active();
+      return send(row.origin, '/api/devices/' + route, { body: { ...identity(row), ...payload }, signal: guard });
+    };
+    let callback, completed = false;
+    try {
+      const target = await verify(row, guard);
+      active();
+      expect(!invite || target.registration === 'invite', '此站点需要联系管理员开户');
+      callback = await listen(row.origin, guard, timeout);
+      const { state, verifier, redirect_uri } = callback.proof;
+      const begin = await request('begin', { state, redirect_uri, challenge: digest(verifier), method: 'S256', scope: 'account' });
+      active();
+      expect(begin.authorization_path === AUTHORIZE && token(begin.request_id));
+      const url = new URL(AUTHORIZE, row.origin);
+      url.searchParams.set('request', begin.request_id);
+      if (invite) url.searchParams.set('join', '1');
+      await open(url.href);
+      const proof = { ...callback.proof, code: await callback.code };
+      const user = principal((await request('inspect', proof)).user);
+      active();
+      if (row.subject && !same(row.subject, user)) {
+        expect(await confirm({ origin: row.origin, previous: row.subject, user }), '已取消账号或空间变更');
+      }
+      active();
+      const response = await request('exchange', { ...proof, installation: installation(row),
+        user_id: user.userId, tenant_id: user.tenant });
+      const replaced = await pair({ ...row, ...target }, response, user, remember && probeVault(), 1, guard);
+      active();
+      const other = row.device && row.subject?.userId !== user.userId;
+      replaced.warning = !!other;
+      write(row, replaced);
+      completed = true;
+      if (other && await revoke(row) && rows.get(row.id) === replaced) write(replaced, { ...replaced, warning: false });
+      return snapshot();
+    } finally {
+      callback?.cancel();
+      if (pending.get(row.id) === cancel) pending.delete(row.id);
+      if (!completed && callback && !closed && !rows.get(row.id)?.review) {
+        void send(row.origin, '/api/devices/cancel', { signal, body: { ...identity(row), ...callback.proof } }).catch(() => {});
+      }
+    }
+  }
+
+  async function verifyCurrent(row, guard, minimum) {
+    let current = row;
+    let rotating = false;
+    try {
+      await verify(row, guard);
+      guard.throwIfAborted();
+      expect(!pending.has(row.id) && rows.get(row.id) === row, invalid);
+      if (row.live && row.live.expires > clock()+minimum) {
+        const subject = await inspect(row, row.live.access, row.device, row.subject, guard);
+        expect(rows.get(row.id) === row && !closed, invalid);
+        row.subject = subject;
+        row.offline = false;
+        return;
+      }
+      let value = row.live;
+      if (!value) {
+        // Locked storage may become available again. Broken or mismatched
+        // bindings, however, must never be sent over the network.
+        if (vaultReady === false || !probeVault()) { row.offline = true; return; }
+        try { value = storage.open(row); }
+        catch { invalidate(row, { warning: true }); return; }
+      }
+      // Durable fail-closed fence. A crash after this point can never replay
+      // the consumed generation, even when the HTTPS reply was lost.
+      rotating = true;
+      current = invalidate(row, { warning: true });
+      const result = await send(row.origin, '/api/devices/refresh', { signal: guard, body: {
+        ...identity(row), device_id: row.device, user_id: row.subject.userId, tenant_id: row.subject.tenant,
+        generation: value.generation, installation: installation(row), refresh_token: value.refresh,
+      } });
+      expect(rows.get(row.id) === current && !closed, invalid);
+      const updated = await pair(row, result, row.subject, !!row.sealed, value.generation + 1, guard);
+      write(current, updated);
+    } catch (error) {
+      if (rows.get(row.id) !== current || closed) return;
+      if (rotating || error?.status === 401 || error?.status === 403) {
+        if (!rotating) invalidate(current, { warning: false });
+      } else current.offline = true;
+    }
+  }
+  function check(row, minimum = 30) {
+    if (checking.has(row.id)) return checking.get(row.id).promise;
+    if (pending.has(row.id) || row.review || (!row.sealed && !row.live)) return Promise.resolve();
+    const cancel = new AbortController();
+    const promise = verifyCurrent(row, AbortSignal.any([signal, cancel.signal]), minimum)
+      .finally(() => checking.delete(row.id));
+    checking.set(row.id, { promise, cancel });
+    return promise;
+  }
+  async function signOut(row, remove) {
+    expect(!remove || row.origin !== officialUrl, '官方站点仅支持退出');
+    pending.get(row.id)?.abort();
+    checking.get(row.id)?.cancel.abort();
+    // A memory-only login can leave a remote grant after a restart. With no
+    // current token we cannot confirm revocation or replay a stored credential.
+    const warning = !!(row.device || row.live || row.sealed || row.warning);
+    const cleared = invalidate(row, { warning, subject: undefined, device: warning ? row.device : undefined });
+    if (remove) write(cleared);
+    const unconfirmed = warning && !(await revoke(row));
+    if (!remove && warning && !unconfirmed && rows.get(row.id) === cleared) {
+      write(cleared, { ...cleared, warning: false, device: undefined });
+    }
+    return { ...snapshot(), unconfirmed };
+  }
+
+  async function act(payload) {
+    const { action, id } = payload || {};
+    expect(!closed && typeof action === 'string', invalid);
+    if (action === 'list') return snapshot();
+    if (action === 'discover') {
+      expect(typeof payload.origin === 'string', '请选择站点');
+      const candidate = await discover(payload.origin, payload.alias);
+      probeVault();
+      return { ...snapshot(), candidate };
+    }
+    if (action === 'check') {
+      const selected = id ? [rows.get(id)].filter(Boolean) : [...rows.values()];
+      // A denied/locked vault stays quiet until the user selects a site
+      // and explicitly retries. Do not erase the saved binding on denial.
+      if (id && selected[0]?.sealed && !selected[0].live && vaultReady === false) vaultReady = undefined;
+      await Promise.all(selected.map(item => check(item)));
+      return snapshot();
+    }
+    const row = rows.get(id) || drafts.get(id);
+    expect(row, invalid);
+    if (action === 'cancel') {
+      pending.get(id)?.abort();
+      drafts.delete(id);
+      return snapshot();
+    }
+    if (action === 'save' && drafts.has(id) && !pending.has(id)) write(row, row);
+    else if (action === 'login') {
+      await authorize(row, payload.remember === true, payload.invite === true);
+    } else if (rows.has(id) && (action === 'remove' || action === 'logout')) {
+      return signOut(row, action === 'remove');
+    } else throw new SiteError('不支持的站点操作');
+    return snapshot();
+  }
+  function close() {
+    closed = true;
+    controller.abort();
+    drafts.clear();
+    rows.clear();
+  }
+  const inference = require('./site-inference.cjs').relay({
+    rows, signal, summary, send, check, clock, profile,
+  });
+  return { act, close, inference };
+}
+
+module.exports = { connections, describe };

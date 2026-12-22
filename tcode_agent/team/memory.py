@@ -9,6 +9,8 @@ This allows different Manager sessions to maintain isolated long-term memory
 
 import json
 import os
+
+from ..memory import lineage
 import uuid
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
@@ -50,6 +52,7 @@ class TeamMemoryEntry:
     l0_summary: str = ""
     l1_overview: str = ""
     l2_detail: str = ""
+    revision_ref: str = ""
 
     def __post_init__(self):
         if self.constraints is None:
@@ -87,9 +90,9 @@ class TeamMemoryManager:
 
     @classmethod
     def _path(cls, team_id: str, workdir: str) -> str:
-        base = workdir or os.getcwd()
+        base = lineage.root(workdir)
         # Colons in key are replaced with '__' to avoid filesystem issues
-        safe_key = team_id.replace(":", "__")
+        safe_key = lineage.scope_key(team_id)
         return os.path.join(base, ".tcode", "teams", f"{safe_key}_memory.json")
 
     @classmethod
@@ -120,10 +123,13 @@ class TeamMemoryManager:
             parsed = cls._deserialize(raw)
             if len(parsed) != len(raw):
                 raise ValueError("Invalid memory record; refusing to overwrite existing data")
+            valid = lineage.visible(parsed, path, workdir)
             original = [persistent_memory_record(item) for item in parsed]
-            final = enforce_memory_budget(parsed, path, cls.MEMORY_SCOPE_KIND)
+            final = valid if len(valid) < len(parsed) else enforce_memory_budget(parsed, path, cls.MEMORY_SCOPE_KIND)
             bounded = [persistent_memory_record(item) for item in final]
-            if bounded != original:
+            if len(valid) != len(parsed):
+                pass  # keep quarantined rows in the original file
+            elif bounded != original:
                 atomic_write_json(path, bounded)
             elif records_contain_embeddings(raw):
                 atomic_write_json(path, [persistent_memory_record(item) for item in raw])
@@ -153,6 +159,7 @@ class TeamMemoryManager:
                     search_text=str(item.get("search_text", "")),
                     l0_summary=str(item.get("l0_summary", "")),
                     l1_overview=str(item.get("l1_overview", "")),
+                    revision_ref=str(item.get("revision_ref") or ""),
                     l2_detail=str(item.get("l2_detail", "")),
                 ))
             except Exception:
@@ -165,6 +172,7 @@ class TeamMemoryManager:
         persisted = cls._compact_to_limit(entries, workdir=workdir)
         path = cls._path(team_id, workdir)
         with file_transaction(path):
+            lineage.visible(persisted, path, workdir, strict=True)
             persisted = enforce_memory_budget(persisted, path, cls.MEMORY_SCOPE_KIND)
             atomic_write_json(path, [persistent_memory_record(e) for e in persisted])
         cls._rebuild_vector_index(persisted, team_id, workdir)
@@ -231,7 +239,7 @@ class TeamMemoryManager:
             "failure_reason": failure_reason,
         }
         search_text = build_search_text(content=content, tags=tags, fields=fields)
-        return TeamMemoryEntry(
+        output = TeamMemoryEntry(
             id=str(uuid.uuid4()),
             content=content,
             tags=tags,
@@ -263,6 +271,8 @@ class TeamMemoryManager:
             ),
             l2_detail=build_l2_detail(content=content, outcome=outcome or content),
         )
+
+        return lineage.merge(output, left, right, workdir)
 
     @classmethod
     def _compact_to_limit(cls, entries: list, *, workdir: str) -> list:
@@ -314,6 +324,7 @@ class TeamMemoryManager:
         tags: Optional[list] = None,
         source: str = "manager",
         structured: Optional[dict] = None,
+        *, _transfer=None,
     ) -> TeamMemoryEntry:
         text = (content or "").strip()
         if not text:
@@ -355,11 +366,19 @@ class TeamMemoryManager:
         cls._ensure(team_id, workdir)
         path = cls._path(team_id, workdir)
         with file_transaction(path):
-            entries = cls._deserialize(cls._read_records(path))
-            entries.append(entry)
-            entries = cls._compact_to_limit(entries, workdir=workdir)
+            raw = cls._read_records(path)
+            parsed = cls._deserialize(raw)
+            if len(parsed) != len(raw):
+                raise ValueError("Invalid memory record")
+            entries = lineage.visible(parsed, path, workdir)
+            isolated = [x for x in parsed if x not in entries] if len(parsed) != len(entries) else []
+            if _transfer and any(item.id == _transfer["target"] for item in parsed):
+                raise ValueError("memory_target_unavailable")
+            entries.append(lineage.bind(entry, path, workdir, transfer=_transfer))
+            if not _transfer:
+                entries = cls._compact_to_limit(entries, workdir=workdir)
             entries = enforce_memory_budget(entries, path, cls.MEMORY_SCOPE_KIND)
-            atomic_write_json(path, [persistent_memory_record(item) for item in entries])
+            atomic_write_json(path, [persistent_memory_record(item) for item in [*entries, *isolated]])
         cls._rebuild_vector_index(entries, team_id, workdir)
         return next((item for item in entries if item.id == entry.id), entry)
 
@@ -450,6 +469,7 @@ class TeamMemoryManager:
             entries = [entry for entry in entries if entry.id != memory_id]
             if len(entries) == before:
                 return False
+            lineage.revoke(workdir, path, memory_id)
             atomic_write_json(path, [persistent_memory_record(item) for item in entries])
         cls._rebuild_vector_index(entries, team_id, workdir)
         return True

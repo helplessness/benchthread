@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
 import { QueueDialog, QueueToolbar } from './PanelToolbar';
-import { confirmAction } from './FeedbackDialog';
+import { confirmAction, showFeedback } from './FeedbackDialog';
 import {
   approveHumanReview,
   deleteHumanReview,
@@ -798,6 +798,7 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
 
                                       <JobWorkspacePanel
                                         workspace={reviewWorkspace(review)}
+                                        onQuestionAttached={closeReviewPanel}
                                         title="任务工作区"
                                         onBrowserOpenChange={setWorkspaceBrowserOpen}
                                         onActionComplete={() => {
@@ -865,6 +866,13 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
 
               <JobWorkspacePanel
                 workspace={reviewWorkspace(selectedReview())}
+                onQuestionAttached={() => {
+                  // A question must never discard an in-progress review.
+                  if (draftValues() === initialDraft && !submitting()) { closeReview(); closeReviewPanel(); }
+                  else void showFeedback('当前审核意见仍保留在详情中，可处理完再返回对话。', {
+                    title: '引用已放入输入框', tone: 'info',
+                  });
+                }}
                 title="任务工作区"
                 onBrowserOpenChange={setWorkspaceBrowserOpen}
                 onActionComplete={() => {

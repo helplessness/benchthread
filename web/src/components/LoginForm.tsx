@@ -1,11 +1,8 @@
-import { createSignal, For, Show, type JSX } from 'solid-js';
+import { createSignal, Show } from 'solid-js';
 
 interface LoginFormProps {
   initialEmail?: string;
-  recentEmails?: string[];
-  registering?: boolean;
   onSubmit: (email: string, password: string) => Promise<void>;
-  footer?: (form: {busy: () => boolean; reset: () => void; setError: (message: string) => void}) => JSX.Element;
 }
 
 export default function LoginForm(props: LoginFormProps) {
@@ -14,12 +11,6 @@ export default function LoginForm(props: LoginFormProps) {
   const [loginPasswordVisible, setLoginPasswordVisible] = createSignal(false);
   const [loginError, setLoginError] = createSignal('');
   const [loginSubmitting, setLoginSubmitting] = createSignal(false);
-  function reset() {
-    setLoginEmail('');
-    setLoginPassword('');
-    setLoginPasswordVisible(false);
-    setLoginError('');
-  }
   async function submit(event: SubmitEvent) {
     event.preventDefault();
     if (loginSubmitting()) return;
@@ -42,18 +33,9 @@ export default function LoginForm(props: LoginFormProps) {
         onSubmit={submit}
       >
         <div class="mb-5">
-          <h1 class="text-xl font-semibold text-[#f7fafc]">{props.registering ? '注册本机账号' : '登录 Tcode'}</h1>
-          <p class="mt-1 text-sm text-[#9faeb7]">{props.registering ? '账号保存在这台电脑上，有独立的工作区和会话。' : '使用已配置的账号进入工作区。'}</p>
+          <h1 class="text-xl font-semibold text-[#f7fafc]">登录 Tcode</h1>
+          <p class="mt-1 text-sm text-[#9faeb7]">使用已配置的账号进入工作区。</p>
         </div>
-        <Show when={!props.registering && props.recentEmails?.length}>
-          <label class="mb-3 block">最近登录的账号
-            <select class="block w-full" value={props.recentEmails?.includes(loginEmail()) ? loginEmail() : ''}
-              onChange={event => { setLoginEmail(event.currentTarget.value); setLoginPassword(''); setLoginError(''); }}>
-              <option value="">使用其他账号</option>
-              <For each={props.recentEmails}>{email => <option value={email}>{email}</option>}</For>
-            </select>
-          </label>
-        </Show>
         <label class="mb-3 block">
           <span class="mb-1 block text-xs font-semibold text-[#bdc8d1]">邮箱</span>
           <input
@@ -76,9 +58,7 @@ export default function LoginForm(props: LoginFormProps) {
             type={loginPasswordVisible() ? 'text' : 'password'}
             value={loginPassword()}
             onInput={(event) => setLoginPassword(event.currentTarget.value)}
-            autocomplete={props.registering ? "new-password" : "current-password"}
-            minlength={props.registering ? 12 : undefined}
-            placeholder={props.registering ? "至少 12 个字符" : undefined}
+            autocomplete="current-password"
             required
           />
           <button type="button" class="absolute right-2 top-1/2 -translate-y-1/2 rounded px-2 py-1 text-xs" aria-label={loginPasswordVisible() ? '隐藏密码' : '显示密码'} aria-pressed={loginPasswordVisible()} aria-controls="login-password" onClick={() => setLoginPasswordVisible(value => !value)}>{loginPasswordVisible() ? '隐藏' : '显示'}</button>
@@ -92,9 +72,8 @@ export default function LoginForm(props: LoginFormProps) {
           type="submit"
           disabled={loginSubmitting()}
         >
-          {props.registering ? (loginSubmitting() ? '正在创建…' : '创建并登录') : (loginSubmitting() ? '登录中...' : '登录')}
+          {loginSubmitting() ? '登录中...' : '登录'}
         </button>
-        {props.footer?.({busy: loginSubmitting, reset, setError: setLoginError})}
       </form>
     </div>
   );

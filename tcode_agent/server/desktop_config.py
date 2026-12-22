@@ -70,7 +70,9 @@ def artifact_configuration(entry: dict, *, allow_loopback: bool | None = None, s
                  (os.environ.get('TMCP_ARTIFACT_SERVICE_URL', '') if os.environ.get('TCODE_DESKTOP_MANAGED') != '1' else ''))
     if not services and legacy and 'artifact_services' not in entry:
         default = default or 'default'
-        token_env = next((key for key in ('TMCP_ARTIFACT_API_TOKEN', 'TMCP_SERVICE_API_TOKEN') if os.environ.get(key)), '')
+        from ..config.options import service_credential
+        token_env = next((key for key in ('TMCP_ARTIFACT_API_TOKEN', 'TMCP_SERVICE_API_TOKEN')
+                          if service_credential("artifact", key)), '')
         services = {default: {'url': legacy, 'token_env': token_env}}
     cleaned = {}
     for key, service in services.items():

@@ -1,8 +1,8 @@
 // TCode-owned Chromium renderer. No preload, host cookies, files, or native IPC.
 const net = require('node:net');
+const ipc = require('./bridge-ipc.cjs');
 const dns = require('node:dns').promises;
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { hiddenWindow } = require('./test-ui.cjs');
@@ -134,22 +134,39 @@ class DesktopBrowser {
     this.dialog = dialog; this.shell = shell; this.Menu = Menu;
     this.BrowserWindow = BrowserWindow; this.WebContentsView = WebContentsView; this.session = session;
     this.pages = new Map(); this.accountSessions = new Map(); this.accountBusy = new Set(); this.secret = crypto.randomBytes(32).toString('hex');
-    this.root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-browser-'));
-    fs.chmodSync(this.root, 0o700); this.socket = path.join(this.root, 'bridge.sock');
+    this.lease = ipc.shortDirectory();
+    this.root = this.lease.root;
+    this.socket = path.join(this.root, 'bridge.sock');
+    this.connections = new Set();
+    this.seenRequests = new Set();
     this.server = net.createServer(socket => {
-      let buffer = ''; socket.setTimeout(12 * 60 * 1000, () => socket.destroy());
+      this.connections.add(socket);
+      socket.once('close', () => this.connections.delete(socket));
+      if (!ipc.stillOwned(this.socket, this.socketIdentity)) return socket.destroy();
+      const nonce = crypto.randomBytes(32).toString('hex');
+      socket.write(nonce + '\n');
+      let buffer = ''; socket.setTimeout(10000, () => socket.destroy());
+      socket.setEncoding('utf8');
       socket.on('error', () => {});
       socket.on('data', chunk => {
         buffer += chunk;
-        if (buffer.length > 65536) return socket.destroy();
+        if (Buffer.byteLength(buffer) > 140000) return socket.destroy();
         if (!buffer.includes('\n')) return;
         socket.removeAllListeners('data');
         let request;
         try {
-          request = JSON.parse(buffer.split('\n')[0]);
-          const token = Buffer.from(String(request.token || ''));
-          const expected = Buffer.from(this.secret);
-          if (token.length !== expected.length || !crypto.timingSafeEqual(token, expected)) throw new Error('unauthorized');
+          const {body, proof} = JSON.parse(buffer.split('\n')[0]);
+          if (typeof body !== 'string' || Buffer.byteLength(body) > 65536 ||
+              typeof proof !== 'string' || !/^[a-f0-9]{64}$/.test(proof) ||
+              !ipc.stillOwned(this.socket, this.socketIdentity)) throw new Error('unauthorized');
+          const expected = crypto.createHmac('sha256', Buffer.from(this.secret, 'hex'))
+            .update(nonce + ':' + body).digest();
+          if (!crypto.timingSafeEqual(Buffer.from(proof, 'hex'), expected)) throw new Error('unauthorized');
+          request = JSON.parse(body);
+          if (!/^[a-f0-9]{32}$/.test(request.request_id) || this.seenRequests.has(request.request_id)
+              || this.seenRequests.size >= 100000) throw new Error('unauthorized');
+          this.seenRequests.add(request.request_id);
+          socket.setTimeout(12 * 60 * 1000);
         } catch { socket.end(JSON.stringify({ error: 'unauthorized' }) + '\n'); return; }
         const controller = new AbortController();
         socket.once('close', () => controller.abort());
@@ -161,8 +178,7 @@ class DesktopBrowser {
     });
   }
   async start() {
-    await new Promise((resolve, reject) => { this.server.once('error', reject); this.server.listen(this.socket, resolve); });
-    fs.chmodSync(this.socket, 0o600);
+    this.socketIdentity = await ipc.listen(this.server, this.socket);
   }
   startupPayload() { return { socket_path: this.socket, secret: this.secret }; }
   async openBlank(sessionName) {
@@ -178,7 +194,18 @@ class DesktopBrowser {
     await Promise.all([...this.accountSessions.values()].map(session => session.clearStorageData()));
     this.accountSessions.clear();
   }
-  async stop() { await this.reset(); await new Promise(resolve => this.server.close(resolve)); fs.rmSync(this.root, { recursive: true, force: true }); }
+  async stop() {
+    await new Promise(resolve => {
+      this.server.close(resolve);
+      for (const socket of this.connections) socket.destroy();
+    });
+    ipc.retireSocket(this.socket, this.socketIdentity);
+    this.socketIdentity = null;
+    this.secret = crypto.randomBytes(32).toString('hex');
+    this.seenRequests.clear();
+    await this.reset();
+    ipc.retireDirectory(this.lease);
+  }
   control(sessionName, action) {
     if (typeof sessionName !== 'string' || !/^[\w.-]{1,160}$/.test(sessionName) || !['takeover', 'release', 'return_login', 'cancel_login', 'status'].includes(action)) throw new Error('invalid_browser_control');
     const matches = [...this.pages.values()].filter(item => item.session === sessionName && !item.closed && !item.window.isDestroyed());

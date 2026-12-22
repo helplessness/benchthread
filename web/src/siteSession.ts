@@ -1,0 +1,161 @@
+import type { AuthUser } from './api/auth';
+
+// Marked by the named HTTPS service before any application store is imported.
+// The loopback Web developer build and the desktop Gate do not set this marker.
+export const namedSite = typeof document !== 'undefined' &&
+  document.querySelector?.('meta[name="tcode-site"]')?.getAttribute('content') === '1';
+type Site = {
+  site: true; display_name: string; registration: 'admin' | 'invite'; instance_id: string;
+  user?: AuthUser; csrf_token: string; capabilities?: { execution: boolean; schedules: boolean; wiki: boolean; files?: boolean; compute?: boolean };
+};
+let current: Site | undefined;
+export const siteUser = () => current?.user;
+export const siteName = () => current?.display_name;
+export const siteRegistration = () => current?.registration;
+export const capabilities = () => current?.capabilities;
+// The server makes the final decision. Keep hidden services out of dashboard polling too.
+export function pageAvailable(page: string) {
+  if (!namedSite) return true;
+  switch (page) {
+    case 'wiki': return !!capabilities()?.wiki;
+    case 'scheduled': return !!capabilities()?.schedules;
+    case 'mcp': return !!siteUser()?.site_admin && !!capabilities()?.execution;
+    default: return ['console', 'jobs', 'structure', 'assets', 'changes', 'research',
+      'evidence-library', 'ontology', 'workflow', 'runtime-workflow', 'settings'].includes(page);
+  }
+}
+export const siteScope = () => {
+  const user = current?.user;
+  return user?.context_version ? JSON.stringify([user.instance_id, user.user_id, user.tenant_id, user.context_version]) : '';
+};
+
+// Never hydrate a named site's project, task, prompt or UI state from a shared
+// browser profile. The page epoch is immutable and ends on every identity change.
+const memory = new Map<string,string>();
+const volatile = {
+  getItem: (key: string) => memory.get(key) ?? null,
+  setItem: (key: string, value: string) => { memory.set(key, value); },
+  removeItem: (key: string) => { memory.delete(key); },
+};
+export const workspaceStorage = () => namedSite ? volatile : localStorage;
+export const pageStorage = () => namedSite ? volatile : sessionStorage;
+
+let channel: BroadcastChannel | undefined;
+let ended = false;
+const ending = new AbortController();
+export const leavingSite = () => namedSite && ended;
+const CHANGED = 'tcode:contextChanged';
+export function contextChanged() {
+  try {
+    const changed = sessionStorage.getItem(CHANGED) === '1';
+    sessionStorage.removeItem(CHANGED);
+    return changed;
+  } catch { return false; }
+}
+export function leavePage(notify = true) {
+  if (ended) return;
+  ended = true;
+  ending.abort();
+  memory.clear();
+  current = undefined;
+  document.documentElement.style.visibility = 'hidden';
+  if (notify) channel?.postMessage('changed');
+  else {
+    try { sessionStorage.setItem(CHANGED, '1'); } catch { /* optional feedback only */ }
+  }
+  channel?.close();
+  location.reload();
+}
+
+export async function startSite() {
+  if (!namedSite) return;
+  const send = window.fetch.bind(window);
+  const initial = await send('/api/auth/context', { redirect: 'error', cache: 'no-store' });
+  if (!initial.ok) throw Error();
+  const site: Site = await initial.json();
+  if (!site.site || !site.csrf_token || !site.instance_id ||
+      (site.user && (!site.user.context_version || site.user.instance_id !== site.instance_id))) throw Error();
+  current = site;
+  const version = site.user?.context_version;
+  const headers = (original?: HeadersInit, write = false) => {
+    const values = new Headers(original);
+    if (version) values.set('X-TCode-Context-Version', version);
+    if (write) values.set('X-TCode-CSRF', site.csrf_token);
+    return values;
+  };
+
+  // One API boundary for all feature modules including uploads, delayed
+  // form submits and the single-use socket ticket. Never retry a mutation.
+  window.fetch = async (input, init) => {
+    const request = input instanceof Request ? input : undefined;
+    const url = new URL(request?.url ?? String(input), location.href);
+    if (url.origin !== location.origin || !url.pathname.startsWith('/api/')) return send(input, init);
+    if (ended) throw Error('此页面已过期');
+    const method = (init?.method || request?.method || 'GET').toUpperCase();
+    const write = !['GET', 'HEAD'].includes(method);
+    const signal = init?.signal || request?.signal;
+    const result = await send(input, { ...init,
+      headers: headers(init?.headers || request?.headers, write),
+      cache: 'no-store', credentials: 'same-origin', redirect: 'error',
+      signal: signal ? AbortSignal.any([signal, ending.signal]) : ending.signal,
+    });
+    if (ended) throw Error('此页面已过期');
+    if (result.status === 401 && version) leavePage(false);
+    if (result.status === 409 && (await result.clone().json().catch(() => ({}))).code === 'context_changed') {
+      leavePage(false);
+    }
+    return result;
+  };
+  if (typeof BroadcastChannel !== 'undefined') {
+    channel = new BroadcastChannel('tcode-site-identity');
+    channel.onmessage = () => leavePage(false);
+  }
+  let checking: Promise<void> | undefined;
+  function shield(message = '') {
+    if (message) document.documentElement.dataset.checkingSite = message;
+    else delete document.documentElement.dataset.checkingSite;
+    document.body.inert = !!message;
+  }
+  async function verify(resuming = false) {
+    if (ended || !version) return;
+    if (resuming) shield('正在核对当前账号和空间…');
+    if (document.hidden || checking) return;
+    checking = (async () => {
+      try {
+        const response = await send('/api/auth/me', {
+          headers: headers(), cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5000),
+        });
+        if ([401, 403, 409].includes(response.status)) return leavePage(false);
+        if (!response.ok) throw Error();
+        if ((await response.json()).user?.context_version !== version) return leavePage(false);
+        if (!ended && !document.hidden) shield();
+      } catch {
+        if (!ended) shield('无法确认当前账号。请检查网络，恢复后会自动重试。');
+      } finally { checking = undefined; }
+    })();
+  }
+  window.addEventListener('focus', () => void verify(true));
+  window.addEventListener('online', () => void verify(true));
+  document.addEventListener('visibilitychange', () => void verify(true));
+  window.addEventListener('pagehide', () => {
+    document.documentElement.style.visibility = 'hidden';
+    ending.abort();
+  });
+  window.addEventListener('pageshow', event => { if (event.persisted) leavePage(false); });
+  if (version) window.setInterval(verify, 12000);
+}
+
+export async function siteRequest<T>(path: string, data?: unknown, method = data ? 'POST' : 'GET'): Promise<T> {
+  const response = await fetch('/api/' + path, {
+    method, ...(data ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) } : {}),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : '操作失败，请核对身份和权限');
+  return result as T;
+}
+
+export async function siteSocket() {
+  const { ticket, context_version } = await siteRequest<{ticket: string; context_version: string}>('auth/socket', {});
+  if (!ticket || ended || context_version !== siteUser()?.context_version) throw Error('页面身份已变化，请重新连接');
+  return ['tcode-v1', ticket];
+}

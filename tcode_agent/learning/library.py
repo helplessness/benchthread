@@ -73,7 +73,13 @@ class Library:
             raise Conflict("需要已绑定用户和工作区的会话")
         self.root = Path(session.workdir).resolve()
         self.owner = owner
-        self.key = digest([str(self.root), owner])
+        from .. import desktop_scope
+        if desktop_scope.managed():
+            bound = desktop_scope.logical_owner({**owner, "workdir": str(self.root)})
+            desktop_scope.require((getattr(session, "metadata", None) or {}).get("workspace_generation") == bound["generation"])
+            self.key = digest(bound)
+        else:
+            self.key = digest([str(self.root), owner])
         # Use the same trusted host root as the session store in managed mode.
         # Project files cannot supply a policy, approval or release scope.
         control = Path(os.environ.get("TCODE_WORKDIR") or self.root).resolve()

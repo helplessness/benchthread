@@ -112,6 +112,15 @@ class AgentPromptBuilder:
             response = None
             try:
                 response = await provider.chat(**kwargs)
+                # A provider can end a normal interactive turn with only
+                # private reasoning. Do not promote that field to an answer,
+                # mark an empty delivery as successful, or issue a second call.
+                if (_desktop_provider is None and getattr(self.agent, "_frontend_stream", False)
+                        and getattr(response, "reasoning_content", None)
+                        and getattr(response, "finish_reason", None) in (None, "", "stop")
+                        and not getattr(response, "tool_calls", None)
+                        and not (getattr(response, "content", None) or "").strip()):
+                    raise ValueError("模型未返回可显示的回答。请核对模型设置或改写问题后再发送。")
             except BaseException as exc:
                 await self._record_model_call(finish_model_call(
                     {**record, **observation.metrics()}, response, error=exc,

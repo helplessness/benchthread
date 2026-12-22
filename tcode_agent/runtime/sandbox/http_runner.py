@@ -160,6 +160,9 @@ class HttpSandboxRuntime:
         url = f"{self.base_url}{path}"
         last_transport_error: BaseException | None = None
         for attempt in range(1, max_attempts + 1):
+            if path in {"/v1/run", "/v1/jobs"} and os.getenv("TCODE_SITE_ORIGIN"):
+                from ...server.site_policy import authorize_dispatch
+                authorize_dispatch(self.config, payload or {})
             client_timeout = aiohttp.ClientTimeout(total=timeout_seconds)
             try:
                 # A fresh session after a failed attempt avoids reusing a poisoned
@@ -170,7 +173,10 @@ class HttpSandboxRuntime:
                         url,
                         headers={**self._headers(), **dict(scoped_headers or {})},
                         json=payload,
+                        **({"allow_redirects": False} if os.getenv("TCODE_SITE_ORIGIN") or self.config.require_runner else {}),
                     ) as response:
+                        if 300 <= response.status < 400:
+                            raise RuntimeError("Sandbox runner redirects are not supported")
                         response_limit = _env_int(
                             "TCODE_SANDBOX_RUNNER_RESPONSE_MAX_BYTES",
                             8 * 1024 * 1024,
@@ -364,6 +370,9 @@ class HttpSandboxRuntime:
                 raise ValueError("strict isolation requires complete job owner identity")
             headers[f"X-Tcode-{key.replace('_', '-')}"] = value
         return headers
+
+    async def site_policy(self):
+        return await self._request("GET", "/v1/site-policy", timeout=10)
 
     async def list_persistent_runtimes(
         self,

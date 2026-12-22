@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -16,6 +17,7 @@ from urllib.parse import urlsplit, urlunsplit
 from .live import browser_live_paths, safe_browser_session_id, read_browser_live_state
 
 from ..types import ToolResult
+from ..runtime.local_ipc import connect_local
 
 _config: dict | None = None
 _pending_login_ids: dict[str, tuple[tuple[str, str, str, str], dict]] = {}
@@ -73,17 +75,26 @@ def _account_profile(tenant: str, user: str, workspace: str, channel: str) -> st
     return hashlib.sha256(json.dumps([tenant, user, workspace, channel]).encode()).hexdigest()
 
 
+async def _send_request(reader, writer, request, secret):
+    nonce = await asyncio.wait_for(reader.readline(), 3)
+    if len(nonce) != 65 or not nonce.endswith(b"\n"):
+        raise PermissionError("Invalid browser challenge")
+    body = json.dumps({**request, "request_id": uuid.uuid4().hex}, ensure_ascii=False, separators=(",", ":"))
+    proof = hmac.new(bytes.fromhex(secret), nonce[:-1] + b":" + body.encode(), hashlib.sha256).hexdigest()
+    writer.write((json.dumps({"body": body, "proof": proof}, ensure_ascii=False) + "\n").encode())
+    await writer.drain()
+
+
 async def manage_browser_account(tenant: str, user: str, workspace: str, channel: str, operation: str) -> dict:
     from .channel_reads import LOGIN_URLS
 
     if not _config or channel not in LOGIN_URLS or operation not in {"login", "logout"}:
         raise ValueError("Browser account management is unavailable")
     profile = _account_profile(tenant, user, workspace, channel)
-    reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(_config["socket_path"]), 3)
+    reader, writer = await asyncio.wait_for(connect_local(_config["socket_path"]), 3)
     try:
-        request = {"token": _config["secret"], "account": operation, "profile": profile, "url": LOGIN_URLS[channel]}
-        writer.write((json.dumps(request) + "\n").encode())
-        await writer.drain()
+        request = {"account": operation, "profile": profile, "url": LOGIN_URLS[channel]}
+        await _send_request(reader, writer, request, _config["secret"])
         result = json.loads(await asyncio.wait_for(reader.readline(), 12))
         if result.get("ok") is not True:
             if result.get("error") == "browser_url_blocked":
@@ -190,16 +201,15 @@ async def execute_desktop_browser(args: dict, context) -> ToolResult:
     workdir = Path(str(extra.get("control_workdir") or extra.get("workdir") or os.environ.get("TCODE_WORKDIR") or os.getcwd())).resolve()
     paths = browser_live_paths(workdir, args["session"])
     paths.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(_config["socket_path"], limit=12 * 1024 * 1024), 3)
+    reader, writer = await asyncio.wait_for(connect_local(_config["socket_path"], limit=12 * 1024 * 1024), 3)
     login_id = uuid.uuid4().hex
     try:
-        request = {"token": _config["secret"], "owner": owner, "call_id": str(getattr(context, "call_id", "") or uuid.uuid4()), "args": args,
+        request = {"owner": owner, "call_id": str(getattr(context, "call_id", "") or uuid.uuid4()), "args": args,
                    "login_confirmation": not lane and not args.get("public_read_fallback") and (bool(args.get("channel_read")) or os.environ.get("TCODE_DESKTOP_BROWSER_LOGIN_PREVIEW") == "1")
                    and callable(extra.get("__agent_event_emit__"))}
         if args.get("channel") and (args.get("channel_read") or args["action"] == "close") and all(scope):
             request["profile"] = _account_profile(*scope, args["channel"])
-        writer.write((json.dumps(request, ensure_ascii=False) + "\n").encode())
-        await writer.drain()
+        await _send_request(reader, writer, request, _config["secret"])
         if args["action"] == "open" and not args.get("channel") and not args.get("public_read_fallback"):
             if sent := extra.get("__browser_open_sent__"):
                 sent()

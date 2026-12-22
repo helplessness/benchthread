@@ -8,15 +8,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 cd "$PROJECT_DIR"
 
-# Web 和 Sandbox Runner 共用同一套配置文件选择规则。
-# shellcheck source=scripts/load_tcode_env.sh
-source "$PROJECT_DIR/scripts/load_tcode_env.sh"
-load_tcode_env "$PROJECT_DIR" || exit 1
-
+# Parse and reserve with the same interpreter as the server. An inherited
+# descriptor is checked even on a direct invocation of the inner branch.
+PYTHON_BIN=${PYTHON_BIN:-$PROJECT_DIR/.venv/bin/python}
+if [ ! -x "$PYTHON_BIN" ] && ! command -v "$PYTHON_BIN" >/dev/null; then PYTHON_BIN=python3; fi
+if [ "${1:-}" != "--owned" ]; then
+    exec "$PYTHON_BIN" -B -m tcode_agent.server.launcher --deployment "$@"
+fi
+shift
+"$PYTHON_BIN" -B -c 'from tcode_agent.maintenance.runtime import _inherited,require_root,os; _inherited(require_root(os.environ["TCODE_WORKDIR"]))'
 "$PROJECT_DIR/scripts/check_web_sandbox_boundary.sh"
-
-# 显式 profile 优先于 local.env 的通用配置。
-select_tcode_mcp_profile "$PROJECT_DIR"
 
 PYTHON_BIN=${PYTHON_BIN:-python3}
 WORKER_LOG_DIR="${TCODE_WORKER_LOG_DIR:-$PROJECT_DIR/runs/worker_logs}"
@@ -26,6 +27,7 @@ WORKDIR_PATH=""
 WORKER_PIDS=()
 SERVER_PID=""
 CLEANUP_DONE=0
+CLEANUP_FAILED=0
 
 mkdir -p "$WORKER_LOG_DIR"
 
@@ -131,7 +133,7 @@ cleanup_children() {
     local pid
 
     if [ "${CLEANUP_DONE:-0}" -eq 1 ]; then
-        return
+        return 0
     fi
     CLEANUP_DONE=1
     # A second Ctrl-C used to interrupt the grace period and leave users unsure
@@ -142,12 +144,15 @@ cleanup_children() {
     stop_process() {
         local target_pid="$1"
         local label="$2"
-        local _
+        local _ result=0
 
-        if [ -z "$target_pid" ] || ! kill -0 "$target_pid" 2>/dev/null; then
-            return
+        # A bare return in a signal trap can inherit the interrupted health
+        # poll's failure. With errexit that skips the actual server below.
+        if [ -z "$target_pid" ]; then
+            return 0
         fi
 
+        # Even an already exited child must be reaped and its status checked.
         kill "$target_pid" 2>/dev/null || true
 
         for _ in {1..20}; do
@@ -159,10 +164,16 @@ cleanup_children() {
 
         if kill -0 "$target_pid" 2>/dev/null; then
             echo "Force killing $label (pid=$target_pid)"
+            CLEANUP_FAILED=1
             kill -9 "$target_pid" 2>/dev/null || true
         fi
 
-        wait "$target_pid" 2>/dev/null || true
+        wait "$target_pid" 2>/dev/null || result=$?
+        if [ "$label" = "web server" ]; then
+            if [ "$result" -ne 0 ]; then CLEANUP_FAILED=1; fi
+        elif [ "$result" -ne 0 ] && [ "$result" -ne 143 ] && [ "$result" -ne 130 ]; then
+            CLEANUP_FAILED=1
+        fi
     }
 
     # Stop pollers first so they cannot keep issuing claim requests while the
@@ -243,41 +254,13 @@ while [ $i -lt ${#args[@]} ]; do
     esac
 done
 
-# If no workdir specified and running interactively, prompt user
-if [ -z "$WORKDIR_ARG" ] && [ -t 0 ]; then
-    echo ""
-    echo "Select working directory:"
-    echo "  1) Current project directory ($PROJECT_DIR)"
-    echo "  2) Choose custom directory"
-    echo ""
-    read -p "Enter choice [1-2] (default: 1): " choice
-    
-    if [ "$choice" = "2" ]; then
-        read -p "Enter working directory path: " custom_workdir
-        if [ -d "$custom_workdir" ]; then
-            WORKDIR_ARG="--workdir=$custom_workdir"
-        else
-            echo "Warning: Directory does not exist, using current project directory"
-        fi
-    fi
-fi
-
 if [ -n "$WORKDIR_ARG" ]; then
     WORKDIR_PATH="${WORKDIR_ARG#--workdir=}"
 else
     WORKDIR_PATH="$PROJECT_DIR"
 fi
 
-# --workdir 是运行数据根目录，首次部署或完整清理后允许它不存在。
-# 由启动脚本创建该目录，避免要求管理员在启动前额外执行 mkdir。
-if [ ! -e "$WORKDIR_PATH" ]; then
-    echo "Creating runtime workdir: $WORKDIR_PATH"
-    mkdir -p -- "$WORKDIR_PATH"
-elif [ ! -d "$WORKDIR_PATH" ]; then
-    echo "Error: --workdir points to a non-directory path: $WORKDIR_PATH"
-    exit 1
-fi
-
+[ "$WORKDIR_PATH" = "$TCODE_WORKDIR" ] || exit 1
 WORKDIR_PATH="$(cd "$WORKDIR_PATH" && pwd)"
 
 # 默认的 Workspace 存储根目录是 <server-workdir>/workdirs。若把项目自身的
@@ -346,7 +329,18 @@ if [ -n "$WORKDIR_ARG" ]; then
     CMD_ARGS+=("$WORKDIR_ARG")
 fi
 
-trap cleanup_children EXIT INT TERM
+finish_deployment() {
+    local result="$1"
+    trap - EXIT
+    cleanup_children
+    if [ "$CLEANUP_FAILED" -ne 0 ]; then exit 1; fi
+    exit "$result"
+}
+
+# A request to stop may arrive after ASGI is ready but before this shell
+# completes its own health poll. Do not resume that poll or launch workers.
+trap 'finish_deployment "$?"' EXIT
+trap 'finish_deployment 0' INT TERM
 
 "$PYTHON_BIN" -m tcode_agent.server.launcher "${CMD_ARGS[@]}" &
 SERVER_PID=$!
@@ -374,6 +368,7 @@ fi
 set +e
 wait "$SERVER_PID"
 EXIT_CODE=$?
+SERVER_PID=""
 set -e
 
 exit "$EXIT_CODE"

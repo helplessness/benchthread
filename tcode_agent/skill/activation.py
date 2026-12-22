@@ -10,6 +10,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 
+from ..server.server_discovery import configured as named_site
+
+
 class SkillActivationStore:
     """Stores opt-out overrides without modifying skill packages or agent files."""
 
@@ -39,6 +42,8 @@ class SkillActivationStore:
 
     @classmethod
     def load(cls, workdir: Optional[str] = None) -> dict[str, Any]:
+        if named_site():
+            return cls._empty()
         path = cls._path(workdir)
         with cls._lock:
             if not path.exists():
@@ -65,6 +70,9 @@ class SkillActivationStore:
         agent_name: str,
         workdir: Optional[str] = None,
     ) -> bool:
+        if named_site():
+            from .site_catalog import current
+            return bool(agent_name and current(skill_name, workdir, agent_name))
         skill = str(skill_name or "").strip().lower()
         agent = str(agent_name or "").strip().lower()
         if not skill or not agent:
@@ -94,6 +102,9 @@ class SkillActivationStore:
     ) -> bool:
         skill = str(skill_name or "").strip().lower()
         agent = str(agent_name or "").strip().lower()
+        if named_site():
+            from .site_catalog import select
+            return select(skill, agent, enabled, workdir)
         if not skill:
             raise ValueError("skill_name is required")
         if not agent:

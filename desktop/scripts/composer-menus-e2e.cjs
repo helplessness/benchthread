@@ -43,7 +43,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
     await wait('fixture workspace', () => run(() => document.querySelector('.studio-breadcrumb')?.textContent?.trim() === 'menu-test' && !document.querySelector('#new-task-workdir')));
     const profile = app.getPath('userData');
     assert(JSON.parse(fs.readFileSync(path.join(profile,'test-instance.json'))).isolated);
-    fs.writeFileSync(path.join(profile,'runtime/workdirs/admin_tenant/local-user/menu-test/menu-note.txt'), 'local test', {flag:'wx'});
+    fs.writeFileSync(path.join(await require('../test-instance.cjs').testWorkspace(profile, 'menu-test', wc), 'menu-note.txt'), 'local test', {flag:'wx'});
 
     await text(input,'保留草稿 @menu-note'); await wait('file result', () => exists(result));
     await click('.studio-chat-header h1'); assert(!await exists(result));

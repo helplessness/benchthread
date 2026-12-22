@@ -1,3 +1,4 @@
+import { capabilities, namedSite } from '../siteSession';
 /** Scheduled tasks, confirmations and notifications. */
 
 const API_BASE = '';
@@ -175,6 +176,7 @@ export async function listScheduledNotifications(): Promise<{
   notifications: ScheduledNotification[];
   unread_count: number;
 }> {
+  if (namedSite && !capabilities()?.schedules) return { notifications: [], unread_count: 0 };
   return scheduledApi('/api/notifications');
 }
 

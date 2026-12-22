@@ -133,6 +133,9 @@ async def session_model_calls(
     messages = await asyncio.to_thread(SessionManager.visible_messages, session)
     if runtime and _runtime_session_matches_context(runtime, context, include_workspace=True):
         messages.extend(getattr(ServerState.agents.get(session_id), "messages", None) or [])
+    from . import site_history
+    if site_history.configured() and (not site_history.private(session) or site_history.mixed_messages(messages)):
+        raise HTTPException(404, "Session not found")
     if not any(getattr(m, "id", None) == user_message_id and is_real_user_message(m)
                and not _is_internal_frontend_message(m) for m in messages):
         return {"calls": []}
@@ -147,6 +150,10 @@ async def composer_prediction(session_id: str, payload: ComposerPredictionReques
     if session is None or session_id in _SESSION_DELETE_PENDING:
         raise HTTPException(404, "Session not found")
 
+    from .desktop_inference import auxiliary_context
+    epoch = auxiliary_context(session)
+    if epoch is None:
+        return {"suggestion": None}
     runtime = ServerState.sessions.get(session_id)
     if (SessionManager.is_archived_session(session) or not runtime
             or not _runtime_session_matches_context(runtime, context)
@@ -175,6 +182,8 @@ async def composer_prediction(session_id: str, payload: ComposerPredictionReques
             tools=None,
             max_tokens=256,
         ), timeout=8)
+        if auxiliary_context(session) != epoch:
+            return {"suggestion": None}
         candidate = json.loads(result.content)
         suggestion = candidate.get("suggestion") if isinstance(candidate, dict) and set(candidate) == {"suggestion"} else None
         if isinstance(suggestion, str):
@@ -313,6 +322,8 @@ async def compact_session(session_id: str, request: Request):
     session = await SessionManager.get(session_id, **owner)
     if session is None:
         raise HTTPException(404, 'Session not found')
+    from .desktop_inference import require_local_model
+    require_local_model(session)
     projection = harness_api.harness_projection_for_session(session)
     if projection.get('runtime_id', 'tcode-native') != 'tcode-native':
         raise HTTPException(409, '当前 Harness 不支持手动压缩')
@@ -718,8 +729,11 @@ async def list_sessions(
         if SessionManager.is_archived_session(s) == bool(archived)
     }
 
-    # Merge active in-memory root sessions so refresh works even before first disk sync.
-    if not archived:
+    from .server_discovery import configured
+    # Named sites require a committed owner. An in-memory object cannot resurrect a restricted row.
+    if configured():
+        pass
+    elif not archived:
         for session_id, runtime in ServerState.sessions.items():
             if session_id in _SESSION_DELETE_PENDING:
                 continue
@@ -1423,6 +1437,22 @@ async def restore_archived_revision(session_id: str, revision: int, request: Req
         raise HTTPException(409, str(exc)) from exc
 
 
+@router.get("/api/sessions/{session_id}/chat-receipts/{request_id}")
+async def chat_receipt(session_id: str, request_id: str, request: Request):
+    from ..session.manager import SessionManager
+    from . import site_history, site_turns
+    from fastapi.responses import JSONResponse
+
+    if not getattr(request.state, "site_principal", None) or session_id in _SESSION_DELETE_PENDING:
+        raise HTTPException(404, "Session not found")
+    owner = _workspace_context_from_request(request)
+    session = await SessionManager.get(session_id, **_session_owner_kwargs(owner))
+    if not session or not site_history.private(session):
+        raise HTTPException(404, "Session not found")
+    data = await asyncio.to_thread(site_turns.receipt, session, request_id)
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
 @router.get("/api/sessions/{session_id}")
 async def get_session(session_id: str, request: Request):
     """Get a specific session with messages"""
@@ -1444,6 +1474,18 @@ async def get_session(session_id: str, request: Request):
     )
 
     session = await SessionManager.get(session_id, **session_owner)
+    from . import site_history
+    if site_history.configured():
+        if not session:
+            from ..session import preflight
+            candidate = SessionManager._sessions.get(session_id)
+            if (candidate and preflight.visible(session_id) and site_history.bound(candidate)
+                    and not site_history.private(candidate)):
+                return site_history.projection(candidate)
+            raise HTTPException(404, "Session not found")
+        if (site_history.mixed_messages(runtime_messages) or site_history.restricted(
+                {k: (runtime or {}).get(k) for k in ("wiki_context", "metadata", "side_chat_context")})):
+            return site_history.projection(session)
     if not session:
         if runtime:
             worker = WorkerRegistry.get(session_id)
@@ -1511,6 +1553,8 @@ async def get_session(session_id: str, request: Request):
         current_messages=response_messages,
     )
     from .goal_mode import goal_for_client, goal_message_verifications, goal_reply_completion
+    if site_history.configured() and site_history.mixed_messages(response_messages):
+        return site_history.projection(session)
     goal_verifications = goal_message_verifications(session, response_messages)
     from .goal_jobs import matching_events, owned_events, past_goal_ids
     current_goal = (session.metadata or {}).get("goal_mode") or {}
@@ -1567,6 +1611,10 @@ async def get_session(session_id: str, request: Request):
     )
     archived_at = SessionManager.archived_at(session)
     response_metadata = dict(getattr(session, "metadata", {}) or {})
+    if (site_history.configured() and getattr(getattr(request, "state", None), "site_principal", None)
+            and session and site_history.private(session)):
+        from .site_turns import version
+        response_metadata["chat_version"] = await asyncio.to_thread(version, session)
     response_metadata.pop("goal_notebooks", None)  # Read historical measurements only on demand.
     response_metadata.pop("past_goal_messages", None)
     if isinstance(response_metadata.get("goal_mode"), dict):

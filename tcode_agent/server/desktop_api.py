@@ -54,7 +54,15 @@ async def _probe_artifact_service(url: str, service_id: str = '') -> str:
 
 
 def desktop_router(token: str) -> APIRouter:
+    from .desktop_drafts import desktop_drafts
     router = APIRouter(prefix="/api/desktop", include_in_schema=False)
+    router.add_api_route("/drafts", desktop_drafts, methods=["POST"])
+    from .desktop_inference import router as model_router
+    from .desktop_files import router as file_router
+    router.include_router(model_router)
+    router.include_router(file_router)
+    from .desktop_compute import router as compute_router
+    router.include_router(compute_router)
 
     @router.post("/projects")
     def open_project(request: Request, payload: dict):

@@ -83,6 +83,8 @@ class JobRecord:
     updated_at: float
     cancellation_supported: bool
     metadata: dict[str, Any]
+    attempt: int = 1
+    revision: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         """返回包含 Owner、Cursor 和脱敏元数据的稳定 API 投影。"""
@@ -195,6 +197,9 @@ class TaskRuntimeJobProvider:
             raise JobAccessError("job session mismatch")
         metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
         actual = owner_from_metadata(metadata)
+        from ..server.server_discovery import configured
+        if configured() and not all(actual.values()):
+            raise JobAccessError("job has no verified owner")
         if session_id and not all(actual.values()):
             from ..session.manager import SessionManager
 
@@ -272,7 +277,7 @@ class TaskRuntimeJobProvider:
         *,
         expected_cursor: int,
     ) -> JobRecord:
-        """以 Cursor CAS 调用经过审核的后端 Canceller，并记录取消终态。"""
+        """以 Cursor CAS 调用经过审核的后端，返回当前可证实的状态。"""
 
         record = await asyncio.to_thread(self._resolve_record, job_id)
         await self._assert_owner(record, owner)
@@ -291,19 +296,9 @@ class TaskRuntimeJobProvider:
                 f"job provider {runtime_kind!r} has no verified cancellation adapter"
             )
         await canceller(dict(record), owner)
-        updated = await asyncio.to_thread(
-            TaskRuntimeStore.record_event,
-            runtime_id=str(record.get("runtime_id") or ""),
-            runtime_kind=runtime_kind,
-            status="cancelled",
-            phase="cancelled",
-            source="job-runtime-api",
-            session_id=str(record.get("session_id") or ""),
-            external_id=str(record.get("external_id") or ""),
-            metadata={"cancelled_by_owner": owner.to_dict()},
-            workdir=self.workdir,
-        )
-        return self._record_projection(updated, owner)
+        # A request receipt is not a terminal execution receipt. The authorized
+        # writer publishes the verified result (which may also be success).
+        return await self.read(job_id, owner)
 
 
 def job_contract_document() -> dict[str, Any]:

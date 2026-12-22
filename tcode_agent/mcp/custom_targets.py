@@ -68,6 +68,8 @@ async def discover(entry: dict) -> list[dict]:
     from fastmcp.client.transports import StreamableHttpTransport
     from .manager_auto import MCPManager
     from .personal_binding import personal_http_transport_options
+    from .site_targets import standalone
+    standalone(url=entry.get('url'))
     headers = MCPManager._resolve_header_environment(entry.get("headers") or {})
     async with Client(StreamableHttpTransport(entry["url"], headers=headers,
                                              **personal_http_transport_options(entry)), timeout=15) as client:

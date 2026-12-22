@@ -11,11 +11,15 @@ from dataclasses import dataclass, replace
 from importlib import import_module
 from typing import Any
 
+from ..maintenance.runtime import background_allowed
 from ..session.manager import Session
 
 
 async def discover_workflow(*, workdir, session_id, message, requested_agent_name="", resource_context=None,
                             owner_kwargs=None):
+    if not background_allowed():
+        from ..workflow.router import WorkflowRouteDecision
+        return WorkflowRouteDecision(should_start=False)
     runtime = import_module("tcode_agent.server.app")
     from ..runtime.workspace_registry import bind_plugin_workspace
 
@@ -47,6 +51,8 @@ async def discover_workflow(*, workdir, session_id, message, requested_agent_nam
 
 
 def resume_workflow_route(*, decision, session_id, workdir, message, requested_agent_name=""):
+    if not background_allowed():
+        return decision
     runtime = import_module("tcode_agent.server.app")
 
     active = runtime._active_workflow_run_for_session(session_id=session_id, workdir=workdir)
@@ -82,6 +88,10 @@ class WorkflowAdmission:
 async def prepare_workflow(*, session_id, workdir, message, decision, agent,
                            owner_kwargs, question_handler):
     """One admission policy for every native harness transport; no silent fallback on error."""
+    if not background_allowed():
+        if decision.should_start:
+            raise ValueError("workflow_disabled")
+        return WorkflowAdmission(decision)
     runtime = import_module("tcode_agent.server.app")
 
     runtime._inject_workflow_discovery_instruction(agent, decision=decision)

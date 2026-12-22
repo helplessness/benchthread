@@ -24,6 +24,8 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile as MultipartUploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
+from .server_discovery import configured
+from .. import desktop_scope
 from . import project_files, project_roots, managed_files
 
 from ._shared import (
@@ -91,6 +93,28 @@ async def asset_history_runs(
 
 _UNSAFE_INLINE_SUFFIXES = {".html", ".htm", ".svg"}
 _UNSAFE_INLINE_MEDIA_TYPES = {"text/html", "application/xhtml+xml", "image/svg+xml"}
+def _site_path(base, relative):
+    """Scope system state out of user files before resolution and descriptor-based I/O."""
+    path = Path(relative)
+    if (path.is_absolute() or "\\" in relative or "\x00" in relative
+            or any(part.startswith(".") for part in path.parts)):
+        raise HTTPException(403, "文件不可用")
+    try:
+        return desktop_scope.checked(base / path)
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise HTTPException(403, "文件不可用") from exc
+
+
+def _site_workspace(base, context):
+    try:
+        owner = desktop_scope.scope(base)
+        if (owner["tenant_id"], owner["user_id"], owner["workspace_id"]) != (
+                context.tenant_id, context.user_id, context.workspace_id):
+            raise ValueError
+    except (ValueError, OSError) as exc:
+        raise HTTPException(403, "工作区不可用") from exc
+
+
 def _resolve_workspace_file_path(
     path: str,
     context: workdir_utils.WorkspaceContext,
@@ -102,6 +126,9 @@ def _resolve_workspace_file_path(
         context,
     ).resolve(strict=False)
     raw_path = str(path or "").strip()
+    if configured():
+        _site_workspace(base_path, context)
+        return base_path, _site_path(base_path, raw_path)
     if desktop_preview and os.environ.get("TCODE_DESKTOP_MANAGED") == "1" and raw_path.startswith(("/workspace/project-inputs/", "/workspace/artifacts/jobs/", "/workspace/artifacts/local/")):
         # Unlinked desktop workspaces have no root inventory to translate managed links.
         raw_path = project_roots.managed_input_relative(raw_path, base_path) or raw_path
@@ -162,6 +189,11 @@ def _search_workspace_files(
     for candidate in visible_files:
         path = candidate.path
         relative = candidate.relative_path
+        if configured():
+            try:
+                _site_path(workspace_root, relative)
+            except HTTPException:
+                continue
         name = path.name
         try:
             stat = path.stat()
@@ -248,6 +280,11 @@ async def list_files(
         if entry.name in ["__pycache__", "node_modules", ".git", "venv", ".venv"]:
             continue
         rel_path = os.path.relpath(entry.path, base_dir.as_posix())
+        if configured():
+            try:
+                _site_path(base_dir, rel_path)
+            except HTTPException:
+                continue
         item = {
             "name": entry.name,
             "path": rel_path,
@@ -492,7 +529,8 @@ async def inline_file(
 
     filename = full_path.name
     media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
-    if _is_unsafe_inline_file(filename, media_type):
+    if (_is_unsafe_inline_file(filename, media_type) or
+            configured() and media_type not in {"image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf"}):
         return await run_in_threadpool(
             managed_files.response, _base_dir, full_path,
             filename=filename,
@@ -679,6 +717,20 @@ async def upload_file(
     if safe_rel.startswith("/") or "/../" in f"/{safe_rel}/" or safe_rel.startswith("../"):
         raise HTTPException(400, "invalid relative_path")
 
+    if configured():
+        if session is not None:
+            try:
+                _, owner, _ = desktop_scope.session_record(normalized_session, directory=session.workdir)
+            except desktop_scope.Unavailable as exc:
+                raise HTTPException(403, "会话不可用") from exc
+            if "execution" in owner or any(w and w != owner["workspace_id"] for w in (workspace_id, workdir_name)):
+                raise HTTPException(403, "会话工作区不匹配")
+            workspace_context = _workspace_context_from_request(request, workspace_id=owner["workspace_id"])
+            workspace_root = Path(session.workdir)
+        elif not (workspace_id or workdir_name):
+            raise HTTPException(400, "请选择工作区")
+        _site_workspace(workspace_root, workspace_context)
+        _site_path(workspace_root, "upload/" + (safe_rel or filename))
     if workspace_root is None:
         target_root_path = Path(str(getattr(session, "workdir", "") or "").strip()).resolve()
         workspace_root = _resolve_user_workdir_path(workspace_context.workspace_id, workspace_context)
@@ -686,10 +738,14 @@ async def upload_file(
         target_root_path = workspace_root
     runtime = ServerState.get_workdir()
     bound = project_files.binding(runtime, workspace_context) if target_root_path == workspace_root else None
-    upload_root_path = (target_root_path / "upload").resolve()
+    upload_root_path = target_root_path / "upload"
+    if not configured():
+        upload_root_path = upload_root_path.resolve()
     if not upload_root_path.is_relative_to(target_root_path):
         raise HTTPException(403, "upload path escapes workdir")
-    full_path = (upload_root_path / (safe_rel or filename)).resolve()
+    full_path = upload_root_path / (safe_rel or filename)
+    if not configured():
+        full_path = full_path.resolve()
     if not full_path.is_relative_to(upload_root_path):
         raise HTTPException(403, "upload path escapes workdir")
     if full_path == upload_root_path:
@@ -801,7 +857,7 @@ async def upload_file(
         except Exception:
             pass
         return {
-            "path": str(full_path),
+            "path": container_path if configured() else str(full_path),
             "display_path": container_path,
             "container_path": container_path,
             "relative_path": relative_to_workdir,
@@ -810,14 +866,14 @@ async def upload_file(
             "size": total_bytes,
             "sha256": content_sha256,
             "session_id": normalized_session or None,
-            "workdir": target_root_path.as_posix(),
+            "workdir": container_root if configured() else target_root_path.as_posix(),
             "workdir_name": _workdir_name_from_path(target_root_path.as_posix(), workspace_context),
             "message": "File uploaded successfully",
         }
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(500, f"Upload failed: {str(e)}")
+        raise HTTPException(500, "上传失败" if configured() else f"Upload failed: {str(e)}")
     finally:
         try:
             temp_path.unlink(missing_ok=True)

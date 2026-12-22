@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 
+from .. import desktop_scope
 from ..evidence.store import EvidenceStore
 from ..runtime.platform_knowledge.contracts import KnowledgeOwner, PlatformKnowledgeValidationError
 from ..runtime.platform_knowledge.wiki_service import WikiService
@@ -22,11 +23,32 @@ class KnowledgeSearch:
         self.wiki = WikiService(identity)
         self.reader = ResearchReadService(**self.owner)
         self.map = HypothesisMap(**self.owner)
-        self.scope = sha256_text(canonical_json(self.owner))
+        self.scope = sha256_text(canonical_json(desktop_scope.logical_owner(self.owner)))
 
-    def _reference(self, kind, identifier, project, digest):
+    def _verify_scope(self):
+        if self.scope != sha256_text(canonical_json(desktop_scope.logical_owner(self.owner))):
+            raise ValueError("工作区已变更，请重新打开")
+
+    def _history(self, reference, data=None):
+        """A pinned source projection is never an independent grant to read it."""
+        from pathlib import Path
+        from ..maintenance.paths import read_json, write_json, digest
+        path = desktop_scope.checked(Path(self.owner["workdir"]) / ".tcode/knowledge-revisions"
+                                     / (sha256_text(reference) + ".json"))
+        if data is not None and not path.exists():
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            write_json(path, {"ref": reference, "projection": data, "digest": digest(data)})
+        value = read_json(path)
+        desktop_scope.require(value.get("ref") == reference and digest(value["projection"]) == value["digest"])
+        return value["projection"]
+
+    def _reference(self, kind, identifier, project, digest, *, pin=None):
         data = [self.scope, kind, identifier, project, digest]
-        return base64.urlsafe_b64encode(canonical_json(data).encode()).decode().rstrip('=')
+        ref = base64.urlsafe_b64encode(canonical_json(data).encode()).decode().rstrip('=')
+        if desktop_scope.managed() and pin is not None:
+            self._verify_scope()
+            self._history(ref, pin)
+        return ref
 
     def _source(self, kind, identifier, project='', *, cache=None):
         cache = {} if cache is None else cache
@@ -94,6 +116,7 @@ class KnowledgeSearch:
         return result
 
     def read(self, reference):
+        self._verify_scope()
         if not isinstance(reference, str) or len(reference) > 2400:
             raise ValueError('无效来源引用')
         try:
@@ -104,17 +127,30 @@ class KnowledgeSearch:
             raise ValueError('来源引用与当前工作区不匹配') from None
         data = self._source(kind, identifier, project)
         changed = data['content_hash'] != expected
+        if desktop_scope.managed():
+            if data.get("status") in self._inactive:
+                raise LookupError("原件不可用")
+            if changed:
+                pinned = self._history(reference)
+                desktop_scope.require(pinned["content_hash"] == expected)
+                for previous in pinned["supporting_sources"]:
+                    current = self._source("evidence", previous["evidence_id"])
+                    if current["status"] in self._inactive or current["content_hash"] != previous["content_hash"]:
+                        raise LookupError("关联原件不可用")
+                data = pinned
         supporting = [{**s, 'citation': '[knowledge:' + self._reference('evidence', s['evidence_id'], '', s['content_hash']) + ']'
                        if s['content_hash'] else ''} for s in data['supporting_sources']]
         checked_ok = all(s['usable'] for s in supporting)
         support_complete = not data['supporting_sources_truncated'] and checked_ok
-        usable = data.get('status') not in self._inactive and support_complete
+        usable = data.get('status') not in self._inactive and support_complete and not (desktop_scope.managed() and changed)
         state = ('withdrawn' if data.get('status') in {'retracted', 'withdrawn', 'removed', 'deleted'}
                  else 'missing' if data.get('status') == 'missing'
                  else 'historical' if not usable or changed else 'available')
         notice = '已读取当前保存来源；不等于科研验证。'
         if changed:
             notice += '引用对应的内容、版本或关联依据已变化，请核对当前内容后重新回答。'
+        if changed and desktop_scope.managed():
+            notice = "正在查看引用时的历史修订，当前版本已变化。"
         # A bounded check is not a stale version. Keep whole-page use disabled,
         # but distinguish it from a changed page or a failed source check.
         limited = (data['supporting_sources_truncated'] and checked_ok
@@ -130,11 +166,12 @@ class KnowledgeSearch:
         notice += data.get('source_notice', '')
         return {'source_checked': True, 'changed': changed, 'usable': usable, 'state': state,
                 'support_check_limited': limited,
-                'citation': '[knowledge:' + self._reference(kind, identifier, project, data['content_hash']) + ']',
+                'citation': '[knowledge:' + self._reference(kind, identifier, project, data['content_hash'], pin=data) + ']',
                 **data, 'supporting_sources': supporting,
                 'notice': notice}
 
     def search(self, question, alternatives=(), *, limit=8, project_offset=0):
+        self._verify_scope()
         queries = list(dict.fromkeys(str(q).strip()[:500] for q in [question, *alternatives] if str(q).strip()))[:5]
         if not queries:
             raise ValueError('请输入检索问题')
@@ -157,7 +194,7 @@ class KnowledgeSearch:
                 return
             hits[key] = {'title': data['title'], 'kind': data['kind'],
                          'snippet': data['content'][:800], 'status': data.get('status'),
-                         'reference': self._reference(kind, identifier, project, data['content_hash']),
+                         'reference': self._reference(kind, identifier, project, data['content_hash'], pin=data),
                          'source_checked': False, 'score': weight / (60 + rank)}
 
         try:

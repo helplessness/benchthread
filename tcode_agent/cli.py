@@ -143,7 +143,7 @@ Examples:
         "--cwd",
         "--workdir",
         dest="workdir",
-        default=os.getcwd(),
+        default=os.environ.get("TCODE_WORKDIR", os.getcwd()),
         help="Agent working directory (default: current directory)",
     )
     parser.add_argument(
@@ -224,10 +224,12 @@ Examples:
         action="store_true",
         help="List available agents for the current workdir and exit.",
     )
+    parser.add_argument("--maintenance-read-only", action="store_true")
+    parser.add_argument("--snapshot")
     return parser
 
 
-def _enable_readline_history(workdir: str) -> None:
+def _enable_readline_history(workdir: str):
     try:
         import readline  # type: ignore
     except Exception:
@@ -240,15 +242,13 @@ def _enable_readline_history(workdir: str) -> None:
     except Exception:
         pass
 
-    import atexit
-
     def _save_history() -> None:
         try:
             readline.write_history_file(history_path.as_posix())
         except Exception:
             pass
 
-    atexit.register(_save_history)
+    return _save_history
 
 
 async def _close_provider(provider: Any) -> None:
@@ -758,7 +758,7 @@ async def _interactive_loop(
             final_reply.error = error
         return 2
 
-    _enable_readline_history(workdir)
+    save_history = _enable_readline_history(workdir)
     _print_welcome(
         workdir=workdir,
         agent=state["agent"],
@@ -770,6 +770,8 @@ async def _interactive_loop(
     while True:
         try:
             raw = input("\n你> ").strip()
+            if save_history:
+                save_history()
         except KeyboardInterrupt:
             print("\n输入 /exit 退出，或继续输入下一条消息。")
             continue
@@ -818,7 +820,7 @@ async def _main_async(
 
     from tcode_agent.mcp.manager_auto import MCPManager
 
-    workdir = _configure_environment(args.workdir)
+    workdir = args.workdir
     # Keep normal CLI output focused on the model call and its reply. The
     # manager remains verbose for non-CLI callers unless they opt out too.
     os.environ["TCODE_CLI_SHOW_TOOL_INIT_LOGS"] = (
@@ -898,7 +900,14 @@ def main() -> int:
     _bootstrap_path()
 
     try:
-        with terminal_question_handler() as question_handler:
+        from .maintenance import runtime
+        if args.maintenance_read_only:
+            runtime.inspection(args.workdir, args.snapshot)
+            return 0
+        if args.snapshot:
+            parser.error("--snapshot requires --maintenance-read-only")
+        args.workdir = _configure_environment(args.workdir)
+        with runtime.running(args.workdir), terminal_question_handler() as question_handler:
             if args.result_only:
                 final_reply = _FinalReply()
                 with _suppress_console_output():

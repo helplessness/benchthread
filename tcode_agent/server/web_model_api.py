@@ -23,6 +23,7 @@ from ..providers.base import ChatMessage
 from ..providers.web_model_transport import allow_local_models, guarded_client, local_web_binding, loopback_host, validate_base_url
 from ..vision import model_config_supports_images
 from . import workdirs
+from .site_identity import is_admin as site_admin
 from .auth import auth_required, require_current_user
 from .state import ServerState
 
@@ -49,7 +50,7 @@ def _authorize(request: Request) -> None:
             raise HTTPException(403, "请登录实例管理员，或通过本机回环地址访问")
         return
     actor = require_current_user(request)
-    if actor.role not in {"owner", "admin"} or actor.tenant_id != workdirs.default_tenant_id():
+    if not site_admin(actor):
         raise HTTPException(403, "需要实例管理员权限")
     if request.url.scheme != "https" and not direct_local:
         raise HTTPException(403, "共享部署请通过 HTTPS 管理模型")

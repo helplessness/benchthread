@@ -431,6 +431,33 @@ def workspace_storage_root(server_workdir: str) -> Path:
     return root.resolve()
 
 
+def managed_workspace_paths(server_workdir: str, *, after: str = ""):
+    """Sorted live layout, resumable after a tenant/user/workspace key.
+
+    Only walk the three configured levels. An alias is never a second owner.
+    The caller still has to check its store and the workspace lifecycle.
+    """
+    root = workspace_storage_root(server_workdir)
+
+    def directories(path):
+        if path.is_dir() and not path.is_symlink():
+            for child in sorted(path.iterdir()):
+                if not child.is_symlink() and child.is_dir() and not child.name.startswith("."):
+                    yield child
+
+    cursor = tuple(after.split("/")) if after else ()
+    for tenant in directories(root):
+        for user in directories(tenant):
+            for path in directories(user):
+                key = path.relative_to(root).parts
+                if cursor and key <= cursor:
+                    continue
+                if (sanitize_owner_id(key[0], "") == key[0]
+                        and sanitize_owner_id(key[1], "") == key[1]
+                        and sanitize_workdir_name(key[2]) == key[2]):
+                    yield path
+
+
 def workspace_context_from_managed_path(
     server_workdir: str,
     path_text: Any,
@@ -475,7 +502,11 @@ def workspace_purge_path(server_workdir: str, context: WorkspaceContext) -> Path
 
 def tenant_workdirs_root(server_workdir: str, *, tenant_id: str = "") -> Path:
     safe_tenant_id = sanitize_owner_id(tenant_id, default_tenant_id())
-    return (workspace_storage_root(server_workdir) / safe_tenant_id).resolve()
+    target = workspace_storage_root(server_workdir) / safe_tenant_id
+    from .server_discovery import configured
+    if configured() and (tenant_id != safe_tenant_id or target != target.resolve()):
+        raise HTTPException(403, "无效的空间目录")
+    return target.resolve()
 
 
 def user_workdirs_root(
@@ -485,9 +516,11 @@ def user_workdirs_root(
     user_id: str = "",
 ) -> Path:
     safe_user_id = sanitize_owner_id(user_id, default_user_id())
-    return (
-        tenant_workdirs_root(server_workdir, tenant_id=tenant_id) / safe_user_id
-    ).resolve()
+    target = tenant_workdirs_root(server_workdir, tenant_id=tenant_id) / safe_user_id
+    from .server_discovery import configured
+    if configured() and (user_id != safe_user_id or target != target.resolve()):
+        raise HTTPException(403, "无效的个人目录")
+    return target.resolve()
 
 
 def delete_tenant_workspace_states(server_workdir: str, tenant_id: str) -> None:
@@ -540,11 +573,30 @@ def resolve_user_workdir_path(
     if not safe_name:
         raise HTTPException(400, "invalid workdir name")
     target = (root / safe_name).resolve()
+    from .server_discovery import configured
+    if configured() and target != root / safe_name:
+        raise HTTPException(403, "无效的工作目录")
     try:
         target.relative_to(root)
     except Exception:
         raise HTTPException(403, "workdir escapes allowed root")
     return target
+
+
+def verified_site_path(tenant, user, workspace):
+    from ..maintenance.runtime import current
+    root = str(current().root)
+    ctx = WorkspaceContext(tenant, user, workspace)
+    state = workspace_state(root, ctx)
+    path = resolve_user_workdir_path(root, workspace, tenant_id=tenant, user_id=user)
+    if (not state or state["status"] != "active" or not path.is_dir() or workspace != path.name):
+        raise HTTPException(403, "工作区不可用")
+    from .. import desktop_scope
+    try:
+        desktop_scope.verify_marker(path, state)
+    except desktop_scope.Unavailable as exc:
+        raise HTTPException(403, "工作区不可用") from exc
+    return path
 
 
 def workdir_name_from_path(
@@ -751,10 +803,17 @@ def create_user_workdir(
             except FileExistsError as exc:
                 raise HTTPException(409, "workdir already exists") from exc
             identity = target.lstat()
+            from .server_discovery import configured
+            if configured():
+                for directory in (target.parent, target):
+                    directory.chmod(0o700)
+                (target / "tmp").mkdir(mode=0o700, exist_ok=True)
             warning = copy_template_to_workdir(server_workdir, target)
             metadata = target.lstat()
             if not stat.S_ISDIR(metadata.st_mode) or not os.path.samestat(metadata, identity):
                 raise HTTPException(409, "workdir changed during creation")
+            from .. import desktop_scope
+            desktop_scope.initialize(target, context, int(state.get("generation") or 1))
             set_workspace_state(
                 server_workdir, context, "active", display_name=label if not label.isascii() else "", expected_state=state,
             )

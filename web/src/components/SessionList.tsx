@@ -1,3 +1,4 @@
+import { workspaceStorage } from '../siteSession';
 import { toolDisplayLabel } from '../utils/userFacingLabels';
 import FeedbackDialog, { confirmAction, showFeedback } from './FeedbackDialog';
 import WorkspaceBatchDialog from './WorkspaceBatchDialog';
@@ -124,13 +125,13 @@ export default function SessionList(props: SessionListProps) {
   const [sessionFilter, setSessionFilter] = createSignal<'all' | 'active' | 'attention' | 'completed'>('all');
   const filtering = () => Boolean(sessionSearch().trim()) || sessionFilter() !== 'all';
   const [pinnedSessions, setPinnedSessions] = createSignal<string[]>(
-    (() => { try { const value = JSON.parse(localStorage.getItem('tcode.pinned-sessions') || '[]'); return Array.isArray(value) ? value.map(String) : []; } catch { return []; } })(),
+    (() => { try { const value = JSON.parse(workspaceStorage().getItem('tcode.pinned-sessions') || '[]'); return Array.isArray(value) ? value.map(String) : []; } catch { return []; } })(),
   );
   let recentSessionsRef: HTMLDivElement | undefined;
   let sessionScroll!: HTMLDivElement;
   const orderKey = `tcode.session-order:${readPreference('tcode_agent_identity_scope', 'local')}`;
   const [manualOrder, setManualOrder] = createSignal<string[]>((() => {
-    try { const value: unknown = JSON.parse(localStorage.getItem(orderKey) || '[]'); return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : []; } catch { return []; }
+    try { const value: unknown = JSON.parse(workspaceStorage().getItem(orderKey) || '[]'); return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : []; } catch { return []; }
   })());
   const [dragSnapshot, setDragSnapshot] = createSignal<ReturnType<typeof sessionStore.sessions>>();
   const [sortAnnouncement, setSortAnnouncement] = createSignal('');
@@ -152,7 +153,7 @@ export default function SessionList(props: SessionListProps) {
   };
   function saveWorkspaces(change:Partial<WorkspaceListPreferences>){
     const next={...workspacePreferences(),...change};setWorkspacePreferences(next);
-    try{localStorage.setItem(workspacePreferenceKey,JSON.stringify(next));}
+    try{workspaceStorage().setItem(workspacePreferenceKey,JSON.stringify(next));}
     catch{setSortAnnouncement('工作区显示已更新，但本地存储不可用，重启后不会保留');}
   }
   onMount(() => {
@@ -634,7 +635,7 @@ export default function SessionList(props: SessionListProps) {
     event.stopPropagation();
     setPinnedSessions(previous => {
       const next = previous.includes(sessionId) ? previous.filter(id => id !== sessionId) : [...previous, sessionId];
-      localStorage.setItem('tcode.pinned-sessions', JSON.stringify(next));
+      workspaceStorage().setItem('tcode.pinned-sessions', JSON.stringify(next));
       return next;
     });
   };
@@ -776,7 +777,7 @@ export default function SessionList(props: SessionListProps) {
   function persistSessionOrder(id:string,target:string) {
     const order = reorderSessions(orderedSessions().map(session=>session.session_id),sortGroup(id),id,target);
     setManualOrder(order);
-    try {localStorage.setItem(orderKey,JSON.stringify(order));setSortAnnouncement('会话顺序已保存');}
+    try {workspaceStorage().setItem(orderKey,JSON.stringify(order));setSortAnnouncement('会话顺序已保存');}
     catch {setSortAnnouncement('会话顺序已调整，但本地存储不可用，重启后不会保留');}
   }
   const moveSession = (id:string,delta:number) => {const group=sortGroup(id),target=group[group.indexOf(id)+delta];if(target)persistSessionOrder(id,target);};

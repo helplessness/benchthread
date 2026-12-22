@@ -1,11 +1,12 @@
 """Desktop-only host: bound socket, private readiness channel and loopback gate.
 
-The normal Web launcher is deliberately unchanged. Run via desktop/backend.sh;
-desktop service routing is isolated before importing the application.
+Run via desktop/backend.sh. Desktop service routing is isolated before importing
+the application. The same physical ownership guard applies to Web launchers.
 """
 from __future__ import annotations
 
 import asyncio
+from ..maintenance import runtime as maintenance
 from contextlib import ExitStack
 import hmac
 from http.cookies import SimpleCookie
@@ -17,6 +18,7 @@ import socket
 import subprocess
 import sys
 import threading
+from urllib.parse import parse_qsl
 
 GATE_COOKIE = "tcode_desktop_gate"
 
@@ -34,7 +36,7 @@ def desktop_resource_root() -> Path:
 
 
 def bind_socket(runtime: Path) -> socket.socket:
-    """Reuse an available prior origin so Chromium keeps drafts and layout."""
+    """Prefer the prior port for layout only. Text recovery is independent of this origin."""
     state = runtime / ".tcode/desktop-port.json"
     state.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -49,9 +51,8 @@ def bind_socket(runtime: Path) -> socket.socket:
         sock.bind(("127.0.0.1", preferred))
     except OSError:
         sock.bind(("127.0.0.1", 0))
-    temp = state.with_suffix(".tmp")
-    temp.write_text(json.dumps({"port": sock.getsockname()[1]}))
-    temp.replace(state)
+    from ..maintenance.paths import write_json
+    write_json(state, {"port": sock.getsockname()[1]})
     return sock
 
 
@@ -61,78 +62,97 @@ class DesktopGate:
     def __init__(self, app, *, token: str, port: int, tracker_token: str = "", local_user=None):
         self.app = app
         self.local_user = local_user
-        if local_user is not None:
-            self.set_automatic_entry()
         self.token = token
         self.host = f"127.0.0.1:{port}"
         self.origin = f"http://{self.host}"
         self.tracker_token = tracker_token
 
-    def set_automatic_entry(self, enabled=None):
-        from .auth import desktop_automatic_entry
-        self.automatic_entry = desktop_automatic_entry(self.local_user, enabled=enabled)
-
     async def __call__(self, scope, receive, send):
         if scope["type"] not in {"http", "websocket"}:
             return await self.app(scope, receive, send)
-        headers = {key.decode().lower(): value.decode() for key, value in scope.get("headers", [])}
+        headers = {key.decode().lower(): value.decode("latin1") for key, value in scope.get("headers", [])}
         cookie = SimpleCookie()
         try:
             cookie.load(headers.get("cookie", ""))
         except Exception:
             pass
         supplied = cookie.get(GATE_COOKIE)
-        valid_cookie = bool(supplied and hmac.compare_digest(supplied.value, self.token))
+        valid_cookie = bool(supplied and supplied.value.isascii() and hmac.compare_digest(supplied.value, self.token))
         # Existing sidecars use their existing tracker credential. Restrict this
         # exception to tracker endpoints; their owner validation still runs.
         valid_worker = bool(
-            scope.get("path", "").startswith("/api/tracker/")
+            scope["type"] == "http" and scope.get("path", "").startswith("/api/tracker/")
             and self.tracker_token
+            and headers.get("x-tracker-token", "").isascii()
             and hmac.compare_digest(headers.get("x-tracker-token", ""), self.tracker_token)
         )
-        valid_origin = headers.get("origin") in {None, self.origin}
-        if headers.get("host") != self.host or not valid_origin or not (valid_cookie or valid_worker):
+        origin = headers.get("origin")
+        native = hmac.compare_digest(headers.get("x-tcode-desktop-native", "").encode(), self.token.encode())
+        # A method-less embedded HTTP probe may only be routed as a GET.
+        if scope["type"] == "http" and "method" not in scope:
+            scope = {**scope, "method": "GET"}
+        mutation = scope["type"] == "websocket" or scope["method"] not in {"GET", "HEAD"}
+        valid_origin = origin == self.origin or (origin is None and (not mutation or native or valid_worker))
+        for name in (b"host", b"origin", b"cookie", b"x-tracker-token", b"x-tcode-desktop-native"):
+            if sum(k.lower() == name for k, _ in scope.get("headers", [])) > 1:
+                valid_origin = False
+        # A worker is not an interactive principal. The shared tracker accepts
+        # owner selectors from both headers and query parameters when there is
+        # no login. Reject foreign selectors before resolving a workspace.
+        valid_scope = True
+        if valid_worker and self.local_user is not None:
+            actor = self.local_user
+            bound = {"x-tenant-id": actor.tenant_id, "x-tcode-tenant-id": actor.tenant_id,
+                     "x-user-id": actor.user_id, "x-tcode-user-id": actor.user_id}
+            selectors = {"tenant_id": actor.tenant_id, "user_id": actor.user_id}
+            query = parse_qsl(scope.get("query_string", b"").decode("latin1"), keep_blank_values=True)
+            valid_scope = (
+                all(key.decode("latin1").lower() not in bound
+                    or value.decode("latin1") == bound[key.decode("latin1").lower()]
+                    for key, value in scope.get("headers", []))
+                and all(name not in selectors or value == selectors[name] for name, value in query)
+            )
+        if (headers.get("host") != self.host or not valid_origin or not valid_scope
+                or not (valid_cookie or valid_worker)):
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": 1008})
             else:
                 await send({"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"application/json")]})
                 await send({"type": "http.response.body", "body": b'{"detail":"Desktop transport authentication required"}'})
             return
-        if valid_cookie and scope.get("method") == "GET" and scope.get("path") == "/api/auth/desktop-accounts":
-            scope.setdefault("state", {})["desktop_gate"] = self
         if valid_cookie and self.local_user is not None:
             path = scope.get("path", "").rstrip("/")
-            if path == "/api/tenants" or path.startswith("/api/tenants/"):
+            if (path in {"/api/tenants", "/api/admin/users"} or path.startswith("/api/tenants/")
+                    or path.startswith("/api/auth/") and path != "/api/auth/me"):
                 if scope["type"] == "websocket":
                     return await send({"type": "websocket.close", "code": 1008})
                 await send({"type": "http.response.start", "status": 404, "headers": []})
                 return await send({"type": "http.response.body", "body": b""})
-            from .auth import DESKTOP_ACCOUNT_COOKIE
             state = scope.setdefault("state", {})
             state["desktop_gate"] = self
-            if self.automatic_entry and DESKTOP_ACCOUNT_COOKIE not in cookie:
-                state["current_user"] = self.local_user
-                state["desktop_default_identity"] = True
+            state["current_user"] = self.local_user
         return await self.app(scope, receive, send)
 
 
 def configure_environment(project: Path, runtime: Path, port: int | None) -> None:
+    from ..workspace_lifecycle import workspace_state_db_path
+    if workspace_state_db_path(runtime) != runtime / ".tcode/workspaces.sqlite3":
+        raise maintenance.Blocked("desktop_foreign_workspace_store")
     os.environ["TCODE_DESKTOP_MANAGED"] = "1"
-    # Explicit login fixtures start at the login screen, like an authenticated Web deployment.
-    account_fixture = os.environ.get("TCODE_DESKTOP_TEST_INSTANCE") == "1" and os.environ.get("TCODE_AUTH_REQUIRED") == "1"
-    os.environ["TCODE_DESKTOP_SINGLE_USER"] = "0" if account_fixture else "1"
-    if not account_fixture:
-        # Keep ownership checks active for both automatic entry and named accounts.
-        os.environ.pop("TCODE_ENTERPRISE_MODE", None)
-        os.environ["TCODE_AUTH_REQUIRED"] = "1"
-    runtime.mkdir(parents=True, exist_ok=True)
+    os.environ["TCODE_DESKTOP_SINGLE_USER"] = "1"
+    os.environ.pop("TCODE_ENTERPRISE_MODE", None)
+    os.environ["TCODE_AUTH_REQUIRED"] = "1"
+    os.environ["TCODE_DEFAULT_TENANT_ID"] = "local"
     os.environ["TCODE_WORKDIR"] = str(runtime)
     # Private Web configuration can contain an absolute workspace root. Do not
     # accidentally attach a second scheduler to the Web user's existing jobs.
     os.environ["TCODE_USER_WORKDIRS_ROOT"] = str(runtime / "workdirs")
     os.environ["TCODE_PROCESS_REGISTRY_FILE"] = str(runtime / ".tcode/processes.json")
-    config_root = runtime / "config" if getattr(sys, "frozen", False) or os.environ.get("TCODE_DESKTOP_TEST_INSTANCE") == "1" else project / ".tcode-local"
-    os.environ.setdefault("TCODE_CONFIG_ROOT", str(config_root))
+    config_root = runtime / "config"
+    requested = os.environ.get("TCODE_CONFIG_ROOT") or str(config_root)
+    if Path(requested).expanduser().resolve() != config_root:
+        raise maintenance.Blocked("desktop_foreign_config")
+    os.environ["TCODE_CONFIG_ROOT"] = str(config_root)
     os.environ.setdefault("TCODE_PROJECT_ROOT", str(project))
     os.environ["TCODE_TRACKER_API_TOKEN_FILE"] = str(runtime / ".tcode/tracker-api.token")
     if port is not None:
@@ -140,9 +160,19 @@ def configure_environment(project: Path, runtime: Path, port: int | None) -> Non
 
 
 def _configure_port(port: int) -> None:
-    # Authentication is selected once, before reserving the runtime. At this
-    # point TCODE_AUTH_REQUIRED is true for both automatic and named sessions.
-    Path(os.environ["TCODE_CONFIG_ROOT"]).mkdir(parents=True, exist_ok=True)
+    config = Path(os.environ["TCODE_CONFIG_ROOT"])
+    if config.is_symlink() or config.resolve() != config:
+        raise maintenance.Blocked("desktop_foreign_config")
+    config.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Seed a disposable profile only after owner and identity checks. The
+    # fixture directory itself never becomes a writable configuration root.
+    fixture = os.environ.get("TCODE_DESKTOP_FIXTURE_DIR")
+    if os.environ.get("TCODE_DESKTOP_TEST_INSTANCE") == "1" and fixture:
+        from ..maintenance.paths import read_json, write_json
+        for name in ("tcode.json", "plugins.json", "desktop-mcp.json"):
+            source = Path(fixture) / name
+            if source.is_file() and not os.path.lexists(config / name):
+                write_json(config / name, read_json(source))
     # These URLs belong to this launch, not a separately running Web server.
     os.environ["TCODE_TRACKER_API_BASE"] = f"http://127.0.0.1:{port}"
     if os.environ.get("HUMAN_REVIEW_ENABLED", "").lower() == "true" or os.environ.get("TCODE_HUMAN_REVIEW_API_BASE"):
@@ -217,37 +247,66 @@ async def stop_local_processes():
             print("本地托管进程清理失败", file=sys.stderr)
 
 
+def _prepare(owner, background, stack, *, negotiate):
+    from . import desktop_identity
+    desktop_identity.prepare(owner)
+    payload = {}
+    if negotiate:
+        if os.environ.get("TCODE_DESKTOP_NEGOTIATE") == "1":
+            message = {"type": "identity", "protocol": 2, "background": background,
+                       "root": str(owner.root), "instance": owner.state["instance_id"]}
+            os.write(3, (json.dumps(message) + "\n").encode())
+        payload = json.loads(sys.stdin.readline(1048576))
+        token = payload.get("token")
+        if not isinstance(token, str) or len(token) != 64 or any(c not in "0123456789abcdef" for c in token):
+            raise RuntimeError("Missing desktop startup credential")
+        for key in ("computer", "browser"):
+            if payload.get(key) is not None and (not background or not isinstance(payload[key], dict)):
+                raise RuntimeError("Invalid desktop broker startup payload")
+    tenant, user = desktop_identity.verify(owner)
+    os.environ.update(TCODE_DEFAULT_USER_ID=user, TCODE_DEFAULT_TENANT_ID=tenant)
+    return stack.enter_context(bind_socket(owner.root)), payload
+
+
 async def serve(token: str, project: Path, runtime: Path, computer: dict | None = None, browser: dict | None = None) -> None:
+    """Standalone entry uses the same pre-admission path as the packaged host."""
+    configure_environment(project, runtime, None)
     with ExitStack() as stack:
-        await _serve(token, project, runtime, computer, browser, stack)
+        def prepare(owner, background):
+            nonlocal sock
+            sock, _ = _prepare(owner, background, stack, negotiate=False)
+        sock = None
+        stack.enter_context(maintenance.running(runtime, desktop=prepare))
+        await _serve(token, project, runtime, computer, browser, stack, sock)
 
 
-async def _serve(token, project, runtime, computer, browser, stack):
+async def _serve(token, project, runtime, computer, browser, stack, sock):
     import uvicorn
 
-    # Keep the socket bound throughout startup; no check-then-bind race.
-    sock = bind_socket(runtime)
     port = sock.getsockname()[1]
-    configure_environment(project, runtime, port)
-    local_user = None
-    if os.environ["TCODE_DESKTOP_SINGLE_USER"] == "1":
-        from .auth import desktop_local_user
-        local_user = desktop_local_user()
-        os.environ["TCODE_DEFAULT_USER_ID"] = local_user.user_id
+    _configure_port(port)
+    from .auth import desktop_local_user
+    local_user = desktop_local_user()
+    from . import desktop_grants
+    desktop_grants.reconcile(maintenance.current())
     from ..runtime.computer import configure_computer_broker
     configure_computer_broker(computer)
     from ..browser.desktop import configure_desktop_browser
     configure_desktop_browser(browser)
     os.environ["TCODE_COMPUTER_USE_ENABLED"] = "1" if computer and computer.get("enabled") is True else "0"
-    job_url = start_optional_job_protocol(project, runtime, stack)
+    enabled = maintenance.background_allowed()
+    job_url = start_optional_job_protocol(project, runtime, stack) if enabled else ""
     if job_url:
         os.environ['TCODE_PLUGIN_JOB_PROTOCOL_URL'] = job_url.removesuffix('/mcp')
     from .desktop_blender import start_optional_blender, stop_blender
-    blender_worker = start_optional_blender(project, runtime)
+    blender_worker = start_optional_blender(project, runtime) if enabled else None
+    if blender_worker is not None:
+        stack.callback(stop_blender, blender_worker)
     from .desktop_config import prepare_services
-    prepare_services(project, runtime, managed_job_url=job_url)
+    if enabled:
+        prepare_services(project, runtime, managed_job_url=job_url)
     from ..runtime.tracker_token import ensure_tracker_token
-    tracker_token = ensure_tracker_token()
+    tracker_token = ensure_tracker_token() if enabled else ""
     from .app import app, uvicorn_log_config
     from .desktop_api import desktop_router
     app.include_router(desktop_router(token))
@@ -271,19 +330,19 @@ async def _serve(token, project, runtime, computer, browser, stack):
             await asyncio.sleep(0.05)
         if not server.started:
             return
-        for name in sidecar_scripts(os.environ):
+        for name in (sidecar_scripts(os.environ) if enabled else []):
             command = (
                 [sys.executable, "--tcode-sidecar", name]
                 if getattr(sys, "frozen", False)
                 else [sys.executable, str(project / "scripts" / name)]
             )
-            kwargs = {}
+            kwargs = maintenance.child_options()
             if name == "shared_tracker_bridge_worker.py" and os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"):
                 from .managed_job_protocol import bridge_worker_environment
-                kwargs = {"stdin": subprocess.PIPE, "env": bridge_worker_environment()}
+                kwargs = {"stdin": subprocess.PIPE, **maintenance.child_options(bridge_worker_environment())}
             workers.append(subprocess.Popen(command, cwd=runtime, **kwargs))
         with os.fdopen(3, "w", closefd=False) as ready:
-            ready.write(json.dumps({"type": "ready", "protocol": 1, "port": port}) + "\n")
+            ready.write(json.dumps({"type": "ready", "protocol": 1, "port": port, "maintenance": maintenance.status()}) + "\n")
             ready.flush()
 
     announce = asyncio.create_task(announce_ready())
@@ -292,8 +351,8 @@ async def _serve(token, project, runtime, computer, browser, stack):
     finally:
         announce.cancel()
         await asyncio.gather(announce, return_exceptions=True)
-        await stop_local_processes()
-        await asyncio.to_thread(stop_blender, blender_worker)
+        if enabled:
+            await stop_local_processes()
         for worker in workers:
             if worker.stdin:
                 worker.stdin.close()
@@ -311,26 +370,47 @@ async def _serve(token, project, runtime, computer, browser, stack):
 def main():
     if sys.version_info < (3, 12):
         raise RuntimeError("TCode Desktop requires Python 3.12+")
-    payload = json.loads(sys.stdin.readline())
-    token = payload.get("token", "")
-    if not isinstance(token, str) or len(token) != 64 or any(c not in "0123456789abcdef" for c in token):
-        raise RuntimeError("Missing desktop startup credential")
+    import argparse
+    from ..maintenance.deployment import environment
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--maintenance-read-only", action="store_true")
+    parser.add_argument("--snapshot")
+    options = parser.parse_args()
     project = desktop_resource_root()
-    runtime = Path(os.environ["TCODE_DESKTOP_RUNTIME"]).expanduser().resolve()
-    computer = payload.get("computer")
-    if computer is not None and not isinstance(computer, dict):
-        raise RuntimeError("Invalid computer broker startup payload")
-    browser = payload.get("browser")
-    if browser is not None and not isinstance(browser, dict):
-        raise RuntimeError("Invalid desktop browser startup payload")
-    # Uvicorn replays termination after shutdown. An installed handler lets
-    # the owned sidecars unwind while treating normal Electron quit as success.
-    previous = signal.signal(signal.SIGTERM, lambda *_: None)
-    try:
-        asyncio.run(serve(token, project, runtime, computer, browser))
-    finally:
-        signal.signal(signal.SIGTERM, previous)
+    runtime = maintenance.require_root(os.environ.get("TCODE_DESKTOP_RUNTIME"))
+    if options.maintenance_read_only:
+        maintenance.inspection(runtime, options.snapshot)
+        return
+    if options.snapshot:
+        parser.error("--snapshot requires --maintenance-read-only")
+    if not getattr(sys, "frozen", False):
+        environment(project, desktop=True)
+    configure_environment(project, runtime, None)
+    from ..config.options import use_desktop_channel
+    from ..providers import site as site_inference
+    with ExitStack() as stack:
+        def prepare(owner, background):
+            nonlocal sock, payload
+            sock, payload = _prepare(owner, background, stack, negotiate=True)
+
+        sock, payload = None, {}
+        stack.enter_context(maintenance.running(runtime, desktop=prepare))
+        site_inference.attach(5 if payload.get("inference_channel") is True else None)
+        use_desktop_channel(4 if payload.get("model_channel") is True else None)
+        previous = signal.signal(signal.SIGTERM, lambda *_: None)
+        try:
+            asyncio.run(_serve(payload["token"], project, runtime, payload.get("computer"),
+                               payload.get("browser"), stack, sock))
+        finally:
+            site_inference.attach(None)
+            use_desktop_channel(None)
+            signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except maintenance.Blocked as exc:
+        if os.environ.get("TCODE_DESKTOP_NEGOTIATE") == "1":
+            os.write(3, (json.dumps({"type": "blocked", "reason": str(exc)}) + "\n").encode())
+        raise

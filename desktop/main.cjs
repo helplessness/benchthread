@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, protocol, Menu, Tray, nativeImage, nativeTheme, dialog: nativeDialog, shell, session, ipcMain, Notification, desktopCapturer, globalShortcut, powerMonitor, clipboard, systemPreferences, safeStorage, screen } = require('electron');
+const { app, BrowserWindow, WebContentsView, protocol, Menu, Tray, nativeImage, nativeTheme, dialog: nativeDialog, shell, session, ipcMain, Notification, desktopCapturer, globalShortcut, powerMonitor, clipboard, systemPreferences, screen } = require('electron');
 const { configureTestUI, hiddenWindow } = require('./test-ui.cjs');
 const { spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
@@ -13,11 +13,27 @@ const { createTrayPanel } = require('./tray-panel.cjs');
 const { createComputerPreview } = require('./computer-preview.cjs');
 const { TaskCursors } = require('./task-cursors.cjs');
 const { DesktopBrowser } = require('./browser.cjs');
-const { createTestInstance, readTestLogin } = require('./test-instance.cjs');
+const { createTestInstance, credentialStorage } = require('./test-instance.cjs');
 const { installProjectCreationHandlers } = require('./project-create.cjs');
 const { modelSecrets, requestModelSettings } = require('./model-secrets.cjs');
 
 const { servicePreviewTarget, registerServicePreviewProtocol, openServicePreview } = require('./service-preview.cjs');
+
+// Maintenance has no renderer, computer broker, native permissions or retries.
+if (process.argv.includes('--maintenance-read-only')) {
+  const project = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..');
+  const args = process.argv.slice(process.argv.indexOf('--maintenance-read-only'));
+  const runtime = process.env.TCODE_DESKTOP_RUNTIME || path.join(app.getPath('appData'), 'TCode Desktop', 'local-v1');
+  const executable = app.isPackaged ? path.join(project, 'backend/tcode-backend') :
+    process.env.TCODE_DESKTOP_PYTHON || path.join(project, '.desktop-venv/bin/python');
+  if (!app.isPackaged) args.unshift('-B', '-m', 'tcode_agent.server.desktop_launcher');
+  const result = require('node:child_process').spawnSync(executable, args, {
+    cwd: project, stdio: 'inherit', env: {
+      ...require('./backend.cjs').backendEnvironment(process.env), TCODE_DESKTOP_RUNTIME: runtime,
+    },
+  });
+  process.exit(result.status ?? 1);
+}
 
 registerServicePreviewProtocol(protocol);
 app.setName('TCode Desktop');
@@ -29,10 +45,11 @@ const computerNativePath = app.isPackaged ? path.join(process.resourcesPath, 'co
 const smoke = process.argv.includes('--smoke-test');
 const isolated = process.argv.includes('--test-instance');
 const managedE2E = !isolated && process.env.TCODE_DESKTOP_MANAGED_E2E === '1';
+const testing = isolated || smoke || managedE2E;
+const safeStorage = credentialStorage(require('electron'), testing);
 const { background: backgroundTest, dialog, windowOptions } = configureTestUI(
-  { app, dialog: nativeDialog }, isolated || smoke || managedE2E);
-const testInstance = isolated ? createTestInstance(app.getPath('temp'), process.env,
-  process.env.TCODE_DESKTOP_TEST_LOGIN_CONFIG ? readTestLogin(process.env.TCODE_DESKTOP_TEST_LOGIN_CONFIG) : undefined) : undefined;
+  { app, dialog: nativeDialog }, testing);
+const testInstance = isolated ? createTestInstance(app.getPath('temp'), process.env) : undefined;
 if (testInstance) {
   app.setName('TCode Desktop Test');
   app.setPath('userData', testInstance.root);
@@ -47,9 +64,11 @@ if (smoke && !testInstance) {
   app.setPath('sessionData', smokeRoot);
 }
 const dataRoot = app.getPath('userData');
-const secrets = modelSecrets(dataRoot, safeStorage);
+let secrets; // Acquired only after the backend proves the committed installation.
+let siteProfile;
+let siteConnections;
 let modelConfigPending = false;
-const runtimeRoot = testInstance || smoke ? path.join(dataRoot, 'runtime') : process.env.TCODE_DESKTOP_RUNTIME || path.join(dataRoot, 'runtime');
+const runtimeRoot = testInstance || smoke ? path.join(dataRoot, 'runtime') : process.env.TCODE_DESKTOP_RUNTIME || path.join(dataRoot, 'local-v1');
 const logPath = path.join(dataRoot, 'logs/backend.log');
 const python = process.env.TCODE_DESKTOP_PYTHON || path.join(projectRoot, '.desktop-venv/bin/python');
 const backendExecutable = app.isPackaged
@@ -75,8 +94,31 @@ let pendingComputerPanelRequest = 0;
 let pendingComputerPanelApproval = '';
 let presentedComputerApproval = '';
 let computerStart;
+let closingBridges;
 const lifecycleLog = managedE2E ? process.env.TCODE_DESKTOP_LIFECYCLE_LOG : '';
 let quitReason = '';
+
+function getSiteConnections() {
+  if (!siteProfile || quitting) throw new Error('本机还未就绪');
+  siteConnections ??= require('./server-connections.cjs').connections({
+    root: dataRoot, profile: siteProfile, secure: safeStorage,
+    open(url) {
+      requireInteractiveDesktop();
+      return shell.openExternal(url);
+    },
+    async confirm({ origin: site, previous, user }) {
+      const result = await dialog.showMessageBox(window, {
+        type: 'question', title: '确认切换站点身份', message: '是否替换此站点的账号或空间？',
+        detail: [site, '原身份  ' + previous.email + ' · ' + previous.tenant,
+          '新身份  ' + user.email + ' · ' + user.tenant,
+          '原有任务和文件仍归原身份所有。'].join('\n'),
+        buttons: ['切换身份', '取消'], cancelId: 1, defaultId: 1,
+      });
+      return result.response === 0;
+    },
+  });
+  return siteConnections;
+}
 
 function recordLifecycle(type, fields = {}) {
   if (!lifecycleLog) return;
@@ -117,6 +159,7 @@ async function flushWorkflowEdits({interactive = true} = {}) {
 }
 
 function computerPreview() {
+  if (!computerStart) return null;
   const preview = computer?.preview();
   if (!preview) return null;
   const image = nativeImage.createFromBuffer(preview.bytes);
@@ -331,9 +374,24 @@ function installNativeHandlers() {
     return await request('/api/desktop/projects','POST',{path:selection.filePaths[0],identity:[String(info.dev),String(info.ino)]});
     } finally { await pinned.close(); }
   });
+  ipcMain.handle('desktop:site-account', async (event, payload) => {
+    assertSender(event, window, origin);
+    if (!siteProfile || quitting) return { error: '本机还未就绪' };
+    const { SiteError } = require('./site-transport.cjs');
+    try {
+      const accounts = getSiteConnections();
+      const profile = siteProfile;
+      const result = await accounts.act(payload);
+      assertSender(event, window, origin);
+      if (profile !== siteProfile || quitting) throw new Error();
+      return result;
+    } catch (error) {
+      return { error: error instanceof SiteError ? error.message : '未能完成站点操作，请检查连接和系统凭据存储' };
+    }
+  });
   ipcMain.handle('desktop:model-settings', async (event, payload) => {
     assertSender(event, window, origin);
-    if (modelConfigPending) throw new Error('正在处理模型配置，请稍候');
+    if (!secrets || modelConfigPending) throw new Error('正在处理模型配置，请稍候');
     if (!payload || !['list','save','test','default','reset_decision'].includes(payload.action)) throw new Error('无效的模型配置操作');
     modelConfigPending = true;
     try {
@@ -433,7 +491,7 @@ function installNativeHandlers() {
     // A final renderer poll can arrive while the window and driver are closing.
     if (quitting || window?.isDestroyed()) return { available: false, status: 'unavailable' };
     assertSender(event, window, origin);
-    return computer ? computer.refreshPermissions() : { available: false, status: 'unavailable' };
+    return computerStart ? computer.refreshPermissions() : { available: false, status: 'unavailable' };
   });
   ipcMain.handle('desktop:computer-permission', async (event, permission) => {
     assertSender(event, window, origin);
@@ -442,14 +500,14 @@ function installNativeHandlers() {
       accessibility: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
       screen_recording: 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
     };
-    if (!computer || process.platform !== 'darwin' || typeof permission !== 'string' || !Object.hasOwn(urls, permission)) throw new Error('无效的权限设置操作');
+    if (!computerStart || process.platform !== 'darwin' || typeof permission !== 'string' || !Object.hasOwn(urls, permission)) throw new Error('无效的权限设置操作');
     if (permission === 'accessibility') systemPreferences.isTrustedAccessibilityClient(true);
     await shell.openExternal(urls[permission]);
     return { success: true };
   });
   ipcMain.handle('desktop:computer-permission-refresh', async event => {
     assertSender(event, window, origin);
-    if (!computer) throw new Error('电脑控制不可用');
+    if (!computerStart) throw new Error('电脑控制不可用');
     return computer.refreshPermissions(true);
   });
   ipcMain.handle('desktop:browser-control', async (event, payload) => {
@@ -467,7 +525,12 @@ function installNativeHandlers() {
   });
   ipcMain.handle('desktop:browser-panel', (event, payload) => {
     assertSender(event, window, origin);
-    if (!browser || !payload || typeof payload.session !== 'string' || !payload.command) throw new Error('无效的浏览器操作');
+    if (!payload || typeof payload.session !== 'string' || !payload.command) throw new Error('无效的浏览器操作');
+    // The panel can still poll while the backend drains after the browser has stopped.
+    if (quitting && !browser && payload.command.action === 'state') {
+      return { url: '', title: '', loading: false, canGoBack: false, canGoForward: false, zoom: 1 };
+    }
+    if (!browser) throw new Error('无效的浏览器操作');
     return browser.panel(payload.session, window, payload.command);
   });
   window.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
@@ -500,7 +563,7 @@ function installNativeHandlers() {
   });
   ipcMain.handle('desktop:computer-enabled', async (event, enabled) => {
     assertSender(event, window, origin);
-    if (!computer || typeof enabled !== 'boolean') throw new Error('无效的电脑控制开关');
+    if (!computerStart || typeof enabled !== 'boolean') throw new Error('无效的电脑控制开关');
     await computer.setEnabled(enabled);
     return enabled ? computer.refreshPermissions(true) : computer.publicState();
   });
@@ -559,29 +622,66 @@ async function openExternal(url) {
   if (response === 0) await shell.openExternal(url);
 }
 
+function closeBridges() {
+  siteConnections?.close();
+  siteConnections = undefined;
+  siteProfile = undefined;
+  if (closingBridges || !computerStart) return closingBridges;
+  const pending = computerStart;
+  computerStart = undefined;
+  closingBridges = (async () => {
+    try { await pending; } catch { /* Partial startup still owns its resources. */ }
+    const previous = browser;
+    browser = undefined;
+    computer.rotateSession('backend_restart');
+    const results = await Promise.allSettled([computer.stop(), previous?.stop()]);
+    for (const result of results) {
+      if (result.status === 'rejected') console.error(result.reason.message);
+    }
+  })().finally(() => { closingBridges = undefined; });
+  return closingBridges;
+}
+
 async function start({ coldStart = false } = {}) {
   if (starting || quitting) return false;
   starting = true;
   try {
     origin = undefined;
+    projectLoginEpoch++;
     await showStatus(coldStart ? '正在启动本地服务' : '正在启动 TCode',
       '正在加载本地运行环境与工作台。首次启动可能需要一些时间。', { calibration: true });
-    if (backend) {
-      computer?.rotateSession('backend_restart');
-      await backend.stop();
-      await browser?.reset();
-    }
+    await closeBridges();
+    if (backend) await backend.stop();
+    if (quitting) return false;
     const runtimeEntry = backendExecutable || python;
     if (!fs.existsSync(runtimeEntry)) throw new Error(app.isPackaged
       ? '安装包中的 TCode 后端缺失，请重新安装应用。'
       : '未找到桌面 Python 环境。请先运行 scripts/start_desktop.sh，或设置 TCODE_DESKTOP_PYTHON。');
-    if (!browser) { browser = new DesktopBrowser({ BrowserWindow, WebContentsView, session, dialog, shell, Menu, cursors, background: backgroundTest }); await browser.start(); }
-    const environment = { ...(testInstance?.environment || process.env), ...secrets.read() };
-    // The gateway opens its database while Python imports the server package,
-    // before desktop_launcher configures the runtime directory.
-    if (testInstance || smoke) environment.TCODE_WORKDIR = runtimeRoot;
-    backend = startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecutable, environment, computer: computer?.startupPayload(), browser: browser.startupPayload(), onExit: (code, signal) => {
+    const environment = testInstance?.environment || process.env;
+    secrets = undefined;
+    let instanceVault;
+    backend = startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecutable, environment,
+      inference: () => getSiteConnections().inference,
+      modelSecret: (key, endpoint) => instanceVault.lookup(key, endpoint),
+      onReserved: async ({ background, instance }) => {
+        instanceVault = modelSecrets(dataRoot, safeStorage, instance);
+        siteProfile = instance;
+        secrets = instanceVault;
+        const payload = {};
+        if (!background || quitting) return payload;
+        computerStart = (async () => {
+          await computer.start();
+          emitComputerState();
+          if (quitting || closingBridges) return;
+          browser = new DesktopBrowser({ BrowserWindow, WebContentsView, session, dialog, shell, Menu, cursors, background: backgroundTest });
+          await browser.start();
+        })();
+        await computerStart;
+        if (quitting || closingBridges) throw new Error('桌面服务已关闭');
+        return { ...payload, computer: computer.startupPayload(), browser: browser.startupPayload() };
+      }, onExit: (code, signal) => {
       recordLifecycle('backend_exit', { expected: quitting, code, signal });
+      void closeBridges();
       if (!starting && !quitting) {
         origin = undefined;
         void showStatus('正在恢复 TCode', '本地服务意外停止，正在自动恢复任务与工作台。\n远程 MCP 任务会沿用原任务编号，不会重复提交。', { calibration: true });
@@ -628,12 +728,9 @@ async function start({ coldStart = false } = {}) {
         headers: { Cookie: `tcode_desktop_gate=${backend.token}`, Origin: 'https://untrusted.example' },
       });
       if (crossOrigin.status !== 403) throw new Error('Cross-origin access was not blocked');
-      if (process.env.TCODE_DESKTOP_SMOKE_EMAIL && process.env.TCODE_DESKTOP_SMOKE_PASSWORD) {
-        // Optional integration run against a disposable runtime and test account.
-        // Uses the normal login and file APIs; no authentication bypass is installed.
-        const credentials = JSON.stringify({ email: process.env.TCODE_DESKTOP_SMOKE_EMAIL, password: process.env.TCODE_DESKTOP_SMOKE_PASSWORD });
-        const loginStatus = await window.webContents.executeJavaScript(`fetch('/api/auth/login', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(${credentials})}).then(r=>r.status)`);
-        if (loginStatus !== 200) throw new Error(`Smoke test account login failed: ${loginStatus}`);
+      {
+        const identity = await window.webContents.executeJavaScript("fetch('/api/auth/me').then(r=>r.json())");
+        if (!identity.user?.desktop_default || identity.user.email) throw new Error('Local desktop identity missing');
         const services = await window.webContents.executeJavaScript(`fetch('/api/desktop/services').then(async r=>{if(!r.ok) throw new Error('Desktop service status failed');return r.json()})`);
         if (services.local_runner_required !== false || !services.config_file || !['unconfigured', 'invalid', 'connected', 'disconnected'].includes(services.remote)) throw new Error('Desktop remote service configuration boundary failed');
         if (services.local_execution !== 'offline-single-process') throw new Error('Native Seatbelt startup probe did not pass');
@@ -664,10 +761,10 @@ async function start({ coldStart = false } = {}) {
       // Allow the existing SPA to finish its initial auth render.
       await new Promise(resolve => setTimeout(resolve, 2500));
       const text = await window.webContents.executeJavaScript('document.body.innerText');
-      if (!/登录|工作区/.test(text) || text.includes('Desktop transport authentication required')) {
-        throw new Error('Frontend did not render the login page or workspace');
+      if (!/工作区|新对话|新建项目/.test(text) || text.includes('Desktop transport authentication required')) {
+        throw new Error('Frontend did not render the local workspace');
       }
-      if (process.env.TCODE_DESKTOP_SMOKE_EMAIL && !await window.webContents.executeJavaScript("Boolean(document.querySelector('.studio-shell'))")) throw new Error('Authenticated desktop workspace did not render');
+      if (!await window.webContents.executeJavaScript("Boolean(document.querySelector('.studio-shell'))")) throw new Error('Local desktop workspace did not render');
       const capture = await window.webContents.capturePage();
       fs.mkdirSync(dataRoot, { recursive: true });
       fs.writeFileSync(path.join(dataRoot, 'desktop.png'), capture.toPNG());
@@ -679,6 +776,7 @@ async function start({ coldStart = false } = {}) {
     }
     return true;
   } catch (error) {
+    await closeBridges();
     if (backend) await backend.stop();
     origin = undefined;
     await showStatus('TCode 启动失败', `${error.message}\n\n日志：${logPath}\n可从应用菜单查看日志或重试。`);
@@ -711,9 +809,8 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
         quitReason = '';
         return;
       }
+      await closeBridges();
       await backend?.stop();
-      await computer?.stop();
-      await browser?.stop();
       recovery?.cancel();
       globalShortcut.unregisterAll();
       computerPreviewPanel?.destroy();
@@ -732,8 +829,20 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
   app.whenReady().then(() => {
     const desktopSession = session.fromPartition('persist:tcode-desktop');
     desktopSession.webRequest.onBeforeSendHeaders((details, callback) => {
-      if (details.method === 'POST' && origin && isLocalNavigation(details.url, origin)
-          && /^\/api\/(auth\/(login|logout)|tenants\/[^/]+\/switch)$/.test(new URL(details.url).pathname)) projectLoginEpoch++;
+      // Only the primary workbench frame may use the text vault. Never pass
+      // the native IPC credential to a renderer, a child frame or a preview.
+      for (const key of Object.keys(details.requestHeaders)) {
+        if (key.toLowerCase() === 'x-tcode-desktop-window') delete details.requestHeaders[key];
+      }
+      if (origin && backend?.token && window && !window.isDestroyed()
+          && details.webContentsId === window.webContents.id
+          && details.frame === window.webContents.mainFrame
+          && window.webContents.getURL().split(/[?#]/)[0] === origin + '/desktop.html'
+          && isLocalNavigation(details.url.replace(/^ws/, 'http'), origin)
+          && /^\/(api\/(desktop\/(?:drafts|space|compute|inference\/(?:choices|select|preview|status))|chat\/(?:guide|permission)|subagents\/chat|sessions\/[^/]+\/goal(\/action)?)|ws\/chat)$/.test(new URL(details.url).pathname)) {
+        details.requestHeaders['X-TCode-Desktop-Window'] = createHash('sha256')
+          .update('desktop-editor:' + backend.token).digest('hex');
+      }
       // Cookies have no port boundary. Never leak our launch credential to a
       // different loopback service loaded by a preview or remote resource.
       if (!origin || !isLocalNavigation(details.url.replace(/^ws/, 'http'), origin)) {
@@ -746,14 +855,6 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
         }
       }
       callback({ requestHeaders: details.requestHeaders });
-    });
-    desktopSession.webRequest.onCompleted(details => {
-      if (origin && details.method === 'POST' && details.statusCode === 200 && isLocalNavigation(details.url, origin)
-          && ['/api/auth/login', '/api/auth/logout'].includes(new URL(details.url).pathname)) {
-        if (computer?.appPolicies.size) computer.forgetAppPolicies();
-        computer?.revoke('account_changed');
-        void browser?.reset().catch(error => console.error('切换账号后清理浏览器失败', error.message));
-      }
     });
     desktopSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
     desktopSession.setPermissionCheckHandler(() => false);
@@ -771,7 +872,7 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
       catch { console.warn('Computer Use will verify processes with the driver.'); }
     }
     computer = new ComputerBroker({
-      runtimeRoot, cursors,
+      runtimeRoot, cursors, deferStorage: true,
       backgroundOnly: true,
       waitTextExecutable: path.join(path.dirname(computerNativePath), 'wait-text'),
       runningProcess, runningApplications,
@@ -801,11 +902,6 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
         directory, bundleId: process.env.TCODE_COMPUTER_TEST_EVIDENCE_APP, driver: computer.driver,
       });
     }
-    computerStart = computer.start().then(() => emitComputerState()).catch(error => {
-      console.error(`Computer broker unavailable: ${error.message}`);
-      computer = undefined;
-      throw error;
-    });
     window = new BrowserWindow({
       ...windowOptions,
       title: testInstance ? 'TCode Desktop · 独立测试' : 'TCode Desktop', width: 1440, height: 960, minWidth: 980, minHeight: 680,

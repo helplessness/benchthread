@@ -21,12 +21,18 @@ def load_core():
 
 def platform_knowledge_root(server_root):
     """Return the platform-owned system bundle; domain packages never replace it."""
-    explicit = str(os.environ.get('TCODE_ONTOLOGY_KNOWLEDGE_ROOT') or '').strip()
-    if explicit:
-        return Path(explicit).expanduser().resolve()
+    from . import desktop_scope
     from .ontology_core.bundle import canonical, digest, file_digest
-    key = hashlib.sha256(str(Path(server_root).resolve()).encode()).hexdigest()[:20]
-    root = Path(os.environ.get('TCODE_ONTOLOGY_SYSTEM_ROOT') or Path.home() / '.tcode/ontology-system').expanduser().resolve() / key
+    if desktop_scope.managed():
+        base, _ = desktop_scope.identity()
+        desktop_scope.require(base == Path(server_root).resolve())
+        root = desktop_scope.checked(base / ".tcode/ontology/public-system")
+    else:
+        explicit = str(os.environ.get('TCODE_ONTOLOGY_KNOWLEDGE_ROOT') or '').strip()
+        if explicit:
+            return Path(explicit).expanduser().resolve()
+        key = hashlib.sha256(str(Path(server_root).resolve()).encode()).hexdigest()[:20]
+        root = Path(os.environ.get('TCODE_ONTOLOGY_SYSTEM_ROOT') or Path.home() / '.tcode/ontology-system').expanduser().resolve() / key
     release = root / 'public/releases/generic-v1'
     database = release / 'entities.sqlite'
     ontology_file = release / 'ontology.json'
@@ -89,6 +95,14 @@ INSERT INTO meta VALUES('2.0','public',0);
 
 def private_root(server_root, owner):
     server_root = Path(server_root).resolve()
+    from . import desktop_scope
+    if desktop_scope.managed():
+        from .maintenance.paths import digest
+        root, _ = desktop_scope.identity()
+        desktop_scope.require(server_root == root and len(owner) == 3)
+        from .server.workdirs import workspace_storage_root
+        key = digest(desktop_scope.scope(workspace_storage_root(str(server_root)) / Path(*owner)))
+        return desktop_scope.checked(root / ".tcode/ontology/private" / key), key
     configured = os.environ.get('TCODE_ONTOLOGY_PRIVATE_ROOT')
     base = Path(configured).expanduser() if configured else Path.home() / '.tcode/ontology-private'
     base = base.resolve()
@@ -256,7 +270,10 @@ def ontology_source_policy(server_root, owner):
         value = json.loads(path.read_text())
         return {'public': value.get('public') is not False, 'private': value.get('private') is not False,
                 'version': int(value.get('version', 1))}
-    except (OSError, TypeError, ValueError):
+    except (OSError, TypeError, ValueError) as exc:
+        from . import desktop_scope
+        if desktop_scope.managed() and not isinstance(exc, FileNotFoundError):
+            raise ValueError("本体来源策略不可用") from exc
         return {'public': True, 'private': True, 'version': 0}
 
 

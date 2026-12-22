@@ -11,6 +11,9 @@ from .protein_run import run_root_for
 
 
 def recover_task_artifacts(*, control, task, bundle_id, service_id=''):
+    from ..artifact_delivery import site_managed
+    if site_managed(task.get("workspace") or {}):
+        raise ValueError("请在原站点的个人文件中选择要保存的成员")
     control = Path(control).resolve()
     link = extract_link(task)
     run = AgentWorkspaceManager.load(control_workdir=str(control), workspace_id=link.get("workspace_id", "")) if link else None

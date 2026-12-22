@@ -1,4 +1,7 @@
-import { autosaveWorkflowDraft, restoreWorkflowDraft, type WorkflowVersion } from '../api/workflow';
+import { capabilities, namedSite, workspaceStorage, pageStorage, siteScope } from '../siteSession';
+import { desktopPrincipal } from '../stores/desktopDraft';
+import { generateId } from '../utils/id';
+import { autosaveWorkflowDraft, restoreWorkflowDraft, workflowDraftDecision, type WorkflowVersion } from '../api/workflow';
 import { WorkflowDraftAutosave, registerWorkflowAutosave } from './workflowDraftAutosave';
 import WorkflowDraftHistory from './WorkflowDraftHistory';
 import { RefreshButton } from './PanelToolbar';
@@ -131,8 +134,12 @@ type WorkflowExecutionRecord = {
   messages: Message[];
 };
 
+const workflowPrincipal = () => desktopPrincipal() || siteScope();
+const canExecute = () => !namedSite || !!capabilities()?.execution;
+
 export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProps = {}) {
   const [templates, setTemplates] = createSignal<WorkflowTemplate[]>([]);
+  const [deletedVersions, setDeletedVersions] = createSignal<Record<string, number>>({});
   const [drafts, setDrafts] = createSignal<WorkflowDraft[]>([]);
   const [draftScope, setDraftScope] = createSignal('');
   const [catalogMode, setCatalogMode] = createSignal<'templates' | 'temporary'>(props.mode || 'templates');
@@ -147,7 +154,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
   const [draftAction, setDraftAction] = createSignal('');
   const [runs, setRuns] = createSignal<WorkflowRun[]>([]);
   const [selectedTemplateKey, setSelectedTemplateKey] = createSignal((() => {
-    try { return localStorage.getItem(WORKFLOW_SELECTED_TEMPLATE_STORAGE_KEY) || ''; }
+    try { return workspaceStorage().getItem(WORKFLOW_SELECTED_TEMPLATE_STORAGE_KEY) || ''; }
     catch { return ''; }
   })());
   const [selectedRunId, setSelectedRunId] = createSignal('');
@@ -291,10 +298,11 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
   const currentScope = createMemo(() => ({
     session_id: String(sessionStore.currentSessionId() || '').trim(),
     workdir_name: String(currentSession()?.workdir_name || currentSession()?.workspace_id || '').trim() || undefined,
-    workdir_path: String(currentSession()?.workdir || '').trim() || undefined,
+    workdir_path: namedSite ? undefined : String(currentSession()?.workdir || '').trim() || undefined,
   }));
 
   const scopeKey = (scope: WorkflowScope) => JSON.stringify([
+    workflowPrincipal(),
     String(scope.session_id || '').trim(),
     String(scope.workdir_name || '').trim(),
     String(scope.workdir_path || '').trim(),
@@ -311,11 +319,11 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
     ? drafts().find(item => item.draft_id === selectedDraftId()) || drafts()[0] || null
     : null);
   const selectedDraftRun = createMemo(() => runs().find(item => item.run_id === selectedDraft()?.source_run_id) || null);
-  const draftCanRestart = () => !draftConflict()
+  const draftCanRestart = () => !draftConflict() && !selectedDraft()?.pending && !selectedDraft()?.check_state
     && selectedDraft()?.status !== 'saved'
     && ['terminated', 'failed', 'cancelled', 'completed'].includes(selectedDraftRun()?.status || '');
   const editKey = (draft: WorkflowDraft) => JSON.stringify([scopeKey(currentScope()), draft.owner_user_id,
-    draft.draft_id]);
+    draft.desktop_scope?.workspace_id, draft.desktop_scope?.generation, draft.draft_id]);
   const edit = createMemo(() => {
     const draft = selectedDraft();
     return draft && draftEdits()[editKey(draft)];
@@ -336,11 +344,13 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
     setDrafts(items => items.map(item => item.draft_id === saved.draft_id && item.revision <= saved.revision ? saved : item));
   };
   const scheduleAutosave = (key: string, scope: WorkflowScope) => {
+    const principal = workflowPrincipal();
     saveState(key, '等待自动保存…');
     autosave.schedule(key, async () => {
       const local = draftEdits()[key];
       if (!local || local.base.status !== 'editing') return;
       const {base} = local;
+      if (principal !== workflowPrincipal()) throw Error('当前账号已变化');
       const here = () => key === editKey(base);
       const latest = here() && drafts().find(item => item.draft_id === base.draft_id);
       if (latest && draftHasConflict(latest, local)) {
@@ -355,6 +365,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
           json_text: local.json ?? base.editor?.json_text,
           inputs: local.inputs ?? base.editor?.inputs ?? {},
         });
+        if (principal !== workflowPrincipal()) return;
         batch(() => {
           applyDraft(key, saved);
           setDraftEdits(prev => {
@@ -478,7 +489,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
       templateSelectElement.value = key;
     }
     if (key) {
-      try { localStorage.setItem(WORKFLOW_SELECTED_TEMPLATE_STORAGE_KEY, key); }
+      try { workspaceStorage().setItem(WORKFLOW_SELECTED_TEMPLATE_STORAGE_KEY, key); }
       catch { /* The selection still remains stable for this mounted panel. */ }
     }
   });
@@ -762,6 +773,28 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
     setTemplateJsonDraft(JSON.stringify(template, null, 2));
   };
 
+  // Only IDs survive a reload here. The authoritative pending operation
+  // and last committed decision also travel with the draft across ports.
+  const outstanding = new Map<string,string>();
+  const examined = new Set<string>();
+  const decisionKey = (draft: WorkflowDraft) => 'workflow-decision:' + JSON.stringify([
+    workflowPrincipal(), draft.desktop_scope?.workspace_id, draft.desktop_scope?.generation, draft.draft_id,
+  ]);
+  const remembered = (key: string) => {
+    try { return outstanding.get(key) || pageStorage().getItem(key); } catch { return outstanding.get(key); }
+  };
+  const forget = (key: string, id: string) => {
+    if (remembered(key) !== id) return;
+    outstanding.delete(key);
+    try { pageStorage().removeItem(key); } catch { /* private window */ }
+  };
+  async function inspectDecision(scope: WorkflowScope, draft: WorkflowDraft, id: string) {
+    const key = decisionKey(draft);
+    const result = await workflowDraftDecision(scope, draft.draft_id, id);
+    if (scopeKey(scope) !== scopeKey(currentScope()) || key !== decisionKey(draft)) return;
+    if (result.decision?.operation_id === id || result.code === 'operation_unknown') forget(key,id);
+    return result;
+  }
   let renderedScopeKey = '';
   const refreshData = async (options: WorkflowRefreshOptions = {}) => {
     if (workflowRefreshInFlight) {
@@ -782,7 +815,8 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
       if (renderedScopeKey !== requestScopeKey || !scope.session_id) {
         setRuns([]);
         setActionFeedback('');
-        setTemplates([]); setDrafts([]);
+        examined.clear();
+        setTemplates([]); setDrafts([]); setDeletedVersions({});
         setSelectedDraftId(''); setSelectedTemplateKey('');
         setDraftScope(requestScopeKey);
         const requested = props.focusRequest;
@@ -805,7 +839,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
         const runRequest = listWorkflowRuns({
           ...scope,
           session_id: props.mode === 'temporary' ? '' : scope.session_id,
-          sync: Boolean(options.sync),
+          sync: !workflowPrincipal() && Boolean(options.sync),
         });
         const draftRequest = listWorkflowDrafts(scope);
         const [templateData, runData, draftData] = options.runsOnly
@@ -826,6 +860,18 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
         const isTemporaryRun = (run: WorkflowRun) => Boolean(run.metadata?.workflow_draft_id || run.metadata?.created_from === 'temporary_workflow_draft');
         const nextRuns = props.mode === 'temporary' ? allRuns.filter(isTemporaryRun) : allRuns.filter(run => !isTemporaryRun(run));
         const allDrafts = Array.isArray(draftData.drafts) ? draftData.drafts : [];
+        if (workflowPrincipal() && props.mode === 'temporary' && !draftAction()) {
+          for (const draft of allDrafts) {
+            const key = decisionKey(draft);
+            const id = remembered(key) || draft.pending?.operation_id;
+            if (!id || examined.has(key + id)) continue;
+            const original = await inspectDecision(scope, draft, id).catch(() => undefined);
+            if (requestScopeKey !== scopeKey(currentScope())) return;
+            if (original) examined.add(key + id);
+            setActionFeedback(original?.decision ? '已找回上次操作的提交记录。' : '未能确认上次提交，已保留原记录。');
+          }
+        }
+        if (requestScopeKey !== scopeKey(currentScope()) || writeVersion !== draftWriteVersion) return;
         // The read can see our own write before the PUT response arrives. Let
         // that response (or its conflict) establish the new base for this row.
         const nextDrafts = props.mode === 'temporary' ? allDrafts.filter(draft => draft.status !== 'published')
@@ -837,6 +883,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
         const nextEnabledTemplates = nextTemplates.filter((item) => item.enabled !== false);
 
         if (templateData) {
+          setDeletedVersions(templateData.deleted_versions || {});
           setTemplates(nextTemplates);
           if (!selectedTemplateKey() && nextTemplates.length > 0) {
             setSelectedTemplateKey((nextEnabledTemplates[0] || nextTemplates[0]).template_key);
@@ -893,9 +940,64 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
   };
 
   const draftVersion = (draft: WorkflowDraft) => ({ expected_revision: draft.revision });
+  const versionOf = (key: string) => {
+    const existing = templates().find(item => item.template_key.toLowerCase() === key.toLowerCase());
+    const deleted = Object.entries(deletedVersions()).find(([old]) => old.toLowerCase() === key.toLowerCase());
+    return existing ? Number(existing.version || 1) : deleted?.[1] || 0;
+  };
+  const templateMutation = (key: string) => workflowPrincipal() ? {
+    ...currentScope(), operation_id: generateId(), expected_template_version: versionOf(key),
+  } : {};
+  const resolvePending = async (draft: WorkflowDraft, action?: 'continue' | 'abandon') => {
+    const scope = currentScope(), pending = draft.pending;
+    if (!pending || draftAction()) return;
+    if (action && !await confirmAction(action === 'continue' ? '按原操作号与原输入继续核实？'
+      : '仅当服务确认操作尚未提交时，放弃这次预留？')) return;
+    if (scopeKey(scope) !== scopeKey(currentScope())) return;
+    setDraftAction('resolve'); setError('');
+    try {
+      const result = await workflowDraftDecision(scope, draft.draft_id, pending.operation_id, action);
+      if (scopeKey(scope) !== scopeKey(currentScope())) return;
+      await refreshData();
+      if (result.decision) forget(decisionKey(draft),pending.operation_id);
+      setActionFeedback(result.decision ? '已核对原操作，流程记录已刷新。' : '操作尚未确认，未发起新一轮。');
+    } catch { setError('无法核实原操作，请保留当前记录。'); }
+    finally { setDraftAction(''); }
+  };
+
+  async function submitDraft<T>(draft: WorkflowDraft,
+      send: (fields: WorkflowScope & { operation_id?: string; expected_revision: number }) => Promise<T>) {
+    const scope = currentScope();
+    if (!workflowPrincipal()) return send({ ...scope, ...draftVersion(draft) });
+    if (draft.pending || draft.check_state) throw Error('请先核对上一次操作或原运行。');
+    const key = decisionKey(draft), prior = remembered(key);
+    const here = () => scopeKey(scope) === scopeKey(currentScope()) && key === decisionKey(draft);
+    if (prior) {
+      const result = await inspectDecision(scope, draft, prior);
+      if (here()) await refreshData();
+      throw Error(result?.decision ? '原操作已提交，请查看结果。' : '请核对原操作，未重复提交。');
+    }
+    const operation_id = generateId();
+    outstanding.set(key, operation_id);
+    try { pageStorage().setItem(key, operation_id); } catch { /* server retains the decision */ }
+    try {
+      const result = await send({ ...scope, operation_id, ...draftVersion(draft) });
+      if (!here()) throw Error('已切换会话，请回原项目查看结果。');
+      forget(key, operation_id);
+      return result;
+    } catch (error) {
+      if (!here()) throw error;
+      const original = await inspectDecision(scope, draft, operation_id).catch(() => undefined);
+      if (here()) await refreshData();
+      if (original?.decision) throw Error('已查到原操作的提交记录，未重复提交。');
+      if (!original || original.code === 'outcome_unknown') throw Error('操作待核实，请检查原记录。');
+      throw error;
+    }
+  }
+
   const handleTemporaryAction = async (action: 'update' | 'confirm' | 'restart') => {
     const old = baseDraft();
-    if (!old || draftAction() || draftConflict()) return;
+    if (!old || draftAction() || draftConflict() || old.pending || old.check_state) return;
     const key = editKey(old);
     const scope = currentScope();
     const stillSelected = () => key === editKey(old) && selectedDraft()?.draft_id === old.draft_id;
@@ -903,7 +1005,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
     try {
       await autosave.pause(key);
       const draft = baseDraft();
-      if (!draft || !stillSelected() || draftConflict()) return;
+      if (!draft || !stillSelected() || draftConflict() || draft.pending || draft.check_state) return;
       if (draft.revision !== old.revision && edit()?.base !== draft) throw new Error('草稿已更新，请核对后再操作。');
       const template = editingTemplate();
       const inputs = workingInputs();
@@ -911,6 +1013,8 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
       if (draft.editor?.error && edit()?.json === undefined) throw new Error(draft.editor.error);
       const input_payload = action === 'update' ? {} : temporaryInputPayload(inputFields(),
         Object.fromEntries(inputFields().map(field => [field.key, inputText(field)])));
+      if (action === 'restart' && workflowPrincipal()
+          && (!await confirmAction('按当前计划和输入新建一轮？上次运行将保留。') || !stillSelected())) return;
       let saved = draft;
       if (draftDirty() || (action === 'update' && edit()?.inputs)) {
         const result = await updateWorkflowDraft(draft.draft_id, {
@@ -932,7 +1036,10 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
         return;
       }
       const start = action === 'restart' ? restartWorkflowDraft : confirmWorkflowDraft;
-      const result = await start(saved.draft_id, { ...scope, ...draftVersion(saved), input_payload });
+      const result = await submitDraft(saved, fields => start(saved.draft_id, {
+        ...fields, input_payload,
+        ...(action === 'restart' && workflowPrincipal() ? { previous_run_id: saved.source_run_id } : {}),
+      }));
       if (scopeKey(scope) === scopeKey(currentScope())) draftWriteVersion++;
       clearEdit(key);
       if (!stillSelected()) return;
@@ -988,7 +1095,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
     const scope = currentScope();
     const here = () => key === editKey(expected) && selectedDraft()?.draft_id === expected.draft_id;
     const copying = expected.status !== 'editing';
-    if (!here() || draftAction() || draftConflict()) return;
+    if (!here() || draftAction() || draftConflict() || expected.pending || expected.check_state) return;
     setDraftAction('restore'); setError(''); setActionFeedback('');
     try {
       await autosave.flush(key);
@@ -1027,10 +1134,11 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
     const key = editKey(draft);
     setDraftAction('save'); setError('');
     try {
-      await saveWorkflowDraftAsTemplateDraft(draft.draft_id, {
-        ...currentScope(), template_key: publishTemplateKey().trim(), display_name: publishName().trim(),
+      await submitDraft(draft, fields => saveWorkflowDraftAsTemplateDraft(draft.draft_id, {
+        ...fields, template_key: publishTemplateKey().trim(), display_name: publishName().trim(),
+        ...(workflowPrincipal() ? { source_run_id: draft.source_run_id, expected_run_version: draft.source_run_version } : {}),
         description: publishDescription().trim(),
-      });
+      }));
       clearEdit(key);
       await refreshData(); setActionFeedback('已保存为当前用户私有草稿');
     } catch (nextError) { setError(nextError instanceof Error ? nextError.message : '保存私有草稿失败'); }
@@ -1041,7 +1149,16 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
     const draft = selectedDraft(); if (!draft) return;
     setDraftAction('publish'); setError('');
     try {
-      const result = await publishWorkflowDraft(draft.draft_id, { ...currentScope(), overwrite });
+      const saved = draft.saved_template;
+      const key = saved?.template_key || '';
+      const version = versionOf(key), scope = currentScope();
+      if (workflowPrincipal() && version && (!await confirmAction('确认在 ' + key + ' 的版本 ' + version
+          + ' 上' + (overwrite ? '覆盖发布' : '重新创建') + '？')
+          || scopeKey(scope) !== scopeKey(currentScope()))) return;
+      const result = await submitDraft(draft, fields => publishWorkflowDraft(draft.draft_id, { ...fields, overwrite,
+        ...(workflowPrincipal() ? { source_run_id: draft.source_run_id, expected_run_version: draft.source_run_version,
+          template_key: key, display_name: saved?.display_name, expected_template_version: version,
+          saved_template_digest: draft.saved_template_digest } : {}) }));
       await refreshData(); setSelectedTemplateKey(result.template.template_key);
       setActionFeedback(
         result.workflow_maturity === 'experimental'
@@ -1332,7 +1449,8 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error('workflow JSON 必须是对象');
       }
-      const saved = await saveWorkflowTemplate(parsed, { overwrite: templateOverwrite() });
+      const saved = await saveWorkflowTemplate(parsed, { overwrite: templateOverwrite(),
+        ...templateMutation(String(parsed.template_key || '')) });
       await refreshData();
       setSelectedTemplateKey(saved.template.template_key);
       setTemplateJsonDraft(JSON.stringify(saved.template, null, 2));
@@ -1355,7 +1473,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
     setActionFeedback('');
     setError('');
     try {
-      await deleteWorkflowTemplate(template.template_key, { force: templateForceDelete() });
+      await deleteWorkflowTemplate(template.template_key, { force: templateForceDelete(), ...templateMutation(template.template_key) });
       setTemplateJsonDraft('');
       setSelectedTemplateKey('');
       await refreshData();
@@ -1617,7 +1735,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
         template_key: templateKey,
         display_name: `${String(snapshot.display_name || run.template_key)} · 已保存`,
         metadata: { ...snapshot.metadata, source_run_id: run.run_id, saved_from_successful_run: true },
-      });
+      }, templateMutation(templateKey));
       await refreshData();
       setSelectedTemplateKey(saved.template.template_key);
       setActionFeedback(`成功流程已保存为 Workflow ${saved.template.template_key}`);
@@ -1681,6 +1799,9 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
         <p>上次刷新：{lastUpdatedAt() || '-'}</p>
       </details>
       <div class="bench-workflow-body space-y-4">
+        <Show when={!canExecute()}>
+          <p class="site-subtle">本站未启用隔离执行。可以编辑草稿和查看已有记录，暂时无法规划或运行工作流。</p>
+        </Show>
         <Show when={error()}>
           <div class="rounded-2xl border border-[#5a1e23] bg-[#201317] px-4 py-3 text-sm text-[#ffb6b0]">{error()}</div>
         </Show>
@@ -1711,7 +1832,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                 <summary>手动新建临时 DAG <small>也可以直接在主界面描述多步任务</small></summary>
                 <div class="workflow-temporary-create">
                   <textarea value={draftGoal()} onInput={event => setDraftGoal(event.currentTarget.value)} placeholder="仅在需要绕过主聊天、直接规划时使用" />
-                  <button disabled={Boolean(draftAction()) || !draftGoal().trim()} onClick={() => void handleCreateTemporaryWorkflow()}>{draftAction() === 'create' ? '规划中…' : '生成临时 DAG'}</button>
+                  <button disabled={!canExecute() || Boolean(draftAction()) || !draftGoal().trim()} onClick={() => void handleCreateTemporaryWorkflow()}>{draftAction() === 'create' ? '规划中…' : '生成临时 DAG'}</button>
                 </div>
               </details>
               <label class="workflow-temporary-import">导入 JSON<input type="file" accept="application/json,.json" disabled={Boolean(draftAction())} onChange={event => void importTemporaryWorkflow(event)} /></label>
@@ -1720,6 +1841,19 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
               </Show>
               <Show when={selectedDraft()}>{draft => <div class="workflow-temporary-meta">
                 <div><strong>{draft().name}</strong><span>修订 {draft().definition?.revision ?? draft().revision} · {draft().model || '当前会话模型'}</span></div>
+                <Show when={workflowPrincipal() && draft().last_decision && !draft().pending}>
+                  <small>最近一次操作记录 · 修订 {draft().last_decision?.revision}</small>
+                </Show>
+                <Show when={draft().pending}>
+                  <div class="workflow-temporary-actions" role="status">
+                    <span>上次操作待核实</span>
+                    <button onClick={() => void resolvePending(draft())}>核对原操作</button>
+                    <button disabled={!canExecute()} onClick={() => void resolvePending(draft(), 'continue')}>按原号继续</button>
+                    <button onClick={() => void resolvePending(draft(), 'abandon')}>放弃未提交操作</button>
+                  </div>
+                </Show>
+                <Show when={draft().check_state}><p role="alert">原运行缺失或关联不可核实，已暂停执行。</p></Show>
+                <Show when={!draft().pending && !draft().check_state}>
                 <Show when={draft().status === 'editing' && !draftConflict()}>
                   <div class="workflow-draft-save" role="status">
                     <span>{draftSave()?.message || (draft().editor?.json_text !== undefined ? '已恢复未完成的编辑'
@@ -1768,14 +1902,14 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                   </Show>
                   <Show when={draft().status === 'editing' && !draftConflict()}>
                     <button disabled={!!draftAction() || (!draftDirty() && !edit()?.inputs)} onClick={() => void handleTemporaryAction('update')}>保存编辑</button>
-                    <button class="bench-action bench-primary" disabled={!!draftAction() || draft().has_other_unfinished_edit || (!!baseDraft()?.editor?.error && edit()?.json === undefined)} onClick={() => void handleTemporaryAction('confirm')}>
+                    <button class="bench-action bench-primary" disabled={!canExecute() || !!draftAction() || draft().has_other_unfinished_edit || (!!baseDraft()?.editor?.error && edit()?.json === undefined)} onClick={() => void handleTemporaryAction('confirm')}>
                       {draftAction() === 'confirm' ? '启动中…' : draftDirty() ? '保存并运行' : '确认并运行'}
                     </button>
                   </Show>
                   <Show when={draftCanRestart()}>
                     <button
                       class="bench-action bench-primary"
-                      disabled={!!actionLoading() || !!draftAction()}
+                      disabled={!canExecute() || !!actionLoading() || !!draftAction()}
                       onClick={() => void handleTemporaryAction('restart')}
                       title="保留旧运行记录，并在当前会话创建新的运行实例"
                     >{draftAction() === 'restart' ? '启动中…' : '重新运行'}</button>
@@ -1806,6 +1940,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                 </Show>
                 <WorkflowDraftHistory scope={currentScope()} draft={draft()} busy={!!draftAction() || draftConflict()}
                   restore={restoreVersion} refresh={() => refreshData({runsOnly: true})}/>
+                </Show>
               </div>}</Show>
             </section>
           }>
@@ -1872,7 +2007,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
               </div>
               <div class="workflow-temporary-run__actions">
                 <button
-                  disabled={actionLoading() !== '' || !workflowStageCanRerun(run(), selectedDraftCheckpointStage())}
+                  disabled={!canExecute() || actionLoading() !== '' || !workflowStageCanRerun(run(), selectedDraftCheckpointStage())}
                   onClick={() => {
                     const checkpoint = selectedDraftCheckpointStage();
                     if (checkpoint) void handleRerunStage(checkpoint.stage_id, run());
@@ -1881,12 +2016,12 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                 >{actionLoading().startsWith('rerun:') ? '恢复中…' : '从断点续跑'}</button>
                 <button
                   class="danger"
-                  disabled={actionLoading() !== '' || ['terminated', 'completed', 'failed', 'cancelled'].includes(String(run().status || '').toLowerCase())}
+                  disabled={!canExecute() || actionLoading() !== '' || ['terminated', 'completed', 'failed', 'cancelled'].includes(String(run().status || '').toLowerCase())}
                   onClick={() => void handleTerminateRun(run())}
                 >{actionLoading() === 'terminate' ? '终止中…' : '终止运行'}</button>
                 <button
                   class="danger"
-                  disabled={actionLoading() !== '' || !workflowRunAllowsHistoryMutation(run())}
+                  disabled={!canExecute() || actionLoading() !== '' || !workflowRunAllowsHistoryMutation(run())}
                   onClick={() => void handleDeleteRun(run())}
                 >{actionLoading() === 'delete-run' ? '删除中…' : '删除运行记录'}</button>
               </div>
@@ -1896,7 +2031,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                     <span>{stage.label || stage.stage_id}</span>
                     <small>{statusLabel(stage.status)}</small>
                     <button
-                      disabled={actionLoading() !== '' || !workflowStageCanRerun(run(), stage)}
+                      disabled={!canExecute() || actionLoading() !== '' || !workflowStageCanRerun(run(), stage)}
                       onClick={() => void handleRerunStage(stage.stage_id, run())}
                     >从此节点续跑</button>
                   </div>
@@ -1907,8 +2042,8 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                   <strong>待处理提案</strong><p class="text-xs">自动审核提出的修订建议在这里处理；查看或隐藏提醒不会批准提案。</p>
                   <For each={pendingWorkflowProposals(run())}>{proposal => <div class="mt-2">
                     <p>{proposal.summary || '请查看提案详情'}</p>
-                    <button disabled={Boolean(actionLoading())} onClick={() => void handleProposalAction(proposal, 'approve')}>批准</button>
-                    <button disabled={Boolean(actionLoading())} onClick={() => void handleProposalAction(proposal, 'reject')}>拒绝</button>
+                    <button disabled={!canExecute() || Boolean(actionLoading())} onClick={() => void handleProposalAction(proposal, 'approve')}>批准</button>
+                    <button disabled={!canExecute() || Boolean(actionLoading())} onClick={() => void handleProposalAction(proposal, 'reject')}>拒绝</button>
                   </div>}</For>
                 </section>
               </Show>
@@ -1965,7 +2100,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                     onClick={() => {
                       void handleCreateRun();
                     }}
-	                    disabled={creating() || !selectedTemplateKey() || !selectedTemplateEnabled() || !String(targetDescription() || '').trim()}
+	                    disabled={!canExecute() || creating() || !selectedTemplateKey() || !selectedTemplateEnabled() || !String(targetDescription() || '').trim()}
 	                  >
                     {creating() ? '创建中...' : selectedTemplateEnabled() ? '创建运行实例' : 'Workflow 已禁用'}
 	                  </button>
@@ -2013,7 +2148,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                       workflowQuestion(stage, {templateKey: pending().templateKey, planRevision: pending().revision,
                         sessionId: pending().scope.session_id, workspaceId: pending().scope.workdir_name})} />
                     <div class="workflow-confirmation-actions">
-                      <button onClick={() => void handleConfirmedCreateRun()} disabled={creating()}>{creating() ? '启动中…' : '确认并启动'}</button>
+                      <button onClick={() => void handleConfirmedCreateRun()} disabled={!canExecute() || creating()}>{creating() ? '启动中…' : '确认并启动'}</button>
                       <button onClick={() => { setPendingCreationConfirmation(null); setActionFeedback('已取消创建，未产生 Workflow 运行记录'); }} disabled={creating()}>取消</button>
                     </div>
                   </div>;
@@ -2177,7 +2312,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                     <button
                       class="rounded-full border border-[#38b46a]/28 bg-[#38b46a]/12 px-3 py-1.5 text-xs font-semibold text-[#9ee6bb] disabled:opacity-50"
                       onClick={() => void handleSaveRunAsTemplate()}
-                      disabled={actionLoading() !== '' || templateActionLoading() !== '' || selectedRun()?.status !== 'completed'}
+                      disabled={!canExecute() || actionLoading() !== '' || templateActionLoading() !== '' || selectedRun()?.status !== 'completed'}
                       title="把本次成功运行使用的计划保存为新的 Workflow 定义"
                     >
                       {templateActionLoading() === 'save' ? '保存中…' : '保存为 Workflow'}
@@ -2189,7 +2324,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                         if (checkpoint) void handleRerunStage(checkpoint.stage_id);
                       }}
                       disabled={
-                        actionLoading() !== ''
+                        !canExecute() || actionLoading() !== ''
                         || !workflowStageCanRerun(selectedRun(), selectedRunCheckpointStage())
                       }
                       title="保留已提交的上游结果，从当前断点重新执行"
@@ -2201,7 +2336,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                       onClick={() => {
                         void handleDeleteRun();
                       }}
-                      disabled={actionLoading() !== '' || !selectedRunAllowsHistoryMutation()}
+                      disabled={!canExecute() || actionLoading() !== '' || !selectedRunAllowsHistoryMutation()}
                       title={selectedRunAllowsHistoryMutation() ? '永久删除当前运行记录' : '请先终止正在执行的运行实例'}
                     >
                       {actionLoading() === 'delete-run' ? '删除中...' : '删除记录'}
@@ -2212,7 +2347,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                         void handleTerminateRun();
                       }}
                       disabled={
-                        actionLoading() !== ''
+                        !canExecute() || actionLoading() !== ''
                         || String(selectedRun()?.status || '').trim().toLowerCase() === 'terminated'
                       }
                       title={String(selectedRun()?.status || '').trim().toLowerCase() === 'terminated' ? '该运行已终止' : '完全终止当前运行'}
@@ -2349,7 +2484,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                                   onClick={() => {
                                     void handleProposalAction(proposal, 'approve');
                                   }}
-                                  disabled={actionLoading() !== ''}
+                                  disabled={!canExecute() || actionLoading() !== ''}
                                 >
                                   批准
                                 </button>
@@ -2358,7 +2493,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                                   onClick={() => {
                                     void handleProposalAction(proposal, 'reject');
                                   }}
-                                  disabled={actionLoading() !== ''}
+                                  disabled={!canExecute() || actionLoading() !== ''}
                                 >
                                   拒绝
                                 </button>
@@ -2494,7 +2629,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                         onClick={() => {
                           void handleStageTransition();
                         }}
-                        disabled={actionLoading() !== '' || !selectedStageId()}
+                        disabled={!canExecute() || actionLoading() !== '' || !selectedStageId()}
                       >
                         {actionLoading() === 'stage' ? '更新中...' : '更新阶段'}
                       </button>
@@ -2504,7 +2639,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                         onClick={() => {
                           void handleExecuteStage();
                         }}
-                        disabled={actionLoading() !== '' || !selectedStageId() || !selectedStageSupportsAutoRun()}
+                        disabled={!canExecute() || actionLoading() !== '' || !selectedStageId() || !selectedStageSupportsAutoRun()}
                       >
                         {actionLoading() === 'execute' ? '执行中...' : '自动运行当前阶段'}
                       </button>
@@ -2732,7 +2867,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                       onClick={() => {
                         void handleAttachCandidate();
                       }}
-                      disabled={actionLoading() !== '' || !candidateId() || !candidateSourceStageId()}
+                      disabled={!canExecute() || actionLoading() !== '' || !candidateId() || !candidateSourceStageId()}
                     >
                       {actionLoading() === 'candidate' ? '写入中...' : '写入候选'}
                     </button>
@@ -2901,7 +3036,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                                   onClick={() => {
                                     void handleRerunStage(stage.stage_id);
                                   }}
-                                  disabled={actionLoading() !== '' || !workflowStageCanRerun(selectedRun(), stage)}
+                                  disabled={!canExecute() || actionLoading() !== '' || !workflowStageCanRerun(selectedRun(), stage)}
                                   title={
                                     workflowStageCanRerun(selectedRun(), stage)
                                       ? '保留上游结果，从这个阶段重新执行'

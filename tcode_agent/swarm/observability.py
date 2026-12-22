@@ -10,15 +10,19 @@ from pathlib import Path
 from typing import Any, Optional
 
 
+from .. import desktop_scope
+
+
 class SwarmTraceStore:
     _LOCK = threading.RLock()
 
     @classmethod
     def _root(cls, workdir: Optional[str]) -> Path:
+        if desktop_scope.managed():
+            desktop_scope.scope(workdir)
+            return desktop_scope.checked(Path(workdir) / ".tcode/runtime/swarm_runs")
         base = Path(workdir or os.environ.get("TCODE_WORKDIR", os.getcwd()))
-        root = base / ".tcode" / "runtime" / "swarm_runs"
-        root.mkdir(parents=True, exist_ok=True)
-        return root
+        return base / ".tcode" / "runtime" / "swarm_runs"
 
     @staticmethod
     def _safe_run_id(run_id: str) -> str:
@@ -26,7 +30,8 @@ class SwarmTraceStore:
 
     @classmethod
     def _path(cls, run_id: str, workdir: Optional[str]) -> Path:
-        return cls._root(workdir) / f"{cls._safe_run_id(run_id)}.json"
+        path = cls._root(workdir) / f"{cls._safe_run_id(run_id)}.json"
+        return desktop_scope.checked(path) if desktop_scope.managed() else path
 
     @classmethod
     def _load_path(cls, path: Path) -> dict[str, Any]:
@@ -38,10 +43,16 @@ class SwarmTraceStore:
 
     @classmethod
     def _save(cls, payload: dict[str, Any], workdir: Optional[str]) -> dict[str, Any]:
+        from ..maintenance.runtime import background_allowed
+        from ..atomic_storage import atomic_write_json
+        if not background_allowed():
+            raise RuntimeError("swarm callbacks are paused")
         path = cls._path(str(payload.get("run_id", "")), workdir)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        if desktop_scope.managed():
+            owner = desktop_scope.scope(workdir)
+            desktop_scope.require(payload.get("desktop_scope") == owner and payload.get("session_id"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(path, payload)
         return payload
 
     @classmethod
@@ -73,6 +84,10 @@ class SwarmTraceStore:
             "metrics": {},
         }
         with cls._LOCK:
+            if desktop_scope.managed():
+                _, owner, _ = desktop_scope.session_record(session_id, directory=workdir)
+                desktop_scope.require(not cls._path(run_id, workdir).exists(), "swarm_id_conflict")
+                payload["desktop_scope"] = owner
             return cls._save(payload, workdir)
 
     @classmethod
@@ -85,6 +100,8 @@ class SwarmTraceStore:
         with cls._LOCK:
             path = cls._path(run_id, workdir)
             payload = cls._load_path(path)
+            if desktop_scope.managed():
+                desktop_scope.require(payload and payload.get("run_id") == run_id, "swarm_unavailable")
             if not payload:
                 payload = {"run_id": run_id, "events": [], "rounds": [], "messages": []}
             updater(payload)
@@ -148,7 +165,11 @@ class SwarmTraceStore:
 
     @classmethod
     def get(cls, run_id: str, *, workdir: Optional[str]) -> Optional[dict[str, Any]]:
-        payload = cls._load_path(cls._path(run_id, workdir))
+        path = cls._path(run_id, workdir)
+        payload = cls._load_path(path)
+        if desktop_scope.managed() and path.exists():
+            desktop_scope.require(payload.get("run_id") == run_id and payload.get("desktop_scope") == desktop_scope.scope(workdir)
+                                  and isinstance(payload.get("events"), list), "unverifiable_record")
         return payload or None
 
     @classmethod
@@ -161,8 +182,17 @@ class SwarmTraceStore:
     ) -> list[dict[str, Any]]:
         records: list[dict[str, Any]] = []
         for path in cls._root(workdir).glob("*.json"):
+            if desktop_scope.managed():
+                try:
+                    desktop_scope.checked(path)
+                except (ValueError, OSError):
+                    continue
             payload = cls._load_path(path)
             if not payload:
+                continue
+            if desktop_scope.managed() and (payload.get("desktop_scope") != desktop_scope.scope(workdir)
+                    or cls._safe_run_id(payload.get("run_id")) != path.stem
+                    or not isinstance(payload.get("events"), list)):
                 continue
             if session_id and str(payload.get("session_id", "")) != session_id:
                 continue

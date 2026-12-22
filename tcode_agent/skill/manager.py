@@ -11,6 +11,7 @@ from pathlib import Path
 
 import yaml
 
+from ..server.server_discovery import configured as named_site
 from ..runtime.registrations import RegistrationDisposer, RegistrationToken
 
 
@@ -128,6 +129,13 @@ class SkillManager(metaclass=WorkspaceRegistryMeta):
         candidates: list[str] = []
         seen: set[str] = set()
 
+        from .. import desktop_scope
+        if desktop_scope.local():
+            root, _ = desktop_scope.identity()
+            path = Path(workdir) if workdir else root
+            if path != root:
+                desktop_scope.scope(path)
+            return list(dict.fromkeys((str(path), str(root))))
         raw_values = [workdir, os.environ.get("TCODE_WORKDIR")]
         if not str(workdir or "").strip():
             raw_values.append(os.getcwd())
@@ -157,8 +165,15 @@ class SkillManager(metaclass=WorkspaceRegistryMeta):
     @classmethod
     async def load(cls, base_dirs: list[str] = None, workdir: str = None):
         """Load skills from directories"""
+        if named_site():
+            # Site approvals are re-read at each use and never populate this
+            # process registry, even on reload or when explicit roots are given.
+            return
         cls._ensure_initialized()
 
+        from .. import desktop_scope
+        if desktop_scope.local():
+            workdir = cls._candidate_roots(workdir)[0]
         if workdir is None:
             workdir = os.getcwd()
         cls._active_workdir = str(Path(workdir).expanduser().resolve())
@@ -221,7 +236,7 @@ class SkillManager(metaclass=WorkspaceRegistryMeta):
                 )
             cls._loaded_roots.add(root)
 
-        if not cls._home_loaded and bool(catalog_config.get("include_home_skills", True)):
+        if not desktop_scope.local() and not cls._home_loaded and bool(catalog_config.get("include_home_skills", True)):
             home_dir = os.path.expanduser("~")
             for search_dir in search_dirs:
                 home_skill_dir = os.path.join(home_dir, search_dir)
@@ -262,6 +277,8 @@ class SkillManager(metaclass=WorkspaceRegistryMeta):
         include_home: bool = False,
     ) -> None:
         """Load skills from exact roots only, without walking parent directories."""
+        if named_site():
+            return
         cls._ensure_initialized()
 
         if roots and not cls._active_workdir:
@@ -339,8 +356,13 @@ class SkillManager(metaclass=WorkspaceRegistryMeta):
             return
 
         # Find all SKILL.md files recursively
-        pattern = os.path.join(directory, "**", "SKILL.md")
-        matches = sorted(glob_module.glob(pattern, recursive=True))
+        from .. import desktop_scope
+        if desktop_scope.local():
+            base = desktop_scope.checked(Path(directory).absolute())
+            matches = [str(desktop_scope.checked(p)) for p in sorted(base.rglob("SKILL.md")) if not p.is_symlink()]
+        else:
+            pattern = os.path.join(directory, "**", "SKILL.md")
+            matches = sorted(glob_module.glob(pattern, recursive=True))
 
         for skill_file in matches:
             try:
@@ -949,6 +971,9 @@ class SkillManager(metaclass=WorkspaceRegistryMeta):
     @classmethod
     def get(cls, name: str) -> Optional[SkillInfo]:
         """Get a skill by name"""
+        if named_site():
+            from .site_catalog import current
+            return current(name)
         direct = cls._skills.get(name)
         if direct is not None:
             return direct
@@ -961,11 +986,16 @@ class SkillManager(metaclass=WorkspaceRegistryMeta):
     @classmethod
     def all(cls) -> list[SkillInfo]:
         """Get all available skills"""
+        if named_site():
+            from .site_catalog import active
+            return active()
         return sorted(cls._skills.values(), key=lambda item: (item.name, item.skill_id))
 
     @classmethod
     def names(cls) -> list[str]:
         """Get all skill names"""
+        if named_site():
+            return sorted(s.name for s in cls.all())
         return sorted(cls._skills.keys())
 
     @classmethod
@@ -1118,6 +1148,18 @@ class SkillManager(metaclass=WorkspaceRegistryMeta):
 
         if not enabled:
             return SkillRouteResult(decision="no-skill")
+        if named_site():
+            from .site_catalog import active
+            allowed = active(workdir, agent_name)
+            if skills is not None:
+                keys = {s.skill_id for s in skills}
+                allowed = [s for s in allowed if s.skill_id in keys]
+            from .runtime_binding import skill_allowed_for_agent
+            allowed = [s for s in allowed if skill_allowed_for_agent(s.skill_id, agent_name, workdir)]
+            hits = cls._legacy_recommend(query=query, agent_name=agent_name, recall_texts=recall_texts,
+                                         limit=limit, skills=allowed)
+            return SkillRouteResult(decision="single" if hits else "no-skill", candidates=hits,
+                                    recommendations=hits, primary_skill=hits[0]["name"] if hits else "")
         config = load_skill_routing_config(workdir or cls._active_workdir)
         routing_cfg = config.get("routing", {}) if isinstance(config.get("routing"), dict) else {}
         routing_mode = str(routing_cfg.get("mode") or "active").strip().lower()

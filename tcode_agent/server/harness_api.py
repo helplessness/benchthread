@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from ..maintenance.runtime import background_allowed
+from ..runtime.deferred import deferred
+
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -25,7 +28,7 @@ from .workspace_scope import (
 
 
 router = APIRouter()
-harness_handoff_store = HarnessHandoffStore()
+harness_handoff_store = deferred(lambda: HarnessHandoffStore(read_only=not background_allowed()))
 
 
 def _guidance_is_pending(session: Session) -> bool:
@@ -105,6 +108,9 @@ async def switch_harness(
     idempotency_key: str = Header(default="", alias="Idempotency-Key"),
 ):
     session = await _owned_session(session_id, request)
+    if payload.target_runtime_id != "tcode-native" or payload.expected_current_runtime_id != "tcode-native":
+        from .desktop_inference import require_local_model
+        require_local_model(session)
     try:
         return await harness_switch_service.switch(
             session=session,

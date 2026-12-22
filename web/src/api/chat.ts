@@ -2,6 +2,7 @@
 import { untrack } from 'solid-js';
 import { confirmModelSwitch } from '../utils/modelSwitchNotice';
 import { AGENT_EVENTS_PROTOCOL_VERSION } from '../protocol/generated';
+import { namedSite, siteSocket } from '../siteSession';
 import { runtimeWebSocketAdapter } from '../protocol/websocketAdapter';
 import { shouldAcceptResponseModel } from '../components/composer/modelSelection';
 import { browserLiveStore } from '../stores/browserLive';
@@ -363,6 +364,9 @@ function markLastAssistantErrorForSession(targetSessionId: string, errorText: st
 }
 
 export type SendMessageOptions = {
+  desktopDraft?: string;
+  siteTurn?: object;
+  onDraftDelivery?: (state: 'sent' | 'rejected' | 'received') => void;
   onNativeReplyCompleted?: (sessionId: string, assistantMessageId: string) => void;
   async_continuation_id?: string;
   selected_skills?: string[];
@@ -444,6 +448,18 @@ export async function sendMessage(message: string, options: SendMessageOptions =
   if (!await confirmModelSwitch(sessionId, selectedModel || currentSession?.model)) throw new Error('已取消使用切换后的模型发送');
   if (currentSessionId() !== sessionId || hasActiveChatSocket(sessionId)) throw new Error('会话状态已改变，请重新发送');
   if (isDesktopPermissionPending(sessionId, selectedRuntimeId)) throw new Error('请先确认桌面权限设置，再发送消息');
+  // Use the version of the displayed conversation. Fetching a fresh token
+  // for an old tab would silently rebase a send onto somebody else's reply.
+  let chatVersion = namedSite ? currentSession?.metadata?.chat_version : undefined;
+  if (namedSite && !chatVersion && !options.async_continuation_id) {
+    const fresh = await getSession(sessionId, { bustCache: true });
+    if (!fresh?.metadata?.chat_version || fresh.messages.length || sessionStore.messages().length) {
+      throw new Error('请重新打开会话并核对草稿后再发送');
+    }
+    chatVersion = fresh.metadata.chat_version;
+  }
+  const protocols = namedSite ? await siteSocket() : undefined;
+  if (currentSessionId() !== sessionId || hasActiveChatSocket(sessionId)) throw new Error('会话状态已改变，请重新发送');
   const clientRequestId = String(options.request_id || generateId()).trim();
   const optimisticUserMessageId = generateId();
   const optimisticAssistantMessageId = generateId();
@@ -478,11 +494,12 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     let settled = false;
     let socketErrored = false;
     let requestSent = false;
+    let admitted = false;
     let deliveredReplyId = '';
     let ws: WebSocket;
     try {
       ws = new WebSocket(
-        `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws/chat?protocol_version=${encodeURIComponent(AGENT_EVENTS_PROTOCOL_VERSION)}`,
+        `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws/chat?protocol_version=${encodeURIComponent(AGENT_EVENTS_PROTOCOL_VERSION)}`, protocols,
       );
     } catch (error) {
       sessionStore.setSessionIsRunning(sessionId, false);
@@ -519,6 +536,10 @@ export async function sendMessage(message: string, options: SendMessageOptions =
       if (!targetSessionId) return false;
       const latest = await getSession(targetSessionId, { bustCache: true });
       if (!latest || !Array.isArray(latest.messages)) return false;
+      if (namedSite && latest.metadata?.chat_version) {
+        sessionStore.setSessions(items => items.map(row => row.session_id === targetSessionId
+          ? { ...row, metadata: { ...row.metadata, chat_version: latest.metadata!.chat_version } } : row));
+      }
       updateSessionMessages(targetSessionId, (current) =>
         mergeAndStabilizeVisibleMessages(current, latest.messages)
       );
@@ -533,6 +554,9 @@ export async function sendMessage(message: string, options: SendMessageOptions =
         selected_skills: options.selected_skills,
         session_id: sessionId,
         request_id: clientRequestId,
+        desktop_draft: options.desktopDraft,
+        site_turn: options.siteTurn,
+        chat_version: chatVersion,
         stream,
         output_format: options.output_format,
         outcome_contract: options.outcome_contract,
@@ -562,6 +586,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
         wiki_context: options.wiki_context,
       }));
       requestSent = true;
+      options.onDraftDelivery?.('sent');
     };
 
     ws.onmessage = async (event) => {
@@ -644,6 +669,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
               const incomingSessionId = String(data.session_id || '').trim();
               // Preserve the optimistic key used by the stream and rewind handlers.
               const modelCallUserId = String(data.user_message_id || '').trim();
+              if (incomingSessionId === sessionId) admitted = true;
               if (modelCallUserId && incomingSessionId === sessionId && selectedRuntimeId === 'tcode-native') {
                 updateSessionMessages(incomingSessionId, messages => messages.map(item =>
                   item.role === 'user' && item.id === optimisticUserMessageId
@@ -823,6 +849,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
             return;
           }
           case 'run_conflict': {
+            options.onDraftDelivery?.('rejected');
             const conflictRunning = Boolean(data.running);
             closeDisposition = conflictRunning ? 'background' : 'terminal';
             if (targetSessionId) {
@@ -1413,6 +1440,14 @@ export async function sendMessage(message: string, options: SendMessageOptions =
             break;
           
           case 'error':
+            options.onDraftDelivery?.('rejected');
+            // Remove only the placeholders for an unaccepted attempt. Never
+            // write its error over the preceding turn's assistant reply.
+            const unsent = (namedSite || !!options.siteTurn) && !admitted;
+            if (unsent && targetSessionId) {
+              updateSessionMessages(targetSessionId, current => current.filter(
+                item => item.id !== optimisticUserMessageId && item.id !== optimisticAssistantMessageId));
+            }
             console.error('Error:', data.error);
             const displayError = formatAgentRunError(data.error);
             closeDisposition = 'terminal';
@@ -1434,7 +1469,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
               );
             }
             if (targetSessionId) {
-              markLastAssistantErrorForSession(targetSessionId, displayError);
+              if (!unsent) markLastAssistantErrorForSession(targetSessionId, displayError);
               sessionStore.setSessionIsRunning(targetSessionId, false);
             }
             if (!targetSessionId) {
@@ -1538,6 +1573,8 @@ export async function sendMessage(message: string, options: SendMessageOptions =
             && selectedRuntimeId === 'tcode-native' && !options.async_continuation_id
             && finishedRun
             && data.role === 'assistant' && assistantMessageId && String(data.content || '').trim();
+          if (namedSite && finishedRun && targetSessionId) await syncSessionSnapshot(targetSessionId);
+          if (terminal?.run_id === clientRequestId && terminal.session_id === targetSessionId) options.onDraftDelivery?.('received');
           ws.close();
           settleResolved();
           if (completedNativeReply) options.onNativeReplyCompleted?.(targetSessionId, assistantMessageId);
@@ -2175,6 +2212,7 @@ export async function getChatRuntimeStatus(sessionId: string): Promise<ChatRunti
 }
 
 export type GuideRunningSessionOptions = {
+  draftHeaders?: Record<string, string>;
   mode?: GuidanceMode;
   interrupt?: boolean;
   cancel_descendants?: boolean;
@@ -2296,6 +2334,7 @@ export async function guideSession(
   const resp = await fetch(`${API_BASE}/api/chat/guide`, {
     method: 'POST',
     headers: {
+      ...options.draftHeaders,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({

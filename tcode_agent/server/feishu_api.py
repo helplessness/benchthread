@@ -527,6 +527,9 @@ async def unbind(request: Request):
 
 
 async def start_managed_feishu() -> None:
+    from ..maintenance.runtime import background_allowed
+    if not background_allowed():
+        return
     # Existing installations remain untouched until someone configures an integration.
     path = Path(ServerState.get_workdir()) / ".tcode" / "feishu-integrations" / "settings.sqlite"
     if not path.exists():

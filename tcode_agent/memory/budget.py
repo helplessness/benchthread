@@ -8,6 +8,7 @@ from pathlib import Path
 
 from ..atomic_storage import atomic_write_json
 from .indexing import persistent_memory_record
+from . import lineage
 
 
 def enforce_memory_budget(entries, base_path, scope="global"):
@@ -37,6 +38,8 @@ def enforce_memory_budget(entries, base_path, scope="global"):
         if size() <= limit:
             break
         original = result[index]
+        if getattr(original, "revision_ref", "") and "[archived:" in original.content:
+            continue
         digest = archive(original)
         changes = {}
         for key, value in persistent_memory_record(original).items():
@@ -48,7 +51,7 @@ def enforce_memory_budget(entries, base_path, scope="global"):
                 changes[key] = [str(item)[:80] for item in value[:8]]
         preview = original.content[:320] + f"\n[archived:{digest}]"
         changes.update(content=preview, search_text=preview, l2_detail=preview, embedding=[])
-        result[index] = replace(original, **changes)
+        result[index] = lineage.archive(original, replace(original, **changes), base_path, digest, scope)
     while size() > limit and len(result) > 1:
         oldest = min(range(len(result)), key=lambda i: result[i].created_at)
         archive(result[oldest])

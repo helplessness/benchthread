@@ -16,6 +16,7 @@ from ..config.options import resolve_option_value
 from ..providers.opencode_go import opencode_go_headers
 from ..runtime.fast_decisions import ENDPOINTS, Jev, valid_jev, vjev_base
 from .config_files import _load_tcode_config
+from ..config.options import has_model_key, model_key
 from .state import ServerState
 
 LOCK = asyncio.Lock()
@@ -80,7 +81,7 @@ def provider(service):
 
 def settings_view(config):
     services = config.get('desktop_model_services', {})
-    rows = [{**s, 'key_saved': s.get('protocol') != 'vjev' and bool(os.environ.get(secret_name(s['id'])))}
+    rows = [{**s, 'key_saved': s.get('protocol') != 'vjev' and has_model_key(secret_name(s['id']), s)}
             for s in services.values()]
     from ..memory.embedding_provider import EmbeddingProvider
     return {'services': rows, 'embedding_local_only': EmbeddingProvider.local_embedding_enabled(), 'default_chat': config.get('model', ''),
@@ -215,10 +216,20 @@ async def model_settings(payload):
             return settings_view(_load_tcode_config(workdir))
         service = None if action == 'reset_decision' else validate_service(payload)
         key = payload.get('api_key')
+        if action == 'save':
+            update = payload.get('key_update')
+            if key is not None or update not in (None, 'stored', 'cleared'):
+                raise HTTPException(400, '请通过桌面设置保管密钥')
+            if update:
+                # The plaintext never rides along with the save request.
+                exists = has_model_key(secret_name(service['id']), service)
+                if exists != (update == 'stored'):
+                    raise HTTPException(409, '密钥状态已变化，请重试')
+                key = True if exists else ''
         local_jev = service is not None and service['protocol'] == 'vjev'
         if local_jev and key is not None:
             raise HTTPException(400, '自托管 vJev 使用无密钥连接，请勿填写密钥')
-        if key is not None and (not isinstance(key, str) or len(key) > 8192 or '\n' in key or '\r' in key):
+        if action != 'save' and key is not None and (not isinstance(key, str) or len(key) > 8192 or '\n' in key or '\r' in key):
             raise HTTPException(400, '密钥格式无效')
         if action == 'test':
             # Never use another saved service's key for an edited endpoint.
@@ -226,7 +237,7 @@ async def model_settings(payload):
                 old = _load_tcode_config(workdir).get('desktop_model_services', {}).get(service['id'])
                 if not old or old['base_url'] != service['base_url'] or old['protocol'] != service['protocol']:
                     raise HTTPException(400, '地址或协议已改变，请重新填写密钥再测试')
-                key = os.environ.get(secret_name(service['id']), '')
+                key = model_key(secret_name(service['id']), base_url=service['base_url'])
             return await probe(service, key, payload.get('model_id') or service['models'][0])
         if action not in {'save', 'default', 'reset_decision'} or (action != 'save' and key is not None):
             raise HTTPException(400, '未知操作')
@@ -270,7 +281,7 @@ async def model_settings(payload):
                 if key == '' and prior and action == 'save':
                     if str(stored.get('decision_model', '')).startswith(prefix):
                         stored.pop('decision_model', None)
-                elif not local_jev and not (key if key is not None else prior and os.environ.get(secret_name(service['id']))):
+                elif not local_jev and not (key if key is not None else prior and has_model_key(secret_name(service['id']), service)):
                     raise HTTPException(400, '请填写 Jev 服务密钥后再启用')
                 else:
                     stored['decision_model'] = prefix + model
@@ -284,6 +295,4 @@ async def model_settings(payload):
             elif service['kind'] == 'embedding' and prior != service and str(stored.get('desktop_embedding_default', '')).startswith(service['id'] + '/'):
                 raise HTTPException(400, '请添加新服务并切换默认模型；当前默认嵌入服务保持不变，以免静默改变索引来源')
             atomic_write_json(path, stored)
-        if key is not None:
-            os.environ[secret_name(service['id'])] = key
         return {**settings_view(_load_tcode_config(workdir)), 'message': '已保存。更换嵌入模型后请重建相关向量索引；不会自动删除或重建已有数据。' if service['kind'] == 'embedding' and action == 'default' else '已保存，后续新任务使用新配置；进行中的任务不受影响。'}

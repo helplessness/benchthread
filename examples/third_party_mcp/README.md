@@ -1,5 +1,6 @@
 # 第三方 MCP 示例
 
+- [给自建 Web 启用站点计算](SITE_COMPUTE.md) 由站点管理员配置。用户使用本站账号提交和取回结果。
 - [最小异步求和](json-async/README.md)：只收发 JSON，不需要 Artifact 或文件 SDK。
 
 - `direct-plugin/`：常规 MCP 插件，通过 `mcpServers` 直接连接。

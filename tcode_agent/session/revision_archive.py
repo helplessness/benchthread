@@ -154,7 +154,9 @@ class RevisionArchiveStore:
             if value:
                 clauses.append(f"r.{field} = ?")
                 parameters.append(value)
-        if limit is not None:
+        from ..server.server_discovery import configured
+        bounded = limit is not None and not configured()
+        if bounded:
             parameters.append(min(200, max(1, int(limit))))
         connection = cls._connect(workdir)
         try:
@@ -162,11 +164,19 @@ class RevisionArchiveStore:
                 f"""SELECT r.id, r.session_id, r.revision, r.archived_at,
                            r.message_count, r.archive_path, r.search_text
                     FROM revisions r{join} WHERE {' AND '.join(clauses)}
-                    ORDER BY r.revision DESC {"LIMIT ?" if limit is not None else ""}""",
+                    ORDER BY r.revision DESC {"LIMIT ?" if bounded else ""}""",
                 parameters,
             ).fetchall()
         finally:
             connection.close()
+        if configured():
+            visible = []
+            for row in rows:
+                if cls.read(session_id=session_id, revision=row["revision"], owner=owner, workdir=workdir):
+                    visible.append(row)
+                    if limit is not None and len(visible) >= limit:
+                        break
+            rows = visible
         return [
             {
                 "archive_revision_id": int(row["id"]),
@@ -217,6 +227,9 @@ class RevisionArchiveStore:
         payload = json.loads(raw)
         if str(payload.get("session", {}).get("id") or "") != str(session_id) or int(payload.get("revision", 0)) != int(revision):
             raise RuntimeError("session revision archive identity mismatch")
+        from ..server import site_history
+        if not site_history.archive_allowed(payload, session_id, owner):
+            return None
         return payload
 
     @classmethod

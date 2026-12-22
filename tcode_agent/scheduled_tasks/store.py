@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from ..sqlite_runtime import connect as sqlite_connect
+from ..server.server_discovery import configured as named_site
 from .schedule import ScheduleValidationError, compute_next_run, feishu_notification, notification_policy
 from .notifications import ResultEvidence, notification_decision
 
@@ -26,6 +27,24 @@ def _loads(value: Any, default: Any) -> Any:
     except Exception:
         return default
     return parsed if isinstance(parsed, type(default)) else default
+
+
+def _grant(conn, key, tenant, user):
+    if not named_site():
+        return
+    from ..server.site_policy import authority, schedules_enabled
+    epoch = authority(tenant, user)
+    if not schedules_enabled() or not epoch:
+        raise RuntimeError("本站计划未启用或授权已失效")
+    conn.execute("INSERT OR REPLACE INTO site_schedule_grants VALUES (?,?)", (key, epoch))
+
+
+def _allowed(conn, key, tenant, user):
+    if not named_site():
+        return True
+    from ..server.site_policy import authority, schedules_enabled
+    current = conn.execute("SELECT epoch FROM site_schedule_grants WHERE id=?", (key,)).fetchone()
+    return bool(schedules_enabled() and current and current[0] == authority(tenant, user))
 
 
 class ScheduledTaskStore:
@@ -154,6 +173,8 @@ class ScheduledTaskStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_scheduled_feishu_pending ON scheduled_task_runs"
                          "(tenant_id,user_id,started_at) WHERE feishu_status='pending'")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_scheduled_notifications_run ON scheduled_notifications(run_id)")
+            if named_site():
+                conn.execute("CREATE TABLE IF NOT EXISTS site_schedule_grants(id TEXT PRIMARY KEY, epoch TEXT NOT NULL)")
             conn.commit()
 
     @staticmethod
@@ -189,6 +210,10 @@ class ScheduledTaskStore:
         # submits a recipient, or the user switches robots after the preview.
         scope = self._new_feishu_scope(spec, tenant_id, user_id, workspace_id)
         with self._lock, self._connect() as conn:
+            if named_site():
+                conn.execute("DELETE FROM site_schedule_grants WHERE id IN "
+                             "(SELECT 'draft:'||token FROM scheduled_task_drafts WHERE expires_at<=?)", (now,))
+                _grant(conn, "draft:" + token, tenant_id, user_id)
             conn.execute("DELETE FROM scheduled_task_drafts WHERE expires_at <= ?", (now,))
             conn.execute(
                 """
@@ -261,6 +286,10 @@ class ScheduledTaskStore:
                 conn.execute("DELETE FROM scheduled_task_drafts WHERE token = ?", (token,))
                 conn.commit()
                 raise ValueError("确认信息已过期，请重新创建预览")
+            if not _allowed(conn, "draft:" + token, tenant_id, user_id):
+                raise RuntimeError("旧确认授权已失效，请重新创建预览")
+            if named_site():
+                conn.execute("DELETE FROM site_schedule_grants WHERE id=?", ("draft:" + token,))
             spec = _loads(row["spec_json"], {})
             # Confirmation is the creation boundary. Relative delays and the
             # next occurrence of recurring schedules are recalculated here.
@@ -338,6 +367,7 @@ class ScheduledTaskStore:
             """,
             values,
         )
+        _grant(conn, task_id, tenant_id, user_id)
         row = conn.execute("SELECT * FROM scheduled_tasks WHERE id = ?", (task_id,)).fetchone()
         return self._task_from_row(row) or {}
 
@@ -492,6 +522,10 @@ class ScheduledTaskStore:
                 raise RuntimeError("任务已变更或正在执行，请刷新后重试")
             if scope == "":
                 self._cancel_feishu(conn, task_id)
+            if named_site() and task["status"] != "active":
+                raise RuntimeError("请逐项确认未来的计划，已终结的计划不能重开")
+            if not _allowed(conn, task_id, tenant_id, task["user_id"]):
+                raise RuntimeError("计划授权已失效")
             conn.commit()
         updated = self.get_task(task_id, tenant_id=tenant_id, user_id=user_id)
         if updated is None:
@@ -517,7 +551,8 @@ class ScheduledTaskStore:
         current_status = str(task.get("status") or "")
         if status == "paused" and current_status != "active":
             raise ValueError("只有运行中的任务可以暂停")
-        if status == "active" and current_status != "paused":
+        if status == "active" and current_status != "paused" and not (
+                named_site() and current_status == "tenant_suspended"):
             raise ValueError("只有已暂停的任务可以恢复")
         resolved_next = next_run_at if status == "active" else task.get("next_run_at")
         with self._lock, self._connect() as conn:
@@ -531,6 +566,12 @@ class ScheduledTaskStore:
             )
             if changed.rowcount != 1:
                 raise RuntimeError("任务已变更或正在执行，请刷新后重试")
+            if named_site() and status == "active":
+                if (not next_run_at or next_run_at <= time.time() or
+                        (task["schedule_type"] in ("at", "delay") and
+                         (task.get("next_run_at") or 0) <= time.time())):
+                    raise ValueError("只能逐项授权尚未到期的计划")
+                _grant(conn, task_id, tenant_id, task["user_id"])
             conn.commit()
         return self.get_task(task_id, tenant_id=tenant_id, user_id=user_id) or {}
 
@@ -574,6 +615,10 @@ class ScheduledTaskStore:
             for task_id in {row["task_id"] for row in running}:
                 task = conn.execute("SELECT * FROM scheduled_tasks WHERE id = ?", (task_id,)).fetchone()
                 if not task or task["deleted_at"] is not None:
+                    continue
+                if not _allowed(conn, task_id, task["tenant_id"], task["user_id"]):
+                    conn.execute("UPDATE scheduled_tasks SET status='tenant_suspended',claimed_at=NULL,"
+                                 "updated_at=? WHERE id=?", (now, task_id))
                     continue
                 status = task["status"]
                 next_run = task["next_run_at"]
@@ -631,6 +676,11 @@ class ScheduledTaskStore:
         trigger: str,
     ) -> dict[str, Any] | None:
         now = time.time()
+        if named_site() and (task["status"] != "active" or
+                not _allowed(conn, task["id"], task["tenant_id"], task["user_id"])):
+            conn.execute("UPDATE scheduled_tasks SET status='tenant_suspended',updated_at=? "
+                         "WHERE id=? AND status='active' AND claimed_at IS NULL", (now, task["id"]))
+            return None
         updated = conn.execute(
             """
             UPDATE scheduled_tasks SET claimed_at = ?, updated_at = ?
@@ -657,6 +707,10 @@ class ScheduledTaskStore:
                 now,
             ),
         )
+        if named_site():
+            # A new grant for the same task must never authorize an old notification.
+            conn.execute("INSERT INTO site_schedule_grants SELECT ?,epoch FROM site_schedule_grants WHERE id=?",
+                         ("run:" + run_id, task["id"]))
         task_data = self._task_from_row(task) or {}
         return {"run_id": run_id, "task": task_data, "trigger": trigger}
 
@@ -747,6 +801,8 @@ class ScheduledTaskStore:
             if task is None:
                 conn.rollback()
                 raise KeyError("任务不存在")
+            if not _allowed(conn, task["id"], task["tenant_id"], task["user_id"]):
+                raise RuntimeError("计划授权已撤销")
             success = run_status == "succeeded"
             terminal_status = "completed" if success else run_status
             safe_output = str(output or "")[:100_000]
@@ -876,7 +932,7 @@ class ScheduledTaskStore:
 
     def pending_feishu(self, tenant: str, user: str, workspace: str, scope: str,
                        run_id: str = "") -> list[dict[str, Any]]:
-        if not scope:
+        if not scope or named_site():
             return []
         with self._lock, self._connect() as conn:
             rows = conn.execute("""
@@ -1134,12 +1190,65 @@ class ScheduledTaskStore:
             ).fetchone()
         return row is not None
 
+    def suspend_scope(self, tenant: str = "", user: str = "") -> int:
+        """Revoke claims, late results and confirmation tokens in one SQLite transaction."""
+        if not named_site():
+            raise RuntimeError("not a managed site")
+        match = "(?='' OR tenant_id=?) AND (?='' OR user_id=?)"
+        args = (tenant, tenant, user, user)
+        at = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE scheduled_task_runs SET status='interrupted',finished_at=? "
+                         "WHERE status='running' AND " + match, (at, *args))
+            count = conn.execute("UPDATE scheduled_tasks SET status='tenant_suspended',claimed_at=NULL,"
+                                 "updated_at=? WHERE status='active' AND " + match, (at, *args)).rowcount
+            conn.execute("DELETE FROM site_schedule_grants WHERE id IN "
+                         "(SELECT id FROM scheduled_tasks WHERE " + match +
+                         " UNION SELECT 'draft:'||token FROM scheduled_task_drafts WHERE " + match +
+                         " UNION SELECT 'run:'||id FROM scheduled_task_runs WHERE " + match + ")",
+                         (*args, *args, *args))
+            conn.execute("DELETE FROM scheduled_task_drafts WHERE " + match, args)
+            conn.commit()
+            return count
+
+    def notification_epoch(self, task: dict, run_id: str) -> str:
+        """Deliver only the original run to its still-authorized owner and source."""
+        from ..server.site_policy import authority
+        tenant, user = task["tenant_id"], task["user_id"]
+        with self._lock, self._connect() as conn:
+            row = conn.execute("""
+                SELECT g.epoch FROM site_schedule_grants g
+                JOIN scheduled_tasks t ON g.id=t.id JOIN scheduled_task_runs r ON r.task_id=t.id
+                JOIN site_schedule_grants original ON original.id='run:'||r.id AND original.epoch=g.epoch
+                WHERE r.id=? AND r.notification_sent=1 AND t.id=? AND t.tenant_id=? AND t.user_id=?
+                AND t.workspace_id=? AND COALESCE(t.source_session_id,'')=? AND t.deleted_at IS NULL
+                """, (run_id, task["id"], tenant, user, task["workspace_id"],
+                      task.get("source_session_id") or "")).fetchone()
+            return row[0] if row and row[0] == authority(tenant, user) else ""
+
+    def authorized_claim(self, run_id: str, task: dict) -> bool:
+        if not named_site():
+            return True
+        with self._lock, self._connect() as conn:
+            current = conn.execute(
+                "SELECT t.* FROM scheduled_tasks t JOIN scheduled_task_runs r ON r.task_id=t.id "
+                "WHERE r.id=? AND r.status='running' AND t.status='active' AND t.id=?",
+                (run_id, task["id"])).fetchone()
+            if not current:
+                return False
+            actual = self._task_from_row(current)
+            return all(actual[k] == task.get(k) for k in actual if k not in {"updated_at", "claimed_at", "claimed"}) and (
+                _allowed(conn, current["id"], current["tenant_id"], current["user_id"]))
+
     def set_tenant_suspended(self, *, tenant_id: str, suspended: bool) -> int:
         """Pause or resume only tasks whose state was changed by tenant suspension."""
 
         normalized_tenant = str(tenant_id or "").strip()
         if not normalized_tenant:
             raise ValueError("tenant_id is required")
+        if named_site():
+            return self.suspend_scope(normalized_tenant) if suspended else 0
         source, target = (
             ("active", "tenant_suspended")
             if suspended

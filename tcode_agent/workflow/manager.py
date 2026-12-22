@@ -15,6 +15,7 @@ from typing import Any, Literal, Optional
 
 from .markers import MAX_RAW_MARKER_CHARS
 from .models import WorkflowCandidate, WorkflowProposal, WorkflowRun, WorkflowStageState, WorkflowTemplate
+from .. import desktop_scope as desktop
 from .registry import WorkflowTemplateRegistry
 from .input_bindings import request_binding_field
 from .delivery import build_workflow_delivery_record
@@ -40,7 +41,7 @@ def _recovery_phase(run: WorkflowRun) -> _RecoveryPhase | None:
 def _append_research_workflow_snapshot(
     run: WorkflowRun,
     workdir: Optional[str | Path],
-) -> None:
+) -> bool:
     """Best-effort workflow lifecycle projection into the Research Journal."""
 
     try:
@@ -49,7 +50,7 @@ def _append_research_workflow_snapshot(
 
         settings = load_research_settings()
         if not settings.journal_active:
-            return
+            return True
         metadata = dict(getattr(run, "metadata", {}) or {})
         owner = {
             "tenant_id": str(metadata.get("tenant_id") or ""),
@@ -158,9 +159,10 @@ def _append_research_workflow_snapshot(
                     stable_state_version=f"{run_status}:{generation}",
                 ),
             )
-        ResearchEventSink.append_many(events, workdir=resolved_workdir, settings=settings)
+        written = ResearchEventSink.append_many(events, workdir=resolved_workdir, settings=settings)
+        return len(written) == len(events)
     except Exception:
-        pass
+        return False
 
 
 class WorkflowVersionConflictError(ValueError):
@@ -216,12 +218,17 @@ class WorkflowRunManager:
 
     @classmethod
     def _storage_root(cls, workdir: Optional[str | Path] = None) -> Path:
+        if desktop.managed():
+            desktop.scope(workdir)
+            return desktop.checked(Path(workdir) / ".tcode/workflow/runs")
         return cls._normalize_workdir(workdir) / ".tcode" / "workflow" / "runs"
 
     @classmethod
     def _run_path(cls, run_id: str, workdir: Optional[str | Path] = None) -> Path:
         root = cls._storage_root(workdir).resolve()
         normalized = cls._normalize_run_id(run_id)
+        if desktop.managed():
+            return desktop.checked(root / f"{normalized}.json")
         path = (root / f"{normalized}.json").resolve()
         try:
             path.relative_to(root)
@@ -265,16 +272,22 @@ class WorkflowRunManager:
                 if stored.get("metadata", {}).get("terminated") and (run.status != "terminated" or not run.metadata.get("terminated")):
                     raise ValueError("workflow has been terminated; late results cannot restart it")
 
+            if desktop.managed():
+                from .desktop_actions import validate_write
+                validate_write(run, workdir, not was_existing)
             run.version = max(1, int(getattr(run, "version", 1) or 1))
             if increment_version:
                 run.version += 1
             run.touch()
             run.metadata["delivery_record"] = build_workflow_delivery_record(run)
-            payload = json.dumps(run.to_dict(), ensure_ascii=False, indent=2)
+            from ..maintenance.paths import write_json
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-            tmp_path.write_text(payload, encoding="utf-8")
-            os.replace(tmp_path, path)
+            write_json(path, run.to_dict())
+            if desktop.managed() and run.metadata.get("workflow_draft_id"):
+                if not was_existing:
+                    return run  # reserved only, no projection until linked
+                from .desktop_actions import terminal
+                terminal(run, workdir)
             if increment_version or not was_existing:
                 _append_research_workflow_snapshot(run, workdir)
             return run
@@ -286,6 +299,7 @@ class WorkflowRunManager:
         workdir: Optional[str | Path] = None,
         *,
         expected_version: Optional[int] = None,
+        include_pending: bool = False,
     ) -> Optional[WorkflowRun]:
         with cls._LOCK:
             path = cls._run_path(run_id, workdir)
@@ -298,6 +312,10 @@ class WorkflowRunManager:
             if not isinstance(payload, dict):
                 return None
             run = WorkflowRun.from_dict(payload)
+            if desktop.managed():
+                from .desktop_actions import visible
+                if run.run_id != run_id or not include_pending and not visible(run, workdir):
+                    return None
             if expected_version is not None and int(run.version) != int(expected_version):
                 raise WorkflowVersionConflictError(expected_version=int(expected_version), actual_version=int(run.version))
             return run
@@ -620,7 +638,8 @@ class WorkflowRunManager:
         run.metadata["template_version"] = str(
             (template.metadata or {}).get("version") or "1"
         )
-        return cls._save(run, workdir, increment_version=False)
+        return cls._save(run, workdir, increment_version=False,
+                         expected_version=0 if desktop.managed() else None)
 
     @classmethod
     def reject_run_inputs(
@@ -910,7 +929,11 @@ class WorkflowRunManager:
             path = cls._run_path(run.run_id, workdir)
             if not path.exists():
                 raise KeyError(f"workflow run not found: {run_id}")
-            path.unlink()
+            if desktop.managed() and run.metadata.get("workflow_draft_id"):
+                from .desktop_actions import remove_run
+                remove_run(run, workdir)
+            else:
+                path.unlink()
             return run
 
     @classmethod
@@ -927,7 +950,12 @@ class WorkflowRunManager:
         root = cls._storage_root(workdir)
         items: list[WorkflowRun] = []
         for path in sorted(root.glob("*.json")):
-            run = cls._load(path.stem, workdir)
+            try:
+                run = cls._load(path.stem, workdir)
+            except (ValueError, OSError, TypeError, KeyError):
+                if desktop.managed():
+                    continue
+                raise
             if run is None:
                 continue
             if session_id and run.session_id != str(session_id):

@@ -76,6 +76,12 @@ def _resolve_provider_selection(
     }
 
 
+def create_site_provider(target, approved, signature) -> LLMProvider:
+    """A single, explicitly approved native chat turn. Never a global default."""
+    from .site import SiteProvider
+    return SiteProvider(target, approved, signature)
+
+
 def create_provider(
     workdir: Optional[str] = None,
     model_ref: Optional[str] = None,
@@ -84,6 +90,8 @@ def create_provider(
     single_attempt: bool = False,
 ) -> LLMProvider:
     """Create provider from tcode.json model/provider config."""
+    if str(model_ref or "").strip().startswith("site:"):
+        raise ValueError("站点模型需要本机确认每次发送的内容")
     selection = _resolve_provider_selection(workdir=workdir, model_ref=model_ref)
 
     provider_id = str(selection.get("provider_id") or "").strip()
@@ -166,6 +174,8 @@ def create_provider(
 
 def clone_provider(provider: LLMProvider) -> LLMProvider:
     """Clone provider for sub-agent use to avoid stream/session conflicts."""
+    if str(getattr(provider, "model_ref", "")).startswith("site:"):
+        raise ValueError("站点推理授权不可转交子任务")
     if getattr(provider, "_web_managed", False):
         from .web_model_transport import guarded_client, allow_local_models
         options = dict(

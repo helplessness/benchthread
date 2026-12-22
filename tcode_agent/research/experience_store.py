@@ -33,7 +33,10 @@ _ACTIVE_SCOPE = (
 _MAX_LIST_ITEMS = 5000
 
 
-def _owner(tenant_id: str, user_id: str, workspace_id: str) -> tuple[str, str, str]:
+def _owner(tenant_id: str, user_id: str, workspace_id: str, workdir: str | None) -> tuple[str, str, str]:
+    from .. import desktop_scope
+    desktop_scope.logical_owner(dict(tenant_id=tenant_id, user_id=user_id, workspace_id=workspace_id,
+                                     workdir=workdir))
     value = tuple(str(item or "").strip() for item in (tenant_id, user_id, workspace_id))
     if any(not item for item in value):
         raise ValueError("tenant_id, user_id and workspace_id are required")
@@ -93,7 +96,7 @@ class ResearchExperienceStore:
         settings: ResearchSettings | None = None,
         expected_revision: int | None = None,
     ) -> tuple[ResearchExperienceItem, bool]:
-        owner = _owner(tenant_id, user_id, workspace_id)
+        owner = _owner(tenant_id, user_id, workspace_id, workdir)
         normalized_kind = str(kind or "").strip().lower()
         normalized_summary_state = str(summary_state or "").strip().lower()
         normalized_durability = str(durability or "").strip().lower()
@@ -273,7 +276,7 @@ class ResearchExperienceStore:
         workdir: str | None = None,
         settings: ResearchSettings | None = None,
     ) -> ResearchExperienceItem | None:
-        owner = _owner(tenant_id, user_id, workspace_id)
+        owner = _owner(tenant_id, user_id, workspace_id, workdir)
         resolved = settings or load_research_settings()
         connection = cls._connect(workdir, resolved)
         try:
@@ -297,7 +300,7 @@ class ResearchExperienceStore:
         workdir: str | None = None,
         settings: ResearchSettings | None = None,
     ) -> ResearchExperienceItem | None:
-        owner = _owner(tenant_id, user_id, workspace_id)
+        owner = _owner(tenant_id, user_id, workspace_id, workdir)
         resolved = settings or load_research_settings()
         connection = cls._connect(workdir, resolved)
         try:
@@ -323,7 +326,7 @@ class ResearchExperienceStore:
     ) -> list[ResearchExperienceItem]:
         """Return current Episode-derived items for one logical Episode only."""
 
-        owner = _owner(tenant_id, user_id, workspace_id)
+        owner = _owner(tenant_id, user_id, workspace_id, workdir)
         resolved = settings or load_research_settings()
         connection = cls._connect(workdir, resolved)
         try:
@@ -361,7 +364,7 @@ class ResearchExperienceStore:
         workdir: str | None = None,
         settings: ResearchSettings | None = None,
     ) -> list[ResearchExperienceItem]:
-        owner = _owner(tenant_id, user_id, workspace_id)
+        owner = _owner(tenant_id, user_id, workspace_id, workdir)
         clauses = ["e.tenant_id=?", "e.user_id=?", "e.workspace_id=?"]
         params: list[Any] = [*owner]
         join = ""
@@ -425,7 +428,7 @@ class ResearchExperienceStore:
 
         Return None for an empty project scope so callers can use older Episode data.
         """
-        owner = _owner(tenant_id, user_id, workspace_id)
+        owner = _owner(tenant_id, user_id, workspace_id, workdir)
         where_owner = "e.tenant_id=? AND e.user_id=? AND e.workspace_id=?"
         with closing(cls._connect(workdir, settings)) as connection, connection:
             connection.execute("BEGIN")
@@ -475,7 +478,7 @@ class ResearchExperienceStore:
         workdir: str | None = None,
         settings: ResearchSettings | None = None,
     ) -> dict[str, Any]:
-        owner = _owner(tenant_id, user_id, workspace_id)
+        owner = _owner(tenant_id, user_id, workspace_id, workdir)
         resolved = settings or load_research_settings()
         connection = cls._connect(workdir, resolved)
         try:

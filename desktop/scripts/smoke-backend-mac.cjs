@@ -17,11 +17,12 @@ async function main() {
   if (fs.existsSync(path.join(configRoot, 'templates'))) {
     throw new Error('Packaged backend contains source deployment templates');
   }
-  const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-packaged-backend-'));
-  const logPath = path.join(runtimeRoot, 'backend.log');
+  const testRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-packaged-backend-'));
+  const runtimeRoot = path.join(testRoot, 'runtime');
+  const logPath = path.join(testRoot, 'backend.log');
   let backend;
   try {
-    const config = path.join(runtimeRoot, 'config');
+    const config = path.join(testRoot, 'config');
     fs.mkdirSync(config);
     fs.writeFileSync(path.join(config, 'plugins.json'), JSON.stringify({ plugins: [{
       name: 'paper-research-workflow', enabled: true,
@@ -33,16 +34,15 @@ async function main() {
       logPath,
       backendExecutable,
       environment: {
-        HOME: runtimeRoot,
-        TMPDIR: runtimeRoot,
+        HOME: testRoot,
+        TMPDIR: testRoot,
+        TCODE_DESKTOP_TEST_INSTANCE: '1', TCODE_DESKTOP_FIXTURE_DIR: config,
         PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
-        TCODE_BOOTSTRAP_EMAIL: 'packaged-smoke@example.test',
-        TCODE_BOOTSTRAP_PASSWORD: 'packaged-smoke-password',
         TCODE_DESKTOP_PAUSE_REMOTE_SERVICES: '1',
       },
     });
     const origin = await backend.ready;
-    const headers = { Cookie: `tcode_desktop_gate=${backend.token}` };
+    const headers = { Origin: origin, Cookie: `tcode_desktop_gate=${backend.token}` };
     const get = pathname => fetch(new URL(pathname, origin), {
       headers, signal: AbortSignal.timeout(10_000),
     });
@@ -86,7 +86,7 @@ async function main() {
     throw error;
   } finally {
     await backend?.stop();
-    fs.rmSync(runtimeRoot, { recursive: true, force: true });
+    fs.rmSync(testRoot, { recursive: true, force: true });
   }
 }
 

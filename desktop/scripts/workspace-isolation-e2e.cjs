@@ -2,10 +2,8 @@
 const {app,dialog,background}=require('./test-electron.cjs');
 const fs=require('node:fs'), path=require('node:path'), http=require('node:http'), assert=require('node:assert/strict');
 const instances=require('../test-instance.cjs');
-const identity={email:'isolation@example.invalid',password:require('node:crypto').randomUUID(),userId:'fixture'};
-const fixture=instances.createTestInstance(app.getPath('temp'),process.env,identity);
-fixture.environment.TCODE_AUTH_REQUIRED='0';
-instances.createTestInstance=()=>fixture; instances.readTestLogin=()=>identity;
+const fixture=instances.createTestInstance(app.getPath('temp'),process.env);
+instances.createTestInstance=()=>fixture;
 const roots=['workspace-A','workspace-B'].map(name=>{const dir=path.join(fs.realpathSync(fixture.root),name);fs.mkdirSync(dir);fs.writeFileSync(path.join(dir,'project-only.txt'),name);return dir});
 const evidence=path.join(fixture.root,'evidence');fs.mkdirSync(evidence);
 const checks=[];const pass=x=>{checks.push(x);console.log('PASS: '+x)};
@@ -120,4 +118,4 @@ app.on('browser-window-created',(_,win)=>win.webContents.on('did-finish-load',as
  finally{clearTimeout(timeout);provider.close();app.quit()}
 }));
 process.argv.push('--test-instance');
-provider.listen(0,'127.0.0.1',()=>{const config=fixture.environment.TCODE_CONFIG_ROOT;fs.mkdirSync(config,{recursive:true});fs.writeFileSync(path.join(config,'tcode.json'),JSON.stringify({model:'fixture/offline',provider:{fixture:{npm:'@ai-sdk/openai-compatible',name:'本地测试模型',options:{baseURL:'http://127.0.0.1:'+provider.address().port+'/v1',apiKey:'fixture'},models:{offline:{name:'本地测试模型'}}}}}));require('../main.cjs')});
+provider.listen(0,'127.0.0.1',()=>{const config=fixture.environment.TCODE_DESKTOP_FIXTURE_DIR;fs.mkdirSync(config,{recursive:true});fs.writeFileSync(path.join(config,'tcode.json'),JSON.stringify({model:'fixture/offline',provider:{fixture:{npm:'@ai-sdk/openai-compatible',name:'本地测试模型',options:{baseURL:'http://127.0.0.1:'+provider.address().port+'/v1',apiKey:'fixture'},models:{offline:{name:'本地测试模型'}}}}}));require('../main.cjs')});

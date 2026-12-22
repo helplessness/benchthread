@@ -209,6 +209,9 @@ class HarnessRuntimeRegistry:
             self._accepted_records[runtime_id] = record
 
     def discover(self) -> list[HarnessRuntimeRecord]:
+        from ..maintenance.runtime import background_allowed
+        if not background_allowed():
+            return self.records()
         if self._discovery_complete:
             return self.records()
         self._discovery_complete = True

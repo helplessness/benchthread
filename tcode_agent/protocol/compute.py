@@ -1,0 +1,178 @@
+"""The v1 site wire format. No worker credentials or host paths cross this boundary."""
+
+from __future__ import annotations
+
+import re
+from typing import Annotated, Literal
+
+from pydantic import Field, model_validator
+
+from .inference import PROFILE, SHA, Strict, digest
+
+ROOT = "/api/v1/compute"
+KEY = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
+ROUTE = re.compile(
+    ROOT
+    + rf"/(?:targets(?:/{KEY})?|requests/{KEY}|jobs(?:/{KEY}(?:/(?:artifacts|events|actions(?:/{KEY})?))?)?)"
+)
+Key = Annotated[str, Field(pattern="^" + KEY + "$")]
+Hash = Annotated[str, Field(pattern=SHA)]
+Integer = Annotated[int, Field(ge=1, le=9007199254740991)]
+TimeKey = Literal["queue_ms", "run_ms", "total_ms"]
+
+
+def accepts(path, method):
+    return bool(
+        ROUTE.fullmatch(path)
+        and (
+            method == "GET"
+            or method == "POST"
+            and (path == ROOT + "/jobs" or re.fullmatch(ROOT + rf"/jobs/{KEY}/actions", path))
+        )
+    )
+
+
+class FileInput(Strict):
+    pointer: str = Field(pattern=r"^/", max_length=1024)
+    ref: dict[str, str]
+    size: int = Field(ge=0, le=9007199254740991)
+    sha256: Hash
+
+
+class BusinessContext(Strict):
+    context_revision: Key
+    values: dict[str, str]
+
+
+class Submission(Strict):
+    request_id: Key
+    target_id: Key
+    target_version: Key
+    contract_digest: Hash
+    digest_profile: Literal["jcs-v1"]
+    output_contract: Literal["json", "artifact-bundle-v1"]
+    parameters: dict
+    inputs: list[FileInput] = Field(max_length=64)
+    origin_ref: Key
+    time_limits: dict[TimeKey, Integer] | None = None
+    call_context: BusinessContext | None = None
+
+    @model_validator(mode="after")
+    def explicit_values(self):
+        if (
+            "time_limits" in self.model_fields_set
+            and not self.time_limits
+            or "call_context" in self.model_fields_set
+            and not self.call_context
+        ):
+            raise ValueError("invalid optional field")
+        return self
+
+    def checksum(self, scope):
+        record = self.model_dump(exclude_none=True, exclude={"request_id", "digest_profile"})
+        return digest(
+            dict(profile=PROFILE, instance_id=scope[0], tenant_id=scope[1], user_id=scope[2], **record)
+        )
+
+
+class Action(Strict):
+    operation_id: Key
+    expected_revision: Integer
+    attempt: Integer
+    action: Literal["cancel", "pause", "resume"]
+
+    def checksum(self, execution):
+        return digest(
+            dict(profile=PROFILE, execution_id=execution, **self.model_dump(exclude={"operation_id"}))
+        )
+
+
+def input_fact(pointer, receipt):
+    manifest = receipt["manifest"]
+    value = (
+        digest(manifest)
+        if manifest["kind"] == "artifact_bundle"
+        else "sha256:" + manifest["files"][0]["sha256"]
+    )
+    return dict(pointer=pointer, ref=receipt["ref"], size=receipt["size"], sha256=value)
+
+
+_KINDS = {
+    "file": {"artifact"},
+    "directory": {"artifact_bundle"},
+    "file_or_directory": {"artifact", "artifact_bundle"},
+}
+
+
+def file_fields(files, schema):
+    """Only declared flat fields. A list expands to /field/0, /field/1, ... in order."""
+    shapes = {}
+    for entry in files:
+        pointer, kind = entry["pointer"], entry["kind"]
+        if (set(entry) != {"pointer", "kind", "transport"} or entry["transport"] != "artifact"
+                or not re.fullmatch(r"/[a-zA-Z][a-zA-Z0-9_]{0,100}", pointer) or pointer in shapes):
+            raise ValueError("invalid file declaration")
+        prop = schema["properties"][pointer[1:]]
+        repeated = prop.get("type") == "array"
+        if repeated:
+            prop = prop["items"]
+        variants = prop["oneOf"] if kind == "file_or_directory" else [prop]
+        if not isinstance(variants, list) or len(variants) != len(_KINDS[kind]):
+            raise ValueError("invalid file alternatives")
+        actual = {v["properties"]["kind"]["const"] for v in variants if v["type"] == "object"}
+        if actual != _KINDS[kind]:
+            raise ValueError("invalid file type")
+        shapes[pointer] = (actual, repeated)
+    return shapes
+
+
+def valid_inputs(files, schema, task, *, files_only=False):
+    """Check all placeholders against exactly one ordered immutable input manifest."""
+    try:
+        shapes = file_fields(files, schema)
+        if bool(shapes) != bool(task.inputs):
+            return False
+        if files_only and (set(task.parameters) - {p[1:] for p in shapes}
+                           or not set(schema.get("required", [])) <= task.parameters.keys()):
+            return False
+        if len(task.inputs) > 64:
+            return False
+        if files_only:
+            # Check only the supported, finite picker choices. The site owns
+            # full schema validation. Never resolve schemas supplied by a peer.
+            for group in ("oneOf", "anyOf"):
+                choices = schema.get(group)
+                if choices is not None:
+                    if (len(choices) != 2 or any(len(c["required"]) != 1 for c in choices)
+                            or sum(c["required"][0] in task.parameters for c in choices) != 1):
+                        return False
+        scope = None
+        n = 0
+        for pointer, (kinds, repeated) in shapes.items():
+            if pointer[1:] not in task.parameters:
+                continue
+            value = task.parameters[pointer[1:]]
+            values = value if repeated else [value]
+            if not isinstance(values, list) or not 1 <= len(values) <= 64:
+                return False
+            if repeated:
+                spec = schema["properties"][pointer[1:]]
+                if not spec.get("minItems", 1) <= len(values) <= spec.get("maxItems", 64):
+                    return False
+            for index, placeholder in enumerate(values):
+                item = task.inputs[n]
+                n += 1
+                subject = (item.ref["service_id"], item.ref["space_id"])
+                if not all(subject) or scope is not None and scope != subject:
+                    return False
+                scope = subject
+                kind = item.ref["kind"]
+                oid = "artifact_id" if kind == "artifact" else "bundle_id"
+                if (item.pointer != (f"{pointer}/{index}" if repeated else pointer)
+                        or kind not in kinds
+                        or item.ref.keys() != {"kind", oid, "version", "space_id", "service_id"}
+                        or placeholder != {"kind": kind, oid: item.ref[oid]}):
+                    return False
+        return n == len(task.inputs)
+    except (TypeError, KeyError, IndexError, AttributeError, ValueError):
+        return False

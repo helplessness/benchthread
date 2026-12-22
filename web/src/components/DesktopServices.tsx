@@ -1,3 +1,4 @@
+import { capabilities, namedSite, siteUser } from '../siteSession';
 import { StudioGlyph } from './StudioGlyph';
 import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
 import { useClientPlatform } from '../clientPlatform';
@@ -6,6 +7,10 @@ type ServiceState = { state: string; url: string; managed?: boolean };
 type Services = { remote: string; job_protocol?: ServiceState; artifact?: ServiceState; artifacts?: (ServiceState & { service_id: string; name: string; default: boolean })[]; config_file: string; artifact_configured: boolean; dev_local_services: boolean; local_execution: string };
 
 export default function DesktopServices(props: { onOpenSettings: (section: 'mcp' | 'desktop') => void }) {
+  if (namedSite) return <span class="site-indicator" title={location.origin +
+      (capabilities()?.execution ? ' · 隔离执行已启用' : ' · 计算未启用')}>
+    <StudioGlyph name="cloud" /><bdi>{location.host}</bdi><bdi>{siteUser()?.tenant_name}</bdi>
+  </span>;
   const platform = useClientPlatform();
   const desktop = platform.surface === 'desktop';
   const [status, setStatus] = createSignal<Services>();

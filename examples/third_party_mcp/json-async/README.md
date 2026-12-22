@@ -1,6 +1,6 @@
 # 最小异步 MCP：整数求和（只收发 JSON）
 
-[server.py](server.py) 只依赖 FastMCP：提交先存到 SQLite 并返回任务 ID，后台循环再计算总和。BenchThread 侧的 [插件声明](plugin/async-targets.json) 负责把三个 MCP 工具映射到异步流程。不需要文件 SDK、Artifact 服务或私有 TMCP。
+[server.py](server.py) 只依赖 FastMCP：提交先存到 SQLite 并返回任务 ID，后台循环再计算总和。BenchThread 侧的 [插件声明](plugin/async-targets.json) 将提交、按原号查回、状态和结果四个工具映射到异步流程。不需要文件 SDK、Artifact 服务或私有 TMCP。
 
 ## 1. 启动第三方服务
 
@@ -15,6 +15,7 @@ JSON_ASYNC_DB="$PWD/.tcode/json-async-jobs.sqlite" .venv-json-mcp/bin/python exa
 默认地址为 `http://127.0.0.1:10231/mcp`。本例无鉴权，只监听回环地址，用于同机验证；不要直接开放到公网。
 
 - `submit_sum(request_id, tool, arguments)`：接收业务工具名 `sum_numbers` 和 `{"numbers":[1,2,3]}`，立即返回 `job_id`。重复的请求 ID 和参数只返回原任务 ID。
+- `lookup_sum(request_id)` 按原请求号取回同一个任务 ID，未查到时不提交。
 - `get_sum_status(job_id)`：返回 `queued` 或 `completed`。
 - `get_sum_result(job_id)`：完成后读取已保存的结果 `{"sum":6}`，不会再次计算。
 

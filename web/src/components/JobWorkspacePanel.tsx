@@ -588,6 +588,11 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
         sessionId,
         workspaceId,
         job.cursor,
+        job.attempt && job.revision ? {
+          attempt: job.attempt,
+          expected_revision: job.revision,
+          operation_id: `cancel-${job.attempt}-${job.revision}-${job.cursor}`,
+        } : undefined,
       );
       setRuntimeJob(updated);
       const eventPage = await getRuntimeJobEvents(
@@ -597,7 +602,8 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
       );
       setRuntimeEvents(eventPage.events);
       setRuntimeJobError('');
-      sessionStore.setStatus(`任务 ${effectiveJobId()} 已取消`);
+      sessionStore.setStatus(updated.status === 'cancelled' ? '任务已取消'
+        : updated.phase === 'cancel_pending' ? '已请求取消，等待执行端确认' : '任务状态已更新');
     } catch (error) {
       const message = error instanceof Error ? error.message : '取消统一任务失败';
       setRuntimeJobError(message);
@@ -643,7 +649,13 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
             })} onAttached={props.onQuestionAttached}/>
           </Show>
           <Show when={isBuiltInJob(effectiveJobId(), effectiveWorkspace()) && effectiveWorkspace().lifecycle_status === 'completed'}>
-            <div role="status">{effectiveWorkspace().transfer_state === 'ready' ? '结果已就绪' : '计算已完成，结果待取回，无需重新提交。'}</div>
+            <div role="status">{
+              effectiveWorkspace().transfer_state === 'catalog' || effectiveWorkspace().artifact_catalog?.source === 'site'
+                ? '结果在原站点的个人文件中，可按需保存到本机。'
+                : effectiveWorkspace().artifact_catalog && !effectiveWorkspace().artifact_recovery
+                  ? '结果清单已就绪，文件可按需取回。'
+                  : effectiveWorkspace().transfer_state === 'ready' ? '结果已就绪' : '计算已完成，结果待取回，无需重新提交。'
+            }</div>
           </Show>
           <div class="flex flex-wrap gap-2 border-t border-[#2a3136] pt-3">
             <button

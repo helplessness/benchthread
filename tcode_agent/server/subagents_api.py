@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..agent.agents import BuiltinAgents
 from ..types import AgentMode
-from ..session.manager import SessionManager
+from ..session.manager import SessionManager, SessionOwnerConflict
 from ..workspace.manager import AgentWorkspaceManager
 from ..session.revision_archive import RevisionArchiveStore
 from types import SimpleNamespace
@@ -54,6 +54,7 @@ from .workspace_scope import (
     _resolve_session_workdir,
     _resolve_workdir_from_name_or_path,
     _runtime_session_matches_context,
+    _session_for_start,
     _session_owner_kwargs,
     _session_owner_kwargs_from_session,
     _workdir_name_from_path,
@@ -276,7 +277,7 @@ async def side_chat_events(session_id: str, request: Request):
     return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-def _start_side_chat_turn(session, parent_id, message, *, owner, output_format=None, outcome_contract=None, request_id=""):
+def _start_side_chat_turn(session, parent_id, message, *, owner, output_format=None, outcome_contract=None, request_id="", draft_message_id=None):
     """Reserve only this tab before yielding; hiding the inspector keeps it running."""
     ServerState.set_running(session.id, True)
     ServerState.clear_session_cancelled(session.id)
@@ -289,6 +290,7 @@ def _start_side_chat_turn(session, parent_id, message, *, owner, output_format=N
                 session.id, parent_id, message, integrate_to_parent=False,
                 output_format=output_format, outcome_contract=outcome_contract, owner_kwargs=owner,
                 direct_side_chat=True, side_chat_request_id=request_id,
+                **({"desktop_draft_message_id": draft_message_id} if draft_message_id else {}),
             )
             await publish_result(result)
         except asyncio.CancelledError:
@@ -408,6 +410,21 @@ async def list_subagents(request: Request, parent_session_id: str = Query(...)):
     }
 
 
+async def _create_bootstrap_session(session_id, context, **fields):
+    # A first WebSocket turn or another bootstrap may have bound this id
+    # during the plugin/workdir awaits. Never replace an existing projection.
+    async with ServerState.get_session_lock(session_id):
+        if await _session_for_start(session_id, context, include_workspace=True):
+            raise HTTPException(409, "Session already created")
+        try:
+            await SessionManager.create(
+                session_id=session_id, **_session_owner_kwargs(context, include_workspace=True),
+                **fields,
+            )
+        except SessionOwnerConflict:
+            raise HTTPException(404, "Session not found") from None
+
+
 @router.post("/api/sessions/bootstrap")
 async def bootstrap_session(payload: BootstrapSessionRequest, request: Request):
     workspace_context = _workspace_context_from_request(
@@ -419,6 +436,8 @@ async def bootstrap_session(payload: BootstrapSessionRequest, request: Request):
         workspace_context,
         include_workspace=True,
     )
+    session_id = str(payload.session_id or uuid.uuid4())
+    persisted = await _session_for_start(session_id, workspace_context)
     requested_agent_name = normalize_primary_agent_name(payload.agent_name) or "build"
     await wait_for_plugin_warmup(
         ServerState.get_workdir(),
@@ -428,10 +447,6 @@ async def bootstrap_session(payload: BootstrapSessionRequest, request: Request):
     target = BuiltinAgents.get(agent_name)
     if target is None or target.mode not in {AgentMode.PRIMARY, AgentMode.MANAGER}:
         raise HTTPException(400, "请选择可用的主 Agent 或团队模式")
-    session_id = str(payload.session_id or uuid.uuid4())
-    persisted = await SessionManager.get(session_id, **session_owner)
-    if not persisted and payload.session_id and await SessionManager.get(session_id):
-        raise HTTPException(404, "Session not found")
     if persisted:
         if persisted.parent_id:
             raise HTTPException(409, "子会话不能切换主会话模式")
@@ -474,26 +489,23 @@ async def bootstrap_session(payload: BootstrapSessionRequest, request: Request):
     scheduler = (persisted.metadata.get("scheduler_mode") if persisted else payload.scheduler_mode) or "supervisor"
     if TeamCatalog.uses_forced_scheduler(agent_name):
         scheduler = "supervisor"
-    session = ServerState.get_or_create_session(session_id, workdir=resolved_workdir, scheduler_mode=scheduler)
-    session["workdir"] = resolved_workdir
-    session["tenant_id"] = workspace_context.tenant_id
-    session["user_id"] = workspace_context.user_id
-    session["workspace_id"] = session_workspace_owner.get("workspace_id", workspace_context.workspace_id)
-
     if not persisted:
-        await SessionManager.create(
-            session_id=session_id,
+        await _create_bootstrap_session(
+            session_id, workspace_context,
             parent_id=None,
             title="New Chat",
             agent_name=agent_name,
             workdir=resolved_workdir,
             metadata={"scheduler_mode": scheduler, "plan_mode": agent_name == "plan"},
-            tenant_id=workspace_context.tenant_id,
-            user_id=workspace_context.user_id,
-            workspace_id=workspace_context.workspace_id,
         )
     elif not persisted.workdir:
         await SessionManager.update(session_id, **session_workspace_owner, workdir=resolved_workdir)
+
+    session = ServerState.get_or_create_session(session_id, workdir=resolved_workdir, scheduler_mode=scheduler)
+    session["workdir"] = resolved_workdir
+    session["tenant_id"] = workspace_context.tenant_id
+    session["user_id"] = workspace_context.user_id
+    session["workspace_id"] = session_workspace_owner.get("workspace_id", workspace_context.workspace_id)
 
     if previous_agent_name and previous_agent_name != agent_name:
         await _record_agent_mode_switch(
@@ -547,6 +559,8 @@ async def chat_with_subagent(payload: SubagentChatRequest, request: Request):
     parent_session = await SessionManager.get(payload.parent_session_id, **session_owner)
     if not parent_session:
         raise HTTPException(404, "Parent session not found")
+    from .desktop_inference import require_local_model
+    require_local_model(parent_session)
     if payload.parent_session_id in _SESSION_DELETE_PENDING:
         raise HTTPException(409, "主会话正在关闭")
     sub_session = await SessionManager.get(payload.subagent_session_id, **session_owner)
@@ -594,9 +608,18 @@ async def chat_with_subagent(payload: SubagentChatRequest, request: Request):
     if payload.background:
         if not metadata.get("side_question"):
             raise HTTPException(400, "Background side chat requires a side-question session")
+        draft_message_id = None
+        if request.headers.get("x-tcode-draft-context"):
+            from .desktop_drafts import claim_aux
+            if parent_session.workspace_id != sub_session.workspace_id:
+                raise HTTPException(409, "侧聊项目已变化")
+            draft_message_id = await asyncio.to_thread(
+                claim_aux, request, parent_session, "side", message,
+                request_id=payload.request_id.strip(), target=sub_session.id)
         return _start_side_chat_turn(
             sub_session, execution_parent_session_id, message, owner=sub_session_owner,
             output_format=payload.output_format, outcome_contract=payload.outcome_contract, request_id=payload.request_id.strip(),
+            draft_message_id=draft_message_id,
         )
     integrate_to_parent = payload.integrate_to_parent
     if integrate_to_parent is None:
@@ -636,6 +659,8 @@ async def ask_side_question(payload: SideQuestionRequest, request: Request):
     parent_session = await SessionManager.get(payload.parent_session_id, **session_owner)
     if not parent_session:
         raise HTTPException(404, "Parent session not found")
+    from .desktop_inference import require_local_model
+    require_local_model(parent_session)
     if parent_session.id in _SESSION_DELETE_PENDING:
         raise HTTPException(409, "主会话正在关闭")
 

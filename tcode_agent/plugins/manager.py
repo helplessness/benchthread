@@ -141,6 +141,12 @@ class PluginManager:
             与工作目录、配置根和显式配置路径绑定的共享管理器。
         """
 
+        from ..maintenance.runtime import background_allowed
+        if not background_allowed():
+            # No plugin discovery, persisted settings, startup hooks or workers.
+            inactive = cls(workdir or os.environ["TCODE_WORKDIR"], config_path=config_path)
+            inactive._initialized = True
+            return inactive
         resolved = str(Path(workdir or os.getcwd()).resolve())
         bind_plugin_workspace(resolved)
         resolved_config_path = str(Path(config_path).resolve()) if config_path else str(Path(resolved) / ".tcode" / "plugins.json")

@@ -1,3 +1,4 @@
+import { namedSite } from '../siteSession';
 /** Agent, team, runtime and model catalogs. */
 import type { TeamCatalogEntry } from '../utils/teamRegistry';
 
@@ -22,6 +23,7 @@ export async function getTeamCatalog(
   sessionId?: string,
   workdirName?: string,
 ): Promise<TeamCatalogEntry[]> {
+  if (namedSite) return [];
   try {
     const params = new URLSearchParams();
     if (sessionId) params.set('session_id', sessionId);

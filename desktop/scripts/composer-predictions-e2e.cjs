@@ -70,7 +70,7 @@ const createFixture = fixtures.createTestInstance;
 fixtures.createTestInstance = (...args) => {
   fixture = createFixture(...args);
   fixture.environment.TCODE_EXPOSE_OUTCOME_VALIDATION = '1';
-  const configRoot = fixture.environment.TCODE_CONFIG_ROOT;
+  const configRoot = fixture.environment.TCODE_DESKTOP_FIXTURE_DIR;
   fs.mkdirSync(configRoot, { recursive: true });
   fs.writeFileSync(path.join(configRoot, 'tcode.json'), JSON.stringify({
     model: 'fixture/offline',

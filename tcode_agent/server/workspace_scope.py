@@ -1,11 +1,12 @@
 """Resolve authenticated workspace ownership and session working directories."""
 
+import asyncio
 from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import HTTPException, Request, WebSocket
 
-from ..session.manager import Session, SessionManager
+from ..session.manager import Session, SessionManager, SessionOwnerConflict
 from . import workdirs as workdir_utils
 from .auth import CurrentUserContext, current_user_from_request
 from .state import ServerState
@@ -106,6 +107,27 @@ def _runtime_session_matches_context(
     if include_workspace and workspace_id != context.workspace_id:
         return False
     return True
+
+
+async def _session_for_start(
+    session_id: str,
+    context: workdir_utils.WorkspaceContext,
+    *,
+    include_workspace: bool = False,
+) -> Optional[Session]:
+    """Only a genuinely unused id may fall through to a new runtime."""
+    try:
+        persisted = await SessionManager.get(
+            session_id, **_session_owner_kwargs(context, include_workspace=include_workspace),
+            reject_foreign=True,
+        )
+    except SessionOwnerConflict:
+        raise HTTPException(404, "Session not found") from None
+    if not _runtime_session_matches_context(
+        ServerState.sessions.get(session_id), context, include_workspace=include_workspace,
+    ):
+        raise HTTPException(404, "Session not found")
+    return persisted
 
 
 def _user_workdirs_root(
@@ -338,6 +360,23 @@ async def _resolve_workflow_workdir(
     context: Optional[workdir_utils.WorkspaceContext] = None,
 ) -> str:
     session_text = str(session_id or "").strip()
+    from .. import desktop_scope
+    if desktop_scope.managed():
+        try:
+            desktop_scope.require(context)
+            if session_text:
+                directory, owner, _ = await asyncio.to_thread(
+                    desktop_scope.session_record, session_text,
+                    tenant_id=context.tenant_id, user_id=context.user_id,
+                    workspace_id=context.workspace_id)
+            else:
+                directory = str(_resolve_user_workdir_path(context.workspace_id, context))
+                owner = desktop_scope.scope(directory)
+            desktop_scope.require(owner["user_id"] == context.user_id and owner["tenant_id"] == context.tenant_id)
+            desktop_scope.require(not workdir_path or Path(workdir_path).resolve() == Path(directory))
+            return directory
+        except desktop_scope.Unavailable as exc:
+            raise HTTPException(404, "工作区或会话不可用") from exc
     if session_text:
         runtime = ServerState.sessions.get(session_text, {}) if session_text else {}
         if context is not None and not _runtime_session_matches_context(

@@ -25,7 +25,7 @@ def _mapping(name: str) -> dict:
 
 
 def artifact_service(service_id: str = "", *, target_server: str = "",
-                     default_url: str = "", default_token: str = "", default_service_id: str = "") -> tuple[str, str, dict[str, str]]:
+                     default_url: str = "", default_token: str | None = "", default_service_id: str = "") -> tuple[str, str, dict[str, str]]:
     """Resolve a configured endpoint and its own credentials, failing closed."""
     services = _mapping("TMCP_ARTIFACT_SERVICES")
     routes = _mapping("TMCP_ARTIFACT_TARGET_SERVICES")
@@ -57,7 +57,8 @@ def artifact_service(service_id: str = "", *, target_server: str = "",
         token_name = entry.get("token_env", "")
         if not isinstance(token_name, str) or (token_name and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token_name)):
             raise ValueError(f"Artifact service '{selected}' token_env is invalid")
-        token = os.environ.get(token_name, "") if token_name else ""
+        from .config.options import service_credential
+        token = service_credential("artifact", token_name) if token_name else ""
         if token_name and not token:
             raise ValueError(f"Artifact service '{selected}' credential is not configured")
     elif selected and (services or selected != default_id):
@@ -81,22 +82,17 @@ def artifact_service(service_id: str = "", *, target_server: str = "",
         valid = False
     if not valid:
         raise ValueError(f"Artifact service '{selected or 'default'}' URL is invalid")
+    if token is None:
+        # Only the old single-endpoint transport requests fallback credentials.
+        from .config.options import service_credential
+        token = (service_credential("artifact", "TMCP_ARTIFACT_API_TOKEN")
+                 or service_credential("artifact", "TMCP_SERVICE_API_TOKEN"))
     return selected, url.rstrip("/"), {"X-Artifact-Token": token} if token else {}
 
 
 def bind_artifact_source(payload: dict, service_id: str) -> dict:
     """Stamp old servers' references without accepting conflicting identities."""
-    if not isinstance(payload, dict):
-        raise ValueError('Artifact service returned a non-object response')
-    ref = payload.get('ref')
-    if not isinstance(ref, dict) and service_id:
-        if payload.get('bundle_id'):
-            ref = {'kind': 'artifact_bundle', 'bundle_id': payload['bundle_id']}
-        elif payload.get('artifact_id'):
-            ref = {'kind': 'artifact', 'artifact_id': payload['artifact_id']}
-    if isinstance(ref, dict) and service_id:
-        if ref.get('service_id') and ref['service_id'] != service_id:
-            raise ValueError('Artifact service identity mismatch')
-        payload = {**payload, 'ref': {**ref, 'service_id': service_id}}
-    return payload
-
+    from .artifact_sdk import sdk
+    sdk()
+    from tcode_artifacts.v1 import source
+    return source(payload, service_id)

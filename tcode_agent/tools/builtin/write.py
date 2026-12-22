@@ -86,6 +86,11 @@ Examples:
         if mode is None:
             return ToolResult(title=decision.display_path, output="", error="目标路径已变化，未覆盖已有内容。",
                               metadata=decision.metadata)
+        report = (context.extra or {}).get("__exclusive_report__")
+        if report is not None:
+            if (report != (parsed.filePath, parsed.content) or decision.relative_path != parsed.filePath):
+                return ToolResult(title=decision.display_path, output="", error="写入内容或路径已变化，请重新确认。")
+            mode = "x"  # A race after local approval must never overwrite an existing file.
         if file_isolation_enabled() and not decision.host_access:
             from ..sandbox_file_io import run_sandbox_file_io
 

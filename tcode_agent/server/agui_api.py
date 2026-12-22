@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..runtime.deferred import deferred
+
 import os
 import uuid
 from contextlib import aclosing
@@ -44,9 +46,9 @@ from .workdirs import resolve_user_workdir_path, workspace_state, WorkspaceConte
 
 
 router = APIRouter(prefix="/api/ag-ui/v1", tags=["AG-UI"])
-api_key_store = APIKeyStore()
-rate_limiter = GatewayRateLimiter()
-harness_handoff_store = HarnessHandoffStore()
+api_key_store = deferred(APIKeyStore)
+rate_limiter = deferred(GatewayRateLimiter)
+harness_handoff_store = deferred(HarnessHandoffStore)
 
 
 class StrictBody(BaseModel):

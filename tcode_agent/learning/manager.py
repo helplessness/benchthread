@@ -296,6 +296,8 @@ class LearningManager:
 
     @classmethod
     def _base_dir(cls, workdir: Optional[str]) -> Path:
+        from .. import desktop_scope
+        desktop_scope.workspace_root(workdir)
         base = Path(workdir or os.environ.get("TCODE_WORKDIR") or os.getcwd())
         path = base / ".tcode" / "learning"
         path.mkdir(parents=True, exist_ok=True)
@@ -311,6 +313,8 @@ class LearningManager:
 
     @classmethod
     def _skill_draft_index_path(cls, workdir: Optional[str]) -> Path:
+        from .. import desktop_scope
+        desktop_scope.workspace_root(workdir)
         root = Path(workdir or os.environ.get("TCODE_WORKDIR") or os.getcwd()).resolve()
         return root / ".tcode" / "learning" / "skill_drafts.index.json"
 

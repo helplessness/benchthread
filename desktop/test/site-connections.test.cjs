@@ -1,0 +1,341 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { connections } = require('../server-connections.cjs');
+const { id } = require('../site-store.cjs');
+const { addresses, canonical } = require('../site-transport.cjs');
+const { digest } = require('../site-callback.cjs');
+
+const A = 'https://one.test', B = 'https://two.test';
+const T = 'team', INITIAL = 1800000000;
+const wait = () => Promise.withResolvers();
+
+function scenario(t, options = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'account-test-'));
+  const profile = id();
+  const calls = [], urls = [], vault = new Map(), servers = new Map();
+  const server = origin => {
+    if (!servers.has(origin)) servers.set(origin, {
+      instance: id(), origin, user: 'alpha', tenant: T, protocol: 1, count: 0,
+    });
+    return servers.get(origin);
+  };
+  let at = INITIAL;
+  const secure = {
+    isEncryptionAvailable: () => true, getSelectedStorageBackend: () => 'keychain',
+    encryptString(raw) { const ref = id(); vault.set(ref, raw); return Buffer.from(ref); },
+    decryptString(bytes) { return vault.get(bytes.toString()); },
+  };
+  async function send(origin, route, { body, bearer } = {}) {
+    const s = server(origin);
+    calls.push([origin, route, !!body || !!bearer]);
+    if (s.offline) throw Error('offline');
+    const user = { user_id: s.user, email: 'same@example.test', tenant_id: s.tenant, role: 'member' };
+    if (route.startsWith('/.well-known/')) return {
+      origin, instance_id: s.instance, issuer: s.issuer || origin, display_name: 'lab',
+      registration: 'invite', protocol_min: s.protocol, protocol_max: s.protocol, authorization_path: '/desktop-authorize',
+    };
+    if (bearer) {
+      if (bearer !== s.access || s.revoked) throw Object.assign(Error('revoked'), { status: 401 });
+      if (route.endsWith('me')) return { user: { ...user, instance_id: s.instance, device_id: s.device } };
+      if (route.endsWith('tenants')) return { current_tenant_id: s.tenant,
+        tenants: [{ tenant_id: s.tenant, status: 'active', membership_status: 'active' }] };
+      if (s.lostRevoke) throw Error('unknown');
+      return { revoked: true };
+    }
+    assert.equal(body.instance_id, s.instance);
+    assert.equal(body.audience, origin);
+    if (route.endsWith('begin')) {
+      s.request = body;
+      return { authorization_path: '/desktop-authorize', request_id: digest(id()) };
+    }
+    if (route.endsWith('cancel')) return {};
+    if (route.endsWith('refresh')) {
+      assert.equal(body.refresh_token, s.refresh);
+      assert.equal(body.generation, s.generation);
+      s.count++;
+      s.generation++;
+      if (s.pause) {
+        s.started.resolve();
+        await s.pause.promise;
+      }
+      if (s.loss) throw Error('lost HTTPS response');
+    } else {
+      assert.equal(body.state, s.request.state);
+      assert.equal(digest(body.verifier), s.request.challenge);
+      assert.equal(body.code, s.code);
+      if (route.endsWith('inspect')) return { user };
+      s.device = id();
+      s.generation = 1;
+    }
+    s.access = digest(id());
+    s.refresh = digest(id());
+    return { user, instance_id: s.instance, issuer: origin, audience: origin, device_id: s.device, generation: s.generation,
+      access_token: s.access, refresh_token: s.refresh, expires_at: at + 300, refresh_until: at + 2000, scope: 'account' };
+  }
+  async function post(origin, swap = {}) {
+    const s = server(origin);
+    const { state, redirect_uri } = s.request;
+    const fields = { state, iss: origin, code: s.code, ...swap };
+    if (swap.error) delete fields.code;
+    const r = await fetch(redirect_uri, { method: 'POST', headers: { Origin: origin }, body: new URLSearchParams(fields) });
+    await r.text();
+    return r.status;
+  }
+  async function open(url) {
+    urls.push(url);
+    const { origin } = new URL(url);
+    const s = server(origin);
+    s.code = digest(id());
+    if (s.open) return s.open(url);
+    assert.equal(await post(origin), 200);
+  }
+  const start = () => connections({ root, profile, secure, open, confirm: async () => false,
+    send, clock: () => at, ...options });
+  let current = start();
+  const act = (action, id, params = {}) => current.act({ action, id, ...params });
+  const add = async origin => (await act('discover', null, { origin })).candidate.id;
+  t.after(() => { current.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  return {
+    act, calls, add, urls, server, post, secure,
+    async login(origin, remember = true) {
+      const id = await add(origin);
+      await act('login', id, { remember });
+      return id;
+    },
+    elapse: () => { at += 310; },
+    restart() { current.close(); current = start(); },
+    raw: () => fs.readFileSync(path.join(root, 'site-accounts.' + profile + '.json'), 'utf8'),
+  };
+}
+
+test('P1-B-7 canonical host, explicit networks, DNS mixtures and mapped/metadata addresses', () => {
+  assert.equal(canonical('HTTPS://BÜCHER.example:443/'), 'https://xn--bcher-kva.example');
+  for (const name of ['http://a.b','https://a.b:','https://a.b.', 'https://a.b/%2F',
+    'https://a.b@c.d', 'https://127.0.0.1', 'https://127.1', 'https://a.b/../', 'https://a.b?a']) {
+    assert.throws(() => canonical(name), /HTTPS/);
+  }
+  const ip = address => ({address});
+  const rule = { networks: ['10.20.0.0/16'] };
+  assert.equal(addresses([ip('10.20.0.2')], rule), '10.20.0.2');
+  assert.throws(() => addresses([ip('10.21.0.2')], rule));
+  for (const item of ['10.1.0.1', '::ffff:10.0.0.1','127.0.0.1','::1','fc00::1','192.168.1.1',
+    '100.100.100.200','169.254.169.254','168.63.129.16','fe80::1','0.0.0.0','224.0.0.1','2001:db8::1']) {
+    assert.throws(() => addresses([ip('1.1.1.1'), ip(item)]), /未获准/);
+  }
+});
+
+test('P1-B-2,7 conflicting port and duplicate, wrong issuer, new instance and incompatible site', async t => {
+  const f = scenario(t);
+  const a = await f.login(A);
+  assert.equal(await f.add('HTTPS://ONE.TEST:443/'), a);
+  const sent = f.calls.length;
+  await assert.rejects(f.add(A + ':9443'), /主机名/);
+  assert.equal(f.calls.length, sent);
+  f.server(B).protocol = 2;
+  await assert.rejects(f.add(B), /版本/);
+  f.server(B).protocol = 1;
+  f.server(B).issuer = A;
+  await assert.rejects(f.add(B), /身份/);
+  assert.equal((await f.act('list')).sites[0].status, 'online');
+  f.server(A).instance = id();
+  await assert.rejects(f.add(A), /实例/);
+  assert.equal((await f.act('check')).sites[0].status, 'review');
+  assert.equal(f.urls.length, 1);
+  assert.ok(f.calls.slice(sent).every(c => !c[2]));
+});
+
+test('P1-B-2,3 reject incorrect state, swapped issuer, denial, timeout, cancel and replay', async t => {
+  const f = scenario(t, { timeout: 180 });
+  const a = await f.add(A);
+  f.server(A).open = async () => {
+    assert.equal(await f.post(A, { iss: B }), 400);
+    assert.equal(await f.post(A, { state: digest(id()) }), 400);
+    assert.equal(await f.post(A, { error: 'access_denied' }), 200);
+  };
+  await assert.rejects(f.act('login', a), /拒绝/);
+  await assert.rejects(f.post(A));
+  f.server(A).open = () => {};
+  await assert.rejects(f.act('login', a), /超时/);
+  await f.act('cancel', a);
+  assert.equal((await f.act('list')).sites.length, 0);
+  assert.ok(!f.calls.find(c => c[1].endsWith('exchange')));
+});
+
+test('P1-B-5,7 parallel native callbacks, no secrets in summary/disk/URL, remember one, deny replaced account', async t => {
+  const f = scenario(t);
+  const [a, b] = await Promise.all([f.login(A), f.login(B, false)]);
+  const summary = await f.act('list');
+  assert.equal(new Set(summary.sites.map(s => s.name)).size, 1);
+  assert.ok(summary.sites.every(s => s.status === 'online'));
+  const visible = f.raw() + JSON.stringify([summary, f.urls]);
+  for (const s of [f.server(A), f.server(B)]) {
+    for (const k of [s.access, s.refresh, s.request.state, s.request.challenge, s.code]) assert.ok(!visible.includes(k));
+  }
+  f.server(A).user = 'beta';
+  await assert.rejects(f.act('login', a), /取消/);
+  f.server(A).user = 'alpha';
+  f.restart();
+  const sites = (await f.act('check')).sites;
+  assert.equal(sites.find(s => s.id === a).subject.userId, 'alpha');
+  assert.equal(sites.find(s => s.id === a).status, 'online');
+  assert.equal(sites.find(s => s.id === b).status, 'reauth');
+  assert.equal(f.server(A).count, 1);
+  assert.equal(f.server(B).count, 0);
+});
+
+test('P1-B-2 three waiters rotate once, lost reply does not replay after restart', async t => {
+  const f = scenario(t);
+  const a = await f.login(A), b = await f.login(B);
+  f.elapse();
+  const results = await Promise.all([1,2,3].map(() => f.act('check', a)));
+  assert.ok(results.every(result => result.sites[0].status === 'online'));
+  assert.equal(f.server(A).count, 1);
+  f.elapse();
+  f.server(A).loss = true;
+  assert.equal((await f.act('check', a)).sites[0].status, 'reauth');
+  f.restart();
+  const sites = (await f.act('check')).sites;
+  assert.equal(sites.find(row => row.id === b).status, 'online');
+  assert.equal(f.server(A).count, 2);
+});
+
+test('P1-B-8 network loss and missing revoke ACK clear current binding permanently', async t => {
+  const f = scenario(t);
+  for (const mode of ['offline', 'lostRevoke']) {
+    const a = await f.login(A);
+    f.server(A)[mode] = true;
+    const result = await f.act('logout', a);
+    assert.ok(result.unconfirmed && result.sites[0].warning);
+    f.server(A)[mode] = false;
+    const count = f.calls.length;
+    f.restart();
+    assert.equal((await f.act('check')).sites[0].status, 'reauth');
+    assert.equal(f.calls.length, count);
+    await f.act('remove', a);
+  }
+});
+
+test('P1-B-8 logout while refresh is in flight erases credentials before receiving the late result', async t => {
+  const f = scenario(t);
+  const a = await f.login(A);
+  const s = f.server(A);
+  s.started = wait();
+  s.pause = wait();
+  f.elapse();
+  const result = f.act('check');
+  await s.started.promise;
+  assert.ok(!f.raw().includes('sealed'));
+  await f.act('logout', a);
+  s.pause.resolve();
+  assert.equal((await result).sites[0].status, 'reauth');
+  f.restart();
+  assert.equal((await f.act('check')).sites[0].status, 'reauth');
+  assert.equal(s.count, 1);
+});
+
+test('P1-B-7 only the pinned canonical official origin AND instance qualify', async t => {
+  const official = { origin: A, instance: id() };
+  const f = scenario(t, { official });
+  await assert.rejects(f.add(A), /官方/);
+  f.server(B).instance = official.instance;
+  await assert.rejects(f.add(B), /官方/);
+  f.server(B).instance = id();
+  f.server(A).instance = official.instance;
+  const a = await f.login(A), b = await f.login(B);
+  const { sites } = await f.act('list');
+  assert.equal(sites.find(s => s.id === a).official, true);
+  assert.equal(sites.find(s => s.id === b).official, false);
+  await assert.rejects(f.act('remove', a), /官方/);
+  await f.act('logout', a);
+  assert.equal((await f.act('list')).sites.find(s => s.id === b).status, 'online');
+});
+
+test('P1-B-5 weak keyring falls back to memory, no cleartext remember option', async t => {
+  const f = scenario(t);
+  f.secure.getSelectedStorageBackend = () => 'basic_text';
+  await f.login(A);
+  const result = await f.act('list');
+  assert.equal(result.secure, false);
+  assert.equal(result.sites[0].remember, false);
+  assert.equal(result.sites[0].status, 'online');
+  assert.ok(!f.raw().includes(f.server(A).refresh));
+  f.restart();
+  assert.equal((await f.act('check')).sites[0].status, 'reauth');
+  assert.equal(f.server(A).count, 0);
+});
+
+test('P1-B-2 keyring failure after server rotation never restores a consumed secret', async t => {
+  const f = scenario(t);
+  await f.login(A);
+  f.elapse();
+  f.secure.encryptString = () => { throw Error('storage unavailable'); };
+  const result = await f.act('check');
+  assert.ok(result.sites[0].warning);
+  assert.ok(!f.raw().includes('sealed'));
+  f.restart();
+  assert.equal((await f.act('check')).sites[0].status, 'reauth');
+  assert.equal(f.server(A).count, 1);
+});
+
+test('P1-B-5 idle, focus, lists and memory-only sessions never request the keychain', async t => {
+  const f = scenario(t);
+  let probes = 0;
+  f.secure.isEncryptionAvailable = () => { probes++; return true; };
+  const poll = async () => {
+    const before = probes;
+    for (let i = 0; i < 5; ++i) {
+      await f.act('list');
+      await f.act('check');
+    }
+    assert.equal(probes, before);
+  };
+  await poll();
+  assert.equal(probes, 0);
+  const a = await f.add(A);
+  assert.equal(probes, 1);
+  assert.equal((await f.act('check')).secure, true);
+  await f.act('save', a);
+  await poll();
+  await f.act('login', a, { remember: false });
+  f.elapse();
+  await poll();
+  assert.equal(f.server(A).count, 1);
+  assert.equal(probes, 1);
+  f.restart();
+  await poll();
+  assert.equal((await f.act('list')).sites[0].status, 'reauth');
+});
+
+test('P1-B-5 locked vault can recover, misbound vault requires explicit reauthorization', async t => {
+  const f = scenario(t);
+  const a = await f.login(A);
+  f.restart();
+  let prompts = 0, unlocked = false;
+  f.secure.isEncryptionAvailable = () => { prompts++; return unlocked; };
+  for (let i = 0; i < 5; ++i) assert.equal((await f.act('check')).sites[0].status, 'offline');
+  assert.equal(prompts, 1);
+  assert.equal(f.server(A).count, 0);
+  unlocked = true;
+  assert.equal((await f.act('check', a)).sites[0].status, 'online');
+  f.restart();
+  f.secure.decryptString = () => '{"binding":["different-profile"]}';
+  assert.equal((await f.act('check')).sites[0].status, 'reauth');
+  assert.equal(f.server(A).count, 1);
+});
+
+test('P1-B-8 removing a memory-only login after restart cannot assert server revocation', async t => {
+  const f = scenario(t);
+  const a = await f.login(A, false);
+  const count = f.calls.length;
+  f.restart();
+  const result = await f.act('remove', a);
+  assert.equal(result.unconfirmed, true);
+  assert.equal(result.sites.length, 0);
+  assert.equal(f.calls.length, count);
+  const address = await f.add(B);
+  await f.act('save', address);
+  assert.equal((await f.act('remove', address)).unconfirmed, false);
+});

@@ -55,7 +55,7 @@ const model = http.createServer(async (req, res)=>{
 let profile, started = false;
 instances.createTestInstance = (temp, env) => {
   profile = create(temp, env);
-  const config = profile.environment.TCODE_CONFIG_ROOT;
+  const config = profile.environment.TCODE_DESKTOP_FIXTURE_DIR;
   fs.mkdirSync(config, {recursive:true});
   fs.writeFileSync(path.join(config,'tcode.json'),JSON.stringify({
     model:'fixture/offline',embeddings:{enabled:false},

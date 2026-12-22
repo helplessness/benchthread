@@ -10,11 +10,14 @@ from pathlib import Path
 from ..runtime.telemetry import redact_telemetry_text
 from ..scheduled_tasks.schedule import ScheduleValidationError
 from ..scheduled_tasks.store import get_scheduled_task_store
+from .server_discovery import configured as named_site
 
 
 def _destination(tenant: str, user: str) -> tuple[str, str, str]:
     from . import feishu_api
 
+    if named_site():
+        return "", "", "当前站点未提供飞书接入"
     manager = feishu_api._manager
     owner = feishu_api.owner_key(tenant, user)
     # An unreadable binding is not a revoked binding. Let the outbox retry.

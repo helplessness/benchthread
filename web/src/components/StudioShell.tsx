@@ -1,3 +1,4 @@
+import { pageAvailable } from '../siteSession';
 import { createEffect, For, Show } from 'solid-js';
 import { StudioGlyph } from './StudioGlyph';
 import WorkbenchHint from './WorkbenchHint';
@@ -62,7 +63,8 @@ export default function StudioShell(props: StudioShellProps & {
   onThemeChange?: (theme: 'light' | 'dark') => void;
 }) {
   const desktop = useClientPlatform().surface === 'desktop';
-  const groups = [...new Set(studioNavigationPages.map(page => page.group))].filter(group => group !== '设置');
+  const pages = studioNavigationPages.filter(page => pageAvailable(page.id));
+  const groups = [...new Set(pages.map(page => page.group))].filter(group => group !== '设置');
   const ui = createStudioControls(props, {
     storagePrefix: desktop ? 'tcode-desktop-layout-v1' : 'tcode-studio-layout-v1',
     treeShare: .16,
@@ -70,7 +72,7 @@ export default function StudioShell(props: StudioShellProps & {
     mainMinimum: width => width >= 1100 ? 560 : 360,
     treeReserve: (width, visible) => visible ? 280 : width,
     shrinkInspectorOnTreeResize: true,
-  }, studioNavigationPages);
+  }, pages);
   createEffect(() => props.onThemeChange?.(ui.dark() ? 'dark' : 'light'));
   return <ui.Frame>
     <header class="studio-topbar" hidden={ui.settingsMode()}>

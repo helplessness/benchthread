@@ -6,6 +6,26 @@ import json
 from typing import Any
 
 
+def continuation_gate(task: dict[str, Any]) -> str:
+    """Stop or hold a local continuation without changing the remote task outcome."""
+    workspace = task.get("workspace") or {}
+    receipt = workspace.get("cancellation") or {}
+    status = str(task.get("status") or "").strip().lower()
+    if status in {"cancelled", "canceled"} or receipt.get("state") == "confirmed":
+        return "cancelled"
+    if receipt.get("state") == "pending":
+        return "failed" if status in {"failed", "error"} else "collecting"
+    if receipt.get("state") == "already_terminal":
+        result = str(receipt.get("remote_status") or "").lower()
+        if result in {"failed", "timed_out", "error"}:
+            return "failed"
+        if result not in {"completed", "done"}:
+            # Older direct jobs can lack the terminal payload. Preserve their
+            # stopped continuation. The stored task is NOT marked cancelled.
+            return "cancelled"
+    return ""
+
+
 def cancellation_receipt(raw: Any, job_ref: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw, dict) or raw.get("isError"):
         raise ValueError("远程服务未确认取消，请稍后重试")

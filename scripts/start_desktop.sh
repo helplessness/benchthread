@@ -3,6 +3,12 @@
 set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_DIR"
+for argument in "$@"; do
+    if [ "$argument" = "--maintenance-read-only" ]; then
+        export TCODE_DESKTOP_RUNTIME="${TCODE_DESKTOP_RUNTIME:-$HOME/Library/Application Support/TCode Desktop/local-v1}"
+        exec "${TCODE_DESKTOP_PYTHON:-$PROJECT_DIR/.desktop-venv/bin/python}" -B -m tcode_agent.server.desktop_launcher "$@"
+    fi
+done
 COMPUTER_USE_ENABLED=0
 MANAGED_E2E=0
 DESKTOP_ARGS=()

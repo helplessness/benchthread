@@ -196,4 +196,6 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(main()))
+    from tcode_agent.maintenance.runtime import running
+    with running(os.environ.get("TCODE_WORKDIR"), worker=True):
+        raise SystemExit(asyncio.run(main()))

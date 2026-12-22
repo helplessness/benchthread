@@ -70,7 +70,8 @@ def _configure_job_protocol(stack, args, workdir):
     )
     import subprocess
 
-    if args.local:
+    from ..maintenance.runtime import background_allowed, child_options
+    if args.local or not background_allowed():
         return False
     try:
         primary = MCPManager.resolve_mcp_config_path(workdir)
@@ -105,7 +106,7 @@ def _configure_job_protocol(stack, args, workdir):
                               TCODE_ASYNC_WATCHER_ENABLED="1", TCODE_TRACKER_API_BASE=f"http://{tracker_host}:{args.port}")
             ensure_tracker_token()
             child = subprocess.Popen([sys.executable, "-m", "tcode_agent.runtime.bridge_worker"],
-                                     stdin=subprocess.PIPE, env=bridge_worker_environment())
+                                     stdin=subprocess.PIPE, **child_options(bridge_worker_environment()))
             started.callback(stop_child, child)
             marker = Path(workdir) / ".tcode/job-protocol/web-bridge.pid"
             marker.write_text(str(os.getpid()))
@@ -143,67 +144,84 @@ Examples:
         help="Working directory for agents (default: current directory or TCODE_WORKDIR env var)",
     )
 
+    parser.add_argument("--maintenance-read-only", action="store_true")
+    parser.add_argument("--snapshot", help="registered snapshot identifier")
+    parser.add_argument("--deployment", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.local and args.host not in {"127.0.0.1", "::1"}:
         parser.error("--local only permits a loopback host")
 
-    # Determine working directory with priority:
-    # 1. --workdir argument
-    # 2. TCODE_WORKDIR environment variable
-    # 3. Current project directory
-    workdir = None
-    if args.workdir:
-        workdir = os.path.abspath(args.workdir)
-        if not os.path.isdir(workdir):
-            print(
-                f"Error: Working directory does not exist: {workdir}", file=sys.stderr
-            )
-            sys.exit(1)
-    elif os.environ.get("TCODE_WORKDIR"):
-        workdir = os.path.abspath(os.environ["TCODE_WORKDIR"])
-        if not os.path.isdir(workdir):
-            print(f"Error: TCODE_WORKDIR does not exist: {workdir}", file=sys.stderr)
-            sys.exit(1)
-    else:
-        workdir = os.getcwd()
+    from ..maintenance import runtime
+    from ..maintenance.deployment import environment, supervise
+    from ..maintenance.paths import Blocked, require_root
 
-    # Set workdir in environment for app to use
-    os.environ["TCODE_WORKDIR"] = workdir
-    if "TCODE_CONFIG_ROOT" not in os.environ:
-        local_config_root = source_root / ".tcode-local"
-        if not local_config_root.is_dir():
-            local_config_root = Path.cwd() / ".tcode-local"
-        if local_config_root.is_dir():
-            default_config_root = local_config_root
-        else:
-            default_config_root = source_root if (source_root / "tcode.json").is_file() else Path(workdir)
-        os.environ["TCODE_CONFIG_ROOT"] = str(default_config_root)
-    elif args.local and not os.environ["TCODE_CONFIG_ROOT"].strip():
-        local_config_root = Path.cwd() / ".tcode-local"
-        if (local_config_root / "tcode.json").is_file():
-            os.environ["TCODE_CONFIG_ROOT"] = str(local_config_root)
-
-    # Load optional routing/runtime env config even when launcher is started directly.
-    env_file = os.environ.get("TCODE_ENV_FILE") or _default_env_file(workdir)
+    if args.maintenance_read_only:
+        if args.local or args.reload:
+            parser.error("maintenance cannot run a server")
+        runtime.inspection(require_root(args.workdir or os.environ.get("TCODE_WORKDIR")), args.snapshot)
+        return
+    if args.snapshot:
+        parser.error("--snapshot requires --maintenance-read-only")
+    if args.deployment and not args.local:
+        environment(source_root)
+    if args.deployment and not args.workdir and sys.stdin.isatty() and not os.environ.get("TCODE_WORKDIR"):
+        selected = input("Runtime directory (enter for current directory): ").strip()
+        args.workdir = selected or None
+    root = require_root(args.workdir or os.environ.get("TCODE_WORKDIR", os.getcwd()))
+    if not args.deployment and not root.is_dir():
+        parser.error("working directory does not exist")
+    if not os.environ.get("TCODE_USER_WORKDIRS_ROOT") and root == source_root / "workdirs":
+        parser.error("select a server root, not its workdirs directory")
+    workdir = os.environ["TCODE_WORKDIR"] = str(root)
+    if not os.environ.get("TCODE_CONFIG_ROOT"):
+        candidates = [source_root / ".tcode-local", Path.cwd() / ".tcode-local"]
+        fallback = source_root if args.deployment or (source_root / "tcode.json").is_file() else root
+        default = next((p for p in candidates if p.is_dir()), fallback)
+        os.environ["TCODE_CONFIG_ROOT"] = str(default)
     if args.local:
         _configure_local_web()
-    else:
-        _load_env_file(env_file)
-
-    with ExitStack() as stack:
-        managed = _configure_job_protocol(stack, args, workdir)
-        # Uvicorn re-raises SIGTERM after shutting down. Let Python unwind
-        # owned sidecars/locks rather than exiting before ExitStack can run.
-        previous = signal.signal(signal.SIGTERM, _exit_on_sigterm) if managed else None
+    elif not args.deployment:
+        _load_env_file(os.environ.get("TCODE_ENV_FILE") or _default_env_file(workdir))
+    from .server_discovery import configured, preflight
+    preflight(local=args.local, host=args.host)
+    if configured() and args.reload:
+        raise Blocked("site_single_owner_required")
+    if args.deployment:
+        os.environ.setdefault("TCODE_WORKER_LOG_DIR", str(source_root / "runs/worker_logs"))
+        os.environ.setdefault("TCODE_TRACKER_API_TOKEN_FILE", str(source_root / "tmp/tracker-api.token"))
+        os.environ["PYTHON_BIN"] = sys.executable
+    if args.reload:
+        # Spawned reloader processes cannot inherit the shell's lease. Each
+        # replacement ASGI process must reacquire it via its own lifespan.
+        if args.deployment or os.environ.get("TCODE_OWNER_FD"):
+            parser.error("use --reload directly without a worker supervisor")
+        with runtime.Control(root).hold(create=True) as check:
+            check.require_normal()
+        return _run(args, workdir)
+    with runtime.running(root), ExitStack() as stack:
+        if not runtime.background_allowed():
+            if args.local:
+                raise Blocked("site_requires_authentication")
+            os.environ.update(TCODE_AUTH_REQUIRED="1", TCODE_ENTERPRISE_MODE="1")
+        elif configured():
+            pass  # No implicit worker supervisor or host tools on a named site.
+        elif args.deployment and not args.local:
+            return supervise(source_root, args)
+        else:
+            _configure_job_protocol(stack, args, workdir)
+        # Uvicorn re-raises SIGTERM after its lifespan has finished.
+        previous = signal.signal(signal.SIGTERM, _exit_on_sigterm)
         try:
             _run(args, workdir)
         finally:
-            if previous is not None:
-                signal.signal(signal.SIGTERM, previous)
+            signal.signal(signal.SIGTERM, previous)
 
 
 def _exit_on_sigterm(signum, frame):
-    raise SystemExit(128 + signum)
+    from ..maintenance.runtime import orderly_shutdown
+    # The deployment supervisor can distinguish a drained ASGI lifespan from
+    # a shell child killed by SIGTERM while it was still importing the app.
+    raise SystemExit(0 if orderly_shutdown() else 1)
 
 
 def _run(args, workdir):

@@ -18,11 +18,9 @@ macOS arm64 独立 Python 后端和未签名 DMG 已经可以构建，不依赖�
 ./scripts/init_local_config.sh
 ```
 
-桌面端打开即进入默认本机工作区。首次升级时，如果旧库只有一位有效的默认租户所有者，默认工作区沿用这位所有者的会话、文件和目录授权。如果已有多个账号，默认工作区使用独立身份，原账号可分别登录。
+桌面端无需登录。首次启动在当前系统用户的应用数据目录下创建独立的 `local-v1` 运行根。使用侧栏的 **本机 → 本机设置** 可查看本机配置。浏览器登录、修改密码与切换租户仍由对应 Web 站点处理。
 
-点工作台顶部的 **账号** 可查看当前身份。选择 **退出登录** 回到登录页，可输入已有账号的邮箱和密码，也可以点 **注册本机账号**。用另一个邮箱设置至少 12 个字符的密码，点 **创建并登录** 即可进入新账号的独立工作区。退出状态在重启后继续生效。当这台电脑已有其他账号的成功登录记录时，账号菜单中会显示 **切换账号**，可从列表选中账号并验证密码。工作区、文件和会话按账号保存。仅使用免密本机身份的安装，可在登录页点 **使用本机工作区** 返回。
-
-首次自动进入原有账号时，可在 **设置 → 账号与安全** 中点 **设置登录密码**，直接输入并确认新密码。保存后仍可继续当前会话。以后在 **修改密码** 中输入当前密码即可再次更改。退出登录或切回这个账号时使用新密码。
+同一台电脑的不同系统用户或不同运行根不会合并会话、草稿、目录授权和模型密钥。切换根时请退出原应用，使用新空目录或已核准的运行根。遇到旧格式、身份缺失、路径冲突或已占用提示时保留原件，核对运行目录及控制记录。不要删除数据库、复制身份或覆盖日常工作区。工作台断开后可重新连接，待核实的输入稿不会自动发送。
 
 ```bash
 ./scripts/start_desktop.sh
@@ -144,7 +142,7 @@ npm --prefix desktop run test:electron -- workbench-layout-e2e.cjs
 
 每次运行 `dev:test` 都会新建系统临时目录 `tcode-isolated-*`，终端会打印准确路径。数据库、工作区、Cookie、浏览器缓存、HOME/XDG 目录、日志和服务配置均独立，不复制现有数据，也不加载开发环境的服务或模型配置。
 
-独立测试实例默认也直接进入工作台。专门测试账号认证时，可显式指定 `TCODE_DESKTOP_TEST_LOGIN_CONFIG` 读取测试账号配置。
+独立测试实例也直接进入工作台。用 `node desktop/scripts/p1a-restart.cjs` 检查同根重开、端口变化和第二个根隔离。用 `node desktop/scripts/p1a-credentials.cjs` 在本机回环服务核对两个测试模型的凭据范围。两项都使用隔离配置和合成内容。
 
 通过 `dev:test` 或 `test:electron` 启动时，启动器在 Electron 退出后自动删除本次新建的隔离目录，包括数据库、工作区、日志和缓存。需要在退出后排查问题时，运行 `TCODE_DESKTOP_KEEP_TEST_DATA=1 npm --prefix desktop run dev:test`，自动化测试也支持同一环境变量。历史目录和外部传入的重启测试数据由原调用方管理。测试实例不继承远程服务地址或密钥，只启动自己的本地后端与 Job Protocol。
 
@@ -153,7 +151,7 @@ npm --prefix desktop run test:electron -- workbench-layout-e2e.cjs
 客户端不启动 Sandbox Runner，也不要求 Docker。公开桌面包包含 BenchThread 自带的通用 Job Protocol，不打包私有 TMCP；实际计算服务和计算沙箱仍可部署在远端。
 
 - `.tcode-local/desktop-mcp.json`：已有外部 Job Protocol 地址则复用。没有外部地址时，启用通用异步 MCP 后重启，或设置 `TCODE_MANAGED_JOB_PROTOCOL=1`，即自动启动本机网关。无异步配置不启动。可用 `TCODE_DESKTOP_MCP_CONFIG` 指定其他文件。
-- `.tcode-local/desktop.env`：配置 `TCODE_DESKTOP_ARTIFACT_SERVICE_URL` 为远程文件服务地址，以及相应的 `TMCP_ARTIFACT_API_TOKEN`。模板为 `config/templates/desktop.env.example`，可继续引用本机 `local.env` 的模型和登录配置。
+- `.tcode-local/desktop.env`：配置 `TCODE_DESKTOP_ARTIFACT_SERVICE_URL` 为远程文件服务地址，以及相应的 `TMCP_ARTIFACT_API_TOKEN`。模板为 `config/templates/desktop.env.example`，桌面按用途读取本机服务凭据。多文件服务可用 `ARTIFACT_A_TOKEN`、`LAB_ARTIFACT_TOKEN` 等带有独立 `ARTIFACT` 字段并以 `_TOKEN` 结尾的变量，或使用单服务的 `TMCP_SERVICE_API_TOKEN`。音频转写用 `TCODE_GROQ_API_KEY`，插件用 `TCODE_PLUGIN_TOKEN_*`。旧配置若使用其他名称，请同时更新本机文件与对应引用。Web 登录凭据与模型密钥不会整体导入桌面环境。
 - 修改后使用应用菜单“重启本地服务”。有未结束远程任务时不要切换服务器。桌面标题栏提供连接状态及重新检查按钮，不显示密钥。
 - 缺失或无效配置时仍可打开桌面、浏览本地内容；不启动任务提交 worker，不回退连接 Web 的 localhost 服务。文件服务缺失时明确阻断相关传输。
 
@@ -167,7 +165,7 @@ npm --prefix desktop run test:electron -- workbench-layout-e2e.cjs
 
 当前每次输入最多 2000 个文件、64 MiB，目录深度最多 32 层；最多并行两项本地任务，每项最多 120 秒。stdout/stderr 分别保留 512 KiB，单文件写入上限 64 MiB；监督进程定期检查副本总量和条目数，这不是严格的磁盘配额或内存硬限制。最近任务副本保留有限历史，重启后遗留副本尚未自动清理。
 
-开发模式继续使用现有登录界面与认证。正式打包模式是当前 macOS 用户的单用户本地应用，由每次启动随机生成的 loopback gate 保护本地 HTTP 服务，无需 bootstrap 密码。Web 服务和远程 MCP 的身份认证不受影响。
+源码与打包版本使用相同的本机身份和回环 Gate。桌面端仅在运行根所有权和身份得到确认后启动本机桥。密钥由主进程按实例和模型服务保管，只向指定模型提供当前调用所需的凭据。系统密钥存储不可用时，可临时测试连接，保存密钥前需解锁系统钥匙串。
 
 ## 窗口与退出
 

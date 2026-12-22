@@ -15,6 +15,7 @@ from pydantic import Field
 from ..tools.builtin.artifact_import import (
     ArtifactBrowseParameters, ArtifactBrowseTool, ArtifactImportParameters, ArtifactImportTool, shared_reader_error,
 )
+from .site_identity import is_admin as site_admin
 from .auth import require_current_user
 from .desktop_config import artifact_configuration
 from . import workdirs
@@ -147,7 +148,7 @@ def load_artifact_services() -> None:
 
 
 def _can_edit(user) -> bool:
-    return user.role in {'owner', 'admin'} and user.tenant_id == workdirs.default_tenant_id()
+    return site_admin(user)
 
 
 @router.post('/test')

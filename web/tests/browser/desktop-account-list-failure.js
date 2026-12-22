@@ -1,41 +1,34 @@
-// Desktop renderer with an isolated signed-in identity; no real account or backend writes.
-const email = 'member@example.test';
-let identityStatus = 200;
-let releaseList;
-const pendingList = new Promise(resolve => { releaseList = resolve; });
+// Exercise the Desktop entry without starting a real backend or reading a profile.
+const local = { user_id: 'local-' + 'c'.repeat(32), tenant_id: 'local', name: '本机工作区',
+  email: '', role: 'owner', tenant_status: 'active', desktop_default: true };
+const unexpected = [];
+let state = { status: 503, json: { detail: 'temporary failure' } };
 await page.route('**/api/**', async route => {
   const path = new URL(route.request().url()).pathname;
-  if (path === '/api/auth/me') {
-    return route.fulfill({status: identityStatus, json: {user: {
-      user_id: 'member', tenant_id: 'fixture', tenant_status: 'active', email,
-    }}});
-  }
-  if (path === '/api/auth/desktop-accounts') {
-    await pendingList;
-    if (identityStatus === 401) return route.fulfill({json: {accounts: [email], can_register: false, local_workspace: false}});
-    return route.fulfill({status: 503, json: {detail: 'fixture failure'}});
-  }
-  return route.fulfill({json: {}});
+  if (path === '/api/auth/me') return route.fulfill(state);
+  if (path.startsWith('/api/auth/')) unexpected.push(path);
+  return route.fulfill({json: {sessions: [], workdirs: [], servers: [], agents: [], models: [], tools: []}});
 });
-const request = page.waitForRequest(req => new URL(req.url()).pathname === '/api/auth/desktop-accounts');
-await page.goto('http://127.0.0.1:5178/desktop.html', {waitUntil: 'domcontentloaded'});
-await request;
+await page.goto('http://127.0.0.1:5178/desktop.html', {waitUntil:'domcontentloaded'});
 const workspace = page.locator('.studio-shell');
-try {
-  await workspace.waitFor({state: 'visible'});
-} finally {
-  releaseList();
+const retry = page.getByRole('button', {name:'重新连接'});
+for (const next of [
+  {status:401, json:{detail:'expired'}},
+  {status:200, json:{user:{user_id:'member', tenant_id:'lab', email:'member@example.test'}}},
+  {status:200, json:{user:{...local,tenant_id:'lab'}}},
+  {status:200, json:{user:{...local,user_id:'member'}}},
+  {status:200, json:{user:{...local,tenant_status:'inactive'}}},
+  {status:200, json:{user:local}},
+]) {
+  await retry.waitFor();
+  assert(await workspace.count() === 0);
+  assert(await page.locator('input[type=password],.desktop-login').count() === 0);
+  state = next;
+  await Promise.all([page.waitForResponse('**/api/auth/me'), retry.click()]);
 }
-await page.waitForFunction(() => performance.getEntriesByType('resource').some(
-  entry => new URL(entry.name).pathname === '/api/auth/desktop-accounts' && entry.responseEnd > 0));
-await workspace.waitFor({state: 'visible'});
-identityStatus = 503;
-await page.reload({waitUntil: 'domcontentloaded'});
-await page.getByText('暂时无法打开本机工作区', {exact: true}).waitFor();
-assert(await workspace.count() === 0);
-identityStatus = 401;
-await page.reload({waitUntil: 'domcontentloaded'});
-await page.getByRole('heading', {name: '登录 Tcode'}).waitFor();
-await page.getByLabel('最近登录的账号').selectOption(email);
-assert(await workspace.count() === 0);
-await page.getByRole('heading', {name: '登录 Tcode'}).waitFor();
+await workspace.waitFor({state:'visible'});
+await page.locator('.studio-account-menu > summary').click();
+await page.getByRole('button',{name:'本机设置'}).click();
+await page.getByText('当前系统用户可直接打开此工作区，无需登录。',{exact:true}).waitFor();
+assert(await page.locator('input[type=password],.studio-account-logout').count() === 0);
+assert(unexpected.length === 0);

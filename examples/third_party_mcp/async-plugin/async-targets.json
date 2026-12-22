@@ -3,7 +3,7 @@
   "targets": [{
     "id": "compute",
     "connection": {"transport": "streamable-http", "urlConfig": "compute_url", "bearerTokenConfig": "compute_token_env"},
-    "execution": {"mode": "remote-job", "submitTool": "submit_prediction", "statusTool": "get_prediction_status", "resultTool": "get_prediction_result", "cancelTool": "cancel_prediction"},
+    "execution": {"mode": "remote-job", "submitTool": "submit_prediction", "statusTool": "get_prediction_status", "resultTool": "get_prediction_result", "cancelTool": "cancel_prediction", "lookupTool": "lookup_prediction"},
     "tools": [{
       "name": "predict",
       "summary": "读取输入文件或目录，生成报告与原始输入副本",

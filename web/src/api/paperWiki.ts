@@ -1007,6 +1007,7 @@ export async function grantWikiShare(options: {
   workspaceId?: string;
   targetType: WikiShareGrant['target_type'];
   targetId: string;
+  expectedRevision?: number;
   granteeUserIds: string[];
 }) {
   return requestJson<{ shares: WikiShareGrant[]; count: number }>('/api/paper-wiki/shares', {
@@ -1016,6 +1017,7 @@ export async function grantWikiShare(options: {
       workspace_id: options.workspaceId || '',
       target_type: options.targetType,
       target_id: options.targetId,
+      expected_revision: options.expectedRevision,
       grantee_user_ids: options.granteeUserIds,
     }),
   });
@@ -1045,9 +1047,9 @@ export async function createWikiShareCollection(options: {
   });
 }
 
-export const deleteWikiShareCollection = (collectionId: string, workspaceId?: string) =>
+export const deleteWikiShareCollection = (collectionId: string, workspaceId?: string, revision?: number) =>
   requestJson<{ status: string }>(
-    `/api/paper-wiki/share-collections/${encodeURIComponent(collectionId)}?${workspaceQuery(workspaceId)}`,
+    `/api/paper-wiki/share-collections/${encodeURIComponent(collectionId)}?${workspaceQuery(workspaceId)}${revision === undefined ? '' : '&expected_revision=' + revision}`,
     { method: 'DELETE' },
   );
 

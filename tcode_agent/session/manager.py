@@ -16,6 +16,7 @@ from ..presentation import normalize_content_blocks
 from ..types import Message, ToolCall, ToolState, Usage
 import os
 from .store_sqlite import SessionSQLiteStore
+from . import preflight
 
 # Only Agent-owned snapshot writes opt in. Watchers and user/API actions do
 # not acquire a foreground lease even if a task inherited its ContextVars.
@@ -309,12 +310,23 @@ class Session:
         return "\n".join(lines)
 
 
+class SessionOwnerConflict(ValueError):
+    """An occupied id cannot be treated as a new session for another owner."""
+
+
 class SessionManager:
     """Manages agent sessions"""
 
     _sessions: dict[str, Session] = {}
     _lock = None
     _loaded: bool = False
+
+    @classmethod
+    def clear_projection_cache(cls) -> None:
+        """Release process-local state only after the previous lifespan has drained."""
+        cls._loaded = False
+        cls._sessions = {}
+        cls._lock = None
 
     @classmethod
     def _storage_path(cls) -> str:
@@ -519,6 +531,10 @@ class SessionManager:
                         "workspace_id": session.workspace_id,
                     },
                 )
+                if os.environ.get("TCODE_SITE_ORIGIN"):
+                    from ..server import site_history
+                    if site_history.configured() and site_history.restricted(archived):
+                        return []
                 preserved = [cls._message_from_dict(item) for item in archived]
                 if preserved:
                     session.display_messages = list(preserved)
@@ -600,6 +616,9 @@ class SessionManager:
                 != str(workspace_id).strip()
             ):
                 return False
+        if os.environ.get("TCODE_SITE_ORIGIN"):
+            from ..server import site_history
+            return site_history.private(session)
         return True
 
     @classmethod
@@ -613,6 +632,7 @@ class SessionManager:
         if cls._loaded:
             return
 
+        isolated = preflight.scan()
         SessionSQLiteStore.ensure_initialized()
         path = cls._storage_path()
         if SessionSQLiteStore.is_empty() and os.path.exists(path):
@@ -624,15 +644,18 @@ class SessionManager:
             if isinstance(raw, dict) and raw:
                 SessionSQLiteStore.import_legacy_sessions(raw)
 
-        raw_sessions = SessionSQLiteStore.load_all()
+        raw_sessions = SessionSQLiteStore.load_all(_for_reconciliation=True)
         from .events import SessionEventStore
 
         cls._reconcile_legacy_delete_tombstones(raw_sessions)
+        isolated.update(preflight.scan())
 
         # Event Log 是权威来源：无论 SQLite 是否为空，都以可重放投影覆盖查询行。
         known_deletions = SessionSQLiteStore.verified_deleted_logs()
         verified = known_deletions.copy()
         for session_id in SessionEventStore.session_ids():
+            if session_id in isolated:
+                continue
             # Existing rows always require full replay, even on a cache hit.
             if session_id in raw_sessions:
                 projection = SessionEventStore.project(session_id)
@@ -645,14 +668,40 @@ class SessionManager:
                 continue
             snapshot = projection.get("session")
             if isinstance(snapshot, dict) and snapshot:
-                raw_sessions[session_id] = dict(snapshot)
-                SessionSQLiteStore.upsert(dict(snapshot))
+                from .. import desktop_scope
+                try:
+                    snapshot = desktop_scope.rebase_session(snapshot)
+                except desktop_scope.Unavailable:
+                    preflight.isolate(session_id, "projection_owner_conflict")
+                    raw_sessions.pop(session_id, None)
+                    continue
+                previous = raw_sessions.get(session_id)
+                if previous and any(
+                    previous.get(k) and snapshot.get(k) and previous[k] != snapshot[k]
+                    for k in ("tenant_id", "user_id", "workspace_id")
+                ):
+                    preflight.isolate(session_id, "projection_owner_conflict")
+                    raw_sessions.pop(session_id)
+                    continue
+                # SQLite represents an absent parent as the empty string. A
+                # fresh root session uses None. Neither warrants a replay write.
+                projected = dict(snapshot)
+                if "parent_id" in projected:
+                    projected["parent_id"] = projected["parent_id"] or ""
+                if not previous or any(previous.get(k) != v for k, v in projected.items()
+                                       if k != "current_revision"):
+                    revision = SessionSQLiteStore.upsert(dict(snapshot))
+                else:
+                    revision = previous.get("current_revision", 0)
+                # The event snapshot precedes SQLite's commit. Its counter
+                # can lag by one, or differ after rebuilding the index.
+                raw_sessions[session_id] = dict(snapshot, current_revision=revision or 0)
         SessionSQLiteStore.remember_deleted_logs({
             sid: digest for sid, digest in verified.items() if known_deletions.get(sid) != digest
         })
         cls._sessions = {}
         for session_id, data in raw_sessions.items():
-            if isinstance(data, dict):
+            if isinstance(data, dict) and preflight.visible(session_id):
                 session = cls._deserialize_session(data)
                 cls._sessions[session_id] = session
                 snapshot = cls._serialize_session(session)
@@ -692,7 +741,7 @@ class SessionManager:
             if not execution_workdir:
                 continue
             try:
-                canonical_path = SessionEventStore.path_for(session_id).resolve(
+                canonical_path = SessionEventStore.path_for(session_id, create=False).resolve(
                     strict=False
                 )
                 legacy_path = SessionEventStore.path_for(
@@ -700,7 +749,10 @@ class SessionManager:
                     workdir=execution_workdir,
                     create=False,
                 ).resolve(strict=False)
-                if legacy_path == canonical_path or not legacy_path.is_file():
+                if legacy_path == canonical_path:
+                    continue
+                preflight.check(session_id, execution_workdir)
+                if not legacy_path.is_file():
                     continue
                 legacy_events = SessionEventStore.list(
                     session_id,
@@ -755,8 +807,8 @@ class SessionManager:
                 raw_sessions.pop(session_id, None)
                 reconciled.append(session_id)
             except Exception:
-                # 单个旧事件文件损坏不能阻止服务加载其他 Session。原始记录仍
-                # 保留在磁盘，可在修复完整性后再次自动迁移。
+                preflight.isolate(session_id, "legacy_event_unconfirmed")
+                raw_sessions.pop(session_id, None)
                 continue
         return reconciled
 
@@ -927,6 +979,9 @@ class SessionManager:
         async with cls._get_lock():
             cls._load_from_disk()
             session_id = session_id or str(uuid.uuid4())
+            await asyncio.to_thread(preflight.check, session_id, creating=True)
+            if parent_id:
+                await asyncio.to_thread(preflight.check, parent_id)
             resolved_tenant_id = _normalized_owner_id(tenant_id, _default_tenant_id())
             resolved_user_id = _normalized_owner_id(user_id, _default_user_id())
             resolved_workspace_id = _normalized_owner_id(
@@ -940,8 +995,23 @@ class SessionManager:
                 user_id=resolved_user_id,
                 workspace_id=resolved_workspace_id,
             ):
-                raise ValueError("session id already belongs to another owner")
+                raise SessionOwnerConflict("session id already belongs to another owner")
             session_metadata = dict(metadata or {})
+            from .. import desktop_scope
+            if desktop_scope.managed():
+                from ..workspace_lifecycle import managed_workspace_lifecycle_for_path
+                root, _ = desktop_scope.identity()
+                ws = managed_workspace_lifecycle_for_path(workdir, server_workdir=root)
+                if not desktop_scope.local():
+                    try:
+                        session_metadata["private_site"] = desktop_scope.scope(workdir)["instance"]
+                    except desktop_scope.Unavailable as exc:
+                        raise SessionOwnerConflict("site workspace changed") from exc
+                if ws is not None:
+                    if ws["status"] != "active" or (ws["tenant_id"], ws["user_id"], ws["workspace_id"]) != (
+                            resolved_tenant_id, resolved_user_id, resolved_workspace_id):
+                        raise SessionOwnerConflict("desktop workspace changed")
+                    session_metadata["workspace_generation"] = ws["generation"]
             parent = cls._sessions.get(str(parent_id or "")) if parent_id else None
             parent_metadata = dict(getattr(parent, "metadata", {}) or {})
             for key in (
@@ -1078,9 +1148,12 @@ class SessionManager:
         user_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
         agent_snapshot: bool = False,
+        reject_foreign: bool = False,
     ) -> Optional[Session]:
         """Get a session by ID"""
         cls._load_from_disk()
+        if await asyncio.to_thread(preflight.deleted, session_id):
+            return None
         session = cls._sessions.get(session_id)
         if not cls._matches_owner(
             session,
@@ -1088,6 +1161,8 @@ class SessionManager:
             user_id=user_id,
             workspace_id=workspace_id,
         ):
+            if reject_foreign and session is not None:
+                raise SessionOwnerConflict("session id already belongs to another owner")
             return None
         return copy.deepcopy(session) if agent_snapshot and _snapshot_fence(session_id) else session
 
@@ -1095,6 +1170,7 @@ class SessionManager:
     async def get_or_create(cls, session_id: str, **kwargs) -> Session:
         """Get existing session or create new one"""
         cls._load_from_disk()
+        await asyncio.to_thread(preflight.check, session_id, creating=True)
         session = cls._sessions.get(session_id)
         owner_filter = {
             key: kwargs.get(key)
@@ -1127,6 +1203,7 @@ class SessionManager:
         """
         async with cls._get_lock():
             cls._load_from_disk()
+            await asyncio.to_thread(preflight.check, session_id, creating=True)
             if session_id in cls._sessions and cls._matches_owner(
                 cls._sessions.get(session_id),
                 tenant_id=tenant_id,
@@ -1249,6 +1326,7 @@ class SessionManager:
 
         async with cls._get_lock():
             cls._load_from_disk()
+            await asyncio.to_thread(preflight.check, session_id, creating=True)
             session = cls._sessions.get(session_id)
             if not cls._matches_owner(
                 session,
@@ -1303,6 +1381,8 @@ class SessionManager:
         """按 Owner 删除 Session，在删除投影前清理其私有记忆并写 Tombstone。"""
         async with cls._get_lock():
             cls._load_from_disk()
+            if await asyncio.to_thread(preflight.deleted, session_id):
+                return
             session = cls._sessions.get(session_id)
             if not cls._matches_owner(
                 session,
@@ -1507,6 +1587,13 @@ class SessionManager:
                     workspace_id=workspace_id,
                 )
             ]
+            # Read all journal boundaries in one worker. A concurrently
+            # appending member can hold the store lock during this lookup.
+            ids = tuple(s.id for s in sessions)
+            visible = await asyncio.to_thread(
+                lambda: {sid for sid in ids if preflight.visible(sid)}
+            )
+            sessions = [s for s in sessions if s.id in visible]
             if status:
                 sessions = [s for s in sessions if s.status == status]
             if parent_id:
@@ -1534,6 +1621,7 @@ class SessionManager:
     ) -> Optional[Session]:
         async with cls._get_lock():
             cls._load_from_disk()
+            await asyncio.to_thread(preflight.check, session_id, creating=True)
             session = cls._sessions.get(session_id)
             if session is None or not cls._matches_owner(
                 session,
@@ -1639,6 +1727,8 @@ class SessionManager:
 
             from .events import SessionEventStore
 
+            for session_id in target_ids:
+                await asyncio.to_thread(preflight.check, session_id, creating=True)
             # 先把所有 Tombstone 可靠落盘，再删除查询投影。中途失败时仍
             # 保留全部 SQLite 行，避免出现查询投影已清空但事件尚可复活。
             for session_id in target_ids:
@@ -1690,7 +1780,7 @@ class SessionManager:
         return {
             session_id: session
             for session_id, session in tuple(cls._sessions.items())
-            if cls._matches_owner(
+            if preflight.visible(session_id) and cls._matches_owner(
                 session,
                 tenant_id=tenant_id,
                 user_id=user_id,

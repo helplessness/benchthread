@@ -15,6 +15,8 @@ from ..scheduled_tasks import (
     parse_natural_language,
 )
 from .feishu_schedules import channel_state, check_choice
+from .server_discovery import configured as named_site
+from .workdirs import verified_site_path
 from .auth import CurrentUserContext, require_current_user
 
 
@@ -93,6 +95,20 @@ def _draft_response(draft: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _bind_source(data, tenant, user, workspace):
+    from .. import desktop_scope
+    path = verified_site_path(tenant, user, workspace)
+    if data.get("workdir") and data["workdir"] != str(path):
+        raise HTTPException(403, "计划只能访问当前工作区")
+    data["workdir"] = str(path)
+    if sid := data.get("source_session_id"):
+        try:
+            desktop_scope.session_record(str(sid), directory=path, tenant_id=tenant,
+                                         user_id=user, workspace_id=workspace)
+        except desktop_scope.Unavailable as exc:
+            raise HTTPException(404, "会话不可用") from exc
+
+
 def _prepare_payload(
     payload: dict[str, Any],
     user: CurrentUserContext,
@@ -100,6 +116,9 @@ def _prepare_payload(
     created_via: str,
 ) -> dict[str, Any]:
     source = dict(payload or {})
+    if named_site():
+        workspace = str(source.get("workspace_id") or "workspace-1")
+        _bind_source(source, user.tenant_id, user.user_id, workspace)
     source["created_via"] = created_via
     if not str(source.get("timezone") or "").strip():
         source["timezone"] = get_scheduled_task_store().get_preferences(
@@ -122,6 +141,8 @@ def _combined_update_spec(task: dict[str, Any], payload: dict[str, Any]) -> dict
             "schedule", "timezone", "source_session_id", "agent_name", "workdir", "created_via")
     defaults = {"notify_feishu": False, **task}
     combined = {key: payload.get(key, defaults.get(key)) for key in keys}
+    if named_site():
+        _bind_source(combined, task["tenant_id"], task["user_id"], task["workspace_id"])
     if combined["schedule_type"] in {"at", "delay"}:
         if "notification_policy" not in payload:
             combined["notification_policy"] = "always"
@@ -265,6 +286,8 @@ async def _change_status(
 ) -> dict[str, Any]:
     task = _task_or_404(task_id, user, admin=admin)
     next_run_at: float | None = None
+    if named_site() and status == "active":
+        _bind_source(task, task["tenant_id"], task["user_id"], task["workspace_id"])
     if status == "active":
         try:
             next_run_at = compute_next_run(

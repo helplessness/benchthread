@@ -490,6 +490,9 @@ class PaperLibraryStore:
         ).strip()
         if not raw:
             return None
+        from tcode_agent import desktop_scope
+        if desktop_scope.local():
+            return desktop_scope.paper_location(self.workdir, [entry], entry["doc_id"])
         path = Path(raw).expanduser()
         if not path.is_absolute():
             path = self.library_root / path
@@ -3338,6 +3341,9 @@ class PaperLibraryStore:
                 or not path.is_file() or path.name != "record.json"):
             raise ValueError("当前工作区没有这篇论文的受管原文。")
         record = _read_json(path, {})
+        from tcode_agent import desktop_scope
+        if desktop_scope.local():
+            record = desktop_scope.paper_payload(self.workdir, record)
         pdf = Path(record.get("pdf_path") or "").resolve()
         if (record.get("doc_id") != doc_id or not pdf.is_file() or pdf.parent != path.parent
                 or pdf.suffix.lower() != ".pdf" or not record.get("sha256")
@@ -3807,6 +3813,9 @@ class PaperLibraryStore:
     def _load_record(self, doc_id: str) -> Optional[dict[str, Any]]:
         record_path = self._record_path_for_doc(doc_id)
         payload = _read_json(record_path, None)
+        from tcode_agent import desktop_scope
+        if desktop_scope.local() and isinstance(payload, dict):
+            return desktop_scope.paper_payload(self.workdir, payload)
         return payload if isinstance(payload, dict) else None
 
     def _without_embeddings(self, payload: Any) -> Any:

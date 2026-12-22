@@ -10,15 +10,13 @@ const { setTimeout: delay } = require('node:timers/promises');
 const instances = require('../test-instance.cjs');
 const createInstance = instances.createTestInstance;
 const populated = process.argv.includes('--populated-sidebars');
-const webAccount = process.argv.includes('--web-sidebars')
-  ? {email:'sidebar-review@example.invalid',password:require('node:crypto').randomUUID(),userId:'sidebar-test'}
-  : undefined;
+const webLayout = process.argv.includes('--web-sidebars');
 let profile, started = false;
 instances.createTestInstance = (tmp, env) => {
-  profile = createInstance(tmp, env, webAccount);
+  profile = createInstance(tmp, env);
   profile.environment.TCODE_DESKTOP_PAUSE_REMOTE_SERVICES = '1';
   if (populated) {
-    assert.ok(!webAccount, 'The data fixture requires a disposable Desktop profile');
+    assert.ok(!webLayout, 'The data fixture requires a disposable Desktop profile');
     const data = require('./sidebar-data.cjs');
     data.configure(profile);
     console.log(data.seed(profile));
@@ -133,15 +131,8 @@ async function exercise(win, webURL) {
     await visible('[data-composer] textarea');
     return require('./workbench-sidebars.cjs')({win,wc,run,until,box,visible,click,capture,web:true});
   }
-  if (webAccount) {
-    const status = await run(async account => (await fetch('/api/auth/login',{
-      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(account),
-    })).status, {email:webAccount.email,password:webAccount.password});
-    assert.equal(status,200);
-  } else {
-    await visible('.studio-shell');
-    await delay(500);
-  }
+  await visible('.studio-shell');
+  await delay(500);
   if (populated) {
     await click('.session-row-title', '核对工作台');
     await visible('.smart-result-open');
@@ -165,11 +156,11 @@ async function exercise(win, webURL) {
       }
     }
     return workspace.path;
-  },Boolean(webAccount));
+  },Boolean(webLayout));
   assert.ok(fs.realpathSync(workspace).startsWith(fs.realpathSync(profile.root) + path.sep));
   fs.writeFileSync(path.join(workspace, '测量记录.csv'), '日期,均值,最小值,最大值\n2026-01-01,3.6,3.1,4.8\n2026-01-02,5.5,4.3,6.8\n2026-01-03,4.2,2.8,5.5\n2026-01-04,6.8,5.2,7.1\n', {flag:'wx'});
   fs.writeFileSync(path.join(workspace, '记录说明.md'), '# 记录说明\n\n本地预览测试。', {flag:'wx'});
-  if (webAccount) {
+  if (webLayout) {
     // Same temporary server and cookies, but load the actual Web entry with no Desktop bridge.
     const browser = createTestWindow({width:1280,height:800,webPreferences:{session:wc.session,sandbox:true,contextIsolation:true}});
     try {
@@ -235,7 +226,7 @@ async function exercise(win, webURL) {
   await visible('.studio-chat-info-popover','工作区');
   await click('.studio-chat-info>summary');
   await click('.studio-account-menu>summary');
-  await hover('.studio-account-popup button','账号设置');
+  await hover('.studio-account-popup button','本机设置');
   await capture('account');
   await click('.studio-account-menu>summary');
   await click('.session-trigger');
@@ -503,6 +494,5 @@ app.on('browser-window-created',(_,win)=>{
     } finally { clearTimeout(timeout); app.quit(); }
   });
 });
-delete process.env.TCODE_DESKTOP_TEST_LOGIN_CONFIG;
 process.argv.push('--test-instance');
 require('../main.cjs');

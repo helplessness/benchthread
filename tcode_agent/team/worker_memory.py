@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+
+from ..memory import lineage
 import shutil
 from pathlib import Path
 
@@ -26,14 +28,14 @@ class WorkerMemoryManager(TeamMemoryManager):
 
     @classmethod
     def _legacy_path(cls, memory_key: str, workdir: str) -> Path:
-        base = workdir or os.getcwd()
-        safe_key = str(memory_key or "").replace(":", "__")
+        base = lineage.root(workdir)
+        safe_key = lineage.scope_key(memory_key)
         return Path(base) / ".tcode" / "teams" / f"{safe_key}_memory.json"
 
     @classmethod
     def _path(cls, team_id: str, workdir: str) -> str:
-        base = workdir or os.getcwd()
-        safe_key = str(team_id or "").replace(":", "__")
+        base = lineage.root(workdir)
+        safe_key = lineage.scope_key(team_id)
         return os.path.join(base, ".tcode", "workers", f"{safe_key}_memory.json")
 
     @classmethod
@@ -49,7 +51,7 @@ class WorkerMemoryManager(TeamMemoryManager):
                 return
             with os.fdopen(descriptor, "w", encoding="utf-8") as target_file:
                 legacy = cls._legacy_path(team_id, workdir)
-                if legacy.exists():
+                if not lineage.desktop_scope.managed() and legacy.exists():
                     try:
                         target_file.write(legacy.read_text(encoding="utf-8"))
                         for suffix in (".faiss", ".faiss.meta.json"):

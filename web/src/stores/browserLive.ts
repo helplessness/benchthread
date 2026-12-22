@@ -1,3 +1,4 @@
+import { pageStorage } from '../siteSession';
 import { createRoot, createSignal } from 'solid-js';
 
 export type BrowserLiveSession = {
@@ -27,7 +28,7 @@ export const isTerminalBrowserStatus = (status: unknown) => terminalBrowserStatu
 const loadSessions = (): BrowserLiveSession[] => {
   try {
     if (typeof sessionStorage === 'undefined') return [];
-    const value = JSON.parse(sessionStorage.getItem(storageKey) || '[]');
+    const value = JSON.parse(pageStorage().getItem(storageKey) || '[]');
     return Array.isArray(value) ? value.slice(-12) : [];
   } catch {
     return [];
@@ -43,7 +44,7 @@ const persistSessions = (sessions: BrowserLiveSession[]) => {
       title: '',
       error: '',
     }));
-    sessionStorage.setItem(storageKey, JSON.stringify(reconnectable));
+    pageStorage().setItem(storageKey, JSON.stringify(reconnectable));
   } catch {
     // A live viewer can continue even when browser storage is unavailable.
   }

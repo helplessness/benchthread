@@ -1,0 +1,185 @@
+// A capability of the desktop backend, never a preload API. No remote chat,
+// arbitrary URL, redirect, credentials, or system vault operations on this path.
+const { createHash } = require('node:crypto');
+const { SiteError, expect, computeRoute } = require('./site-transport.cjs');
+
+const ROOT = '/api/v1/inference';
+const sha = value => createHash('sha256').update(value).digest('hex');
+const tag = value => typeof value === 'string' && value.length > 0 && value.length <= 200 &&
+  !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value);
+
+function relay({ rows, summary, check, send, signal, clock, profile }) {
+  // Short-lived, one-use grants never leave the main process. The backend
+  // rechecks the local file versions and user decision after the round trip.
+  const grants = new Map();
+  const discard = key => {
+    const entry = grants.get(key);
+    if (entry) { clearTimeout(entry.timer); grants.delete(key); }
+  };
+  const streams = new Map();
+
+  function detach(id) {
+    for (const [key, entry] of grants) if (entry.site === id) discard(key);
+    for (const entry of streams.values()) if (entry.site === id) entry.cancel.abort();
+  }
+
+  function binding(row) {
+    const { origin, id, instance, device, subject } = row;
+    return sha(JSON.stringify([profile, origin, id, instance, device, subject?.tenant, subject?.userId]));
+  }
+
+  function current(row, guard) {
+    guard.throwIfAborted();
+    const latest = rows.get(row.id);
+    if (!latest?.live || binding(latest) !== binding(row) || summary(latest).status !== 'online') {
+      throw new SiteError('站点账号已变化，请重新选择模型', 401);
+    }
+    return latest;
+  }
+
+  async function ready(row, guard, minimum = 5) {
+    if (!row?.live || !row.subject || !row.device) throw new SiteError('请先登录对应站点', 401);
+    if (row.live.expires <= clock() + minimum || row.offline) await check(row, minimum);
+    const latest = current(row, guard);
+    if (latest.live.expires <= clock() + minimum) throw new SiteError('授权即将过期，请先续期', 401);
+    return latest;
+  }
+
+  function identity(row) {
+    const { alias, name, origin, official } = summary(row);
+    return { site: row.id, origin, official, label: official ? '官方云端' : alias || name || new URL(origin).hostname,
+      account: row.subject.email, tenant: row.subject.tenant, binding: binding(row), instance: row.instance };
+  }
+
+  function model(row, item) {
+    const { id, name, version, inputs, recipient, tools, streaming, purpose } = item || {};
+    expect(tag(id) && tag(name) && tag(recipient) && /^sha256:[a-f0-9]{64}$/.test(version) &&
+      typeof tools === 'boolean' && purpose === 'chat' && streaming === true &&
+      Array.isArray(inputs) && inputs.includes('text') && inputs.every(v => v === 'text' || v === 'png'));
+    const ref = 'site:' + sha(JSON.stringify([binding(row), id, version, recipient, name, tools, inputs]));
+    return { ...identity(row), ref, id, version, name, inputs, recipient, tools };
+  }
+
+  async function list(row, guard) {
+    row = await ready(row, guard);
+    const data = await send(row.origin, ROOT + '/models', { bearer: row.live.access, signal: guard });
+    current(row, guard);
+    expect(data.instance_id === row.instance && Array.isArray(data.models) && data.models.length <= 64);
+    const models = data.models.map(item => model(row, item));
+    expect(new Set(models.map(m => m.id)).size === models.length);
+    return models;
+  }
+
+  async function run(command, frame, abort) {
+    const guard = AbortSignal.any([signal, abort]);
+    const { action, target, rid, body } = command;
+    // File transfers share the authenticated connection, not the model or
+    // browser session. Only this closed set of member actions may cross it.
+    if (action === 'compute-sites') {
+      return [...rows.values()].filter(r => r.live && r.subject && !r.review)
+        .map(row => ({ ...identity(row), user: row.subject.userId }));
+    }
+    if (action === 'file-sites') {
+      return [...rows.values()].filter(r => r.live && r.subject && !r.review).map(identity);
+    }
+    if (action === 'file' || action === 'compute') {
+      const { op, fragment } = command;
+      const route = action === 'compute' ? '/api/v1/compute/' + op : '/api/v1/space/' + op;
+      if (action === 'compute') expect(computeRoute(route, body ? 'POST' : 'GET') &&
+        (!body || typeof body === 'object' && Buffer.byteLength(JSON.stringify(body)) <= 262144));
+      else expect(['open', 'stat', 'list', 'reserve', 'part', 'seal', 'abandon', 'delete',
+        'receipt', 'read', 'verify'].includes(op));
+      const candidate = rows.get(target?.site);
+      if (!candidate || binding(candidate) !== target?.binding) throw new SiteError('站点身份已变化', 409);
+      const station = await ready(candidate, guard);
+      const payload = op === 'part' ? { header: fragment, bytes: Buffer.from(body, 'base64') } : body;
+      if (action === 'file') expect(payload && typeof payload === 'object');
+      const cancel = new AbortController();
+      const key = Symbol();
+      streams.set(key, { site: station.id, cancel });
+      try {
+        const result = await send(station.origin, route, {
+          bearer: station.live.access, body: payload, signal: AbortSignal.any([guard, cancel.signal]),
+        });
+        current(station, guard);
+        return result;
+      } finally { streams.delete(key); }
+    }
+    if (action === 'models') {
+      const eligible = [...rows.values()].filter(row => row.live && row.subject && !row.review);
+      return Promise.all(eligible.map(async row => {
+        try {
+          return { ...identity(row), models: await list(row, guard) };
+        } catch (e) {
+          return { site: row.id, origin: row.origin, label: summary(row).alias || row.name, models: [],
+            error: e.status === 401 ? 'credential_expired' : e.status === 403 ? 'authorization_revoked' : 'unavailable' };
+        }
+      }));
+    }
+    const row = rows.get(target?.site);
+    if (!row || binding(row) !== target?.binding || model(row, { ...target, streaming: true, purpose: 'chat' }).ref !== target.ref)
+      throw new SiteError('原站点身份或模型已变更', 409);
+    if (action === 'check') {
+      if (!(await list(row, guard)).some(item => item.ref === target.ref))
+        throw new SiteError('站点授权或模型版本已变化', 403);
+      return true;
+    }
+    expect(typeof rid === 'string' && /^[a-f0-9]{32}$/.test(rid));
+    const path = ROOT + '/requests/' + rid;
+    if (action === 'status' || action === 'cancel') {
+      const live = await ready(row, guard);
+      const stop = action === 'cancel';
+      const reply = await send(live.origin, path + (stop ? '/cancel' : ''), {
+        method: stop ? 'POST' : 'GET', bearer: live.live.access, signal: guard,
+      });
+      expect(reply.inference_id === rid && reply.model === target.id && reply.version === target.version);
+      return reply;
+    }
+    const key = row.id + ':' + rid;
+    if (streams.has(key)) throw new SiteError('请求已受理', 409);
+    if (action === 'authorize') {
+      const { signature } = command;
+      expect(typeof signature === 'string' && /^sha256:[a-f0-9]{64}$/.test(signature));
+      const live = await ready(row, guard, 210);
+      const bearer = live.live.access;
+      const permit = await send(row.origin, ROOT + '/authorize', {
+        body: { inference_id: rid, model: target.id, version: target.version, purpose: 'chat',
+          profile: 'jcs-v1', digest: signature }, bearer, signal: guard,
+      });
+      const latest = current(live, guard);
+      if (latest.live.access !== bearer) throw new SiteError('授权已更新，请重新确认', 409);
+      if (permit.receipt) return { prior: true };
+      expect(permit.inference_id === rid && typeof permit.permit === 'string' && /^[A-Za-z0-9_-]{43}$/.test(permit.permit));
+      if (grants.has(key) || streams.has(key) || grants.size >= 32) throw new SiteError('请核对原请求', 409);
+      const timer = setTimeout(() => discard(key), 40000);
+      timer.unref();
+      grants.set(key, { site: row.id, ref: target.ref, signature, bearer, permit: permit.permit, timer });
+      return { prior: false };
+    }
+    expect(action === 'send' && typeof body === 'string' && Buffer.byteLength(body) <= 3 * 1024 * 1024);
+    const grant = grants.get(key);
+    discard(key);
+    const live = current(row, guard);
+    if (!grant || live.live.access !== grant.bearer || grant.ref !== target.ref || grant.signature !== 'sha256:' + sha(body))
+      throw new SiteError('授权或请求已变化，请重新确认', 409);
+    const data = JSON.parse(body);
+    expect(data.inference_id === rid && data.model === target.id && data.version === target.version &&
+      data.purpose === 'chat' && data.profile === 'jcs-v1');
+    const cancel = new AbortController();
+    streams.set(key, { site: row.id, cancel });
+    try {
+      const response = await send(row.origin, ROOT + '/requests', {
+        body, bearer: grant.bearer, signal: AbortSignal.any([guard, cancel.signal]),
+        stream: { permit: grant.permit, frame(value) { current(live, guard); frame(value); } },
+      });
+      current(live, guard);
+      expect(!response || response.receipt);
+      return { prior: !!response };
+    } finally {
+      streams.delete(key);
+    }
+  }
+  return { run, detach };
+}
+
+module.exports = { relay };

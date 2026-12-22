@@ -1,0 +1,728 @@
+"""User-owned site receipts, authorizations, reservations and business revisions."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import sqlite3
+import time
+from datetime import datetime, timezone
+from uuid import uuid4
+
+from fastapi import HTTPException
+
+from ...maintenance.paths import Blocked
+from ...protocol.compute import Action, Submission, input_fact
+from ...protocol.inference import digest
+from .. import auth, site_files, site_identity
+from ..server_discovery import site
+from .catalog import Catalog, Rejected, require
+from .gateway import Gateway
+from .storage import JOIN, STATION, TERMINAL, Store, encoded, find
+
+
+def subject(actor):
+    user = actor.check()
+    require(user.tenant_id, 403, "forbidden")
+    return site().instance, user.tenant_id, user.user_id
+
+
+def ownership(row):
+    return row["instance_id"], row["tenant_id"], row["user_id"]
+
+
+def authority(scope):
+    instance, tenant, user = scope
+    with auth._connect() as db:
+        site_identity.verify_db(db)
+        require(instance == site().instance and site_identity.membership(db, user, tenant), 403, "forbidden")
+        return digest(
+            [
+                *scope,
+                *(site_identity.generation(db, t, u) for t, u in ((tenant, ""), (tenant, user), ("", user))),
+            ]
+        )
+
+
+def file_access(scope, *, actor=None, expected=None):
+    try:
+        access = site_files.local_task(actor) if actor else site_files.background_task(*scope[1:])
+    except HTTPException as exc:
+        raise Rejected(exc.status_code, "file_access_denied") from None
+    require(
+        not expected or (access.scope == expected["scope"] and access.authority == expected["authority"]),
+        403,
+        "file_access_denied",
+    )
+    return access
+
+
+def invoke(access, op, **kw):
+    from tcode_artifacts.space import Problem
+
+    try:
+        return access.invoke(op, {"binding": access.binding, **kw})
+    except Problem as exc:
+        raise Rejected(exc.status, "file_unavailable") from None
+
+
+def verify_inputs(access, req):
+    objects = 0
+    for item in req.inputs:
+        info = invoke(access, "stat", ref=item.ref)
+        require(input_fact(item.pointer, info) == item.model_dump(), 409, "input_changed")
+        objects += info["count"]
+    return objects
+
+
+def register_files(db, req, access, execution, *, budget=None):
+    from tcode_artifacts.space import MAX_MEMBERS, Problem
+
+    count = verify_inputs(access, req)
+    # Keep the original example budget when the operator has not specified one.
+    size = budget["bytes"] if budget else sum(x.size for x in req.inputs) + 256 * 1024
+    members = budget["members"] if budget else count + 1
+    require(members <= MAX_MEMBERS, 422, "unsupported_capability")
+    try:
+        key = access.reserve_job(
+            db,
+            execution=execution,
+            inputs=[x.ref for x in req.inputs],
+            output=dict(kind="artifact_bundle", name=execution, version="1"),
+            max_bytes=size,
+            max_objects=members + 1,
+        )
+    except Problem as exc:
+        raise Rejected(
+            exc.status, "insufficient_storage" if exc.status == 507 else "file_unavailable"
+        ) from None
+    return dict(
+        id=key,
+        authority=access.authority,
+        scope=access.scope,
+        service=access.store.service_id,
+        reserved_bytes=size,
+        objects=members + 1,
+    )
+
+
+def verify_grant(db, row, spec):
+    """Use the same read-only checks before handoff and on sealed recovery copies."""
+    from tcode_artifacts.space import fingerprint, object_ref
+
+    grant = spec["grant"]
+    inputs = spec["request"]["inputs"]
+    key = row["execution_id"]
+    refs = [item["ref"] for item in inputs]
+    issued = db.execute(
+        "SELECT * FROM space_jobs WHERE id=? AND binding=?", (grant["id"], grant["authority"])
+    ).fetchone()
+    request = dict(
+        execution=key,
+        attempt=1,
+        inputs=refs,
+        versions=[ref["version"] for ref in refs],
+        output=dict(name=key, kind="artifact_bundle", version="1"),
+    )
+    require(
+        issued
+        and json.loads(issued["request"]) == request
+        and grant["id"] == fingerprint(grant["scope"], key, 1)
+        and issued["publication"] == fingerprint(grant["scope"], key, 1, key, "1"),
+        503,
+        "recovery_required",
+    )
+    state = issued["state"]
+    require(
+        state in ("reading", "computed", "publishing", "published", "quarantined", "revoked")
+        and (row["publication_state"] != "published" or state == "published"),
+        503,
+        "recovery_required",
+    )
+    held = db.execute("SELECT bytes,slots FROM space_reservations WHERE job=?", (grant["id"],)).fetchone()
+    expected = (grant["reserved_bytes"], grant["objects"]) if state in ("reading", "computed") else None
+    require((tuple(held) if held else None) == expected, 503, "recovery_required")
+    pins = {
+        r[0] for r in db.execute("SELECT object_id FROM space_pins WHERE holder=?", ("task:" + grant["id"],))
+    }
+    active = set()
+    if state == "reading":
+        for item in inputs:
+            ref = item["ref"]
+            oid = ref.get("artifact_id") or ref.get("bundle_id")
+            active.add(oid)
+            value = db.execute(
+                """SELECT manifest,size FROM space_transfers
+                             WHERE object_id=? AND binding=? AND state='sealed'""",
+                (oid, grant["scope"]),
+            ).fetchone()
+            require(value, 503, "recovery_required")
+            manifest = json.loads(value[0])
+            info = dict(
+                ref=object_ref(grant["service"], grant["scope"], manifest, oid),
+                manifest=manifest,
+                size=value[1],
+            )
+            require(input_fact(item["pointer"], info) == item, 503, "recovery_required")
+    require(pins == active, 503, "recovery_required")
+    return state
+
+
+def event(db, row):
+    public = {
+        k: row[k]
+        for k in (
+            "execution_id",
+            "attempt",
+            "revision",
+            "handoff_state",
+            "execution_state",
+            "publication_state",
+            "check_state",
+            "reason_code",
+            "stop_origin",
+            "updated_ms",
+        )
+    }
+    db.execute(
+        "INSERT INTO station_event VALUES (?,?,?)", (row["execution_id"], row["revision"], encoded(public))
+    )
+
+
+def change_state(db, row, now, **updates):
+    """Caller holds a station write transaction. A visible change yields exactly one event."""
+    visible = updates.pop("handoff_state", row["handoff_state"])
+    keys = set(updates)
+    assert keys <= {
+        "publication_state",
+        "reason_code",
+        "execution_state",
+        "check_state",
+        "queue_state",
+        "stop_origin",
+        "fence",
+        "holder",
+        "lease_until_ms",
+        "next_ms",
+        "remote_id",
+        "started_ms",
+        "run_deadline_ms",
+        "downstream_ref",
+        "result_ref",
+        "review_cycle",
+        "retries",
+    }
+    updates.update(updated_ms=now)
+    key = row["execution_id"]
+    db.execute(
+        "UPDATE dispatch_attempt SET revision=revision+1,"
+        + ",".join(k + "=?" for k in updates)
+        + " WHERE execution_id=?",
+        (*updates.values(), key),
+    )
+    require(
+        db.execute(
+            """UPDATE station_request SET revision=revision+1,handoff_state=?
+                           WHERE execution_id=? AND revision=?""",
+            (visible, key, row["revision"]),
+        ).rowcount
+        == 1,
+        409,
+        "version_conflict",
+    )
+    after = find(db, key)
+    event(db, after)
+    return after
+
+
+def close_queue():
+    return dict(queue_state="done", holder=None, lease_until_ms=None, next_ms=None)
+
+
+def cancel_record(db, row, action, origin, now, done=False):
+    key = row["execution_id"]
+    db.execute(
+        "INSERT INTO station_action VALUES (?,?,?,?,?,?,?,?,?)",
+        (
+            key,
+            action.operation_id,
+            1,
+            action.checksum(key),
+            action.expected_revision,
+            origin,
+            now,
+            "confirmed" if done else "pending",
+            row["revision"] + 1,
+        ),
+    )
+
+
+def release(db, row, now, *, executed=False, end=None, output=None):
+    key = row["execution_id"]
+    require(
+        db.execute(
+            "UPDATE reservation SET released_ms=?,running=0 WHERE execution_id=? AND released_ms IS NULL",
+            (now, key),
+        ).rowcount
+        == 1,
+        409,
+        "version_conflict",
+    )
+    if executed:
+        spec = json.loads(row["approved_spec_ref"])
+        started = row["started_ms"]
+        elapsed = max(0, end - started) if end is not None and started is not None else None
+        waited = max(0, started - row["accepted_ms"]) if started is not None else None
+        db.execute(
+            "INSERT INTO station_usage VALUES (?,?,?,?,?,?,?)",
+            (key, 1, waited, elapsed, sum(i["size"] for i in spec["request"]["inputs"]), output, now),
+        )
+    if row["stop_origin"]:
+        db.execute(
+            "UPDATE station_action SET state=? WHERE execution_id=?",
+            ("confirmed" if row["execution_state"] == "cancelled" else "already_finished", key),
+        )
+
+
+class Station:
+    def __init__(self, control):
+        self.owner = control
+        self.clock = lambda: time.time_ns() // 1_000_000
+        self.enabled = True
+        self.before = lambda *_: None  # injectable crash boundary, no request/environment hooks
+        self.paused = os.getenv("TCODE_SITE_COMPUTE_PAUSED") == "1"
+        self.instance = site().instance
+        new = not control.scope.get("site_compute")
+        path = control.root / STATION
+        require(not new or not path.exists(), 503, "recovery_required")
+        self.store = Store(control, "station", path, new)
+        try:
+            self.gateway = Gateway(control, new)
+        except (OSError, sqlite3.Error, Blocked, Rejected):
+            if new or getattr(control, "compute_review", False):
+                raise
+            # A sealed station receipt is still readable. No effect is safe without its original gateway.
+            self.gateway = None
+            self.paused = True
+        if new:
+            control.change(scope={"site_compute": self.instance})
+        require(control.scope["site_compute"] == self.instance, 503, "recovery_required")
+
+    def writable(self):
+        self.store.guard()
+        require(self.gateway, 503, "recovery_required")
+        self.gateway.store.guard()
+        require(self.enabled and not self.paused, 503, "site_unavailable")
+
+    def targets(self, actor, tid=None):
+        scope = subject(actor)
+        catalog = Catalog()
+        if tid:
+            return catalog.get(tid, scope, actor.device).info
+        if self.paused:
+            return {"targets": []}
+        return {"targets": [t.info for t in catalog.entries.values() if t.permits(scope, actor.device)]}
+
+    def _lookup(self, db, scope, value, catalog, *, request=False):
+        key = "request_id" if request else "execution_id"
+        raw = db.execute(
+            JOIN + f"WHERE r.instance_id=? AND r.tenant_id=? AND r.user_id=? AND r.{key}=?", (*scope, value)
+        ).fetchone()
+        if not raw:
+            return None
+        row = dict(raw)
+        self.can_read(row, scope, catalog)
+        self.store.verify(db, row["execution_id"], observing=True)
+        return row
+
+    def admitted(self, actor, req, catalog):
+        scope = subject(actor)
+        with self.store.open() as db:
+            previous = self._lookup(db, scope, req.request_id, catalog, request=True)
+        if previous:
+            require(previous["request_digest"] == req.checksum(scope), 409, "idempotency_conflict")
+            return previous, None
+        self.writable()
+        require(
+            not req.request_id.startswith("probe-") or getattr(self.owner, "compute_review", False),
+            403,
+            "forbidden",
+        )
+        target = catalog.get(req.target_id, scope, actor.device)
+        target.validate(req)
+        if target.files:
+            verify_inputs(file_access(scope, actor=actor), req)
+        return None, target
+
+    async def submit(self, actor, req: Submission, *, session=None):
+        catalog = Catalog()
+        previous, target = self.admitted(actor, req, catalog)
+        if previous:
+            return self.replay(actor, previous, session)
+        if session is not None:
+            from .sessions import session_link
+
+            session_link(actor, session)
+        context = (
+            dict(
+                rules=target.mapping["rules"], values=req.call_context.values, target_version=req.target_version
+            )
+            if req.call_context
+            else {}
+        )
+        # Capability discovery must not enqueue anything. Recheck all mutable state afterwards.
+        try:
+            await self.gateway.invoke(target, context, min(catalog.network["query"], 3500), "describe", {})
+        except Exception as exc:
+            if isinstance(exc, Rejected) and exc.code != "target_unavailable":
+                raise
+            logging.getLogger(__name__).warning("Site target preflight failed: %s", type(exc).__name__)
+            # This attempt failed during read-only preflight, before any reservation.
+            # A generic 503 after this point must never invite a new submission.
+            error = Rejected(503, "target_unavailable")
+            error.request_id = req.request_id
+            raise error from None
+        catalog = Catalog()
+        previous, target = self.admitted(actor, req, catalog)
+        if previous:
+            return self.replay(actor, previous, session)
+        scope = subject(actor)
+        granted = authority(scope)
+        limits = target.limits(req.time_limits)
+        key = "exec-" + uuid4().hex
+        rid = "run-" + uuid4().hex
+        access = file_access(scope, actor=actor) if target.files else None
+        worker = None
+        with self.store.change(key, "accept", create=True) as db:
+            n, personal = db.execute(
+                """SELECT count(*),coalesce(sum(tenant_id=? AND user_id=?),0)
+                                    FROM reservation WHERE released_ms IS NULL""",
+                scope[1:],
+            ).fetchone()
+            require(n < catalog.queue and personal < catalog.per_user, 429, "queue_full")
+            reserved = db.execute("""SELECT coalesce(sum(json_extract(approved_spec_ref,'$.grant.reserved_bytes')),0)
+                    FROM station_request JOIN dispatch_attempt USING(execution_id)
+                    WHERE publication_state='pending' """).fetchone()[0]
+            required = 4 * 1024 * 1024 + reserved
+            if access:
+                budget = target.mapping.get("output_budget")
+                required += budget["bytes"] if budget else sum(item.size for item in req.inputs) + 256 * 1024
+            require(
+                shutil.disk_usage(self.owner.root).free >= required
+                and shutil.disk_usage(self.owner.directory).free >= 4 * 1024 * 1024,
+                507,
+                "insufficient_storage",
+            )
+            if access:
+                worker = register_files(db, req, access, key, budget=budget)
+                self.before("reserved", key)
+            actor.check()
+            require(authority(scope) == granted, 403, "forbidden")
+            now = self.clock()
+            limits.update(
+                queue_deadline_ms=now + limits["queue_ms"],
+                total_deadline_ms=now + limits["total_ms"],
+                run_origin=target.info["run_origin"],
+                policy=catalog.policy,
+                network_ms=catalog.network,
+            )
+            spec = dict(
+                request=req.model_dump(exclude_none=True),
+                device=bool(actor.device),
+                target=target.info,
+                mapping=target.mapping,
+                limits=limits,
+                grant=worker,
+            )
+            if session is not None:
+                _, spec["session"] = session_link(actor, session)
+            db.execute(
+                """INSERT INTO station_request VALUES(
+                ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?,'verifying')""",
+                (
+                    *scope,
+                    req.request_id,
+                    key,
+                    req.digest_profile,
+                    req.checksum(scope),
+                    req.target_id,
+                    req.target_version,
+                    req.contract_digest,
+                    encoded(spec),
+                    granted,
+                    "task-" + key,
+                    1,
+                    key,
+                    digest([*scope, req.request_id, key, rid, req.checksum(scope)]),
+                    now,
+                ),
+            )
+            db.execute(
+                """INSERT INTO dispatch_attempt(execution_id,attempt,run_id,execution_state,
+               check_state,queue_state,next_ms,publication_state,updated_ms,review_cycle)
+               VALUES (?,1,?,'queued','known','ready',?,?,?,?)""",
+                (key, rid, now, "pending" if worker else "none", now, self.owner.state["cycle"]),
+            )
+            db.execute(
+                "INSERT INTO reservation(execution_id,tenant_id,user_id) VALUES (?,?,?)", (key, *scope[1:])
+            )
+            event(db, find(db, key))
+        self.before("accepted", key)
+        result = self.job(actor, key)
+        if session is not None:
+            self.link(actor, spec["session"], result)
+        return result, 201
+
+    @staticmethod
+    def link(actor, link, result):
+        from .sessions import index_receipt
+
+        try:
+            index_receipt(actor, link, result)
+        except (OSError, Rejected, sqlite3.Error, HTTPException):
+            result["link_pending"] = True
+
+    def replay(self, actor, row, session):
+        result = self.view(row, actor)
+        if session is not None:
+            # Retry a lost index write only on an explicit POST to the original session.
+            # index_receipt checks the workspace generation and inserts at most once.
+            link = json.loads(row["approved_spec_ref"]).get("session")
+            require(link and link["session_id"] == session and not actor.device, 409, "idempotency_conflict")
+            self.link(actor, link, result)
+        return result, 200
+
+    def can_read(self, row, scope, catalog):
+        t = catalog.readers.get(row["target_id"])
+        require(t and t.permits(scope, False) and row["authority_ref"] == authority(scope), 404, "not_found")
+
+    def read(self, db, actor, key, request=False):
+        scope = subject(actor)
+        row = self._lookup(db, scope, key, Catalog(), request=request)
+        require(row, 404, "not_found")
+        return row
+
+    def job(self, actor, key, request=False):
+        with self.store.open() as db:
+            return self.view(self.read(db, actor, key, request), actor)
+
+    def binding_active(self, row, spec, catalog=None):
+        target = (catalog or Catalog()).entries.get(row["target_id"])
+        return bool(
+            target
+            and target.mapping == spec["mapping"]
+            and target.info["contract_digest"] == row["contract_digest"]
+        )
+
+    def view(self, row, actor, catalog=None):
+        spec = json.loads(row["approved_spec_ref"])
+        result = {
+            k: row[k]
+            for k in (
+                "instance_id",
+                "request_id",
+                "execution_id",
+                "target_id",
+                "target_version",
+                "contract_digest",
+                "request_digest",
+                "attempt",
+                "revision",
+                "accepted_ms",
+                "execution_state",
+                "updated_ms",
+                "check_state",
+                "publication_state",
+                "handoff_state",
+                "reason_code",
+                "stop_origin",
+                "started_ms",
+                "run_deadline_ms",
+            )
+        }
+        result.update(
+            acceptance="accepted",
+            source="desktop" if spec["device"] else "site",
+            accepted_at=datetime.fromtimestamp(row["accepted_ms"] / 1000, timezone.utc).isoformat(),
+            target_label=spec["target"]["label"],
+            time_limits=spec["limits"],
+            allowed_actions=[],
+            origin_ref=spec["request"]["origin_ref"],
+            file_required=bool(spec["grant"]),
+        )
+        if (
+            row["execution_state"] not in TERMINAL
+            and not row["stop_origin"]
+            and not self.paused
+            and "cancel" in spec["target"]["actions"]
+        ):
+            result["allowed_actions"] = ["cancel"]
+        if (self.paused or row["review_cycle"] != self.owner.state["cycle"]) and row[
+            "execution_state"
+        ] not in TERMINAL:
+            result.update(
+                handoff_state="unknown",
+                check_state="unknown",
+                reason_code="recovery_required",
+                allowed_actions=[],
+            )
+        if row["execution_state"] not in TERMINAL and not self.binding_active(row, spec, catalog):
+            result.update(
+                handoff_state="unknown",
+                check_state="unknown",
+                reason_code="contract_changed",
+                allowed_actions=[],
+            )
+        if row["queue_state"] == "dead":
+            result.update(handoff_state="unknown", check_state="unknown", allowed_actions=[])
+        if row["result_ref"]:
+            value = json.loads(row["result_ref"])
+            if spec["grant"]:
+                # Current permission and an extant immutable version are required, even on replay.
+                result["result_available"] = False
+                try:
+                    current = site_files.inspect_output(actor, spec["grant"], value["publication"])
+                    require(
+                        current["ref"] == value["ref"]
+                        and current["id"] == value["publication"]
+                        and current["size"] == value["size"]
+                        and current["count"] == value["count"]
+                        and digest(current["manifest"]) == value["manifest_digest"],
+                        409,
+                    )
+                    result.update(result_available=True, artifact=value)
+                except (Rejected, HTTPException, OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+                    pass
+            else:
+                result["result"] = value
+        return result
+
+    def jobs(self, actor, *, q="", after=0, limit=30):
+        scope = subject(actor)
+        registry = Catalog()
+        allowed = [key for key, t in registry.readers.items() if t.permits(scope, False)]
+        if not allowed:
+            return dict(jobs=[], next=None)
+        marks = ",".join("?" for _ in allowed)
+        query = (
+            JOIN
+            + f"""WHERE r.instance_id=? AND r.tenant_id=? AND r.user_id=? AND r.authority_ref=?
+                AND r.protected=1 AND r.target_id IN ({marks}) AND (?=0 OR r.rowid<?)
+                AND (instr(r.request_id,?) OR instr(r.execution_id,?) OR instr(r.target_id,?)
+                  OR instr(json_extract(r.approved_spec_ref,'$.target.label'),?))
+                ORDER BY r.rowid DESC LIMIT ?"""
+        )
+        with self.store.open() as db:
+            rows = db.execute(
+                query, (*scope, authority(scope), *allowed, after, after, q, q, q, q, limit + 1)
+            ).fetchall()
+            jobs = []
+            for item in rows[:limit]:
+                self.store.verify(db, item["execution_id"])
+                jobs.append(self.view(dict(item), actor, registry))
+            cursor = (
+                db.execute(
+                    "SELECT rowid FROM station_request WHERE execution_id=?", (jobs[-1]["execution_id"],)
+                ).fetchone()[0]
+                if len(rows) > limit
+                else None
+            )
+        return dict(jobs=jobs, next=cursor)
+
+    def events(self, actor, key, cursor):
+        with self.store.open() as db:
+            row = self.read(db, actor, key)
+            require(cursor <= row["revision"], 409, "cursor_invalid")
+            records = [
+                json.loads(r[0])
+                for r in db.execute(
+                    """SELECT event FROM station_event WHERE
+              execution_id=? AND revision>? ORDER BY revision LIMIT 100""",
+                    (key, cursor),
+                )
+            ]
+            require(
+                [r["revision"] for r in records]
+                == list(range(cursor + 1, min(cursor + 100, row["revision"]) + 1)),
+                409,
+                "cursor_invalid",
+            )
+            return dict(events=records, event_cursor=cursor + len(records))
+
+    def action(self, actor, key, op, action: Action | None = None):
+        with self.store.open() as db:
+            row = self.read(db, actor, key)
+            prior = db.execute(
+                "SELECT * FROM station_action WHERE execution_id=? AND operation_id=?", (key, op)
+            ).fetchone()
+            if prior:
+                require(not action or prior["digest"] == action.checksum(key), 409, "idempotency_conflict")
+                return dict(
+                    operation_id=op,
+                    attempt=1,
+                    execution_id=key,
+                    decision=prior["state"],
+                    stop_origin=prior["origin"],
+                    revision=prior["revision"],
+                )
+            require(action, 404, "not_found")
+        self.writable()
+        spec = json.loads(row["approved_spec_ref"])
+        require(self.binding_active(row, spec), 409, "contract_changed")
+        require(action.action in spec["target"]["actions"], 422, "unsupported_capability")
+        now = self.clock()
+        with self.store.change(key) as db:
+            row = find(db, key)
+            actor.check()
+            require(
+                row["attempt"] == action.attempt
+                and row["revision"] == action.expected_revision
+                and row["execution_state"] not in TERMINAL
+                and not row["stop_origin"]
+                and row["queue_state"] != "dead",
+                409,
+                "version_conflict",
+            )
+            require(row["review_cycle"] == self.owner.state["cycle"], 409, "recovery_required")
+            local = row["downstream_ref"] is None
+            cancel_record(db, row, action, "user", now, done=local)
+            if local:
+                updated = change_state(
+                    db,
+                    row,
+                    now,
+                    stop_origin="user",
+                    execution_state="cancelled",
+                    fence=row["fence"] + 1,
+                    check_state="known",
+                    reason_code=None,
+                    publication_state="none",
+                    handoff_state="finished",
+                    **close_queue(),
+                )
+                self.unpin(db, updated)
+                release(db, updated, now)
+            else:
+                change_state(
+                    db,
+                    row,
+                    now,
+                    stop_origin="user",
+                    handoff_state="unknown",
+                    reason_code="cancel_pending",
+                    next_ms=now,
+                )
+        return self.action(actor, key, op)
+
+    def unpin(self, db, row):
+        grant = json.loads(row["approved_spec_ref"])["grant"]
+        if grant:
+            access = file_access(ownership(row), expected=grant)
+            from tcode_artifacts.space import Problem
+
+            try:
+                access.release_job(db, grant["id"])
+            except Problem as exc:
+                raise Rejected(exc.status, "file_unavailable") from None

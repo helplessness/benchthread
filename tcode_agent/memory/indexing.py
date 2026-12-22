@@ -51,6 +51,8 @@ def persistent_memory_record(value: Any) -> dict[str, Any]:
         raw = dict(value)
     else:
         raw = dict(vars(value))
+    if not raw.get("revision_ref"):
+        raw.pop("revision_ref", None)
     for field in _TRANSIENT_VECTOR_FIELDS:
         raw.pop(field, None)
     return raw

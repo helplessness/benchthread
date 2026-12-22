@@ -5,7 +5,14 @@ can still import entry points here; new code should import the owning module.
 See docs/MAINTENANCE.md for the module map.
 """
 
+if __name__ == "__main__":
+    # Do not import the application when the module is an offline entry point.
+    from .launcher import main
+    raise SystemExit(main())
+
 import asyncio as asyncio
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
+from ..maintenance import runtime as maintenance
 import hashlib as hashlib
 import json as json
 import os as os
@@ -150,8 +157,6 @@ from . import (
     workspaces_api as workspaces_api,
 )
 from ._shared import (
-    _ASYNC_ISSUE_AUTO_RESUME_TASK as _ASYNC_ISSUE_AUTO_RESUME_TASK,
-    _ASYNC_WATCHER_TASK as _ASYNC_WATCHER_TASK,
     Agent as Agent,
     AgentMode as AgentMode,
     Any as Any,
@@ -375,12 +380,35 @@ from .workspaces_api import (
     purge_workdir as purge_workdir,
 )
 
-_RESEARCH_STARTUP_MAINTENANCE_TASK: asyncio.Task | None = None
-_RESEARCH_ROUTING_RETRY_TASK: asyncio.Task | None = None
 
 
 
 
+from . import desktop_authorization, registration, server_discovery
+from .site_boundary import SiteGate
+
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request, exc):
+    if getattr(request.state, "site_checked", False):
+        from fastapi.responses import JSONResponse
+        # Never echo a malformed request containing a password or access token.
+        return JSONResponse({"detail": "请求格式无效"}, status_code=422)
+    return await request_validation_exception_handler(request, exc)
+
+
+app.add_middleware(SiteGate)
+app.include_router(server_discovery.router)
+app.include_router(registration.router)
+app.include_router(desktop_authorization.router)
+from . import inference_api, site_files
+from .compute import api as site_compute
+app.include_router(inference_api.router)
+app.include_router(site_files.router)
+app.include_router(site_compute.router)
 app.include_router(auth_api.router)
 from . import feishu_api
 app.include_router(feishu_api.router)
@@ -426,7 +454,7 @@ async def chat_status(session_id: str, request: Request):
                 "active_desktop_permission_mode": live_permission_mode(session_id),
             }
         return {"permission_request": None}
-    if persisted is not None:
+    if persisted is not None and maintenance.background_allowed():
         await _migrate_session_guidance_v2(persisted)
         guidance_scope = {
             "owner": _guidance_owner_scope_from_session(persisted),
@@ -495,9 +523,24 @@ app.include_router(sessions_api.router)
 app.include_router(subagents_api.router)
 
 
+from ..session.events import SessionEventIntegrityError
+
+
+@app.exception_handler(SessionEventIntegrityError)
+async def session_quarantined(request, exc):
+    from fastapi.responses import JSONResponse
+    return JSONResponse(status_code=409, content={
+        "reason_code": "session_recovery_required",
+        "detail": "此会话需要离线核验，请联系部署管理员或使用本机维护入口。",
+    })
+
+
 @app.get("/api/health")
 async def health_check():
-    return {"status": "ok", "sessions": len(ServerState.sessions)}
+    from .server_discovery import configured
+    if configured():
+        return {"status": "ok"}
+    return {"status": "ok", "sessions": len(ServerState.sessions), "maintenance": maintenance.status()}
 
 
 app.include_router(catalog_api.router)
@@ -555,6 +598,20 @@ app.include_router(ontology_api.router)
 async def _execute_scheduled_agent_task(task: dict[str, Any]) -> str | dict[str, Any]:
     """Run a confirmed scheduled instruction in its isolated persistent session."""
 
+    from . import site_policy
+    if site_policy.configured():
+        if not site_policy.schedules_enabled() or not site_policy.authority(task["tenant_id"], task["user_id"]):
+            raise RuntimeError("计划授权已失效")
+        path = workdir_utils.verified_site_path(task["tenant_id"], task["user_id"], task["workspace_id"])
+        if task.get("workdir") and str(path) != task["workdir"]:
+            raise RuntimeError("请重新核实计划的工作区")
+        task = {**task, "workdir": str(path)}
+    elif task.get("notify_feishu"):
+        from .feishu_schedules import workspace_path
+        path = workspace_path(task["tenant_id"], task["user_id"], task["workspace_id"], task.get("workdir"))
+        if not path.is_dir():
+            raise RuntimeError("定时任务工作区不可用")
+        task = {**task, "workdir": str(path)}
     instruction = str(task.get("instruction") or "").strip()
     compact_instruction = re.sub(r"[\s，,。.!！?？：:]", "", instruction)
     if re.search(r"(?:和我|跟我|向用户|给用户).*(?:打个?招呼|问候)", compact_instruction):
@@ -754,6 +811,17 @@ async def _notify_scheduled_task_completion(
     )
 
 
+async def _owned_io(fn, *args, **kwargs):
+    # Cancelling to_thread does not stop the underlying filesystem operation.
+    # Keep the lease until that operation has actually finished.
+    task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
 async def _run_research_startup_maintenance() -> None:
     try:
         from ..research import (
@@ -763,16 +831,18 @@ async def _run_research_startup_maintenance() -> None:
         )
 
         settings = load_research_settings()
+        if not maintenance.background_allowed() or not settings.enabled:
+            return
         if not (
             (settings.journal_active and settings.auto_reconcile_on_startup)
-            or settings.research_pack_import_recovery_enabled
+            or settings.import_recovery_active
             or settings.routing_active
         ):
             return
         server_workdir = ServerState.get_workdir()
         if settings.routing_active:
             from ..research.journal import ResearchEventSink
-            sessions_for_recovery = await asyncio.to_thread(SessionSQLiteStore.list_workspace_metadata)
+            sessions_for_recovery = await _owned_io(SessionSQLiteStore.list_workspace_metadata)
 
             def recover_routing_outboxes():
                 candidates = [server_workdir, *[
@@ -780,20 +850,17 @@ async def _run_research_startup_maintenance() -> None:
                     for session in sessions_for_recovery
                     if not _record_targets_hidden_workspace(session, server_workdir=server_workdir)
                 ]]
-                storage_root = workdir_utils.workspace_storage_root(server_workdir)
                 # Include existing workspaces with no session records as well.
                 # Iterate all candidates; a fixed prefix cap would strand later
                 # workspaces on every restart.
-                for workspace_path in storage_root.glob("*/*/*"):
-                    if not workspace_path.is_dir() or not workspace_path.resolve().is_relative_to(storage_root):
-                        continue
+                for workspace_path in workdir_utils.managed_workspace_paths(server_workdir):
                     context = workdir_utils.workspace_context_from_managed_path(server_workdir, workspace_path)
                     if context is not None and not workdir_utils.workspace_is_hidden(server_workdir, context):
                         candidates.append(str(workspace_path))
                 ResearchEventSink.discover_routing_workspaces(candidates, settings=settings)
                 ResearchEventSink.retry_routing_workspaces(settings=settings)
 
-            await asyncio.to_thread(recover_routing_outboxes)
+            await _owned_io(recover_routing_outboxes)
         if settings.journal_active and settings.auto_reconcile_on_startup:
             sessions = [
                 session
@@ -803,27 +870,26 @@ async def _run_research_startup_maintenance() -> None:
                     server_workdir=server_workdir,
                 )
             ]
-            await asyncio.to_thread(
+            await _owned_io(
                 ResearchMaintenanceRunner.run,
                 sessions,
                 settings=settings,
+                recover_packs=False,
             )
-        if settings.research_pack_import_recovery_enabled:
+        if settings.import_recovery_active:
             storage_root = workdir_utils.workspace_storage_root(server_workdir)
 
             def recover_workspace_databases() -> None:
                 if not storage_root.is_dir():
                     return
-                database_paths = list(
-                    storage_root.glob("*/*/*/.tcode/research/research.sqlite3")
-                )[:1000]
-                for database_path in database_paths:
+                for workspace_path in workdir_utils.managed_workspace_paths(server_workdir):
+                    database_path = settings.database_path(str(workspace_path))
+                    if (not database_path.is_file() or not database_path.is_relative_to(workspace_path)
+                            or database_path.is_symlink() or database_path.stat().st_nlink != 1):
+                        continue
                     try:
-                        relative = database_path.resolve(strict=False).relative_to(
-                            storage_root
-                        )
-                        tenant_id, user_id, workspace_id = relative.parts[:3]
-                        workspace_path = database_path.resolve(strict=False).parents[2]
+                        relative = workspace_path.resolve(strict=True).relative_to(storage_root)
+                        tenant_id, user_id, workspace_id = relative.parts
                         workspace_context = (
                             workdir_utils.workspace_context_from_managed_path(
                                 server_workdir,
@@ -831,8 +897,8 @@ async def _run_research_startup_maintenance() -> None:
                             )
                         )
                         if (
-                            workspace_context is not None
-                            and workdir_utils.workspace_is_hidden(
+                            workspace_context is None
+                            or workdir_utils.workspace_is_hidden(
                                 server_workdir,
                                 workspace_context,
                             )
@@ -848,7 +914,7 @@ async def _run_research_startup_maintenance() -> None:
                     except Exception:
                         continue
 
-            await asyncio.to_thread(recover_workspace_databases)
+            await _owned_io(recover_workspace_databases)
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -859,156 +925,198 @@ async def _research_routing_retry_loop() -> None:
     from ..research.journal import ResearchEventSink
     while True:
         await asyncio.sleep(30)
-        await asyncio.to_thread(ResearchEventSink.retry_routing_workspaces)
+        await _owned_io(ResearchEventSink.retry_routing_workspaces)
 
 
-@app.on_event("startup")
-async def startup_event():
-    from .artifact_services_api import load_artifact_services
-    load_artifact_services()
+async def _cancel_owned(task: asyncio.Task) -> None:
+    if not task.done():
+        task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+async def _close_sessions(previous: set[str]) -> None:
+    owned = (ServerState.sessions.keys() | ServerState.agents.keys()) - previous
+    async with AsyncExitStack() as closing:
+        for sid in owned:
+            closing.push_async_callback(ServerState.cleanup_session, sid, cleanup_tmp_dir=False)
+            for table in (ServerState.turn_tasks, ServerState.guidance_tasks):
+                task = table.get(sid)
+                if task is not None and task is not asyncio.current_task():
+                    closing.push_async_callback(_cancel_owned, task)
+
+
+async def _close_workspaces(previous: set, previous_mcp: set, warmups: set) -> None:
+    from ..plugins.manager import PluginManager
+    from ..runtime.workspace_registry import registry_workspace
+    from . import plugin_warmup as plugins
+
+    # Only release scopes acquired by this lifespan. A startup hook may still
+    # be waiting on a shielded warmup when the next service fails to start.
+    started = set()
+    for table in (plugins._PLUGIN_STARTUP_TASKS, plugins._PLUGIN_WARMUP_TASKS):
+        for key in set(table) - warmups:
+            task = table.pop(key)
+            await _cancel_owned(task)
+            if table is plugins._PLUGIN_STARTUP_TASKS:
+                if not task.cancelled() and task.exception() is None:
+                    started.add(task.result())
+                plugins._PLUGIN_STARTUP_DONE.discard(key)
+    async with AsyncExitStack() as closing:
+        for workdir in set(MCPManager._workspace_states) - previous_mcp:
+            async def close_mcp(path=workdir):
+                with registry_workspace(path):
+                    await MCPManager.close()
+                    SkillManager.clear()
+            closing.push_async_callback(close_mcp)
+        for key in set(PluginManager._instances) - previous:
+            manager = PluginManager._instances.pop(key)
+            closing.push_async_callback(manager.unload_all, shutdown=True)
+            for pending in (manager._load_task, manager._ensure_task):
+                if pending is not None:
+                    await _cancel_owned(pending)
+            if manager in started:
+                closing.push_async_callback(
+                    manager.trigger, "system.shutdown", {"workdir": manager.workdir}, {},
+                )
+
+
+async def _start_scheduler(stack):
+    scheduled = get_scheduled_task_service()
+    stack.push_async_callback(scheduled.stop)
+    scheduled.set_executor(_execute_scheduled_agent_task)
+    scheduled.set_completion_notifier(_notify_scheduled_task_completion)
+    await scheduled.start()
+
+
+async def _start_services(stack: AsyncExitStack) -> None:
+    from ..plugins.manager import PluginManager
     from ..runtime.sandbox.base import strict_isolation_enabled
     from ..session.manager import SessionManager
+    from . import plugin_warmup as plugins
+    from .artifact_services_api import load_artifact_services
 
-    if strict_isolation_enabled():
+    from .server_discovery import configured, preflight
+    from . import site_policy
+    if configured():
+        from .site_identity import transaction
+        preflight()
+        ensure_auth_store()
+        # Browser handshakes are short lived and never transferable to a
+        # different process epoch, even if a read-only snapshot is restored.
+        with transaction() as db:
+            db.execute("DELETE FROM site_ephemeral")
+            db.execute("DELETE FROM site_codes")
+        await site_policy.admit_execution()
+        await site_policy.retry_pauses()
+    elif strict_isolation_enabled():
         if not auth_required():
             raise RuntimeError("strict isolation requires user authentication")
         get_sandbox_runtime()
-    guidance_runtime.start()
-    if auth_required():
+    stack.push_async_callback(
+        _close_workspaces, set(PluginManager._instances), set(MCPManager._workspace_states),
+        set(plugins._PLUGIN_STARTUP_TASKS) | set(plugins._PLUGIN_WARMUP_TASKS),
+    )
+    stack.callback(SessionManager.clear_projection_cache)
+    stack.push_async_callback(_close_sessions, ServerState.sessions.keys() | ServerState.agents.keys())
+    if maintenance.background_allowed() and not configured():
+        from ..runtime.gateway import initialize_gateway_stores
+        load_artifact_services()
+        await _owned_io(initialize_gateway_stores)
+        stack.push_async_callback(guidance_runtime.close)
+        guidance_runtime.start()
+    if auth_required() and not configured():
         ensure_auth_store()
-    # Session recovery can replay a large canonical event projection on the
-    # first access. Finish it before Uvicorn announces readiness and before the
-    # desktop navigates away from its startup splash; otherwise the renderer
-    # can time out /api/sessions and expose a composer backed by no live chat
-    # transport (a false-ready workspace).
-    session_recovery_started = asyncio.get_running_loop().time()
-    await asyncio.to_thread(SessionManager._load_from_disk)
-    print(
-        "[startup] session projection ready "
-        f"duration_ms={int((asyncio.get_running_loop().time() - session_recovery_started) * 1000)}"
-    )
-    schedule_plugin_startup(ServerState.get_workdir())
-    await wait_for_plugin_startup(
-        ServerState.get_workdir(),
-        timeout=plugin_startup_wait_seconds(),
-    )
+    # Readiness covers the complete approved session projection. Never present
+    # an empty workspace to a renderer while the projection is still loading.
+    started = asyncio.get_running_loop().time()
+    SessionManager.clear_projection_cache()
+    await _owned_io(SessionManager._load_from_disk)
+    print("[startup] session projection ready "
+          f"duration_ms={int((asyncio.get_running_loop().time() - started) * 1000)}")
+    if configured():
+        # Only a private, explicitly registered HTTP Job Protocol service. No local runner or plugin.
+        site_compute.start(stack)
+    if not maintenance.background_allowed():
+        return
+
+    if configured():
+        # Only explicitly admitted services start here. Existing watchers,
+        # plugins and resumptions lack a named-site execution grant.
+        if site_policy.schedules_enabled():
+            await _start_scheduler(stack)
+        return
+
+    root = ServerState.get_workdir()
+    schedule_plugin_startup(root)
+    await wait_for_plugin_startup(root, timeout=plugin_startup_wait_seconds())
     _resume_interrupted_workspace_purges()
 
-    global _ASYNC_ISSUE_AUTO_RESUME_TASK, _ASYNC_ISSUE_AUTO_RESUME_LOCK, _ASYNC_WATCHER_TASK, _RESEARCH_STARTUP_MAINTENANCE_TASK
-    global _RESEARCH_ROUTING_RETRY_TASK
-    if _RESEARCH_ROUTING_RETRY_TASK is None or _RESEARCH_ROUTING_RETRY_TASK.done():
-        _RESEARCH_ROUTING_RETRY_TASK = asyncio.create_task(_research_routing_retry_loop())
-    SharedTracker.ensure_initialized(ServerState.get_workdir())
-    _ASYNC_ISSUE_AUTO_RESUME_LOCK = asyncio.Lock()
-    if (
-        _RESEARCH_STARTUP_MAINTENANCE_TASK is None
-        or _RESEARCH_STARTUP_MAINTENANCE_TASK.done()
-    ):
-        _RESEARCH_STARTUP_MAINTENANCE_TASK = asyncio.create_task(
-            _run_research_startup_maintenance()
-        )
-    if _ASYNC_ISSUE_AUTO_RESUME_TASK is None or _ASYNC_ISSUE_AUTO_RESUME_TASK.done():
-        _ASYNC_ISSUE_AUTO_RESUME_TASK = asyncio.create_task(_async_issue_auto_resume_loop())
-    # Start async result watcher for long-running Symphony-routed MCP tasks
-    from ..runtime.async_watcher import start_watcher as start_async_watcher
+    def run(coro):
+        task = asyncio.create_task(coro)
+        stack.push_async_callback(_cancel_owned, task)
+        return task
 
-    _ASYNC_WATCHER_TASK = asyncio.create_task(
-        start_async_watcher(
-            workdir=ServerState.get_workdir(),
-            agent_event_emitter=None,  # watcher injects directly into session messages
-        )
-    )
-    workflow_api.recover_desktop_workflows_on_startup(ServerState.get_workdir())
-    scheduled_service = get_scheduled_task_service()
-    scheduled_service.set_executor(_execute_scheduled_agent_task)
-    scheduled_service.set_completion_notifier(_notify_scheduled_task_completion)
-    await scheduled_service.start()
-    await goal_api.goal_service.start()
-    from .feishu_runtime import start_feishu
+    settings = load_research_settings()
+    if settings.routing_active:
+        run(_research_routing_retry_loop())
+    if settings.enabled:
+        run(_run_research_startup_maintenance())
+    SharedTracker.ensure_initialized(root)
+    run(_async_issue_auto_resume_loop())
+    from ..runtime.async_watcher import start_watcher, stop_watcher
+    stack.push_async_callback(stop_watcher)
+    run(start_watcher(workdir=root, agent_event_emitter=None))
+    workflow_api.recover_desktop_workflows_on_startup(root)
+    await _start_scheduler(stack)
+    goals = goal_api.goal_service
+    stack.push_async_callback(goals.stop)
+    await goals.start()
+    from .feishu_runtime import start_feishu, stop_feishu
+    stack.push_async_callback(stop_feishu)
     await start_feishu()
+    stack.push_async_callback(feishu_api.stop_managed_feishu)
     await feishu_api.start_managed_feishu()
 
 
-@app.on_event("shutdown")
-async def shutdown_event():
-    from .feishu_runtime import stop_feishu
-    await stop_feishu()
-    await feishu_api.stop_managed_feishu()
-    await goal_api.goal_service.stop()
-    from ..runtime.async_watcher import stop_watcher
-    # Stop local observation/transfer, not the already accepted remote job.
-    await stop_watcher()
-    from ..plugins.manager import PluginManager
-    for manager in list(PluginManager._instances.values()):
-        try:
-            await manager.trigger("system.shutdown", {"workdir": manager.workdir}, {})
-        except Exception:
-            pass
+@asynccontextmanager
+async def _lifespan(application):
+    # The direct ASGI entry also owns a lease. Launchers acquire theirs before
+    # binding sockets, writing a port file or constructing optional services.
+    with ExitStack() as owner:
+        root = os.environ.get("TCODE_WORKDIR")
+        if maintenance.current() is None:
+            if not root:
+                raise RuntimeError("TCODE_WORKDIR is required for direct ASGI startup")
+            from ._shared import _load_runtime_env_file
+            _load_runtime_env_file()
+            owner.enter_context(maintenance.running(root))
+        if Path(ServerState.get_workdir()).resolve() != maintenance.current().root:
+            raise RuntimeError("server root changed during startup")
+        async with AsyncExitStack() as stack:
+            try:
+                from ..runtime.tool_bridge.session import platform_bridge_runtime
+                stack.callback(platform_bridge_runtime.close)
+                await _start_services(stack)
+                yield
+            except BaseException:
+                maintenance.stop_admission(failed=True)
+                raise
+            finally:
+                maintenance.stop_admission()
+                try:
+                    await stack.aclose()
+                except BaseException:
+                    maintenance.stop_admission(failed=True)
+                    raise
 
-    global _ASYNC_ISSUE_AUTO_RESUME_TASK, _ASYNC_WATCHER_TASK, _RESEARCH_STARTUP_MAINTENANCE_TASK
-    global _RESEARCH_ROUTING_RETRY_TASK
-    if _RESEARCH_ROUTING_RETRY_TASK is not None:
-        _RESEARCH_ROUTING_RETRY_TASK.cancel()
-        await asyncio.gather(_RESEARCH_ROUTING_RETRY_TASK, return_exceptions=True)
-        _RESEARCH_ROUTING_RETRY_TASK = None
-    await guidance_runtime.close()
-    await get_scheduled_task_service().stop()
-    if _RESEARCH_STARTUP_MAINTENANCE_TASK is not None:
-        if not _RESEARCH_STARTUP_MAINTENANCE_TASK.done():
-            _RESEARCH_STARTUP_MAINTENANCE_TASK.cancel()
-        try:
-            await _RESEARCH_STARTUP_MAINTENANCE_TASK
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            pass
-        _RESEARCH_STARTUP_MAINTENANCE_TASK = None
-    if _ASYNC_ISSUE_AUTO_RESUME_TASK is not None:
-        _ASYNC_ISSUE_AUTO_RESUME_TASK.cancel()
-        try:
-            await _ASYNC_ISSUE_AUTO_RESUME_TASK
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            pass
-        _ASYNC_ISSUE_AUTO_RESUME_TASK = None
-    if _ASYNC_WATCHER_TASK is not None:
-        _ASYNC_WATCHER_TASK.cancel()
-        try:
-            await _ASYNC_WATCHER_TASK
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            pass
-        _ASYNC_WATCHER_TASK = None
-    for sid in list(ServerState.agents.keys()):
-        await ServerState.cleanup_session(sid)
-    # Every workspace now owns its plugin and MCP runtime. Close all existing
-    # scopes without initializing a new manager during shutdown.
-    from ..runtime.workspace_registry import registry_workspace
-    managers = list(PluginManager._instances.values())
-    for manager in managers:
-        for pending in (manager._load_task, manager._ensure_task):
-            if pending is not None and not pending.done():
-                pending.cancel()
-                await asyncio.gather(pending, return_exceptions=True)
-        try:
-            # Process exit releases local resources, not the user's persistent
-            # approval or broker registration for already accepted work.
-            await manager.unload_all(shutdown=True)
-        except Exception:
-            import logging
-            logging.getLogger(__name__).exception("Failed to unload workspace plugins during shutdown")
-    workspaces = set(MCPManager._workspace_states) | {manager.workdir for manager in managers}
-    for workdir in workspaces:
-        with registry_workspace(workdir):
-            await MCPManager.close()
-            SkillManager.clear()
+
+app.router.lifespan_context = _lifespan
 
 
 def create_static_dir():
     static_dir = Path(__file__).parent / "static"
-    static_dir.mkdir(parents=True, exist_ok=True)
+    if not static_dir.is_dir():
+        static_dir.mkdir(parents=True, exist_ok=True)
     return static_dir
 
 
@@ -1020,14 +1128,12 @@ def run_server(host: str = "127.0.0.1", port: int = 8080, reload: bool = False):
     if os.getenv("HUMAN_REVIEW_ENABLED", "").lower() == "true" and not os.getenv("TCODE_HUMAN_REVIEW_API_BASE"):
         os.environ["TCODE_HUMAN_REVIEW_API_BASE"] = os.environ["TCODE_WEB_SELF_BASE"]
     os.environ["TCODE_WEB_MODEL_LOOPBACK"] = "1" if host in {"127.0.0.1", "::1"} else "0"
+    from .server_discovery import configured
     uvicorn.run(
         "tcode_agent.server.app:app",
+        proxy_headers=not configured(),
         host=host,
         port=port,
         reload=reload,
         log_config=uvicorn_log_config(),
     )
-
-
-if __name__ == "__main__":
-    run_server()

@@ -21,18 +21,74 @@ function isExternalLink(url) {
   catch { return false; }
 }
 
-function startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecutable, environment = process.env, computer, browser, onExit }) {
+function backendEnvironment(source) {
+  const keys = [
+    'PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'USER', 'LOGNAME', 'SystemRoot', 'WINDIR',
+    'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE',
+    'TCODE_DESKTOP_TEST_INSTANCE', 'TCODE_DESKTOP_ENV_FILE', 'TCODE_ENV_FILE',
+    'TCODE_CONFIG_ROOT', 'TCODE_WORKSPACE_STATE_DB', 'TCODE_AGENT_GATEWAY_DB',
+    'TCODE_HOST_REGISTRY', 'TCODE_SITE_PROFILE', 'TCODE_DESKTOP_MCP_CONFIG',
+    'TCODE_DESKTOP_MANAGED_JOB_PROTOCOL', 'TCODE_DESKTOP_PAUSE_REMOTE_SERVICES',
+    'TCODE_AGENT_REACH_PYTHON', 'TCODE_AGENT_REACH_CHANNELS',
+    'TCODE_ARTIFACT_IMPORT_ACCESS', 'TCODE_ARTIFACT_UPLOAD_ACCESS',
+    'TCODE_MANAGED_JOB_PROTOCOL', 'no_proxy', 'NO_PROXY',
+    'TCODE_DESKTOP_ALLOW_HOST_TMP', 'TCODE_DESKTOP_CONTAINER_IMAGE',
+    'TCODE_DESKTOP_CONTAINER_PROFILES', 'TCODE_DESKTOP_DEV_LOCAL_SERVICES',
+    'TCODE_DESKTOP_ARTIFACT_SERVICE_URL', 'TCODE_DESKTOP_BLENDER_MCP_URL',
+    'TCODE_RESEARCH_ENABLED', 'TCODE_RESEARCH_PACK_IMPORT_RECOVERY_ENABLED',
+    'TCODE_RESEARCH_ATTRIBUTION_ENABLED', 'TCODE_RESEARCH_TOPICS_ENABLED',
+    'TCODE_RESEARCH_EPISODES_ENABLED', 'TCODE_RESEARCH_KNOWLEDGE_LINKS_ENABLED',
+    'TCODE_EVIDENCE_BACKGROUND_INDEX', 'TCODE_EVIDENCE_SEMANTIC_SEARCH',
+    'TCODE_ONTOLOGY_DISABLE_DOMAIN_PLUGINS',
+    'TCODE_RESEARCH_CONTINUATION_ENABLED', 'TCODE_RESEARCH_STORE_ROOT',
+    'TCODE_RESEARCH_PACK_EXPORT_ROOT', 'TCODE_RESEARCH_PACK_IMPORT_ROOT',
+  ];
+  if (source.TCODE_DESKTOP_TEST_INSTANCE === '1') {
+    // The isolated fixture explicitly selects the engine and its discovery
+    // stub. createTestInstance never inherits these switches from the shell.
+    keys.push('TCODE_DESKTOP_FIXTURE_DIR', 'TCODE_USE_SWARMS', 'TCODE_HARNESS_ALLOWED_RUNTIME_IDS', 'TCODE_EXTERNAL_HARNESSES_ENABLED',
+      'TCODE_AUTO_MEMORY_ENABLED', 'TCODE_DETERMINISTIC_VERIFIER_ENABLED', 'TCODE_EXPOSE_OUTCOME_VALIDATION',
+      'TCODE_OUTCOME_GUARD', 'TCODE_OUTCOME_INTENT_PLANNER_ENABLED');
+    // The populated workbench serves its disposable, read-only job registry on loopback.
+    if (/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(source.TMCP_JOB_PROTOCOL_API_BASE || '')) {
+      keys.push('TMCP_JOB_PROTOCOL_API_BASE', 'TMCP_JOB_PROTOCOL_API_TOKEN');
+    }
+  }
+  return Object.fromEntries(keys.filter(key => Object.hasOwn(source, key)).map(key => [key, source[key]]));
+}
+
+function privateLog(logPath) {
+  const parent = path.dirname(logPath);
+  fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+  const dir = fs.lstatSync(parent);
+  if (!dir.isDirectory() || dir.uid !== process.getuid() || (dir.mode & 0o022)) {
+    throw new Error('不可信的后端日志目录');
+  }
+  const fd = fs.openSync(logPath, fs.constants.O_WRONLY | fs.constants.O_APPEND |
+    fs.constants.O_CREAT | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
+  try {
+    const info = fs.fstatSync(fd);
+    if (!info.isFile() || info.uid !== process.getuid() || info.nlink !== 1) {
+      throw new Error('不可信的后端日志文件');
+    }
+    fs.fchmodSync(fd, 0o600);
+    return fs.createWriteStream(logPath, { fd, autoClose: true });
+  } catch (error) {
+    fs.closeSync(fd);
+    throw error;
+  }
+}
+
+function startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecutable, environment = process.env, onReserved, onExit, modelSecret, inference }) {
   const token = randomBytes(32).toString('hex');
-  fs.mkdirSync(runtimeRoot, { recursive: true });
-  fs.mkdirSync(path.dirname(logPath), { recursive: true });
-  const log = fs.openSync(logPath, 'a', 0o600);
-  fs.chmodSync(logPath, 0o600);
   const executable = backendExecutable || '/bin/bash';
   const args = backendExecutable ? [] : [path.join(projectRoot, 'desktop/backend.sh')];
   const child = spawn(executable, args, {
-    cwd: backendExecutable ? runtimeRoot : projectRoot,
+    cwd: backendExecutable ? path.dirname(backendExecutable) : projectRoot,
     env: {
-      ...environment,
+      ...backendEnvironment(environment),
+      TCODE_DESKTOP_NEGOTIATE: '1',
+      PYTHONDONTWRITEBYTECODE: '1',
       TCODE_DESKTOP_PYTHON: python,
       // Reuse the shipped Node runtime; never expose the host PATH to jobs.
       TCODE_DESKTOP_NODE: process.versions.electron ? process.execPath : '',
@@ -41,28 +97,86 @@ function startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecut
     },
     detached: true,
     // fd 3 is a private startup channel, never parsed from application logs.
-    stdio: ['pipe', log, log, 'pipe'],
+    stdio: ['pipe', 'pipe', 'pipe', 'pipe', modelSecret ? 'pipe' : 'ignore', inference ? 'pipe' : 'ignore'],
   });
-  fs.closeSync(log);
+  // Drain startup errors without touching another owner's log file.
+  let log;
+  child.stdout.on('data', data => log?.write(data));
+  child.stderr.on('data', data => log?.write(data));
+  child.once('close', () => log?.end());
   let stopped = false;
   let stopPromise;
   child.stdin.on('error', () => {}); // A startup failure can close stdin first.
   // Leave stdin open: EOF also lets the backend detect a crashed desktop parent.
-  child.stdin.write(JSON.stringify({ token, computer, browser }) + '\n');
   const ready = new Promise((resolve, reject) => {
     // The authoritative session projection alone can take ~58s on a cold
     // 2.7GB runtime. Keep the host alive long enough for the subsequent
     // bounded startup hooks instead of killing a healthy backend at 60s.
-    const timer = setTimeout(() => reject(new Error('本地后端在 120 秒内未就绪，请查看启动日志')), 120000);
+    const timer = setTimeout(() => finish(new Error('本地后端在 120 秒内未就绪，请查看启动日志')), 120000);
     const lines = readline.createInterface({ input: child.stdio[3] });
+    let finished = false;
     const finish = (error, value) => {
+      if (finished) return;
+      finished = true;
       clearTimeout(timer);
       lines.close();
-      if (error) reject(error); else resolve(value);
+      if (error) {
+        child.stdin.destroy();
+        reject(error);
+      } else resolve(value);
     };
-    lines.once('line', line => {
-      try { finish(null, validateReady(JSON.parse(line))); }
-      catch (error) { finish(error); }
+    let identified = false;
+    let acknowledged = false;
+    lines.on('line', async line => {
+      if (finished || stopped) return;
+      try {
+        const message = JSON.parse(line);
+        if (message.type === 'blocked') {
+          const reason = /^[a-z_]{2,80}$/.test(message.reason) ? message.reason : 'unavailable';
+          throw new Error(`无法安全打开本机目录 ${runtimeRoot}（${reason}）。请检查目录占用、归属和恢复状态。旧目录请保留原件，首次启动请选择新空目录。`);
+        }
+        if (message.type === 'identity' && message.protocol === 2 && !identified &&
+            /^[0-9a-f]{32}$/.test(message.instance) && message.root === fs.realpathSync(runtimeRoot) &&
+            typeof message.background === 'boolean') {
+          identified = true;
+          log = privateLog(logPath);
+          log.on('error', error => { console.error(error.message); });
+          const payload = await onReserved?.(message);
+          if (!stopped && !finished) {
+            if (payload?.models || payload?.bootstrap) throw new Error('禁止传递整批凭据');
+            if (modelSecret) {
+              const channel = child.stdio[4];
+              let frame = '';
+              channel.on('error', () => channel.destroy());
+              channel.setEncoding('utf8');
+              channel.on('data', data => {
+                frame += data;
+                if (stopped || frame.length > 256) return channel.destroy();
+                if (!frame.endsWith('\n')) return;
+                const match = /^(read|has) (TCODE_DESKTOP_MODEL_[A-Z0-9_]{1,64}_KEY) ([a-f0-9]{64})\n$/.exec(frame);
+                const auxiliary = /^service (TMCP_SERVICE_API_TOKEN|(?:[A-Z][A-Z0-9_]{0,48}_)?ARTIFACT(?:_[A-Z0-9_]{1,64})?_TOKEN|TCODE_GROQ_API_KEY|TCODE_PLUGIN_TOKEN_[A-Z0-9_]{1,64})\n$/.exec(frame);
+                frame = '';
+                if (!match && !auxiliary) return channel.destroy();
+                try {
+                  const name = auxiliary?.[1];
+                  const value = name ? (Object.hasOwn(environment, name) ? environment[name] : '')
+                    : modelSecret(match[2], match[3], match[1]);
+                  if (typeof value !== 'string' || value.length > 8192) return channel.destroy();
+                  channel.write(JSON.stringify(match?.[1] === 'has' ? Boolean(value) : value) + '\n');
+                } catch { channel.write('null\n'); }
+              });
+            }
+            acknowledged = true;
+            if (inference) require('./inference-channel.cjs').connect(child.stdio[5], inference);
+            child.stdin.write(JSON.stringify({ ...payload, token, model_channel: Boolean(modelSecret), inference_channel: Boolean(inference) }) + '\n');
+          }
+          return;
+        }
+        if (!acknowledged) throw new Error('未收到已提交的本机身份确认');
+        finish(null, validateReady(message));
+      } catch (error) {
+        finish(error);
+      }
     });
     child.once('error', error => finish(error));
     child.once('exit', (code, signal) => {
@@ -106,4 +220,4 @@ function startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecut
   return { ready, stop, token, child };
 }
 
-module.exports = { startBackend, validateReady, isLocalNavigation, isExternalLink };
+module.exports = { backendEnvironment, startBackend, validateReady, isLocalNavigation, isExternalLink };

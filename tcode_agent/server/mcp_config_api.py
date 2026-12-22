@@ -15,6 +15,7 @@ from ..mcp.executor_config import GNINA_SERVER, desktop_opt_in_async
 from ..mcp.manager_auto import MCPManager
 from ..mcp.personal_binding import allows_owner, is_personal, personal_http_transport_options, personal_transport_allowed
 from ..runtime.workspace_registry import registry_workspace
+from .site_identity import is_admin as site_admin
 from .auth import auth_required, require_current_user, workdir_utils
 from .desktop_config import desktop_remote_personal_http, local_development_services, personal_url, remote_url
 from .state import ServerState
@@ -117,8 +118,7 @@ def _write(config: dict[str, Any]) -> None:
 
 def _require_admin(request: Request) -> None:
     user = require_current_user(request)
-    if auth_required() and (str(user.role or "").lower() not in {"owner", "admin"}
-                            or user.tenant_id != workdir_utils.default_tenant_id()):
+    if auth_required() and not site_admin(user):
         raise HTTPException(403, "需要实例管理员权限")
 
 
@@ -172,8 +172,7 @@ async def list_mcp_config(request: Request):
     return {
         "servers": [await _public_scoped(name, entry, request) for name, entry in sorted(config.items())
                     if not name.startswith("$") and isinstance(entry, dict) and allows_owner(entry, user.tenant_id, user.user_id)],
-        "can_edit": not auth_required() or (str(user.role or "").lower() in {"owner", "admin"}
-                                           and user.tenant_id == workdir_utils.default_tenant_id()),
+        "can_edit": not auth_required() or site_admin(user),
         "config_file": str(_config_path()),
     }
 

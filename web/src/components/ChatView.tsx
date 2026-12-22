@@ -1,3 +1,4 @@
+import { namedSite } from '../siteSession';
 import { BenchThreadMark, StudioGlyph } from './StudioGlyph';
 import { ModelCallDetails } from './ModelCallDetails';
 import ResearchActionCard from './ResearchActionCard';
@@ -574,7 +575,7 @@ export default function ChatView(props: ChatViewProps) {
       try {
         const [runtime, localIssuesData] = await Promise.all([
           getChatRuntimeStatus(sessionId),
-          getSymphonyLocalIssues(200, sessionId),
+          namedSite ? { issues: [] } : getSymphonyLocalIssues(200, sessionId),
         ]);
         if (!runtime) return false;
         // A new user turn may have started while this background poll was in

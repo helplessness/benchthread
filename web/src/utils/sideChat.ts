@@ -1,3 +1,4 @@
+import { workspaceStorage } from '../siteSession';
 import type { Message } from '../stores/session';
 import { composerIdentity } from '../stores/composer';
 
@@ -5,10 +6,10 @@ export const sideChatSelectionKey = (parentId: string) => `tcode-side-chat-v1:${
 export const sideChatDraftKey = (parentId: string, sideId: string) => JSON.stringify([composerIdentity(), sideId || `side-new:${parentId}`]);
 
 export function readSideChatSelection(parentId: string): string | null {
-  try { return localStorage.getItem(sideChatSelectionKey(parentId)); } catch { return null; }
+  try { return workspaceStorage().getItem(sideChatSelectionKey(parentId)); } catch { return null; }
 }
 export function saveSideChatSelection(parentId: string, sideId: string): void {
-  try { localStorage.setItem(sideChatSelectionKey(parentId), sideId); } catch { /* Keep working when storage is unavailable. */ }
+  try { workspaceStorage().setItem(sideChatSelectionKey(parentId), sideId); } catch { /* Keep working when storage is unavailable. */ }
 }
 
 /** Reconcile live public text without putting side messages into the main store. */

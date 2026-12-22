@@ -924,6 +924,12 @@ def settle_result(
     workspace = _load_workspace(link)
     if workspace is None:
         return False
+    from ..artifact_delivery import site_managed, manifest_only
+    if site_managed(metadata or {}):
+        catalog = manifest_only(metadata.get("site_delivery"))
+        if settlement_out is not None:
+            settlement_out.update(catalog)
+        return True
     safe_metadata = dict(metadata or {})
     attempt_id = str(
         safe_metadata.get("attempt_id")

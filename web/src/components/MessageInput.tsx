@@ -1,3 +1,6 @@
+import { namedSite } from '../siteSession';
+import LocalDrafts from './composer/LocalDrafts';
+import { desktopPrincipal, openSessionEditor, type TextReservation } from '../stores/desktopDraft';
 import {confirmAction} from './FeedbackDialog';
 import { createGuidanceQueue } from './composer/createGuidanceQueue';
 import { recordModelSwitch, confirmModelSwitch } from '../utils/modelSwitchNotice';
@@ -7,6 +10,7 @@ import {
   buildFinalMessage as buildMessagePayload,
   isImageAttachment,
 } from './composer/messagePayload';
+import { createSiteModels, SitePanel } from './composer/SiteInference';
 import ExecutionSettings from './composer/ExecutionSettings';
 import type { SubmitGoal } from '../api/goalMode';
 import GoalModePanel from './GoalModePanel';
@@ -287,9 +291,21 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       && state.pending_handoff_id !== dismissedHandoffNoticeId()
     );
   });
+  // Hide only the live handoff. If it ends without a receipt, the stored
+  // draft immediately becomes available for reconciliation again.
+  const [liveSiteRequests, setLiveSiteRequests] = createSignal<string[]>([]);
+  const siteModels = createSiteModels(() => {
+    const session = sessionStore.currentSession();
+    const workspace_id = String(session?.workspace_id || session?.workdir_name || '');
+    if (desktopPrincipal() && workspace_id && session?.session_id && selectedRuntimeId() === 'tcode-native') {
+      return { session_id: session.session_id, workspace_id };
+    }
+  });
+  const allModels = createMemo(() => [...models(), ...siteModels.options()]);
   const nativeModelCatalog = () => nativeModelCatalogSession() === (sessionStore.currentSessionId() || '')
     ? models() : undefined;
   const activeModel = createMemo(() => {
+    if (siteModels.selected()) return siteModels.selected()!.ref;
     if (selectedRuntimeId() === 'tcode-native' && nativeModelCatalog()?.length === 0) return '';
     const harnessModel = String(currentHarnessState().model_id || '').trim();
     const sessionModel = String(sessionStore.currentSession()?.model || '').trim();
@@ -299,7 +315,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     return resolveActiveModel(selectedModel(), harnessModel, sessionModel);
   });
   const modelTurnBlock = () => selectedRuntimeId() === 'tcode-native'
-    ? nativeModelTurnBlock(guidingExistingGoal(), nativeModelCatalog(), activeModel())
+    ? siteModels.blocked() ? 'site' : siteModels.selected() ? ''
+      : nativeModelTurnBlock(guidingExistingGoal(), nativeModelCatalog(), activeModel())
     : '';
   createEffect(() => {
     const session = sessionStore.currentSession();
@@ -337,7 +354,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     });
   });
   const visibleModelOptions = createMemo(() => {
-    const availableModels = models();
+    const availableModels = allModels();
     const currentModel = activeModel();
     if (!currentModel || availableModels.some((item) => item.id === currentModel)) {
       return availableModels;
@@ -347,7 +364,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         id: currentModel,
         provider_id: '',
         model_id: currentModel,
-        name: currentModel,
+        name: siteModels.selected() ? siteModels.selected()!.name + '（不可用）' : currentModel,
       },
       ...availableModels,
     ];
@@ -426,6 +443,20 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     '',
   ).trim();
 
+  const editor = createMemo(() => {
+    const sid = sessionStore.currentSessionId(), workspace = currentWorkspaceId(), key = draftKey();
+    if (!desktopPrincipal() || !sid || !workspace) return;
+    return untrack(() => openSessionEditor(key, workspace, sid,
+      text => composerDrafts.restoreText(key, text), composerDrafts.get(key).text));
+  });
+  const stagedTickets = new Map<string, TextReservation>();
+  const reserve = async (kind: TextReservation['kind'], message: string, requestId: string) => {
+    const local = editor(), key = draftKey();
+    if (!local) throw Error('尚未确认本机工作区');
+    return local.prepare(kind, message, requestId, () =>
+      key === draftKey() && local === editor() && buildFinalMessage() === message);
+  };
+
   const {
     fileMentionItems,
     highlightedFileMentionIndex,
@@ -445,6 +476,11 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
 
   const buildFileRefs = () => buildMessageFileRefs(attachedFiles());
   const buildFinalMessage = () => buildMessagePayload(input(), attachedFiles(), structureRefs());
+  createEffect(() => {
+    const pending = siteModels.pending();
+    if (pending && (buildFinalMessage() !== pending.message || sessionStore.isRunning() ||
+        (sessionStore.selectedAgentName() === 'build') !== pending.allowReports)) siteModels.settle();
+  });
 
   const hasExcerpts = () => attachedFiles().some(file => file.excerpt);
   const excerptHint = '跨会话材料只会发给选定的会话。请等待任务结束后在此发送，或先移除引用。';
@@ -476,10 +512,10 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     }
   };
 
-  const resetComposer = () => {
+  const resetComposer = (reserved = false) => {
     closeFileMentionMenu();
     composerDrafts.update(draftKey(), {roundRef:undefined});
-    setInput('');
+    if (!reserved) setInput('');
     setAttachedFiles([]);
     setStructureRefs([]);
     setShowUpload(false);
@@ -534,13 +570,21 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       : { text: input(), files: attachedFiles(), structureRefs: structureRefs() };
     const finalMessage = buildMessagePayload(snapshot.text, snapshot.files, snapshot.structureRefs || []);
     if (!sessionId || !finalMessage || pendingSubmissions.has(key)) return;
-    const requestId = composerDrafts.guidanceRequest(key, snapshot, mode, generateId());
+    const local = editor();
+    const requestId = local ? staged?.id || generateId() : composerDrafts.guidanceRequest(key, snapshot, mode, generateId());
+    let ticket: TextReservation | undefined;
     const fileRefs = buildMessageFileRefs(snapshot.files);
     pendingSubmissions.add(key);
     setGuidanceSubmittingId(staged?.id || requestId);
 
     try {
+      if (desktopPrincipal()) {
+        ticket = staged ? stagedTickets.get(requestId) : await reserve('guidance', finalMessage, requestId);
+        if (!ticket || !local) throw Error('本机追加指导尚未确认');
+        if (!staged) resetComposer(true);
+      }
       const resp = await guideRunningSession(finalMessage, {
+        ...(ticket ? { draftHeaders: ticket.headers } : {}),
         session_id: sessionId,
         client_request_id: requestId,
         mode,
@@ -549,6 +593,10 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         descendant_policy: 'preserve',
         file_refs: fileRefs,
       });
+      if (ticket && local) {
+        await local.settle(ticket);
+        stagedTickets.delete(ticket.request_id);
+      }
       composerDrafts.guidanceAccepted(key, requestId);
       if (staged) composerDrafts.removeStagedGuidance(key, staged.id);
       else composerDrafts.accepted(key, snapshot);
@@ -578,7 +626,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     } catch (e) {
       console.error('Failed to guide running session:', e);
       const error = e instanceof Error ? `追加指导失败: ${e.message}` : '追加指导失败';
-      if (!staged) composerDrafts.update(key, { failed: { ...snapshot, id: requestId, error } });
+      if (ticket && !staged) await local?.settle(ticket, 'unsent');
+      if (!staged && !desktopPrincipal()) composerDrafts.update(key, { failed: { ...snapshot, id: requestId, error } });
       if (composerIdentity() === identity) sessionStore.setSessionStatus(sessionId, error);
     } finally {
       pendingSubmissions.delete(key);
@@ -586,7 +635,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     }
   };
 
-  const stageRunningGuidance = () => {
+  const stageRunningGuidance = async () => {
     if (hasExcerpts()) { setCommandFeedback(excerptHint); return; }
     if (roundRef()) { setCommandFeedback(roundSendHint); return; }
     const finalMessage = buildFinalMessage();
@@ -596,12 +645,13 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       return;
     }
     const key = draftKey();
-    composerDrafts.stageGuidance(
-      key,
-      { text: input(), files: attachedFiles(), structureRefs: structureRefs() },
-      'steer',
-      generateId(),
-    );
+    const snapshot = { text: input(), files: attachedFiles(), structureRefs: structureRefs() };
+    const id = generateId();
+    if (desktopPrincipal()) {
+      try { stagedTickets.set(id, await reserve('guidance', finalMessage, id)); }
+      catch (err) { setCommandFeedback(String(err)); return; }
+    }
+    composerDrafts.stageGuidance(key, snapshot, 'steer', id);
     closeFileMentionMenu();
     setShowUpload(false);
     if (textareaRef) textareaRef.style.height = 'auto';
@@ -633,6 +683,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     const key = draftKey();
     const identity = composerIdentity();
     const snapshot = { text: input(), files: attachedFiles(), structureRefs: structureRefs() };
+    const local = editor();
+    let ticket: TextReservation | undefined;
     setAskingSideQuestion(true);
     openSideChatWorkspace({
       parentSessionId,
@@ -640,6 +692,10 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     });
 
     try {
+      if (desktopPrincipal()) {
+        ticket = await reserve('side', finalMessage, generateId());
+        resetComposer(true);
+      }
       const resp = await askSideQuestion(parentSessionId, finalMessage, sideAgentName, {
         file_refs: fileRefs,
         createOnly: true,
@@ -649,7 +705,9 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       }
       if (composerIdentity() !== identity) return;
       if (sessionStore.currentSessionId() === parentSessionId) openSideChatWorkspace({parentSessionId,sessionId:resp.session_id});
-      await chatWithSubagent(parentSessionId,resp.session_id,finalMessage,{integrateToParent:false,background:true});
+      await chatWithSubagent(parentSessionId,resp.session_id,finalMessage,{integrateToParent:false,background:true,
+        ...(ticket ? { requestId:ticket.request_id, draftHeaders:ticket.headers } : {})});
+      if (ticket && local) void local.confirmSide(ticket);
       composerDrafts.accepted(key, snapshot);
       if (composerIdentity() !== identity) return;
 
@@ -662,7 +720,9 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     } catch (e) {
       console.error('Failed to ask side question:', e);
       const error = e instanceof Error ? `旁路提问失败: ${e.message}` : '旁路提问失败';
-      composerDrafts.update(key, { failed: { ...snapshot, id: generateId(), error } });
+      if (ticket) await local?.settle(ticket, 'unsent');
+      if (!desktopPrincipal()) composerDrafts.update(key, { failed: { ...snapshot, id: generateId(), error } });
+      else if (key === draftKey()) setCommandFeedback(error);
     } finally {
       setAskingSideQuestion(false);
     }
@@ -698,9 +758,12 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     })), ...(view === 'help' ? [] : availableSkillItems())], query);
   };
   const showCommandMenu = () => isCommandMenuOpen();
-  const closeCommandMenu = () => {
+  const closeCommandMenu = (focus: 'restore' | 'if-idle' = 'restore') => {
     setIsCommandMenuOpen(false); setCommandView('commands'); setCommandQuery('');
-    queueMicrotask(() => textareaRef?.focus());
+    queueMicrotask(() => {
+      // Catalog initialization may finish after the user has opened a menu or dialog.
+      if (focus === 'restore' || document.activeElement === document.body) textareaRef?.focus();
+    });
   };
   const replaceCommandTrigger = (replacement = '') => {
     const current = input();
@@ -1008,7 +1071,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
 
   createEffect(() => {
     const currentModel = activeModel();
-    if (currentModel && selectedModel() !== currentModel) {
+    if (!siteModels.selected() && currentModel && selectedModel() !== currentModel) {
       setSelectedModel(currentModel);
     }
   });
@@ -1028,7 +1091,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     void loadPluginCommandsForSession(workdir || undefined);
     void loadAgentCatalogForSession(sessionId, workdirName);
     setSkillCatalog([]);
-    closeCommandMenu();
+    closeCommandMenu('if-idle');
     setCommandFeedback('');
     void loadComposerSkills();
   }));
@@ -1094,6 +1157,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       setRuntimeLoadError('请先创建会话再切换 Harness');
       return;
     }
+    if (siteModels.selected()) { setRuntimeLoadError('切换 Harness 前请先选择「我的模型」。'); return; }
     if (previousRuntime === 'tcode-native' && runtimeId !== 'tcode-native') {
       const session = sessionStore.currentSession();
       if (!session || session.session_id !== sessionId) return;
@@ -1192,6 +1256,22 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         sessionStore.setStatus(`模型已切换：${model}`);
         return;
       }
+      if (model.startsWith('site:')) {
+        if (await siteModels.select(model)) {
+          setModelLoadError('');
+          sessionStore.setStatus('已切换本轮推理接收方，任务和文件仍在本机。');
+        }
+        return;
+      }
+      const previous = siteModels.selected();
+      if (previous && model === selectedModel() && models().some(v => v.id === model)) {
+        if (!await siteModels.select('')) return;
+        recordModelSwitch(sessionId, prev, model, { from: previous.label + ' · ' + previous.name,
+          to: '我的模型 · ' + (models().find(item => item.id === model)?.name || model) });
+        setModelLoadError('');
+        sessionStore.setStatus('已切回我的模型。');
+        return;
+      }
       const result = await selectModel(model, sessionId, workspaceId);
       const confirmedModel = result.model || model;
       const response = await switchHarness(
@@ -1204,16 +1284,19 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         },
         `model-${generateId()}`,
       );
+      if (sessionStore.currentSessionId() !== sessionId) return;
+      if (siteModels.selected() && !await siteModels.select('')) return;
       sessionStore.applyServerHarnessState(sessionId, response);
       setSelectedModel(confirmedModel);
-      const label = (id: string) => modelDisplayLabel(models().find(item => item.id === id) || { id, name: id });
+      const label = (id: string) => previous?.ref === id ? previous.label + ' · ' + previous.name
+        : modelDisplayLabel(models().find(item => item.id === id) || { id, name: id });
       const labels = { from: label(prev), to: label(confirmedModel) };
       recordModelSwitch(sessionId, prev, confirmedModel, labels);
       await loadAvailableModels(sessionId);
       sessionStore.setStatus(`模型已切换：${labels.to}`);
     } catch (e) {
       console.error('Failed to switch model:', e);
-      setSelectedModel(prev);
+      if (!prev.startsWith('site:')) setSelectedModel(prev);
       const detail = e instanceof Error ? e.message : String(e || '未知错误');
       setModelLoadError(`切换模型失败：${detail}`);
       sessionStore.setStatus(`切换模型失败：${detail}`);
@@ -1311,7 +1394,14 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     if (agentChangePending()) { sessionStore.setStatus('正在切换运行模式，请稍后发送'); return; }
     if ((!sessionStore.isRunning() || goalMode()) && permissionPending()) return;
     if (!sessionStore.isRunning() && modelTurnBlock()) return;
+    const submittedVersion = editor()?.version;
     const submittedExcerpts = hasExcerpts();
+    if (siteModels.selected() && (submittedExcerpts || structureRefs().length || selectedSkills().length || roundRef()
+        || goalMode() || sessionStore.isRunning() || attachedFiles().some(file => !file.path || file.portableRef || file.source === 'smart')
+        || attachedFiles().length > 4 || !input().trim())) {
+      setCommandFeedback('站点模型只用于普通对话。请填写问题，仅附加本机可见的文本或 PNG 文件（最多 4 份）。');
+      return;
+    }
     const modelNoticeSession = sessionStore.currentSessionId();
     const modelNoticeIdentity = composerIdentity();
     const requestedModel = activeModel();
@@ -1331,6 +1421,9 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       if (sessionStore.currentSessionId() !== modelNoticeSession || composerIdentity() !== modelNoticeIdentity
         || activeModel() !== requestedModel || sessionStore.isRunning() || modelTurnBlock() || permissionPending()
         || guidingExistingGoal() || finalMessage !== buildFinalMessage()) return;
+    }
+    if (desktopPrincipal() && (submittedVersion !== editor()?.version || finalMessage !== buildFinalMessage())) {
+      setCommandFeedback('草稿已变化，请核对后再发。'); return;
     }
     const submittedRound = roundRef();
     if (submittedRound && ((!goalMode() && sessionStore.isRunning()) || selectedRuntimeId() !== 'tcode-native')) { setCommandFeedback(roundSendHint); return; }
@@ -1369,9 +1462,19 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       const identity = composerIdentity();
       const sessionId = sessionStore.currentSessionId();
       const isGuidance = guidingExistingGoal();
-      if (await submitGoalMessage(finalMessage, {...sources, round_ref: submittedRound})) {
+      const local = editor();
+      let ticket: TextReservation | undefined;
+      if (desktopPrincipal()) {
+        try { ticket = await reserve('goal', finalMessage, generateId()); }
+        catch (err) { setCommandFeedback(String(err)); return; }
+        resetComposer(true);
+      }
+      const done = await submitGoalMessage(finalMessage, {...sources, round_ref: submittedRound,
+        ...(ticket ? { draftHeaders: ticket.headers } : {})});
+      if (ticket) await local?.settle(ticket, done ? 'confirm' : 'unsent');
+      if (done) {
         if (identity !== composerIdentity() || !sessionId) return;
-        if (sessionId === sessionStore.currentSessionId() && buildFinalMessage() === finalMessage) resetComposer();
+        if (!ticket && sessionId === sessionStore.currentSessionId() && buildFinalMessage() === finalMessage) resetComposer();
         const receipt = isGuidance ? '目标指导已保存，进入下一轮时读取' : '目标已提交';
         sessionStore.setSessionStatus(sessionId, receipt);
         if (isGuidance && sessionId === sessionStore.currentSessionId()) setCommandFeedback(receipt);
@@ -1412,14 +1515,53 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     const keepOnFailure = submittedRound || hasExcerpts() || attachedFiles().some(file => file.source === 'smart');
     const referencedDraft = keepOnFailure ? { text: input(), files: attachedFiles(), structureRefs: structureRefs(),
       selectedSkills: submittedSkills, roundRef: submittedRound } : undefined;
-    resetComposer();
-    setSelectedSkills([]);
-
     const runtimeId = currentHarnessState().runtime_id;
-    const requestId = predictionsEnabled() && runtimeId === 'tcode-native' ? generateId() : '';
-    const onNativeReplyCompleted = requestId ? prediction.beginTurn(requestId) : undefined;
+    const predict = !siteModels.selected() && predictionsEnabled() && runtimeId === 'tcode-native';
+    const requestId = namedSite || desktopPrincipal() || predict ? generateId() : '';
+    let siteTurn: object | undefined;
+    if (siteModels.selected()) {
+      const images = attachedFiles().filter(isImageAttachment);
+      if (images.length && (images.length !== 1 || !siteModels.selected()?.inputs.includes('png')
+          || !images[0].path?.toLowerCase().endsWith('.png'))) {
+        setCommandFeedback('此模型或附件不支持指定区域的图像推理。未发送截图或正文。');
+        return;
+      }
+      // Let the preview replace the picker and attachment cards. Cancelling
+      // restores the same draft, including its files, without another upload.
+      setShowUpload(false);
+      siteTurn = await siteModels.confirm({ text: input().trim(), files: attachedFiles(), message: finalMessage,
+        request_id: requestId, allowReports: sessionStore.selectedAgentName() === 'build' });
+      if (!siteTurn || submittedKey !== draftKey() || activeModel() !== requestedModel || siteModels.blocked()
+          || sessionStore.isRunning() || finalMessage !== buildFinalMessage() || submittedVersion !== editor()?.version) return;
+    }
+    const local = editor();
+    let ticket: TextReservation | undefined;
+    if (desktopPrincipal()) {
+      try { ticket = await reserve('chat', finalMessage, requestId); }
+      catch (err) { setCommandFeedback(String(err)); return; }
+      if (sessionStore.isRunning() || activeModel() !== requestedModel || currentHarnessState().runtime_id !== runtimeId
+          || permissionPending() || submittedKey !== draftKey()) {
+        await local?.settle(ticket, 'unsent'); return;
+      }
+    }
+    const sentRevision = composerDrafts.get(submittedKey).sendRevision;
+    if (!namedSite) {
+      resetComposer(Boolean(ticket));
+      setSelectedSkills([]);
+    }
+    const onNativeReplyCompleted = predict ? prediction.beginTurn(requestId) : undefined;
     if (!onNativeReplyCompleted) prediction.cancelCurrent();
+    let sent = false, rejected = false, receipt = false;
+    if (siteTurn && ticket) setLiveSiteRequests(ids => [...ids, requestId]);
     void sendMessage(finalMessage, {
+      ...(ticket || namedSite ? {
+        desktopDraft: ticket?.context,
+        onDraftDelivery: (state: 'sent' | 'rejected' | 'received') => {
+          if (state === 'sent') sent = true;
+          if (state === 'rejected') rejected = true;
+          if (state === 'received') receipt = true;
+        },
+      } : {}),
       request_id: requestId || undefined,
       onNativeReplyCompleted,
       agent_name: sessionStore.selectedAgentName(),
@@ -1430,16 +1572,41 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       reasoning_effort: sessionStore.selectedReasoningEffort(),
       route_symphony_on_mcp_tool: sessionStore.selectedRouteSymphonyOnMcpTool(),
       scheduler_mode: sessionStore.selectedSchedulerMode(),
-      ...sources,
+      ...(siteTurn ? { siteTurn } : sources),
     }).catch((error) => {
       prediction.forgetTurn(requestId, submittedKey);
       console.error('Failed to send message:', error);
       if (submittedSessionId && submittedIdentity === composerIdentity()) {
-        if (referencedDraft) composerDrafts.update(submittedKey, { failed: {
+        if (referencedDraft && !ticket && !namedSite) composerDrafts.update(submittedKey, { failed: {
           ...referencedDraft, id: generateId(), error: error instanceof Error ? error.message : '提交失败',
         } });
         sessionStore.setSessionStatus(submittedSessionId, error instanceof Error ? error.message : '提交失败');
       }
+    }).finally(async () => {
+      if (siteTurn) {
+        setLiveSiteRequests(ids => ids.filter(id => id !== requestId));
+        if (submittedKey === draftKey()) void siteModels.lookup(requestId);
+      }
+      if (namedSite && sent && submittedSessionId && submittedIdentity === composerIdentity()) {
+        const route = '/api/sessions/' + encodeURIComponent(submittedSessionId) + '/chat-receipts/' + encodeURIComponent(requestId);
+        const proof = await fetch(route, { cache: 'no-store', signal: AbortSignal.timeout(6000) })
+          .then(r => r.ok ? r.json() : null).catch(() => null);
+        if (submittedIdentity !== composerIdentity() || composerDrafts.get(submittedKey).sendRevision !== sentRevision) return;
+        if (proof?.status === 'accepted' && proof.request_id === requestId && proof.user_message_id) {
+          composerDrafts.update(submittedKey, {text: '', files: [], structureRefs: [], selectedSkills: [], roundRef: undefined});
+          if (submittedKey === draftKey()) setShowUpload(false);
+        } else if (submittedKey === draftKey()) {
+          setCommandFeedback(rejected && proof?.status === 'not_found'
+            ? '未受理，草稿已保留。请重新打开会话并核对后发送。'
+            : '受理状态待核实，草稿已保留。请勿重复发送。请求号 ' + requestId);
+        }
+        return;
+      }
+      if (!ticket || !local) return;
+      if (receipt || rejected) {
+        if (await local.settle(ticket)) return;
+      }
+      if (!sent || rejected) await local.settle(ticket, 'unsent');
     });
   };
 
@@ -1573,7 +1740,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   };
 
   return (
-    <div data-composer ref={element => {
+    <div data-composer data-site-model={siteModels.selected() ? "true" : undefined} ref={element => {
       onMount(() => {
         const body = element.closest<HTMLElement>('.studio-chat-body');
         const timeline = body?.querySelector<HTMLElement>('[data-chat-timeline]');
@@ -1590,7 +1757,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         });
       });
     }} data-running={sessionStore.isRunning()} class="shrink-0 border-t px-3 pb-2 pt-0 backdrop-blur-xl md:px-4" style={{ background: 'var(--composer-background, color-mix(in srgb, var(--tcode-bg) 72%, transparent))', 'border-color': 'var(--tcode-border)' }}>
-      <GoalModePanel onStatus={setGoalStatus} desktopPermissionMode={desktopPermissionMode()} permissionPending={permissionPending()} controlMount={goalControlMount()} sessionId={sessionStore.currentSessionId() || undefined} workspaceId={currentWorkspaceId()} identityKey={composerIdentity()} native={currentHarnessState().runtime_id === 'tcode-native'} onMode={(enabled, guiding) => { setGoalMode(enabled); setGuidingExistingGoal(guiding); }} onSubmitReady={handler => {submitGoalMessage = handler;}} />
+      <Show when={!namedSite}><GoalModePanel onStatus={setGoalStatus} desktopPermissionMode={desktopPermissionMode()} permissionPending={permissionPending()} controlMount={goalControlMount()} sessionId={sessionStore.currentSessionId() || undefined} workspaceId={currentWorkspaceId()} identityKey={composerIdentity()} native={currentHarnessState().runtime_id === 'tcode-native'} onMode={(enabled, guiding) => { setGoalMode(enabled); setGuidingExistingGoal(guiding); }} onSubmitReady={handler => {submitGoalMessage = handler;}} /></Show>
       <div class="composer-resize-row mx-auto flex max-w-6xl items-center gap-2">
         <div role="separator" tabindex="0" aria-label="调整输入区高度" aria-orientation="horizontal"
           aria-valuemin={getTextareaMinHeight()} aria-valuemax={getTextareaMaxHeight()}
@@ -1608,16 +1775,20 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         </div>
         <Show when={manualTextareaHeight() !== null}><button type="button" class="text-[10px]" onClick={resetManualTextareaHeight}>恢复默认高度</button></Show>
       </div>
+      <Show when={editor()} keyed>{local => <LocalDrafts editor={local}
+        hidden={[...stagedGuidanceItems().map(item => item.id), ...liveSiteRequests()]}
+        append={text => setInput(value => [value, text].filter(Boolean).join('\n\n'))}/>}</Show>
       <form onSubmit={handleSubmit} class="mx-auto max-w-6xl">
-        <Show when={!sessionStore.isRunning() && modelTurnBlock()}>
+        <SitePanel models={siteModels} />
+        <Show when={!sessionStore.isRunning() && modelTurnBlock() && !(modelTurnBlock() === 'site' && siteModels.selected())}>
           <div class="mb-2 flex flex-wrap items-center justify-between gap-x-3 rounded-lg border px-3 text-sm"
             style={{ color: 'var(--tcode-text)', 'border-color': 'var(--tcode-border)', background: 'var(--tcode-surface)' }}>
-            <span role="status" class="py-2">{modelsLoading() ? '正在确认可用模型…'
+            <span role="status" class="py-2">{modelTurnBlock() === 'site' ? siteModels.warning() : modelsLoading() ? '正在确认可用模型…'
               : modelLoadError() ? '暂时无法加载模型列表。消息草稿已保留，请重试。'
               : modelTurnBlock() === 'empty' ? '没有可用的对话模型。请在设置中添加模型，或在 tcode.json 中填写实际模型 ID。'
               : '尚未确认可用模型，请重新加载模型列表。'}</span>
             <Show when={!modelsLoading() && !modelLoadError() && modelTurnBlock() === 'empty'} fallback={
-              <button type="button" class="min-h-11 shrink-0 font-medium underline underline-offset-4 disabled:opacity-50" disabled={modelsLoading()} onClick={() => void loadAvailableModels(sessionStore.currentSessionId(), true)}>重新加载模型</button>
+              <button type="button" class="min-h-11 shrink-0 font-medium underline underline-offset-4 disabled:opacity-50" disabled={modelsLoading()} onClick={() => {void siteModels.refresh(); void loadAvailableModels(sessionStore.currentSessionId(), true);}}>重新加载模型</button>
             }>
               <Show when={props.onOpenModelSettings}>
                 <button type="button" class="min-h-11 shrink-0 font-medium underline underline-offset-4" onClick={() => props.onOpenModelSettings?.()}>去设置添加模型</button>
@@ -1774,8 +1945,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
             }</For>
           </div>
         </Show>
-        <Show when={attachedFiles().some(file => file.source !== 'smart')}>
-          <div class="mb-4 space-y-2">
+        <Show when={!siteModels.pending()?.files.length && attachedFiles().some(file => file.source !== 'smart')}>
+          <div class="mb-4 space-y-2" data-site-files={siteModels.selected() ? "true" : undefined}>
             <For each={attachedFiles().filter(file => file.source !== 'smart')}>
               {(file) => (
                 <Show when={file.excerpt} fallback={<div class="flex flex-col justify-between gap-3 rounded-2xl border border-[#2a3136] bg-[#13191d] px-4 py-3 md:flex-row md:items-center">
@@ -1806,8 +1977,9 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                           {file.name}
                         </button>
                         <span class="rounded-full border border-[#3e484f] bg-[#171c20] px-2 py-1 text-[10px] text-[#9faeb7]">
-                          {file.source === 'mention'
-                            ? '@ Workspace 文件'
+                          {siteModels.selected() && !file.portableRef
+                            ? (isImageAttachment(file) ? '确认后发送选区' : '确认后发送内容')
+                            : file.source === 'mention' ? '@ Workspace 文件'
                             : file.mode === 'path' ? '路径模式' : '内容模式'}
                         </span>
                       </div>
@@ -1818,7 +1990,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                   </div>
 
                   <div class="flex items-center gap-2">
-                    <Show when={file.source !== 'mention' && !file.portableRef && !isImageAttachment(file)}>
+                    <Show when={!siteModels.selected() && file.source !== 'mention' && !file.portableRef && !isImageAttachment(file)}>
                       <button
                         type="button"
                         class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1.5 text-xs font-semibold text-[#bdc8d1] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff]"
@@ -1872,7 +2044,9 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               </button>
             </div>
             <FileUpload
-              onUpload={async (files: UploadedFile[]) => {
+              sitePreview={!!siteModels.selected()}
+              allowFolders={!siteModels.selected()}
+              onUpload={async (files: UploadedFile[], failed) => {
                 const newFiles = files.map(uploadedFile => ({
                   id: generateId(),
                   name: uploadedFile.filename,
@@ -1884,6 +2058,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                   portableRef: uploadedFile.artifactRef || uploadedFile.bundleRef,
                 }));
                 setAttachedFiles(prev => [...prev, ...newFiles]);
+                if (siteModels.selected() && !failed) setShowUpload(false);
               }}
             />
           </div>
@@ -1959,7 +2134,12 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                     style={{ color: 'var(--tcode-text-muted)' }}
                     disabled={Boolean(guidanceSubmittingId())}
                     onClick={() => {
+                      const local = editor(), ticket = stagedTickets.get(item.id);
                       composerDrafts.restoreStagedGuidance(draftKey(), item.id);
+                      if (local && ticket) {
+                        void local.flush().then(() => local.settle(ticket, 'discard')).catch(() => {});
+                        stagedTickets.delete(item.id);
+                      }
                       queueMicrotask(() => {
                         textareaRef?.focus();
                         if (textareaRef) autoSizeTextarea(textareaRef);
@@ -2092,7 +2272,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               handleAgentChange={handleAgentChange}
               handleReasoningEffortChange={handleReasoningEffortChange}
               runtime={{selected:selectedRuntimeId,available:runtimeOptions,error:runtimeLoadError,pending:runtimeChangePending,onChange:handleRuntimeChange}}
-              model={{selected:activeModel,available:models,visible:visibleModelOptions,error:modelLoadError,pending:modelChangePending,onChange:handleModelChange,onRefresh:()=>{if(!modelsLoading()) void loadAvailableModels(sessionStore.currentSessionId(), true);}}}
+              model={{selected:activeModel,available:allModels,visible:visibleModelOptions,sites:siteModels.groups,error:modelLoadError,pending:modelChangePending,onChange:handleModelChange,onRefresh:()=>{void siteModels.refresh(); if(!modelsLoading()) void loadAvailableModels(sessionStore.currentSessionId(), true);}}}
             />
           </div>
           <Show when={permissionBridge && currentHarnessState().runtime_id === 'tcode-native' && sessionStore.currentSessionId()}>
@@ -2116,7 +2296,10 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
           </Show>
           <div class="composer-toolbar">
             <div class="composer-tools-left">
-              <ComposerAttachmentButton open={showUpload()} controls={uploadPanelId} onClick={() => setShowUpload(!showUpload())} />
+              <ComposerAttachmentButton open={showUpload()} controls={uploadPanelId} onClick={() => {
+                if (siteModels.pending()) siteModels.settle();
+                setShowUpload(!showUpload());
+              }} />
               <button
                 type="button"
                 onClick={() => setSketchSessionId(sessionStore.currentSessionId() || '')}
@@ -2166,6 +2349,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                 <ComposerSendButton compact={isMinimalComposer()}
                   disabled={
                     Boolean(modelTurnBlock())
+                    || Boolean(siteModels.pending())
                     || permissionPending()
                     || agentChangePending()
                     || runtimeChangePending()

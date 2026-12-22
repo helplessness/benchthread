@@ -1,0 +1,114 @@
+"""C13. Positive results on the original desktop routes, with the watcher stopped."""
+
+import hashlib
+import json
+import sqlite3
+from contextlib import closing
+from uuid import uuid4
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from tcode_agent.runtime.async_completion import ASYNC_COMPLETION_EVENTS_KEY
+from tcode_agent.runtime.shared_tracker import SharedTracker
+from tcode_agent.runtime.task_runtime import TaskRuntimeStore
+from tcode_agent.server import job_runtime_api, sessions_api, symphony_api, workdirs
+from tcode_agent.server.auth import desktop_local_user
+from tcode_agent.server.desktop_launcher import DesktopGate
+from tcode_agent.server.state import ServerState
+from tcode_agent.session.manager import SessionManager
+from tcode_agent.session.store_sqlite import SessionSQLiteStore
+
+
+def records(workspace):
+    tables = (
+        "tracker_tasks",
+        "tracker_task_events",
+        "task_runtime_records",
+        "task_runtime_imports",
+        "task_runtime_events",
+    )
+    filename = SharedTracker.db_path(str(workspace))
+    with closing(sqlite3.connect(filename.as_uri() + "?mode=ro", uri=True)) as db:
+        return {
+            table: hashlib.sha256(repr(db.execute("SELECT * FROM " + table).fetchall()).encode()).hexdigest()
+            for table in tables
+        }
+
+
+def test_list_done_without_advancing_running_job(desktop, monkeypatch):
+    with desktop() as (root, actor, _):
+        monkeypatch.setattr(ServerState, "_workdir", str(root))
+        monkeypatch.setattr(SessionManager, "_loaded", False)
+        monkeypatch.setattr(SessionManager, "_sessions", {})
+        scope = dict(tenant_id=actor.tenant_id, user_id=actor.user_id)
+        path = workdirs.resolve_user_workdir_path(str(root), "demo", **scope)
+        scope.update(workspace_id="demo")
+        notice = dict(read_at="", id="n1", session_id="sid", status="completed", identifier="P4-1")
+        SessionSQLiteStore.upsert(
+            dict(
+                id="sid",
+                **scope,
+                workdir=str(path),
+                title="P4-search",
+                metadata={"workspace_generation": 1, ASYNC_COMPLETION_EVENTS_KEY: [notice]},
+            ),
+            str(root),
+        )
+        link = dict(**scope, workdir=str(path), session_id="sid")
+        SharedTracker.upsert_issue(
+            dict(
+                id="issue-1",
+                identifier="P4-1",
+                state="Done",
+                status="completed",
+                session_id="sid",
+                title="P4-search",
+                description="submit_job.input: " + json.dumps({"workdir": str(path)}),
+                workspace=link,
+                submit_input={"workspace": link},
+            ),
+            workdir=str(path),
+        )
+        TaskRuntimeStore.record_event(
+            runtime_id="mcp_job:P4-1",
+            runtime_kind="mcp_job",
+            status="running",
+            session_id="sid",
+            external_id="P4-1",
+            tracker_task_id="issue-1",
+            metadata=scope,
+            workdir=str(path),
+        )
+        app = FastAPI()
+        for api in (symphony_api, sessions_api, job_runtime_api):
+            app.include_router(api.router)
+        gate = DesktopGate(app, token=uuid4().hex, port=8181, local_user=desktop_local_user())
+        with TestClient(
+            gate,
+            base_url=gate.origin,
+            headers={"origin": gate.origin, "cookie": "tcode_desktop_gate=" + gate.token},
+        ) as client:
+            # A contradictory process exit would trigger legacy reconciliation from a list GET.
+            (path / "job.exitcode").write_text("17")
+            before = records(path)
+            for _ in range(3):
+                listing = client.get("/api/symphony/local-issues?workspace_id=demo")
+                assert listing.status_code == 200 and listing.json()["count"] == 1, listing.text[:250]
+                assert listing.json()["issues"][0]["state"] == "Done"
+                assert (
+                    client.get("/api/symphony/local-issues?q=P4-search&workspace_id=demo").json()["count"] == 1
+                )
+                assert client.get("/api/async-completions?session_id=sid").json()["events"] == [notice]
+                query = "?session_id=sid&workspace_id=demo"
+                url = "/api/runtime/jobs/P4-1"
+                assert client.get(url + query).json()["job"]["status"] == "running"
+                assert client.get(url + "/events" + query).json()["next_cursor"] == 1
+                assert records(path) == before
+            print("P4_LOCAL_GET", json.dumps(dict(before=before, after=records(path), repeats=3)))
+        from tcode_agent.server import _shared
+
+        processed = _shared._load_symphony_memory_issue_store(str(path), reconcile=True)
+        assert processed["issues"][0]["state"] == "Failed"
+        assert records(path) != before
+        print("P4_WATCHER", json.dumps(dict(reads_changed=False, authorized_process_exit=17, state="Failed")))

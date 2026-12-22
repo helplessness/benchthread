@@ -34,7 +34,7 @@ const instance = instances.createTestInstance(app.getPath('temp'), process.env);
 instances.createTestInstance = () => instance;
 app.commandLine.appendSwitch('use-mock-keychain');
 const root = path.resolve(__dirname, '../..');
-const config = instance.environment.TCODE_CONFIG_ROOT;
+const config = instance.environment.TCODE_DESKTOP_FIXTURE_DIR;
 fs.mkdirSync(config, {recursive:true});
 const provider = JSON.parse(fs.readFileSync(path.join(root,'.tcode-local/tcode.json'),'utf8')).provider.deepseek;
 checkEndpoint(provider.options.baseURL);
@@ -42,11 +42,25 @@ const ref = provider.options.apiKeyEnv;
 const key = process.env[ref] || provider.options.apiKey || (/^sk-/.test(ref) ? ref : '');
 assert(key, 'Configured DeepSeek credential required');
 const {apiKey, apiKeyEnv, ...options} = provider.options;
-Object.assign(instance.environment, {TCODE_E2E_MODEL_KEY:key, TCODE_OUTCOME_INTENT_PLANNER_ENABLED:'1',
+// Use the same private request channel as the packaged app. Never give a
+// model credential to the Python launcher or its subprocesses via env.
+const name = 'TCODE_DESKTOP_MODEL_DEEPSEEK_KEY';
+const service = {id:'deepseek',name:'DeepSeek',kind:'chat',protocol:'openai_compatible',
+  base_url:options.baseURL.trim().replace(/\/+$/, ''),models:['deepseek-v4-flash']};
+const endpoint = require('node:crypto').createHash('sha256')
+  .update(JSON.stringify([service.kind, service.protocol, service.base_url])).digest('hex');
+const launcher = require('../backend.cjs');
+const {startBackend} = launcher;
+launcher.startBackend = args => startBackend({...args, modelSecret: (request, binding) => {
+  if (request !== name || binding !== endpoint) return '';
+  return key;
+}});
+Object.assign(instance.environment, {TCODE_OUTCOME_INTENT_PLANNER_ENABLED:'1',
   TCODE_OUTCOME_GUARD:'1', TCODE_DETERMINISTIC_VERIFIER_ENABLED:'1',
   TCODE_EXPOSE_OUTCOME_VALIDATION:'1', TCODE_DESKTOP_PAUSE_REMOTE_SERVICES:'1'});
 fs.writeFileSync(path.join(config,'tcode.json'), JSON.stringify({model:'deepseek/deepseek-v4-flash',
-  provider:{deepseek:{...provider, options:{...options, apiKeyEnv:'TCODE_E2E_MODEL_KEY'}}},
+  desktop_model_services:{deepseek:service},
+  provider:{deepseek:{...provider, options:{...options, apiKeyEnv:name}}},
   agent:{build:{permission:{'*':'deny',read:'allow',write:'allow',edit:'allow'}}}}), {mode:0o600});
 const cases = [
   {id:'simple', prompt:'你好，请只回复：收到。', check:s=>/^收到[。.!！]?$/.test(s)},
@@ -93,7 +107,7 @@ app.on('browser-window-created',(_,win)=>win.webContents.on('did-finish-load',as
         const radio=row?.querySelector('input');if(!radio || radio.disabled)return false;if(!radio.checked)radio.click();return radio.checked;},name));
       await click('创建任务');
       await until(name,()=>run(n=>document.querySelector('.studio-breadcrumb')?.textContent?.trim()===n && !document.querySelector('#new-task-workdir'),name));
-      const dir=path.join(instance.root,'runtime/workdirs/admin_tenant/local-user',name);
+      const dir=await require('../test-instance.cjs').testWorkspace(instance.root, name, win.webContents);
       for(const [f,v] of Object.entries(c.files||{})) fs.writeFileSync(path.join(dir,f),v,{flag:'wx'});
       const input='[data-composer] textarea[placeholder]';
       await type(input,c.prompt);

@@ -52,12 +52,16 @@ def seed(profile: Path, workdir: Path, *, corrected=False):
         "objective": "比较均值", "criteria": "核对原始材料", "note": "不要转交整条记录",
         "status": "completed", "progress": "", "jobs": [], "batches": batches, "files": [],
     })
+    # This helper runs out of process, with no desktop lease. Stamp only
+    # the already-enrolled synthetic workspace, never a guessed local ID.
+    from .desktop_evidence_fixture import synthetic_evidence
     log = build_evidence_record(
         evidence_id="log", content="温度也变了，探头更换未确认。" if corrected else "复测时更换了探头。",
         locator="交接记录第 3 行" if corrected else "交接记录第 2 行",
         title="交接记录", workdir=str(workdir), defer_embedding=True,
     )
-    EvidenceStore.save([log], workdir=str(workdir))
+    with synthetic_evidence(workdir):
+        EvidenceStore.save([log], workdir=str(workdir))
     return project.research_id
 
 

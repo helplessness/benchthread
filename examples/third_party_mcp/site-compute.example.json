@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "revision": "lab-1",
+  "queue": 6,
+  "per_user": 3,
+  "parallel": 2,
+  "user_parallel": 1,
+  "targets": [
+    {
+      "id": "numbers",
+      "label": "整数求和",
+      "instance": "lab-numbers",
+      "revision": "v1",
+      "declaration": "json-async/plugin/async-targets.json",
+      "plugin_target": "sum",
+      "tool": "sum_numbers",
+      "token_env": "TCODE_COMPUTE_SUM",
+      "url": "http://127.0.0.1:10231/mcp",
+      "members": {
+        "lab": [
+          "REPLACE_WITH_USER_ID"
+        ]
+      },
+      "external": false,
+      "run_origin": "started"
+    },
+    {
+      "id": "report",
+      "label": "文件核对报告",
+      "instance": "lab-report",
+      "revision": "v1",
+      "declaration": "async-plugin/async-targets.json",
+      "plugin_target": "compute",
+      "tool": "predict",
+      "url": "http://127.0.0.1:10230/mcp",
+      "members": {
+        "lab": [
+          "REPLACE_WITH_USER_ID"
+        ]
+      },
+      "external": false,
+      "token_env": "TCODE_COMPUTE_DEMO",
+      "run_origin": "started"
+    }
+  ]
+}

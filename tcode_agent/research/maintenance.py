@@ -47,10 +47,13 @@ class ResearchMaintenanceRunner:
         sessions: Iterable[Any],
         *,
         settings: ResearchSettings | None = None,
+        recover_packs: bool = True,
     ) -> ResearchMaintenanceReport:
+        from ..maintenance.runtime import background_allowed
+
         resolved = settings or load_research_settings()
         report = ResearchMaintenanceReport()
-        if not resolved.journal_active:
+        if not resolved.journal_active or not background_allowed():
             return report
         cutoff = time.time() - resolved.reconcile_recent_days * 24 * 60 * 60
         groups: dict[tuple[str, str, str, str], list[Any]] = {}
@@ -88,6 +91,9 @@ class ResearchMaintenanceRunner:
             groups.setdefault(key, []).append(session)
 
         for (tenant_id, user_id, workspace_id, workdir), items in groups.items():
+            if not all((tenant_id, user_id, workspace_id, workdir)):
+                report.errors += 1
+                continue
             owner_has_changes = False
             try:
                 from .journal import ResearchEventSink
@@ -108,9 +114,7 @@ class ResearchMaintenanceRunner:
                 report.errors += reconcile_report.errors
             except Exception:
                 report.errors += 1
-            if resolved.research_pack_import_recovery_enabled and all(
-                (tenant_id, user_id, workspace_id, workdir)
-            ):
+            if recover_packs and resolved.import_recovery_active:
                 try:
                     from .pack_importer import ResearchPackRecoveryManager
 

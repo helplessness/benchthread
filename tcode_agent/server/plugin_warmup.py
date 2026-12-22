@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
+from ..maintenance import runtime as _maintenance
 from ..plugins.manager import PluginManager
 
 
@@ -58,6 +59,8 @@ def _task_failed(task: asyncio.Task) -> bool:
 
 
 def _consume_background_exception(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return
     try:
         task.result()
     except Exception:
@@ -100,6 +103,8 @@ def schedule_plugin_startup(workdir: Optional[str]) -> asyncio.Task:
 
 
 async def wait_for_plugin_warmup(workdir: Optional[str], *, timeout: Optional[float]) -> bool:
+    if not _maintenance.background_allowed():
+        return False
     task = schedule_plugin_warmup(workdir)
     if timeout is not None and timeout <= 0:
         return task.done() and not _task_failed(task)
@@ -147,7 +152,9 @@ def trigger_plugin_event_background(
     event: str,
     input_data: dict[str, Any],
     output_data: Optional[dict[str, Any]] = None,
-) -> asyncio.Task:
+) -> Optional[asyncio.Task]:
+    if not _maintenance.background_allowed():
+        return None
     key = _workdir_key(workdir)
     loop = asyncio.get_running_loop()
 

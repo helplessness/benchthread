@@ -27,6 +27,7 @@ from .indexing import (
 )
 from .levels import build_l0_summary, build_l1_overview, build_l2_detail, choose_memory_level
 from .retriever import build_search_text
+from . import lineage
 from .schema import STRUCTURED_MEMORY_KEYS, normalize_structured_fields
 
 
@@ -51,6 +52,7 @@ class MemoryEntry:
     l0_summary: str = ""
     l1_overview: str = ""
     l2_detail: str = ""
+    revision_ref: str = ""
 
     def __post_init__(self):
         if self.constraints is None:
@@ -91,7 +93,7 @@ class MemoryManager:
 
     @classmethod
     def _resolve_workdir(cls, workdir: Optional[str]) -> str:
-        return workdir or os.getcwd()
+        return lineage.root(workdir)
 
     @classmethod
     def _memory_path(cls, workdir: Optional[str]) -> str:
@@ -115,6 +117,7 @@ class MemoryManager:
         cls._ensure_store(workdir)
         path = cls._memory_path(workdir)
         with file_transaction(path):
+            lineage.visible(memories, path, workdir, strict=True)
             memories = enforce_memory_budget(memories, path)
             data = [persistent_memory_record(m) for m in memories]
             atomic_write_json(path, data)
@@ -159,6 +162,7 @@ class MemoryManager:
                         search_text=str(item.get("search_text", "")),
                         l0_summary=str(item.get("l0_summary", "")),
                         l1_overview=str(item.get("l1_overview", "")),
+                        revision_ref=str(item.get("revision_ref") or ""),
                         l2_detail=str(item.get("l2_detail", "")),
                     )
                 )
@@ -177,10 +181,13 @@ class MemoryManager:
             parsed = cls._deserialize(raw)
             if len(parsed) != len(raw):
                 raise ValueError("Invalid memory record; refusing to overwrite existing data")
+            valid = lineage.visible(parsed, path, workdir)
             original = [persistent_memory_record(item) for item in parsed]
-            final = enforce_memory_budget(parsed, path)
+            final = valid if len(valid) < len(parsed) else enforce_memory_budget(parsed, path)
             bounded = [persistent_memory_record(item) for item in final]
-            if bounded != original:
+            if len(valid) != len(parsed):
+                pass  # keep quarantined rows in the original file
+            elif bounded != original:
                 atomic_write_json(path, bounded)
             elif records_contain_embeddings(raw):
                 atomic_write_json(path, [persistent_memory_record(item) for item in raw])
@@ -286,7 +293,7 @@ class MemoryManager:
 
         # Replace the pair with merged entry
         result = [m for i, m in enumerate(memories) if i not in best_pair]
-        result.append(merged)
+        result.append(lineage.merge(merged, memories[a], memories[b], workdir))
         return result
 
     @classmethod
@@ -329,6 +336,7 @@ class MemoryManager:
         workdir: Optional[str] = None,
         source: str = "agent",
         structured: Optional[dict] = None,
+        *, _transfer=None,
     ) -> MemoryEntry:
         text = (content or "").strip()
         if not text:
@@ -380,9 +388,15 @@ class MemoryManager:
             if not isinstance(raw, list):
                 raise ValueError("Memory store is damaged; refusing to overwrite existing data")
             records = raw
-            memories = cls._deserialize(records)
-            memories.append(entry)
-            if _memory_auto_compact_enabled():
+            parsed = cls._deserialize(records)
+            if len(parsed) != len(records):
+                raise ValueError("Invalid memory record")
+            memories = lineage.visible(parsed, path, workdir)
+            isolated = [x for x in parsed if x not in memories] if len(parsed) != len(memories) else []
+            if _transfer and any(item.id == _transfer["target"] for item in parsed):
+                raise ValueError("memory_target_unavailable")
+            memories.append(lineage.bind(entry, path, workdir, transfer=_transfer))
+            if not _transfer and _memory_auto_compact_enabled():
                 while len(memories) > _memory_max_entries():
                     compacted = cls._maybe_compact(memories, workdir)
                     if len(compacted) >= len(memories):
@@ -391,7 +405,7 @@ class MemoryManager:
             memories = enforce_memory_budget(memories, path)
             atomic_write_json(
                 path,
-                [persistent_memory_record(item) for item in memories],
+                [persistent_memory_record(item) for item in [*memories, *isolated]],
             )
         cls._rebuild_vector_index(memories, workdir)
         return next((item for item in memories if item.id == entry.id), entry)
@@ -503,6 +517,7 @@ class MemoryManager:
             raw = [item for item in raw if str(item.get("id", "")) != memory_id]
             if len(raw) == before:
                 return False
+            lineage.revoke(workdir, path, memory_id)
             atomic_write_json(path, [persistent_memory_record(item) for item in raw])
         cls._rebuild_vector_index(cls.load(workdir), workdir)
         return True

@@ -670,19 +670,33 @@ test('target blank links request a new browser sidebar', () => {
   } finally { require('node:fs').rmSync(browser.root, { recursive: true, force: true }); }
 });
 
-test('private browser socket rejects missing credentials without executing', async () => {
+test('private browser socket accepts one fresh proof, rejects bad and replayed proofs', {timeout: 5000}, async () => {
+  const crypto = require('node:crypto');
   const browser = new DesktopBrowser({});
-  let executed = false;
-  browser.execute = async () => { executed = true; return {}; };
+  let executed = 0, captured;
+  browser.execute = async () => { executed++; return {accepted:true}; };
   await browser.start();
+  async function invoke(build) {
+    const socket = net.connect(browser.socket);
+    const lines = require('node:readline').createInterface({input:socket})[Symbol.asyncIterator]();
+    try {
+      const {value:nonce} = await lines.next();
+      socket.write(JSON.stringify(build(nonce)) + '\n');
+      return JSON.parse((await lines.next()).value);
+    } finally { socket.destroy(); }
+  }
   try {
-    const result = await new Promise((resolve, reject) => {
-      const socket = net.connect(browser.socket);
-      socket.on('connect', () => socket.write(JSON.stringify({ token: 'wrong', args: { action: 'open' } }) + '\n'));
-      socket.on('data', data => resolve(JSON.parse(data.toString())));
-      socket.on('error', reject);
+    assert.equal((await invoke(() => ({token:'wrong'}))).error, 'unauthorized');
+    assert.equal(executed, 0);
+    const allowed = await invoke(nonce => {
+      const body = JSON.stringify({request_id:'f'.repeat(32), args:{action:'open'}});
+      const proof = crypto.createHmac('sha256', Buffer.from(browser.secret, 'hex')).update(nonce+':'+body).digest('hex');
+      captured = {body, proof};
+      return captured;
     });
-    assert.equal(result.error, 'unauthorized'); assert.equal(executed, false);
+    assert.equal(allowed.accepted, true);
+    assert.equal((await invoke(() => captured)).error, 'unauthorized');
+    assert.equal(executed, 1);
   } finally { await browser.stop(); }
 });
 

@@ -21,6 +21,8 @@ from .wiki_extraction import (
     MAX_JSON_BYTES, MAX_PDF_BYTES, ORIGIN as PAPER_EXTRACTION, export_measurements,
     prepare_extraction, stage_extraction,
 )
+from . import site_wiki
+from .server_discovery import configured as named_site
 from .wiki_shares import WikiShareStore
 from ._shared import (
     CurrentUserContext,
@@ -151,9 +153,29 @@ async def paper_wiki_measurements_export(
 
 
 @router.get("/api/paper-wiki/shared-sources")
-async def paper_wiki_shared_sources(request: Request):
+async def paper_wiki_shared_sources(request: Request, since: str = ""):
     actor = require_current_user(request)
-    return {"sources": _paper_wiki_accessible_sources(actor)}
+    if not named_site():
+        return {"sources": _paper_wiki_accessible_sources(actor)}
+
+    # Only readers with the dedicated view open wait here. A site's global
+    # stamp never leaves the server, nor do unrelated users' sharing changes.
+    from ..maintenance.runtime import current
+    from ..maintenance.paths import digest
+    last = object()
+    for step in range(41):
+        stamp = current().scope.get("site_shares")
+        if stamp != last or step == 40:
+            request.state.sharing_started = stamp
+            last = stamp
+            scopes = await asyncio.to_thread(site_wiki.sources, actor)
+            version = digest([scope.as_dict() for scope in scopes])
+            if since != version or step == 40:
+                rows = await asyncio.to_thread(_paper_wiki_accessible_sources, actor, visible=scopes)
+                return {"sources": rows, "version": version}
+        if await request.is_disconnected():
+            return {}
+        await asyncio.sleep(0.25)
 
 
 @router.get("/api/paper-wiki/share-context")
@@ -221,6 +243,8 @@ async def paper_wiki_update_share_collection(
         raise HTTPException(400, "page_ids must be a list")
     for page_id in page_ids:
         await asyncio.to_thread(access.store.get_page, str(page_id))
+    if named_site():
+        site_wiki.check_collection(actor, workspace_id, collection_id, payload.get("expected_revision"))
     collection = WikiShareStore(ServerState.get_workdir()).update_collection(
         tenant_id=actor.tenant_id,
         owner_user_id=actor.user_id,
@@ -236,10 +260,12 @@ async def paper_wiki_update_share_collection(
 
 @router.delete("/api/paper-wiki/share-collections/{collection_id}")
 async def paper_wiki_delete_share_collection(
-    collection_id: str, request: Request, workspace_id: str = ""
+    collection_id: str, request: Request, workspace_id: str = "", expected_revision: str = ""
 ):
     actor = require_current_user(request)
     access = _paper_wiki_access_for_actor(actor, workspace_id, allow_disabled=True, require_write=True)
+    if named_site():
+        site_wiki.check_collection(actor, workspace_id, collection_id, expected_revision)
     WikiShareStore(ServerState.get_workdir()).delete_collection(
         tenant_id=actor.tenant_id,
         owner_user_id=actor.user_id,
@@ -284,6 +310,8 @@ async def paper_wiki_grant_share(payload: dict[str, Any], request: Request):
     invalid = sorted(requested - active_members)
     if invalid:
         raise HTTPException(400, "All grantees must be active members of the current tenant")
+    if named_site() and target_type == "collection":
+        site_wiki.check_collection(actor, workspace_id, target_id, payload.get("expected_revision"))
     shares = WikiShareStore(ServerState.get_workdir()).grant(
         tenant_id=actor.tenant_id,
         owner_user_id=actor.user_id,
@@ -324,6 +352,7 @@ async def paper_wiki_search_accessible(
         return await _paper_wiki_search_accessible_for_actor(
             require_current_user(request),
             workspace_id=workspace_id,
+            browser=request,
             query=q,
             limit=limit,
             include_archived=include_archived,
@@ -933,6 +962,8 @@ async def paper_wiki_pages(
     offset: int = 0,
     source_id: str = "",
 ):
+    if source_id and named_site():
+        return await asyncio.to_thread(site_wiki.read, request, source_id, status=status, page_type=page_type, limit=limit, offset=offset)
     try:
         access = _paper_wiki_access_for_request(
             request, workspace_id, source_id=source_id
@@ -961,6 +992,8 @@ async def paper_wiki_search(
     include_archived: bool = False,
     source_id: str = "",
 ):
+    if source_id and named_site():
+        return await asyncio.to_thread(site_wiki.read, request, source_id, q=q, search=True, status=status, page_type=page_type, limit=limit)
     try:
         access = _paper_wiki_access_for_request(
             request, workspace_id, source_id=source_id
@@ -982,7 +1015,7 @@ async def paper_wiki_search(
                     "[paper_wiki] search-time Markdown reconcile skipped: "
                     f"{type(sync_exc).__name__}: {sync_exc}"
                 )
-        if not access.read_only and store.vector_status().get("dirty"):
+        if not named_site() and not access.read_only and store.vector_status().get("dirty"):
             _schedule_paper_wiki_vector_rebuild(store, actor="wiki_search")
         result = await asyncio.to_thread(
             store.search,
@@ -1006,6 +1039,8 @@ async def paper_wiki_page(
     include_history: bool = False,
     source_id: str = "",
 ):
+    if source_id and named_site():
+        return await asyncio.to_thread(site_wiki.read, request, source_id, page_id=page_id)
     try:
         access = _paper_wiki_access_for_request(
             request, workspace_id, source_id=source_id

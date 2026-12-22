@@ -1,6 +1,6 @@
 # BenchThread Artifact Python SDK
 
-同仓库维护、可独立安装的文件客户端，可选安装 Artifact 服务端。发行包名 `tcode-artifact-sdk`，导入名 `tcode_artifacts`。当前版本 0.1.0，仅提供源码／wheel 安装，**尚未发布到 PyPI**。
+同仓库维护、可独立安装的文件客户端，可选安装 Artifact 服务端。发行包名 `tcode-artifact-sdk`，导入名 `tcode_artifacts`。当前版本 0.3.0，仅提供源码／wheel 安装，**尚未发布到 PyPI**。
 
 [个人模式最小示例](#最小-fastmcp-示例) · [桌面怎么连](#桌面-https-接入) · [后台任务怎么写](#异步工具) · [原有共享模式](#共享模式示例) · [只用文件服务](../../docs/RUNNING.md#不绑定-mcp-使用-artifact)
 
@@ -115,17 +115,36 @@ asyncio.run(main())
 PY
 ```
 
+## 站点任务
+
+0.2.1 为[已登记的站点执行服务](../../examples/third_party_mcp/SITE_COMPUTE.md)提供短期文件授权和发布空间预留。站内用户只选择文件。执行服务不接收浏览器 Cookie、个人令牌或本机路径。个人令牌部署、独立文件客户端和 HTTP v1 仍按下文使用。
+
 ## 异步工具
 
-这里的“异步”指**先返回 Job ID，断开连接后后台仍继续**，不是把 `def` 换成 `async def`。SDK 负责文件授权，不会替你创建队列或保存任务状态。照着[可运行的第三方异步 MCP](../../examples/third_party_mcp/remote_server.py)写即可：
+[公开示例](../../examples/third_party_mcp/remote_server.py)用 `request_id` 查重。提交方保管服务地址、任务号和授权，执行方只接收一次任务所需的引用和短期凭据。SDK 0.2.0 支持文件端签发任务授权。两台主机只需要 HTTP 连通，不必共享用户令牌库。
 
-若要像 Gnina 一样开放 MCP 调用，在 `run_personal_mcp` 中用 `public_call_tools=("echo",)` 指定可匿名调用的工具。只列出可以公开执行的实现；匿名调用不继承服务进程的 Artifact 凭据。调用方传入个人令牌后才能使用自己的文件。Gnina 不检查计算账号；桌面使用方法见[部署说明](../../desktop/README.md)。其他服务原有的认证和可选账号策略不变。
+```python
+from tcode_artifacts import ArtifactIO
+from tcode_artifacts.transfers import describe
 
-| 在哪里 | 应该做什么 |
-| --- | --- |
-| `submit_prediction`（仍在用户请求中） | 按当前用户和 `request_id` 查重；相同请求返回原 Job ID，不同参数复用同一 ID 要拒绝。调用 `io = ArtifactIO()`、`grant = io.delegate_job(data_dir, input_refs)`，把任务、服务 ID 和受限凭据存到服务端私有存储。只向调用方返回 Job ID 和状态。 |
-| 后台 worker（已经离开请求） | 使用服务端受信的文件服务地址和保存的任务凭据创建 `ArtifactIO(base_url, token=grant, service_id=service_id, services={})`。它只能读取获准的输入、写入预分配的一个输出包。用 `materialize()` 取输入、`upload_directory()` 发布输出，再持久化结果引用。不要保存或转交用户的个人 Token。 |
-| 查询、取消、领取结果 | 每次按当前用户检查任务归属；领取只读已保存的引用，不重新执行。取消或发布结束后回收任务凭据。示例重启后继续未开始发布的任务；中断在发布中的任务标记失败，不盲目重传。 |
+# 在已认证的个人请求中执行。job_id 由提交方分配并持久化。
+owner = ArtifactIO()
+grant = owner.delegate_job(input_refs, execution=job_id, attempt=1,
+                           output={"kind": "artifact_bundle", "name": job_id, "version": "1"})
+
+# 以下在独立执行环境内运行。地址和服务身份来自可信配置。
+worker = ArtifactIO(file_url, token=grant["credential"], service_id=service_id, services={})
+with worker.space() as files:
+    files.materialize(input_refs[0], input_path)
+    # 执行一次，结果目录名与声明的 name 相同。先持久保存成功状态、原号和清单。
+    plan = describe(output_dir)
+    receipt = files.publish(output_dir, plan)
+```
+
+- 把执行号、轮次、输入版本及输出名固定下来。重复提交返回原状态，不会再次返回密钥。授权首次签发后只经受保护的内部通道交给执行方，禁止写入工具结果、浏览器和日志。
+- `publish` 先关闭输入读取，再登记、分段写入和封存。中断后用原号查 `files.call("job")`，已有结果时只修复发布。持久证据不足就停止并核对。取消时由原授权主体调用 `owner.space()` 上的 `call("revoke", id=grant["id"])`。授权有效期 15 分钟，原授权仍有效时可用 `rotate` 为未结束的任务更新短期凭据，旧凭据立即失效。
+- `space().call("list")` 和 `stat(ref)` 只读清单。按成员调用 `save_member(ref, index, destination)` 时校验长度和摘要，同名目标会被拒绝。分段上传使用同一 `transfer_id` 才能续传。每次重试都要核对原始输入与服务身份。
+- 早期合并部署的 `delegate_job(data_dir, inputs)` 保留在显式的兼容入口。它仍要求已有的同机个人服务。新的 HTTP 调用失败会直接报错，不能自动改走旧入口或借用共享令牌。
 
 试运行现成示例：从仓库根目录、在上述虚拟环境执行。使用独立的私有目录和服务 ID，不占用同步示例的端口。个人模式不能同时注入共享凭据 `EXAMPLE_MCP_TOKEN`；如果已有共享部署，请另开干净的终端，不改原服务环境。
 
@@ -277,7 +296,7 @@ python -m pip install './packages/artifact-sdk[test,example]'
 python -m pip install build
 python -m build packages/artifact-sdk
 # 将生成的 wheel 交付到远端，在远端自己的虚拟环境安装
-python -m pip install /path/to/tcode_artifact_sdk-0.1.0-py3-none-any.whl
+python -m pip install /path/to/tcode_artifact_sdk-0.3.0-py3-none-any.whl
 ```
 
 SDK 的最小依赖只有 httpx；运行 MCP 示例还需安装 `fastmcp>=3.2,<4`。无需安装整个 BenchThread。复制示例到远端时一并交付 wheel；SDK 不要求远端访问 BenchThread 的源码路径。

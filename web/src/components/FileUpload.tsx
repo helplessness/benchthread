@@ -1,3 +1,4 @@
+import { namedSite } from '../siteSession';
 import { createSignal, Show, For, onMount, onCleanup } from 'solid-js';
 import FeedbackDialog from './FeedbackDialog';
 import { useClientPlatform } from '../clientPlatform';
@@ -19,7 +20,8 @@ export interface UploadedFile {
 }
 
 interface FileUploadProps {
-  onUpload?: (files: UploadedFile[]) => void;
+  onUpload?: (files: UploadedFile[], failed?: number) => void;
+  sitePreview?: boolean;
   disabled?: boolean;
   sessionId?: string;
   allowFolders?: boolean;
@@ -83,6 +85,7 @@ export default function FileUpload(props: FileUploadProps) {
       const folderFiles = dedupedFiles.filter(file => String((file as any).webkitRelativePath || '').trim());
       if (folderFiles.length > 0) {
         try {
+          if (namedSite) throw new Error('本站未开放文件夹传输，请选择单个文件上传');
           if (folderFiles.some(file => file.size > 100 * 1024 * 1024)) throw new Error('单文件不能超过 100MB');
           const firstRelative = String((folderFiles[0] as any).webkitRelativePath || '').trim();
           const folderName = firstRelative.split('/')[0] || 'folder';
@@ -187,7 +190,8 @@ export default function FileUpload(props: FileUploadProps) {
       
       // Notify parent component with uploaded file info
       if (uploadedFiles.length && composerIdentity() === identity && targetIsCurrent()) {
-        props.onUpload?.(uploadedFiles);
+        if (props.sitePreview) props.onUpload?.(uploadedFiles, failed.length);
+        else props.onUpload?.(uploadedFiles);
       }
       setProgress(uploadedFiles.length ? `已添加 ${uploadedFiles.length} 个附件` : '');
     } catch (e) {
@@ -290,7 +294,7 @@ export default function FileUpload(props: FileUploadProps) {
                 将文件拖到这里，或 <button type="button" class="text-[#58a6ff] underline underline-offset-2" disabled={props.disabled} onClick={() => inputRef?.click()}>浏览选择</button>
               </div>
               <div class="text-xs text-[#8b949e] mt-1">
-                单文件上限 100MB；先保存到当前 Workspace，远端 MCP 按需传输
+                {props.sitePreview ? '先保存到本机，确认后才发送。最多 4 个文件，图片仅支持 1 张 PNG。' : '单文件上限 100MB；先保存到当前 Workspace，远端 MCP 按需传输'}
               </div>
               <Show when={props.allowFolders !== false}><button
                 type="button"

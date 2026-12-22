@@ -418,6 +418,16 @@ def _hydrate_workspace_from_job_files(
     *,
     read_json: Callable[[Path], dict[str, Any]] = _read_json_file,
 ) -> dict[str, Any]:
+    from ..artifact_delivery import site_managed
+    if site_managed(workspace):
+        # A local job with the same id is never the source for a site result.
+        # Keep even directory scans and preview ticket generation off that path.
+        summary = {k: v for k, v in workspace.items() if k in (
+            "job_id", "workspace_id", "tenant_id", "user_id", "owner", "generation", "status",
+            "lifecycle_status", "submitted_at", "started_at", "completed_at", "cancelled_at")}
+        return dict(summary, transfer_state="catalog", artifact_source={}, location="site",
+                    artifact_catalog={"source": "site"}, artifacts=[], artifact_entries=[],
+                    expected_artifacts=[], output_root="", preview_ports=[], preview_entries=[], preview_urls=[])
     hydrated = dict(workspace)
     workdir = str(hydrated.get("workdir", "") or "").strip()
     if not workdir:

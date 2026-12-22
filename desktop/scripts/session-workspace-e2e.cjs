@@ -15,7 +15,7 @@ let profile, started = false, calls = 0;
 const offline = http.createServer((_, res) => { calls++; res.writeHead(503); res.end(); });
 instances.createTestInstance = (tmp, env) => {
   profile = create(tmp, env);
-  const config = profile.environment.TCODE_CONFIG_ROOT;
+  const config = profile.environment.TCODE_DESKTOP_FIXTURE_DIR;
   fs.mkdirSync(config, { recursive: true });
   fs.writeFileSync(path.join(config, 'tcode.json'), JSON.stringify({
     model: 'fixture/offline', embeddings: {enabled:false}, provider: {fixture: {
@@ -299,7 +299,6 @@ app.on('browser-window-created', (_, win) => {
 });
 
 offline.listen(0, '127.0.0.1', () => {
-  delete process.env.TCODE_DESKTOP_TEST_LOGIN_CONFIG;
   process.argv.push('--test-instance');
   require('../main.cjs');
 });

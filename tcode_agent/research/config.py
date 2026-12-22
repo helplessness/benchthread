@@ -172,10 +172,27 @@ class ResearchSettings:
     def research_pack_import_active(self) -> bool:
         return self.research_pack_active and self.research_pack_import_enabled
 
+    @property
+    def import_recovery_active(self) -> bool:
+        from ..maintenance.runtime import background_allowed
+
+        return self.enabled and self.research_pack_import_recovery_enabled and background_allowed()
+
+    @property
+    def continuation_active(self) -> bool:
+        from ..maintenance.runtime import background_allowed
+
+        return (self.enabled and background_allowed()
+                and _truthy(os.environ.get("TCODE_RESEARCH_CONTINUATION_ENABLED"), default=True))
+
+    @staticmethod
+    def _base(workdir: str | None) -> Path:
+        from ..maintenance.paths import require_root
+
+        return require_root(workdir if workdir is not None else os.environ.get("TCODE_WORKDIR"))
+
     def database_path(self, workdir: str | None = None) -> Path:
-        base = Path(
-            str(workdir or os.environ.get("TCODE_WORKDIR") or os.getcwd()).strip()
-        ).expanduser()
+        base = self._base(workdir)
         configured = str(self.store_root or "").strip()
         if configured:
             root = Path(configured).expanduser()
@@ -189,9 +206,7 @@ class ResearchSettings:
         return self.database_path(workdir).parent / "dead_letter" / "events.jsonl"
 
     def research_pack_root(self, workdir: str | None = None) -> Path:
-        base = Path(
-            str(workdir or os.environ.get("TCODE_WORKDIR") or os.getcwd()).strip()
-        ).expanduser()
+        base = self._base(workdir)
         configured = str(self.research_pack_export_root or "").strip()
         if configured:
             root = Path(configured).expanduser()
@@ -202,9 +217,7 @@ class ResearchSettings:
         return root.resolve(strict=False)
 
     def research_pack_import_path(self, workdir: str | None = None) -> Path:
-        base = Path(
-            str(workdir or os.environ.get("TCODE_WORKDIR") or os.getcwd()).strip()
-        ).expanduser()
+        base = self._base(workdir)
         configured = str(self.research_pack_import_root or "").strip()
         if configured:
             root = Path(configured).expanduser()

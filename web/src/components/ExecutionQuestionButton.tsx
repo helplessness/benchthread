@@ -1,6 +1,7 @@
 import { Show, createMemo } from 'solid-js';
 import { addSmartReference, composerDrafts, composerIdentity, composerKey } from '../stores/composer';
 import { sessionStore } from '../stores/session';
+import { namedSite, siteScope, siteUser } from '../siteSession';
 import { sessionWorkspaceId } from '../utils/sessionRuntimeNotices';
 import { questionRestriction, type ExecutionQuestion } from './composer/executionReference';
 import './ExecutionQuestionButton.css';
@@ -16,6 +17,11 @@ export default function ExecutionQuestionButton(props: {
       return '请先打开可编辑的原会话。';
     }
     const identity = composerIdentity();
+    if (namedSite) {
+      const user = siteUser();
+      if (!user || !siteScope() || siteScope() !== identity) return '当前账号已变化，请重新打开原会话。';
+      return questionRestriction(q, session.session_id, sessionWorkspaceId(session), `${user.user_id}:${user.tenant_id}`);
+    }
     return questionRestriction(q, session.session_id, sessionWorkspaceId(session), identity);
   };
   const blocked = createMemo(restriction);

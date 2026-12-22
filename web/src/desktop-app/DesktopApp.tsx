@@ -1,57 +1,26 @@
-import { createSignal, onMount, Show } from 'solid-js';
+import { Show } from 'solid-js';
 import App from '../App';
 import { ClientPlatformContext } from '../clientPlatform';
 import { desktopPlatform } from './desktopPlatform';
-import { enterLocalWorkspace, getDesktopAccounts, login, registerDesktopAccount, type DesktopAccounts } from '../api/auth';
 import { createAccountSession } from '../stores/accountSession';
-import LoginForm from '../components/LoginForm';
 import { AppLoading } from '../components/WorkspaceLoading';
 import { createSettingsWindow } from '../components/SettingsWindow';
 import DesktopStudioShell from './DesktopStudioShell';
 import DesktopAccountActions from './DesktopAccountActions';
 
-function DesktopLogin(props: {accounts: DesktopAccounts}) {
-  const [registering, setRegistering] = createSignal(false);
-  async function signIn(email: string, password: string) {
-    const creating = registering();
-    if (creating) {
-      await registerDesktopAccount(email, password);
-      setRegistering(false);
-    }
-    try {
-      await login(email, password);
-    } catch (error) {
-      if (creating) throw new Error('账号已创建，请点击登录重试');
-      throw error;
-    }
-    window.location.reload();
-  }
-  return <LoginForm recentEmails={props.accounts.accounts} registering={registering()} onSubmit={signIn}
-    footer={form => <>
-      <Show when={props.accounts.can_register}>
-        <button class="desktop-login-form-link" type="button" disabled={form.busy()}
-          onClick={() => {form.reset(); setRegistering(!registering());}}>{registering() ? '返回登录' : '注册本机账号'}</button>
-      </Show>
-      <Show when={!registering() && props.accounts.local_workspace}>
-        <button type="button" disabled={form.busy()} onClick={() => void enterLocalWorkspace().then(() => window.location.reload())
-          .catch(() => form.setError('无法进入本机工作区，请重试'))}>使用本机工作区</button>
-      </Show>
-    </>}/>;
-}
-
 export default function DesktopApp() {
-  const session = createAccountSession();
-  const [accounts, setAccounts] = createSignal<DesktopAccounts>({accounts: [], local_workspace: false, can_register: false});
-  onMount(() => { void getDesktopAccounts().then(setAccounts).catch(error => console.warn('无法读取最近账号列表：', error)); });
-
+  const session = createAccountSession('desktop');
   const { openSettings, SettingsWindow } = createSettingsWindow(() => session.user() || undefined, session.passwordSaved);
 
   return <ClientPlatformContext.Provider value={desktopPlatform}><Show when={!session.checking()} fallback={<AppLoading label="正在打开本机工作区…"/>}>
-    <Show when={session.scope()} keyed fallback={session.failed()
-      ? <div role="alert" class="settings-page"><h2>暂时无法打开本机工作区</h2><button class="settings-save" onClick={() => window.location.reload()}>重新连接</button></div>
-      : <DesktopLogin accounts={accounts()}/>}>
+    <Show when={session.user()?.desktop_default && session.scope()} keyed fallback={
+      <div role="alert" class="settings-page">
+        <h2>暂时无法打开本机工作区</h2>
+        <p>请检查本机服务和运行目录。重新连接会保留现有资料。</p>
+        <button class="settings-save" onClick={() => window.location.reload()}>重新连接</button>
+      </div>}>
       {_scope => <App Shell={DesktopStudioShell} user={session.user()!}
-        accountMenu={<DesktopAccountActions user={session.user()!} accounts={accounts().accounts} onOpenSettings={() => openSettings('account')}/>}
+        accountMenu={<DesktopAccountActions onOpenSettings={() => openSettings('account')}/>}
         openSettings={openSettings} SettingsWindow={SettingsWindow}/>}
     </Show>
   </Show></ClientPlatformContext.Provider>;

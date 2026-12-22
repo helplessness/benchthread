@@ -11,50 +11,63 @@ from ..external_harness.runtimes import builtin_adapter_types
 from ..external_harness.provider import HarnessProviderContext
 from ..runtime.interaction_store import InteractionStore
 from ..runtime.run_coordinator import RunCoordinator
+from .deferred import deferred
 
 
-interaction_store = InteractionStore()
-agent_backend_registry = AgentBackendRegistry()
-agent_backend_registry.register(
-    TCodeNativeBackend(interaction_store=interaction_store)
-)
-agent_backend_registry.register(DirectEchoBackend())
-_builtin_runtime_ids: set[str] = set()
-for _adapter_type in builtin_adapter_types():
-    agent_backend_registry.register(
-        _adapter_type(
-            registry=runtime_registry,
-            interaction_store=interaction_store,
-        )
+interaction_store = deferred(InteractionStore)
+
+
+def initialize_gateway_stores() -> None:
+    """Initialize the two schemas after admission, before the UI can submit work."""
+    if interaction_store.path != run_coordinator.store.path:
+        raise RuntimeError("gateway stores select different databases")
+
+
+def _create_registry() -> AgentBackendRegistry:
+    registry = AgentBackendRegistry()
+    registry.register(
+        TCodeNativeBackend(interaction_store=interaction_store)
     )
-    _builtin_runtime_ids.add(_adapter_type.RUNTIME_ID)
-
-for _runtime_definition in runtime_registry.definitions():
-    if _runtime_definition.id in _builtin_runtime_ids:
-        continue
-    try:
-        _provider = runtime_registry.provider_for(_runtime_definition.id)
-        _factory = getattr(_provider, "create_backend", None)
-        if callable(_factory):
-            _backend = _factory(
-                HarnessProviderContext(
-                    runtime_registry=runtime_registry,
-                    interaction_store=interaction_store,
-                )
-            )
-        else:
-            _backend = ExternalHarnessBackend(
-                runtime_id=_runtime_definition.id,
+    registry.register(DirectEchoBackend())
+    _builtin_runtime_ids: set[str] = set()
+    for _adapter_type in builtin_adapter_types():
+        registry.register(
+            _adapter_type(
                 registry=runtime_registry,
                 interaction_store=interaction_store,
             )
-        if str(getattr(_backend, "backend_id", "") or "") != _runtime_definition.id:
-            raise ValueError("provider backend_id does not match runtime definition")
-        agent_backend_registry.register(_backend)
-    except Exception as _exc:
-        runtime_registry.record_backend_error(_runtime_definition.id, _exc)
+        )
+        _builtin_runtime_ids.add(_adapter_type.RUNTIME_ID)
 
-run_coordinator = RunCoordinator(agent_backend_registry)
+    for _runtime_definition in runtime_registry.definitions():
+        if _runtime_definition.id in _builtin_runtime_ids:
+            continue
+        try:
+            _provider = runtime_registry.provider_for(_runtime_definition.id)
+            _factory = getattr(_provider, "create_backend", None)
+            if callable(_factory):
+                _backend = _factory(
+                    HarnessProviderContext(
+                        runtime_registry=runtime_registry,
+                        interaction_store=interaction_store,
+                    )
+                )
+            else:
+                _backend = ExternalHarnessBackend(
+                    runtime_id=_runtime_definition.id,
+                    registry=runtime_registry,
+                    interaction_store=interaction_store,
+                )
+            if str(getattr(_backend, "backend_id", "") or "") != _runtime_definition.id:
+                raise ValueError("provider backend_id does not match runtime definition")
+            registry.register(_backend)
+        except Exception as _exc:
+            runtime_registry.record_backend_error(_runtime_definition.id, _exc)
+    return registry
+
+
+agent_backend_registry = deferred(_create_registry)
+run_coordinator = deferred(lambda: RunCoordinator(agent_backend_registry))
 
 
 async def guidance_mode_for_runtime(runtime_id: str) -> str:

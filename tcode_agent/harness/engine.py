@@ -3599,10 +3599,15 @@ class AgentHarnessEngine:
         if self.agent._abort_event.is_set():
             self.agent._abort_event.clear()
         await self._recover_incomplete_turn_if_needed()
+        session = await self._turn_session()
+        # An empty history is hydrated again by _turn_session. A named
+        # site's admitted user row is this very turn, never prior history.
+        if next_user_message_id and (getattr(session, "metadata", None) or {}).get("private_site"):
+            self.agent.messages = [m for m in self.agent.messages if m.id != next_user_message_id]
         turn_start_index = len(self.agent.messages)
         from .subtask_resume import load_subtask_continuation
         continuation = await load_subtask_continuation(
-            await self._turn_session(), self.agent.messages, user_message,
+            session, self.agent.messages, user_message,
         )
         self.agent._subtask_continuation = continuation
         if continuation:

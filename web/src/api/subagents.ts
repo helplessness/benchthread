@@ -204,6 +204,7 @@ export async function chatWithSubagent(
     outcome_contract?: Record<string, any>;
     background?: boolean;
     requestId?: string;
+    draftHeaders?: Record<string, string>;
   } = {},
 ): Promise<{
   status?: string;
@@ -239,6 +240,7 @@ export async function chatWithSubagent(
   const resp = await fetch(`${API_BASE}/api/subagents/chat`, {
     method: 'POST',
     headers: {
+      ...options.draftHeaders,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({

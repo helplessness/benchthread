@@ -48,11 +48,19 @@ def _evidence_ids(value: Any) -> set[str]:
     return found
 
 
+def vars_for_scope(owner):
+    return {key: getattr(owner, key) for key in ("tenant_id", "user_id", "workspace_id", "workdir")}
+
+
 class WikiService:
     def __init__(self, owner: KnowledgeOwner) -> None:
         self.owner = owner
+        from ... import desktop_scope
+        self._scope = desktop_scope.logical_owner(vars_for_scope(owner))
 
     def _store(self):
+        from ... import desktop_scope
+        desktop_scope.require(desktop_scope.logical_owner(vars_for_scope(self.owner)) == self._scope)
         library_root = (
             Path(self.owner.workdir)
             / ".tcode"

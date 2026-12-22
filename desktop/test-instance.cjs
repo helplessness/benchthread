@@ -1,21 +1,13 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { parseEnv } = require('node:util');
 
-function readTestLogin(file, inherited = process.env) {
-  if (!fs.existsSync(file)) throw new Error('未找到测试登录配置，请通过 TCODE_DESKTOP_TEST_LOGIN_CONFIG 指定原账号配置文件。');
-  const values = parseEnv(fs.readFileSync(file, 'utf8'));
-  for (const key of ['TCODE_BOOTSTRAP_EMAIL', 'TCODE_BOOTSTRAP_PASSWORD', 'TCODE_BOOTSTRAP_USER_ID']) {
-    const value = values[key] || '';
-    // Support the existing shell-style self/default assignment without sourcing
-    // the service file or executing command substitutions.
-    const fallback = value.match(new RegExp(`^\\$\\{${key}(?::-([^{}]*))?\\}$`));
-    if (fallback) values[key] = inherited[key] || fallback[1] || '';
-    else if (value.includes('${') || value.includes('$(')) throw new Error(`测试登录配置中的 ${key} 使用了不支持的表达式，请使用字面值或该字段的默认值表达式。`);
+// A disposable profile still shares the OS login keychain. Never read it
+// from a test, or persist real credentials with a mock browser key.
+function credentialStorage(host, testing) {
+  if (testing || host.app.commandLine.hasSwitch('use-mock-keychain')) {
+    return Object.freeze({ isEncryptionAvailable: () => false });
   }
-  const credentials = { email: values.TCODE_BOOTSTRAP_EMAIL, password: values.TCODE_BOOTSTRAP_PASSWORD, userId: values.TCODE_BOOTSTRAP_USER_ID };
-  if (!credentials.email || !credentials.password || credentials.password.length < 12) throw new Error('测试登录配置需要有效的 TCODE_BOOTSTRAP_EMAIL 和至少 12 位的 TCODE_BOOTSTRAP_PASSWORD。');
-  return credentials;
+  return host.safeStorage;
 }
 
 // Only the launcher owns this directory. Never accept cleanup paths from a
@@ -45,7 +37,7 @@ function createTestRun(temp, inherited) {
 }
 
 // A fresh profile, not a copy of the normal account or developer configuration.
-function createTestInstance(temp, inherited, credentials) {
+function createTestInstance(temp, inherited) {
   const root = fs.mkdtempSync(path.join(inherited.TCODE_DESKTOP_TEST_RUN_DIR || temp, 'tcode-isolated-'));
   fs.chmodSync(root, 0o700);
   const environment = {};
@@ -58,13 +50,24 @@ function createTestInstance(temp, inherited, credentials) {
   fs.writeFileSync(path.join(root, 'test-instance.json'), JSON.stringify({ isolated: true, createdAt: new Date().toISOString() }), { mode: 0o600 });
   Object.assign(environment, {
     HOME: home, XDG_CONFIG_HOME: path.join(home, '.config'), XDG_CACHE_HOME: path.join(home, '.cache'),
-    TCODE_DESKTOP_TEST_INSTANCE: '1', TCODE_CONFIG_ROOT: path.join(root, 'runtime/config'),
-  });
-  if (credentials) Object.assign(environment, {
-    TCODE_AUTH_REQUIRED: '1', TCODE_BOOTSTRAP_EMAIL: credentials.email,
-    TCODE_BOOTSTRAP_PASSWORD: credentials.password, TCODE_BOOTSTRAP_USER_ID: credentials.userId || 'desktop-test',
+    TCODE_DESKTOP_TEST_INSTANCE: '1', TCODE_DESKTOP_FIXTURE_DIR: path.join(root, 'fixture-config'),
   });
   return { root, environment };
 }
 
-module.exports = { createTestRun, createTestInstance, readTestLogin };
+// Consult this renderer and its current Gate. Do not guess an identity from
+// a path or scan an installation for account names.
+async function testWorkspace(profile, workspace, contents) {
+  const root = fs.realpathSync(profile);
+  if (JSON.parse(fs.readFileSync(path.join(root, 'test-instance.json'), 'utf8')).isolated !== true ||
+      !workspace || path.basename(workspace) !== workspace || ['.', '..'].includes(workspace))
+    throw new Error('Expected a disposable desktop workspace');
+  const user = await contents.executeJavaScript("fetch('/api/auth/me').then(r=>r.json()).then(v=>v.user)");
+  if (!user?.desktop_default || user.tenant_id !== 'local' || !/^local-[0-9a-f]{32}$/.test(user.user_id))
+    throw new Error('Fixture owner unavailable');
+  const dir = path.join(root, 'runtime', 'workdirs', user.tenant_id, user.user_id, workspace);
+  if (fs.realpathSync(dir) !== dir) throw new Error('Fixture workspace not canonical');
+  return dir;
+}
+
+module.exports = { credentialStorage, createTestRun, createTestInstance, testWorkspace };

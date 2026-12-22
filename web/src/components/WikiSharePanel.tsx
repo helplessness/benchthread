@@ -176,6 +176,8 @@ export default function WikiSharePanel(props: Props) {
         workspaceId: workspaceId(),
         targetType: targetType(),
         targetId: targetId(),
+        expectedRevision: targetType() === 'collection'
+          ? context().collections.find(c => c.collection_id === targetId())?.updated_at : undefined,
         granteeUserIds: [...selectedMembers()],
       });
       setNotice(`已创建或恢复 ${result.count} 条只读授权。全选只包含当前租户成员，不会自动授权未来新成员。`);
@@ -240,7 +242,7 @@ export default function WikiSharePanel(props: Props) {
     if (!await confirmAction('删除页面集合会同时撤销基于该集合的全部共享，确认继续？')) return;
     setSaving(true);
     try {
-      await deleteWikiShareCollection(collectionId, workspaceId());
+      await deleteWikiShareCollection(collectionId, workspaceId(), context().collections.find(c => c.collection_id === collectionId)?.updated_at);
       setNotice('页面集合及其授权已删除。');
       await load();
       props.onChanged?.();

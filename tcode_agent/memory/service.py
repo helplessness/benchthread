@@ -17,6 +17,7 @@ from typing import Any, Mapping, Optional
 
 from ..atomic_storage import atomic_write_json, file_transaction
 from ..plugins.hooks import HookDispatchMode, HookEvent, HookRegistry
+from . import lineage
 from ..team.memory import TeamMemoryManager
 from ..team.worker_memory import WorkerMemoryManager
 from .manager import MemoryManager
@@ -77,7 +78,7 @@ class ScopedMemoryService:
     """Versioned, hook-aware adapter over the existing scoped memory stores."""
 
     def __init__(self, workdir: str) -> None:
-        resolved = Path(str(workdir or ".")).expanduser().resolve()
+        resolved = Path(lineage.root(workdir)).expanduser().resolve()
         self.workdir = str(resolved)
 
     @staticmethod
@@ -217,6 +218,7 @@ class ScopedMemoryService:
         tags: list[str],
         source: str,
         structured: Optional[dict[str, Any]],
+        transfer=None,
     ) -> Any:
         manager = self._manager(scope)
         if scope == "global":
@@ -225,7 +227,7 @@ class ScopedMemoryService:
                 tags=tags,
                 workdir=self.workdir,
                 source=source,
-                structured=structured,
+                structured=structured, **({"_transfer": transfer} if transfer else {}),
             )
         return manager.add(
             scope_key,
@@ -233,7 +235,7 @@ class ScopedMemoryService:
             content=content,
             tags=tags,
             source=source,
-            structured=structured,
+            structured=structured, **({"_transfer": transfer} if transfer else {}),
         )
 
     def _delete_raw(self, scope: str, scope_key: str, memory_id: str) -> bool:
@@ -464,6 +466,7 @@ class ScopedMemoryService:
         target_scope: str,
         target_scope_key: str = "",
         move: bool = False,
+        operation_id: str = "",
         source: str = "host",
     ) -> dict[str, Any]:
         source_scope, source_scope_key = self._normalize_scope(
@@ -472,7 +475,7 @@ class ScopedMemoryService:
         target_scope, target_scope_key = self._normalize_scope(
             target_scope, target_scope_key
         )
-        operation_id = uuid.uuid4().hex
+        operation_id = operation_id or uuid.uuid4().hex
         try:
             request = await self._before(
                 HookEvent.MEMORY_PROMOTE_BEFORE,
@@ -487,36 +490,46 @@ class ScopedMemoryService:
                 },
             )
             normalized_id = str(request.get("memory_id") or "").strip()
-            entry = self._get_raw(source_scope, source_scope_key, normalized_id)
-            if entry is None:
-                raise KeyError(f"memory not found: {normalized_id}")
-            entry_data = _entry_dict(entry)
-            promoted = self._put_raw(
-                target_scope,
-                target_scope_key,
-                content=str(entry_data.get("l2_detail") or entry_data.get("content") or ""),
-                tags=[
-                    *[str(item) for item in entry_data.get("tags", [])],
-                    f"promoted-from:{source_scope}",
-                ],
-                source=f"{source}:promote"[:200],
-                structured={
-                    key: entry_data.get(key)
-                    for key in (
-                        "task_type",
-                        "goal",
-                        "constraints",
-                        "decision",
-                        "outcome",
-                        "confidence",
-                        "toolchain",
-                        "failure_reason",
-                    )
-                },
-            )
             moved = bool(request.get("move"))
-            if moved:
-                self._delete_raw(source_scope, source_scope_key, normalized_id)
+
+            def publish(entry, transfer=None):
+                entry_data = _entry_dict(entry)
+                return self._put_raw(
+                    target_scope,
+                    target_scope_key,
+                    transfer=transfer,
+                    content=str(entry_data.get("l2_detail") or entry_data.get("content") or ""),
+                    tags=[
+                        *[str(item) for item in entry_data.get("tags", [])],
+                        f"promoted-from:{source_scope}",
+                    ],
+                    source=f"{source}:promote"[:200],
+                    structured={
+                        key: entry_data.get(key)
+                        for key in (
+                            "task_type",
+                            "goal",
+                            "constraints",
+                            "decision",
+                            "outcome",
+                            "confidence",
+                            "toolchain",
+                            "failure_reason",
+                        )
+                    },
+                )
+
+            if lineage.desktop_scope.managed():
+                promoted_id = lineage.promote(self, (source_scope, source_scope_key),
+                                              (target_scope, target_scope_key), normalized_id,
+                                              operation_id, moved, publish)
+            else:
+                entry = self._get_raw(source_scope, source_scope_key, normalized_id)
+                if entry is None:
+                    raise KeyError(f"memory not found: {normalized_id}")
+                promoted_id = str(publish(entry).id)
+                if moved:
+                    self._delete_raw(source_scope, source_scope_key, normalized_id)
             result = {
                 "operation_id": operation_id,
                 "scope": source_scope,
@@ -524,7 +537,7 @@ class ScopedMemoryService:
                 "memory_id": normalized_id,
                 "target_scope": target_scope,
                 "target_scope_key": target_scope_key,
-                "promoted_memory_id": str(getattr(promoted, "id", "")),
+                "promoted_memory_id": promoted_id,
                 "moved": moved,
             }
             await self._after(
@@ -568,7 +581,7 @@ class ScopedMemoryService:
         operation_id = uuid.uuid4().hex
         try:
             base = self._scope_path(scope, scope_key)
-            legacy = WorkerMemoryManager._legacy_path(scope_key, self.workdir) if scope == "worker" else None
+            legacy = WorkerMemoryManager._legacy_path(scope_key, self.workdir) if scope == "worker" and not lineage.desktop_scope.managed() else None
             source_path = legacy if legacy is not None and not base.exists() else base
             version = None
             count = 0
@@ -596,6 +609,7 @@ class ScopedMemoryService:
                     current_source = legacy if legacy is not None and not base.exists() else base
                     if current_source != source_path or self._scope_file_version(current_source) != version:
                         raise MemoryServiceError("Memory changed during cleanup; retry with the current records")
+                    lineage.cleanup(self.workdir, base)
                     removed_files = FaissVectorStore.remove(base, legacy=True)
                     archive = base.with_name(base.name + ".archive")
                     if archive.exists():

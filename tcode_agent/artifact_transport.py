@@ -6,12 +6,13 @@ import hashlib
 import json
 import os
 import re
-import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.request import urlopen
+
+from .artifact_sdk import sdk
 
 
 _PORTABLE_ID = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
@@ -30,12 +31,11 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
 
 def _artifact_endpoint(service_id: str = '', *, target_server: str = '') -> tuple[str, str, dict[str, str]]:
     from .artifact_services import artifact_service
-    token = os.environ.get('TMCP_ARTIFACT_API_TOKEN') or os.environ.get('TMCP_SERVICE_API_TOKEN') or ''
     try:
         selected, url, headers = artifact_service(
             service_id, target_server=target_server,
             default_url=os.environ.get('TMCP_ARTIFACT_SERVICE_URL', 'http://127.0.0.1:10120'),
-            default_token=token,
+            default_token=None,
         )
     except ValueError as exc:
         if target_server:
@@ -96,24 +96,14 @@ def _open_personal(request, *, timeout):
 
 
 def _request_json(url: str, *, headers: Optional[dict[str, str]] = None, _open=None) -> dict[str, Any]:
-    request = Request(url, headers=_artifact_headers() if headers is None else headers, method="GET")
-    token = request.headers.pop('X-artifact-token', None)
-    if token:
-        request.add_unredirected_header('X-Artifact-Token', token)
+    sdk()
+    from tcode_artifacts.v1 import metadata
     try:
-        with (_open or urlopen)(request, timeout=_request_timeout()) as response:
-            limit = _env_int('TCODE_ARTIFACT_MANIFEST_MAX_BYTES', 16 * 1024 * 1024)
-            raw = response.read(limit + 1)
-            if len(raw) > limit:
-                raise ArtifactMaterializationError('Artifact manifest exceeds the configured size limit')
-            payload = json.loads(raw.decode("utf-8"))
+        return metadata(url, headers=_artifact_headers() if headers is None else headers,
+                        opener=_open or urlopen, timeout=_request_timeout(),
+                        limit=_env_int("TCODE_ARTIFACT_MANIFEST_MAX_BYTES", 16 * 1024 * 1024))
     except (HTTPError, URLError, OSError, ValueError) as exc:
         raise _response_error(exc) from exc
-    if not isinstance(payload, dict):
-        raise ArtifactMaterializationError(
-            "Artifact service returned a non-object response"
-        )
-    return payload
 
 
 def _valid_bundle_ref(value: Any) -> Optional[dict[str, str]]:
@@ -128,6 +118,10 @@ def _valid_bundle_ref(value: Any) -> Optional[dict[str, str]]:
     ref = {"kind": "artifact_bundle", "bundle_id": bundle_id}
     if value.get('service_id'):
         ref['service_id'] = value['service_id']
+    if 'space_id' in value or 'version' in value:
+        # Never strip the scope from a versioned reference, including nested MCP results.
+        ref['space_id'] = value.get('space_id', '')
+        ref['version'] = value.get('version', '')
     if value.get('binding_fingerprint'):
         ref['binding_fingerprint'] = value['binding_fingerprint']
     return ref
@@ -208,7 +202,7 @@ def _already_valid(path: Path, *, size: int, sha256: str) -> bool:
     if path.is_symlink() or not path.is_file():
         return False
     try:
-        return path.stat().st_size == size and _sha256_file(path) == sha256
+        return path.stat().st_nlink == 1 and path.stat().st_size == size and _sha256_file(path) == sha256
     except OSError:
         return False
 
@@ -237,55 +231,17 @@ def _download_artifact(
         raise ArtifactMaterializationError(
             f"Artifact destination is a symlink: {target}"
         )
-    temp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.part")
-    request = Request(
-        f"{base_url}/api/v1/artifacts/{quote(artifact_id, safe='')}/content",
-        headers=_artifact_headers() if headers is None else headers,
-        method="GET",
-    )
-    token = request.headers.pop('X-artifact-token', None)
-    if token:
-        request.add_unredirected_header('X-Artifact-Token', token)
-    digest = hashlib.sha256()
-    received = 0
+    sdk()
+    from tcode_artifacts.v1 import copy_content, destination
+    from tcode_artifacts.space import Problem
     try:
-        with (_open or urlopen)(request, timeout=_request_timeout()) as response, temp.open(
-            "xb"
-        ) as output:
-            while True:
-                chunk = response.read(1024 * 1024)
-                if not chunk:
-                    break
-                received += len(chunk)
-                if received > expected_size or received > max_file_bytes:
-                    raise ArtifactMaterializationError(
-                        f"Artifact {artifact_id} exceeded its declared size"
-                    )
-                digest.update(chunk)
-                output.write(chunk)
-        if received != expected_size:
-            raise ArtifactMaterializationError(
-                f"Artifact {artifact_id} size mismatch: "
-                f"expected {expected_size}, got {received}"
-            )
-        actual_sha256 = digest.hexdigest()
-        if actual_sha256 != expected_sha256:
-            raise ArtifactMaterializationError(
-                f"Artifact {artifact_id} sha256 mismatch: "
-                f"expected {expected_sha256}, got {actual_sha256}"
-            )
-        if preserve_existing:
-            # Atomic publish without replacing a file changed during transfer.
-            os.link(temp, target)
-        else:
-            os.replace(temp, target)
+        with destination(target) as stream:
+            copy_content(base_url, artifact_id, stream, size=expected_size, digest=expected_sha256,
+                         limit=max_file_bytes, headers=_artifact_headers() if headers is None else headers,
+                         timeout=_request_timeout(), opener=_open or urlopen)
         return True
-    except ArtifactMaterializationError:
-        raise
-    except (HTTPError, URLError, OSError) as exc:
+    except (HTTPError, URLError, OSError, ValueError, Problem) as exc:
         raise _response_error(exc) from exc
-    finally:
-        temp.unlink(missing_ok=True)
 
 
 def _safe_target(root: Path, relative_path: Path) -> Path:
@@ -345,6 +301,8 @@ def materialize_output_bundle(
     service_id = bundle_ref.get('service_id', '')
     if target_server == '':
         raise ArtifactMaterializationError('无法识别产物所属 MCP，请选择来源服务后取回文件')
+    if 'space_id' in bundle_ref and not bundle_ref.get('binding_fingerprint'):
+        raise ArtifactMaterializationError('此引用需要原站点或独立个人文件授权，不能切换为共享服务')
     personal = {}
     if bundle_ref.get('binding_fingerprint'):
         from .workspace_lifecycle import managed_workspace_owner_from_path
@@ -365,11 +323,29 @@ def materialize_output_bundle(
     if selected and base_url and base_url.rstrip('/') != configured_url:
         raise ArtifactMaterializationError('Artifact service_id conflicts with base_url')
     service_url = str(base_url or configured_url).rstrip("/")
-    metadata = _request_json(
-        f"{service_url}/api/v1/bundles/{quote(bundle_id, safe='')}",
-        **personal,
-        **({'headers': headers} if selected else {}),
-    )
+    scoped_io = None
+    if "space_id" in bundle_ref:
+        api = sdk()
+        scoped_ref = {k: v for k, v in bundle_ref.items() if k != "binding_fingerprint"}
+        scoped_io = api.ArtifactIO(service_url, service_id=selected, token=headers["X-Artifact-Token"],
+                                   services={}, timeout=_request_timeout())
+        try:
+            with scoped_io.space() as reader:
+                info = reader.stat(scoped_ref)
+                if info["ref"] != scoped_ref or len(info["member_ids"]) != info["count"]:
+                    raise ValueError("receipt mismatch")
+                metadata = {"bundle_id": bundle_id, "state": "ready", "ref": scoped_ref, "files": [
+                    {**item, "artifact_id": info["member_ids"][index]}
+                    for index, item in enumerate(info["manifest"]["files"])]}
+                indexes = {item["relative_path"]: index for index, item in enumerate(metadata["files"])}
+        except Exception as exc:
+            raise ArtifactMaterializationError("请核对原文件绑定及版本") from exc
+    else:
+        metadata = _request_json(
+            f"{service_url}/api/v1/bundles/{quote(bundle_id, safe='')}",
+            **personal,
+            **({'headers': headers} if selected else {}),
+        )
     if str(metadata.get("bundle_id") or "").strip() != bundle_id:
         raise ArtifactMaterializationError("Artifact bundle identity mismatch")
     from .artifact_services import bind_artifact_source
@@ -471,6 +447,8 @@ def materialize_output_bundle(
                "files": [{**item, "relative_path": item["relative_path"].as_posix()} for item in normalized]}
     if selected:
         catalog['service_id'] = selected
+    if personal:
+        catalog.update(personal_ref=bundle_ref, target_server=target_server)
     deferred = automatic and (
         total_size > min(max_bundle_bytes, _env_int("TCODE_ARTIFACT_AUTO_MAX_BYTES", 16 * 1024 * 1024))
         or any(item["size"] > min(max_file_bytes, _env_int("TCODE_ARTIFACT_AUTO_MAX_FILE_BYTES", 4 * 1024 * 1024)) for item in normalized)
@@ -519,17 +497,26 @@ def materialize_output_bundle(
                     raise ArtifactMaterializationError("artifact_target_conflict")
                 collision += 1
                 target = _safe_target(root, original.relative_to(root).with_name(f"{original.stem}.received-{entry['sha256'][:12]}-{collision}{original.suffix}"))
-        downloaded = _download_artifact(
-            base_url=service_url,
-            artifact_id=entry["artifact_id"],
-            target=target,
-            expected_size=entry["size"],
-            expected_sha256=entry["sha256"],
-            max_file_bytes=max_file_bytes,
-            preserve_existing=preserve_existing,
-            **personal,
-            **({'headers': headers} if selected else {}),
-        )
+        if scoped_io:
+            downloaded = not _already_valid(target, size=entry["size"], sha256=entry["sha256"])
+            if downloaded:
+                try:
+                    with scoped_io.space() as reader:
+                        reader.save_member(scoped_ref, indexes[entry["relative_path"].as_posix()], target)
+                except Exception as exc:
+                    raise ArtifactMaterializationError("个人文件下载未完成，原文件已保留") from exc
+        else:
+            downloaded = _download_artifact(
+                base_url=service_url,
+                artifact_id=entry["artifact_id"],
+                target=target,
+                expected_size=entry["size"],
+                expected_sha256=entry["sha256"],
+                max_file_bytes=max_file_bytes,
+                preserve_existing=preserve_existing,
+                **personal,
+                **({'headers': headers} if selected else {}),
+            )
         downloaded_count += int(downloaded)
         materialized_files.append(
             {

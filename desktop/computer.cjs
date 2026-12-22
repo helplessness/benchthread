@@ -1,6 +1,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
+const ipc = require('./bridge-ipc.cjs');
 const path = require('node:path');
 const { spawnSync, execFile } = require('node:child_process');
 const { ComputerDispatch, inputRequest } = require('./computer-dispatch.cjs');
@@ -94,7 +95,8 @@ function imageDigest(image) {
   if (!image?.data) return '';
   const bytes = Buffer.from(image.data, 'base64');
   // Compare every decoded pixel locally; encoding metadata is not UI content.
-  const nativeImage = require('electron').nativeImage;
+  // In plain Node the electron package only resolves (and may download) a binary.
+  const nativeImage = process.versions.electron ? require('electron').nativeImage : undefined;
   const decoded = nativeImage?.createFromBuffer(bytes);
   if (decoded?.isEmpty()) return '';
   return crypto.createHash('sha256').update(decoded ? decoded.toBitmap() : bytes).digest('hex');
@@ -616,7 +618,7 @@ class McpDriverAdapter {
 }
 
 class ComputerBroker {
-  constructor({ runtimeRoot, driver, cursors, waitTextExecutable, ledgerPath, enabled = true, backgroundOnly = false, maxActions = 30, maxActiveMs = 10 * 60_000, onStateChange = (_state) => {}, onPermissionRequired = () => {}, hostPermissions = null, onTestEvidence = null, runningProcess = null, runningApplications = null, screenLocked = null }) {
+  constructor({ runtimeRoot, driver, cursors, waitTextExecutable, ledgerPath, deferStorage = false, enabled = true, backgroundOnly = false, maxActions = 30, maxActiveMs = 10 * 60_000, onStateChange = (_state) => {}, onPermissionRequired = () => {}, hostPermissions = null, onTestEvidence = null, runningProcess = null, runningApplications = null, screenLocked = null }) {
     this.cursors = cursors;
     this.backgroundOnly = backgroundOnly;
     this.runtimeRoot = path.resolve(runtimeRoot);
@@ -637,20 +639,12 @@ class ComputerBroker {
     this.generation = 1;
     this.epoch = 1;
     this.server = null;
+    this.connections = new Set();
     this.control = 'paused';
     this.grants = new Map();
     this.taskGrants = new Map();
     this.appPolicyFile = path.join(this.runtimeRoot, 'computer', 'allowed-apps.json');
     this.appPolicies = new Map();
-    try {
-      const entries = JSON.parse(fs.readFileSync(this.appPolicyFile, 'utf8'));
-      for (const [key, policy] of entries) {
-        if (typeof key === 'string' && typeof policy?.name === 'string'
-          && typeof policy.navigation === 'boolean' && ['task', 'ten_minutes'].includes(policy.duration)) {
-          this.appPolicies.set(key, policy);
-        }
-      }
-    } catch { /* Missing or invalid preferences require explicit consent. */ }
     this.captures = new Map();
     this.observations = new Map();
     this.targets = new Map();
@@ -680,10 +674,24 @@ class ComputerBroker {
     this.hostPermissions = hostPermissions;
     this.driverGenerationKey = '';
     this.driver?.setLifecycleListener?.(event => this.#driverLifecycle(event));
+    if (!deferStorage) this.#readStorage();
+  }
+
+  #readStorage() {
+    this.appPolicies.clear();
+    try {
+      const entries = JSON.parse(fs.readFileSync(this.appPolicyFile, 'utf8'));
+      for (const [key, policy] of entries) {
+        if (typeof key === 'string' && typeof policy?.name === 'string'
+          && typeof policy.navigation === 'boolean' && ['task', 'ten_minutes'].includes(policy.duration)) {
+          this.appPolicies.set(key, policy);
+        }
+      }
+    } catch { /* Missing or invalid preferences require explicit consent. */ }
     this.#loadLedger();
   }
 
-  startupPayload() { return { socket_path: this.socketPath, secret: this.secret, enabled: true, background_only: this.backgroundOnly }; }
+  startupPayload() { return { socket_path: this.socketPath, capture_root: path.join(this.runtimeRoot, 'computer', 'captures'), secret: this.secret, enabled: true, background_only: this.backgroundOnly }; }
   async setEnabled(enabled) {
     if (typeof enabled !== 'boolean') throw new Error('invalid computer enabled state');
     if (enabled === this.enabled) {
@@ -762,15 +770,35 @@ class ComputerBroker {
   }
 
   async start() {
-    const dir = path.dirname(this.socketPath); fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); fs.chmodSync(dir, 0o700);
+    const dir = path.join(this.runtimeRoot, 'computer');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const info = fs.lstatSync(dir);
+    if (!info.isDirectory() || info.isSymbolicLink() || (process.getuid && info.uid !== process.getuid())) {
+      throw new Error('unsafe computer directory');
+    }
+    ipc.privateDirectory(dir);
+    this.#readStorage();
+    this.socketPath = path.join(fs.realpathSync(dir), 'broker.sock');
+    if (Buffer.byteLength(this.socketPath) >= 104) {
+      this.temporarySocket = ipc.shortDirectory();
+      this.socketPath = path.join(this.temporarySocket.root, 'broker.sock');
+    }
     try {
       const stat = fs.lstatSync(this.socketPath);
-      if (!stat.isSocket() || stat.isSymbolicLink()) throw new Error('unsafe existing computer broker path');
-      fs.unlinkSync(this.socketPath);
+      if (!stat.isSocket() || stat.isSymbolicLink() || (process.getuid && stat.uid !== process.getuid())) throw new Error('unsafe existing computer broker path');
+      await new Promise((resolve, reject) => {
+        const client = net.createConnection(this.socketPath);
+        client.once('connect', () => { client.destroy(); reject(new Error('computer broker already active')); });
+        client.once('error', error => error.code === 'ECONNREFUSED' ? resolve() : reject(error));
+        client.setTimeout(1000, () => { client.destroy(); reject(new Error('cannot verify computer broker')); });
+      });
+      // A refused connection alone is not evidence of ownership. Leave the
+      // stale path untouched and use a fresh private endpoint under the root lock.
+      this.temporarySocket = ipc.shortDirectory();
+      this.socketPath = path.join(this.temporarySocket.root, 'broker.sock');
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
     this.server = net.createServer(socket => this.#accept(socket));
-    await new Promise((resolve, reject) => { this.server.once('error', reject); this.server.listen(this.socketPath, resolve); });
-    fs.chmodSync(this.socketPath, 0o600);
+    this.socketIdentity = await ipc.listen(this.server, this.socketPath);
     void this.refreshPermissions();
   }
 
@@ -815,7 +843,11 @@ class ComputerBroker {
   }
 
   #accept(socket) {
-    socket.setEncoding('utf8'); socket.setTimeout(15_000); let buffer = ''; let authenticated = false;
+    if (!ipc.stillOwned(this.socketPath, this.socketIdentity)) return socket.destroy();
+    this.connections.add(socket);
+    socket.once('close', () => this.connections.delete(socket));
+    socket.setEncoding('utf8'); socket.setTimeout(15_000, () => socket.destroy());
+    let buffer = ''; let authenticated = false;
     const owner = { id: id('cu_client'), settled: false };
     let disconnected = false;
     const cancelDisconnectedOwner = () => {
@@ -835,11 +867,14 @@ class ComputerBroker {
         let message; try { message = JSON.parse(line); } catch { return socket.destroy(); }
         if (!authenticated) {
           const expected = crypto.createHmac('sha256', Buffer.from(this.secret, 'hex')).update(`${PROTOCOL}:${nonce}`).digest('hex');
-          if (message.type !== 'authenticate' || message.protocol !== PROTOCOL || !safeEqual(message.digest, expected)) return socket.destroy();
-          authenticated = true; socket.setTimeout(0);
+          if (!message || message.type !== 'authenticate' || message.protocol !== PROTOCOL || !safeEqual(message.digest, expected)) return socket.destroy();
+          authenticated = true; socket.setTimeout(15000);
           socket.write(JSON.stringify({ type: 'welcome', broker_session_id: this.brokerSessionId, driver_generation: this.generation, control_epoch: this.epoch }) + '\n');
           continue;
         }
+        socket.removeAllListeners('data');
+        socket.setTimeout(15 * 60 * 1000);
+        if (!message || typeof message !== 'object' || buffer || !ipc.stillOwned(this.socketPath, this.socketIdentity)) return socket.destroy();
         void this.handle(message, owner).then(response => {
           owner.settled = true;
           socket.end(JSON.stringify(response) + '\n');
@@ -2883,8 +2918,16 @@ class ComputerBroker {
     this.enabled = false;
     this.driver?.setEnabled?.(false);
     this.revoke('shutdown'); this.generation += 1; this.brokerSessionId = id('cu_session');
-    if (this.server) await new Promise(resolve => this.server.close(resolve));
-    this.server = null; try { fs.unlinkSync(this.socketPath); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (this.server) await new Promise(resolve => {
+      this.server.close(resolve);
+      for (const socket of this.connections) socket.destroy();
+    });
+    ipc.retireSocket(this.socketPath, this.socketIdentity);
+    this.socketIdentity = null;
+    this.secret = crypto.randomBytes(32).toString('hex');
+    this.server = null;
+    ipc.retireDirectory(this.temporarySocket);
+    this.temporarySocket = null;
     await this.driverStop;
   }
 }

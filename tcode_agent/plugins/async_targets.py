@@ -145,7 +145,8 @@ def target_payload(workdir, owner, plugin, target, config, *, resolve_secrets=Tr
     allowed = {name.strip() for name in os.environ.get('TCODE_PLUGIN_SECRET_ENVS', '').split(',') if name.strip()}
     if token_env and not (token_env.startswith('TCODE_PLUGIN_TOKEN_') or token_env in allowed):
         raise ValueError('仅允许 TCODE_PLUGIN_TOKEN_ 开头或管理员列入 TCODE_PLUGIN_SECRET_ENVS 的令牌变量，不能读取任意宿主密钥')
-    token = os.environ.get(token_env, '') if token_env and resolve_secrets else ''
+    from ..config.options import service_credential
+    token = service_credential("plugin", token_env) if token_env and resolve_secrets else ''
     if resolve_secrets and token_env and not token:
         raise ValueError('所选令牌环境变量尚未配置，请配置后重启 TCode')
     from ..mcp.dynamic_headers import validate_rules

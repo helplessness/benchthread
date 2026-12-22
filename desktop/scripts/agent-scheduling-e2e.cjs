@@ -11,6 +11,7 @@ const createInstance = instances.createTestInstance;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const evidence = process.env.TCODE_SCHEDULING_EVIDENCE;
 const disabled = process.env.TCODE_TEST_SWARMS_DISABLED === '1';
+const receipt = process.env.TCODE_TEST_ACP_RECEIPT === '1';
 const model = 'gpt-4o-mini';
 const requests = [];
 let fixture, started = false, sid, active = '', workdir, serial = 0;
@@ -152,7 +153,6 @@ const provider = http.createServer(async (req, res) => {
 
 instances.createTestInstance = (...args) => {
   fixture = createInstance(...args);
-  fixture.environment.TCODE_AUTH_REQUIRED = '0';
   fixture.environment.TCODE_AUTO_MEMORY_ENABLED = '0';
   fixture.environment.TCODE_USE_SWARMS = disabled ? '0' : '1';
   // Only the discovery commands work. This cannot start an external task.
@@ -166,7 +166,7 @@ instances.createTestInstance = (...args) => {
     fixture.environment.TCODE_HARNESS_ALLOWED_RUNTIME_IDS = 'opencode';
     fixture.environment.TCODE_EXTERNAL_HARNESSES_ENABLED = '1';
   }
-  const config = fixture.environment.TCODE_CONFIG_ROOT;
+  const config = fixture.environment.TCODE_DESKTOP_FIXTURE_DIR;
   fs.mkdirSync(config,{recursive:true});
   fs.writeFileSync(path.join(config,'tcode.json'),JSON.stringify({
     model:'fixture/' + model,
@@ -375,6 +375,30 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       assert.equal(await value(effort),'');
       assert.deepEqual((await get('/api/agents?session_id='+sid)).agents,[]);
       await snapshot('external');
+      if (receipt) {
+        await open(false);
+        await run(() => {
+          const input = document.querySelector('textarea[aria-label="消息输入"]');
+          input.value = '请确认草稿收据';
+          input.dispatchEvent(new Event('input', {bubbles:true}));
+        });
+        await click('button[aria-label="发送消息"]');
+        await until('explicit CLI refusal and editable text', () => run(async session_id => {
+          const result = await fetch('/api/desktop/drafts', { method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ workspace_id: 'scheduling-fixture', session_id }) });
+          const record = await result.json();
+          const editor = document.querySelector('textarea[aria-label="消息输入"]');
+          return record.revision >= 3 && record.text === '请确认草稿收据' && !record.pending.length
+            && editor?.value === record.text && !editor.disabled;
+        }, sid));
+        assert.equal((await session()).messages.filter(m => m.role === 'user').length, 0);
+        assert.equal(requests.length, 0);
+        console.log('PASS desktop CLI refusal before claim, editor restored, users=0 pending=0 provider=0');
+        clearTimeout(timeout);
+        app.exit(0);
+        return;
+      }
       await select(runtime,'tcode-native');
       await until('restore native',async () => await value(scheduler) === 'chain' && await value(mode) === 'build');
       console.log('EXTERNAL native controls hidden, chain restored');

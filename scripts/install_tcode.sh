@@ -58,6 +58,8 @@ with tempfile.TemporaryDirectory(prefix="tcode-install-") as temporary:
     for filename in ("LICENSE", "MANIFEST.in", "README.md", "VERSION", "pyproject.toml"):
         shutil.copy2(root / filename, stage)
     shutil.copytree(package, stage / "tcode_agent", ignore=ignore)
+    client = Path("packages/artifact-sdk/src/tcode_artifacts")
+    shutil.copytree(root / client, stage / client, ignore=ignore_generated)
     paper = Path("plugins/paper_research_workflow")
     shutil.copytree(root / paper, stage / paper, ignore=ignore_generated)
     shutil.copytree(dist, stage / "tcode_agent" / "server" / "static", ignore=ignore_generated)

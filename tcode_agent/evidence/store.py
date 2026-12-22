@@ -331,6 +331,8 @@ class EvidenceRecord:
             "fact": {k: attributes[k] for k in (*keys, "row_object", "column_alignment", "unit", "header")
                      if isinstance(attributes, dict) and k in attributes},
         }
+        if "desktop_owner" in self.metadata:
+            source["owner"] = self.metadata["desktop_owner"]
         return hashlib.sha256(json.dumps(source, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
     @property
@@ -518,7 +520,11 @@ class EvidenceStore:
 
     @classmethod
     def _resolve_workdir(cls, workdir: Optional[str]) -> str:
-        return workdir or os.getcwd()
+        from ..maintenance.paths import require_root
+
+        from .. import desktop_scope
+        desktop_scope.workspace_root(workdir)
+        return str(require_root(workdir if workdir is not None else os.environ.get("TCODE_WORKDIR")))
 
     @classmethod
     def evidence_path(cls, workdir: Optional[str] = None) -> Path:
@@ -556,6 +562,11 @@ class EvidenceStore:
     @classmethod
     def _connect(cls, workdir: Optional[str] = None) -> sqlite3.Connection:
         path = cls.evidence_path(workdir)
+        from .. import desktop_scope
+        if desktop_scope.managed():
+            desktop_scope.checked(path)
+            for suffix in ("-wal", "-shm", "-journal"):
+                desktop_scope.checked(path.with_name(path.name + suffix))
         path.parent.mkdir(parents=True, exist_ok=True)
         normalized_path = str(path.resolve())
         connection = sqlite_connect(
@@ -573,10 +584,12 @@ class EvidenceStore:
             connection.execute("PRAGMA synchronous=NORMAL")
 
             with cls._initialization_lock:
+                if desktop_scope.managed():
+                    desktop_scope.verify_evidence(connection, desktop_scope.scope(workdir), initialize=True)
                 if normalized_path in cls._initialized_paths:
                     schema_exists = connection.execute(
                         "SELECT 1 FROM sqlite_master "
-                        "WHERE type = 'table' AND name = 'evidence_meta'"
+                        "WHERE type = 'table' AND name = 'evidence_records'"
                     ).fetchone()
                     if schema_exists is None:
                         cls._initialized_paths.discard(normalized_path)
@@ -639,8 +652,10 @@ class EvidenceStore:
                         ON evidence_records(content_hash);
                     """
                 )
-                cls._migrate_legacy_json(connection, workdir)
-                cls._migrate_previous_opencode_sources(connection, workdir)
+                from .. import desktop_scope
+                if not desktop_scope.managed():
+                    cls._migrate_legacy_json(connection, workdir)
+                    cls._migrate_previous_opencode_sources(connection, workdir)
                 cls._initialize_search_index(connection)
                 return
             except sqlite3.OperationalError as exc:
@@ -973,10 +988,16 @@ class EvidenceStore:
         cls,
         records: Iterable[EvidenceRecord],
         workdir: Optional[str],
+        *, embed: bool = True,
     ) -> list[EvidenceRecord]:
+        from .. import desktop_scope
         candidates = [cls._normalize_record(record) for record in records]
+        if desktop_scope.managed():
+            from .assets import bind_assets
+            for record in candidates:
+                bind_assets(record, workdir)
         missing = [record for record in candidates if not record.embedding or not record.embedding_version]
-        if missing:
+        if missing and embed:
             vectors, version = build_embeddings_with_version(
                 [record.search_text for record in missing],
                 workdir=workdir,
@@ -1148,11 +1169,7 @@ class EvidenceStore:
         ]
         if not candidates:
             return []
-        candidates = (
-            cls._prepare_records(candidates, workdir)
-            if embed
-            else [cls._normalize_record(record) for record in candidates]
-        )
+        candidates = cls._prepare_records(candidates, workdir, embed=embed)
         now = _utc_now()
         connection = cls._connect(workdir)
         try:

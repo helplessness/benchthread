@@ -60,6 +60,7 @@ def site(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "_workspace_context_from_request", lambda *a, **kw: user)
     monkeypatch.setattr(api, "_resolve_workflow_workdir", resolve)
     monkeypatch.setattr(api, "_schedule_workflow_auto_continue", schedule)
+    monkeypatch.setattr(api, "background_allowed", lambda: True)
     app = FastAPI()
     app.include_router(api.router)
     with TestClient(app) as client:

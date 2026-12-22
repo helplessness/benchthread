@@ -344,6 +344,10 @@ class AgentWorkspaceManager:
 
     @classmethod
     def _metadata_root(cls, control_workdir: Path) -> Path:
+        from .. import desktop_scope
+        if desktop_scope.local():
+            desktop_scope.scope(control_workdir)
+            return desktop_scope.checked(control_workdir / ".tcode/agent-workspaces")
         repo_root = cls._repo_root(control_workdir)
         if repo_root is not None:
             try:
@@ -360,6 +364,10 @@ class AgentWorkspaceManager:
     def _write_metadata(cls, workspace: AgentWorkspace) -> None:
         from ..runtime.sandbox.execution_scope import register_workspace
 
+        from .. import desktop_scope
+        record = workspace.to_dict()
+        if desktop_scope.local():
+            record["desktop_owner"] = desktop_scope.scope(workspace.control_workdir)
         register_workspace(workspace)
         path = cls._metadata_path(Path(workspace.control_workdir), workspace.workspace_id)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -367,7 +375,7 @@ class AgentWorkspaceManager:
             f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         )
         temporary.write_text(
-            json.dumps(workspace.to_dict(), ensure_ascii=False, indent=2) + "\n",
+            json.dumps(record, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
         os.replace(temporary, path)
@@ -648,14 +656,28 @@ class AgentWorkspaceManager:
         control_workdir: str | Path,
         workspace_id: str,
     ) -> Optional[AgentWorkspace]:
+        from .. import desktop_scope
+        if desktop_scope.local():
+            desktop_scope.require(workspace_id and Path(workspace_id).name == workspace_id)
+            owner = desktop_scope.scope(control_workdir)
         path = cls._metadata_path(
             Path(control_workdir).expanduser().resolve(strict=False),
             workspace_id,
         )
+        if desktop_scope.local():
+            desktop_scope.checked(path)
         if not path.is_file():
             return None
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
+            if desktop_scope.local():
+                control = desktop_scope.current()
+                desktop_scope.require(payload.get("desktop_owner") == owner and payload.get("workspace_id") == workspace_id)
+                payload = desktop_scope.project_execution(payload, control.scope.get("previous_roots", []), control.root)
+                desktop_scope.require(payload.get("control_workdir") == str(control_workdir))
+                if payload.get("strategy") == "protein_run":
+                    desktop_scope.require(Path(payload["execution_workdir"]) ==
+                                          Path(control_workdir) / ".tcode/runs/protein" / workspace_id)
             return AgentWorkspace.from_dict(payload) if isinstance(payload, dict) else None
         except (OSError, TypeError, ValueError):
             return None
@@ -765,6 +787,9 @@ class AgentWorkspaceManager:
         caller's working tree.
         """
 
+        from .. import desktop_scope
+        if desktop_scope.local():
+            desktop_scope.scope(control_workdir)
         control = Path(control_workdir or os.getcwd()).expanduser().resolve(strict=False)
         resolved_strategy = cls.resolve_strategy(
             control_workdir=control,

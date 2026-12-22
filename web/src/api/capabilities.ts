@@ -1,3 +1,4 @@
+import { namedSite } from '../siteSession';
 /** MCP servers, skills, plugin commands and health checks. */
 import type { Session } from '../stores/session';
 import { sessionWorkspaceId } from '../utils/sessionRuntimeNotices';
@@ -183,6 +184,7 @@ const skillWorkspaceQuery = (workspaceId = '') => {
 };
 
 export async function getSkillCatalog(workspaceId = ''): Promise<SkillCatalogResponse> {
+  if (namedSite && !workspaceId.trim()) return { skills: [], agents: [] };
   const resp = await fetch(`${API_BASE}/api/skills${skillWorkspaceQuery(workspaceId)}`);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
@@ -287,6 +289,7 @@ export type PluginCommand = {
 };
 
 export async function getPluginCommands(workdir?: string): Promise<PluginCommand[]> {
+  if (namedSite) return [];
   try {
     const search = new URLSearchParams();
     const normalizedWorkdir = String(workdir || '').trim();

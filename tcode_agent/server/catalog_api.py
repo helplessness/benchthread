@@ -9,6 +9,7 @@ from typing import Optional
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
+from ..maintenance.runtime import background_allowed
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from ._shared import _is_chat_session_busy
@@ -383,11 +384,12 @@ async def list_chat_runtimes(request: Request, session_id: str = Query("")):
         else ServerState.get_workdir()
     )
     native_models = native_model_ids(target_workdir)
-    native_backend = agent_backend_registry.get("tcode-native")
-    external = await runtime_registry.probes(include_models=True)
+    full = background_allowed()
+    native_backend = agent_backend_registry.get("tcode-native") if full else None
+    external = await runtime_registry.probes(include_models=True) if full else []
     external_ids = {item.runtime_id for item in external}
     framework_backends = []
-    for backend in agent_backend_registry.list():
+    for backend in agent_backend_registry.list() if full else ():
         if backend.backend_id in {"tcode-native", "direct-echo", *external_ids}:
             continue
         try:
@@ -436,7 +438,7 @@ async def list_chat_runtimes(request: Request, session_id: str = Query("")):
         )
     return {
         "default_runtime_id": "tcode-native",
-        "preferred_model_id": "deepseek/deepseek-v4-flash",
+        "preferred_model_id": "deepseek/deepseek-v4-flash" if full else "",
         "runtimes": [
             {
                 "runtime_id": "tcode-native",
@@ -445,7 +447,10 @@ async def list_chat_runtimes(request: Request, session_id: str = Query("")):
                 "enabled": True,
                 "release": "stable",
                 "models": native_models,
-                "capabilities": (
+                "capabilities": {
+                    "text": True, "cancel": True, "tools": False, "subagents": False,
+                    "resume": False, "guidanceMode": "unsupported",
+                } if not full else (
                     await native_backend.get_capabilities()
                     if native_backend
                     else {}
@@ -455,7 +460,7 @@ async def list_chat_runtimes(request: Request, session_id: str = Query("")):
                 "trust_state": "builtin",
                 "compatibility_state": "compatible",
                 "conformance_state": "builtin",
-                "capabilities_verified": [
+                "capabilities_verified": ["text", "cancel"] if not full else [
                     "text",
                     "images",
                     "tools",
@@ -529,6 +534,8 @@ async def select_model(payload: SelectModelRequest, request: Request):
 
 @router.get("/api/agents/mcp")
 async def list_agent_mcp_mapping():
+    if not background_allowed():
+        return {"source": "", "agents": {}}
     data = _load_agent_mcp_config()
     agents_cfg = data.get("agents", {})
     if not isinstance(agents_cfg, dict):
@@ -563,6 +570,8 @@ async def list_agent_mcp_mapping():
 
 @router.get("/api/mcp/status")
 async def mcp_status(refresh_failed: bool = Query(False)):
+    if not background_allowed():
+        return {"servers": [], "routing": {}}
     await MCPManager.initialize(ServerState.get_workdir())
     if refresh_failed:
         await MCPManager.reconnect_failed()
@@ -604,6 +613,9 @@ async def mcp_status(refresh_failed: bool = Query(False)):
 
 @router.get("/api/mcp/tools")
 async def mcp_tools(server: Optional[str] = None):
+    if not background_allowed():
+        return {"tools": [], "direct_call_allowed": False, "route_mode": "disabled",
+                "submit_via": None, "message": "本站未启用计算工具"}
     await MCPManager.initialize(ServerState.get_workdir())
     if server:
         route_info = MCPManager.get_server_route_info(server)

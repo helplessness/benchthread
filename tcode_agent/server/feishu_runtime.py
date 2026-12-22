@@ -19,6 +19,7 @@ from pathlib import Path
 
 from . import feishu_diagnostics as diagnostics
 from . import feishu_media as media
+from ..maintenance.runtime import background_allowed
 from ..runtime.sandbox.native_python import native_python_executable
 
 from fastapi import HTTPException
@@ -350,15 +351,17 @@ class TCodeBackend:
     """Only trusted local configuration supplies request identity and workspace."""
 
     def request(self, conversation: dict) -> Request:
-        from .auth import auth_required, resolve_active_tenant_user
+        from .auth import auth_required, desktop_local_identity, resolve_active_tenant_user
         from . import workdirs
         binding = Binding.model_validate_json(conversation["binding"])
         request = Request({"type": "http", "method": "POST", "path": "/",
                            "query_string": f"workspace_id={binding.workspace_id}".encode(),
                            "headers": []})
         if auth_required():
-            request.state.current_user = resolve_active_tenant_user(
-                tenant_id=binding.tenant_id, user_id=binding.user_id)
+            request.state.current_user = (
+                desktop_local_identity(binding.tenant_id, binding.user_id)
+                or resolve_active_tenant_user(tenant_id=binding.tenant_id, user_id=binding.user_id)
+            )
         elif (binding.tenant_id, binding.user_id) != (
             workdirs.default_tenant_id(), workdirs.default_user_id()
         ):
@@ -596,7 +599,7 @@ class FeishuService:
         return '话题链接暂不可用，请在群内打开原任务消息的「回复话题」。'
 
     def receive(self, event: dict, *, source: str = "live") -> None:
-        if self._closed:
+        if self._closed or not background_allowed():
             return
         if self.on_event is not None and self.on_event(event):
             return
@@ -969,7 +972,7 @@ class FeishuService:
         return f"已{'新建并' if text == '/new' else ''}切换到：{self.label(conversation, info['title'])}\n后续消息发送到此会话。旧任务继续运行；/stop 只停止当前会话。"
 
     async def dispatch(self) -> None:
-        if self._closed:
+        if self._closed or not background_allowed():
             return
         for item in self.store.rows("SELECT * FROM inbox WHERE status IN ('pending','stopping') ORDER BY rowid LIMIT 100"):
             conversation = self.store.rows("SELECT * FROM conversations WHERE key=?", (item["conversation"],))[0]
@@ -1084,7 +1087,7 @@ class FeishuService:
             self.store.progress(conversation, request['id'], text, stage=stage)
 
     async def observe(self) -> None:
-        if self._closed:
+        if self._closed or not background_allowed():
             return
         for conversation in self.store.rows("SELECT * FROM conversations"):
             if not self.allowed(conversation) or not conversation["target"]:
@@ -1165,7 +1168,7 @@ class FeishuService:
             await self._deliver_scheduled()
 
     async def _deliver_scheduled(self) -> None:
-        if self._closed:
+        if self._closed or not background_allowed():
             return
         try:
             self.schedules.enqueue()
@@ -1187,7 +1190,7 @@ class FeishuService:
         logger.warning("Feishu reply pending; retry in %ss (%s)", delay, type(exc).__name__)
 
     async def _deliver_replies(self) -> None:
-        if self._closed:
+        if self._closed or not background_allowed():
             return
         blocked = set()
         pending = self.store.rows("SELECT * FROM outbox WHERE status='pending' AND stage!='scheduled' "
@@ -1232,7 +1235,7 @@ class FeishuService:
                                    (time.time(), item["id"], item['text']))
 
     async def backfill(self) -> None:
-        if self._closed:
+        if self._closed or not background_allowed():
             return
         chats = {chat: False for chat in self.config.chats}
         chats.update({c["chat"]: bool(c["direct"]) for c in self.store.rows("SELECT * FROM conversations") if self.allowed(c)})
@@ -1245,7 +1248,7 @@ class FeishuService:
                 # One unavailable group must not prevent recovery of private messages.
                 failed = True
                 logger.warning("Feishu backfill failed (%s)", type(exc).__name__)
-            if scope != self.diagnostic_scope or self._closed:
+            if scope != self.diagnostic_scope or self._closed or not background_allowed():
                 return
         self.history_retrying = failed
 
@@ -1264,7 +1267,7 @@ class FeishuService:
                 params["page_token"] = page
             result = await self.transport.command("api", "GET", "/open-apis/im/v1/messages",
                                                   "--params", json.dumps(params))
-            if (self._closed or self.diagnostic_scope != scope
+            if (self._closed or not background_allowed() or self.diagnostic_scope != scope
                     or (not direct and chat not in self.config.chats)):
                 return
             for message in result.get("items", []):
@@ -1289,7 +1292,7 @@ class FeishuService:
         self.store.set_cursor(key, str(max(int(since), until - 1)))
 
     async def watch(self) -> None:
-        if self._closed:
+        if self._closed or not background_allowed():
             return
         retry = 1
         while True:
@@ -1315,7 +1318,7 @@ class FeishuService:
                 workers.create_task(self.loop(self._deliver_scheduled, seconds), name="feishu-scheduled")
                 await self.loop(self._deliver_replies, seconds)
             return
-        while not self._closed:
+        while not self._closed and background_allowed():
             try:
                 await operation()
             except Exception as exc:
@@ -1323,7 +1326,7 @@ class FeishuService:
             await asyncio.sleep(seconds)
 
     async def start(self) -> None:
-        if self._closed:
+        if self._closed or not background_allowed():
             return
         self.tasks = [asyncio.create_task(self.watch(), name="feishu-events"),
                       asyncio.create_task(self.interactions.watch(), name="feishu-card-events")]
@@ -1365,6 +1368,8 @@ async def check_config(path: str) -> FeishuConfig:
 
 async def start_feishu() -> None:
     global _service
+    if not background_allowed():
+        return
     config_path = os.environ.get("TCODE_FEISHU_CONFIG", "").strip()
     if not config_path or _service is not None:
         return

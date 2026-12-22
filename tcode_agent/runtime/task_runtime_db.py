@@ -280,24 +280,28 @@ def connection(
 
     root = Path(workdir)
     legacy = root / ".tcode" / "runtime" / "task_runtime"
-    if not write or not create:
-        if not SharedTracker.db_path(workdir).is_file() and not any(
-            (legacy / name).is_file() for name in ("runtimes.json", "events.jsonl")
-        ):
+    if not write:
+        with SharedTracker._reader(workdir) as conn:
+            scope_id = _scope_id(conn, workdir) if conn is not None else None
+            if scope_id is not None:
+                yield conn, scope_id
+                return
+            if any((legacy / name).is_file() for name in ("runtimes.json", "events.jsonl")):
+                raise RuntimeError("task_import_required")
+            if conn is not None and conn.execute(
+                "SELECT 1 FROM task_runtime_imports LIMIT 1"
+            ).fetchone():
+                raise RuntimeError("task_partition_unmapped")
             yield None
-            return
+        return
+    if not create and not SharedTracker.db_path(workdir).is_file():
+        yield None
+        return
     with closing(SharedTracker._connect(workdir)) as conn:
-        if write:
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                yield conn, import_legacy(conn, root)
-        else:
-            scope_id = _scope_id(conn, workdir)
-            if scope_id is None:
-                with conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    scope_id = import_legacy(conn, root)
-            yield conn, scope_id
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            scope_id = import_legacy(conn, root) if create else _scope_id(conn, workdir)
+            yield (conn, scope_id) if scope_id is not None else None
 
 
 def event_page(

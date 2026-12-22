@@ -9,7 +9,7 @@ from pathlib import Path
 from fastapi import HTTPException
 
 from ..atomic_storage import rename_exclusive
-from . import workdirs, project_roots
+from . import desktop_grants, workdirs, project_roots
 
 PREFIX = "@project"
 
@@ -22,17 +22,24 @@ def project_names(runtime, context):
     if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
         return {}
     with project_roots.database(runtime) as db:
-        return {row["workspace"]: row["display_name"] or (Path(row["path"]).name if row["path"] else row["workspace"].rsplit("-",1)[0])
-                for row in db.execute(
-            """SELECT r.workspace,p.path,s.display_name FROM desktop_root_sets r JOIN workspace_states s
+        db.execute("BEGIN")
+        result = {}
+        for row in db.execute(
+            """SELECT r.workspace,r.generation,p.path,s.display_name FROM desktop_root_sets r JOIN workspace_states s
                ON (s.workspace_id,s.tenant_id,s.user_id,s.generation)=(r.workspace,r.tenant,r.user,r.generation)
                LEFT JOIN desktop_roots p ON (p.tenant,p.user,p.workspace,p.generation)=(r.tenant,r.user,r.workspace,r.generation)
                AND p.root_id='primary' WHERE r.tenant=? AND r.user=?""",
-            (context.tenant_id, context.user_id))}
+            (context.tenant_id, context.user_id)):
+            key = (context.tenant_id, context.user_id, row["workspace"], row["generation"])
+            desktop_grants.verify_mirror(runtime, db, key)
+            result[row["workspace"]] = row["display_name"] or (
+                Path(row["path"]).name if row["path"] else row["workspace"].rsplit("-", 1)[0])
+        return result
 
 
 @contextmanager
 def opened(row, rel, directory=False, *, environment=False):
+    desktop_grants.check(row)
     parts = rel.split("/") if rel else []
     if any(not p or p.startswith(".") or p == "node_modules" for p in parts) and not (
         environment and project_roots.environment_readable(rel)
@@ -55,6 +62,7 @@ def opened(row, rel, directory=False, *, environment=False):
             raise HTTPException(404, "项目文件不可用") from exc
         if not directory and (not stat.S_ISREG(os.fstat(fd).st_mode) or os.fstat(fd).st_nlink != 1):
             raise HTTPException(400, "请选择普通文件")
+        desktop_grants.check(row)
         yield fd
 
 
@@ -200,7 +208,7 @@ def publication_guard(runtime, owner, grant, *, optional=False):
     with project_roots.database(runtime) as db:
         with db:
             db.execute("BEGIN")
-            current = project_roots._read_root(db, owner, grant["root_id"], require_active=not optional)
+            current = project_roots._read_root(runtime, db, owner, grant["root_id"], require_active=not optional)
         if not _same_writable_grant(current, grant):
             if optional:
                 yield None
@@ -210,7 +218,7 @@ def publication_guard(runtime, owner, grant, *, optional=False):
         def before_publish():
             # Keep the write lock through the final filesystem operation, after the bytes are staged.
             db.execute("BEGIN IMMEDIATE")
-            current = project_roots._read_root(db, owner, grant["root_id"], require_active=not optional)
+            current = project_roots._read_root(runtime, db, owner, grant["root_id"], require_active=not optional)
             if not _same_writable_grant(current, grant):
                 raise HTTPException(409, "项目关联或写入权限已变更")
 

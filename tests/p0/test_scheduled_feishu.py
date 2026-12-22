@@ -394,6 +394,12 @@ def test_bad_binding_and_foreign_workdir_do_not_leak(scheduled_station, tmp_path
     asyncio.run(s.deliver())
     s.transport.command.assert_not_called()
     s.config.direct_messages = True
+    with monkeypatch.context() as m:
+        m.setattr(fs, "named_site", lambda: True)
+        with pytest.raises(ScheduleValidationError):
+            store.create_task(normalize_task_spec(SPEC), **SCOPE)
+        asyncio.run(s.deliver())
+    s.transport.command.assert_not_called()
     asyncio.run(s.deliver())
     assert run_row(store, task)["feishu_status"] == "sent"
 

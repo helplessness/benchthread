@@ -1,3 +1,4 @@
+import { workspaceStorage, namedSite, capabilities } from '../../siteSession';
 import { createSignal, createMemo, createEffect, on, onMount, onCleanup } from 'solid-js';
 import { getChatGuidanceQueue, deleteChatGuidanceItem, type ChatGuidanceQueueItem } from '../../api/client';
 import { sessionStore } from '../../stores/session';
@@ -6,7 +7,7 @@ const DISMISSED_GUIDANCE_KEY = 'tcode-dismissed-unapplied-guidance-v1';
 
 function loadDismissedGuidance(): string[] {
   try {
-    const stored = JSON.parse(localStorage.getItem(DISMISSED_GUIDANCE_KEY) || '[]');
+    const stored = JSON.parse(workspaceStorage().getItem(DISMISSED_GUIDANCE_KEY) || '[]');
     return Array.isArray(stored) ? stored.filter(id => typeof id === 'string' && id) : [];
   } catch {
     return [];
@@ -56,14 +57,14 @@ export function createGuidanceQueue() {
     const next = new Set([...dismissedUnappliedIds(), ...loadDismissedGuidance(), id]);
     setDismissedUnappliedIds(next);
     try {
-      localStorage.setItem(DISMISSED_GUIDANCE_KEY, JSON.stringify([...next]));
+      workspaceStorage().setItem(DISMISSED_GUIDANCE_KEY, JSON.stringify([...next]));
     } catch {
       // Storage disabled: still dismiss for the lifetime of this composer.
     }
   };
   const refreshGuidanceQueue = async (showLoading = false) => {
     const sessionId = sessionStore.currentSessionId();
-    if (!sessionId) {
+    if (!sessionId || (namedSite && !capabilities()?.execution)) {
       setGuidanceQueue([]);
       return null;
     }

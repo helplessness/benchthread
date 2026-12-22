@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..runtime.deferred import deferred
+
 import hashlib
 import hmac
 import json
@@ -31,8 +33,8 @@ from .auth import require_current_user
 
 
 router = APIRouter(prefix="/api/mcp-apps/v1", tags=["MCP Apps"])
-token_store = MCPAppTokenStore()
-rate_limiter = GatewayRateLimiter()
+token_store = deferred(MCPAppTokenStore)
+rate_limiter = deferred(GatewayRateLimiter)
 
 
 class CallToolBody(BaseModel):

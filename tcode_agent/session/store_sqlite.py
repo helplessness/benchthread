@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+from . import preflight
 import unicodedata
 import time
 from pathlib import Path
@@ -1185,6 +1186,7 @@ class SessionSQLiteStore:
         cls,
         workdir: Optional[str] = None,
         *,
+        _for_reconciliation: bool = False,
         tenant_id: Optional[str] = None,
         user_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
@@ -1205,6 +1207,8 @@ class SessionSQLiteStore:
                 ).fetchall()
                 result: dict[str, dict[str, Any]] = {}
                 for row in rows:
+                    if not preflight.visible(str(row["id"]), workdir, include_deleted=_for_reconciliation):
+                        continue
                     data = cls._session_row_to_dict(row)
                     data["messages"] = cls._load_messages_locked(conn, data["id"])
                     result[data["id"]] = data
@@ -1222,6 +1226,8 @@ class SessionSQLiteStore:
         user_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
+        if preflight.deleted(session_id, workdir):
+            return None
         cls.ensure_initialized(workdir, force_migration=False)
         owner_clause, owner_params = cls._owner_filter_clause(
             tenant_id=tenant_id,
@@ -1247,6 +1253,7 @@ class SessionSQLiteStore:
     @classmethod
     def upsert(cls, session_data: dict[str, Any], workdir: Optional[str] = None) -> Optional[int]:
         """Commit one complete projection, returning its revision after commit."""
+        preflight.check(session_data.get("id"), workdir, creating=True)
         with _LOCK:
             conn = cls._connect(workdir)
             try:
@@ -1792,6 +1799,7 @@ class SessionSQLiteStore:
         user_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
     ) -> None:
+        preflight.check(session_id, workdir)
         cls.ensure_initialized(workdir, force_migration=False)
         owner_clause, owner_params = cls._owner_filter_clause(
             tenant_id=tenant_id,
@@ -1874,6 +1882,8 @@ class SessionSQLiteStore:
                 rows = conn.execute(query, tuple(params)).fetchall()
                 result: list[dict[str, Any]] = []
                 for row in rows:
+                    if not preflight.visible(str(row["id"]), workdir):
+                        continue
                     data = cls._session_row_to_dict(row)
                     data["messages"] = cls._load_messages_locked(conn, data["id"])
                     result.append(data)
@@ -1889,9 +1899,10 @@ class SessionSQLiteStore:
             conn = cls._connect(workdir)
             try:
                 rows = conn.execute(
-                    "SELECT workdir, tenant_id, user_id, workspace_id FROM sessions"
+                    "SELECT id, workdir, tenant_id, user_id, workspace_id FROM sessions"
                 ).fetchall()
-                return [dict(row) for row in rows]
+                return [{k: row[k] for k in row.keys() if k != "id"} for row in rows
+                        if preflight.visible(str(row["id"]), workdir)]
             finally:
                 conn.close()
 
@@ -1909,6 +1920,8 @@ class SessionSQLiteStore:
                 ).fetchall()
                 pending_ids = []
                 for row in rows:
+                    if not preflight.visible(str(row["id"]), workdir):
+                        continue
                     metadata = _json_loads(row["metadata_json"], {})
                     items = metadata.get("pending_continuations", [])
                     if isinstance(items, list) and any(
@@ -1957,6 +1970,8 @@ class SessionSQLiteStore:
                 ).fetchall()
                 result: list[dict[str, Any]] = []
                 for row in rows:
+                    if not preflight.visible(str(row["id"]), workdir):
+                        continue
                     data = cls._session_row_to_dict(row)
                     last_message = conn.execute(
                         """
@@ -1989,6 +2004,7 @@ class SessionSQLiteStore:
         user_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
     ) -> list[dict[str, Any]]:
+        preflight.check(session_id, workdir)
         cls.ensure_initialized(workdir, force_migration=False)
         safe_limit = max(1, min(int(limit or 20), 100))
         owner_clause, owner_params = cls._owner_filter_clause(
@@ -2454,7 +2470,7 @@ class SessionSQLiteStore:
                         -float(item.get("last_active_at", 0)),
                     ),
                 )
-                return result[:safe_limit]
+                return [hit for hit in result if preflight.visible(hit["session_id"], workdir)][:safe_limit]
             finally:
                 conn.close()
 

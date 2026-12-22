@@ -12,6 +12,8 @@ import aiohttp
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from ..agent.agents import BuiltinAgents
+from .server_discovery import configured as named_site
+from ..skill import site_catalog
 from ..skill.activation import SkillActivationStore
 from ..skill.manager import SkillManager
 from ..skill.installer import install_skill_from_github
@@ -29,6 +31,10 @@ router = APIRouter()
 
 def _skill_workdir(request: Request, workspace_id: str = "", *, write: bool = False) -> str:
     workspace = str(workspace_id or "").strip()
+    if named_site():
+        from .site_identity import actor
+        user = actor(request).user
+        return str(workdirs.verified_site_path(user.tenant_id, user.user_id, workspace or workdirs.default_workspace_id()))
     if not workspace:
         if write:
             _require_instance_admin(request)
@@ -137,10 +143,12 @@ def _skill_agent_states(
     for agent in agents:
         name = str(agent["name"])
         available = binding is None or binding.agent.lower() == name.lower()
+        if named_site():
+            available = available and name in skill.metadata["approved_agents"]
         states[name] = {
             "available": available,
             "enabled": available
-            and SkillActivationStore.is_enabled(skill.name, name, workdir),
+            and SkillActivationStore.is_enabled(skill.skill_id if named_site() else skill.name, name, workdir),
         }
     return states
 
@@ -157,7 +165,7 @@ def _serialize_skill_summary(skill, agents: list[dict[str, Any]], workdir: str) 
         "name": skill.name,
         "skill_id": skill.skill_id,
         "description": skill.description,
-        "location": skill.location,
+        "location": "" if named_site() else skill.location,
         "source": skill.source or "",
         "source_kind": skill.source_kind,
         "plugin": skill.plugin or "",
@@ -201,13 +209,14 @@ async def list_skills(request: Request, workspace_id: str = Query(default="")):
 
     workdir = _skill_workdir(request, workspace_id)
     with registry_workspace(workdir):
-        await wait_for_plugin_warmup(workdir, timeout=plugin_request_wait_seconds())
+        if not named_site():
+            await wait_for_plugin_warmup(workdir, timeout=plugin_request_wait_seconds())
         await SkillManager.load(workdir=workdir)
         agents = _skill_catalog_agents()
         return {
             "skills": [
                 _serialize_skill_summary(skill, agents, workdir)
-                for skill in SkillManager.all()
+                for skill in (site_catalog.approved(workdir) if named_site() else SkillManager.all())
             ],
             "agents": agents,
             "activation": SkillActivationStore.snapshot(workdir),
@@ -220,16 +229,17 @@ async def get_skill(skill_name: str, request: Request, workspace_id: str = Query
 
     workdir = _skill_workdir(request, workspace_id)
     with registry_workspace(workdir):
-        await wait_for_plugin_warmup(workdir, timeout=plugin_request_wait_seconds())
+        if not named_site():
+            await wait_for_plugin_warmup(workdir, timeout=plugin_request_wait_seconds())
         await SkillManager.load(workdir=workdir)
-        skill = SkillManager.get(skill_name)
+        skill = site_catalog.lookup(skill_name, workdir) if named_site() else SkillManager.get(skill_name)
         if not skill:
             raise HTTPException(404, "Skill not found")
         agents = _skill_catalog_agents()
         return {
             **_serialize_skill_summary(skill, agents, workdir),
             "content": skill.content,
-            "files": _skill_package_files(skill),
+            "files": [] if named_site() else _skill_package_files(skill),
         }
 
 
@@ -241,12 +251,14 @@ async def update_skill_activation(
 ):
     from ..runtime.workspace_registry import registry_workspace
 
-    _require_tenant_admin(request)
+    if not named_site():
+        _require_tenant_admin(request)
     workdir = _skill_workdir(request, str(payload.get("workspace_id") or ""), write=True)
     with registry_workspace(workdir):
-        await wait_for_plugin_warmup(workdir, timeout=plugin_request_wait_seconds())
+        if not named_site():
+            await wait_for_plugin_warmup(workdir, timeout=plugin_request_wait_seconds())
         await SkillManager.load(workdir=workdir)
-        skill = SkillManager.get(skill_name)
+        skill = site_catalog.lookup(skill_name, workdir) if named_site() else SkillManager.get(skill_name)
         if not skill:
             raise HTTPException(404, "Skill not found")
 
@@ -269,7 +281,7 @@ async def update_skill_activation(
             )
 
         effective = SkillActivationStore.set_enabled(
-            skill.name,
+            skill_name if named_site() else skill.name,
             agent_name,
             enabled,
             workdir,

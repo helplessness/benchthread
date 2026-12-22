@@ -1,0 +1,239 @@
+"""Read-only operator registry. Only explicit, independent loopback services are eligible."""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+
+from jsonschema import SchemaError, ValidationError
+
+from ...mcp.dynamic_headers import context_schema, render, validate_rules
+from ...plugin_sdk.testing import _async_target_validator
+from ...protocol.compute import KEY, Submission, file_fields, valid_inputs
+from ...protocol.inference import PROFILE, decode, digest
+from ..job_protocol import _digest, _errors, _file_contract, _schema
+
+CONFIG = "TCODE_SITE_COMPUTE"
+DEFAULTS = {"queue_ms": 60000, "run_ms": 300000, "total_ms": 420000}
+NETWORK = {"submit": 10000, "query": 10000, "cancel": 10000}
+
+
+class Rejected(Exception):
+    def __init__(self, status=400, code="invalid_request"):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
+
+def require(value, status=400, reason="invalid_request"):
+    if not value:
+        raise Rejected(status, reason)
+
+
+def _number(value, maximum=86400000):
+    require(type(value) is int and 1 <= value <= maximum)
+    return value
+
+
+def _read(path):
+    st = path.lstat()
+    require(
+        path.is_absolute()
+        and path.resolve() == path
+        and stat.S_ISREG(st.st_mode)
+        and st.st_nlink == 1
+        and (os.name != "posix" or st.st_uid in (0, os.geteuid()))
+        and st.st_size <= 256000
+        and not st.st_mode & 0o022
+    )
+    return decode(path.read_bytes())
+
+
+def _entry(entry, config):
+    """Validate the raw declaration before any defaults or authority are added."""
+    path = Path(entry["declaration"])
+    if not path.is_absolute():
+        path = config.parent / path
+    raw = _read(path)
+    _async_target_validator().validate(raw)
+    (target,) = [t for t in raw["targets"] if t["id"] == entry["plugin_target"]]
+    execution = target["execution"]
+    require(execution["mode"] == "remote-job")
+    (tool,) = [t for t in target["tools"] if t["name"] == entry["tool"]]
+    schema = _schema(tool["inputSchema"])
+    files = tool["files"]
+    require(isinstance(files, list) and tool.get("argumentStyle", "flat") == "flat")
+    require(bool(files) == (tool["output"]["contract"] == "artifact-bundle-v1"))
+    meta = _file_contract(entry["id"].lower(), tool["name"], files)
+    try:
+        file_fields(files, schema)
+    except (KeyError, ValueError, TypeError, AttributeError):
+        raise Rejected(409, "contract_changed") from None
+    rules = validate_rules(target.get("dynamic_headers", {}), {"X-TCode-File-Grant": "", "X-TCode-Output": ""})
+    addr = entry["url"]
+    match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{3,4})/mcp", addr)
+    require(match and 1024 <= int(match[1]) <= 65535)
+    require(all(re.fullmatch(KEY, entry[k]) for k in ("id", "revision", "instance")))
+    # Pin the route, remote method names, raw declaration and policy on business variables.
+    mapping = dict(
+        instance=entry["instance"],
+        url=addr,
+        execution=execution,
+        tool=tool,
+        rules=rules,
+        version=entry["revision"],
+        variables=entry.get("values", {}),
+        start=entry.get("run_origin", "intent"),
+        token_name=entry.get("token_env", ""),
+    )
+    require(mapping["start"] in ("intent", "started"))
+    require(not mapping["token_name"] or re.fullmatch("TCODE_COMPUTE_[A-Z0-9_]+", mapping["token_name"]))
+    require(not files or mapping["token_name"])
+    if "output_budget" in entry:
+        budget = entry["output_budget"]
+        require(files and isinstance(budget, dict) and set(budget) == {"bytes", "members"})
+        mapping["output_budget"] = dict(bytes=_number(budget["bytes"], 500 * 1024**2),
+                                        members=_number(budget["members"], 1024))
+    target_version = "v1-" + digest(mapping)[7:]
+    spec = dict(
+        profile=PROFILE,
+        target_id=entry["id"],
+        target_version=target_version,
+        input_schema=schema,
+        files=files,
+        output=tool["output"],
+    )
+    if rules:
+        require(re.fullmatch(KEY, entry["context_revision"]))
+        spec.update(call_context_schema=context_schema(rules), context_revision=entry["context_revision"])
+        require(set(mapping["variables"]) == set(spec["call_context_schema"]["properties"]))
+        require(
+            all(
+                isinstance(v, list) and v and all(isinstance(x, str) for x in v)
+                for v in mapping["variables"].values()
+            )
+        )
+    else:
+        require(not mapping["variables"] and "context_revision" not in entry)
+    contract = digest(spec)
+    require(
+        entry.get("contract_digest", contract) == contract
+        and entry.get("files_hash", meta["files_hash"]) == meta["files_hash"]
+        and entry.get("schema_hash", _digest(schema)) == _digest(schema)
+    )
+    require(
+        isinstance(entry["members"], dict)
+        and all(isinstance(v, list) and all(isinstance(x, str) for x in v) for v in entry["members"].values())
+    )
+    limits = entry.get("time_limits", DEFAULTS)
+    require(isinstance(limits, dict) and set(limits) == set(DEFAULTS))
+    fixed = entry.get("fixed_limits", [])
+    require(isinstance(fixed, list) and all(isinstance(v, str) and v in limits for v in fixed))
+    for v in limits.values():
+        _number(v)
+    actions = ["cancel"] if execution.get("cancelTool") else []
+    public = dict(
+        **spec,
+        contract_digest=contract,
+        files_hash=meta["files_hash"],
+        schema_hash=_digest(schema),
+        label=entry.get("label", tool["name"]),
+        tool=tool["name"],
+        actions=actions,
+        time_limits=limits,
+        run_origin=mapping["start"],
+        external=entry.get("external", False) is True,
+    )
+    require(
+        isinstance(public["label"], str) and public["label"].isprintable() and 0 < len(public["label"]) <= 100
+    )
+    return Target(public, mapping, entry)
+
+
+@dataclass(frozen=True)
+class Target:
+    info: dict
+    mapping: dict
+    config: dict
+
+    def permits(self, scope, device):
+        granted = self.config["members"].get(scope[1], [])
+        return (not device or self.info["external"]) and ("*" in granted or scope[2] in granted)
+
+    @property
+    def files(self):
+        return self.info["files"]
+
+    def limits(self, explicit):
+        limits = self.info["time_limits"]
+        for k, v in (explicit or {}).items():
+            require(
+                v <= limits[k] and k not in self.config.get("fixed_limits", []), 422, "unsupported_capability"
+            )
+        return {**limits, **(explicit or {})}
+
+    def validate(self, req: Submission):
+        info = self.info
+        require(
+            (info["target_version"], info["contract_digest"], info["output"]["contract"])
+            == (req.target_version, req.contract_digest, req.output_contract),
+            409,
+            "contract_changed",
+        )
+        require("_tcode_context" not in req.parameters and not _errors(info["input_schema"], req.parameters))
+        rules = self.mapping["rules"]
+        if rules:
+            ctx = req.call_context
+            require(ctx and ctx.context_revision == info["context_revision"], 409, "contract_changed")
+            require(not _errors(info["call_context_schema"], ctx.values))
+            require(all(v in self.mapping["variables"][k] for k, v in ctx.values.items()), 403, "forbidden")
+            render(rules, ctx.values)
+        else:
+            require(req.call_context is None)
+        require(valid_inputs(self.files, info["input_schema"], req))
+        return self.limits(req.time_limits)
+
+
+class Catalog:
+    def __init__(self):
+        try:
+            path = Path(os.environ[CONFIG])
+            data = _read(path)
+            require(data["version"] == 1 and type(data["version"]) is int)
+            self.queue = _number(data["queue"], 10000)
+            self.parallel = _number(data["parallel"], 256)
+            self.per_user = _number(data["per_user"], self.queue)
+            self.user_parallel = _number(data.get("user_parallel", 1), self.parallel)
+            self.policy = data["revision"]
+            require(re.fullmatch(KEY, self.policy))
+            self.network = {**NETWORK, **data.get("network_ms", {})}
+            require(set(self.network) == set(NETWORK))
+            for n in self.network.values():
+                _number(n, 30000)
+            self.entries = {}
+            self.readers = {}
+            self.invalid = set()
+            require(isinstance(data["targets"], list) and len(data["targets"]) <= 100)
+            for row in data["targets"]:
+                name = row["id"]
+                require(re.fullmatch(KEY, name) and name not in self.entries and name not in self.invalid)
+                try:
+                    target = _entry(row, path)
+                    self.readers[name] = target
+                    if row.get("enabled", True) is True:
+                        self.entries[name] = target
+                    else:
+                        self.invalid.add(name)
+                except (Rejected, KeyError, TypeError, OSError, ValueError, SchemaError, ValidationError):
+                    self.invalid.add(name)
+        except (Rejected, KeyError, TypeError, OSError, ValueError, RecursionError):
+            raise Rejected(503, "site_unavailable") from None
+
+    def get(self, target, scope, device):
+        require(target not in self.invalid, 409, "contract_changed")
+        entry = self.entries.get(target)
+        require(entry and entry.permits(scope, device), 403, "forbidden")
+        return entry

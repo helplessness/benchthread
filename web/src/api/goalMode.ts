@@ -2,6 +2,7 @@ import type { QuestionPayload } from '../stores/session';
 import type { WorkspaceFileRef } from './client';
 
 export type GoalSources = {
+  draftHeaders?: Record<string, string>;
   research_context?: {schema: 'tcode.research-chat-context.v1'; mode: 'sticky'; assets: {asset_id:string; source_research_id?:string}[]};
   wiki_context?: {schema:'tcode.wiki-chat-context.v1'; mode:'sticky'; page: {page_id:string; source_id?:string} | null};
   round_ref?: object | null;
@@ -132,7 +133,8 @@ export async function goalRequest(sessionId: string, workspaceId: string, body?:
   const known = version ? '&known_batches=' + encodeURIComponent(version) : '';
   const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/goal${action ? '/action' : ''}${body ? '' : `?workspace_id=${encodeURIComponent(workspaceId)}${known}`}`, {
     method: body ? 'POST' : 'GET', signal,
-    ...(body ? {headers: {'Content-Type': 'application/json'}, body: JSON.stringify({...body, workspace_id: workspaceId})} : {}),
+    ...(body ? {headers: {'Content-Type': 'application/json', ...(body.draftHeaders as Record<string,string> | undefined)},
+      body: JSON.stringify({...body, draftHeaders: undefined, workspace_id: workspaceId})} : {}),
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(errorText(data?.detail, '无法读取目标状态'));

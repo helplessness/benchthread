@@ -3,7 +3,23 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createTestRun, createTestInstance, readTestLogin } = require('../test-instance.cjs');
+const { createTestRun, createTestInstance, credentialStorage } = require('../test-instance.cjs');
+
+test('isolated and mock-keychain runs never request system safeStorage', () => {
+  const vault = {};
+  let reads = 0, mock = false;
+  const host = {
+    app: { commandLine: { hasSwitch: k => mock && k === 'use-mock-keychain' } },
+    get safeStorage() { reads++; return vault; },
+  };
+  assert.equal(credentialStorage(host, true).isEncryptionAvailable(), false);
+  mock = true;
+  assert.equal(credentialStorage(host, false).isEncryptionAvailable(), false);
+  assert.equal(reads, 0);
+  mock = false;
+  assert.equal(credentialStorage(host, false), vault);
+  assert.equal(reads, 1);
+});
 
 test('cleanup only removes fresh profiles in this run and leaves external profiles intact', t => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-clean-test-'));
@@ -36,12 +52,12 @@ test('test profiles have independent storage, credentials and no inherited servi
   const second = createTestInstance(os.tmpdir(), {}, credentials);
   try {
     assert.notEqual(first.root, second.root);
-    assert.equal(first.environment.TCODE_BOOTSTRAP_PASSWORD, credentials.password);
-    assert.equal(first.environment.TCODE_BOOTSTRAP_USER_ID, credentials.userId);
+    assert.equal(first.environment.TCODE_BOOTSTRAP_PASSWORD, undefined);
+    assert.equal(first.environment.TCODE_BOOTSTRAP_USER_ID, undefined);
     assert.equal(first.environment.HOME, path.join(first.root, 'home'));
-    assert.equal(first.environment.TCODE_CONFIG_ROOT, path.join(first.root, 'runtime/config'));
-    assert.equal(first.environment.TCODE_AUTH_REQUIRED, '1');
-    for (const key of ['TCODE_WORKSPACE_STATE_DB', 'TCODE_ENV_FILE', 'OPENAI_API_KEY', 'TMCP_JOB_PROTOCOL_URL', 'HTTPS_PROXY']) assert.equal(first.environment[key], undefined);
+    assert.equal(first.environment.TCODE_DESKTOP_FIXTURE_DIR, path.join(first.root, 'fixture-config'));
+    assert.equal(first.environment.TCODE_AUTH_REQUIRED, undefined);
+    for (const key of ['TCODE_CONFIG_ROOT', 'TCODE_WORKSPACE_STATE_DB', 'TCODE_ENV_FILE', 'OPENAI_API_KEY', 'TMCP_JOB_PROTOCOL_URL', 'HTTPS_PROXY']) assert.equal(first.environment[key], undefined);
     assert.equal(fs.existsSync(path.join(first.root, 'test-login.json')), false);
     assert.equal(fs.statSync(path.join(first.root, 'test-instance.json')).mode & 0o777, 0o600);
   } finally {
@@ -50,19 +66,11 @@ test('test profiles have independent storage, credentials and no inherited servi
   }
 });
 
-test('only bootstrap identity is extracted; shell code and service settings are not executed or inherited', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-login-test-'));
-  const file = path.join(root, 'login.env');
-  try {
-    fs.writeFileSync(file, 'export TCODE_BOOTSTRAP_EMAIL="test@example.com"\nTCODE_BOOTSTRAP_PASSWORD="test-strong-password"\nTCODE_BOOTSTRAP_USER_ID=test\nTCODE_MCP_CONFIG=/real/service.json\nUNUSED=$(touch should-not-exist)\n');
-    assert.deepEqual(readTestLogin(file), { email: 'test@example.com', password: 'test-strong-password', userId: 'test' });
-    fs.writeFileSync(file, 'TCODE_BOOTSTRAP_EMAIL=test@example.com\nTCODE_BOOTSTRAP_PASSWORD=${TCODE_BOOTSTRAP_PASSWORD:-test-default-password}\n');
-    assert.equal(readTestLogin(file, {}).password, 'test-default-password');
-    assert.equal(readTestLogin(file, { TCODE_BOOTSTRAP_PASSWORD: 'test-override-password' }).password, 'test-override-password');
-    fs.writeFileSync(file, 'TCODE_BOOTSTRAP_EMAIL=test@example.com\nTCODE_BOOTSTRAP_PASSWORD=$(touch should-not-exist)\n');
-    assert.throws(() => readTestLogin(file, {}), /不支持的表达式/);
-    assert.throws(() => readTestLogin(path.join(root, 'missing')), /未找到/);
-    fs.writeFileSync(file, 'TCODE_BOOTSTRAP_EMAIL=test@example.com\nTCODE_BOOTSTRAP_PASSWORD=short\n');
-    assert.throws(() => readTestLogin(file), /至少 12 位/);
-  } finally { fs.rmSync(root, { recursive: true }); }
+test('isolated desktops never import the login profile or bootstrap settings', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-logins-'));
+  t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+  const fixture = createTestInstance(dir, { TCODE_DESKTOP_TEST_LOGIN_CONFIG: '/no/read',
+    TCODE_BOOTSTRAP_EMAIL: 'ignore', TCODE_BOOTSTRAP_PASSWORD: 'ignore', TCODE_AUTH_REQUIRED: '1' });
+  assert.equal(Object.keys(fixture.environment).filter(k => /LOGIN|BOOTSTRAP|AUTH/.test(k)).length, 0);
+  assert.equal(fs.existsSync(path.join(fixture.root, 'runtime')), false);
 });

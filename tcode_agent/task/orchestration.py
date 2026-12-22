@@ -15,6 +15,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
+from ..runtime.remote_cancel import continuation_gate
+from ..artifact_delivery import local_ready
 from ..atomic_storage import file_transaction
 from ..runtime.shared_tracker import SharedTracker, task_orchestration
 from .plan_schema import Plan, PlanStatus, PlanStep, StepCategory, StepStatus
@@ -86,6 +88,19 @@ def _task_status_to_step_status(status: Any) -> StepStatus:
     if text in {"claimed", "running", "retrying", "review_pending"}:
         return StepStatus.IN_PROGRESS
     return StepStatus.PENDING
+
+
+def _continuation_step(task: dict[str, Any]) -> StepStatus:
+    gate = continuation_gate(task)
+    if gate in {"cancelled", "failed"}:
+        # A stopped required job cannot count as a successfully skipped step.
+        return StepStatus.FAILED
+    if gate == "collecting":
+        return StepStatus.IN_PROGRESS
+    status = task.get("status")
+    if status == "completed" and (task.get("job_ref") or {}).get("job_id") and not local_ready(task.get("workspace") or {}):
+        return StepStatus.IN_PROGRESS
+    return _task_status_to_step_status(status)
 
 
 def build_mcp_tool_contract(
@@ -524,12 +539,7 @@ class OrchestrationManager:
             if not task:
                 continue
             workspace = task.get("workspace") if isinstance(task.get("workspace"), dict) else {}
-            status = task.get("status")
-            if (workspace.get("cancellation") or {}).get("request_id"):
-                status = "failed"
-            elif status == "completed" and (task.get("job_ref") or {}).get("job_id") and workspace.get("transfer_state") != "ready":
-                status = "running"
-            step.status = _task_status_to_step_status(status)
+            step.status = _continuation_step(task)
             if task.get("result_summary"):
                 step.notes = _short_text(task.get("result_summary"), 1200)
             if task.get("error_summary"):

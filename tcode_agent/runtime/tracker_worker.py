@@ -50,8 +50,13 @@ async def run_worker_loop(
     process: Callable[[aiohttp.ClientSession, dict[str, Any]], Awaitable[None]],
     interval: Callable[[], float],
 ) -> NoReturn:
+    from ..maintenance.runtime import current, verify_epoch
+    lease = current()
+    epoch = lease.state["dispatch_epoch"] if lease else None
     async with aiohttp.ClientSession() as session:
         while True:
+            if epoch is not None:
+                verify_epoch(epoch)
             phase = "loop"
             try:
                 task = await claim(session)
@@ -74,6 +79,10 @@ async def _request(
     session: aiohttp.ClientSession, method: str, endpoint: str,
     scope: dict[str, str] | None, **kwargs: Any,
 ) -> dict[str, Any]:
+    from ..maintenance.runtime import current, verify_epoch
+    lease = current()
+    if lease:
+        verify_epoch(lease.state["dispatch_epoch"])
     async with session.request(
         method, f"{_tracker_base()}{endpoint}", headers=_tracker_headers(scope),
         timeout=aiohttp.ClientTimeout(total=30), **kwargs,

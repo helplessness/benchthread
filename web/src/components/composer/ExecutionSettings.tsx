@@ -28,6 +28,7 @@ type ExecutionSettingsProps = {
     selected: Accessor<string>;
     available: Accessor<ModelOption[]>;
     visible: Accessor<ModelOption[]>;
+    sites?: Accessor<{ label: string; origin: string; models: { ref: string; name: string; id: string; official: boolean }[]; error?: string }[]>;
     error: Accessor<string>;
     pending: Accessor<boolean>;
     onChange: (id: string) => Promise<void>;
@@ -121,12 +122,31 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
           onChange={(event) => void props.model.onChange(event.currentTarget.value)}
           disabled={switching() || !sessionStore.currentSessionId() || props.model.available().length === 0}
         >
-          <For each={props.model.visible().length > 0 ? props.model.visible() : [{ id: '', provider_id: '', model_id: '', name: props.model.error() ? '模型加载失败' : '无可用模型' }]}>
-            {(model) => <option value={model.id}>{modelLabel(model)}</option>}
-          </For>
+          <Show when={props.model.sites?.()?.length || props.model.selected().startsWith('site:')} fallback={
+            <For each={props.model.visible().length > 0 ? props.model.visible() : [{ id: '', provider_id: '', model_id: '', name: props.model.error() ? '模型加载失败' : '无可用模型' }]}>
+              {(model) => <option value={model.id}>{modelLabel(model)}</option>}
+            </For>
+          }>
+            <Show when={!props.model.selected()}><option disabled value="">请选择模型</option></Show>
+            <Show when={props.model.selected().startsWith('site:') && !props.model.available().some(v => v.id === props.model.selected())}>
+              <option disabled value={props.model.selected()}>{selectedModelLabel()}</option>
+            </Show>
+            <optgroup label="我的模型">
+              <For each={props.model.visible().filter(v => !v.id.startsWith('site:'))}>
+                {v => <option value={v.id}>{modelLabel(v)}</option>}
+              </For>
+            </optgroup>
+            <For each={props.model.sites?.()}>{group =>
+              <optgroup label={(group.models[0]?.official ? '官方云端' : '自建 · ' + group.label) + ' · ' + new URL(group.origin).host}>
+                <For each={group.models} fallback={<option disabled>{group.error ? '站点不可用' : '暂无授权模型'}</option>}>
+                  {v => <option value={v.ref} title={v.id}>{v.name} · {group.models.filter(m => m.name === v.name).length > 1 ? v.id : group.label}</option>}
+                </For>
+              </optgroup>
+            }</For>
+          </Show>
         </select>
 
-        <Show when={isNativeHarness() && !props.guidingGoal?.()}>
+        <Show when={isNativeHarness() && !props.guidingGoal?.() && !props.model.selected().startsWith('site:')}>
           <select
             aria-label="推理强度"
             class="select select-sm h-8 w-[96px] px-2 text-[11px] backdrop-blur-md"

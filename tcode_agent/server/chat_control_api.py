@@ -81,6 +81,7 @@ from .workspace_scope import (
     _session_owner_kwargs_from_session,
     _workspace_context_from_request,
 )
+from .site_identity import is_admin as site_admin
 from .auth import auth_required, require_current_user
 from .guidance_runtime import guidance_runtime
 from .input_limits import ChatInputLimitError, validate_chat_message
@@ -734,6 +735,11 @@ async def guide_chat(payload: ChatGuideRequest, request: Request):
                 "message": "Session must be persisted before accepting Guidance v2",
             },
         )
+    ticket = None
+    if request.headers.get("x-tcode-draft-context"):
+        from .desktop_drafts import claim_aux, accept_aux
+        ticket = await asyncio.to_thread(claim_aux, request, persisted, "guidance", payload.message,
+                                         request_id=payload.client_request_id)
     result = await _guide_chat_v2(
         payload=payload,
         message=message,
@@ -742,6 +748,8 @@ async def guide_chat(payload: ChatGuideRequest, request: Request):
         session_owner=session_owner,
         desktop_user_queue=getattr(request.state, "desktop_gate", None) is not None,
     )
+    if ticket and result.get("client_request_id") == payload.client_request_id:
+        await asyncio.to_thread(accept_aux, request, persisted, ticket, result["guidance_id"], result["sequence"])
     return JSONResponse(
         result,
         status_code=200 if result.get("status") == "duplicate_request" else 202,
@@ -799,7 +807,7 @@ async def runtime_capacity_status(request: Request):
     """返回不含消息内容的执行积压、拒绝和遥测反压指标。"""
 
     user = require_current_user(request)
-    if auth_required() and str(user.role or "").lower() not in {"owner", "admin"}:
+    if auth_required() and not site_admin(user):
         raise HTTPException(403, "Admin or owner role required")
     return {
         "status": "ok",
@@ -897,6 +905,12 @@ async def reply_permission(payload: PermissionReplyRequest, request: Request):
     if response not in {"once", "always", "reject", "allow"}:
         raise HTTPException(400, "Invalid permission response")
 
+    pending = ServerState.permission_requests.get(payload.session_id, {}).get(payload.request_id) or {}
+    if (pending.get("arguments") or {}).get("site_suggestion"):
+        from .desktop_drafts import trusted_window
+        trusted_window(request)
+        if response not in ("once", "reject"):
+            raise HTTPException(400, "仅支持本机单次决定")
     ok = ServerState.resolve_permission_future(
         payload.session_id, payload.request_id, response
     )

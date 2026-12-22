@@ -1,3 +1,4 @@
+import { workspaceStorage } from '../siteSession';
 import NoticeList from './NoticeList';
 import { BenchThreadMark, StudioGlyph } from './StudioGlyph';
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from 'solid-js';
@@ -46,7 +47,7 @@ interface PanelSizing {
 export function createStudioControls(props: StudioShellProps, sizing: PanelSizing, pages: typeof studioPages[number][]) {
   const noticeStorageKey = 'tcode.hidden-runtime-notices.v1';
   const [hiddenNotices, setHiddenNotices] = createSignal<string[]>( (() => {
-    try { const value = JSON.parse(localStorage.getItem(noticeStorageKey) || '[]'); return Array.isArray(value) ? value.filter(item => typeof item === 'string') : []; } catch { return []; }
+    try { const value = JSON.parse(workspaceStorage().getItem(noticeStorageKey) || '[]'); return Array.isArray(value) ? value.filter(item => typeof item === 'string') : []; } catch { return []; }
   })());
   const noticeKey = (notice: RuntimeNotice) => JSON.stringify([props.identity, props.workspace, notice.runtimeId, notice.revision || '']);
   const hiddenKeys = createMemo(() => new Set(hiddenNotices()));
@@ -54,7 +55,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   const hiddenCount = () => props.notices.length - visibleNotices().length;
   const saveHidden = (keys: string[]) => {
     setHiddenNotices(keys);
-    try { localStorage.setItem(noticeStorageKey, JSON.stringify(keys)); } catch { /* 本次会话仍生效。 */ }
+    try { workspaceStorage().setItem(noticeStorageKey, JSON.stringify(keys)); } catch { /* 本次会话仍生效。 */ }
   };
   const hideNotice = (notice: RuntimeNotice) => saveHidden([...hiddenNotices(), noticeKey(notice)].slice(-200));
   const restoreNotices = () => {
@@ -67,12 +68,12 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   const [dark, setDark] = createSignal(false);
   const themeKey = () => `benchthread.theme:${props.identity}`;
   createEffect(on(themeKey, key => {
-    try { setDark(localStorage.getItem(key) === 'dark'); } catch { setDark(false); }
+    try { setDark(workspaceStorage().getItem(key) === 'dark'); } catch { setDark(false); }
   }));
   const toggleTheme = () => {
     const next = !dark();
     setDark(next);
-    try { localStorage.setItem(themeKey(), next ? 'dark' : 'light'); } catch { /* Session only. */ }
+    try { workspaceStorage().setItem(themeKey(), next ? 'dark' : 'light'); } catch { /* Session only. */ }
   };
   const [viewport,setViewport]=createSignal({width:1440,height:900});
   // Narrow windows keep the navigation collapsed independently of the
@@ -162,7 +163,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   const activeTitle=()=>studioPages.find(p=>p.id===props.page)?.label || '主聊天';
   createEffect(()=>{
     const key=storageKey();
-    try {const saved=localStorage.getItem(key);setLayout(saved?parseStudioLayout(saved):defaults());}catch{setLayout(defaults());}
+    try {const saved=workspaceStorage().getItem(key);setLayout(saved?parseStudioLayout(saved):defaults());}catch{setLayout(defaults());}
     setFocused(false);
   });
   createEffect(on(() => [props.workspace, props.page] as const, ([workspace, page]) => {
@@ -184,7 +185,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   createEffect(()=>{
     if(props.sidebarRequest>0){setFocused(false);setLayout(previous=>({...previous,hidden:{...previous.hidden,tree:false}}));}
   });
-  const save=()=>{try{localStorage.setItem(storageKey(),JSON.stringify(layout()));}catch{/* Layout remains usable without storage. */}};
+  const save=()=>{try{workspaceStorage().setItem(storageKey(),JSON.stringify(layout()));}catch{/* Layout remains usable without storage. */}};
   createEffect(on(() => props.inspectorRequest, request => {
     if (request) {
       closeNavigation();

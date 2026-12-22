@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Iterable, Iterator
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from itertools import chain
 from pathlib import Path
@@ -190,6 +190,12 @@ def task_lease_expired(value: str | None, now: float) -> bool:
 
 def remote_task_needs_recovery(task: dict[str, Any], now: float) -> bool:
     workspace = task.get("workspace") or {}
+    from ..artifact_delivery import site_managed
+    if site_managed(workspace):
+        # A pending cancellation belongs to the submitter, not a same-id
+        # direct job. This reader can only restore a missing manifest.
+        return bool(workspace.get("site_delivery") and workspace.get("transfer_state") != "catalog"
+                    and (workspace.get("cancellation") or {}).get("state") != "pending")
     if (workspace.get("cancellation") or {}).get("state") == "pending":
         return True
     job_id = (task.get("job_ref") or {}).get("job_id")
@@ -415,6 +421,48 @@ class SharedTracker:
         except BaseException:
             conn.close()
             raise
+
+    @classmethod
+    def _open_read(cls, workdir: Optional[str] = None) -> sqlite3.Connection | None:
+        """Online reads participate in WAL locking but cannot initialize a store.
+
+        Stopped-site R0 uses the sealed offline reader, never this path.
+        """
+        path = cls.db_path(workdir)
+        if not path.exists():
+            from ..maintenance.runtime import current
+
+            owner = current()
+            if owner:
+                original = str(task_runtime_db.workspace_path(workdir))
+                known = owner.scope.get("inventory", {}).get("partitions", {})
+                if any(record["original"] == original for record in known.values()):
+                    raise RuntimeError("task_partition_missing")
+            return None
+        if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+            raise RuntimeError("invalid_task_store")
+        conn = sqlite_connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                              timeout=_BUSY_TIMEOUT, isolation_level=None, check_same_thread=False)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            if conn.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
+                raise RuntimeError("task_store_initialization_required")
+            return conn
+        except BaseException:
+            conn.close()
+            raise
+
+    @classmethod
+    @contextmanager
+    def _reader(cls, workdir: Optional[str] = None):
+        conn = cls._open_read(workdir)
+        try:
+            yield conn
+        finally:
+            if conn is not None:
+                conn.close()
 
     @classmethod
     def ensure_initialized(cls, workdir: Optional[str] = None) -> Path:
@@ -1330,7 +1378,9 @@ class SharedTracker:
     ) -> dict[str, Any]:
         kind_list = kinds or ["symphony_local_issue"]
         placeholders = ",".join("?" for _ in kind_list)
-        with _LOCK, closing(cls._connect(workdir)) as conn:
+        with _LOCK, cls._reader(workdir) as conn:
+            if conn is None:
+                return {"issues": []}
             rows = conn.execute(
                 f"""
                 SELECT {_ISSUE_COLUMNS} FROM tracker_tasks
@@ -1350,7 +1400,9 @@ class SharedTracker:
         workdir: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
         with _LOCK:
-            conn = cls._connect(workdir)
+            conn = cls._open_read(workdir)
+            if conn is None:
+                return None
             try:
                 row = cls._get_task_row(conn, task_id, identifier)
                 if not row or str(row["deleted_at"] or "").strip():
@@ -1366,7 +1418,9 @@ class SharedTracker:
         keys = tuple(dict.fromkeys(identifiers))
         if not keys:
             return []
-        with _LOCK, closing(cls._connect(workdir)) as conn:
+        with _LOCK, cls._reader(workdir) as conn:
+            if conn is None:
+                return []
             rows = conn.execute(
                 f"""
                 SELECT {_ISSUE_COLUMNS} FROM json_each(?) AS requested
@@ -1392,7 +1446,9 @@ class SharedTracker:
         if identifier:
             where.append(f"{_ISSUE_IDENTIFIER} = ?")
             params.append(identifier)
-        with _LOCK, closing(cls._connect(workdir)) as conn:
+        with _LOCK, cls._reader(workdir) as conn:
+            if conn is None:
+                return None
             row = conn.execute(
                 f"""
                 SELECT {_ISSUE_COLUMNS}, deleted_at FROM tracker_tasks
@@ -1412,7 +1468,9 @@ class SharedTracker:
     def issues_with_fingerprint(
         cls, fingerprint: str, workdir: Optional[str] = None,
     ) -> list[dict[str, Any]]:
-        with _LOCK, closing(cls._connect(workdir)) as conn:
+        with _LOCK, cls._reader(workdir) as conn:
+            if conn is None:
+                return []
             rows = conn.execute(
                 f"""
                 SELECT {_ISSUE_COLUMNS} FROM tracker_tasks
@@ -1430,7 +1488,9 @@ class SharedTracker:
         if not (job_id or job_workdir):
             return []
         with _LOCK:
-            conn = cls._connect(workdir)
+            conn = cls._open_read(workdir)
+            if conn is None:
+                return []
             try:
                 issues = []
                 for field, value in ((_ISSUE_JOB_ID, job_id), (_ISSUE_WORKDIR, job_workdir)):
@@ -1463,7 +1523,9 @@ class SharedTracker:
         ids = tuple(dict.fromkeys(task_ids))
         if not ids:
             return set()
-        with _LOCK, closing(cls._connect(workdir)) as conn:
+        with _LOCK, cls._reader(workdir) as conn:
+            if conn is None:
+                return set()
             rows = conn.execute(
                 "SELECT task.task_id FROM json_each(?) AS requested "
                 "JOIN tracker_tasks AS task ON task.task_id = requested.value",
@@ -1475,7 +1537,9 @@ class SharedTracker:
     def legacy_job_issue_refs(cls, workdir: Optional[str] = None) -> list[dict[str, Any]]:
         """Read only the fields needed to locate issues with file-derived job IDs."""
         with _LOCK:
-            conn = cls._connect(workdir)
+            conn = cls._open_read(workdir)
+            if conn is None:
+                return []
             try:
                 rows = conn.execute(
                     f"""
@@ -1624,7 +1688,9 @@ class SharedTracker:
         offset: int = 0,
     ) -> list[dict[str, Any]]:
         with _LOCK:
-            conn = cls._connect(workdir)
+            conn = cls._open_read(workdir)
+            if conn is None:
+                return []
             try:
                 where: list[str] = []
                 params: list[Any] = []
@@ -1657,7 +1723,9 @@ class SharedTracker:
         cls, workdir: Optional[str] = None, *, registered: Iterable[str],
     ) -> list[dict[str, Any]]:
         """Load candidates for chat/Run recovery in creation order."""
-        with _LOCK, closing(cls._connect(workdir)) as conn:
+        with _LOCK, cls._reader(workdir) as conn:
+            if conn is None:
+                return []
             rows = conn.execute(
                 f"""
                 SELECT task_id, identifier, status, tool_server, tool_name, session_id, parent_session_id,
@@ -1676,7 +1744,9 @@ class SharedTracker:
         cls, workdir: Optional[str] = None,
     ) -> list[tuple[str, str]]:
         """List candidate IDs and any execution lease that must expire first."""
-        with _LOCK, closing(cls._connect(workdir)) as conn:
+        with _LOCK, cls._reader(workdir) as conn:
+            if conn is None:
+                return []
             rows = conn.execute(
                 f"""
                 SELECT task_id, CASE WHEN ({_REMOTE_RECOVERY_WITHOUT_LEASE_CHECK})
@@ -1708,7 +1778,9 @@ class SharedTracker:
             ))
         if not filters:
             return []
-        with _LOCK, closing(cls._connect(workdir)) as conn:
+        with _LOCK, cls._reader(workdir) as conn:
+            if conn is None:
+                return []
             rows = conn.execute(
                 f"""
                 WITH refs AS (SELECT value FROM json_each(?)),
@@ -1735,7 +1807,9 @@ class SharedTracker:
             f"WHERE deleted_at = '' AND ({key}) IS NOT NULL AND ({key}) IN (?, 'legacy')"
             for index, key in _TASK_JOB_INDEXES
         )
-        with _LOCK, closing(cls._connect(workdir)) as conn:
+        with _LOCK, cls._reader(workdir) as conn:
+            if conn is None:
+                return None
             rows = conn.execute(
                 f"""
                 WITH matching_rows AS ({branches})
@@ -1761,7 +1835,9 @@ class SharedTracker:
             return []
         # This read runs with the plan file locked. Its dedicated SQLite
         # connection avoids taking the Tracker lock in reverse order.
-        with closing(cls._connect(workdir)) as conn:
+        with cls._reader(workdir) as conn:
+            if conn is None:
+                return []
             rows = conn.execute(
                 f"""
                 SELECT task_id, identifier, session_id, status, workspace_json, metadata_json, job_ref_json,
@@ -1789,7 +1865,9 @@ class SharedTracker:
         workdir: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
         with _LOCK:
-            conn = cls._connect(workdir)
+            conn = cls._open_read(workdir)
+            if conn is None:
+                return None
             try:
                 row = cls._get_task_row(conn, task_id, identifier)
                 if not row or str(row.get("deleted_at", "") or "").strip():
@@ -1979,7 +2057,9 @@ class SharedTracker:
         tool_name: str = "",
     ) -> dict[str, Any]:
         with _LOCK:
-            conn = cls._connect(workdir)
+            conn = cls._open_read(workdir)
+            if conn is None:
+                return {"reviews": [], "history": []}
             try:
                 where = []
                 params: list[Any] = []
@@ -2014,7 +2094,9 @@ class SharedTracker:
         workdir: Optional[str] = None,
         match_all: bool = False,
     ) -> Optional[dict[str, Any]]:
-        with _LOCK, closing(cls._connect(workdir)) as conn:
+        with _LOCK, cls._reader(workdir) as conn:
+            if conn is None:
+                return None
             row = cls._get_review_row(conn, review_id, identifier)
             if not row or (match_all and (
                 (review_id and row["review_id"] != review_id) or (identifier and row["identifier"] != identifier)
@@ -2106,7 +2188,9 @@ class SharedTracker:
         if not ids:
             return {}
         events: dict[str, list[dict[str, Any]]] = {}
-        with _LOCK, closing(cls._connect(workdir)) as conn:
+        with _LOCK, cls._reader(workdir) as conn:
+            if conn is None:
+                return {}
             rows = conn.execute(
                 """
                 SELECT event.* FROM json_each(?) AS requested

@@ -188,7 +188,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
     }
     if (phase === 'read_retry') {
       const workspace = 'restart-fixture';
-      const dir = path.join(profile, 'runtime/workdirs/admin_tenant/local-user', workspace);
+      const dir = await fixtures.testWorkspace(profile, workspace, win.webContents);
       const file = path.join(dir,'counts.json');
       assert(!fs.existsSync(file));
       const permissions='select[aria-label="权限模式"]';
@@ -215,7 +215,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
     }
     if (phase.startsWith('goal_inputs')) {
       const workspace = 'restart-fixture';
-      const dir = path.join(profile, 'runtime/workdirs/admin_tenant/local-user', workspace);
+      const dir = await fixtures.testWorkspace(profile, workspace, win.webContents);
       fs.writeFileSync(path.join(dir, 'count.ts'), '// ' + 'x'.repeat(1700) + '\nexport const rank = n => n + 3;\n');
       fs.writeFileSync(path.join(dir, 'seed.json'), '[5]\n');
       const permissions = 'select[aria-label="权限模式"]';
@@ -294,7 +294,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
     }
     if (phase === 'delivery') {
       const workspace = 'restart-fixture';
-      const dir = path.join(profile, 'runtime/workdirs/admin_tenant/local-user', workspace);
+      const dir = await fixtures.testWorkspace(profile, workspace, win.webContents);
       await select('settings search', '.studio-command-trigger');
       await until('open RSI', () => run(() => {
         const item = [...document.querySelectorAll('[data-result-index]')].find(b => b.querySelector('b')?.textContent === '设置：RSI 自我改进');

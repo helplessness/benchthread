@@ -1,3 +1,5 @@
+import { leavingSite } from '../siteSession';
+
 // Serialize writes per editor. An input arriving during a write waits for the
 // returned revision. Never automatically retry a conflict or an uncertain save.
 type Job = {
@@ -84,7 +86,7 @@ export class WorkflowDraftAutosave {
 export function registerWorkflowAutosave(autosave: WorkflowDraftAutosave) {
   const flush = () => { void autosave.flushAll(); };
   const guard = (event: BeforeUnloadEvent) => {
-    if (autosave.pending) {
+    if (autosave.pending && !leavingSite()) {
       flush();
       event.preventDefault();
       event.returnValue = '';

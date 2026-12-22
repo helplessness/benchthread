@@ -1,3 +1,4 @@
+import { workspaceStorage } from '../siteSession';
 import { showFeedback, confirmAction } from './FeedbackDialog';
 import { For, Show, createMemo, createSignal, on, onCleanup, createEffect } from 'solid-js';
 import { QueueDialog, QueueToolbar } from './PanelToolbar';
@@ -101,7 +102,7 @@ const ISSUE_KANBAN_COLUMNS: Array<{
 
 function loadAnnouncedIssueKeys(): Set<string> {
   try {
-    const raw = window.localStorage.getItem(ANNOUNCED_ISSUES_STORAGE_KEY);
+    const raw = workspaceStorage().getItem(ANNOUNCED_ISSUES_STORAGE_KEY);
     if (!raw) return new Set();
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return new Set();
@@ -113,7 +114,7 @@ function loadAnnouncedIssueKeys(): Set<string> {
 
 function saveAnnouncedIssueKeys(keys: Set<string>) {
   try {
-    window.localStorage.setItem(
+    workspaceStorage().setItem(
       ANNOUNCED_ISSUES_STORAGE_KEY,
       JSON.stringify(Array.from(keys.values()))
     );

@@ -16,9 +16,9 @@ from fastapi import HTTPException, Request, Response, WebSocket
 
 from ..sqlite_runtime import SQLITE_CONNECTION_LOCK, connect as sqlite_connect
 from . import workdirs as workdir_utils
+from .server_discovery import configured
 
 AUTH_COOKIE_NAME = "tcode_auth_session"
-DESKTOP_ACCOUNT_COOKIE = "tcode_desktop_account"
 _AUTH_LOCK = SQLITE_CONNECTION_LOCK
 _SESSION_TTL_SECONDS = max(
     3600,
@@ -51,10 +51,15 @@ def _desktop_single_user() -> bool:
 
 
 def auth_cookie_name() -> str:
-    return DESKTOP_ACCOUNT_COOKIE if _desktop_single_user() else AUTH_COOKIE_NAME
+    if configured():
+        from .site_identity import COOKIE
+        return COOKIE
+    return AUTH_COOKIE_NAME
 
 
 def _storage_base() -> Path:
+    if _desktop_single_user() and not os.environ.get("TCODE_WORKDIR", "").strip():
+        raise RuntimeError("Desktop root required")
     base = str(os.environ.get("TCODE_WORKDIR") or os.getcwd()).strip()
     return Path(base) / ".tcode"
 
@@ -180,7 +185,7 @@ def intelligent_ui_preference(tenant_id: str, user_id: str, *, save: bool = Fals
 
 
 @contextmanager
-def _connect() -> Iterator[sqlite3.Connection]:
+def _connect(*, initialize=False) -> Iterator[sqlite3.Connection]:
     """Yield one auth connection and always close it before releasing the lock.
 
     ``sqlite3.Connection`` is a transaction context manager, but its
@@ -191,11 +196,23 @@ def _connect() -> Iterator[sqlite3.Connection]:
 
     with _AUTH_LOCK:
         path = _db_path()
+        if configured():
+            from ..maintenance.runtime import current
+            from ..maintenance.paths import Blocked
+            control = current()
+            if (not control or not control.lease or path != control.root / ".tcode/auth.sqlite"
+                    or path.resolve() != path or path.is_symlink()
+                    or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1))
+                    or (not path.exists() and (control.scope.get("site_auth") or not initialize))):
+                raise Blocked("site_identity_unavailable")
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite_connect(path.as_posix(), timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             with conn:
+                if configured() and not initialize:
+                    from .site_identity import verify_db
+                    verify_db(conn)
                 yield conn
         finally:
             conn.close()
@@ -233,7 +250,13 @@ def _verify_password(password: str, password_hash: str) -> bool:
 
 def ensure_auth_store() -> None:
     with _AUTH_LOCK:
-        with _connect() as conn:
+        with _connect(initialize=True) as conn:
+            if configured():
+                from ..maintenance.runtime import current
+                from .site_identity import setup
+                if current().scope.get("site_auth"):
+                    setup(conn, new=False)
+                    return
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS tenants (
@@ -289,84 +312,58 @@ def ensure_auth_store() -> None:
                 tenant TEXT NOT NULL,user TEXT NOT NULL,service TEXT NOT NULL,url TEXT NOT NULL,
                 account TEXT NOT NULL,secret BLOB NOT NULL,PRIMARY KEY(tenant,user,service),UNIQUE(url,account))''')
             conn.commit()
-            if not _desktop_single_user():
+            if _desktop_single_user():
+                tenant = workdir_utils.default_tenant_id()
+                now = _now()
+                conn.execute("INSERT OR IGNORE INTO tenants VALUES (?,?,?,'active',?,?)",
+                             (tenant, "本机", tenant, now, now))
+            else:
+                new = not conn.execute("SELECT 1 FROM users LIMIT 1").fetchone()
                 _ensure_bootstrap_user(conn)
+                if configured():
+                    setup(conn, new=new)
+                    _db_path().chmod(0o600)
 
 
 def desktop_local_user() -> CurrentUserContext:
-    """Keep a single existing desktop owner's scope without merging accounts."""
-    ensure_auth_store()
-    tenant = workdir_utils.default_tenant_id()
-    local = workdir_utils.default_user_id()
-    with _connect() as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS desktop_default_identity (tenant_id TEXT PRIMARY KEY, user_id TEXT NOT NULL)")
-        saved = conn.execute("SELECT user_id FROM desktop_default_identity WHERE tenant_id=?", (tenant,)).fetchone()
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(desktop_default_identity)")}
-        if "automatic_entry" not in columns:
-            conn.execute("ALTER TABLE desktop_default_identity ADD COLUMN automatic_entry INTEGER NOT NULL DEFAULT 1")
-        if "password_configured" not in columns:
-            conn.execute("ALTER TABLE desktop_default_identity ADD COLUMN password_configured INTEGER NOT NULL DEFAULT 0")
-        if saved:
-            local = saved["user_id"]
-        else:
-            owner = conn.execute("""
-                SELECT u.id FROM users u
-                JOIN tenant_memberships m ON m.user_id = u.id
-                JOIN tenants t ON t.id = m.tenant_id
-                WHERE (SELECT COUNT(*) FROM users) = 1 AND m.tenant_id = ?
-                  AND m.role = 'owner' AND u.status = 'active'
-                  AND m.status = 'active' AND t.status = 'active'
-            """, (tenant,)).fetchone()
-            if owner:
-                local = owner["id"]
-            else:
-                suffix = 0
-                while conn.execute("SELECT 1 FROM users WHERE id=?", (local,)).fetchone():
-                    suffix += 1
-                    local = f"local-desktop-{suffix}"
-            now = _now()
-            conn.execute("INSERT OR IGNORE INTO tenants (id, name, slug, status, created_at, updated_at) VALUES (?, ?, ?, 'active', ?, ?)",
-                         (tenant, "本机", tenant, now, now))
-            conn.execute("INSERT INTO desktop_default_identity (tenant_id, user_id) VALUES (?, ?)", (tenant, local))
-        account = conn.execute("""
-            SELECT u.email, u.name, m.role, u.status AS user_status, m.status AS membership_status,
-                   t.status AS tenant_status FROM users u
-            LEFT JOIN tenant_memberships m ON m.user_id = u.id AND m.tenant_id = ?
-            LEFT JOIN tenants t ON t.id = m.tenant_id WHERE u.id = ?
-        """, (tenant, local)).fetchone()
-        if account:
-            active = all(account[key] == "active" for key in ("user_status", "membership_status", "tenant_status"))
-            return CurrentUserContext(local, tenant, account["email"], account["name"], account["role"] or "member",
-                                      "active" if active else "inactive")
-    return CurrentUserContext(local, tenant, "", "本机工作区", "owner")
+    """Only a live desktop owner may supply this principal, never an auth cookie."""
+    from ..maintenance.runtime import current
+    from .desktop_identity import verify
+
+    owner = current()
+    if not owner or not _desktop_single_user() or owner.root != _storage_base().parent:
+        raise RuntimeError("Desktop owner required")
+    tenant, user = verify(owner)
+    return CurrentUserContext(user, tenant, "", "本机工作区", "owner")
 
 
-def desktop_automatic_entry(user: CurrentUserContext, *, enabled: bool | None = None) -> bool:
-    with _connect() as conn:
-        if enabled is not None:
-            conn.execute("UPDATE desktop_default_identity SET automatic_entry=? WHERE tenant_id=?",
-                         (enabled, user.tenant_id))
-        row = conn.execute("SELECT automatic_entry FROM desktop_default_identity WHERE tenant_id=?", (user.tenant_id,)).fetchone()
-        allowed = bool(row and row["automatic_entry"] and user.tenant_status == "active")
-        if allowed and user.email:
-            conn.execute("UPDATE users SET last_login_at=? WHERE id=? AND last_login_at IS NULL", (_now(), user.user_id))
-        return allowed
+def desktop_local_identity(tenant_id: str, user_id: str) -> CurrentUserContext | None:
+    """Match a background binding only against the current live desktop lease."""
+    from ..maintenance.runtime import background_allowed, current
+    from .desktop_identity import verify
+
+    owner = current()
+    if not _desktop_single_user():
+        return None
+    if not owner or owner.root != _storage_base().parent or not background_allowed():
+        raise HTTPException(403, "Desktop owner unavailable")
+    try:
+        tenant, user = verify(owner, live=True)
+    except (RuntimeError, OSError, sqlite3.Error) as exc:
+        raise HTTPException(403, "Desktop owner unavailable") from exc
+    if (tenant, user) != (tenant_id, user_id):
+        raise HTTPException(403, "Desktop binding mismatch")
+    return CurrentUserContext(user, tenant, "", "本机工作区", "owner")
 
 
-def _desktop_password_setup_pending(conn: sqlite3.Connection, user: CurrentUserContext) -> bool:
-    return conn.execute("""
-        SELECT 1 FROM desktop_default_identity
-        WHERE tenant_id=? AND user_id=? AND automatic_entry=1 AND password_configured=0
-    """, (user.tenant_id, user.user_id)).fetchone() is not None
-
-
-def desktop_password_setup_pending(user: CurrentUserContext) -> bool:
-    with _connect() as conn:
-        return _desktop_password_setup_pending(conn, user)
+def _legacy_mutation_only():
+    if configured() or _desktop_single_user():
+        raise HTTPException(403, "请使用本站的账号管理入口")
 
 
 def change_account_password(user: CurrentUserContext, new_password: str, current_password: str,
-                            *, automatic_identity: bool, session_id: str) -> None:
+                            *, session_id: str) -> None:
+    _legacy_mutation_only()
     if not user.email or user.tenant_status != "active":
         raise HTTPException(403, "请使用有效的登录账号")
     if len(new_password) < 12:
@@ -376,27 +373,11 @@ def change_account_password(user: CurrentUserContext, new_password: str, current
         row = conn.execute("SELECT password_hash FROM users WHERE id=? AND status='active'", (user.user_id,)).fetchone()
         if row is None:
             raise HTTPException(403, "账号不可用")
-        initial_setup = automatic_identity and _desktop_password_setup_pending(conn, user)
-        if not initial_setup and not _verify_password(current_password, row["password_hash"]):
+        if not _verify_password(current_password, row["password_hash"]):
             raise HTTPException(403, "当前密码不正确")
         conn.execute("UPDATE users SET password_hash=?, updated_at=? WHERE id=?",
                      (_hash_password(new_password), _now(), user.user_id))
-        if _desktop_single_user():
-            conn.execute("UPDATE desktop_default_identity SET password_configured=1 WHERE user_id=?", (user.user_id,))
         conn.execute("DELETE FROM auth_sessions WHERE user_id=? AND id<>?", (user.user_id, session_id))
-
-
-def previously_used_desktop_accounts() -> list[str]:
-    if not auth_required():
-        return []
-    ensure_auth_store()
-    with _connect() as conn:
-        return [row["email"] for row in conn.execute("""
-            SELECT u.email FROM users u WHERE u.status='active' AND u.last_login_at IS NOT NULL
-              AND EXISTS (SELECT 1 FROM tenant_memberships m JOIN tenants t ON t.id=m.tenant_id
-                          WHERE m.user_id=u.id AND m.status='active' AND t.status='active')
-            ORDER BY u.last_login_at DESC, u.email
-        """)]
 
 
 def _ensure_bootstrap_user(conn: sqlite3.Connection) -> None:
@@ -449,6 +430,7 @@ def create_user_account(
     role: str = "member",
     user_id: str = "",
 ) -> CurrentUserContext:
+    _legacy_mutation_only()
     ensure_auth_store()
     normalized_email = str(email or "").strip().lower()
     if "@" not in normalized_email or len(normalized_email) > 320:
@@ -520,6 +502,7 @@ def create_user_account(
 
 
 def authenticate(email: str, password: str) -> CurrentUserContext:
+    _legacy_mutation_only()
     ensure_auth_store()
     normalized_email = str(email or "").strip().lower()
     with _AUTH_LOCK:
@@ -562,9 +545,20 @@ def authenticate(email: str, password: str) -> CurrentUserContext:
             )
 
 
+def _login_generation() -> str:
+    """Restoring an old auth database must not revalidate its session cookies."""
+    from ..maintenance.runtime import current
+    from ..maintenance.paths import digest
+    owner = current()
+    if not owner or not owner.state["cycle"]:
+        return ""
+    return digest([owner.state["instance_id"], owner.state["cycle"]])[:24] + "."
+
+
 def create_login_session(user: CurrentUserContext) -> str:
+    _legacy_mutation_only()
     ensure_auth_store()
-    session_id = secrets.token_urlsafe(32)
+    session_id = _login_generation() + secrets.token_urlsafe(32)
     now = _now()
     with _AUTH_LOCK:
         with _connect() as conn:
@@ -577,6 +571,7 @@ def create_login_session(user: CurrentUserContext) -> str:
 
 
 def clear_login_session(session_id: str) -> None:
+    _legacy_mutation_only()
     if not session_id:
         return
     ensure_auth_store()
@@ -587,7 +582,11 @@ def clear_login_session(session_id: str) -> None:
 
 
 def user_from_session_id(session_id: str, *, touch: bool = True) -> Optional[CurrentUserContext]:
-    if not session_id:
+    if configured():
+        from .site_identity import identify
+        who = identify(session_id)
+        return who.user if who and who.user.tenant_id else None
+    if not session_id or not session_id.startswith(_login_generation()):
         return None
     if touch:
         ensure_auth_store()
@@ -609,8 +608,9 @@ def user_from_session_id(session_id: str, *, touch: bool = True) -> Optional[Cur
             if row is None:
                 return None
             if float(row["expires_at"] or 0) <= now:
-                conn.execute("DELETE FROM auth_sessions WHERE id = ?", (session_id,))
-                conn.commit()
+                if touch:
+                    conn.execute("DELETE FROM auth_sessions WHERE id = ?", (session_id,))
+                    conn.commit()
                 return None
             if touch:
                 conn.execute("UPDATE auth_sessions SET last_seen_at = ? WHERE id = ?", (now, session_id))
@@ -634,6 +634,8 @@ def current_user_from_request(request: Request) -> Optional[CurrentUserContext]:
     existing = getattr(request.state, "current_user", None)
     if isinstance(existing, CurrentUserContext):
         return existing
+    if _desktop_single_user():
+        return None
     user = user_from_session_id(str(request.cookies.get(auth_cookie_name()) or ""))
     if user is not None:
         request.state.current_user = user
@@ -644,9 +646,14 @@ def current_user_from_websocket(websocket: WebSocket) -> Optional[CurrentUserCon
     # 与 HTTP 保持一致：关闭鉴权时不让陈旧 Cookie 影响本地 WebSocket 会话。
     if not auth_required():
         return None
+    if configured():
+        who = getattr(websocket.state, "site_principal", None)
+        return who.user if who and who.valid() else None
     gate = getattr(websocket.state, "desktop_gate", None)
-    if gate and getattr(websocket.state, "desktop_default_identity", False):
-        return gate.local_user if gate.automatic_entry else None
+    if gate:
+        return gate.local_user
+    if _desktop_single_user():
+        return None
     return user_from_session_id(str(websocket.cookies.get(auth_cookie_name()) or ""),
                                 touch=not getattr(websocket.state, "current_user", None))
 
@@ -778,6 +785,7 @@ def create_tenant(
     tenant_id: str,
     name: str,
 ) -> dict[str, Any]:
+    _legacy_mutation_only()
     ensure_auth_store()
     raw_tenant_id = str(tenant_id or "").strip()
     normalized_tenant = workdir_utils.sanitize_owner_id(raw_tenant_id, "")
@@ -832,6 +840,7 @@ def update_tenant_name(
     tenant_id: str,
     name: str,
 ) -> dict[str, Any]:
+    _legacy_mutation_only()
     normalized_name = str(name or "").strip()[:200]
     if not normalized_name:
         raise HTTPException(400, "Tenant name is required")
@@ -855,6 +864,7 @@ def set_tenant_status(
     tenant_id: str,
     status: str,
 ) -> dict[str, Any]:
+    _legacy_mutation_only()
     normalized_status = str(status or "").strip().lower()
     if normalized_status not in {"active", "inactive"}:
         raise HTTPException(400, "Tenant status must be active or inactive")
@@ -883,6 +893,7 @@ def switch_login_session_tenant(
     user_id: str,
     tenant_id: str,
 ) -> CurrentUserContext:
+    _legacy_mutation_only()
     ensure_auth_store()
     with _AUTH_LOCK, _connect() as conn:
         membership = _tenant_membership(conn, tenant_id, user_id)
@@ -1031,6 +1042,7 @@ def add_tenant_member(
     name: str = "",
     user_id: str = "",
 ) -> dict[str, Any]:
+    _legacy_mutation_only()
     ensure_auth_store()
     normalized_email = str(email or "").strip().lower()
     if "@" not in normalized_email or len(normalized_email) > 320:
@@ -1113,6 +1125,7 @@ def update_tenant_member_role(
     user_id: str,
     role: str,
 ) -> dict[str, Any]:
+    _legacy_mutation_only()
     normalized_role = str(role or "").strip().lower()
     if normalized_role not in {"member", "admin", "owner"}:
         raise HTTPException(400, "Role must be member, admin or owner")
@@ -1157,6 +1170,7 @@ def remove_tenant_member(
     tenant_id: str,
     user_id: str,
 ) -> None:
+    _legacy_mutation_only()
     if actor_user_id == user_id:
         raise HTTPException(409, "Use another owner to remove your own membership")
     with _AUTH_LOCK, _connect() as conn:
@@ -1188,6 +1202,7 @@ def validate_tenant_deletion(
     current_tenant_id: str,
     tenant_id: str,
 ) -> None:
+    _legacy_mutation_only()
     with _AUTH_LOCK, _connect() as conn:
         membership = _require_target_tenant_role(conn, actor_user_id, tenant_id, {"owner"})
         if str(membership["tenant_status"] or "") != "inactive":
@@ -1197,6 +1212,7 @@ def validate_tenant_deletion(
 
 
 def delete_tenant_record(*, actor_user_id: str, tenant_id: str) -> None:
+    _legacy_mutation_only()
     with _AUTH_LOCK, _connect() as conn:
         _require_target_tenant_role(conn, actor_user_id, tenant_id, {"owner"})
         conn.execute("DELETE FROM auth_sessions WHERE tenant_id = ?", (tenant_id,))

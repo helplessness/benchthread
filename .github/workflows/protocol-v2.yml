@@ -3,110 +3,58 @@ name: Protocol v2
 on:
   pull_request:
     paths:
-      - "plugins/paper_research_workflow/**"
-      - "tcode_agent/server/wiki*.py"
-      - "tcode_agent/server/goal*.py"
-      - "tcode_agent/evidence/**"
-      - "tests/test_*.py"
-      - "tcode_agent/session/**"
-      - "tcode_agent/runtime/fast_decisions.py"
-      - "tcode_agent/tools/path_policy.py"
-      - "tcode_agent/protocol/**"
-      - "tcode_agent/adapters/**"
-      - "tcode_agent/agui/**"
-      - "tcode_agent/external_harness/**"
-      - "tcode_agent/harness/**"
-      - "tcode_agent/learning/**"
-      - "tcode_agent/guard/**"
-      - "tcode_agent/runtime/goal_evidence.py"
-      - "tcode_agent/runtime/read_material.py"
-      - "evals/run_eval.py"
-      - "evals/datasets/*_smoke.jsonl"
-      - "evals/run_improvement_eval.py"
-      - "evals/core/improvement_claims.py"
-      - "evals/graders/evidence_trace.py"
-      - "tcode_agent/mcp/**"
-      - "config/templates/mcp_agent_config.example.json"
-      - "tcode_agent/presentation/media.py"
-      - "tcode_agent/runtime/agent_backend.py"
-      - "tcode_agent/runtime/gateway.py"
-      - "tcode_agent/runtime/interaction_store.py"
-      - "tcode_agent/runtime/run_coordinator.py"
-      - "tcode_agent/runtime/model_policy.py"
-      - "tcode_agent/server/**"
-      - "tcode_agent/plugins/contracts/**"
-      - "scripts/dshlib/sdk_readiness.py"
-      - "scripts/generate_web_protocol.py"
-      - "scripts/verify_release_artifacts.py"
-      - "scripts/validate_agui_release.sh"
+      - "tcode_agent/**"
+      - "tests/**"
       - "web/**"
-      - "packages/tcode-agui-client/**"
-      - "examples/agui-copilotkit/**"
-      - "examples/agui-http-agent/**"
-      - "examples/mcp_apps_server/**"
-      - "examples/agent-backend-adapter/**"
-      - "examples/harness-adapter/**"
+      - "desktop/**"
+      - "plugins/**"
+      - "config/**"
+      - "scripts/**"
+      - "examples/**"
+      - "packages/**"
+      - "evals/**"
+      - "packaging/**"
       - "docs/agui/**"
       - "docs/README.md"
       - "README.md"
       - "LICENSE"
       - "pyproject.toml"
+      - "requirements*"
+      - "uv.lock"
       - "MANIFEST.in"
       - "VERSION"
+      - "Dockerfile"
+      - "compose.yaml"
+      - ".dockerignore"
+      - ".gitignore"
       - ".github/workflows/protocol-v2.yml"
   push:
     branches: [main]
     paths:
-      - "plugins/paper_research_workflow/**"
-      - "tcode_agent/server/wiki*.py"
-      - "tcode_agent/server/goal*.py"
-      - "tcode_agent/evidence/**"
-      - "tests/test_*.py"
-      - "tcode_agent/session/**"
-      - "tcode_agent/runtime/fast_decisions.py"
-      - "tcode_agent/tools/path_policy.py"
-      - "tcode_agent/protocol/**"
-      - "tcode_agent/adapters/**"
-      - "tcode_agent/agui/**"
-      - "tcode_agent/external_harness/**"
-      - "tcode_agent/harness/**"
-      - "tcode_agent/learning/**"
-      - "tcode_agent/guard/**"
-      - "tcode_agent/runtime/goal_evidence.py"
-      - "tcode_agent/runtime/read_material.py"
-      - "evals/run_eval.py"
-      - "evals/datasets/*_smoke.jsonl"
-      - "evals/run_improvement_eval.py"
-      - "evals/core/improvement_claims.py"
-      - "evals/graders/evidence_trace.py"
-      - "tcode_agent/mcp/**"
-      - "config/templates/mcp_agent_config.example.json"
-      - "tcode_agent/presentation/media.py"
-      - "tcode_agent/runtime/agent_backend.py"
-      - "tcode_agent/runtime/gateway.py"
-      - "tcode_agent/runtime/interaction_store.py"
-      - "tcode_agent/runtime/run_coordinator.py"
-      - "tcode_agent/runtime/model_policy.py"
-      - "tcode_agent/server/**"
-      - "tcode_agent/plugins/contracts/**"
-      - "scripts/dshlib/sdk_readiness.py"
-      - "scripts/generate_web_protocol.py"
-      - "scripts/verify_release_artifacts.py"
-      - "scripts/validate_agui_release.sh"
+      - "tcode_agent/**"
+      - "tests/**"
       - "web/**"
-      - "packages/tcode-agui-client/**"
-      - "examples/agui-copilotkit/**"
-      - "examples/agui-http-agent/**"
-      - "examples/mcp_apps_server/**"
-      - "examples/agent-backend-adapter/**"
-      - "examples/harness-adapter/**"
+      - "desktop/**"
+      - "plugins/**"
+      - "config/**"
+      - "scripts/**"
+      - "examples/**"
+      - "packages/**"
+      - "evals/**"
+      - "packaging/**"
       - "docs/agui/**"
       - "docs/README.md"
       - "README.md"
       - "LICENSE"
       - "pyproject.toml"
+      - "requirements*"
+      - "uv.lock"
       - "MANIFEST.in"
       - "VERSION"
+      - "Dockerfile"
+      - "compose.yaml"
+      - ".dockerignore"
+      - ".gitignore"
       - ".github/workflows/protocol-v2.yml"
 
 permissions:
@@ -119,11 +67,27 @@ jobs:
       PYTHONPATH: .
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
+      # C1 also exercises the real Node broker with Python clients.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - run: python -m pip install -e '.[dev]' -e examples/harness-adapter
+      - name: Verify regression routing and default pytest collection
+        run: python scripts/p0_ci.py preflight --report build/p0-inputs.json
+      - name: Check deployed workspace reservations without starting containers
+        run: python scripts/p0_ci.py compose --report build/p0-compose.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p0-inputs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/p0-*.json
+          if-no-files-found: error
       - run: python scripts/generate_web_protocol.py --check
       - run: python scripts/dsh.py contracts --check
       - name: Check public Python regressions
@@ -163,12 +127,40 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: python -m pip install -e ..
+      # modelGif.test.ts skips its independent GIF decoder without Pillow.
+      - run: python -m pip install -e .. 'Pillow>=10.3'
       - run: npm ci
       - run: npm run check:stage4
       - run: npm test
       - run: npm run build
       - run: diff -qr -x .DS_Store dist ../tcode_agent/server/static
+
+  desktop:
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm test
+
+  artifact-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install './packages/artifact-sdk[test,server,example]'
+      - run: python -m pip check
+      - run: python -m pytest -q -rs packages/artifact-sdk/tests
 
   examples:
     runs-on: ubuntu-latest

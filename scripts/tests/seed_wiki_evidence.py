@@ -149,41 +149,43 @@ if __name__ == "__main__":
             and json.loads(marker.read_text())["isolated"] is True
             and dest.is_relative_to(root / "runtime/workdirs") and dest.is_dir()):
         raise ValueError("Only isolated Desktop workspaces are accepted")
-    if sys.argv[3:] in (["--running"], ["--failed"]):
-        wiki = PaperWikiStore(library_root=dest / ".tcode/plugins/paper_research_workflow/library",
-                              workdir=str(dest), vector_search_enabled=False)
-        job_id = "wiki-job-e2e"
-        failed = sys.argv[3] == "--failed"
-        if not failed:
-            wiki.create_job(job_id=job_id, job_type="compile_document", payload={"doc_id": "e2e-document"})
-        wiki.update_job(job_id, status="failed" if failed else "running", progress=.42,
-                        message="任务中断" if failed else "校对资料中")
-    elif sys.argv[3:] == ["--source-review"]:
-        source_review_fixture(PaperWikiStore(library_root=dest / ".tcode/plugins/paper_research_workflow/library",
-                                            workdir=str(dest), vector_search_enabled=False))
-    elif sys.argv[3:] == ["--pending"]:
-        pending_on_second_page(PaperWikiStore(
-            library_root=dest / ".tcode/plugins/paper_research_workflow/library",
-            workdir=str(dest), vector_search_enabled=False,
-        ))
-    elif sys.argv[3:] == ["--later-proposals"]:
-        wiki = PaperWikiStore(library_root=dest / ".tcode/plugins/paper_research_workflow/library",
-                              workdir=str(dest), vector_search_enabled=False)
-        for n in range(101):
-            wiki.stage_proposal(operations=[{"type": "upsert_page", "page": {
-                "page_type": "reading", "title": f"后续提案 {n}", "claims": [{"statement": f"记录 {n}。"}],
-            }}], trigger_kind="manual", trigger_doc_ids=[], created_by="fixture", require_evidence=False)
-    elif sys.argv[3:] == ["--indirect"]:
-        wiki = PaperWikiStore(library_root=dest / ".tcode/plugins/paper_research_workflow/library",
-                              workdir=str(dest), vector_search_enabled=False)
-        ambiguous_reading(wiki)
-    elif sys.argv[3:] == ["--missing"]:
-        wiki = PaperWikiStore(library_root=dest / ".tcode/plugins/paper_research_workflow/library",
-                              workdir=str(dest), vector_search_enabled=False)
-        cid, = wiki.claim_evidence("reading-alpha")["requested_evidence_ids"]
-        if not cid.endswith(":table:table_1_page_2"):
-            raise ValueError("Not a test citation")
-        EvidenceStore.delete_many([cid], workdir=str(dest))
-    else:
-        wiki, _, doc, eid = seed(dest)
-        verification_fixture(wiki, doc, eid)
+    from .desktop_evidence_fixture import synthetic_evidence
+    with synthetic_evidence(dest):
+        if sys.argv[3:] in (["--running"], ["--failed"]):
+            wiki = PaperWikiStore(library_root=dest / ".tcode/plugins/paper_research_workflow/library",
+                                  workdir=str(dest), vector_search_enabled=False)
+            job_id = "wiki-job-e2e"
+            failed = sys.argv[3] == "--failed"
+            if not failed:
+                wiki.create_job(job_id=job_id, job_type="compile_document", payload={"doc_id": "e2e-document"})
+            wiki.update_job(job_id, status="failed" if failed else "running", progress=.42,
+                            message="任务中断" if failed else "校对资料中")
+        elif sys.argv[3:] == ["--source-review"]:
+            source_review_fixture(PaperWikiStore(library_root=dest / ".tcode/plugins/paper_research_workflow/library",
+                                                workdir=str(dest), vector_search_enabled=False))
+        elif sys.argv[3:] == ["--pending"]:
+            pending_on_second_page(PaperWikiStore(
+                library_root=dest / ".tcode/plugins/paper_research_workflow/library",
+                workdir=str(dest), vector_search_enabled=False,
+            ))
+        elif sys.argv[3:] == ["--later-proposals"]:
+            wiki = PaperWikiStore(library_root=dest / ".tcode/plugins/paper_research_workflow/library",
+                                  workdir=str(dest), vector_search_enabled=False)
+            for n in range(101):
+                wiki.stage_proposal(operations=[{"type": "upsert_page", "page": {
+                    "page_type": "reading", "title": f"后续提案 {n}", "claims": [{"statement": f"记录 {n}。"}],
+                }}], trigger_kind="manual", trigger_doc_ids=[], created_by="fixture", require_evidence=False)
+        elif sys.argv[3:] == ["--indirect"]:
+            wiki = PaperWikiStore(library_root=dest / ".tcode/plugins/paper_research_workflow/library",
+                                  workdir=str(dest), vector_search_enabled=False)
+            ambiguous_reading(wiki)
+        elif sys.argv[3:] == ["--missing"]:
+            wiki = PaperWikiStore(library_root=dest / ".tcode/plugins/paper_research_workflow/library",
+                                  workdir=str(dest), vector_search_enabled=False)
+            cid, = wiki.claim_evidence("reading-alpha")["requested_evidence_ids"]
+            if not cid.endswith(":table:table_1_page_2"):
+                raise ValueError("Not a test citation")
+            EvidenceStore.delete_many([cid], workdir=str(dest))
+        else:
+            wiki, _, doc, eid = seed(dest)
+            verification_fixture(wiki, doc, eid)

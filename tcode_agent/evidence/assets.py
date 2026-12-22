@@ -83,20 +83,29 @@ def _check_assets(record, *, root: Path, verify: bool, verified_paths: set[str] 
             issue('info', 'asset_remote_not_checked')
             continue
         target = Path(raw).expanduser()
-        target = (root / target).resolve() if not target.is_absolute() else target.resolve()
+        from .. import desktop_scope
         try:
+            if desktop_scope.managed():
+                target = desktop_scope.locator(root, raw)
+            else:
+                target = (root / target).resolve() if not target.is_absolute() else target.resolve()
             relative = target.relative_to(root).as_posix()
         except ValueError:
             issue('error', 'asset_outside_workspace')
             continue
         checked += 1
         try:
+            expected = _expected_digest(record, raw)
+            if desktop_scope.managed():
+                expected = _expected_digest(record, relative)
+                if not expected:
+                    issue("error", "asset_hash_mismatch")
+                    continue
             try:
                 fd, before = open_regular_file_no_symlinks(target, canonical=True)
             except ValueError:
                 issue('error', 'asset_missing')
                 continue
-            expected = _expected_digest(record, raw)
             with os.fdopen(fd, 'rb') as stream:
                 connection = cache_connection()
                 cached = connection.execute('SELECT baseline,observed,size,mtime_ns FROM evidence_asset_checks WHERE path=?', (relative,)).fetchone()
@@ -138,3 +147,28 @@ def _check_assets(record, *, root: Path, verify: bool, verified_paths: set[str] 
             issue('warn', 'asset_unreadable')
     return {'file_count': len(paths), 'checked_file_count': checked, 'verified_file_count': verified,
             'truncated': len(paths) > limit, 'issues': issues}
+
+
+def bind_assets(record, workdir):
+    """Freeze local file digests before publication. Do not borrow a later baseline."""
+    from .. import desktop_scope
+    from ..tools.file_inspection import open_regular_file_no_symlinks
+
+    owner = desktop_scope.scope(workdir)
+    desktop_scope.require(record.metadata.get("desktop_owner", owner) == owner, "evidence_owner_mismatch")
+    found = {}
+    for raw in asset_paths(record):
+        if urlparse(raw).scheme in ("http", "https", "data"):
+            continue
+        target = desktop_scope.locator(workdir, raw)
+        key = target.relative_to(workdir).as_posix()
+        fd, before = open_regular_file_no_symlinks(target, canonical=True)
+        with os.fdopen(fd, "rb") as stream:
+            checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+            desktop_scope.require(_file_version(before) == _file_version(os.fstat(fd)))
+        expected = _expected_digest(record, raw) or _expected_digest(record, key)
+        desktop_scope.require(not expected or expected == checksum, "evidence_asset_mismatch")
+        found[key] = checksum
+        if raw == record.source_path:
+            record.source_path = key
+    record.metadata.update(desktop_owner=owner, asset_sha256=found)

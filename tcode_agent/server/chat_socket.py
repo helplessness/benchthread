@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 
 from ..agent.agents import BuiltinAgents
@@ -75,7 +75,7 @@ from .workspace_scope import (
     _infer_workdir_from_resource_context,
     _resolve_requested_workdir_for_session,
     _resolve_session_workdir,
-    _runtime_session_matches_context,
+    _session_for_start,
     _session_owner_kwargs,
     _workdir_name_from_path,
     _workspace_context_from_websocket,
@@ -196,7 +196,10 @@ async def websocket_chat(websocket: WebSocket):
 
     if not await authorize_socket_command(websocket):
         return
-    await websocket.accept()
+    if getattr(websocket.state, "site_principal", None):
+        await websocket.accept(subprotocol="tcode-v1")
+    else:
+        await websocket.accept()
 
     session_id = None
     transport = ChatTransport(websocket)
@@ -278,7 +281,16 @@ async def websocket_chat(websocket: WebSocket):
             except ChatInputLimitError as exc:
                 await websocket.send_json(exc.as_websocket_event())
                 continue
-            request = json.loads(data)
+            if getattr(websocket.state, "site_principal", None):
+                from ..protocol.inference import decode
+                try:
+                    request = decode(data)
+                except (ValueError, TypeError, RecursionError):
+                    await websocket.send_json({"type": "error", "code": "invalid_request",
+                                               "error": "请求格式无效，请核对后重新发送。", "done": True})
+                    continue
+            else:
+                request = json.loads(data)
             if not isinstance(request, dict):
                 await websocket.send_json(
                     ChatInputLimitError(
@@ -288,6 +300,32 @@ async def websocket_chat(websocket: WebSocket):
                         message="聊天请求必须是 JSON 对象。",
                     ).as_websocket_event()
                 )
+                continue
+            from ..session import preflight
+            from ..maintenance.runtime import background_allowed
+            from ..runtime.async_completion import async_continuation_identifier
+            sid = str(request.get("session_id") or "").strip()
+            from . import site_history
+            if site_history.configured() and site_history.restricted(request):
+                await websocket.send_json({"type": "error", "code": "capability_disabled",
+                                           "error": "本站共享资料仅供单独阅读", "done": True})
+                continue
+            if sid and not await asyncio.to_thread(preflight.visible, sid):
+                await websocket.send_json({
+                    "type": "error", "error": "会话不可用或需要离线核验",
+                    "code": "session_unavailable", "request_id": request.get("request_id"),
+                })
+                continue
+            if not background_allowed() and (
+                request.get("use_swarms") or request.get("route_symphony_on_mcp_tool")
+                or request.get("runtime_id") not in (None, "", "tcode-native")
+                or request.get("scheduler_mode") not in (None, "", "supervisor")
+                or request.get("async_continuation_id")
+                or async_continuation_identifier(str(request.get("message") or ""))
+                or request.get("workflow_run_id") or request.get("goal_mode")
+            ):
+                await websocket.send_json({"type": "error", "code": "capability_disabled",
+                                           "error": "本站仅开放基础聊天", "done": True})
                 continue
             print(
                 "[WS] Received frame: "
@@ -348,8 +386,13 @@ async def websocket_chat(websocket: WebSocket):
                     after_sequence = max(0, int(request.get("after_sequence", 0) or 0))
                 except (TypeError, ValueError):
                     after_sequence = 0
-                replay_window = await transport.adapter.replay_after(after_sequence)
-                if replay_window.gap or not replay_window.events:
+                # Never send a named site's old frames. Advance the cursor with
+                # a fresh snapshot of the currently authorized transcript.
+                if site_history.configured():
+                    replay_window = replay_emitter.replay.after(replay_session_id, after_sequence)
+                else:
+                    replay_window = await transport.adapter.replay_after(after_sequence)
+                if site_history.configured() or replay_window.gap or not replay_window.events:
                     await replay_emitter.emit(
                         "messages.snapshot",
                         messages=serialize_runtime_messages(replay_session),
@@ -359,7 +402,7 @@ async def websocket_chat(websocket: WebSocket):
                                     "requested_after": after_sequence,
                                     "oldest_sequence": replay_window.oldest_sequence,
                                     "latest_sequence": replay_window.latest_sequence,
-                                    "buffer_gap": replay_window.gap,
+                                    "buffer_gap": site_history.configured() or replay_window.gap,
                                 }
                             }
                         },
@@ -519,21 +562,22 @@ async def websocket_chat(websocket: WebSocket):
             )
             resource_session_id = str(request.get("session_id") or "").strip() or str(uuid.uuid4())
             request["session_id"] = resource_session_id
-            session_id = resource_session_id
-            resource_workdir = ""
-            resource_persisted = None
-            resource_runtime = None
+            # Never attach an emitter, claim a turn or schedule disconnect
+            # cleanup for someone else's id, even on a cold process.
             try:
-                resource_persisted = await SessionManager.get(
-                    resource_session_id,
-                    **session_owner,
+                resource_persisted = await _session_for_start(
+                    resource_session_id, workspace_context,
+                    include_workspace=bool(requested_workspace_id or requested_workdir_name),
                 )
                 resource_runtime = ServerState.sessions.get(resource_session_id)
-                if not _runtime_session_matches_context(
-                    resource_runtime,
-                    workspace_context,
-                ):
-                    resource_runtime = None
+                bound = str(getattr(resource_persisted, "workspace_id", "")
+                            or (resource_runtime or {}).get("workspace_id") or "").strip()
+                if bound and bound != workspace_context.workspace_id:
+                    workspace_context = workdir_utils.resolve_workspace_context(
+                        **session_owner, workspace_id=bound,
+                    )
+                    session_workspace_owner = _session_owner_kwargs(workspace_context, include_workspace=True)
+                    workdir_utils.assert_workspace_active(ServerState.get_workdir(), workspace_context)
                 resource_persisted_workdir = str(
                     getattr(resource_persisted, "workdir", "") or ""
                 ).strip()
@@ -562,27 +606,67 @@ async def websocket_chat(websocket: WebSocket):
                         workspace_context,
                     )
                 )
-            except Exception:
-                resource_workdir = ServerState.get_workdir()
+            except HTTPException:
+                await transport.send_raw_json({
+                    "type": "error", "code": "session_not_found",
+                    "error": "Session not found or inaccessible",
+                    "session_id": resource_session_id, "done": True,
+                })
+                await websocket.close(code=1000)
+                return
 
+            session_id = resource_session_id
             if cancelling:
                 # Stop frames normally carry only a session ID. Validate the
                 # owner-bound session *before* touching cancellation state;
                 # the user's default workspace may have been purged.
-                bound = str(getattr(resource_persisted, "workspace_id", "")
-                            or (resource_runtime or {}).get("workspace_id") or "").strip()
-                if ((resource_persisted is None and resource_runtime is None)
-                        or (bound and (requested_workspace_id or requested_workdir_name)
-                            and bound != workspace_context.workspace_id)):
+                if resource_persisted is None and resource_runtime is None:
+                    session_id = None
                     await websocket.send_json({"type": "error", "error": "Session not found or inaccessible",
-                                               "session_id": session_id, "done": True})
+                                               "session_id": resource_session_id, "done": True})
                     continue
-                if bound:
-                    workspace_context = workdir_utils.resolve_workspace_context(
-                        **session_owner, workspace_id=bound,
-                    )
-                    session_workspace_owner = _session_owner_kwargs(workspace_context, include_workspace=True)
                 workdir_utils.assert_workspace_active(ServerState.get_workdir(), workspace_context)
+
+            from . import site_turns
+            site_send = None
+
+            async def reject_site_turn(exc):
+                data = {"type": "error", "code": exc.code, "reason_code": exc.code, "error": str(exc),
+                        "session_id": session_id, "request_id": client_request_id, "done": True}
+                if exc.code == "duplicate":
+                    data["receipt"] = await asyncio.to_thread(
+                        site_turns.receipt, resource_persisted, client_request_id)
+                await websocket.send_json(data)
+                await websocket.close(code=1000)
+
+            if (not cancelling and getattr(websocket.state, "site_principal", None)
+                    and not request.get("async_continuation_id")):
+                try:
+                    site_send = await asyncio.to_thread(site_turns.prepare, resource_persisted, request)
+                except site_turns.Conflict as exc:
+                    await reject_site_turn(exc)
+                    return
+
+            harness_scope = dict(
+                owner_key=f"{workspace_context.tenant_id}:{workspace_context.user_id}",
+                workspace_id=workspace_context.workspace_id,
+                session_id=session_id,
+                session_metadata=dict(getattr(resource_persisted, "metadata", {}) or {}),
+            )
+            harness_state = None
+            if not cancelling and not background_allowed():
+                # Check the server binding before attaching replay or clearing Stop.
+                # A missing runtime in the frame does not mean the session is native.
+                harness_state = harness_api.harness_handoff_store.get_state(**harness_scope)
+                requested_runtime_id = harness_state.get("current_runtime_id")
+                if (requested_runtime_id != "tcode-native" or harness_state.get("pending_handoff_id")
+                        or harness_state.get("preparing_operation_id")):
+                    await transport.send_raw_json({
+                        "type": "error", "code": "capability_disabled", "done": True,
+                        "error": "本站暂停外部运行与会话交接", "session_id": session_id,
+                    })
+                    await websocket.close(code=1000)
+                    return
 
             if use_protocol_v2:
                 emitter = RuntimeEventEmitter(
@@ -608,10 +692,11 @@ async def websocket_chat(websocket: WebSocket):
             # above also prevents a socket from cancelling another tenant's run.
             if cancelling:
                 ServerState.mark_session_cancelled(session_id)
-                await run_coordinator.cancel_active(
-                    owner_key=f"{workspace_context.tenant_id}:{workspace_context.user_id}",
-                    session_id=session_id,
-                )
+                if background_allowed():
+                    await run_coordinator.cancel_active(
+                        owner_key=f"{workspace_context.tenant_id}:{workspace_context.user_id}",
+                        session_id=session_id,
+                    )
                 if (
                     resource_persisted is not None or resource_runtime is not None
                 ) and ServerState.is_running(session_id):
@@ -636,45 +721,30 @@ async def websocket_chat(websocket: WebSocket):
             # session after Stop. Background guidance must not do this itself.
             ServerState.clear_session_cancelled(session_id)
 
-            try:
-                if not requested_runtime_id:
-                    resolved_harness_state = (
-                        harness_api.harness_handoff_store.get_state(
-                            owner_key=(
-                                f"{workspace_context.tenant_id}:"
-                                f"{workspace_context.user_id}"
-                            ),
-                            workspace_id=workspace_context.workspace_id,
-                            session_id=session_id,
-                            session_metadata=(
-                                dict(getattr(resource_persisted, "metadata", {}) or {})
-                                if resource_persisted is not None
-                                else None
-                            ),
-                        )
+            if harness_state is None:
+                try:
+                    if not requested_runtime_id:
+                        current = harness_api.harness_handoff_store.get_state(**harness_scope)
+                        requested_runtime_id = str(current.get("current_runtime_id") or "tcode-native")
+                    harness_state = harness_api.harness_handoff_store.assert_run_allowed(
+                        runtime_id=requested_runtime_id, **harness_scope,
                     )
-                    requested_runtime_id = str(
-                        resolved_harness_state.get("current_runtime_id")
-                        or "tcode-native"
-                    )
-                harness_state = harness_api.harness_handoff_store.assert_run_allowed(
-                    owner_key=(
-                        f"{workspace_context.tenant_id}:{workspace_context.user_id}"
-                    ),
-                    workspace_id=workspace_context.workspace_id,
-                    session_id=session_id,
-                    runtime_id=requested_runtime_id,
-                    session_metadata=(
-                        dict(getattr(resource_persisted, "metadata", {}) or {})
-                        if resource_persisted is not None
-                        else None
-                    ),
-                )
-            except Exception as exc:
-                code = str(getattr(exc, "code", "invalid_runtime_transition"))
-                raise RuntimeError(f"{code}: {exc}") from exc
+                except Exception as exc:
+                    code = str(getattr(exc, "code", "invalid_runtime_transition"))
+                    raise RuntimeError(f"{code}: {exc}") from exc
 
-            from ..runtime.async_completion import async_continuation_identifier
+            from . import desktop_inference
+            from ..providers.site import InferenceError
+            try:
+                inference_plan = await desktop_inference.prepare(
+                    websocket, workspace_context, session_id, request, client_request_id,
+                    requested_model_ref, requested_runtime_id)
+            except (HTTPException, ValueError, TypeError, KeyError, InferenceError) as exc:
+                err = exc if isinstance(exc, InferenceError) else InferenceError("context_stale")
+                await websocket.send_json({"type": "error", "code": err.code, "error": str(err), "done": True})
+                await websocket.close(code=1000)
+                return
+
             resume_identifier = str(request.get("async_continuation_id") or async_continuation_identifier(message)).strip()
             if resume_identifier:
                 from ..runtime.async_resume import active_resume, claim_resume
@@ -694,8 +764,29 @@ async def websocket_chat(websocket: WebSocket):
                     return
 
             from ..runtime.async_resume import active_origin
-            origin_token = active_origin.set({"session_id": session_id, "request_id": client_request_id,
-                "request": message, "message_id": str(uuid.uuid4())})
+            draft_message_id = None
+
+            async def bind_admitted_turn() -> bool:
+                # Reserve only after admission. A rejected round, busy session
+                # or capacity refusal must leave the editor able to restore.
+                nonlocal origin_token, draft_message_id
+                if "desktop_draft" in request:
+                    from .desktop_drafts import claim
+                    from fastapi import HTTPException as DraftError
+                    try:
+                        draft_message_id = await asyncio.to_thread(
+                            claim, websocket, workspace_context, session_id, client_request_id,
+                            request["desktop_draft"], validate_chat_message(request.get("message", "")),
+                        )
+                    except DraftError:
+                        await websocket.send_json({"type": "error", "code": "draft_not_reserved",
+                                                   "error": "草稿或本机窗口已变化，请核对原稿。", "done": True})
+                        await websocket.close(code=1000)
+                        return False
+                message_id = draft_message_id or str(uuid.uuid4())
+                origin_token = active_origin.set({"session_id": session_id, "request_id": client_request_id,
+                    "request": message, "message_id": message_id})
+                return True
 
             selected_round = None
             if request.get("round_ref") is not None:
@@ -725,6 +816,18 @@ async def websocket_chat(websocket: WebSocket):
                     raise RuntimeError("external harnesses require protocol_version=2.0.0")
                 definition = runtime_registry.get(requested_runtime_id)
                 backend = agent_backend_registry.get(requested_runtime_id)
+                # Both process transports refuse a managed desktop. Report
+                # that refusal before claiming the editor or queuing a run.
+                if os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
+                    from ..adapters.external_harness import ExternalHarnessBackend
+                    if isinstance(backend, ExternalHarnessBackend):
+                        await websocket.send_json({
+                            "type": "error", "code": "desktop_cli_unavailable", "done": True,
+                            "error": "桌面外部 CLI 尚未接入原生隔离，请切回 TCode 后再执行。",
+                            "session_id": session_id, "request_id": client_request_id,
+                        })
+                        await websocket.close(code=1000)
+                        return
                 if definition is None and backend is None:
                     raise RuntimeError(f"Unknown harness runtime: {requested_runtime_id}")
                 if definition is not None:
@@ -745,6 +848,8 @@ async def websocket_chat(websocket: WebSocket):
                 except ModelPolicyError as exc:
                     raise RuntimeError(str(exc)) from exc
 
+                if not await bind_admitted_turn():
+                    return
                 persisted_messages: list[NormalizedMessage] = []
                 for item in list(getattr(resource_persisted, "messages", []) or []):
                     role_value = getattr(getattr(item, "role", ""), "value", getattr(item, "role", ""))
@@ -761,7 +866,7 @@ async def websocket_chat(websocket: WebSocket):
                     )
                 persisted_messages.append(
                     NormalizedMessage(
-                        id=f"{client_request_id}:user"[:200],
+                        id=draft_message_id or f"{client_request_id}:user"[:200],
                         role="user",
                         content=message,
                     )
@@ -813,13 +918,17 @@ async def websocket_chat(websocket: WebSocket):
                         run_context,
                         client_request_id=client_request_id,
                     )
-                except RunConflictError as exc:
+                except (RunConflictError, RunUnavailableError) as exc:
+                    if draft_message_id:
+                        from .desktop_drafts import refuse_before_run
+                        await asyncio.to_thread(refuse_before_run, workspace_context, session_id,
+                                                client_request_id, draft_message_id)
+                    if isinstance(exc, RunUnavailableError):
+                        raise RuntimeError(str(exc)) from exc
                     await websocket.send_json({"type": "run_conflict", "session_id": session_id,
                         "reason": exc.code, "running": exc.code == "session_busy", "done": True})
                     await websocket.close(code=1000)
                     return
-                except RunUnavailableError as exc:
-                    raise RuntimeError(str(exc)) from exc
 
                 if resource_persisted is not None:
                     def mark_running(session):
@@ -959,6 +1068,12 @@ async def websocket_chat(websocket: WebSocket):
                     }
                 )
                 continue
+            if not await bind_admitted_turn():
+                return
+            if inference_plan is not None:
+                from .inference_turn import run as run_inference
+                await run_inference(inference_plan, draft_message_id, request, websocket, transport)
+                continue
             active_computer_finalizer = _ComputerTurnFinalizer(
                 session_id, client_request_id
             )
@@ -969,7 +1084,7 @@ async def websocket_chat(websocket: WebSocket):
                 workspace_id=workspace_context.workspace_id,
                 session_id=session_id,
                 target_runtime_id="tcode-native",
-            )
+            ) if background_allowed() else None
             if native_handoff:
                 harness_api.harness_handoff_store.mark_delivered(
                     str(native_handoff.get("handoff_id") or ""),
@@ -1010,6 +1125,13 @@ async def websocket_chat(websocket: WebSocket):
                 incoming_resource_context,
                 workdir=resource_workdir,
             )
+            if site_send:
+                try:
+                    await site_send.admit(resource_persisted, active_origin.get()["message_id"],
+                                          message, session_workspace_owner)
+                except site_turns.Conflict as exc:
+                    await reject_site_turn(exc)
+                    return
             workflow_route_decision = await discover_workflow(
                 message=message,
                 session_id=str(request.get("session_id") or uuid.uuid4()),
@@ -1033,7 +1155,7 @@ async def websocket_chat(websocket: WebSocket):
             session_id = request.get("session_id")
             if not session_id:
                 session_id = str(uuid.uuid4())
-            print(f"[WS] Session: {session_id}, Message: {message[:50]}...")
+            print(f"[WS] Session: {session_id}, chars={len(message)}")
             # Resolve agent name aliases (e.g., paper_auto -> paper_auto_coordinator)
             # First, check for hardcoded paper team aliases
             _paper_team_aliases = {
@@ -1065,17 +1187,8 @@ async def websocket_chat(websocket: WebSocket):
                         f"Agent '{requested_agent_name}' is not a primary agent"
                     )
 
-            persisted_existing = await SessionManager.get(
-                session_id,
-                **session_workspace_owner,
-            )
+            persisted_existing = await _session_for_start(session_id, workspace_context, include_workspace=True)
             runtime_existing = ServerState.sessions.get(session_id)
-            if not _runtime_session_matches_context(
-                runtime_existing,
-                workspace_context,
-                include_workspace=True,
-            ):
-                runtime_existing = None
             persisted_existing_workdir = str(
                 getattr(persisted_existing, "workdir", "") or ""
             ).strip()
@@ -1178,21 +1291,24 @@ async def websocket_chat(websocket: WebSocket):
                         owner_kwargs=session_workspace_owner,
                     )
 
-            session = ServerState.get_or_create_session(
-                session_id,
-                requested_agent_name,
-                requested_scheduler_mode,
-                requested_execution_profile,
-                workdir=session_workdir,
-                model=requested_model_ref or None,
-            )
-            ServerState.set_session_event_sender(session_id, websocket.send_json)
-            session["workdir"] = session_workdir
-            if requested_model_ref:
-                session["model"] = requested_model_ref
-            session["tenant_id"] = workspace_context.tenant_id
-            session["user_id"] = workspace_context.user_id
-            session["workspace_id"] = workspace_context.workspace_id
+            async with ServerState.get_session_lock(session_id):
+                if not persisted_existing:
+                    await _session_for_start(session_id, workspace_context, include_workspace=True)
+                session = ServerState.get_or_create_session(
+                    session_id,
+                    requested_agent_name,
+                    requested_scheduler_mode,
+                    requested_execution_profile,
+                    workdir=session_workdir,
+                    model=requested_model_ref or None,
+                )
+                ServerState.set_session_event_sender(session_id, websocket.send_json)
+                session["workdir"] = session_workdir
+                if requested_model_ref:
+                    session["model"] = requested_model_ref
+                session["tenant_id"] = workspace_context.tenant_id
+                session["user_id"] = workspace_context.user_id
+                session["workspace_id"] = workspace_context.workspace_id
             resource_context = incoming_resource_context
             if resource_context:
                 session["resource_context"] = _merge_resource_context(
@@ -1529,6 +1645,7 @@ async def websocket_chat(websocket: WebSocket):
                 {
                     "type": "session",
                     "session_id": session_id,
+                    "user_message_id": active_origin.get()["message_id"],
                     "agent_name": session.get("agent_name", "build"),
                     "execution_profile": session.get("execution_profile", "standard"),
                     "scheduler_mode": session.get("scheduler_mode", "supervisor"),
@@ -1819,6 +1936,12 @@ async def websocket_chat(websocket: WebSocket):
                 agent.set_agent_event_emitter(agent_event_emitter)
 
                 # Track message boundary for this run
+                if site_send:
+                    # The native engine enriches this message with its real
+                    # images and metadata under the same ID. Keep it out of
+                    # *preceding* history without changing the durable copy.
+                    admitted_id = active_origin.get()["message_id"]
+                    agent.messages = [m for m in agent.messages if m.id != admitted_id]
                 before_count = len(agent.messages)
                 wiki_jobs = {}
                 collected_jobs = {}

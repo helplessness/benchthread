@@ -22,7 +22,17 @@ async def _query_remote_catalog(parsed, context, control, catalog):
     bundle_id = str(catalog.get("bundle_id") or "")
     service_id = catalog.get("service_id", "")
     # Resolve only trusted configured services, preserving the bundle namespace.
-    selected_service, _, _ = artifact_transport._artifact_endpoint(service_id)
+    if catalog.get("source") == "site":
+        raise ValueError("original_site_required")
+    personal = catalog.get("personal_ref")
+    if personal is not None:
+        if (not isinstance(personal, dict) or not personal.get("binding_fingerprint")
+                or personal.get("service_id") != service_id or personal.get("bundle_id") != bundle_id
+                or not catalog.get("target_server")):
+            raise ValueError("artifact_binding_unavailable")
+        selected_service = service_id
+    else:
+        selected_service, _, _ = artifact_transport._artifact_endpoint(service_id)
     entries = catalog.get("files")
     if (not artifact_transport._PORTABLE_ID.fullmatch(bundle_id) or not isinstance(entries, list)
             or len(entries) > artifact_transport._env_int("TCODE_ARTIFACT_MATERIALIZE_MAX_FILES",
@@ -69,7 +79,8 @@ async def _query_remote_catalog(parsed, context, control, catalog):
         raise ValueError("artifact_read_denied")
     saved = await asyncio.to_thread(
         artifact_transport.materialize_output_bundle,
-        {"output_bundle": {"bundle_id": bundle_id, "service_id": selected_service}}, execution / destination,
+        {"output_bundle": personal or {"bundle_id": bundle_id, "service_id": selected_service}}, execution / destination,
+        **({"target_server": catalog["target_server"], "control_workdir": str(control)} if personal else {}),
         selected_paths=[item["relative_path"]], expected_file=item,
         preserve_existing=True, rename_conflicts=False,
     )
@@ -169,6 +180,9 @@ class ArtifactQueryTool(Tool):
             if (not task or task.get("session_id") != context.session_id
                     or any(workspace.get(key) != value for key, value in owner.items())):
                 raise ValueError("artifact_source_unavailable")
+            from ...artifact_delivery import site_managed
+            if site_managed(workspace):
+                return ToolResult(title="任务产物", output="", error="请在原站点的个人文件中选择需要保存的成员。")
             if workspace.get("transfer_state") != "ready":
                 raise ValueError("artifact_transfer_not_ready")
             catalog = workspace.get("artifact_catalog")

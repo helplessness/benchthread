@@ -4,7 +4,7 @@ const {execFileSync} = require('node:child_process');
 const project = path.resolve(__dirname, '../..');
 
 exports.configure = profile => {
-  const config = profile.environment.TCODE_CONFIG_ROOT;
+  const config = profile.environment.TCODE_DESKTOP_FIXTURE_DIR;
   fs.mkdirSync(config,{recursive:true});
   const services = { $desktop: { managed_job_protocol:true } };
   for (const file of fs.readdirSync(path.join(project,'docs/wiki')).filter(f=>f.endsWith('.md'))) {

@@ -46,7 +46,7 @@ def _public() -> dict:
                  [*reach.PUBLIC_ACTIONS, *sorted(reach.CHANNEL_READS)] if name == channel)),
              "last_check": settings.get("channels", {}).get(channel, {}).get("last_check")}
             for channel in dict.fromkeys(name for name, _ in [*reach.PUBLIC_ACTIONS, *sorted(reach.CHANNEL_READS)])
-        ], "transcription_configured": bool(os.environ.get("TCODE_GROQ_API_KEY", "").strip())}
+        ], "transcription_configured": bool(reach.service_credential("transcription", "TCODE_GROQ_API_KEY").strip())}
     except (ValueError, OSError, AttributeError):
         raise HTTPException(409, "无法读取互联网渠道配置") from None
 

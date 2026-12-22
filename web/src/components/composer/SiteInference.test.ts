@@ -1,0 +1,66 @@
+import { expect, it } from 'vitest';
+import { selectedPixels } from './SiteImageSelection';
+import { textConsentKey } from './SiteInference';
+
+type Context = Parameters<typeof textConsentKey>[0];
+type View = Parameters<typeof textConsentKey>[1];
+const draft = (text: string): Context => ({ text, message: text, request_id: 'request', files: [], allowReports: true });
+const preview = (text: string): View => ({
+  approval: { rid: 'unique-per-turn', proof: 'single-use' },
+  target: { ref: 'site:first', id: 'chat', version: 'one', name: 'chat', label: 'lab',
+    account: 'staff@example.test', tenant: 't', site: 's', origin: 'https://lab.test', recipient: 'lab',
+    inputs: ['text'], official: false, tools: true },
+  messages: [{ role: 'system', content: 'local chat' }, { role: 'user', content: text }],
+  history: {}, tools: [{ name: 'write', description: 'new report' }],
+});
+
+it('only the fresh user text varies and the preference holds no message or proof', () => {
+  const key = textConsentKey(draft('private-one'), preview('private-one'), 'epoch');
+  expect(key).toBeTruthy();
+  expect(key).not.toContain('private-one');
+  expect(key).not.toContain('single-use');
+  expect(textConsentKey(draft('private-two'), preview('private-two'), 'epoch')).toBe(key);
+});
+
+it('never skips review of a different receiver, operation, epoch, or template', () => {
+  const draft1 = draft('hello');
+  const view = preview('hello');
+  const key = textConsentKey(draft1, view, 'epoch');
+  for (const target of [{ ref: 'site:another' }, { account: 'other' }, { recipient: 'lab-2' },
+    { origin: 'https://new.test' }, { site: 's2' }, { tenant: 'other' }, { version: 'two' }, { id: 'other' }]) {
+    expect(textConsentKey(draft1, { ...view, target: { ...view.target, ...target } }, 'epoch')).not.toBe(key);
+  }
+  expect(textConsentKey(draft1, view, 'new-epoch')).not.toBe(key);
+  expect(textConsentKey({ ...draft1, allowReports: false }, view, 'epoch')).not.toBe(key);
+  expect(textConsentKey(draft1, { ...view, tools: [] }, 'epoch')).not.toBe(key);
+  view.messages[0].content += ' changed';
+  expect(textConsentKey(draft1, view, 'epoch')).not.toBe(key);
+});
+
+it('files, images, history, tool output or any mismatch require separate review', () => {
+  const d = draft('hello'), v = preview('hello');
+  const [sys, user] = v.messages;
+  expect(textConsentKey({ ...d, files: [{} as Context['files'][number]] }, v, 'epoch')).toBeUndefined();
+  expect(textConsentKey({ ...d, message: 'changed' }, v, 'epoch')).toBeUndefined();
+  for (const messages of [[sys, { ...user, image: 'pixels' }], [sys, user, user],
+    [sys, { ...user, role: 'tool' }], [sys, { ...user, content: 'different' }], []]) {
+    expect(textConsentKey(d, { ...v, messages }, 'epoch')).toBeUndefined();
+  }
+});
+
+it('maps a drag in either direction to the same original pixels, including on a scaled preview', () => {
+  const screen = { left: 50, top: 11, width: 90, height: 60 };
+  const size = { width: 120, height: 80 };
+  const first = { x: 57.5, y: 26 }, last = { x: 80.75, y: 46.25 };
+  const wanted = { x: 10, y: 20, width: 31, height: 27 };
+  expect(selectedPixels(first, last, screen, size)).toEqual(wanted);
+  expect(selectedPixels(last, first, screen, size)).toEqual(wanted);
+});
+
+it('clips an out-of-bounds selection and never enlarges a click to a whole image', () => {
+  const screen = { left: 50, top: 10, width: 60, height: 40 };
+  const size = { width: 120, height: 80 };
+  const click = { x: 55, y: 20 };
+  expect(selectedPixels(click, click, screen, size)).toEqual({ x: 10, y: 20, width: 0, height: 0 });
+  expect(selectedPixels(click, { x: -1, y: 88 }, screen, size)).toEqual({ x: 0, y: 20, width: 10, height: 60 });
+});

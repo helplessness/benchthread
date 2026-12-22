@@ -8,10 +8,12 @@ import secrets
 import shutil
 import sqlite3
 import tempfile
+from contextvars import ContextVar
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from . import integrity
 from .client import ArtifactIO, _identifier, _parent, _relative
 from .windows_paths import bundle_paths
 
@@ -27,6 +29,11 @@ URL_ENV = 'TMCP_ARTIFACT_SERVICE_URL'
 ID_ENV = 'TMCP_ARTIFACT_SERVICE_ID'
 
 
+# Only for the compatibility v1 adapter. The space protocol has its own
+# authority object. ContextVar keeps concurrent owners out of one another.
+_legacy_check = ContextVar('legacy_artifact_authority', default=None)
+
+
 class _Problem(Exception):
     def __init__(self, status, detail):
         super().__init__(detail)
@@ -34,7 +41,7 @@ class _Problem(Exception):
 
 
 class _Store:
-    def __init__(self, data_dir, service_id, max_file_bytes, max_store_bytes):
+    def __init__(self, data_dir, service_id, max_file_bytes, max_store_bytes, *, owner=""):
         if type(max_file_bytes) is not int or type(max_store_bytes) is not int or not (
             0 < max_file_bytes <= min(BUNDLE_LIMIT, max_store_bytes)
         ):
@@ -43,6 +50,8 @@ class _Store:
             raise ValueError('Artifact service ID must be 1–64 characters')
         root = Path(data_dir).expanduser()
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == 'posix':
+            integrity.check(root.stat().st_uid == os.geteuid())
         if root.is_symlink() or (os.name == 'posix' and root.stat().st_mode & 0o077):
             raise ValueError('Artifact data directory must be private (mode 0700) and not a symlink')
         self.root = root.resolve()
@@ -51,6 +60,14 @@ class _Store:
             raise ValueError('Artifact database must not be a symlink')
         self.max_file_bytes = max_file_bytes
         self.max_store_bytes = max_store_bytes
+        # Existing v1 callers open personal roots directly. Bind those roots
+        # to the same namespace as Repository.store on the first creation.
+        if self.root.parent.name == ".personal-files":
+            integrity.check(not owner or owner == self.root.name)
+            owner = self.root.name
+        self.owner = owner or ""
+        existed = integrity.inspect_store(self.root, self.db, service_id, self.owner)
+        self._inode = integrity.stamp(self.db) if existed else None
         with self._connection(write=True) as db:
             db.execute('CREATE TABLE IF NOT EXISTS identity (id TEXT PRIMARY KEY)')
             db.execute('CREATE TABLE IF NOT EXISTS bundles (id TEXT PRIMARY KEY, ready INTEGER NOT NULL DEFAULT 0)')
@@ -68,29 +85,39 @@ class _Store:
             if service_id is not None and service_id != self.service_id:
                 raise ValueError('Artifact service ID differs from the existing data directory')
             if row is None:
+                integrity.check(not existed)
                 db.execute('INSERT INTO identity VALUES (?)', (self.service_id,))
-            # A killed upload can leave a blob after writing but before SQLite commits.
-            # Under the same writer lock, remove only unindexed internal blob names.
-            stored = {row[0] for row in db.execute('SELECT artifact_id FROM files')}
-            for path in self.root.glob('art-*'):
-                if re.fullmatch(r'art-[0-9a-f]{32}', path.name) and path.name not in stored:
-                    path.unlink()
+            db.execute('CREATE TABLE IF NOT EXISTS storage_namespace(owner TEXT PRIMARY KEY)')
+            db.execute('INSERT OR IGNORE INTO storage_namespace VALUES (?)', (self.owner,))
+        self._inode = integrity.stamp(self.db)
+        marker = self.root / '.initialized'
+        if not marker.exists():
+            with marker.open('x', encoding='ascii') as output:
+                output.write(self.service_id)
+                output.flush()
+                os.fsync(output.fileno())
 
     @contextmanager
     def _connection(self, *, write=False):
         # ponytail: serialize bounded writes via SQLite; this is a single-host store.
-        with closing(sqlite3.connect(self.db, timeout=10)) as db, db:
+        if self._inode is not None:
+            integrity.check(integrity.stamp(self.db) == self._inode)
+        mode = 'rw' if self._inode is not None else 'rwc'
+        with closing(sqlite3.connect(self.db.as_uri() + '?mode=' + mode, uri=True, timeout=10)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute('PRAGMA foreign_keys=ON')
             db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
             yield db
+            check = _legacy_check.get()
+            if write and check is not None and not check():
+                raise _Problem(403, 'File authorization changed')
 
     def _ref(self, kind, key, identifier):
         return {'ref': {'kind': kind, key: identifier, 'service_id': self.service_id}}
 
     def _object_capacity(self, db):
-        count = db.execute('SELECT (SELECT COUNT(*) FROM files) + (SELECT COUNT(*) FROM bundles)').fetchone()[0]
-        if count >= OBJECT_LIMIT:
+        from .space_store import capacity
+        if capacity(self, db)[1] <= 0:
             raise _Problem(507, 'Artifact object quota reached')
 
     def _bundle(self, db, identifier):
@@ -134,10 +161,12 @@ class _Store:
             db.execute('UPDATE bundles SET ready=1 WHERE id=?', (identifier,))
             return {**bundle, 'state': 'ready'}
 
-    def file(self, identifier):
+    def file(self, identifier, *, uploading=False):
         with self._connection() as db:
-            row = db.execute('SELECT artifact_id, filename, size, sha256 FROM files WHERE artifact_id=?',
-                             (identifier,)).fetchone()
+            row = db.execute("""SELECT artifact_id, filename, size, sha256 FROM files
+                             WHERE artifact_id=? AND (? OR bundle_id IS NULL OR EXISTS (
+                               SELECT 1 FROM bundles WHERE id=files.bundle_id AND ready=1))""",
+                             (identifier, uploading)).fetchone()
         if row is None:
             raise _Problem(404, 'Artifact not found')
         return {**dict(row), **self._ref('artifact', 'artifact_id', identifier)}
@@ -253,7 +282,8 @@ class _Store:
                             or self._legacy_path_matches(db, named_path)):
                         raise _Problem(409, 'File path already exists')
                 self._object_capacity(db)
-                free = self.max_store_bytes - db.execute('SELECT COALESCE(SUM(size),0) FROM files').fetchone()[0]
+                from .space_store import capacity
+                free = capacity(self, db)[0]
                 bundle_free = BUNDLE_LIMIT
                 if bundle_id is not None:
                     bundle = self._writable_bundle(db, bundle_id, scope)
@@ -297,10 +327,10 @@ class _Store:
             if created:
                 path.unlink(missing_ok=True)
             raise
-        return self.file(identifier)
+        return self.file(identifier, uploading=True)
 
 
-def _artifact_app(data_dir, service_id, token, max_file_bytes, max_store_bytes, *, internal=False):
+def _artifact_app(data_dir, service_id, token, max_file_bytes, max_store_bytes, *, internal=False, store=None):
     from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
     from fastapi.responses import FileResponse, JSONResponse
     from pydantic import BaseModel, Field
@@ -315,7 +345,7 @@ def _artifact_app(data_dir, service_id, token, max_file_bytes, max_store_bytes, 
                         or secrets.compare_digest(proxy_token, token)):
         raise ValueError(f'{PROXY_TOKEN_ENV} must be a distinct secret of at least 24 printable ASCII characters')
     service_key, proxy_key = token.encode('ascii'), proxy_token.encode('ascii')
-    store = _Store(data_dir, service_id, max_file_bytes, max_store_bytes)
+    store = store or _Store(data_dir, service_id, max_file_bytes, max_store_bytes, owner=internal or "")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.state.service_id = store.service_id
 
@@ -437,8 +467,10 @@ def _artifact_app(data_dir, service_id, token, max_file_bytes, max_store_bytes, 
     def content(artifact_id: str):
         info = store.file(artifact_id)
         path = store.root / info['artifact_id']
-        if not path.is_file():
-            raise _Problem(404, 'Artifact content not found')
+        try:
+            integrity.check(integrity.regular(path).st_size == info['size'])
+        except (OSError, ValueError):
+            raise _Problem(404, 'Artifact content not found') from None
         return FileResponse(path, media_type='application/octet-stream', filename=info['filename'],
                             headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
 
@@ -464,7 +496,7 @@ def _artifact_app(data_dir, service_id, token, max_file_bytes, max_store_bytes, 
     return app
 
 
-def _personal_artifact_app(data_dir, service_id, max_file_bytes, max_store_bytes):
+def _personal_artifact_app(data_dir, service_id, max_file_bytes, max_store_bytes, *, embedded=None):
     from functools import lru_cache
     from fastapi import FastAPI
     from starlette.datastructures import Headers
@@ -472,25 +504,48 @@ def _personal_artifact_app(data_dir, service_id, max_file_bytes, max_store_bytes
     from .personal_tokens import PersonalTokens
 
     root = Path(data_dir).expanduser()
+    integrity.personal_root(root)
     tokens = PersonalTokens(root)
-    # Keep legacy artifacts inaccessible. Only reuse the stable identity of the service.
-    identity = _Store(root / '.personal-service', service_id, max_file_bytes, max_store_bytes)
+    import asyncio
+    from starlette.requests import Request
+    from starlette._utils import get_route_path
+    from .space import PREFIX as space_prefix
+    from .space_http import Repository, personal_access, respond
+    if embedded is None:
+        repo = Repository(root, service_id, max_file_bytes, max_store_bytes, personal=True)
+    else:
+        repo = embedded.repository
+        if (root, service_id, max_file_bytes, max_store_bytes) != (
+                repo.root, repo.service_id, repo.identity.max_file_bytes, repo.identity.max_store_bytes):
+            raise ValueError('embedded service or quota mismatch')
+    identity = repo.identity
     internal_key = secrets.token_urlsafe(32)
 
     @lru_cache(maxsize=64)
     def owner_app(owner):
         return _artifact_app(root / '.personal-files' / owner, identity.service_id, internal_key,
-                             max_file_bytes, max_store_bytes, internal=owner)
+                             max_file_bytes, max_store_bytes, internal=owner, store=repo.store(owner))
 
     async def dispatch(scope, receive, send):
         headers = Headers(scope=scope)
         scheme, _, bearer = headers.get('authorization', '').partition(' ')
         credential = bearer if scheme.lower() == 'bearer' else headers.get('x-artifact-token', '')
+        if get_route_path(scope).startswith(space_prefix):
+            action = get_route_path(scope)[len(space_prefix):]
+            res = await respond(Request(scope, receive), action, lambda: personal_access(repo, tokens, credential))
+            return await res(scope, receive, send)
+        if credential.startswith('work.'):
+            from .space import Problem
+            try:
+                await asyncio.to_thread(lambda: personal_access(repo, tokens, credential).invoke('open', {}))
+            except (Problem, ValueError, OSError, sqlite3.Error):
+                return await JSONResponse({'detail': 'Job credential invalid'}, 401)(scope, receive, send)
+            return await JSONResponse({'detail': 'Job file scope denied'}, 403)(scope, receive, send)
         owner = tokens.owner(credential)
+        grant = None
         if not owner and credential.startswith('job.'):
             grant = tokens.job_grant(credential)
             if grant:
-                from starlette._utils import get_route_path
                 owner, reads, output = grant
                 path = get_route_path(scope)
                 bundle = '/api/v1/bundles/' + output
@@ -508,12 +563,48 @@ def _personal_artifact_app(data_dir, service_id, max_file_bytes, max_store_bytes
         forwarded = [(k, v) for k, v in scope['headers'] if k.lower() not in
                      (b'authorization', b'x-artifact-token')]
         forwarded.append((b'x-artifact-token', internal_key.encode('ascii')))
+        def current():
+            return (tokens.job_grant(credential) == grant if grant else tokens.owner(credential) == owner)
+
+        async def private_receive():
+            message = await receive()
+            if message.get('body') and not await asyncio.to_thread(current):
+                return {'type': 'http.disconnect'}
+            return message
+
+        content = re.fullmatch(r'/api/v1/artifacts/([^/]+)/content', get_route_path(scope))
+        def readable():
+            if not current():
+                return False
+            if content:
+                try:
+                    repo.store(owner, create=False).file(content[1])
+                except _Problem:
+                    return False
+            return True
+
+        successful = False
         async def private_send(message):
+            nonlocal successful
             if message['type'] == 'http.response.start':
+                successful = 200 <= message['status'] < 300
                 headers = [(k,v) for k,v in message['headers'] if k.lower() != b'cache-control']
                 message = {**message, 'headers': [*headers, (b'cache-control', b'private, no-store')]}
+            if successful and message.get('body') and not await asyncio.to_thread(readable):
+                raise ConnectionAbortedError('File authorization changed')
             await send(message)
-        return await owner_app(owner)({**scope, 'headers': forwarded}, receive, private_send)
+        try:
+            target = await asyncio.to_thread(owner_app, owner)
+        except (ValueError, OSError, sqlite3.Error):
+            return await JSONResponse({'detail': 'File space needs verification'}, 503)(scope, receive, send)
+        extensions = dict(scope.get('extensions', {}))
+        extensions.pop('http.response.pathsend', None)
+        token = _legacy_check.set(current)
+        try:
+            return await target({**scope, 'headers': forwarded, 'extensions': extensions},
+                                private_receive, private_send)
+        finally:
+            _legacy_check.reset(token)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.mount('/', dispatch)
@@ -565,7 +656,7 @@ def run_artifact(*, data_dir, service_id=None, token=None, host='127.0.0.1', por
 
 def run_personal_mcp(mcp, *, data_dir=None, service=None, files=False, service_id=None, host='127.0.0.1', port=10240,
                      max_file_bytes=DEFAULT_FILE_LIMIT, max_store_bytes=DEFAULT_STORE_LIMIT,
-                     public_tools=(), public_json_resources=None, public_call_tools=()):
+                     public_tools=(), public_json_resources=None, public_call_tools=(), embedded=None, station=None):
     """Serve stateless MCP with per-request personal auth and optional same-origin files."""
     from fastapi import FastAPI
     from starlette.datastructures import Headers
@@ -613,10 +704,24 @@ def run_personal_mcp(mcp, *, data_dir=None, service=None, files=False, service_i
                 async with public_http.lifespan(app):
                     yield state
 
+    station_http = None
+    if station is not None:
+        from contextlib import asynccontextmanager
+
+        if not getattr(station, 'auth', None):
+            raise ValueError('a station must supply its own verifier')
+        station_http = station.http_app(path='/mcp', stateless_http=True)
+        personal_lifespan = lifespan
+
+        @asynccontextmanager
+        async def lifespan(app):
+            async with personal_lifespan(app) as state, station_http.lifespan(app):
+                yield state
+
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     local_url = None
     if files:
-        artifact = _personal_artifact_app(data_dir, service_id, max_file_bytes, max_store_bytes)
+        artifact = _personal_artifact_app(data_dir, service_id, max_file_bytes, max_store_bytes, embedded=embedded)
         service_id = artifact.state.service_id
         client_host = {'0.0.0.0': '127.0.0.1', '::': '::1'}.get(host, host)
         url_host = f'[{client_host}]' if ':' in client_host else client_host
@@ -625,6 +730,20 @@ def run_personal_mcp(mcp, *, data_dir=None, service=None, files=False, service_i
 
     async def authenticated(scope, receive, send):
         headers = Headers(scope=scope)
+        credentials = headers.getlist('authorization')
+        if len(credentials) > 1:
+            return await JSONResponse({'detail': 'Ambiguous authorization'}, 401)(scope, receive, send)
+        scheme, _, credential = headers.get('authorization', '').partition(' ')
+        if scheme.lower() == 'bearer' and credential.startswith('station.'):
+            if station_http is None:
+                return await JSONResponse({'detail': 'Station unavailable'}, 401)(scope, receive, send)
+            # The prefix selects a verifier, never a role. Failed station
+            # authentication cannot fall through to personal or public MCP.
+            binding = request_identity.set(None)
+            try:
+                return await station_http(scope, receive, send)
+            finally:
+                request_identity.reset(binding)
         if public_http is not None and 'authorization' not in headers:
             # No personal identity or ambient provider file credentials for public tools.
             binding = request_identity.set(('', '', None, None))
@@ -632,7 +751,6 @@ def run_personal_mcp(mcp, *, data_dir=None, service=None, files=False, service_i
                 return await public_http(scope, receive, send)
             finally:
                 request_identity.reset(binding)
-        scheme, _, credential = headers.get('authorization', '').partition(' ')
         owner = tokens.owner(credential) if scheme.lower() == 'bearer' else None
         if not owner:
             return await JSONResponse({'detail': 'Personal token required'}, 401)(scope, receive, send)

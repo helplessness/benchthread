@@ -446,7 +446,8 @@ async def start_watcher(
 ) -> None:
     """Start the background watcher task. Idempotent — safe to call multiple times."""
     global _watcher_task, _recovery_task
-    if not _enabled():
+    from ..maintenance.runtime import background_allowed
+    if not background_allowed() or not _enabled():
         return
 
     async with _lock:
@@ -559,6 +560,11 @@ async def _observe_registered_issue(
     agent_event_emitter: Optional[Any],
 ) -> None:
     workspace = issue.get("workspace") or {}
+    from ..artifact_delivery import site_managed
+    if site_managed(workspace):
+        # Site receipts are handled by the connecting site. Never pass the
+        # provider's result to legacy local-output or generic copy routines.
+        return
     transfer_state = workspace.get("transfer_state")
     if transfer_state in {"pending", "downloading", "retry_wait"}:
         return

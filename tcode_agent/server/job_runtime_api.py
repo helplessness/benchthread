@@ -30,7 +30,11 @@ class JobCancelRequest(BaseModel):
 
     session_id: str
     workspace_id: str
-    expected_cursor: int
+    model_config = {'extra':'forbid','strict':True}
+    expected_cursor: int = Field(ge=0)
+    expected_revision: int | None = Field(default=None,ge=1)
+    attempt: int | None = Field(default=None,ge=1)
+    operation_id: str | None = Field(default=None,pattern=r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
 
 
 class JobArtifactRecoveryRequest(BaseModel):
@@ -96,6 +100,17 @@ async def _provider_for_request(
     except JobAccessError as exc:
         raise HTTPException(404, "session or job not found") from exc
     session_id = session_id.strip()
+    from .server_discovery import configured
+    if configured():
+        from .. import desktop_scope
+        try:
+            path, _, _ = await asyncio.to_thread(desktop_scope.session_record, session_id, **owner.to_dict())
+        except desktop_scope.Unavailable as exc:
+            raise HTTPException(404, "session or job not found") from exc
+        from . import site_identity
+        from .compute.sessions import SessionJobs
+        from ..maintenance.runtime import current
+        return SessionJobs(path,session_id,site_identity.actor(request),getattr(current(),'compute',None)), owner
     session = await SessionManager.get(
         session_id,
         tenant_id=owner.tenant_id,
@@ -192,6 +207,8 @@ async def cancel_runtime_job(
             job_id,
             owner,
             expected_cursor=payload.expected_cursor,
+            **(payload.model_dump(exclude={'session_id','workspace_id','expected_cursor'})
+               if hasattr(provider,'service') else {}),
         )
     except JobAccessError as exc:
         raise HTTPException(404, "job not found") from exc

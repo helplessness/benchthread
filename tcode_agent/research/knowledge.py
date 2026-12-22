@@ -86,6 +86,8 @@ class ResearchKnowledgeManager:
         self.tenant_id = str(tenant_id or "").strip()
         self.user_id = str(user_id or "").strip()
         self.workspace_id = str(workspace_id or "").strip()
+        from .. import desktop_scope
+        desktop_scope.logical_owner({**self.owner, "workdir": workdir})
         self.workdir = Path(workdir).expanduser().resolve(strict=False)
         self.settings = settings or load_research_settings()
         self.library_root = (
@@ -179,6 +181,12 @@ class ResearchKnowledgeManager:
             registry = {}
         documents = registry.get("documents") if isinstance(registry, dict) else []
         documents = documents if isinstance(documents, list) else []
+        from .. import desktop_scope
+        if desktop_scope.managed():
+            try:
+                return desktop_scope.paper_location(self.workdir, documents, normalized)
+            except (ValueError, TypeError, OSError):
+                return None
         entry = next(
             (
                 dict(item)
@@ -233,6 +241,13 @@ class ResearchKnowledgeManager:
             return {}, ""
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
+            from .. import desktop_scope
+            if desktop_scope.managed():
+                if payload.get("doc_id") != doc_id:
+                    return {}, ""
+                payload = desktop_scope.paper_payload(self.workdir, payload)
+                if payload.get("pdf_path") and Path(payload["pdf_path"]).parent != path.parent:
+                    return {}, ""
         except Exception:
             return {}, _file_hash(path)
         return (dict(payload) if isinstance(payload, dict) else {}), _file_hash(path)

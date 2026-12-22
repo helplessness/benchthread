@@ -1,16 +1,14 @@
-// Real desktop backend and login in a disposable local profile.
+// Real desktop backend and local identity in a disposable local profile.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
-const { randomUUID } = require('node:crypto');
 const { startBackend } = require('../backend.cjs');
 const { createTestInstance, createTestRun } = require('../test-instance.cjs');
 const projectRoot = path.resolve(__dirname, '../..');
-const credentials = { email: 'workspace-lifecycle@example.invalid', password: randomUUID(), userId: 'fixture' };
 const run = createTestRun(os.tmpdir(), process.env);
-const instance = createTestInstance(os.tmpdir(), run.env, credentials);
+const instance = createTestInstance(os.tmpdir(), run.env);
 // Deliberately reproduce a missing gateway without touching any running service.
 instance.environment.TCODE_DESKTOP_PAUSE_REMOTE_SERVICES = '1';
 const runtimeRoot = path.join(instance.root, 'runtime');
@@ -22,14 +20,14 @@ const backend = startBackend({ projectRoot, runtimeRoot, python, environment: in
     const origin = await backend.ready;
     let cookie = `tcode_desktop_gate=${backend.token}`;
     const api = async (route, method = 'GET', body) => {
-      const response = await fetch(origin + route, { method, headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+      const response = await fetch(origin + route, { method, headers: { Cookie: cookie, Origin: origin, 'Content-Type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body) });
       const value = await response.json();
       assert(response.ok, `${method} ${route}: ${JSON.stringify(value)}`);
       if (response.headers.get('set-cookie')) cookie += '; ' + response.headers.get('set-cookie').split(';')[0];
       return value;
     };
-    await api('/api/auth/login', 'POST', { email: credentials.email, password: credentials.password });
+    assert.ok((await api('/api/auth/me')).user.desktop_default);
     const create = async name => (await api('/api/workdirs', 'POST', { name })).workdir;
     const seed = (workspace, status) => {
       assert(fs.realpathSync(workspace.path).startsWith(fs.realpathSync(runtimeRoot) + path.sep));
@@ -65,7 +63,7 @@ SharedTracker.record_result(task_id=t['id'],status=status,job_ref={'job_id':'old
     assert(fs.existsSync(active.path), 'Unconfirmed remote job must retain files');
     assert.equal((await create('new-after-failed-purge')).name, 'new-after-failed-purge');
     console.log(JSON.stringify({ passed: true, isolatedRoot: instance.root,
-      checks: ['fixture login', 'gateway intentionally unavailable', 'finished history purged', 'same name recreated',
+      checks: ['local identity', 'gateway intentionally unavailable', 'finished history purged', 'same name recreated',
         'active remote job safely blocked with readable error', 'files retained', 'new workspace after failed purge'] }));
   } finally {
     await backend.stop();

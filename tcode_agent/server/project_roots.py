@@ -10,7 +10,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from . import workdirs
+from . import desktop_grants, workdirs
 from ..sqlite_runtime import connect
 
 
@@ -78,7 +78,9 @@ def checked_directory(runtime, raw):
     except OSError as exc:
         raise HTTPException(409, "目录不可用，请重新选择") from exc
     identity = (info.st_dev, info.st_ino)
-    protected_roots = {Path(runtime).resolve(), workdirs.workspace_storage_root(runtime)}
+    from ..maintenance.paths import registry_path
+    protected_roots = {Path(runtime).resolve(), workdirs.workspace_storage_root(runtime),
+                       Path.home().resolve() / ".tcode-ops", registry_path()}
     if not stat.S_ISDIR(info.st_mode) or path.samefile(Path.home()) or path.samefile(path.anchor):
         raise HTTPException(400, "请选择独立于应用运行目录的项目文件夹")
     ancestors = lineage(path)
@@ -140,8 +142,11 @@ def create_project(runtime, owner, display_name, folders):
                         for index, (path, access, identity, _) in enumerate(roots)
                     ])
                     target.parent.mkdir(parents=True, exist_ok=True)
+                    from .. import desktop_scope
+                    desktop_scope.initialize(staged, owner, 1)
                     os.rename(staged, target)
                     published = True
+                    desktop_grants.preserve(runtime, db, k, None)
             except Exception:
                 if published and workdirs.workspace_directory_matches(target, identity):
                     shutil.rmtree(target)
@@ -157,18 +162,22 @@ def list_roots(runtime, owner):
         state = workdirs._read_workspace_state(db, owner) or {}
         if workdirs.workspace_state_is_hidden(state):
             return []
+        key = _key(owner, state)
+        desktop_grants.verify_mirror(runtime, db, key)
         return [dict(row) for row in db.execute(
-            f"SELECT * FROM desktop_roots WHERE {KEY} ORDER BY root_id", _key(owner, state),
+            f"SELECT * FROM desktop_roots WHERE {KEY} ORDER BY root_id", key,
         )]
 
 
-def _read_root(db, owner, root_id, *, require_active):
+def _read_root(runtime, db, owner, root_id, *, require_active):
     state = workdirs._read_workspace_state(db, owner) or {}
     if require_active:
         workdirs.assert_workspace_state_active(state)
     elif workdirs.workspace_state_is_hidden(state):
         return None
-    row = db.execute(f"SELECT * FROM desktop_roots WHERE {KEY} AND root_id=?", (*_key(owner, state), root_id)).fetchone()
+    key = _key(owner, state)
+    desktop_grants.verify_mirror(runtime, db, key)
+    row = db.execute(f"SELECT * FROM desktop_roots WHERE {KEY} AND root_id=?", (*key, root_id)).fetchone()
     return dict(row) if row is not None else None
 
 
@@ -177,7 +186,7 @@ def find_root(runtime, owner, root_id, *, require_active=False):
         return None
     with database(runtime) as db:
         db.execute("BEGIN")
-        return _read_root(db, owner, root_id, require_active=require_active)
+        return _read_root(runtime, db, owner, root_id, require_active=require_active)
 
 
 def _root_set(db, key):
@@ -192,6 +201,7 @@ def inventory_with_display_name(runtime, owner):
         state = workdirs._read_workspace_state(db, owner) or {}
         workdirs.assert_workspace_state_active(state)
         key = _key(owner, state)
+        desktop_grants.verify_mirror(runtime, db, key)
         project = _root_set(db, key)
         display_name = state.get("display_name") or ""
         if project is None:
@@ -213,12 +223,14 @@ def _edit_project(runtime, owner, expected_version):
         state = workdirs._read_workspace_state(db, owner) or {}
         workdirs.assert_workspace_state_active(state)
         key = _key(owner, state)
+        desktop_grants.verify_mirror(runtime, db, key)
         project = _root_set(db, key)
         if expected_version is not None and (
             project is None or (project["generation"], project["revision"]) != expected_version
         ):
             raise ProjectRevisionConflict()
         yield db, key, project
+        desktop_grants.preserve(runtime, db, key, project["revision"] if project else None)
 
 
 def explicit_reference(raw):
@@ -301,6 +313,7 @@ def resolve(project, raw, *, write=False, environment=False):
         raise HTTPException(403, "项目路径不可访问")
     if write and root["access"] != "rw":
         raise HTTPException(403, "项目目录为只读")
+    desktop_grants.check(root)
     return root, relative
 
 

@@ -8,6 +8,8 @@ arguments, model-visible results, or logs.
 from __future__ import annotations
 
 import asyncio
+
+from .local_ipc import connect_local
 import hashlib
 import hmac
 import json
@@ -110,6 +112,7 @@ class ComputerBrokerConfig:
     socket_path: str
     secret: str
     background_only: bool = False
+    capture_root: str = ""
 
     def __post_init__(self) -> None:
         if not self.socket_path or len(self.socket_path) > 4096:
@@ -126,7 +129,7 @@ class ComputerBrokerClient:
 
     @property
     def capture_root(self) -> str:
-        return str((Path(self.config.socket_path).parent / "captures").resolve())
+        return self.config.capture_root or str((Path(self.config.socket_path).parent / "captures").resolve())
 
     async def request(self, operation: str, payload: dict[str, Any], *, timeout: float = 35.0) -> dict[str, Any]:
         writer = None
@@ -151,7 +154,7 @@ class ComputerBrokerClient:
             reader, writer = await asyncio.wait_for(
                 # A full AX window may exceed asyncio's default 64 KiB line
                 # limit. Keep the same hard frame bound as the desktop host.
-                asyncio.open_unix_connection(self.config.socket_path, limit=self.MAX_FRAME), timeout=3
+                connect_local(self.config.socket_path, limit=self.MAX_FRAME), timeout=3
             )
             challenge = await self._read(reader)
             if challenge.get("type") != "challenge" or challenge.get("protocol") != 1:
@@ -276,6 +279,7 @@ def configure_computer_broker(payload: Any) -> None:
         raise ValueError("invalid computer broker startup payload")
     _client = ComputerBrokerClient(ComputerBrokerConfig(
         socket_path=str(payload.get("socket_path") or ""),
+        capture_root=str(payload.get("capture_root") or ""),
         secret=str(payload.get("secret") or ""),
         background_only=payload.get("background_only") is True,
     ))

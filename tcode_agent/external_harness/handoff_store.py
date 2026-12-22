@@ -61,12 +61,19 @@ def switch_request_digest(payload: dict[str, Any]) -> str:
 class HarnessHandoffStore:
     _lock = threading.RLock()
 
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(self, path: Path | None = None, *, read_only: bool = False) -> None:
         self.path = (path or _db_path()).resolve(strict=False)
+        self.read_only = read_only
+        if read_only:
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._ensure_schema()
 
     def _connect(self) -> sqlite3.Connection:
+        if self.read_only:
+            connection = sqlite_connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=30)
+            connection.row_factory = sqlite3.Row
+            return connection
         connection = sqlite_connect(self.path.as_posix(), timeout=30)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA journal_mode=WAL")
@@ -243,6 +250,27 @@ class HarnessHandoffStore:
     ) -> dict[str, Any]:
         now = time.time()
         runtime_id, models, version = self._metadata_defaults(session_metadata)
+        if self.read_only:
+            # A basic site needs the current binding to refuse foreign runtimes.
+            # Polling must not create a database or expire a pending transition.
+            if self.path.exists():
+                with self._lock, closing(self._connect()) as connection:
+                    if connection.execute(
+                        "SELECT 1 FROM sqlite_schema WHERE name='session_harness_state' AND type='table'"
+                    ).fetchone():
+                        row = connection.execute(
+                            "SELECT * FROM session_harness_state WHERE owner_key=? AND workspace_id=? AND session_id=?",
+                            (owner_key, workspace_id, session_id),
+                        ).fetchone()
+                        if row is not None:
+                            return self._decode_state(row)
+            elif any(Path(str(self.path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+                raise HarnessHandoffError("missing harness database")
+            saved = (session_metadata or {}).get("harness")
+            return {
+                "current_runtime_id": runtime_id, "runtime_models": models, "switch_version": version,
+                "pending_handoff_id": saved.get("pending_handoff_id", "") if isinstance(saved, dict) else "",
+            }
         with self._lock, closing(self._connect()) as connection:
             connection.execute(
                 """
@@ -681,7 +709,7 @@ class HarnessHandoffStore:
         truncated = False
         warning_code = ""
         previous_runtime_id = ""
-        if pending_id:
+        if pending_id and not self.read_only:
             with self._lock, closing(self._connect()) as connection:
                 row = connection.execute(
                     """SELECT summary_status, truncated, warning_code, from_runtime_id
