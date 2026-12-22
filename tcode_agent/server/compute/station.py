@@ -19,7 +19,7 @@ from ...protocol.inference import digest
 from .. import auth, site_files, site_identity
 from ..server_discovery import site
 from .catalog import Catalog, Rejected, require
-from .gateway import Gateway
+from .gateway import Gateway, public_result
 from .clients import Client
 from .storage import JOIN, STATION, TERMINAL, Store, encoded, find
 
@@ -28,6 +28,20 @@ def subject(actor):
     user = actor.check()
     require(user.tenant_id, 403, "forbidden")
     return site().instance, user.tenant_id, user.user_id
+
+
+def registered_output(receipt):
+    """File service facts only. Registration is not a claim about scientific validity."""
+    return dict(
+        publication=receipt["id"],
+        ref=receipt["ref"],
+        size=receipt["size"],
+        manifest_digest=digest(receipt["manifest"]),
+        source="site",
+        verification="registered",
+        conclusion="unconfirmed",
+        count=receipt["count"],
+    )
 
 
 def ownership(row):
@@ -599,25 +613,20 @@ class Station:
         if row["queue_state"] == "dead":
             result.update(handoff_state="unknown", check_state="unknown", allowed_actions=[])
         if row["result_ref"]:
-            value = json.loads(row["result_ref"])
-            if spec["request"]["output_contract"] == "artifact-bundle-v1":
-                # Current permission and an extant immutable version are required, even on replay.
+            try:
+                value = json.loads(row["result_ref"])
+                if spec["request"]["output_contract"] == "artifact-bundle-v1":
+                    # Reconstruct trusted facts on every read. Stale, forged or
+                    # extra fields in a saved result never reach the caller.
+                    require(row["publication_state"] == "published" and row["execution_state"] == "succeeded", 409)
+                    receipt = site_files.inspect_output(actor, spec["grant"], value["publication"])
+                    registered = registered_output(receipt)
+                    require(digest(registered) == digest(value), 409)
+                    result.update(result_available=True, artifact=registered)
+                else:
+                    result["result"] = public_result(value)
+            except (Rejected, HTTPException, OSError, sqlite3.Error, ValueError, KeyError, TypeError, RecursionError):
                 result["result_available"] = False
-                try:
-                    current = site_files.inspect_output(actor, spec["grant"], value["publication"])
-                    require(
-                        current["ref"] == value["ref"]
-                        and current["id"] == value["publication"]
-                        and current["size"] == value["size"]
-                        and current["count"] == value["count"]
-                        and digest(current["manifest"]) == value["manifest_digest"],
-                        409,
-                    )
-                    result.update(result_available=True, artifact=value)
-                except (Rejected, HTTPException, OSError, sqlite3.Error, ValueError, KeyError, TypeError):
-                    pass
-            else:
-                result["result"] = value
         return result
 
     def jobs(self, actor, *, q="", after=0, limit=30):

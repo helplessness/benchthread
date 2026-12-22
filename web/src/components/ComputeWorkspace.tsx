@@ -450,7 +450,7 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
                   </Show>
                   <Show when={row.artifact}>
                     <p>
-                      已登记 {row.artifact!.count} 个文件，保存在{site.label}。
+                      已登记 {row.artifact!.count} 个文件，保存在{site.label}。这里仅展示清单，未核验文件内容。
                     </p>
                     <button
                       type="button"

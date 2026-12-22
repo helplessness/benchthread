@@ -50,6 +50,8 @@ html.studio-theme .studio-shell[data-remote=true] .studio-work.wb-remote {
 .wb-title small { font-weight:400; max-width:52%; font-size:11px }
 .wb-byline { color:var(--bench-muted); font-size:12px; max-width:30% }
 .wb-title>.wb-link { padding-inline:8px; border:1px solid var(--bench-line); margin-left:auto }
+.wb-title>.wb-link[data-waiting] { color:var(--bench-warn); border-color:currentColor }
+.wb-title [role=status]:empty { display:none }
 .wb-body,.wb-conversation { height:100%; min-height:0; display:flex; flex:1; flex-direction:column; color:var(--bench-text) }
 .wb-body>.compute-workspace { flex:1; min-height:0 }
 .wb-transfer { flex:none; color:var(--bench-muted); padding:7px 16px 0; font-size:12px }

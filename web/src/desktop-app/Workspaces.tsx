@@ -51,8 +51,10 @@ export function Locations(props: Props & { search: () => void; searching: boolea
   </div>;
 }
 
-export function RemoteTitle(props: Props) {
+export function RemoteTitle(props: Props & { localStatus: string }) {
   const h = props.hub;
+  const waiting = () => ['待确认', '等待回答'].includes(props.localStatus);
+  const activity = () => waiting() ? '待确认' : ['运行中', '异步运行'].includes(props.localStatus) ? '运行中' : '';
   return <div class="wb-title">
     <Show when={h.selected()}>{g => <>
       <button type="button" class="wb-destination" onClick={manage} title={h.view() ? label(h.view()!) : g().site.origin}>
@@ -66,7 +68,10 @@ export function RemoteTitle(props: Props) {
         <span class="wb-byline" title={label(v())}><bdi>{v().site.subject.email}</bdi> · <bdi>{v().site.subject.tenant}</bdi></span>
       </>}</Show>
     </>}</Show>
-    <button type="button" class="wb-link" aria-label="返回本机" onClick={h.local}><StudioGlyph name="computer" size={15}/>本机</button>
+    <button type="button" class="wb-link" aria-label="返回本机" aria-describedby="wb-local-status"
+      data-waiting={waiting() || undefined} onClick={h.local}>
+      <StudioGlyph name="computer" size={15}/>本机<span id="wb-local-status" role="status">{activity()}</span>
+    </button>
   </div>;
 }
 

@@ -72,10 +72,13 @@ def public_result(value):
     """Only the public JSON payload. Never pass through an MCP envelope, path or credential."""
     require(isinstance(value, dict) and len(canonical(value)) <= 128 * 1024, 502, "invalid_result")
 
+    # A tool supplies application data, never the site's evidence or verification state.
+    reserved = {"verified", "verification", "original_verified", "verified_by", "evidence_verified"}
+
     def safe(x):
         if isinstance(x, dict):
             return all(
-                not re.search(
+                isinstance(k, str) and k.casefold() not in reserved and not re.search(
                     r"(?:token|credential|cookie|password|authorization|secret|workdir|path|url)", k, re.I
                 )
                 and safe(k)

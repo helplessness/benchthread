@@ -12,7 +12,6 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from ...protocol.compute import Action, Submission
-from ...protocol.inference import digest
 from .. import job_protocol
 from ..server_discovery import site
 from .catalog import Catalog, Rejected, require
@@ -25,6 +24,7 @@ from .station import (
     close_queue,
     file_access,
     ownership,
+    registered_output,
     release,
     verify_grant,
 )
@@ -699,17 +699,7 @@ class Dispatcher(Station):
                 delivery = publication(
                     access, job=grant["id"], issuer=site(), tenant=row["tenant_id"], user=row["user_id"]
                 )
-                receipt = delivery["receipt"]
-                result = dict(
-                    publication=delivery["publication"],
-                    ref=receipt["ref"],
-                    size=receipt["size"],
-                    manifest_digest=digest(receipt["manifest"]),
-                    source="site",
-                    verification="registered",
-                    conclusion="unconfirmed",
-                    count=receipt["count"],
-                )
+                result = registered_output(delivery["receipt"])
             except (ValueError, Problem, HTTPException, Rejected, OSError):
                 if row["execution_state"] == "succeeded":
                     return self.defer(lease, "publication_pending")

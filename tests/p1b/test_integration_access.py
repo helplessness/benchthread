@@ -8,10 +8,11 @@ from test_compute import EXAMPLES, config
 from test_site_files import operation, upload
 from tcode_agent.maintenance import runtime
 from tcode_agent.protocol.compute import input_fact
-from tcode_agent.server.compute.clients import MCP
+from tcode_agent.server.compute.clients import MCP, identify
 from tcode_agent.server.compute.dispatch import Dispatcher
-from tcode_agent.server.compute.gateway import Gateway
-from tcode_agent.server.compute.station import verify_grant
+from tcode_agent.server.compute.gateway import Gateway, public_result
+from tcode_agent.server.compute.catalog import Catalog, Rejected
+from tcode_agent.server.compute.station import registered_output, verify_grant
 from tcode_agent.server.compute.storage import find
 
 API = "v1/integrations"
@@ -180,3 +181,113 @@ def test_desktop_site_session_preserves_station_ownership_and_submission_channel
         assert item["source"] == "site" and item["submitted_via"] == "desktop"
         assert item["execution_id"] == key
         assert web.get("v1/compute/jobs/" + key)["submitted_via"] == "desktop"
+
+
+def numbers(who, request_id="once"):
+    target = invoke(who, "describe_targets", target_id=NAME)
+    return dict(request_id=request_id, target_id=NAME, target_version=target["target_version"],
+                contract_digest=target["contract_digest"], digest_profile="jcs-v1",
+                output_contract=target["output"]["contract"], origin_ref="demo",
+                parameters=dict(numbers=[12, 7]), inputs=[])
+
+
+def update_json(path, change):
+    obj = json.loads(path.read_text())
+    change(obj["targets"][0])
+    path.write_text(json.dumps(obj))
+
+
+def test_replay_uses_original_route_and_limits_but_checks_current_authority(sites, tmp_path):
+    from tcode_agent.server.compute.clients import check_dispatch
+    from fastapi import HTTPException
+
+    env = registry(tmp_path)
+    config_path = tmp_path / "compute.json"
+    declaration = tmp_path / "contract.json"
+    update_json(declaration, lambda t: t.update(dynamic_headers={
+        "X-Project": {"variable": "project", "description": "authorized destination"}}))
+    update_json(config_path, lambda t: t.update(values={"project": ["one", "two"]}, context_revision="r1"))
+    with sites(**env) as s:
+        web = s.owner()
+        grant = create(web)
+        who = connect(s, grant)
+        context = dict(context_revision="r1", values={"project": "one"})
+        request = dict(numbers(who), call_context=context, time_limits={"run_ms": 4000})
+        row = invoke(who, "submit_job", **request)
+        execution = row["execution_id"]
+        info = runtime.current().compute
+        with info.store.open() as db:
+            recorded = find(db, execution)
+            scope = tuple(recorded[k] for k in ("instance_id", "tenant_id", "user_id"))
+        target = Catalog().entries[NAME]
+        check_dispatch(grant["id"], scope, target)
+        for patch in [dict(call_context=dict(context, values={"project": "two"})),
+                      dict(time_limits={"run_ms": 4001})]:
+            invoke(who, "submit_job", fail=409, **{**request, **patch})
+        for values, code in [({"project": "undeclared"}, 403), ({"project": "one", "extra": "x"}, 400)]:
+            bad = dict(request, request_id="new", call_context=dict(context, values=values))
+            invoke(who, "submit_job", fail=code, **bad)
+            invoke(who, "lookup_submission", fail=404, request_id="new")
+        who = connect(s, web.call(API + "/" + grant["id"] + "/rotate"))
+        check_dispatch(grant["id"], scope, target)
+        update_json(config_path, lambda t: t.update(revision="r2", time_limits={"run_ms": 3000, "queue_ms": 1000, "total_ms": 5000}))
+        again = invoke(who, "submit_job", **request)
+        assert again["execution_id"] == execution and again["time_limits"] == row["time_limits"]
+        assert again["reason_code"] == "contract_changed" and not again["allowed_actions"]
+        invoke(who, "submit_job", fail=409, **dict(request, request_id="new"))
+        clear = declaration.read_text()
+        update_json(declaration, lambda t: t["tools"][0].pop("files"))
+        assert invoke(who, "describe_targets") == {"targets": []}
+        invoke(who, "describe_targets", fail=409, target_id=NAME)
+        declaration.write_text(clear)
+        assert invoke(who, "lookup_submission", request_id="once")["execution_id"] == execution
+        update_json(config_path, lambda t: t.update(integrations=False))
+        invoke(who, "get_job", fail=404, execution_id=execution)
+        with pytest.raises(HTTPException):
+            check_dispatch(grant["id"], scope, Catalog().entries[NAME])
+        web.call(API + "/" + grant["id"], "DELETE")
+        with pytest.raises(HTTPException):
+            check_dispatch(grant["id"], scope, target)
+        assert web.get("v1/compute/jobs/" + execution)["execution_id"] == execution
+
+
+def test_only_one_registered_manifest_can_be_reported(sites, tmp_path, monkeypatch):
+    from tcode_agent.server import site_files
+
+    with sites(**registry(tmp_path, writes=True), TCODE_SITE_FILES="files") as s:
+        web = s.owner()
+        who = connect(s, create(web))
+        req = numbers(who)
+        row = invoke(who, "submit_job", **req)
+        service = runtime.current().compute
+        with service.store.open() as db:
+            snapshot = dict(find(db, row["execution_id"]))
+        receipt = dict(id="sample", size=3, ref={"version": "v1"}, count=1,
+                       manifest={"kind": "artifact_bundle", "files": [{"name": "text"}]})
+        actor = identify(who.auth["Authorization"].removeprefix("Bearer "))
+        record = registered_output(receipt)
+        snapshot.update(execution_state="succeeded", publication_state="published")
+        def inspect(**patch):
+            return service.view(dict(snapshot, result_ref=json.dumps(dict(record, **patch))), actor)
+
+        # The actual file store has no matching grant publication, regardless of claimed success.
+        assert not inspect()["result_available"]
+        monkeypatch.setattr(site_files, "inspect_output", lambda actor, grant, publication: receipt)
+        clean = inspect()
+        assert clean["result_available"] and clean["artifact"] == record
+        assert record["source"] == "site" and record["verification"] == "registered"
+        assert record["conclusion"] == "unconfirmed"
+        for patch in [dict(verification="verified"), dict(conclusion="confirmed"), dict(source="unregistered"),
+                      dict(original_verified=True), dict(publication="other"), dict(size=4), dict(count=2),
+                      dict(manifest_digest="mismatch"), dict(ref={"version": "v2"})]:
+            bad = inspect(**patch)
+            assert not bad["result_available"] and "artifact" not in bad
+        snapshot["publication_state"] = "pending"
+        assert not inspect()["result_available"]
+
+
+def test_json_tools_cannot_self_certify_evidence():
+    assert public_result({"sum": 19})["sum"] == 19
+    for field in ("verified", "verification", "ORIGINAL_VERIFIED", "evidence_verified", "verified_by"):
+        with pytest.raises(Rejected, match="invalid_result"):
+            public_result({"data": [{field: True}]})

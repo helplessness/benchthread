@@ -31,6 +31,12 @@ export default function DesktopStudioShell(props: StudioShellProps) {
   onMount(() => {
     const keys = (event: KeyboardEvent) => {
       if (!hub.active() || event.isComposing || document.querySelector('dialog[open]')) return;
+      // A shortcut in the remote editor must not open a hidden local control.
+      if (event.ctrlKey && event.altKey && !event.metaKey && event.key.toLowerCase() === 'c') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -46,7 +52,7 @@ export default function DesktopStudioShell(props: StudioShellProps) {
     remote={{
       get locations() { return <Locations hub={hub} search={search} searching={searching()}/>; },
       get tree() { return <RemoteTree hub={hub} shell={props} adding={adding()} add={add} searching={searching()} close={close}/>; },
-      get title() { return <RemoteTitle hub={hub}/>; },
+      get title() { return <RemoteTitle hub={hub} localStatus={props.status}/>; },
       get rail() { return <RemoteRail hub={hub} close={() => hide(n => n + 1)}/>; },
       get body() { return <RemoteBody hub={hub} shell={props} add={project}/>; },
       get searching() { return searching(); }, get reveal() { return openRequest(); },

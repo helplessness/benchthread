@@ -93,7 +93,7 @@ export function createWorkbench() {
   const section = (id: string) => groups().find(g => g.site.id === id);
   const selected = () => section(active());
   const current = (site: Site) => !closed && section(site.id)?.site.binding === site.binding && section(site.id)?.site.status === 'online';
-  const isView = (v: View) => current(v.site) && view()?.site.binding === v.site.binding &&
+  const isView = (v: View) => current(v.site) && view()?.site.id === v.site.id && view()?.site.binding === v.site.binding &&
     view()?.detail.workspace_id === v.detail.workspace_id && view()?.detail.generation === v.detail.generation &&
     view()?.detail.session_id === v.detail.session_id;
   const editOf = (v: View) => editors.get(keyOf(v.site, v.detail));
@@ -157,7 +157,12 @@ export function createWorkbench() {
       const v = view();
       if (v && isView(v) && v.site.id === id) {
         if (!locate(data, v.detail)) {
-          drop(site.binding); setView(); setNote('原项目已关闭或不可访问，请重新选择。');
+          // Losing one session must not discard unrelated edits on this site.
+          const lost = keyOf(site, v.detail);
+          editors.delete(lost);
+          editorKeys.get(site.binding)?.delete(lost);
+          recent.delete(site.binding);
+          setView(); setPanel('chat'); setNote('原会话已关闭或不可访问，请重新选择。');
         }
         if ((panel() === 'files' && !data.files) || (panel() === 'jobs' && !data.compute)) setPanel('chat');
       }
