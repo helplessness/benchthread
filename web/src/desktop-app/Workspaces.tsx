@@ -132,43 +132,45 @@ export function RemoteTree(props: Props & {
   const data = () => h.selected()?.data;
   createEffect(on(h.active, () => setName('')));
   return <Show when={!props.searching} fallback={<Search {...props}/>}>
-    <div class="wb-tree">
-      <div class="wb-row">
-        <h3>本站项目</h3><span class="wb-fill"/>
-        <button type="button" class="wb-icon" aria-label="刷新本站会话" title="刷新" disabled={h.selected()?.loading}
-          onClick={() => void h.refresh(h.active())}><StudioGlyph name="refresh" size={14}/></button>
-        <button type="button" class="wb-icon" aria-label="新建本站项目" title="新建项目" onClick={() => props.add(!props.adding)}>
-          <StudioGlyph name="new" size={16}/>
-        </button>
+    <Show when={data()}>
+      <div class="wb-tree">
+        <div class="wb-row">
+          <h3>本站项目</h3><span class="wb-fill"/>
+          <button type="button" class="wb-icon" aria-label="刷新本站会话" title="刷新" disabled={h.selected()?.loading}
+            onClick={() => void h.refresh(h.active())}><StudioGlyph name="refresh" size={14}/></button>
+          <button type="button" class="wb-icon" aria-label="新建本站项目" title="新建项目" disabled={!!h.navigating()} onClick={() => props.add(!props.adding)}>
+            <StudioGlyph name="new" size={16}/>
+          </button>
+        </div>
+        <Show when={props.adding || data()?.projects.length === 0}>
+          <form class="wb-row" onSubmit={e => {
+            e.preventDefault();
+            if (name().trim()) void h.create(h.active(), undefined, name()).then(() => {
+              if (!h.note()) { props.add(false); setName(''); }
+            });
+          }}>
+            <input placeholder="新项目名称" aria-label="新项目名称" maxlength={80} value={name()} required onInput={e => setName(e.currentTarget.value)}/>
+            <button class="wb-link" type="submit" disabled={!name().trim() || !!h.navigating()}>新建</button>
+          </form>
+        </Show>
+        <div class="wb-tree-list tcode-scrollbar">
+          <For each={data()?.projects}>{p => <>
+            <div class="wb-row">
+              <bdi title={p.name}>{p.name}</bdi>
+              <button type="button" class="wb-icon" aria-label={'在' + p.name + '新建会话'} disabled={!!h.navigating()}
+                onClick={() => void h.create(h.active(), p)}><StudioGlyph name="compose" size={14}/></button>
+            </div>
+            <For each={p.sessions} fallback={<small>暂无会话</small>}>{s =>
+              <button type="button" class="wb-session" title={title(s)}
+                aria-current={h.view()?.detail.session_id === s.session_id ? 'page' : undefined}
+                onClick={() => void h.open(h.active(), s)}>
+                <bdi>{title(s)}</bdi><Show when={s.running}><small>回复中</small></Show>
+              </button>
+            }</For>
+          </>}</For>
+        </div>
       </div>
-      <Show when={props.adding || data()?.projects.length === 0}>
-        <form class="wb-row" onSubmit={e => {
-          e.preventDefault();
-          if (name().trim()) void h.create(h.active(), undefined, name()).then(() => {
-            if (!h.note()) { props.add(false); setName(''); }
-          });
-        }}>
-          <input placeholder="新项目名称" aria-label="新项目名称" maxlength={80} value={name()} required onInput={e => setName(e.currentTarget.value)}/>
-          <button class="wb-link" type="submit" disabled={!name().trim() || !!h.navigating()}>新建</button>
-        </form>
-      </Show>
-      <div class="wb-tree-list tcode-scrollbar">
-        <For each={data()?.projects}>{p => <>
-          <div class="wb-row">
-            <bdi title={p.name}>{p.name}</bdi>
-            <button type="button" class="wb-icon" aria-label={'在' + p.name + '新建会话'} disabled={!!h.navigating()}
-              onClick={() => void h.create(h.active(), p)}><StudioGlyph name="compose" size={14}/></button>
-          </div>
-          <For each={p.sessions} fallback={<small>暂无会话</small>}>{s =>
-            <button type="button" class="wb-session" title={title(s)}
-              aria-current={h.view()?.detail.session_id === s.session_id ? 'page' : undefined}
-              onClick={() => void h.open(h.active(), s)}>
-              <bdi>{title(s)}</bdi><Show when={s.running}><small>回复中</small></Show>
-            </button>
-          }</For>
-        </>}</For>
-      </div>
-    </div>
+    </Show>
   </Show>;
 }
 
@@ -250,7 +252,7 @@ export function RemoteBody(props: Props & { shell: StudioShellProps; add: () => 
         <Show when={h.selected()?.data} fallback={<div class="wb-row">
           <button type="button" class="wb-link" disabled={!!h.navigating()} onClick={() => void h.open(h.active())}>重新连接</button>
           <button type="button" class="wb-link" onClick={manage}>管理连接</button>
-          <Show when={h.selected()?.site.status === 'online'}>
+          <Show when={h.selected()?.site.status === 'online' && !h.selected()?.unavailable}>
             <button type="button" class="wb-link" onClick={() => void browser()}>在浏览器中打开</button>
           </Show>
         </div>}>

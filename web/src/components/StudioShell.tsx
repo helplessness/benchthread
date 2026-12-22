@@ -60,7 +60,7 @@ function NavigationDivider(props: {value: number; onChange: (value: number) => v
 
 export default function StudioShell(props: StudioShellProps & {
   remote?: { locations: JSX.Element; tree: JSX.Element; rail: JSX.Element; title: JSX.Element;
-    body: JSX.Element; start: () => void; search: () => void; searching: boolean; reveal: number };
+    body: JSX.Element; canCreate: boolean; start: () => void; search: () => void; searching: boolean; reveal: number };
   nativeTools?: JSX.Element; commandTrigger?: JSX.Element; onOpenBrowser?: () => void;
   onThemeChange?: (theme: 'light' | 'dark') => void;
 }) {
@@ -126,7 +126,7 @@ export default function StudioShell(props: StudioShellProps & {
       style={{'--studio-navigation-share': `${ui.layout().navigationShare * 100}%`}}>
       <header>
         <Show when={!props.remoteActive} fallback={<>
-          <button type="button" class="studio-new-task" onClick={() => props.remote?.start()}><StudioGlyph name="new" size={18}/>新建会话</button>
+          <button type="button" class="studio-new-task" disabled={!props.remote?.canCreate} onClick={() => props.remote?.start()}><StudioGlyph name="new" size={18}/>新建会话</button>
           <button type="button" aria-label="搜索所有工作区的会话" aria-pressed={props.remote?.searching} onClick={() => props.remote?.search()}><StudioGlyph name="search"/></button>
         </>}>
         <button type="button" class="studio-new-task" title="新建会话，选择工作区" onClick={props.onNewSession}><StudioGlyph name="new" size={18}/>新建任务</button>

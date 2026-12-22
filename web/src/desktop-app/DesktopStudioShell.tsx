@@ -56,6 +56,7 @@ export default function DesktopStudioShell(props: StudioShellProps) {
       get rail() { return <RemoteRail hub={hub} close={() => hide(n => n + 1)}/>; },
       get body() { return <RemoteBody hub={hub} shell={props} add={project}/>; },
       get searching() { return searching(); }, get reveal() { return openRequest(); },
+      get canCreate() { return !!hub.selected()?.data && !hub.navigating(); },
       start, search
     }}
     onOpenBrowser={openDesktopBrowser} nativeTools={<ComputerUsePanel/>}

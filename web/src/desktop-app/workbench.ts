@@ -9,7 +9,7 @@ export type Summary = Selection & { title: string; updated: number; running: boo
 type Project = ProjectRef & { name: string; sessions: Summary[] };
 type Index = { projects: Project[]; compute: boolean; files: boolean };
 type Site = Connection & { binding: string; instance: string; subject: NonNullable<Connection['subject']> };
-type Group = { site: Connection; data?: Index; error?: string; loading?: boolean };
+type Group = { site: Connection; data?: Index; error?: string; loading?: boolean; unavailable?: boolean };
 type Draft = { draft_id: string; revision: number; text: string };
 type Receipt = { request_id?: string; user_message_id?: string; status: 'accepted' | 'unknown' | 'not_found' };
 type Message = { id: string; text: string; truncated: boolean; role: 'user' | 'assistant' };
@@ -134,7 +134,8 @@ export function createWorkbench() {
   function fail(site: Site, error: unknown) {
     if (!current(site)) return;
     const message = error instanceof Error ? error.message : '暂时无法连接站点';
-    patch(site, { data: undefined, error: message, loading: false });
+    const status = error instanceof Unavailable ? error.status : undefined;
+    patch(site, { data: undefined, error: message, loading: false, unavailable: !status || status >= 500 || status === 429 });
     if (error instanceof Unavailable && [401, 403].includes(error.status || 0)) drop(site.binding);
     if (active() === site.id) {
       ++reading;
@@ -153,7 +154,7 @@ export function createWorkbench() {
     try {
       const data = await request<Index>(site);
       if (!current(site) || index !== loading.get(id)) return;
-      patch(site, { data, loading: false, error: '' });
+      patch(site, { data, loading: false, error: '', unavailable: false });
       const v = view();
       if (v && isView(v) && v.site.id === id) {
         if (!locate(data, v.detail)) {
@@ -222,7 +223,7 @@ export function createWorkbench() {
       const data = entry.data || await refresh(id);
       if (!current(site) || navigation !== seq) return;
       if (!data) {
-        setNote([where(site), host(site), section(id)?.error || '暂时无法打开，请稍后重试'].join(' · '));
+        if (active() !== id) setNote([where(site), host(site), section(id)?.error || '暂时无法打开，请稍后重试'].join(' · '));
         return;
       }
       const last = recent.get(site.binding);
@@ -244,8 +245,9 @@ export function createWorkbench() {
   }
 
   async function create(id: string, project?: ProjectRef, name?: string) {
-    const site = section(id)?.site;
-    if (!site || !usable(site)) return;
+    const group = section(id);
+    if (id !== active() || !group?.data || !usable(group.site) || navigating()) return;
+    const site = group.site;
     const seq = ++navigation;
     setNavigating(id); setNote('');
     try {

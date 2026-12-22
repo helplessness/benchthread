@@ -287,7 +287,10 @@ html.studio-theme .studio-shell :is(.studio-explorer>header .studio-new-task, .s
   background: var(--bench-accent); color: var(--bench-bg);
 }
 html.studio-theme .studio-shell .studio-rail .studio-rail-new { width: 36px; margin: 0 auto 6px; padding: 0 }
-html.studio-theme .studio-shell :is(.studio-explorer>header .studio-new-task, .studio-rail .studio-rail-new):hover {
+html.studio-theme .studio-shell .studio-explorer>header .studio-new-task:disabled {
+  background: var(--bench-hover); color: var(--bench-muted); cursor: default;
+}
+html.studio-theme .studio-shell :is(.studio-explorer>header .studio-new-task, .studio-rail .studio-rail-new):enabled:hover {
   background: color-mix(in srgb, var(--bench-accent) 87%, var(--bench-text));
 }
 html.studio-theme .studio-shell :is(.studio-explorer>header .studio-new-task, .studio-rail .studio-rail-new):focus-visible {

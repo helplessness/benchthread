@@ -21,6 +21,20 @@ const props: StudioShellProps = {
 };
 
 describe('工作区布局', () => {
+  it.each([false, true])('远端新建入口跟随本站可用状态 %s，本机操作保持分开', canCreate => {
+    const remote = {
+      locations: '位置', title: '站点', body: '远端内容', rail: '本站导航', tree: '项目',
+      start: noop, canCreate, search: noop, searching: false, reveal: 0,
+    };
+    const html = renderToString(() => <StudioShell {...props} remoteActive remote={remote}/>);
+    const create = html.match(/<button[^>]*class="studio-new-task"[^>]*>/)?.[0];
+    expect(create).toBeDefined();
+    expect(create?.includes('disabled')).toBe(!canCreate);
+    expect(html).toContain('新建会话');
+    expect(html).not.toContain('新建任务');
+    expect(html).toContain('远端内容');
+  });
+
   it.each([['desktop', DesktopStudioShell], ['web', StudioShell]] as const)('%s 共用工作区布局，按平台提供原生入口', (surface, Shell) => {
     const html = renderToString(() => <Shell {...props}/>);
     expect(html).toContain('BenchThread');

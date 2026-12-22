@@ -132,7 +132,8 @@ function projectReply(data, cmd, row) {
 function friendly(error) {
   const message = { 401: '登录已过期，请重新连接', 403: '此设备没有工作区权限，请重新授权',
     404: '本站工作区不可用，请刷新或在浏览器打开', 409: '内容已变化，请刷新后核对原稿',
-    422: '请核对内容后再试', 503: '本站暂时不可用，请稍后重试' }[error?.status];
+    422: '请核对内容后再试', 429: '请求频繁，请稍后重试' }[error?.status] ||
+    (error?.status >= 500 && error.status < 600 ? '本站暂时不可用，请稍后重试' : '');
   return message ? new SiteError(message, error.status) : error;
 }
 module.exports = { ROUTE, command, projectReply, friendly };

@@ -388,3 +388,18 @@ test('P6 native projection rejects foreign responses and never handles file path
   assert.equal((await f.act('alias', id, { alias: '研发' })).sites[0].alias, '研发');
   assert.equal((await call()).sites[0].binding, binding);
 });
+
+test('P6 a gateway outage is distinct from an expired login or a forbidden operation', async t => {
+  const f = scenario(t);
+  const a = await f.login(A, false);
+  const binding = (await f.act('list')).sites[0].binding;
+  const open = () => f.act('workspace', a, { binding });
+  for (const status of [500, 502, 503, 504, 429, 403, 401]) {
+    f.server(A).workbench = () => { throw Object.assign(Error('private proxy response'), { status }); };
+    const hint = status >= 500 ? '暂时不可用' : status === 429 ? '请求频繁' : status === 403 ? '权限' : '登录已过期';
+    await assert.rejects(open(), err => err.status === status && err.message.includes(hint) &&
+      !err.message.includes('private proxy'));
+  }
+  f.server(A).workbench = row => row;
+  assert.equal((await open()).workspace.projects[0].name, 'demo');
+});
