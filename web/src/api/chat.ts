@@ -370,6 +370,7 @@ export type SendMessageOptions = {
   onDraftDelivery?: (state: 'sent' | 'rejected' | 'received') => void;
   onNativeReplyCompleted?: (sessionId: string, assistantMessageId: string) => void;
   async_continuation_id?: string;
+  site_task_proof?: string;
   selected_skills?: string[];
   request_id?: string;
   stream?: boolean;
@@ -552,6 +553,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
       ws.send(JSON.stringify({
         message,
         async_continuation_id: options.async_continuation_id,
+        site_task_proof: options.site_task_proof,
         selected_skills: options.selected_skills,
         session_id: sessionId,
         request_id: clientRequestId,

@@ -14,7 +14,7 @@ from ..maintenance.runtime import current
 from ..protocol.compute import Action, Key, Submission, input_fact, valid_inputs
 from ..protocol.inference import Strict, digest
 from ..providers import site
-from . import desktop_drafts, desktop_files, project_roots, workdirs
+from . import desktop_drafts, desktop_files, desktop_links, project_roots, workdirs
 from .auth import require_current_user
 from .desktop_files import Project, Source, _assert
 
@@ -24,6 +24,10 @@ router = APIRouter()
 class Operation(Strict):
     action: Literal[
         "sites",
+        "links",
+        "linked",
+        "unlink",
+        "origin",
         "targets",
         "jobs",
         "request",
@@ -43,6 +47,8 @@ class Operation(Strict):
     operation: Key | None = None
     task: Submission | None = None
     decision: Action | None = None
+    instruction: str = Field(default="", max_length=4000)
+    follow_up: bool = False
 
 
 async def _sites():
@@ -57,7 +63,7 @@ def _scope(row):
     return digest([row["origin"], *_identity(row)])
 
 
-def _prepare(project, station, task, sid):
+def _prepare(project, station, task, sid, *, instruction="", follow_up=False):
     """Write only minimal correlation data to the native state DB, never into the source directory."""
     project.validate()
     if sid:
@@ -67,6 +73,10 @@ def _prepare(project, station, task, sid):
             session_record(sid, directory=str(project.directory), workspace_id=project.owner.workspace_id)
         except Unavailable:
             raise HTTPException(409, "本机会话已变化，请重新选择项目") from None
+    _assert(not instruction or (sid and instruction.strip()))
+    _assert(not follow_up or (instruction and task.output_contract == "artifact-bundle-v1"))
+    stamp = desktop_links.stamp(project, sid) if sid else ""
+    attachment = (stamp, digest(instruction) if instruction else "", int(follow_up), task.contract_digest)
     owner = project.owner
     values = (
         _scope(station),
@@ -88,11 +98,16 @@ def _prepare(project, station, task, sid):
             target_id TEXT NOT NULL,target_version TEXT NOT NULL,delivery TEXT NOT NULL,
             binding TEXT NOT NULL,execution_id TEXT,state TEXT NOT NULL,created INTEGER NOT NULL,
             PRIMARY KEY(subject,request_id))""")
+        desktop_links.install(db)
         previous = db.execute(
             "SELECT * FROM desktop_compute_refs WHERE subject=? AND request_id=?", values[:2]
         ).fetchone()
         if previous:
             _assert(tuple(previous)[:10] == values, "任务编号已使用，请查看原记录")
+            if previous["local_task_ref"]:
+                _assert(tuple(previous[k] for k in desktop_links.FIELDS) == attachment,
+                        "本机任务内容已改变，请核对原任务")
+            _assert(previous["state"] != "detached", "已解除关联，请在原站点查看任务")
             # Only a confirmed refusal before acceptance permits an explicit
             # retry of this exact request. Pending/accepted links are lookup-only.
             return bool(
@@ -103,9 +118,12 @@ def _prepare(project, station, task, sid):
                 ).rowcount
             )
         db.execute(
-            """INSERT INTO desktop_compute_refs VALUES (
-             ?,?,?,?,?,?,?,?,?,?,?,NULL,'pending',unixepoch())""",
-            (*values, station["binding"]),
+            """INSERT INTO desktop_compute_refs
+            (subject,request_id,digest,source,workspace_id,generation,session_id,target_id,target_version,
+             delivery,binding,execution_id,state,created,local_task_ref,session_stamp,instruction_hash,
+             follow_up,contract_digest) VALUES (
+             ?,?,?,?,?,?,?,?,?,?,?,NULL,'pending',unixepoch(),?,?,?,?,?)""",
+            (*values, station["binding"], desktop_links.identifier(), *attachment),
         )
         return True
 
@@ -244,7 +262,14 @@ async def _submit(payload, user, station):
             and all(type(n) is int and abs(n) <= 1000000 for n in numbers),
             "请核对待计算的整数",
         )
-    fresh = _prepare(project, station, task, payload.session_id)
+    fresh = _prepare(project, station, task, payload.session_id,
+                     instruction=payload.instruction, follow_up=payload.follow_up)
+    if fresh and payload.instruction:
+        try:
+            await desktop_links.record_prompt(project, station, payload)
+        except BaseException:
+            _finish(station, task, None)
+            raise
     # Once the local reference exists, loss of the reply or a binding change
     # cannot be treated as a definitive rejection. Recover only by the original key.
     try:
@@ -288,12 +313,16 @@ async def desktop_compute(payload: Operation, request: Request, response: Respon
         choices = await _sites()
         if payload.action == "sites":
             return {"sites": [{k: v for k, v in r.items() if k != "user"} for r in choices]}
+        if payload.action == "links":
+            return desktop_links.list_for_session(user, payload, choices)
         target = payload.target
         _assert(target)
         station = next(
             (r for r in choices if r["site"] == target.site and r["binding"] == target.binding), None
         )
         _assert(station, "站点账号有变化，请重新选择")
+        if payload.action in ("linked", "unlink", "origin"):
+            return await desktop_links.resolve(user, payload, station)
         if payload.action == "submit":
             return await _submit(payload, user, station)
         key = payload.key
@@ -324,6 +353,8 @@ async def desktop_compute(payload: Operation, request: Request, response: Respon
                 for row in value["jobs"]:
                     _check_receipt(row, station)
                 value["pending"] = _pending(station)
+                if payload.workspace_id:
+                    desktop_links.annotate(user, station, value["jobs"])
             if payload.action in ("detail", "request", "reconcile"):
                 _check_receipt(value, station, key if payload.action == "detail" else None)
                 if payload.action in ("request", "reconcile"):

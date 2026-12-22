@@ -17,6 +17,7 @@ from ..sqlite_runtime import connect
 from .async_completion import session_completion_events, trusted_completion_receipt
 
 
+SITE_PREFIX = "SITE-LINK-"
 active_resume: ContextVar[dict[str, Any] | None] = ContextVar("async_resume", default=None)
 active_origin: ContextVar[dict[str, Any] | None] = ContextVar("async_task_origin", default=None)
 before_next_model = ContextVar("host_pending_receipt", default=None)
@@ -66,8 +67,75 @@ def _connect():
     return connection
 
 
+def _owner(session):
+    return json.dumps([getattr(session, key, "") for key in ("tenant_id", "user_id", "workspace_id")])
+
+
+def site_claim_state(owner, session_id, identifier):
+    path = SessionSQLiteStore.db_path().with_name("async-resumes.sqlite")
+    if not path.exists():
+        return ""
+    with closing(connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+        row = db.execute("SELECT state FROM claims WHERE owner=? AND session_id=? AND identifier=?",
+                         (_owner(owner), session_id, identifier)).fetchone()
+        if row is None:
+            return ""
+        return "continued" if row[0] == "completed" else "review"
+
+
+def _reserve(session, identifier, *, managed=False):
+    owner = _owner(session)
+    # Receipt enrichment may change an event ID, never the accepted job ID.
+    key = (owner, session.id, identifier)
+    claim_id = uuid.uuid4().hex
+    with closing(_connect()) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = connection.execute("SELECT state, process FROM claims WHERE owner=? AND session_id=? AND identifier=?", key).fetchone()
+        orphaned = False
+        if existing and managed:
+            raise ValueError("这项任务已领取，请先查看原会话。")
+        if existing and existing[0] == "running":
+            host, _, pid = existing[1].rpartition(":")
+            if host == socket.gethostname() and pid.isdigit():
+                try:
+                    os.kill(int(pid), 0)
+                except ProcessLookupError:
+                    orphaned = True
+                except PermissionError:
+                    pass
+        if existing and existing[0] != "failed" and not orphaned:
+            raise ValueError("async_resume_already_claimed")
+        connection.execute("INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, 'running', ?)",
+                           (*key, claim_id, f"{socket.gethostname()}:{os.getpid()}"))
+    return key, claim_id
+
+
+def claim_site(session, identifier, request_id, *, original, recheck, target, count, saved):
+    """Only the desktop authority may build this transient receipt. Never restore from chat text."""
+    if not identifier.startswith(SITE_PREFIX) or not request_id or not callable(recheck):
+        raise ValueError("async_resume_requires_site_authorization")
+    key, claim_id = _reserve(session, identifier, managed=True)
+    return {
+        "key": key, "claim_id": claim_id, "request_id": request_id, "identifier": identifier,
+        "site_guard": recheck, "target_server": target["target_id"], "target_tool": target["tool"],
+        "task_context": {"session_id": session.id, "message_id": original.id, "request": original.content},
+        "result": {
+            "status": "completed", "registered_files": count, "saved_files": saved,
+            "access": "只说明已登记和本机已核对的件数。未授权读取文件或重新计算。不要推断文件内容或科研结论。",
+        },
+    }
+
+
+async def recheck_site(scope=None):
+    scope = scope or active_resume.get()
+    if scope and scope.get("site_guard"):
+        await scope["site_guard"]()
+
+
 def claim_resume(session, identifier: str, request_id: str) -> dict[str, Any]:
     """Validate host evidence and atomically claim one continuation attempt."""
+    if identifier.startswith(SITE_PREFIX):
+        raise ValueError("async_resume_requires_site_authorization")
     from ..server.session_lifecycle import _SESSION_DELETE_PENDING
     if session is None or session.id in _SESSION_DELETE_PENDING:
         raise ValueError("async_resume_session_unavailable")
@@ -88,27 +156,7 @@ def claim_resume(session, identifier: str, request_id: str) -> dict[str, Any]:
         task_context = {"session_id": session.id, "message_id": original.id, "request": original.content}
     if not event.get("target_server") or not event.get("target_tool") or not request_id:
         raise ValueError("async_resume_identity_unavailable")
-    owner = json.dumps([getattr(session, key, "") for key in ("tenant_id", "user_id", "workspace_id")])
-    # Receipt enrichment may change an event ID, never the accepted job ID.
-    key = (owner, session.id, identifier)
-    claim_id = uuid.uuid4().hex
-    with closing(_connect()) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
-        existing = connection.execute("SELECT state, process FROM claims WHERE owner=? AND session_id=? AND identifier=?", key).fetchone()
-        orphaned = False
-        if existing and existing[0] == "running":
-            host, _, pid = existing[1].rpartition(":")
-            if host == socket.gethostname() and pid.isdigit():
-                try:
-                    os.kill(int(pid), 0)
-                except ProcessLookupError:
-                    orphaned = True
-                except PermissionError:
-                    pass
-        if existing and existing[0] != "failed" and not orphaned:
-            raise ValueError("async_resume_already_claimed")
-        connection.execute("INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, 'running', ?)",
-                           (*key, claim_id, f"{socket.gethostname()}:{os.getpid()}"))
+    key, claim_id = _reserve(session, identifier)
     return {
         "key": key, "request_id": request_id, "claim_id": claim_id, "identifier": identifier,
         "target_server": str(event["target_server"]), "target_tool": str(event["target_tool"]),
@@ -174,6 +222,11 @@ def resume_context_json(scope: dict[str, Any] | None = None) -> str:
 
 async def commit_resume(scope: dict[str, Any], *, session_id: str, **owner) -> None:
     """Acknowledge consumption only after its durable event was updated."""
+    if scope.get("site_guard"):
+        # No mutable completion event to replay. Interrupted claims stay fenced.
+        await recheck_site(scope)
+        finish_resume(scope, completed=True)
+        return
     from .async_completion import mark_completion_continued
     result = await mark_completion_continued(session_id=session_id,
         identifier=scope["identifier"], attempt_id=scope["claim_id"], **owner)

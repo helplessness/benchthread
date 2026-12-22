@@ -60,6 +60,7 @@ import { askSideQuestion, deleteSession, getSideChats, pluginPanelQuery, type Su
 // 应用入口只保留鉴权与页面骨架；会话、聊天在登录确认后加载，其他工作区
 // 在用户打开时加载，避免 Wiki、研究、CodeMirror 等功能进入初始入口。
 const ChatView = lazy(() => import('./components/ChatView'));
+import type { Focus as LocalJobFocus } from './api/localCompute';
 const MessageInput = lazy(() => import('./components/MessageInput'));
 const SessionExcerptDialog = lazy(() => import('./components/SessionExcerptDialog'));
 const SessionSwitcher = lazy(() => import('./components/SessionSwitcher'));
@@ -738,6 +739,7 @@ export default function App(props: AppProps) {
     </div>
   );
 
+  const [linkedJob, setLinkedJob] = createSignal<LocalJobFocus>();
   const navigate = (page: StudioPage, section?: SettingsSection) => {
     if (!pageAvailable(page)) return;
     if (page === 'mcp' || page === 'settings') {
@@ -1438,6 +1440,12 @@ export default function App(props: AppProps) {
               return <>
                 <WorkspaceSlot active={companionView()===tab && page()==='jobs'}><Suspense fallback={<LazyPanelFallback/>}><ComputeWorkspace desktop={isDesktop} active={companionView()===tab && page()==='jobs'}
                   workspace={currentWorkspaceId() || ''} session={sessionStore.currentSessionId() || ''}
+                  linked={linkedJob()} clearLinked={()=>setLinkedJob()}
+                  returnTo={(session) => {
+                    setLinkedJob();
+                    void closeCompanion('page:jobs');
+                    void navigation.open(session);
+                  }}
                   focus={searchRecordFocus()?.kind==='job'?searchRecordFocus():undefined}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='symphony'}><Suspense fallback={<LazyPanelFallback/>}><SymphonyWorkspace active={companionView()===tab}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='review'} scroll><Suspense fallback={<LazyPanelFallback/>}><HumanReviewPanel active={companionView()===tab} focusRequest={reviewRequest()}/></Suspense></WorkspaceSlot>
@@ -1499,7 +1507,11 @@ export default function App(props: AppProps) {
                           onResearchTabChange={setResearchSessionTab}
                           searchFocus={searchMessageFocus()}
                         />
-                        <MessageInput onOpenSkills={openSkillCenter} onOpenModelSettings={() => navigate('settings', 'models')} />
+                        <MessageInput onSiteJob={focus=>{
+                          if (focus) { setLinkedJob(focus); navigate('jobs'); return; }
+                          const id = sessionStore.currentSessionId();
+                          if (id) void navigation.open(id,{hydrate:true});
+                        }} onOpenSkills={openSkillCenter} onOpenModelSettings={() => navigate('settings', 'models')} />
                       </Suspense>
                     </div>
                   </section>

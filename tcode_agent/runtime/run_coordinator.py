@@ -599,6 +599,8 @@ class RunCoordinator:
         last_published = context._sequence
 
         async def undo_ack():
+            if scope.get("site_guard"):
+                return
             await rollback_completion_continued(session_id=context.session_id,
                 identifier=scope["identifier"], attempt_id=scope["claim_id"],
                 **{key: getattr(context, key) for key in ("tenant_id", "user_id", "workspace_id")})
@@ -623,6 +625,8 @@ class RunCoordinator:
                 resume_token = active_resume.set(scope)
                 origin_token = active_origin.set(context.async_origin)
                 if scope:
+                    from .async_resume import recheck_site
+                    await recheck_site(scope)
                     prepared.run_input = prepared.run_input.model_copy(update={
                         "context": [*prepared.run_input.context, json.loads(resume_context_json(scope))]})
                     extra = context.platform_tool_state["extra"]

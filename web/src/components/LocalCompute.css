@@ -1,0 +1,103 @@
+.local-compute {
+  color: var(--bench-text, var(--tcode-text));
+  font-size: 12px;
+  line-height: 1.45;
+  margin: 4px auto;
+  padding: 3px 6px;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  max-height: min(26vh, 212px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.local-compute.review {
+  padding: 8px 12px;
+  border: 1px solid var(--bench-line);
+  border-radius: 12px;
+  background: var(--bench-bg);
+  display: grid;
+  gap: 5px;
+}
+.lc-line,
+.lc-fields,
+.lc-fields label {
+  display: flex;
+  align-items: center;
+  gap: 5px 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.local-compute strong,
+.local-compute small {
+  font-size: inherit;
+}
+.local-compute small,
+.local-compute button.lc-muted {
+  color: var(--bench-muted);
+}
+.local-compute select,
+.local-compute button {
+  color: var(--bench-accent);
+  font: inherit;
+  min-height: 30px;
+  padding: 3px 7px;
+  border-radius: 7px;
+  max-width: 100%;
+  cursor: pointer;
+}
+.local-compute select {
+  border: 1px solid var(--bench-line);
+  background: var(--bench-bg);
+  color: inherit;
+  max-width: min(100%, 20em);
+}
+.local-compute select:focus-visible,
+.local-compute button:focus-visible {
+  outline: 2px solid var(--bench-accent);
+}
+.local-compute :disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.local-compute button:enabled:hover {
+  background: var(--bench-hover);
+}
+.local-compute button.lc-primary {
+  background: var(--bench-accent);
+  color: var(--bench-bg);
+  padding-inline: 12px;
+}
+.local-compute button.lc-primary:enabled:hover {
+  background: var(--bench-accent);
+  filter: brightness(1.13);
+}
+.local-compute input {
+  accent-color: var(--bench-accent);
+}
+.local-compute [role='alert'] {
+  color: var(--bench-danger);
+}
+.lc-end {
+  justify-content: flex-end;
+}
+.lc-end small,
+.lc-caption {
+  flex: 1 1 10em;
+}
+.lc-attach {
+  white-space: nowrap;
+}
+.lc-fields label {
+  flex: 1 1 13em;
+}
+.lc-fields select {
+  flex: 1 1 7em;
+  min-width: 0;
+}
+@media (max-height: 680px) {
+  .local-compute.review {
+    max-height: 30vh;
+    padding-block: 4px;
+    gap: 3px;
+  }
+}

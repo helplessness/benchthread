@@ -755,7 +755,18 @@ async def websocket_chat(websocket: WebSocket):
                         raise ValueError("当前问题仍在回答，请等待本轮结束后再继续异步任务。")
                     # Only owner-resolved server records may provide restoration
                     # context. Client summaries/tokens are not trusted evidence.
-                    resume_scope = claim_resume(resource_persisted, resume_identifier, client_request_id)
+                    from ..runtime.async_resume import SITE_PREFIX
+                    if resume_identifier.startswith(SITE_PREFIX):
+                        from .desktop_links import claim as claim_site_result
+                        if (requested_runtime_id != "tcode-native" or inference_plan is not None
+                                or request.get("async_continuation_id") != resume_identifier
+                                or message != "继续此任务。"):
+                            raise ValueError("请在原会话的任务卡中继续。")
+                        resume_scope = await claim_site_result(
+                            websocket, workspace_context, resource_persisted, resume_identifier,
+                            client_request_id, request.get("site_task_proof"))
+                    else:
+                        resume_scope = claim_resume(resource_persisted, resume_identifier, client_request_id)
                     resume_token = active_resume.set(resume_scope)
                 except ValueError as exc:
                     await websocket.send_json({"type": "async_resume_rejected", "session_id": session_id,

@@ -52,6 +52,13 @@ def outcome(fact):
     """Do not make a timeout, pending cancellation, or an untrusted status a terminal fact."""
     if fact.get("submission_state") == "unknown" or fact.get("remote_outcome") == "unknown":
         return "unknown"
+    if fact.get("status") in ("publishing", "completed", "done"):
+        # Transport success does not override a rejected result or a tool error.
+        target = fact.get("target_result")
+        if (fact.get("isError") or fact.get("target_is_error") or fact.get("validated", True) is not True
+                or fact.get("rejected_artifacts") or fact.get("rejected_artifact_count", 0) != 0
+                or (isinstance(target, dict) and target.get("isError"))):
+            return "unknown"
     return {
         "cancelled": "cancelled",
         "canceled": "cancelled",

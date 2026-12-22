@@ -27,6 +27,9 @@ import SlashCommandMenu from './composer/SlashCommandMenu';
 import { builtinCommands, filterCommands, findCommandTrigger, parseBuiltinCommand, skillCommandItems, type CommandItem } from './composer/slashCommands';
 import { compactSession, getSkillCatalog, type SkillCatalogItem } from '../api/client';
 import { createSignal, createUniqueId, Show, For, onMount, createEffect, onCleanup, createMemo, on, untrack } from 'solid-js';
+import type { Focus } from '../api/localCompute';
+import SiteCalculation from './composer/SiteCalculation';
+import LocalJobBar from './composer/LocalJobBar';
 import { sendMessage, hasActiveChatSocket, isDesktopPermissionPending, cancelMessage, getAgents, getModels, getChatRuntimes, selectModel, getPluginCommands, pluginPanelQuery, bootstrapSession, guideRunningSession, askSideQuestion, chatWithSubagent, getTeamCatalog, type ChatRuntimeOption, type PluginCommand } from '../api/client';
 import { sessionWorkspaceId } from '../utils/sessionRuntimeNotices';
 import { getHarnessState, HarnessSwitchApiError, switchHarness, type HarnessStateProjection } from '../api/harness';
@@ -76,7 +79,7 @@ type WikiChatPage = {
   access?: 'owner' | 'shared_read_only' | string;
 };
 
-export default function MessageInput(props: { onOpenSkills?: () => void; onOpenModelSettings?: () => void } = {}) {
+export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => void; onOpenSkills?: () => void; onOpenModelSettings?: () => void } = {}) {
   const platform = useClientPlatform();
   const desktop = platform.surface === 'desktop';
   const [goalMode, setGoalMode] = createSignal(false);
@@ -1376,8 +1379,19 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     setAttachedFiles(prev => prev.map(f => (f.id === targetId ? { ...f, mode: 'path' } : f)));
   };
 
+  const [calculating, startCompute] = createSignal(false);
+  const localContext = () => desktop && desktopPrincipal() && sessionStore.currentSessionId() && currentWorkspaceId();
+  const canCalculate = () => Boolean(localContext() && !siteModels.pending() && !sessionStore.isRunning()
+    && !goalMode() && !roundRef() && !selectedSkills().length && !structureRefs().length
+    && selectedRuntimeId() === 'tcode-native' && !hasExcerpts() && !permissionPending()
+    && attachedFiles().length && attachedFiles().length <= 8
+    && attachedFiles().every(f => f.path && !f.portableRef && f.source !== 'smart' && !f.path.startsWith('@')));
+  createEffect(on([draftKey, currentWorkspaceId, () => attachedFiles().map(f=>f.id).join('|'), canCalculate],
+    () => startCompute(false), {defer:true}));
+
   const handleSubmit = async (e: Event) => {
     e.preventDefault();
+    if (calculating()) return;
     const builtin = parseBuiltinCommand(input());
     if (builtin) {
       if ((builtin.name === 'skill' || builtin.name === 'skills') && builtin.arguments) {
@@ -1952,7 +1966,24 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
             }</For>
           </div>
         </Show>
-        <Show when={!siteModels.pending()?.files.length && attachedFiles().some(file => file.source !== 'smart')}>
+        <Show when={localContext() && !calculating() && !siteModels.pending()}>
+          <LocalJobBar workspace={currentWorkspaceId()} session={sessionStore.currentSessionId()!}
+            open={focus=>props.onSiteJob?.(focus)} model={activeModel()} siteModel={!!siteModels.selected()}
+            disabled={sessionStore.isRunning() || permissionPending() || !!modelTurnBlock() || goalMode()
+              || selectedRuntimeId() !== 'tcode-native' || modelChangePending() || runtimeChangePending()}/>
+        </Show>
+        <Show when={calculating() && canCalculate()}>
+          <SiteCalculation workspace={currentWorkspaceId()} session={sessionStore.currentSessionId()!}
+            text={input()} paths={attachedFiles().map(f=>f.path!)} close={()=>startCompute(false)}
+            accepted={(same, uncertain)=>{
+              startCompute(false);
+              if (same) resetComposer();
+              if (uncertain) setCommandFeedback('提交结果待核实。请查看原任务，避免重复提交。');
+              props.onSiteJob?.();
+              window.dispatchEvent(new Event('tcode:local-job'));
+            }}/>
+        </Show>
+        <Show when={!calculating() && !siteModels.pending()?.files.length && attachedFiles().some(file => file.source !== 'smart')}>
           <div class="mb-4 space-y-2" data-site-files={siteModels.selected() ? "true" : undefined}>
             <For each={attachedFiles().filter(file => file.source !== 'smart')}>
               {(file) => (
@@ -1997,6 +2028,11 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
                   </div>
 
                   <div class="flex items-center gap-2">
+                    <Show when={attachedFiles()[0]?.id === file.id && canCalculate()}>
+                      <button type="button" class="bench-action lc-attach" onClick={()=>{
+                        setShowUpload(false); startCompute(true);
+                      }}>站点计算</button>
+                    </Show>
                     <Show when={!siteModels.selected() && file.source !== 'mention' && !file.portableRef && !isImageAttachment(file)}>
                       <button
                         type="button"
@@ -2042,7 +2078,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         <Show when={sketchSessionId()}>
           <SketchPanel onClose={() => setSketchSessionId('')} onComplete={attachSketch} />
         </Show>
-        <Show when={showUpload()}>
+        <Show when={!calculating() && showUpload()}>
           <div id={uploadPanelId} role="region" aria-label="上传附件" class="mb-4 rounded-2xl border border-[#2a3136] bg-[#13191d] p-4">
             <div class="mb-3 flex items-center justify-between gap-3">
               <span class="text-sm font-semibold" style={{ color:'var(--tcode-text)' }}>上传附件</span>
@@ -2305,7 +2341,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
             <div class="composer-tools-left">
               <ComposerAttachmentButton open={showUpload()} controls={uploadPanelId} onClick={() => {
                 if (siteModels.pending()) siteModels.settle();
-                setShowUpload(!showUpload());
+                if (!calculating()) setShowUpload(!showUpload());
               }} />
               <button
                 type="button"
@@ -2355,7 +2391,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               fallback={
                 <ComposerSendButton compact={isMinimalComposer()}
                   disabled={
-                    Boolean(modelTurnBlock())
+                    calculating() || Boolean(modelTurnBlock())
                     || Boolean(siteModels.pending())
                     || permissionPending()
                     || agentChangePending()

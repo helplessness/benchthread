@@ -623,6 +623,14 @@ class Station:
                     registered = registered_output(receipt)
                     require(digest(registered) == digest(value), 409)
                     result.update(result_available=True, artifact=registered)
+                    # This narrow receipt is recomputed from the trusted publication
+                    # on a fresh device read. Never accept an MCP-supplied flag.
+                    if (result["source"] == "desktop" and not self.paused
+                            and row["review_cycle"] == self.owner.state["cycle"]
+                            and row["handoff_state"] == "finished" and row["check_state"] == "known"
+                            and row["queue_state"] == "done" and row["remote_id"]
+                            and not row["reason_code"] and self.binding_active(row, spec, catalog)):
+                        result["continuation_ready"] = True
                 else:
                     result["result"] = public_result(value)
             except (Rejected, HTTPException, OSError, sqlite3.Error, ValueError, KeyError, TypeError, RecursionError):

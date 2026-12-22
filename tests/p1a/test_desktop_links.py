@@ -1,0 +1,383 @@
+"""P7-A. Only synthetic stored facts and local files. No computation or provider calls."""
+
+import asyncio
+import json
+from contextlib import closing
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException, Response
+from test_drafts import page, seed
+
+from tcode_agent.runtime import async_resume as resume
+from tcode_agent.server import desktop_compute as compute
+from tcode_agent.server import desktop_files as files
+from tcode_agent.server import desktop_links as links
+from tcode_agent.server.compute.gateway import outcome
+from tcode_agent.server.state import ServerState
+from tcode_agent.session.manager import SessionManager
+
+run = asyncio.run
+
+
+def cold(mp):
+    for name, value in [("_loaded", False), ("_sessions", {}), ("_lock", None)]:
+        mp.setattr(SessionManager, name, value)
+
+
+@pytest.fixture
+def linked(desktop, monkeypatch):
+    with desktop() as (root, owner, _):
+        cold(monkeypatch)
+        monkeypatch.setattr(ServerState, "_workdir", str(root))
+        seed(root, owner, messages=[{"role": "user", "id": "one", "content": "private previous turn"}])
+        station = {
+            "site": "s1",
+            "origin": "https://s1.test",
+            "label": "Lab",
+            "binding": "a" * 64,
+            "instance": "S1",
+            "tenant": "lab",
+            "user": "alice",
+        }
+        project = files.Project.get(owner)
+        window = page(owner)
+        original = "请在计算完成后核对保存数量。"
+        scope = {"workspace_id": owner.workspace_id, "session_id": "same"}
+        task = compute.Submission(
+            request_id="my-origin",
+            origin_ref="opaque",
+            target_id="example",
+            target_version="v1",
+            digest_profile="jcs-v1",
+            parameters={},
+            inputs=[],
+            output_contract="artifact-bundle-v1",
+            contract_digest="sha256:" + "1" * 64,
+        )
+        spec = {
+            "external": True,
+            "target_id": task.target_id,
+            "tool": "process",
+            "target_version": task.target_version,
+            "contract_digest": task.contract_digest,
+        }
+        manifest = {
+            "files": [
+                {"relative_path": "never-saved.txt", "size": 4},
+                {"relative_path": "saved.txt", "size": 4},
+            ]
+        }
+        ref = {"kind": "artifact_bundle", "bundle_id": "private-bundle"}
+        job = {
+            "instance_id": "S1",
+            "request_id": task.request_id,
+            "execution_id": "exec-" + "1" * 32,
+            "source": "desktop",
+            "request_digest": task.checksum(compute._identity(station)),
+            "origin_ref": task.origin_ref,
+            "acceptance": "accepted",
+            "attempt": 1,
+            "revision": 7,
+            "target_id": task.target_id,
+            "target_version": task.target_version,
+            "contract_digest": task.contract_digest,
+            "execution_state": "succeeded",
+            "handoff_state": "finished",
+            "check_state": "known",
+            "publication_state": "published",
+            "result_available": True,
+            "continuation_ready": True,
+            "artifact": {
+                "ref": ref,
+                "source": "site",
+                "verification": "registered",
+                "conclusion": "unconfirmed",
+                "manifest_digest": compute.digest(manifest),
+                "count": 2,
+                "size": 8,
+            },
+        }
+        t = SimpleNamespace(
+            owner=owner,
+            station=station,
+            actors=[station],
+            project=project,
+            root=root,
+            receipt=job,
+            spec=spec,
+            calls=[],
+            copies={1: "delivered"},
+            window=window,
+            original=original,
+            task=task,
+            status=200,
+        )
+
+        async def relay(action, **kwargs):
+            if action == "compute-sites":
+                return t.actors
+            assert action == "compute" and not kwargs.get("body")
+            assert kwargs["target"]["binding"] == t.actors[0]["binding"]
+            op = kwargs["op"]
+            t.calls.append(op)
+            assert op in ("requests/my-origin", "targets/example")
+            return {"status": t.status, "value": dict(job if op.startswith("requests") else spec)}
+
+        async def channel(a):
+            return {"binding": station["binding"]}
+
+        async def info(a, channel):
+            assert a.ref == ref
+            return {"ref": ref, "count": 2, "size": 8, "manifest": manifest}
+
+        def call(action, **opts):
+            payload = compute.Operation(action=action, target=links._target(t.actors[0]), **scope, **opts)
+            return run(compute.desktop_compute(payload, window, Response()))
+
+        monkeypatch.setattr(compute.site, "available", lambda: True)
+        monkeypatch.setattr(compute.site, "call", relay)
+        monkeypatch.setattr(files, "_open", channel)
+        monkeypatch.setattr(files, "_info", info)
+        monkeypatch.setattr(files, "_copies", lambda *a, **kwargs: t.copies)
+        assert compute._prepare(project, station, task, "same", instruction=original, follow_up=True)
+        record = compute.Operation(action="submit", task=task, instruction=original, follow_up=True, **scope)
+        run(links.record_prompt(project, station, record))
+        t.call = call
+        t.ref = call("links")["links"][0]["reference"]
+        t.read = lambda: call("linked", key=t.ref)
+        t.claim = lambda proof: run(
+            links.claim(window, owner, run(SessionManager.get("same")), t.ref, "user-request", proof)
+        )
+        yield t
+
+
+def test_cold_recover_and_detach(linked, monkeypatch):
+    t = linked
+    assert t.ref.startswith(resume.SITE_PREFIX) and "S1" not in t.ref
+    assert not t.calls
+    cold(monkeypatch)
+    assert t.read()["continuation"] == "ready"
+    assert t.calls == ["requests/my-origin"]
+    assert t.call("origin", key=t.ref) == {"workspace": "demo", "session": "same"}
+    assert len(t.call("links")["links"]) == 1
+    assert not compute._pending(t.station)
+    assert t.call("unlink", key=t.ref)["detached"]
+    assert not t.call("links")["links"]
+    with pytest.raises(HTTPException):
+        t.read()
+    with pytest.raises(HTTPException):
+        compute._prepare(t.project, t.station, t.task, "same", instruction=t.original, follow_up=True)
+    assert t.calls == ["requests/my-origin"]
+    assert t.receipt["execution_state"] == "succeeded"
+
+
+def test_only_original_user_and_selected_copy(linked, monkeypatch):
+    t = linked
+    t.copies = {}
+    preview = t.read()
+    assert preview["continuation"] == "save"
+    with pytest.raises(ValueError):
+        t.claim(preview["proof"])
+    t.copies = {1: "delivered"}
+    accepted = t.read()
+    assert accepted["saved"] == 1 and accepted["continuation"] == "ready"
+    t.actors = [dict(t.station, user="bob", binding="b" * 64)]
+    cold(monkeypatch)
+    assert t.call("links") == {"links": [{"reference": t.ref, "target": None}]}
+    with pytest.raises(HTTPException):
+        t.read()
+    with pytest.raises(ValueError):
+        t.claim(accepted["proof"])
+    t.actors = [dict(t.station, binding="c" * 64)]
+    with pytest.raises(ValueError):
+        t.claim(accepted["proof"])
+    proof = t.read()["proof"]
+    assert proof != accepted["proof"]
+    scope = t.claim(proof)
+    with pytest.raises(ValueError):
+        t.claim(proof)
+    payload = resume.resume_context_json(scope)
+    assert t.original in payload
+    assert not any(
+        s in payload
+        for s in [
+            "private previous turn",
+            "never-saved",
+            "saved.txt",
+            "private-bundle",
+            "alice",
+            "exec-",
+            "my-origin",
+            "s1.test",
+        ]
+    )
+    token = resume.active_resume.set(scope)
+    try:
+        with pytest.raises(PermissionError):
+            resume.assert_submission_allowed("example", "process")
+        with pytest.raises(PermissionError):
+            resume.assert_submission_allowed("job-protocol-mcp", "submit_job")
+    finally:
+        resume.active_resume.reset(token)
+    run(resume.commit_resume(scope, session_id="same"))
+    assert t.read()["continuation"] == "continued"
+    cold(monkeypatch)
+    with pytest.raises(ValueError):
+        t.claim(proof)
+    assert t.calls.count("requests/my-origin") > 1 and "jobs" not in t.calls
+
+
+@pytest.mark.parametrize(
+    "field,bad",
+    [
+        ("target_id", "other"),
+        ("target_version", "v2"),
+        ("source", "site"),
+        ("instance_id", "copy"),
+        ("execution_id", "exec-" + "9" * 32),
+        ("request_digest", "different"),
+        ("attempt", 2),
+        ("revision", 8),
+        ("execution_state", "failed"),
+        ("handoff_state", "unknown"),
+        ("check_state", "unknown"),
+        ("result_available", False),
+        ("continuation_ready", False),
+        ("publication_state", "pending"),
+        ("contract_digest", "other"),
+        ("origin_ref", "fake"),
+    ],
+)
+def test_no_claim_for_forged_changed_or_incomplete_receipt(linked, field, bad):
+    t = linked
+    proof = t.read()["proof"]
+    t.receipt[field] = bad
+    with pytest.raises(ValueError):
+        t.claim(proof)
+    assert not resume.site_claim_state(t.owner, "same", t.ref)
+
+
+@pytest.mark.parametrize(
+    "case", ["revoked", "copy", "context", "contract", "gate", "fake", "removed", "detached"]
+)
+def test_reject_before_claim_or_prompt(linked, case):
+    t = linked
+    proof = t.read()["proof"]
+    if case == "revoked":
+        t.status = 403
+    if case == "copy":
+        t.copies = {1: "changed"}
+    if case == "context":
+        run(SessionManager.mutate("same", lambda s: s.messages.pop()))
+    if case == "contract":
+        t.spec["target_version"] = "v9"
+    if case == "gate":
+        t.window.scope["headers"].pop()
+    if case == "fake":
+        proof = "forged"
+    if case == "removed":
+        t.actors = []
+    if case == "detached":
+        t.call("unlink", key=t.ref)
+    with pytest.raises(ValueError):
+        t.claim(proof)
+    assert not resume.site_claim_state(t.owner, "same", t.ref)
+    with pytest.raises(ValueError):
+        resume.claim_resume(None, t.ref, "pretend")
+
+
+def test_interrupted_claim_is_not_reissued_even_if_process_exited(linked, monkeypatch):
+    t = linked
+    proof = t.read()["proof"]
+    scope = t.claim(proof)
+    t.actors = []
+    with pytest.raises(ValueError):
+        run(resume.recheck_site(scope))
+    t.actors = [t.station]
+    with closing(resume._connect()) as db, db:
+        db.execute(
+            "UPDATE claims SET process=? WHERE identifier=?", (resume.socket.gethostname() + ":999995", t.ref)
+        )
+    cold(monkeypatch)
+    assert t.read()["continuation"] == "review"
+    with pytest.raises(ValueError):
+        t.claim(proof)
+    resume.finish_resume(scope, completed=False)
+    with pytest.raises(ValueError):
+        t.claim(proof)
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        {"isError": True},
+        {"target_result": {"isError": True}},
+        {"validated": False},
+        {"rejected_artifacts": ["x"]},
+        {"rejected_artifact_count": 1},
+    ],
+)
+def test_a_tool_error_is_not_success(flag):
+    assert outcome(dict(status="completed", **flag)) == "unknown"
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_one_minimal_prompt_under_current_authority(linked, monkeypatch, revoked):
+    from tcode_agent.harness.prompt_builder import AgentPromptBuilder, ChatResponse
+
+    t = linked
+    t.copies = {1: "delivered"}
+    scope = t.claim(t.read()["proof"])
+    agent = SimpleNamespace(agent_info=SimpleNamespace(temperature=0), _reasoning_effort=None)
+    builder = AgentPromptBuilder(agent)
+    sent = []
+
+    async def model(messages, tools, **_):
+        assert tools is None
+        sent.append(json.loads(messages[1].content))
+        return ChatResponse(content="只核对件数")
+
+    monkeypatch.setattr(builder, "_provider_chat", model)
+    monkeypatch.setattr(builder, "_provider_max_input_chars", lambda: 4000)
+    if revoked:
+        t.actors = []
+    token = resume.active_resume.set(scope)
+    try:
+        if not revoked:
+            assert run(builder.call_llm([object()]))[:2] == ("只核对件数", None)
+        with pytest.raises(ValueError):
+            run(builder.call_llm([object()]))
+        assert sent == (
+            []
+            if revoked
+            else [
+                {
+                    "original_request": t.original,
+                    "saved_files": 1,
+                    "registered_files": scope["result"]["registered_files"],
+                }
+            ]
+        )
+    finally:
+        resume.active_resume.reset(token)
+        resume.finish_resume(scope, completed=not revoked)
+
+
+def test_simultaneous_lease_requests(linked):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    linked.read()
+    session = run(SessionManager.get("same"))
+    rendezvous = Barrier(2)
+
+    def try_claim(_):
+        rendezvous.wait(timeout=5)
+        try:
+            return resume._reserve(session, linked.ref, managed=True)
+        except ValueError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sum(r is not None for r in pool.map(try_claim, range(2))) == 1

@@ -2,7 +2,7 @@ import { createEffect, createMemo, createSignal, For, Index, lazy, on, onCleanup
 import {
   computeClient,
   computeSites,
-  handoff,
+  handoff, handoffText,
   JobError,
   jobStatus,
   parameters,
@@ -13,6 +13,7 @@ import {
   type Pending,
   type Target,
 } from '../api/compute';
+import { deadline, original, readLink, type Focus } from '../api/localCompute';
 import { fileSession, type Entry, type Receipt } from '../api/space';
 import { accepts, fileForm, type FileField } from '../api/computeFiles';
 import { capabilities, namedSite } from '../siteSession';
@@ -27,6 +28,9 @@ type Panel = {
   active: boolean;
   workspace: string;
   session: string;
+  linked?: Focus;
+  clearLinked?: () => void;
+  returnTo?: (session: string) => void;
   focus?: { id: string; key: number };
 };
 
@@ -39,17 +43,28 @@ export default function ComputeWorkspace(props: Panel) {
   const [error, setError] = createSignal(false);
   const current = createMemo(() => {
     const site = sites().find((row) => row.site === selected());
-    return site && { site, workspace: props.workspace, session: props.session };
+    const focus=props.linked;
+    const linked=focus && focus.target.site === site?.site && focus.target.binding === site.binding
+      && focus.session_id === props.session && focus.workspace_id === props.workspace ? focus : undefined;
+    return site && { site, workspace: props.workspace, session: props.session, linked };
   });
   createEffect(
     on(
       () => props.focus?.key,
       (key) => {
-        if (key && !namedSite) select('');
+        if (key && !namedSite) { props.clearLinked?.(); select(''); }
       },
       { defer: true }
     )
   );
+  createEffect(() => {
+    const link=props.linked;
+    if (!link || !props.active) return;
+    if (props.session!==link.session_id || props.workspace!==link.workspace_id) {
+      props.clearLinked?.(); return;
+    }
+    if (sites().some(s=>s.site===link.target.site && s.binding===link.target.binding)) select(link.target.site);
+  });
   createEffect(
     on(
       () => props.active,
@@ -94,7 +109,7 @@ export default function ComputeWorkspace(props: Panel) {
       <Show when={props.desktop && sites().length}>
         <div class="compute-sources">
           <span>任务位置</span>
-          <select aria-label="任务位置" value={selected()} onChange={(e) => select(e.currentTarget.value)}>
+          <select aria-label="任务位置" value={selected()} onChange={(e) => {props.clearLinked?.();select(e.currentTarget.value);}}>
             <option value="">本机任务</option>
             <For each={sites()}>
               {(site) => (
@@ -107,6 +122,9 @@ export default function ComputeWorkspace(props: Panel) {
               )}
             </For>
           </select>
+          <Show when={props.linked}>
+            <button type="button" class="bench-action" onClick={props.clearLinked}>全部任务</button>
+          </Show>
         </div>
       </Show>
       <Show when={error()}>
@@ -123,7 +141,7 @@ export default function ComputeWorkspace(props: Panel) {
           </Show>
         }
       >
-        {(context) => <StationJobs {...context} desktop={props.desktop} active={props.active} />}
+        {(context) => <StationJobs {...context} returnTo={props.returnTo} desktop={props.desktop} active={props.active} />}
       </Show>
     </section>
   );
@@ -162,7 +180,21 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
   // Never keep a positive handoff notice after a stale page or a delayed poll.
   const [checked, setChecked] = createSignal(0);
   const [now, setNow] = createSignal(Date.now());
-  const phase = (row: Job) => handoff(row, { stale: now() - checked() > 9000 || now() < checked() }, now());
+  const phase = (row: Job) => handoff(row, {
+    stale: !props.active || now() - checked() > 9000 || now() < checked(),
+    later: desktop && !props.submitRemote && row.local_link?.later,
+  }, now());
+  async function goBack(row:Job) {
+    if (!row.local_link || !props.returnTo || busy()) return;
+    setBusy(true);
+    try {
+      const {session} = await original({reference:row.local_link.reference,
+        target:{site:site.site,binding:site.binding}},client.signal);
+      if (!client.signal.aborted && props.active) props.returnTo(session);
+    } catch {
+      if (!client.signal.aborted) setError('原会话不可用，请刷新任务。');
+    } finally {setBusy(false);}
+  }
   // Keep older tasks current. Only poll the page that is on screen.
   const [cursors, setCursors] = createSignal([0]);
   let body!: HTMLDivElement;
@@ -202,10 +234,15 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
     const id = ++fetchId;
     if (!quiet) setLoading(true);
     try {
-      const page = await client.list(path[path.length - 1]);
+      const focus=props.linked;
+      const page = focus ? await readLink(focus,focus,client.signal,items()[0]).then(({job,reference,later})=>{
+        if (job.instance_id!==site.instance) throw new JobError(409,'');
+        return {jobs:[{...job,local_link:{reference,later}}],pending:[],next:null};
+      }) : await client.list(path[path.length - 1]);
       if (id !== fetchId || client.signal.aborted) return;
       setPending(props.submitRemote ? [] : page.pending || []);
       apply(page.jobs);
+      if (focus && !quiet) setInspect(page.jobs[0].execution_id);
       if (path !== cursors()) {
         setCursors(path);
         body?.scrollTo({ top: 0 });
@@ -215,7 +252,7 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
       setChecked(at);
       setNext(page.next);
       setError('');
-      if (!quiet) {
+      if (!quiet && !focus) {
         const list = await client.targets();
         if (id === fetchId && !client.signal.aborted) {
           const allowed = list.filter(supportedForm);
@@ -244,7 +281,14 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
     on(
       () => [props.active, identity()] as const,
       ([active]) => {
+        setChecked(0);
         if (!active) return;
+        const resync = () => {
+          setChecked(0);
+          if (!document.hidden && !files()) void reload(cursors(), true);
+        };
+        document.addEventListener('visibilitychange',resync);
+        onCleanup(()=>document.removeEventListener('visibilitychange',resync));
         void reload();
         const handle = window.setInterval(() => {
           setNow(Date.now());
@@ -321,6 +365,7 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
   }
   const returnFromFiles = () => {
     setFiles();
+    if (desktop && !props.submitRemote) window.dispatchEvent(new Event('tcode:local-refresh'));
     setIdentity((n) => n + 1);
   };
 
@@ -464,11 +509,14 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
                   <Show when={row.publication_state === 'published' && row.result_available === false}>
                     <p>结果文件暂不可用，请核对文件和访问权限。</p>
                   </Show>
-                  <Show when={phase(row) === 'independent'}>
-                    <p>站点已接管本次计算。</p>
+                  <Show when={phase(row)!=='none'}>
+                    <p role="status">{handoffText(phase(row))}</p>
+                    <Show when={deadline(row)}>{value=>
+                      <small>本次期限 <time dateTime={new Date(value()).toISOString()}>{new Date(value()).toLocaleString('zh-CN',{hour12:false})}</time></small>
+                    }</Show>
                   </Show>
-                  <Show when={phase(row) === 'unknown' && !row.stop_origin}>
-                    <p>执行情况待核实，请勿重复提交。</p>
+                  <Show when={row.local_link && props.returnTo && desktop && !props.submitRemote}>
+                    <button type="button" class="bench-action" disabled={busy()} onClick={()=>void goBack(row)}>回到本机会话</button>
                   </Show>
                   <Show when={row.allowed_actions.includes('cancel')}>
                     <Show
