@@ -98,9 +98,12 @@ def staged_file(destination, *, guard=lambda: None):
 class SpaceClient:
     """Short-lived client for one authenticated route. Never follows a reference to another host."""
 
-    def __init__(self, io, *, exchange=None):
+    def __init__(self, io, *, exchange=None, _site_token=None):
         require(bool(io.service_id), 400, 'service_required')
         url, headers = io._endpoint(io.service_id)
+        if _site_token is not None:
+            require(not exchange and not headers and not io.token and url.startswith("https://"), 403, 'wrong_service')
+            headers = {'Authorization': 'Bearer ' + _site_token}
         self.io = io
         self.exchange = None
         self.fallback = None

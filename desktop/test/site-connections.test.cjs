@@ -42,6 +42,11 @@ function scenario(t, options = {}) {
       if (route.endsWith('me')) return { user: { ...user, instance_id: s.instance, device_id: s.device } };
       if (route.endsWith('tenants')) return { current_tenant_id: s.tenant,
         tenants: [{ tenant_id: s.tenant, status: 'active', membership_status: 'active' }] };
+      if (route === '/api/v1/workbench') {
+        const answer = { instance_id: s.instance, tenant_id: s.tenant, user_id: s.user, device_id: s.device,
+          projects: [{ name: 'demo', workspace_id: 'demo', generation: 1, sessions: [] }] };
+        return s.workbench ? s.workbench(answer, body) : answer;
+      }
       if (s.lostRevoke) throw Error('unknown');
       return { revoked: true };
     }
@@ -338,4 +343,48 @@ test('P1-B-8 removing a memory-only login after restart cannot assert server rev
   const address = await f.add(B);
   await f.act('save', address);
   assert.equal((await f.act('remove', address)).unconfirmed, false);
+});
+
+test('P6 same-name origins, cross-site bindings and late replies after logout', async t => {
+  const f = scenario(t);
+  const a = await f.login(A, false), b = await f.login(B, false);
+  const { sites } = await f.act('list');
+  const binding = id => sites.find(s => s.id === id).binding;
+  const open = id => f.act('workspace', id, { binding: binding(id) });
+  assert.notEqual(binding(a), binding(b));
+  const size = f.calls.length;
+  await assert.rejects(f.act('workspace', b, { binding: binding(a) }));
+  assert.equal(f.calls.length, size);
+  assert.equal((await open(a)).workspace.projects[0].name, 'demo');
+  const waitFor = wait(), reply = wait();
+  f.server(A).workbench = async snapshot => { waitFor.resolve(); await reply.promise; return snapshot; };
+  const late = open(a);
+  await waitFor.promise;
+  assert.equal((await open(b)).workspace.projects[0].name, 'demo');
+  await f.act('logout', a);
+  reply.resolve();
+  await assert.rejects(late);
+  assert.equal((await open(b)).workspace.projects[0].name, 'demo');
+});
+
+test('P6 native projection rejects foreign responses and never handles file paths, URLs or credentials', async t => {
+  const f = scenario(t);
+  const id = await f.login(A, false);
+  const binding = (await f.act('list')).sites[0].binding;
+  const call = command => f.act('workspace', id, { binding, command });
+  const selector = { action: 'read', workspace_id: 'demo', generation: 1, session_id: 'same' };
+  const size = f.calls.length;
+  for (const extra of [{ path: '/tmp/file' }, { url: 'https://two.test/' }, { action: 'clipboard' },
+    { generation: 0 }, { action: 'constructor' }, { workspace_id: '../bad' }]) {
+    await assert.rejects(call({ ...selector, ...extra }));
+  }
+  assert.equal(f.calls.length, size);
+  f.server(A).workbench = row => ({ ...row, device_id: 'old-device' });
+  await assert.rejects(call());
+  f.server(A).workbench = row => ({ ...row, token: 'discard', projects: [
+    { ...row.projects[0], launch: 'file://bad', html: '<script>unsafe</script>' }] });
+  assert.deepEqual((await call()).workspace, { compute: false, files: false,
+    projects: [{ name: 'demo', workspace_id: 'demo', generation: 1, sessions: [] }] });
+  assert.equal((await f.act('alias', id, { alias: '研发' })).sites[0].alias, '研发');
+  assert.equal((await call()).sites[0].binding, binding);
 });

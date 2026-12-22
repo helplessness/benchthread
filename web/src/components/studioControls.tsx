@@ -13,6 +13,9 @@ export type StudioShellProps = {
   workspace: string; workspaceLabel?: string; sessionTitle: string; status: string;
   sidebar: JSX.Element; inspector: JSX.Element; dock: JSX.Element; children: JSX.Element;
   chatHeader: JSX.Element;
+  localSessions?: { id: string; title: string; workspace: string }[];
+  onOpenLocalSession?: (id: string) => void;
+  remoteActive?: boolean;
   actions: JSX.Element; sidebarRequest: number; sidebarCloseRequest?: number; onNewSession: () => void; onCommandPalette: () => void;
   pluginNavigation?: JSX.Element;
   onOpenSkillCenter: () => void; skillCount: number; subagentCount: number;
@@ -351,7 +354,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
     onCleanup(()=>{observer.disconnect();finishDrag(true);stopSpring();window.removeEventListener('pointerup',releaseDivider,true);window.removeEventListener('mouseup',releaseDivider,true);window.removeEventListener('blur',blur);window.removeEventListener('keydown',key);document.removeEventListener('click',click);});
   });
   const Frame = (slot: {children: JSX.Element}) => (
-    <div ref={root} class="studio-shell" classList={{'studio-layout-motion':layoutMotion()}} data-tone={dark()?'dark':'light'} data-nav={!hidden('tree') && !narrow()} data-merged={merged()} data-merged-main={merged()&&props.mergedMainActive} data-drawer-overlay={!hidden('inspector')&&drawerWidth()>reservedWidth()+1} data-focus={focused()} data-page={props.page} style={{'--studio-drawer-width':`${drawerWidth()}px`,'--studio-rail':`${dimensions().rail}px`,'--studio-tree':`${hidden('tree')?0:dimensions().tree}px`,'--studio-inspector':`${reservedWidth()}px`,'--studio-dock':`${dimensions().dock}px`}}>
+    <div ref={root} class="studio-shell" data-remote={props.remoteActive || undefined} classList={{'studio-layout-motion':layoutMotion()}} data-tone={dark()?'dark':'light'} data-nav={!hidden('tree') && !narrow()} data-merged={merged()} data-merged-main={merged()&&props.mergedMainActive} data-drawer-overlay={!hidden('inspector')&&drawerWidth()>reservedWidth()+1} data-focus={focused()} data-page={props.page} style={{'--studio-drawer-width':`${drawerWidth()}px`,'--studio-rail':`${dimensions().rail}px`,'--studio-tree':`${hidden('tree')?0:dimensions().tree}px`,'--studio-inspector':`${reservedWidth()}px`,'--studio-dock':`${dimensions().dock}px`}}>
       <a class="studio-skip" href="#studio-main">跳到主工作区</a>
       {slot.children}
     </div>

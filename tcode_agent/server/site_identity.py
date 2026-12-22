@@ -34,7 +34,13 @@ CREATE TABLE IF NOT EXISTS site_inference_calls(
  model TEXT NOT NULL, version TEXT NOT NULL, digest TEXT NOT NULL, status TEXT NOT NULL,
  run TEXT NOT NULL, created REAL NOT NULL, reason TEXT NOT NULL DEFAULT '', usage TEXT NOT NULL DEFAULT '{}',
  PRIMARY KEY(tenant,user,id))"""
-SCHEMA = INFERENCE_SCHEMA + ";\n" + """
+STUDIO_SCHEMA = "CREATE TABLE IF NOT EXISTS site_studio_access(device TEXT PRIMARY KEY)"
+CLIENT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS site_clients(
+ id TEXT PRIMARY KEY, tenant TEXT NOT NULL, user TEXT NOT NULL, name TEXT NOT NULL,
+ token TEXT UNIQUE, version TEXT NOT NULL, targets TEXT NOT NULL, permissions TEXT NOT NULL,
+ expires INTEGER NOT NULL, revoked INTEGER)"""
+SCHEMA = STUDIO_SCHEMA + ";\n" + CLIENT_SCHEMA + ";\n" + INFERENCE_SCHEMA + ";\n" + """
 CREATE TABLE IF NOT EXISTS site_identity(
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance TEXT NOT NULL, origin TEXT NOT NULL,
  administrator TEXT NOT NULL, stamp TEXT NOT NULL, revision INTEGER NOT NULL);
@@ -116,6 +122,8 @@ def setup(db, *, new: bool):
     if control.scope.get("site_auth"):
         verify_db(db)
         db.execute(INFERENCE_SCHEMA)
+        db.execute(CLIENT_SCHEMA)
+        db.execute(STUDIO_SCHEMA)
         return
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='site_identity'").fetchone():
         raise Blocked("site_reenrollment_refused")
@@ -247,6 +255,8 @@ def invalidate(db, *, tenant="", user=""):
     db.execute("DELETE FROM auth_sessions WHERE "+predicate, args)
     args = (tenant, tenant, user, user)
     db.execute("DELETE FROM site_codes WHERE (?='' OR tenant=?) AND (?='' OR user=?)", args)
+    db.execute("""UPDATE site_clients SET token=NULL,revoked=?
+                  WHERE revoked IS NULL AND (?='' OR tenant=?) AND (?='' OR user=?)""", (now(), *args))
     db.execute("""UPDATE site_devices SET access=NULL,refresh=NULL,revoked=?
                   WHERE revoked IS NULL AND (?='' OR tenant=?) AND (?='' OR user=?)""", (now(), *args))
     db.execute("""UPDATE site_invites SET status='revoked'

@@ -256,6 +256,9 @@ class Dispatcher(Station):
         req = Submission.model_validate(spec["request"])
         require(req.checksum(scope) == row["request_digest"], 409, "receipt_mismatch")
         if before_send:
+            if spec.get("client_id"):
+                from .clients import check_dispatch
+                check_dispatch(spec["client_id"], scope, target)
             # Limits were approved at acceptance and must survive a later policy change.
             if spec["grant"]:
                 access = file_access(scope, expected=spec["grant"])
@@ -316,8 +319,9 @@ class Dispatcher(Station):
             require(
                 row["execution_state"] not in FINAL or row["execution_state"] == state, 409, "version_conflict"
             )
-            grant = json.loads(row["approved_spec_ref"])["grant"]
-            phase = "pending" if pending else "published" if grant and result else "none"
+            spec = json.loads(row["approved_spec_ref"])
+            publishes = spec["request"]["output_contract"] == "artifact-bundle-v1"
+            phase = "pending" if pending else "published" if publishes and result else "none"
             queue = (
                 close_queue()
                 if not pending
@@ -332,20 +336,20 @@ class Dispatcher(Station):
                 reason_code=reason,
                 handoff_state="finished",
                 publication_state=phase,
-                result_ref=encoded(result) if result else None,
+                result_ref=encoded(result) if result is not None else None,
                 started_ms=job.get("started_ms") if job else None,
                 remote_id=job.get("remote_id") if job else None,
                 run_deadline_ms=job.get("run_deadline_ms") if job else None,
                 **queue,
             )
-            output = result["size"] if result and grant else None
+            output = result["size"] if result and publishes else None
             if row["execution_state"] not in FINAL:
                 release(
                     db, final, now, executed=executed, end=job.get("ended_ms") if job else None, output=output
                 )
             elif output is not None:
                 db.execute("UPDATE station_usage SET output_bytes=? WHERE execution_id=?", (output, key))
-            if state != "succeeded":
+            if state != "succeeded" or not publishes:
                 self.unpin(db, final)
 
     def track(self, lease, job, *, complete=False):
@@ -661,7 +665,7 @@ class Dispatcher(Station):
             state = "succeeded"
         if state == "cancelled":
             confirmation["stop_phase"] = "confirmed"
-        if state == "succeeded" and not spec["grant"]:
+        if state == "succeeded" and spec["request"]["output_contract"] == "json":
             result = await self.gateway.invoke(target, context, network["query"], "resultTool", params)
             self.current(lease)
             require(
@@ -681,7 +685,7 @@ class Dispatcher(Station):
         result = job.get("result")
         grant = spec["grant"]
         executed = job["send_phase"] == "ack" and job.get("execution_count") != 0
-        if state == "succeeded" and grant:
+        if state == "succeeded" and spec["request"]["output_contract"] == "artifact-bundle-v1":
             from ...artifact_sdk import sdk
 
             sdk()

@@ -107,7 +107,7 @@ async def renew(request, signature):
                           total_deadline_ms=spec["limits"]["total_deadline_ms"],
                           run_deadline_ms=job["run_deadline_ms"],
                           run_ms=spec["limits"]["run_ms"], run_origin=spec["limits"]["run_origin"],
-                          budget=grant["reserved_bytes"], members=grant["objects"] - 1)
+                          budget=grant["reserved_bytes"], members=max(0, grant["objects"] - 1))
         access = file_access(ownership(row), expected=grant)
         state = invoke(access, "job", id=grant["id"])
         if state["state"] == "published":

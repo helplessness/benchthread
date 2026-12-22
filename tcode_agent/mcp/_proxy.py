@@ -265,8 +265,11 @@ async def _validate_target_args_contract(
             },
         )
     if validation.get("valid") is True:
-        from ..workspace.input_resources import PUBLISHED_INPUT_TARGETS, pin_input_file_contract
-        if (target_server, target_tool) in PUBLISHED_INPUT_TARGETS or async_entry(target_server):
+        from ..workspace.input_resources import NATIVE_INPUT_FILES, PUBLISHED_INPUT_TARGETS, pin_input_file_contract
+        pair = (target_server, target_tool)
+        published = (not target_server.startswith("plugin-") and pair not in NATIVE_INPUT_FILES
+                     and ("files" in payload or "files_hash" in payload))
+        if pair in PUBLISHED_INPUT_TARGETS or async_entry(target_server) or published:
             try:
                 pin_input_file_contract(context, target_server, target_tool, payload)
             except ValueError as exc:

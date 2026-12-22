@@ -1,4 +1,4 @@
-// Native account connections only. No renderer HTTP proxy or embedded remote UI.
+// Native account and typed workspace connections. No renderer HTTP proxy or remote page.
 const { transport, canonical, SiteError, expect } = require('./site-transport.cjs');
 const { id, isId, label, principal, same, store } = require('./site-store.cjs');
 const { listen, digest, token } = require('./site-callback.cjs');
@@ -74,6 +74,7 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
     const status = row.review ? 'review' : pending.has(id) ? 'authorizing' : row.offline ? 'offline' :
       row.live && row.live.expires > clock() ? 'online' : row.sealed ? 'checking' : 'reauth';
     return { id, name, origin, registration, alias, status, subject,
+      instance: row.instance, binding: row.live && inference.binding(row),
       remember: !!row.sealed, warning: !!row.warning, official: origin === officialUrl && row.instance === official?.instance };
   }
   // Reading status (including startup, focus and timer checks) must not
@@ -294,6 +295,23 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
     }
     const row = rows.get(id) || drafts.get(id);
     expect(row, invalid);
+    if (action === 'workspace') {
+      expect(rows.get(id) === row && !pending.has(id), invalid);
+      const workspace = await inference.workspace(payload);
+      return { ...snapshot(), workspace };
+    }
+    if (action === 'alias') {
+      expect(rows.get(id) === row && !pending.has(id) && !checking.has(id) && row.origin !== officialUrl, invalid);
+      write(row, { ...row, alias: label(payload.alias, 50) });
+      return snapshot();
+    }
+    if (action === 'browser') {
+      expect(rows.get(id) === row && !row.review, invalid);
+      await verify(row);
+      expect(rows.get(id) === row, invalid);
+      await open(row.origin + '/');
+      return snapshot();
+    }
     if (action === 'cancel') {
       pending.get(id)?.abort();
       drafts.delete(id);

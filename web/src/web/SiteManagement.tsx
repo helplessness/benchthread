@@ -4,6 +4,7 @@ import { createTenant, listTenantMembers, removeTenantMember, renameTenant, setT
   updateTenantMemberRole, type TenantMember } from '../api/auth';
 import { confirmAction } from '../components/FeedbackDialog';
 import { capabilities, leavePage, siteRegistration, siteRequest, siteUser } from '../siteSession';
+import IntegrationAccess from './IntegrationAccess';
 import SharedReading from './SharedReading';
 import { JoinForm, Spaces, roleLabel } from './SiteAccess';
 
@@ -97,6 +98,7 @@ export default function SiteManagement(props: { close: () => void }) {
           }}>撤销设备</button></div>}
       </For>
     </details>
+    <Show when={capabilities()?.compute}><IntegrationAccess/></Show>
     <Show when={manager && invites}><details class="site-block">
       <summary>邀请成员</summary>
       {memberForm(true)}

@@ -243,6 +243,24 @@ class ArtifactIO:
         return self._request('GET', f'/api/v1/{collection}/{_identifier(ref.get(field))}',
                              service_id=ref.get('service_id') or self.service_id)
 
+    @classmethod
+    def site_space(cls, origin, *, token, service_id, max_bytes=None, max_files=None, timeout=60, transport=None):
+        """Open the external application's own site files on a fixed HTTPS origin.
+
+        Never borrow credentials, tenant mappings or local exchange paths from
+        a personal MCP. Passing a worker ticket or desktop token is an error.
+        """
+        from .transfers import SpaceClient
+        url = urlsplit(origin)
+        if (url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None
+                or origin.rstrip("/") != "https://" + url.netloc or url.path not in ("", "/")
+                or any(ord(ch) <= 32 or ch in "\\@?#" for ch in origin)
+                or not isinstance(token, str) or not re.fullmatch(r"tc1\.[A-Za-z0-9_-]{43}", token)):
+            raise ValueError("expected a fixed HTTPS site and a client credential")
+        io = cls(origin, token="", service_id=service_id, services={}, max_bytes=max_bytes,
+                 max_files=max_files, timeout=timeout, transport=transport)
+        return SpaceClient(io, _site_token=token)
+
     def space(self, *, exchange=None):
         """Open the authenticated HTTP space for this exact credential and route."""
         from .transfers import SpaceClient

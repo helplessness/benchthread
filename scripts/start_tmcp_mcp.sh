@@ -36,6 +36,19 @@ personal_service() {
 
 SDK_PYTHONPATH="$TCODE_ROOT/packages/artifact-sdk/src:$PROJECT_ROOT:${PYTHONPATH:-}"
 
+if [[ ( "$ACTION" = "start" || "$ACTION" = "restart" ) && ( "$TARGET" = "gnina" || "$TARGET" = "all" ) ]]; then
+    if [[ -n "${TMCP_GNINA_PORT:-}" ]] && { ! [[ "$TMCP_GNINA_PORT" =~ ^[1-9][0-9]{3,4}$ ]] || (( TMCP_GNINA_PORT < 1024 || TMCP_GNINA_PORT > 65535 )); }; then
+        echo "[error] invalid TMCP_GNINA_PORT" >&2
+        exit 2
+    fi
+    if [ -n "${TMCP_GNINA_STATION_CONFIG:-}" ]; then
+        if [[ "$TMCP_GNINA_STATION_CONFIG" != /* || -L "$TMCP_GNINA_STATION_CONFIG" || ! -f "$TMCP_GNINA_STATION_CONFIG" ]]; then
+            echo "[error] TMCP_GNINA_STATION_CONFIG must name an absolute regular file" >&2
+            exit 2
+        fi
+    fi
+fi
+
 case "$ACTION" in
     issue-token|list-users)
         if [[ ( "$TARGET" != "gnina" && "$TARGET" != "gnina-test" && "$TARGET" != "paper-download" ) ||
@@ -132,7 +145,7 @@ port_for() {
     case "$1" in
         ligandmpnn) echo "10096" ;;
         boltz) echo "10097" ;;
-        gnina) echo "10098" ;;
+        gnina) echo "${TMCP_GNINA_PORT:-10098}" ;;
         gnina-test) echo "10198" ;;
         simulation) echo "10099" ;;
         placer) echo "10100" ;;
@@ -169,6 +182,12 @@ start_server() {
     elif [[ "$name" = "gnina" || "$name" = "gnina-test" ]]; then
         python_path="$SDK_PYTHONPATH"
         command+=(--artifact-service "$(personal_service "$name")" --port "$(port_for "$name")")
+        if [ "$name" = "gnina" ] && [ -n "${TMCP_GNINA_STATION_CONFIG:-}" ]; then
+            # The station verifier and personal MCP share a loopback listener.
+            # Pass a private config path only. Never put issuer secrets on argv.
+            python_path="$SDK_PYTHONPATH:$TCODE_ROOT"
+            command+=(--host 127.0.0.1 --station-config "$TMCP_GNINA_STATION_CONFIG")
+        fi
         if [ "$name" = "gnina-test" ]; then
             # No test request can run docking, even when the caller has a production broker credential.
             command=(env -u TMCP_BROKER_SECRET TMCP_COMPUTE_SUBMISSION_POLICY=job-protocol-only "${command[@]}" --files-only --host 127.0.0.1)

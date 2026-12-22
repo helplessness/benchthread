@@ -111,57 +111,21 @@ def validate_routed_request(
     normalized_args: dict,
     context: Optional[ToolContext],
 ) -> Optional[str]:
-    """Preflight validation before enqueuing noisy routed tasks."""
-    if server_name.lower() != "gnina-mcp" or tool_name != "gnina_mcp_server":
+    """The broker validates required arguments. No local paths may remain after transport."""
+    from ..workspace.input_resources import (
+        NATIVE_INPUT_FILES, PUBLISHED_INPUT_TARGETS, declared_resource_paths, input_file_contract,
+    )
+
+    pair = (server_name.lower(), tool_name)
+    if pair in NATIVE_INPUT_FILES or pair[0].startswith("plugin-"):
         return None
-
-    payload = normalized_args
-    if isinstance(payload.get("input_config"), dict):
-        payload = payload["input_config"]
-
-    if not isinstance(payload, dict):
-        return "gnina 参数校验失败: input_config 必须是对象。"
-
-    receptor = payload.get("receptor")
-    ligand = payload.get("ligand")
-
-    def _present(value: Any) -> bool:
-        if isinstance(value, dict):
-            return bool(
-                str(value.get("kind") or "").strip().lower() == "artifact"
-                and str(value.get("artifact_id") or "").strip()
-            )
-        return bool(str(value or "").strip())
-
-    if not _present(receptor) or not _present(ligand):
-        return "gnina 参数校验失败: 缺少必填字段 receptor 或 ligand。"
-
-    workdir = Path(_context_workdir(context) or os.getcwd())
-
-    def _exists(value: Any) -> bool:
-        # Portable ArtifactRefs belong to the Artifact service and are
-        # materialized by Job Protocol / the target MCP.  They must never be
-        # interpreted as paths in the submitting Agent's workspace.
-        if isinstance(value, dict):
-            return _present(value)
-        value = str(value or "").strip()
-        try:
-            from ..workspace.async_protein_run import resolve_context_input_path
-
-            resolved = resolve_context_input_path(context, value)
-            if resolved is not None:
-                return resolved.is_file()
-        except Exception:
-            pass
-        path = Path(value)
-        if not path.is_absolute():
-            path = workdir / path
-        return path.is_file()
-
-    if not _exists(receptor):
-        return f"gnina 参数校验失败: receptor 文件不存在: {receptor}"
-    if not _exists(ligand):
-        return f"gnina 参数校验失败: ligand 文件不存在: {ligand}"
+    if pair not in PUBLISHED_INPUT_TARGETS and input_file_contract(context, *pair) is None:
+        return None
+    try:
+        if declared_resource_paths(*pair, normalized_args, context=context):
+            return "仍有已声明的本机文件未传输，未提交任务"
+    except ValueError as error:
+        return str(error)
     return None
 
 

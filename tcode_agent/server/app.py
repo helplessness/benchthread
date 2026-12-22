@@ -404,11 +404,14 @@ app.add_middleware(SiteGate)
 app.include_router(server_discovery.router)
 app.include_router(registration.router)
 app.include_router(desktop_authorization.router)
-from . import inference_api, site_files
-from .compute import api as site_compute
+from . import inference_api, site_files, workbench
+from .compute import api as site_compute, clients, mcp_api
 app.include_router(inference_api.router)
 app.include_router(site_files.router)
+app.include_router(workbench.router)
 app.include_router(site_compute.router)
+app.include_router(clients.router)
+app.include_router(mcp_api.router)
 app.include_router(auth_api.router)
 from . import feishu_api
 app.include_router(feishu_api.router)
@@ -1036,6 +1039,7 @@ async def _start_services(stack: AsyncExitStack) -> None:
     if configured():
         # Only a private, explicitly registered HTTP Job Protocol service. No local runner or plugin.
         site_compute.start(stack)
+        workbench.start(stack)
     if not maintenance.background_allowed():
         return
 

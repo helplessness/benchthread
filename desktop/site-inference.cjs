@@ -1,5 +1,5 @@
-// A capability of the desktop backend, never a preload API. No remote chat,
-// arbitrary URL, redirect, credentials, or system vault operations on this path.
+// The typed workspace and backend channels share a verified device binding.
+// Neither exposes a generic request, a credential, or the system vault.
 const { createHash } = require('node:crypto');
 const { SiteError, expect, computeRoute } = require('./site-transport.cjs');
 
@@ -179,7 +179,27 @@ function relay({ rows, summary, check, send, signal, clock, profile }) {
       streams.delete(key);
     }
   }
-  return { run, detach };
+  async function workspace({ id, binding: expected, command }) {
+    const api = require('./site-workbench.cjs');
+    const original = rows.get(id);
+    if (!original?.live || binding(original) !== expected) throw new SiteError('站点账号已变化，请重新选择', 409);
+    const key = Symbol();
+    const cancel = new AbortController();
+    const guard = AbortSignal.any([signal, cancel.signal]);
+    const body = api.command(command);
+    try {
+      const row = await ready(original, guard, 20);
+      streams.set(key, { site: row.id, cancel });
+      const data = await send(row.origin, api.ROUTE, { bearer: row.live.access, body, signal: guard });
+      current(row, guard);
+      return api.projectReply(data, body, row);
+    } catch (error) {
+      throw api.friendly(error);
+    } finally {
+      streams.delete(key);
+    }
+  }
+  return { run, detach, binding, workspace };
 }
 
 module.exports = { relay };

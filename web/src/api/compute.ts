@@ -24,7 +24,7 @@ export type Job = {
   request_id: string;
   request_digest: string;
   instance_id: string;
-  source: 'site' | 'desktop';
+  source: 'site' | 'desktop' | 'integration';
   acceptance: string;
   accepted_ms: number;
   attempt: number;
@@ -97,8 +97,8 @@ function integersField(item: Target) {
 
 export function supportedForm(item: Target) {
   if (!Array.isArray(item.files) || item.context_revision) return false;
-  if (!item.files.length) return item.output?.contract === 'json' && !!integersField(item);
-  return item.output?.contract === 'artifact-bundle-v1' && fileForm(item).length > 0;
+  if (!['json', 'artifact-bundle-v1'].includes(item.output?.contract)) return false;
+  return item.files.length ? fileForm(item).length > 0 : !!integersField(item);
 }
 
 // The current machine alone knows whether another local step was requested.
@@ -199,7 +199,11 @@ export async function computeSites(desktop: boolean, signal: AbortSignal): Promi
     : [];
 }
 
-export function computeClient(station: Location, desktop: boolean, workspace: string, session: string) {
+export type WorkbenchSubmission = (task: { request_id: string }) =>
+  Promise<{ status: number; value?: Job; reason_code?: string }>;
+
+export function computeClient(station: Location, desktop: boolean, workspace: string, session: string,
+                              submitRemote?: WorkbenchSubmission) {
   const channel = new AbortController();
   const { signal } = channel;
   const target = { site: station.site, binding: station.binding };
@@ -211,6 +215,7 @@ export function computeClient(station: Location, desktop: boolean, workspace: st
   ): Promise<T> {
     const content = desktop ? { action, target, workspace_id: workspace, ...fields } : data;
     const headers: Record<string, string> = {};
+    if (!desktop && session && action === 'submit') headers['X-TCode-Session'] = session;
     if (content) headers['Content-Type'] = 'application/json';
     const res = await fetch(desktop ? '/api/desktop/compute' : '/api/v1/compute/' + path, {
       method: content ? 'POST' : 'GET',
@@ -271,7 +276,14 @@ export function computeClient(station: Location, desktop: boolean, workspace: st
       return job;
     },
     submit: async (task: { request_id: string }) => {
-      const receipt = await call<Job>('submit', 'jobs', { task, session_id: session }, task);
+      let receipt: Job;
+      if (submitRemote) {
+        const reply = await submitRemote(task);
+        if (signal.aborted) throw new JobError(409, '');
+        if (![200, 201].includes(reply.status) || !reply.value)
+          throw new JobError(reply.status, reply.reason_code || '');
+        receipt = reply.value;
+      } else receipt = await call<Job>('submit', 'jobs', { task, session_id: session }, task);
       // A malformed "success" is not proof that the site refused to execute.
       try {
         const job = verify(receipt);

@@ -17,12 +17,29 @@ from ..session.store_sqlite import SessionSQLiteStore as Store
 from . import site_history
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS site_text_draft(
+    scope TEXT PRIMARY KEY, sid TEXT NOT NULL, revision INTEGER NOT NULL, text TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS site_text_ops(
+    scope TEXT NOT NULL, operation TEXT NOT NULL, signature TEXT NOT NULL, revision INTEGER NOT NULL,
+    PRIMARY KEY(scope,operation)
+);
+CREATE TABLE IF NOT EXISTS site_draft_sends(
+    scope TEXT NOT NULL, request TEXT NOT NULL, revision INTEGER NOT NULL,
+    PRIMARY KEY(scope,request)
+);
 CREATE TABLE IF NOT EXISTS site_chat_receipts(
     scope TEXT NOT NULL, sid TEXT NOT NULL, request TEXT NOT NULL,
     version TEXT NOT NULL, signature TEXT NOT NULL, message TEXT NOT NULL UNIQUE,
     accepted INTEGER, PRIMARY KEY(scope,request), UNIQUE(scope,version)
 );
 CREATE INDEX IF NOT EXISTS site_chat_generation ON site_chat_receipts(scope);
+CREATE TRIGGER IF NOT EXISTS site_text_accept AFTER UPDATE OF accepted ON site_chat_receipts
+WHEN OLD.accepted IS NULL AND NEW.accepted IS NOT NULL
+BEGIN
+    UPDATE site_text_draft SET text='',revision=revision+1 WHERE scope=NEW.scope AND sid=NEW.sid
+      AND revision=(SELECT revision FROM site_draft_sends WHERE scope=NEW.scope AND request=NEW.request);
+END;
 CREATE TRIGGER IF NOT EXISTS site_chat_accept AFTER INSERT ON messages
 WHEN NEW.role='user' AND json_valid(NEW.message_json)
 BEGIN
@@ -46,6 +63,60 @@ def _scope(session):
     return digest(["site-chat-v1", session.metadata["private_site"], session.tenant_id,
                    session.user_id, session.workspace_id, session.metadata["workspace_generation"],
                    session.id, str(session.created_at)])
+
+
+def _schema(db):
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='site_text_accept'").fetchone():
+        db.executescript(_SCHEMA)
+
+
+def _text(db, scope):
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='site_text_draft'").fetchone():
+        row = db.execute("SELECT revision,text FROM site_text_draft WHERE scope=?", (scope,)).fetchone()
+        if row:
+            return row[0], row[1]
+    return 0, ""
+
+
+def draft(session, *, operation="", revision=None, text=None):
+    """Only an explicit edit persists text. Reopening and receipt lookup never write."""
+    scope = _scope(session)
+    with closing(Store._connect()) as db, db:
+        if text is not None:
+            _schema(db)
+            db.execute("BEGIN IMMEDIATE")
+        if not site_history.private(session) or SessionManager.is_archived_session(session):
+            raise Conflict("context_stale")
+        current, saved = _text(db, scope)
+        result = dict(draft_id=scope, revision=current, text=saved)
+        if text is None and not operation:
+            return result
+        if text is None and not db.execute("SELECT 1 FROM sqlite_schema WHERE name='site_text_ops'").fetchone():
+            return {"status": "not_found"}
+        prior = db.execute("SELECT signature,revision FROM site_text_ops WHERE scope=? AND operation=?",
+                           (scope, operation)).fetchone()
+        if text is None:
+            return {"status": "saved", "revision": prior[1]} if prior else {"status": "not_found"}
+        signature = digest([scope, revision, text])
+        if prior:
+            if prior[0] != signature:
+                raise Conflict("idempotency_conflict")
+            return dict(draft_id=scope, revision=prior[1], current=current, operation=operation)
+        if not operation or current != revision:
+            raise Conflict("draft_conflict")
+        db.execute("""INSERT INTO site_text_draft VALUES(?,?,?,?) ON CONFLICT(scope) DO UPDATE
+                      SET revision=excluded.revision,text=excluded.text""", (scope, session.id, current+1, text))
+        db.execute("INSERT INTO site_text_ops VALUES(?,?,?,?)", (scope, operation, signature, current+1))
+        return dict(draft_id=scope, revision=current+1, current=current+1, operation=operation)
+
+
+def latest(session):
+    with closing(Store._connect()) as db:
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='site_chat_receipts'").fetchone():
+            return None
+        row = db.execute("SELECT request FROM site_chat_receipts WHERE scope=? ORDER BY rowid DESC LIMIT 1",
+                         (_scope(session),)).fetchone()
+    return receipt(session, row[0]) if row else None
 
 
 def version(session, db=None):
@@ -85,11 +156,15 @@ class Send:
     request: str
     expected: str
     signature: str
+    draft_revision: int | None = None
+    draft_text: str = ""
 
     def check(self, db, session):
         old = _row(db, self.scope, self.request)
         if old:
             raise Conflict("duplicate" if old[0] == self.signature else "idempotency_conflict")
+        if self.draft_revision is not None and _text(db, self.scope) != (self.draft_revision, self.draft_text):
+            raise Conflict("draft_conflict")
         if self.expected != version(session, db) or not site_history.private(session):
             raise Conflict("context_stale")
 
@@ -115,8 +190,7 @@ class Send:
 
     def reserve(self, session, message_id):
         with closing(Store._connect()) as db, db:
-            if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='site_chat_accept'").fetchone():
-                db.executescript(_SCHEMA)
+            _schema(db)
             db.execute("BEGIN IMMEDIATE")
             self.check(db, session)
             row = db.execute("SELECT current_revision FROM sessions WHERE id=? AND tenant_id=? "
@@ -129,6 +203,8 @@ class Send:
                 (self.scope, session.id, self.request, self.expected, self.signature, message_id))
             if not inserted.rowcount:
                 raise Conflict("outcome_unknown")
+            if self.draft_revision is not None:
+                db.execute("INSERT INTO site_draft_sends VALUES(?,?,?)", (self.scope, self.request, self.draft_revision))
 
 
 def prepare(session, frame):
@@ -138,7 +214,11 @@ def prepare(session, frame):
         raise Conflict("context_stale")
     scope = _scope(session)
     try:
-        op = Send(scope, rid, frame.get("chat_version"), digest([scope, frame]))
+        revision = frame.get("saved_draft_revision")
+        text = frame.get("message")
+        if revision is not None and (type(revision) is not int or revision < 1 or not isinstance(text, str) or not text):
+            raise Conflict("draft_conflict")
+        op = Send(scope, rid, frame.get("chat_version"), digest([scope, frame]), revision, text or "")
     except (TypeError, ValueError, RecursionError):
         raise Conflict("context_stale") from None
     with closing(Store._connect()) as db:

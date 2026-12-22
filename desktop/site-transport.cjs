@@ -154,7 +154,7 @@ function direct(url, ip, ca, route, method, payload, bearer, signal, stream) {
       res.on('error', reject);
       res.on('data', chunk => {
         bytes += chunk.length;
-        if (bytes > (binary ? 524288 : (route.startsWith('/api/v1/space/') || route.startsWith('/api/v1/compute/')) ? 2097152 : route === '/api/v1/inference/models' ? 262144 : 65536)) res.destroy(new SiteError('站点响应过大'));
+        if (bytes > (binary ? 524288 : (route.startsWith('/api/v1/space/') || route.startsWith('/api/v1/compute/') || route === '/api/v1/workbench') ? 2097152 : route === '/api/v1/inference/models' ? 262144 : 65536)) res.destroy(new SiteError('站点响应过大'));
         else parts.push(chunk);
       });
       res.on('end', () => {

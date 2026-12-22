@@ -1129,6 +1129,9 @@ async def websocket_chat(websocket: WebSocket):
                 try:
                     await site_send.admit(resource_persisted, active_origin.get()["message_id"],
                                           message, session_workspace_owner)
+                    admitted = getattr(websocket.state, "site_admitted", None)
+                    if admitted is not None and not admitted.done():
+                        admitted.set_result("accepted")
                 except site_turns.Conflict as exc:
                     await reject_site_turn(exc)
                     return

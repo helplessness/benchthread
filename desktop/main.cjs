@@ -386,7 +386,8 @@ function installNativeHandlers() {
       if (profile !== siteProfile || quitting) throw new Error();
       return result;
     } catch (error) {
-      return { error: error instanceof SiteError ? error.message : '未能完成站点操作，请检查连接和系统凭据存储' };
+      return { error: error instanceof SiteError ? error.message : '未能完成站点操作，请检查连接和系统凭据存储',
+        status: error instanceof SiteError ? error.status : undefined };
     }
   });
   ipcMain.handle('desktop:model-settings', async (event, payload) => {

@@ -7,14 +7,15 @@ import '../components/SiteAccount.css';
 export type Connection = {
   id: string; name: string; origin: string; registration: 'invite' | 'admin'; alias: string;
   status: 'authorizing' | 'offline' | 'online' | 'reauth' | 'review' | 'checking';
-  subject?: { email: string; tenant: string }; remember: boolean; warning: boolean; official: boolean;
+  instance?: string; binding?: string; subject?: { email: string; tenant: string; userId?: string }; remember: boolean; warning: boolean; official: boolean;
 };
 export type SiteAction = {
-  action: 'list' | 'discover' | 'cancel' | 'save' | 'login' | 'logout' | 'remove' | 'check';
+  action: 'list' | 'discover' | 'cancel' | 'save' | 'login' | 'logout' | 'remove' | 'check' | 'workspace' | 'alias' | 'browser';
+  command?: Record<string, unknown>; binding?: string;
   id?: string; origin?: string; alias?: string; remember?: boolean; invite?: boolean;
 };
 export type SiteResult = { sites: Connection[]; secure: boolean; official: string;
-  candidate?: Connection; unconfirmed?: boolean; error?: string };
+  workspace?: unknown; status?: number; candidate?: Connection; unconfirmed?: boolean; error?: string };
 const statuses = { authorizing: '等待浏览器确认', offline: '暂时离线', online: '已连接',
   reauth: '未登录', review: '请核对服务器', checking: '正在验证' };
 const warning = '本机已退出，服务器撤销未确认。请登录该站点，在「账号与空间」核对并撤销原设备。';
@@ -64,7 +65,7 @@ export default function SiteConnections(props: { onClose: () => void }) {
       if (request !== number) return;
       if (!result || result.error) throw Error(result?.error || '请从本机桌面连接站点');
       setData(result);
-      if (['login', 'logout', 'remove', 'check'].includes(payload.action)) {
+      if (['login', 'logout', 'remove', 'check', 'alias', 'save'].includes(payload.action)) {
         window.dispatchEvent(new Event('tcode:site-connections'));
       }
       setTarget(result.candidate);
@@ -111,7 +112,7 @@ export default function SiteConnections(props: { onClose: () => void }) {
       <button type="button" onClick={close} disabled={!target() && busy()}>{target() ? '取消' : '关闭'}</button>
     </header>
     <Show when={target()} keyed fallback={<>
-      <p class="site-subtle">当前在本机工作区。添加站点只连接账号，本机文件不会上传。</p>
+      <p class="site-subtle">登录后，本站项目会出现在侧栏。本机文件不会自动上传。</p>
       <form class="site-stack" onSubmit={e => { e.preventDefault(); void act({ action: 'discover', origin: url(), alias: alias() }); }}>
         <label>服务器地址<input placeholder="https://lab.example.org" type="url" required value={url()}
           onInput={e => setUrl(e.currentTarget.value)} /></label>
@@ -138,10 +139,22 @@ export default function SiteConnections(props: { onClose: () => void }) {
             <button disabled={busy()} onClick={() => void act({ action: 'discover', origin: item.origin })}>
               {item.status === 'online' ? '切换账号或空间' : '登录'}</button>
             <button disabled={busy()} onClick={() => void act({ action: 'check', id: item.id })}>核对状态</button>
+            <button disabled={busy()} onClick={() => void act({ action: 'browser', id: item.id })}>在浏览器中打开</button>
             <Show when={item.subject}><button disabled={busy()} onClick={() => void act({ action: 'logout', id: item.id })}>退出本站</button></Show>
           </Show>
           <Show when={!item.official}><button class="site-danger" disabled={busy()} onClick={() => void remove(item)}>移除</button></Show>
         </div>
+        <Show when={!item.official}>
+          <details><summary>修改本机别名</summary>
+            <form class="site-row" onSubmit={e => {
+              e.preventDefault();
+              void act({ action: 'alias', id: item.id, alias: String(new FormData(e.currentTarget).get('name') || '').trim() });
+            }}>
+              <input name="name" aria-label="修改本机别名" maxlength={50} value={item.alias} placeholder={item.name}/>
+              <button disabled={busy()}>保存</button>
+            </form>
+          </details>
+        </Show>
       </article>}</For>
     </>}>{item => <>
       <section class="site-stack">

@@ -45,13 +45,15 @@ def _legacy_input(store, db, ref, scope):
 class Access:
     """An authenticated request, not a persistent client or process-wide selection."""
 
-    def __init__(self, store, *, scope, authority, channel, check, permissions=ACTIONS, worker='', check_job=None):
+    def __init__(self, store, *, scope, authority, channel, check, permissions=ACTIONS, worker='', check_job=None,
+                 check_object=None):
         self.store, self.scope = store, digest(scope)
         self.authority = digest(authority)
         self.check, self.worker, self.permissions = check, worker, permissions
         self.binding = fingerprint(scope, authority, channel)
         self.grant = None
         self.check_job = check_job
+        self.check_object = check_object
 
     def _job(self, db, jid):
         row = db.execute('SELECT * FROM space_jobs WHERE id=? AND binding=?',
@@ -81,8 +83,11 @@ class Access:
 
     def _input(self, db, ref):
         if isinstance(ref, dict) and 'space_id' not in ref:
+            require(not self.check_object, 403, "input_denied")
             return _legacy_input(self.store, db, ref, self.scope)[0]
         row = objects.find(self.store, db, self.scope, ref)
+        if self.check_object:
+            self.check_object(row, self.binding)
         return objects.receipt(self.store, db, row)
 
     def _delegate(self, db, body):
@@ -142,7 +147,13 @@ class Access:
         self._join_job(db)
         job = self._delegate(db, dict(execution=execution, attempt=1, inputs=inputs, output=output))
         jid = job['id']
-        if 'credential' in job:
+        if output is None:
+            # An input-only job pins its inputs, but cannot allocate a publication.
+            require(max_bytes == max_objects == 0 and job['state'] == 'reading',
+                    409, 'reservation_changed')
+            if 'credential' in job:
+                db.execute('UPDATE space_jobs SET credential=NULL,expires=0 WHERE id=?', (jid,))
+        elif 'credential' in job:
             free, slots = objects.capacity(self.store, db, managed=True)
             require(0 < max_bytes <= free and 0 < max_objects <= slots, 507, 'quota_exceeded')
             db.execute('INSERT INTO space_reservations VALUES (?,?,?)', (jid, max_bytes, max_objects))
@@ -227,6 +238,8 @@ class Access:
                 require(i < len(rows))
                 return objects.read_bytes(self.store, rows[i]['artifact_id'], rows[i], payload)
         row = objects.find(self.store, db, self.scope, ref)
+        if self.check_object:
+            self.check_object(row, self.binding)
         if action in ('stat', 'verify'):
             return objects.receipt(self.store, db, row)
         return objects.read_segment(self.store, db, row, payload)

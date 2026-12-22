@@ -79,7 +79,7 @@ def approve(payload: dict, request: Request):
             code = secret()
             fields["code"] = code
             db.execute("INSERT INTO site_codes VALUES (?,?,?,?,?,?,?,?)", (
-                fingerprint("code", code), record["challenge"], record["redirect"], p.key,
+                fingerprint("studio-code" if payload.get("workspace_access") is True else "code", code), record["challenge"], record["redirect"], p.key,
                 p.user.user_id, p.user.tenant_id, min(now()+CODE_TTL, record["expires"]), record["state"]))
         else:
             fields["error"] = "access_denied"
@@ -109,6 +109,9 @@ def cancel(payload: dict, request: Request):
 def _authorized(db, payload):
     key = fingerprint("code", _token(payload, "code"))
     row = db.execute("SELECT * FROM site_codes WHERE id=? AND session<>''", (key,)).fetchone()
+    if not row:
+        key = fingerprint("studio-code", _token(payload, "code"))
+        row = db.execute("SELECT * FROM site_codes WHERE id=? AND session<>''", (key,)).fetchone()
     _bound(row, payload)
     web = resolve(db, row["session"])
     require(web and web.user.user_id == row["user"] and web.user.tenant_id == row["tenant"], 401)
@@ -154,6 +157,8 @@ def exchange(payload: dict, request: Request):
         db.execute("""UPDATE site_devices SET access=NULL,refresh=NULL,revoked=?
              WHERE installation=? AND user=? AND revoked IS NULL""", (now(), installation, user.user_id))
         tokens = _pair(db, user, installation)
+        if key == fingerprint("studio-code", payload["code"]):
+            db.execute("INSERT INTO site_studio_access VALUES (?)", (tokens["device_id"],))
         publish(db, "bind", user.user_id, tokens["device_id"])
     return tokens
 

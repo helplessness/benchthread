@@ -96,4 +96,5 @@ def discovery():
     cfg = site()
     return {"instance_id": cfg.instance, "origin": cfg.origin, "issuer": cfg.origin,
             "display_name": cfg.name, "protocol_min": PROTOCOL, "protocol_max": PROTOCOL,
-            "registration": cfg.registration, "authorization_path": AUTHORIZATION}
+            "registration": cfg.registration, "authorization_path": AUTHORIZATION,
+            "workspace_protocol": 1}

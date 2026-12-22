@@ -7,7 +7,7 @@ import sys
 from threading import RLock
 
 _LOCK = RLock()
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 
 def sdk():

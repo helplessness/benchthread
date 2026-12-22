@@ -1,6 +1,6 @@
 """Input transport contracts; pointers are relative to target args.
 
-Boltz/PLIP/GNINA use broker-published metadata pinned to one ToolContext.
+Migrated remote tools use broker-published metadata pinned to one ToolContext.
 The local table remains for unmigrated tools and explicit legacy queue recovery,
 never as a fallback when a migrated tool's publication is unavailable.
 """
@@ -68,6 +68,8 @@ def pin_input_file_contract(context, server: str, tool: str, payload: dict) -> d
     contracts = dict(getattr(context, "_mcp_file_contracts", {}))
     existing = contracts.get((server, tool))
     if existing is not None:
+        if existing != contract and (server, tool) not in NATIVE_INPUT_FILES:
+            raise ValueError("文件声明或绑定已变化，请核对后重新提交")
         return deepcopy(existing)  # One invocation never switches declarations midway.
     contracts[(server, tool)] = contract
     context._mcp_file_contracts = contracts
@@ -108,11 +110,6 @@ NATIVE_INPUT_FILES = {
     ("plip-mcp", "plip_mcp_server"): (
         {"pointer": "/file", "kind": "file"},
         {"pointer": "/files", "kind": "file"},
-    ),
-    ("gnina-mcp", "gnina_mcp_server"): tuple(
-        {"pointer": f"/{name}", "kind": "file"}
-        for name in ("receptor", "ligand", "flex", "flexdist_ligand", "autobox_ligand",
-                     "custom_scoring", "custom_atoms", "user_grid", "cnn_model")
     ),
     ("pythia-mcp", "pythia_mcp_server"): ({"pointer": "/pdb", "kind": "file"},),
     ("foldx-mcp", "foldx_repair_mcp_server"): ({"pointer": "/pdb", "kind": "file"},),
@@ -181,8 +178,10 @@ def declared_resource_paths(
     standalone(server)
     fields = NATIVE_INPUT_FILES.get((server, tool))
     from ..mcp.personal_binding import async_entry
-    if ((server, tool) in PUBLISHED_INPUT_TARGETS or async_entry(server)) and not legacy:
-        contract = input_file_contract(context, server, tool)
+    contract = input_file_contract(context, server, tool)
+    if fields is None and (server, tool) in PUBLISHED_INPUT_TARGETS and legacy and contract is None:
+        raise ValueError("旧任务缺少已确认的输入绑定，已暂停，不能按当前声明重新推断")
+    if contract is not None or (not legacy and ((server, tool) in PUBLISHED_INPUT_TARGETS or async_entry(server))):
         if contract is None:
             raise ValueError("TMCP文件声明尚未加载，不能按静态表或关键词猜测输入")
         fields = contract["files"]
@@ -244,9 +243,15 @@ def declared_resource_paths(
         parts = tuple(part.replace("~1", "/").replace("~0", "~") for part in field["pointer"][1:].split("/"))
         value = values
         try:
+            actual = []
             for part in parts:
-                value = value[int(part)] if isinstance(value, list) else value[part]
+                if isinstance(value, list):
+                    if not re.fullmatch("0|[1-9][0-9]*", part):
+                        raise ValueError
+                    part = int(part)
+                actual.append(part)
+                value = value[part]
         except (KeyError, IndexError, TypeError, ValueError):
             continue  # Required/type checks remain the tool contract's job.
-        collect(value, (*prefix, *parts), field["kind"])
+        collect(value, (*prefix, *actual), field["kind"])
     return result

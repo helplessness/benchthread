@@ -1,4 +1,5 @@
 import { namedSite } from '../siteSession';
+import { createSiteDraft } from './composer/SiteDraft';
 import LocalDrafts from './composer/LocalDrafts';
 import { desktopPrincipal, openSessionEditor, type TextReservation } from '../stores/desktopDraft';
 import {confirmAction} from './FeedbackDialog';
@@ -443,6 +444,10 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     '',
   ).trim();
 
+  const siteDraft = createSiteDraft(() => ({
+    session_id: sessionStore.currentSessionId() || '', workspace_id: currentWorkspaceId(),
+    generation: sessionStore.currentSession()?.metadata?.workspace_generation,
+  }), input, setInput);
   const editor = createMemo(() => {
     const sid = sessionStore.currentSessionId(), workspace = currentWorkspaceId(), key = draftKey();
     if (!desktopPrincipal() || !sid || !workspace) return;
@@ -1554,6 +1559,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     let sent = false, rejected = false, receipt = false;
     if (siteTurn && ticket) setLiveSiteRequests(ids => [...ids, requestId]);
     void sendMessage(finalMessage, {
+      savedDraftRevision: siteDraft.revision(finalMessage),
       ...(ticket || namedSite ? {
         desktopDraft: ticket?.context,
         onDraftDelivery: (state: 'sent' | 'rejected' | 'received') => {
@@ -1594,7 +1600,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         if (submittedIdentity !== composerIdentity() || composerDrafts.get(submittedKey).sendRevision !== sentRevision) return;
         if (proof?.status === 'accepted' && proof.request_id === requestId && proof.user_message_id) {
           composerDrafts.update(submittedKey, {text: '', files: [], structureRefs: [], selectedSkills: [], roundRef: undefined});
-          if (submittedKey === draftKey()) setShowUpload(false);
+          if (submittedKey === draftKey()) { setShowUpload(false); void siteDraft.refresh(); }
         } else if (submittedKey === draftKey()) {
           setCommandFeedback(rejected && proof?.status === 'not_found'
             ? '未受理，草稿已保留。请重新打开会话并核对后发送。'
@@ -1775,6 +1781,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         </div>
         <Show when={manualTextareaHeight() !== null}><button type="button" class="text-[10px]" onClick={resetManualTextareaHeight}>恢复默认高度</button></Show>
       </div>
+      <siteDraft.Controls/>
       <Show when={editor()} keyed>{local => <LocalDrafts editor={local}
         hidden={[...stagedGuidanceItems().map(item => item.id), ...liveSiteRequests()]}
         append={text => setInput(value => [value, text].filter(Boolean).join('\n\n'))}/>}</Show>

@@ -25,7 +25,12 @@ from .catalog import Rejected, require
 
 
 def session_link(actor, sid):
-    require(not actor.device and re.fullmatch(r"[\w.:-]{1,160}", sid), 403, "forbidden")
+    if actor.device:
+        from .. import auth
+        with auth._connect() as db:
+            require(db.execute("SELECT 1 FROM site_studio_access WHERE device=?", (actor.device,)).fetchone(),
+                    403, "forbidden")
+    require(re.fullmatch(r"[\w.:-]{1,160}", sid), 403, "forbidden")
     user = actor.check()
     try:
         path, context, _ = desktop_scope.session_record(sid, tenant_id=user.tenant_id, user_id=user.user_id)

@@ -73,7 +73,7 @@ async def perform(service, actor, request, route):
         data = decode(raw)
         if route == "jobs":
             links = request.headers.getlist("x-tcode-session")
-            require(len(links) <= 1)
+            require(len(links) <= 1 and not (links and actor.device))
             return await service.submit(
                 actor, Submission.model_validate(data), session=links[0] if links else None
             )

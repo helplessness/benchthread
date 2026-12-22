@@ -1,5 +1,5 @@
 import { pageAvailable } from '../siteSession';
-import { createEffect, For, Show } from 'solid-js';
+import { createEffect, For, Show, on } from 'solid-js';
 import { StudioGlyph } from './StudioGlyph';
 import WorkbenchHint from './WorkbenchHint';
 import { createStudioControls, type StudioShellProps } from './studioControls';
@@ -59,6 +59,8 @@ function NavigationDivider(props: {value: number; onChange: (value: number) => v
 }
 
 export default function StudioShell(props: StudioShellProps & {
+  remote?: { locations: JSX.Element; tree: JSX.Element; rail: JSX.Element; title: JSX.Element;
+    body: JSX.Element; start: () => void; search: () => void; searching: boolean; reveal: number };
   nativeTools?: JSX.Element; commandTrigger?: JSX.Element; onOpenBrowser?: () => void;
   onThemeChange?: (theme: 'light' | 'dark') => void;
 }) {
@@ -74,6 +76,9 @@ export default function StudioShell(props: StudioShellProps & {
     shrinkInspectorOnTreeResize: true,
   }, pages);
   createEffect(() => props.onThemeChange?.(ui.dark() ? 'dark' : 'light'));
+  createEffect(on(() => props.remote?.reveal, signal => {
+    if (signal && ui.hidden('tree')) ui.toggle('tree');
+  }));
   return <ui.Frame>
     <header class="studio-topbar" hidden={ui.settingsMode()}>
       <div class="studio-identity">
@@ -85,8 +90,8 @@ export default function StudioShell(props: StudioShellProps & {
           <StudioGlyph name="left"/>
         </button>
       </div>
-      {props.chatHeader}
-      <div class="studio-tools" data-testid="app-topbar-actions">
+      <Show when={props.remoteActive} fallback={props.chatHeader}>{props.remote?.title}</Show>
+      <div class="studio-tools" hidden={props.remoteActive} data-testid="app-topbar-actions">
         <ui.Notices/>
         {props.nativeTools}
         <DesktopServices onOpenSettings={props.onOpenServiceSettings}/>
@@ -106,6 +111,7 @@ export default function StudioShell(props: StudioShellProps & {
       </div>
     </header>
     <nav class="studio-rail" aria-label="活动导航" hidden={ui.hidden('rail')}>
+      <Show when={!props.remoteActive} fallback={props.remote?.rail}>
       <Show when={ui.hidden('tree')}>
         <button type="button" class="studio-rail-new" aria-label="新建任务" data-hint="" onClick={props.onNewSession}><StudioGlyph name="new" size={20}/></button>
       </Show>
@@ -113,24 +119,39 @@ export default function StudioShell(props: StudioShellProps & {
         <ui.GroupButton group={group}/>
         <Show when={group === '扩展' && props.onOpenBrowser}><button aria-label="浏览器" data-hint="打开浏览器 · Bing 搜索" onClick={props.onOpenBrowser}><StudioGlyph name="浏览器" size={19}/><span class="studio-group-label">浏览器</span></button></Show>
       </>}</For>
+      </Show>
     </nav>
     <aside id="studio-tree" class="studio-explorer" hidden={ui.hidden('tree')} aria-label="资源与会话"
       data-fit-nav={ui.layout().navigationShare === defaultStudioLayout().navigationShare}
       style={{'--studio-navigation-share': `${ui.layout().navigationShare * 100}%`}}>
       <header>
+        <Show when={!props.remoteActive} fallback={<>
+          <button type="button" class="studio-new-task" onClick={() => props.remote?.start()}><StudioGlyph name="new" size={18}/>新建会话</button>
+          <button type="button" aria-label="搜索所有工作区的会话" aria-pressed={props.remote?.searching} onClick={() => props.remote?.search()}><StudioGlyph name="search"/></button>
+        </>}>
         <button type="button" class="studio-new-task" title="新建会话，选择工作区" onClick={props.onNewSession}><StudioGlyph name="new" size={18}/>新建任务</button>
         {props.commandTrigger}
+        </Show>
       </header>
+      {props.remote?.locations}
+      <Show when={!props.remoteActive && !props.remote?.searching}>
       <ui.FeatureList/>
       <NavigationDivider value={ui.layout().navigationShare}
         onChange={navigationShare => ui.setLayout(previous => ({...previous, navigationShare}))} onSave={ui.save}/>
-      <div class="studio-sessions">{props.sidebar}</div>
+      </Show>
+      <div class="studio-sessions" hidden={!!props.remoteActive || props.remote?.searching}>{props.sidebar}</div>
+      <Show when={props.remoteActive || props.remote?.searching}>{props.remote?.tree}</Show>
     </aside>
-    <section class="studio-work" hidden={ui.narrow() && (!ui.hidden('tree') || !ui.hidden('inspector'))}>
+    <Show when={props.remoteActive}>
+      <section class="studio-work wb-remote" hidden={ui.narrow() && !ui.hidden('tree')}>
+        <main tabindex="-1" aria-label="远端工作区">{props.remote?.body}</main>
+      </section>
+    </Show>
+    <section class="studio-work" hidden={props.remoteActive || ui.narrow() && (!ui.hidden('tree') || !ui.hidden('inspector'))}>
       <ui.WorkTabs/>
       <main id="studio-main" tabindex="-1" aria-label={ui.activeTitle()}>{props.children}</main>
     </section>
-    <aside id="studio-inspector" class="studio-context" data-browser={!!props.browserActive} data-collaboration={!props.browserActive && (props.inspectorTitle === '协作' || props.inspectorTitle === '伴随查看')} hidden={ui.hidden('inspector')} aria-label={props.inspectorTitle || '会话上下文'}>
+    <aside id="studio-inspector" class="studio-context" data-browser={!!props.browserActive} data-collaboration={!props.browserActive && (props.inspectorTitle === '协作' || props.inspectorTitle === '伴随查看')} hidden={props.remoteActive || ui.hidden('inspector')} aria-label={props.inspectorTitle || '会话上下文'}>
       <header><b>{props.inspectorTitle || '会话上下文'}</b><button aria-label="收起右侧面板" data-hint="" onClick={()=>ui.toggle('inspector')}><StudioGlyph name="right"/></button></header>
       <div><Show when={props.inspectorScope} keyed>{_scope => <>
         <div class="companion-tabs"><CompanionTabList {...props.companionBar}/><CompanionActions {...props.companionBar} onExpand={ui.narrow() ? undefined : ui.expandInspector} extraAction={props.onOpenBrowser ? {label: '打开浏览器', run: props.onOpenBrowser} : undefined}/></div>
@@ -139,7 +160,7 @@ export default function StudioShell(props: StudioShellProps & {
       </>}</Show></div>
     </aside>
     <ui.Dock/>
-    <WorkbenchHint/>
+    <Show when={!props.remoteActive}><WorkbenchHint/></Show>
     {ui.divider('tree')}{ui.divider('inspector')}{ui.divider('dock')}
     <footer class="studio-status sr-only" hidden={ui.focused() || ui.settingsMode()}><span>{props.sessionTitle}</span><span>{props.status}</span><span>{desktop ? '本机工作区' : '当前账号工作区'}</span></footer>
   </ui.Frame>;

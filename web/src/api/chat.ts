@@ -365,6 +365,7 @@ function markLastAssistantErrorForSession(targetSessionId: string, errorText: st
 
 export type SendMessageOptions = {
   desktopDraft?: string;
+  savedDraftRevision?: number;
   siteTurn?: object;
   onDraftDelivery?: (state: 'sent' | 'rejected' | 'received') => void;
   onNativeReplyCompleted?: (sessionId: string, assistantMessageId: string) => void;
@@ -555,6 +556,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
         session_id: sessionId,
         request_id: clientRequestId,
         desktop_draft: options.desktopDraft,
+        saved_draft_revision: namedSite ? options.savedDraftRevision : undefined,
         site_turn: options.siteTurn,
         chat_version: chatVersion,
         stream,

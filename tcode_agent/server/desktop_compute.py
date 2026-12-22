@@ -218,8 +218,7 @@ async def _submit(payload, user, station):
         from ..artifact_sdk import sdk
 
         sdk()
-        _assert(task.output_contract == "artifact-bundle-v1"
-                and valid_inputs(info["files"], info["input_schema"], task, files_only=True),
+        _assert(valid_inputs(info["files"], info["input_schema"], task, files_only=True),
                 "请核对文件类型和顺序")
         seen = {}
         for item in task.inputs:
@@ -239,7 +238,6 @@ async def _submit(payload, user, station):
             prop["type"] == "array"
             and prop["items"]["type"] == "integer"
             and not task.inputs
-            and task.output_contract == "json"
             and set(task.parameters) == {field}
             and isinstance(numbers, list)
             and 1 <= len(numbers) <= 100

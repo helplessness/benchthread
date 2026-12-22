@@ -245,7 +245,11 @@ async def prepare_mcp_artifact_arguments(
                     raise ArtifactBoundaryError("输入引用与绑定文件服务不匹配")
             else:
                 _artifact_endpoint(source, target_server=artifact_target)
-    if not personal_endpoint and not target_server.startswith('plugin-') and not requires_lazy_artifact_transport(server_name, tool_name, arguments):
+    from ..workspace.input_resources import PUBLISHED_INPUT_TARGETS, NATIVE_INPUT_FILES
+    contract_only = ((claimed_server, claimed_tool) not in NATIVE_INPUT_FILES
+                     and (bool(pinned) or (claimed_server, claimed_tool) in PUBLISHED_INPUT_TARGETS))
+    if (not contract_only and not personal_endpoint and not target_server.startswith('plugin-')
+            and not requires_lazy_artifact_transport(server_name, tool_name, arguments)):
         return arguments, []
 
     workspace_id = _context_workspace_id(context)
@@ -277,6 +281,8 @@ async def prepare_mcp_artifact_arguments(
                 from ..workspace.input_resources import prepare_input_file_contract
                 await prepare_input_file_contract(server_name, tool_name, arguments, context)
             declared = declared_resource_paths(server_name, tool_name, arguments, context=context, legacy=legacy_declarations)
+        if declared is None and target_server not in _DEFAULT_PORTABLE_ARTIFACT_SERVERS:
+            raise ValueError("未取得工具文件声明，不能按参数名称猜测本机文件")
     except ValueError as exc:
         raise ArtifactBoundaryError(str(exc)) from exc
     except (KeyError, IndexError, TypeError) as exc:

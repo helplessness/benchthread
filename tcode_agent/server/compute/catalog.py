@@ -66,7 +66,7 @@ def _entry(entry, config):
     schema = _schema(tool["inputSchema"])
     files = tool["files"]
     require(isinstance(files, list) and tool.get("argumentStyle", "flat") == "flat")
-    require(bool(files) == (tool["output"]["contract"] == "artifact-bundle-v1"))
+    publishes = tool["output"]["contract"] == "artifact-bundle-v1"
     meta = _file_contract(entry["id"].lower(), tool["name"], files)
     try:
         file_fields(files, schema)
@@ -91,10 +91,10 @@ def _entry(entry, config):
     )
     require(mapping["start"] in ("intent", "started"))
     require(not mapping["token_name"] or re.fullmatch("TCODE_COMPUTE_[A-Z0-9_]+", mapping["token_name"]))
-    require(not files or mapping["token_name"])
+    require(not (files or publishes) or mapping["token_name"])
     if "output_budget" in entry:
         budget = entry["output_budget"]
-        require(files and isinstance(budget, dict) and set(budget) == {"bytes", "members"})
+        require(publishes and isinstance(budget, dict) and set(budget) == {"bytes", "members"})
         mapping["output_budget"] = dict(bytes=_number(budget["bytes"], 500 * 1024**2),
                                         members=_number(budget["members"], 1024))
     target_version = "v1-" + digest(mapping)[7:]
@@ -166,6 +166,10 @@ class Target:
     @property
     def files(self):
         return self.info["files"]
+
+    @property
+    def storage_required(self):
+        return bool(self.files) or self.info["output"]["contract"] == "artifact-bundle-v1"
 
     def limits(self, explicit):
         limits = self.info["time_limits"]

@@ -176,8 +176,22 @@ def _resolve(principal, token="", *, scheduler=False, task_owner=None):
         from .compute.worker import guard
         guard((issuer.instance, tenant, user), execution, job)
 
+    from .compute.clients import Client
+    limit = isinstance(principal, Client)
+    if limit:
+        require("files" in principal.permissions)
+        if not scheduler:
+            rights = rights - {"list", "delete"}
+            if "submit" not in principal.permissions:
+                rights = rights & {"open", "stat", "read", "verify", "receipt"}
+
+    def check_object(row, binding):
+        from .compute.clients import validate_object
+        validate_object(principal, row, binding)
+
     return Access(store, scope=scope, authority=auth_version, channel=channel, check=check,
-                  permissions=rights, worker=token, check_job=check_job if token else None)
+                  permissions=rights, worker=token, check_job=check_job if token else None,
+                  check_object=check_object if limit else None)
 
 
 def local_task(principal):

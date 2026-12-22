@@ -8,7 +8,7 @@ import {
   parameters,
   supportedForm,
   terminal,
-  type Job,
+  type Job, type WorkbenchSubmission,
   type Location,
   type Pending,
   type Target,
@@ -141,9 +141,9 @@ const problem = (error: unknown) =>
     ? error.message
     : '连接暂时不可用，请稍后刷新';
 
-function StationJobs(props: Panel & { site: Location }) {
+export function StationJobs(props: Panel & { site: Location; submitRemote?: WorkbenchSubmission }) {
   const { site, desktop, workspace, session } = props;
-  const client = computeClient(site, desktop, workspace, session);
+  const client = computeClient(site, desktop, workspace, session, props.submitRemote);
   const [items, setItems] = createSignal<Job[]>([]);
   const [targets, setTargets] = createSignal<Target[]>([]);
   const [pending, setPending] = createSignal<Pending[]>([]);
@@ -204,7 +204,7 @@ function StationJobs(props: Panel & { site: Location }) {
     try {
       const page = await client.list(path[path.length - 1]);
       if (id !== fetchId || client.signal.aborted) return;
-      setPending(page.pending || []);
+      setPending(props.submitRemote ? [] : page.pending || []);
       apply(page.jobs);
       if (path !== cursors()) {
         setCursors(path);
@@ -292,7 +292,7 @@ function StationJobs(props: Panel & { site: Location }) {
   async function check(key: string) {
     setBusy(true);
     try {
-      const row = await client.request(key, true);
+      const row = await client.request(key, !props.submitRemote);
       const prior = pending().find((p) => p.request_id === key);
       if (prior && prior.request_digest !== row.request_digest)
         throw new JobError(409, 'idempotency_conflict');
@@ -394,6 +394,7 @@ function StationJobs(props: Panel & { site: Location }) {
             site={site}
             desktop={desktop}
             workspace={workspace}
+            remote={!!props.submitRemote}
             targets={targets()}
             tool={formTool()}
             choose={setFormTool}
@@ -431,7 +432,7 @@ function StationJobs(props: Panel & { site: Location }) {
                 <span class="compute-title">
                   <strong>{row.target_label}</strong>
                   <small>
-                    {date.format(row.accepted_ms)} · {row.source === 'desktop' ? '桌面端发起' : '站内发起'}
+                    {date.format(row.accepted_ms)} · {row.source === 'desktop' ? '桌面端发起' : row.source === 'integration' ? '第三方发起' : '站内发起'}
                   </small>
                 </span>
                 <span class="compute-state" data-state={row.execution_state}>
@@ -532,6 +533,7 @@ function StationJobs(props: Panel & { site: Location }) {
 }
 
 function NewTask(props: {
+  remote?: boolean;
   site: Location;
   desktop: boolean;
   workspace: string;
@@ -832,7 +834,7 @@ function NewTask(props: {
           {error()}
         </div>
       </Show>
-      <Show when={props.desktop && !props.workspace}>
+      <Show when={props.desktop && !props.remote && !props.workspace}>
         <small>请先选择本机项目，以便找回任务。</small>
       </Show>
       <div class="compute-line">
@@ -848,7 +850,7 @@ function NewTask(props: {
           disabled={
             disabled() ||
             !target() ||
-            (props.desktop && !props.workspace) ||
+            (props.desktop && !props.remote && !props.workspace) ||
             (needsFile() ? !ready() : !input().trim())
           }
         >

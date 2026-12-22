@@ -1297,6 +1297,10 @@ export default function App(props: AppProps) {
           relatedSessionCount={places.related().length} onRelatedSessions={switchRelated}
           sidebarRequest={sessionLauncherRequest()} sidebarCloseRequest={sidebarCloseRequest()}
           onNewSession={openSessionLauncher}
+          localSessions={isDesktop ? sessionStore.sessions().map(s => ({
+            id: s.session_id, title: s.title || '新会话', workspace: workspaceLabel(sessionWorkspaceId(s))
+          })) : undefined}
+          onOpenLocalSession={id => { if (sessionStore.sessions().some(s => s.session_id === id)) void navigation.open(id); }}
           onCommandPalette={()=>setShowCommandPalette(true)}
           onOpenSkillCenter={openSkillCenter}
           onOpenServiceSettings={openServiceSettings}

@@ -17,6 +17,8 @@ from starlette.responses import JSONResponse
 from ..maintenance.paths import Blocked
 from . import auth, site_files, site_identity as identity
 from .desktop_authorization import NATIVE
+from .compute import clients
+from .workbench import ROOT as WORKBENCH
 from ..protocol.inference import ROOT as INFERENCE
 from ..protocol import compute
 from .server_discovery import AUTHORIZATION, DISCOVERY, configured, site
@@ -85,6 +87,16 @@ def _admit(scope):
     if path in NATIVE:
         require(method == "POST" and not bearer and not headers.get("cookie") and not headers.get("origin"))
         return None
+    if path == WORKBENCH:
+        require(method in {"GET", "POST"} and not scope.get("query_string"))
+    if path == clients.MCP or bearer.startswith("Bearer tc1."):
+        require(not headers.get("cookie") and not headers.get("origin") and not scope.get("query_string")
+                and method == "POST" and bearer.startswith("Bearer tc1."), 401)
+        value = clients.identify(bearer[7:])
+        if path != clients.MCP:
+            require("files" in value.permissions and site_files.accepts(path, method)
+                    and not headers.get("x-artifact-token") and path.rsplit("/", 1)[1] not in {"delete", "list"})
+        return value
     computing = compute.accepts(path, method)
     files = path.startswith(site_files.ROOT)
     if files:
@@ -101,7 +113,7 @@ def _admit(scope):
         require(bearer and not scope.get("query_string") and len(headers.getlist("x-tcode-inference")) <= 1)
     if bearer:
         require(not headers.get("cookie") and not headers.get("origin") and bearer.startswith("Bearer "))
-        require(computing or files or (inference and (
+        require(computing or files or path == WORKBENCH or (inference and (
                     method == "GET" and re.fullmatch(INFERENCE + r"/(?:models|requests/[a-f0-9]{32})", path)
                     or method == "POST" and re.fullmatch(INFERENCE + r"/(?:authorize|requests(?:/[a-f0-9]{32}/cancel)?)", path)))
                 or (not write and path in DEVICE_READS) or (path == "/ws/device" and socket)
@@ -139,7 +151,7 @@ def _admit(scope):
     if path.startswith(SENSITIVE):
         require(identity.is_admin(p.user))
     from .site_policy import permit
-    if not files and not computing:
+    if not files and not computing and path != WORKBENCH and not (path == clients.ROOT or path.startswith(clients.ROOT + "/")):
         permit(path, method, p.user)
     return p
 
@@ -244,7 +256,7 @@ class SiteGate:
         path = scope["path"]
         socket = scope["type"] == "websocket"
         if not configured():
-            if path in (DISCOVERY, AUTHORIZATION) or path.startswith((INFERENCE + "/", site_files.ROOT, compute.ROOT + "/")) or path.startswith(
+            if path in (DISCOVERY, AUTHORIZATION, clients.MCP, clients.ROOT, WORKBENCH) or path.startswith(clients.ROOT + "/") or path.startswith((INFERENCE + "/", site_files.ROOT, compute.ROOT + "/")) or path.startswith(
                     ("/api/devices", "/ws/device", "/api/invitations", "/api/registration",
                      "/api/auth/socket")) or re.fullmatch(r"/api/tenants/[^/]+/invitations(?:/[^/]+)?", path):
                 return await self.reject(scope, receive, send, 404, "未启用站点连接")

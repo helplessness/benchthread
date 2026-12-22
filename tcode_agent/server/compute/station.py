@@ -20,6 +20,7 @@ from .. import auth, site_files, site_identity
 from ..server_discovery import site
 from .catalog import Catalog, Rejected, require
 from .gateway import Gateway
+from .clients import Client
 from .storage import JOIN, STATION, TERMINAL, Store, encoded, find
 
 
@@ -84,15 +85,19 @@ def register_files(db, req, access, execution, *, budget=None):
     # Keep the original example budget when the operator has not specified one.
     size = budget["bytes"] if budget else sum(x.size for x in req.inputs) + 256 * 1024
     members = budget["members"] if budget else count + 1
-    require(members <= MAX_MEMBERS, 422, "unsupported_capability")
+    publishes = req.output_contract == "artifact-bundle-v1"
+    if not publishes:
+        size = 0
+    slots = members + 1 if publishes else 0
+    require(not publishes or members <= MAX_MEMBERS, 422, "unsupported_capability")
     try:
         key = access.reserve_job(
             db,
             execution=execution,
             inputs=[x.ref for x in req.inputs],
-            output=dict(kind="artifact_bundle", name=execution, version="1"),
+            output=dict(kind="artifact_bundle", name=execution, version="1") if publishes else None,
             max_bytes=size,
-            max_objects=members + 1,
+            max_objects=slots,
         )
     except Problem as exc:
         raise Rejected(
@@ -104,7 +109,7 @@ def register_files(db, req, access, execution, *, budget=None):
         scope=access.scope,
         service=access.store.service_id,
         reserved_bytes=size,
-        objects=members + 1,
+        objects=slots,
     )
 
 
@@ -119,30 +124,32 @@ def verify_grant(db, row, spec):
     issued = db.execute(
         "SELECT * FROM space_jobs WHERE id=? AND binding=?", (grant["id"], grant["authority"])
     ).fetchone()
+    publishes = spec["request"]["output_contract"] == "artifact-bundle-v1"
     request = dict(
         execution=key,
         attempt=1,
         inputs=refs,
         versions=[ref["version"] for ref in refs],
-        output=dict(name=key, kind="artifact_bundle", version="1"),
+        output=dict(name=key, kind="artifact_bundle", version="1") if publishes else None,
     )
     require(
         issued
         and json.loads(issued["request"]) == request
         and grant["id"] == fingerprint(grant["scope"], key, 1)
-        and issued["publication"] == fingerprint(grant["scope"], key, 1, key, "1"),
+        and issued["publication"] == (fingerprint(grant["scope"], key, 1, key, "1") if publishes else None),
         503,
         "recovery_required",
     )
     state = issued["state"]
     require(
-        state in ("reading", "computed", "publishing", "published", "quarantined", "revoked")
+        state in (("reading", "computed", "publishing", "published", "quarantined", "revoked")
+                  if publishes else ("reading", "completed", "revoked"))
         and (row["publication_state"] != "published" or state == "published"),
         503,
         "recovery_required",
     )
     held = db.execute("SELECT bytes,slots FROM space_reservations WHERE job=?", (grant["id"],)).fetchone()
-    expected = (grant["reserved_bytes"], grant["objects"]) if state in ("reading", "computed") else None
+    expected = (grant["reserved_bytes"], grant["objects"]) if publishes and state in ("reading", "computed") else None
     require((tuple(held) if held else None) == expected, 503, "recovery_required")
     pins = {
         r[0] for r in db.execute("SELECT object_id FROM space_pins WHERE holder=?", ("task:" + grant["id"],))
@@ -320,12 +327,15 @@ class Station:
         scope = subject(actor)
         catalog = Catalog()
         if tid:
-            return catalog.get(tid, scope, actor.device).info
+            selected = catalog.get(tid, scope, actor.device)
+            require(not isinstance(actor, Client) or actor.allows(selected), 403, "forbidden")
+            return selected.info
         if self.paused:
             return {"targets": []}
-        return {"targets": [t.info for t in catalog.entries.values() if t.permits(scope, actor.device)]}
+        return {"targets": [t.info for t in catalog.entries.values() if t.permits(scope, actor.device)
+                            and (not isinstance(actor, Client) or actor.allows(t))]}
 
-    def _lookup(self, db, scope, value, catalog, *, request=False):
+    def _lookup(self, db, scope, value, catalog, actor, *, request=False):
         key = "request_id" if request else "execution_id"
         raw = db.execute(
             JOIN + f"WHERE r.instance_id=? AND r.tenant_id=? AND r.user_id=? AND r.{key}=?", (*scope, value)
@@ -334,13 +344,15 @@ class Station:
             return None
         row = dict(raw)
         self.can_read(row, scope, catalog)
+        if isinstance(actor, Client):
+            require(actor.can_read(row, catalog.readers[row["target_id"]]), 404, "not_found")
         self.store.verify(db, row["execution_id"], observing=True)
         return row
 
     def admitted(self, actor, req, catalog):
         scope = subject(actor)
         with self.store.open() as db:
-            previous = self._lookup(db, scope, req.request_id, catalog, request=True)
+            previous = self._lookup(db, scope, req.request_id, catalog, actor, request=True)
         if previous:
             require(previous["request_digest"] == req.checksum(scope), 409, "idempotency_conflict")
             return previous, None
@@ -351,8 +363,10 @@ class Station:
             "forbidden",
         )
         target = catalog.get(req.target_id, scope, actor.device)
+        if isinstance(actor, Client):
+            require(actor.allows(target) and "submit" in actor.permissions, 403, "forbidden")
         target.validate(req)
-        if target.files:
+        if target.storage_required:
             verify_inputs(file_access(scope, actor=actor), req)
         return None, target
 
@@ -393,7 +407,7 @@ class Station:
         limits = target.limits(req.time_limits)
         key = "exec-" + uuid4().hex
         rid = "run-" + uuid4().hex
-        access = file_access(scope, actor=actor) if target.files else None
+        access = file_access(scope, actor=actor) if target.storage_required else None
         worker = None
         with self.store.change(key, "accept", create=True) as db:
             n, personal = db.execute(
@@ -408,7 +422,8 @@ class Station:
             required = 4 * 1024 * 1024 + reserved
             if access:
                 budget = target.mapping.get("output_budget")
-                required += budget["bytes"] if budget else sum(item.size for item in req.inputs) + 256 * 1024
+                if req.output_contract == "artifact-bundle-v1":
+                    required += budget["bytes"] if budget else sum(item.size for item in req.inputs) + 256 * 1024
             require(
                 shutil.disk_usage(self.owner.root).free >= required
                 and shutil.disk_usage(self.owner.directory).free >= 4 * 1024 * 1024,
@@ -436,6 +451,8 @@ class Station:
                 limits=limits,
                 grant=worker,
             )
+            if isinstance(actor, Client):
+                spec["client_id"] = actor.client_id
             if session is not None:
                 _, spec["session"] = session_link(actor, session)
             db.execute(
@@ -490,7 +507,7 @@ class Station:
             # Retry a lost index write only on an explicit POST to the original session.
             # index_receipt checks the workspace generation and inserts at most once.
             link = json.loads(row["approved_spec_ref"]).get("session")
-            require(link and link["session_id"] == session and not actor.device, 409, "idempotency_conflict")
+            require(link and link["session_id"] == session, 409, "idempotency_conflict")
             self.link(actor, link, result)
         return result, 200
 
@@ -500,7 +517,7 @@ class Station:
 
     def read(self, db, actor, key, request=False):
         scope = subject(actor)
-        row = self._lookup(db, scope, key, Catalog(), request=request)
+        row = self._lookup(db, scope, key, Catalog(), actor, request=request)
         require(row, 404, "not_found")
         return row
 
@@ -544,7 +561,7 @@ class Station:
         }
         result.update(
             acceptance="accepted",
-            source="desktop" if spec["device"] else "site",
+            source="integration" if spec.get("client_id") else "desktop" if spec["device"] and not spec.get("session") else "site",
             accepted_at=datetime.fromtimestamp(row["accepted_ms"] / 1000, timezone.utc).isoformat(),
             target_label=spec["target"]["label"],
             time_limits=spec["limits"],
@@ -557,6 +574,7 @@ class Station:
             and not row["stop_origin"]
             and not self.paused
             and "cancel" in spec["target"]["actions"]
+            and (not isinstance(actor, Client) or "cancel" in actor.permissions)
         ):
             result["allowed_actions"] = ["cancel"]
         if (self.paused or row["review_cycle"] != self.owner.state["cycle"]) and row[
@@ -579,7 +597,7 @@ class Station:
             result.update(handoff_state="unknown", check_state="unknown", allowed_actions=[])
         if row["result_ref"]:
             value = json.loads(row["result_ref"])
-            if spec["grant"]:
+            if spec["request"]["output_contract"] == "artifact-bundle-v1":
                 # Current permission and an extant immutable version are required, even on replay.
                 result["result_available"] = False
                 try:
@@ -601,6 +619,7 @@ class Station:
 
     def jobs(self, actor, *, q="", after=0, limit=30):
         scope = subject(actor)
+        require(not isinstance(actor, Client), 403, "forbidden")
         registry = Catalog()
         allowed = [key for key, t in registry.readers.items() if t.permits(scope, False)]
         if not allowed:
@@ -669,6 +688,7 @@ class Station:
                 )
             require(action, 404, "not_found")
         self.writable()
+        require(not isinstance(actor, Client) or "cancel" in actor.permissions, 403, "forbidden")
         spec = json.loads(row["approved_spec_ref"])
         require(self.binding_active(row, spec), 409, "contract_changed")
         require(action.action in spec["target"]["actions"], 422, "unsupported_capability")
