@@ -6,6 +6,7 @@ Routes retain their original paths and are registered by app.py.
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import time
@@ -54,6 +55,7 @@ from ..workflow.markers import parse_workflow_response, strip_retired_workflow_m
 from . import workflow_runtime
 from ._shared import (
     _append_message_to_session,
+    _store_background_message,
     _cancel_symphony_issues_for_session,
     _chat_runtime_status_payload,
     _descendant_session_active,
@@ -823,79 +825,20 @@ async def _upsert_workflow_parent_assistant_message(
     if not session_id or not run_id or not str(content or "").strip():
         return None
 
-    owner = _workflow_session_owner_kwargs(run)
-    persisted = await SessionManager.get(session_id, **owner)
-    if not persisted:
-        return None
-
-    messages = list(getattr(persisted, "messages", None) or [])
-    target_index: Optional[int] = None
-    normalized_message_id = str(message_id or "").strip()
-    normalized_presentation = str(presentation or "").strip() or None
-    normalized_verification = dict(verification or {})
-    normalized_metadata = dict(message_metadata or {})
-    if normalized_message_id:
-        for index in range(len(messages) - 1, -1, -1):
-            if str(getattr(messages[index], "id", "") or "").strip() == normalized_message_id:
-                target_index = index
-                break
-    if target_index is None and match_existing_run_message:
-        for index in range(len(messages) - 1, -1, -1):
-            if _workflow_parent_message_matches_run(messages[index], run_id):
-                target_index = index
-                break
-
-    if target_index is None:
-        message = Message(
-            role="assistant",
-            content=content,
-            id=normalized_message_id or str(uuid.uuid4()),
-            presentation=normalized_presentation,
-            verification=normalized_verification,
-            metadata=normalized_metadata,
-        )
-        messages.append(message)
-    else:
-        existing = messages[target_index]
-        message = Message(
-            role="assistant",
-            content=content,
-            tool_calls=list(getattr(existing, "tool_calls", []) or []),
-            parent_id=getattr(existing, "parent_id", None),
-            id=str(getattr(existing, "id", "") or uuid.uuid4()),
-            error=None,
-            finish=getattr(existing, "finish", None),
-            usage=getattr(existing, "usage", None),
-            cost=float(getattr(existing, "cost", 0) or 0),
-            process_notes=list(getattr(existing, "process_notes", []) or []),
-            presentation=normalized_presentation or getattr(existing, "presentation", None),
-            content_blocks=[] if normalized_presentation == "ontology_evidence_blocked" else list(getattr(existing, "content_blocks", []) or []),
-            summary=bool(getattr(existing, "summary", False)),
-            compacted_at=getattr(existing, "compacted_at", None),
-            verification=(
-                normalized_verification
-                or dict(getattr(existing, "verification", {}) or {})
-            ),
-            metadata={
-                **dict(getattr(existing, "metadata", {}) or {}),
-                **normalized_metadata,
-            },
-        )
-        messages[target_index] = message
-
-    ts = datetime.now().timestamp()
-    await SessionManager.update(
+    return await _store_background_message(
         session_id,
-        **owner,
-        messages=messages,
-        last_active_at=ts,
+        Message(
+            role="assistant",
+            content=content,
+            id=message_id.strip() or str(uuid.uuid4()),
+            presentation=presentation.strip() or None,
+            verification=dict(verification or {}),
+            metadata=dict(message_metadata or {}),
+        ),
+        owner=_workflow_session_owner_kwargs(run),
+        update_existing=True,
+        matches=(lambda item: _workflow_parent_message_matches_run(item, run_id)) if match_existing_run_message else None,
     )
-    persisted.messages = messages
-    persisted.last_active_at = ts
-    runtime_agent = ServerState.agents.get(session_id)
-    if runtime_agent is not None:
-        runtime_agent.messages = list(messages)
-    return message
 
 
 def _workflow_status_message_id(run: WorkflowRun) -> str:
@@ -1133,62 +1076,57 @@ async def _persist_workflow_completion_outcome(
     if not bundle:
         return
     owner = _workflow_session_owner_kwargs(run)
-    persisted = await SessionManager.get(run.session_id, **owner)
-    if persisted is None:
-        return
-    messages = list(getattr(persisted, "messages", []) or [])
-    user_message_id = next(
-        (
-            str(getattr(item, "id", "") or "")
-            for item in reversed(messages)
-            if str(getattr(item, "role", "") or "") == "user"
-        ),
-        "",
-    )
-    updated_at = datetime.now().timestamp()
-    raw_validation = dict(bundle.get("raw_validation") or {})
-    validation_disabled = raw_validation.get("validator") == "disabled" or raw_validation.get("advisory")
-    snapshot = {
-        "turn_id": f"workflow-completion:{run.run_id}",
-        "state": "completed" if validation_disabled else "partial",
-        "agent": str(getattr(persisted, "agent_name", "") or "build"),
-        "session_id": str(run.session_id or ""),
-        "user_message_id": user_message_id,
-        "assistant_message_id": str(message.id or ""),
-        "final_message_id": str(message.id or ""),
-        "iteration": None,
-        "message_count": len(messages),
-        "updated_at": updated_at,
-        "extra": {
-            "outcome_status": "pass" if validation_disabled else "partial",
-            "outcome_validation": raw_validation,
-            "outcome_contract": dict(bundle.get("contract") or {}),
-            "outcome_plan": dict(bundle.get("plan") or {}),
-            "workflow_run_id": str(run.run_id or ""),
-        },
-    }
-    metadata = dict(getattr(persisted, "metadata", {}) or {})
-    completion_outcomes = dict(metadata.get("workflow_completion_outcomes") or {})
-    completion_outcomes[str(run.run_id or "")] = dict(bundle)
-    metadata["workflow_completion_outcomes"] = completion_outcomes
-    metadata["last_turn"] = snapshot
-    metadata.pop("active_turn", None)
-    await SessionManager.update(
-        run.session_id,
-        **owner,
-        messages=messages,
-        metadata=metadata,
-        last_active_at=updated_at,
-        related_events=[
-            {
+    related_events = []
+
+    def bind(persisted):
+        messages = persisted.messages
+        index = next((i for i, item in enumerate(messages) if item.id == message.id), None)
+        if index is None:
+            return
+        metadata = persisted.metadata
+        outcomes = metadata.setdefault("workflow_completion_outcomes", {})
+        if outcomes.get(run.run_id) == bundle:
+            return
+        first_delivery = run.run_id not in outcomes
+        outcomes[run.run_id] = dict(bundle)
+        # A later question owns its own turn. A background delivery must never
+        # finish it or attach a result card to it, even during a status refresh.
+        if metadata.get("active_turn") or any(item.role == "user" for item in messages[index + 1:]):
+            return
+        user_message_id = next((item.id for item in reversed(messages[:index]) if item.role == "user"), "")
+        updated_at = datetime.now().timestamp()
+        raw_validation = dict(bundle.get("raw_validation") or {})
+        validation_disabled = raw_validation.get("validator") == "disabled" or raw_validation.get("advisory")
+        snapshot = {
+            "turn_id": f"workflow-completion:{run.run_id}",
+            "state": "completed" if validation_disabled else "partial",
+            "agent": str(getattr(persisted, "agent_name", "") or "build"),
+            "session_id": str(run.session_id or ""),
+            "user_message_id": user_message_id,
+            "assistant_message_id": str(message.id or ""),
+            "final_message_id": str(message.id or ""),
+            "iteration": None,
+            "message_count": len(messages),
+            "updated_at": updated_at,
+            "extra": {
+                "outcome_status": "pass" if validation_disabled else "partial",
+                "outcome_validation": raw_validation,
+                "outcome_contract": dict(bundle.get("contract") or {}),
+                "outcome_plan": dict(bundle.get("plan") or {}),
+                "workflow_run_id": str(run.run_id or ""),
+            },
+        }
+        metadata["last_turn"] = snapshot
+        if first_delivery:
+            related_events.append({
                 "event_type": "turn.state",
                 "payload": snapshot,
                 "metadata": {"terminal": True},
                 "causation_id": snapshot["turn_id"],
                 "idempotency_key": f"workflow-outcome:{run.run_id}:{message.id}",
-            }
-        ],
-    )
+            })
+
+    await SessionManager.mutate(run.session_id, bind, related_events=related_events, **owner)
 
 
 async def _workflow_run_reply(
@@ -1393,7 +1331,12 @@ async def _send_workflow_assistant_message(run: WorkflowRun, content: str, **kwa
     key = f"{run.session_id}:{run.run_id}"
     lock = _workflow_narration_locks.setdefault(key, asyncio.Lock())
     async with lock:
-        return await _send_workflow_assistant_message_locked(run, content, **kwargs)
+        try:
+            return await _send_workflow_assistant_message_locked(run, content, **kwargs)
+        except Exception as exc:
+            # A busy parent chat or disconnected client cannot fail a committed stage.
+            logging.getLogger(__name__).warning("Workflow narration unavailable (%s)", type(exc).__name__)
+            return False
 
 
 async def _send_workflow_assistant_message_locked(
@@ -1488,7 +1431,12 @@ async def _send_workflow_main_tab_message(run: WorkflowRun) -> bool:
     content = _workflow_run_narration_text(run)
     if not content:
         return False
-    outcome_bundle = await _workflow_completion_outcome_bundle(run, content)
+    try:
+        outcome_bundle = await _workflow_completion_outcome_bundle(run, content)
+    except Exception as exc:
+        # An unavailable optional result card never conveys acceptance.
+        logging.getLogger(__name__).warning("Workflow result card unavailable (%s)", type(exc).__name__)
+        outcome_bundle = {}
     return await _send_workflow_assistant_message(
         run,
         content,
@@ -2937,9 +2885,16 @@ async def _execute_workflow_stage_with_protein_worker(
         if str(updated_run.status or "").strip().lower() != "completed":
             await _send_workflow_main_tab_message(updated_run)
         return updated_run
-    except HTTPException:
+    except (HTTPException, WorkflowVersionConflictError):
         raise
     except Exception as exc:
+        # A late exception after commit or after another actor took over does
+        # not belong to the running attempt. Do not append a stage_failed event.
+        latest = WorkflowRunManager.get(run_id, workdir=workdir)
+        latest_stage = next((s for s in latest.stage_states if s.stage_id == stage_id), None) if latest else None
+        if (not latest_stage or latest_stage.status not in {"running", "validating"}
+                or latest_stage.attempt != running_stage.attempt):
+            raise
         failed_run = WorkflowRunManager.mark_stage_failed(
             run_id,
             stage_id,
@@ -2952,6 +2907,7 @@ async def _execute_workflow_stage_with_protein_worker(
                 "tool_execution_log_paths": trace_log_paths,
             },
             workdir=workdir,
+            expected_version=latest.version,
         )
         await _send_workflow_main_tab_message(failed_run)
         raise HTTPException(500, str(exc))

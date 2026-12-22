@@ -1238,6 +1238,7 @@ class SessionManager:
         user_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
         agent_snapshot: bool = False,
+        related_events: Optional[list[dict[str, Any]]] = None,
     ) -> Any:
         """Atomically mutate one persisted session and return the callback result.
 
@@ -1268,7 +1269,11 @@ class SessionManager:
                     session.metadata.setdefault("tenant_id", session.tenant_id)
                     session.metadata.setdefault("user_id", session.user_id)
                     session.metadata.setdefault("workspace_id", session.workspace_id)
-                await cls._save_to_disk_async([session_id], **({"staged_session": session} if guarded else {}))
+                await cls._save_to_disk_async(
+                    [session_id],
+                    **({"related_events_by_session": {session_id: list(related_events)}} if related_events else {}),
+                    **({"staged_session": session} if guarded else {}),
+                )
                 if guarded:
                     live.__dict__.update(copy.deepcopy(session.__dict__))
             except BaseException:

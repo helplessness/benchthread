@@ -2983,6 +2983,58 @@ async def _ensure_delegated_team_session(
     )
 
 
+async def _store_background_message(
+    session_id: str, message: Message, *, owner: dict[str, str],
+    update_existing: bool = False, matches: Optional[Callable[[Message], bool]] = None,
+) -> Optional[Message]:
+    """Deliver a stable message id without replacing a foreground turn's transcript."""
+    def upsert(session: Session) -> Optional[Message]:
+        items = session.messages
+        index = next((i for i in reversed(range(len(items))) if items[i].id == message.id), None)
+        if index is None and matches is not None:
+            index = next((i for i in reversed(range(len(items))) if matches(items[i])), None)
+        if index is None:
+            saved = message
+            items.append(saved)
+        elif update_existing and items[index].role == message.role:
+            previous = items[index]
+            saved = replace(
+                previous, content=message.content, error=None,
+                presentation=message.presentation or previous.presentation,
+                verification=message.verification or previous.verification,
+                metadata={**(previous.metadata or {}), **(message.metadata or {})},
+                content_blocks=[] if message.presentation == "ontology_evidence_blocked" else previous.content_blocks,
+            )
+            items[index] = saved
+        else:
+            return None
+        for i, item in enumerate(session.display_messages):
+            if item.id == saved.id:
+                session.display_messages[i] = saved
+                break
+        session.last_active_at = datetime.now().timestamp()
+        return saved
+
+    for attempt in range(3):
+        try:
+            saved = await SessionManager.mutate(session_id, upsert, **owner)
+            break
+        except StateLockBusy:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(0.05 * (attempt + 1))
+    agent = ServerState.agents.get(session_id)
+    if saved is not None and agent is not None:
+        # Preserve any user, tool or assistant message still in flight.
+        for i, item in enumerate(agent.messages):
+            if item.id == saved.id:
+                agent.messages[i] = saved
+                break
+        else:
+            agent.messages.append(saved)
+    return saved
+
+
 async def _append_message_to_session(
     session_id: str,
     message: Message,
