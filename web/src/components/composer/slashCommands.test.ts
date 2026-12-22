@@ -10,6 +10,8 @@ describe('composer commands', () => {
     ];
     const items = skillCommandItems(skills, 'build', 'tcode-native');
     expect(items).toHaveLength(3);
+    const chatOnly = skillCommandItems([{ ...skills[0], invocable: false }], 'build', 'tcode-native');
+    expect(chatOnly[0].disabled).toContain('基础聊天');
     expect(items[0].disabled).toBeUndefined();
     expect(items[1].disabled).toContain('已禁用');
     expect(items[2].disabled).toContain('browser');

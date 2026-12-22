@@ -252,6 +252,12 @@ Use this tool when you recognize that a task matches one of the available skills
         skill: SkillInfo,
         context: ToolContext | None = None,
     ) -> tuple[str, dict[str, Any]]:
+        if skill.source_kind == "approved":
+            # A site grants instructions, never a directory, extra files or a sandbox mount.
+            return (
+                f'<skill_content name="{skill.name}">\n# Skill: {skill.name}\n\n{skill.content}\n</skill_content>',
+                {"name": skill.name, "skill_id": skill.skill_id, "version": skill.version},
+            )
         skill_dir = os.path.dirname(skill.location)
         sandbox_metadata = cls._sandbox_skill_metadata(skill, context)
         sandbox_dir = str(sandbox_metadata.get("sandbox_dir") or "").strip()
@@ -411,7 +417,19 @@ Relative paths in this skill are relative to this base directory.
         if explicit_roots:
             await SkillManager.load_explicit_roots(explicit_roots)
 
-        skill = SkillManager.get(skill_name)
+        from ..server import site_history
+        if site_history.configured():
+            from .site_catalog import current
+            try:
+                workdir = await site_history.personal_read_root(context)
+            except ValueError as exc:
+                return ToolResult(title="Skill unavailable", output="", error=str(exc))
+            skill = current(skill_name, workdir, context.agent)
+            if not skill:
+                return ToolResult(title="Skill unavailable", output="", error="所选技能不可用，请重新选择。")
+        else:
+            workdir = str(extra.get("workdir") or "").strip() or None
+            skill = SkillManager.get(skill_name)
 
         if not skill:
             available = ", ".join(
@@ -432,7 +450,6 @@ Relative paths in this skill are relative to this base directory.
                 error=error,
             )
         binding = skill_runtime_binding(skill.name)
-        workdir = str(extra.get("workdir") or "").strip() or None
         if (
             binding is not None
             and binding.agent.lower() != str(context.agent or "").strip().lower()

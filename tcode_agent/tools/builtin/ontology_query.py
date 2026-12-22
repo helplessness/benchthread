@@ -63,6 +63,12 @@ class OntologyQueryTool(Tool):
         parsed = OntologyQueryParameters(**args)
         extra = context.extra or {}
         workdir = str(extra.get("workdir") or "")
+        from ...server import site_history
+        if site_history.configured():
+            try:
+                workdir = await site_history.personal_read_root(context)
+            except ValueError as exc:
+                return ToolResult(title="Ontology query", output="", error=str(exc))
         capability = read_capability(workdir)
         if capability is None:
             return ToolResult(

@@ -146,3 +146,15 @@ test('host hashes the exact UTF-8 JCS bytes confirmed by the device', () => {
   ];
   for (const [bytes, expected] of vectors) assert.equal(digest(bytes), 'sha256:' + expected);
 });
+
+test('an offline probe does not mislabel an intact file grant as expired or send the file', async () => {
+  const { rows, run, requests } = fixture();
+  const row = rows.get('one');
+  row.offline = true;
+  const [target] = await run('file-sites');
+  await assert.rejects(run('file', target, { op: 'read', body: {} }), { status: 503 });
+  assert.equal(requests.length, 0);
+  row.live = undefined;
+  await assert.rejects(run('file', target, { op: 'read', body: {} }), { status: 401 });
+  assert.equal(requests.length, 0);
+});

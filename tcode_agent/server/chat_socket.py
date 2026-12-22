@@ -317,7 +317,7 @@ async def websocket_chat(websocket: WebSocket):
                 })
                 continue
             if not background_allowed() and (
-                request.get("use_swarms") or request.get("route_symphony_on_mcp_tool")
+                request.get("selected_skills") or request.get("use_swarms") or request.get("route_symphony_on_mcp_tool")
                 or request.get("runtime_id") not in (None, "", "tcode-native")
                 or request.get("scheduler_mode") not in (None, "", "supervisor")
                 or request.get("async_continuation_id")
@@ -760,7 +760,7 @@ async def websocket_chat(websocket: WebSocket):
                         from .desktop_links import claim as claim_site_result
                         if (requested_runtime_id != "tcode-native" or inference_plan is not None
                                 or request.get("async_continuation_id") != resume_identifier
-                                or message != "继续此任务。"):
+                                or selected_skills or message != "继续此任务。"):
                             raise ValueError("请在原会话的任务卡中继续。")
                         resume_scope = await claim_site_result(
                             websocket, workspace_context, resource_persisted, resume_identifier,
@@ -1714,7 +1714,7 @@ async def websocket_chat(websocket: WebSocket):
             )
 
             manager_team_delegate = None
-            if session.get("agent_name") == "manager":
+            if session.get("agent_name") == "manager" and not (resume_scope or {}).get("site_guard"):
                 manager_team_delegate = await _pick_manager_team_delegate_for_session(
                     session_id,
                     message,

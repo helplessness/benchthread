@@ -296,22 +296,24 @@ export default function SiteCalculation(p: Props) {
           {tickets()
             .reduce((n, r) => n + r.size, 0)
             .toLocaleString()}{' '}
-          字节。 只传附件，要求留在本机会话，结果保存在<bdi>{selected()!.label}</bdi>。
+          字节。只上传附件，消息留在本机，结果保存在<bdi>{selected()!.label}</bdi>。
         </small>
-        <label class="lc-line">
-          <input
-            type="checkbox"
-            checked={later()}
-            disabled={busy()}
-            onChange={(e) => setLater(e.currentTarget.checked)}
-          />
-          取回文件后再继续本机步骤
-        </label>
       </Show>
       <Show when={problem()}>
         <small role="alert">{problem()}</small>
       </Show>
       <div class="lc-line lc-end">
+        <Show when={tickets().length && target()}>
+          <label class="lc-line">
+            <input
+              type="checkbox"
+              checked={later()}
+              disabled={busy()}
+              onChange={(e) => setLater(e.currentTarget.checked)}
+            />
+            取回后继续本机步骤
+          </label>
+        </Show>
         <small role="status">
           {phase() === 'upload'
             ? '文件尚未传完，请保持电脑运行'
@@ -322,7 +324,7 @@ export default function SiteCalculation(p: Props) {
                 : p.text.length > 4000
                   ? '请将要求精简至 4,000 字以内'
                   : !!tickets().length && target() && !valid()
-                    ? '请为每个用途选择附件，确保所选附件都用到。'
+                    ? '请给每个用途选好附件'
                     : ''}
         </small>
         <button type="button" disabled={phase() === 'submit'} onClick={cancel}>

@@ -152,6 +152,25 @@ def linked(desktop, monkeypatch):
         yield t
 
 
+def test_first_read_after_restart_loads_bundled_sdk_before_space(linked, monkeypatch):
+    calls = []
+    load, start = files.sdk, files._open
+
+    def sdk():
+        calls.append("load")
+        return load()
+
+    async def open_space(request):
+        calls.append("open")
+        return await start(request)
+
+    cold(monkeypatch)
+    monkeypatch.setattr(files, "sdk", sdk)
+    monkeypatch.setattr(files, "_open", open_space)
+    assert linked.read()["continuation"] == "ready"
+    assert calls == ["load", "open"]
+
+
 def test_cold_recover_and_detach(linked, monkeypatch):
     t = linked
     assert t.ref.startswith(resume.SITE_PREFIX) and "S1" not in t.ref
@@ -381,3 +400,25 @@ def test_simultaneous_lease_requests(linked):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sum(r is not None for r in pool.map(try_claim, range(2))) == 1
+
+def test_receipt_only_turn_cannot_discover_resume_or_launch_workflows(monkeypatch):
+    from tcode_agent.server import workflow_dispatch as workflow
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a receipt must not reach the workflow catalog, model, or executor")
+
+    monkeypatch.setattr(workflow, "background_allowed", lambda: True)
+    monkeypatch.setattr(workflow, "import_module", unexpected)
+    options = dict(workdir="demo", session_id="same", message="继续此任务。")
+    token = resume.active_resume.set({"site_guard": unexpected})
+    try:
+        decision = run(workflow.discover_workflow(**options))
+        assert not decision.should_start
+        assert workflow.resume_workflow_route(decision=decision, **options) is decision
+        admission = run(workflow.prepare_workflow(
+            agent=None, owner_kwargs={}, question_handler=unexpected, decision=decision, **options,
+        ))
+        assert admission.run is None
+    finally:
+        resume.active_resume.reset(token)
+    assert workflow._routing_allowed()

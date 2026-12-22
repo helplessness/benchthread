@@ -54,6 +54,9 @@ Default scope:
             return ToolResult(title="Memory read", output="", error=str(exc))
 
         try:
+            from ...server import site_history
+            if site_history.configured() and resolved.resolved_scope == "global":
+                workdir = await site_history.personal_read_root(context)
             items = query_memory_scope(
                 resolved,
                 workdir=workdir,

@@ -126,6 +126,8 @@ def test_live_web_socket_ticket_scope_switch_and_replay(lab):
         assert ws.receive_json()["code"] == "session_not_found"
     web.switch(first)
     with socket(web, web.call("auth/socket")["ticket"]) as ws:
+        ws.send_json(dict(message="no model call", session_id=sid, selected_skills=["private-note"]))
+        assert ws.receive_json()["code"] == "capability_disabled"
         ws.send_json(dict(message="no model call", session_id=sid, wiki_context=dict(page={"source_id":"x"})))
         assert ws.receive_json()["code"] == "capability_disabled"
         ws.send_json(dict(action="replay", session_id=sid, after_sequence=0))

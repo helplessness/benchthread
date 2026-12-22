@@ -1444,7 +1444,8 @@ export default function App(props: AppProps) {
                   returnTo={(session) => {
                     setLinkedJob();
                     void closeCompanion('page:jobs');
-                    void navigation.open(session);
+                    setInspectorCloseRequest(value => value + 1);
+                    if (session !== sessionStore.currentSessionId()) void navigation.open(session);
                   }}
                   focus={searchRecordFocus()?.kind==='job'?searchRecordFocus():undefined}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='symphony'}><Suspense fallback={<LazyPanelFallback/>}><SymphonyWorkspace active={companionView()===tab}/></Suspense></WorkspaceSlot>

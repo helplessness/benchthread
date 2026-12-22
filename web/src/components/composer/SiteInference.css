@@ -1,6 +1,7 @@
 /* Leave the transcript its own scroll area while the local composer is
    reviewing data for a site. The existing scroll listener follows new replies. */
-html.studio-theme .studio-chat-body:has(> [data-composer][data-site-model]) > [data-chat-timeline][data-research-view=false] {
+html.studio-theme .studio-chat-body:has(> [data-composer][data-site-model]) > [data-chat-timeline][data-research-view=false],
+html.studio-theme .studio-chat-body:has(> [data-composer] :is(.local-compute, .lc-attach)) > [data-chat-timeline][data-research-view=false] {
   grid-row: 1;
   padding-bottom: calc(var(--chat-running-dock-height, 0px) + 8px);
   scroll-padding-bottom: calc(var(--chat-running-dock-height, 0px) + 8px);

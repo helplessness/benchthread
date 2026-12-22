@@ -15,9 +15,17 @@ from ..maintenance.runtime import background_allowed
 from ..session.manager import Session
 
 
+def _routing_allowed() -> bool:
+    # A site-result continuation is an already authorized, receipt-only turn.
+    # Even selecting a workflow would send a second prompt to a different provider.
+    from ..runtime.async_resume import active_resume
+
+    return not (active_resume.get() or {}).get("site_guard") and background_allowed()
+
+
 async def discover_workflow(*, workdir, session_id, message, requested_agent_name="", resource_context=None,
                             owner_kwargs=None):
-    if not background_allowed():
+    if not _routing_allowed():
         from ..workflow.router import WorkflowRouteDecision
         return WorkflowRouteDecision(should_start=False)
     runtime = import_module("tcode_agent.server.app")
@@ -51,7 +59,7 @@ async def discover_workflow(*, workdir, session_id, message, requested_agent_nam
 
 
 def resume_workflow_route(*, decision, session_id, workdir, message, requested_agent_name=""):
-    if not background_allowed():
+    if not _routing_allowed():
         return decision
     runtime = import_module("tcode_agent.server.app")
 
@@ -88,7 +96,7 @@ class WorkflowAdmission:
 async def prepare_workflow(*, session_id, workdir, message, decision, agent,
                            owner_kwargs, question_handler):
     """One admission policy for every native harness transport; no silent fallback on error."""
-    if not background_allowed():
+    if not _routing_allowed():
         if decision.should_start:
             raise ValueError("workflow_disabled")
         return WorkflowAdmission(decision)

@@ -70,6 +70,39 @@ def private(session):
                 and not mixed_messages(session.messages) and not mixed_messages(session.display_messages))
 
 
+async def personal_read_root(context, *, session=None):
+    """Authorize a read of the signed-in project from its registered main snapshot.
+
+    Only used by personal knowledge reads and pinned instructions. Never redirect
+    file tools, resource mounts, writes or an unregistered child to the project.
+    """
+    from pathlib import Path
+
+    from ..maintenance.runtime import background_allowed
+    from ..runtime.sandbox.execution_scope import validate_execution
+    from ..session.manager import SessionManager
+
+    extra = context.extra or {}
+    identity = {k: extra.get(k) for k in ("tenant_id", "user_id", "workspace_id")}
+    sid = context.session_id
+    try:
+        if not (configured() and background_allowed() and sid and all(identity.values())):
+            raise ValueError
+        if session is None:
+            session = await SessionManager.get(sid, **identity)
+        if (not session or session.id != sid or SessionManager.is_archived_session(session)
+                or not private(session) or any(getattr(session, k) != v for k, v in identity.items())):
+            raise ValueError
+        root, snapshot = Path(session.workdir), Path(extra.get("workdir") or "")
+        if not (snapshot != root and snapshot.is_relative_to(root) and snapshot.is_dir()
+                and snapshot.resolve() == snapshot):
+            raise ValueError
+        validate_execution(root, snapshot, {"session_id": sid, "execution_id": sid})
+        return str(root)
+    except (ValueError, OSError, TypeError, LookupError, AttributeError):
+        raise ValueError("当前会话无法读取项目资料，请重新打开会话。") from None
+
+
 def projection(session, *runtime):
     """Only for the detail endpoint. Do not pass the result back to SessionManager."""
     if not bound(session):

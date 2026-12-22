@@ -58,7 +58,10 @@ Respect explicit requests not to search or use tools. Never claim a search occur
                 raise LookupError('会话不存在或不可访问')
             if context.abort and context.abort.is_set():
                 raise ValueError('检索已取消')
-            service = KnowledgeSearch(**identity, workdir=session.workdir)
+            from ...server import site_history
+            root = (await site_history.personal_read_root(context, session=session)
+                    if site_history.configured() else session.workdir)
+            service = KnowledgeSearch(**identity, workdir=root)
             if parsed.action == 'read':
                 from ...research.citations import resolve_read_handle
                 parsed.reference = resolve_read_handle(parsed.reference, context.messages)

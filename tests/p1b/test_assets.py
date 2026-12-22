@@ -118,6 +118,7 @@ def test_skills_pin_by_package_agent_user_and_source(lab):
     manifest.write_text(json.dumps({"version": 1, "packages": records}))
     choices = a.get("skills?workspace_id=demo")["skills"]
     assert len(choices) == 2 and all(not item["agent_states"]["build"]["enabled"] for item in choices)
+    assert not any(item["invocable"] for item in choices)
     ids = {item["source"]: item["skill_id"] for item in choices}
     route = "skills/" + ids["second"] + "/activation"
     options = dict(enabled=True, agent="build", workspace_id="demo")
@@ -209,3 +210,75 @@ def test_ontology_sources_change_only_current_workspace_not_schema_or_another_ac
     b.call("ontology/schema/revisions?workspace_id=demo", status=403)
     assert a.get(setting) == original
     assert b.get(setting) == updated
+
+
+def test_registered_site_snapshot_can_only_read_its_private_project(runner, lab):
+    import asyncio
+    from tcode_agent.runtime.sandbox.execution_scope import scope_path
+    from tcode_agent.server import site_history
+    from tcode_agent.skill.tool import SkillTool
+    from tcode_agent.tools.base import ToolContext
+    from tcode_agent.tools.builtin.knowledge_search import KnowledgeSearchTool
+    from tcode_agent.tools.builtin.memory_read import MemoryReadTool
+    from tcode_agent.tools.builtin.ontology_query import OntologyQueryTool
+    from tcode_agent.workspace.manager import AgentWorkspaceManager
+
+    a = lab.owner()
+    a.create("other@example.test")
+    b = lab.web("other@example.test")
+    for web, sid in ((a, "one"), (b, "two")):
+        web.call("workdirs", name="demo")
+        web.call("sessions/bootstrap", workdir_name="demo", session_id=sid, agent_name="build")
+    root = lab.root / "workdirs" / a.tid / a.uid / "demo"
+    base = lab.root / ".tcode/site-skills"
+    package = base / "lab" / "review" / "2"
+    package.mkdir(parents=True)
+    (package / "SKILL.md").write_text("---\nname: review\nversion: '2'\ndescription: check\n---\nPRIVATE-INSTRUCTION")
+    (package / "extra.txt").write_text("EXTRA-CONTENT")
+    spec = dict(id="review", source="lab", version="2", sha256=package_digest(package), agents=["build"],
+                tenants=[a.tid], capabilities=["instructions"])
+    (base / "catalog.json").write_text(json.dumps({"version": 1, "packages": [spec]}))
+    info, = a.get("skills?workspace_id=demo")["skills"]
+    assert info["invocable"]
+    route = "skills/" + info["skill_id"] + "/activation"
+    a.call(route, "PATCH", agent="build", enabled=True, workspace_id="demo")
+
+    with signed(a):
+        seed(lab.root, root, "PINE")
+        ws = AgentWorkspaceManager.create(control_workdir=str(root), task_id="one", session_id="one",
+                                          kind="main-agent", strategy="snapshot")
+    snapshot = Path(ws.execution_workdir)
+    assert root != snapshot
+    extra = {**context(root), "workdir": str(snapshot), "control_workdir": str(root.parent)}
+    ctx = ToolContext(session_id="one", message_id="m", agent="build", abort=None, extra=extra)
+    def call(tool, **args):
+        with registry_workspace(snapshot):
+            return asyncio.run(tool.execute(args, ctx))
+
+    with signed(a):
+        assert asyncio.run(site_history.personal_read_root(ctx)) == str(root)
+        result = call(SkillTool(), name="review")
+        assert not result.error and "PRIVATE-INSTRUCTION" in result.output
+        assert "extra.txt" not in result.output and str(lab.root) not in str(result.metadata) + result.output
+        assert not list(snapshot.rglob("SKILL.md")) and not list(snapshot.rglob("extra.txt"))
+        assert "PINE" in call(MemoryReadTool(), scope="global", query="PINE", level="l2").output
+        assert "PINE" in call(OntologyQueryTool(), scope="private", text="PINE").output
+        assert "PINE" in call(KnowledgeSearchTool(), question="PINE").output
+        assert ctx.extra["workdir"] == str(snapshot)
+        for bad in (root, root / ".tcode", snapshot.parent):
+            ctx.extra["workdir"] = str(bad)
+            assert call(SkillTool(), name="review").error
+        ctx.extra["workdir"] = str(snapshot)
+        ctx.session_id = "two"
+        assert call(SkillTool(), name="review").error
+        ctx.session_id = "one"
+    with signed(b):
+        assert call(SkillTool(), name="review").error
+        assert call(MemoryReadTool(), scope="global", query="PINE", level="l2").error
+    with signed(a):
+        (package / "extra.txt").write_text("changed")
+        assert call(SkillTool(), name="review").error
+        grant = scope_path(root, "one")
+        grant.write_text(json.dumps({**json.loads(grant.read_text()), "active": False}))
+        with pytest.raises(ValueError, match="无法读取"):
+            asyncio.run(site_history.personal_read_root(ctx))

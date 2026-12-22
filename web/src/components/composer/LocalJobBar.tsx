@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, on, onCleanup, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { computeSites, handoff, handoffText, jobStatus, type Location } from '../../api/compute';
 import {
   connections,
@@ -39,11 +39,12 @@ export default function LocalJobBar(p: Props) {
   const chosen = () => links().find((l) => l.reference === current());
   const stale = () => !checked() || now() < checked() || now() - checked() > 9000;
   const hint = () => handoffText(handoff(card()?.job, { stale: stale(), later: card()?.later }, now()));
-  const canContinue = () => !p.disabled && !p.siteModel && !!p.model && !stale() && !!card()?.proof;
+  const canContinue = () => !p.disabled && !p.siteModel && !!p.model && !!card()?.proof;
   let control: AbortController;
-  createEffect(on([() => p.session, () => p.workspace], () => select('')));
+  const scope = createMemo(() => JSON.stringify(context()));
+  createEffect(on(scope, () => select('')));
   createEffect(
-    on([() => p.session, () => p.workspace, current, changed], () => {
+    on([scope, current, changed], () => {
       const source = context();
       const controller = (control = new AbortController());
       const { signal } = controller;
@@ -100,9 +101,11 @@ export default function LocalJobBar(p: Props) {
           tick(time);
           show(next);
           if (live(next.job)) timer = window.setTimeout(() => void check().catch(failed), 2500);
+          else window.clearInterval(watch);
         }
-        watch = window.setInterval(() => clock(Date.now()), 1000);
         await check();
+        if (!signal.aborted && card() && live(card()!.job))
+          watch = window.setInterval(() => clock(Date.now()), 1000);
       }
       function failed() {
         if (!signal.aborted) {
@@ -182,9 +185,7 @@ export default function LocalJobBar(p: Props) {
               查看任务
             </button>
           </Show>
-          <Show
-            when={warning() || (!card() && chosen()?.target) || (card()?.continuation === 'ready' && stale())}
-          >
+          <Show when={warning()}>
             <button type="button" disabled={busy()} onClick={refresh}>
               刷新
             </button>

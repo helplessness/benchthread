@@ -152,6 +152,7 @@ export type SkillCatalogItem = {
   category: string;
   tags: string[];
   required_agent: string;
+  invocable?: boolean;
   agent_states: Record<string, SkillAgentState>;
 };
 

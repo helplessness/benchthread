@@ -94,6 +94,11 @@
   flex: 1 1 7em;
   min-width: 0;
 }
+/* Only the draft and explicit compute actions are in use during review.
+   Keep the transcript readable on small windows and with display zoom. */
+html.studio-theme [data-composer]:has(.local-compute.review) :is(.composer-config-row, .composer-toolbar) {
+  display: none !important;
+}
 @media (max-height: 680px) {
   .local-compute.review {
     max-height: 30vh;

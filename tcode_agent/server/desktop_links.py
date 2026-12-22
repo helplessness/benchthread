@@ -244,6 +244,9 @@ async def _result(project, row, station, job, *, verify):
         and job.get("continuation_ready") is True
     ):
         return None
+    # A linked job can be the first request after a cold start. Neither the
+    # submit route nor the file panel has necessarily loaded the bundled SDK.
+    desktop_files.sdk()
     selected = desktop_files.Action(
         action="open", target=_target(station), workspace_id=row["workspace_id"], ref=artifact["ref"]
     )

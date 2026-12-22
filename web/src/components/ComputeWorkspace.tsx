@@ -47,6 +47,9 @@ export default function ComputeWorkspace(props: Panel) {
     const linked=focus && focus.target.site === site?.site && focus.target.binding === site.binding
       && focus.session_id === props.session && focus.workspace_id === props.workspace ? focus : undefined;
     return site && { site, workspace: props.workspace, session: props.session, linked };
+  }, undefined, {
+    equals: (a,b) => a?.site === b?.site && a?.workspace === b?.workspace && a?.session === b?.session
+      && a?.linked === b?.linked
   });
   createEffect(
     on(

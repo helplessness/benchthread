@@ -1386,8 +1386,10 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
     && selectedRuntimeId() === 'tcode-native' && !hasExcerpts() && !permissionPending()
     && attachedFiles().length && attachedFiles().length <= 8
     && attachedFiles().every(f => f.path && !f.portableRef && f.source !== 'smart' && !f.path.startsWith('@')));
-  createEffect(on([draftKey, currentWorkspaceId, () => attachedFiles().map(f=>f.id).join('|'), canCalculate],
-    () => startCompute(false), {defer:true}));
+  // Session summaries refresh during a review. Close it only if its source actually changes.
+  const calculationSource = createMemo(() => canCalculate()
+    ? JSON.stringify([draftKey(), currentWorkspaceId(), attachedFiles().map(f => [f.id, f.path])]) : '');
+  createEffect(on(calculationSource, () => startCompute(false), {defer:true}));
 
   const handleSubmit = async (e: Event) => {
     e.preventDefault();
@@ -2101,7 +2103,7 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
                   portableRef: uploadedFile.artifactRef || uploadedFile.bundleRef,
                 }));
                 setAttachedFiles(prev => [...prev, ...newFiles]);
-                if (siteModels.selected() && !failed) setShowUpload(false);
+                if ((siteModels.selected() || desktopPrincipal()) && newFiles.length && !failed) setShowUpload(false);
               }}
             />
           </div>
