@@ -70,30 +70,19 @@ def private(session):
                 and not mixed_messages(session.messages) and not mixed_messages(session.display_messages))
 
 
-async def personal_read_root(context, *, session=None):
-    """Authorize a read of the signed-in project from its registered main snapshot.
-
-    Only used by personal knowledge reads and pinned instructions. Never redirect
-    file tools, resource mounts, writes or an unregistered child to the project.
-    """
+def _snapshot_root(session, sid, workdir):
+    """Verify the member, project generation and the exact registered main snapshot."""
     from pathlib import Path
 
     from ..maintenance.runtime import background_allowed
     from ..runtime.sandbox.execution_scope import validate_execution
     from ..session.manager import SessionManager
 
-    extra = context.extra or {}
-    identity = {k: extra.get(k) for k in ("tenant_id", "user_id", "workspace_id")}
-    sid = context.session_id
     try:
-        if not (configured() and background_allowed() and sid and all(identity.values())):
+        if (not configured() or not background_allowed() or not sid or not session
+                or session.id != sid or SessionManager.is_archived_session(session) or not private(session)):
             raise ValueError
-        if session is None:
-            session = await SessionManager.get(sid, **identity)
-        if (not session or session.id != sid or SessionManager.is_archived_session(session)
-                or not private(session) or any(getattr(session, k) != v for k, v in identity.items())):
-            raise ValueError
-        root, snapshot = Path(session.workdir), Path(extra.get("workdir") or "")
+        root, snapshot = Path(session.workdir), Path(workdir or "")
         if not (snapshot != root and snapshot.is_relative_to(root) and snapshot.is_dir()
                 and snapshot.resolve() == snapshot):
             raise ValueError
@@ -101,6 +90,34 @@ async def personal_read_root(context, *, session=None):
         return str(root)
     except (ValueError, OSError, TypeError, LookupError, AttributeError):
         raise ValueError("当前会话无法读取项目资料，请重新打开会话。") from None
+
+
+def personal_memory_root(agent):
+    """Optional prompt enrichment. No implicit host fallback or worker/team memory."""
+    session = getattr(agent, "_existing_session", None)
+    try:
+        if session and agent.workdir == session.workdir and agent.session_id == session.id:
+            # A basic chat runs directly at its own signed project, without an executor.
+            from ..session.manager import SessionManager
+            if private(session) and not SessionManager.is_archived_session(session):
+                return session.workdir
+        return _snapshot_root(session, agent.session_id, agent.workdir)
+    except (ValueError, AttributeError):
+        return None
+
+
+async def personal_read_root(context, *, session=None):
+    """For personal reads and pinned instructions only. Keep files and writes isolated."""
+    from ..session.manager import SessionManager
+
+    extra = context.extra or {}
+    identity = {k: extra.get(k) for k in ("tenant_id", "user_id", "workspace_id")}
+    if all(identity.values()) and context.session_id:
+        if session is None:
+            session = await SessionManager.get(context.session_id, **identity)
+        if session and all(getattr(session, k) == v for k, v in identity.items()):
+            return _snapshot_root(session, context.session_id, extra.get("workdir"))
+    raise ValueError("当前会话无法读取项目资料，请重新打开会话。")
 
 
 def projection(session, *runtime):

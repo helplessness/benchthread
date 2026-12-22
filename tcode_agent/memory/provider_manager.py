@@ -158,6 +158,11 @@ class MemoryProviderManager:
 
     @classmethod
     def from_agent(cls, agent: Any) -> "MemoryProviderManager":
+        from ..server import site_history
+        if site_history.configured():
+            root = site_history.personal_memory_root(agent)
+            return cls([GlobalMemoryProvider(root)] if root else [])
+
         providers: list[MemoryProvider] = [GlobalMemoryProvider(agent.workdir)]
         from ..types import AgentMode
 

@@ -257,6 +257,13 @@ def test_registered_site_snapshot_can_only_read_its_private_project(runner, lab)
 
     with signed(a):
         assert asyncio.run(site_history.personal_read_root(ctx)) == str(root)
+        from types import SimpleNamespace
+        from tcode_agent.prompt.builder import ProjectPromptAssembler
+        from tcode_agent.session.manager import SessionManager
+        agent = SimpleNamespace(workdir=str(snapshot), session_id="one", agent_info=SimpleNamespace(mode="primary"),
+                                _existing_session=asyncio.run(SessionManager.get("one")))
+        prompt = ProjectPromptAssembler(agent)
+        assert "PINE" in str(prompt.build_memory_sections("PINE"))
         result = call(SkillTool(), name="review")
         assert not result.error and "PRIVATE-INSTRUCTION" in result.output
         assert "extra.txt" not in result.output and str(lab.root) not in str(result.metadata) + result.output
@@ -274,11 +281,13 @@ def test_registered_site_snapshot_can_only_read_its_private_project(runner, lab)
         ctx.session_id = "one"
     with signed(b):
         assert call(SkillTool(), name="review").error
+        assert not prompt.build_memory_sections("PINE")
         assert call(MemoryReadTool(), scope="global", query="PINE", level="l2").error
     with signed(a):
         (package / "extra.txt").write_text("changed")
         assert call(SkillTool(), name="review").error
         grant = scope_path(root, "one")
         grant.write_text(json.dumps({**json.loads(grant.read_text()), "active": False}))
+        assert not prompt.build_memory_sections("PINE")
         with pytest.raises(ValueError, match="无法读取"):
             asyncio.run(site_history.personal_read_root(ctx))
