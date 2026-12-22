@@ -184,7 +184,8 @@ def serialize_answer(value: Any) -> str:
     return str(value).strip()
 
 
-def _contract_items(input_contract: Optional[dict[str, Any]], key: str) -> list[dict[str, Any]]:
+def contract_items(input_contract: Optional[dict[str, Any]], key: str) -> list[dict[str, Any]]:
+    """Normalize strings and named input fields without adding domain defaults."""
     contract = input_contract if isinstance(input_contract, dict) else {}
     raw_items = contract.get(key)
     if not isinstance(raw_items, list):
@@ -219,8 +220,8 @@ def _workflow_input_contract_items(
     """
 
     contract = input_contract if isinstance(input_contract, dict) else None
-    required = _contract_items(contract, "required")
-    optional = _contract_items(contract, "optional")
+    required = contract_items(contract, "required")
+    optional = contract_items(contract, "optional")
     if contract is None:
         required = [{"field": field} for field in _DEFAULT_REQUIRED_FIELDS]
         optional = [

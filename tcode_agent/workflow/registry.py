@@ -460,17 +460,25 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
             raise ValueError("workflow template payload must be a JSON object")
         if not isinstance(payload.get("stages"), list):
             raise ValueError("stages 必须是阶段数组。")
-        for index, raw_stage in enumerate(payload["stages"]):
+        # Both sources are merged by from_dict, which would coerce strings to
+        # character lists and discard non-object validators.
+        stages = [(f"stages[{i}]", stage) for i, stage in enumerate(payload["stages"])]
+        for path, raw_stage in [("stage_defaults", payload.get("stage_defaults", {})), *stages]:
             if not isinstance(raw_stage, dict):
-                raise ValueError(f"stages[{index}] 必须是阶段对象，不能忽略该项。")
-            for field in ("depends_on", "allowed_tools", "required_skills", "validators", "expected_artifacts", "fallback_stage_ids"):
-                if field in raw_stage and not isinstance(raw_stage[field], list):
-                    raise ValueError(f"stages[{index}].{field} 必须是数组。")
+                raise ValueError(f"{path} 必须是阶段对象，不能忽略该项。")
+            for field in ("depends_on", "allowed_tools", "required_skills", "expected_artifacts",
+                          "fallback_stage_ids", "success_checks", "validators"):
+                values = raw_stage.get(field, [])
+                if not isinstance(values, list):
+                    raise ValueError(f"{path}.{field} 必须是数组。")
+                if field == "validators":
+                    if any(not isinstance(item, dict) for item in values):
+                        raise ValueError(f"{path}.validators 每项必须是校验规则对象。")
+                elif any(not isinstance(item, str) for item in values):
+                    raise ValueError(f"{path}.{field} 每项必须是字符串。")
             for field in ("input_contract", "output_contract", "metadata", "retry_policy", "timeout_policy", "failure_policy"):
                 if field in raw_stage and not isinstance(raw_stage[field], dict):
-                    raise ValueError(f"stages[{index}].{field} 必须是对象。")
-            if any(not isinstance(item, dict) for item in raw_stage.get("validators", [])):
-                raise ValueError(f"stages[{index}].validators 每项必须是校验规则对象。")
+                    raise ValueError(f"{path}.{field} 必须是对象。")
         request_binding_field(payload.get("input_contract"))
         template = WorkflowTemplate.from_dict(payload)
         cls._normalize_template_key(template.template_key)
@@ -481,10 +489,7 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
         if not template.stages:
             raise ValueError("workflow template must include at least one stage")
 
-        raw_stages = [
-            item for item in payload.get("stages", []) or [] if isinstance(item, dict)
-        ]
-        for raw_stage in raw_stages:
+        for raw_stage in payload["stages"]:
             if "depends_on" not in raw_stage:
                 raise ValueError(
                     "workflow stage depends_on is required in the new template format: "

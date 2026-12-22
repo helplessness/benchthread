@@ -1,6 +1,9 @@
+import { autosaveWorkflowDraft, restoreWorkflowDraft, type WorkflowVersion } from '../api/workflow';
+import { WorkflowDraftAutosave, registerWorkflowAutosave } from './workflowDraftAutosave';
+import WorkflowDraftHistory from './WorkflowDraftHistory';
 import { RefreshButton } from './PanelToolbar';
 import { confirmAction } from './FeedbackDialog';
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
+import { For, Index, Show, batch, createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import {
   attachWorkflowCandidate,
@@ -35,6 +38,7 @@ import {
   type WorkflowTemplate,
   type WorkflowStageEvidence,
   WorkflowApplicabilityConfirmationRequired,
+  WorkflowDraftConflict,
 } from '../api/client';
 import type { Message } from '../stores/session';
 import MarkdownContent from './MarkdownContent';
@@ -44,11 +48,13 @@ import {
   asyncRefLabel,
   buildCandidateFieldObject,
   createCandidateFieldRow,
+  draftHasConflict,
   formatList,
   formatTimestamp,
   latestWorkflowEvents,
   normalizeOptionalNumber,
   pendingWorkflowProposals,
+  previousTemporaryInput,
   proposalPreview,
   proposalTypeLabel,
   refreshOpenWorkflowRecord,
@@ -60,6 +66,9 @@ import {
   statusClass,
   statusLabel,
   suggestCandidateId,
+  temporaryInputFields,
+  temporaryInputPayload,
+  temporaryInputRejection,
   workflowAsyncHistory,
   workflowDetailExpansionKey,
   workflowDetailIsExpanded,
@@ -70,6 +79,7 @@ import {
   workflowStageCanRerun,
   updateWorkflowDetailExpansion,
   type CandidateFieldRow,
+  type TemporaryDraftEdit,
   type WorkflowDetailExpansionState,
 } from './WorkflowWorkspacePanel.helpers';
 import {
@@ -122,14 +132,17 @@ type WorkflowExecutionRecord = {
 export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProps = {}) {
   const [templates, setTemplates] = createSignal<WorkflowTemplate[]>([]);
   const [drafts, setDrafts] = createSignal<WorkflowDraft[]>([]);
+  const [draftScope, setDraftScope] = createSignal('');
   const [catalogMode, setCatalogMode] = createSignal<'templates' | 'temporary'>(props.mode || 'templates');
   const [selectedDraftId, setSelectedDraftId] = createSignal('');
   const [draftGoal, setDraftGoal] = createSignal('');
-  const [draftJson, setDraftJson] = createSignal('');
+  const [draftEdits, setDraftEdits] = createSignal<Record<string, TemporaryDraftEdit>>({});
+  const autosave = new WorkflowDraftAutosave();
+  const savingDrafts = new Set<string>();
+  const [saveStates, setSaveStates] = createSignal<Record<string, {message: string; failed?: boolean}>>({});
+  const saveState = (key: string, message: string, failed = false) =>
+    setSaveStates(prev => ({...prev, [key]: {message, failed}}));
   const [draftAction, setDraftAction] = createSignal('');
-  const [publishName, setPublishName] = createSignal('');
-  const [publishDescription, setPublishDescription] = createSignal('');
-  const [publishTemplateKey, setPublishTemplateKey] = createSignal('');
   const [runs, setRuns] = createSignal<WorkflowRun[]>([]);
   const [selectedTemplateKey, setSelectedTemplateKey] = createSignal((() => {
     try { return localStorage.getItem(WORKFLOW_SELECTED_TEMPLATE_STORAGE_KEY) || ''; }
@@ -189,6 +202,8 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
   const pageVisible = createPageVisibleSignal();
   const isActive = () => (props.active ?? true) && pageVisible();
   let workflowRefreshInFlight: Promise<void> | null = null;
+  let draftWriteVersion = 0;
+  let pendingDraftRunId = '';
   let stopDagResize: (() => void) | null = null;
   let stopExecutionRecordResize: (() => void) | null = null;
   let templateSelectElement: HTMLSelectElement | undefined;
@@ -273,28 +288,15 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
   const currentSession = createMemo(() => sessionStore.currentSession());
   const currentScope = createMemo(() => ({
     session_id: String(sessionStore.currentSessionId() || '').trim(),
-    workdir_name: String(currentSession()?.workdir_name || '').trim() || undefined,
+    workdir_name: String(currentSession()?.workdir_name || currentSession()?.workspace_id || '').trim() || undefined,
     workdir_path: String(currentSession()?.workdir || '').trim() || undefined,
   }));
 
-  createEffect(on(
-    () => [selectedRunId(), scopeKey(currentScope())] as const,
-    ([runId]) => {
-      setStageEvidence({});
-      if (!runId) return;
-      void getWorkflowRunEvidence(runId, currentScope())
-        .then((result) => setStageEvidence(Object.fromEntries(
-          result.stages.map((item) => [item.stage_id, item]),
-        )))
-        .catch((cause) => setError(cause instanceof Error ? cause.message : 'Workflow 证据加载失败'));
-    },
-  ));
-
-  const scopeKey = (scope: WorkflowScope) => [
+  const scopeKey = (scope: WorkflowScope) => JSON.stringify([
     String(scope.session_id || '').trim(),
     String(scope.workdir_name || '').trim(),
     String(scope.workdir_path || '').trim(),
-  ].join('|');
+  ]);
 
   const selectedTemplate = createMemo(() => {
     const currentKey = selectedTemplateKey();
@@ -303,8 +305,140 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
   });
 
   const selectedTemplateEnabled = createMemo(() => selectedTemplate()?.enabled !== false);
-  const selectedDraft = createMemo(() => drafts().find(item => item.draft_id === selectedDraftId()) || drafts()[0] || null);
+  const selectedDraft = createMemo(() => draftScope() === scopeKey(currentScope())
+    ? drafts().find(item => item.draft_id === selectedDraftId()) || drafts()[0] || null
+    : null);
   const selectedDraftRun = createMemo(() => runs().find(item => item.run_id === selectedDraft()?.source_run_id) || null);
+  const draftCanRestart = () => !draftConflict()
+    && selectedDraft()?.status !== 'saved'
+    && ['terminated', 'failed', 'cancelled', 'completed'].includes(selectedDraftRun()?.status || '');
+  const editKey = (draft: WorkflowDraft) => JSON.stringify([scopeKey(currentScope()), draft.owner_user_id,
+    draft.draft_id]);
+  const edit = createMemo(() => {
+    const draft = selectedDraft();
+    return draft && draftEdits()[editKey(draft)];
+  });
+  const baseDraft = createMemo(() => edit()?.base || selectedDraft());
+  const draftConflict = createMemo(() => {
+    const draft = selectedDraft();
+    return !!draft && draftHasConflict(draft, edit() || undefined);
+  });
+  const workingInputs = () => edit()?.inputs ?? baseDraft()?.editor?.inputs;
+  const draftSave = () => {
+    const draft = selectedDraft();
+    return draft ? saveStates()[editKey(draft)] : undefined;
+  };
+  const applyDraft = (key: string, saved: WorkflowDraft) => {
+    if (editKey(saved) !== key) return;
+    draftWriteVersion++;
+    setDrafts(items => items.map(item => item.draft_id === saved.draft_id && item.revision <= saved.revision ? saved : item));
+  };
+  const scheduleAutosave = (key: string, scope: WorkflowScope) => {
+    saveState(key, '等待自动保存…');
+    autosave.schedule(key, async () => {
+      const local = draftEdits()[key];
+      if (!local || local.base.status !== 'editing') return;
+      const {base} = local;
+      const here = () => key === editKey(base);
+      const latest = here() && drafts().find(item => item.draft_id === base.draft_id);
+      if (latest && draftHasConflict(latest, local)) {
+        saveState(key, '版本冲突，已暂停自动保存', true);
+        throw Error('草稿版本已变化');
+      }
+      saveState(key, '正在保存…');
+      savingDrafts.add(key);
+      try {
+        const {draft: saved} = await autosaveWorkflowDraft(base.draft_id, {
+          ...scope, expected_revision: base.revision,
+          json_text: local.json ?? base.editor?.json_text,
+          inputs: local.inputs ?? base.editor?.inputs ?? {},
+        });
+        batch(() => {
+          applyDraft(key, saved);
+          setDraftEdits(prev => {
+            const next = prev[key];
+            if (!next || next.base !== base) return prev;
+            // While saving A the user may type B, including a revert to the old head.
+            const rebase = next === local
+              ? {base: saved, syncedText: local.json ?? local.syncedText}
+              : {...next, base: saved};
+            return {...prev, [key]: rebase};
+          });
+          saveState(key, autosaveQueued(key) ? '等待自动保存…' :
+            saved.editor?.error ? '已保留未完成的编辑' : '已自动保存');
+        });
+      } catch (cause) {
+        savingDrafts.delete(key);
+        saveState(key, cause instanceof WorkflowDraftConflict ? '版本冲突，已暂停自动保存' : '自动保存失败，编辑仍在当前窗口', true);
+        if (here() && cause instanceof WorkflowDraftConflict) await refreshData({runsOnly: true});
+        throw cause;
+      } finally {
+        savingDrafts.delete(key);
+      }
+    });
+  };
+  const autosaveQueued = (key: string) => {
+    const local = draftEdits()[key];
+    return !!local && (local.json !== undefined || local.inputs !== undefined);
+  };
+  const updateEdit = (patch: Partial<TemporaryDraftEdit>) => {
+    const draft = selectedDraft();
+    if (!draft) return;
+    const key = editKey(draft);
+    setActionFeedback('');
+    setDraftEdits(previous => {
+      const next = { ...previous };
+      const value = { ...(previous[key] || { base: draft }), ...patch };
+      if (Object.entries(value).some(([field, v]) => field !== 'base' && v !== undefined)) next[key] = value;
+      else delete next[key];
+      return next;
+    });
+    if (draft.status === 'editing' && !draftConflict()) scheduleAutosave(key, currentScope());
+  };
+  const clearEdit = (key: string) => {
+    autosave.forget(key);
+    saveState(key, '');
+    setDraftEdits(previous => {
+      const next = { ...previous };
+      delete next[key];
+      return next;
+    });
+  };
+  onMount(() => {
+    if (props.mode === 'temporary') onCleanup(registerWorkflowAutosave(autosave));
+  });
+  const savedJson = createMemo(() => JSON.stringify(baseDraft()?.template, null, 2) || '');
+  const draftJson = createMemo(() => edit()?.json ?? edit()?.syncedText ?? baseDraft()?.editor?.json_text ?? savedJson());
+  const draftDirty = () => edit()?.json !== undefined || baseDraft()?.editor?.json_text !== undefined;
+  const editingTemplate = createMemo<WorkflowTemplate | null>(() => {
+    if (!draftDirty()) return baseDraft()?.template || null;
+    try {
+      const parsed = JSON.parse(draftJson());
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch { return null; }
+  });
+  const inputFields = createMemo(() => {
+    const template = editingTemplate();
+    return template ? temporaryInputFields(template) : [];
+  });
+  const commonInputLabel = createMemo(() => {
+    const fields = inputFields();
+    const label = fields[0]?.labels[0];
+    return label && fields.every(f => f.labels.length === 1 && f.labels[0] === label) ? label : '';
+  });
+  const inputText = ({ key, type }: { key: string; type: string }) => {
+    const draft = baseDraft();
+    const inputs = workingInputs();
+    if (inputs && Object.prototype.hasOwnProperty.call(inputs, key)) return inputs[key];
+    return draft ? previousTemporaryInput(selectedDraftRun(), draft, key, type) : '';
+  };
+  const publishName = () => edit()?.publishName ?? baseDraft()?.name ?? '';
+  const publishDescription = () => edit()?.publishDescription ?? baseDraft()?.template.description ?? '';
+  const publishTemplateKey = () => {
+    const draft = baseDraft();
+    const ascii = String(draft?.name || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+    return edit()?.publishKey ?? (draft ? `private-${ascii || draft.draft_id.slice(4)}` : '');
+  };
   const selectedDraftCheckpointStage = createMemo(() => {
     const run = selectedDraftRun();
     const stages = run?.stage_states || [];
@@ -315,7 +449,9 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
   });
   const selectedDraftRunDagStages = createMemo<WorkflowDagStage[]>(() => {
     const run = selectedDraftRun();
-    const templateStages = selectedDraft()?.template.stages || [];
+    const templateStages: WorkflowDagStage[] = Array.isArray(run?.metadata?.template_snapshot?.stages)
+      ? run.metadata.template_snapshot.stages
+      : selectedDraft()?.template.stages || [];
     if (!run) return templateStages;
     return run.stage_states.map(stage => {
       const template = templateStages.find(item => item.stage_id === stage.stage_id);
@@ -350,6 +486,26 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
     return runs().find((item) => item.run_id === runId) || runs()[0] || null;
   });
 
+  // Stage evidence is consumed only by the expanded template run record.
+  // Temporary workflows list runs across sessions and use their own result view.
+  const evidenceRequest = createMemo(() => {
+    if (!isActive() || catalogMode() !== 'templates' || !stageSectionExpanded()) return '';
+    const run = selectedRun();
+    return run ? JSON.stringify([scopeKey(currentScope()), run.run_id, run.version]) : '';
+  });
+  createEffect(on(evidenceRequest, requestKey => {
+    setStageEvidence({});
+    const run = selectedRun();
+    if (!requestKey || !run) return;
+    let current = true;
+    onCleanup(() => { current = false; });
+    void getWorkflowRunEvidence(run.run_id, currentScope())
+      .then(result => {
+        if (current) setStageEvidence(Object.fromEntries(result.stages.map(item => [item.stage_id, item])));
+      })
+      .catch(cause => { if (current) setError(cause instanceof Error ? cause.message : 'Workflow 证据加载失败'); });
+  }));
+
   const activeRuns = createMemo(() => runs().filter(run => {
     const status = String(run.status || '').trim().toLowerCase();
     return ['queued', 'running', 'retrying', 'waiting_external_job', 'collecting', 'validating', 'review_pending'].includes(status);
@@ -364,7 +520,9 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
   const selectedRunDagStages = createMemo<WorkflowDagStage[]>(() => {
     const run = selectedTemplateRun();
     if (!run) return [];
-    const templateStages = templates().find(template => template.template_key === run.template_key)?.stages || [];
+    const templateStages: WorkflowDagStage[] = Array.isArray(run.metadata?.template_snapshot?.stages)
+      ? run.metadata.template_snapshot.stages
+      : templates().find(template => template.template_key === run.template_key)?.stages || [];
     return run.stage_states.map(stage => {
       const template = templateStages.find(item => item.stage_id === stage.stage_id);
       return { ...template, ...stage, depends_on: template?.depends_on || [] };
@@ -606,9 +764,16 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
     const task = (async () => {
       const scope = currentScope();
       const requestScopeKey = scopeKey(scope);
+      const writeVersion = draftWriteVersion;
       if (renderedScopeKey !== requestScopeKey || !scope.session_id) {
         setRuns([]);
+        setActionFeedback('');
+        setTemplates([]); setDrafts([]);
+        setSelectedDraftId(''); setSelectedTemplateKey('');
+        setDraftScope(requestScopeKey);
         const requested = props.focusRequest;
+        setSelectedDraftId(scope.session_id && requested && (!requested.sessionId || requested.sessionId === scope.session_id)
+          ? requested.draftId || '' : '');
         setSelectedRunId(scope.session_id && requested && (!requested.sessionId || requested.sessionId === scope.session_id)
           ? requested.runId || '' : '');
         renderedScopeKey = requestScopeKey;
@@ -636,7 +801,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
               runRequest,
               draftRequest,
             ]);
-        if (requestScopeKey !== scopeKey(currentScope())) {
+        if (requestScopeKey !== scopeKey(currentScope()) || writeVersion !== draftWriteVersion) {
           return;
         }
 
@@ -647,9 +812,14 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
         const isTemporaryRun = (run: WorkflowRun) => Boolean(run.metadata?.workflow_draft_id || run.metadata?.created_from === 'temporary_workflow_draft');
         const nextRuns = props.mode === 'temporary' ? allRuns.filter(isTemporaryRun) : allRuns.filter(run => !isTemporaryRun(run));
         const allDrafts = Array.isArray(draftData.drafts) ? draftData.drafts : [];
-        const nextDrafts = props.mode === 'temporary' ? allDrafts.filter(draft => draft.status !== 'published') : [];
-        const focusedDraft = nextDrafts.find(draft => draft.source_run_id === props.focusRequest?.runId);
+        // The read can see our own write before the PUT response arrives. Let
+        // that response (or its conflict) establish the new base for this row.
+        const nextDrafts = props.mode === 'temporary' ? allDrafts.filter(draft => draft.status !== 'published')
+          .map(row => savingDrafts.has(editKey(row))
+            ? drafts().find(current => current.draft_id === row.draft_id) ?? row : row) : [];
+        const focusedDraft = pendingDraftRunId && nextDrafts.find(draft => draft.source_run_id === pendingDraftRunId);
         if (focusedDraft) setSelectedDraftId(focusedDraft.draft_id);
+        pendingDraftRunId = '';
         const nextEnabledTemplates = nextTemplates.filter((item) => item.enabled !== false);
 
         if (templateData) {
@@ -696,15 +866,6 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
     }
   };
 
-  createEffect(() => {
-    const draft = selectedDraft();
-    setDraftJson(draft ? JSON.stringify(draft.template, null, 2) : '');
-    setPublishName(draft?.name || '');
-    setPublishDescription(draft?.template.description || '');
-    const asciiName = String(draft?.name || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
-    setPublishTemplateKey(draft ? `private-${asciiName || draft.draft_id.slice(4)}` : '');
-  });
-
   const handleCreateTemporaryWorkflow = async () => {
     const goal = draftGoal().trim();
     if (!goal) return setError('请先填写需要规划的复杂任务');
@@ -717,50 +878,146 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
     finally { setDraftAction(''); }
   };
 
-  const handleUpdateTemporaryWorkflow = async () => {
-    const draft = selectedDraft(); if (!draft) return;
-    setDraftAction('update'); setError('');
+  const draftVersion = (draft: WorkflowDraft) => ({ expected_revision: draft.revision });
+  const handleTemporaryAction = async (action: 'update' | 'confirm' | 'restart') => {
+    const old = baseDraft();
+    if (!old || draftAction() || draftConflict()) return;
+    const key = editKey(old);
+    const scope = currentScope();
+    const stillSelected = () => key === editKey(old) && selectedDraft()?.draft_id === old.draft_id;
+    setDraftAction(action); setError(''); setActionFeedback('');
     try {
-      const template = JSON.parse(draftJson());
-      await updateWorkflowDraft(draft.draft_id, { ...currentScope(), name: String(template.display_name || draft.name), template });
-      await refreshData(); setActionFeedback('临时 DAG 已保存并通过契约校验');
-    } catch (nextError) { setError(nextError instanceof SyntaxError ? '流程 JSON 格式有误，尚未执行。请检查引号、逗号和括号后重新保存。' : nextError instanceof Error ? nextError.message : '保存临时 Workflow 失败'); }
-    finally { setDraftAction(''); }
-  };
-
-  const handleConfirmTemporaryWorkflow = async () => {
-    const draft = selectedDraft(); if (!draft) return;
-    setDraftAction('confirm'); setError('');
-    try {
-      const result = await confirmWorkflowDraft(draft.draft_id, { ...currentScope(), input_payload: { target_description: draft.goal } });
-      setSelectedRunId(result.run.run_id); await refreshData({ selectLatest: true });
-      setActionFeedback('计划已锁定并开始执行，确认后不能修改');
-    } catch (nextError) { setError(nextError instanceof Error ? nextError.message : '确认临时 Workflow 失败'); }
-    finally { setDraftAction(''); }
-  };
-
-  const handleRestartTemporaryWorkflow = async () => {
-    const draft = selectedDraft(); if (!draft) return;
-    setDraftAction('restart'); setError('');
-    try {
-      const result = await restartWorkflowDraft(draft.draft_id, {
-        ...currentScope(), input_payload: { target_description: draft.goal },
-      });
+      await autosave.pause(key);
+      const draft = baseDraft();
+      if (!draft || !stillSelected() || draftConflict()) return;
+      if (draft.revision !== old.revision && edit()?.base !== draft) throw new Error('草稿已更新，请核对后再操作。');
+      const template = editingTemplate();
+      const inputs = workingInputs();
+      if (!template) throw new Error('流程 JSON 格式有误，尚未执行。请检查引号、逗号和括号后重新保存。');
+      if (draft.editor?.error && edit()?.json === undefined) throw new Error(draft.editor.error);
+      const input_payload = action === 'update' ? {} : temporaryInputPayload(inputFields(),
+        Object.fromEntries(inputFields().map(field => [field.key, inputText(field)])));
+      let saved = draft;
+      if (draftDirty() || (action === 'update' && edit()?.inputs)) {
+        const result = await updateWorkflowDraft(draft.draft_id, {
+          ...scope, name: String(template.display_name || draft.name), template, inputs, expected_revision: draft.revision,
+        });
+        saved = result.draft;
+        // Use the revision returned by this save, never a newer one from a concurrent refresh.
+        batch(() => {
+          // Keep the saved copy available if a second window wins between PUT and confirm.
+          clearEdit(key);
+          if (action === 'confirm') setDraftEdits(previous => ({ ...previous, [key]: { base: saved } }));
+          applyDraft(key, saved);
+          saveState(key, '已手动保存');
+        });
+        if (!stillSelected()) return;
+      }
+      if (action === 'update') {
+        setActionFeedback('临时 DAG 已保存并通过契约校验');
+        return;
+      }
+      const start = action === 'restart' ? restartWorkflowDraft : confirmWorkflowDraft;
+      const result = await start(saved.draft_id, { ...scope, ...draftVersion(saved), input_payload });
+      if (scopeKey(scope) === scopeKey(currentScope())) draftWriteVersion++;
+      clearEdit(key);
+      if (!stillSelected()) return;
+      setDrafts(items => items.map(item => item.draft_id === saved.draft_id ? result.draft : item));
       upsertRun(result.run); setSelectedRunId(result.run.run_id);
       await refreshData({ sync: true });
-      setActionFeedback('已在当前会话创建新的运行实例并开始执行');
-    } catch (nextError) { setError(nextError instanceof Error ? nextError.message : '重新运行临时 Workflow 失败'); }
-    finally { setDraftAction(''); }
+      setActionFeedback('计划已锁定并创建运行实例');
+    } catch (cause) {
+      if (!stillSelected()) return;
+      if (cause instanceof WorkflowDraftConflict) {
+        await refreshData({ runsOnly: true });
+        if (!stillSelected() || draftConflict()) return;
+      }
+      setError(cause instanceof Error ? cause.message : '临时流程操作失败');
+    } finally {
+      setDraftAction('');
+      autosave.resume(key);
+    }
+  };
+
+  const discardDraftEdit = async () => {
+    const draft = selectedDraft();
+    if (!draft || draftAction()) return;
+    const key = editKey(draft);
+    const stale = draft.editor && draft.editor.base_revision !== (draft.definition?.revision ?? draft.revision);
+    const discardText = !draftConflict() || stale;
+    setDraftAction('discard');
+    try {
+      await autosave.pause(key).catch(() => {});
+      if (!await confirmAction(discardText ? '将放弃未完成的编辑，载入上次校验通过的流程。'
+        : '将放弃当前窗口的修改和填写的参数，载入已保存版本。', {
+        title: '载入已保存版本？', confirmLabel: '放弃修改并载入',
+      })) return;
+      if (key !== editKey(draft) || selectedDraft()?.draft_id !== draft.draft_id) return;
+      if (discardText) {
+        const {draft: saved} = await autosaveWorkflowDraft(draft.draft_id, {
+          ...currentScope(), expected_revision: draft.revision, inputs: stale ? {} : draft.editor?.inputs ?? {},
+        });
+        applyDraft(key, saved);
+      }
+      clearEdit(key); setError('');
+      await refreshData({runsOnly: true});
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '载入失败，请刷新后重试。');
+    } finally {
+      autosave.resume(key);
+      setDraftAction('');
+    }
+  };
+
+  const restoreVersion = async (version: WorkflowVersion, expected: WorkflowDraft) => {
+    const key = editKey(expected);
+    const scope = currentScope();
+    const here = () => key === editKey(expected) && selectedDraft()?.draft_id === expected.draft_id;
+    const copying = expected.status !== 'editing';
+    if (!here() || draftAction() || draftConflict()) return;
+    setDraftAction('restore'); setError(''); setActionFeedback('');
+    try {
+      await autosave.flush(key);
+      if (!here() || draftConflict()) return;
+      const current = selectedDraft();
+      if (!current || current.revision !== expected.revision) {
+        throw new Error('当前草稿已更新，请核对版本后再恢复。');
+      }
+      if (!await confirmAction(copying
+        ? '将按所选定义创建独立草稿。原流程和运行记录会保留，不会启动任务。'
+        : '将保留当前版本，并把所选定义保存为新版本。未完成的编辑和当前填写的参数会清空，不会启动任务。', {
+          title: copying ? `从修订 ${version.revision} 新建草稿？` : `恢复修订 ${version.revision}？`,
+          confirmLabel: copying ? '新建草稿' : '恢复为新版本',
+        }) || !here() || selectedDraft()?.revision !== current.revision) return;
+      if (copying) {
+        const {draft} = await createWorkflowDraft({...scope, goal: current.goal, model: current.model, template: version.template});
+        if (!here()) return;
+        setSelectedDraftId(draft.draft_id);
+        await refreshData();
+        setActionFeedback(`已从修订 ${version.revision} 新建草稿，尚未运行。`);
+      } else {
+        const {draft} = await restoreWorkflowDraft(current.draft_id, {
+          ...scope, expected_revision: current.revision, revision: version.revision,
+        });
+        batch(() => { clearEdit(key); applyDraft(key, draft); });
+        if (here()) saveState(key, `已将修订 ${version.revision} 恢复为修订 ${draft.revision}，尚未运行。`);
+      }
+    } catch (cause) {
+      if (cause instanceof WorkflowDraftConflict && here()) await refreshData({runsOnly:true});
+      if (here()) setError(cause instanceof Error ? cause.message : '恢复草稿失败。');
+    } finally { setDraftAction(''); }
   };
 
   const handleSaveAcceptedDraft = async () => {
     const draft = selectedDraft(); if (!draft) return;
+    const key = editKey(draft);
     setDraftAction('save'); setError('');
     try {
       await saveWorkflowDraftAsTemplateDraft(draft.draft_id, {
-        ...currentScope(), template_key: publishTemplateKey().trim(),
-        display_name: publishName().trim(), description: publishDescription().trim(),
+        ...currentScope(), template_key: publishTemplateKey().trim(), display_name: publishName().trim(),
+        description: publishDescription().trim(),
       });
+      clearEdit(key);
       await refreshData(); setActionFeedback('已保存为当前用户私有草稿');
     } catch (nextError) { setError(nextError instanceof Error ? nextError.message : '保存私有草稿失败'); }
     finally { setDraftAction(''); }
@@ -783,6 +1040,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
 
   const handleDeleteTemporaryWorkflow = async () => {
     const draft = selectedDraft(); if (!draft) return;
+    const key = editKey(draft);
     const run = selectedDraftRun();
     if (run && !['completed', 'failed', 'terminated', 'cancelled'].includes(String(run.status || '').toLowerCase())) {
       setError('该 Workflow 正在运行，请先终止运行再删除');
@@ -790,17 +1048,23 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
     }
     setDraftAction('delete'); setError('');
     try {
-      await deleteWorkflowDraft(draft.draft_id, currentScope());
+      await autosave.pause(key);
+      if (!await confirmAction('将一并删除此草稿的历史版本、未完成的编辑和运行参数。', {confirmLabel:'确认删除'})) return;
+      const current = selectedDraft();
+      if (!current || current.draft_id !== draft.draft_id || editKey(current) !== key || draftConflict()) return;
+      await deleteWorkflowDraft(current.draft_id, { ...currentScope(), ...draftVersion(current) });
+      clearEdit(key);
       setSelectedDraftId('');
       await refreshData();
       setActionFeedback('临时 Workflow 已删除');
     } catch (nextError) { setError(nextError instanceof Error ? nextError.message : '删除临时 Workflow 失败'); }
-    finally { setDraftAction(''); }
+    finally { autosave.resume(key); setDraftAction(''); }
   };
 
   const exportSelectedDraft = () => {
     const draft = selectedDraft(); if (!draft) return;
-    const blob = new Blob([JSON.stringify(draft.saved_template || draft.template, null, 2)], { type: 'application/json' });
+    const content = draftDirty() || draftConflict() ? draftJson() : JSON.stringify(draft.saved_template || draft.template, null, 2);
+    const blob = new Blob([content], { type: 'application/json' });
     const link = document.createElement('a'); link.href = URL.createObjectURL(blob); link.download = `${draft.template.template_key}.json`; link.click(); URL.revokeObjectURL(link.href);
   };
 
@@ -820,6 +1084,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
 
   createEffect(on(()=>props.focusRequest,request=>{
     if(!request || (request.sessionId && request.sessionId!==currentScope().session_id))return;
+    pendingDraftRunId = request.runId || '';
     if(request.runId)setSelectedRunId(request.runId);
     if(request.templateKey)setSelectedTemplateKey(request.templateKey);
     if(request.draftId)setSelectedDraftId(request.draftId);
@@ -940,7 +1205,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
     if (!currentScope().session_id) return;
 
     const timer = window.setInterval(() => {
-      if (loading() || creating() || actionLoading() !== '') return;
+      if (loading() || creating() || actionLoading() !== '' || draftAction()) return;
 
       if (!runs().some(workflowRunNeedsSync)) return;
 
@@ -1414,7 +1679,11 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
             <section class="workflow-temporary-console">
               <div class="workflow-template-picker">
                 <label for="workflow-draft-select">临时流程</label>
-                <select id="workflow-draft-select" value={selectedDraftId()} onChange={event => setSelectedDraftId(event.currentTarget.value)}>
+                <select id="workflow-draft-select" disabled={!!draftAction()} value={selectedDraftId()} onChange={event => {
+                  pendingDraftRunId = '';
+                  setSelectedDraftId(event.currentTarget.value);
+                  setError(''); setActionFeedback('');
+                }}>
                   <Show when={!drafts().length}><option value="" selected={!selectedDraftId()}>还没有临时流程</option></Show>
                   <For each={drafts()}>{draft => (
                     <option value={draft.draft_id} selected={draft.draft_id === selectedDraftId()}>
@@ -1432,18 +1701,76 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                 </div>
               </details>
               <label class="workflow-temporary-import">导入 JSON<input type="file" accept="application/json,.json" disabled={Boolean(draftAction())} onChange={event => void importTemporaryWorkflow(event)} /></label>
+              <Show when={actionFeedback()}>
+                <p class="workflow-draft-feedback" role="status">{actionFeedback()}</p>
+              </Show>
               <Show when={selectedDraft()}>{draft => <div class="workflow-temporary-meta">
-                <div><strong>{draft().name}</strong><span>修订 {draft().revision} · {draft().model || '当前会话模型'}</span></div>
-                <div class="workflow-temporary-actions">
-                  <Show when={draft().status === 'editing'}>
-                    <button disabled={Boolean(draftAction())} onClick={() => void handleUpdateTemporaryWorkflow()}>保存编辑</button>
-                    <button class="primary" disabled={Boolean(draftAction())} onClick={() => void handleConfirmTemporaryWorkflow()}>{draftAction() === 'confirm' ? '启动中…' : '确认并运行'}</button>
+                <div><strong>{draft().name}</strong><span>修订 {draft().definition?.revision ?? draft().revision} · {draft().model || '当前会话模型'}</span></div>
+                <Show when={draft().status === 'editing' && !draftConflict()}>
+                  <div class="workflow-draft-save" role="status">
+                    <span>{draftSave()?.message || (draft().editor?.json_text !== undefined ? '已恢复未完成的编辑'
+                      : draft().editor ? '已恢复保存的参数' : draft().definition?.kind === 'auto' ? '已自动保存' : '编辑后自动保存')}</span>
+                    <Show when={draftSave()?.failed}>
+                      <button disabled={!!draftAction()} onClick={() => void autosave.flush(editKey(draft())).catch(() => {})}>重试保存</button>
+                    </Show>
+                  </div>
+                  <Show when={draft().has_other_unfinished_edit}>
+                    <p class="workflow-draft-warning" role="alert">其他会话有未完成的编辑。请回到原会话修正或放弃编辑，再刷新流程并运行。</p>
                   </Show>
-                  <Show when={['review_pending', 'accepted'].includes(selectedDraftStatus()) && draft().status !== 'saved' && draft().status !== 'published'}>
+                  <Show when={baseDraft()?.editor?.error && edit()?.json === undefined}>
+                    <p class="workflow-draft-warning" role="alert">{baseDraft()?.editor?.error} 已保留原文，修正后才能运行。
+                      <button disabled={!!draftAction()} onClick={() => void discardDraftEdit()}>放弃未完成的编辑</button>
+                    </p>
+                  </Show>
+                </Show>
+                <Show when={draftConflict()}>
+                  <p class="workflow-draft-warning" role="alert">草稿已在其他窗口更新。已保留基于修订 {baseDraft()?.editor?.base_revision ?? baseDraft()?.revision} 的本地内容，请核对或导出流程后再载入已保存版本。</p>
+                </Show>
+                <Show when={!draftConflict() && temporaryInputRejection(selectedDraftRun())}>{reason =>
+                  <p class="workflow-draft-warning" role="alert">上次运行已停止。{reason()}。请核对参数后点击「重新运行」。</p>
+                }</Show>
+                <Show when={draftCanRestart() && !temporaryInputRejection(selectedDraftRun()) && !!edit()?.inputs}>
+                  <small>修改后的参数仅用于「重新运行」。从断点续跑沿用原参数。</small>
+                </Show>
+                <Show when={draft().status === 'editing' || draftConflict() || draftCanRestart()}>
+                  <Show when={inputFields().length}>
+                    <fieldset class="workflow-draft-inputs" disabled={!!draftAction() || draftConflict()}>
+                      <legend>{draft().status === 'editing' ? '运行参数' : '重新运行参数'}{commonInputLabel() && ` · ${commonInputLabel()}`}</legend>
+                      <Index each={inputFields()}>{field => (
+                        <label>
+                          <strong>{field().key}</strong>
+                          <Show when={!commonInputLabel()}><small>{field().labels.join('、')}</small></Show>
+                          <input aria-label={field().key} required autocomplete="off" value={inputText(field())}
+                            placeholder={field().type === 'boolean' ? 'true 或 false' : field().type === 'integer' ? '整数' : ['object', 'array'].includes(field().type) ? 'JSON' : '请填写'}
+                             onInput={event => updateEdit({ inputs: { ...workingInputs(), [field().key]: event.currentTarget.value } })}/>
+                        </label>
+                      )}</Index>
+                    </fieldset>
+                  </Show>
+                </Show>
+                <div class="workflow-temporary-actions">
+                  <Show when={draftConflict()}>
+                    <button disabled={!!draftAction()} onClick={() => void discardDraftEdit()}>载入已保存版本</button>
+                  </Show>
+                  <Show when={draft().status === 'editing' && !draftConflict()}>
+                    <button disabled={!!draftAction() || (!draftDirty() && !edit()?.inputs)} onClick={() => void handleTemporaryAction('update')}>保存编辑</button>
+                    <button class="bench-action bench-primary" disabled={!!draftAction() || draft().has_other_unfinished_edit || (!!baseDraft()?.editor?.error && edit()?.json === undefined)} onClick={() => void handleTemporaryAction('confirm')}>
+                      {draftAction() === 'confirm' ? '启动中…' : draftDirty() ? '保存并运行' : '确认并运行'}
+                    </button>
+                  </Show>
+                  <Show when={draftCanRestart()}>
+                    <button
+                      class="bench-action bench-primary"
+                      disabled={!!actionLoading() || !!draftAction()}
+                      onClick={() => void handleTemporaryAction('restart')}
+                      title="保留旧运行记录，并在当前会话创建新的运行实例"
+                    >{draftAction() === 'restart' ? '启动中…' : '重新运行'}</button>
+                  </Show>
+                  <Show when={!draftConflict() && ['review_pending', 'accepted'].includes(selectedDraftStatus()) && draft().status !== 'saved' && draft().status !== 'published'}>
                     <div class="workflow-publish-form">
-                      <label>流程名称<input value={publishName()} onInput={event => setPublishName(event.currentTarget.value)} /></label>
-                      <label>Workflow 标识<input value={publishTemplateKey()} onInput={event => setPublishTemplateKey(event.currentTarget.value)} /></label>
-                      <label class="wide">流程描述<textarea value={publishDescription()} onInput={event => setPublishDescription(event.currentTarget.value)} /></label>
+                      <label>流程名称<input value={publishName()} onInput={event => updateEdit({publishName:event.currentTarget.value})} /></label>
+                      <label>Workflow 标识<input value={publishTemplateKey()} onInput={event => updateEdit({publishKey:event.currentTarget.value})} /></label>
+                      <label class="wide">流程描述<textarea value={publishDescription()} onInput={event => updateEdit({publishDescription:event.currentTarget.value})} /></label>
                       <button class="primary" disabled={Boolean(draftAction()) || !publishName().trim() || !publishTemplateKey().trim()} onClick={() => void handleSaveAcceptedDraft()}>保存为私有草稿</button>
                       <Show when={selectedDraftStatus() !== 'accepted'}><small class="wide">当前运行尚未通过验收，可以保存草稿并发布为实验性流程；实验性流程仅支持手动运行。</small></Show>
                     </div>
@@ -1454,9 +1781,17 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                     <Show when={selectedDraftStatus() !== 'accepted'}><span>将以实验性流程发布，可手动运行，暂不参与自动匹配。</span></Show>
                   </Show>
                   <button onClick={exportSelectedDraft}>导出 JSON</button>
-                  <button class="danger" disabled={Boolean(draftAction()) || ['running', 'queued', 'retrying'].includes(selectedDraftStatus())} onClick={() => void handleDeleteTemporaryWorkflow()}>{draftAction() === 'delete' ? '删除中…' : '删除'}</button>
+                  <button class="danger" disabled={draftConflict() || Boolean(draftAction()) || ['running', 'queued', 'retrying'].includes(selectedDraftStatus())} onClick={() => void handleDeleteTemporaryWorkflow()}>{draftAction() === 'delete' ? '删除中…' : '删除'}</button>
                 </div>
-                <Show when={draft().status === 'editing'}><details><summary>编辑完整节点契约</summary><textarea class="workflow-temporary-json" value={draftJson()} onInput={event => setDraftJson(event.currentTarget.value)} spellcheck={false} /></details></Show>
+                <Show when={draft().status === 'editing' || draftDirty()}>
+                  <details>
+                    <summary>编辑完整节点契约{draftDirty() ? ' · 下方显示上次通过校验的流程图' : ''}</summary>
+                    <textarea class="workflow-temporary-json" value={draftJson()} readOnly={!!draftAction() || draftConflict()}
+                      onInput={event => updateEdit({json: event.currentTarget.value})} spellcheck={false} />
+                  </details>
+                </Show>
+                <WorkflowDraftHistory scope={currentScope()} draft={draft()} busy={!!draftAction() || draftConflict()}
+                  restore={restoreVersion} refresh={() => refreshData({runsOnly: true})}/>
               </div>}</Show>
             </section>
           }>
@@ -1514,18 +1849,13 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                 <div>
                   <span>运行实例</span>
                   <strong>当前工作流运行</strong>
-                  <small>当前节点：{run().current_stage_id || '等待调度'}</small>
+                  <Show when={run().current_stage_id || ['running', 'queued'].includes(run().status)}>
+                    <small>当前节点：{run().current_stage_id || '等待调度'}</small>
+                  </Show>
                 </div>
                 <b class={statusClass(run().status)}>{statusLabel(run().status)}</b>
               </div>
               <div class="workflow-temporary-run__actions">
-                <Show when={['terminated', 'failed', 'cancelled', 'completed'].includes(String(run().status || '').toLowerCase())}>
-                  <button
-                    disabled={actionLoading() !== '' || draftAction() !== ''}
-                    onClick={() => void handleRestartTemporaryWorkflow()}
-                    title="保留旧运行记录，并在当前会话创建新的运行实例"
-                  >{draftAction() === 'restart' ? '启动中…' : '重新运行'}</button>
-                </Show>
                 <button
                   disabled={actionLoading() !== '' || !workflowStageCanRerun(run(), selectedDraftCheckpointStage())}
                   onClick={() => {
@@ -1959,7 +2289,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                   </div>
                 </Show>
 
-                <Show when={actionFeedback()}>
+                <Show when={catalogMode() !== 'temporary' && actionFeedback()}>
                   <div class="mt-4 rounded-2xl border border-[#238636]/30 bg-[#238636]/12 px-4 py-3 text-sm text-[#9ee6bb]">{actionFeedback()}</div>
                 </Show>
 

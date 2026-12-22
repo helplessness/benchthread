@@ -623,6 +623,19 @@ class WorkflowRunManager:
         return cls._save(run, workdir, increment_version=False)
 
     @classmethod
+    def reject_run_inputs(
+        cls, run: WorkflowRun, *, report: dict[str, Any], workdir: str | Path,
+    ) -> WorkflowRun:
+        """A failed preflight must never retry a stage or trigger its fallback."""
+        reason = report["summary"]
+        stage = cls._get_stage(run, run.current_stage_id or run.next_pending_stage_id())
+        stage.mark_failed(reason)
+        stage.validation_report = report
+        run.status = "failed"
+        run.append_event(kind="run_inputs_rejected", stage_id=stage.stage_id, summary=reason)
+        return cls._save(run, workdir, expected_version=run.version)
+
+    @classmethod
     def merge_input_payload(
         cls,
         run_id: str,

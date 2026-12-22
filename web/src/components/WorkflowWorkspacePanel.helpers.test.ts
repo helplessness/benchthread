@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
-import type { WorkflowRun } from '../api/client';
+import type { WorkflowDraft, WorkflowRun } from '../api/client';
 import {
+  draftHasConflict,
+  previousTemporaryInput,
+  temporaryInputFields,
+  temporaryInputPayload,
+  temporaryInputRejection,
   resolveWorkflowRunSelection,
   refreshOpenWorkflowRecord,
   stabilizeWorkflowRuns,
@@ -14,6 +19,60 @@ import {
   workflowInputPayloadFromDraft,
   workflowFinalReport,
 } from './WorkflowWorkspacePanel.helpers';
+
+describe('temporary workflow inputs and local edits', () => {
+  const draft = { revision: 1, source_run_id: 'run-failed', status: 'editing', goal: '核对数据' } as WorkflowDraft;
+  const fields = temporaryInputFields({
+    stage_defaults: {},
+    input_contract: { required: ['target_description', { name: 'count', type: 'integer' }, 'natural_language_request'] },
+    stages: [
+      { stage_id: 'prepare', label: '准备', input_contract: {
+        required: ['file', { field: 'question', source: 'user_request' }, 'flag', 'count'],
+        properties: { flag: { type: 'boolean' }, file: { type: 'string' } },
+      } },
+      { stage_id: 'read', label: '读取', input_contract: {
+        required: [{ key: 'file' }, 'id'], optional: ['tag'],
+      } },
+    ],
+  });
+
+  it('groups required fields by name, hides request bindings and preserves false and zero', () => {
+    expect(fields.map(item => item.key)).toEqual(['count', 'file', 'flag', 'id']);
+    expect(fields[1].labels).toEqual(['准备', '读取']);
+    expect(temporaryInputPayload(fields, { file: '0', flag: 'false', count: '0', id: '0012' }))
+      .toEqual({ count: 0, file: '0', flag: false, id: '0012' });
+    expect(() => temporaryInputPayload(fields, { count: '0' })).toThrow(/准备、读取.*file.*flag.*id/);
+    expect(() => temporaryInputPayload(fields, { file: 'a', flag: 'true', count: '0.2', id: 'i' })).toThrow(/count/);
+    expect(() => temporaryInputPayload(fields, { file: 'a', flag: '0', count: '0', id: 'i' })).toThrow(/flag/);
+  });
+
+  it('preserves typed values on restart and flags unconfirmed legacy placeholders', () => {
+    const run = workflowRun('failed');
+    run.input_payload = { file: draft.goal, count: 0, flag: false, id: 'false' };
+    expect(previousTemporaryInput(run, draft, 'file')).toBe('');
+    expect(previousTemporaryInput(run, { ...draft, source_run_id: 'unrelated' }, 'count')).toBe('');
+    run.metadata = { plan: { inputs_validated: true } };
+    const values = Object.fromEntries(fields.map(f => [f.key, previousTemporaryInput(run, draft, f.key, f.type)]));
+    expect(temporaryInputPayload(fields, values)).toEqual(run.input_payload);
+  });
+
+  it('distinguishes a refreshed copy from a remote save, confirmation or restart', () => {
+    const edit = { base: draft, json: '{', inputs: { count: '0' } };
+    expect(draftHasConflict({ ...draft }, edit)).toBe(false);
+    for (const patch of [{ revision: 2 }, { source_run_id: 'other' }, { status: 'running' }]) {
+      expect(draftHasConflict({ ...draft, ...patch }, edit)).toBe(true);
+    }
+    expect(draftHasConflict({ ...draft, revision: 2 })).toBe(false);
+  });
+
+  it('stops polling rejected input snapshots even if later stages are pending', () => {
+    const run = workflowRun('failed', 'pending');
+    run.events = [{ event_id: '1', kind: 'run_inputs_rejected', summary: '缺少 file', source: 'test', payload: {} }];
+    expect(temporaryInputRejection(run)).toBe('缺少 file');
+    expect(workflowRunNeedsSync(run)).toBe(false);
+    expect(workflowStageCanRerun(run, run.stage_states[0])).toBe(false);
+  });
+});
 
 function workflowRun(status: string, stageStatus = 'committed'): WorkflowRun {
   return {

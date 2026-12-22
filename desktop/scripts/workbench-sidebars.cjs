@@ -43,6 +43,9 @@ module.exports = async function exerciseSidebars({win,wc,run,until,box,visible,c
   if (populated) {
     return require('./workbench-populated.cjs')({win,wc,run,until,box,visible,click,capture,key,field,resize,openFeature,noXOverflow});
   }
+  if (!web && process.argv.includes('--workflow-drafts')) {
+    return require('./workflow-drafts-e2e.cjs')({run,until,visible,click,capture,field,openFeature,noXOverflow});
+  }
   const checkTouch = async selector => {
     await visible(selector);
     const small = await run(s=>[...document.querySelectorAll(s)].filter(e=>e.checkVisibility()&&e.getClientRects().length)

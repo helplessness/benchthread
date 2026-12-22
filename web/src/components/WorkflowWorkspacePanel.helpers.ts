@@ -1,4 +1,4 @@
-import type { WorkflowProposal, WorkflowRun, WorkflowStageState } from '../api/client';
+import type { WorkflowDraft, WorkflowProposal, WorkflowRun, WorkflowStageState, WorkflowStageTemplate, WorkflowTemplate } from '../api/client';
 
 export type CandidateFieldRow = {
   id: string;
@@ -120,6 +120,102 @@ export function workflowInputPayloadFromDraft(value: string): Record<string, any
   return parsed as Record<string, any>;
 }
 
+export type TemporaryDraftEdit = {
+  base: WorkflowDraft;
+  json?: string;
+  // Keep the caret and undo stack intact after the server normalizes a valid edit.
+  syncedText?: string;
+  inputs?: Record<string, string>;
+  publishName?: string;
+  publishDescription?: string;
+  publishKey?: string;
+};
+
+export function draftHasConflict(draft: WorkflowDraft, edit?: TemporaryDraftEdit) {
+  return (!!draft.editor && draft.editor.base_revision !== (draft.definition?.revision ?? draft.revision))
+    || !!edit && (edit.base.revision !== draft.revision
+    || edit.base.source_run_id !== draft.source_run_id
+    || (edit.base.status === 'editing' && draft.status !== 'editing'));
+}
+
+type TemporaryInputField = { key: string; type: string; labels: string[] };
+
+/** Mirror the request bindings for form visibility. The server validates the actual snapshot. */
+export function temporaryInputFields(template: Pick<WorkflowTemplate, 'input_contract' | 'stage_defaults'> & {
+  stages: Pick<WorkflowStageTemplate, 'stage_id' | 'label' | 'input_contract'>[];
+}): TemporaryInputField[] {
+  const fields = new Map<string, TemporaryInputField>();
+  const bound = new Set(['target_description']);
+  const stages = Array.isArray(template?.stages) ? template.stages : [];
+  const contracts = [template, ...stages.map(stage => ({ ...template.stage_defaults, ...stage }))];
+  for (const item of contracts) {
+    const contract = item?.input_contract;
+    if (!contract) continue;
+    const label = 'stage_id' in item ? String(item.label || item.stage_id) : '流程';
+    let binding = '';
+    let legacy = false;
+    for (const list of ['required', 'optional']) {
+      for (const spec of Array.isArray(contract[list]) ? contract[list] : []) {
+        const key = String(typeof spec === 'string' ? spec : spec?.field || spec?.name || spec?.key || '').trim();
+        if (!key) continue;
+        if (spec.source === 'user_request') binding = key;
+        if (key === 'natural_language_request') legacy = true;
+        if (list !== 'required') continue;
+        const field = fields.get(key) || { key, type: '', labels: [] as string[] };
+        field.type ||= String(contract.properties?.[key]?.type || spec.type || '');
+        if (!field.labels.includes(label)) field.labels.push(label);
+        fields.set(key, field);
+      }
+    }
+    if (binding || legacy) bound.add(binding || 'natural_language_request');
+  }
+  return [...fields.values()].filter(field => !bound.has(field.key));
+}
+
+export function previousTemporaryInput(run: WorkflowRun | null, draft: WorkflowDraft, key: string, type = '') {
+  if (!run?.input_payload || run.run_id !== draft.source_run_id || !Object.prototype.hasOwnProperty.call(run.input_payload, key)) return '';
+  const value = run.input_payload[key];
+  if (value == null || (!run.metadata?.plan?.inputs_validated && value === draft.goal)) return '';
+  if (typeof value !== 'string') return JSON.stringify(value);
+  // Quote ambiguous untyped strings so an unchanged restart cannot turn "false" into false.
+  if (!type && (/^[\[\{"]/.test(value.trim()) || coerceCandidateValue(value) !== value)) return JSON.stringify(value);
+  return value;
+}
+
+export function temporaryInputPayload(fields: TemporaryInputField[], values: Record<string, string>) {
+  const missing = fields.filter(({ key }) => !Object.prototype.hasOwnProperty.call(values, key) || !values[key].trim());
+  if (missing.length) throw new Error('请补充' + missing.map(({ key, labels }) =>
+    `「${labels.join('、')}」所需的 ${key}`).join('、') + '。');
+  const entries = fields.map(({ key, type }) => {
+    const raw = values[key].trim();
+    let value: unknown = raw;
+    if ((!type && /^[\[\{"]/.test(raw)) || type === 'array' || type === 'object') {
+      try { value = JSON.parse(raw); }
+      catch { throw new Error(`请检查 ${key} 的 JSON 格式。`); }
+      if (type === 'array' && !Array.isArray(value)) throw new Error(`${key} 请填写 JSON 数组。`);
+      if (type === 'object' && (!value || typeof value !== 'object' || Array.isArray(value))) throw new Error(`${key} 请填写 JSON 对象。`);
+    } else if (type === 'integer' || type === 'number') {
+      value = Number(raw);
+      if (!Number.isFinite(value) || (type === 'integer' && !Number.isSafeInteger(value))) {
+        throw new Error(`${key} 请填写有效的${type === 'integer' ? '整数' : '数字'}。`);
+      }
+    } else if (type === 'boolean') {
+      if (!/^(true|false)$/i.test(raw)) throw new Error(`${key} 请填写 true 或 false。`);
+      value = raw.toLowerCase() === 'true';
+    } else if (!type && !/^-?0\d/.test(raw)) {
+      value = coerceCandidateValue(raw);
+    }
+    return [key, value];
+  });
+  return Object.fromEntries(entries);
+}
+
+export function temporaryInputRejection(run?: WorkflowRun | null) {
+  if (run?.status !== 'failed') return '';
+  const event = run.events?.find(item => item.kind === 'run_inputs_rejected');
+  return event ? event.summary || '运行参数无效' : '';
+}
+
 function normalizeEpochMs(value?: number | null) {
   const numeric = Number(value || 0);
   if (!numeric) return 0;
@@ -214,7 +310,7 @@ export function workflowStageCanRerun(
   run: WorkflowRun | null | undefined,
   stage: WorkflowStageState | null | undefined,
 ) {
-  if (!run || !stage || !workflowRunAllowsHistoryMutation(run)) return false;
+  if (!run || !stage || temporaryInputRejection(run) || !workflowRunAllowsHistoryMutation(run)) return false;
   const stageById = new Map(
     (Array.isArray(run.stage_states) ? run.stage_states : [])
       .map((item) => [item.stage_id, item] as const),
@@ -395,7 +491,7 @@ export function workflowFinalReport(run?: WorkflowRun | null) {
 }
 
 export function workflowRunNeedsSync(run?: WorkflowRun | null) {
-  if (!run) return false;
+  if (!run || temporaryInputRejection(run)) return false;
   const runStatus = String(run.status || '').trim().toLowerCase();
   const activeRunStatuses = new Set([
     'pending',

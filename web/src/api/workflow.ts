@@ -151,7 +151,24 @@ export type WorkflowStageEvidence = {
   counts: { evidence: number; validation_checks: number; artifacts: number };
 };
 
+export type WorkflowDefinition = {
+  revision: number;
+  kind: 'initial' | 'manual' | 'auto' | 'restore';
+  saved_at: number;
+  restored_from?: number;
+};
+export type WorkflowVersionSummary = WorkflowDefinition & { name: string; stage_count: number };
+export type WorkflowVersion = WorkflowDefinition & { name: string; template: WorkflowTemplate };
+
 export type WorkflowDraft = {
+  definition?: WorkflowDefinition;
+  has_other_unfinished_edit?: boolean;
+  editor?: {
+    base_revision: number;
+    inputs: Record<string, string>;
+    json_text?: string;
+    error?: string;
+  };
   draft_id: string;
   owner_user_id: string;
   session_id: string;
@@ -167,10 +184,16 @@ export type WorkflowDraft = {
   updated_at?: number;
 };
 
+export class WorkflowDraftConflict extends Error {}
+
 async function workflowDraftRequest(path: string, init?: RequestInit) {
   const resp = await fetch(`${API_BASE}${path}`, init);
   const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(workflowApiError(data, '临时 Workflow 操作失败'));
+  if (!resp.ok) {
+    const message = workflowApiError(data, '临时 Workflow 操作失败');
+    if (resp.status === 409 && data?.detail?.error === 'workflow_draft_revision_conflict') throw new WorkflowDraftConflict(message);
+    throw new Error(message);
+  }
   return data;
 }
 
@@ -196,6 +219,8 @@ export async function createWorkflowDraft(payload: WorkflowScope & {
 }
 
 export async function updateWorkflowDraft(draftId: string, payload: WorkflowScope & {
+  expected_revision: number;
+  inputs?: Record<string, string>;
   name: string; template: Record<string, any>;
 }): Promise<{ draft: WorkflowDraft }> {
   return workflowDraftRequest(`/api/workflow/drafts/${encodeURIComponent(draftId)}`, {
@@ -203,7 +228,42 @@ export async function updateWorkflowDraft(draftId: string, payload: WorkflowScop
   });
 }
 
+export async function autosaveWorkflowDraft(draftId: string, payload: WorkflowScope & {
+  expected_revision: number; json_text?: string; inputs: Record<string, string>;
+}): Promise<{ draft: WorkflowDraft }> {
+  return workflowDraftRequest(`/api/workflow/drafts/${encodeURIComponent(draftId)}/autosave`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(12000),
+  });
+}
+
+function versionsPath(draftId: string, scope: WorkflowScope, revision?: number) {
+  const params = new URLSearchParams(workflowScopeQuery(scope));
+  if (revision !== undefined) params.set('revision', String(revision));
+  return `/api/workflow/drafts/${encodeURIComponent(draftId)}/versions?${params}`;
+}
+
+export function listWorkflowVersions(draftId: string, scope: WorkflowScope): Promise<{
+  versions: WorkflowVersionSummary[]; revision: number; limit: number;
+}> {
+  return workflowDraftRequest(versionsPath(draftId, scope), { cache: 'no-store' });
+}
+
+export function getWorkflowVersion(draftId: string, scope: WorkflowScope, revision: number):
+    Promise<{ version: WorkflowVersion }> {
+  return workflowDraftRequest(versionsPath(draftId, scope, revision), { cache: 'no-store' });
+}
+
+export function restoreWorkflowDraft(draftId: string, payload: WorkflowScope & {
+  expected_revision: number; revision: number;
+}): Promise<{ draft: WorkflowDraft }> {
+  return workflowDraftRequest(`/api/workflow/drafts/${encodeURIComponent(draftId)}/restore`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  });
+}
+
 export async function confirmWorkflowDraft(draftId: string, payload: WorkflowScope & {
+  expected_revision: number;
   input_payload?: Record<string, any>;
 }): Promise<{ draft: WorkflowDraft; run: WorkflowRun; auto_continue_scheduled: boolean }> {
   invalidateWorkflowRunCache();
@@ -213,6 +273,7 @@ export async function confirmWorkflowDraft(draftId: string, payload: WorkflowSco
 }
 
 export async function restartWorkflowDraft(draftId: string, payload: WorkflowScope & {
+  expected_revision: number;
   input_payload?: Record<string, any>;
 }): Promise<{ draft: WorkflowDraft; run: WorkflowRun; auto_continue_scheduled: boolean }> {
   invalidateWorkflowRunCache();
@@ -221,8 +282,10 @@ export async function restartWorkflowDraft(draftId: string, payload: WorkflowSco
   });
 }
 
-export async function deleteWorkflowDraft(draftId: string, scope: WorkflowScope = {}) {
-  const query = workflowScopeQuery(scope);
+export async function deleteWorkflowDraft(draftId: string, scope: WorkflowScope & { expected_revision?: number } = {}) {
+  const params = new URLSearchParams(workflowScopeQuery(scope));
+  if (scope.expected_revision) params.set('expected_revision', String(scope.expected_revision));
+  const query = params.toString();
   return workflowDraftRequest(`/api/workflow/drafts/${encodeURIComponent(draftId)}${query ? `?${query}` : ''}`, { method: 'DELETE' });
 }
 

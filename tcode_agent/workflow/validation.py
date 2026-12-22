@@ -8,7 +8,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
-from .models import WorkflowRun, WorkflowStageTemplate
+from .clarifications import contract_items
+from .models import WorkflowRun, WorkflowStageTemplate, WorkflowTemplate
 
 
 def declared_review_decisions(stage, validator=None):
@@ -72,19 +73,6 @@ class WorkflowValidationReport:
         return payload
 
 
-def _contract_required_fields(contract: dict[str, Any]) -> list[str]:
-    required: list[str] = []
-    for item in (contract or {}).get("required", []) or []:
-        if isinstance(item, dict):
-            value = item.get("field") or item.get("name") or item.get("key")
-        else:
-            value = item
-        normalized = str(value or "").strip()
-        if normalized and normalized not in required:
-            required.append(normalized)
-    return required
-
-
 def _has_value(value: Any) -> bool:
     if value is None:
         return False
@@ -93,6 +81,47 @@ def _has_value(value: Any) -> bool:
     if isinstance(value, (list, tuple, set, dict)):
         return bool(value)
     return True
+
+
+def missing_workflow_inputs(contract: dict[str, Any], payload: dict[str, Any]) -> list[str]:
+    fields = dict.fromkeys(item["field"] for item in contract_items(contract, "required"))
+    return [key for key in fields if not _has_value(payload.get(key))]
+
+
+def validate_workflow_inputs(template: WorkflowTemplate, payload: dict[str, Any]) -> WorkflowValidationReport:
+    """Check run-level inputs before dispatch, without requiring future stage commits."""
+    checks = []
+    contracts = [("", "流程", template.input_contract)]
+    contracts.extend((s.stage_id, s.label, s.input_contract) for s in template.stages)
+    for stage_id, label, contract in contracts:
+        missing = missing_workflow_inputs(contract, payload)
+        invalid = {}
+        properties = contract.get("properties") or {}
+        for item in contract_items(contract, "required"):
+            key = item["field"]
+            spec = properties.get(key) if isinstance(properties, dict) else None
+            expected = (spec.get("type") if isinstance(spec, dict) else None) or item.get("type")
+            if (key not in missing and expected in ("integer", "number", "boolean", "string", "object", "array")
+                    and not _json_type_matches(payload[key], expected)):
+                invalid[key] = expected
+        if not missing and not invalid:
+            continue
+        issues = []
+        if missing:
+            issues.append("缺少 " + "、".join(missing))
+        if invalid:
+            issues.extend(f"{key} 应为 {expected}" for key, expected in invalid.items())
+        where = f"节点「{label}」（{stage_id}）" if stage_id else label
+        checks.append(WorkflowValidationCheck(
+            validator="input_contract", ok=False,
+            code="missing_stage_inputs" if missing else "invalid_input_type",
+            message=f"{where}{'，'.join(issues)}",
+            evidence={"stage_id": stage_id, "missing_inputs": missing, "invalid_types": invalid},
+        ))
+    return WorkflowValidationReport(
+        ok=not checks, phase="input", checks=checks,
+        summary="。".join(item.message for item in checks),
+    )
 
 
 def validate_stage_inputs(run: WorkflowRun, stage: WorkflowStageTemplate) -> WorkflowValidationReport:
@@ -112,11 +141,7 @@ def validate_stage_inputs(run: WorkflowRun, stage: WorkflowStageTemplate) -> Wor
         )
     )
 
-    missing_inputs = [
-        field_name
-        for field_name in _contract_required_fields(stage.input_contract)
-        if not _has_value((run.input_payload or {}).get(field_name))
-    ]
+    missing_inputs = missing_workflow_inputs(stage.input_contract, run.input_payload or {})
     checks.append(
         WorkflowValidationCheck(
             validator="input_contract",

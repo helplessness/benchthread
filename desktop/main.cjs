@@ -90,6 +90,32 @@ function requestQuit(reason) {
   app.quit();
 }
 
+// The renderer's debounce can still be pending when the native Quit menu is
+// clicked. Let it finish while the original backend, port and cookie are live.
+async function flushWorkflowEdits({interactive = true} = {}) {
+  if (!origin || !window || window.isDestroyed() || window.webContents.isCrashed()
+      || !window.webContents.getURL().startsWith(origin + '/desktop.html')) return true;
+  let timer;
+  try {
+    const saved = await Promise.race([
+      window.webContents.executeJavaScript(`(async () => {
+        const pending = [];
+        window.dispatchEvent(new CustomEvent('tcode-workflow-flush', {detail: pending}));
+        return (await Promise.all(pending)).every(Boolean);
+      })()`).catch(() => false),
+      new Promise(resolve => { timer = setTimeout(() => resolve(false), 5000); }),
+    ]);
+    if (saved || !interactive || backgroundTest || window.isDestroyed()) return true;
+    const prompt = await dialog.showMessageBox(window, {
+      type: 'warning', message: '工作流草稿尚未保存',
+      detail: '继续操作可能丢失最新编辑。可先返回检查版本冲突或重试保存。',
+      buttons: ['返回检查', '放弃未保存的编辑并继续'], defaultId: 0, cancelId: 0,
+    });
+    if (prompt.response === 0) showWindow();
+    return prompt.response === 1;
+  } finally { clearTimeout(timer); }
+}
+
 function computerPreview() {
   const preview = computer?.preview();
   if (!preview) return null;
@@ -675,11 +701,16 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
   });
   app.on('window-all-closed', () => {});
   app.on('before-quit', event => {
-    if (quitting) return;
     event.preventDefault();
+    if (quitting) return;
     quitting = true;
     recordLifecycle('before_quit', { reason: quitReason || 'app_event' });
     void (async () => {
+      if (!await flushWorkflowEdits({interactive: !quitReason.startsWith('signal_') && quitReason !== 'parent_eof'})) {
+        quitting = false;
+        quitReason = '';
+        return;
+      }
       await backend?.stop();
       await computer?.stop();
       await browser?.stop();
@@ -897,7 +928,7 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
         { label: '查看启动日志', click: () => shell.showItemInFolder(logPath) },
         { label: '重启本地服务…', click: async () => {
           const result = await dialog.showMessageBox(window, { message: '重启本地服务？', detail: '本地执行会中断。此操作不发送远程任务取消请求。', buttons: ['重启', '取消'], defaultId: 1, cancelId: 1 });
-          if (result.response === 0) void start();
+          if (result.response === 0 && await flushWorkflowEdits()) void start();
         } },
         { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' },
         { type: 'separator' }, { label: '退出 TCode', accelerator: 'Command+Q', click: () => app.quit() },

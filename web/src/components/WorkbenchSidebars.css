@@ -752,8 +752,70 @@ html.studio-theme .studio-shell .side-chat-messages { min-height: 64px }
   color:var(--bench-muted); font-size:12px;
 }
 .studio-shell .bench-workflow .workflow-temporary-meta>div:first-child { flex-wrap:wrap; overflow-wrap:anywhere }
-.studio-shell .bench-workflow .workflow-temporary-actions button:not(.danger) { color:var(--bench-text); background:var(--bench-side); border-color:var(--bench-edge) }
-.studio-shell .bench-workflow .workflow-temporary-actions button:not(.danger):enabled:hover { color:var(--bench-accent); background:var(--bench-hover) }
+.studio-shell .bench-workflow .workflow-draft-save {
+  display:flex; flex-wrap:wrap; align-items:center; gap:6px; min-height:20px; margin-top:5px;
+}
+.studio-shell .bench-workflow .workflow-draft-feedback {
+  font-size:12px; color:var(--bench-accent); overflow-wrap:anywhere; margin:6px 0;
+}
+.studio-shell .bench-workflow .workflow-draft-history {
+  border-top:1px solid var(--bench-line); padding-top:9px; min-width:0; overflow-wrap:anywhere;
+}
+.studio-shell .bench-workflow .workflow-draft-history select {
+  display:block; width:100%; max-width:100%; margin:9px 0; font-size:12px; text-overflow:ellipsis;
+  background:var(--bench-bg); color:var(--bench-text); border:1px solid var(--bench-edge); padding:6px; border-radius:6px;
+}
+.studio-shell .bench-workflow .workflow-draft-history :is(p,small) {
+  display:block; margin-top:6px; color:var(--bench-muted); font-size:12px; line-height:1.55;
+}
+.studio-shell .bench-workflow .workflow-draft-history pre {
+  max-height:235px; overflow:auto; margin:6px 0; background:var(--bench-bg); color:var(--bench-text);
+  font:12px/1.5 ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:anywhere; padding:8px;
+}
+.studio-shell .bench-workflow :is(.workflow-draft-save,.workflow-draft-history,.workflow-draft-warning) button {
+  font-size:12px; padding:5px 9px; border-radius:7px; border:1px solid var(--bench-edge);
+  color:var(--bench-accent); background:var(--bench-bg);
+}
+.studio-shell .bench-workflow :is(.workflow-draft-save,.workflow-draft-history,.workflow-draft-warning) button:hover {
+  background:var(--bench-hover);
+}
+.studio-shell .bench-workflow .workflow-draft-history button { margin-top:9px }
+.studio-shell .bench-workflow .workflow-draft-warning button { margin:4px 0 0 4px }
+.studio-shell .bench-workflow .workflow-draft-warning {
+  margin-top:10px; padding:6px 10px; border-inline-start:3px solid var(--bench-accent);
+  background:var(--bench-hover); font-size:12px; line-height:1.6; overflow-wrap:anywhere;
+}
+.studio-shell .bench-workflow .workflow-draft-inputs {
+  display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr)); gap:10px;
+  margin-top:12px; min-width:0; border:0; padding:0; font-size:12px;
+}
+.studio-shell .bench-workflow .workflow-draft-inputs legend { margin-bottom:6px; color:var(--bench-muted) }
+.studio-shell .bench-workflow .workflow-draft-inputs label {
+  display:flex; flex-direction:column; gap:3px; min-width:0; overflow-wrap:anywhere;
+}
+.studio-shell .bench-workflow :is(.workflow-draft-inputs small,.workflow-temporary-meta>small,
+    .workflow-temporary-run__heading small,.workflow-temporary-run__heading span,.workflow-temporary-run__stages small) {
+  color:var(--bench-muted); font-size:11px;
+}
+.studio-shell .bench-workflow .workflow-draft-inputs input {
+  width:100%; min-width:0; margin-top:auto; padding:7px 9px; background:var(--bench-side); border:1px solid var(--bench-edge);
+  border-radius:6px; color:var(--bench-text); font:inherit;
+}
+.studio-shell .bench-workflow .workflow-draft-inputs input:focus { outline:1px solid var(--bench-accent) }
+.studio-shell .bench-workflow :is(.workflow-temporary-actions,.workflow-temporary-run) button:where(:not(.danger,.bench-primary)) {
+  color:var(--bench-text); background:var(--bench-side); border-color:var(--bench-edge); font-size:12px; min-height:32px;
+}
+.studio-shell .bench-workflow :is(.workflow-temporary-actions,.workflow-temporary-run) button:where(:not(.danger,.bench-primary)):enabled:hover {
+  color:var(--bench-accent); background:var(--bench-hover);
+}
+.studio-shell .bench-workflow :is(.workflow-temporary-run__heading strong,.workflow-temporary-run__stages span) {
+  color:var(--bench-text); font-size:12px;
+}
+.studio-shell .bench-workflow :is(.workflow-temporary-run__stages>div,.workflow-publish-form) { border-color:var(--bench-line) }
+.studio-shell .bench-workflow :is(.workflow-temporary-json,.workflow-publish-form,.workflow-publish-form input,.workflow-publish-form textarea) {
+  color:var(--bench-text); background:var(--bench-bg); border-color:var(--bench-edge); min-width:0;
+}
+.studio-shell .bench-workflow .workflow-publish-form label { color:var(--bench-muted); font-size:12px; min-width:0 }
 .studio-shell .bench-issue-row {
   display:grid; width:100%; grid-template-columns:minmax(0,1fr) auto; gap:8px; padding:10px 12px;
   align-items:center; text-align:start; background:var(--bench-bg); border:1px solid var(--bench-line);
@@ -846,7 +908,7 @@ html.studio-theme .studio-shell .side-chat-messages { min-height: 64px }
   .studio-shell .bench-board-column article>button>div:nth-child(3) { margin-top:6px }
   .studio-shell .bench-board-column article>button h2 { margin-top:6px; font-size:14px; line-height:1.5 }
 }
-.studio-shell .bench-workflow .workflow-temporary-actions button.danger {
+.studio-shell .bench-workflow :is(.workflow-temporary-actions,.workflow-temporary-run) button.danger {
   background:var(--bench-bg); color:var(--tcode-danger); border-color:color-mix(in srgb,var(--tcode-danger) 40%,transparent);
 }
 

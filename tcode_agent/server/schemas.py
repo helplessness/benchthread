@@ -240,18 +240,43 @@ class WorkflowDraftCreateRequest(BaseModel):
 
 
 class WorkflowDraftUpdateRequest(BaseModel):
+    expected_revision: int = Field(ge=1, strict=True)
     name: str
     template: dict[str, Any]
+    inputs: Optional[dict[str, str]] = None
     session_id: Optional[str] = None
     workdir_name: Optional[str] = None
     workdir_path: Optional[str] = None
+
+
+class WorkflowDraftEditorRequest(BaseModel):
+    expected_revision: int = Field(ge=1, strict=True)
+    session_id: str = Field(min_length=1, pattern=r"\S")
+    workdir_name: Optional[str] = None
+    workdir_path: Optional[str] = None
+
+
+class WorkflowDraftAutosaveRequest(WorkflowDraftEditorRequest):
+    json_text: Optional[str] = None
+    inputs: dict[str, str]
+
+
+class WorkflowDraftRestoreRequest(WorkflowDraftEditorRequest):
+    revision: int = Field(ge=1, strict=True)
+
+
+class WorkflowDraftRunRequest(BaseModel):
+    expected_revision: int = Field(ge=1, strict=True)
+    session_id: Optional[str] = None
+    workdir_name: Optional[str] = None
+    workdir_path: Optional[str] = None
+    input_payload: Optional[dict[str, Any]] = None
 
 
 class WorkflowDraftActionRequest(BaseModel):
     session_id: Optional[str] = None
     workdir_name: Optional[str] = None
     workdir_path: Optional[str] = None
-    input_payload: Optional[dict[str, Any]] = None
     template_key: Optional[str] = None
     display_name: Optional[str] = None
     description: Optional[str] = None
