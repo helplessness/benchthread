@@ -257,6 +257,10 @@ class Access:
                 return self._status(db, job)
             if action == 'rotate':
                 return self._issue(db, job)
+            if body.get('only_uncomputed'):
+                # Check and release within the same transaction. A racing publish
+                # must never be revoked by a stale negative receipt.
+                require(job['state'] in ('reading', 'revoked'), 409, 'grant_not_reading')
             return self._revoke(db, job)
         if action in ('pin', 'release', 'delete'):
             row = objects.find(self.store, db, self.scope, body.get('ref'))

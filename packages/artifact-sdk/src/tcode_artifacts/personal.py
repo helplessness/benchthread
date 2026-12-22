@@ -102,10 +102,18 @@ class PersonalTasks:
         require(job['state'] == 'reading', 409, 'grant_closed')
         return job['id']
 
-    def lease(self, owner, execution, grant):
+    def _binding(self, owner, execution, grant):
         access = _owner_access(self.repository, self.tokens, owner)
         require(fingerprint(access.scope, execution, 1) == grant, 403, 'wrong_binding')
-        params = dict(binding=access.binding, id=grant)
+        return access, dict(binding=access.binding, id=grant)
+
+    def release_failed(self, owner, execution, grant):
+        """Release only an uncomputed personal grant after a durable negative receipt."""
+        access, params = self._binding(owner, execution, grant)
+        access.invoke('revoke', dict(params, only_uncomputed=True))
+
+    def lease(self, owner, execution, grant):
+        access, params = self._binding(owner, execution, grant)
         job = access.invoke('job', params)
         if job['state'] == 'published':
             return job['transfer']['ref'], None
