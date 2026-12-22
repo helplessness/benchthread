@@ -91,6 +91,9 @@ mcp.*.local.json
 .tcode-local/
 /.tcode-local copy/
 /tests/*
+!/tests/p0/
+/tests/p0/*
+!/tests/p0/test_feishu.py
 !/tests/test_plugin_panels.py
 !/tests/test_async_resume.py
 !/tests/test_goal_mode.py

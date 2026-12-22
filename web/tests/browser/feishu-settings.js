@@ -18,6 +18,8 @@ await page.route('**/api/**', async route => {
     if (method === 'DELETE') {actions.push({method});state={...state,configured:false,app_id:'',secret_configured:false,bound:false,enabled:false,status:'stopped'};}
     await route.fulfill({json:state});return;
   }
+  if(path==='/api/feishu/diagnostics'){await route.fulfill({json:{messages:[]}});return;}
+  if(path==='/api/feishu/check'){await route.fulfill({json:{started_at:Date.now()/1000,checks:[{name:'飞书鉴权',status:'ok',detail:'已核对机器人身份。'}]}});return;}
   if(path==='/api/feishu/start'){state={...state,enabled:true,status:'listening'};await route.fulfill({json:state});return;}
   if(path==='/api/feishu/binding-code'){await route.fulfill({json:{command:'/bind fixture-code',expires_at:Date.now()/1000+600}});return;}
   if(path==='/api/workdirs'){await route.fulfill({json:{workdirs:[{name:'研究空间一',workspace_id:'ws1'},{name:'研究空间二',workspace_id:'ws2'}]}});return;}
@@ -48,6 +50,8 @@ await expect(page.getByLabel('复制以下完整命令，私聊发送给机器�
 state={...state,bound:true,sender_id:'ou_fixture',status:'receiving',last_event_at:Date.now()/1000};
 await expect(page.locator('.feishu-bound-identity')).toContainText('ou_fixture',{timeout:10000});
 await expect(page.getByLabel('复制以下完整命令，私聊发送给机器人')).toHaveCount(0);
+await page.getByRole('button',{name:'开始自检'}).click();
+await expect(page.locator('.feishu-checks')).toContainText('/ping');
 await page.getByRole('button',{name:'删除配置',exact:true}).click();
 await expect(page.getByRole('heading',{name:'删除飞书接入配置？'})).toBeVisible();
 await page.getByRole('button',{name:'取消',exact:true}).click();

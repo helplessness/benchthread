@@ -11,6 +11,7 @@ from pathlib import Path
 import secrets
 import shutil
 import sqlite3
+import tempfile
 import time
 import uuid
 
@@ -18,7 +19,9 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from .auth import require_current_user
-from .feishu_runtime import Binding, FeishuConfig, FeishuService, LarkCLI, Store, stable_id
+from . import feishu_diagnostics as diagnostics
+from .feishu_registration import Registrations
+from .feishu_runtime import Binding, FeishuConfig, FeishuService, LarkCLI, Store, receipt_scope, stable_id
 from .state import ServerState
 
 router = APIRouter(prefix="/api/feishu", tags=["feishu"])
@@ -36,8 +39,14 @@ class Setup(BaseModel):
     model_config = ConfigDict(extra="forbid")
     app_id: str = Field(pattern=r"^cli_[A-Za-z0-9_-]+$", max_length=100)
     app_secret: SecretStr | None = None
+    registration_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{32}$")
     workspace_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$", max_length=128)
     chats: list[str] = Field(default_factory=list, max_length=30)
+
+
+class ScanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    app_id: str = Field(default="", pattern=r"^cli_[A-Za-z0-9_-]+$", max_length=100)
 
 
 class Manager:
@@ -63,6 +72,8 @@ class Manager:
         self.services: dict[str, FeishuService] = {}
         self.errors: dict[str, str] = {}
         self.mutation = asyncio.Lock()
+        self.registrations = Registrations()
+        self._short_root: tempfile.TemporaryDirectory | None = None
 
     def get(self, owner: str) -> dict:
         row = self.db.execute("SELECT data FROM integrations WHERE owner=?", (owner,)).fetchone()
@@ -75,7 +86,18 @@ class Manager:
                 (owner, data["app_id"], json.dumps(data)))
 
     def cli(self, data: dict) -> LarkCLI:
-        return LarkCLI(os.environ.get("TCODE_LARK_CLI", "lark-cli"), self.root / data["profile"])
+        directory = self.root / data["profile"]
+        # The CLI places its Unix socket under the profile. macOS limits the
+        # complete path to 103 bytes; Application Support alone can exceed that.
+        socket = directory / "events" / data.get("app_id", "cli_0000000000000000") / "bus.sock"
+        if os.name == "posix" and len(os.fsencode(socket)) > 103:
+            if self._short_root is None:
+                self._short_root = tempfile.TemporaryDirectory(prefix="tc-", dir="/tmp")
+            alias = Path(self._short_root.name) / stable_id(str(directory))[:16]
+            if not alias.is_symlink():
+                alias.symlink_to(directory.absolute(), target_is_directory=True)
+            directory = alias
+        return LarkCLI(os.environ.get("TCODE_LARK_CLI", "lark-cli"), directory)
 
     def public(self, owner: str) -> dict:
         data = self.get(owner)
@@ -90,6 +112,33 @@ class Manager:
             "error": self.errors.get(owner, ""), "permissions": PERMISSIONS,
             "permissions_status": "manual_check_required",
         }
+
+    @staticmethod
+    def scope(data: dict) -> str:
+        binding = Binding(tenant_id=data["tenant_id"], user_id=data["user_id"], workspace_id=data["workspace_id"])
+        return receipt_scope(data["generation"] + ":", binding, data.get("sender", ""))
+
+    def receipts(self, owner: str) -> list[dict]:
+        data = self.get(owner)
+        if not data:
+            return []
+        scope = self.scope(data)
+        service = self.services.get(owner)
+        if service:
+            return diagnostics.recent(service.store.db, scope)
+        # Stopping the listener must not hide the last delivery. Do not acquire
+        # the consumer lock or run migrations when viewing a stopped connection.
+        path = self.root.parent / ("feishu-" + data["app_id"] + ".sqlite")
+        if not path.is_file():
+            return []
+        db = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=1)
+        try:
+            db.row_factory = sqlite3.Row
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='message_receipts'").fetchone():
+                return []
+            return diagnostics.recent(db, scope)
+        finally:
+            db.close()
 
     def intercept(self, owner: str, event: dict) -> bool:
         text = event.get("content")
@@ -113,6 +162,8 @@ class Manager:
                 self.save(owner, data)
                 self.services[owner].config.users = {data["sender"]: Binding(
                     tenant_id=data["tenant_id"], user_id=data["user_id"], workspace_id=data["workspace_id"])}
+                self.services[owner].diagnostic_scope = self.scope(data)
+                self.services[owner].history_retrying = False
         return True
 
     async def stop(self, owner: str) -> None:
@@ -136,6 +187,7 @@ class Manager:
         store = Store(self.root.parent / ("feishu-" + data["app_id"] + ".sqlite"))
         service = FeishuService(config, store, transport=transport)
         service.namespace = data["generation"] + ":"
+        service.diagnostic_scope = self.scope(data)
         service.on_event = lambda event: self.intercept(owner, event)
         self.services[owner] = service
         try:
@@ -146,8 +198,12 @@ class Manager:
         self.errors.pop(owner, None)
 
     async def close(self) -> None:
+        for owner in list(self.registrations.pending):
+            self.registrations.discard(owner)
         for owner in list(self.services):
             await self.stop(owner)
+        if self._short_root:
+            self._short_root.cleanup()
         self.db.close()
         self.lease.close()
 
@@ -165,9 +221,13 @@ def manager() -> Manager:
     return _manager
 
 
+def owner_key(tenant: str, user: str) -> str:
+    return stable_id(json.dumps([tenant, user]))
+
+
 def owner_of(request: Request) -> tuple[str, object]:
     user = require_current_user(request)
-    return stable_id(json.dumps([user.tenant_id, user.user_id])), user
+    return owner_key(user.tenant_id, user.user_id), user
 
 
 @router.get("")
@@ -177,9 +237,64 @@ async def status(request: Request, response: Response):
     return manager().public(owner)
 
 
+@router.get("/diagnostics")
+async def message_diagnostics(request: Request, response: Response):
+    from .agui_api import _workspace_path
+    owner, user = owner_of(request)
+    response.headers["Cache-Control"] = "no-store"
+    m = manager()
+    data = m.get(owner)
+    if data:
+        _workspace_path(user, data["workspace_id"])
+    service = m.services.get(owner)
+    return {"messages": m.receipts(owner), "history_retrying": bool(service and service.history_retrying)}
+
+
+@router.post("/check")
+async def check_connection(request: Request, response: Response):
+    from .agui_api import _workspace_path
+    owner, user = owner_of(request)
+    response.headers["Cache-Control"] = "no-store"
+    m = manager()
+    data = m.get(owner)
+    if not data:
+        raise HTTPException(409, "请先保存飞书应用。")
+    try:
+        _workspace_path(user, data["workspace_id"])
+        workspace = data["workspace_id"]
+    except HTTPException:
+        workspace = ""
+    service = m.services.get(owner)
+    config = FeishuConfig(app_id=data["app_id"], bot_id=data["bot_id"])
+    result = await diagnostics.check(m.cli(data), config, service, workspace, bool(data.get("sender")))
+    if m.get(owner) != data or m.services.get(owner) is not service:
+        raise HTTPException(409, "检查期间连接发生变化，请重新自检。")
+    return result
+
+
+@router.post("/registrations")
+async def start_registration(request: Request, response: Response, payload: ScanRequest | None = None):
+    owner, _ = owner_of(request)
+    response.headers["Cache-Control"] = "no-store"
+    return await manager().registrations.begin(owner, payload.app_id if payload else "")
+
+
+@router.post("/registrations/{attempt}/poll")
+async def poll_registration(attempt: str, request: Request, response: Response):
+    owner, _ = owner_of(request)
+    response.headers["Cache-Control"] = "no-store"
+    return await manager().registrations.poll(owner, attempt)
+
+
+@router.delete("/registrations/{attempt}")
+async def cancel_registration(attempt: str, request: Request):
+    owner, _ = owner_of(request)
+    manager().registrations.discard(owner, attempt)
+    return {"cancelled": True}
+
+
 @router.put("")
 async def configure(payload: Setup, request: Request):
-    import re
     from .agui_api import _workspace_path
     owner, user = owner_of(request)
     _workspace_path(user, payload.workspace_id)
@@ -193,6 +308,11 @@ async def configure(payload: Setup, request: Request):
         if collision:
             raise HTTPException(409, "此应用已被其他 TCode 账号配置，请使用独立应用")
         secret = payload.app_secret.get_secret_value() if payload.app_secret else ""
+        if payload.registration_id:
+            item = m.registrations.require(owner, payload.registration_id)
+            if secret or not item.secret or item.app_id != payload.app_id:
+                raise HTTPException(409, "请使用本次扫码已授权的应用，或切换到手动填写。")
+            secret = item.secret.get_secret_value()
         if not secret and (not old or old["app_id"] != payload.app_id):
             raise HTTPException(422, "首次配置或更换应用时必须填写 App Secret")
         if len(secret) > 512 or any(c in secret for c in "\r\n\x00"):
@@ -200,7 +320,7 @@ async def configure(payload: Setup, request: Request):
         profile = uuid.uuid4().hex if secret else old["profile"]
         directory = m.root / profile
         try:
-            cli = m.cli({"profile": profile})
+            cli = m.cli({"profile": profile, "app_id": payload.app_id})
             if secret:
                 await verify_secret(payload.app_id, secret)
                 directory.mkdir(mode=0o700)
@@ -224,10 +344,18 @@ async def configure(payload: Setup, request: Request):
             bot_id = info.get("bot", {}).get("open_id", "")
             if info.get("code") != 0 or not re.fullmatch(r"ou_[A-Za-z0-9_-]+", bot_id):
                 raise ValueError("Bot information unavailable")
-        except Exception:
+        except (Exception, asyncio.CancelledError) as exc:
             if secret:
                 shutil.rmtree(directory, ignore_errors=True)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise HTTPException(400, "鉴权未通过。检查 App ID、App Secret、机器人能力和平台访问策略；确认服务端已安装 lark-cli。原配置未修改。") from None
+        if payload.registration_id:
+            try:
+                m.registrations.require(owner, payload.registration_id)
+            except HTTPException:
+                shutil.rmtree(directory, ignore_errors=True)
+                raise
         same_app = old.get("app_id") == payload.app_id
         data = dict(app_id=payload.app_id, bot_id=bot_id, profile=profile,
                     workspace_id=payload.workspace_id, chats=list(dict.fromkeys(payload.chats)),
@@ -245,6 +373,9 @@ async def configure(payload: Setup, request: Request):
             m.save(owner, data)
             if hot_update and service:
                 service.config.chats = data["chats"]
+                if service.diagnostic_scope != m.scope(data) or old["chats"] != data["chats"]:
+                    service.history_retrying = False
+                service.diagnostic_scope = m.scope(data)
                 service.config.users = {data["sender"]: Binding(
                     tenant_id=data["tenant_id"], user_id=data["user_id"],
                     workspace_id=data["workspace_id"])} if data["sender"] else {}
@@ -260,11 +391,12 @@ async def configure(payload: Setup, request: Request):
                         m.errors[owner] = "原配置已恢复，但连接恢复失败，请重新连接。"
             if secret:
                 shutil.rmtree(directory, ignore_errors=True)
-            raise HTTPException(400, "配置更新失败，原配置已保留；请检查连接状态后重试。") from None
+            raise HTTPException(400, "配置更新失败，原配置已保留，请检查连接状态后重试。") from None
         if not same_app:
             with m.db:
                 m.db.execute("UPDATE integrations SET code_hash='',code_expires=0 WHERE owner=?", (owner,))
         m.errors.pop(owner, None)
+        m.registrations.discard(owner, payload.registration_id)
         if old.get("profile") and old["profile"] != profile:
             shutil.rmtree(m.root / old["profile"], ignore_errors=True)
         return m.public(owner)
@@ -287,6 +419,7 @@ async def delete_configuration(request: Request):
     owner, _ = owner_of(request)
     m = manager()
     async with m.mutation:
+        m.registrations.discard(owner)
         data = m.get(owner)
         service = m.services.get(owner)
         if service:
@@ -364,6 +497,7 @@ async def unbind(request: Request):
     owner, _ = owner_of(request)
     m = manager()
     async with m.mutation:
+        m.registrations.discard(owner)
         data = m.get(owner)
         if data:
             service = m.services.get(owner)

@@ -17,6 +17,7 @@ import hashlib
 import tempfile
 from pathlib import Path
 
+from . import feishu_diagnostics as diagnostics
 from . import feishu_media as media
 from ..runtime.sandbox.native_python import native_python_executable
 
@@ -51,6 +52,10 @@ class FeishuConfig(BaseModel):
 
 def stable_id(value: str) -> str:
     return uuid.uuid5(uuid.NAMESPACE_URL, "tcode-feishu:" + value).hex
+
+
+def receipt_scope(namespace: str, binding: Binding, sender: str) -> str:
+    return stable_id(namespace + binding.model_dump_json() + ":" + sender)
 
 
 def display_title(text: str) -> str:
@@ -101,9 +106,13 @@ class Store:
             ("outbox", "asset", "TEXT NOT NULL DEFAULT ''"),
             ("outbox", "remote_message_id", "TEXT NOT NULL DEFAULT ''"),
             ("outbox", "uploaded_key", "TEXT NOT NULL DEFAULT ''"),
+            ("outbox", "request_id", "TEXT NOT NULL DEFAULT ''"),
+            ("outbox", "stage", "TEXT NOT NULL DEFAULT ''"),
+            ("outbox", "sent_at", "REAL NOT NULL DEFAULT 0"),
         ):
             if column not in {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        diagnostics.initialize(self.db)
         self.assets = path.with_suffix('.assets')
         self.db.commit()
         os.chmod(path, 0o600)
@@ -126,31 +135,38 @@ class Store:
     def set_cursor(self, key: str, value: str) -> None:
         self.execute("INSERT OR REPLACE INTO cursors VALUES (?,?)", (key, value))
 
-    def notify(self, conversation: dict, key: str, text: str, target: str = "") -> None:
+    def notify(self, conversation: dict, key: str, text: str, target: str = "", *, request_id: str = "") -> None:
         # A small fixed chunk stays under Feishu's text byte limit even in Chinese.
+        if key.startswith(("ack:", "failure:")):
+            request_id = key.split(":", 1)[1]
         with self.db:
             for index, start in enumerate(range(0, len(text), 2500)):
                 self.db.execute(
-                    "INSERT OR IGNORE INTO outbox(id,conversation,target,text) VALUES (?,?,?,?)",
+                    "INSERT OR IGNORE INTO outbox(id,conversation,target,text,request_id) VALUES (?,?,?,?,?)",
                     (stable_id(key + f":{index}"), conversation["key"],
-                     target or conversation["target"], text[start:start + 2500]),
+                     target or conversation["target"], text[start:start + 2500], request_id),
                 )
 
-    def progress(self, conversation: dict, message_id: str, text: str, done: bool = False, result_key: str = "") -> None:
+    def progress(self, conversation: dict, message_id: str, text: str, done: bool = False,
+                 result_key: str = "", *, stage: str = "") -> None:
         key = 'task-status:' + message_id
         with self.db:
-            self.db.execute('INSERT OR IGNORE INTO outbox(id,conversation,target,text,task_done) VALUES (?,?,?,?,?)',
-                            (key, conversation['key'], message_id if conversation['direct'] else conversation['target'], text[:2500], int(done)))
-            self.db.execute("UPDATE outbox SET text=?,task_done=?,status='pending' WHERE id=? AND task_done=0 AND (text<>? OR task_done<>?)",
-                            (text[:2500], int(done), key, text[:2500], int(done)))
+            self.db.execute("""INSERT OR IGNORE INTO outbox(id,conversation,target,text,task_done,request_id,stage)
+                            VALUES (?,?,?,?,?,?,?)""",
+                            (key, conversation['key'], message_id if conversation['direct'] else conversation['target'],
+                             text[:2500], int(done), message_id, stage))
+            self.db.execute("""UPDATE outbox SET text=?,task_done=?,status='pending',stage=?,request_id=?
+                            WHERE id=? AND task_done=0 AND (text<>? OR task_done<>?)""",
+                            (text[:2500], int(done), stage, message_id, key, text[:2500], int(done)))
             if result_key:
                 # Persist final selection and overflow together with the replacement.
                 self.db.execute("INSERT OR REPLACE INTO cursors VALUES (?,?)", (result_key, '1'))
                 for index, start in enumerate(range(2500, len(text), 2500)):
-                    self.db.execute("INSERT OR IGNORE INTO outbox(id,conversation,target,text) VALUES (?,?,?,?)",
-                                    (stable_id('task-remainder:' + message_id + f':{index}'), conversation['key'], conversation['target'], text[start:start + 2500]))
+                    self.db.execute("INSERT OR IGNORE INTO outbox(id,conversation,target,text,request_id) VALUES (?,?,?,?,?)",
+                                    (stable_id('task-remainder:' + message_id + f':{index}'), conversation['key'],
+                                     conversation['target'], text[start:start + 2500], message_id))
 
-    def attach(self, conversation: dict, key: str, name: str, data: bytes, kind: str) -> None:
+    def attach(self, conversation: dict, key: str, name: str, data: bytes, kind: str, *, request_id: str = "") -> None:
         self.assets.mkdir(mode=0o700, exist_ok=True)
         destination = self.assets / key
         with tempfile.NamedTemporaryFile(dir=self.assets, delete=False) as f:
@@ -164,8 +180,8 @@ class Store:
                 temporary.unlink(missing_ok=True)
         asset = json.dumps(dict(path=str(destination), name=media.safe_name(name), kind=kind,
                                sha256=hashlib.sha256(data).hexdigest()))
-        self.execute("INSERT OR IGNORE INTO outbox(id,conversation,target,text,asset) VALUES (?,?,?,?,?)",
-                     (key, conversation['key'], conversation['target'], '', asset))
+        self.execute("INSERT OR IGNORE INTO outbox(id,conversation,target,text,asset,request_id) VALUES (?,?,?,?,?,?)",
+                     (key, conversation['key'], conversation['target'], '', asset, request_id))
 
 
 class LarkCLI:
@@ -241,9 +257,11 @@ class LarkCLI:
             return message_id
         body['uuid'] = stable_id(key)
         if conversation['direct']:
-            body['receive_id'] = conversation['chat']
+            recipient = conversation.get("notify_open_id")
+            body['receive_id'] = recipient or conversation['chat']
             result = await self.command('api', 'POST', '/open-apis/im/v1/messages',
-                '--params', json.dumps(dict(receive_id_type='chat_id')), '--data', json.dumps(body))
+                '--params', json.dumps(dict(receive_id_type='open_id' if recipient else 'chat_id')),
+                '--data', json.dumps(body))
         else:
             body['reply_in_thread'] = True
             result = await self.command('api', 'POST', '/open-apis/im/v1/messages/' + conversation['target'] + '/reply',
@@ -487,10 +505,13 @@ class FeishuService:
         self.backend = backend or TCodeBackend()
         self.transport = transport or LarkCLI(config.cli)
         self.tasks: list[asyncio.Task] = []
+        self._closed = False
         self.on_event = None
         self.connection_status = "stopped"
         self.last_event_at = 0.0
         self.namespace = ""
+        self.diagnostic_scope = ""
+        self.history_retrying = False
         from .feishu_interactions import Interactions
         self.interactions = Interactions(self)
 
@@ -570,33 +591,55 @@ class FeishuService:
             pass
         return '话题链接暂不可用，请在群内打开原任务消息的「回复话题」。'
 
-    def receive(self, event: dict) -> None:
+    def receive(self, event: dict, *, source: str = "live") -> None:
+        if self._closed:
+            return
         if self.on_event is not None and self.on_event(event):
             return
         sender, chat = event.get("sender_id"), event.get("chat_id")
         message_id, text = event.get("message_id"), event.get("content")
         message_type = event.get('message_type') or event.get('msg_type') or 'text'
-        if not isinstance(message_type, str):
-            return
-        if message_type != 'text':
-            text = text if isinstance(text, str) and text.strip() else '请查看附件'
-        direct = event.get("chat_type") == "p2p"
-        if (event.get("sender_type") != "user" or sender not in self.config.users
+        if (event.get("sender_type") != "user" or not isinstance(sender, str)
                 or sender in {self.config.bot_id, self.config.app_id}
                 or not isinstance(chat, str) or not isinstance(message_id, str)
                 or not re.fullmatch(r'oc_[A-Za-z0-9_-]+', chat) or not re.fullmatch(r'om_[A-Za-z0-9_-]+', message_id)
-                or not isinstance(text, str) or len(text) > 32_000
-                or event.get("chat_type") not in {"p2p", "group"}
-                or (not self.config.direct_messages if direct else chat not in self.config.chats)):
+                or event.get("chat_type") not in {"p2p", "group"}):
             return
+        direct = event["chat_type"] == "p2p"
+        kind = "task"
+
+        def receipt(reason=""):
+            if not self.namespace or not self.diagnostic_scope:
+                return
+            # A replay must not replace the outcome of a previously accepted message.
+            safe_id = stable_id(message_id) if reason in {"unbound", "other_sender"} else message_id
+            try:
+                diagnostics.record(self.store.db, self.diagnostic_scope, safe_id,
+                                   event["chat_type"], source, kind, reason)
+            except sqlite3.Error:
+                logger.warning("Feishu receipt unavailable")
+
+        if self.store.rows("SELECT id FROM inbox WHERE id=?", (message_id,)):
+            return
+        if sender not in self.config.users:
+            return receipt("unbound" if not self.config.users else "other_sender")
+        if (direct and not self.config.direct_messages) or (not direct and chat not in self.config.chats):
+            return receipt("chat_denied")
+        if not isinstance(message_type, str):
+            return receipt("unsupported")
+        if message_type != 'text':
+            kind = "attachment"
+            text = text if isinstance(text, str) and text.strip() else '请查看附件'
+        if not isinstance(text, str) or len(text) > 32_000:
+            return receipt("unsupported")
         mentions = event.get("mentions") or []
         if not isinstance(mentions, list):
-            return
+            return receipt("unsupported")
         mentioned = False
         for mention in mentions:
             if not isinstance(mention, dict):
                 continue
-            if mention.get("id") in {self.config.bot_id, self.config.app_id}:
+            if mention.get("id") in (self.config.bot_id, self.config.app_id):
                 mentioned = True
                 if isinstance(mention.get("key"), str) and mention["key"]:
                     text = text.replace(mention["key"], "")
@@ -604,29 +647,50 @@ class FeishuService:
                 if isinstance(mention.get("name"), str) and mention["name"]:
                     text = re.sub(r"^\s*@" + re.escape(mention["name"]) + r"(?=\s|$)", "", text)
         text = text.strip()
+        # A group mention may have hidden this from the binding interceptor.
+        if text.startswith("/bind"):
+            return
         if not text:
-            return
-        # Deduplicate before routing: replayed /new or /use must not change selection.
-        if self.store.rows("SELECT id FROM inbox WHERE id=?", (message_id,)):
-            return
+            return receipt("empty")
         if not direct and not mentioned:
-            return
+            return receipt("not_mentioned")
         binding = self.config.users[sender].model_dump_json()
         scope = self.session_scope(dict(chat=chat, sender=sender, direct=direct, binding=binding))
+        if message_type == "text" and text == "/ping":
+            # Use the normal idempotent delivery queue without creating or selecting an Agent session.
+            kind = "ping"
+            if not direct:
+                return receipt("ping_private")
+            control = self.group_control(dict(sender=sender, chat=chat, direct=1, binding=binding))
+            with self.store.db:
+                self.store.db.execute("INSERT INTO inbox(id,conversation,text,status) VALUES (?,?,?,'command')",
+                                      (message_id, control["key"], text))
+                self.store.db.execute("""INSERT INTO outbox(id,conversation,target,text,request_id)
+                    VALUES (?,?,?,?,?)""", (stable_id("ack:" + message_id + ":0"), control["key"], message_id,
+                                           "连接正常，TCode 已收到你的私聊。", message_id))
+            return receipt()
+        if message_type == "text" and text.split()[0] in {"/new", "/sessions", "/use", "/delete", "/status",
+                                                          "/approve", "/reject", "/stop", "停止"}:
+            kind = "command"
         if not direct:
+            if text.startswith("/new ") and message_type == "text":
+                kind = "task"
             self.receive_group(event, text, message_type, scope, binding)
-            return
-        key = f"{self.namespace}{self.config.app_id}:{chat}:dm:{sender}"
-        key = self.store.cursor("active:" + scope, key)
+            return receipt("" if self.store.rows("SELECT 1 FROM inbox WHERE id=?", (message_id,)) else "topic")
+        # Preserve a legacy DM in its workspace, but never reuse it in a
+        # different workspace when no explicit session has been chosen yet.
+        legacy = f"{self.namespace}{self.config.app_id}:{chat}:dm:{sender}"
+        key = self.store.cursor("active:" + scope)
+        if not key:
+            existing = self.store.rows("SELECT binding FROM conversations WHERE key=?", (legacy,))
+            key = legacy if not existing or existing[0]["binding"] == binding else scope + ":default"
         found = self.store.rows("SELECT * FROM conversations WHERE key=?", (key,))
         if found:
             conversation = found[0]
             # Bind routes to the requesting user, even inside a shared group.
             if conversation["sender"] != sender or not self.allowed(conversation):
-                return
+                return receipt("session")
         else:
-            if not direct and not mentioned:
-                return
             conversation = dict(key=key, session_id="feishu-" + stable_id(key), sender=sender,
                                 chat=chat, direct=int(direct), target=message_id,
                                 binding=self.config.users[sender].model_dump_json())
@@ -656,6 +720,7 @@ class FeishuService:
         history_key = "history:" + chat
         if not self.store.cursor(history_key):
             self.store.set_cursor(history_key, str(int(time.time()) - 1))
+        receipt()
 
     async def recent_topic_attachments(self, conversation: dict, item: dict) -> tuple[list, str]:
         """Associate recent, unconsumed uploads by this topic's owner only."""
@@ -897,6 +962,8 @@ class FeishuService:
         return f"已{'新建并' if text == '/new' else ''}切换到：{self.label(conversation, info['title'])}\n后续消息发送到此会话。旧任务继续运行；/stop 只停止当前会话。"
 
     async def dispatch(self) -> None:
+        if self._closed:
+            return
         for item in self.store.rows("SELECT * FROM inbox WHERE status IN ('pending','stopping') ORDER BY rowid LIMIT 100"):
             conversation = self.store.rows("SELECT * FROM conversations WHERE key=?", (item["conversation"],))[0]
             if not self.allowed(conversation):
@@ -906,7 +973,7 @@ class FeishuService:
             if is_task:
                 if not self.store.cursor('auto-continue:' + conversation['key']) or self.store.cursor('auto-continue:' + conversation['key']) == '0':
                     self.store.set_cursor('auto-continue:' + conversation['key'], str(time.time()))
-                self.store.progress(conversation, item['id'], '⏳ 正在提交…')
+                self.store.progress(conversation, item['id'], '⏳ 正在提交…', stage="submitting")
             try:
                 if item["status"] == "stopping":
                     # A crash may have happened after cancellation; never cancel a newer UI turn on replay.
@@ -942,7 +1009,7 @@ class FeishuService:
                     await self.backend.stop(conversation)
                     for pending in self.store.rows("SELECT id FROM inbox WHERE conversation=? AND status='accepted'", (conversation['key'],)):
                         if self.store.rows('SELECT id FROM outbox WHERE id=?', ('task-status:' + pending['id'],)):
-                            self.store.progress(conversation, pending['id'], '⏹ 已停止', True)
+                            self.store.progress(conversation, pending['id'], '⏹ 已停止', True, stage="cancelled")
                     self.store.notify(conversation, "ack:" + item["id"],
                                       self.label(conversation, info["title"]) + "\n已停止当前 TCode 会话并清空待处理追问。已提交的远程计算不保证取消。", item["id"])
                     status, guidance_id = "stopped", ""
@@ -956,7 +1023,7 @@ class FeishuService:
                         guidance_id = await self.backend.submit(conversation, item["id"], item["text"])
                     status = "accepted"
                 if status == 'accepted':
-                    self.store.progress(conversation, item['id'], '⏳ 已收到')
+                    self.store.progress(conversation, item['id'], '⏳ 已收到', stage="accepted")
                 self.store.execute("UPDATE inbox SET status=?,guidance_id=? WHERE id=?",
                                    (status, guidance_id, item["id"]))
             except Exception as exc:
@@ -964,13 +1031,14 @@ class FeishuService:
                 retry = (item['message_type'] == 'text' or item['attachments_json']) and item["text"] not in {"/stop", "停止"} and not isinstance(exc, (HTTPException, ValueError))
                 if retry:
                     if is_task:
-                        self.store.progress(conversation, item['id'], '⏳ 提交暂未确认，正在重试…')
+                        self.store.progress(conversation, item['id'], '⏳ 提交暂未确认，正在重试…', stage="submit_retry")
                     logger.warning("Feishu submission will retry (%s)", type(exc).__name__)
                     break
                 error_text = ("话题附件未能读取：请检查群消息读取权限 im:message.group_msg 已开通并发布，以及附件格式和 10 MB 限制，再 @机器人重试。" if str(exc) == '话题附件读取失败' else "附件未能读取，请检查格式、10 MB 大小限制及飞书资源读取权限后重新发送。" if item['message_type'] != 'text' else "请求未能完成，请在 TCode 检查会话、账号权限与工作区后重试。")
                 error_text += (" 停止状态不确定，请检查后重新发送 /stop。" if item["status"] == "stopping" else "")
                 if is_task:
-                    self.store.progress(conversation, item['id'], '❌ ' + error_text, True)
+                    self.store.progress(conversation, item['id'], '❌ ' + error_text, True,
+                                        stage="attachment_failed" if item["message_type"] != "text" and not item["attachments_json"] else "submit_failed")
                 else:
                     self.store.notify(conversation, 'failure:' + item['id'], error_text, item['id'])
                 self.store.execute("UPDATE inbox SET status='failed' WHERE id=?", (item["id"],))
@@ -988,22 +1056,29 @@ class FeishuService:
                     numbers = self.store.rows('SELECT number FROM dm_sessions WHERE conversation=?', (conversation['key'],))
                     text = (f"来自会话 #{numbers[0]['number']}" if numbers else '来自之前的会话') + '\n\n' + text
                 self.store.progress(conversation, request['id'], text, True,
-                                    'task-result:' + conversation['session_id'] + ':' + final['id'])
+                                    'task-result:' + conversation['session_id'] + ':' + final['id'], stage=turn["state"])
                 continue
             guidance = items.get(request['guidance_id'], {})
             if guidance.get('status') in {'failed', 'cancelled'} or turn.get('state') in {'failed', 'cancelled', 'interrupted'}:
-                text = '⏹ 已停止' if guidance.get('status') == 'cancelled' or turn.get('state') in {'cancelled', 'interrupted'} else '❌ 本次处理失败，请到 TCode 查看详情。'
-                self.store.progress(conversation, request['id'], text, True)
+                cancelled = guidance.get('status') == 'cancelled' or turn.get('state') in {'cancelled', 'interrupted'}
+                text = '⏹ 已停止' if cancelled else '❌ 本次处理失败，请到 TCode 查看详情。'
+                self.store.progress(conversation, request['id'], text, True, stage="cancelled" if cancelled else "execution_failed")
                 continue
             if turn:
-                text = '⚠️ 需要你确认，请到 TCode 处理。' if snapshot.get('permissions') or snapshot.get('question_requests') else '⏳ 正在处理…'
+                waiting = snapshot.get('permissions') or snapshot.get('question_requests')
+                text = '⚠️ 需要你确认，请到 TCode 处理。' if waiting else '⏳ 正在处理…'
+                stage = "waiting" if waiting else "running"
             elif guidance.get('status') in {'pending', 'claimed'}:
                 text = '⏳ 已排队，等待执行…'
+                stage = "queued"
             else:
                 text = '⏳ 已收到，等待执行…'
-            self.store.progress(conversation, request['id'], text)
+                stage = "accepted"
+            self.store.progress(conversation, request['id'], text, stage=stage)
 
     async def observe(self) -> None:
+        if self._closed:
+            return
         for conversation in self.store.rows("SELECT * FROM conversations"):
             if not self.allowed(conversation) or not conversation["target"]:
                 continue
@@ -1038,9 +1113,10 @@ class FeishuService:
             # Only durable terminal turns select answers; the public transcript also
             # contains drafts and validation-repair candidates. Missing proof is not a final.
             final_ids = set(snapshot.get("final_message_ids", []))
+            owned = {}
             if "final_sources" in snapshot:
-                owned = {r['guidance_id'] for r in self.store.rows(
-                    "SELECT guidance_id FROM inbox WHERE conversation=? AND status='accepted'",
+                owned = {r['guidance_id']: r['id'] for r in self.store.rows(
+                    "SELECT id,guidance_id FROM inbox WHERE conversation=? AND status='accepted'",
                     (conversation['key'],)) if r['guidance_id']}
                 final_ids = {mid for mid in final_ids if snapshot['final_sources'].get(mid) in owned}
 
@@ -1068,25 +1144,30 @@ class FeishuService:
                         try:
                             name, data = await self.backend.export(conversation, asset['path'])
                             kind = 'image' if asset['kind'] == 'image' and Path(name).suffix.lower() in media.IMAGE_SUFFIXES else 'file'
-                            self.store.attach(conversation, key, name, data, kind)
+                            source = snapshot.get("final_sources", {}).get(message["id"])
+                            self.store.attach(conversation, key, name, data, kind, request_id=owned.get(source, ""))
                         except Exception:
                             self.store.notify(conversation, 'asset-error:' + key,
                                               '一个结果附件无法发送（不存在、超出工作区或超过 10 MB）。请在 TCode 查看该会话。')
                             self.store.set_cursor('asset-error:' + key, '1')
 
     async def deliver(self) -> None:
+        if self._closed:
+            return
         blocked = set()
-        for item in self.store.rows("SELECT * FROM outbox WHERE status='pending' ORDER BY rowid LIMIT 100"):
+        pending = self.store.rows("SELECT * FROM outbox WHERE status='pending' "
+                                  "ORDER BY rowid LIMIT 100")
+        for item in pending:
             if item["conversation"] in blocked:
                 continue
             if item["retry_at"] > time.time():
                 blocked.add(item["conversation"])
                 continue
-            conversation = self.store.rows("SELECT * FROM conversations WHERE key=?", (item["conversation"],))[0]
-            if not self.allowed(conversation):
-                self.store.execute("UPDATE outbox SET status='denied' WHERE id=?", (item["id"],))
-                continue
             try:
+                conversation = self.store.rows("SELECT * FROM conversations WHERE key=?", (item["conversation"],))[0]
+                if not self.allowed(conversation):
+                    self.store.execute("UPDATE outbox SET status='denied' WHERE id=?", (item["id"],))
+                    continue
                 if isinstance(self.backend, TCodeBackend):
                     self.backend.request(conversation)
                 if item['id'].startswith(('remote-status:', 'task-status:')):
@@ -1114,49 +1195,69 @@ class FeishuService:
                 self.store.execute("UPDATE outbox SET attempts=attempts+1,retry_at=? WHERE id=?", (time.time() + delay, item["id"]))
                 logger.warning("Feishu reply pending; retry in %ss (%s)", delay, type(exc).__name__)
             else:
-                self.store.execute("UPDATE outbox SET status='sent' WHERE id=? AND text=?", (item["id"], item['text']))
+                self.store.execute("UPDATE outbox SET status='sent',sent_at=?,retry_at=0 WHERE id=? AND text=?",
+                                   (time.time(), item["id"], item['text']))
 
     async def backfill(self) -> None:
+        if self._closed:
+            return
         chats = {chat: False for chat in self.config.chats}
         chats.update({c["chat"]: bool(c["direct"]) for c in self.store.rows("SELECT * FROM conversations") if self.allowed(c)})
+        scope = self.diagnostic_scope
+        failed = False
         for chat, direct in chats.items():
-            key = "history:" + chat
-            until = int(time.time())
-            since = self.store.cursor(key)
-            if not since:
-                self.store.set_cursor(key, str(until))
-                continue  # Never ingest all old chat messages on first activation.
-            page, pages = "", set()
-            while True:
-                params = dict(container_id_type="chat", container_id=chat, start_time=since,
-                              end_time=str(until), sort_type="ByCreateTimeAsc", page_size=50)
-                if page:
-                    params["page_token"] = page
-                result = await self.transport.command("api", "GET", "/open-apis/im/v1/messages",
-                                                      "--params", json.dumps(params))
-                for message in result.get("items", []):
-                    if message.get("chat_id") != chat or message.get("deleted"):
-                        continue
-                    try:
-                        content = json.loads(message.get("body", {}).get("content", "{}"))
-                    except (ValueError, TypeError):
-                        continue
-                    if not isinstance(content, dict):
-                        continue
-                    self.receive({**message, "content": content.get('text') or ('请查看附件' if message.get('msg_type') != 'text' else ''),
-                                  "chat_type": "p2p" if direct else "group",
-                                  "sender_id": message.get("sender", {}).get("id"),
-                                  "sender_type": message.get("sender", {}).get("sender_type")})
-                if not result.get("has_more"):
-                    break
-                page = result.get("page_token")
-                if not page or page in pages:
-                    raise ValueError("Feishu history pagination did not advance")
-                pages.add(page)
-            self.store.set_cursor(key, str(max(int(since), until - 1)))
+            try:
+                await self._backfill_chat(chat, direct, scope)
+            except Exception as exc:
+                # One unavailable group must not prevent recovery of private messages.
+                failed = True
+                logger.warning("Feishu backfill failed (%s)", type(exc).__name__)
+            if scope != self.diagnostic_scope or self._closed:
+                return
+        self.history_retrying = failed
 
+    async def _backfill_chat(self, chat: str, direct: bool, scope: str) -> None:
+        key = "history:" + chat
+        until = int(time.time())
+        since = self.store.cursor(key)
+        if not since:
+            self.store.set_cursor(key, str(until))
+            return  # Never ingest all old chat messages on first activation.
+        page, pages = "", set()
+        while True:
+            params = dict(container_id_type="chat", container_id=chat, start_time=since,
+                          end_time=str(until), sort_type="ByCreateTimeAsc", page_size=50)
+            if page:
+                params["page_token"] = page
+            result = await self.transport.command("api", "GET", "/open-apis/im/v1/messages",
+                                                  "--params", json.dumps(params))
+            if (self._closed or self.diagnostic_scope != scope
+                    or (not direct and chat not in self.config.chats)):
+                return
+            for message in result.get("items", []):
+                if message.get("chat_id") != chat or message.get("deleted"):
+                    continue
+                try:
+                    content = json.loads(message.get("body", {}).get("content", "{}"))
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(content, dict):
+                    continue
+                self.receive({**message, "content": content.get('text') or ('请查看附件' if message.get('msg_type') != 'text' else ''),
+                              "chat_type": "p2p" if direct else "group",
+                              "sender_id": message.get("sender", {}).get("id"),
+                              "sender_type": message.get("sender", {}).get("sender_type")}, source="backfill")
+            if not result.get("has_more"):
+                break
+            page = result.get("page_token")
+            if not page or page in pages:
+                raise ValueError("Feishu history pagination did not advance")
+            pages.add(page)
+        self.store.set_cursor(key, str(max(int(since), until - 1)))
 
     async def watch(self) -> None:
+        if self._closed:
+            return
         retry = 1
         while True:
             try:
@@ -1174,7 +1275,7 @@ class FeishuService:
             retry = min(60, retry * 2)
 
     async def loop(self, operation, seconds: float) -> None:
-        while True:
+        while not self._closed:
             try:
                 await operation()
             except Exception as exc:
@@ -1182,6 +1283,8 @@ class FeishuService:
             await asyncio.sleep(seconds)
 
     async def start(self) -> None:
+        if self._closed:
+            return
         self.tasks = [asyncio.create_task(self.watch(), name="feishu-events"),
                       asyncio.create_task(self.interactions.watch(), name="feishu-card-events")]
         for operation, interval in ((self.dispatch, 1), (self.observe, self.config.poll_seconds),
@@ -1191,6 +1294,9 @@ class FeishuService:
             self.tasks.append(asyncio.create_task(self.loop(operation, interval), name="feishu-" + operation.__name__))
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         for task in self.tasks:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
@@ -1228,7 +1334,11 @@ async def start_feishu() -> None:
     # One configured bot per server; use a separate database when switching applications.
     path = Path(ServerState.get_workdir()) / ".tcode" / ("feishu-" + config.app_id + ".sqlite")
     service = FeishuService(config, Store(path), transport=transport)
-    await service.start()
+    try:
+        await service.start()
+    except BaseException:
+        await service.close()
+        raise
     _service = service
     logger.info("Feishu bot transport started")
 

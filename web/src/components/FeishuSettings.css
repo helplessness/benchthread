@@ -73,6 +73,38 @@
 .feishu-settings .feishu-danger-zone h3 { font-size:14px;font-weight:600;margin:0; }
 .feishu-settings .feishu-danger-zone>p { color:var(--feishu-muted);font-size:12px; }
 .feishu-settings button.feishu-danger { color:var(--tcode-danger,#b3473f); }
+.feishu-settings .feishu-scan-content { display:flex;align-items:center;gap:18px;background:var(--feishu-soft);padding:16px;border-radius:10px;font-size:13px;line-height:1.65;overflow-wrap:anywhere; }
+.feishu-scan-content img { flex:none;background:#fff;width:min(196px,100%);height:auto;aspect-ratio:1;border-radius:5px; }
+.feishu-scan-content p { margin:6px 0 12px;color:var(--feishu-muted);font-variant-numeric:tabular-nums; }
+.feishu-diagnostics,.feishu-scan { container-type:inline-size; }
+.feishu-checks { margin:0 0 16px;padding:12px 16px;background:var(--feishu-soft);border-radius:10px; }
+.feishu-check-row { display:grid;grid-template-columns:112px minmax(0,1fr);gap:10px;padding:8px 0;font-size:13px;line-height:1.6;overflow-wrap:anywhere; }
+.feishu-check-row strong { display:flex;gap:7px;font-weight:550; }
+.feishu-check-row strong span { width:14px;text-align:center;color:var(--feishu-accent); }
+.feishu-check-row[data-state=warn] strong span { color:var(--tcode-warning,#94601a); }
+.feishu-check-row[data-state=failed] strong,.feishu-check-row[data-state=failed] strong span,.feishu-receipt-result[data-state=failed] { color:var(--tcode-danger,#b3473f); }
+.feishu-recent-heading { display:flex;align-items:center;justify-content:space-between;gap:8px;padding:16px 0 4px;border-top:1px solid var(--feishu-border); }
+.feishu-settings .feishu-recent-heading h3 { font-size:15px;font-weight:650;margin:0; }
+.feishu-receipts { margin-bottom:8px; }
+.feishu-receipt+.feishu-receipt { border-top:1px solid var(--feishu-border); }
+.feishu-settings button.feishu-receipt-summary { display:grid;grid-template-columns:66px minmax(115px,1fr) minmax(0,1.5fr) 12px;gap:8px;align-items:center;border:none;text-align:left;width:100%;padding:11px 4px;font-weight:500;overflow-wrap:anywhere; }
+.feishu-receipt-summary time { font-variant-numeric:tabular-nums;color:var(--feishu-muted); }
+.feishu-receipt-summary::after { content:'';width:6px;height:6px;border-bottom:1.5px solid;border-right:1.5px solid;transform:rotate(45deg);justify-self:center; }
+.feishu-receipt-summary[aria-expanded=true]::after { transform:rotate(225deg); }
+.feishu-receipt-result { text-align:right;color:var(--feishu-accent); }
+.feishu-receipt-result[data-state=muted] { color:var(--feishu-muted); }
+.feishu-settings ol.feishu-trace { list-style:none;padding:6px 8px 14px 14px;overflow-wrap:anywhere; }
+.feishu-settings .feishu-trace li { position:relative;padding:0 0 8px 16px;border-left:1px solid var(--feishu-border); }
+.feishu-settings .feishu-trace li+li { margin:0; }
+.feishu-settings .feishu-trace li:last-child { border-color:transparent;padding-bottom:0; }
+.feishu-trace li::before { content:'';position:absolute;left:-4px;top:7px;width:7px;height:7px;background:var(--feishu-accent);border-radius:50%; }
+@container (max-width:470px) {
+  .feishu-settings .feishu-scan-content { flex-direction:column;gap:12px; }
+  .feishu-check-row { grid-template-columns:1fr;gap:2px; }
+  .feishu-settings button.feishu-receipt-summary { grid-template-columns:62px minmax(0,1fr) 14px;row-gap:3px; }
+  .feishu-receipt-result { grid-row:2;grid-column:2;text-align:left; }
+  .feishu-receipt-summary::after { grid-row:1;grid-column:3; }
+}
 @media(max-width:600px) { .feishu-page-header { align-items:flex-start;flex-direction:column;gap:12px; }.feishu-credential-grid { grid-template-columns:1fr;gap:14px; }.feishu-overview>div { padding:0 12px; }.studio-theme .settings-page.feishu-settings .settings-section { padding:16px; }.feishu-manual-badge { display:none; }.feishu-permissions li { grid-template-columns:1fr;gap:3px; }.feishu-last-event { margin-left:0;flex-basis:100%; } }
 @media(prefers-reduced-motion:reduce) { .feishu-settings summary::after { transition:none; } }
 html[data-reduce-motion=true] .feishu-settings summary::after { transition:none; }

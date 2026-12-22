@@ -101,6 +101,7 @@ include-package-data = true
 
 [tool.pytest.ini_options]
 testpaths = [
+  "tests/p0/test_feishu.py",
   "tests/test_agent_scheduling.py",
   "tests/test_proactive_scheduling.py",
   "tests/test_async_resume.py",
