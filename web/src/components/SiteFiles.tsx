@@ -6,7 +6,7 @@ import './SiteFiles.css';
 
 type Panel = {
   workspace: string; desktop: boolean; sites: Station[]; leave: () => void;
-  fromJob?: boolean; result?: Entry['ref'];
+  returnToChat?: boolean; fromJob?: boolean; result?: Entry['ref'];
 };
 type Item = { path: string; name: string; type: 'directory' | 'file'; size?: number };
 type Review = Selection & { size: number; source: string; blob?: File; item?: Receipt };
@@ -27,7 +27,7 @@ export default function SiteFiles(props: Panel) {
     <section class="site-files" aria-label="个人文件">
       <header class="sf-line">
         <button type="button" class="bench-action sf-back" onClick={props.leave}>
-          <StudioGlyph name="next" size={14}/>{props.fromJob ? '返回任务' : '工作区文件'}
+          <StudioGlyph name="next" size={14}/>{props.fromJob ? '返回任务' : props.returnToChat ? '返回会话' : '工作区文件'}
         </button>
         <strong>个人文件</strong>
         <Show when={props.sites.length > 1}>

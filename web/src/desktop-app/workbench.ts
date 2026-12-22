@@ -94,7 +94,8 @@ export function createWorkbench() {
   const selected = () => section(active());
   const current = (site: Site) => !closed && section(site.id)?.site.binding === site.binding && section(site.id)?.site.status === 'online';
   const isView = (v: View) => current(v.site) && view()?.site.binding === v.site.binding &&
-    view()?.detail.session_id === v.detail.session_id && view()?.detail.generation === v.detail.generation;
+    view()?.detail.workspace_id === v.detail.workspace_id && view()?.detail.generation === v.detail.generation &&
+    view()?.detail.session_id === v.detail.session_id;
   const editOf = (v: View) => editors.get(keyOf(v.site, v.detail));
   const editor = () => { edit(); const v = view(); return v && editOf(v); };
   const replace = (v: View, fields: Partial<Editor>) => {
@@ -135,7 +136,10 @@ export function createWorkbench() {
     const message = error instanceof Error ? error.message : '暂时无法连接站点';
     patch(site, { data: undefined, error: message, loading: false });
     if (error instanceof Unavailable && [401, 403].includes(error.status || 0)) drop(site.binding);
-    if (active() === site.id) { ++reading; setView(); setPanel('chat'); }
+    if (active() === site.id) {
+      ++reading;
+      batch(() => { setView(); setPanel('chat'); });
+    }
     if (error instanceof Unavailable && error.status === 401) void sync(site.id);
   }
 
@@ -211,7 +215,11 @@ export function createWorkbench() {
     setNote('');
     try {
       const data = entry.data || await refresh(id);
-      if (!data || !current(site) || navigation !== seq) return;
+      if (!current(site) || navigation !== seq) return;
+      if (!data) {
+        setNote([where(site), host(site), section(id)?.error || '暂时无法打开，请稍后重试'].join(' · '));
+        return;
+      }
       const last = recent.get(site.binding);
       const selection = item || (last && locate(data, last) ? last : data.projects.flatMap(p => p.sessions)
         .sort((a, b) => b.updated - a.updated)[0]);

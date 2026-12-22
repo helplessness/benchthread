@@ -153,3 +153,30 @@ def test_desktop_opt_in_does_not_grant_integrations(sites, tmp_path):
         web = s.owner()
         assert web.get(API)["targets"] == []
         create(web, (), 403)
+
+
+def test_desktop_site_session_preserves_station_ownership_and_submission_channel(sites, tmp_path):
+    """Admission only. An isolated queue never invokes a compute tool."""
+    from test_surface import start
+    from test_workbench import desktop, do
+
+    with sites(**registry(tmp_path)) as s:
+        web = s.owner()
+        _, sid = start(s, web)
+        device = desktop(s, web)
+        sel = dict(workspace_id="demo", generation=1, session_id=sid)
+        target = web.get("v1/compute/targets/" + NAME)
+        task = dict(request_id="via-device", target_id=NAME, target_version=target["target_version"],
+                    contract_digest=target["contract_digest"], digest_profile="jcs-v1",
+                    output_contract=target["output"]["contract"], origin_ref="session",
+                    parameters={"numbers": [23, 47]}, inputs=[])
+        do(device, 409, action="submit", **{**sel, "generation": 2}, task=task)
+        assert not web.get("v1/compute/jobs")["jobs"]
+        result = do(device, action="submit", **sel, task=task)
+        assert result["status"] == 201
+        key = result["value"]["execution_id"]
+        assert do(device, action="submit", **sel, task=task)["value"]["execution_id"] == key
+        item, = web.get("v1/compute/jobs")["jobs"]
+        assert item["source"] == "site" and item["submitted_via"] == "desktop"
+        assert item["execution_id"] == key
+        assert web.get("v1/compute/jobs/" + key)["submitted_via"] == "desktop"

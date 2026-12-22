@@ -561,7 +561,10 @@ class Station:
         }
         result.update(
             acceptance="accepted",
+            # Keep the owning workspace separate from the UI that submitted it.
+            # A device can submit inside a server session without a local copy.
             source="integration" if spec.get("client_id") else "desktop" if spec["device"] and not spec.get("session") else "site",
+            submitted_via="integration" if spec.get("client_id") else "desktop" if spec["device"] else "web",
             accepted_at=datetime.fromtimestamp(row["accepted_ms"] / 1000, timezone.utc).isoformat(),
             target_label=spec["target"]["label"],
             time_limits=spec["limits"],

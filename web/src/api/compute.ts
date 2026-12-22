@@ -25,6 +25,7 @@ export type Job = {
   request_digest: string;
   instance_id: string;
   source: 'site' | 'desktop' | 'integration';
+  submitted_via?: 'web' | 'desktop' | 'integration';
   acceptance: string;
   accepted_ms: number;
   attempt: number;

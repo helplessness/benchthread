@@ -432,7 +432,8 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
                 <span class="compute-title">
                   <strong>{row.target_label}</strong>
                   <small>
-                    {date.format(row.accepted_ms)} · {row.source === 'desktop' ? '桌面端发起' : row.source === 'integration' ? '第三方发起' : '站内发起'}
+                    {date.format(row.accepted_ms)} · {row.source === 'desktop' ? '桌面端发起 · 本机会话' : row.source === 'integration' ? '第三方发起'
+                      : row.submitted_via === 'desktop' ? '桌面端发起 · 本站会话' : '站内发起'}
                   </small>
                 </span>
                 <span class="compute-state" data-state={row.execution_state}>
@@ -839,7 +840,7 @@ function NewTask(props: {
       </Show>
       <div class="compute-line">
         <small>
-          由{props.site.label}执行{needsFile() ? '，结果保存在站点' : ''}
+          {needsFile() && ready() ? '使用本站文件，无需再上传。' : ''}由<bdi>{props.site.label}</bdi>执行{needsFile() ? '，结果保存在本站' : ''}
         </small>
         <button type="button" class="bench-action" disabled={props.busy} onClick={props.cancel}>
           返回

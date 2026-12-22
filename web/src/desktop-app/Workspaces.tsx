@@ -21,7 +21,7 @@ export function Locations(props: Props & { search: () => void; searching: boolea
       <button type="button" aria-pressed={!h.active()} class="wb-place" onClick={h.local}>
         <StudioGlyph name="computer" size={15}/>这台电脑
       </button>
-      <Show when={connected()}>
+      <Show when={connected() && !h.active()}>
         <button type="button" class="wb-icon" title="搜索所有工作区的会话" aria-label="查找会话" aria-pressed={props.searching}
           onClick={props.search}><StudioGlyph name="search" size={15}/></button>
       </Show>
@@ -37,13 +37,13 @@ export function Locations(props: Props & { search: () => void; searching: boolea
         const count = () => g.data?.projects.flatMap(p => p.sessions).filter(i => i.running).length;
         return <button type="button" class="wb-place" aria-pressed={h.active() === s.id}
             title={[s.origin, s.subject?.email, s.subject?.tenant, g.error].filter(Boolean).join(' · ')}
-            onClick={() => g.error ? manage() : void h.open(s.id)}>
+            onClick={() => void h.open(s.id)}>
           <StudioGlyph name="cloud" size={15}/>
           <span class="wb-label">
             <span><Show when={!s.official}>自建 · </Show><bdi>{where(s)}</bdi></span>
             <small><bdi>{host(s)}</bdi></small>
           </span>
-          <small>{h.navigating() === s.id ? '打开中' : status[s.status] || (g.error ? '核对' : count() ? count() + ' 运行' : '')}</small>
+          <small>{h.navigating() === s.id ? '打开中' : status[s.status] || (g.error ? '重试' : count() ? count() + ' 运行' : '')}</small>
         </button>;
       }}</For>
     </div>
@@ -179,7 +179,7 @@ function Tools(props: { hub: Workbench; workspace: string; name: string; view: V
       <StationJobs site={v.station} desktop active workspace={props.workspace} session={v.detail.session_id} submitRemote={submit}/>
     }>
       <div class="wb-transfer">本机收发目录 · <bdi>{props.name || '尚未选择项目'}</bdi></div>
-      <SiteFiles desktop sites={[v.station]} workspace={props.workspace} leave={() => h.setPanel('chat')}/>
+      <SiteFiles desktop returnToChat sites={[v.station]} workspace={props.workspace} leave={() => h.setPanel('chat')}/>
     </Show>
   </section>;
 }
@@ -242,7 +242,13 @@ export function RemoteBody(props: Props & { shell: StudioShellProps; add: () => 
       <div class="wb-welcome">
         <StudioGlyph name="cloud" size={28}/>
         <h2>{h.selected()?.error || (h.selected()?.data ? '开始本站会话' : '站点暂不可用')}</h2>
-        <Show when={h.selected()?.data} fallback={<button class="wb-link" onClick={manage}>管理连接</button>}>
+        <Show when={h.selected()?.data} fallback={<div class="wb-row">
+          <button type="button" class="wb-link" disabled={!!h.navigating()} onClick={() => void h.open(h.active())}>重新连接</button>
+          <button type="button" class="wb-link" onClick={manage}>管理连接</button>
+          <Show when={h.selected()?.site.status === 'online'}>
+            <button type="button" class="wb-link" onClick={() => void browser()}>在浏览器中打开</button>
+          </Show>
+        </div>}>
           <p>这里的项目与本机分开保存。</p>
           <button type="button" class="wb-link" onClick={props.add}>新建项目</button>
         </Show>

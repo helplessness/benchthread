@@ -104,8 +104,8 @@ export default function RemoteConversation(props: { hub: Workbench }) {
       <Show when={detail().messages.length} fallback={
         <div class="wb-welcome">
           <StudioGlyph name="chat" size={26}/>
-          <h2>在<bdi>{view().project.name}</bdi>开始对话</h2>
-          <p>消息和回复保存在<bdi>{where(view().site)}</bdi>。本机文件需单独上传。</p>
+          <h2>在「<bdi>{view().project.name}</bdi>」开始对话</h2>
+          <p>会话保存在<bdi>{where(view().site)}</bdi>。使用本机文件前，请先在“文件”中确认上传。</p>
         </div>
       }>
         <For each={detail().messages}>{m => <article class="wb-message" data-role={m.role}>
