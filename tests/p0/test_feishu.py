@@ -284,6 +284,29 @@ def test_history_failure_does_not_block_private_recovery(service, monkeypatch, s
     asyncio.run(run())
 
 
+def test_prior_delivery_skips_only_exact_event_without_advancing_chat(service, monkeypatch, station):
+    s = service
+    monkeypatch.setenv("TCODE_CONFIG_ROOT", str(station))
+    assert not diag.prior_deliveries()
+    mid = "om_past"
+    prior = diag.delivery_hash("cli_test", "ou_me", "oc_chat", mid)
+    assert prior != diag.delivery_hash("cli_other", "ou_me", "oc_chat", mid)
+    assert prior != diag.delivery_hash("cli_test", "ou_other", "oc_chat", mid)
+    assert prior != diag.delivery_hash("cli_test", "ou_me", "oc_other", mid)
+    (station / "feishu-delivered.sha256").write_text(f"invalid\n{prior}\n{prior}\n")
+    s.prior_deliveries = diag.prior_deliveries()
+    assert s.prior_deliveries == {prior}
+    s.store.set_cursor("history:oc_chat", "1")
+    for source in ("backfill", "live"):
+        s.receive(message(mid, "sensitive"), source=source)
+    assert not s.store.rows("SELECT * FROM inbox") and not s.store.rows("SELECT * FROM dm_sessions")
+    assert diag.recent(s.store.db, "a")[0]["reason"] == "already_delivered"
+    assert s.store.cursor("history:oc_chat") == "1"
+    s.receive(message("om_unanswered", "sensitive"), source="backfill")
+    assert s.store.rows("SELECT id FROM inbox") == [{"id": "om_unanswered"}]
+    assert s.store.cursor("history:oc_chat") == "1"
+
+
 def test_workspace_switch_keeps_previous_dm_separate(service):
     s = service
     s.receive(message(text="first"))

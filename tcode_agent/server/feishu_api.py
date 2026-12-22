@@ -183,9 +183,11 @@ class Manager:
                               users={data["sender"]: binding} if data.get("sender") else {})
         transport = self.cli(data)
         await transport.verify(config)
+        prior_deliveries = diagnostics.prior_deliveries()
         # Same application lock as the legacy operator configuration prevents double consumption.
         store = Store(self.root.parent / ("feishu-" + data["app_id"] + ".sqlite"))
         service = FeishuService(config, store, transport=transport)
+        service.prior_deliveries = prior_deliveries
         service.namespace = data["generation"] + ":"
         service.diagnostic_scope = self.scope(data)
         service.on_event = lambda event: self.intercept(owner, event)

@@ -2,9 +2,31 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
+from pathlib import Path
+import re
 import sqlite3
 import time
+
+
+def delivery_hash(app_id: str, sender: str, chat: str, mid: str) -> str:
+    """Identify one delivered event across independent profiles, without its text."""
+    return hashlib.sha256("\n".join((app_id, sender, chat, mid)).encode()).hexdigest()
+
+
+def prior_deliveries() -> frozenset[str]:
+    # Optional offline handoff when moving the same bot between installations.
+    # Do not advance a whole chat's cursor: other messages may still be pending.
+    root = os.environ.get("TCODE_CONFIG_ROOT")
+    if not root:
+        return frozenset()
+    path = Path(root) / "feishu-delivered.sha256"
+    if not path.is_file():
+        return frozenset()
+    with path.open(encoding="ascii") as source:
+        return frozenset(line.strip() for line in source if re.fullmatch(r"[0-9a-f]{64}", line.strip()))
 
 
 def initialize(db: sqlite3.Connection) -> None:

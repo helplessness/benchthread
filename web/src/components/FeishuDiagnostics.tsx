@@ -16,6 +16,7 @@ const reasons: Record<string, string> = {
   empty: '消息没有可处理的内容', unsupported: '消息格式不支持或文字过长',
   topic: '无法识别话题', session: '会话已删除或不属于当前工作区',
   ping_private: '请在机器人私聊中发送 /ping 测试收发',
+  already_delivered: '该消息已由其他实例回复，已跳过重复处理',
 };
 const stages: Record<string, string> = {
   received: '已接收', pending: '等待提交', submitting: '正在提交', submit_retry: '提交未确认，正在重试',

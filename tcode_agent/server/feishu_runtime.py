@@ -512,6 +512,7 @@ class FeishuService:
         self.namespace = ""
         self.diagnostic_scope = ""
         self.history_retrying = False
+        self.prior_deliveries: frozenset[str] = frozenset()
         from .feishu_interactions import Interactions
         self.interactions = Interactions(self)
 
@@ -625,6 +626,9 @@ class FeishuService:
             return receipt("unbound" if not self.config.users else "other_sender")
         if (direct and not self.config.direct_messages) or (not direct and chat not in self.config.chats):
             return receipt("chat_denied")
+        if self.prior_deliveries and diagnostics.delivery_hash(
+                self.config.app_id, sender, chat, message_id) in self.prior_deliveries:
+            return receipt("already_delivered")
         if not isinstance(message_type, str):
             return receipt("unsupported")
         if message_type != 'text':
