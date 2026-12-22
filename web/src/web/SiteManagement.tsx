@@ -86,7 +86,9 @@ export default function SiteManagement(props: { close: () => void }) {
     <Show when={joining()} fallback={<Spaces manage join={() => setJoining(true)} />}>
       <JoinForm onCancel={() => setJoining(false)} />
     </Show>
-    <Show when={!capabilities()?.execution}><p class="site-subtle">本站未启用隔离执行，暂时不能启动计算或运行工具。</p></Show>
+    <Show when={!capabilities()?.execution}><p class="site-subtle">
+      本站未启用隔离执行。{capabilities()?.compute ? '可在“远程计算”中使用已授权的服务。' : '暂时不能启动计算或运行工具。'}
+    </p></Show>
     <Show when={capabilities()?.wiki}><SharedReading /></Show>
     <details class="site-block" open><summary>当前空间的桌面设备</summary>
       <For each={devices()} fallback={<small>没有已授权的桌面设备。</small>}>{item =>

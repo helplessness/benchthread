@@ -17,6 +17,7 @@ export default function IntegrationAccess() {
   const [target, choose] = createSignal('');
   const selected = () => index()?.targets.find(t => t.id === target());
   let closed = false;
+  let panel: HTMLDetailsElement | undefined;
 
   async function run(action?: () => Promise<Issued | undefined>) {
     if (busy()) return;
@@ -24,7 +25,7 @@ export default function IntegrationAccess() {
     try {
       const data = await action?.();
       if (closed) return;
-      setIssued(data);
+      if (panel?.open) setIssued(data);
       setIndex(await siteRequest<Inventory>(path));
     } catch {
       setProblem('未能确认授权状态。请刷新列表后核对，不要重复创建。');
@@ -45,7 +46,7 @@ export default function IntegrationAccess() {
   }
 
   return <Show when={index()?.targets.length || index()?.clients.length || problem()}>
-    <details class="site-block" onToggle={e => { if (!e.currentTarget.open) setIssued(); }}>
+    <details ref={panel} class="site-block site-integrations" onToggle={e => { if (!e.currentTarget.open) setIssued(); }}>
       <summary>第三方 MCP 客户端</summary>
       <p class="site-subtle">仅用于外部应用。本站和桌面无需填写令牌。授权限定在当前账号与空间。</p>
       <bdi class="site-origin">{index()?.endpoint}</bdi>
@@ -58,7 +59,7 @@ export default function IntegrationAccess() {
         <button onClick={() => setIssued()}>隐藏令牌</button>
       </div>}</Show>
       <For each={index()?.clients}>{item => <div class="site-row">
-        <span><bdi>{item.name}</bdi><small>{item.targets.join(', ')} · {new Date(item.expires * 1000).toLocaleDateString()} 到期</small>
+        <span><bdi>{item.name}</bdi><small>{item.targets.join(', ')} · {new Date(item.expires * 1000).toLocaleDateString('zh-CN')} 到期</small>
           <small>{['查询', item.permissions.includes('submit') && '提交', item.permissions.includes('files') && '应用文件',
             item.permissions.includes('cancel') && '取消'].filter(Boolean).join(' · ')}</small></span>
         <button disabled={busy()} onClick={() => void change(item, true)}>更换令牌</button>
@@ -80,8 +81,8 @@ export default function IntegrationAccess() {
             <label>有效期<select name="days"><option value="1">1 天</option><option value="7">7 天</option><option value="30">30 天</option></select></label>
           </div>
           <Show keyed when={selected()}>{t => <>
-            <small>只可查询此应用自己的任务。按需允许以下操作。</small>
-            <label class="site-check"><input type="checkbox" name="permissions" value="submit"/>提交新任务，使用我的额度</label>
+            <small>默认只能查询此应用的任务。可按需授予以下权限。</small>
+            <label class="site-check"><input type="checkbox" name="permissions" value="submit"/>提交新任务，计入我的用量</label>
             <Show when={t.files}><label class="site-check">
               <input type="checkbox" name="permissions" value="files" required/>访问应用自己的上传与结果文件（此工具必需）</label></Show>
             <Show when={t.cancel}><label class="site-check"><input type="checkbox" name="permissions" value="cancel"/>取消此应用的任务</label></Show>

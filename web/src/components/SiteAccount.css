@@ -86,3 +86,9 @@ html[data-checking-site]::before, .site-notice {
 }
 html[data-checking-site]::before { content: attr(data-checking-site); }
 .site-notice button { margin-left: 12px; color: var(--tcode-primary-strong); cursor: pointer; }
+
+.site-integrations :is(.site-row, .site-stack) { min-width: 0; }
+.site-integrations .site-row { flex-wrap: wrap; }
+.site-integrations .site-row > span { flex: 1 1 170px; overflow-wrap: anywhere; }
+.site-integrations .site-row > label { min-width: 0; max-width: 100%; }
+.site-integrations .site-row > label:first-child { flex: 1 1 200px; }

@@ -805,8 +805,9 @@ html.studio-theme .usage-activity button[aria-pressed=true] {
   @keyframes bench-bars { from { transform: scaleY(.2) } }
 }
 
-.site-draft { display:flex; align-items:center; flex-wrap:wrap; gap:6px; max-width:780px; margin:0 auto 4px; font-size:12px; color:var(--bench-muted) }
+.site-draft { display:flex; align-items:center; flex-wrap:wrap; gap:6px; width:var(--chat-composer-width, clamp(640px, 86%, 780px)); max-width:100%; margin:0 auto 4px; font-size:12px; color:var(--bench-muted) }
 .site-draft span { flex:1 }
-.site-draft button { padding:3px 6px; border:0; background:transparent; color:var(--bench-accent); border-radius:5px }
+/* The composer overlay lets clicks through to the transcript. Only opt its actions back in. */
+.site-draft button { pointer-events:auto; padding:4px 7px; border:0; background:transparent; color:var(--bench-accent); border-radius:5px }
 .site-draft button:enabled:hover { background:var(--bench-hover) }
 .site-draft button:disabled { color:var(--bench-subtle) }
