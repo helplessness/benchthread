@@ -1,6 +1,6 @@
 import { ClientPlatformContext, webPlatform } from '../clientPlatform';
 import { createSignal, lazy, Show, Suspense } from 'solid-js';
-import { contextChanged, leavePage, namedSite, siteUser } from '../siteSession';
+import { changeSiteSession, contextChanged, namedSite, siteUser } from '../siteSession';
 import SiteAccess, { approving } from './SiteAccess';
 import SiteManagement from './SiteManagement';
 import App from '../App';
@@ -23,8 +23,8 @@ export default function WebApp() {
   const inactive = () => session.user()?.tenant_status === 'inactive';
 
   async function signOut() {
+    if (namedSite) return changeSiteSession(logout);
     await logout();
-    if (namedSite) return leavePage();
     setEmail(session.user()?.email || email());
     setManageTenants(false);
     session.leave();

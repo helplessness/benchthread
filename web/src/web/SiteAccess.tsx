@@ -1,16 +1,18 @@
 import { createSignal, For, onMount, Show } from 'solid-js';
 import { listTenants, login, logout, setTenantEnabled, switchTenant, type TenantSummary } from '../api/auth';
-import { leavePage, siteName, siteRegistration, siteRequest, siteUser } from '../siteSession';
+import { changeSiteSession, leavePage, siteName, siteRegistration, siteRequest, siteUser } from '../siteSession';
 import '../components/SiteAccount.css';
 
 export const approving = () => location.pathname === '/desktop-authorize';
 export const roleLabel = (value?: string) => value === 'owner' ? '所有者' : value === 'admin' ? '管理员' : '成员';
 
-function submitted() {
-  const url = new URL(location.href);
-  url.searchParams.delete('join');
-  history.replaceState(null, '', url);
-  leavePage();
+function submitIdentity(action: () => Promise<unknown>) {
+  return changeSiteSession(async () => {
+    await action();
+    const url = new URL(location.href);
+    url.searchParams.delete('join');
+    history.replaceState(null, '', url);
+  });
 }
 
 export function JoinForm(props: { onCancel: () => void }) {
@@ -24,13 +26,12 @@ export function JoinForm(props: { onCancel: () => void }) {
     setBusy(true);
     const data = new FormData(event.currentTarget as HTMLFormElement);
     try {
-      await siteRequest('invitations/accept', {
+      await submitIdentity(() => siteRequest('invitations/accept', {
         request_id, invitation: String(data.get('invitation')).trim(),
         ...(me ? { recover_private: data.has('recover') } : {
           email: data.get('email'), name: data.get('name'), password: data.get('password'),
         }),
-      });
-      submitted();
+      }));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '未收到确认。若已建号，请先登录后核对空间。');
       setBusy(false);
@@ -62,8 +63,7 @@ function Login(props: { join: () => void }) {
     const form = new FormData(event.currentTarget as HTMLFormElement);
     setBusy(true);
     try {
-      await login(String(form.get('email')).trim(), String(form.get('password')));
-      submitted();
+      await submitIdentity(() => login(String(form.get('email')).trim(), String(form.get('password'))));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '请检查网络后重试');
       setBusy(false);
@@ -134,10 +134,8 @@ export function Spaces(props: { manage?: boolean; join: () => void }) {
               leavePage();
             })}>恢复空间</button>
           </Show>}>
-          <button disabled={busy()} onClick={() => void run(async () => {
-            await switchTenant(item.tenant_id);
-            submitted();
-          })}>进入此空间</button>
+          <button disabled={busy()} onClick={() => void run(() =>
+            submitIdentity(() => switchTenant(item.tenant_id)))}>进入此空间</button>
         </Show>
       </Show>
     </div>}</For>
@@ -151,7 +149,7 @@ export function Spaces(props: { manage?: boolean; join: () => void }) {
     <div class="site-actions">
       <Show when={siteRegistration() === 'invite'}><button disabled={busy()} onClick={props.join}>接受其他邀请</button></Show>
       <Show when={!props.manage}>
-        <button disabled={busy()} onClick={() => void run(async () => { await logout(); submitted(); })}>换账号</button>
+        <button disabled={busy()} onClick={() => void run(() => submitIdentity(logout))}>换账号</button>
       </Show>
     </div>
     <Show when={error()}><p role="alert" class="site-error">{error()}</p></Show>

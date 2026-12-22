@@ -52,8 +52,42 @@ export function contextChanged() {
     return changed;
   } catch { return false; }
 }
+function shield(message = '') {
+  if (message) document.documentElement.dataset.checkingSite = message;
+  else delete document.documentElement.dataset.checkingSite;
+  document.body.inert = !!message;
+}
+
+// The server retires the previous cookie before the browser receives the new
+// one. A background 401 in that gap must hide the old view, but reloading it
+// immediately would abort the one response carrying the replacement cookie.
+let changing: { sent: boolean; stale: boolean } | undefined;
+export async function changeSiteSession(update: () => Promise<unknown>): Promise<void> {
+  if (!namedSite) { await update(); return; }
+  if (changing || ended) throw Error('正在核对账号和空间，请稍候');
+  const pending = { sent: false, stale: false };
+  changing = pending;
+  const timer = window.setTimeout(() => {
+    changing = undefined;
+    leavePage(false);
+  }, 30000);
+  try {
+    await update();
+    leavePage();
+  } finally {
+    window.clearTimeout(timer);
+    changing = undefined;
+    if (pending.stale) leavePage(false);
+  }
+}
+
 export function leavePage(notify = true) {
   if (ended) return;
+  if (!notify && changing) {
+    changing.stale = true;
+    shield('正在核对账号和空间…');
+    return;
+  }
   ended = true;
   ending.abort();
   memory.clear();
@@ -90,9 +124,13 @@ export async function startSite() {
     const request = input instanceof Request ? input : undefined;
     const url = new URL(request?.url ?? String(input), location.href);
     if (url.origin !== location.origin || !url.pathname.startsWith('/api/')) return send(input, init);
-    if (ended) throw Error('此页面已过期');
+    if (ended || changing?.stale) throw Error('此页面已过期');
     const method = (init?.method || request?.method || 'GET').toUpperCase();
     const write = !['GET', 'HEAD'].includes(method);
+    if (write && changing) {
+      if (changing.sent) throw Error('正在核对账号和空间，请稍候');
+      changing.sent = true;
+    }
     const signal = init?.signal || request?.signal;
     const result = await send(input, { ...init,
       headers: headers(init?.headers || request?.headers, write),
@@ -111,13 +149,8 @@ export async function startSite() {
     channel.onmessage = () => leavePage(false);
   }
   let checking: Promise<void> | undefined;
-  function shield(message = '') {
-    if (message) document.documentElement.dataset.checkingSite = message;
-    else delete document.documentElement.dataset.checkingSite;
-    document.body.inert = !!message;
-  }
   async function verify(resuming = false) {
-    if (ended || !version) return;
+    if (ended || !version || changing?.stale) return;
     if (resuming) shield('正在核对当前账号和空间…');
     if (document.hidden || checking) return;
     checking = (async () => {
@@ -128,7 +161,7 @@ export async function startSite() {
         if ([401, 403, 409].includes(response.status)) return leavePage(false);
         if (!response.ok) throw Error();
         if ((await response.json()).user?.context_version !== version) return leavePage(false);
-        if (!ended && !document.hidden) shield();
+        if (!ended && !document.hidden && !changing?.stale) shield();
       } catch {
         if (!ended) shield('无法确认当前账号。请检查网络，恢复后会自动重试。');
       } finally { checking = undefined; }

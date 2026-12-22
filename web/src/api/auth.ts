@@ -1,6 +1,6 @@
 /** Authentication and tenant membership requests. */
 
-import { namedSite, leavePage } from '../siteSession';
+import { changeSiteSession } from '../siteSession';
 const API_BASE = '';
 
 export interface AuthUser {
@@ -135,7 +135,11 @@ export async function deleteTenant(tenantId: string, confirmation: string): Prom
   });
 }
 
-export async function changeAccountPassword(currentPassword: string, newPassword: string): Promise<void> {
+export function changeAccountPassword(currentPassword: string, newPassword: string): Promise<void> {
+  return changeSiteSession(() => savePassword(currentPassword, newPassword));
+}
+
+async function savePassword(currentPassword: string, newPassword: string) {
   const response = await fetch('/api/auth/password', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -145,7 +149,6 @@ export async function changeAccountPassword(currentPassword: string, newPassword
     const { detail } = await response.json().catch(() => ({}));
     throw new Error(typeof detail === 'string' ? detail : '保存密码失败，请重试');
   }
-  if (namedSite) leavePage();
 }
 
 export async function login(email: string, password: string): Promise<AuthUser> {
