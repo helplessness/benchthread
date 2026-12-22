@@ -9,6 +9,14 @@ cd "$TCODE_ROOT"
 ACTION="${1:-start}"
 TARGET="${2:-all}"
 
+# Keep the example standalone and fail before reading configuration or
+# creating secrets if the operator's private registry isn't installed.
+registry="$PROJECT_ROOT/tmcp/scripts/mcp_targets.sh"
+if [[ "$TARGET" != community-predict && ! -f "$registry" ]]; then
+    echo "[error] No operator registry installed. For the public example use $0 $ACTION community-predict." >&2
+    exit 2
+fi
+
 # Artifact Server 与领域 MCP 默认使用 MCP 主机配置。
 # 显式 TCODE_ENV_FILE 仍可为测试或特殊部署覆盖它。
 # shellcheck source=scripts/load_tcode_env.sh
@@ -24,70 +32,18 @@ LOG_DIR="${LOG_DIR:-$TCODE_ROOT/runs/mcp_logs}"
 PID_DIR="${PID_DIR:-$TCODE_ROOT/runs/mcp_pids}"
 TCODE_WORKDIR="${TCODE_WORKDIR:-$TCODE_ROOT}"
 
-personal_service() {
-    if [ "$1" = "gnina-test" ]; then
-        echo "gnina-test"
-    elif [ "$1" = "paper-download" ]; then
-        echo "paper-download-files"
-    else
-        echo "gnina-files"
-    fi
-}
+SERVERS=community-predict
+SINGLE_TARGETS=""
+module_for() { echo community-predict; }
+port_for() { echo "${EXAMPLE_PORT:-10230}"; }
+configure_service() { :; }
+check_service() { :; }
+usage() { echo "usage: $0 {start|stop|restart|status} community-predict" >&2; }
 
-SDK_PYTHONPATH="$TCODE_ROOT/packages/artifact-sdk/src:$PROJECT_ROOT:${PYTHONPATH:-}"
-
-if [[ ( "$ACTION" = "start" || "$ACTION" = "restart" ) && ( "$TARGET" = "gnina" || "$TARGET" = "all" ) ]]; then
-    if [[ -n "${TMCP_GNINA_PORT:-}" ]] && { ! [[ "$TMCP_GNINA_PORT" =~ ^[1-9][0-9]{3,4}$ ]] || (( TMCP_GNINA_PORT < 1024 || TMCP_GNINA_PORT > 65535 )); }; then
-        echo "[error] invalid TMCP_GNINA_PORT" >&2
-        exit 2
-    fi
-    if [ -n "${TMCP_GNINA_STATION_CONFIG:-}" ]; then
-        if [[ "$TMCP_GNINA_STATION_CONFIG" != /* || -L "$TMCP_GNINA_STATION_CONFIG" || ! -f "$TMCP_GNINA_STATION_CONFIG" ]]; then
-            echo "[error] TMCP_GNINA_STATION_CONFIG must name an absolute regular file" >&2
-            exit 2
-        fi
-    fi
-fi
-
-case "$ACTION" in
-    issue-token|list-users)
-        if [[ ( "$TARGET" != "gnina" && "$TARGET" != "gnina-test" && "$TARGET" != "paper-download" ) ||
-              ( "$ACTION" = "list-users" && $# -ne 2 ) || ( "$ACTION" != "list-users" && $# -ne 3 ) ]]; then
-            echo "usage: $0 $ACTION {gnina|gnina-test|paper-download} [USER]" >&2
-            exit 2
-        fi
-        service=$(personal_service "$TARGET")
-        if [ "$ACTION" = "list-users" ]; then
-            PYTHONPATH="$SDK_PYTHONPATH" exec "$PYTHON_BIN" -m tcode_artifacts.server users list --files-only --service "$service"
-        fi
-        PYTHONPATH="$SDK_PYTHONPATH" exec "$PYTHON_BIN" -m tcode_artifacts.server users "${ACTION%-token}" --service "$service" -- "$3"
-        ;;
-esac
-
-# Job Protocol 与所有计算 MCP 必须共享同一个短期凭据签名密钥。配置文件
-# 只保存相对路径；启动时才锚定到项目目录，便于 macOS/Linux 间迁移。
-if [[ "$TARGET" != "gnina-test" && "$TARGET" != "paper-download" ]]; then
-    if [ -z "${TMCP_BROKER_SECRET:-}" ]; then
-        BROKER_SECRET_FILE="${TMCP_BROKER_SECRET_FILE:-runs/mcp_broker_secret}"
-        if [[ "$BROKER_SECRET_FILE" = /* ]]; then
-            BROKER_SECRET_PATH="$BROKER_SECRET_FILE"
-        else
-            BROKER_SECRET_PATH="$TCODE_ROOT/$BROKER_SECRET_FILE"
-        fi
-        mkdir -p "$(dirname "$BROKER_SECRET_PATH")"
-        if [ ! -s "$BROKER_SECRET_PATH" ]; then
-            PREVIOUS_UMASK="$(umask)"
-            umask 077
-            "$PYTHON_BIN" -c 'import secrets; print(secrets.token_urlsafe(48))' >"$BROKER_SECRET_PATH"
-            umask "$PREVIOUS_UMASK"
-        fi
-        TMCP_BROKER_SECRET="$(tr -d '\r\n' <"$BROKER_SECRET_PATH")"
-    fi
-    if [ "${#TMCP_BROKER_SECRET}" -lt 24 ]; then
-        echo "[error] TMCP_BROKER_SECRET must contain at least 24 characters" >&2
-        exit 1
-    fi
-    export TMCP_BROKER_SECRET
+if [ "$TARGET" != community-predict ]; then
+    # Only explicit management commands on paired installations.
+    # shellcheck source=/dev/null
+    source "$registry"
 fi
 
 # Resolve the portable TCode workspace scope after TCODE_WORKDIR is known.
@@ -114,57 +70,6 @@ export TMCP_ISSUER_WORKSPACE_ROOTS
 
 mkdir -p "$LOG_DIR" "$PID_DIR"
 
-SERVERS="ligandmpnn boltz gnina simulation placer plip rfdiffusion evolvepro mutation-scoring simple-demo paper-search paper-download community-predict pythia foldx homology"
-
-module_for() {
-    case "$1" in
-        ligandmpnn) echo "tmcp.funcdir.lingandmpnn.mcp_server.ligandmpnn_run_mcp" ;;
-        boltz) echo "tmcp.funcdir.boltz.mcp_server.boltz_run_mcp" ;;
-        gnina|gnina-test) echo "tmcp.funcdir.gnina.mcp_server.gnina_run_mcp" ;;
-        simulation) echo "tmcp.funcdir.simulation.mcp_server.simulation_run_mcp" ;;
-        placer) echo "tmcp.funcdir.placer.mcp_server.placer_run_mcp" ;;
-        plip) echo "tmcp.funcdir.plip_func.mcp_server.plip_run_mcp" ;;
-        rfdiffusion) echo "tmcp.funcdir.rfdiffusion.mcp_server.rfdiffusion_run_mcp" ;;
-        evolvepro) echo "tmcp.funcdir.evolvepro.mcp_server.evolvepro_run_mcp" ;;
-        mutation-scoring) echo "tmcp.funcdir.mutation_scoring.mcp_server.mutation_scoring_mcp" ;;
-        simple-demo) echo "tmcp.funcdir.simple_demo_mcp" ;;
-        paper-search) echo "tmcp.funcdir.paper.search.search_mcp" ;;
-        paper-download) echo "tmcp.funcdir.paper.download.download_mcp" ;;
-        community-predict) echo "community-predict" ;;
-        pythia) echo "tmcp.funcdir.pythia.mcp_server.pythia_run_mcp" ;;
-        foldx) echo "tmcp.funcdir.foldx.mcp_server.foldx_run_mcp" ;;
-        homology) echo "tmcp.funcdir.homology.mcp_server.homology_run_mcp" ;;
-        *)
-            echo "unknown server: $1" >&2
-            return 1
-            ;;
-    esac
-}
-
-port_for() {
-    case "$1" in
-        ligandmpnn) echo "10096" ;;
-        boltz) echo "10097" ;;
-        gnina) echo "${TMCP_GNINA_PORT:-10098}" ;;
-        gnina-test) echo "10198" ;;
-        simulation) echo "10099" ;;
-        placer) echo "10100" ;;
-        plip) echo "10101" ;;
-        rfdiffusion) echo "10102" ;;
-        evolvepro) echo "10106" ;;
-        mutation-scoring) echo "10107" ;;
-        simple-demo) echo "10103" ;;
-        paper-search) echo "10104" ;;
-        paper-download) echo "10105" ;;
-        community-predict) echo "${EXAMPLE_PORT:-10230}" ;;
-        pythia) echo "10108" ;;
-        foldx) echo "10109" ;;
-        homology) echo "10110" ;;
-        *)
-            echo "-" ;;
-    esac
-}
-
 is_running() {
     local pid="$1"
     kill -0 "$pid" 2>/dev/null
@@ -177,22 +82,7 @@ start_server() {
     local python_bin="$PYTHON_BIN"
     local command=("$python_bin" -m "$module")
     local python_path="$PROJECT_ROOT:${PYTHONPATH:-}"
-    if [[ "$name" = "paper-download" ]]; then
-        python_path="$SDK_PYTHONPATH"
-    elif [[ "$name" = "gnina" || "$name" = "gnina-test" ]]; then
-        python_path="$SDK_PYTHONPATH"
-        command+=(--artifact-service "$(personal_service "$name")" --port "$(port_for "$name")")
-        if [ "$name" = "gnina" ] && [ -n "${TMCP_GNINA_STATION_CONFIG:-}" ]; then
-            # The station verifier and personal MCP share a loopback listener.
-            # Pass a private config path only. Never put issuer secrets on argv.
-            python_path="$SDK_PYTHONPATH:$TCODE_ROOT"
-            command+=(--host 127.0.0.1 --station-config "$TMCP_GNINA_STATION_CONFIG")
-        fi
-        if [ "$name" = "gnina-test" ]; then
-            # No test request can run docking, even when the caller has a production broker credential.
-            command=(env -u TMCP_BROKER_SECRET TMCP_COMPUTE_SUBMISSION_POLICY=job-protocol-only "${command[@]}" --files-only --host 127.0.0.1)
-        fi
-    fi
+    configure_service
     if [ "$name" = "community-predict" ]; then
         command=("$python_bin" "$TCODE_ROOT/examples/third_party_mcp/remote_server.py")
         export EXAMPLE_HOST="${EXAMPLE_HOST:-0.0.0.0}"
@@ -216,16 +106,7 @@ start_server() {
         echo "[error] fastmcp not found for $name in interpreter: $python_bin" >&2
         return 1
     fi
-    if [[ "$name" = "gnina" || "$name" = "gnina-test" || "$name" = "paper-download" ]]; then
-        if ! PYTHONPATH="$python_path" "$python_bin" -c 'from tcode_artifacts.server import run_personal_mcp; import uvicorn, fastapi, python_multipart' >/dev/null 2>&1; then
-            echo "[error] $name requires the Artifact SDK server; install ./packages/artifact-sdk[server] in $python_bin" >&2
-            return 1
-        fi
-    fi
-    if [ "$name" = "mutation-scoring" ] && ! "$python_bin" -c "import pandas, pydantic, torch, transformers" >/dev/null 2>&1; then
-        echo "[error] mutation-scoring requires pandas, pydantic, torch and transformers: $python_bin" >&2
-        return 1
-    fi
+    check_service
 
     echo "[start] $name (module=$module, port=$(port_for "$name"), python=$python_bin)"
     PYTHONPATH="$python_path" TCODE_WORKDIR="$TCODE_WORKDIR" nohup "${command[@]}" >"$log_file" 2>&1 &
@@ -290,12 +171,7 @@ resolve_targets() {
         echo "$SERVERS"
         return 0
     fi
-    if [ "$target" = "gnina-test" ]; then
-        echo "$target"
-        return 0
-    fi
-
-    for s in $SERVERS; do
+    for s in $SERVERS $SINGLE_TARGETS; do
         if [ "$s" = "$target" ]; then
             echo "$target"
             return 0
@@ -333,9 +209,7 @@ case "$ACTION" in
         done
         ;;
     *)
-        echo "usage: $0 {start|stop|restart|status} [all|ligandmpnn|boltz|gnina|gnina-test|simulation|placer|plip|rfdiffusion|evolvepro|mutation-scoring|simple-demo|paper-search|paper-download|community-predict|pythia|foldx|homology]" >&2
-        echo "       $0 issue-token {gnina|gnina-test|paper-download} USER" >&2
-        echo "       $0 list-users {gnina|gnina-test|paper-download}" >&2
+        usage
         exit 1
         ;;
 esac

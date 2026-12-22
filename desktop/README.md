@@ -56,16 +56,9 @@ TCODE_DESKTOP_PYTHON=/absolute/path/to/python ./scripts/start_desktop.sh
 
 HTTP 不加密令牌和文件，公网和不可信网络仍建议用 HTTPS。桌面个人 HTTP 请求不走系统代理、不跟随重定向。绑定个人令牌不会改变计算路由或代替审核；Web 的个人令牌接入规则不变。
 
-**Gnina（可选）**：桌面不会从预置执行端列表自动启用 Gnina。需要时打开 **设置 → MCP 服务 → 添加 MCP**，服务名称填 `gnina` 或 `gnina-mcp`，地址填部署者提供的 `/mcp`。调用方式固定为「异步执行（通过 Job Protocol）」。若服务有个人文件令牌，在同一表单绑定即可；令牌不会授权直接计算。保存后点「测试异步接入」，只检查 Job Protocol 是否识别该目标和文件契约，不提交任务。若网关尚未登记该契约，不能只凭 MCP 地址已连通就开始计算。
+**通过站点计算**  在桌面左侧添加服务器，在浏览器中登录或接受邀请并授权设备。选中站点后，在「远程计算」里查看本人可用的目标和结果。站点文件沿用该站点的账号权限。有权限的独立客户端通过[站点接入指南](../examples/third_party_mcp/SITE_COMPUTE.md)获取单独授权。
 
-新版 Gnina 的 MCP 工具对外开放，不需要为用户开通计算权限。对接任务会读取私人受体和配体、写入私人结果，所以要在「绑定个人文件」里填自己的文件令牌。服务端签发和查看文件用户：
-
-```bash
-bash scripts/start_tmcp_mcp.sh issue-token gnina alice
-bash scripts/start_tmcp_mcp.sh list-users gnina
-```
-
-测试连接只检查工具、文件绑定及后台任务声明，不运行计算。已有文件令牌无需重发；如曾手填 `X-TCode-Compute-Token`，从高级请求头中移除。桌面任务仍走 Job Protocol 和原审核流程；任务记录与结果不会因 MCP 开放而公开。
+**本机连接独立服务**  仅在服务商提供独立地址时使用上面的「添加 MCP」。受管异步工具通过 Job Protocol 执行。「测试异步接入」只检查目录、文件绑定和任务声明。个人文件令牌不能替代任务权限和审核，已有令牌无需重发。若服务商要求单独处理令牌，由对方签发。私有服务的部署与用户管理命令由对应部署包提供。
 
 内置 Job Protocol 只使用 `tcode-jobs.sqlite3`，不需要切库开关。显式配置的外部网关仍使用自己的任务存储。
 
