@@ -28,6 +28,29 @@ export const resetSessionRequestCache = resetShortLivedGetCache;
 
 const API_BASE = '';
 
+export interface TurnModelCall {
+  status: 'requested' | 'completed' | 'failed';
+  provider: string | null;
+  requested_model: string | null;
+  reported_model: string | null;
+  error_type: string | null;
+  first_response_ms: number | null;
+  elapsed_ms: number | null;
+  retry_count: number | null;
+  http_requests: number | null;
+}
+
+export async function getTurnModelCalls(
+  sessionId: string, workspaceId: string, messageId: string, signal: AbortSignal,
+): Promise<TurnModelCall[]> {
+  const query = new URLSearchParams({ workspace_id: workspaceId, user_message_id: messageId });
+  const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/model-calls?${query}`, {
+    signal, cache: 'no-store',
+  });
+  if (!response.ok) throw new Error('无法读取模型调用记录');
+  return (await response.json()).calls;
+}
+
 export async function predictNextMessage(sessionId: string, messageId: string, signal: AbortSignal): Promise<string> {
   const response = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}/composer-prediction`, {
     method: 'POST',

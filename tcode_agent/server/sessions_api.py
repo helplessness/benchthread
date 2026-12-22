@@ -115,6 +115,30 @@ def _prediction_context(session: Session, message_id: str) -> list[dict[str, str
     return list(reversed(recent)) if any(item["role"] == "user" for item in recent) else []
 
 
+@router.get("/api/sessions/{session_id}/model-calls")
+async def session_model_calls(
+    session_id: str, request: Request,
+    user_message_id: str = Query(..., min_length=1, max_length=200),
+    workspace_id: str = Query(..., min_length=1, max_length=200),
+):
+    """Only expose diagnostics for a visible user turn in this session and workspace."""
+    from ..runtime.model_calls import turn_model_calls
+
+    context = _workspace_context_from_request(request, workspace_id=workspace_id)
+    owner = _session_owner_kwargs(context, include_workspace=True)
+    session = await SessionManager.get(session_id, **owner)
+    if session is None or session_id in _SESSION_DELETE_PENDING:
+        raise HTTPException(404, "Session not found")
+    runtime = ServerState.sessions.get(session_id)
+    messages = await asyncio.to_thread(SessionManager.visible_messages, session)
+    if runtime and _runtime_session_matches_context(runtime, context, include_workspace=True):
+        messages.extend(getattr(ServerState.agents.get(session_id), "messages", None) or [])
+    if not any(getattr(m, "id", None) == user_message_id and is_real_user_message(m)
+               and not _is_internal_frontend_message(m) for m in messages):
+        return {"calls": []}
+    return {"calls": await asyncio.to_thread(turn_model_calls, session_id, user_message_id, owner)}
+
+
 @router.post("/api/sessions/{session_id}/composer-prediction")
 async def composer_prediction(session_id: str, payload: ComposerPredictionRequest, request: Request) -> dict[str, str | None]:
     context = _workspace_context_from_request(request)

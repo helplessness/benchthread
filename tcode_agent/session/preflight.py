@@ -25,7 +25,7 @@ def _path(sid, workdir):
     return SessionEventStore.path_for(sid, workdir, create=False).absolute()
 
 
-def _archive_check(path: Path, sid: str, first: dict) -> None:
+def _archive_check(path: Path, sid: str, first: dict, collect: tuple[str, list] | None = None) -> None:
     folder = path.parent / "archive" / path.stem
     baseline = first.get("event_type") == "session.baseline"
     if not baseline and not folder.exists():
@@ -56,6 +56,9 @@ def _archive_check(path: Path, sid: str, first: dict) -> None:
             data = stream.read()
         events = [json.loads(line) for line in data.splitlines()]
         SessionEventStore.verify(events, expected_session_id=sid)
+        if collect is not None:
+            kind, matches = collect
+            matches.extend(event for event in events if event.get("event_type") == kind)
         if name == latest:
             found = True
             key = f"baseline:{len(events)}:{hashlib.sha256(data).hexdigest()}"
@@ -70,7 +73,7 @@ def _archive_check(path: Path, sid: str, first: dict) -> None:
         raise SessionEventIntegrityError("archive_index_mismatch")
 
 
-def _validate_history(sid: str, events: list, workdir, prefix: int, stamp_before) -> None:
+def _validate_history(sid: str, events: list, workdir, prefix: int, stamp_before, *, collect=None) -> None:
     path = _path(sid, workdir)
     if not events:
         raise SessionEventIntegrityError("empty_event_log")
@@ -78,7 +81,7 @@ def _validate_history(sid: str, events: list, workdir, prefix: int, stamp_before
         SessionEventStore._verify_records(events, sid, prefix)
     else:
         SessionEventStore.verify(events, expected_session_id=sid)
-    _archive_check(path, sid, events[0])
+    _archive_check(path, sid, events[0], collect)
     owner = {}
     for event in events:
         for key, value in (event.get("owner") or {}).items():

@@ -9,6 +9,8 @@ from typing import Any, AsyncIterator, Optional
 import anthropic
 import httpx
 
+from ..runtime.model_calls import observe_model_response, observe_sdk_retries
+
 from .base import LLMProvider, ChatMessage, ChatResponse, ProviderConnectionError, ToolDefinition
 
 
@@ -45,6 +47,7 @@ class AnthropicProvider(LLMProvider):
             except (TypeError, ValueError):
                 pass
         self._client = anthropic.AsyncAnthropic(**client_kwargs)
+        observe_sdk_retries(self._client)
         self._model = model
         self._base_url = resolved_base_url
         self._timeout_seconds = timeout_seconds
@@ -330,6 +333,7 @@ class AnthropicProvider(LLMProvider):
                     async for text in stream.text_stream:
                         if not text:
                             continue
+                        observe_model_response()
                         try:
                             emitted = on_text_delta(text)
                             if hasattr(emitted, "__await__"):
@@ -339,6 +343,7 @@ class AnthropicProvider(LLMProvider):
                     response = await stream.get_final_message()
             else:
                 response = await self._client.messages.create(**request_kwargs)
+            observe_model_response()
 
             # Extract text, tool calls, and replayable thinking blocks.
             content = ""

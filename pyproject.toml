@@ -111,4 +111,5 @@ testpaths = [
   "tests/test_plugin_panels.py",
   "tests/test_tool_execution_safety.py",
   "tests/test_runtime_boundaries.py",
+  "tests/test_turn_model_calls.py",
 ]

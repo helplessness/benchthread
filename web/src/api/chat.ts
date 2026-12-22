@@ -642,6 +642,14 @@ export async function sendMessage(message: string, options: SendMessageOptions =
           case 'session':
             if (data.session_id) {
               const incomingSessionId = String(data.session_id || '').trim();
+              // Preserve the optimistic key used by the stream and rewind handlers.
+              const modelCallUserId = String(data.user_message_id || '').trim();
+              if (modelCallUserId && incomingSessionId === sessionId && selectedRuntimeId === 'tcode-native') {
+                updateSessionMessages(incomingSessionId, messages => messages.map(item =>
+                  item.role === 'user' && item.id === optimisticUserMessageId
+                    ? { ...item, metadata: { ...item.metadata, model_call_user_id: modelCallUserId } }
+                    : item));
+              }
               if (activeWs === ws) {
                 activeWsSessionId = incomingSessionId;
               }

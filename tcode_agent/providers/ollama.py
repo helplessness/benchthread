@@ -7,6 +7,8 @@ from typing import Any, AsyncIterator, Optional
 
 import aiohttp
 
+from ..runtime.model_calls import observe_http_attempt, observe_model_response
+
 from .base import LLMProvider, ChatMessage, ChatResponse, ToolDefinition
 
 
@@ -122,6 +124,7 @@ class OllamaProvider(LLMProvider):
                     self._session = None
 
                 session = await self._get_session()
+                observe_http_attempt(attempt)
                 async with session.post(
                     f"{self._base_url}/api/chat",
                     json=payload,
@@ -132,6 +135,7 @@ class OllamaProvider(LLMProvider):
                         raise Exception(f"Ollama error {resp.status}: {error_text}")
 
                     data = await resp.json()
+                    observe_model_response()
 
                     # Extract content
                     content = ""

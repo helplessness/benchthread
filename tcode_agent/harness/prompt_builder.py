@@ -13,7 +13,6 @@ import os
 import hashlib
 import uuid
 from pathlib import Path
-from time import monotonic_ns
 from typing import Any, Optional
 
 from ..presentation import inspect_image_file, normalize_content_blocks
@@ -86,23 +85,27 @@ class AgentPromptBuilder:
 
     async def _provider_chat(self, *, _desktop_provider=None, _desktop_stage="computer", **kwargs):
         """每次实际 Provider 调用单独记录，含既有输入恢复分支；不新增重试。"""
-        from ..runtime.model_calls import new_model_call, finish_model_call
+        from ..runtime.model_calls import new_model_call, finish_model_call, observe_provider_call
         provider = _desktop_provider if _desktop_provider is not None else self.agent.provider
         record = new_model_call(provider,
             session_id=str(getattr(self.agent, "session_id", "") or ""),
             stage=_desktop_stage if _desktop_provider is not None else str(getattr(getattr(self.agent, "agent_info", None), "name", "") or ""))
+        # The engine holds the turn lease. Snapshot its ID before yielding, never
+        # associate calls by the last message (which may be guidance or a tool).
+        turn_id = getattr(getattr(self.agent, "_engine", None), "_active_guidance_turn_id", "")
+        if isinstance(turn_id, str) and turn_id.startswith("turn-"):
+            record["turn_id"] = turn_id
         await self._record_model_call(record)
-        started = monotonic_ns()
-        try:
-            response = await provider.chat(**kwargs)
-        except BaseException as exc:
-            await self._record_model_call(finish_model_call(
-                record, error=exc, elapsed_ms=(monotonic_ns() - started) // 1_000_000,
-            ))
-            raise
-        await self._record_model_call(finish_model_call(
-            record, response, elapsed_ms=(monotonic_ns() - started) // 1_000_000,
-        ))
+        with observe_provider_call() as observation:
+            response = None
+            try:
+                response = await provider.chat(**kwargs)
+            except BaseException as exc:
+                await self._record_model_call(finish_model_call(
+                    {**record, **observation.metrics()}, response, error=exc,
+                ))
+                raise
+        await self._record_model_call(finish_model_call({**record, **observation.metrics()}, response))
         return response
 
     def _complete_prompt(self, system_content: str) -> str:

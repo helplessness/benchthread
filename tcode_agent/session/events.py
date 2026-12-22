@@ -283,6 +283,7 @@ class SessionEventStore:
         workdir: Optional[str] = None,
         update_digest: Optional[Callable[[bytes], None]] = None,
         _for_write: bool = False,
+        _archive_matches: tuple[str, list] | None = None,
     ) -> list[dict[str, Any]]:
         """读取可解析的原始事件，不在这里隐藏完整性错误。"""
 
@@ -294,7 +295,8 @@ class SessionEventStore:
                 _WRITE_HEADS.pop(key, None)
                 return []
             from . import preflight
-            stamp = preflight._stamp(path) if _for_write else None
+            validate = _for_write or _archive_matches is not None
+            stamp = preflight._stamp(path) if validate else None
             events: list[dict[str, Any]] = []
             raw = None
             source = None
@@ -325,9 +327,9 @@ class SessionEventStore:
                             f"session event line {line_number} is not an object"
                         )
                     events.append(event)
-            if _for_write:
+            if validate:
                 try:
-                    preflight._validate_history(session_id, events, workdir, prefix, stamp)
+                    preflight._validate_history(session_id, events, workdir, prefix, stamp, collect=_archive_matches)
                 except (KeyError, ValueError, TypeError, AttributeError, OSError, EOFError) as exc:
                     raise SessionEventIntegrityError("invalid_session_history") from exc
             if raw and raw.endswith(b"\n") and all(
@@ -603,6 +605,14 @@ class SessionEventStore:
                     )
                 return appended[0]
             return deepcopy(existing[-1]) if existing else {}
+
+    @classmethod
+    def list_by_type(cls, session_id: str, event_type: str, *, workdir: Optional[str] = None) -> list[dict[str, Any]]:
+        """Return matching history only after both hot and archived logs have passed validation."""
+        matches = []
+        events = cls._read_raw(session_id, workdir=workdir, _archive_matches=(event_type, matches))
+        matches.extend(event for event in events if event.get("event_type") == event_type)
+        return matches
 
     @classmethod
     def list(

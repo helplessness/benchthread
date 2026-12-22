@@ -1,4 +1,5 @@
 import { BenchThreadMark, StudioGlyph } from './StudioGlyph';
+import { ModelCallDetails } from './ModelCallDetails';
 import ResearchActionCard from './ResearchActionCard';
 import {researchActionReceipts,researchActionDisplayKey} from '../utils/researchAction';
 import {hypothesisMapLinks} from '../api/hypothesisMap';
@@ -44,6 +45,7 @@ export function MainProcessGroup(props: {
   running: boolean;
   hasFinalResult?: boolean;
   preferenceId: string;
+  modelMessageId?: string;
   allowSessionActions?: boolean;
   defaultToolsCollapsed?: boolean;
   includeOrphanOutputs?: boolean;
@@ -140,6 +142,7 @@ export function MainProcessGroup(props: {
     </button>
   );
 
+  const [showCalls, setShowCalls] = createSignal(false);
   return (
     <div class="process-transcript">
       <Show when={tools().length > 0}>
@@ -221,11 +224,22 @@ export function MainProcessGroup(props: {
           </Show>
         </section>
       </Show>
+      <Show when={props.modelMessageId}>{id => <section class="process-model-calls">
+        {sectionHeader('模型调用', () => !showCalls(), () => setShowCalls(value => !value))}
+        <Show when={showCalls()}><ModelCallDetails messageId={id()} running={props.running}/></Show>
+      </section>}</Show>
     </div>
   );
 }
 
 export function MainChatTurn(props: { turn: PresentedChatTurn; latestAssistantMessageId: string }) {
+  const modelMessageId = () => {
+    const user = props.turn.user;
+    if (!user || user.presentation === 'async_hidden_prompt' || user.metadata?.guidance) return undefined;
+    const runtime = user.metadata?.source_runtime_id || props.turn.result?.metadata?.source_runtime_id;
+    if (runtime && runtime !== 'tcode-native') return undefined;
+    return String(user.metadata?.model_call_user_id || user.id || '') || undefined;
+  };
   const stageResults = () => props.turn.processMessages.filter(message => message.metadata?.goal_stage_result === true);
   const processMessages = () => props.turn.processMessages.filter(message => message.metadata?.goal_stage_result !== true);
   const turnTools = createMemo(() => collectProcessTools([
@@ -268,10 +282,10 @@ export function MainChatTurn(props: { turn: PresentedChatTurn; latestAssistantMe
         <MessageItem message={message()} latestAssistantMessageId={props.latestAssistantMessageId}/>
       </div>}
     </Show>
-    <Show when={processMessages().some(message => message.content?.trim() || message.tool_calls?.length || message.content_blocks?.length)}>
+    <Show when={modelMessageId() || processMessages().some(message => message.content?.trim() || message.tool_calls?.length || message.content_blocks?.length)}>
       <div class="main-chat-row main-chat-row--agent main-chat-row--process">
         <MainProcessGroup messages={processMessages().map(cleanDirectoryEcho)} running={props.turn.running}
-          hasFinalResult={Boolean(props.turn.result)} preferenceId={props.turn.key}/>
+          hasFinalResult={Boolean(props.turn.result)} preferenceId={props.turn.key} modelMessageId={modelMessageId()}/>
       </div>
     </Show>
     <For each={stageResults()}>{message => <div class="main-chat-row main-chat-row--agent">

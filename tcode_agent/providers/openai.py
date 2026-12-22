@@ -8,6 +8,8 @@ from typing import Any, AsyncIterator, Optional
 import openai
 import httpx
 
+from ..runtime.model_calls import observe_model_response, observe_sdk_retries
+
 from . import openai_responses as responses_wire
 from .base import LLMProvider, ChatMessage, ChatResponse, ProviderConnectionError, ProviderRequestError, ToolDefinition, is_deepseek_v4
 from .opencode_go import accepts_tool_history_without_reasoning, opencode_go_headers
@@ -53,6 +55,7 @@ class OpenAIProvider(LLMProvider):
             **({"http_client": http_client} if http_client is not None else {}),
             default_headers=opencode_go_headers(self._base_url, session_id),
         )
+        observe_sdk_retries(self._client)
         self._image_inputs_supported: Optional[bool] = None
         requested_mode = (
             responses_wire.normalize_api_mode(api_mode)
@@ -778,6 +781,7 @@ class OpenAIProvider(LLMProvider):
                 allow_fallback=True,
                 required_image_inputs=required_image_inputs,
             )
+            observe_model_response()
             return responses_wire.response_to_chat_response(response)
         except asyncio.CancelledError:
             raise
@@ -825,6 +829,7 @@ class OpenAIProvider(LLMProvider):
             )
             state = responses_wire.ResponsesStreamState()
             async for event in stream:
+                observe_model_response()
                 for part in state.feed(event):
                     yield part
             if state.failed_error:
@@ -897,6 +902,7 @@ class OpenAIProvider(LLMProvider):
                 required_image_inputs=required_image_inputs,
             )
 
+            observe_model_response()
             choice = response.choices[0]
             message = choice.message
 
@@ -981,6 +987,7 @@ class OpenAIProvider(LLMProvider):
                 )
 
             async for chunk in stream:
+                observe_model_response()
                 usage = None
                 if getattr(chunk, "usage", None) is not None:
                     usage = {
