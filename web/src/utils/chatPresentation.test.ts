@@ -315,6 +315,24 @@ describe('chat presentation', () => {
     expect(turns[turns.length - 1]?.user).toBeUndefined();
   });
 
+  it('keeps scheduled notifications independent of live and completed answers', () => {
+    const question = message('u', 'user', '普通问题');
+    const answer = message('a', 'assistant', '普通回答');
+    const legacy = message('scheduled-run-one', 'assistant', '第一次通知');
+    const notice = message('scheduled-run-two', 'assistant', '第二次通知');
+    notice.presentation = 'async_completion';
+    const streaming = presentChatTurns([question, legacy, notice], true);
+    expect(streaming.map(turn => turn.running)).toEqual([true, false, false]);
+    expect(streaming.map(turn => turn.result?.id)).toEqual([undefined, legacy.id, notice.id]);
+    for (const messages of [[question, legacy, answer, notice], [question, answer, legacy, notice]]) {
+      const turns = presentChatTurns([...messages, message('u2', 'user', '下一轮')], true);
+      expect(turns.map(turn => turn.result?.id)).toEqual(['a', legacy.id, notice.id, undefined]);
+      expect(turns.map(turn => turn.running)).toEqual([false, false, false, true]);
+      expect(turns[0].processMessages).toEqual([]);
+      expect(turns[1].user).toBeUndefined();
+    }
+  });
+
   it('uses a hidden async prompt as a real turn boundary', () => {
     const hiddenPrompt = message(
       'async-prompt',

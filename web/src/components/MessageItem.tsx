@@ -27,7 +27,7 @@ import type { Message, ProcessNote, ToolCall } from '../stores/session';
 import { useClientPlatform } from '../clientPlatform';
 import { formatResponseTime } from '../utils/responseTime';
 import { getToolTextDisplayStats } from '../utils/toolTextDisplay';
-import { goalElapsedLabel, toolElapsedLabel, taskStepTitle } from '../utils/chatPresentation';
+import { goalElapsedLabel, isScheduledNotification, toolElapsedLabel, taskStepTitle } from '../utils/chatPresentation';
 import { skillDisplayName, toolDisplayLabel } from '../utils/userFacingLabels';
 import { getToolRuntimeSummary, getToolVerificationLabel } from '../utils/toolRuntime';
 import { mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
@@ -1907,6 +1907,8 @@ function MessageItem(props: MessageItemProps) {
                       ? '任务进展与结果'
                     : isLiveProcess()
                       ? '实时过程'
+                      : isScheduledNotification(props.message)
+                      ? '定时任务通知'
                       : props.message.presentation === 'async_completion' || asyncCompletionAlert()
                       ? '异步作业回执'
                       : props.displayMode === 'process' || props.message.metadata?.goal_stage_result === true

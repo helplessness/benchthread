@@ -120,6 +120,10 @@ const isExplicitAsyncFinal = (message: Message) =>
   message.presentation === 'async_final' ||
   String(message.id || '').startsWith('msg-async-final-');
 
+// Older scheduled replies predate the async_completion presentation flag.
+export const isScheduledNotification = (message: Message) =>
+  message.role === 'assistant' && String(message.id || '').startsWith('scheduled-run-');
+
 const isStandaloneAsyncMessage = (message: Message) =>
   message.presentation === 'async_completion' ||
   isExplicitAsyncFinal(message);
@@ -187,17 +191,30 @@ export function presentChatTurns(
   const turns: Array<{ key: string; user?: Message; events: Message[]; standalone?: boolean }> = [];
   let current: { key: string; user?: Message; events: Message[]; standalone?: boolean } | null = null;
 
+  const scheduled: typeof turns = [];
+  let liveTurn = -1;
   const flush = () => {
     if (!current) return;
-    turns.push(current);
+    liveTurn = turns.length;
+    turns.push(current, ...scheduled);
+    scheduled.length = 0;
     current = null;
   };
 
   for (const [index, message] of markRecoveredWorkflowMessages(messages).entries()) {
+    if (isScheduledNotification(message)) {
+      // Keep the original question and answer together even when a notification
+      // arrives mid-stream. Preserve delivery order between notifications.
+      (current ? scheduled : turns).push({
+        key: `async-${message.id}`, events: [message], standalone: true,
+      });
+      continue;
+    }
     if (isStandaloneAsyncMessage(message)) {
       // Completion notifications/results are not answers to whichever user
       // message happened to be latest when the background job finished.
       flush();
+      liveTurn = -1;
       turns.push({
         key: `async-${String(message.id || index)}`,
         events: [message],
@@ -228,7 +245,7 @@ export function presentChatTurns(
   return turns.map((turn, turnIndex) => {
     // Background workflow narration is a real timeline message, not an
     // unfinished model answer that should be folded into the process panel.
-    const running = currentTurnRunning && turnIndex === turns.length - 1 && !turn.standalone;
+    const running = currentTurnRunning && turnIndex === liveTurn;
     let resultIndex = -1;
     if (!running) {
       // 异步完成通知和自动续答可能乱序到达。后端标记的详细续答始终优先，
