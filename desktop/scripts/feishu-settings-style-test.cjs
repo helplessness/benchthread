@@ -41,6 +41,31 @@ app.whenReady().then(async () => {
     await settle();
     assert.equal(await run(`document.querySelector('select').value`),'ws1','initial workspace after asynchronous load');
     await run(`window.button=text=>[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===text);window.fill=(label,value)=>{const e=[...document.querySelectorAll('label')].find(l=>l.textContent.trim()===label).querySelector('input');e.value=value;e.dispatchEvent(new Event('input',{bubbles:true}));};undefined`);
+    const checkPrimaryHover = async label => {
+      const button = `window.button(${JSON.stringify(label)})`;
+      const {x, y, color} = await run(`(() => {
+        const el = ${button};
+        el.scrollIntoView({block:'center', behavior:'instant'});
+        const rect = el.getBoundingClientRect();
+        return {x:Math.round(rect.x + rect.width/2), y:Math.round(rect.y + rect.height/2), color:getComputedStyle(el).color};
+      })()`);
+      win.webContents.sendInputEvent({type:'mouseMove', x, y});
+      await settle();
+      // A halfway color in the button transition can hide a same-color regression.
+      const [hovered, fg, bg] = await run(`(async () => {
+        const el = ${button};
+        await Promise.all(el.getAnimations().map(a => a.finished));
+        const style = getComputedStyle(el);
+        return [el.matches(':hover:not(:disabled)'), style.color, style.backgroundColor];
+      })()`);
+      assert(hovered, label + ' did not receive the pointer');
+      assert.notEqual(fg, bg, label + ' hover hides the button label');
+      assert.equal(fg, color, label + ' hover changed the primary label color');
+      win.webContents.sendInputEvent({type:'mouseMove', x:1, y:1});
+      await settle();
+    };
+    await checkPrimaryHover('扫码接入飞书');
+    await checkPrimaryHover('保存并验证鉴权');
     assert(await run(`window.button('启动／重新连接').disabled`));
     await run(`window.button('扫码接入飞书').click()`);await settle();
     assert(await run(`document.querySelector('.feishu-scan img').src.startsWith('data:image/svg+xml')`));
@@ -52,12 +77,14 @@ app.whenReady().then(async () => {
     assert.equal(await run(`document.querySelector('input[type=password]').value`),'fixture-only');
     await run(`document.querySelector('form').requestSubmit()`);await settle();
     assert.equal(await run(`document.querySelector('input[type=password]').value`),'');
+    await checkPrimaryHover('启动／重新连接');
     await run(`document.querySelector('.feishu-permission-details summary').click();document.querySelector('.feishu-event-guide summary').click();window.button('启动／重新连接').click()`);await settle();
     assert(await run(`document.querySelector('.feishu-permission-details').open&&document.querySelector('.feishu-event-guide').open`));
     await run(`document.querySelector('.feishu-permission-details summary').click()`);
     assert(await run(`!document.querySelector('.feishu-permission-details').open`));
     await run(`document.querySelector('.feishu-permission-details summary').click()`);
     assert(await run(`document.querySelector('.feishu-connection-status').textContent.includes('监听已启动，等待消息验证')`));
+    await checkPrimaryHover('生成／刷新绑定码');
     await run(`window.button('生成／刷新绑定码').click()`);await settle();
     assert.equal(await run(`document.querySelector('.feishu-binding-code input').value`),'/bind fixture-only');
     for(const width of [1100,600,375]) { win.setSize(width,1000);await settle();assert(await run(`document.documentElement.scrollWidth<=innerWidth`),`${width}px overflow`); }
@@ -65,9 +92,12 @@ app.whenReady().then(async () => {
     await run(`window.fixture={...window.fixture,bound:true,sender_id:'ou_fixture',status:'receiving'};window.poll();undefined`);await settle();
     assert(await run(`document.querySelector('.feishu-bound-identity').textContent.includes('ou_fixture')`));
     assert.equal(await run(`document.querySelector('.feishu-binding-code')`),null);
+    await checkPrimaryHover('开始自检');
     await run(`window.button('开始自检').click();window.messages=[{id:1,received_at:window.startTime-100,kind:'ping',stage:'command',source:'live',channel:'p2p',delivery:'sent'}]`);await settle();
     await run(`window.poll()`);await settle();
     assert(await run(`document.querySelector('.feishu-checks').textContent.includes('/ping')`));
+    await checkPrimaryHover('重新自检');
+    console.log('PASS: Feishu primary button labels stay visible on hover');
     await run(`window.messages=[{id:2,received_at:window.startTime+1,kind:'ping',stage:'command',source:'backfill',channel:'p2p',delivery:'sent'}];window.poll()`);await settle();
     assert(await run(`document.querySelector('.feishu-checks').textContent.includes('实时订阅仍待验证')`));
     await run(`window.historyRetrying=true;window.poll()`);await settle();

@@ -36,7 +36,7 @@
 .feishu-settings button:focus-visible,.feishu-settings a:focus-visible,.feishu-settings summary:focus-visible { outline:2px solid var(--feishu-accent);outline-offset:3px; }
 .feishu-settings button:disabled { opacity:.45;cursor:not-allowed; }
 .feishu-settings button.feishu-primary { background:var(--feishu-accent);border-color:var(--feishu-accent);color:var(--feishu-surface); }
-.feishu-settings button.feishu-primary:hover:not(:disabled) { background:var(--feishu-accent);border-color:var(--feishu-accent);filter:brightness(.93); }
+.feishu-settings button.feishu-primary:hover:not(:disabled) { color:var(--feishu-surface);background:var(--feishu-accent);border-color:var(--feishu-accent);filter:brightness(.93); }
 .feishu-actions,.feishu-form-actions { display:flex;gap:8px;flex-wrap:wrap;align-items:center; }
 .feishu-form-actions { padding-top:2px; }
 .feishu-settings details { border:1px solid var(--feishu-border);border-radius:10px;background:var(--feishu-soft); }
