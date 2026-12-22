@@ -127,3 +127,52 @@ def test_two_libraries_recheck_identity_and_generation(lab):
     d, fields, _ = devices[0]
     a.call("devices/" + d.device, "DELETE")
     do(d, 401, action="library", **fields)
+
+
+def test_relocated_site_replays_each_owner_without_authorizing_a_user(sites, monkeypatch):
+    from tcode_agent import desktop_scope
+    from tcode_agent.maintenance.guard import Control
+    from tcode_agent.maintenance.relocate import move
+
+    records = []
+    with sites() as lab:
+        destination = lab.home / "new site"
+        owner = lab.owner()
+        owner.create("second@example.test")
+        for who, text in ((owner, "first"), (lab.web("second@example.test"), "second")):
+            path, sid = start(lab, who)
+            selected = dict(workspace_id="demo", generation=1, session_id=sid)
+            device = desktop(lab, who)
+            original = do(device, action="read", **selected)
+            do(device, action="save", draft_id=original["draft"]["draft_id"], revision=0,
+               text=text, operation_id=uuid4().hex, **selected)
+            records.append((path, selected, text))
+
+    monkeypatch.setenv("TCODE_SITE_ORIGIN", lab.origin)
+    with Control(lab.root).hold() as control:
+        move(control, destination, "workbench", web=True)
+    with sites(root=destination) as live:
+        first, second = live.owner(), live.web("second@example.test")
+        for index, who in enumerate((first, second)):
+            path, selected, text = records[index]
+            new_path = destination / path.relative_to(lab.root)
+            device = desktop(live, who)
+            result = do(device, action="read", **selected)
+            assert result["draft"]["text"] == text
+            do(device, 404, action="read", **records[1-index][1])
+
+            # Startup can validate a snapshot without a browser. The operation
+            # never authorizes a later request, even for the same workspace name.
+            meta = dict(private_site=who.user["instance_id"], workspace_generation=1)
+            snapshot = dict(workdir=str(path), metadata=meta, workspace_id="demo",
+                            tenant_id=who.tid, user_id=who.uid)
+            assert desktop_scope.rebase_session(snapshot)["workdir"] == str(new_path)
+            with pytest.raises(desktop_scope.Unavailable):
+                desktop_scope.scope(new_path)
+            with signed(second if not index else first), pytest.raises(desktop_scope.Unavailable):
+                desktop_scope.scope(new_path)
+            for change in (dict(workdir=str(records[1-index][0])), dict(workspace_id="other"),
+                           dict(metadata=dict(meta, workspace_generation=2)),
+                           dict(metadata=dict(meta, private_site="other"))):
+                with pytest.raises(desktop_scope.Unavailable):
+                    desktop_scope.rebase_session(snapshot | change)

@@ -122,12 +122,17 @@ def verify_marker(base, state):
 
 def scope(workdir):
     root, instance = identity()
+    return _workspace_record(workdir, root, _subject(instance))
+
+
+def _workspace_record(workdir, root, subject):
+    """Check a workspace's recorded owner. Only scope() authorizes a caller."""
     require(workdir and Path(workdir).is_absolute())
     path = Path(workdir)
     require(path.is_dir() and path == path.resolve())
     state = managed_workspace_lifecycle_for_path(path, server_workdir=root)
     require(state and state["status"] == "active"
-            and (state["tenant_id"], state["user_id"]) == _subject(instance))
+            and (state["tenant_id"], state["user_id"]) == subject)
     from .server.workdirs import workspace_storage_root
     base = workspace_storage_root(str(root)) / state["tenant_id"] / state["user_id"] / state["workspace_id"]
     owner = verify_marker(base, state)
@@ -229,8 +234,18 @@ def rebase_session(snapshot):
         if directory.is_relative_to(old):
             target = control.root / directory.relative_to(old)
             meta = dict(snapshot.get("metadata") or {})
-            valid = logical_owner({**snapshot, "workdir": str(target)})
-            require(meta.get("workspace_generation") == valid["generation"])
+            # Startup replays all owners before anyone logs in. Check the event
+            # against the relocated root, marker and generation without borrowing
+            # the identity of a request that might have triggered lazy loading.
+            root, instance = identity()
+            if local():
+                subject = _subject(instance)
+            else:
+                require(meta.get("private_site") == instance)
+                subject = (snapshot.get("tenant_id"), snapshot.get("user_id"))
+            valid = _workspace_record(target, root, subject)
+            require(all(snapshot.get(k) == valid[k] for k in ("tenant_id", "user_id", "workspace_id"))
+                    and meta.get("workspace_generation") == valid["generation"])
             if meta.get("agent_workspace"):
                 meta["agent_workspace"] = project_execution(meta["agent_workspace"], [old], control.root)
             if meta.get("config_snapshot_workdir") == str(directory):
