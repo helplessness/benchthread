@@ -552,6 +552,7 @@ function NewTask(props: {
   const [waiting, setWaiting] = createSignal(false);
   const [next, setNext] = createSignal<number | null>(null);
   const [files, setFiles] = createSignal<Entry[]>([]);
+  const [listUnavailable, setListUnavailable] = createSignal(false);
   const form = createMemo(() => fileForm(target()));
   const [choices, setChoices] = createSignal<Record<string, string[]>>({});
   const ids = (field: FileField) => choices()[field.pointer] ?? (field.optional ? [] : ['']);
@@ -574,6 +575,7 @@ function NewTask(props: {
 
   async function load(offset = 0) {
     const client = connection!;
+    setListUnavailable(false);
     setWaiting(true);
     setError('');
     try {
@@ -588,7 +590,12 @@ function NewTask(props: {
       setFiles((prev) => (offset ? [...prev, ...matching] : matching));
       setNext(page.next);
     } catch (e) {
-      if (!client.signal.aborted) setError(problem(e));
+      if (!client.signal.aborted) {
+        // A failed first page isn't an empty list. A later page keeps its original
+        // cursor and the existing choices, so 'load more' can retry that page.
+        setListUnavailable(offset === 0);
+        setError(problem(e));
+      }
     } finally {
       if (!client.signal.aborted) setWaiting(false);
     }
@@ -599,6 +606,7 @@ function NewTask(props: {
       connection = undefined;
       setChoices({});
       setFiles([]);
+      setListUnavailable(false);
       setNext(null);
       setError('');
       setWaiting(false);
@@ -730,7 +738,7 @@ function NewTask(props: {
                                 aria-label={label()}
                                 title={byId(value())?.name}
                                 value={value()}
-                                disabled={disabled()}
+                                disabled={disabled() || listUnavailable()}
                                 onChange={(e) => {
                                   const copy = [...ids(field)];
                                   copy[index] = e.currentTarget.value;
@@ -741,7 +749,7 @@ function NewTask(props: {
                                   {waiting()
                                     ? '正在读取…'
                                     : !options().length
-                                      ? '暂无匹配文件'
+                                      ? listUnavailable() ? '文件列表未加载' : '暂无匹配文件'
                                       : field.kind === 'directory'
                                         ? '选择目录'
                                         : field.kind === 'file_or_directory' ||
@@ -802,7 +810,7 @@ function NewTask(props: {
             <select
               aria-label="添加可选文件"
               class="compute-add-input"
-              disabled={disabled()}
+              disabled={disabled() || listUnavailable()}
               onChange={(e) => {
                 const item = available().find((f) => f.pointer === e.currentTarget.value);
                 e.currentTarget.value = '';
@@ -831,8 +839,13 @@ function NewTask(props: {
         </div>
       </Show>
       <Show when={error()}>
-        <div role="alert" class="compute-warning">
-          {error()}
+        <div role="alert" class="compute-warning compute-line">
+          <span>{error()}</span>
+          <Show when={listUnavailable()}>
+            <button type="button" class="bench-action" disabled={disabled()} onClick={() => void load()}>
+              重新加载文件
+            </button>
+          </Show>
         </div>
       </Show>
       <Show when={props.desktop && !props.remote && !props.workspace}>
