@@ -9,6 +9,7 @@ import {
   listScheduledNotifications,
   listScheduledTaskRuns,
   getScheduledTaskList,
+  type ScheduledFeishuChannel,
   markAllScheduledNotificationsRead,
   markScheduledNotificationRead,
   prepareScheduledTask,
@@ -44,6 +45,11 @@ const notificationReasons: Record<string, string> = {
   unchanged: '仅记历史 · 检查结果无变化', normal: '仅记历史 · 正常完成',
   exception: '站内已通知 · 执行异常', uncertain: '站内已通知 · 结果尚未确认',
   no_comparison: '站内已通知 · 缺少可靠的对比依据',
+};
+
+const feishuDelivery: Record<NonNullable<ScheduledTaskRun['feishu_status']>, string> = {
+  pending: '飞书待发送', sent: '飞书已发送', cancelled: '飞书已取消',
+  failed: '飞书未发送，请检查账号和工作区', uncertain: '飞书送达待核对，已停止自动重试',
 };
 
 function defaultDateTimeLocal(): string {
@@ -146,6 +152,19 @@ export default function ScheduledTasksWorkspace(props: Props) {
   const [notification, setNotification] = createSignal<NotificationPolicy>('always');
   const recurring = () => !['at', 'delay'].includes(scheduleType());
   const policy = () => recurring() ? notification() : 'always';
+  const [channel, setChannel] = createSignal<ScheduledFeishuChannel>();
+  const [notifyFeishu, setNotifyFeishu] = createSignal(false);
+  // Capture the binding the user selected, independently of the five-second refresh.
+  let selectedBinding = '';
+  const ownTask = (task: ScheduledTask | null) => !task || task.user_id === props.currentUser.user_id;
+  const useFeishu = () => recurring() && ownTask(editingTask()) && notifyFeishu();
+  const feishuHint = () => {
+    const info = channel();
+    if (!info) return '暂未获取飞书连接状态，请刷新定时任务。';
+    if (info.hint) return info.hint;
+    const workspace = editingTask()?.workspace_id || props.workspaceId || 'workspace-1';
+    return info.workspace_id !== workspace ? `飞书已绑定工作区「${info.workspace_id}」。仅该工作区的任务可开启通知。` : '';
+  };
   const [timezone, setTimezone] = createSignal('Asia/Shanghai');
   const [personalTimezone, setPersonalTimezone] = createSignal('Asia/Shanghai');
   const [runAt, setRunAt] = createSignal(defaultDateTimeLocal());
@@ -172,6 +191,7 @@ export default function ScheduledTasksWorkspace(props: Props) {
       if (request !== loadVersion) return;
       // Stable rows preserve expanded instructions, menus and keyboard focus.
       setTasks(previous => preserveRows(previous,taskItems.tasks || []));
+      setChannel(taskItems.feishu);
       setNotifications(previous => preserveRows(previous,messageData.notifications));
       setUnreadCount(messageData.unread_count);
     } catch (e) {
@@ -193,7 +213,7 @@ export default function ScheduledTasksWorkspace(props: Props) {
     const timer = window.setInterval(() => {
       void load(false);
       const task = historyTask();
-      if (task && !loadingRuns() && runs().some(r => r.status === 'running')) {
+      if (task && !loadingRuns() && runs().some(r => r.feishu_status === 'pending' || r.status === 'running')) {
         void openHistory(task, true);
       }
     }, 5000);
@@ -204,7 +224,7 @@ export default function ScheduledTasksWorkspace(props: Props) {
     name(), instruction(), scheduleType(), timezone(), runAt(), delayAmount(), delayUnit(),
     clock(), weekdays(), monthDay(), cronExpression(),
   ]);
-  const formSnapshot = () => JSON.stringify([formContent(), policy()]);
+  const formSnapshot = () => JSON.stringify([formContent(), policy(), useFeishu()]);
   let initialForm = '';
   let initialContent = '';
   const openEditor = () => {
@@ -220,6 +240,8 @@ export default function ScheduledTasksWorkspace(props: Props) {
     setInstruction('');
     setScheduleType('delay');
     setNotification('always');
+    setNotifyFeishu(false);
+    selectedBinding = '';
     setTimezone(personalTimezone());
     setRunAt(defaultDateTimeLocal());
     setDelayAmount(1);
@@ -268,6 +290,8 @@ export default function ScheduledTasksWorkspace(props: Props) {
       name: name().trim() || undefined,
       instruction: instruction().trim(),
       notification_policy: policy(),
+      notify_feishu: useFeishu(),
+      feishu_revision: useFeishu() && !editingTask()?.notify_feishu ? selectedBinding : undefined,
       schedule_type: scheduleType(),
       schedule,
       timezone: timezone().trim() || 'Asia/Shanghai',
@@ -306,8 +330,9 @@ export default function ScheduledTasksWorkspace(props: Props) {
         const input = buildInput();
         await updateScheduledTask(editingId(), {
           ...(onlyPolicy ? {
-            notification_policy: policy(),
+            notification_policy: policy(), notify_feishu: input.notify_feishu, feishu_revision: input.feishu_revision,
           } : input),
+          expected_notify_feishu: !!editingTask()?.notify_feishu,
         }, adminScope());
         setNotice(onlyPolicy ? '通知方式已保存，原执行计划不变。' : '任务已更新。');
         resetForm();
@@ -354,6 +379,8 @@ export default function ScheduledTasksWorkspace(props: Props) {
     setInstruction(task.instruction);
     setScheduleType(task.schedule_type);
     setNotification(task.notification_policy || 'always');
+    setNotifyFeishu(!!task.notify_feishu);
+    selectedBinding = '';
     setTimezone(task.timezone || 'Asia/Shanghai');
     const schedule = task.schedule || {};
     if (task.schedule_type === 'at' && task.next_run_at_local) {
@@ -544,13 +571,28 @@ export default function ScheduledTasksWorkspace(props: Props) {
                     ? '首次和变化时通知。完整读取或检索的结果与上次相同，只记历史。无法比较时仍通知。'
                     : '正常完成时只记历史。失败、中断、受阻、部分完成或结果不确定时仍通知。'}</p>
                 </Show>
+                <Show when={ownTask(editingTask())}>
+                  <div class="schedule-feishu-channel">
+                    <label><input type="checkbox" name="notify_feishu" checked={useFeishu()}
+                      aria-describedby={formId + '-feishu-hint'}
+                      disabled={!useFeishu() && !!feishuHint()}
+                      onChange={event => {
+                        selectedBinding = channel()?.revision || '';
+                        setNotifyFeishu(event.currentTarget.checked);
+                      }} />
+                      同时通知飞书私聊</label>
+                    <p id={formId + '-feishu-hint'}>{feishuHint() ||
+                      '仅在满足上面的条件时，向你绑定的机器人私聊发送任务名和结果摘要。'}</p>
+                  </div>
+                </Show>
               </fieldset>
             </Show>
             <Show when={preview()}>
               {(value) => (
                 <div class="schedule-preview mt-4 rounded-xl border border-[#f1a02b]/35 bg-[#f1a02b]/8 p-4 text-sm">
                   <div class="font-semibold text-[#ffc176]">创建前确认</div>
-                  <Show when={recurring()}><div class="mt-2">{notificationLabels[value().preview.notification_policy || 'always']}</div></Show>
+                  <Show when={recurring()}><div class="mt-2">{notificationLabels[value().preview.notification_policy || 'always']}
+                    {value().preview.notify_feishu ? ' · 站内和飞书私聊' : ' · 仅站内'}</div></Show>
                   <div class="mt-3 space-y-1 text-[#bdc8d1]"><div>名称：{value().preview.name || instruction().slice(0, 30)}</div><div>类型：{scheduleTypeLabel(value().preview.schedule_type)}</div><div>时区：{value().preview.timezone}</div><div>首次执行：{value().preview.next_run_at ? formatTimestamp(value().preview.next_run_at) : '—'}</div></div>
                   <div class="mt-3 whitespace-pre-wrap rounded-lg bg-[#0f1418] p-3 text-xs text-[#dee3e8]">{value().preview.instruction}</div>
                   <div class="mt-3 flex gap-2"><button type="button" class="inline-flex h-9 flex-1 items-center justify-center rounded-lg border border-[#22c55e]/35 bg-[#22c55e]/12 font-semibold text-[#9ee6bb]" disabled={busy()} onClick={() => void confirmCreate()}>确认创建</button><button type="button" class={buttonClass} onClick={() => setPreview(null)}>返回修改</button></div>
@@ -576,15 +618,17 @@ export default function ScheduledTasksWorkspace(props: Props) {
                         <div class="min-w-0"><div class="flex flex-wrap items-center gap-2"><h3 class="font-semibold text-[#eef3f6]">{task.name}</h3><span class={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${statusClass(task.status)}`}>{task.claimed ? '执行中' : statusLabel(task.status)}</span><Show when={adminScope()}><span class="rounded-full border border-[#3e484f] px-2 py-0.5 text-[10px] text-[#9faeb7]">{task.user_id}</span></Show></div><div class="mt-1 text-xs text-[#8ed5ff]">{scheduleSummary(task)}</div></div>
                         <div class="text-right text-[11px] text-[#7f8b93]"><div>下次：{formatTimestamp(task.next_run_at)}</div><div>上次：{task.last_status ? statusLabel(task.last_status, task.last_notification_reason) : '尚未执行'}</div></div>
                       </div>
-                      <Show when={task.notification_policy && task.notification_policy !== 'always'}>
-                        <p class="mt-1 text-xs text-[var(--tcode-text-muted)]">{notificationLabels[task.notification_policy || 'always']}</p>
+                      <Show when={task.notify_feishu || (task.notification_policy && task.notification_policy !== 'always')}>
+                        <p class="mt-1 text-xs text-[var(--tcode-text-muted)]">{notificationLabels[task.notification_policy || 'always']}
+                          {task.notify_feishu ? ' · 飞书私聊' : ''}</p>
                       </Show>
                       <Show when={task.instruction.length > 68 || task.instruction.includes('\n')} fallback={<p class="schedule-summary">{task.instruction}</p>}>
                         <details class="schedule-instructions"><summary>查看完整指令</summary><p>{task.instruction}</p></details>
                       </Show>
                       <Show when={task.last_error}><div class="mt-3 rounded-lg border border-[#ef4444]/25 bg-[#ef4444]/8 px-3 py-2 text-xs text-[#fca5a5]">{task.last_error}</div></Show>
                       <div class="schedule-actions">
-                        <button class={buttonClass} disabled={task.claimed}
+                        <button class={buttonClass} disabled={task.claimed || (!!task.notify_feishu && !ownTask(task))}
+                          title={task.notify_feishu && !ownTask(task) ? '带飞书通知的任务仅本人可编辑' : undefined}
                           onClick={() => beginEdit(task)}>编辑</button>
                         <button class={buttonClass} onClick={() => void openHistory(task)}>执行记录</button>
                         <Show when={['failed', 'blocked', 'partial'].includes(task.last_status || task.status)}><button class={`${buttonClass} !border-[#f1a02b]/35 !text-[#ffc176]`} disabled={task.claimed} onClick={() => void runAction(task, 'retry')}>手动重试</button></Show>
@@ -629,6 +673,10 @@ export default function ScheduledTasksWorkspace(props: Props) {
               <header><strong>{statusLabel(run.status, run.notification_reason)}</strong><span>{formatTimestamp(run.started_at)} · {run.trigger === 'manual' ? '手动执行' : run.trigger === 'retry' ? '重试' : run.trigger === 'scheduled' ? '定时执行' : run.trigger}</span></header>
               <Show when={run.notification_reason && notificationReasons[run.notification_reason]}>{reason =>
                 <span class="text-xs text-[var(--tcode-text-muted)]">{reason()}</span>}
+              </Show>
+              <Show when={run.feishu_status}>{status =>
+                <div class="text-xs text-[var(--tcode-text-muted)]">{feishuDelivery[status()]}
+                  {status() === 'pending' && ownTask(task()) && channel()?.hint ? ' · ' + channel()?.hint : ''}</div>}
               </Show>
               <Show when={run.output}><p>{run.output}</p></Show>
               <Show when={run.error}><p role="alert">{run.error}</p></Show>

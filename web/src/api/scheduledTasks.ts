@@ -14,6 +14,7 @@ export type ScheduledTask = {
   name: string;
   instruction: string;
   notification_policy?: NotificationPolicy;
+  notify_feishu?: boolean;
   schedule_type: ScheduleType;
   schedule: Record<string, any>;
   timezone: string;
@@ -43,6 +44,7 @@ export type ScheduledTaskRun = {
   status: 'running' | 'succeeded' | 'failed' | 'blocked' | 'partial' | 'interrupted';
   notification_sent?: boolean | null;
   notification_reason?: string | null;
+  feishu_status?: 'pending' | 'sent' | 'cancelled' | 'failed' | 'uncertain' | null;
   output?: string;
   error?: string;
   started_at: number;
@@ -69,6 +71,8 @@ export type ScheduledTaskInput = {
   name?: string;
   instruction: string;
   notification_policy?: NotificationPolicy;
+  notify_feishu?: boolean;
+  feishu_revision?: string;
   schedule_type: ScheduleType;
   schedule: Record<string, any>;
   timezone: string;
@@ -94,8 +98,10 @@ async function scheduledApi<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+export type ScheduledFeishuChannel = { workspace_id: string; hint: string; revision?: string };
+
 export async function getScheduledTaskList(admin = false) {
-  return scheduledApi<{ tasks: ScheduledTask[] }>(
+  return scheduledApi<{ tasks: ScheduledTask[]; feishu?: ScheduledFeishuChannel }>(
     admin ? '/api/admin/scheduled-tasks' : '/api/scheduled-tasks',
   );
 }
@@ -131,7 +137,7 @@ export async function confirmScheduledTask(confirmationToken: string): Promise<S
 
 export async function updateScheduledTask(
   taskId: string,
-  input: Partial<ScheduledTaskInput>,
+  input: Partial<ScheduledTaskInput> & { expected_notify_feishu?: boolean },
   admin = false,
 ): Promise<ScheduledTask> {
   const prefix = admin ? '/api/admin/scheduled-tasks' : '/api/scheduled-tasks';

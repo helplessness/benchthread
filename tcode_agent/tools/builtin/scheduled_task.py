@@ -4,7 +4,7 @@ import json
 import os
 from typing import Any
 
-from pydantic import Field
+from pydantic import Field, StrictBool
 
 from ...scheduled_tasks import (
     ScheduleValidationError,
@@ -30,6 +30,10 @@ class ScheduledTaskParameters(ParameterSchema):
         default=None,
         description="Recurring only. always (default), on_change (skip unchanged checks), on_error (exceptions only).",
     )
+    notify_feishu: StrictBool | None = Field(
+        default=None,
+        description="Recurring only. Enable only on explicit request to also notify the user's bound Feishu DM.",
+    )
     schedule: dict[str, Any] | None = None
     timezone: str | None = None
     limit: int = Field(default=50, ge=1, le=200)
@@ -51,6 +55,7 @@ def _task_line(task: dict[str, Any]) -> str:
     return (
         f"- {task.get('name')} (id={task.get('id')}, status={task.get('status')}, "
         f"type={task.get('schedule_type')}, notification_policy={task.get('notification_policy', 'always')}, "
+        f"notify_feishu={bool(task.get('notify_feishu'))}, "
         f"next_run_at={task.get('next_run_at_local') or task.get('next_run_at')})"
     )
 
@@ -71,6 +76,7 @@ Creation is deliberately two-step:
 2. Call action=`prepare` only after details are complete. Show the returned preview and ask the user to confirm. Do not call action=`confirm` until the user explicitly confirms; then pass the exact confirmation_token.
 
 For modifying an existing task, first describe the exact proposed change and ask the user to confirm. Call action=`update` with confirmed=true only after explicit confirmation.
+Only set notify_feishu when explicitly requested. State that the task name and result summary go to the user's bound private chat in this workspace, subject to notification_policy. Never ask for a recipient or credentials.
 
 Other actions: `list`, `get`, `history`, `pause`, `resume`, `run`, `retry`, and `delete`. Never schedule unsupported, dangerous, or authorization-dependent work. A scheduled run can only use capabilities already available to the current project."""
 
@@ -99,6 +105,7 @@ Other actions: `list`, `get`, `history`, `pause`, `resume`, `run`, `retry`, and 
                         "name": parsed.name,
                         "instruction": parsed.instruction,
                         "notification_policy": parsed.notification_policy,
+                        "notify_feishu": parsed.notify_feishu is True,
                         "schedule_type": parsed.schedule_type,
                         "schedule": parsed.schedule or {},
                         "timezone": timezone_name,
@@ -123,6 +130,7 @@ Other actions: `list`, `get`, `history`, `pause`, `resume`, `run`, `retry`, and 
                     f"- 规则：{json.dumps(spec['schedule'], ensure_ascii=False)}\n"
                     f"- 时区：{spec['timezone']}\n"
                     f"- 结果通知：{NOTIFICATION_LABELS[spec['notification_policy']]}\n"
+                    f"- {'站内和已绑定的飞书私聊（任务名与结果摘要）' if spec['notify_feishu'] else '仅站内通知'}\n"
                     f"- 首次执行时间戳：{spec['next_run_at']}\n"
                     f"确认令牌：{draft['token']}"
                 )
@@ -242,6 +250,8 @@ Other actions: `list`, `get`, `history`, `pause`, `resume`, `run`, `retry`, and 
             if action == "update":
                 if not parsed.confirmed:
                     raise ScheduleValidationError("修改任务前必须获得用户明确确认并设置 confirmed=true")
+                if (parsed.notify_feishu is True or task.get("notify_feishu")) and task["workspace_id"] != workspace_id:
+                    raise ScheduleValidationError("请在任务所属工作区修改飞书通知任务")
                 combined = {
                     "name": parsed.name if parsed.name is not None else task["name"],
                     "instruction": parsed.instruction if parsed.instruction is not None else task["instruction"],
@@ -250,6 +260,8 @@ Other actions: `list`, `get`, `history`, `pause`, `resume`, `run`, `retry`, and 
                     "timezone": parsed.timezone or task["timezone"],
                     "notification_policy": (parsed.notification_policy if parsed.notification_policy is not None
                         else "always" if parsed.schedule_type in {"at", "delay"} else task.get("notification_policy")),
+                    "notify_feishu": (parsed.notify_feishu if parsed.notify_feishu is not None else
+                                      bool(task.get("notify_feishu") and parsed.schedule_type not in {"at", "delay"})),
                     "source_session_id": task.get("source_session_id"),
                     "agent_name": task.get("agent_name"),
                     "workdir": task.get("workdir"),

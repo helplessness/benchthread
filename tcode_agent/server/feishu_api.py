@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from .auth import require_current_user
 from . import feishu_diagnostics as diagnostics
 from .feishu_registration import Registrations
+from .feishu_schedules import ScheduledDelivery, revoke_binding
 from .feishu_runtime import Binding, FeishuConfig, FeishuService, LarkCLI, Store, receipt_scope, stable_id
 from .state import ServerState
 
@@ -158,6 +159,8 @@ class Manager:
                 WHERE owner=? AND code_hash=? AND code_expires>?""", (owner, digest, time.time())).rowcount
             if changed:
                 data = self.get(owner)
+                if data.get("sender") != event["sender_id"]:
+                    revoke_binding(self, data)
                 data["sender"] = event["sender_id"]
                 self.save(owner, data)
                 self.services[owner].config.users = {data["sender"]: Binding(
@@ -190,6 +193,7 @@ class Manager:
         service.prior_deliveries = prior_deliveries
         service.namespace = data["generation"] + ":"
         service.diagnostic_scope = self.scope(data)
+        service.schedules = ScheduledDelivery(service)
         service.on_event = lambda event: self.intercept(owner, event)
         self.services[owner] = service
         try:
@@ -369,9 +373,15 @@ async def configure(payload: Setup, request: Request):
         # Scope-only changes take effect in the existing listener. Keep the namespace
         # and DM selection; workspace is already part of the conversation binding.
         hot_update = same_app and profile == old["profile"]
+        revoked = False
         try:
             if not hot_update:
                 await m.stop(owner)
+            # Never publish a replacement scope before the old opt-ins are durably
+            # disabled. Retrying the same destination must retry a failed revoke.
+            if old.get("sender") and m.scope(old) != m.scope(data):
+                revoke_binding(m, old)
+                revoked = True
             m.save(owner, data)
             if hot_update and service:
                 service.config.chats = data["chats"]
@@ -393,7 +403,8 @@ async def configure(payload: Setup, request: Request):
                         m.errors[owner] = "原配置已恢复，但连接恢复失败，请重新连接。"
             if secret:
                 shutil.rmtree(directory, ignore_errors=True)
-            raise HTTPException(400, "配置更新失败，原配置已保留，请检查连接状态后重试。") from None
+            note = "原任务的飞书通知已关闭，请按需重新开启。" if revoked else ""
+            raise HTTPException(400, "配置更新失败，原配置已保留，请检查连接状态后重试。" + note) from None
         if not same_app:
             with m.db:
                 m.db.execute("UPDATE integrations SET code_hash='',code_expires=0 WHERE owner=?", (owner,))
@@ -430,6 +441,7 @@ async def delete_configuration(request: Request):
         # Stop automatic restoration before removing files. A failed filesystem cleanup
         # retains the record (disabled) so deletion can be retried from the UI.
         if data:
+            revoke_binding(m, data)
             data.update(enabled=False, sender="")
             m.save(owner, data)
             try:
@@ -506,6 +518,7 @@ async def unbind(request: Request):
             if service:
                 service.config.users.clear()
             await m.stop(owner)
+            revoke_binding(m, data)
             data.update(sender="", enabled=False, generation=uuid.uuid4().hex)
             m.save(owner, data)
             with m.db:

@@ -102,6 +102,8 @@
 .schedule-notification-policy>div { display:flex; flex-wrap:wrap; gap:2px 16px; margin-top:4px }
 .schedule-notification-policy label { display:inline-flex; gap:6px; align-items:center; cursor:pointer; min-height:30px }
 .schedule-notification-policy input { accent-color:var(--tcode-primary); margin:0 }
+.schedule-notification-policy .schedule-feishu-channel { align-items:center; margin-top:8px; border-top:1px solid var(--tcode-border); padding-top:6px }
+.schedule-feishu-channel label:has(input:disabled) { color:var(--tcode-text-muted); cursor:not-allowed }
 .schedule-notification-policy p { margin:4px 0; line-height:1.55; font-size:12px; color:var(--tcode-text-muted) }
 .schedule-history article { padding:14px 0 }
 .schedule-history article+article { border-top:1px solid var(--tcode-border) }

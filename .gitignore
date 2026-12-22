@@ -94,6 +94,7 @@ mcp.*.local.json
 !/tests/p0/
 /tests/p0/*
 !/tests/p0/test_feishu.py
+!/tests/p0/test_scheduled_feishu.py
 !/tests/test_plugin_panels.py
 !/tests/test_turn_model_calls.py
 !/tests/test_temporary_workflow.py

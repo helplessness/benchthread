@@ -621,23 +621,31 @@ module.exports = async function populated({wc,run,until,box,visible,click,captur
   const instruction = '.schedule-editor textarea';
   await field(instruction,'核对本地工作台说明文档的章节数。');
   const policy = '.schedule-notification-policy input[type="radio"]';
+  const feishu = '.schedule-feishu-channel input[name="notify_feishu"]';
   assert.equal(await count(policy), 0);
+  assert.equal(await count(feishu), 0);
   await run(() => {
     const type = document.querySelector('.schedule-editor select');
     type.value = 'daily';
     type.dispatchEvent(new Event('change', { bubbles: true }));
   });
   await visible(policy);
+  await visible('.schedule-feishu-channel', '飞书接入');
+  assert.deepEqual(await run(s => {
+    const box = document.querySelector(s);
+    return [box.checked, box.disabled];
+  }, feishu), [false, true]);
   assert.equal(await run(s => document.querySelector(s+':checked').value,policy),'always');
   await press(policy+'[value="on_change"]');
   await press('dialog .feedback-primary','生成确认预览');
   await visible('.schedule-preview','有变化时通知');
+  await visible('.schedule-preview','仅站内');
   await press(policy+'[value="on_error"]');
   await gone('.schedule-preview');
   await press('dialog .feedback-primary','生成确认预览');
   await visible('.schedule-preview','仅异常时通知');
   await noXOverflow('.schedule-notification-policy');
-  console.log('PASS recurring notification policy, preview and invalidation');
+  console.log('PASS recurring notification policy, unbound Feishu, preview and invalidation');
   await capture('pop-schedule-preview');
   await field(instruction,'只列出工作台说明文档。');
   await gone('.schedule-preview');

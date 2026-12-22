@@ -14,6 +14,7 @@ from ..scheduled_tasks import (
     normalize_task_spec,
     parse_natural_language,
 )
+from .feishu_schedules import channel_state, check_choice
 from .auth import CurrentUserContext, require_current_user
 
 
@@ -106,6 +107,7 @@ def _prepare_payload(
             user_id=user.user_id,
         )["timezone"]
     spec = normalize_task_spec(source)
+    check_choice(payload, user.tenant_id, user.user_id)
     return get_scheduled_task_store().create_draft(
         spec,
         tenant_id=user.tenant_id,
@@ -115,16 +117,22 @@ def _prepare_payload(
 
 
 def _combined_update_spec(task: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-    keys = ("name", "instruction", "notification_policy", "schedule_type",
+    check_choice(payload, task["tenant_id"], task["user_id"], current=bool(task.get("notify_feishu")))
+    keys = ("name", "instruction", "notification_policy", "notify_feishu", "schedule_type",
             "schedule", "timezone", "source_session_id", "agent_name", "workdir", "created_via")
-    combined = {key: payload.get(key, task.get(key)) for key in keys}
+    defaults = {"notify_feishu": False, **task}
+    combined = {key: payload.get(key, defaults.get(key)) for key in keys}
     if combined["schedule_type"] in {"at", "delay"}:
         if "notification_policy" not in payload:
             combined["notification_policy"] = "always"
+        if "notify_feishu" not in payload:
+            combined["notify_feishu"] = False
     return normalize_task_spec(combined)
 
 
 def _handle_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, HTTPException):
+        return exc
     if isinstance(exc, ScheduleValidationError):
         return HTTPException(400, str(exc))
     if isinstance(exc, KeyError):
@@ -163,7 +171,8 @@ async def list_scheduled_tasks(request: Request, limit: int = Query(200, ge=1, l
         user_id=user.user_id,
         limit=limit,
     )
-    return {"tasks": [_serialize_task(task) for task in tasks]}
+    return {"tasks": [_serialize_task(task) for task in tasks],
+            "feishu": channel_state(user.tenant_id, user.user_id)}
 
 
 @router.post("/api/scheduled-tasks")
@@ -401,7 +410,8 @@ async def admin_list_scheduled_tasks(
         user_id=None,
         limit=limit,
     )
-    return {"tasks": [_serialize_task(task) for task in tasks]}
+    return {"tasks": [_serialize_task(task) for task in tasks],
+            "feishu": channel_state(user.tenant_id, user.user_id)}
 
 
 @router.patch("/api/admin/scheduled-tasks/{task_id}")
@@ -410,6 +420,8 @@ async def admin_update_scheduled_task(
 ):
     user = _admin_user(request)
     task = _task_or_404(task_id, user, admin=True)
+    if task["user_id"] != user.user_id and (task.get("notify_feishu") or payload.get("notify_feishu")):
+        raise HTTPException(403, "只有任务本人可以修改带飞书通知的任务")
     try:
         spec = _combined_update_spec(task, payload)
         updated = get_scheduled_task_store().update_task(

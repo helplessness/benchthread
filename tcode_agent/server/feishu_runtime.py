@@ -109,9 +109,11 @@ class Store:
             ("outbox", "request_id", "TEXT NOT NULL DEFAULT ''"),
             ("outbox", "stage", "TEXT NOT NULL DEFAULT ''"),
             ("outbox", "sent_at", "REAL NOT NULL DEFAULT 0"),
+            ("outbox", "first_attempt_at", "REAL NOT NULL DEFAULT 0"),
         ):
             if column not in {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        self.db.execute("CREATE INDEX IF NOT EXISTS feishu_pending_outbox ON outbox(stage) WHERE status='pending'")
         diagnostics.initialize(self.db)
         self.assets = path.with_suffix('.assets')
         self.db.commit()
@@ -511,6 +513,7 @@ class FeishuService:
         self.last_event_at = 0.0
         self.namespace = ""
         self.diagnostic_scope = ""
+        self.schedules = None
         self.history_retrying = False
         self.prior_deliveries: frozenset[str] = frozenset()
         from .feishu_interactions import Interactions
@@ -1156,10 +1159,38 @@ class FeishuService:
                             self.store.set_cursor('asset-error:' + key, '1')
 
     async def deliver(self) -> None:
+        """Drain one batch on demand. The running service polls both lanes independently."""
+        await self._deliver_replies()
+        if self.schedules:
+            await self._deliver_scheduled()
+
+    async def _deliver_scheduled(self) -> None:
+        if self._closed:
+            return
+        try:
+            self.schedules.enqueue()
+        except Exception as exc:
+            logger.warning("Feishu scheduled notification sync unavailable (%s)", type(exc).__name__)
+            # Do not mistake a failed lookup for revocation of queued rows.
+            return
+        pending = self.store.rows("SELECT * FROM outbox WHERE status='pending' AND stage='scheduled' "
+                                  "AND retry_at<=? ORDER BY rowid LIMIT 1", (time.time(),))
+        for item in pending:
+            try:
+                await self.schedules.send(item)
+            except Exception as exc:
+                self._retry_delivery(item, exc)
+
+    def _retry_delivery(self, item: dict, exc: Exception) -> None:
+        delay = min(300, 2 ** min(item["attempts"] + 1, 8))
+        self.store.execute("UPDATE outbox SET attempts=attempts+1,retry_at=? WHERE id=?", (time.time() + delay, item["id"]))
+        logger.warning("Feishu reply pending; retry in %ss (%s)", delay, type(exc).__name__)
+
+    async def _deliver_replies(self) -> None:
         if self._closed:
             return
         blocked = set()
-        pending = self.store.rows("SELECT * FROM outbox WHERE status='pending' "
+        pending = self.store.rows("SELECT * FROM outbox WHERE status='pending' AND stage!='scheduled' "
                                   "ORDER BY rowid LIMIT 100")
         for item in pending:
             if item["conversation"] in blocked:
@@ -1195,9 +1226,7 @@ class FeishuService:
                     self.store.notify(conversation, 'asset-send-failed:' + item['id'],
                                       '结果附件多次发送失败。请核对飞书文件/图片上传权限与网络，修复后重新请求发送；文件仍保留在 TCode。')
                     continue
-                delay = min(300, 2 ** min(item["attempts"] + 1, 8))
-                self.store.execute("UPDATE outbox SET attempts=attempts+1,retry_at=? WHERE id=?", (time.time() + delay, item["id"]))
-                logger.warning("Feishu reply pending; retry in %ss (%s)", delay, type(exc).__name__)
+                self._retry_delivery(item, exc)
             else:
                 self.store.execute("UPDATE outbox SET status='sent',sent_at=?,retry_at=0 WHERE id=? AND text=?",
                                    (time.time(), item["id"], item['text']))
@@ -1279,6 +1308,13 @@ class FeishuService:
             retry = min(60, retry * 2)
 
     async def loop(self, operation, seconds: float) -> None:
+        if operation == self.deliver and self.schedules:
+            # A slow notification POST must not delay a later reply. One serial
+            # worker per lane, both joined on cancellation before Store.close().
+            async with asyncio.TaskGroup() as workers:
+                workers.create_task(self.loop(self._deliver_scheduled, seconds), name="feishu-scheduled")
+                await self.loop(self._deliver_replies, seconds)
+            return
         while not self._closed:
             try:
                 await operation()

@@ -42,6 +42,14 @@ def notification_policy(value: Any, schedule_type: str) -> str:
     return value
 
 
+def feishu_notification(value: Any, schedule_type: str) -> bool:
+    if type(value) is not bool:
+        raise ScheduleValidationError("飞书通知开关必须为布尔值")
+    if value and schedule_type in {"at", "delay"}:
+        raise ScheduleValidationError("仅周期任务支持飞书条件通知")
+    return value
+
+
 def _zone(value: Any) -> ZoneInfo:
     name = str(value or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
     try:
@@ -289,7 +297,9 @@ def normalize_task_spec(
         raise ScheduleValidationError("任务指令不能为空")
     if len(instruction) > 20_000:
         raise ScheduleValidationError("任务指令不能超过 20000 个字符")
-    name = str(payload.get("name") or instruction[:60] or "定时任务").strip()[:120]
+    # A generated title for an outbound notification must not copy the instruction.
+    default_name = "定时任务" if payload.get("notify_feishu") is True else instruction[:60]
+    name = str(payload.get("name") or "").strip()[:120] or default_name
     timezone_name = str(payload.get("timezone") or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
     tz = _zone(timezone_name)
     schedule_type = str(payload.get("schedule_type") or "").strip().lower()
@@ -361,6 +371,7 @@ def normalize_task_spec(
         "name": name,
         "instruction": instruction,
         "notification_policy": notification_policy(payload.get("notification_policy"), schedule_type),
+        "notify_feishu": feishu_notification(payload.get("notify_feishu", False), schedule_type),
         "schedule_type": schedule_type,
         "schedule": schedule,
         "timezone": timezone_name,

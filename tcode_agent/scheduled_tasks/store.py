@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from ..sqlite_runtime import connect as sqlite_connect
-from .schedule import ScheduleValidationError, compute_next_run, notification_policy
+from .schedule import ScheduleValidationError, compute_next_run, feishu_notification, notification_policy
 from .notifications import ResultEvidence, notification_decision
 
 
@@ -143,13 +143,17 @@ class ScheduledTaskStore:
             # Old tasks continue to deliver every run. Leave legacy history unclassified.
             for table, columns in (
                 ("scheduled_tasks", {"notification_policy": "TEXT NOT NULL DEFAULT 'always'",
-                                     "last_observation": "TEXT"}),
-                ("scheduled_task_runs", {"notification_sent": "INTEGER", "notification_reason": "TEXT"}),
+                                     "last_observation": "TEXT", "feishu_scope": "TEXT NOT NULL DEFAULT ''"}),
+                ("scheduled_task_runs", {"notification_sent": "INTEGER", "notification_reason": "TEXT",
+                                         "feishu_status": "TEXT", "feishu_attempt_scope": "TEXT"}),
             ):
                 existing = {column["name"] for column in conn.execute(f"PRAGMA table_info({table})")}
                 for name, kind in columns.items():
                     if name not in existing:
                         conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_scheduled_feishu_pending ON scheduled_task_runs"
+                         "(tenant_id,user_id,started_at) WHERE feishu_status='pending'")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_scheduled_notifications_run ON scheduled_notifications(run_id)")
             conn.commit()
 
     @staticmethod
@@ -158,6 +162,7 @@ class ScheduledTaskStore:
             return None
         item = dict(row)
         item.pop("last_observation", None)
+        item["notify_feishu"] = bool(item.pop("feishu_scope", ""))
         item["schedule"] = _loads(item.pop("schedule_json", "{}"), {})
         item["claimed"] = bool(item.get("claimed_at"))
         return item
@@ -180,6 +185,9 @@ class ScheduledTaskStore:
         token = uuid.uuid4().hex
         now = time.time()
         expires_at = now + max(60, float(ttl_seconds))
+        # Only a server-resolved binding can be confirmed, even if the client
+        # submits a recipient, or the user switches robots after the preview.
+        scope = self._new_feishu_scope(spec, tenant_id, user_id, workspace_id)
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM scheduled_task_drafts WHERE expires_at <= ?", (now,))
             conn.execute(
@@ -188,7 +196,7 @@ class ScheduledTaskStore:
                 (token, tenant_id, user_id, workspace_id, spec_json, expires_at, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (token, tenant_id, user_id, workspace_id, _dumps(spec), expires_at, now),
+                (token, tenant_id, user_id, workspace_id, _dumps(dict(spec, _feishu_scope=scope)), expires_at, now),
             )
             conn.commit()
         return {"token": token, "expires_at": expires_at, "spec": dict(spec)}
@@ -258,6 +266,7 @@ class ScheduledTaskStore:
             # next occurrence of recurring schedules are recalculated here.
             from .schedule import normalize_task_spec
 
+            preview_scope = spec.pop("_feishu_scope", "")
             spec = normalize_task_spec(spec, now_ts=now)
             task = self._insert_task(
                 conn,
@@ -266,10 +275,18 @@ class ScheduledTaskStore:
                 user_id=str(row["user_id"]),
                 workspace_id=str(row["workspace_id"]),
                 now=now,
+                preview_scope=preview_scope,
             )
             conn.execute("DELETE FROM scheduled_task_drafts WHERE token = ?", (token,))
             conn.commit()
             return task
+
+    @staticmethod
+    def _new_feishu_scope(spec: dict, tenant: str, user: str, workspace: str) -> str:
+        if not feishu_notification(spec.get("notify_feishu", False), spec.get("schedule_type", "")):
+            return ""
+        from ..server.feishu_schedules import require_scope
+        return require_scope(tenant, user, workspace, spec.get("workdir") or "")
 
     def _insert_task(
         self,
@@ -280,7 +297,11 @@ class ScheduledTaskStore:
         user_id: str,
         workspace_id: str,
         now: float,
+        preview_scope: str | None = None,
     ) -> dict[str, Any]:
+        scope = self._new_feishu_scope(spec, tenant_id, user_id, workspace_id)
+        if preview_scope is not None and preview_scope != scope:
+            raise ScheduleValidationError("飞书绑定已变更，请重新预览并确认接收人")
         task_id = str(spec.get("id") or uuid.uuid4())
         execution_session_id = str(
             spec.get("execution_session_id") or f"scheduled-{task_id}"
@@ -302,6 +323,7 @@ class ScheduledTaskStore:
             str(spec.get("workdir") or ""),
             str(spec.get("created_via") or "api"),
             notification_policy(spec.get("notification_policy"), spec.get("schedule_type")),
+            scope,
             now,
             now,
         )
@@ -311,8 +333,8 @@ class ScheduledTaskStore:
                 id, tenant_id, user_id, workspace_id, name, instruction,
                 schedule_type, schedule_json, timezone, status, next_run_at,
                 source_session_id, execution_session_id, agent_name, workdir,
-                created_via, notification_policy, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                created_via, notification_policy, feishu_scope, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             values,
         )
@@ -414,15 +436,35 @@ class ScheduledTaskStore:
                 "agent_name", "workdir",
             )
         )
-        if only_policy and policy == task["notification_policy"]:
+        kind = spec.get("schedule_type", task["schedule_type"])
+        current = task["notify_feishu"]
+        wanted = feishu_notification(spec.get("notify_feishu", current and kind not in {"at", "delay"}), kind)
+        scope = None
+        if wanted and not current:
+            scope = self._new_feishu_scope(
+                dict(spec, schedule_type=kind, workdir=spec.get("workdir") or task["workdir"]),
+                tenant_id, task["user_id"], task["workspace_id"],
+            )
+        elif current and not wanted:
+            scope = ""
+        elif wanted and spec.get("workdir") and spec["workdir"] != task["workdir"]:
+            from ..server.feishu_schedules import workspace_path
+            workspace_path(tenant_id, task["user_id"], task["workspace_id"], spec["workdir"])
+        if only_policy and policy == task["notification_policy"] and scope is None:
             return task
+        name = str(spec.get("name") or task["name"])
+        instruction = str(spec.get("instruction") or task["instruction"])
+        # Older tasks have no name provenance. Do not turn a previous auto-title
+        # into a custom (and externally visible) name by changing the instruction.
+        if instruction != task["instruction"] and name.strip() == task["instruction"][:60].strip():
+            name = "定时任务" if wanted else instruction[:60]
         now = time.time()
         with self._lock, self._connect() as conn:
             changed = conn.execute(
                 """
                 UPDATE scheduled_tasks SET
                     name = ?, instruction = ?, schedule_type = ?, schedule_json = ?,
-                    notification_policy = ?,
+                    notification_policy = ?, feishu_scope = COALESCE(?, feishu_scope),
                     last_observation = CASE WHEN ? THEN last_observation ELSE NULL END,
                     timezone = ?, status = ?, next_run_at = ?, last_error = ?,
                     source_session_id = ?, agent_name = ?, workdir = ?,
@@ -430,11 +472,10 @@ class ScheduledTaskStore:
                 WHERE id = ? AND updated_at = ? AND claimed_at IS NULL AND deleted_at IS NULL
                 """,
                 (
-                    str(spec.get("name") or task["name"]),
-                    str(spec.get("instruction") or task["instruction"]),
+                    name, instruction,
                     str(spec.get("schedule_type") or task["schedule_type"]),
                     _dumps(spec.get("schedule") or task["schedule"]),
-                    policy, only_policy and policy == task["notification_policy"],
+                    policy, scope, only_policy and policy == task["notification_policy"],
                     str(spec.get("timezone") or task["timezone"]),
                     task["status"] if only_policy else "active",
                     task["next_run_at"] if only_policy else spec.get("next_run_at"),
@@ -449,6 +490,8 @@ class ScheduledTaskStore:
             )
             if changed.rowcount != 1:
                 raise RuntimeError("任务已变更或正在执行，请刷新后重试")
+            if scope == "":
+                self._cancel_feishu(conn, task_id)
             conn.commit()
         updated = self.get_task(task_id, tenant_id=tenant_id, user_id=user_id)
         if updated is None:
@@ -515,6 +558,7 @@ class ScheduledTaskStore:
             )
             if changed.rowcount != 1:
                 raise RuntimeError("任务已变更或正在执行，请刷新后重试")
+            self._cancel_feishu(conn, task_id)
             conn.commit()
         return True
 
@@ -801,7 +845,91 @@ class ScheduledTaskStore:
             (notification_id, task["tenant_id"], task["user_id"], task["id"],
              run_id, kind, title, content, now),
         )
+        if task["feishu_scope"]:
+            # The in-app decision and the intent to deliver commit together,
+            # including recovery of runs interrupted by a desktop restart.
+            conn.execute("UPDATE scheduled_task_runs SET feishu_status='pending' WHERE id=?", (run_id,))
         return notification_id
+
+    @staticmethod
+    def _cancel_feishu(conn: sqlite3.Connection, task_id: str) -> None:
+        # Stop queued deliveries. A POST that may already have reached Feishu
+        # cannot be recalled. Keep its scope for a late acknowledgement only.
+        conn.execute("""UPDATE scheduled_task_runs
+                        SET feishu_status=CASE WHEN feishu_attempt_scope IS NULL
+                            THEN 'cancelled' ELSE 'uncertain' END
+                        WHERE task_id=? AND feishu_status='pending'""", (task_id,))
+
+    def revoke_feishu(self, tenant: str, user: str, scope: str) -> None:
+        """A different binding must explicitly opt in, including after switching workspaces."""
+        if not scope:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            args = (tenant, user, scope)
+            match = "tenant_id=? AND user_id=? AND feishu_scope=?"
+            for row in conn.execute("SELECT id FROM scheduled_tasks WHERE " + match, args):
+                self._cancel_feishu(conn, row["id"])
+            conn.execute("UPDATE scheduled_tasks SET feishu_scope='',updated_at=? WHERE " + match,
+                         (time.time(), *args))
+            conn.commit()
+
+    def pending_feishu(self, tenant: str, user: str, workspace: str, scope: str,
+                       run_id: str = "") -> list[dict[str, Any]]:
+        if not scope:
+            return []
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("""
+                SELECT r.id AS run_id, r.notification_reason, n.kind, n.title,
+                       t.name, substr(t.instruction, 1, 60) AS default_name,
+                       CASE WHEN ? <> '' THEN n.content END AS content
+                FROM scheduled_task_runs r
+                JOIN scheduled_tasks t ON t.id=r.task_id AND t.tenant_id=r.tenant_id AND t.user_id=r.user_id
+                JOIN scheduled_notifications n ON n.run_id=r.id AND n.task_id=t.id
+                    AND n.tenant_id=t.tenant_id AND n.user_id=t.user_id
+                WHERE r.tenant_id=? AND r.user_id=? AND r.feishu_status='pending'
+                    AND t.workspace_id=? AND t.feishu_scope=? AND t.deleted_at IS NULL
+                    AND r.notification_sent=1 AND (?='' OR r.id=?)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM scheduled_task_runs earlier WHERE earlier.task_id=r.task_id
+                            AND earlier.feishu_status='pending' AND earlier.rowid < r.rowid
+                    )
+                ORDER BY r.started_at LIMIT 25
+                """, (run_id, tenant, user, workspace, scope, run_id, run_id)).fetchall()
+        deliveries = []
+        for row in rows:
+            item = dict(row)
+            name, default = item.pop("name"), item.pop("default_name")
+            # Only forward a matching custom name. An old queued title may
+            # still contain the instruction even after a rename.
+            prefix, _, original = item["title"].partition("：")
+            if name.strip() == default.strip() or original != name:
+                item["title"] = f"{prefix}：定时任务"
+            deliveries.append(item)
+        return deliveries
+
+    def begin_feishu_attempt(self, run_id: str, scope: str) -> bool:
+        """Record a possible external side effect before the first POST."""
+        with self._lock, self._connect() as conn:
+            changed = conn.execute("""
+                UPDATE scheduled_task_runs SET feishu_attempt_scope=? WHERE id=? AND feishu_status='pending'
+                AND task_id IN (SELECT id FROM scheduled_tasks WHERE feishu_scope=? AND deleted_at IS NULL)
+                """, (scope, run_id, scope))
+            conn.commit()
+            return changed.rowcount == 1
+
+    def settle_feishu(self, run_id: str, scope: str, status: str) -> None:
+        if status not in {"sent", "cancelled", "uncertain", "failed"}:
+            raise ValueError("无效的飞书投递状态")
+        with self._lock, self._connect() as conn:
+            conn.execute("""
+                UPDATE scheduled_task_runs SET feishu_status=?,feishu_attempt_scope=NULL WHERE id=? AND (
+                    (feishu_status='pending' AND task_id IN (
+                        SELECT id FROM scheduled_tasks WHERE feishu_scope=? AND deleted_at IS NULL
+                    )) OR (feishu_status='uncertain' AND feishu_attempt_scope=? AND ?='sent')
+                )
+                """, (status, run_id, scope, scope, status))
+            conn.commit()
 
     def list_runs(
         self,
@@ -830,6 +958,7 @@ class ScheduledTaskStore:
         result = []
         for row in rows:
             item = dict(row)
+            item.pop("feishu_attempt_scope", None)
             if item["notification_sent"] is not None:
                 item["notification_sent"] = bool(item["notification_sent"])
             result.append(item)
