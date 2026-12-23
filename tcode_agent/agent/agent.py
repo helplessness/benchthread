@@ -1960,6 +1960,7 @@ class Agent:
         if self._agent_declares_no_tools():
             return []
 
+        early_router = None
         # Strong text-only intent can bypass skill/MCP discovery entirely. All
         # ambiguous requests keep the normal fail-open catalog path.
         from ..tools.builtin.goal_checkpoint import goal_checkpoint_active
@@ -2146,6 +2147,11 @@ class Agent:
             activated = list(dict.fromkeys([*activated, "task"]))
         if goal_routing:
             activated = list(dict.fromkeys([*activated, "goal_checkpoint"]))
+        # Only select admitted read schemas for this turn. Do not persist a
+        # discovery grant or change which tools the agent may actually run.
+        if early_router and getattr(self.agent_info, "name", "") == "build" and not goal_routing:
+            readers = early_router.project_readers(definitions, self.messages or [])
+            activated = list(dict.fromkeys([*activated, *readers]))
         routing_definitions = [tool for tool in definitions
                                if tool.name not in deferred_local_ids or tool.name in activated]
         try:

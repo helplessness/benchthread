@@ -218,6 +218,7 @@ def test_registered_site_snapshot_can_only_read_its_private_project(runner, lab)
     from tcode_agent.server import site_history
     from tcode_agent.skill.tool import SkillTool
     from tcode_agent.tools.base import ToolContext
+    from tcode_agent.tools.builtin.evidence_search import EvidenceSearchTool
     from tcode_agent.tools.builtin.knowledge_search import KnowledgeSearchTool
     from tcode_agent.tools.builtin.memory_read import MemoryReadTool
     from tcode_agent.tools.builtin.ontology_query import OntologyQueryTool
@@ -270,6 +271,9 @@ def test_registered_site_snapshot_can_only_read_its_private_project(runner, lab)
         assert not list(snapshot.rglob("SKILL.md")) and not list(snapshot.rglob("extra.txt"))
         assert "PINE" in call(MemoryReadTool(), scope="global", query="PINE", level="l2").output
         assert "PINE" in call(OntologyQueryTool(), scope="private", text="PINE").output
+        evidence = call(EvidenceSearchTool(), query="PINE")
+        assert not evidence.error and "PINE excerpt" in evidence.output
+        assert str(lab.root) not in evidence.output
         assert "PINE" in call(KnowledgeSearchTool(), question="PINE").output
         assert ctx.extra["workdir"] == str(snapshot)
         for bad in (root, root / ".tcode", snapshot.parent):
@@ -282,6 +286,7 @@ def test_registered_site_snapshot_can_only_read_its_private_project(runner, lab)
     with signed(b):
         assert call(SkillTool(), name="review").error
         assert not prompt.build_memory_sections("PINE")
+        assert call(EvidenceSearchTool(), query="PINE").error
         assert call(MemoryReadTool(), scope="global", query="PINE", level="l2").error
     with signed(a):
         (package / "extra.txt").write_text("changed")
@@ -289,5 +294,34 @@ def test_registered_site_snapshot_can_only_read_its_private_project(runner, lab)
         grant = scope_path(root, "one")
         grant.write_text(json.dumps({**json.loads(grant.read_text()), "active": False}))
         assert not prompt.build_memory_sections("PINE")
+        assert call(EvidenceSearchTool(), query="PINE").error
         with pytest.raises(ValueError, match="无法读取"):
             asyncio.run(site_history.personal_read_root(ctx))
+
+
+def test_project_readers_only_select_admitted_schemas_for_this_explicit_turn():
+    from types import SimpleNamespace
+    from tcode_agent.context.tool_router import ToolDefinitionRouter
+    router = ToolDefinitionRouter(enabled=True, minimum_tools=1, budget_tokens=1)
+    admitted = [SimpleNamespace(name=k, provider_id='tcode.builtin', parameters={}, description='') for k in (
+        "read", "capability_catalog", "exec", "memory_read", "memory_write",
+        "knowledge_search", "ontology_query", "evidence_search", "evidence_write")]
+    def readers(goal, tools=admitted):
+        return router.project_readers(tools, [SimpleNamespace(role="user", content=goal)])
+    goal = "请查阅我的个人记忆、已有经验、原始证据、知识库和私有本体。"
+    selected = readers(goal)
+    assert set(selected) == {"ontology_query", "knowledge_search", "memory_read", "evidence_search"}
+    assert set(readers(goal, admitted[:5])) == {"memory_read"}
+    assert not readers("不用工具，给我一段介绍个人记忆和本体的文字")
+    assert not readers("Please do not search my knowledge base")
+    assert not readers("核对本机任务的文件数量")
+    assert not readers("继续此任务。")
+    assert not readers(goal, [SimpleNamespace(name="knowledge_search", provider_id="plugin:other")])
+    assert not router.project_readers(admitted, [SimpleNamespace(role="user", content=goal),
+                                                 SimpleNamespace(role="user", content="继续此任务。")])
+    assert readers("Look up my private ontology") == ["ontology_query"]
+    assert readers("帮我核对知识库里上次的记录") == ["knowledge_search"]
+    assert not router.project_readers(admitted, [SimpleNamespace(role="tool", content=goal)])
+    filtered = router.route(admitted, messages=[], goal=goal, activated_tool_ids=selected)
+    assert set(selected) <= {t.name for t in filtered.tools}
+    assert not set(selected) & {"memory_write", "evidence_write", "exec"}

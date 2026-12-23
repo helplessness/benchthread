@@ -480,6 +480,30 @@ class ToolDefinitionRouter:
         self.budget_tokens = (_env_int("TCODE_TOOL_SCHEMA_BUDGET_TOKENS", 8000, minimum=1)
                               if budget_tokens is None else max(1, budget_tokens))
 
+    def project_readers(self, admitted: list[Any], messages: list[Any]) -> list[str]:
+        """Keep explicitly requested readers for this turn even under schema pressure."""
+        goal = latest_user_goal(messages)
+        if not self.enabled or not goal or _contains_any(goal, (
+            "不用工具", "无需工具", "不要调用", "不要使用", "禁止使用", "不使用工具", "不要检索", "不要搜索",
+            "不用检索", "不用搜索", "不要查询", "do not use", "do not search", "without tools", "don't search",
+        )):
+            return []
+        if not _contains_any(goal, (
+            "检索", "查询", "查阅", "查看", "查找", "查一下", "搜索", "核对", "复查", "回顾", "读取", "回忆",
+            "look up", "search", "retrieve", "check", "review", "recall",
+        )):
+            return []
+        sources = {
+            "memory_read": ("个人记忆", "项目记忆", "工作区记忆", "我的记忆", "my memory", "project memory"),
+            "ontology_query": ("本体", "ontology"),
+            "knowledge_search": ("知识库", "研究经验", "已有经验", "研究记录", "原始证据", "证据原文",
+                                 "knowledge base", "wiki", "research notes", "research experience"),
+            "evidence_search": ("原始证据", "实验记录", "证据原文", "证据库", "saved evidence", "original evidence"),
+        }
+        return [tool.name for tool in admitted
+                if getattr(tool, "provider_id", "") == "tcode.builtin"
+                and tool.name in sources and _contains_any(goal, sources[tool.name])]
+
     @staticmethod
     def _categories(goal: str) -> list[str]:
         # An explicit ban on all tools is stronger than domain keywords,

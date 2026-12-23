@@ -41,6 +41,12 @@ marker for the View source button. Do not spell out internal IDs or tool names."
     async def execute(self, args: dict[str, Any], context: ToolContext) -> ToolResult:
         parsed = EvidenceSearchParameters(**args)
         workdir = context.extra.get("workdir") if context.extra else None
+        from ...server import site_history
+        if site_history.configured():
+            try:
+                workdir = await site_history.personal_read_root(context)
+            except ValueError as exc:
+                return ToolResult(title="Evidence search", output="", error=str(exc))
         records = await asyncio.to_thread(EvidenceStore.search,
             query=parsed.query or "",
             workdir=workdir,
