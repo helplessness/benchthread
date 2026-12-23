@@ -33,6 +33,10 @@ type ExecutionSettingsProps = {
     pending: Accessor<boolean>;
     onChange: (id: string) => Promise<void>;
     onRefresh?: () => void;
+    onMenuReady?: (open: () => void) => void;
+    hasDetails?: Accessor<boolean>;
+    showDetails?: Accessor<boolean>;
+    toggleDetails?: () => void;
   };
 };
 
@@ -46,6 +50,12 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
   onMount(()=>{
     const pane = root.closest('.composer-input-card');
     const details = root.querySelector<HTMLDetailsElement>('.composer-model-slot')!;
+    props.model.onMenuReady?.(() => {
+      if (!modelSelectRef?.isConnected || modelSelectRef.disabled) return;
+      details.open = true;
+      modelSelectRef.focus();
+      try { modelSelectRef.showPicker?.(); } catch { /* Open via keyboard if unsupported. */ }
+    });
     let compact: boolean | undefined;
     const observer = new ResizeObserver(([entry]) => {
       const next = entry.contentRect.width <= 420;
@@ -148,7 +158,15 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
             }</For>
           </Show>
         </select>
-
+        <Show when={props.model.hasDetails?.()}>
+          <button type="button" class="site-info" aria-expanded={props.model.showDetails?.()}
+            title="模型详情与发送设置" aria-label="模型详情与发送设置" onClick={() => props.model.toggleDetails?.()}>
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none"
+              stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+              <circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.3"/>
+            </svg>
+          </button>
+        </Show>
         <Show when={isNativeHarness() && !props.guidingGoal?.() && !props.model.selected().startsWith('site:')}>
           <select
             aria-label="推理强度"

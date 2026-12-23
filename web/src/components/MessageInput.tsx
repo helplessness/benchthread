@@ -305,6 +305,7 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
       return { session_id: session.session_id, workspace_id };
     }
   }, () => desktopPermissionMode() === 'full' && !permissionPending());
+  let openModelMenu: (() => void) | undefined;
   const allModels = createMemo(() => [...models(), ...siteModels.options()]);
   const nativeModelCatalog = () => nativeModelCatalogSession() === (sessionStore.currentSessionId() || '')
     ? models() : undefined;
@@ -368,7 +369,7 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
         id: currentModel,
         provider_id: '',
         model_id: currentModel,
-        name: siteModels.selected() ? siteModels.selected()!.name + '（不可用）' : currentModel,
+        name: siteModels.selected() ? siteModels.selected()!.name + ' · ' + siteModels.selected()!.label : currentModel,
       },
       ...availableModels,
     ];
@@ -1810,7 +1811,7 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
             setInput(value => [value, text].filter(Boolean).join('\n\n'));
             queueMicrotask(() => { if (textareaRef) { autoSizeTextarea(textareaRef); textareaRef.focus(); } });
           }}/>}</Show>
-        <SitePanel models={siteModels} />
+        <SitePanel models={siteModels} choose={() => openModelMenu?.()} />
         <Show when={!sessionStore.isRunning() && modelTurnBlock() && !(modelTurnBlock() === 'site' && siteModels.selected())}>
           <div class="mb-2 flex flex-wrap items-center justify-between gap-x-3 rounded-lg border px-3 text-sm"
             style={{ color: 'var(--tcode-text)', 'border-color': 'var(--tcode-border)', background: 'var(--tcode-surface)' }}>
@@ -2326,7 +2327,10 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
               handleAgentChange={handleAgentChange}
               handleReasoningEffortChange={handleReasoningEffortChange}
               runtime={{selected:selectedRuntimeId,available:runtimeOptions,error:runtimeLoadError,pending:runtimeChangePending,onChange:handleRuntimeChange}}
-              model={{selected:activeModel,available:allModels,visible:visibleModelOptions,sites:siteModels.groups,error:modelLoadError,pending:modelChangePending,onChange:handleModelChange,onRefresh:()=>{void siteModels.refresh(); if(!modelsLoading()) void loadAvailableModels(sessionStore.currentSessionId(), true);}}}
+              model={{selected:activeModel,available:allModels,visible:visibleModelOptions,sites:siteModels.groups,
+                onMenuReady:open => { openModelMenu = open; },
+                hasDetails:() => !!siteModels.selected() && !siteModels.blocked() && !siteModels.pending(),
+                showDetails:siteModels.details, toggleDetails:() => siteModels.showDetails(v => !v), error:modelLoadError,pending:modelChangePending,onChange:handleModelChange,onRefresh:()=>{void siteModels.refresh(); if(!modelsLoading()) void loadAvailableModels(sessionStore.currentSessionId(), true);}}}
             />
           </div>
           <Show when={permissionBridge && currentHarnessState().runtime_id === 'tcode-native' && sessionStore.currentSessionId()}>

@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { selectedPixels } from './SiteImageSelection';
-import { directText, receiptSummary, textConsentKey } from './SiteInference';
+import { directText, receiptSummary, siteNotice, textConsentKey } from './SiteInference';
 
 type Context = Parameters<typeof textConsentKey>[0];
 type View = Parameters<typeof textConsentKey>[1];
@@ -93,4 +93,16 @@ it('full access follows the selected recipient and applies to newly typed text a
   expect(directText(d, v, choice, false)).toBe(false);
   expect(directText(d, v, choice, false, grant)).toBe(true);
   expect(directText(d, v, { ...choice, epoch: 'new' }, false, grant)).toBe(false);
+});
+
+it('offers a single relevant next action while disconnected and never treats a changed identity as offline', () => {
+  const state = (status: Parameters<typeof siteNotice>[1]) => siteNotice('实验室', status, undefined, true, false);
+  expect(state('reauth')).toEqual({ message: '实验室 需要登录', action: '登录' });
+  expect(state('review').action).toBe('管理连接');
+  expect(state('offline').action).toBe('重试');
+  expect(state('authorizing').action).toBe('');
+  expect(state('checking').action).toBe('');
+  expect(state(undefined).action).toBe('管理连接');
+  expect(siteNotice('实验室', 'online', { site: 's', label: '实验室', origin: 'https://lab.test',
+    models: [preview('msg').target] }, true, false).action).toBe('选择模型');
 });

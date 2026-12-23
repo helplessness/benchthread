@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, untrack } from 'solid-js';
+import { knownSite, loginAgain, type Connection } from '../../desktop-app/SiteConnections';
 import SiteImageSelection, { type Crop } from './SiteImageSelection';
 import './SiteInference.css';
 import type { ModelOption } from '../../api/catalog';
@@ -107,6 +108,8 @@ export function createSiteModels(scope: () => Scope | undefined, fullAccess: () 
   // Ephemeral and per open composer. Never put a grant in the saved draft,
   // the database, local storage, or the cross-window connection record.
   const [consent, remember] = createSignal<TextConsent>();
+  const [details, showDetails] = createSignal(false);
+  const [loaded, setLoaded] = createSignal(false);
   const [askForText, setAskForText] = createSignal(false);
   const direct = () => !!consent() || (fullAccess() && !askForText());
   const [receipt, setReceipt] = createSignal<Receipt>();
@@ -129,6 +132,7 @@ export function createSiteModels(scope: () => Scope | undefined, fullAccess: () 
   }
   function resetConsent() {
     remember(undefined);
+    showDetails(false);
     settle();
   }
   async function refresh() {
@@ -147,11 +151,13 @@ export function createSiteModels(scope: () => Scope | undefined, fullAccess: () 
       if (!active() || active()?.epoch !== snapshot.epoch) {
         resetConsent();
         setCatalogKey(stamp);
+        setLoaded(false);
         setData(snapshot);
         setProblem('');
       }
       const result = await post<Catalog>('choices', args).catch(() => undefined);
       if (key() !== stamp || serial !== token) return;
+      setLoaded(true);
       if (!result) {
         resetConsent();
         setData(snapshot);
@@ -177,6 +183,7 @@ export function createSiteModels(scope: () => Scope | undefined, fullAccess: () 
     if (stamp !== key()) return false;
     ++serial;
     resetConsent();
+    setLoaded(true);
     setData({ ...old, ...choice });
     setReceipt(undefined);
     setProblem('');
@@ -216,6 +223,7 @@ export function createSiteModels(scope: () => Scope | undefined, fullAccess: () 
     ++checking;
     return new Promise<View['approval'] | undefined>(resolve => {
       complete = resolve;
+      showDetails(false);
       setPending(context);
     });
   }
@@ -229,6 +237,7 @@ export function createSiteModels(scope: () => Scope | undefined, fullAccess: () 
     untrack(() => {
       resetConsent();
       setProblem('');
+      setLoaded(false);
       setData(undefined);
       setReceipt(undefined);
       void refresh();
@@ -244,22 +253,57 @@ export function createSiteModels(scope: () => Scope | undefined, fullAccess: () 
     });
   });
   return { selected, missing, blocked, options, groups, confirm, pending, active, refresh, select, lookup,
-    receipt, scope, settle, direct, fullAccess,
+    receipt, scope, settle, direct, fullAccess, details, showDetails, loaded,
     stopDirect() { setAskForText(true); resetConsent(); },
-    remember(value: TextConsent) { setAskForText(false); remember(value); }, warning: () => problem() || (missing()
-      ? errors[groups().find(g => g.site === selected()?.site)?.error || ''] || '原站点或模型不可用，已保留选择。请重新登录、刷新或手动更换模型。'
-      : '正在核对此会话的模型…') };
+    remember(value: TextConsent) { setAskForText(false); remember(value); },
+    warning: () => problem() || '正在核对会话模型…' };
 }
 
 type Models = ReturnType<typeof createSiteModels>;
 
-export function SitePanel(props: { models: Models }) {
+export function siteNotice(label: string, status: Connection['status'] | undefined, group: Group | undefined,
+    loaded: boolean, busy: boolean) {
+  if (busy || status === 'authorizing') return { message: '请在浏览器完成登录', action: '' };
+  if (status === 'review') return { message: label + ' 的身份已变化', action: '管理连接' };
+  if (status === 'reauth') return { message: label + ' 需要登录', action: '登录' };
+  if (status === 'checking' || !loaded) return { message: '正在连接 ' + label, action: '' };
+  if (status === 'offline' || group?.error === 'unavailable') return { message: label + ' 暂时离线', action: '重试' };
+  if (!status || group?.error === 'credential_expired') return { message: '请核对 ' + label + ' 的连接', action: '管理连接' };
+  if (!group) return { message: '暂时无法获取模型', action: '重试' };
+  return group.models.length ? { message: '请重新选择模型', action: '选择模型' }
+    : { message: label + ' 暂无可用模型', action: '刷新' };
+}
+
+export function SitePanel(props: { models: Models; choose: () => void }) {
   const m = props.models;
   const [inspect, setInspect] = createSignal(false);
+  const [connecting, setConnecting] = createSignal(false);
+  const [failure, setFailure] = createSignal('');
   createEffect(() => {
     m.active()?.epoch;
-    if (m.pending() || !m.receipt()) setInspect(false);
+    if (m.pending() || !m.receipt() || !m.details()) setInspect(false);
   });
+  createEffect(() => { m.selected()?.ref; setFailure(''); });
+  const notice = () => {
+    const t = m.selected();
+    if (!t || !m.blocked()) return;
+    return siteNotice(t.label, knownSite(t.site, t.origin)?.status,
+      m.groups().find(g => g.site === t.site && g.origin === t.origin), m.loaded(), connecting());
+  };
+  async function recover() {
+    const t = m.selected(), action = notice()?.action;
+    if (!t || !action || connecting()) return;
+    setFailure('');
+    if (action === '管理连接') { window.dispatchEvent(new Event('tcode:manage-sites')); return; }
+    if (action === '选择模型') { props.choose(); return; }
+    setConnecting(true);
+    try {
+      if (action === '登录' && await loginAgain(t.site, t.origin)) return;
+      await m.refresh();
+    } catch (err) {
+      if (m.selected()?.ref === t.ref) setFailure(err instanceof Error ? err.message : '登录未完成');
+    } finally { setConnecting(false); }
+  }
   const issue = () => {
     const r = m.receipt();
     if (!r || r.status === 'refused') return '';
@@ -270,32 +314,40 @@ export function SitePanel(props: { models: Models }) {
   return <Show when={m.selected()}>{target => (
     <aside class="site-delivery" aria-label="当前推理接收方">
       <Show when={m.pending()} keyed fallback={<>
-        <div class="site-delivery-line">
-          <span class="site-address" title={groupName(target()) + ' · ' + target().recipient}>
-            本机 · {target().label} / {target().name}（{new URL(target().origin).host}）
-          </span>
-          <Show when={m.direct()}>
-            <button type="button" class="site-link" title="恢复逐条确认，也可选择历史消息"
-              onClick={m.stopDirect}>文字直发 · 关闭</button>
+        <Show when={notice()} fallback={<>
+          <Show when={issue()}>{reason => <p role="alert" class="break-words">{reason()}</p>}</Show>
+          <Show when={m.details()}>
+            <div class="site-model-details">
+              <div class="site-detail-row"><strong>{target().label} · {target().name}</strong>
+                <button type="button" class="site-link" onClick={() => m.showDetails(false)}>收起</button>
+              </div>
+              <div class="site-lookup"><bdi>{target().origin}</bdi> · <bdi>{target().account}</bdi> / {target().tenant}</div>
+              <div>处理方（站点声明） · {target().recipient}</div>
+              <div class="site-detail-row">
+                <span>{m.direct() ? '本会话文字直接发送' : '发送前逐条确认'}，附件需单独确认。</span>
+                <Show when={m.direct()}><button type="button" class="site-link" onClick={m.stopDirect}>改为逐条确认</button></Show>
+                <button type="button" class="site-link" aria-expanded={inspect()} onClick={async () => {
+                  if (inspect()) { setInspect(false); return; }
+                  await m.lookup();
+                  if (m.receipt() && !m.pending()) setInspect(true);
+                }}>{inspect() ? '收起回执' : '上次回执'}</button>
+              </div>
+              <Show when={inspect() && m.receipt()}>{r => <div class="site-lookup" role="status">
+                {receiptSummary(r())}<Show when={r().inference_id}> · {r().inference_id}</Show>
+              </div>}</Show>
+            </div>
           </Show>
-          <Show when={!m.blocked()} fallback={
-            <button type="button" class="site-link" onClick={() => void m.refresh()}>重新加载模型</button>
-          }>
-            <button type="button" class="site-link" aria-expanded={inspect()} title="查最近回执"
-              onClick={async () => {
-                if (inspect()) { setInspect(false); return; }
-                await m.lookup();
-                if (m.receipt() && !m.pending()) setInspect(true);
-              }}>{inspect() ? '收起' : '上次结果'}</button>
-          </Show>
-        </div>
-        <Show when={m.blocked() ? m.warning() : issue()}>
-          {reason => <p role="alert" class="break-words">{reason()}</p>}
-        </Show>
-        <Show when={inspect() && !m.blocked() && m.receipt()}>{r => (
-          <div class="site-lookup break-all" role="status">
-            {receiptSummary(r())}
-            <Show when={r().inference_id}><span> · {r().origin} · {r().inference_id}</span></Show>
+        </>}>{state => (
+          <div class="site-notice" role="status">
+            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M6 18a5 5 0 1 1 .5-10A7 7 0 0 1 20 10a4 4 0 0 1-1 8"/>
+              <path d="M12 12v4m0 3h.01"/>
+            </svg>
+            <span>{failure() || state().message}</span>
+            <Show when={state().action}>
+              <button type="button" disabled={connecting()} onClick={() => void recover()}>{state().action}</button>
+            </Show>
           </div>
         )}</Show>
       </>}>{context => <Review context={context} models={m} />}</Show>

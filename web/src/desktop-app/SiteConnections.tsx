@@ -24,6 +24,22 @@ const warning = '本机已退出，服务器撤销未确认。请登录该站点
 // the main process when a device has been revoked in another browser.
 const [checked, setChecked] = createSignal<SiteResult>();
 
+export function knownSite(id: string, origin: string) {
+  return checked()?.sites.find(item => item.id === id && item.origin === origin);
+}
+
+// Resume an existing connection only. Authorization, origin checks and
+// account-change confirmation are identical to the account sheet.
+export async function loginAgain(id: string, origin: string) {
+  const site = knownSite(id, origin);
+  if (!site || site.status !== 'reauth') return false;
+  const result = await desktop?.siteAccount?.({ action: 'login', id, remember: site.remember });
+  if (!result || result.error) throw Error(result?.error || '登录未完成');
+  setChecked(result);
+  window.dispatchEvent(new Event('tcode:site-connections'));
+  return true;
+}
+
 export function monitorConnections() {
   onMount(() => {
     if (!desktop?.siteAccount) return;
