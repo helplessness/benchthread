@@ -42,6 +42,9 @@ function scenario(t, options = {}) {
       if (route.endsWith('me')) return { user: { ...user, instance_id: s.instance, device_id: s.device } };
       if (route.endsWith('tenants')) return { current_tenant_id: s.tenant,
         tenants: [{ tenant_id: s.tenant, status: 'active', membership_status: 'active' }] };
+      if (route === '/api/v1/inference/models') return { instance_id: s.instance, models: [] };
+      if (route === '/api/v1/space/open') return { available: true };
+      if (route === '/api/v1/compute/jobs') return { jobs: [] };
       if (route === '/api/v1/workbench') {
         const answer = { instance_id: s.instance, tenant_id: s.tenant, user_id: s.user, device_id: s.device,
           projects: [{ name: 'demo', workspace_id: 'demo', generation: 1, sessions: [] }] };
@@ -105,6 +108,7 @@ function scenario(t, options = {}) {
   t.after(() => { current.close(); fs.rmSync(root, { recursive: true, force: true }); });
   return {
     act, calls, add, urls, server, post, secure,
+    run: cmd => current.inference.run(cmd, null, new AbortController().signal),
     async login(origin, remember = true) {
       const id = await add(origin);
       await act('login', id, { remember });
@@ -206,6 +210,56 @@ test('P1-B-2 three waiters rotate once, lost reply does not replay after restart
   assert.equal(sites.find(row => row.id === b).status, 'online');
   assert.equal(f.server(A).count, 2);
 });
+
+for (const mode of ['saved', 'temporary', 'logout', 'lost']) {
+  test('P7-A late workspace, model and file readers share one pending rotation: ' + mode, async t => {
+    const f = scenario(t), id = await f.login(A, mode !== 'temporary');
+    const s = f.server(A);
+    const [target] = await f.run({ action: 'file-sites' });
+    s.started = wait();
+    s.pause = wait();
+    s.loss = mode === 'lost';
+    f.elapse();
+    const rotating = f.act('check', id);
+    await s.started.promise;
+    assert.ok(!f.raw().includes('sealed'));
+    const during = (await f.act('list')).sites[0];
+    assert.equal(during.binding, target.binding);
+    assert.equal(during.status, 'checking');
+    assert.equal(during.remember, mode !== 'temporary');
+    assert.equal(during.warning, false);
+    const calls = f.calls.length;
+    const delayed = Promise.allSettled([
+      f.act('workspace', id, { binding: target.binding }),
+      f.run({ action: 'models' }),
+      f.run({ action: 'file', target, op: 'open', body: {} }),
+      f.run({ action: 'compute', target, op: 'jobs' }),
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.calls.length, calls);
+    if (mode === 'logout') await f.act('logout', id);
+    s.pause.resolve();
+    await rotating;
+    const [page, models, files, jobs] = await delayed;
+    assert.equal(s.count, 1);
+    if (mode === 'lost' || mode === 'logout') {
+      assert.equal(page.status, 'rejected');
+      assert.ok(models.value[0].error);
+      assert.equal(files.status, 'rejected');
+      assert.equal(jobs.status, 'rejected');
+      assert.equal(f.calls.length, calls);
+      f.restart();
+      assert.equal((await f.act('check')).sites[0].status, 'reauth');
+      assert.equal(s.count, 1);
+    } else {
+      assert.equal(page.value.workspace.projects[0].name, 'demo');
+      assert.ok(!models.value[0].error);
+      assert.ok(files.value.available);
+      assert.deepEqual(jobs.value.jobs, []);
+      assert.equal((await f.act('list')).sites[0].binding, target.binding);
+    }
+  });
+}
 
 test('P1-B-8 network loss and missing revoke ACK clear current binding permanently', async t => {
   const f = scenario(t);

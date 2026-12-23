@@ -29,6 +29,9 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
   const opening = new Set();
   const pending = new Map();
   const checking = new Map();
+  // Only a previously live binding can wait for its own in-flight renewal.
+  // Never persist this hint or keep a copy of the consumed credential.
+  const renewing = new WeakMap();
   const officialUrl = official && canonical(official.origin);
   const controller = new AbortController();
   const signal = controller.signal;
@@ -71,11 +74,12 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
   }
   function summary(row) {
     const { id, name, origin, registration, alias, subject } = row;
-    const status = row.review ? 'review' : pending.has(id) ? 'authorizing' : row.offline ? 'offline' :
+    const waiting = renewing.has(row);
+    const status = row.review ? 'review' : pending.has(id) ? 'authorizing' : waiting ? 'checking' : row.offline ? 'offline' :
       row.live && row.live.expires > clock() ? 'online' : row.sealed ? 'checking' : 'reauth';
     return { id, name, origin, registration, alias, status, subject,
-      instance: row.instance, binding: row.live && inference.binding(row),
-      remember: !!row.sealed, warning: !!row.warning, official: origin === officialUrl && row.instance === official?.instance };
+      instance: row.instance, binding: (row.live || waiting) ? inference.binding(row) : undefined,
+      remember: renewing.get(row) ?? !!row.sealed, warning: !waiting && !!row.warning, official: origin === officialUrl && row.instance === official?.instance };
   }
   // Reading status (including startup, focus and timer checks) must not
   // open a keychain dialog. Probe when offering persistence or using it.
@@ -236,6 +240,7 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
       // the consumed generation, even when the HTTPS reply was lost.
       rotating = true;
       current = invalidate(row, { warning: true });
+      if (row.live) renewing.set(current, !!row.sealed);
       const result = await send(row.origin, '/api/devices/refresh', { signal: guard, body: {
         ...identity(row), device_id: row.device, user_id: row.subject.userId, tenant_id: row.subject.tenant,
         generation: value.generation, installation: installation(row), refresh_token: value.refresh,
@@ -248,6 +253,8 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
       if (rotating || error?.status === 401 || error?.status === 403) {
         if (!rotating) invalidate(current, { warning: false });
       } else current.offline = true;
+    } finally {
+      renewing.delete(current);
     }
   }
   function check(row, minimum = 30) {
@@ -332,7 +339,7 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
     rows.clear();
   }
   const inference = require('./site-inference.cjs').relay({
-    rows, signal, summary, send, check, clock, profile,
+    rows, signal, summary, send, check, clock, profile, renewing: row => renewing.has(row),
   });
   return { act, close, inference };
 }

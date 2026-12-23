@@ -8,7 +8,7 @@ const sha = value => createHash('sha256').update(value).digest('hex');
 const tag = value => typeof value === 'string' && value.length > 0 && value.length <= 200 &&
   !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value);
 
-function relay({ rows, summary, check, send, signal, clock, profile }) {
+function relay({ rows, summary, check, send, signal, clock, profile, renewing = () => false }) {
   // Short-lived, one-use grants never leave the main process. The backend
   // rechecks the local file versions and user decision after the round trip.
   const grants = new Map();
@@ -41,9 +41,11 @@ function relay({ rows, summary, check, send, signal, clock, profile }) {
     return latest;
   }
 
+  const eligible = row => row?.subject && !row.review && (row.live || renewing(row));
+
   async function ready(row, guard, minimum = 5) {
-    if (!row?.live || !row.subject || !row.device) throw new SiteError('请先登录对应站点', 401);
-    if (row.live.expires <= clock() + minimum || row.offline) await check(row, minimum);
+    if (!eligible(row) || !row.device) throw new SiteError('请先登录对应站点', 401);
+    if (!row.live || row.live.expires <= clock() + minimum || row.offline) await check(row, minimum);
     const latest = current(row, guard);
     if (latest.live.expires <= clock() + minimum) throw new SiteError('授权即将过期，请先续期', 401);
     return latest;
@@ -80,11 +82,11 @@ function relay({ rows, summary, check, send, signal, clock, profile }) {
     // File transfers share the authenticated connection, not the model or
     // browser session. Only this closed set of member actions may cross it.
     if (action === 'compute-sites') {
-      return [...rows.values()].filter(r => r.live && r.subject && !r.review)
+      return [...rows.values()].filter(eligible)
         .map(row => ({ ...identity(row), user: row.subject.userId }));
     }
     if (action === 'file-sites') {
-      return [...rows.values()].filter(r => r.live && r.subject && !r.review).map(identity);
+      return [...rows.values()].filter(eligible).map(identity);
     }
     if (action === 'file' || action === 'compute') {
       const { op, fragment } = command;
@@ -110,8 +112,8 @@ function relay({ rows, summary, check, send, signal, clock, profile }) {
       } finally { streams.delete(key); }
     }
     if (action === 'models') {
-      const eligible = [...rows.values()].filter(row => row.live && row.subject && !row.review);
-      return Promise.all(eligible.map(async row => {
+      const candidates = [...rows.values()].filter(eligible);
+      return Promise.all(candidates.map(async row => {
         try {
           return { ...identity(row), models: await list(row, guard) };
         } catch (e) {
@@ -186,7 +188,7 @@ function relay({ rows, summary, check, send, signal, clock, profile }) {
   async function workspace({ id, binding: expected, command }) {
     const api = require('./site-workbench.cjs');
     const original = rows.get(id);
-    if (!original?.live || binding(original) !== expected) throw new SiteError('站点账号已变化，请重新选择', 409);
+    if (!eligible(original) || binding(original) !== expected) throw new SiteError('站点账号已变化，请重新选择', 409);
     const key = Symbol();
     const cancel = new AbortController();
     const guard = AbortSignal.any([signal, cancel.signal]);
