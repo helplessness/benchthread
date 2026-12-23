@@ -84,6 +84,7 @@ export default function SiteCalculation(p: Props) {
       if (jobs !== client) return;
       if (!catalog.length) throw Error('此站点暂时没有可用的文件计算。');
       const info = await file.open();
+      if (jobs !== client) return;
       if (!info.actions.includes('reserve')) throw Error('此账号没有上传权限。');
       for (const path of p.paths) {
         const source = localPath(path);
@@ -109,25 +110,36 @@ export default function SiteCalculation(p: Props) {
   function message(e: unknown) {
     return e instanceof Error && /[\u4e00-\u9fff]/.test(e.message) ? e.message : '暂时无法连接，请重试。';
   }
-  onMount(() => {
-    window.addEventListener('tcode:site-connections', cancel);
+  // The first connection check can finish after the user opens the picker.
+  // Only refresh an unbound picker. Never rebind a selection or retry an upload.
+  let discovery = 0;
+  function discover() {
+    if (selected()) return cancel();
+    const id = ++discovery;
+    list([]);
+    warn('');
+    step('checking');
     void computeSites(true, signal)
       .then((rows) => {
-        if (signal.aborted) return;
+        if (signal.aborted || id !== discovery) return;
         list(rows);
         step('idle');
         if (rows.length === 1) void prepare(rows[0]);
         if (!rows.length) warn('请先在工作区登录计算站点。');
       })
       .catch((e) => {
-        if (!signal.aborted) {
+        if (!signal.aborted && id === discovery) {
           step('idle');
           warn(message(e));
         }
       });
+  }
+  onMount(() => {
+    window.addEventListener('tcode:site-connections', discover);
+    discover();
   });
   onCleanup(() => {
-    window.removeEventListener('tcode:site-connections', cancel);
+    window.removeEventListener('tcode:site-connections', discover);
     controller.abort();
     release();
   });
@@ -210,6 +222,7 @@ export default function SiteCalculation(p: Props) {
         p.accepted(false, true);
       } else {
         release();
+        setTools([]);
         ready([]);
         step('idle');
         warn(message(e) + (uploaded ? ' 已传文件保留在原站点。' : ''));
@@ -330,6 +343,18 @@ export default function SiteCalculation(p: Props) {
         <button type="button" disabled={phase() === 'submit'} onClick={cancel}>
           {phase() === 'upload' ? '停止传输' : '取消'}
         </button>
+        <Show when={problem()}>
+          <button
+            type="button"
+            onClick={() => {
+              const site = selected();
+              if (site) void prepare(site);
+              else discover();
+            }}
+          >
+            重新核对
+          </button>
+        </Show>
         <Show when={!problem() && selected()}>
           <button
             type="button"
