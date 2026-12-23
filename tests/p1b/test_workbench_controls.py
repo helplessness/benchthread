@@ -16,6 +16,30 @@ def linked(lab):
     return a, desktop(lab, a), dict(workspace_id="demo", generation=1, session_id=sid)
 
 
+def test_same_name_in_web_list_detail_station_tree_archive_and_desktop(lab):
+    from tcode_agent.session.manager import SessionManager
+    from tcode_agent.types import Message
+
+    web, d, sel = linked(lab)
+    sid = sel["session_id"]
+    def titles():
+        tree, = (r for p in do(d) for r in p["sessions"] if r["session_id"] == sid)
+        item, = (r for r in web.get("sessions")["sessions"] if r["session_id"] == sid)
+        return {tree["title"], item["title"], detail(d, sid)["title"], web.get("sessions/" + sid)["title"]}
+    assert titles() == {"新会话"}
+    msg = "首行保留 🧪 中文\n第二行内容"
+    user = Message(role="user", content=msg)
+    with signed(web):
+        assert asyncio.run(SessionManager.update(sid, tenant_id=web.tid, user_id=web.uid, workspace_id="demo",
+                                                 messages=[Message(role="assistant", content="ignored"), user]))
+    assert titles() == {"首行保留 🧪 中文"}
+    for custom in ("同名实验 · 2607", "New Chat"):
+        assert d.client.patch("/api/sessions/" + sid, json={"title":custom}, headers=d.headers).status_code == 200
+        assert titles() == {custom}
+    web.call("sessions/" + sid + "/archive")
+    assert web.get("sessions?archived=true")["sessions"][0]["title"] == "New Chat"
+
+
 def test_web_panel_session_and_conditional_reads(lab):
     a, d, sel = linked(lab)
     sid = sel["session_id"]

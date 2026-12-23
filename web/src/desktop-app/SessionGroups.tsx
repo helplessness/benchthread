@@ -3,7 +3,7 @@ import type { RenderStation } from '../components/sessionSources';
 import { reorderSessions } from '../utils/sessionReorder';
 import { StudioGlyph } from '../components/StudioGlyph';
 import { loginAgain, type Connection } from './SiteConnections';
-import { host, manage, title, where, type Project, type Summary, type Workbench } from './workbench';
+import { host, manage, where, type Project, type Summary, type Workbench } from './workbench';
 
 type Source = { hub: Workbench };
 type Filters = { render: RenderStation; query: string; filter: string; adding: string; add: (binding: string) => void };
@@ -48,7 +48,7 @@ function Station(props: Source & Filters & { id: string }) {
   const projects = createMemo(() => {
     const data = new Map<string, Project>();
     for (const p of group().data?.projects || []) {
-      const sessions = p.sessions.filter(item => (!query() || [where(site()), host(site()), p.name, title(item)]
+      const sessions = p.sessions.filter(item => (!query() || [where(site()), host(site()), p.name, item.title]
         .some(text => text.toLocaleLowerCase().includes(query()))) && (props.filter === 'all' ||
           (props.filter === 'active' ? item.running : item.state === props.filter)));
       const key = JSON.stringify([p.workspace_id, p.generation]);
@@ -152,7 +152,7 @@ function Station(props: Source & Filters & { id: string }) {
                 const neighbor = (step: number) => { const list = peers(); return list[list.indexOf(id) + step]; };
                 return props.render({
                   id,
-                  get title() { return title(entry()); },
+                  get title() { return entry().title; },
                   get updated() { return entry().updated; },
                   get current() { return current() && h.view()?.detail.session_id === id; },
                   get enabled() { return enabled(); },

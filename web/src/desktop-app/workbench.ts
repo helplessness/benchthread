@@ -15,7 +15,6 @@ type Frame = { site: Site; url: string; window?: Window; pages?: string[]; ready
 const usable = (site: Connection): site is Site => !!(site.status === 'online' && site.instance && site.binding && site.subject);
 export const where = (site: Connection) => site.official ? '官方云端' : site.alias || site.name || new URL(site.origin).hostname;
 export const host = (site: Connection) => new URL(site.origin).host;
-export const title = (s: Summary) => !s.title || s.title === 'New Chat' ? '新会话' : s.title;
 export const manage = () => window.dispatchEvent(new Event('tcode:manage-sites'));
 const target = (s: Selection) => ({ workspace_id: s.workspace_id, generation: s.generation, session_id: s.session_id });
 const locate = (data: Index | undefined, s: Selection) => data?.projects.find(p =>
@@ -120,7 +119,16 @@ export function createWorkbench() {
       if (previous.loading || previous.recovery || previous.error || JSON.stringify(previous.data) !== JSON.stringify(data))
         patch(site, { data, loading: false, error: '', locked: false, recovery: undefined });
       const v = view();
-      if (v?.site.binding === site.binding && !locate(data, v.detail)) {
+      const project = v?.site.binding === site.binding ? locate(data, v.detail) : undefined;
+      if (v && project) {
+        const item = project.sessions.find(session => session.session_id === v.detail.session_id)!;
+        if (item.title !== v.detail.title) {
+          setView({ site, project, detail: item });
+          const frame = frameFor(site);
+          if (frame) post(frame, { kind: 'title', ...target(item), title: item.title });
+        }
+      }
+      if (v?.site.binding === site.binding && !project) {
         const frame = frameFor(site);
         const sameProject = data.projects.some(p => p.workspace_id === v.detail.workspace_id && p.generation === v.detail.generation);
         // Archiving or deleting one conversation must not unmount the Web
@@ -335,6 +343,11 @@ export function createWorkbench() {
     }, 1000);
     update();
     const periodic = window.setInterval(resume, 60000);
+    const activeList = window.setInterval(() => {
+      const group = selected();
+      if (document.hidden || !group || group.error || group.recovery || !usable(group.site) || navigating()) return;
+      if (Date.now() - (checked.get(group.site.binding) || 0) >= 10000) void refresh(group.site.id, true);
+    }, 15000);
     window.addEventListener('message', receive);
     window.addEventListener('tcode:site-connections', update);
     window.addEventListener('online', resume);
@@ -345,7 +358,7 @@ export function createWorkbench() {
       endNavigation();
       for (const f of frames()) release(f);
       updates.forEach(timer => clearTimeout(timer));
-      clearInterval(periodic); clearInterval(timer);
+      clearInterval(periodic); clearInterval(activeList); clearInterval(timer);
       window.removeEventListener('message', receive);
       window.removeEventListener('tcode:site-connections', update);
       window.removeEventListener('online', resume);

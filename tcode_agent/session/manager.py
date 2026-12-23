@@ -1193,6 +1193,7 @@ class SessionManager:
         workspace_id: Optional[str] = None,
         related_events: Optional[list[dict[str, Any]]] = None,
         agent_snapshot: bool = False,
+        mark_user_title: bool = False,
         metadata_keys: Optional[Iterable[str]] = None,
         **kwargs,
     ) -> bool:
@@ -1221,7 +1222,7 @@ class SessionManager:
                         # The supervisor, not the agent's turn snapshot, owns
                         # the goal. An edit can commit while that snapshot waits.
                         metadata["goal_mode"] = live.metadata["goal_mode"]
-                        for selection in ("research_context", "wiki_context", "goal_notebooks", "past_goal_messages"):
+                        for selection in ("research_context", "wiki_context", "goal_notebooks", "past_goal_messages", "user_named_session"):
                             if selection in live.metadata:
                                 metadata[selection] = live.metadata[selection]
                     if guarded and metadata_keys is not None:
@@ -1276,6 +1277,9 @@ class SessionManager:
                             incoming.append(side_chat_import_message(record))
                             known.add(record["id"])
                     kwargs["messages"] = incoming
+                if mark_user_title and "title" in kwargs:
+                    # A deliberate rename to the default placeholder is still a name.
+                    kwargs["metadata"] = {**(session.metadata or {}), "user_named_session": True}
                 for key, value in kwargs.items():
                     if hasattr(session, key):
                         setattr(session, key, value)

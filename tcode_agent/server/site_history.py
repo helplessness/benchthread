@@ -7,6 +7,7 @@ Filtering is a projection and never rewrites the evidence or event journal.
 from __future__ import annotations
 
 import json
+import unicodedata
 from typing import Any
 
 from .. import desktop_scope
@@ -118,6 +119,18 @@ async def personal_read_root(context, *, session=None):
         if session and all(getattr(session, k) == v for k, v in identity.items()):
             return _snapshot_root(session, context.session_id, extra.get("workdir"))
     raise ValueError("当前会话无法读取项目资料，请重新打开会话。")
+
+
+def display_title(session):
+    """Use a single title for the Web list, chat, archive and desktop tree."""
+    title = (session.title or "").strip()
+    if not configured() or session.parent_id:
+        return session.title
+    if not title or (title == "New Chat" and not (session.metadata or {}).get("user_named_session")):
+        from ..session.manager import SessionManager
+        title = next((m.content.strip().splitlines()[0][:52] for m in SessionManager.visible_messages(session)
+                      if m.role == "user" and isinstance(m.content, str) and m.content.strip()), "")
+    return "".join(" " if unicodedata.category(c).startswith("C") else c for c in title[:240]).strip() or "新会话"
 
 
 def projection(session, *runtime):

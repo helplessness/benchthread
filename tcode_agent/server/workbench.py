@@ -102,11 +102,7 @@ def _item(session):
     attention = bool(ServerState.question_requests.get(session.id) or ServerState.permission_requests.get(session.id))
     state = "attention" if attention else "active" if running else (
         "completed" if getattr(session, "status", None) in {"completed", "complete", "succeeded", "success"} else "idle")
-    title = session.title or ""
-    if title in {"", "New Chat"}:
-        title = next((m.content.strip().splitlines()[0][:52] for m in (session.display_messages or session.messages)
-                      if m.role == "user" and isinstance(m.content, str) and m.content.strip()), title)
-    return dict(session_id=session.id, title=title[:160], updated=session.last_active_at,
+    return dict(session_id=session.id, title=site_history.display_title(session), updated=session.last_active_at,
                 workspace_id=session.workspace_id, generation=session.metadata["workspace_generation"],
                 running=running, state=state)
 

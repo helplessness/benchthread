@@ -36,7 +36,7 @@ function session(value) {
   expect(Number.isFinite(value.updated) && typeof value.running === 'boolean');
   return { ...project(value), session_id: id(value.session_id), updated: value.updated, running: value.running,
     ...(['active', 'attention', 'completed', 'idle'].includes(value.state) ? { state: value.state } : {}),
-    title: label(text(value.title, 320).replace(/\p{C}/gu, ' '), 320) };
+    title: label(text(value.title, 480).replace(/\p{C}/gu, ' '), 480) };
 }
 function projectReply(data, cmd, row) {
   expect(data?.instance_id === row.instance && data.device_id === row.device &&

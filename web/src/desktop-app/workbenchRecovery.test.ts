@@ -161,6 +161,18 @@ describe('installed Web selection', () => {
     await h.sync();
     expect(h.frames()).toHaveLength(0);
   });
+  it('propagates Web renames to the open page without navigating or replacing it', async () => {
+    const {h, child} = await opened();
+    const frame = h.frames()[0];
+    child.postMessage.mockClear();
+    station.mockResolvedValue({...response, workspace:{projects:[{...item,sessions:[{...item,title:'实验改名'}]}]}});
+    await h.refresh(site.id, true);
+    await h.refresh(site.id, true);
+    expect(h.view()?.detail.title).toBe('实验改名');
+    expect(h.frames()[0]).toBe(frame);
+    expect(child.postMessage.mock.calls).toEqual([[{kind:'title',session_id:'one',
+      workspace_id:'work',generation:1,title:'实验改名'},url]]);
+  });
   it('retires content on account change and ignores late page events', async () => {
     const {h,event} = await opened();
     station.mockResolvedValueOnce({ sites: [{ ...site, binding: 'b' }] });

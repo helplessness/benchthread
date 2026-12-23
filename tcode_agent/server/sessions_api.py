@@ -494,6 +494,7 @@ def _serialize_session_summary(session: Session) -> dict[str, Any]:
         session_context=session_context,
         workdir_name=_workdir_name_from_path,
     )
+    summary["title"] = site_history.display_title(session)
     if not session.parent_id:
         summary["agent_name"] = normalize_primary_agent_name(summary.get("agent_name"))
         summary["chat_running"] = False
@@ -1212,11 +1213,14 @@ async def rename_session(session_id: str, payload: dict[str, Any], request: Requ
     title = str(payload.get("title", "") or "").strip()
     if not title:
         raise HTTPException(400, "title is required")
+    if site_history.configured() and len(title) > 240:
+        raise HTTPException(422, "会话名称最多 240 个字符")
 
     await SessionManager.update(
         session_id,
         **session_owner,
         title=title,
+        mark_user_title=site_history.configured(),
         last_active_at=datetime.now().timestamp(),
     )
     updated = await SessionManager.get(session_id, **session_owner)
@@ -1668,7 +1672,7 @@ async def get_session(session_id: str, request: Request):
     return {
         "session_id": session.id,
         "parent_id": session.parent_id,
-        "title": session.title,
+        "title": site_history.display_title(session),
         "agent_name": response_agent_name,
         "status": response_status,
         "tenant_id": str(getattr(session, "tenant_id", "") or ""),

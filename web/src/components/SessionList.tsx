@@ -248,7 +248,7 @@ export default function SessionList(props: SessionListProps) {
         const known = current.get(item.session_id);
         const prior = before.get(item.session_id);
         if (prior && !known || known?.is_archived && !prior?.is_archived) return [];
-        if (known && (!prior || researchLink(known) !== researchLink(prior)
+        if (known && (!prior || known.title !== prior.title || researchLink(known) !== researchLink(prior)
           || known.completed_reply_id !== prior.completed_reply_id)) return [known];
         const summary = sessionFromSummary(item, known);
         if (known) {
@@ -667,8 +667,7 @@ export default function SessionList(props: SessionListProps) {
       request.consume();
       const target = sessionStore.currentSession();
       if (target?.session_id !== request.id || target.is_archived) return;
-      sessionAction(request.action, request.id, target.title === 'New Chat'
-        ? target.messages.find(m => m.role === 'user')?.content?.slice(0,52) || '新会话' : target.title || '新会话');
+      sessionAction(request.action, request.id, target.title || '新会话');
     }));
     createEffect(on(sessionStore.currentSessionId, () => {
       setRenamingSession(null); setDeleteConfirmation(null);

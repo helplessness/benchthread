@@ -54,6 +54,13 @@ export function bindWorkspace(props: {
       return;
     }
     if (!selected || opening) return;
+    if (data.kind === 'title' && typeof data.title === 'string' && data.title.length <= 480 &&
+        current() === JSON.stringify([data.session_id, data.workspace_id, data.generation])) {
+      if (sessionStore.currentSession()?.title !== data.title) {
+        sessionStore.setSessions(rows => rows.map(row => row.session_id === data.session_id ? {...row, title: data.title} : row));
+      }
+      return;
+    }
     if (data.kind === 'unavailable' && current() === JSON.stringify([data.session_id, data.workspace_id, data.generation])) {
       receipt = undefined;
       deliver();
