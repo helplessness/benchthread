@@ -96,7 +96,9 @@ export default function LocalDrafts(props: {
   });
   return <div data-local-drafts class="text-xs" style={{ color: 'var(--tcode-text-muted)' }}>
     <PendingDrafts editor={editor} hidden={props.hidden}/>
-    <div class="flex flex-wrap items-center justify-end gap-2"><SaveState editor={editor}/></div>
+    <Show when={!props.open || editor.notice() || /未保存|待核实/.test(editor.status())}>
+      <div class="flex flex-wrap items-center justify-end gap-2"><SaveState editor={editor}/></div>
+    </Show>
     <section id={props.id} class="draft-box" aria-label="草稿箱" hidden={!props.open}
       onKeyDown={event => {
         if (event.key === 'Escape' && !event.isComposing) { event.stopPropagation(); props.close(); }

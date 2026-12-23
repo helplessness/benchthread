@@ -277,7 +277,7 @@ export function siteNotice(label: string, status: Connection['status'] | undefin
 export function SitePanel(props: { models: Models; choose: () => void }) {
   const m = props.models;
   const [inspect, setInspect] = createSignal(false);
-  const [connecting, setConnecting] = createSignal(false);
+  const [connecting, setConnecting] = createSignal<'login' | 'refresh'>();
   const [failure, setFailure] = createSignal('');
   createEffect(() => {
     m.active()?.epoch;
@@ -288,7 +288,7 @@ export function SitePanel(props: { models: Models; choose: () => void }) {
     const t = m.selected();
     if (!t || !m.blocked()) return;
     return siteNotice(t.label, knownSite(t.site, t.origin)?.status,
-      m.groups().find(g => g.site === t.site && g.origin === t.origin), m.loaded(), connecting());
+      m.groups().find(g => g.site === t.site && g.origin === t.origin), m.loaded(), connecting() === 'login');
   };
   async function recover() {
     const t = m.selected(), action = notice()?.action;
@@ -296,13 +296,13 @@ export function SitePanel(props: { models: Models; choose: () => void }) {
     setFailure('');
     if (action === '管理连接') { window.dispatchEvent(new Event('tcode:manage-sites')); return; }
     if (action === '选择模型') { props.choose(); return; }
-    setConnecting(true);
+    setConnecting(action === '登录' ? 'login' : 'refresh');
     try {
       if (action === '登录' && await loginAgain(t.site, t.origin)) return;
       await m.refresh();
     } catch (err) {
       if (m.selected()?.ref === t.ref) setFailure(err instanceof Error ? err.message : '登录未完成');
-    } finally { setConnecting(false); }
+    } finally { setConnecting(undefined); }
   }
   const issue = () => {
     const r = m.receipt();
@@ -338,7 +338,7 @@ export function SitePanel(props: { models: Models; choose: () => void }) {
             </div>
           </Show>
         </>}>{state => (
-          <div class="site-notice" role="status">
+          <div class="site-model-notice" role="status">
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"
               stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <path d="M6 18a5 5 0 1 1 .5-10A7 7 0 0 1 20 10a4 4 0 0 1-1 8"/>
@@ -346,7 +346,7 @@ export function SitePanel(props: { models: Models; choose: () => void }) {
             </svg>
             <span>{failure() || state().message}</span>
             <Show when={state().action}>
-              <button type="button" disabled={connecting()} onClick={() => void recover()}>{state().action}</button>
+              <button type="button" disabled={!!connecting()} onClick={() => void recover()}>{state().action}</button>
             </Show>
           </div>
         )}</Show>
