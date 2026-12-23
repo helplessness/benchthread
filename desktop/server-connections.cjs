@@ -1,4 +1,5 @@
 // Native account and typed workspace connections. No renderer HTTP proxy or remote page.
+const { relay, REFRESH_WINDOW } = require('./site-inference.cjs');
 const { transport, canonical, SiteError, SiteTimeout, expect } = require('./site-transport.cjs');
 const { id, isId, label, principal, same, store } = require('./site-store.cjs');
 const { listen, digest, token } = require('./site-callback.cjs');
@@ -270,7 +271,7 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
       renewing.delete(current);
     }
   }
-  function check(row, minimum = 30) {
+  function check(row, minimum = REFRESH_WINDOW) {
     if (checking.has(row.id)) return checking.get(row.id).promise;
     if (pending.has(row.id) || row.review || (!row.sealed && !row.live)) return Promise.resolve();
     const cancel = new AbortController();
@@ -351,7 +352,7 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
     drafts.clear();
     rows.clear();
   }
-  const inference = require('./site-inference.cjs').relay({
+  const inference = relay({
     rows, signal, summary, send, check, clock, profile, renewing: row => renewing.has(row),
   });
   return { act, close, inference };

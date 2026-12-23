@@ -3,6 +3,9 @@
 const { createHash } = require('node:crypto');
 const { SiteError, expect, computeRoute } = require('./site-transport.cjs');
 
+// File, page and model readers must enter the same rotation as the status
+// check. Otherwise the latter can invalidate a live request in its last 30s.
+const REFRESH_WINDOW = 30;
 const ROOT = '/api/v1/inference';
 const sha = value => createHash('sha256').update(value).digest('hex');
 const tag = value => typeof value === 'string' && value.length > 0 && value.length <= 200 &&
@@ -45,7 +48,8 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
 
   async function ready(row, guard, minimum = 5) {
     if (!eligible(row) || !row.device) throw new SiteError('请先登录对应站点', 401);
-    if (!row.live || row.live.expires <= clock() + minimum || row.offline) await check(row, minimum);
+    const renewAt = Math.max(REFRESH_WINDOW, minimum);
+    if (!row.live || row.live.expires <= clock() + renewAt || row.offline) await check(row, renewAt);
     const latest = current(row, guard);
     if (latest.live.expires <= clock() + minimum) throw new SiteError('授权即将过期，请先续期', 401);
     return latest;
@@ -208,4 +212,4 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
   return { run, detach, binding, workspace };
 }
 
-module.exports = { relay };
+module.exports = { relay, REFRESH_WINDOW };

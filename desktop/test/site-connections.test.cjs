@@ -115,7 +115,7 @@ function scenario(t, options = {}) {
       await act('login', id, { remember });
       return id;
     },
-    elapse: () => { at += 310; },
+    elapse: (seconds = 310) => { at += seconds; },
     restart() { current.close(); current = start(); },
     raw: () => fs.readFileSync(path.join(root, 'site-accounts.' + profile + '.json'), 'utf8'),
   };
@@ -210,6 +210,26 @@ test('P1-B-2 three waiters rotate once, lost reply does not replay after restart
   const sites = (await f.act('check')).sites;
   assert.equal(sites.find(row => row.id === b).status, 'online');
   assert.equal(f.server(A).count, 2);
+});
+
+test('P7-A-10 requests inside the background refresh window wait for the new grant', async t => {
+  const f = scenario(t);
+  const id = await f.login(A);
+  const [target] = await f.run({ action: 'compute-sites' });
+  f.elapse(275); // 25s remaining. The background check already considers this grant due.
+  const baseline = f.calls.length;
+  const calls = await Promise.all([
+    f.run({ action: 'file', target, op: 'open', body: {} }),
+    f.run({ action: 'compute', target, op: 'jobs' }),
+    f.act('workspace', id, { binding: target.binding }),
+    f.run({ action: 'models' }),
+    f.act('check', id),
+  ]);
+  assert.equal(f.server(A).count, 1);
+  const order = f.calls.slice(baseline).map(c => c[1]);
+  assert.equal(order.filter(name => name.startsWith('/api/v1/')).length, 4);
+  assert.ok(order.indexOf('/api/tenants') < order.findIndex(name => name.startsWith('/api/v1/')));
+  assert.ok(calls[0].available && calls[1].jobs.length === 0 && !calls[3][0].error);
 });
 
 for (const mode of ['saved', 'temporary', 'logout', 'lost']) {

@@ -111,10 +111,16 @@ export default function SiteCalculation(p: Props) {
     return e instanceof Error && /[\u4e00-\u9fff]/.test(e.message) ? e.message : '暂时无法连接，请重试。';
   }
   // The first connection check can finish after the user opens the picker.
-  // Only refresh an unbound picker. Never rebind a selection or retry an upload.
+  // A background check of the same single binding changes nothing. Manual
+  // account changes invalidate a pinned picker, even if an alias matches.
   let discovery = 0;
-  function discover() {
-    if (selected()) return cancel();
+  function discover(event?: Event) {
+    const pinnedSite = selected();
+    if (pinnedSite) {
+      const verified = event instanceof CustomEvent && event.detail?.verifiedBinding;
+      if (sites().length === 1 && verified && verified === pinnedSite.binding) return;
+      return cancel();
+    }
     const id = ++discovery;
     list([]);
     warn('');

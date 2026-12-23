@@ -32,7 +32,12 @@ export function monitorConnections() {
         if (result?.sites && !result.error) {
           const changed = JSON.stringify(checked()?.sites) !== JSON.stringify(result.sites);
           setChecked(result);
-          if (changed) window.dispatchEvent(new Event('tcode:site-connections'));
+          if (changed) {
+            // A cold status check may arrive after a picker has already pinned this device.
+            const only = result.sites.length === 1 ? result.sites[0] : undefined;
+            const verifiedBinding = only?.status === 'online' ? only.binding : undefined;
+            window.dispatchEvent(new CustomEvent('tcode:site-connections', { detail: { verifiedBinding } }));
+          }
         }
       }).catch(() => {});
     };
