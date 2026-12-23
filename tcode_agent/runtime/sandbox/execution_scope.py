@@ -22,17 +22,27 @@ def register_workspace(workspace) -> None:
         return
     control = Path(workspace.control_workdir).resolve(strict=True)
     owner_workspace = control
+    missing_root = None
     for name in ("TCODE_USER_WORKDIRS_ROOT", "TCODE_SANDBOX_WORKSPACE_ROOT"):
         value = os.environ.get(name)
         if not value:
             continue
-        root = Path(value).resolve(strict=True)
+        try:
+            root = Path(value).resolve(strict=True)
+        except FileNotFoundError as exc:
+            # A single MCP can serve both personal files and station jobs.
+            # Only the other configured root can validate this registration.
+            missing_root = exc
+            continue
         if control.is_relative_to(root):
             parts = control.relative_to(root).parts
             offset = 1 if parts and parts[0] == "workdirs" else 0
             if len(parts) >= offset + 3:
                 owner_workspace = root.joinpath(*parts[:offset + 3])
                 break
+    else:
+        if missing_root is not None:
+            raise missing_root
     execution_id = str(workspace.task_id or workspace.session_id)
     path = scope_path(owner_workspace, execution_id)
     payload = {

@@ -31,6 +31,37 @@ def test_lab_degraded_public_requires_isolation(sites):
             pytest.fail("must fail closed")
 
 
+def test_worker_uses_registered_sandbox_when_unused_personal_root_is_missing(tmp_path, monkeypatch):
+    from tcode_agent.runtime.sandbox.execution_scope import scope_path, validate_execution
+
+    monkeypatch.setenv("TCODE_ISOLATION_MODE", "strict")
+    missing = tmp_path / "personal/workdirs"
+    root = tmp_path / "station/work"
+    monkeypatch.setenv("TCODE_USER_WORKDIRS_ROOT", str(missing))
+    monkeypatch.setenv("TCODE_SANDBOX_WORKSPACE_ROOT", str(root))
+    owner = root / "station/member/task-1"
+    run = owner / "attempt"
+    run.mkdir(parents=True)
+    grant = SimpleNamespace(isolated=True, control_workdir=owner, execution_workdir=run,
+                            session_id="task-1", task_id="exec-1", status="active")
+    identity = dict(execution_id="exec-1", session_id="task-1")
+    register_workspace(grant)
+    validate_execution(owner, run, identity)
+    with pytest.raises(ValueError):
+        validate_execution(owner, owner, identity)
+    grant.status = "cleaned"
+    register_workspace(grant)
+    with pytest.raises(ValueError):
+        validate_execution(owner, run, identity)
+    assert not missing.exists()
+    for invalid in (root / "station/member", tmp_path / "other/owner/project"):
+        invalid.mkdir(exist_ok=True, parents=True)
+        grant.control_workdir = invalid
+        with pytest.raises(FileNotFoundError):
+            register_workspace(grant)
+        assert not scope_path(invalid, grant.task_id).exists()
+
+
 def test_authenticated_runner_scope_and_limits(sites, runner):
     with sites(TCODE_SITE_MODE="public") as lab:
         assert site_policy.isolated()
