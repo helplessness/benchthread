@@ -16,6 +16,7 @@ from . import site_history, site_identity, site_turns, workdirs
 from .server_discovery import site
 from .site_identity import require
 from .state import ServerState
+from .session_lifecycle import _SESSION_DELETE_PENDING
 from .workspace_scope import _session_for_start
 
 ROOT = "/api/v1/workbench"
@@ -120,7 +121,7 @@ def _index(user, sessions):
         except (ValueError, OSError, HTTPException, KeyError):
             continue
         rows = [_item(s) for s in sessions if s.workspace_id == path.name and not s.parent_id
-                and not SessionManager.is_archived_session(s) and site_history.private(s)
+                and s.id not in _SESSION_DELETE_PENDING and not SessionManager.is_archived_session(s) and site_history.private(s)
                 and s.metadata["workspace_generation"] == generation]
         rows.sort(key=lambda item: (-item["updated"], item["session_id"]))
         result.append(dict(workspace_id=path.name, name=state.get("display_name") or path.name,
@@ -140,7 +141,8 @@ async def index(request: Request):
 async def _session(actor, selected):
     user = actor.check()
     owner = _verify(user, selected)
-    require(await asyncio.to_thread(preflight.visible, selected.session_id), 404)
+    require(selected.session_id not in _SESSION_DELETE_PENDING and
+            await asyncio.to_thread(preflight.visible, selected.session_id), 404)
     session = await _session_for_start(selected.session_id, owner, include_workspace=True)
     require(session and not session.parent_id and not SessionManager.is_archived_session(session)
             and site_history.private(session), 404)

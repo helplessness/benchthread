@@ -108,7 +108,7 @@ html.studio-theme .studio-sessions .session-row-actions{top:3px}
 .tcode-settings-window>header>button{font-size:24px;padding:0 8px}
 .tcode-settings-window>div{min-height:0;overflow:hidden}
 
-.desktop-login-form-link {display:block;margin:10px auto 0;padding:6px 12px;color:#405e3b;text-decoration:underline;text-underline-offset:3px}
+
 .tcode-settings-window{border-radius:var(--tcode-popover-radius);box-shadow:var(--tcode-popover-shadow)}
 
 .studio-theme .tcode-settings-window { border-radius:16px; }

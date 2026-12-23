@@ -1,11 +1,11 @@
-import { workspaceStorage } from '../siteSession';
+import { workspaceStorage, namedSite, installedOwner, siteName, tellShell } from '../siteSession';
 import { toolDisplayLabel } from '../utils/userFacingLabels';
 import FeedbackDialog, { confirmAction, showFeedback } from './FeedbackDialog';
 import WorkspaceBatchDialog from './WorkspaceBatchDialog';
 import FolderIcon from './FolderIcon';
 import { useClientPlatform } from '../clientPlatform';
 import { StudioGlyph } from './StudioGlyph';
-import { SessionSources } from './sessionSources';
+import { SessionSources, type StationRow, type SessionCommand, type StationCommand } from './sessionSources';
 import { For, Show, useContext, createSignal, createEffect, createMemo, on, onMount, onCleanup } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import { sessionStore, type Session } from '../stores/session';
@@ -76,6 +76,7 @@ function ActivityMenuIcon(props: { state?: SessionActivity }) {
 
 interface SessionListProps {
   navigation: SessionNavigator;
+  stationCommand?: StationCommand;
   workspaceLabel?: (id: string) => string;
   workdirs: () => WorkdirItem[];
   refreshDirectory: () => Promise<WorkdirItem[]>;
@@ -114,7 +115,7 @@ export default function SessionList(props: SessionListProps) {
   const [deletingSessionIds, setDeletingSessionIds] = createSignal<Record<string, boolean>>({});
   const [clearingWorkspace, setClearingWorkspace] = createSignal('');
   const [archiveCounts, setArchiveCounts] = createSignal(new Map<string, number>());
-  const [contextMenu, setContextMenu] = createSignal<{sessionId:string;title:string;x:number;y:number;researchId:string;researchTitle:string;researchUnavailableReason:string;isResearch:boolean} | null>(null);
+  const [contextMenu, setContextMenu] = createSignal<{sessionId:string;title:string;x:number;y:number;researchId:string;researchTitle:string;researchUnavailableReason:string;isResearch:boolean;station?:StationRow} | null>(null);
   const [renamingSession, setRenamingSession] = createSignal<{sessionId:string;title:string} | null>(null);
   const [deleteConfirmation, setDeleteConfirmation] = createSignal<{sessionId:string;title:string} | null>(null);
   const [sessionSearch, setSessionSearch] = createSignal('');
@@ -278,7 +279,6 @@ export default function SessionList(props: SessionListProps) {
   createEffect(on(sessionStore.finishedTurnVersion, scheduleSummaryRefresh, { defer: true }));
 
   onMount(() => {
-    reviewDecisions.addEventListener('resolved', scheduleSummaryRefresh);
     const poll = async (key: string, action: () => Promise<void>) => {
       if (disposed || document.hidden || inFlight.has(key)) return;
       inFlight.add(key);
@@ -286,8 +286,15 @@ export default function SessionList(props: SessionListProps) {
       catch (error) { console.error('Sidebar refresh failed:', error); }
       finally { inFlight.delete(key); }
     };
-    void poll('mcp', loadMCPStatus);
-    const mcpInterval = setInterval(() => void poll('mcp', loadMCPStatus), 30000);
+    // The installed page already has an outer multi-site list and a verified
+    // selection. A second hidden list must never pick a different session.
+    if (installedOwner) {
+      onCleanup(() => { disposed = true; });
+      return;
+    }
+    reviewDecisions.addEventListener('resolved', scheduleSummaryRefresh);
+    if (!namedSite) void poll('mcp', loadMCPStatus);
+    const mcpInterval = namedSite ? undefined : setInterval(() => void poll('mcp', loadMCPStatus), 30000);
     const runtimeInterval = setInterval(() => void poll('runtime', refreshTaskRuntimeSummaries), 10000);
     const usageInterval = setInterval(() => void poll('usage', loadUsageSummary), 10000);
     const closeContextMenu = (event?: Event) => {
@@ -537,14 +544,19 @@ export default function SessionList(props: SessionListProps) {
     if (deletingSessionIds()[sessionId]) return;
     setDeletingSessionIds(prev => ({ ...prev, [sessionId]: true }));
     sessionStore.setStatus('正在删除会话...');
-    sessionStore.deleteSession(sessionId);
+    if (!namedSite) sessionStore.deleteSession(sessionId);
     try {
       await deleteSessionApi(sessionId);
+      if (namedSite) {
+        tellShell({kind: 'removed', session_id: sessionId});
+        sessionStore.deleteSession(sessionId);
+      }
       sessionStore.setStatus('');
     } catch (err) {
       console.error('Failed to delete session on backend:', err);
       sessionStore.setStatus(err instanceof Error ? err.message : '删除会话失败');
-      await loadSessions();
+      if (namedSite) await showFeedback(err instanceof Error ? err.message : '删除未完成，请核对会话');
+      else await loadSessions();
     } finally {
       setDeletingSessionIds(prev => {
         const next = { ...prev };
@@ -598,10 +610,10 @@ export default function SessionList(props: SessionListProps) {
     }
   };
 
-  const handleArchiveSession = async (e: Event, sessionId: string) => {
-    e.stopPropagation();
+  const handleArchiveSession = async (sessionId: string) => {
     try {
       const archived = await archiveSessionApi(sessionId);
+      tellShell({kind: 'removed', session_id: sessionId});
       sessionStore.markSessionArchived(
         sessionId,
         archived.archived_at ? archived.archived_at * 1000 : Date.now(),
@@ -609,6 +621,7 @@ export default function SessionList(props: SessionListProps) {
       if (desktop()) void refreshTaskRuntimeSummaries();
     } catch (err) {
       console.error('Failed to archive session on backend:', err);
+      await showFeedback(err instanceof Error ? err.message : '归档会话失败');
     }
   };
 
@@ -620,6 +633,7 @@ export default function SessionList(props: SessionListProps) {
 
     try {
       const renamed = await renameSessionApi(sessionId, trimmed);
+      tellShell({kind: 'updated'});
       sessionStore.setSessions((prev) =>
         prev.map((session) =>
           session.session_id === sessionId
@@ -640,6 +654,27 @@ export default function SessionList(props: SessionListProps) {
     }
   };
 
+  function sessionAction(action: SessionCommand, sessionId: string, title: string) {
+    if (action === 'rename') setRenamingSession({ sessionId, title });
+    if (action === 'delete') setDeleteConfirmation({ sessionId, title });
+    if (action === 'archive') void handleArchiveSession(sessionId);
+    if (action === 'research') window.dispatchEvent(new CustomEvent('tcode-open-research-center'));
+  }
+
+  if (installedOwner) {
+    createEffect(on(() => props.stationCommand, request => {
+      if (!request) return;
+      request.consume();
+      const target = sessionStore.currentSession();
+      if (target?.session_id !== request.id || target.is_archived) return;
+      sessionAction(request.action, request.id, target.title === 'New Chat'
+        ? target.messages.find(m => m.role === 'user')?.content?.slice(0,52) || '新会话' : target.title || '新会话');
+    }));
+    createEffect(on(sessionStore.currentSessionId, () => {
+      setRenamingSession(null); setDeleteConfirmation(null);
+    }, {defer: true}));
+  }
+
   const directServerCount = () => mcpServers().filter((server) => server.user_callable).length;
   const directConnectedCount = () => mcpServers().filter((server) => server.user_callable && server.connected).length;
   const routedServerCount = () => mcpServers().filter((server) => !server.user_callable).length;
@@ -651,22 +686,26 @@ export default function SessionList(props: SessionListProps) {
       return next;
     });
   };
-  const openSessionMenu = async (event: MouseEvent, sessionId: string, title: string) => {
+  const openSessionMenu = async (event: MouseEvent, sessionId: string, title: string, station?: StationRow) => {
     event.preventDefault();
     event.stopPropagation();
     sessionMenuTrigger = event.currentTarget as HTMLElement;
     const rect = sessionMenuTrigger.getBoundingClientRect();
     const keyboard = event.clientX === 0 && event.clientY === 0;
     menuFocusIndex = 0;
-    const session = sessionStore.sessions().find(item => item.session_id === sessionId);
+    if (station && !station.enabled) return;
+    const session = station ? undefined : sessionStore.sessions().find(item => item.session_id === sessionId);
     const pendingMenu = {
-      sessionId, title, researchId: '', researchTitle: '',
+      sessionId, title, station, researchId: '', researchTitle: '',
       researchUnavailableReason: '正在读取研究课题…',
       isResearch: Boolean(researchLink(session)),
       x: keyboard ? rect.left : event.clientX,
       y: keyboard ? rect.bottom : event.clientY,
     };
     setContextMenu(pendingMenu);
+    // Neither a menu nor its async research lookup may borrow a local session
+    // with the same ID. The site authorizes each action in its own Web view.
+    if (station || namedSite) return;
     let researchId = '';
     let researchTitle = '';
     let researchUnavailableReason = '';
@@ -819,6 +858,73 @@ export default function SessionList(props: SessionListProps) {
   }
   const stepWorkspace=(id:string,delta:number)=>{const group=workspaceMoveGroup(id),target=group[group.indexOf(id)+delta];if(target)moveWorkspace(id,target);};
   const toggleWorkspace=(key:'pinned'|'collapsed',id:string)=>{const ids=workspacePreferences()[key];saveWorkspaces({[key]:ids.includes(id)?ids.filter(value=>value!==id):[...ids,id]});};
+  type Menu = NonNullable<ReturnType<typeof contextMenu>>;
+  const menuAction = (menu: Menu, action: SessionCommand) => {
+    setContextMenu(null);
+    if (menu.station) menu.station.select(action);
+    else sessionAction(action, menu.sessionId, menu.title);
+  };
+  const moveFromMenu = (menu: Menu, step: number) => {
+    setContextMenu(null);
+    if (menu.station) menu.station.move(step);
+    else moveSession(menu.sessionId, step);
+  };
+  function SessionRow(row: {
+    id: string; title: string; description: string; station?: StationRow;
+    current: boolean; sort?: string; pin: boolean; research?: boolean;
+    activity?: SessionActivity; activityLabel?: string; label?: string; running?: boolean;
+    time: number; status: string; showStatus?: boolean; badge?: string;
+    select: () => void; move: (step: number) => void;
+  }) {
+    const focused = () => contextMenu()?.sessionId === row.id && contextMenu()?.station === row.station;
+    const menu = (event: MouseEvent) => void openSessionMenu(event, row.id, row.title, row.station);
+    return <div role="button" tabindex="0"
+      title={row.description + (row.station ? ' · Alt + ↑/↓ 调整位置' : ' · 长按拖动排序；Alt + ↑/↓ 调整位置')}
+      data-session-id={row.station ? undefined : row.id} data-sort-group={row.sort} data-session-pinned={row.pin}
+      aria-disabled={row.station && !row.station.enabled || undefined}
+      aria-label={row.description} aria-current={row.current ? 'true' : undefined}
+      data-research-session={row.research ? 'true' : undefined} data-context-focused={focused()}
+      onClick={() => row.select()} onContextMenu={menu}
+      onKeyDown={event => {
+        if (event.target !== event.currentTarget) return;
+        if (event.altKey && ['ArrowUp','ArrowDown'].includes(event.key)) {
+          event.preventDefault();row.move(event.key === 'ArrowUp' ? -1 : 1);
+        } else if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();row.select();
+        }
+      }}
+      class={`session-row group w-full rounded-md border p-2 text-left transition-colors ${row.current ? 'border-[#38bdf8]/38 bg-[#132028]' : 'border-transparent hover:border-[#3e484f] hover:bg-[#171f24]'}`}>
+      <div class="flex items-start justify-between gap-3">
+        <div class="min-w-0 flex-1">
+          <div class="session-row-title truncate text-xs font-semibold text-[#f5f7fa]">
+            <Show when={row.pin}><span class="session-pin-mark" title="已置顶">◆</span></Show>
+            <Show when={row.research}><span class="session-research-mark" title="研究会话，已关联课题">研究</span></Show>
+            {row.title}
+          </div>
+          <div class="session-row-meta mt-1 flex items-center gap-1 text-[10px] text-[#7f8b93]"
+            data-idle={!row.showStatus} data-running={row.running} title={row.activity ? undefined : row.status}>
+            <Show when={row.label}><span class="session-row-workspace truncate">{row.label}</span></Show>
+            <span class="session-row-time">{formatTime(row.time)}</span>
+            <span class={`session-row-status truncate rounded-full border px-1 ${row.badge || ''}`}>{row.status}</span>
+          </div>
+        </div>
+        <button class="session-row-actions" aria-label={`会话操作：${row.title}`} aria-haspopup="menu"
+          aria-expanded={focused()} disabled={row.station && !row.station.enabled}
+          data-hint={row.activityLabel ? `${row.activityLabel} · 会话操作` : '会话操作'} title="" onClick={menu}>
+          <ActivityMenuIcon state={row.activity}/>
+        </button>
+      </div>
+    </div>;
+  }
+  const stationRow = (row: StationRow) => {
+    const state = () => row.attention ? 'review' : row.running ? 'running' : undefined;
+    const status = () => row.attention ? '等待审核' : row.running ? '运行中' : '空闲';
+    return <SessionRow id={row.id} title={row.title} station={row} current={row.current} pin={row.pinned}
+      description={[row.title, formatTime(normalizeTimestampMs(row.updated)), status()].join(' · ')}
+      activity={state()} activityLabel={state() ? status() : ''} running={row.running}
+      time={normalizeTimestampMs(row.updated)} status={status()} select={() => row.select()} move={row.move}/>;
+  };
+
   const renderedGroups=createMemo(()=>grouped()?workspaceGroups().map(group=>group.id):['flat']);
 
   return (
@@ -1050,54 +1156,13 @@ export default function SessionList(props: SessionListProps) {
                   rowActivityLabel(),
                 ].filter(Boolean).join(' · ');
 
-                return <div
-                  role="button"
-                  tabindex="0"
-                  title={`${sessionDescription()} · 长按拖动排序；Alt + ↑/↓ 调整位置`}
-                  data-session-id={sessionId}
-                  data-session-pinned={!desktop()&&pinnedSessions().includes(sessionId)}
-                  data-sort-group={sessionSortGroup(session())}
-                  aria-label={sessionDescription()}
-                  aria-current={localActive() && sessionStore.currentSessionId() === sessionId ? 'true' : undefined}
-                  data-research-session={isResearchSession() ? 'true' : undefined}
-                  data-context-focused={contextMenu()?.sessionId === sessionId}
-                  onClick={() => openSessionRow(session())}
-                  onContextMenu={(event) => void openSessionMenu(event, sessionId, sessionTitle())}
-                  onKeyDown={(event) => {
-                    if (event.target === event.currentTarget && event.altKey && ['ArrowUp','ArrowDown'].includes(event.key)) {
-                      event.preventDefault();moveSession(sessionId,event.key==='ArrowUp'?-1:1);return;
-                    }
-                    if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
-                      event.preventDefault();
-                      openSessionRow(session());
-                    }
-                  }}
-                  class={`session-row group w-full rounded-md border p-2 text-left transition-colors ${localActive() && sessionStore.currentSessionId() === sessionId ? 'border-[#38bdf8]/38 bg-[#132028]' : 'border-transparent hover:border-[#3e484f] hover:bg-[#171f24]'}`}
-                >
-                  <div class="flex items-start justify-between gap-3">
-                    <div class="min-w-0 flex-1">
-                      <div class="session-row-title truncate text-xs font-semibold text-[#f5f7fa]">
-                        <Show when={!desktop()&&pinnedSessions().includes(sessionId)}><span class="session-pin-mark" title="已置顶">◆</span></Show>
-                        <Show when={isResearchSession()}><span class="session-research-mark" title="研究会话，已关联课题">研究</span></Show>
-                        {sessionTitle()}
-                      </div>
-                      <div class="session-row-meta mt-1 flex items-center gap-1 text-[10px] text-[#7f8b93]"
-                        data-idle={!showStatus()} data-running={runtime().isRunning} title={rowActivity() ? undefined : runtimeLabel()}>
-                        <Show when={label()}><span class="session-row-workspace truncate">{label()}</span></Show>
-                        <span class="session-row-time">{formatTime(getSessionDisplayTimestamp(session()))}</span>
-                            <span class={`session-row-status truncate rounded-full border px-1 ${runtimeBadgeClass()}`}>
-                              {runtimeLabel()}
-                            </span>
-                      </div>
-                    </div>
-                    <button class="session-row-actions"
-                        aria-label={`会话操作：${sessionTitle()}`}
-                        aria-haspopup="menu" aria-expanded={contextMenu()?.sessionId===sessionId}
-                        data-hint={rowActivityLabel() ? `${rowActivityLabel()} · 会话操作` : '会话操作'} title=""
-                        onClick={(event) => void openSessionMenu(event, sessionId, sessionTitle())}
-                      ><ActivityMenuIcon state={rowActivity()}/></button>
-                  </div>
-                </div>;
+                return <SessionRow id={sessionId} title={sessionTitle()} description={sessionDescription()}
+                  current={localActive() && sessionStore.currentSessionId() === sessionId}
+                  sort={sessionSortGroup(session())} pin={!desktop() && pinnedSessions().includes(sessionId)}
+                  research={isResearchSession()} activity={rowActivity()} activityLabel={rowActivityLabel()}
+                  label={label()} running={runtime().isRunning} time={getSessionDisplayTimestamp(session())}
+                  status={runtimeLabel()} showStatus={showStatus()} badge={runtimeBadgeClass()}
+                  select={() => openSessionRow(session())} move={step => moveSession(sessionId,step)}/>;
               }}
             </For>
               </div>
@@ -1105,7 +1170,7 @@ export default function SessionList(props: SessionListProps) {
           </div>
         </Show>
         </Show>
-        {sources?.stations(sessionSearch, sessionFilter)}
+        {sources?.stations(sessionSearch, sessionFilter, stationRow)}
       </div>
 
       <Show when={contextMenu()} keyed>{menu =>
@@ -1129,15 +1194,27 @@ export default function SessionList(props: SessionListProps) {
             (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
           buttons[menuFocusIndex]?.focus();
         }}>
-          <button role="menuitem" disabled={sortGroup(menu.sessionId).indexOf(menu.sessionId)<=0} onClick={()=>{moveSession(menu.sessionId,-1);setContextMenu(null);}}>上移</button>
-          <button role="menuitem" disabled={sortGroup(menu.sessionId).indexOf(menu.sessionId)>=sortGroup(menu.sessionId).length-1} onClick={()=>{moveSession(menu.sessionId,1);setContextMenu(null);}}>下移</button>
-          <Show when={!desktop()}><button role="menuitem" onClick={event=>{setContextMenu(null);togglePinnedSession(event,menu.sessionId);}}>{pinnedSessions().includes(menu.sessionId)?'取消置顶':'置顶'}</button></Show>
-          <button role="menuitem" onClick={event=>{event.stopPropagation();setContextMenu(null);setRenamingSession({sessionId:menu.sessionId,title:menu.title});}}>重命名</button>
+          <button role="menuitem" disabled={menu.station ? !menu.station.canMove(-1) : sortGroup(menu.sessionId).indexOf(menu.sessionId)<=0}
+            onClick={()=>moveFromMenu(menu,-1)}>上移</button>
+          <button role="menuitem" disabled={menu.station ? !menu.station.canMove(1) : sortGroup(menu.sessionId).indexOf(menu.sessionId)>=sortGroup(menu.sessionId).length-1}
+            onClick={()=>moveFromMenu(menu,1)}>下移</button>
+          <Show when={menu.station || !desktop()}><button role="menuitem" onClick={event=>{
+            setContextMenu(null);
+            if (menu.station) menu.station.togglePin(); else togglePinnedSession(event,menu.sessionId);
+          }}>{(menu.station ? menu.station.pinned : pinnedSessions().includes(menu.sessionId)) ? '取消置顶' : '置顶'}</button></Show>
+          <button role="menuitem" onClick={()=>menuAction(menu,'rename')}>重命名</button>
+          <Show when={!menu.station && !namedSite} fallback={
+            <button role="menuitem" disabled title="本站未开放会话关联">关联到课题</button>
+          }>
           <Show when={!menu.isResearch}><button role="menuitem" disabled={!menu.researchId} title={menu.researchUnavailableReason || undefined} onClick={event=>{if(!menu.researchId)return;setContextMenu(null);void handleBindSessionToResearch(event,menu);}}>{menu.researchId ? '关联到课题' : menu.researchUnavailableReason}</button></Show>
           <Show when={menu.isResearch}><button role="menuitem" onClick={event=>{setContextMenu(null);void handleUnbindSessionFromResearch(event,menu);}}>解除课题关联</button></Show>
-          <Show when={!menu.isResearch && !menu.researchId}><button role="menuitem" onClick={() => {setContextMenu(null);window.dispatchEvent(new CustomEvent('tcode-open-research-center'));}}>查看研究课题与候选</button></Show>
-          <button role="menuitem" onClick={event=>{setContextMenu(null);void handleArchiveSession(event,menu.sessionId);}}>归档</button>
-          <button role="menuitem" class="danger" disabled={Boolean(deletingSessionIds()[menu.sessionId])} onClick={event=>{event.stopPropagation();setContextMenu(null);setDeleteConfirmation({sessionId:menu.sessionId,title:menu.title});}}>删除</button>
+          </Show>
+          <Show when={!menu.isResearch && !menu.researchId}>
+            <button role="menuitem" onClick={()=>menuAction(menu,'research')}>查看研究课题与候选</button>
+          </Show>
+          <button role="menuitem" disabled={menu.station?.running} onClick={()=>menuAction(menu,'archive')}>归档</button>
+          <button role="menuitem" class="danger" disabled={menu.station ? menu.station.running : Boolean(deletingSessionIds()[menu.sessionId])}
+            onClick={()=>menuAction(menu,'delete')}>删除</button>
         </div></Portal>
       }</Show>
 
@@ -1152,7 +1229,7 @@ export default function SessionList(props: SessionListProps) {
           <div class="feedback-dialog-actions"><button type="button" onClick={()=>setRenamingWorkspace(null)}>取消</button><button type="submit" class="feedback-primary" disabled={!target().name.trim()}>保存名称</button></div>
         </form>
       </FeedbackDialog>}</Show>
-      <Show when={renamingSession()}>{target =>
+      <Show when={renamingSession()}>{target => <Portal>
         <FeedbackDialog title="重命名会话" onClose={()=>setRenamingSession(null)}>
           <form onSubmit={event=>{event.preventDefault();void handleRenameSession(target().sessionId,target().title);}}>
             <input
@@ -1168,17 +1245,17 @@ export default function SessionList(props: SessionListProps) {
               <button type="submit" class="feedback-primary" disabled={!target().title.trim()}>保存名称</button>
             </div>
           </form>
-        </FeedbackDialog>
+        </FeedbackDialog></Portal>
       }</Show>
 
-      <Show when={deleteConfirmation()} keyed>{target =>
+      <Show when={deleteConfirmation()} keyed>{target => <Portal>
         <FeedbackDialog title="确认删除会话？" tone="danger" onClose={()=>setDeleteConfirmation(null)}>
-            <p>“{target.title || '未命名会话'}”将被永久删除，此操作无法撤销。</p>
+            <p>{namedSite ? (siteName() + ' · ') : ''}“{target.title || '未命名会话'}”将被永久删除，此操作无法撤销。</p>
             <div class="feedback-dialog-actions">
               <button autofocus onClick={()=>setDeleteConfirmation(null)}>取消</button>
               <button class="feedback-primary" disabled={Boolean(deletingSessionIds()[target.sessionId])} onClick={()=>{setDeleteConfirmation(null);void handleDeleteSession(target.sessionId);}}>确认删除</button>
             </div>
-        </FeedbackDialog>
+        </FeedbackDialog></Portal>
       }</Show>
 
       <details class="studio-session-status border-t border-[#2a3136] px-4 py-4">

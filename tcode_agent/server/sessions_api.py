@@ -37,6 +37,7 @@ from ..session.store_sqlite import SessionSQLiteStore
 from ..team.registry import WorkerRegistry
 from . import harness_api
 from . import workdirs as workdir_utils
+from . import site_history
 from ._shared import (
     _cleanup_fixed_team_state,
     _is_chat_session_busy,
@@ -133,7 +134,6 @@ async def session_model_calls(
     messages = await asyncio.to_thread(SessionManager.visible_messages, session)
     if runtime and _runtime_session_matches_context(runtime, context, include_workspace=True):
         messages.extend(getattr(ServerState.agents.get(session_id), "messages", None) or [])
-    from . import site_history
     if site_history.configured() and (not site_history.private(session) or site_history.mixed_messages(messages)):
         raise HTTPException(404, "Session not found")
     if not any(getattr(m, "id", None) == user_message_id and is_real_user_message(m)
@@ -1063,6 +1063,18 @@ async def continue_session_async_completion(
     }
 
 
+def _require_private_session(request: Request, target: Session) -> None:
+    """A station may only manage the current member's registered conversation."""
+    if not site_history.configured():
+        return
+    actor = getattr(request.state, "site_principal", None)
+    if actor is None or actor.device or target.parent_id or not site_history.private(target):
+        raise HTTPException(404, "会话不可用")
+    user = actor.check()
+    if (user.tenant_id, user.user_id) != (target.tenant_id, target.user_id):
+        raise HTTPException(404, "会话不可用")
+
+
 @router.post("/api/sessions/{session_id}/archive")
 async def archive_session(session_id: str, request: Request):
     workspace_context = _workspace_context_from_request(request)
@@ -1070,6 +1082,7 @@ async def archive_session(session_id: str, request: Request):
     target = await SessionManager.get(session_id, **session_owner)
     if not target:
         raise HTTPException(404, "Session not found")
+    _require_private_session(request, target)
     if target.parent_id:
         raise HTTPException(400, "Only top-level sessions can be archived")
     if _is_chat_session_busy(session_id):
@@ -1163,6 +1176,7 @@ async def unarchive_session(session_id: str, request: Request):
     target = await SessionManager.get(session_id, **session_owner)
     if not target:
         raise HTTPException(404, "Session not found")
+    _require_private_session(request, target)
     if target.parent_id:
         raise HTTPException(400, "Only top-level sessions can be unarchived")
 
@@ -1191,6 +1205,7 @@ async def rename_session(session_id: str, payload: dict[str, Any], request: Requ
     target = await SessionManager.get(session_id, **session_owner)
     if not target:
         raise HTTPException(404, "Session not found")
+    _require_private_session(request, target)
     if target.parent_id:
         raise HTTPException(400, "Only top-level sessions can be renamed")
 
@@ -1290,20 +1305,32 @@ async def clear_workspace_sessions(
     }
 
 
+def _delete_error(session_id: str) -> str:
+    error = _SESSION_DELETE_ERRORS.get(session_id, "")
+    return "会话删除未完成，请核对状态" if error and site_history.configured() else error
+
+
 @router.delete("/api/sessions/{session_id}")
 async def delete_session(session_id: str, request: Request):
     """Delete a session and all nested sub-sessions."""
     workspace_context = _workspace_context_from_request(request)
     session_owner = _session_owner_kwargs(workspace_context)
-    if await SessionManager.get(session_id, **session_owner) is None:
+    target = await SessionManager.get(session_id, **session_owner)
+    if target is None:
         raise HTTPException(404, "Session not found")
+    _require_private_session(request, target)
+    if site_history.configured():
+        if (target.metadata or {}).get("archive_locked"):
+            raise HTTPException(409, "会话已锁定，无法删除")
+        if _is_chat_session_busy(session_id) or ServerState.get_turn_task(session_id):
+            raise HTTPException(409, "会话正在运行，请先停止")
     scheduled = _schedule_session_delete(session_id, owner_kwargs=session_owner)
     return {
         "status": "deleting",
         "deleted_session_id": session_id,
         "scheduled": scheduled,
         "pending": True,
-        "error": _SESSION_DELETE_ERRORS.get(session_id, ""),
+        "error": _delete_error(session_id),
     }
 
 
@@ -1321,7 +1348,7 @@ async def get_session_delete_status(session_id: str, request: Request):
         "session_id": session_id,
         "pending": session_id in _SESSION_DELETE_PENDING,
         "running": bool(task is not None and not task.done()),
-        "error": _SESSION_DELETE_ERRORS.get(session_id, ""),
+        "error": _delete_error(session_id),
     }
 
 
@@ -1440,7 +1467,7 @@ async def restore_archived_revision(session_id: str, revision: int, request: Req
 @router.get("/api/sessions/{session_id}/chat-receipts/{request_id}")
 async def chat_receipt(session_id: str, request_id: str, request: Request):
     from ..session.manager import SessionManager
-    from . import site_history, site_turns
+    from . import site_turns
     from fastapi.responses import JSONResponse
 
     if not getattr(request.state, "site_principal", None) or session_id in _SESSION_DELETE_PENDING:
@@ -1474,7 +1501,6 @@ async def get_session(session_id: str, request: Request):
     )
 
     session = await SessionManager.get(session_id, **session_owner)
-    from . import site_history
     if site_history.configured():
         if not session:
             from ..session import preflight

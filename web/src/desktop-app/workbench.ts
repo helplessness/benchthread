@@ -1,4 +1,5 @@
 import { batch, createSignal, onCleanup, onMount } from 'solid-js';
+import type { SessionCommand } from '../components/sessionSources';
 import { desktop } from './bridge';
 import type { Connection } from './SiteConnections';
 
@@ -8,7 +9,7 @@ export type Summary = Selection & { title: string; updated: number; running: boo
 export type Project = ProjectRef & { name: string; sessions: Summary[] };
 type Index = { projects: Project[] };
 type Site = Connection & { binding: string; instance: string; subject: NonNullable<Connection['subject']> };
-type Group = { site: Connection; data?: Index; error?: string; loading?: boolean; recovery?: { due: number; attempt: number; until: number } };
+type Group = { site: Connection; data?: Index; error?: string; loading?: boolean; locked?: boolean; recovery?: { due: number; attempt: number; until: number } };
 type View = { site: Site; project: Project; detail: Summary };
 type Frame = { site: Site; url: string; window?: Window; pages?: string[]; ready: boolean };
 const usable = (site: Connection): site is Site => !!(site.status === 'online' && site.instance && site.binding && site.subject);
@@ -33,7 +34,12 @@ export function createWorkbench() {
   const [groups, setGroups] = createSignal<Group[]>([]);
   const [active, setActive] = createSignal('');
   const [view, setView] = createSignal<View>();
-  const [note, setNote] = createSignal('');
+  const [note, changeNote] = createSignal('');
+  const [noteSite, setNoteSite] = createSignal('');
+  const [empty, setEmpty] = createSignal('');
+  function setNote(message: string, id = navigating() || active()) {
+    batch(() => { changeNote(message); setNoteSite(message ? id : ''); });
+  }
   const [navigating, setNavigating] = createSignal('');
   const [frames, setFrames] = createSignal<Frame[]>([]);
   const [collapsed, closeSidebar] = createSignal(0);
@@ -42,7 +48,7 @@ export function createWorkbench() {
   const recovering = new Set<string>();
   const updates = new Map<string, number>();
   const checked = new Map<string, number>();
-  let pending: { seq: number; frame: Frame; item: Summary; timer: number } | undefined;
+  let pending: { seq: number; frame: Frame; item: Summary; action?: SessionCommand; timer: number } | undefined;
   let lifecycle = 0, navigation = 0, closed = false, dark = false;
   const section = (id: string) => groups().find(g => g.site.id === id);
   const selected = () => section(active());
@@ -64,11 +70,11 @@ export function createWorkbench() {
     ++navigation;
     if (pending) clearTimeout(pending.timer);
     pending = undefined;
-    batch(() => { setNavigating(''); setNote(message); });
+    batch(() => { setNote(message); setNavigating(''); });
   }
   function local() {
     endNavigation();
-    batch(() => { setActive(''); setView(); closeSidebar(n => n + 1); });
+    batch(() => { setActive(''); setView(); setEmpty(''); closeSidebar(n => n + 1); });
   }
   function release(frame: Frame) {
     setFrames(items => items.filter(f => f !== frame));
@@ -89,7 +95,7 @@ export function createWorkbench() {
     const f = frameFor(site);
     if (f) release(f);
     if (navigating() === id) endNavigation(reason);
-    if (active() === id) { setView(); setNote(reason); }
+    if (active() === id) { setEmpty(''); setView(); setNote(reason); }
     patch(site, { data: undefined, loading: false, error: reason, recovery: undefined });
   }
   function interrupt(site: Connection) {
@@ -109,7 +115,7 @@ export function createWorkbench() {
       const previous = section(site.id)!;
       checked.set(site.binding, Date.now());
       if (previous.loading || previous.recovery || previous.error || JSON.stringify(previous.data) !== JSON.stringify(data))
-        patch(site, { data, loading: false, error: '', recovery: undefined });
+        patch(site, { data, loading: false, error: '', locked: false, recovery: undefined });
       const v = view();
       if (v?.site.binding === site.binding && !locate(data, v.detail)) {
         const f = frameFor(site);
@@ -157,10 +163,11 @@ export function createWorkbench() {
       }
     }
     const before = groups();
-    setGroups(list.map(site => {
+    const next = list.map(site => {
       const match = before.find(g => g.site.id === site.id && g.site.binding === site.binding);
-      return match ? { ...match, site } : { site };
-    }));
+      return match && JSON.stringify(match.site) === JSON.stringify(site) ? match : { ...match, site };
+    });
+    if (next.length !== before.length || next.some((g, i) => g !== before[i])) setGroups(next);
     for (const { site, recovery, data } of groups()) {
       if (site.status === 'offline' && site.retryable && !recovery) interrupt(site);
       if (usable(site) && !recovery && !data && site.id !== check) void refresh(site.id);
@@ -183,7 +190,7 @@ export function createWorkbench() {
     if (!pending?.frame.ready) return;
     post(pending.frame, { kind: 'open', request: pending.seq, ...target(pending.item) });
   };
-  async function open(id: string, item: Summary) {
+  async function open(id: string, item: Summary, action?: SessionCommand) {
     const entry = section(id);
     if (!entry || !usable(entry.site) || entry.recovery || !locate(entry.data, item)) return;
     endNavigation();
@@ -205,7 +212,7 @@ export function createWorkbench() {
         if (frame && !frame.ready) release(frame);
         endNavigation('打开较慢，请检查连接后重新选择会话。');
       }, 45000);
-      pending = { seq, frame, item, timer };
+      pending = { seq, frame, item, action, timer };
       sendOpen();
     } catch (e) {
       if (seq === navigation) endNavigation(e instanceof Error ? e.message : '无法打开本站工作区');
@@ -244,7 +251,7 @@ export function createWorkbench() {
     const project = locate(section(site.id)?.data, item);
     if (!project) return false;
     batch(() => {
-      setView({ site, project, detail: item }); setActive(site.id);
+      setEmpty(''); setView({ site, project, detail: item }); setActive(site.id);
       changePage('console'); closeSidebar(n => n + 1);
     });
     return true;
@@ -267,8 +274,18 @@ export function createWorkbench() {
     } else if (data.kind === 'retired') {
       retire(s.id, '当前登录已失效，请重新连接。'); void sync(s.id);
     } else if (data.kind === 'opened' && pending?.frame === f && pending.seq === data.request) {
-      if (data.ok === true && select(s, pending.item)) endNavigation();
+      const op = pending;
+      if (data.ok === true && select(s, op.item)) {
+        endNavigation();
+        if (op.action) post(f, { kind: 'manage', request: op.seq, ...target(op.item), action: op.action });
+      }
       else { endNavigation('本站会话暂时无法打开，请重试。'); void refresh(s.id, true); }
+    } else if (data.kind === 'removed') {
+      const prior = view();
+      if (prior?.site.binding === s.binding && prior.detail.session_id === data.session_id) {
+        batch(() => { setView(); setEmpty(s.binding); setNote(''); });
+      }
+      void refresh(s.id, true, true);
     } else if (data.kind === 'selection' && active() === s.id && !navigating()) {
       const seq = navigation;
       const next = await refresh(s.id, true, true);
@@ -294,9 +311,10 @@ export function createWorkbench() {
     const timer = window.setInterval(() => {
       for (const { site, recovery } of groups()) {
         if (!recovery) continue;
-        if (recovery.until <= Date.now() && (section(site.id)?.data || frameFor(site))) {
-          retire(site.id, '连接中断，请重新核对站点。');
-          interrupt(site);
+        if (recovery.until <= Date.now() && !section(site.id)?.locked) {
+          // Conceal private content during an extended outage. A transient
+          // network failure is not an identity change; keep the editor alive.
+          patch(site, { locked: true, data: undefined });
         }
         if (!document.hidden && recovery.due <= Date.now()) void reconnect(site.id);
       }
@@ -321,7 +339,7 @@ export function createWorkbench() {
       document.removeEventListener('visibilitychange', resume);
     });
   });
-  return { active, selected, groups, view, note, collapsed, navigating, local, reset, frames, frameFor, theme, command, current,
+  return { active, selected, groups, view, empty, note, noteSite, collapsed, navigating, local, reset, frames, frameFor, theme, command, current,
     reconnecting, reconnect, open, create, refresh, sync, section, setNote, receive };
 }
 

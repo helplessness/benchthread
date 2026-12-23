@@ -1,4 +1,5 @@
-import { createEffect, createMemo, on, onCleanup } from 'solid-js';
+import type { StationCommand } from '../components/sessionSources';
+import { createEffect, createMemo, createSignal, on, onCleanup } from 'solid-js';
 import { installedOwner, siteUser, pageAvailable, tellShell } from '../siteSession';
 import { isStudioPage, studioPages, type StudioPage } from '../utils/studioLayout';
 import { sessionStore } from '../stores/session';
@@ -11,7 +12,8 @@ export function bindWorkspace(props: {
   navigate: (page: StudioPage) => void; history: () => void;
 }) {
   if (!installedOwner) return;
-  let revision = 0, opening = false, selected = false;
+  const [command, deliver] = createSignal<StationCommand>();
+  let revision = 0, opening = false, selected = false, receipt: number | undefined;
   const current = createMemo(() => {
     const item = sessionStore.currentSession();
     return JSON.stringify([item?.session_id, item?.workspace_id || item?.workdir_name, item?.metadata?.workspace_generation]);
@@ -29,6 +31,8 @@ export function bindWorkspace(props: {
       const { session_id, workspace_id, generation } = data;
       if (typeof session_id !== 'string' || typeof workspace_id !== 'string' || !Number.isSafeInteger(generation)) return;
       const seq = ++revision;
+      receipt = undefined;
+      deliver();
       opening = true;
       let ok = false;
       try {
@@ -41,6 +45,7 @@ export function bindWorkspace(props: {
       if (seq !== revision) return;
       opening = false;
       selected = selected || ok;
+      if (ok) receipt = data.request;
       tellShell({ kind: 'opened', request: data.request, ok });
       return;
     }
@@ -49,6 +54,12 @@ export function bindWorkspace(props: {
       return;
     }
     if (!selected || opening) return;
+    if (data.kind === 'manage' && receipt !== undefined && receipt === data.request &&
+        current() === JSON.stringify([data.session_id, data.workspace_id, data.generation]) &&
+        ['rename','archive','delete','research'].includes(data.action)) {
+      receipt = undefined;
+      deliver({ action: data.action, id: data.session_id, consume: () => deliver() });
+    }
     if (data.kind === 'history') props.history();
     if (data.kind === 'navigate' && isStudioPage(data.page) && pageAvailable(data.page)) props.navigate(data.page);
   };
@@ -69,4 +80,5 @@ export function bindWorkspace(props: {
     if (selected && !opening) tellShell({ kind: 'updated' });
   }));
   onCleanup(() => { ++revision; window.removeEventListener('message', receive); });
+  return command;
 }

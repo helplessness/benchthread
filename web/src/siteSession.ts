@@ -169,14 +169,13 @@ export async function startSite() {
       delete document.documentElement.dataset.reconnecting;
       window.clearTimeout(retry); retry = 0;
       shield();
-    } else if (Date.now() - verified > 60000) {
-      shield('正在恢复连接…');
     } else {
       // The page has its own device and volatile identity. Focus and occasional
       // timeouts must not replace the entire conversation or remount its editor.
       document.documentElement.dataset.reconnecting = '正在重连';
-      document.body.inert = true;
-      if (!retry) retry = window.setTimeout(() => { retry = 0; void verify(); }, 2500);
+      const stale = Date.now() - verified > 60000;
+      if (stale) shield('正在恢复连接…');
+      if (!retry) retry = window.setTimeout(() => { retry = 0; void verify(); }, stale ? 10000 : 2500);
     }
   }
   async function verify(resuming = false) {

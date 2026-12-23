@@ -102,3 +102,54 @@ def test_web_queue_only_when_same_live_owner_and_one_receipt(lab, monkeypatch):
         items = d.client.get(f"/api/chat/guidance/{sid}", headers=d.headers).json()["items"]
         assert len(items) == 1 and items[0]["id"] == receipt["guidance_id"]
         assert len(GuidanceSQLiteStore.list_for_session(session_id=sid, owner=owner, workdir=root)) == 1
+
+
+def test_session_menu_uses_web_contract_and_never_deletes_other_users_or_busy_turns(lab, monkeypatch):
+    import time
+    from contextlib import closing
+    from tcode_agent.server import sessions_api, site_turns
+    from tcode_agent.session.manager import SessionManager
+    from tcode_agent.session.store_sqlite import SessionSQLiteStore
+
+    web, d, selection = linked(lab)
+    sid = selection["session_id"]
+    url = "/api/sessions/" + sid
+    with signed(web):
+        original = asyncio.run(SessionManager.get(sid, tenant_id=web.tid, user_id=web.uid))
+        assert original
+    saved = do(d, action="draft", **selection)
+    do(d, action="save", **selection, draft_id=saved["draft_id"], revision=0, text="my draft", operation_id="save")
+    web.create("second@example.test")
+    other = lab.web("second@example.test")
+    start(lab, other)
+    # The tree has no destructive authority. Real Web context + CSRF required.
+    assert d.client.delete(url, headers=d.auth).status_code == 403
+    assert d.client.delete(url, headers=d.headers | {"X-TCode-CSRF":"wrong"}).status_code == 403
+    assert d.client.delete(url + "/subagents", headers=d.headers).status_code == 403
+    other.call("sessions/" + sid, "DELETE", 404)
+    other.get("sessions/" + sid + "/delete-status", 404)
+    with monkeypatch.context() as m:
+        m.setattr(sessions_api, "_is_chat_session_busy", lambda _sid: True)
+        assert d.client.delete(url, headers=d.headers).status_code == 409
+        assert d.client.post(url + "/archive", headers=d.headers).status_code == 409
+    assert d.client.patch(url, json={"title":"Web and desktop"}, headers=d.headers).status_code == 200
+    assert web.get("sessions/" + sid)["title"] == "Web and desktop"
+    assert d.client.post(url + "/archive", headers=d.headers).status_code == 200
+    assert sid not in str(do(d))
+    web.call("sessions/" + sid + "/unarchive")
+    assert sid in str(do(d))
+    assert d.client.delete(url, headers=d.headers).status_code == 200
+    for _ in range(150):
+        result = web.get("sessions/" + sid + "/delete-status")
+        if not result["pending"] and not result["running"]:
+            break
+        time.sleep(.04)
+    assert not (result["error"] or result["pending"] or result["running"]), result
+    assert sid not in str(do(d))
+    web.get("sessions/" + sid, 404)
+    other.get("sessions/" + sid + "/delete-status", 404)
+    with signed(web), closing(SessionSQLiteStore._connect()) as conn:
+        assert not conn.execute("SELECT 1 FROM site_text_draft WHERE sid=?", (sid,)).fetchone()
+    import pytest
+    with signed(web), pytest.raises(site_turns.Conflict):
+        site_turns.draft(original, text="late save", operation="later", revision=0)

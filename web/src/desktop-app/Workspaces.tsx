@@ -23,14 +23,15 @@ export function SiteViews(props: { hub: Workbench }) {
   const h = props.hub;
   return <div class="wb-views" hidden={!h.active()} aria-label="远端工作区">
     <For each={h.frames()}>{frame => {
-      const active = () => h.view()?.site.binding === frame.site.binding;
+      const active = () => !h.selected()?.locked && (h.view()?.site.binding === frame.site.binding ||
+        (h.active() === frame.site.id && h.empty() === frame.site.binding));
       return <iframe class="wb-site" title={where(frame.site) + ' · Web 工作台'}
         src={frame.url + '/'} ref={el => queueMicrotask(() => { frame.window = el.contentWindow || undefined; })}
         onLoad={e => { frame.window = e.currentTarget.contentWindow || undefined; }}
-        hidden={!active()} inert={!active() || !!h.navigating() || h.reconnecting()}
+        hidden={!active()} inert={!active() || !!h.navigating()}
         referrerpolicy="no-referrer" sandbox="allow-same-origin allow-scripts allow-forms allow-downloads"/>;
     }}</For>
-    <Show when={h.active() && !h.view()}>
+    <Show when={h.active() && ((!h.view() && !h.empty()) || h.selected()?.locked)}>
       <div class="wb-welcome">
         <StudioGlyph name="cloud" size={25}/>
         <h2>{h.selected()?.site && where(h.selected()!.site)}</h2>
@@ -38,7 +39,7 @@ export function SiteViews(props: { hub: Workbench }) {
         <button type="button" class="wb-link" onClick={manage}>管理连接</button>
       </div>
     </Show>
-    <Show when={h.view() && (h.reconnecting() || h.note() || h.navigating())}>
+    <Show when={h.view() && !h.selected()?.locked && (h.reconnecting() || h.active() === h.noteSite() && h.note() || h.navigating())}>
       <div class="wb-feedback" role="status">
         {h.reconnecting() ? '正在重连' : h.note() || '正在打开会话…'}
         <Show when={h.note() && !h.reconnecting()}>

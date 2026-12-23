@@ -1,5 +1,5 @@
 import { bindWorkspace } from './web/installedWorkspace';
-import { workspaceStorage, namedSite, pageAvailable } from './siteSession';
+import { workspaceStorage, namedSite, installedOwner, tellShell, pageAvailable } from './siteSession';
 import { useClientPlatform } from './clientPlatform';
 import { getWorkdirs, type WorkdirItem } from './api/workdirs';
 import {hypothesisMapLink,type HypothesisFocus} from './api/hypothesisMap';
@@ -577,6 +577,9 @@ export default function App(props: AppProps) {
     if (generation !== workspaceInitGeneration || controller.signal.aborted) return;
     sessionStore.mergeSessions(backendSessions.map(item => sessionFromSummary(item)), 'active');
 
+    // The installed shell owns selection. Opening an unrelated "first"
+    // session while waiting for its request races the selected conversation.
+    if (installedOwner) return;
     const sessions = sessionStore.sessions();
     const currentSessionId = sessionStore.currentSessionId();
     
@@ -636,6 +639,10 @@ export default function App(props: AppProps) {
     await runStage('正在加载工作区能力…', 15_000, loadStatus);
   };
 
+  if (installedOwner) createEffect(on(sessionStore.currentSessionId, id => {
+    if (id) void loadStatus();
+  }));
+
   const startWorkspace = async () => {
     setWorkspaceInitState('loading');
     try {
@@ -652,6 +659,7 @@ export default function App(props: AppProps) {
       if (disposed) return;
       console.error('Failed to initialize workspace:', error);
       setWorkspaceInitState('failed');
+      if (installedOwner) tellShell({ kind: 'startup-failed' });
     }
   };
 
@@ -1273,7 +1281,7 @@ export default function App(props: AppProps) {
       }
     } catch (error) { await showFeedback(error instanceof Error ? error.message : '无法打开搜索结果，请重试'); }
   };
-  bindWorkspace({ ready: () => workspaceInitState() === 'ready', navigation, navigate,
+  const stationCommand = bindWorkspace({ ready: () => workspaceInitState() === 'ready', navigation, navigate,
     history: openHistoryModal });
   const handleStartConversation = () => {
     if (sessionStore.currentSessionId()) window.dispatchEvent(new CustomEvent('tcode-focus-composer'));
@@ -1368,7 +1376,7 @@ export default function App(props: AppProps) {
           }
           actions={props.accountMenu}
           sidebar={<Suspense fallback={<LazyPanelFallback label="正在加载会话列表..." />}>
-            <SessionList embedded navigation={navigation} onSelect={() => setSidebarCloseRequest(value => value + 1)} width={280} workspaceLabel={workspaceLabel} workdirs={workdirs} refreshDirectory={refreshDirectory} openCreateRequest={sessionLauncherRequest()}
+            <SessionList embedded navigation={navigation} stationCommand={stationCommand?.()} onSelect={() => setSidebarCloseRequest(value => value + 1)} width={280} workspaceLabel={workspaceLabel} workdirs={workdirs} refreshDirectory={refreshDirectory} openCreateRequest={sessionLauncherRequest()}
               reviewNotices={sidebarReviews()} onOpenReview={openRuntimeNotice}
               onOpenInteraction={(id, kind) => {
                 setResearchSessionTab('task');

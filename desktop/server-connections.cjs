@@ -75,9 +75,8 @@ function connections({ root, profile, secure, open, confirm, studio, official = 
     else rows.delete(row.id);
   }
   function invalidate(row, patch = {}, rotating = false) {
-    if (!rotating) discardPage(row.id);
-    inference.detach(row.id);
-    const cleared = { ...row, sealed: undefined, live: undefined, offline: false, ...patch };
+    if (!rotating) { discardPage(row.id); inference.detach(row.id); }
+    const cleared = { ...row, sealed: undefined, live: undefined, pendingSave: undefined, offline: false, ...patch };
     try { write(row, cleared); }
     catch (err) {
       if (rows.get(row.id) === row) rows.set(row.id, cleared);
@@ -89,12 +88,12 @@ function connections({ root, profile, secure, open, confirm, studio, official = 
     const { id, name, origin, registration, alias, subject } = row;
     const waiting = renewing.has(row);
     const status = row.review ? 'review' : pending.has(id) ? 'authorizing' : waiting ? 'checking' : row.offline ? 'offline' :
-      row.live && row.live.expires > clock() ? 'online' : row.sealed ? 'checking' : 'reauth';
+      row.live && row.live.expires > clock() ? 'online' : row.live || row.sealed ? 'checking' : 'reauth';
     return { id, name, origin, registration, alias, status, subject,
       ...(row.live ? { validUntil: row.live.expires * 1000 } : {}),
       ...(row.offline && row.live && row.retryable ? { retryable: true } : {}),
       instance: row.instance, binding: (row.live || waiting) ? inference.binding(row) : undefined,
-      remember: renewing.get(row) ?? !!row.sealed, warning: !waiting && !!row.warning, official: origin === officialUrl && row.instance === official?.instance };
+      remember: renewing.get(row) ?? !!(row.sealed || row.pendingSave), warning: !waiting && !!row.warning, official: origin === officialUrl && row.instance === official?.instance };
   }
   // Reading status (including startup, focus and timer checks) must not
   // open a keychain dialog. Probe when offering persistence or using it.
@@ -171,10 +170,19 @@ function connections({ root, profile, secure, open, confirm, studio, official = 
       Number.isFinite(reply.expires_at) && reply.expires_at > clock() && reply.expires_at <= clock() + 360 &&
       Number.isFinite(reply.refresh_until) && reply.refresh_until >= reply.expires_at &&
       reply.refresh_until <= clock() + 31 * 86400 && same(principal(reply.user), user));
-    const subject = await inspect(row, reply.access_token, reply.device_id, user, guard, gen > 1);
-    expect(reply.expires_at > clock(), '授权已过期，请重新登录');
-    const next = { ...row, subject, device: reply.device_id, sealed: undefined, offline: false,
+    const next = { ...row, device: reply.device_id, sealed: undefined, pendingSave: undefined, offline: false, retryable: false,
       live: { access: reply.access_token, expires: reply.expires_at, refresh: reply.refresh_token, generation: gen } };
+    try {
+      next.subject = await inspect(row, reply.access_token, reply.device_id, user, guard, gen > 1);
+    } catch (err) {
+      // Device rotation was acknowledged, but the following account reads
+      // failed. Only a live, unchanged binding may wait in memory. No page
+      // request is authorised, or vault entry saved, until both reads pass.
+      guard.throwIfAborted();
+      if (gen < 2 || !row.live || !transient(err)) throw err;
+      return { ...next, pendingSave: remember ? reply : undefined, offline: true, retryable: true };
+    }
+    expect(reply.expires_at > clock(), '授权已过期，请重新登录');
     guard.throwIfAborted();
     if (remember) next.sealed = storage.seal(next, reply);
     return next;
@@ -253,8 +261,15 @@ function connections({ root, profile, secure, open, confirm, studio, official = 
       if (row.live && row.live.expires > clock()+minimum) {
         const subject = await inspect(row, row.live.access, row.device, row.subject, guard);
         expect(rows.get(row.id) === row && !closed, invalid);
-        row.subject = subject;
-        row.offline = false;
+        guard.throwIfAborted();
+        if (row.pendingSave) {
+          const sealed = storage.seal(row, row.pendingSave);
+          write(row, { ...row, subject, sealed, pendingSave: undefined, offline: false, retryable: false });
+        } else {
+          row.subject = subject;
+          row.offline = false;
+          row.retryable = false;
+        }
         return;
       }
       let value = row.live;
@@ -269,19 +284,19 @@ function connections({ root, profile, secure, open, confirm, studio, official = 
       // the consumed generation, even when the HTTPS reply was lost.
       rotating = true;
       current = invalidate(row, { warning: true }, true);
-      if (row.live) renewing.set(current, !!row.sealed);
+      if (row.live) renewing.set(current, !!(row.sealed || row.pendingSave));
       const result = await send(row.origin, '/api/devices/refresh', { signal: guard, body: {
         ...identity(row), device_id: row.device, user_id: row.subject.userId, tenant_id: row.subject.tenant,
         generation: value.generation, installation: installation(row), refresh_token: value.refresh,
       } });
       expect(rows.get(row.id) === current && !closed, invalid);
-      const updated = await pair(row, result, row.subject, !!row.sealed, value.generation + 1, guard);
+      const updated = await pair(row, result, row.subject, !!(row.sealed || row.pendingSave), value.generation + 1, guard);
       write(current, updated);
     } catch (error) {
       if (rows.get(row.id) !== current || closed) return;
       if (rotating || error?.status === 401 || error?.status === 403) {
         if (!rotating) invalidate(current, { warning: false });
-        else discardPage(row.id);
+        else { discardPage(row.id); inference.detach(row.id); }
       } else {
         current.offline = true;
         current.retryable = transient(error);
@@ -291,12 +306,21 @@ function connections({ root, profile, secure, open, confirm, studio, official = 
     }
   }
   function check(row, minimum = REFRESH_WINDOW) {
-    if (checking.has(row.id)) return checking.get(row.id).promise;
+    const active = checking.get(row.id);
+    if (active) {
+      if (minimum <= active.minimum) return active.promise;
+      // A model can require more lifetime than a concurrent status check.
+      return active.promise.then(() => {
+        const next = rows.get(row.id);
+        if (!closed && next?.live && !next.offline && next.live === row.live &&
+            next.live.expires <= clock() + minimum) return check(next, minimum);
+      });
+    }
     if (pending.has(row.id) || row.review || (!row.sealed && !row.live)) return Promise.resolve();
     const cancel = new AbortController();
     const promise = verifyCurrent(row, AbortSignal.any([signal, cancel.signal]), minimum)
       .finally(() => checking.delete(row.id));
-    checking.set(row.id, { promise, cancel });
+    checking.set(row.id, { promise, cancel, minimum });
     return promise;
   }
   async function signOut(row, remove) {

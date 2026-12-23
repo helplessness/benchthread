@@ -4,8 +4,8 @@ const { createHash } = require('node:crypto');
 const { SiteError, expect, computeRoute } = require('./site-transport.cjs');
 
 // File, page and model readers must enter the same rotation as the status
-// check. Otherwise the latter can invalidate a live request in its last 30s.
-const REFRESH_WINDOW = 30;
+// check. Otherwise the latter can invalidate a live request while eligibility is checked.
+const REFRESH_WINDOW = 45;
 const ROOT = '/api/v1/inference';
 const sha = value => createHash('sha256').update(value).digest('hex');
 const tag = value => typeof value === 'string' && value.length > 0 && value.length <= 200 &&
@@ -31,11 +31,13 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
     return sha(JSON.stringify([profile, origin, id, instance, device, subject?.tenant, subject?.userId]));
   }
 
-  function current(row, guard) {
+  function current(row, guard, accepted = false) {
     guard.throwIfAborted();
     const latest = rows.get(row.id);
     // An unreachable station may still have a valid device binding. Distinguish
     // an offline check from an expired grant without letting a stale request through.
+    if (accepted && latest && renewing(latest) && row.live?.expires > clock() &&
+        binding(latest) === binding(row)) return row;
     if (latest?.live && binding(latest) === binding(row) && latest.offline)
       throw new SiteError('暂时无法连接站点，请检查网络后重试', 503);
     if (!latest?.live || binding(latest) !== binding(row) || summary(latest).status !== 'online') {
@@ -49,10 +51,36 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
   async function ready(row, guard, minimum = 5) {
     if (!eligible(row) || !row.device) throw new SiteError('请先登录对应站点', 401);
     const renewAt = Math.max(REFRESH_WINDOW, minimum);
-    if (!row.live || row.live.expires <= clock() + renewAt || row.offline) await check(row, renewAt);
+    if (!row.live || row.live.expires <= clock() + renewAt || row.offline) {
+      await check(row, renewAt);
+      guard.throwIfAborted();
+    }
     const latest = current(row, guard);
     if (latest.live.expires <= clock() + minimum) throw new SiteError('授权即将过期，请先续期', 401);
     return latest;
+  }
+
+  async function exchange(row, route, guard, options = {}) {
+    const read = !options.body && (!options.method || options.method === 'GET');
+    for (let attempt = 0; ; ++attempt) {
+      let value;
+      try {
+        value = await send(row.origin, route, { ...options, bearer: row.live.access, signal: guard });
+      } catch (error) {
+        guard.throwIfAborted();
+        const next = rows.get(row.id);
+        if (attempt || error.status !== 401 || !eligible(next) || binding(next) !== binding(row) ||
+            next.live?.access === row.live.access) throw error;
+        // Late reply for an older access token. Never resubmit a POST.
+        row = await ready(next, guard);
+        if (!read) throw new SiteError('登录已续期，请核对操作结果', 503);
+        continue;
+      }
+      const next = rows.get(row.id);
+      if (next && renewing(next) && binding(next) === binding(row)) await check(next);
+      current(row, guard);
+      return value;
+    }
   }
 
   function identity(row) {
@@ -72,8 +100,7 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
 
   async function list(row, guard) {
     row = await ready(row, guard);
-    const data = await send(row.origin, ROOT + '/models', { bearer: row.live.access, signal: guard });
-    current(row, guard);
+    const data = await exchange(row, ROOT + '/models', guard);
     expect(data.instance_id === row.instance && Array.isArray(data.models) && data.models.length <= 64);
     const models = data.models.map(item => model(row, item));
     expect(new Set(models.map(m => m.id)).size === models.length);
@@ -109,11 +136,7 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
       const key = Symbol();
       streams.set(key, { site: station.id, cancel });
       try {
-        const result = await send(station.origin, route, {
-          bearer: station.live.access, body: payload, signal: AbortSignal.any([guard, cancel.signal]),
-        });
-        current(station, guard);
-        return result;
+        return await exchange(station, route, AbortSignal.any([guard, cancel.signal]), { body: payload });
       } finally { streams.delete(key); }
     }
     if (action === 'models') {
@@ -140,8 +163,8 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
     if (action === 'status' || action === 'cancel') {
       const live = await ready(row, guard);
       const stop = action === 'cancel';
-      const reply = await send(live.origin, path + (stop ? '/cancel' : ''), {
-        method: stop ? 'POST' : 'GET', bearer: live.live.access, signal: guard,
+      const reply = await exchange(live, path + (stop ? '/cancel' : ''), guard, {
+        method: stop ? 'POST' : 'GET',
       });
       expect(reply.inference_id === rid && reply.model === target.id && reply.version === target.version);
       return reply;
@@ -181,9 +204,9 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
     try {
       const response = await send(row.origin, ROOT + '/requests', {
         body, bearer: grant.bearer, signal: AbortSignal.any([guard, cancel.signal]),
-        stream: { permit: grant.permit, frame(value) { current(live, guard); frame(value); } },
+        stream: { permit: grant.permit, frame(value) { current(live, guard, true); frame(value); } },
       });
-      current(live, guard);
+      current(live, guard, true);
       expect(!response || response.receipt);
       return { prior: !!response };
     } finally {
@@ -201,8 +224,7 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
     try {
       const row = await ready(original, guard, 20);
       streams.set(key, { site: row.id, cancel });
-      const data = await send(row.origin, api.ROUTE, { bearer: row.live.access, body, signal: guard });
-      current(row, guard);
+      const data = await exchange(row, api.ROUTE, guard, { body });
       return api.projectReply(data, body, row);
     } catch (error) {
       throw api.friendly(error);
@@ -214,7 +236,7 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
   async function pageAccess(id, expected, guard) {
     const candidate = rows.get(id);
     if (!eligible(candidate) || binding(candidate) !== expected) throw new SiteError('本站登录已变化', 401);
-    const row = await ready(candidate, guard, 45);
+    const row = await ready(candidate, guard);
     if (binding(row) !== expected) throw new SiteError('本站登录已变化', 401);
     return row.live.access;
   }

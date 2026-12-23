@@ -2,6 +2,28 @@ import { createContext, type JSX } from 'solid-js';
 
 export type SessionFilter = 'all' | 'active' | 'attention' | 'completed';
 
+export type SessionCommand = 'rename' | 'archive' | 'delete' | 'research';
+export interface StationCommand {
+  id: string;
+  action: SessionCommand;
+  consume: () => void;
+}
+export interface StationRow {
+  id: string;
+  title: string;
+  updated: number;
+  current: boolean;
+  enabled: boolean;
+  running: boolean;
+  attention: boolean;
+  pinned: boolean;
+  move: (step: number) => void;
+  canMove: (step: number) => boolean;
+  togglePin: () => void;
+  select: (action?: SessionCommand) => void;
+}
+export type RenderStation = (row: StationRow) => JSX.Element;
+
 // The installed shell supplies station groups in the existing session scroller.
 // Web and single-site session lists keep their native behavior.
 export const SessionSources = createContext<{
@@ -13,6 +35,6 @@ export const SessionSources = createContext<{
   currentSite?: () => string;
   localOpen: () => boolean;
   home: JSX.Element;
-  stations: (query: () => string, filter: () => SessionFilter) => JSX.Element;
+  stations: (query: () => string, filter: () => SessionFilter, render: RenderStation) => JSX.Element;
   searchRequest: () => number;
 }>();

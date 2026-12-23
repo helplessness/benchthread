@@ -97,6 +97,15 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
     const disconnect = new AbortController();
     out.once('close', () => disconnect.abort());
     const signal = AbortSignal.any([stop.signal, disconnect.signal]);
+    await forward(req, out, head, signal, false);
+  }
+
+  async function forward(req, out, head, signal, retried) {
+    const socket = head !== undefined;
+    const { method, url: route, headers } = req;
+    const read = !socket && (method === 'GET' || method === 'HEAD') &&
+      !headers['transfer-encoding'] && !Number(headers['content-length'] || 0);
+    if (signal.aborted || !alive()) return problem(out, 401);
     let access;
     try { access = await authorize(signal); }
     catch (error) { return problem(out, error.status === 401 ? 401 : 503); }
@@ -111,14 +120,35 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
     if (socket) Object.assign(fields, { Connection: 'Upgrade', Upgrade: 'websocket' });
     const call = https.request({ hostname: url.hostname, port: url.port || 443, agent, path: route, method,
       headers: fields, signal, connectGuard: guard });
+    const retry = () => forward(req, out, head, signal, true).catch(() => problem(out, 503));
+    let received = false;
     call.setTimeout(socket ? 25000 : 65000, () => call.destroy());
-    call.once('error', () => problem(out, 503));
+    call.once('error', error => {
+      if (received || signal.aborted) return;
+      if (read && !retried && alive() && ['ECONNRESET','ETIMEDOUT','EPIPE'].includes(error.code)) {
+        void retry();
+      } else problem(out, 503);
+    });
     call.once('response', incoming => {
+      received = true;
       const type = incoming.headers['content-type'] || 'application/octet-stream';
       const status = incoming.statusCode;
       if (!alive() || socket || (status >= 300 && status < 400)) {
         incoming.destroy();
         return problem(out, 502);
+      }
+      if (status === 401) {
+        // A delayed request can arrive after the device rotated its token. Only
+        // a current denial may retire the Web app. Re-authorize against the
+        // exact binding and never replay a mutation or a socket ticket.
+        incoming.resume();
+        void authorize(signal).then(current => {
+          if (signal.aborted) return;
+          if (!alive() || current === access) return problem(out, 401);
+          if (!read || retried) return problem(out, 503);
+          return retry();
+        }).catch(error => problem(out, error.status === 401 ? 401 : 503));
+        return;
       }
       // No upstream headers may change browser state or supply executable code.
       const safe = /^(?:application\/(?:json|octet-stream|pdf|x-ndjson)|text\/(?:event-stream|plain)|image\/(?:png|jpeg|webp|gif)|video\/mp4|audio\/(?:mpeg|wav))(?:;|$)/i.test(type);
@@ -147,7 +177,8 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
         remote.pipe(out).pipe(remote);
       });
       call.end();
-    } else req.pipe(call);
+    } else if (read) call.end();
+    else req.pipe(call);
   }
 
   function close() {

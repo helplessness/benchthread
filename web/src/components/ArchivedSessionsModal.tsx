@@ -1,3 +1,5 @@
+import { confirmAction } from './FeedbackDialog';
+import { namedSite, siteName, tellShell } from '../siteSession';
 import { For, Show, createMemo, createSignal, onMount } from 'solid-js';
 import {
   getSession,
@@ -137,6 +139,7 @@ export default function ArchivedSessionsModal(props: ArchivedSessionsModalProps)
     try {
       await unarchiveSessionApi(sessionId);
       sessionStore.markSessionUnarchived(sessionId);
+      tellShell({ kind: 'updated' });
     } catch (e) {
       setError(e instanceof Error ? e.message : '取消归档失败');
     } finally {
@@ -146,11 +149,17 @@ export default function ArchivedSessionsModal(props: ArchivedSessionsModalProps)
 
   const handleDelete = async (event: Event, sessionId: string) => {
     event.stopPropagation();
+    const target = archivedSessions().find(item => item.session_id === sessionId);
+    if (!target || !await confirmAction(
+      `${namedSite ? (siteName() + ' · ') : ''}“${target.title || '未命名会话'}”将被永久删除，此操作无法撤销。`,
+      { title: '确认删除归档会话？', tone: 'danger', confirmLabel: '确认删除' },
+    )) return;
     setBusySessionId(sessionId);
     setError('');
     try {
       await deleteSessionApi(sessionId);
       sessionStore.deleteSession(sessionId);
+      tellShell({ kind: 'removed', session_id: sessionId });
     } catch (e) {
       setError(e instanceof Error ? e.message : '删除归档会话失败');
     } finally {

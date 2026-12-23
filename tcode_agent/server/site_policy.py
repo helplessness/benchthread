@@ -114,8 +114,8 @@ def permit(path, method, user):
         # No side-chat injection, project copies, alternate runtimes or auxiliary model calls.
         suffix = path.split("/", 4)[4] if path.count("/") > 3 else ""
         _require_capability(
-            read and re.fullmatch(r"(?:|side-chats|model-calls|chat-receipts/[a-zA-Z0-9._:-]{1,160}|archived-(?:events|revisions)(?:/\d+)?)", suffix)
-            or method == "PATCH" and not suffix
+            read and re.fullmatch(r"(?:|delete-status|side-chats|model-calls|chat-receipts/[a-zA-Z0-9._:-]{1,160}|archived-(?:events|revisions)(?:/\d+)?)", suffix)
+            or method in {"PATCH", "DELETE"} and not suffix and path.count("/") == 3
             or method == "POST" and re.fullmatch(r"(?:un)?archive|archived-revisions/\d+/restore", suffix)
         )
         return

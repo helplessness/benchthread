@@ -1810,10 +1810,22 @@ class SessionSQLiteStore:
         with _LOCK:
             conn = cls._connect(workdir)
             try:
-                conn.execute(
-                    f"DELETE FROM sessions WHERE id = ?{suffix}",
-                    (session_id, *owner_params),
-                )
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    removed = conn.execute(
+                        f"DELETE FROM sessions WHERE id = ?{suffix}",
+                        (session_id, *owner_params),
+                    ).rowcount
+                    # Draft text shares this database. Remove it in the same
+                    # owner-checked transaction. No migration on local installs.
+                    if removed and conn.execute(
+                        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='site_text_draft'"
+                    ).fetchone():
+                        for name in ("site_text_ops", "site_draft_sends"):
+                            conn.execute(f"DELETE FROM {name} WHERE scope IN "
+                                         "(SELECT scope FROM site_text_draft WHERE sid=?)", (session_id,))
+                        conn.execute("DELETE FROM site_text_draft WHERE sid=?", (session_id,))
+                        conn.execute("DELETE FROM site_chat_receipts WHERE sid=?", (session_id,))
             finally:
                 conn.close()
 

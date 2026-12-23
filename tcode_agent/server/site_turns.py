@@ -85,6 +85,12 @@ def draft(session, *, operation="", revision=None, text=None):
         if text is not None:
             _schema(db)
             db.execute("BEGIN IMMEDIATE")
+            # A save can be queued before deletion and reach SQLite afterwards.
+            if not db.execute("""SELECT 1 FROM sessions WHERE id=? AND tenant_id=? AND user_id=?
+                                AND workspace_id=? AND created_at=?""",
+                              (session.id, session.tenant_id, session.user_id,
+                               session.workspace_id, session.created_at)).fetchone():
+                raise Conflict("context_stale")
         if not site_history.private(session) or SessionManager.is_archived_session(session):
             raise Conflict("context_stale")
         current, saved = _text(db, scope)

@@ -105,6 +105,41 @@ describe('installed Web selection', () => {
     expect(h.frames()[0]).toBe(first);
     expect(h.view()?.detail.session_id).toBe(item.session_id);
   });
+  it('runs a named menu action once, only in the selected Web page after it confirms the exact open', async () => {
+    const {h,event,child,confirm} = await opened();
+    child.postMessage.mockClear();
+    await h.open(site.id, item, 'delete');
+    const request = child.postMessage.mock.calls[0][0].request;
+    await event({kind:'opened', request:request-1,ok:true});
+    expect(child.postMessage).toHaveBeenCalledTimes(1);
+    await confirm();
+    await event({kind:'opened', request,ok:true});
+    expect(child.postMessage).toHaveBeenCalledTimes(2);
+    expect(child.postMessage.mock.calls[1]).toEqual([{kind:'manage',session_id:'one',
+      workspace_id:'work',generation:1,request,action:'delete'},url]);
+    await event({kind:'removed',session_id:'two'});
+    expect(h.view()?.detail.session_id).toBe('one');
+    await event({kind:'removed',session_id:'one'});
+    expect(h.view()).toBeUndefined();
+    expect(h.empty()).toBe(site.binding);
+    h.command('history');
+    expect(child.postMessage.mock.calls.slice(-1)[0]?.[0].kind).toBe('history');
+  });
+  it('keeps the editor mounted during repeated checks and three real changes to access expiry', async () => {
+    const {h,child} = await opened();
+    const previous = [h.view(), h.groups(), h.frames()];
+    child.postMessage.mockClear();
+    await h.sync();
+    expect(h.groups()).toBe(previous[1]);
+    for (let i=1;i<=3;i++) {
+      station.mockResolvedValue({...response, sites:[{...site,validUntil:site.validUntil+300000*i}]});
+      await h.sync();
+      await h.refresh(site.id,true);
+      expect(h.view()).toBe(previous[0]);
+      expect(h.frames()).toBe(previous[2]);
+    }
+    expect(child.postMessage).not.toHaveBeenCalled();
+  });
   it('retires content on account change and ignores late page events', async () => {
     const {h,event} = await opened();
     station.mockResolvedValueOnce({ sites: [{ ...site, binding: 'b' }] });

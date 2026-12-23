@@ -57,3 +57,53 @@ test('a local port alone grants no access, only packaged assets are delivered an
   page.close();
   await assert.rejects(fetch(url,{headers}));
 });
+
+test('late denial after rotation keeps the Web page, retries one read and no writes', async t => {
+  const { PassThrough } = require('node:stream');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-rotation-'));
+  t.after(() => fs.rm(root, {recursive:true,force:true}));
+  const station = 'https://10.20.30.40:18663';
+  await fs.writeFile(path.join(root,'site-trust.json'), JSON.stringify({
+    version:1,sites:[{origin:station,purpose:'account',networks:['10.20.30.40/32'],ca:require('node:tls').rootCertificates[0]}]
+  }), {mode:0o600});
+  let live = true, key = 0, change = true;
+  const requests = [];
+  t.mock.method(require('node:https'), 'request', options => {
+    requests.push([options.method, options.headers.Authorization, options.headers['X-TCode-Studio']]);
+    const call = new PassThrough();
+    call.setTimeout = () => {};
+    call.resume();
+    call.once('finish', () => {
+      const reply = new PassThrough();
+      reply.headers = {'content-type':'application/json'};
+      reply.statusCode = change ? 401 : 200;
+      if (change === 'rotate') { key++; change = false; }
+      if (change === 'swap') live = false;
+      call.emit('response', reply);
+      reply.end('{}');
+    });
+    return call;
+  });
+  const page = await createPage({root, owner:'http://127.0.0.1:9345',assets:root,station,binding:'mine',
+    authorize: async () => 'generation-' + key, valid: () => live});
+  t.after(()=>page.close());
+  const read = () => fetch(page.origin+'/api/workflow/status',{headers:{'X-TCode-Installed-Page':page.gate}});
+  change = 'rotate';
+  assert.equal((await read()).status, 200);
+  assert.deepEqual(requests.map(a => a.slice(0,2)), [['GET','Bearer generation-0'],['GET','Bearer generation-1']]);
+  assert.equal(requests[0][2], requests[1][2]);
+  for (const method of ['POST','DELETE','PATCH']) {
+    change = 'rotate';
+    const response = await fetch(page.origin + '/api/sessions/sample', {
+      method, headers:{'X-TCode-Installed-Page':page.gate, Origin:page.origin}, body:'{}'
+    });
+    assert.equal(response.status, 503);
+    assert.equal(requests.filter(a => a[0]===method).length, 1);
+  }
+  change = 'denied';
+  assert.equal((await read()).status, 401);
+  assert.equal(requests.length, 6);
+  change = 'swap';
+  assert.notEqual((await read()).status, 200);
+  assert.equal(requests.length, 7);
+});

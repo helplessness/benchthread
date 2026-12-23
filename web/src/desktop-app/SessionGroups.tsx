@@ -1,10 +1,12 @@
 import { createEffect, createMemo, createSignal, For, on, Show } from 'solid-js';
+import type { RenderStation } from '../components/sessionSources';
+import { reorderSessions } from '../utils/sessionReorder';
 import { StudioGlyph } from '../components/StudioGlyph';
 import { loginAgain, type Connection } from './SiteConnections';
 import { host, manage, title, where, type Project, type Summary, type Workbench } from './workbench';
 
 type Source = { hub: Workbench };
-type Filters = { query: string; filter: string; adding: string; add: (binding: string) => void };
+type Filters = { render: RenderStation; query: string; filter: string; adding: string; add: (binding: string) => void };
 const labels = { online: '', offline: '离线', reauth: '登录', review: '核对', authorizing: '授权中', checking: '连接中' };
 
 export function LocalHeading(props: Source & { expanded: boolean; toggle: () => void; status: string; create: () => void }) {
@@ -19,7 +21,6 @@ export function LocalHeading(props: Source & { expanded: boolean; toggle: () => 
         <StudioGlyph name="compose" size={15}/>
       </button>
     </div>
-    <Show when={props.hub.note() && !props.hub.active()}><p class="wb-warning" role="alert">{props.hub.note()}</p></Show>
   </>;
 }
 
@@ -33,6 +34,9 @@ function Station(props: Source & Filters & { id: string }) {
   const [folded, fold] = createSignal(new Set<string>());
   const [name, rename] = createSignal('');
   const [busy, wait] = createSignal(false);
+  // Like Web's site preferences, keep order within this device binding only.
+  const [pinned, pin] = createSignal<string[]>([]);
+  const [orders, order] = createSignal(new Map<string,string[]>());
   const adding = () => !!site().binding && props.adding === site().binding;
   const online = () => !!group().data && !group().recovery && site().status === 'online';
   const query = () => props.query.toLocaleLowerCase().trim();
@@ -47,11 +51,16 @@ function Station(props: Source & Filters & { id: string }) {
       const sessions = p.sessions.filter(item => (!query() || [where(site()), host(site()), p.name, title(item)]
         .some(text => text.toLocaleLowerCase().includes(query()))) && (props.filter === 'all' ||
           (props.filter === 'active' ? item.running : item.state === props.filter)));
-      if (!filtered() || sessions.length) data.set(JSON.stringify([p.workspace_id, p.generation]), { ...p, sessions });
+      const key = JSON.stringify([p.workspace_id, p.generation]);
+      const ids = orders().get(key) || [];
+      const rank = (id: string) => ids.includes(id) ? ids.indexOf(id) : ids.length;
+      sessions.sort((a,b) => Number(pinned().includes(b.session_id)) - Number(pinned().includes(a.session_id))
+        || rank(a.session_id) - rank(b.session_id));
+      if (!filtered() || sessions.length) data.set(key, { ...p, sessions });
     }
     return data;
   });
-  createEffect(on(createMemo(() => site().binding), () => { rename(''); fold(new Set<string>()); }));
+  createEffect(on(createMemo(() => site().binding), () => { rename(''); fold(new Set<string>()); pin([]); order(new Map()); }));
   createEffect(on(adding, open => { if (open) expand(true); }));
   createEffect(on(createMemo(() => active() && h.view()?.detail.session_id), id => {
     if (!id || !active()) return;
@@ -69,7 +78,7 @@ function Station(props: Source & Filters & { id: string }) {
       } else if (s.status === 'review') manage();
       else await h.reconnect(s.id);
     } catch (error) {
-      if (h.section(s.id)?.site.origin === s.origin) h.setNote(error instanceof Error ? error.message : '连接未完成');
+      if (h.section(s.id)?.site.origin === s.origin) h.setNote(error instanceof Error ? error.message : '连接未完成', props.id);
     } finally { wait(false); }
   }
   return <section class="wb-source" aria-label={where(site())}>
@@ -92,6 +101,10 @@ function Station(props: Source & Filters & { id: string }) {
           title={description()} onClick={() => void connect()}>{status()}</button>
       </Show>
     </div>
+    <Show when={h.noteSite() === props.id && h.note() && !active()}>
+      <p class="wb-warning" role="alert">{h.note()} <button type="button" class="wb-link"
+        aria-label="关闭提示" onClick={() => h.setNote('')}>×</button></p>
+    </Show>
     <Show when={expanded() || filtered()}>
       <Show when={adding() && online()}>
         <form class="wb-row wb-project-add" onSubmit={async e => {
@@ -131,12 +144,35 @@ function Station(props: Source & Filters & { id: string }) {
             <div class="space-y-1">
               <For each={[...sessions().keys()]}>{id => {
                 const entry = createMemo<Summary>(prev => sessions().get(id) || prev, sessions().get(id)!);
-                return <button type="button" class="session-row wb-session" title={title(entry())}
-                  aria-current={current() && h.view()?.detail.session_id === id ? 'true' : undefined}
-                  disabled={!online()} onClick={() => void h.open(props.id, entry())}>
-                  <bdi class="session-row-title">{title(entry())}</bdi>
-                  <Show when={entry().running}><span class="wb-active-dot" role="img" aria-label="运行中"/></Show>
-                </button>;
+                const binding = site().binding;
+                const enabled = () => !!binding && h.section(props.id)?.site.binding === binding && online() &&
+                  sessions().has(id) && !h.navigating();
+                const isPinned = () => pinned().includes(id);
+                const peers = () => [...sessions().keys()].filter(other => pinned().includes(other) === isPinned());
+                const neighbor = (step: number) => { const list = peers(); return list[list.indexOf(id) + step]; };
+                return props.render({
+                  id,
+                  get title() { return title(entry()); },
+                  get updated() { return entry().updated; },
+                  get current() { return current() && h.view()?.detail.session_id === id; },
+                  get enabled() { return enabled(); },
+                  get running() { return entry().running; },
+                  get attention() { return entry().state === 'attention'; },
+                  get pinned() { return isPinned(); },
+                  togglePin() {
+                    if (enabled()) pin(ids => ids.includes(id) ? ids.filter(k => k !== id) : [id, ...ids]);
+                  },
+                  canMove: step => enabled() && !!neighbor(step),
+                  move(step) {
+                    const other = neighbor(step);
+                    if (!enabled() || !other) return;
+                    const all = group().data!.projects.find(p => p.workspace_id === project().workspace_id)!.sessions;
+                    const prev = orders().get(key) || [];
+                    const ids = [...new Set([...prev, ...all.map(s => s.session_id)])];
+                    order(o => new Map(o).set(key, reorderSessions(ids, peers(), id, other)));
+                  },
+                  select(action) { if (enabled()) void h.open(props.id, entry(), action); },
+                });
               }}</For>
             </div>
           </Show>
@@ -152,7 +188,9 @@ export function orderedSites(sites: Connection[]) {
 
 export function SiteGroups(props: Source & Filters) {
   return <>
-    <For each={orderedSites(props.hub.groups().map(g => g.site))}>{id => <Station {...props} id={id}/>}</For>
+    <For each={orderedSites(props.hub.groups().map(g => g.site))}>{id =>
+      <Show when={props.hub.section(id)?.site.binding || id} keyed>{_binding => <Station {...props} id={id}/>}</Show>
+    }</For>
     <button class="wb-add-site" type="button" aria-label="管理服务器" onClick={manage}>
       <StudioGlyph name="new" size={15}/>{props.hub.groups().length ? '管理服务器' : '连接服务器'}
     </button>

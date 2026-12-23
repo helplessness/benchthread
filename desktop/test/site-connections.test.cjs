@@ -593,6 +593,65 @@ test('Pinned LAN connections stay inside one profile, credential and CA. No writ
   assert.equal(attempts[5].keepAlive, false);
 });
 
+for (const saved of [false, true]) {
+  test('P7-A-10 an acknowledged live rotation waits offline for verification, then reuses the same device ' + saved, async t => {
+    const f = scenario(t);
+    const id = await f.login(A, saved);
+    const server = f.server(A);
+    const [target] = await f.run({action:'compute-sites'});
+    for (let i = 1; i <= 3; ++i) {
+      f.elapse(260);
+      server.readFault = () => { throw new SiteTimeout('membership unavailable'); };
+      const offline = (await f.act('check', id)).sites[0];
+      assert.equal(offline.status, 'offline');
+      assert.equal(offline.retryable, true);
+      assert.equal(offline.binding, target.binding);
+      assert.ok(!f.raw().includes(server.refresh));
+      assert.ok(!f.raw().includes(server.access));
+      assert.ok(!JSON.parse(f.raw()).records.some(row => row.sealed));
+      const before = f.calls.filter(call => call[1].includes('/space/')).length;
+      await assert.rejects(f.run({action:'file', target, op:'open',body:{}}), {status:503});
+      assert.equal(f.calls.filter(call => call[1].includes('/space/')).length, before);
+      delete server.readFault;
+      const recovered = (await f.act('check', id)).sites[0];
+      assert.equal(recovered.status, 'online');
+      assert.equal(recovered.remember, saved);
+      assert.equal(recovered.binding, target.binding);
+      assert.equal(server.count, i);
+    }
+    server.revoked = true;
+    assert.equal((await f.act('check', id)).sites[0].status,'reauth');
+  });
+}
+for (const late of ['list', 'create', 'file', 'accepted']) {
+  test('P7-A-10 delayed replies across rotation do not retire the page or resubmit writes: ' + late, async t => {
+    const f = scenario(t);
+    const id = await f.login(A,false);
+    const s = f.server(A);
+    const [target] = await f.run({action:'compute-sites'});
+    const route = late === 'file' ? '/api/v1/space/open' : '/api/v1/workbench';
+    const entered = wait(), unblock = wait();
+    let count = 0;
+    s.readFault = async path => {
+      if (path !== route || ++count > 1) return;
+      entered.resolve();
+      await unblock.promise;
+      if (late !== 'accepted') throw Object.assign(Error('late'), {status:401});
+    };
+    const read = late === 'file' ? f.run({action:'file',target,op:'open',body:{}}) :
+      f.act('workspace',id,{binding:target.binding, command:late === 'create' ? {action:'project', name:'example'} : undefined});
+    await entered.promise;
+    f.elapse(270);
+    await f.act('check',id);
+    unblock.resolve();
+    if (['list','accepted'].includes(late)) assert.equal((await read).workspace.projects.length,1);
+    else await assert.rejects(read,{status:503});
+    assert.equal(count, late === 'list' ? 2 : 1);
+    assert.equal(s.count,1);
+    assert.equal((await f.act('list')).sites[0].binding,target.binding);
+  });
+}
+
 test('only a temporary network failure on an intact device offers read recovery', async t => {
   const f = scenario(t);
   const key = await f.login(A, false);
