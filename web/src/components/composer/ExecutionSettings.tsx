@@ -67,8 +67,9 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
   createEffect(() => {
     const model = props.model.selected();
     props.model.visible();
+    props.model.sites?.();
     queueMicrotask(() => {
-      if (modelSelectRef && model && modelSelectRef.value !== model) modelSelectRef.value = model;
+      if (modelSelectRef && (model || props.model.sites?.()?.length) && modelSelectRef.value !== model) modelSelectRef.value = model;
     });
   });
 
@@ -131,11 +132,13 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
             <Show when={props.model.selected().startsWith('site:') && !props.model.available().some(v => v.id === props.model.selected())}>
               <option disabled value={props.model.selected()}>{selectedModelLabel()}</option>
             </Show>
+            <Show when={props.model.visible().some(v => !v.id.startsWith('site:'))}>
             <optgroup label="我的模型">
               <For each={props.model.visible().filter(v => !v.id.startsWith('site:'))}>
                 {v => <option value={v.id}>{modelLabel(v)}</option>}
               </For>
             </optgroup>
+            </Show>
             <For each={props.model.sites?.()}>{group =>
               <optgroup label={(group.models[0]?.official ? '官方云端' : '自建 · ' + group.label) + ' · ' + new URL(group.origin).host}>
                 <For each={group.models} fallback={<option disabled>{group.error ? '站点不可用' : '暂无授权模型'}</option>}>

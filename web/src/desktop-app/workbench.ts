@@ -250,11 +250,14 @@ export function createWorkbench() {
     const site = group.site;
     const seq = ++navigation;
     setNavigating(id); setNote('');
+    let accepted = false;
     try {
       if (!project && name?.trim()) {
         const result = await request<{ workspace_id: string }>(site, { action: 'project', name: name.trim() });
+        accepted = true;
         const data = await refresh(id);
         project = data?.projects.find(p => p.workspace_id === result.workspace_id);
+        if (!project && current(site) && navigation === seq) setNote(where(site) + ' · 项目已创建，请刷新列表后打开。');
       }
       if (!project || !current(site) || navigation !== seq) return;
       const created = await request<Summary>(site, { action: 'create', workspace_id: project.workspace_id,
@@ -262,7 +265,14 @@ export function createWorkbench() {
       const data = await refresh(id);
       if (data && current(site) && seq === navigation) await open(id, created);
     } catch (error) {
-      if (current(site) && navigation === seq) setNote(where(site) + ' · ' + (error instanceof Error ? error.message : '新建失败'));
+      if (!current(site) || navigation !== seq) return;
+      if (error instanceof Unavailable && !error.status) {
+        // A lost create response may already have committed. Reconcile via
+        // the ordinary read-only list; never issue another create here.
+        setNote(where(site) + (accepted ? ' · 项目已创建，会话状态待核实。' : ' · 未收到创建回执。') +
+          '请先核对列表，避免重复新建。');
+        await refresh(id);
+      } else setNote(where(site) + ' · ' + (error instanceof Error ? error.message : '新建失败'));
     } finally { if (navigation === seq) setNavigating(''); }
   }
 

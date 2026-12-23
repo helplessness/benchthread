@@ -1,6 +1,6 @@
 import { namedSite } from '../siteSession';
 import { createSiteDraft } from './composer/SiteDraft';
-import LocalDrafts from './composer/LocalDrafts';
+import LocalDrafts, { DraftBoxButton } from './composer/LocalDrafts';
 import { desktopPrincipal, openSessionEditor, type TextReservation } from '../stores/desktopDraft';
 import {confirmAction} from './FeedbackDialog';
 import { createGuidanceQueue } from './composer/createGuidanceQueue';
@@ -304,7 +304,7 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
     if (desktopPrincipal() && workspace_id && session?.session_id && selectedRuntimeId() === 'tcode-native') {
       return { session_id: session.session_id, workspace_id };
     }
-  });
+  }, () => desktopPermissionMode() === 'full' && !permissionPending());
   const allModels = createMemo(() => [...models(), ...siteModels.options()]);
   const nativeModelCatalog = () => nativeModelCatalogSession() === (sessionStore.currentSessionId() || '')
     ? models() : undefined;
@@ -457,6 +457,10 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
     return untrack(() => openSessionEditor(key, workspace, sid,
       text => composerDrafts.restoreText(key, text), composerDrafts.get(key).text));
   });
+  const [draftBoxOpen, setDraftBoxOpen] = createSignal(false);
+  const [draftCount, setDraftCount] = createSignal(0);
+  const draftBoxId = createUniqueId();
+  createEffect(on(editor, () => { setDraftBoxOpen(false); setDraftCount(0); }));
   const stagedTickets = new Map<string, TextReservation>();
   const reserve = async (kind: TextReservation['kind'], message: string, requestId: string) => {
     const local = editor(), key = draftKey();
@@ -1797,16 +1801,21 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
         </div>
         <Show when={manualTextareaHeight() !== null}><button type="button" class="text-[10px]" onClick={resetManualTextareaHeight}>恢复默认高度</button></Show>
       </div>
-      <siteDraft.Controls/>
-      <Show when={editor()} keyed>{local => <LocalDrafts editor={local}
-        hidden={[...stagedGuidanceItems().map(item => item.id), ...liveSiteRequests()]}
-        append={text => setInput(value => [value, text].filter(Boolean).join('\n\n'))}/>}</Show>
       <form onSubmit={handleSubmit} class="mx-auto max-w-6xl">
+        <siteDraft.Controls/>
+        <Show when={editor()} keyed>{local => <LocalDrafts editor={local}
+          id={draftBoxId} open={draftBoxOpen()} count={setDraftCount} close={() => setDraftBoxOpen(false)}
+          hidden={[...stagedGuidanceItems().map(item => item.id), ...liveSiteRequests()]}
+          append={text => {
+            setInput(value => [value, text].filter(Boolean).join('\n\n'));
+            queueMicrotask(() => { if (textareaRef) { autoSizeTextarea(textareaRef); textareaRef.focus(); } });
+          }}/>}</Show>
         <SitePanel models={siteModels} />
         <Show when={!sessionStore.isRunning() && modelTurnBlock() && !(modelTurnBlock() === 'site' && siteModels.selected())}>
           <div class="mb-2 flex flex-wrap items-center justify-between gap-x-3 rounded-lg border px-3 text-sm"
             style={{ color: 'var(--tcode-text)', 'border-color': 'var(--tcode-border)', background: 'var(--tcode-surface)' }}>
             <span role="status" class="py-2">{modelTurnBlock() === 'site' ? siteModels.warning() : modelsLoading() ? '正在确认可用模型…'
+              : modelTurnBlock() === 'empty' && siteModels.options().length ? '请在下方选择站点模型，或添加本机模型。'
               : modelLoadError() ? '暂时无法加载模型列表。消息草稿已保留，请重试。'
               : modelTurnBlock() === 'empty' ? '没有可用的对话模型。请在设置中添加模型，或在 tcode.json 中填写实际模型 ID。'
               : '尚未确认可用模型，请重新加载模型列表。'}</span>
@@ -2343,8 +2352,16 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
             <div class="composer-tools-left">
               <ComposerAttachmentButton open={showUpload()} controls={uploadPanelId} onClick={() => {
                 if (siteModels.pending()) siteModels.settle();
+                setDraftBoxOpen(false);
                 if (!calculating()) setShowUpload(!showUpload());
               }} />
+              <Show when={editor()}>
+                <DraftBoxButton id={draftBoxId} open={draftBoxOpen()} count={draftCount()} toggle={() => {
+                  if (siteModels.pending()) siteModels.settle();
+                  setShowUpload(false);
+                  setDraftBoxOpen(value => !value);
+                }}/>
+              </Show>
               <button
                 type="button"
                 onClick={() => setSketchSessionId(sessionStore.currentSessionId() || '')}

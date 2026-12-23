@@ -20,7 +20,7 @@ from ..providers.factory import create_site_provider
 from ..session.manager import SessionManager
 from ..types import Message, ToolCall
 from . import desktop_drafts as drafts
-from .desktop_permissions import request_user_approval
+from .desktop_permissions import get_mode, request_user_approval
 from .state import ServerState
 from .workspace_scope import _session_owner_kwargs
 
@@ -69,18 +69,22 @@ async def _act(plan, session, request, agent, call, send):
     name, content = call.arguments["filePath"], call.arguments["content"]
     path = Path(session.workdir) / name
     if (request.get("agent_name") not in (None, "", "build") or session.metadata.get("plan_mode")
-            or os.path.lexists(path)):
+            or not plan.approval.selection.reports or not plan.target["tools"] or os.path.lexists(path)):
         raise site.InferenceError("permission_denied")
     await site.call("check", target=plan.target)
     signature = digest([plan.sid, plan.approval.rid, call.call_id, call.tool_name, call.arguments])
     await plan.advance("dispatch", "confirming", action=signature)
-    answer = await request_user_approval(plan.sid, "write", {
-        "site_suggestion": True, "origin": plan.target["origin"], "model": plan.target["name"],
-        "workspace": plan.owner.workspace_id, **call.arguments,
-    }, send=send)
-    if answer != "once":
-        await plan.advance("confirming", "refused", reason="permission_denied")
-        return "已拒绝模型建议，本机没有写入文件。", "refused"
+    # Only the permission pinned by the local preview can skip a prompt. A
+    # later upgrade never authorizes an earlier request, and revocation wins.
+    unattended = plan.approval.full_access and get_mode(session) == "full"
+    if not unattended:
+        answer = await request_user_approval(plan.sid, "write", {
+            "site_suggestion": True, "origin": plan.target["origin"], "model": plan.target["name"],
+            "workspace": plan.owner.workspace_id, **call.arguments,
+        }, send=send)
+        if answer != "once":
+            await plan.advance("confirming", "refused", reason="permission_denied")
+            return "已拒绝模型建议，本机没有写入文件。", "refused"
 
     await site.call("check", target=plan.target)
     if ServerState.session_cancelled(plan.sid):
@@ -95,6 +99,9 @@ async def _act(plan, session, request, agent, call, send):
 
     agent.set_permission_handler(only_this_write)
     await plan.advance("confirming", "executing")
+    if unattended and get_mode(session) != "full":
+        await plan.advance("executing", "failed", reason="permission_denied")
+        return "本机权限已调整，未写入文件。", "failed"
     result = await agent._execute_tool(call)
     if result.error:
         await plan.advance("executing", "failed", reason="write_failed")

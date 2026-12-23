@@ -11,6 +11,7 @@ from fastapi import HTTPException, Response
 from test_drafts import page, seed, read, change, _hash, claim
 from tcode_agent.providers import site
 from tcode_agent.server import desktop_inference as api, inference_turn as turns
+from tcode_agent.server import desktop_permissions
 from tcode_agent.server.state import ServerState
 from tcode_agent.session.manager import SessionManager
 
@@ -55,6 +56,8 @@ def desktop_turn(desktop, monkeypatch):
                 return {"status": "completed"}
             assert action == "send"
             p.sent.append(body)
+            if hasattr(p, "during_inference"):
+                p.during_inference()
             await frame(dict(type="accepted", seq=1, inference_id=rid))
             if hasattr(p, "error"):
                 await frame(dict(type="error", reason_code=p.error, seq=2, inference_id=rid))
@@ -107,6 +110,70 @@ def execute(p):
 
 def status(p):
     return RUN(api.status(p.req, api.Lookup(**SCOPE, request_id=p.rid), Response()))
+
+
+def set_mode(p, mode):
+    desktop_permissions.set_mode(RUN(api._session(p.owner, "same")), mode)
+
+
+def test_full_local_mode_writes_one_report_without_a_second_prompt(desktop_turn):
+    p = desktop_turn
+    set_mode(p, "full")
+    p.allow = "reject"
+    approval(p)
+    execute(p)
+    assert len(p.sent) == 1 and not p.approvals
+    if sys.platform == "darwin":
+        assert status(p)["status"] == "executed"
+        assert (p.path / "report.md").read_text() == "K06-REPORT"
+    else:
+        assert status(p)["status"] == "failed"
+    with pytest.raises(HTTPException):
+        execute(p)
+    assert len(p.sent) == 1
+
+
+@pytest.mark.parametrize("before,after", [("full", "ask"), ("ask", "full")])
+def test_local_permission_change_invalidates_a_pending_preview(desktop_turn, before, after):
+    p = desktop_turn
+    set_mode(p, before)
+    approval(p)
+    set_mode(p, after)
+    with pytest.raises(HTTPException):
+        execute(p)
+    assert not p.sent and not (p.path / "report.md").exists()
+
+
+def test_site_cannot_enable_full_access_in_a_preview(desktop_turn):
+    p = desktop_turn
+    approval(p)
+    set_mode(p, "full")
+    p.payload["site_turn"]["full_access"] = True
+    with pytest.raises(HTTPException):
+        execute(p)
+    assert not p.sent and not (p.path / "report.md").exists()
+
+
+def test_no_unattended_write_if_access_narrowed_while_streaming(desktop_turn):
+    p = desktop_turn
+    set_mode(p, "full")
+    session = RUN(api._session(p.owner, "same"))
+    p.during_inference = lambda: desktop_permissions.set_mode(session, "ask")
+    p.allow = "reject"
+    approval(p)
+    execute(p)
+    assert len(p.sent) == len(p.approvals) == 1
+    assert status(p)["status"] == "refused" and not (p.path / "report.md").exists()
+
+
+def test_full_access_never_overwrites_existing_reports(desktop_turn):
+    p = desktop_turn
+    set_mode(p, "full")
+    (p.path / "report.md").write_text("existing report")
+    approval(p)
+    execute(p)
+    assert not p.approvals and (p.path / "report.md").read_text() == "existing report"
+    assert status(p)["status"] == "failed"
 
 
 @pytest.mark.parametrize("decision,state", [("once", "executed"), ("reject", "refused")])

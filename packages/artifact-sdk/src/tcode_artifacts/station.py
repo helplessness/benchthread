@@ -1,6 +1,7 @@
 """Optional exchange for a registered execution service. No user credential on the worker."""
 
 import hmac
+import ssl
 import time
 
 import httpx
@@ -41,7 +42,7 @@ def obtain(base, key, execution, gateway, *, transport=None, lookup=False):
 class StationTasks:
     """Administrator-pinned file service for one gateway. No routing input from tools."""
 
-    def __init__(self, base, key, target, service, *, exchange=None, transport=None):
+    def __init__(self, base, key, target, service, *, exchange=None, transport=None, ca_pem=None):
         from urllib.parse import urlsplit
         from .client import _identifier
         url = urlsplit(base)
@@ -52,10 +53,28 @@ class StationTasks:
         self.base, self._key = base.rstrip('/'), key
         self.service, self.target = _identifier(service), _identifier(target)
         self.exchange, self.transport = exchange, transport
+        self._tls = None
+        if ca_pem is not None:
+            require(url.scheme == 'https' and transport is None and isinstance(ca_pem, str)
+                    and len(ca_pem) <= 32768 and ca_pem.strip().startswith('-----BEGIN CERTIFICATE-----')
+                    and ca_pem.strip().endswith('-----END CERTIFICATE-----') and 'PRIVATE KEY' not in ca_pem,
+                    403, 'invalid_station_ca')
+            try:
+                self._tls = ssl.create_default_context(cadata=ca_pem)
+            except (ValueError, ssl.SSLError):
+                raise Problem(403, 'invalid_station_ca') from None
+            require(self._tls.cert_store_stats()['x509_ca'] > 0, 403, 'invalid_station_ca')
+
+    def _transport(self):
+        # The ticket client closes its transport. Each subsequent ticket and
+        # file lease gets its own connection pool with the same private CA.
+        if self._tls is None:
+            return self.transport
+        return httpx.HTTPTransport(verify=self._tls, trust_env=False)
 
     def ticket(self, execution, gateway, request, *, expected=None, lookup=False):
         from .space import digest
-        reply = obtain(self.base, self._key, execution, gateway, transport=self.transport, lookup=lookup)
+        reply = obtain(self.base, self._key, execution, gateway, transport=self._transport(), lookup=lookup)
         item = reply.get('assignment')
         require(isinstance(item, dict) and item.get('target') == self.target
                 and item.get('service') == self.service and item.get('gateway') == gateway
@@ -78,7 +97,7 @@ class StationTasks:
                     409, 'wrong_assignment')
             return ref, None
         io = ArtifactIO(self.base, token=reply['credential'], service_id=self.service,
-                        services={}, timeout=20, transport=self.transport)
+                        services={}, timeout=20, transport=self._transport())
         files = io.space(exchange=self.exchange)
         if files.scope != assignment['scope']:
             files.close()

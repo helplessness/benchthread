@@ -35,3 +35,34 @@ def test_application_client_short_lived_and_no_ambient_routes(monkeypatch):
 def test_application_client_denies_invalid_route_or_credential(url, token):
     with pytest.raises(ValueError):
         ArtifactIO.site_space(url, token=token, service_id="lab", transport=httpx.MockTransport(lambda r: pytest.fail()))
+
+
+def test_private_station_trust_is_per_route_and_per_client(monkeypatch):
+    import ssl
+    from pathlib import Path
+    import certifi
+    from tcode_artifacts.station import StationTasks
+
+    pem = Path(certifi.where()).read_text()
+    ca = '-----BEGIN CERTIFICATE-----' + pem.split('-----BEGIN CERTIFICATE-----', 1)[1].split(
+        '-----END CERTIFICATE-----', 1)[0] + '-----END CERTIFICATE-----'
+    make = lambda origin, **kw: StationTasks(origin, 'test-key', 'demo', 'lab', **kw)
+    site = 'https://10.1.2.3:8000'
+    for invalid in ('', False, '-----BEGIN CERTIFICATE-----bad-----END CERTIFICATE-----'):
+        with pytest.raises(Problem, match='invalid_station_ca'):
+            make(site, ca_pem=invalid)
+    with pytest.raises(Problem, match='invalid_station_ca'):
+        make('http://127.0.0.1', ca_pem=ca)
+    with pytest.raises(Problem, match='invalid_station_ca'):
+        make(site, ca_pem=ca, transport=object())
+    station = make(site, ca_pem=ca)
+    assert station._tls.check_hostname and station._tls.verify_mode == ssl.CERT_REQUIRED
+    assert station._tls.cert_store_stats()['x509_ca'] == 1
+    assert make(site)._transport() is None
+    seen = []
+    def pool(**args):
+        seen.append(args)
+        return object()
+    monkeypatch.setattr(httpx, 'HTTPTransport', pool)
+    assert station._transport() is not station._transport()
+    assert seen == [dict(verify=station._tls, trust_env=False)] * 2

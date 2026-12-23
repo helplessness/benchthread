@@ -19,7 +19,7 @@ from ..file_lock import StateLockBusy
 from ..protocol.inference import ID, Strict, canonical, decode
 from ..providers import site
 from ..session.manager import SessionManager
-from . import desktop_drafts as drafts, workdirs
+from . import desktop_drafts as drafts, desktop_permissions, workdirs
 from .auth import require_current_user
 from .inference_sources import Selection, assemble, available_history
 from .state import ServerState
@@ -71,6 +71,7 @@ class Approval(Preview):
     rid: str = Field(pattern=ID)
     expires: int
     revision: int = Field(ge=0)
+    full_access: bool
     proof: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
@@ -206,6 +207,7 @@ async def preview(request: Request, payload: Preview, response: Response):
     _verify(not ServerState.is_running(sid))
     revision = session.current_revision
     approved = Approval(**payload.model_dump(), rid=uuid.uuid4().hex, revision=revision,
+                        full_access=desktop_permissions.get_mode(session) == "full",
                         expires=int(time.time()) + 180, proof="0"*64)
     try:
         body, versions = await asyncio.to_thread(assemble, payload.selection, session, owner, approved.rid, target)
@@ -236,6 +238,7 @@ class Plan:
         body, versions = await asyncio.to_thread(assemble, p.selection, session, self.owner, p.rid, self.target)
         _verify(await current_choice(self.owner, self.sid) == (p.epoch, self.target)
                 and time.time() < p.expires and expected == session.current_revision
+                and p.full_access == (desktop_permissions.get_mode(session) == "full")
                 and hmac.compare_digest(p.proof, _proof(self.gate, p, self.target, body, versions)))
         return body
 

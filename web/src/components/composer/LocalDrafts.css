@@ -1,0 +1,67 @@
+[data-composer] .composer-tools-left > button.draft-box-trigger {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 5px;
+  width: auto;
+  min-width: 36px;
+  height: 36px;
+  padding-inline: 9px;
+  border: 1px solid var(--tcode-border);
+  border-radius: 10px;
+  color: var(--tcode-text);
+  background: var(--tcode-surface);
+  font-size: 12px;
+}
+.draft-box-trigger svg { width: 18px; height: 18px; }
+.draft-box-trigger b {
+  padding-inline: 4px;
+  font-size: 11px;
+  line-height: 16px;
+  border-radius: 8px;
+  color: var(--tcode-primary-strong);
+  background: color-mix(in srgb, currentColor 11%, var(--tcode-surface));
+}
+[data-composer] .composer-tools-left > .draft-box-trigger:is(:hover, [aria-expanded=true]) {
+  color: var(--tcode-primary-strong);
+  border-color: currentColor;
+}
+.draft-box:not([hidden]) {
+  display: grid;
+  gap: 5px;
+  max-height: min(240px, 30dvh);
+  overflow: auto;
+  margin: 6px 0;
+  padding: 7px 12px;
+  border: 1px solid var(--tcode-border);
+  border-radius: 14px;
+  background: var(--tcode-surface);
+}
+.draft-box-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; justify-content: space-between; }
+.draft-box-state { margin-inline-start: auto; overflow-wrap: anywhere; }
+.draft-box :is(button,select) { min-height: 28px; color: var(--tcode-primary-strong); font-weight: 500; }
+.draft-box button:hover:enabled { text-decoration: underline; text-underline-offset: 3px; }
+.draft-box button:disabled { opacity: .55; }
+.draft-box textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 58px;
+  max-height: 14dvh;
+  border: 1px solid var(--tcode-border);
+  border-radius: 9px;
+  background: transparent;
+  padding: 8px;
+  color: var(--tcode-text);
+  font-size: 14px;
+  line-height: 1.45;
+}
+.draft-box textarea:focus { outline: 1px solid var(--tcode-primary-strong); }
+@container composer (max-width: 520px) {
+  .draft-box-trigger > span { display: none; }
+  .draft-box-trigger b { position: absolute; top: -6px; right: -5px; }
+}
+@container composer (max-width: 315px) {
+  .composer-toolbar:has(.draft-box-trigger) { flex-wrap: wrap; }
+}

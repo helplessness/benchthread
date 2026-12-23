@@ -237,7 +237,9 @@ function transport(root, { resolve = lookup, localFixture = false } = {}) {
         '该内网地址尚未获准。请向管理员索取本站的信任配置');
       expect(rule.ca, '请先配置本站的内网证书');
     }
-    const timer = AbortSignal.timeout(stream ? 195000 : 12000);
+    // A pinned private host may sit behind a slow VPN. Do not retry writes
+    // when the response is late. A caller's shorter budget still wins.
+    const timer = AbortSignal.timeout(stream ? 195000 : literal ? 24000 : 12000);
     const guard = signal ? AbortSignal.any([signal, timer]) : timer;
     guard.throwIfAborted();
     try {

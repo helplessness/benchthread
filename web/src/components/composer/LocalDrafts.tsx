@@ -1,4 +1,5 @@
-import { For, Show, createSignal, onCleanup } from 'solid-js';
+import { For, Show, createEffect, createSignal, on, onCleanup } from 'solid-js';
+import './LocalDrafts.css';
 import { DesktopEditor } from '../../stores/desktopDraft';
 import { confirmAction } from '../FeedbackDialog';
 
@@ -42,51 +43,90 @@ export function PendingDrafts(props: { editor: DesktopEditor; hidden?: string[] 
   </>;
 }
 
+
+export function DraftBoxButton(props: {
+  id: string; open: boolean; count: number; toggle: () => void;
+}) {
+  return <button type="button" class="draft-box-trigger" aria-expanded={props.open}
+    aria-controls={props.id} title={props.open ? '收起草稿箱' : '草稿箱'}
+    aria-label={props.count ? '草稿箱，' + props.count + ' 份草稿' : '草稿箱'} onClick={props.toggle}>
+    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M6 5h12M8 2h8M5 8h14l3 7v5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-5z"/>
+      <path d="M2 15h6l2 3h4l2-3h6"/>
+    </svg>
+    <span>草稿箱</span>
+    <Show when={props.count > 0}><b>{props.count}</b></Show>
+  </button>;
+}
+
 export default function LocalDrafts(props: {
   editor: DesktopEditor; append: (text: string) => void; hidden: string[];
+  id: string; open: boolean; close: () => void; count: (n: number) => void;
 }) {
   const editor = props.editor;
   const [note, setNote] = createSignal<DesktopEditor>();
   const [text, setText] = createSignal('');
+  const [switching, setSwitching] = createSignal(false);
+  const ids = () => note()?.snapshot()?.drafts ?? editor.snapshot()?.drafts ?? [];
+  let field: HTMLTextAreaElement | undefined;
+  let disposed = false;
   const switchTo = async (id = '') => {
+    if (switching()) return;
     const old = note();
     if (old) {
-      try { await old.flush(); } catch { return; }
-      if (old !== note()) return;
+      setSwitching(true);
+      try { await old.flush(); } catch { return; } finally { setSwitching(false); }
+      if (disposed || old !== note()) return;
       old.dispose();
     }
     setText('');
     setNote(new DesktopEditor(editor.workspace, '', setText, id));
+    queueMicrotask(() => field?.focus());
   };
+  createEffect(() => props.count(ids().length));
+  createEffect(on(() => props.open, open => {
+    if (open && !note()) void switchTo(ids()[0]);
+    if (!open && note()) void note()!.flush().catch(() => {});
+  }));
   onCleanup(() => {
+    disposed = true;
     const old = note();
     if (old) void old.flush().catch(() => {}).finally(() => old.dispose());
   });
-  const ids = () => note()?.snapshot()?.drafts ?? editor.snapshot()?.drafts ?? [];
-  return <div data-local-drafts class="mx-auto max-w-6xl text-xs" style={{ color: 'var(--tcode-text-muted)' }}>
+  return <div data-local-drafts class="text-xs" style={{ color: 'var(--tcode-text-muted)' }}>
     <PendingDrafts editor={editor} hidden={props.hidden}/>
-    <div class="flex flex-wrap items-center justify-end gap-2">
-      <SaveState editor={editor}/>
-      <details class="group min-w-0 open:w-full" onToggle={event => {
-        if (event.currentTarget.open && !note()) void switchTo();
+    <div class="flex flex-wrap items-center justify-end gap-2"><SaveState editor={editor}/></div>
+    <section id={props.id} class="draft-box" aria-label="草稿箱" hidden={!props.open}
+      onKeyDown={event => {
+        if (event.key === 'Escape' && !event.isComposing) { event.stopPropagation(); props.close(); }
       }}>
-        <summary class="cursor-pointer text-right">项目草稿{ids().length ? ' · ' + ids().length : ''}</summary>
-        <Show when={note()} keyed>{active => <div class="my-2 grid gap-2">
-          <div class="flex flex-wrap items-center gap-3">
-            <button type="button" onClick={() => void switchTo()}>新建文字稿</button>
-            <For each={ids()}>{id =>
-              <button type="button" aria-pressed={active.snapshot()?.draft_id === id}
-                class="aria-pressed:underline" onClick={() => void switchTo(id)}>稿件 {id.slice(0, 6)}</button>
-            }</For>
-            <SaveState editor={active}/>
-          </div>
-          <textarea rows="3" aria-label="本机项目文字稿" value={text()}
-            class="w-full resize-y rounded-lg border bg-transparent p-2" style={{ 'border-color':'var(--tcode-border)', color:'var(--tcode-text)' }}
-            placeholder="仅保存文字，不创建会话或上传附件"
-            onInput={event => { setText(event.currentTarget.value); active.edit(text()); }}/>
-          <button type="button" disabled={!text()} onClick={() => props.append(text())}>复制到当前输入框</button>
-        </div>}</Show>
-      </details>
-    </div>
+      <Show when={note()} keyed>{active => <>
+        <div class="draft-box-row">
+          <Show when={ids().length}>
+            <select aria-label="选择草稿" disabled={switching()} value={active.snapshot()?.draft_id ?? ''}
+              onChange={e => { const id = e.currentTarget.value; e.currentTarget.value = active.snapshot()?.draft_id ?? ''; void switchTo(id); }}>
+              <Show when={!ids().includes(active.snapshot()?.draft_id ?? '')}>
+                <option value={active.snapshot()?.draft_id ?? ''} disabled>新草稿</option>
+              </Show>
+              <For each={ids()}>{(id, i) => <option value={id}
+                selected={active.snapshot()?.draft_id === id}>草稿 {ids().length - i()}</option>}</For>
+            </select>
+          </Show>
+          <button type="button" disabled={switching()} onClick={() => void switchTo()}>＋ 新建</button>
+          <div class="draft-box-state"><SaveState editor={active}/></div>
+          <button type="button" aria-label="收起草稿箱" onClick={props.close}>收起</button>
+        </div>
+        <textarea ref={field} rows="3" aria-label="草稿正文" value={text()} disabled={switching()}
+          placeholder="写下想法，自动保存到本机当前项目"
+          onInput={event => { setText(event.currentTarget.value); active.edit(text()); }}/>
+        <div class="draft-box-row">
+          <span>仅本机 · 自动保存</span>
+          <button type="button" disabled={!text() || switching()} onClick={() => {
+            props.append(text()); props.close();
+          }}>复制到输入框</button>
+        </div>
+      </>}</Show>
+    </section>
   </div>;
 }

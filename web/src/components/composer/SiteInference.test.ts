@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { selectedPixels } from './SiteImageSelection';
-import { receiptSummary, textConsentKey } from './SiteInference';
+import { directText, receiptSummary, textConsentKey } from './SiteInference';
 
 type Context = Parameters<typeof textConsentKey>[0];
 type View = Parameters<typeof textConsentKey>[1];
@@ -75,4 +75,22 @@ it('separates a successful remote inference from a failed local step and preserv
   expect(receiptSummary({ status: 'completed', remote_status: 'completed' })).toBe('已完成');
   expect(receiptSummary({ status: 'refused', remote_status: 'completed' })).toContain('本机已拒绝');
   expect(receiptSummary({ status: 'failed', remote_error: 'unavailable' })).not.toContain('站点已完成');
+});
+
+it('full access follows the selected recipient and applies to newly typed text alone', () => {
+  const v = preview('plain'), d = draft('plain');
+  const choice = { selected: v.target, epoch: 'current' };
+  v.approval.full_access = true;
+  expect(directText(d, v, choice, true)).toBe(true);
+  expect(directText(d, v, choice, false)).toBe(false);
+  expect(directText(d, { ...v, approval: { ...v.approval, full_access: false } }, choice, true)).toBe(false);
+  expect(directText(d, { ...v, target: { ...v.target, account: 'different' } }, choice, true)).toBe(false);
+  expect(directText({ ...d, files: [{} as Context['files'][number]] }, v, choice, true)).toBe(false);
+  expect(directText(d, { ...v, messages: [...v.messages, v.messages[1]] }, choice, true)).toBe(false);
+  expect(directText({ ...d, message: 'with implicit context' }, v, choice, true)).toBe(false);
+  v.approval.full_access = false;
+  const grant = { key: textConsentKey(d, v, choice.epoch)!, reports: true };
+  expect(directText(d, v, choice, false)).toBe(false);
+  expect(directText(d, v, choice, false, grant)).toBe(true);
+  expect(directText(d, v, { ...choice, epoch: 'new' }, false, grant)).toBe(false);
 });

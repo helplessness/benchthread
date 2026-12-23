@@ -15,7 +15,7 @@ type Catalog = Choice & { groups: Group[] };
 type Context = { text: string; files: AttachedFile[]; message: string; request_id: string; allowReports: boolean };
 type TextConsent = { key: string; reports: boolean };
 type View = {
-  approval: { rid: string; proof: string }; target: Target;
+  approval: { rid: string; proof: string; full_access?: boolean }; target: Target;
   messages: { role: string; content: string; image?: string }[];
   history: Record<string, string>; tools: { name: string; description: string }[];
 };
@@ -91,13 +91,24 @@ function preview(scope: Scope, choice: Choice, context: Context, reports: boolea
     message: context.message, request_id: context.request_id, selection: { files, text: context.text, reports, history } });
 }
 
-export function createSiteModels(scope: () => Scope | undefined) {
+// Full local access does not extend to files, history or a newly introduced
+// recipient. Bind ordinary Enter-to-send to the visible, verified model.
+export function directText(context: Context, view: View, choice: Choice, full: boolean, grant?: TextConsent) {
+  if (!choice.selected || view.approval.full_access !== full) return false;
+  const key = textConsentKey(context, view, choice.epoch);
+  if (!key || key !== textConsentKey(context, { ...view, target: choice.selected }, choice.epoch)) return false;
+  return grant ? key === grant.key : full;
+}
+
+export function createSiteModels(scope: () => Scope | undefined, fullAccess: () => boolean = () => false) {
   const key = createMemo(() => JSON.stringify(scope()));
   const [data, setData] = createSignal<Catalog>();
   const [problem, setProblem] = createSignal('');
   // Ephemeral and per open composer. Never put a grant in the saved draft,
   // the database, local storage, or the cross-window connection record.
   const [consent, remember] = createSignal<TextConsent>();
+  const [askForText, setAskForText] = createSignal(false);
+  const direct = () => !!consent() || (fullAccess() && !askForText());
   const [receipt, setReceipt] = createSignal<Receipt>();
   const [pending, setPending] = createSignal<Context>();
   const [catalogKey, setCatalogKey] = createSignal('');
@@ -190,16 +201,17 @@ export function createSiteModels(scope: () => Scope | undefined) {
     const args = scope(), choice = active(), grant = consent();
     if (complete || !args || !choice?.selected || blocked()) return;
     setReceipt(undefined);
-    if (grant && !context.files.length && context.message === context.text) {
+    if (direct() && !context.files.length && context.message === context.text) {
       // The editor can change during a local read. Another click, logout
       // or revocation must never complete an earlier pending request.
       const stamp = key(), token = ++checking;
-      const view = await preview(args, choice, context, grant.reports, []).catch(() => undefined);
+      const reports = grant?.reports ?? (context.allowReports && choice.selected.tools);
+      const view = await preview(args, choice, context, reports, []).catch(() => undefined);
       if (token !== checking || grant !== consent() || key() !== stamp || active()?.epoch !== choice.epoch ||
           blocked() || selected()?.ref !== choice.selected.ref) return;
-      if (view && view.target.ref === choice.selected.ref && textConsentKey(context, view, choice.epoch) === grant.key)
-        return view.approval;
+      if (direct() && view && directText(context, view, choice, fullAccess(), grant)) return view.approval;
       remember(undefined);
+      setAskForText(true);
     }
     ++checking;
     return new Promise<View['approval'] | undefined>(resolve => {
@@ -207,6 +219,11 @@ export function createSiteModels(scope: () => Scope | undefined) {
       setPending(context);
     });
   }
+  createEffect(() => {
+    fullAccess();
+    key();
+    untrack(() => { setAskForText(false); resetConsent(); });
+  });
   createEffect(() => {
     key();
     untrack(() => {
@@ -227,7 +244,9 @@ export function createSiteModels(scope: () => Scope | undefined) {
     });
   });
   return { selected, missing, blocked, options, groups, confirm, pending, active, refresh, select, lookup,
-    receipt, scope, settle, consent, remember, resetConsent, warning: () => problem() || (missing()
+    receipt, scope, settle, direct, fullAccess,
+    stopDirect() { setAskForText(true); resetConsent(); },
+    remember(value: TextConsent) { setAskForText(false); remember(value); }, warning: () => problem() || (missing()
       ? errors[groups().find(g => g.site === selected()?.site)?.error || ''] || '原站点或模型不可用，已保留选择。请重新登录、刷新或手动更换模型。'
       : '正在核对此会话的模型…') };
 }
@@ -253,11 +272,11 @@ export function SitePanel(props: { models: Models }) {
       <Show when={m.pending()} keyed fallback={<>
         <div class="site-delivery-line">
           <span class="site-address" title={groupName(target()) + ' · ' + target().recipient}>
-            本机会话 · 发给 {target().label} 的 {target().name}（{new URL(target().origin).host}）
+            本机 · {target().label} / {target().name}（{new URL(target().origin).host}）
           </span>
-          <Show when={m.consent()}>
+          <Show when={m.direct()}>
             <button type="button" class="site-link" title="恢复逐条确认，也可选择历史消息"
-              onClick={m.resetConsent}>纯文字直发中 · 关闭</button>
+              onClick={m.stopDirect}>文字直发 · 关闭</button>
           </Show>
           <Show when={!m.blocked()} fallback={
             <button type="button" class="site-link" onClick={() => void m.refresh()}>重新加载模型</button>
@@ -289,7 +308,6 @@ function Review(props: { context: Context; models: Models }) {
   const scope = m.scope()!;
   const [view, setView] = createSignal<View>();
   const hasFiles = context.files.length > 0;
-  const [direct, setDirect] = createSignal(false);
   const [expanded, setExpanded] = createSignal(false);
   const [history, setHistory] = createSignal<string[]>([]);
   const [reports, setReports] = createSignal(context.allowReports && target.tools);
@@ -322,11 +340,11 @@ function Review(props: { context: Context; models: Models }) {
   });
 
   const grantKey = () => !history().length && view() ? textConsentKey(context, view()!, choice.epoch) : undefined;
-  function send() {
+  function send(direct = false) {
     const current = view(), key = grantKey();
-    if (!current || !ready() || m.pending() !== context || choice.epoch !== m.active()?.epoch ||
+    if (!current || !ready() || (direct && !key) || m.pending() !== context || choice.epoch !== m.active()?.epoch ||
         m.selected()?.ref !== target.ref || m.blocked()) return;
-    if (direct() && key) m.remember({ key, reports: reports() });
+    if (direct && key) m.remember({ key, reports: reports() });
     m.settle(current.approval);
   }
 
@@ -334,14 +352,18 @@ function Review(props: { context: Context; models: Models }) {
     <label class="flex cursor-pointer items-center gap-2">
       <input type="checkbox" checked={reports()} disabled={busy() || !view()}
         onChange={e => { setReports(e.currentTarget.checked); void update(); }}/>
-      允许建议新建报告，写入前须在本机单独批准
+      {view()?.approval.full_access ? '允许在本机新建报告，不覆盖已有文件' : '允许建议新建报告，写入前单独批准'}
     </label>
   </Show>;
   const fileNames = context.files.map(f => f.name).join('、');
   const approval = <>
     <button class="btn btn-sm site-cancel" type="button" title="取消并保留草稿" aria-label="取消并保留草稿" onClick={() => m.settle()}>取消</button>
-    <button class="btn btn-sm btn-primary" type="button" disabled={!ready()} onClick={send}>
-      {picture && context.files.length === 1 ? '发送消息和选区' : hasFiles ? '发送消息和附件' : direct() && grantKey() ? '同意并发送' : '仅发送本轮'}
+    <Show when={grantKey()}>
+      <button class="btn btn-sm" type="button" disabled={!ready()} onClick={() => send()}>仅此一次</button>
+    </Show>
+    <button class="btn btn-sm btn-primary" type="button" disabled={!ready()} onClick={() => send(!!grantKey())}
+      title={grantKey() ? '本会话后续纯文字直接发送，附件始终单独确认' : undefined}>
+      {picture && context.files.length === 1 ? '发送消息和选区' : hasFiles ? '发送消息和附件' : grantKey() ? '本会话文字直发' : '仅发送本轮'}
     </button>
   </>;
   const progress = <>
@@ -362,7 +384,6 @@ function Review(props: { context: Context; models: Models }) {
         <For each={Object.entries(view()?.history || {})}>{([id, text]) =>
           <label class="mt-2 flex items-start gap-2 break-all">
             <input type="checkbox" disabled={busy()} checked={history().includes(id)} onChange={e => {
-              setDirect(false);
               setHistory(e.currentTarget.checked ? [...history(), id] : history().filter(key => key !== id));
               void update();
             }}/>{text}
@@ -397,12 +418,6 @@ function Review(props: { context: Context; models: Models }) {
       <span>{history().length ? '已选 ' + history().length + ' 条历史' : hasFiles ? '不带历史' : '仅本条消息'}</span>
       <button type="button" class="site-link" disabled={!!picture && !view()} aria-expanded={expanded()}
         onClick={() => setExpanded(!expanded())}>{expanded() ? '收起预览' : '查看发送内容'}</button>
-      <Show when={grantKey()}>
-        <label class="flex cursor-pointer items-center gap-1.5" title="切换会话、模型或账号后失效，附件始终单独确认">
-          <input type="checkbox" checked={direct()} disabled={busy()} onChange={e => setDirect(e.currentTarget.checked)}/>
-          本会话后续纯文字直接发送
-        </label>
-      </Show>
     </div>
     <footer>{approval}</footer>
     <Show when={picture}>{source => (
