@@ -34,10 +34,17 @@ export async function loginAgain(id: string, origin: string) {
   const site = knownSite(id, origin);
   if (!site || site.status !== 'reauth') return false;
   const result = await desktop?.siteAccount?.({ action: 'login', id, remember: site.remember });
+  const next = result?.sites ? result : await desktop?.siteAccount?.({ action: 'list' });
+  if (next?.sites) {
+    setChecked(next);
+    window.dispatchEvent(new Event('tcode:site-connections'));
+  }
   if (!result || result.error) throw Error(result?.error || '登录未完成');
-  setChecked(result);
-  window.dispatchEvent(new Event('tcode:site-connections'));
   return true;
+}
+
+export async function cancelLogin(id: string) {
+  await desktop?.siteAccount?.({ action: 'cancel', id });
 }
 
 export function monitorConnections() {
@@ -156,7 +163,11 @@ export default function SiteConnections(props: { onClose: () => void }) {
         <Show when={item.warning}><p class="site-error">原设备撤销未确认，请在该站点核对。</p></Show>
         <Show when={item.status === 'review'}><p>服务器身份已变化，已停止连接。核实新地址后再移除并重新添加。</p></Show>
         <div class="site-actions">
-          <Show when={item.status !== 'review'}>
+          <Show when={item.status !== 'review' && item.status !== 'authorizing'} fallback={
+            <Show when={item.status === 'authorizing'}>
+              <button disabled={busy()} onClick={() => void act({ action: 'cancel', id: item.id })}>取消登录</button>
+            </Show>
+          }>
             <button disabled={busy()} onClick={() => void act({ action: 'discover', origin: item.origin })}>
               {item.status === 'online' ? '切换账号或空间' : '登录'}</button>
             <button disabled={busy()} onClick={() => void act({ action: 'check', id: item.id })}>核对状态</button>

@@ -100,7 +100,8 @@ it('offers a single relevant next action while disconnected and never treats a c
   expect(state('reauth')).toEqual({ message: '实验室 需要登录', action: '登录' });
   expect(state('review').action).toBe('管理连接');
   expect(state('offline').action).toBe('重试');
-  expect(state('authorizing').action).toBe('');
+  expect(state('authorizing').action).toBe('取消登录');
+  expect(siteNotice('实验室', 'reauth', undefined, true, true).action).toBe('取消登录');
   expect(state('checking').action).toBe('');
   expect(state(undefined).action).toBe('管理连接');
   expect(siteNotice('实验室', 'online', { site: 's', label: '实验室', origin: 'https://lab.test',

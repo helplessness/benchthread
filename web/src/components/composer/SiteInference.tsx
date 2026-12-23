@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, untrack } from 'solid-js';
-import { knownSite, loginAgain, type Connection } from '../../desktop-app/SiteConnections';
+import { cancelLogin, knownSite, loginAgain, type Connection } from '../../desktop-app/SiteConnections';
 import SiteImageSelection, { type Crop } from './SiteImageSelection';
 import './SiteInference.css';
 import type { ModelOption } from '../../api/catalog';
@@ -263,7 +263,7 @@ type Models = ReturnType<typeof createSiteModels>;
 
 export function siteNotice(label: string, status: Connection['status'] | undefined, group: Group | undefined,
     loaded: boolean, busy: boolean) {
-  if (busy || status === 'authorizing') return { message: '请在浏览器完成登录', action: '' };
+  if (busy || status === 'authorizing') return { message: '请在浏览器完成登录', action: '取消登录' };
   if (status === 'review') return { message: label + ' 的身份已变化', action: '管理连接' };
   if (status === 'reauth') return { message: label + ' 需要登录', action: '登录' };
   if (status === 'checking' || !loaded) return { message: '正在连接 ' + label, action: '' };
@@ -292,7 +292,12 @@ export function SitePanel(props: { models: Models; choose: () => void }) {
   };
   async function recover() {
     const t = m.selected(), action = notice()?.action;
-    if (!t || !action || connecting()) return;
+    if (!t || !action) return;
+    if (action === '取消登录') {
+      await cancelLogin(t.site).catch(() => setFailure('未能取消，请重试'));
+      return;
+    }
+    if (connecting()) return;
     setFailure('');
     if (action === '管理连接') { window.dispatchEvent(new Event('tcode:manage-sites')); return; }
     if (action === '选择模型') { props.choose(); return; }
@@ -301,7 +306,8 @@ export function SitePanel(props: { models: Models; choose: () => void }) {
       if (action === '登录' && await loginAgain(t.site, t.origin)) return;
       await m.refresh();
     } catch (err) {
-      if (m.selected()?.ref === t.ref) setFailure(err instanceof Error ? err.message : '登录未完成');
+      if (m.selected()?.ref === t.ref && !(err instanceof Error && err.message.includes('取消')))
+        setFailure(action === '登录' ? '登录未完成，请重试' : '连接未完成，请重试');
     } finally { setConnecting(undefined); }
   }
   const issue = () => {
@@ -346,7 +352,7 @@ export function SitePanel(props: { models: Models; choose: () => void }) {
             </svg>
             <span>{failure() || state().message}</span>
             <Show when={state().action}>
-              <button type="button" disabled={!!connecting()} onClick={() => void recover()}>{state().action}</button>
+              <button type="button" disabled={connecting() === 'refresh'} onClick={() => void recover()}>{state().action}</button>
             </Show>
           </div>
         )}</Show>

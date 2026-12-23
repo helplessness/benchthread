@@ -1,0 +1,1 @@
+import{c as n,o as s,b as a}from"./AppErrorBoundary-B1q7A8oU.js";function c(){const[i,t]=n(typeof document>"u"?!0:document.visibilityState==="visible");return s(()=>{const e=()=>{t(document.visibilityState==="visible")};document.addEventListener("visibilitychange",e),a(()=>document.removeEventListener("visibilitychange",e))}),i}export{c};
