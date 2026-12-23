@@ -16,13 +16,19 @@ function expect(ok, message = '服务器响应无法核实') {
 }
 
 function canonical(value) {
-  const error = '请填写独立的 HTTPS 主机名，不含路径、账号或参数';
+  const error = '请填写 HTTPS 站点地址（域名或已获准的内网 IPv4），不含路径、账号或参数';
   expect(typeof value === 'string' && value.length <= 320 &&
     /^https:\/\/[^:/\\?#%@\s]+(?::[1-9]\d{0,4})?\/?$/iu.test(value) &&
     !/[\p{C}]/u.test(value), error);
   let url;
   try { url = new URL(value); } catch { throw new SiteError(error); }
   const name = url.hostname;
+  // WHATWG URL also accepts shortened, octal and Unicode IPv4 spellings.
+  // A literal may only name a dedicated LAN site, in exact dotted decimal form.
+  if (isIP(name) === 4) {
+    expect(value.slice(8).split(/[:/]/, 1)[0] === name && internal.check(name, 'ipv4'), error);
+    return url.origin;
+  }
   expect(name.length <= 253 && /\.[a-z][a-z0-9-]*$/.test(name) && !isIP(name) &&
     name.split('.').every(s => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(s)) &&
     !/(^|\.)(localhost|internal\.metadata|metadata\.google\.internal|metadata\.azure\.com|instance-data\.ec2\.internal)$/.test(name),
@@ -86,12 +92,23 @@ function policy(root, origin) {
   return rule;
 }
 
+// Only the operator's protected file can select a managed browser. No paths,
+// flags, authorization callbacks or browser IDs are accepted from the page.
+function browserBundle(root, url) {
+  const value = policy(root, new URL(url).origin)?.macOSBrowserBundleId;
+  if (value === undefined) return;
+  expect(typeof value === 'string' && value.length <= 160 &&
+    /^[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9][A-Za-z0-9-]*)+$/.test(value),
+    '请检查本站的浏览器配置');
+  return value;
+}
+
 function direct(url, ip, ca, route, method, payload, bearer, signal, stream) {
   return new Promise((resolve, reject) => {
     const agent = new https.Agent({ keepAlive: false, maxCachedSessions: 0 });
     agent.createConnection = (_, done) => {
       const socket = tls.connect({
-        host: ip, port: Number(url.port || 443), servername: url.hostname,
+        host: ip, port: Number(url.port || 443), servername: isIP(url.hostname) ? undefined : url.hostname,
         ca: ca || undefined, rejectUnauthorized: true, minVersion: 'TLSv1.2', signal,
         checkServerIdentity: (_, certificate) => tls.checkServerIdentity(url.hostname, certificate),
       });
@@ -214,11 +231,17 @@ function transport(root, { resolve = lookup, localFixture = false } = {}) {
       : /^\/(?:\.well-known|api)\/[A-Za-z0-9/-]+$/.test(route)));
     const rule = policy(root, origin);
     expect(!url.port || rule || +url.port >= 1024, '站点端口未获准');
+    const literal = isIP(url.hostname) === 4;
+    if (literal) {
+      expect(rule?.networks.length === 1 && rule.networks[0] === url.hostname + '/32',
+        '该内网地址尚未获准。请向管理员索取本站的信任配置');
+      expect(rule.ca, '请先配置本站的内网证书');
+    }
     const timer = AbortSignal.timeout(stream ? 195000 : 12000);
     const guard = signal ? AbortSignal.any([signal, timer]) : timer;
     guard.throwIfAborted();
     try {
-      const rows = await Promise.race([
+      const rows = literal ? [{ address: url.hostname }] : await Promise.race([
         resolve(url.hostname, { all: true, verbatim: false }),
         new Promise((_, reject) => guard.addEventListener('abort', () => reject(guard.reason), { once: true })),
       ]);
@@ -234,4 +257,4 @@ function transport(root, { resolve = lookup, localFixture = false } = {}) {
   };
 }
 
-module.exports = { transport, canonical, addresses, privateFile, SiteError, SiteTimeout, expect, computeRoute };
+module.exports = { transport, browserBundle, canonical, addresses, privateFile, SiteError, SiteTimeout, expect, computeRoute };

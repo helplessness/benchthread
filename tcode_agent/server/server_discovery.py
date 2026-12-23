@@ -40,6 +40,21 @@ def configured() -> bool:
     return bool(os.environ.get("TCODE_SITE_ORIGIN")) and os.getenv("TCODE_DESKTOP_MANAGED") != "1"
 
 
+_LAB_NETWORKS = tuple(ipaddress.ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+
+
+def _site_host(host: str, authority: str, mode: str) -> bool:
+    if len(host) > 253 or "." not in host or host.endswith(".localhost"):
+        return False
+    if re.search(r"\.[a-z][a-z0-9-]*$", host):
+        return all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", s) for s in host.split("."))
+    # Avoid addresses rewritten by browsers, including shorthand or IDNA.
+    if mode != "lab" or authority.partition(":")[0] != host:
+        return False
+    address = ipaddress.IPv4Address(host)
+    return str(address) == host and any(address in net for net in _LAB_NETWORKS)
+
+
 @lru_cache(maxsize=8)
 def _parse(origin, display, policy, proxy, mode):
     try:
@@ -49,9 +64,8 @@ def _parse(origin, display, policy, proxy, mode):
         if (url.scheme != "https" or url.username is not None or url.password is not None
                 or url.path not in ("", "/") or any(c in origin for c in "\\?#%")
                 or not origin.isprintable() or port == 0 or url.netloc.endswith(":")
-                or len(host) > 253 or "." not in host or not re.search(r"\.[a-z]", host)
-                or host.endswith(".localhost")
-                or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", s) for s in host.split("."))):
+                or (port is not None and not url.netloc.endswith(f":{port}"))
+                or not _site_host(host, url.netloc, mode)):
             raise ValueError
         if proxy:
             proxy = str(ipaddress.ip_address(proxy))

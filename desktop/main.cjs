@@ -19,11 +19,22 @@ const { modelSecrets, requestModelSettings } = require('./model-secrets.cjs');
 
 const { servicePreviewTarget, registerServicePreviewProtocol, openServicePreview } = require('./service-preview.cjs');
 
+// Operators can keep different installations in separate, private profiles.
+const selectedProfile = app.commandLine.getSwitchValue('user-data-dir');
+if (selectedProfile) {
+  const info = path.isAbsolute(selectedProfile) && fs.lstatSync(selectedProfile, { throwIfNoEntry: false });
+  if (!info || !info.isDirectory() || fs.realpathSync(selectedProfile) !== path.resolve(selectedProfile) ||
+      (process.getuid && (info.uid !== process.getuid() || info.mode & 0o077))) {
+    throw new Error('请为桌面配置指定本人独享的目录（权限 0700），并使用完整路径');
+  }
+}
+const profileDirectory = selectedProfile || path.join(app.getPath('appData'), 'TCode Desktop');
+
 // Maintenance has no renderer, computer broker, native permissions or retries.
 if (process.argv.includes('--maintenance-read-only')) {
   const project = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..');
   const args = process.argv.slice(process.argv.indexOf('--maintenance-read-only'));
-  const runtime = process.env.TCODE_DESKTOP_RUNTIME || path.join(app.getPath('appData'), 'TCode Desktop', 'local-v1');
+  const runtime = process.env.TCODE_DESKTOP_RUNTIME || path.join(profileDirectory, 'local-v1');
   const executable = app.isPackaged ? path.join(project, 'backend/tcode-backend') :
     process.env.TCODE_DESKTOP_PYTHON || path.join(project, '.desktop-venv/bin/python');
   if (!app.isPackaged) args.unshift('-B', '-m', 'tcode_agent.server.desktop_launcher');
@@ -38,7 +49,8 @@ if (process.argv.includes('--maintenance-read-only')) {
 registerServicePreviewProtocol(protocol);
 app.setName('TCode Desktop');
 // Keep desktop Chromium state separate from Electron and the Web runtime.
-app.setPath('userData', path.join(app.getPath('appData'), 'TCode Desktop'));
+app.setPath('userData', profileDirectory);
+if (selectedProfile) app.setPath('sessionData', profileDirectory);
 const projectRoot = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..');
 const computerNativePath = app.isPackaged ? path.join(process.resourcesPath, 'computer/preview-input.node')
   : path.join(__dirname, 'vendor/preview-input.node');
@@ -104,6 +116,16 @@ function getSiteConnections() {
     root: dataRoot, profile: siteProfile, secure: safeStorage,
     open(url) {
       requireInteractiveDesktop();
+      if (process.platform === 'darwin') {
+        const { browserBundle, SiteError } = require('./site-transport.cjs');
+        const bundle = browserBundle(dataRoot, url);
+        if (bundle) {
+          return new Promise((resolve, reject) => {
+            require('node:child_process').execFile('/usr/bin/open', ['-b', bundle, url], { timeout: 8000 },
+              error => error ? reject(new SiteError('无法打开本站指定的浏览器，请核对本机配置')) : resolve());
+          });
+        }
+      }
       return shell.openExternal(url);
     },
     async confirm({ origin: site, previous, user }) {

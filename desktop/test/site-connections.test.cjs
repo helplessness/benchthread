@@ -530,3 +530,32 @@ test('P6 a gateway outage is distinct from an expired login or a forbidden opera
   f.server(A).workbench = row => row;
   assert.equal((await open()).workspace.projects[0].name, 'demo');
 });
+
+test('Dedicated HTTPS LAN addresses require canonical IPv4, an exact network and a site CA', async t => {
+  const { transport, browserBundle } = require('../site-transport.cjs');
+  const origin = 'https://10.20.30.40:18663';
+  assert.equal(canonical(origin + '/'), origin);
+  assert.equal(canonical('HTTPS://192.168.2.1:443/'), 'https://192.168.2.1');
+  for (const name of ['https://010.20.30.40', 'https://10.20.30.40.', 'https://10.2',
+    'https://0x0A.1.1.1', 'https://168430081', 'https://１０.20.30.40', 'https://10.20.30.40:0443',
+    'https://127.0.0.1', 'https://169.254.169.254', 'https://100.100.100.200', 'https://1.1.1.1',
+    'http://10.20.30.40', 'https://[::ffff:10.20.30.40]']) assert.throws(() => canonical(name));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lan-origin-'));
+  t.after(() => fs.rmSync(root, { recursive: true }));
+  const grant = { origin, purpose: 'account', networks: ['10.20.30.40/32'] };
+  const install = rule => fs.writeFileSync(path.join(root,'site-trust.json'),
+    JSON.stringify({ version: 1, sites: [rule] }), { mode: 0o600 });
+  const send = transport(root, { resolve: () => assert.fail('literal was resolved') });
+  const discover = () => send(origin,'/.well-known/tcode-configuration');
+  await assert.rejects(discover(), /内网/);
+  install(grant);
+  await assert.rejects(discover(), /证书/);
+  const ca = require('node:tls').rootCertificates[0];
+  install({ ...grant, ca, networks: ['10.20.30.0/24'] });
+  await assert.rejects(discover(), /内网/);
+  install({ ...grant, ca, macOSBrowserBundleId: 'org.mozilla.firefox' });
+  assert.equal(browserBundle(root, origin+'/desktop-authorize?request=public'), 'org.mozilla.firefox');
+  assert.equal(browserBundle(root, 'https://lab.example.org/'), undefined);
+  install({ ...grant, ca, macOSBrowserBundleId: '/Applications/foo.app' });
+  assert.throws(() => browserBundle(root, origin), /浏览器/);
+});

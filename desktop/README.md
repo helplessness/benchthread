@@ -10,6 +10,30 @@ macOS arm64 独立 Python 后端和未签名 DMG 已经可以构建，不依赖�
 
 后端产物位于 `build/release/backend/`，DMG 位于 `desktop/release/`。当前完整流程、配置与发布边界见 [macOS 打包指南](../docs/gui/12-macos-dmg-packaging.md)。本页历史验证记录不是当前源码重打包证明。
 
+## 连接有专用内网地址的自建站
+
+在「管理服务器」填写完整 HTTPS 地址，点击「添加服务器」。核对站名和地址后，选择登录或使用邀请注册。在外部浏览器确认账号和空间。密码和邀请码只在站点页面填写。
+
+如果实验室没有域名，管理员可以在 lab 部署中把 `TCODE_SITE_ORIGIN` 设置成规范的私有 IPv4 地址和端口，例如 `https://10.20.30.40:9443`。保留身份认证和 TLS 反向代理，限制监听地址与可访问的客户端。服务器证书的 IP SAN 必须包含该地址。该地址只服务一个互信主体，同一 IP 的不同端口会共享浏览器 Cookie。公共部署仍使用专用域名。
+
+管理员分别给外部浏览器和桌面配置本站 CA。通过可信渠道收到 CA 公钥证书后核对指纹，切勿导入私钥。macOS 桌面的 `~/Library/Application Support/TCode Desktop/site-trust.json` 仅允许本人读写（0600）。在现有 `sites` 数组中追加本站的规则，保留已有配置。以下 `ca` 需替换成完整 PEM 字符串，换行在 JSON 中写作 `\n`。
+
+```json
+{
+  "version": 1,
+  "sites": [{
+    "origin": "https://10.20.30.40:9443",
+    "purpose": "account",
+    "networks": ["10.20.30.40/32"],
+    "ca": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----\n"
+  }]
+}
+```
+
+私有 IP 只接受该地址的单个 `/32`。未配置证书、地址或端口不符、证书过期都会阻止连接。不要在证书告警页继续。如果实验室 CA 仅部署在特定的浏览器，macOS 管理员可以在这条规则中加 `"macOSBrowserBundleId": "org.mozilla.firefox"` 等受管浏览器的标识。默认使用系统浏览器。该设置不接收路径和命令行参数。
+
+开发版可用 `./scripts/start_desktop.sh --user-data-dir=/完整路径` 为不同安装指定独立资料目录。先创建本人独享的真实目录（0700），将该安装的 `site-trust.json` 放在此处。每次重开使用同一目录。选择新目录会显示新的本机工作区，原目录保留。
+
 ## 打开方式
 
 这是 **Apple Silicon（arm64）源码开发版**，不支持 Intel Mac，不用先安装 Web 或启动 Web 后端。首次准备需要联网、本机已有 Python 3.12+（`python3`）、Node.js 22.12+/npm 和 `curl`、`tar`、`shasum`。从项目根目录先运行：

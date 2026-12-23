@@ -177,3 +177,22 @@ def test_trusted_proxy_origin_survives_second_admission(sites):
             assert client.post("/api/auth/login", headers=headers | override, json=data).status_code == 403
         assert client.post("/api/auth/login", headers=headers, json=data).status_code == 200
         assert client.post("/api/auth/login", headers=headers, json=data).status_code == 403
+
+def test_private_site_origin_is_dedicated_canonical_https():
+    import pytest
+    from tcode_agent.maintenance.paths import Blocked
+    from tcode_agent.server.server_discovery import _parse
+
+    def parse(authority, mode='lab'):
+        return _parse('https://' + authority, 'Lab', 'invite', '127.0.0.1', mode)
+    assert parse('10.20.30.40:18663').origin == 'https://10.20.30.40:18663'
+    assert parse('172.16.0.12:443').host == '172.16.0.12'
+    assert parse('192.168.1.180').host == '192.168.1.180'
+    assert parse('lab.example.org:8888').host == 'lab.example.org:8888'
+    for value in ('127.0.0.1', '169.254.169.254', '100.100.100.200', '1.1.1.1', '10.2',
+                  '[::ffff:10.20.30.40]', '10.20.30.40.', '0x0a.1.1.1', '010.20.30.40',
+                  '１０.20.30.40', '10.20.30.40:0443', '10.20.30.40:0', '10.20.30.40:65536'):
+        with pytest.raises(Blocked):
+            parse(value)
+    with pytest.raises(Blocked):
+        parse('10.20.30.40', 'public')
