@@ -1,82 +1,103 @@
 import { createRoot } from 'solid-js';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWorkbench } from './workbench';
 
 const station = vi.hoisted(() => vi.fn());
 vi.mock('./bridge', () => ({ desktop: { siteAccount: station } }));
-
 const site = { id: 'home', alias: 'campus', origin: 'https://campus.test', binding: 'a', instance: 'i',
-  subject: { email: 'a@test', tenant: 't' }, status: 'online', validUntil: Date.now() + 300000 };
-const item = { session_id: 'one', workspace_id: 'work', generation: 1, title: 'one', running: true };
+  subject: { userId:'a', email: 'a@test', tenant: 't' }, status: 'online', validUntil: Date.now() + 300000 };
+const item = { session_id: 'one', workspace_id: 'work', generation: 1, title: 'one', running: true, updated: 10 };
 const index = { projects: [{ ...item, sessions: [item] }] };
-const detail = { ...item, draft: { text: '', revision: 0, draft_id: 'd' }, chat_version: 'v', page: 'h', models: [],
-  messages: [{ id: 'm', role: 'user', text: 'message' }], before: null, model: '' };
-const reply = (workspace?: unknown) => ({ sites: [site], workspace });
+const url = 'http://127.0.0.1:32123';
+const response = { sites: [site], page: url, workspace: index };
+const hello = {kind:'ready',instance:'i',user:'a',tenant:'t',pages:['console','jobs']};
+
+async function opening() {
+  const h = createRoot(() => createWorkbench());
+  await h.sync();
+  await h.refresh(site.id);
+  await h.open(site.id, item);
+  const child = { postMessage: vi.fn() };
+  h.frames()[0].window = child as unknown as Window;
+  const event = (data: unknown, origin = url, source = child) => h.receive({ data, origin, source } as unknown as MessageEvent);
+  const confirm = () => event({kind:'opened', request: child.postMessage.mock.calls.slice(-1)[0]?.[0].request, ok:true});
+  return { h, child, event, confirm };
+}
 
 async function opened() {
-  const hub = createRoot(() => createWorkbench());
-  await hub.sync();
-  await hub.open(site.id, item);
-  expect(hub.view()?.detail.session_id).toBe('one');
-  hub.replace(hub.view()!, { text: 'unsent', dirty: true });
-  return hub;
+  const r = await opening();
+  await r.event(hello);
+  await r.confirm();
+  expect(r.h.view()?.detail.session_id).toBe('one');
+  return r;
 }
-const timeout = { error: 'timeout', retryable: true };
-
-describe('workspace connection recovery', () => {
+describe('installed Web selection', () => {
   beforeEach(() => {
-    station.mockReset().mockImplementation(async ({ action, command }) =>
-      reply(action === 'workspace' ? command ? { ...detail } : index : undefined));
+    vi.useFakeTimers(); vi.stubGlobal('window', globalThis);
+    station.mockReset().mockResolvedValue(response);
+  });
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  it('requires the exact child window and origin before disclosing even a station selection', async () => {
+    const {h, child,event,confirm} = await opening();
+    await event(hello,'https://campus.test');
+    await event(hello,url,{postMessage: vi.fn()});
+    expect(child.postMessage).not.toHaveBeenCalled();
+    await event(hello);
+    expect(child.postMessage.mock.calls.slice(-1)[0]?.[0]).toEqual({kind:'open',session_id:'one',workspace_id:'work',
+      generation:1,request:expect.any(Number)});
+    await event({kind:'opened',request:7,ok:true});
+    expect(h.view()).toBeUndefined();
+    h.local();
+    await confirm();
+    expect(h.active()).toBe('');
+  });
+  it.each([{user:'b'}, {tenant:'b'}, {instance:'other'}])('rejects a mismatched identity %j', async override => {
+    const {h,child,event} = await opening();
+    await event({...hello,...override});
+    expect(child.postMessage).not.toHaveBeenCalled();
+    expect(h.frames()).toHaveLength(0);
   });
 
-  it('keeps an already opened session on timeout and coalesces retries into owner reads', async () => {
-    const h = await opened();
-    station.mockResolvedValueOnce(timeout);
-    await h.read(h.view()!);
+  it('does not issue reads of chat or replace the frame, selection or tree on repeated unchanged listings', async () => {
+    const {h,child} = await opened();
+    const previous = [h.view(), h.groups(), h.frames()];
+    child.postMessage.mockClear();
+    station.mockClear().mockResolvedValue(structuredClone(response));
+    await Promise.all([h.refresh(site.id,true), h.refresh(site.id,true)]);
+    expect(station).toHaveBeenCalledTimes(1);
+    expect(station.mock.calls[0][0].command).toBeUndefined();
+    expect(child.postMessage).not.toHaveBeenCalled();
+    [h.view(), h.groups(), h.frames()].forEach((v,i) => expect(v).toBe(previous[i]));
+  });
+  it('keeps a live Web frame through a short loss, coalesces reconnects, never repeats a write', async () => {
+    const {h,child} = await opened();
+    station.mockResolvedValueOnce({error:'timeout',retryable:true});
+    const prior = h.frames()[0];
+    await h.refresh(site.id);
     expect(h.reconnecting()).toBe(true);
-    expect(h.view()?.detail.messages[0].text).toBe('message');
-    expect(h.editor()?.text).toBe('unsent');
     station.mockClear();
     await h.create(site.id, item);
-    station.mockResolvedValueOnce(reply(index)).mockResolvedValueOnce(reply({ ...detail, unchanged: true, messages: [] }));
     await Promise.all([h.reconnect(site.id), h.reconnect(site.id)]);
-    expect(h.view()?.detail.messages[0].text).toBe('message');
-    expect(h.editor()?.text).toBe('unsent');
+    expect(h.frames()[0]).toBe(prior);
     expect(h.reconnecting()).toBe(false);
-    expect(station.mock.calls.map(([arg]) => arg.command?.action || arg.action)).toEqual(['workspace', 'read']);
+    expect(station.mock.calls.map(([arg]) => arg.command?.action || arg.action)).toEqual(['workspace']);
+    expect(child.postMessage.mock.calls.filter(([v])=>v.kind==='open')).toHaveLength(1);
   });
-
-  it('recovers the selected session after an offline account check, never after a binding change', async () => {
-    const h = await opened();
-    station.mockResolvedValueOnce({ sites: [{ ...site, status: 'offline', retryable: true }] });
-    await h.sync();
-    expect(h.reconnecting()).toBe(true);
-    expect(h.editor()?.text).toBe('unsent');
-    await h.reconnect(site.id);
-    expect(h.reconnecting()).toBe(false);
-    const old = h.view()!;
+  it('retires content on account change and ignores late page events', async () => {
+    const {h,event} = await opened();
     station.mockResolvedValueOnce({ sites: [{ ...site, binding: 'b' }] });
     await h.sync();
-    expect(h.editOf(old)).toBeUndefined();
+    await event({kind:'selection', ...item});
+    expect(h.frames()).toHaveLength(0);
     expect(h.view()).toBeUndefined();
   });
-
-  it.each([401, 403, 404, 409, undefined])('does not keep the view on denial or unverified identity %s', async status => {
-    const h = await opened();
+  it.each([401,403,404,409,undefined])('hides denied content %s',async status=>{
+    const { h } = await opened();
     station.mockResolvedValueOnce({ error: 'denied', status });
-    await h.read(h.view()!);
+    await h.refresh(site.id);
     expect(h.view()).toBeUndefined();
+    expect(h.frames()).toHaveLength(0);
     expect(h.reconnecting()).toBe(false);
-  });
-
-  it('never reopens a session after the user has returned to local', async () => {
-    const h = await opened();
-    station.mockResolvedValueOnce(timeout);
-    await h.read(h.view()!);
-    const started = h.reconnect(site.id);
-    h.local();
-    await started;
-    expect(h.active()).toBe('');
-    expect(h.view()).toBeUndefined();
   });
 });

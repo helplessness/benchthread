@@ -86,7 +86,7 @@ def context(request: Request, response: Response):
             if os.getenv("TCODE_SITE_FILES"):
                 capabilities["files"] = True
             extra = {"capabilities": capabilities, "user": identity.viewer(db, p),
-                     "csrf_token": identity.csrf(request.cookies[identity.COOKIE])}
+                     "csrf_token": identity.csrf(p.key if p.workspace_device else request.cookies[identity.COOKIE])}
         else:
             extra = identity.pre_session(db, response, request.cookies.get(identity.PRE_COOKIE))
     return {"site": True, "instance_id": site().instance, "display_name": site().name,

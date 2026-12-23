@@ -11,12 +11,13 @@ export type Connection = {
   instance?: string; binding?: string; subject?: { email: string; tenant: string; userId?: string }; remember: boolean; warning: boolean; official: boolean;
 };
 export type SiteAction = {
-  action: 'list' | 'discover' | 'cancel' | 'save' | 'login' | 'logout' | 'remove' | 'check' | 'workspace' | 'alias' | 'browser';
+  action: 'list' | 'discover' | 'cancel' | 'save' | 'login' | 'logout' | 'remove' | 'check' | 'workspace' | 'alias' | 'browser' | 'mount' | 'release';
+  page?: string;
   command?: Record<string, unknown>; binding?: string;
   id?: string; origin?: string; alias?: string; remember?: boolean; invite?: boolean;
 };
 export type SiteResult = { sites: Connection[]; secure: boolean; official: string;
-  workspace?: unknown; status?: number; retryable?: boolean; candidate?: Connection; unconfirmed?: boolean; error?: string };
+  page?: string; workspace?: unknown; status?: number; retryable?: boolean; candidate?: Connection; unconfirmed?: boolean; error?: string };
 const statuses = { authorizing: '等待浏览器确认', offline: '暂时离线', online: '已连接',
   reauth: '未登录', review: '请核对服务器', checking: '正在验证' };
 const warning = '本机已退出，服务器撤销未确认。请登录该站点，在「账号与空间」核对并撤销原设备。';
@@ -51,8 +52,11 @@ export async function cancelLogin(id: string) {
 export function monitorConnections() {
   onMount(() => {
     if (!desktop?.siteAccount) return;
+    let pending = false, last = 0;
     const check = () => {
-      if (!document.hidden) void desktop?.siteAccount?.({ action: 'check' }).then(result => {
+      if (document.hidden || pending || Date.now() - last < 12000) return;
+      last = Date.now(); pending = true;
+      void desktop?.siteAccount?.({ action: 'check' }).then(result => {
         if (result?.sites && !result.error) {
           const changed = JSON.stringify(checked()?.sites) !== JSON.stringify(result.sites);
           setChecked(result);
@@ -63,7 +67,7 @@ export function monitorConnections() {
             window.dispatchEvent(new CustomEvent('tcode:site-connections', { detail: { verifiedBinding } }));
           }
         }
-      }).catch(() => {});
+      }).catch(() => {}).finally(() => { pending = false; });
     };
     check();
     window.addEventListener('focus', check);

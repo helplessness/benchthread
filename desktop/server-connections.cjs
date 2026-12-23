@@ -23,10 +23,21 @@ function describe(origin, data) {
     registration: data.registration };
 }
 
-function connections({ root, profile, secure, open, confirm, official = OFFICIAL,
+function connections({ root, profile, secure, open, confirm, studio, official = OFFICIAL,
   send = transport(root), storage = store(root, profile, secure), timeout, clock = now }) {
   const rows = new Map(storage.load().map(row => [row.id, row]));
   const drafts = new Map();
+  const pages = new Map(), openingPages = new Map();
+  function discardPage(id) {
+    for (const [url, page] of pages) if (page.id === id) {
+      pages.delete(url);
+      page.close();
+    }
+  }
+  function closePages() {
+    for (const page of pages.values()) page.close();
+    pages.clear();
+  }
   const opening = new Set();
   const pending = new Map();
   const checking = new Map();
@@ -63,7 +74,8 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
     if (replacement) rows.set(row.id, replacement);
     else rows.delete(row.id);
   }
-  function invalidate(row, patch = {}) {
+  function invalidate(row, patch = {}, rotating = false) {
+    if (!rotating) discardPage(row.id);
     inference.detach(row.id);
     const cleared = { ...row, sealed: undefined, live: undefined, offline: false, ...patch };
     try { write(row, cleared); }
@@ -181,6 +193,7 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
     expect(!row.review && !pending.has(row.id) && !checking.has(row.id), '正在核对站点，请稍后重试');
     const cancel = new AbortController();
     const guard = AbortSignal.any([signal, cancel.signal]);
+    discardPage(row.id);
     inference.detach(row.id);
     pending.set(row.id, cancel);
     function active() {
@@ -255,7 +268,7 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
       // Durable fail-closed fence. A crash after this point can never replay
       // the consumed generation, even when the HTTPS reply was lost.
       rotating = true;
-      current = invalidate(row, { warning: true });
+      current = invalidate(row, { warning: true }, true);
       if (row.live) renewing.set(current, !!row.sealed);
       const result = await send(row.origin, '/api/devices/refresh', { signal: guard, body: {
         ...identity(row), device_id: row.device, user_id: row.subject.userId, tenant_id: row.subject.tenant,
@@ -268,6 +281,7 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
       if (rows.get(row.id) !== current || closed) return;
       if (rotating || error?.status === 401 || error?.status === 403) {
         if (!rotating) invalidate(current, { warning: false });
+        else discardPage(row.id);
       } else {
         current.offline = true;
         current.retryable = transient(error);
@@ -301,6 +315,32 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
     return { ...snapshot(), unconfirmed };
   }
 
+  async function mount(row, expected) {
+    const id = row.id;
+    const valid = () => {
+      const next = rows.get(id);
+      return !closed && next && !pending.has(id) && (next.live || renewing.has(next)) &&
+        inference.binding(next) === expected;
+    };
+    expect(studio && valid(), invalid);
+    const previous = [...pages.values()].find(p => p.id === id && p.binding === expected);
+    if (previous) return previous.origin;
+    if (openingPages.has(expected)) return openingPages.get(expected);
+    const open = (async () => {
+      const authorize = guard => inference.pageAccess(id, expected, guard);
+      await authorize(signal);
+      const page = await require('./studio-page.cjs').createPage({
+        root, ...studio(), station: row.origin, binding: expected, authorize, valid,
+      });
+      if (!valid()) { page.close(); throw new SiteError(invalid); }
+      discardPage(id);
+      pages.set(page.origin, { ...page, id });
+      return page.origin;
+    })();
+    openingPages.set(expected, open);
+    try { return await open; } finally { openingPages.delete(expected); }
+  }
+
   async function act(payload) {
     const { action, id } = payload || {};
     expect(!closed && typeof action === 'string', invalid);
@@ -321,6 +361,18 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
     }
     const row = rows.get(id) || drafts.get(id);
     expect(row, invalid);
+    if (action === 'mount') {
+      const page = await mount(row, payload.binding);
+      return { ...snapshot(), page };
+    }
+    if (action === 'release') {
+      const page = pages.get(payload.page);
+      if (page?.id === id && page.binding === payload.binding) {
+        pages.delete(page.origin);
+        page.close();
+      }
+      return snapshot();
+    }
     if (action === 'workspace') {
       expect(rows.get(id) === row && !pending.has(id), invalid);
       const workspace = await inference.workspace(payload);
@@ -354,13 +406,14 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
   function close() {
     closed = true;
     controller.abort();
+    closePages();
     drafts.clear();
     rows.clear();
   }
   const inference = relay({
     rows, signal, summary, send, check, clock, profile, renewing: row => renewing.has(row),
   });
-  return { act, close, inference };
+  return { act, close, inference, pages, closePages };
 }
 
 module.exports = { connections, describe };

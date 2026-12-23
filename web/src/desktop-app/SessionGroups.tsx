@@ -51,9 +51,9 @@ function Station(props: Source & Filters & { id: string }) {
     }
     return data;
   });
-  createEffect(on(() => site().binding, () => { rename(''); fold(new Set<string>()); }));
+  createEffect(on(createMemo(() => site().binding), () => { rename(''); fold(new Set<string>()); }));
   createEffect(on(adding, open => { if (open) expand(true); }));
-  createEffect(on(() => active() && h.view()?.detail.session_id, id => {
+  createEffect(on(createMemo(() => active() && h.view()?.detail.session_id), id => {
     if (!id || !active()) return;
     expand(true);
     const item = h.view()!.detail;
@@ -147,7 +147,7 @@ function Station(props: Source & Filters & { id: string }) {
 }
 
 export function orderedSites(sites: Connection[]) {
-  return [...sites].sort((a, b) => Number(b.official) - Number(a.official)).map(s => s.id);
+  return [...sites].sort((a, b) => Number(!!b.official) - Number(!!a.official)).map(s => s.id);
 }
 
 export function SiteGroups(props: Source & Filters) {

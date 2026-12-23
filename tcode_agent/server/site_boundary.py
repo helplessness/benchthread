@@ -32,7 +32,7 @@ RESTRICTED = re.compile(r"/api/(?:auth/(?:context|me|logout)|tenants(?:/[^/]+/(?
 SENSITIVE = ("/api/admin/", "/api/config/web-models", "/api/config/internet-content", "/api/config/websearch",
              "/api/config/reload", "/api/mcp/config", "/api/artifact-services/config", "/api/artifact-services/test")
 UNIQUE = ("host", "origin", "cookie", "authorization", "x-forwarded-proto", "x-forwarded-for",
-          "content-length", "x-artifact-token", "x-artifact-part", identity.CONTEXT, identity.CSRF)
+          "content-length", "x-tcode-studio", "x-artifact-token", "x-artifact-part", identity.CONTEXT, identity.CSRF)
 DEVICE_READS = {"/api/auth/me", "/api/devices", "/api/tenants", "/ws/device"}
 MAX_JSON = 4 * 1024 * 1024
 
@@ -68,6 +68,20 @@ def _socket(scope, p):
         require(ok == 1)
 
 
+def _studio(headers, method, path, bearer):
+    """Same workspace routes as Web, no account, admin, token or integration authority."""
+    page = headers.get("x-tcode-studio")
+    require(re.fullmatch(r"[a-f0-9]{64}", page or "") and re.fullmatch(r"Bearer [\w-]{43}", bearer)
+            and "origin" not in headers and "cookie" not in headers)
+    reads = {"/api/auth/context", "/api/auth/me"}
+    if path.startswith(("/api/auth/", "/api/admin/", "/api/devices", "/api/tenants",
+                        "/api/invitations", "/api/registration", "/api/desktop", clients.ROOT,
+                        clients.MCP, INFERENCE, *SENSITIVE)):
+        require((method == "GET" and path in reads) or (method == "POST" and path == "/api/auth/socket"))
+    require(path.startswith("/api/") or (method == "WS" and path == "/ws/chat"))
+    return identity.identify_workspace(bearer[7:], page)
+
+
 def _admit(scope):
     headers = Headers(scope=scope)
     _source(scope, headers)
@@ -84,6 +98,9 @@ def _admit(scope):
     cookies = HTTPConnection(scope).cookies
     raw = cookies.get(identity.COOKIE, "")
     bearer = headers.get("authorization", "")
+    studio = "x-tcode-studio" in headers
+    if studio:
+        require(path not in NATIVE and path != clients.MCP and not headers.get("x-artifact-token"))
     if path in NATIVE:
         require(method == "POST" and not bearer and not headers.get("cookie") and not headers.get("origin"))
         return None
@@ -111,7 +128,10 @@ def _admit(scope):
     inference = path.startswith(INFERENCE + "/")
     if inference:
         require(bearer and not scope.get("query_string") and len(headers.getlist("x-tcode-inference")) <= 1)
-    if bearer:
+    if studio:
+        p = _studio(headers, method, path, bearer)
+        raw = p.key
+    elif bearer:
         require(not headers.get("cookie") and not headers.get("origin") and bearer.startswith("Bearer "))
         require(computing or files or path == WORKBENCH or (inference and (
                     method == "GET" and re.fullmatch(INFERENCE + r"/(?:models|requests/[a-f0-9]{32})", path)
@@ -125,10 +145,11 @@ def _admit(scope):
             from .inference_api import verify_permit
             verify_permit(p, headers)
         return p
-    p = identity.identify(raw)
+    else:
+        p = identity.identify(raw)
     if path == "/api/auth/context" and method == "GET":
         return p
-    if write:
+    if write and not studio:
         require(headers.get("origin") == site().origin)
     if not p:
         if method == "POST" and path in PREAUTH:

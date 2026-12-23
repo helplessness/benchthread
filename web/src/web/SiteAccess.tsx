@@ -104,7 +104,7 @@ export function Spaces(props: { manage?: boolean; join: () => void }) {
     const request_id = new URLSearchParams(location.search).get('request');
     if (!request_id || !/^[\w-]{43}$/.test(request_id)) throw Error('无效的桌面请求，请回到桌面重新连接');
     const result = await siteRequest<{redirect_uri: string; fields: Record<string, string>}>('devices/approve',
-      { request_id, tenant_id: me.tenant_id, allow, workspace_access: allow });
+      { request_id, tenant_id: me.tenant_id, allow, workspace_access: allow, web_workspace: allow });
     if (!/^http:\/\/127\.0\.0\.1:\d{4,5}\/tcode\/return\/[\w-]{32}$/.test(result.redirect_uri) ||
         result.fields.iss !== location.origin) throw Error('无法确认桌面接收地址');
     const form = document.createElement('form');
@@ -140,7 +140,7 @@ export function Spaces(props: { manage?: boolean; join: () => void }) {
       </Show>
     </div>}</For>
     <Show when={approving() && selected()}>
-      <p>仅允许你刚刚发起的连接。桌面可以查看本站项目和会话，以你的身份发消息、管理本站文件和任务。文件不会自动同步。</p>
+      <p>仅允许你刚刚发起的连接。桌面可以用当前身份操作本站工作区，收发消息，管理项目、文件、任务和研究资料。不会自动同步本机文件或授予电脑控制权限。</p>
       <div class="site-actions">
         <button class="site-primary" disabled={busy()} onClick={() => void run(() => decide(true))}>允许连接桌面</button>
         <button disabled={busy()} onClick={() => void run(() => decide(false))}>拒绝</button>

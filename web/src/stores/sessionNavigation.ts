@@ -68,6 +68,9 @@ export function sessionFromDetail(data: SessionDetailView): Session {
 }
 
 type OpenOptions = {
+  // A selection in the desktop's combined tree comes from a different
+  // catalogue snapshot. Check the real Web detail before changing selection.
+  station?: { workspace_id: string; generation: number };
   hydrate?: boolean;
   // Draft changes and links from the research center require a fresh server
   // record matching the exact target shown in the preview before navigating.
@@ -88,21 +91,21 @@ export function createSessionNavigator(
     if (!id || !scope || disposed()) return false;
     if (options.expected && (!expectedKey || options.expected.session_id !== id)) return false;
     if (options.hydrate && (loading || initial && initial !== id)) return false;
-    if (!options.expected && !options.hydrate && initial === id && loading === id) {
+    if (!options.expected && !options.station && !options.hydrate && initial === id && loading === id) {
       home();
       return true;
     }
     const request = ++revision;
     loading = id;
     const valid = () => !disposed() && scope === owner() && request === revision;
-    if (!options.expected && !options.hydrate) {
+    if (!options.expected && !options.station && !options.hydrate) {
       batch(() => { sessionStore.switchSession(id); home(); });
     }
     try {
       let unavailable = false;
       const data = await getSession(id, { bustCache: true, onUnavailable: () => { unavailable = true; } });
       if (!valid()) return false;
-      if (options.expected) {
+      if (options.expected || options.station) {
         if (initial !== sessionStore.currentSessionId()) return false;
       } else if ((!options.hydrate || initial) && sessionStore.currentSessionId() !== id ||
         !shouldApplySessionSelection(sessionStore.currentSessionId(), id, request, revision)) return false;
@@ -121,6 +124,8 @@ export function createSessionNavigator(
         sessionStore.setStatus('会话读取失败，请稍后重试');
         return false;
       }
+      if (options.station && ((data.workspace_id || data.workdir_name) !== options.station.workspace_id ||
+          data.metadata?.workspace_generation !== options.station.generation)) return false;
       const session = sessionFromDetail(data);
       if (options.expected) {
         const current = sessionStore.sessions().find(item => item.session_id === id);
@@ -133,7 +138,7 @@ export function createSessionNavigator(
       batch(() => {
         sessionStore.upsertSession(session);
         sessionStore.switchSession(id);
-        if (options.expected) home();
+        if (options.expected || options.station) home();
       });
       if (options.hydrate) return true;
       if (data.metadata?.async_completion_events?.length) {

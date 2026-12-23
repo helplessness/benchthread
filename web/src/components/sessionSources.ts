@@ -7,6 +7,8 @@ export type SessionFilter = 'all' | 'active' | 'attention' | 'completed';
 export const SessionSources = createContext<{
   combined: () => boolean;
   onLocal: () => void;
+  homeAction: () => void;
+  historyAction: () => void;
   currentLocal: () => boolean;
   localOpen: () => boolean;
   home: JSX.Element;

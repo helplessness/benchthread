@@ -1,0 +1,189 @@
+// The installed Web bundle runs in an isolated frame, without desktop preload.
+// A page owns one ephemeral loopback origin and one approved station binding.
+// Never accept a renderer-selected upstream, a forwarded cookie or a remote asset.
+const http = require('node:http');
+const https = require('node:https');
+const { randomBytes } = require('node:crypto');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { pipeline } = require('node:stream/promises');
+const { expect, siteChannel, SiteError } = require('./site-transport.cjs');
+
+const localHeader = 'x-tcode-installed-page';
+const secret = () => randomBytes(32).toString('hex');
+const mime = {
+  '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css',
+  '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml', '.ico': 'image/x-icon',
+  '.wasm': 'application/wasm', '.json': 'application/json', '.gif': 'image/gif',
+};
+const documentHeaders = {
+  'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), display-capture=(), clipboard-read=()',
+};
+const apiHeaders = { ...documentHeaders, 'Content-Security-Policy': "default-src 'none'; sandbox; frame-ancestors 'none'" };
+
+function routeAllowed(route, method, socket) {
+  if (typeof route !== 'string' || route.length > 16384 || /[#\\\s]/.test(route)) return false;
+  const [name] = route.split('?');
+  if (socket) return method === 'GET' && /^\/ws\/chat\?protocol_version=[a-zA-Z0-9_.%-]{1,48}$/.test(route);
+  if (!['POST','GET','HEAD','PUT','PATCH','DELETE'].includes(method) || !name.startsWith('/api/') ||
+      /\/\/|%(?:2e|2f|5c|25|00)|\/\.\.?(?:\/|$)/i.test(name)) return false;
+  if (name.startsWith('/api/auth/')) return method === 'GET' && ['/api/auth/me','/api/auth/context'].includes(name) ||
+    method === 'POST' && name === '/api/auth/socket';
+  return !/^\/api\/(?:admin|desktop|devices|tenants|invitations|registration|artifact-services|mcp\/config|config\/(?:web-models|websearch|internet-content|reload)|v1\/(?:inference|integrations|mcp))(?:\/|$)/.test(name);
+}
+
+function problem(out, code) {
+  if (out.destroyed) return;
+  if (out.headersSent || !out.writeHead) return out.destroy();
+  out.writeHead(code, { ...apiHeaders, 'Content-Type': 'application/json' });
+  out.end('{"detail":"站点连接暂不可用，请稍后重试"}');
+}
+
+async function asset(base, file) {
+  const resolved = await fs.realpath(path.join(base, file));
+  expect(resolved.startsWith(base + path.sep));
+  return fs.readFile(resolved);
+}
+
+async function createPage({ root, assets, owner, station, binding, authorize, valid }) {
+  expect(/^http:\/\/127\.0\.0\.1:\d+$/.test(owner));
+  const base = await fs.realpath(assets);
+  const gate = secret(), page = secret(), pools = new Map();
+  const stop = new AbortController(), connections = new Set();
+  let origin;
+  const alive = () => !stop.signal.aborted && valid();
+  const server = http.createServer({ headersTimeout: 10000, requestTimeout: 90000 },
+    (req, res) => void serve(req, res).catch(() => problem(res, 503)));
+  server.on('connection', channel => {
+    connections.add(channel);
+    channel.once('close', () => connections.delete(channel));
+    channel.on('error', () => channel.destroy());
+  });
+  server.on('upgrade', (req, local, head) => {
+    void serve(req, local, head).catch(() => local.destroy());
+  });
+
+  async function serve(req, out, head) {
+    const socket = head !== undefined;
+    const { method, url: route, headers } = req;
+    if (!alive() || headers[localHeader] !== gate || 'http://' + headers.host !== origin ||
+        headers.authorization || headers.cookie || (headers.origin && headers.origin !== origin))
+      return problem(out, 403);
+    if (!socket && method === 'GET' && route === '/') {
+      const source = (await asset(base, 'index.html')).toString('utf8');
+      const meta = '<meta name="tcode-site" content="1"><meta name="tcode-studio" content="' + owner + '">';
+      const policy = "default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'; " +
+        "script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; " +
+        "font-src 'self' data:; media-src 'self' blob:; worker-src 'self' blob:; frame-src 'self' blob:; " +
+        "frame-ancestors " + owner + "; connect-src 'self' " + origin.replace(/^http/, 'ws');
+      out.writeHead(200, { ...documentHeaders, 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': policy });
+      return out.end(source.replace('<head>', '<head>' + meta));
+    }
+    if (!socket && method === 'GET' && /^\/(?:assets|vendor)\/[\w@./+-]+$/.test(route) &&
+        !route.includes('..') && Object.hasOwn(mime, path.extname(route))) {
+      const data = await asset(base, route.slice(1));
+      out.writeHead(200, { ...documentHeaders, 'Content-Type': mime[path.extname(route)] });
+      return out.end(data);
+    }
+    if (!routeAllowed(route, method, socket)) return problem(out, 403);
+    if ((socket || !['GET','HEAD'].includes(method)) && headers.origin !== origin) return problem(out, 403);
+    if (socket && (headers.upgrade?.toLowerCase() !== 'websocket' || headers['sec-websocket-version'] !== '13' ||
+        !/^tcode-v1,\s*[a-zA-Z0-9_-]{43}$/.test(headers['sec-websocket-protocol'] || ''))) return out.destroy();
+    const disconnect = new AbortController();
+    out.once('close', () => disconnect.abort());
+    const signal = AbortSignal.any([stop.signal, disconnect.signal]);
+    let access;
+    try { access = await authorize(signal); }
+    catch (error) { return problem(out, error.status === 401 ? 401 : 503); }
+    const guard = AbortSignal.any([signal, AbortSignal.timeout(24000)]);
+    const { url, agent } = await siteChannel(root, station, guard, socket ? null : pools, access);
+    if (!alive()) return problem(out, 401);
+    guard.throwIfAborted();
+    const fields = { Host: url.host, Authorization: 'Bearer ' + access, 'X-TCode-Studio': page };
+    const copy = socket ? ['sec-websocket-key','sec-websocket-version','sec-websocket-protocol'] :
+      ['accept','content-type','content-length','x-tcode-context-version','x-tcode-csrf','x-artifact-part','range','if-range'];
+    for (const name of copy) if (headers[name]) fields[name] = headers[name];
+    if (socket) Object.assign(fields, { Connection: 'Upgrade', Upgrade: 'websocket' });
+    const call = https.request({ hostname: url.hostname, port: url.port || 443, agent, path: route, method,
+      headers: fields, signal, connectGuard: guard });
+    call.setTimeout(socket ? 25000 : 65000, () => call.destroy());
+    call.once('error', () => problem(out, 503));
+    call.once('response', incoming => {
+      const type = incoming.headers['content-type'] || 'application/octet-stream';
+      const status = incoming.statusCode;
+      if (!alive() || socket || (status >= 300 && status < 400)) {
+        incoming.destroy();
+        return problem(out, 502);
+      }
+      // No upstream headers may change browser state or supply executable code.
+      const safe = /^(?:application\/(?:json|octet-stream|pdf|x-ndjson)|text\/(?:event-stream|plain)|image\/(?:png|jpeg|webp|gif)|video\/mp4|audio\/(?:mpeg|wav))(?:;|$)/i.test(type);
+      const reply = { ...apiHeaders, 'Content-Type': safe ? type : 'application/octet-stream' };
+      for (const name of ['content-length','content-range','accept-ranges','content-disposition','x-artifact-part','x-artifact-sha256']) {
+        if (incoming.headers[name]) reply[name] = incoming.headers[name];
+      }
+      if (!safe) reply['content-disposition'] = 'attachment';
+      out.writeHead(status, reply);
+      void pipeline(incoming, out).catch(() => out.destroy());
+    });
+    if (socket) {
+      call.once('upgrade', (res, remote, bytes) => {
+        if (!alive() || signal.aborted || res.statusCode !== 101 || res.headers['sec-websocket-protocol'] !== 'tcode-v1' ||
+            !/^[A-Za-z0-9+/]{27}=$/.test(res.headers['sec-websocket-accept'] || '') || res.headers['sec-websocket-extensions']) {
+          remote.destroy(); out.destroy(); return;
+        }
+        remote.setTimeout(0);
+        remote.on('error', () => out.destroy());
+        out.once('close', () => remote.destroy());
+        remote.once('close', () => out.destroy());
+        out.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+          'Sec-WebSocket-Protocol: tcode-v1\r\nSec-WebSocket-Accept: ' + res.headers['sec-websocket-accept'] + '\r\n\r\n');
+        if (head.length) remote.write(head);
+        if (bytes.length) out.write(bytes);
+        remote.pipe(out).pipe(remote);
+      });
+      call.end();
+    } else req.pipe(call);
+  }
+
+  function close() {
+    if (stop.signal.aborted) return;
+    stop.abort();
+    server.close();
+    for (const channel of connections) channel.destroy();
+    for (const agent of pools.values()) agent.destroy();
+    pools.clear();
+  }
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  origin = 'http://127.0.0.1:' + server.address().port;
+  if (!alive()) { close(); throw new SiteError('站点身份已变化', 401); }
+  return { origin, owner, binding, gate, close };
+}
+
+// This header is added only inside Electron. A process that discovers a local
+// port, a sibling preview, or an ordinary browser cannot borrow the connection.
+function pageRequest(details, pages, main) {
+  const headers = details.requestHeaders;
+  const target = new URL(details.url.replace(/^ws/, 'http')).origin;
+  for (const name of Object.keys(headers)) if (name.toLowerCase() === localHeader) delete headers[name];
+  if (!pages?.size) return;
+  const frame = details.frame;
+  const child = frame && frame.parent === main;
+  const page = pages.get(target);
+  const fromStudio = frame && [...pages.values()].some(p => frame.url.startsWith(p.origin + '/'));
+  if (!page) return fromStudio ? { cancel: true } : undefined;
+  if (!main || !child || main.url.split(/[?#]/)[0] !== page.owner + '/desktop.html' ||
+      (frame.url.split('#')[0] !== page.origin + '/' && !(details.resourceType === 'subFrame' && details.url === page.origin + '/' &&
+      (!frame.url || frame.url === 'about:blank')))) return { cancel: true };
+  for (const name of Object.keys(headers)) {
+    if (['cookie','authorization','x-tcode-desktop-window','x-tcode-desktop-native'].includes(name.toLowerCase())) delete headers[name];
+  }
+  headers[localHeader] = page.gate;
+  return { requestHeaders: headers };
+}
+
+module.exports = { createPage, pageRequest, routeAllowed };

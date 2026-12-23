@@ -252,6 +252,38 @@ function computeRoute(route, method) {
     (method === 'GET' ? readJob.test(route) : method === 'POST' && writeJob.test(route));
 }
 
+// Both the typed device endpoints and the installed Web client pass through
+// the same address policy, trust store, peer check and credential-specific pool.
+async function siteChannel(root, origin, guard, pools, bearer, resolve = lookup, localFixture = false) {
+  const url = new URL(canonical(origin));
+  expect(origin === url.origin);
+  const rule = policy(root, origin);
+  expect(!url.port || rule || +url.port >= 1024, '站点端口未获准');
+  const literal = isIP(url.hostname) === 4;
+  if (literal) {
+    expect(rule?.networks.length === 1 && rule.networks[0] === url.hostname + '/32',
+      '该内网地址尚未获准。请向管理员索取本站的信任配置');
+    expect(rule.ca, '请先配置本站的内网证书');
+  }
+  const rows = literal ? [{ address: url.hostname }] : await Promise.race([
+    resolve(url.hostname, { all: true, verbatim: false }),
+    new Promise((_, reject) => guard.addEventListener('abort', () => reject(guard.reason), { once: true })),
+  ]);
+  const ip = addresses(rows, rule, localFixture && url.hostname.endsWith('.test') && rule?.ca);
+  guard.throwIfAborted();
+  let agent;
+  if (literal && bearer && pools) {
+    const scope = createHash('sha256').update(JSON.stringify([origin, ip, rule.ca, bearer])).digest('hex');
+    agent = pools.get(scope);
+    if (!agent) {
+      if (pools.size >= 12) pools.delete(pools.keys().next().value);
+      agent = pinnedAgent(url, ip, rule.ca, true);
+      pools.set(scope, agent);
+    }
+  } else agent = pinnedAgent(url, ip, rule?.ca, false);
+  return { url, ip, agent };
+}
+
 function transport(root, { resolve = lookup, localFixture = false } = {}) {
   // The pool belongs to this profile. Partition by the actual bearer without
   // storing it. No shared DNS entries or cross-credential socket reuse.
@@ -263,36 +295,14 @@ function transport(root, { resolve = lookup, localFixture = false } = {}) {
     expect(origin === url.origin && (route.startsWith('/api/v1/compute/')
       ? !!bearer && !stream && computeRoute(route, method)
       : /^\/(?:\.well-known|api)\/[A-Za-z0-9/-]+$/.test(route)));
-    const rule = policy(root, origin);
-    expect(!url.port || rule || +url.port >= 1024, '站点端口未获准');
     const literal = isIP(url.hostname) === 4;
-    if (literal) {
-      expect(rule?.networks.length === 1 && rule.networks[0] === url.hostname + '/32',
-        '该内网地址尚未获准。请向管理员索取本站的信任配置');
-      expect(rule.ca, '请先配置本站的内网证书');
-    }
     // A pinned private host may sit behind a slow VPN. Do not retry writes
     // when the response is late. A caller's shorter budget still wins.
     const timer = AbortSignal.timeout(stream ? 195000 : literal ? 24000 : 12000);
     const guard = signal ? AbortSignal.any([signal, timer]) : timer;
     guard.throwIfAborted();
     try {
-      const rows = literal ? [{ address: url.hostname }] : await Promise.race([
-        resolve(url.hostname, { all: true, verbatim: false }),
-        new Promise((_, reject) => guard.addEventListener('abort', () => reject(guard.reason), { once: true })),
-      ]);
-      const ip = addresses(rows, rule, localFixture && url.hostname.endsWith('.test') && rule?.ca);
-      guard.throwIfAborted();
-      let agent;
-      if (literal && bearer && !stream) {
-        const scope = createHash('sha256').update(JSON.stringify([origin, ip, rule.ca, bearer])).digest('hex');
-        agent = pools.get(scope);
-        if (!agent) {
-          if (pools.size >= 12) pools.delete(pools.keys().next().value);
-          agent = pinnedAgent(url, ip, rule.ca, true);
-          pools.set(scope, agent);
-        }
-      } else agent = pinnedAgent(url, ip, rule?.ca, false);
+      const { ip, agent } = await siteChannel(root, origin, guard, stream ? null : pools, bearer, resolve, localFixture);
       return await direct(url, ip, agent, route, method, body, bearer, guard, stream);
     } catch (error) {
       if (error instanceof SiteError) throw error;
@@ -305,4 +315,4 @@ function transport(root, { resolve = lookup, localFixture = false } = {}) {
   };
 }
 
-module.exports = { transport, browserBundle, canonical, addresses, privateFile, SiteError, SiteTimeout, transient, expect, computeRoute };
+module.exports = { transport, siteChannel, browserBundle, canonical, addresses, privateFile, SiteError, SiteTimeout, transient, expect, computeRoute };

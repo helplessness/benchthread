@@ -1,3 +1,4 @@
+import { bindWorkspace } from './web/installedWorkspace';
 import { workspaceStorage, namedSite, pageAvailable } from './siteSession';
 import { useClientPlatform } from './clientPlatform';
 import { getWorkdirs, type WorkdirItem } from './api/workdirs';
@@ -1269,6 +1270,8 @@ export default function App(props: AppProps) {
       }
     } catch (error) { await showFeedback(error instanceof Error ? error.message : '无法打开搜索结果，请重试'); }
   };
+  bindWorkspace({ ready: () => workspaceInitState() === 'ready', navigation, navigate,
+    history: openHistoryModal, search: () => setShowCommandPalette(true), create: openSessionLauncher });
   const handleStartConversation = () => {
     if (sessionStore.currentSessionId()) window.dispatchEvent(new CustomEvent('tcode-focus-composer'));
     else openSessionLauncher();
@@ -1299,10 +1302,6 @@ export default function App(props: AppProps) {
           relatedSessionCount={places.related().length} onRelatedSessions={switchRelated}
           sidebarRequest={sessionLauncherRequest()} sidebarCloseRequest={sidebarCloseRequest()}
           onNewSession={openSessionLauncher}
-          localSessions={isDesktop ? sessionStore.sessions().map(s => ({
-            id: s.session_id, title: s.title || '新会话', workspace: workspaceLabel(sessionWorkspaceId(s))
-          })) : undefined}
-          onOpenLocalSession={id => { if (sessionStore.sessions().some(s => s.session_id === id)) void navigation.open(id); }}
           onCommandPalette={()=>setShowCommandPalette(true)}
           onOpenSkillCenter={openSkillCenter}
           onOpenServiceSettings={openServiceSettings}

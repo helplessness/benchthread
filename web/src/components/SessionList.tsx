@@ -862,7 +862,7 @@ export default function SessionList(props: SessionListProps) {
             type="button"
             aria-label="返回当前聊天" data-hint=""
             class="flex w-full items-center gap-3 rounded-lg border border-[#38bdf8]/25 bg-[#38bdf8]/10 px-3 py-2 text-[#8ed5ff] transition-colors hover:bg-[#38bdf8]/16"
-            onClick={() => { sources?.onLocal(); props.onOpenHome?.(); }}
+            onClick={() => { if (sources && !localActive()) sources.homeAction(); else props.onOpenHome?.(); }}
           >
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="h-4 w-4">
               <path d="M3 13h8V3H3v10Zm0 8h8v-6H3v6Zm10 0h8V11h-8v10Zm0-18v6h8V3h-8Z" />
@@ -873,7 +873,7 @@ export default function SessionList(props: SessionListProps) {
             type="button"
             aria-label="历史记录" data-hint="查看历史记录"
             class="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-[#7f8b93] transition-colors hover:bg-[#171c20] hover:text-[#dee3e8]"
-            onClick={() => { sources?.onLocal(); props.onOpenHistory?.(); }}
+            onClick={() => { if (sources && !localActive()) sources.historyAction(); else props.onOpenHistory?.(); }}
           >
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="h-4 w-4">
               <path d="M13 3a9 9 0 1 0 8.95 10H20a7 7 0 1 1-2.05-4.95l-3.95 3.95H21V5l-3.64 3.64A8.96 8.96 0 0 0 13 3Z" />
@@ -888,9 +888,9 @@ export default function SessionList(props: SessionListProps) {
           <div>
             <div class="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#7bd0ff]">{combined() ? '会话' : grouped() ? '工作区' : '最近任务'}</div>
           </div>
-          <div class="rounded-full border border-[#3e484f] bg-[#171c20] px-2 py-1 text-[10px] text-[#bdc8d1]">
+          <Show when={!combined()}><div class="rounded-full border border-[#3e484f] bg-[#171c20] px-2 py-1 text-[10px] text-[#bdc8d1]">
             {visibleSessions().length}
-          </div>
+          </div></Show>
         </div>
         <div class="session-list-tools session-list-tools--workspaces">
           <div class="session-search-morph" data-open={searchOpen()} onFocusOut={event => {

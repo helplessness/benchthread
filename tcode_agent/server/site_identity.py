@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import hmac
 import os
@@ -269,11 +269,14 @@ class Principal:
     key: str
     context: str
     device: str = ""
+    workspace_device: str = field(default="", kw_only=True)
 
     def valid(self, db=None):
         if db is None:
             with auth._connect() as conn:
                 return self.valid(conn)
+        if self.workspace_device:
+            return workspace_principal(db, self.workspace_device, self.key) == self
         actual = resolve(db, self.key, device=bool(self.device))
         return actual == self
 
@@ -301,6 +304,30 @@ def resolve(db, key, *, device=False):
     user = membership(db, row[0], row[1], restricted=not device)
     if user:
         return Principal(user, key, version(db, key, user), row[2] if device else "")
+
+
+def workspace_principal(db, device, key):
+    """A page lives across token rotation, never across revocation or re-pairing."""
+    row = db.execute("""SELECT d.user,d.tenant FROM site_devices d
+        JOIN site_studio_access a ON a.device=d.id
+        JOIN site_ephemeral s ON s.session=d.id AND s.purpose='web-workspace'
+        WHERE d.id=? AND d.revoked IS NULL AND d.access IS NOT NULL
+        AND d.access_until>? AND d.refresh_until>? AND s.id=? AND s.expires>?""",
+        (device, now(), now(), fingerprint("web-workspace", device), now())).fetchone()
+    user = membership(db, row[0], row[1]) if row else None
+    if user:
+        return Principal(user, key, version(db, key, user), workspace_device=device)
+
+
+def identify_workspace(raw, page):
+    """Authenticate each HTTP request / socket handshake with the current device."""
+    with auth._connect() as db:
+        device = resolve(db, fingerprint("access", raw), device=True)
+        require(device, 401, "设备登录已失效")
+        key = fingerprint("workspace-page", device.device + ":" + page)
+        participant = workspace_principal(db, device.device, key)
+        require(participant and participant.user == device.user, 403, "请重新授权桌面工作区")
+        return participant
 
 
 def identify(raw, *, device=False):

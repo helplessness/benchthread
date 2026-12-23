@@ -1,9 +1,8 @@
 import { createSignal, createEffect, on, onCleanup, onMount } from 'solid-js';
 import { createWorkbench } from './workbench';
-import { RemoteBody, remoteNavigation, RemoteTitle } from './Workspaces';
+import { SiteViews, remoteNavigation } from './Workspaces';
 import { SessionSources } from '../components/sessionSources';
 import { LocalHeading, SiteGroups } from './SessionGroups';
-import StationInspector from './StationInspector';
 import StudioShell from '../components/StudioShell';
 import type { StudioShellProps } from '../components/studioControls';
 import { openDesktopBrowser } from './browserTabs';
@@ -17,14 +16,14 @@ export default function DesktopStudioShell(props: StudioShellProps) {
   const [adding, add] = createSignal('');
   const [openRequest, ask] = createSignal(0);
   const [searchRequest, find] = createSignal(0);
-  const [closeRequest, hide] = createSignal(0);
   const search = () => { ask(n => n + 1); find(n => n + 1); };
   const project = () => { add(hub.selected()?.site.binding || ''); ask(n => n + 1); };
   const sources = {
     combined: () => hub.groups().length > 0,
     currentLocal: () => !hub.active(),
     onLocal: () => { if (hub.active() || hub.navigating()) hub.local(); },
-    localOpen: expanded, searchRequest,
+    localOpen: expanded, searchRequest, homeAction: () => hub.command('navigate', 'console'),
+    historyAction: () => hub.command('history'),
     get home() {
       return <LocalHeading hub={hub} expanded={expanded()} toggle={() => expand(!expanded())}
         status={props.status} create={props.onNewSession}/>;
@@ -60,20 +59,20 @@ export default function DesktopStudioShell(props: StudioShellProps) {
   });
   return <StudioShell {...props} remoteActive={!!hub.active()}
     sidebar={<SessionSources.Provider value={sources}>{props.sidebar}</SessionSources.Provider>}
-    remotePages={remoteNavigation(hub, () => hide(n => n + 1))}
-    sidebarCloseRequest={(props.sidebarCloseRequest || 0) + hub.collapsed() + closeRequest()}
-    inspectorRequest={(props.inspectorRequest || 0) + hub.reveal()}
+    remotePages={remoteNavigation(hub)}
+    sidebarCloseRequest={(props.sidebarCloseRequest || 0) + hub.collapsed()}
     onInspectorVisibility={v => props.onInspectorVisibility?.(!hub.active() && v)}
     remote={{
-      get inspector() { return <StationInspector hub={hub} workspace={props.workspace}/>; },
-      get title() { return <RemoteTitle hub={hub} localStatus={props.status}/>; },
-      get body() { return <RemoteBody hub={hub} shell={props} add={project}/>; },
+      get body() { return <SiteViews hub={hub}/>; },
       get reveal() { return openRequest(); },
       get canCreate() { return !!hub.selected()?.data && !hub.navigating() && !hub.reconnecting(); },
       start, search
     }}
     onOpenBrowser={openDesktopBrowser} nativeTools={<ComputerUsePanel/>}
-    onThemeChange={theme => void desktop?.setTheme?.(theme).catch(() => console.warn('未能同步窗口主题'))}
+    onThemeChange={theme => {
+      hub.theme(theme === 'dark');
+      void desktop?.setTheme?.(theme).catch(() => console.warn('未能同步窗口主题'));
+    }}
     commandTrigger={<button type="button" class="studio-command-trigger" onClick={props.onCommandPalette}
       aria-label="搜索" data-hint="打开全局命令面板 (⌘K)"><StudioGlyph name="search"/></button>}/>;
 }

@@ -1,4 +1,4 @@
-import { pageAvailable } from '../siteSession';
+import { installedOwner, siteName, siteUser, pageAvailable } from '../siteSession';
 import { createEffect, For, Show, on } from 'solid-js';
 import { StudioGlyph } from './StudioGlyph';
 import WorkbenchHint from './WorkbenchHint';
@@ -59,8 +59,7 @@ function NavigationDivider(props: {value: number; onChange: (value: number) => v
 }
 
 export default function StudioShell(props: StudioShellProps & {
-  remote?: { title: JSX.Element; inspector: JSX.Element;
-    body: JSX.Element; canCreate: boolean; start: () => void; search: () => void; reveal: number };
+  remote?: { body: JSX.Element; canCreate: boolean; start: () => void; search: () => void; reveal: number };
   nativeTools?: JSX.Element; commandTrigger?: JSX.Element; onOpenBrowser?: () => void;
   onThemeChange?: (theme: 'light' | 'dark') => void;
 }) {
@@ -70,7 +69,7 @@ export default function StudioShell(props: StudioShellProps & {
   const ui = createStudioControls(props, {
     storagePrefix: desktop ? 'tcode-desktop-layout-v1' : 'tcode-studio-layout-v1',
     treeShare: .16,
-    railWidth: 64,
+    railWidth: installedOwner ? 0 : 64,
     mainMinimum: width => width >= 1100 ? 560 : 360,
     treeReserve: (width, visible) => visible ? 280 : width,
     shrinkInspectorOnTreeResize: true,
@@ -90,23 +89,12 @@ export default function StudioShell(props: StudioShellProps & {
           <StudioGlyph name="left"/>
         </button>
       </div>
-      <Show when={props.remoteActive} fallback={props.chatHeader}>{props.remote?.title}</Show>
-      <Show when={props.remoteActive}>
-        <div class="studio-tools wb-site-actions" aria-label="本站工具栏">
-          <button type="button" aria-disabled="true" aria-label="电脑控制" class="wb-unavailable-computer"
-            aria-description="仅本机会话可操作这台电脑" data-hint="仅本机会话可操作这台电脑">
-            <StudioGlyph name="computer" size={17}/><span>电脑控制</span>
-          </button>
-          <button type="button" aria-label="查看本站文件" data-hint={props.remotePages?.unavailable('assets') || '本站文件'}
-            aria-disabled={!!props.remotePages?.unavailable('assets')} onClick={() => props.remotePages?.open('assets')}>
-            <StudioGlyph name="file" size={17}/>
-          </button>
-          <ui.FocusButton/>
-          <button type="button" class="studio-right-toggle" aria-controls="station-inspector"
-            aria-expanded={!ui.hidden('inspector')} aria-label={ui.hidden('inspector') ? '展开右侧面板' : '收起右侧面板'}
-            onClick={() => ui.toggle('inspector')}><StudioGlyph name="right"/></button>
-        </div>
+      <Show when={installedOwner}>
+        <span class="studio-site-name" title={[siteName(), siteUser()?.email, siteUser()?.tenant_name].filter(Boolean).join(' · ')}>
+          <StudioGlyph name="cloud" size={16}/><bdi>{siteName()}</bdi>
+        </span>
       </Show>
+      <Show when={!props.remoteActive}>{props.chatHeader}</Show>
       <div class="studio-tools" hidden={props.remoteActive} data-testid="app-topbar-actions">
         <ui.Notices/>
         {props.nativeTools}
@@ -118,12 +106,12 @@ export default function StudioShell(props: StudioShellProps & {
           <StudioGlyph name="right"/>
         </button>
       </div>
-      <div class="studio-profile">
+      <div class="studio-profile" hidden={!!installedOwner}>
         {props.actions}
         <button type="button" onClick={ui.toggleTheme} aria-pressed={ui.dark()} aria-label="深色模式" data-hint={ui.dark() ? '切换到浅色模式' : '切换到深色模式'}>
           <StudioGlyph name={ui.dark() ? 'sun' : 'moon'}/>
         </button>
-        <button type="button" aria-label="设置" data-hint="" onClick={() => props.onNavigate('settings')}><StudioGlyph name="设置"/></button>
+        <button type="button" aria-label="设置" data-hint="" onClick={() => props.remoteActive ? props.remotePages?.open('settings') : props.onNavigate('settings')}><StudioGlyph name="设置"/></button>
       </div>
     </header>
     <nav class="studio-rail" aria-label="活动导航" hidden={ui.hidden('rail')}>
@@ -153,21 +141,11 @@ export default function StudioShell(props: StudioShellProps & {
         onChange={navigationShare => ui.setLayout(previous => ({...previous, navigationShare}))} onSave={ui.save}/>
       <div class="studio-sessions">{props.sidebar}</div>
     </aside>
-    <Show when={props.remoteActive}>
-      <section class="studio-work wb-remote" hidden={ui.narrow() && (!ui.hidden('tree') || !ui.hidden('inspector'))}>
-        <main tabindex="-1" aria-label="远端工作区">{props.remote?.body}</main>
-      </section>
-    </Show>
+    {props.remote?.body}
     <section class="studio-work" hidden={props.remoteActive || ui.narrow() && (!ui.hidden('tree') || !ui.hidden('inspector'))}>
       <ui.WorkTabs/>
       <main id="studio-main" tabindex="-1" aria-label={ui.activeTitle()}>{props.children}</main>
     </section>
-    <Show when={props.remoteActive && !ui.hidden('inspector')}>
-      <aside id="station-inspector" class="studio-context wb-context" data-collaboration="true" aria-label="伴随查看">
-        <header><b>伴随查看</b><button aria-label="收起右侧面板" data-hint="" onClick={()=>ui.toggle('inspector')}><StudioGlyph name="right"/></button></header>
-        <div>{props.remote?.inspector}</div>
-      </aside>
-    </Show>
     <aside id="studio-inspector" class="studio-context" data-browser={!!props.browserActive} data-collaboration={!props.browserActive && (props.inspectorTitle === '协作' || props.inspectorTitle === '伴随查看')} hidden={props.remoteActive || ui.hidden('inspector')} aria-label={props.inspectorTitle || '会话上下文'}>
       <header><b>{props.inspectorTitle || '会话上下文'}</b><button aria-label="收起右侧面板" data-hint="" onClick={()=>ui.toggle('inspector')}><StudioGlyph name="right"/></button></header>
       <div><Show when={props.inspectorScope} keyed>{_scope => <>

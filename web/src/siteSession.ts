@@ -4,6 +4,14 @@ import type { AuthUser } from './api/auth';
 // The loopback Web developer build and the desktop Gate do not set this marker.
 export const namedSite = typeof document !== 'undefined' &&
   document.querySelector?.('meta[name="tcode-site"]')?.getAttribute('content') === '1';
+// Only the desktop's packaged index supplies a host. A normal named site
+// neither embeds itself nor sends messages to another window.
+const owner = namedSite && typeof window !== 'undefined' && window.parent && window.parent !== window
+  ? document.querySelector('meta[name="tcode-studio"]')?.getAttribute('content') || '' : '';
+export const installedOwner = /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(owner) ? owner : '';
+export const tellShell = (event: Record<string, unknown>) => {
+  if (installedOwner) window.parent.postMessage(event, installedOwner);
+};
 type Site = {
   site: true; display_name: string; registration: 'admin' | 'invite'; instance_id: string;
   user?: AuthUser; csrf_token: string; capabilities?: { execution: boolean; schedules: boolean; wiki: boolean; files?: boolean; compute?: boolean };
@@ -98,7 +106,8 @@ export function leavePage(notify = true) {
     try { sessionStorage.setItem(CHANGED, '1'); } catch { /* optional feedback only */ }
   }
   channel?.close();
-  location.reload();
+  if (installedOwner) tellShell({ kind: 'retired' });
+  else location.reload();
 }
 
 export async function startSite() {
@@ -144,26 +153,48 @@ export async function startSite() {
     }
     return result;
   };
-  if (typeof BroadcastChannel !== 'undefined') {
+  if (!installedOwner && typeof BroadcastChannel !== 'undefined') {
     channel = new BroadcastChannel('tcode-site-identity');
     channel.onmessage = () => leavePage(false);
   }
   let checking: Promise<void> | undefined;
+  let verified = Date.now(), retry = 0;
+  function connection(online: boolean) {
+    if (!installedOwner || ended) return;
+    if (online) {
+      verified = Date.now();
+      delete document.documentElement.dataset.reconnecting;
+      window.clearTimeout(retry); retry = 0;
+      shield();
+    } else if (Date.now() - verified > 60000) {
+      shield('正在恢复连接…');
+    } else {
+      // The page has its own device and volatile identity. Focus and occasional
+      // timeouts must not replace the entire conversation or remount its editor.
+      document.documentElement.dataset.reconnecting = '正在重连';
+      document.body.inert = true;
+      if (!retry) retry = window.setTimeout(() => { retry = 0; void verify(); }, 2500);
+    }
+  }
   async function verify(resuming = false) {
     if (ended || !version || changing?.stale) return;
-    if (resuming) shield('正在核对当前账号和空间…');
+    if (resuming && !installedOwner) shield('正在核对当前账号和空间…');
+    if (resuming && installedOwner && !document.body.inert && Date.now() - verified < 10000) return;
     if (document.hidden || checking) return;
     checking = (async () => {
       try {
         const response = await send('/api/auth/me', {
-          headers: headers(), cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5000),
+          headers: headers(), cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(installedOwner ? 12000 : 5000),
         });
         if ([401, 403, 409].includes(response.status)) return leavePage(false);
         if (!response.ok) throw Error();
         if ((await response.json()).user?.context_version !== version) return leavePage(false);
-        if (!ended && !document.hidden && !changing?.stale) shield();
+        if (!ended && !document.hidden && !changing?.stale) {
+          if (installedOwner) connection(true); else shield();
+        }
       } catch {
-        if (!ended) shield('无法确认当前账号。请检查网络，恢复后会自动重试。');
+        if (installedOwner) connection(false);
+        else if (!ended) shield('无法确认当前账号。请检查网络，恢复后会自动重试。');
       } finally { checking = undefined; }
     })();
   }
@@ -175,7 +206,7 @@ export async function startSite() {
     ending.abort();
   });
   window.addEventListener('pageshow', event => { if (event.persisted) leavePage(false); });
-  if (version) window.setInterval(verify, 12000);
+  if (version) window.setInterval(verify, installedOwner ? 25000 : 12000);
 }
 
 export async function siteRequest<T>(path: string, data?: unknown, method = data ? 'POST' : 'GET'): Promise<T> {

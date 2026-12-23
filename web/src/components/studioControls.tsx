@@ -1,4 +1,4 @@
-import { workspaceStorage } from '../siteSession';
+import { installedOwner, workspaceStorage } from '../siteSession';
 import NoticeList from './NoticeList';
 import { BenchThreadMark, StudioGlyph } from './StudioGlyph';
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from 'solid-js';
@@ -13,8 +13,6 @@ export type StudioShellProps = {
   workspace: string; workspaceLabel?: string; sessionTitle: string; status: string;
   sidebar: JSX.Element; inspector: JSX.Element; dock: JSX.Element; children: JSX.Element;
   chatHeader: JSX.Element;
-  localSessions?: { id: string; title: string; workspace: string }[];
-  onOpenLocalSession?: (id: string) => void;
   remoteActive?: boolean;
   remotePages?: {
     current: () => StudioPage;
@@ -113,7 +111,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   let noticeMenu!: HTMLDetailsElement;
   let dragging: {id:ResizablePanel;start:number;size:number;prior:number;priorInspector:number;handle:HTMLElement;pointerId:number;raw:number;velocity:number;time:number}|undefined;
   const storageKey=()=>`${sizing.storagePrefix}:${props.identity}`;
-  const hidden=(id:StudioPanel)=>focused() || settingsMode() ||
+  const hidden=(id:StudioPanel)=> (!!installedOwner && (id==='tree' || id==='rail')) || focused() || settingsMode() ||
     (narrow() && (id==='tree' || id==='rail') ? !navigationOpen() :
       narrow() && id === 'inspector' ? navigationOpen() || !compactInspector() : layout().hidden[id]);
   const mainMinimum=()=>sizing.mainMinimum(viewport().width);
@@ -333,6 +331,11 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
     if (returnFocus) inspectorPickerTrigger?.focus();
   }
   onMount(()=>{
+    if (installedOwner) {
+      const change = (e: Event) => setDark((e as CustomEvent).detail === true);
+      window.addEventListener('tcode:workspace-tone', change);
+      onCleanup(() => window.removeEventListener('tcode:workspace-tone', change));
+    }
     const observer=new ResizeObserver(()=>{finishDrag(true);stopSpring();setDrawerLiveWidth(null);setViewport({width:root.clientWidth,height:root.clientHeight});});observer.observe(root);
     const blur=()=>finishDrag(true);
     const key=(event:KeyboardEvent)=>{
@@ -367,7 +370,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
     onCleanup(()=>{observer.disconnect();finishDrag(true);stopSpring();window.removeEventListener('pointerup',releaseDivider,true);window.removeEventListener('mouseup',releaseDivider,true);window.removeEventListener('blur',blur);window.removeEventListener('keydown',key);document.removeEventListener('click',click);});
   });
   const Frame = (slot: {children: JSX.Element}) => (
-    <div ref={root} class="studio-shell" data-remote={props.remoteActive || undefined} classList={{'studio-layout-motion':layoutMotion()}} data-tone={dark()?'dark':'light'} data-nav={!hidden('tree') && !narrow()} data-merged={merged()} data-merged-main={merged()&&props.mergedMainActive} data-drawer-overlay={!hidden('inspector')&&drawerWidth()>reservedWidth()+1} data-focus={focused()} data-page={props.page} style={{'--studio-drawer-width':`${drawerWidth()}px`,'--studio-rail':`${dimensions().rail}px`,'--studio-tree':`${hidden('tree')?0:dimensions().tree}px`,'--studio-inspector':`${reservedWidth()}px`,'--studio-dock':`${dimensions().dock}px`}}>
+    <div ref={root} class="studio-shell" data-installed={!!installedOwner || undefined} data-remote={props.remoteActive || undefined} classList={{'studio-layout-motion':layoutMotion()}} data-tone={dark()?'dark':'light'} data-nav={!hidden('tree') && !narrow()} data-merged={merged()} data-merged-main={merged()&&props.mergedMainActive} data-drawer-overlay={!hidden('inspector')&&drawerWidth()>reservedWidth()+1} data-focus={focused()} data-page={props.page} style={{'--studio-drawer-width':`${drawerWidth()}px`,'--studio-rail':`${dimensions().rail}px`,'--studio-tree':`${hidden('tree')?0:dimensions().tree}px`,'--studio-inspector':`${reservedWidth()}px`,'--studio-dock':`${dimensions().dock}px`}}>
       <a class="studio-skip" href="#studio-main">跳到主工作区</a>
       {slot.children}
     </div>
@@ -376,7 +379,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
     <button type="button" class="studio-brand" onClick={() => {
       setCompactInspector(false);
       if (merged()) props.companionBar.onMain();
-      props.onNavigate('console');
+      if (props.remoteActive) props.remotePages?.open('console'); else props.onNavigate('console');
       closeNavigation();
     }} aria-label="返回主聊天" data-hint="BenchThread · 返回主聊天">
       <BenchThreadMark/>

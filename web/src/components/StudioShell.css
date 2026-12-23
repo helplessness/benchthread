@@ -439,3 +439,17 @@ html.studio-theme .studio-resource-nav .studio-pinned button {
 @container studio-sidebar (max-width:215px) {
   html.studio-theme .studio-resource-nav .studio-nav-group .studio-feature-row button:first-child {justify-content:flex-start;font-size:12px;gap:4px;padding-inline:4px}
 }
+
+/* In the installed Web client the containing shell owns the left navigation. */
+.studio-shell[data-installed=true] .studio-identity,
+.studio-shell[data-installed=true] .studio-divider-tree { display:none }
+.studio-site-name {
+  display:flex; align-items:center; gap:6px; flex:none; margin-left:12px; padding:5px 9px;
+  max-width:min(26%,190px); border-radius:8px; background:var(--bench-active);
+  color:var(--bench-accent); font-size:12px; font-weight:560; white-space:nowrap;
+}
+.studio-site-name bdi { overflow:hidden; text-overflow:ellipsis; min-width:0 }
+.studio-site-name svg { flex:none }
+@media (max-width:780px) {
+  .studio-site-name { margin-left:0; padding:4px 6px; gap:4px }
+}

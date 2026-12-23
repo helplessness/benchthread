@@ -1,0 +1,74 @@
+import { createEffect, createMemo, on, onCleanup } from 'solid-js';
+import { installedOwner, siteUser, pageAvailable, tellShell } from '../siteSession';
+import { isStudioPage, studioPages, type StudioPage } from '../utils/studioLayout';
+import { sessionStore } from '../stores/session';
+import type { createSessionNavigator } from '../stores/sessionNavigation';
+
+// Navigation is the only connection to the containing desktop. It conveys
+// neither local sessions nor data to be submitted to a model.
+export function bindWorkspace(props: {
+  ready: () => boolean; navigation: ReturnType<typeof createSessionNavigator>;
+  navigate: (page: StudioPage) => void; history: () => void; search: () => void; create: () => void;
+}) {
+  if (!installedOwner) return;
+  let revision = 0, opening = false, selected = false;
+  const current = createMemo(() => {
+    const item = sessionStore.currentSession();
+    return JSON.stringify([item?.session_id, item?.workspace_id || item?.workdir_name, item?.metadata?.workspace_generation]);
+  });
+  const notify = () => {
+    if (!selected || opening) return;
+    const [session_id, workspace_id, generation] = JSON.parse(current());
+    if (session_id && workspace_id) tellShell({ kind: 'selection', session_id, workspace_id, generation });
+  };
+  const receive = async (event: MessageEvent) => {
+    if (event.origin !== installedOwner || event.source !== window.parent || !props.ready()) return;
+    const data = event.data;
+    if (!data || typeof data !== 'object') return;
+    if (data.kind === 'open' && Number.isSafeInteger(data.request)) {
+      const { session_id, workspace_id, generation } = data;
+      if (typeof session_id !== 'string' || typeof workspace_id !== 'string' || !Number.isSafeInteger(generation)) return;
+      const seq = ++revision;
+      opening = true;
+      let ok = false;
+      try {
+        if (current() === JSON.stringify([session_id, workspace_id, generation])) {
+          props.navigate('console'); ok = true;
+        } else {
+          ok = await props.navigation.open(session_id, { station: { workspace_id, generation } });
+        }
+      } catch { /* the outer tree retains its prior selection */ }
+      if (seq !== revision) return;
+      opening = false;
+      selected = selected || ok;
+      tellShell({ kind: 'opened', request: data.request, ok });
+      return;
+    }
+    if (data.kind === 'theme') {
+      window.dispatchEvent(new CustomEvent('tcode:workspace-tone', { detail: data.dark === true }));
+      return;
+    }
+    if (data.kind === 'create') { selected = true; props.create(); return; }
+    if (!selected || opening) return;
+    if (data.kind === 'history') props.history();
+    if (data.kind === 'search') props.search();
+    if (data.kind === 'navigate' && isStudioPage(data.page) && pageAvailable(data.page)) props.navigate(data.page);
+  };
+  window.addEventListener('message', receive);
+  createEffect(on(props.ready, ready => {
+    if (!ready) return;
+    const user = siteUser();
+    tellShell({ kind: 'ready', user: user?.user_id, tenant: user?.tenant_id, instance: user?.instance_id,
+      pages: studioPages.map(p => p.id).filter(pageAvailable) });
+  }));
+  createEffect(on(current, notify));
+  // Publish changes to the list, not tokens, progress frames or message content.
+  const activity = createMemo(() => {
+    const s = sessionStore.currentSession();
+    return JSON.stringify([s?.session_id, s?.title, s?.status, s?.chat_running, s?.is_archived]);
+  });
+  createEffect(on(activity, () => {
+    if (selected && !opening) tellShell({ kind: 'updated' });
+  }));
+  onCleanup(() => { ++revision; window.removeEventListener('message', receive); });
+}

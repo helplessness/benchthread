@@ -114,6 +114,9 @@ function getSiteConnections() {
   if (!siteProfile || quitting) throw new Error('本机还未就绪');
   siteConnections ??= require('./server-connections.cjs').connections({
     root: dataRoot, profile: siteProfile, secure: safeStorage,
+    studio: () => ({ owner: origin, assets: app.isPackaged
+      ? path.join(projectRoot, 'backend', '_internal', 'tcode_agent', 'server', 'static')
+      : path.join(projectRoot, 'tcode_agent', 'server', 'static') }),
     open(url) {
       requireInteractiveDesktop();
       if (process.platform === 'darwin') {
@@ -852,7 +855,10 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
   }
   app.whenReady().then(() => {
     const desktopSession = session.fromPartition('persist:tcode-desktop');
+    const { pageRequest } = require('./studio-page.cjs');
     desktopSession.webRequest.onBeforeSendHeaders((details, callback) => {
+      const scoped = pageRequest(details, siteConnections?.pages, window && !window.isDestroyed() ? window.webContents.mainFrame : undefined);
+      if (scoped) { callback(scoped); return; }
       // Only the primary workbench frame may use the text vault. Never pass
       // the native IPC credential to a renderer, a child frame or a preview.
       for (const key of Object.keys(details.requestHeaders)) {
@@ -970,6 +976,11 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
       });
     });
     window.on('close', event => { if (!quitting) { event.preventDefault(); window.hide(); } });
+    window.webContents.on('render-process-gone', () => siteConnections?.closePages());
+    window.webContents.on('did-start-navigation', (_, details, inPlace, main) => {
+      if (typeof details === 'object' ? details.isMainFrame && !details.isSameDocument : main && !inPlace)
+        siteConnections?.closePages();
+    });
     window.webContents.on('will-navigate', (event, url) => {
       if (!origin || !isLocalNavigation(url, origin)) { event.preventDefault(); void openExternal(url); }
     });

@@ -27,6 +27,8 @@ files:
   - site-callback.cjs
   - site-transport.cjs
   - site-inference.cjs
+  - site-workbench.cjs
+  - studio-page.cjs
   - inference-channel.cjs
   - model-secrets.cjs
   - computer.cjs

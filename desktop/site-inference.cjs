@@ -210,7 +210,15 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
       streams.delete(key);
     }
   }
-  return { run, detach, binding, workspace };
+  // Main-process only. Never returned over IPC or through the model channel.
+  async function pageAccess(id, expected, guard) {
+    const candidate = rows.get(id);
+    if (!eligible(candidate) || binding(candidate) !== expected) throw new SiteError('本站登录已变化', 401);
+    const row = await ready(candidate, guard, 45);
+    if (binding(row) !== expected) throw new SiteError('本站登录已变化', 401);
+    return row.live.access;
+  }
+  return { run, detach, binding, workspace, pageAccess };
 }
 
 module.exports = { relay, REFRESH_WINDOW };
