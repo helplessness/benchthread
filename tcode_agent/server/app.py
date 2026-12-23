@@ -1039,7 +1039,6 @@ async def _start_services(stack: AsyncExitStack) -> None:
     if configured():
         # Only a private, explicitly registered HTTP Job Protocol service. No local runner or plugin.
         site_compute.start(stack)
-        workbench.start(stack)
     if not maintenance.background_allowed():
         return
 

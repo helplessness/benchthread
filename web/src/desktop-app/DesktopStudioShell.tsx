@@ -1,5 +1,5 @@
 import { createSignal, createEffect, on, onCleanup, onMount } from 'solid-js';
-import { createWorkbench } from './workbench';
+import { createWorkbench, where } from './workbench';
 import { SiteViews, remoteNavigation } from './Workspaces';
 import { SessionSources } from '../components/sessionSources';
 import { LocalHeading, SiteGroups } from './SessionGroups';
@@ -21,6 +21,7 @@ export default function DesktopStudioShell(props: StudioShellProps) {
   const sources = {
     combined: () => hub.groups().length > 0,
     currentLocal: () => !hub.active(),
+    currentSite: () => hub.selected()?.site ? where(hub.selected()!.site) : '',
     onLocal: () => { if (hub.active() || hub.navigating()) hub.local(); },
     localOpen: expanded, searchRequest, homeAction: () => hub.command('navigate', 'console'),
     historyAction: () => hub.command('history'),
@@ -58,6 +59,7 @@ export default function DesktopStudioShell(props: StudioShellProps) {
     onCleanup(() => window.removeEventListener('keydown', keys, true));
   });
   return <StudioShell {...props} remoteActive={!!hub.active()}
+    actions={<SessionSources.Provider value={sources}>{props.actions}</SessionSources.Provider>}
     sidebar={<SessionSources.Provider value={sources}>{props.sidebar}</SessionSources.Provider>}
     remotePages={remoteNavigation(hub)}
     sidebarCloseRequest={(props.sidebarCloseRequest || 0) + hub.collapsed()}

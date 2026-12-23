@@ -49,6 +49,8 @@ async function asset(base, file) {
 
 async function createPage({ root, assets, owner, station, binding, authorize, valid }) {
   expect(/^http:\/\/127\.0\.0\.1:\d+$/.test(owner));
+  const endpoint = new URL(station);
+  expect(endpoint.protocol === 'https:' && endpoint.origin === station);
   const base = await fs.realpath(assets);
   const gate = secret(), page = secret(), pools = new Map();
   const stop = new AbortController(), connections = new Set();
@@ -73,7 +75,8 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
       return problem(out, 403);
     if (!socket && method === 'GET' && route === '/') {
       const source = (await asset(base, 'index.html')).toString('utf8');
-      const meta = '<meta name="tcode-site" content="1"><meta name="tcode-studio" content="' + owner + '">';
+      const meta = '<meta name="tcode-endpoint" content="' + endpoint.origin + '">' +
+        '<meta name="tcode-site" content="1"><meta name="tcode-studio" content="' + owner + '">';
       const policy = "default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'; " +
         "script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; " +
         "font-src 'self' data:; media-src 'self' blob:; worker-src 'self' blob:; frame-src 'self' blob:; " +
@@ -103,7 +106,7 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
     guard.throwIfAborted();
     const fields = { Host: url.host, Authorization: 'Bearer ' + access, 'X-TCode-Studio': page };
     const copy = socket ? ['sec-websocket-key','sec-websocket-version','sec-websocket-protocol'] :
-      ['accept','content-type','content-length','x-tcode-context-version','x-tcode-csrf','x-artifact-part','range','if-range'];
+      ['accept','content-type','content-length','x-tcode-context-version','x-tcode-csrf','x-tcode-session','x-artifact-part','range','if-range'];
     for (const name of copy) if (headers[name]) fields[name] = headers[name];
     if (socket) Object.assign(fields, { Connection: 'Upgrade', Upgrade: 'websocket' });
     const call = https.request({ hostname: url.hostname, port: url.port || 443, agent, path: route, method,

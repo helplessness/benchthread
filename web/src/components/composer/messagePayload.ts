@@ -8,7 +8,7 @@ export function buildFileRefs(files: AttachedFile[]): WorkspaceFileRef[] {
   const seen = new Set<string>();
   const refs: WorkspaceFileRef[] = [];
   for (const file of files) {
-    if (file.portableRef || file.excerpt || file.source === 'smart') continue;
+    if (file.siteRef || file.portableRef || file.excerpt || file.source === 'smart') continue;
     const path = String(file.path || '').trim();
     if (!path || seen.has(path)) continue;
     seen.add(path);
@@ -18,7 +18,7 @@ export function buildFileRefs(files: AttachedFile[]): WorkspaceFileRef[] {
 }
 
 export function isImageAttachment(file: AttachedFile): boolean {
-  if (file.excerpt || file.source === 'smart') return false;
+  if (file.siteRef || file.excerpt || file.source === 'smart') return false;
   if (String(file.file?.type || '').toLowerCase().startsWith('image/')) return true;
   return /\.(png|jpe?g|webp|gif)$/i.test(String(file.name || file.path || ''));
 }
@@ -32,6 +32,7 @@ export function buildFinalMessage(text: string, files: AttachedFile[], refs: Str
     const fileContents = files
       .filter(f => f.source !== 'smart')
       .map(f => {
+        if (f.siteRef) return '本站附件（文件名） ' + JSON.stringify(f.name);
         if (f.excerpt) return formatExcerpt(f.excerpt, f.content || '');
         if (f.mode === 'content' && f.content) {
           return `### File: ${f.name}${f.path ? `\nPath: ${f.path}` : ''}\n\n${f.content}`;

@@ -1613,8 +1613,14 @@ async def get_session(session_id: str, request: Request):
     response_metadata = dict(getattr(session, "metadata", {}) or {})
     if (site_history.configured() and getattr(getattr(request, "state", None), "site_principal", None)
             and session and site_history.private(session)):
-        from .site_turns import version
-        response_metadata["chat_version"] = await asyncio.to_thread(version, session)
+        from . import site_turns
+        from .compute.chat import latest_job
+        response_metadata["chat_version"] = await asyncio.to_thread(site_turns.version, session)
+        # This is a reference only. Opening a conversation never publishes or
+        # downloads results and never dispatches a missing job.
+        prior = await asyncio.to_thread(site_turns.latest, session)
+        response_metadata["site_job_request"] = await asyncio.to_thread(
+            latest_job, request.state.site_principal, session, prior)
     response_metadata.pop("goal_notebooks", None)  # Read historical measurements only on demand.
     response_metadata.pop("past_goal_messages", None)
     if isinstance(response_metadata.get("goal_mode"), dict):

@@ -1098,21 +1098,6 @@ class GuidanceSQLiteStore:
             return cancelled
 
     @classmethod
-    def for_request(cls, *, session_id: str, owner: OwnerScope, workdir: str, request_id: str):
-        """Look up the original receipt without running a classifier or resuming a queue."""
-        conn = SessionSQLiteStore._connect(workdir)
-        try:
-            cls._session_row(conn, session_id, owner)
-            row = conn.execute(
-                """SELECT * FROM guidance_items WHERE session_id=? AND client_request_id=?
-                   AND tenant_id=? AND user_id=? AND workspace_id=?""",
-                (session_id, request_id, *cls._owner_tuple(owner)),
-            ).fetchone()
-            return cls._item_from_row(row) if row else None
-        finally:
-            conn.close()
-
-    @classmethod
     def list_for_session(
         cls,
         *,

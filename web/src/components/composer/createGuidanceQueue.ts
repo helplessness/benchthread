@@ -16,6 +16,9 @@ function loadDismissedGuidance(): string[] {
 
 /** Own the active session's guidance queue and its polling lifetime. */
 export function createGuidanceQueue() {
+  const [activeTurn, setActiveTurn] = createSignal('');
+  let refreshGeneration = 0;
+  let refreshing = false;
   const [guidanceQueue, setGuidanceQueue] = createSignal<ChatGuidanceQueueItem[]>([]);
   const [deletingGuidanceIds, setDeletingGuidanceIds] = createSignal<Set<string>>(new Set());
   const [dismissedUnappliedIds, setDismissedUnappliedIds] = createSignal(new Set(loadDismissedGuidance()));
@@ -63,14 +66,24 @@ export function createGuidanceQueue() {
     }
   };
   const refreshGuidanceQueue = async (showLoading = false) => {
+    // A slow site can take longer than one polling interval. Polls cannot
+    // supersede an unfinished read. Explicit actions still force a refresh.
+    const seq = ++refreshGeneration;
+    refreshing = true;
     const sessionId = sessionStore.currentSessionId();
+    if (showLoading) {
+      setActiveTurn('');
+      setGuidanceQueue([]);
+    }
     if (!sessionId || (namedSite && !capabilities()?.execution)) {
       setGuidanceQueue([]);
+      refreshing = false;
       return null;
     }
     try {
       const queue = await getChatGuidanceQueue(sessionId);
-      if (sessionStore.currentSessionId() === queue.session_id) {
+      if (sessionStore.currentSessionId() === queue.session_id && seq === refreshGeneration) {
+        setActiveTurn(queue.active_turn_id || '');
         setGuidanceQueue(queue.items);
       }
       return queue;
@@ -79,6 +92,8 @@ export function createGuidanceQueue() {
         console.error('Failed to load guidance queue:', e);
       }
       return null;
+    } finally {
+      if (seq === refreshGeneration) refreshing = false;
     }
   };
   const handleDeleteGuidance = async (guidanceId: string) => {
@@ -117,11 +132,14 @@ export function createGuidanceQueue() {
   ));
   onMount(() => {
     const timer = window.setInterval(() => {
-      if (!sessionStore.currentSessionId()) return;
+      if (refreshing || !sessionStore.currentSessionId() || globalThis.document?.hidden) return;
       if (!sessionStore.isRunning() && guidanceQueue().length === 0) return;
       void refreshGuidanceQueue(false);
     }, 2500);
-    onCleanup(() => window.clearInterval(timer));
+    onCleanup(() => {
+      ++refreshGeneration;
+      window.clearInterval(timer);
+    });
   });
 
   return {
@@ -132,6 +150,7 @@ export function createGuidanceQueue() {
     guidanceStatusLabel,
     guidanceCancellable,
     refreshGuidanceQueue,
+    activeTurn,
     handleDeleteGuidance,
     deletingGuidanceIds,
   };

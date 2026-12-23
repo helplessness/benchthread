@@ -84,6 +84,27 @@ describe('installed Web selection', () => {
     expect(station.mock.calls.map(([arg]) => arg.command?.action || arg.action)).toEqual(['workspace']);
     expect(child.postMessage.mock.calls.filter(([v])=>v.kind==='open')).toHaveLength(1);
   });
+  it.each(['timeout','startup-failed'])('allows a clean retry after %s without dropping the tree', async reason => {
+    const { h, event } = await opening();
+    if (reason === 'timeout') await vi.advanceTimersByTimeAsync(46000);
+    else await event({ kind: reason });
+    expect(h.frames()).toHaveLength(0);
+    expect(station).toHaveBeenCalledWith({action:'release',id:site.id,binding:site.binding,page:url});
+    expect(h.navigating()).toBe('');
+    await h.open(site.id, item);
+    expect(h.frames()).toHaveLength(1);
+    await event(hello);
+    expect(h.frames()[0].ready).toBe(false);
+  });
+  it('does not reload a live app if a selection is slow or bootstrap errors arrive late', async () => {
+    const {h,event} = await opened();
+    const first = h.frames()[0];
+    await h.open(site.id, item);
+    await event({kind:'startup-failed'});
+    await vi.advanceTimersByTimeAsync(46000);
+    expect(h.frames()[0]).toBe(first);
+    expect(h.view()?.detail.session_id).toBe(item.session_id);
+  });
   it('retires content on account change and ignores late page events', async () => {
     const {h,event} = await opened();
     station.mockResolvedValueOnce({ sites: [{ ...site, binding: 'b' }] });

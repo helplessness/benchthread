@@ -133,6 +133,14 @@ html.studio-theme .studio-topbar .studio-chat-header .run-directory-trigger { wi
   html.studio-theme .studio-topbar .run-directory-trigger span { display: none }
   html.studio-theme .studio-topbar .studio-chat-header .run-directory-trigger { width: 32px; }
 }
+/* The app supplies its own tree, leaving room for the regular single row. */
+@media (min-width: 781px) and (max-width: 1080px) {
+  html.studio-theme .studio-shell[data-installed=true]:has(.studio-topbar > .studio-chat-header) { --bench-bar:54px }
+  html.studio-theme .studio-shell[data-installed=true] .studio-topbar:has(> .studio-chat-header) { flex-wrap:nowrap }
+  html.studio-theme .studio-shell[data-installed=true] .studio-topbar > .studio-chat-header {
+    flex:1 1 auto; order:0; border-top:0; padding:0;
+  }
+}
 @media (max-width: 650px) {
   html.studio-theme .studio-shell .studio-topbar:has(> .studio-chat-header) { gap: 0 2px; }
   html.studio-theme .studio-shell .studio-topbar > .studio-chat-header { display: contents; }

@@ -25,6 +25,8 @@ def context(d, headers):
     assert response.status_code == 200
     attrs = response.json()
     assert attrs["user"]["user_id"] == d.web.uid and not d.client.cookies
+    assert attrs["user"]["site_admin"] is False
+    assert not attrs["user"].get("password_mode")
     return headers | {"X-TCode-Context-Version": attrs["user"]["context_version"],
                       "X-TCode-CSRF": attrs["csrf_token"]}
 

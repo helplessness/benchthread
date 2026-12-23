@@ -1,6 +1,7 @@
 import RunningActions from './composer/RunningActions';
 import { namedSite } from '../siteSession';
 import { createSiteDraft } from './composer/SiteDraft';
+import SiteJobBar from './composer/SiteJobBar';
 import LocalDrafts, { DraftBoxButton } from './composer/LocalDrafts';
 import { desktopPrincipal, openSessionEditor, type TextReservation } from '../stores/desktopDraft';
 import {confirmAction} from './FeedbackDialog';
@@ -79,7 +80,7 @@ type WikiChatPage = {
   access?: 'owner' | 'shared_read_only' | string;
 };
 
-export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => void; onOpenSkills?: () => void; onOpenModelSettings?: () => void } = {}) {
+export default function MessageInput(props: { onStationJob?: (id: string) => void; onSiteJob?: (focus?: Focus) => void; onOpenSkills?: () => void; onOpenModelSettings?: () => void } = {}) {
   const platform = useClientPlatform();
   const desktop = platform.surface === 'desktop';
   const [goalMode, setGoalMode] = createSignal(false);
@@ -180,6 +181,7 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
   const pendingSubmissions = new Set<string>();
   const [guidanceSubmittingId, setGuidanceSubmittingId] = createSignal('');
   const [showUpload, setShowUpload] = createSignal(false);
+  const [reviewingFiles, setReviewingFiles] = createSignal(false);
   const uploadPanelId = createUniqueId();
   const [sketchSessionId, setSketchSessionId] = createSignal('');
   const attachSketch = async (file: File) => {
@@ -382,6 +384,7 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
     guidanceStatusLabel,
     guidanceCancellable,
     refreshGuidanceQueue,
+    activeTurn,
     handleDeleteGuidance,
     deletingGuidanceIds
   } = createGuidanceQueue();
@@ -581,8 +584,15 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
     const snapshot: ComposerDraft = staged
       ? { text: staged.text, files: staged.files, structureRefs: staged.structureRefs || [] }
       : { text: input(), files: attachedFiles(), structureRefs: structureRefs() };
+    if (snapshot.files.some(file => file.siteRef) || reviewingFiles()) {
+      setCommandFeedback('请在当前回复结束后发送本站附件。'); return;
+    }
     const finalMessage = buildMessagePayload(snapshot.text, snapshot.files, snapshot.structureRefs || []);
     if (!sessionId || !finalMessage || pendingSubmissions.has(key)) return;
+    const targetTurn = namedSite ? staged ? staged.targetTurn : activeTurn() : undefined;
+    if (namedSite && (!targetTurn || targetTurn !== activeTurn())) {
+      setCommandFeedback('当前回合已变化，请核对后再追加。'); return;
+    }
     const local = editor();
     const requestId = local ? staged?.id || generateId() : composerDrafts.guidanceRequest(key, snapshot, mode, generateId());
     let ticket: TextReservation | undefined;
@@ -597,6 +607,7 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
         if (!staged) resetComposer(true);
       }
       const resp = await guideRunningSession(finalMessage, {
+        target_turn_id: targetTurn,
         ...(ticket ? { draftHeaders: ticket.headers } : {}),
         session_id: sessionId,
         client_request_id: requestId,
@@ -649,6 +660,9 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
   };
 
   const stageRunningGuidance = async () => {
+    if (attachedFiles().some(file => file.siteRef) || reviewingFiles()) {
+      setCommandFeedback('请在当前回复结束后发送本站附件。'); return;
+    }
     if (hasExcerpts()) { setCommandFeedback(excerptHint); return; }
     if (roundRef()) { setCommandFeedback(roundSendHint); return; }
     const finalMessage = buildFinalMessage();
@@ -664,7 +678,8 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
       try { stagedTickets.set(id, await reserve('guidance', finalMessage, id)); }
       catch (err) { setCommandFeedback(String(err)); return; }
     }
-    composerDrafts.stageGuidance(key, snapshot, 'steer', id);
+    if (namedSite && !activeTurn()) { setCommandFeedback('当前回合尚未就绪，文字已保留。'); return; }
+    composerDrafts.stageGuidance(key, snapshot, 'steer', id, namedSite ? activeTurn() : undefined);
     closeFileMentionMenu();
     setShowUpload(false);
     if (textareaRef) textareaRef.style.height = 'auto';
@@ -684,6 +699,7 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
   };
 
   const handleSideQuestionSubmit = async () => {
+    if (namedSite) { setCommandFeedback("本站暂未开放侧聊。"); return; }
     if (hasExcerpts()) { setCommandFeedback(excerptHint); return; }
     if (roundRef()) { setCommandFeedback(roundSendHint); return; }
     if (selectedSkills().length) { setCommandFeedback('已选 Skill 的任务请使用当前会话的发送按钮'); return; }
@@ -1401,8 +1417,8 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
         setInput(''); void executeBuiltin(builtin.name, builtin.arguments); return;
       }
     }
-    if (commandBusy()) return;
     e.preventDefault();
+    if (commandBusy() || reviewingFiles()) return;
     const finalMessage = buildFinalMessage();
     if (!finalMessage) return;
     if (agentChangePending()) { sessionStore.setStatus('正在切换运行模式，请稍后发送'); return; }
@@ -1515,6 +1531,12 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
       return;
     }
 
+    const stationFiles = attachedFiles().filter(file => file.siteRef);
+    if (stationFiles.length && (!namedSite || !input().trim() || stationFiles.length > 8 ||
+        stationFiles.some(file => file.sessionId !== sessionStore.currentSessionId()))) {
+      setCommandFeedback('请在原会话说明要处理的任务，一次最多选择 8 个本站文件。');
+      return;
+    }
     const imageFiles = attachedFiles().filter(isImageAttachment);
     if (imageFiles.length > 2) {
       sessionStore.setStatus('每轮最多上传 2 张图片供 Agent 视觉处理。');
@@ -1559,6 +1581,16 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
       }
     }
     const sentRevision = composerDrafts.get(submittedKey).sendRevision;
+    // Only consume the version actually admitted by the site. Edits and
+    // guidance typed during network transit already belong to the next turn.
+    let accepted = false;
+    function acceptSiteDraft() {
+      if (accepted || !namedSite) return;
+      accepted = true;
+      if (submittedIdentity !== composerIdentity() || composerDrafts.get(submittedKey).sendRevision !== sentRevision) return;
+      composerDrafts.update(submittedKey, {text: '', files: [], structureRefs: [], selectedSkills: [], roundRef: undefined});
+      if (submittedKey === draftKey()) { setShowUpload(false); void siteDraft.refresh(); }
+    }
     if (!namedSite) {
       resetComposer(Boolean(ticket));
       setSelectedSkills([]);
@@ -1578,6 +1610,8 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
         },
       } : {}),
       request_id: requestId || undefined,
+      onSiteAdmission: acceptSiteDraft,
+      siteAttachments: stationFiles.length ? stationFiles.map(f => f.siteRef!) : undefined,
       onNativeReplyCompleted,
       agent_name: sessionStore.selectedAgentName(),
       selected_skills: submittedSkills,
@@ -1603,13 +1637,13 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
         if (submittedKey === draftKey()) void siteModels.lookup(requestId);
       }
       if (namedSite && sent && submittedSessionId && submittedIdentity === composerIdentity()) {
+        if (accepted) return;
         const route = '/api/sessions/' + encodeURIComponent(submittedSessionId) + '/chat-receipts/' + encodeURIComponent(requestId);
         const proof = await fetch(route, { cache: 'no-store', signal: AbortSignal.timeout(6000) })
           .then(r => r.ok ? r.json() : null).catch(() => null);
         if (submittedIdentity !== composerIdentity() || composerDrafts.get(submittedKey).sendRevision !== sentRevision) return;
         if (proof?.status === 'accepted' && proof.request_id === requestId && proof.user_message_id) {
-          composerDrafts.update(submittedKey, {text: '', files: [], structureRefs: [], selectedSkills: [], roundRef: undefined});
-          if (submittedKey === draftKey()) { setShowUpload(false); void siteDraft.refresh(); }
+          acceptSiteDraft();
         } else if (submittedKey === draftKey()) {
           setCommandFeedback(rejected && proof?.status === 'not_found'
             ? '未受理，草稿已保留。请重新打开会话并核对后发送。'
@@ -1747,7 +1781,7 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
     setCancelling(true);
     try {
       prediction.cancelCurrent();
-      await cancelMessage();
+      if (namedSite) await cancelMessage(activeTurn()); else await cancelMessage();
       void refreshGuidanceQueue(false);
     } finally {
       setCancelling(false);
@@ -1791,7 +1825,9 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
         <Show when={manualTextareaHeight() !== null}><button type="button" class="text-[10px]" onClick={resetManualTextareaHeight}>恢复默认高度</button></Show>
       </div>
       <form onSubmit={handleSubmit} class="mx-auto max-w-6xl">
-        <siteDraft.Controls/>
+        <Show when={siteDraft.available() && draftBoxOpen()}>
+          <siteDraft.Controls id={draftBoxId} close={() => setDraftBoxOpen(false)}/>
+        </Show>
         <Show when={editor()} keyed>{local => <LocalDrafts editor={local}
           id={draftBoxId} open={draftBoxOpen()} count={setDraftCount} close={() => setDraftBoxOpen(false)}
           hidden={[...stagedGuidanceItems().map(item => item.id), ...liveSiteRequests()]}
@@ -1800,7 +1836,7 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
             queueMicrotask(() => { if (textareaRef) { autoSizeTextarea(textareaRef); textareaRef.focus(); } });
           }}/>}</Show>
         <SitePanel models={siteModels} choose={() => openModelMenu?.()} />
-        <Show when={!sessionStore.isRunning() && modelTurnBlock() && !(modelTurnBlock() === 'site' && siteModels.selected())}>
+        <Show when={!sessionStore.isRunning() && (!namedSite || !modelsLoading()) && modelTurnBlock() && !(modelTurnBlock() === 'site' && siteModels.selected())}>
           <div class="mb-2 flex flex-wrap items-center justify-between gap-x-3 rounded-lg border px-3 text-sm"
             style={{ color: 'var(--tcode-text)', 'border-color': 'var(--tcode-border)', background: 'var(--tcode-surface)' }}>
             <span role="status" class="py-2">{modelTurnBlock() === 'site' ? siteModels.warning() : modelsLoading() ? '正在确认可用模型…'
@@ -1966,15 +2002,29 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
             }</For>
           </div>
         </Show>
+        <Show when={namedSite && sessionStore.currentSession()?.metadata?.site_job_request} keyed>
+          {request => <SiteJobBar request={request} workspace={currentWorkspaceId()}
+            session={sessionStore.currentSessionId()!} open={id => props.onStationJob?.(id)}/>}
+        </Show>
         <Show when={localContext() && !siteModels.pending()}>
           <LocalJobBar workspace={currentWorkspaceId()} session={sessionStore.currentSessionId()!}
             open={focus=>props.onSiteJob?.(focus)} model={activeModel()} siteModel={!!siteModels.selected()}
             disabled={sessionStore.isRunning() || permissionPending() || !!modelTurnBlock() || goalMode()
               || selectedRuntimeId() !== 'tcode-native' || modelChangePending() || runtimeChangePending()}/>
         </Show>
-        <Show when={!siteModels.pending()?.files.length && attachedFiles().some(file => file.source !== 'smart')}>
+        <Show when={namedSite && attachedFiles().some(file => file.siteRef)}>
+          <div class="station-chips" aria-label="本轮本站附件">
+            <For each={attachedFiles().filter(file => file.siteRef)}>{file =>
+              <span><bdi title={file.name}>{file.name}</bdi>
+                <button type="button" title="移除附件" aria-label={`移除附件：${file.name}`}
+                  onClick={() => setAttachedFiles(prev => prev.filter(x => x.id !== file.id))}>×</button>
+              </span>}
+            </For>
+          </div>
+        </Show>
+        <Show when={!siteModels.pending()?.files.length && attachedFiles().some(file => file.source !== 'smart' && !file.siteRef)}>
           <div class="mb-4 space-y-2" data-site-files={siteModels.selected() ? "true" : undefined}>
-            <For each={attachedFiles().filter(file => file.source !== 'smart')}>
+            <For each={attachedFiles().filter(file => file.source !== 'smart' && !file.siteRef)}>
               {(file) => (
                 <Show when={file.excerpt} fallback={<div class="flex flex-col justify-between gap-3 rounded-2xl border border-[#2a3136] bg-[#13191d] px-4 py-3 md:flex-row md:items-center">
                   <div class="flex min-w-0 flex-1 items-center gap-3">
@@ -2063,7 +2113,7 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
           <SketchPanel onClose={() => setSketchSessionId('')} onComplete={attachSketch} />
         </Show>
         <Show when={showUpload()}>
-          <div id={uploadPanelId} role="region" aria-label="上传附件" class="mb-4 rounded-2xl border border-[#2a3136] bg-[#13191d] p-4">
+          <div id={uploadPanelId} data-station-upload={namedSite || undefined} role="region" aria-label="上传附件" class="mb-4 rounded-2xl border border-[#2a3136] bg-[#13191d] p-4">
             <div class="mb-3 flex items-center justify-between gap-3">
               <span class="text-sm font-semibold" style={{ color:'var(--tcode-text)' }}>上传附件</span>
               <button type="button" class="composer-upload-close" onClick={() => setShowUpload(false)} aria-label="关闭上传区域">
@@ -2072,7 +2122,21 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
             </div>
             <FileUpload
               sitePreview={!!siteModels.selected()}
-              allowFolders={!siteModels.selected()}
+              allowFolders={!siteModels.selected() && !namedSite}
+              onReview={setReviewingFiles}
+              onSiteAttachments={(entries, complete) => {
+                const current = attachedFiles();
+                const incoming = entries.filter(e => !current.some(f => f.siteRef?.artifact_id === e.ref.artifact_id && f.siteRef?.version === e.ref.version));
+                if (current.filter(f => f.siteRef).length + incoming.length > 8 ||
+                    incoming.some(e => current.some(f => f.siteRef && e.name === f.name))) {
+                  setCommandFeedback('一次可添加 8 个不同名的本站文件，请移除同名或多余附件。');
+                  return;
+                }
+                setAttachedFiles([...current, ...incoming.map(({name, ref}) => ({
+                  id: generateId(), name, siteRef: ref, mode: 'path' as const, sessionId: sessionStore.currentSessionId() || '',
+                }))]);
+                if (complete) setShowUpload(false);
+              }}
               onUpload={async (files: UploadedFile[], failed) => {
                 const newFiles = files.map(uploadedFile => ({
                   id: generateId(),
@@ -2085,7 +2149,7 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
                   portableRef: uploadedFile.artifactRef || uploadedFile.bundleRef,
                 }));
                 setAttachedFiles(prev => [...prev, ...newFiles]);
-                if ((siteModels.selected() || desktopPrincipal()) && newFiles.length && !failed) setShowUpload(false);
+                if ((namedSite || siteModels.selected() || desktopPrincipal()) && newFiles.length && !failed) setShowUpload(false);
               }}
             />
           </div>
@@ -2331,10 +2395,11 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
                 setDraftBoxOpen(false);
                 setShowUpload(!showUpload());
               }} />
-              <Show when={editor()}>
-                <DraftBoxButton id={draftBoxId} open={draftBoxOpen()} count={draftCount()} toggle={() => {
+              <Show when={editor() || siteDraft.available()}>
+                <DraftBoxButton id={draftBoxId} open={draftBoxOpen()} count={namedSite ? siteDraft.count() : draftCount()} toggle={() => {
                   if (siteModels.pending()) siteModels.settle();
                   setShowUpload(false);
+                  if (namedSite && !draftBoxOpen()) void siteDraft.refresh();
                   setDraftBoxOpen(value => !value);
                 }}/>
               </Show>
@@ -2387,7 +2452,7 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
                 <ComposerSendButton compact={isMinimalComposer()}
                   disabled={
                     Boolean(modelTurnBlock())
-                    || Boolean(siteModels.pending())
+                    || reviewingFiles() || Boolean(siteModels.pending())
                     || permissionPending()
                     || agentChangePending()
                     || runtimeChangePending()
@@ -2399,7 +2464,11 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
             >
               <RunningActions compact={isMinimalComposer()} empty={!input().trim() && attachedFiles().length === 0}
                 goal={goalMode()} busy={runtimeChangePending() || modelChangePending()} asking={askingSideQuestion()}
-                queueDisabled={permissionPending()} cancelling={cancelling()} ask={() => void handleSideQuestionSubmit()}
+                reason={namedSite && !activeTurn() ? '等待当前回合就绪' : undefined}
+                stopReason={namedSite && !activeTurn() ? '等待当前回合就绪' : undefined}
+                queueDisabled={permissionPending() || !!(namedSite && !activeTurn())} cancelling={cancelling()}
+                sideReason={namedSite ? '本站暂未开放侧聊' : undefined}
+                ask={namedSite ? undefined : () => void handleSideQuestionSubmit()}
                 queue={() => void handleGuideSubmit('queue')} cancel={handleCancel}/>
             </Show>
             </div>

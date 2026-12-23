@@ -808,9 +808,43 @@ html.studio-theme .usage-activity button[aria-pressed=true] {
   @keyframes bench-bars { from { transform: scaleY(.2) } }
 }
 
-.site-draft { display:flex; align-items:center; flex-wrap:wrap; gap:6px; width:var(--chat-composer-width, clamp(640px, 86%, 780px)); max-width:100%; margin:0 auto 4px; font-size:12px; color:var(--bench-muted) }
-.site-draft span { flex:1 }
-/* The composer overlay lets clicks through to the transcript. Only opt its actions back in. */
-.site-draft button { pointer-events:auto; padding:4px 7px; border:0; background:transparent; color:var(--bench-accent); border-radius:5px }
-.site-draft button:enabled:hover { background:var(--bench-hover) }
-.site-draft button:disabled { color:var(--bench-subtle) }
+.station-draft-preview { max-height:8dvh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--bench-text) }
+.station-chips,.station-pick,.station-job {
+  width:var(--chat-composer-width, clamp(640px, 86%, 780px)); max-width:100%; margin:0 auto 6px;
+  color:var(--bench-muted); font-size:13px; pointer-events:auto;
+}
+.station-job {
+  display:flex; align-items:center; gap:7px; padding:6px 9px; border-radius:9px;
+  background:var(--bench-hover); text-align:start; cursor:pointer;
+}
+.station-job strong { font-weight:550; color:var(--bench-text); white-space:nowrap }
+.station-job bdi { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:38%; min-width:2em }
+.station-job span { min-width:0; flex:1; line-height:1.35 }
+.station-job svg { flex:none }
+.station-job svg:last-child { margin-inline-start:auto }
+.station-job:hover,.station-job:focus-visible { color:var(--bench-text); outline:1px solid var(--bench-border) }
+.station-chips { display:flex; align-items:center; gap:6px; overflow-x:auto }
+.station-chips span { display:flex; flex:none; align-items:center; gap:4px; padding-inline:9px 2px;
+  max-width:70%; border-radius:8px; background:var(--bench-hover); color:var(--bench-text) }
+.station-chips bdi,.station-pick bdi { min-width:0; white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
+.station-chips button { width:28px; min-height:30px; color:var(--bench-muted); font-size:16px }
+.station-pick { display:grid; gap:6px; margin-bottom:0 }
+.station-pick button { border-radius:7px; padding:5px 8px; min-height:32px; color:var(--bench-accent); justify-self:start }
+.station-pick button:enabled:hover { background:var(--bench-hover) }
+.station-pick .station-confirm,.station-pick .station-confirm:enabled:hover {
+  background:var(--bench-accent); color:var(--bench-bg); font-weight:600; padding-inline:12px;
+}
+.station-pick-line,.station-pick-files>* { display:flex; gap:8px; align-items:center; width:100% }
+.station-pick-line { flex-wrap:wrap; justify-content:flex-end }
+.station-pick-line strong,.station-pick-line button:first-child:nth-last-child(3) { margin-inline-end:auto }
+.station-pick-files { min-width:0; max-height: min(18dvh,160px); overflow:auto; overscroll-behavior:contain }
+.station-pick-files>* { justify-content:space-between; min-height:26px }
+.station-pick-files span { flex:none; font-size:12px; color:var(--bench-muted) }
+.station-pick-files bdi { color:var(--bench-text) }
+.station-pick span[role] { overflow-wrap:anywhere }
+[data-station-upload] { pointer-events:auto; padding:10px 12px; margin-bottom:8px; max-height:34dvh; overflow:auto }
+[data-station-upload]>.mb-3 { margin-bottom:5px }
+[data-station-upload] .upload-drop-target { padding:10px }
+[data-station-upload] .upload-drop-target[hidden] { display:none!important }
+[data-station-upload] .upload-drop-target svg { display:none }
+.studio-shell :is(.side-chat-trigger,.side-chat-response-trigger):disabled { opacity:.44; cursor:not-allowed }

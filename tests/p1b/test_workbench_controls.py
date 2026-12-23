@@ -3,7 +3,7 @@ import asyncio
 from types import SimpleNamespace
 
 from test_surface import start
-from test_workbench import desktop, do
+from test_workbench import desktop, do, detail
 from test_site_workflows import signed
 from tcode_agent.server import site_policy
 from tcode_agent.server.state import ServerState
@@ -16,29 +16,32 @@ def linked(lab):
     return a, desktop(lab, a), dict(workspace_id="demo", generation=1, session_id=sid)
 
 
-def test_scoped_panel_session_and_conditional_reads(lab):
+def test_web_panel_session_and_conditional_reads(lab):
     a, d, sel = linked(lab)
-    result = do(d, **sel, action="read")
-    assert result["controls"] == {"turn": "", "guidance": False}
-    same = do(d, **sel, action="read", known=result["page"])
-    assert same["unchanged"] and not same["messages"]
-    assert not do(d, **sel, action="read", known="other")["unchanged"]
-    assert do(d, **sel, action="calls", message_id="missing") == {"calls": []}
-    assert do(d, **sel, action="sides") == {"sides": []}
-    do(d, 404, **sel, action="side", side_id=sel["session_id"])
-    do(d, 409, **sel, action="stop", turn="old")
-    do(d, 422, **sel, action="guide", request_id="r", mode="queue", message="text", turn="old", workdir="/tmp")
+    sid = sel["session_id"]
+    view = detail(d, sid)
+    assert view["metadata"]["chat_version"] == a.get("sessions/" + sid)["metadata"]["chat_version"]
+    routes = [f"/api/sessions/{sid}/model-calls?user_message_id=missing&workspace_id=demo",
+              f"/api/sessions/{sid}/side-chats", f"/api/sessions/{sid}/chat-receipts/missing"]
+    for path, key in zip(routes[:2], ("calls", "side_chats")):
+        assert d.client.get(path, headers=d.headers).json() == {key: []}
+    assert d.client.get(routes[-1], headers=d.headers).json()["status"] == "not_found"
+    do(d, 409, **{**sel, "generation": 2}, action="draft")
     a.create("other-panel@example.test")
     user = lab.web("other-panel@example.test")
     other = desktop(lab, user)
     start(lab, user)
-    for part in [dict(action="sides"), dict(action="calls", message_id="other"),
-                 dict(action="guide_status", request_id="r"), dict(action="stop", turn="old")]:
-        do(other, 404, **sel, **part)
-        do(d, 409, **{**sel, **part, "generation": 2})
+    for path in routes:
+        assert other.client.get(path, headers=other.headers).status_code == 404
+    assert stop(other, sid, "live").status_code == 404
 
 
-def test_workbench_live_control_never_stops_later_or_foreign_turn(lab, monkeypatch):
+def stop(d, sid, turn):
+    return d.client.post("/api/chat/cancel", headers=d.headers,
+                         params=dict(session_id=sid, target_turn_id=turn))
+
+
+def test_web_live_control_never_stops_later_or_foreign_turn(lab, monkeypatch):
     a, d, sel = linked(lab)
     sid = sel["session_id"]
     stopped = []
@@ -49,17 +52,20 @@ def test_workbench_live_control_never_stops_later_or_foreign_turn(lab, monkeypat
         patch.setitem(ServerState.agents, sid, SimpleNamespace(_engine=SimpleNamespace(_active_guidance_turn_id="live")))
         patch.setitem(ServerState.turn_tasks, sid, task)
         patch.setattr(ServerState, "cancelled_session_ids", set())
-        do(d, 404, action="read", **sel)
-        do(d, 404, action="stop", turn="live", **sel)
+        patch.setattr(site_policy, "isolated", lambda: True)
+        assert stop(d, sid, "live").status_code == 404
         patch.setitem(ServerState.sessions, sid, owner)
-        assert do(d, action="read", **sel)["controls"]["turn"] == "live"
-        do(d, 409, action="stop", turn="old", **sel)
+        active = d.client.get(f"/api/chat/guidance/{sid}", headers=d.headers).json()
+        assert active["active_turn_id"] == "live"
+        for stale in ("", "old"):
+            assert stop(d, sid, stale).status_code == 409
         assert not stopped
-        assert do(d, action="stop", turn="live", **sel)["status"] == "stopping"
+        res = stop(d, sid, "live")
+        assert res.status_code == 200, res.text[:120]
         assert stopped == [sid]
 
 
-def test_workbench_queue_only_when_same_live_owner_and_one_receipt(lab, monkeypatch):
+def test_web_queue_only_when_same_live_owner_and_one_receipt(lab, monkeypatch):
     from tcode_agent.server._shared import _guidance_owner_scope_from_session, _guidance_store_workdir
     from tcode_agent.session.manager import SessionManager
     a, d, sel = linked(lab)
@@ -70,22 +76,29 @@ def test_workbench_queue_only_when_same_live_owner_and_one_receipt(lab, monkeypa
         patch.setitem(ServerState.agents, sid, SimpleNamespace(_engine=SimpleNamespace(_active_guidance_turn_id="live")))
         patch.setitem(ServerState.turn_tasks, sid, SimpleNamespace(done=lambda: False))
         patch.setitem(ServerState._running, sid, True)
-        request = dict(action="guide", request_id="staged-1", message="keep original", turn="live", mode="queue")
+        request = dict(session_id=sid, client_request_id="staged-1", message="keep original",
+                       target_turn_id="live", mode="queue")
+
+        def send(code, **changes):
+            result = d.client.post("/api/chat/guide", headers=d.headers, json={**request, **changes})
+            assert result.status_code == code, result.text[:192]
+            return result.json()
+
         patch.setattr(site_policy, "isolated", lambda: False)
-        do(d, 403, **sel, **request)
+        send(403)
         patch.setattr(site_policy, "isolated", lambda: True)
-        do(d, 409, **sel, **request)
+        send(409)
         with signed(a):
             session = asyncio.run(SessionManager.get(sid))
             owner = _guidance_owner_scope_from_session(session)
             root = _guidance_store_workdir()
             GuidanceSQLiteStore.register_turn_owner(session_id=sid, turn_id="live", owner_id="test",
                 phase="running", lease_seconds=60, owner=owner, workdir=root)
-        do(d, 409, **sel, **{**request, "turn": "previous"})
-        receipt = do(d, **sel, **request)
-        assert receipt["status"] == "accepted" and receipt["mode"] == "queue"
-        assert do(d, **sel, **request) == receipt
-        do(d, 409, **sel, **{**request, "message": "changed"})
-        assert do(d, **sel, action="guide_status", request_id="staged-1") == receipt
-        assert do(d, **sel, action="guide_status", request_id="unknown") == {"status": "not_found"}
+        send(409, target_turn_id="previous")
+        receipt = send(202)
+        assert receipt["status"] == "accepted" and receipt["accepted_mode"] == "queue"
+        assert send(200)["guidance_id"] == receipt["guidance_id"]
+        send(409, message="changed")
+        items = d.client.get(f"/api/chat/guidance/{sid}", headers=d.headers).json()["items"]
+        assert len(items) == 1 and items[0]["id"] == receipt["guidance_id"]
         assert len(GuidanceSQLiteStore.list_for_session(session_id=sid, owner=owner, workdir=root)) == 1

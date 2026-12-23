@@ -159,24 +159,26 @@ def test_desktop_opt_in_does_not_grant_integrations(sites, tmp_path):
 def test_desktop_site_session_preserves_station_ownership_and_submission_channel(sites, tmp_path):
     """Admission only. An isolated queue never invokes a compute tool."""
     from test_surface import start
-    from test_workbench import desktop, do
+    from test_workbench import desktop
 
     with sites(**registry(tmp_path)) as s:
         web = s.owner()
         _, sid = start(s, web)
         device = desktop(s, web)
-        sel = dict(workspace_id="demo", generation=1, session_id=sid)
+        url = "/api/v1/compute/jobs"
+        auth = {**device.headers, "X-TCode-Session": sid}
         target = web.get("v1/compute/targets/" + NAME)
         task = dict(request_id="via-device", target_id=NAME, target_version=target["target_version"],
                     contract_digest=target["contract_digest"], digest_profile="jcs-v1",
                     output_contract=target["output"]["contract"], origin_ref="session",
                     parameters={"numbers": [23, 47]}, inputs=[])
-        do(device, 409, action="submit", **{**sel, "generation": 2}, task=task)
+        missing = {**auth, "X-TCode-Session": "missing"}
+        assert device.client.post(url, headers=missing, json=task).status_code == 404
         assert not web.get("v1/compute/jobs")["jobs"]
-        result = do(device, action="submit", **sel, task=task)
-        assert result["status"] == 201
-        key = result["value"]["execution_id"]
-        assert do(device, action="submit", **sel, task=task)["value"]["execution_id"] == key
+        result = device.client.post(url, headers=auth, json=task)
+        assert result.status_code == 201, result.text[:150]
+        key = result.json()["execution_id"]
+        assert device.client.post(url, headers=auth, json=task).json()["execution_id"] == key
         item, = web.get("v1/compute/jobs")["jobs"]
         assert item["source"] == "site" and item["submitted_via"] == "desktop"
         assert item["execution_id"] == key

@@ -8,7 +8,7 @@ import type { createSessionNavigator } from '../stores/sessionNavigation';
 // neither local sessions nor data to be submitted to a model.
 export function bindWorkspace(props: {
   ready: () => boolean; navigation: ReturnType<typeof createSessionNavigator>;
-  navigate: (page: StudioPage) => void; history: () => void; search: () => void; create: () => void;
+  navigate: (page: StudioPage) => void; history: () => void;
 }) {
   if (!installedOwner) return;
   let revision = 0, opening = false, selected = false;
@@ -48,10 +48,8 @@ export function bindWorkspace(props: {
       window.dispatchEvent(new CustomEvent('tcode:workspace-tone', { detail: data.dark === true }));
       return;
     }
-    if (data.kind === 'create') { selected = true; props.create(); return; }
     if (!selected || opening) return;
     if (data.kind === 'history') props.history();
-    if (data.kind === 'search') props.search();
     if (data.kind === 'navigate' && isStudioPage(data.page) && pageAvailable(data.page)) props.navigate(data.page);
   };
   window.addEventListener('message', receive);

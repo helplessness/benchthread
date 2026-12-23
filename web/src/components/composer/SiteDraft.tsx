@@ -77,7 +77,7 @@ export function createSiteDraft(ref: () => Reference, text: () => string, write:
       if (seq !== epoch) return;
       if (result.revision !== prev.revision + 1) throw Error();
       setSaved({ revision: result.revision, text: value, draft_id: prev.draft_id });
-      if (clear && original === prev.text && text() === original) write('');
+      // Removing the saved copy leaves the text in the editor.
       setHint(clear ? '本站草稿已清除' : '文字已存到本站');
     } catch {
       if (seq === epoch) setHint('未确认保存，已保留输入。请核对本站草稿。');
@@ -86,28 +86,37 @@ export function createSiteDraft(ref: () => Reference, text: () => string, write:
     }
   }
 
-  function Controls() {
-    return <Show when={context() && (hint() || saved()?.text || text().trim())}>
-      <div class="site-draft" aria-label="本站文字草稿">
-        <span role="status">{conflict() ? '另一端改了草稿，输入已保留' : hint() || (saved()?.text && !matching() ? '本站有已存文字' : '')}</span>
-        <Show when={saved()} fallback={<button type="button" onClick={() => void refresh()}>刷新草稿</button>}>
+  function Controls(props: { id: string; close: () => void }) {
+    return <section id={props.id} class="draft-box" aria-label="本站文字草稿">
+      <div class="draft-box-row">
+        <strong>会话草稿</strong>
+        <span role="status" class="draft-box-state">{conflict() ? '另一端已更新，输入已保留' :
+          hint() || (!saved() ? '尚未读取' : saved()?.text ? '已保存到本站' : '本会话还没有已存草稿')}</span>
+        <button type="button" onClick={props.close}>收起</button>
+      </div>
+      <Show when={saved()?.text}><p class="station-draft-preview">{saved()!.text}</p></Show>
+      <div class="draft-box-row">
+        <Show when={saved()} fallback={<button type="button" onClick={() => void refresh()}>重新读取</button>}>
           <Show when={saved()?.text && !matching()}>
-            <button type="button" disabled={busy()} onClick={() => { write(saved()!.text); setConflict(false); }}>
-              {text() ? '改用已存文字' : '取回本站草稿'}
-            </button>
+            <button type="button" disabled={busy()} onClick={() => {
+              write(text() ? text() + '\n\n' + saved()!.text : saved()!.text);
+              setConflict(false); props.close();
+            }}>{text() ? '追加到输入框' : '复制到输入框'}</button>
           </Show>
-          <Show when={conflict()}><button type="button" onClick={() => setConflict(false)}>继续编辑原文</button></Show>
+          <Show when={conflict()}><button type="button" onClick={() => setConflict(false)}>继续编辑</button></Show>
           <Show when={!conflict() && matching() && saved()?.text}>
             <button type="button" disabled={busy()} onClick={() => void save(true)}>清除本站草稿</button>
           </Show>
-          <Show when={text().trim() && !conflict()}>
-            <button type="button" disabled={busy() || matching() || text().length > 128000} title="仅保存文字，不含附件和工具选择"
-              onClick={() => void save(false)}>{busy() ? '保存中' : matching() ? '已保存' : saved()?.text ? '更新本站草稿' : '保存到本站'}</button>
+          <Show when={!conflict()}>
+            <button type="button" disabled={busy() || matching() || !text().trim() || text().length > 128000}
+              title="只保存输入框中的文字" onClick={() => void save(false)}>
+              {busy() ? '保存中' : matching() && saved()?.text ? '已保存' : saved()?.text ? '更新草稿' : '保存文字'}
+            </button>
           </Show>
         </Show>
       </div>
-    </Show>;
+    </section>;
   }
-  return { Controls, refresh, revision: (value: string) =>
+  return { Controls, refresh, available: () => !!context(), count: () => saved()?.text ? 1 : 0, revision: (value: string) =>
     context() && value && saved()?.text === value ? saved()!.revision : undefined };
 }

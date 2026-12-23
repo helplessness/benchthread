@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { parameters, supportedForm, type Target } from './compute';
-import { fileForm, resolveField } from './computeFiles';
+import { fileForm, inputTypes, resolveField } from './computeFiles';
 import type { Receipt } from './space';
 
 const item = (id: string, folder = false, space = 'station'): Receipt => ({
@@ -33,6 +33,17 @@ function target(fields: Record<string, string>, required: string[] = []): Target
     },
   };
 }
+
+it('只按本站声明的文件类型提示保存位置，不从文件名猜测输入角色', () => {
+  const t = target({ left: 'file', right: 'file', path: 'folder' });
+  t.input_schema.properties = {
+    left: { 'x-file-extensions': ['.AAA', '.a.b', '*', '.b/'] },
+    right: { 'x-file-extensions': ['.bbb', '.aaa'] },
+    path: { 'x-file-extensions': ['.txt'] },
+  };
+  expect(inputTypes([t])).toEqual(['.aaa', '.a.b', '.bbb']);
+  expect(inputTypes([])).toEqual([]);
+});
 
 it('单件和列表共用一个选择区，按照选择顺序构造引用', async () => {
   const t = target({ one: 'file', many: 'file' });

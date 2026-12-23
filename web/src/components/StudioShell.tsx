@@ -1,4 +1,4 @@
-import { installedOwner, siteName, siteUser, pageAvailable } from '../siteSession';
+import { installedOwner, siteName, siteOrigin, siteUser, pageAvailable } from '../siteSession';
 import { createEffect, For, Show, on } from 'solid-js';
 import { StudioGlyph } from './StudioGlyph';
 import WorkbenchHint from './WorkbenchHint';
@@ -90,7 +90,7 @@ export default function StudioShell(props: StudioShellProps & {
         </button>
       </div>
       <Show when={installedOwner}>
-        <span class="studio-site-name" title={[siteName(), siteUser()?.email, siteUser()?.tenant_name].filter(Boolean).join(' · ')}>
+        <span class="studio-site-name" title={[siteOrigin(), siteUser()?.email, siteUser()?.tenant_name].filter(Boolean).join(' · ')}>
           <StudioGlyph name="cloud" size={16}/><bdi>{siteName()}</bdi>
         </span>
       </Show>
@@ -98,7 +98,7 @@ export default function StudioShell(props: StudioShellProps & {
       <div class="studio-tools" hidden={props.remoteActive} data-testid="app-topbar-actions">
         <ui.Notices/>
         {props.nativeTools}
-        <DesktopServices onOpenSettings={props.onOpenServiceSettings}/>
+        <Show when={!installedOwner}><DesktopServices onOpenSettings={props.onOpenServiceSettings}/></Show>
         <ui.FocusButton/><ui.OpenedTabs/><ui.LayoutMenu device={desktop ? "此电脑" : "此浏览器"}/>
         <button class="studio-right-toggle" type="button" aria-controls="studio-inspector" aria-expanded={!ui.hidden('inspector')}
           aria-label={ui.hidden('inspector') ? '展开右侧面板' : '收起右侧面板'}

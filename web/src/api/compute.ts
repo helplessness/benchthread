@@ -1,5 +1,5 @@
 import { fileForm, resolveField, type Property } from './computeFiles';
-import { capabilities, siteName, siteUser } from '../siteSession';
+import { capabilities, siteName, siteOrigin, siteUser } from '../siteSession';
 import type { Entry, Receipt, Station } from './space';
 
 export type Location = Station & { instance: string };
@@ -194,18 +194,26 @@ export async function computeSites(desktop: boolean, signal: AbortSignal): Promi
           account: user.email,
           tenant: user.tenant_name || user.tenant_id,
           label: siteName() || location.hostname,
-          origin: location.origin,
+          origin: siteOrigin(),
           instance: user.instance_id!,
         },
       ]
     : [];
 }
 
-export type WorkbenchSubmission = (task: { request_id: string }) =>
-  Promise<{ status: number; value?: Job; reason_code?: string }>;
+// Listed by the current site's account. This endpoint has no local MCP
+// configuration and never receives a desktop workspace or a submit payload.
+export async function siteTargets(signal: AbortSignal) {
+  const [site] = await computeSites(false, signal);
+  signal.throwIfAborted();
+  if (!site) throw Error('站点连接已变化，请重新选择。');
+  const client = computeClient(site, false, '', '');
+  signal.addEventListener('abort', client.close, { once: true });
+  try { return await client.targets(); }
+  finally { signal.removeEventListener('abort', client.close); client.close(); }
+}
 
-export function computeClient(station: Location, desktop: boolean, workspace: string, session: string,
-                              submitRemote?: WorkbenchSubmission) {
+export function computeClient(station: Location, desktop: boolean, workspace: string, session: string) {
   const channel = new AbortController();
   const { signal } = channel;
   const target = { site: station.site, binding: station.binding };
@@ -279,14 +287,7 @@ export function computeClient(station: Location, desktop: boolean, workspace: st
     },
     submit: async (task: { request_id: string }, local?: {instruction: string; follow_up: boolean}) => {
       if (local) throw new JobError(403, "forbidden");
-      let receipt: Job;
-      if (submitRemote) {
-        const reply = await submitRemote(task);
-        if (signal.aborted) throw new JobError(409, '');
-        if (![200, 201].includes(reply.status) || !reply.value)
-          throw new JobError(reply.status, reply.reason_code || '');
-        receipt = reply.value;
-      } else receipt = await call<Job>('submit', 'jobs', { task, session_id: session }, task);
+      const receipt = await call<Job>('submit', 'jobs', { task, session_id: session }, task);
       // A malformed "success" is not proof that the site refused to execute.
       try {
         const job = verify(receipt);

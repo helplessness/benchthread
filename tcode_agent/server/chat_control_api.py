@@ -145,6 +145,28 @@ async def _mark_guidance_child_superseded(
     await SessionManager.mutate(descendant_id, mark, **session_owner)
 
 
+def _observed_site_turn(request, persisted, expected=None):
+    """Only act on the exact, personal turn visible when the user clicked."""
+    if not getattr(request.state, "site_principal", None):
+        return ""
+    if persisted is None:
+        raise HTTPException(404, "Session not found")
+    sid = persisted.id
+    runtime = ServerState.sessions.get(sid)
+    if runtime is not None and (not isinstance(runtime, dict) or any(
+        runtime.get(key) != getattr(persisted, key) for key in ("tenant_id", "user_id", "workspace_id")
+    )):
+        raise HTTPException(404, "Session not found")
+    task = ServerState.get_turn_task(sid)
+    engine = getattr(ServerState.agents.get(sid), "_engine", None)
+    live = str(getattr(engine, "_active_guidance_turn_id", "") or "") if (
+        runtime is not None and task and not task.done()
+    ) else ""
+    if expected is not None and (not live or live != expected):
+        raise HTTPException(409, "该回合已结束或尚未就绪，请核对当前任务")
+    return live
+
+
 @router.post("/api/chat/cancel")
 async def cancel_chat(
     request: Request,
@@ -153,6 +175,7 @@ async def cancel_chat(
     auto_replan: bool = Query(False),
     controller_session_id: str = Query(""),
     clear_guidance: bool = Query(False),
+    target_turn_id: str = Query(''),
 ):
     workspace_context = _workspace_context_from_request(request)
     request_owner = _session_owner_kwargs(workspace_context)
@@ -168,6 +191,7 @@ async def cancel_chat(
         if persisted is not None
         else _session_owner_kwargs(workspace_context, include_workspace=True)
     )
+    _observed_site_turn(request, persisted)
     runtime_before = _chat_runtime_status_payload(session_id)
     was_busy = bool(
         runtime_before.get("running")
@@ -177,6 +201,7 @@ async def cancel_chat(
     # Stop the foreground turn before slower descendant/team cleanup.  The old
     # order left the model free to start more tools while the HTTP request spent
     # several seconds walking the collaboration tree.
+    _observed_site_turn(request, persisted, target_turn_id)
     ServerState.mark_session_cancelled(session_id)
     from .browser_live_api import cancel_browser_read
     cancel_browser_read((*(
@@ -384,6 +409,8 @@ async def _guide_chat_v2(
     except ValueError as exc:
         raise HTTPException(422, {"code": "invalid_guidance", "message": str(exc)}) from exc
 
+    if duplicate and expected_queue_turn and (item.message != message or item.mode is not requested_mode):
+        raise HTTPException(409, "此追加请求已被其他内容使用")
     guidance_runtime.ensure_workdir(guidance_workdir)
     TelemetryGateway.emit(
         "guidance.accept",
@@ -665,6 +692,7 @@ async def guide_chat(payload: ChatGuideRequest, request: Request):
         runtime = None
     if not persisted and not runtime:
         raise HTTPException(404, "Session not found")
+    expected_turn = _observed_site_turn(request, persisted, payload.target_turn_id or "")
     if persisted is not None and (persisted.metadata or {}).get("side_question"):
         raise HTTPException(409, "侧边聊天不支持追加指导；请中止当前回复或等待结束后发送。")
     session_owner = (
@@ -743,6 +771,7 @@ async def guide_chat(payload: ChatGuideRequest, request: Request):
         ticket = await asyncio.to_thread(claim_aux, request, persisted, "guidance", payload.message,
                                          request_id=payload.client_request_id)
     result = await _guide_chat_v2(
+        expected_queue_turn=expected_turn,
         payload=payload,
         message=message,
         persisted=persisted,
@@ -767,6 +796,7 @@ async def chat_guidance_queue(session_id: str, request: Request):
     )
     if persisted is None:
         raise HTTPException(404, "Session not found")
+    _observed_site_turn(request, persisted)
     await _migrate_session_guidance_v2(persisted)
     owner_scope = OwnerScope(
         tenant_id=str(getattr(persisted, "tenant_id", "") or ""),
@@ -797,6 +827,7 @@ async def chat_guidance_queue(session_id: str, request: Request):
         "session_id": session_id,
         "items": [item.public_projection() for item in items],
         **(await _chat_runtime_status_async(session_id)),
+        "active_turn_id": _observed_site_turn(request, persisted),
         "pending_guidance_count": pending_total,
         "pending_guidance_interrupt": bool(counts.get("pending_steer_count", 0)),
         "guidance_worker_active": pending_total > 0,

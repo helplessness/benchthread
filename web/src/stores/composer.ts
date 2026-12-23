@@ -13,6 +13,7 @@ export type AttachedFile = {
   file?: File;
   mode: 'path' | 'content';
   content?: string;
+  siteRef?: import('../api/space').Entry['ref'];
   source?: 'upload' | 'mention' | 'excerpt' | 'smart';
   excerpt?: SessionExcerpt;
   sessionId?: string;
@@ -26,7 +27,7 @@ export type StructureRef = {
 export type RoundRef = { experiment_id: string; run_id: string; research_id: string };
 export type ComposerDraft = { roundRef?: RoundRef; text: string; files: AttachedFile[]; structureRefs?: StructureRef[]; selectedSkills?: string[] };
 export type FailedSubmission = ComposerDraft & { id: string; error: string };
-export type StagedGuidance = ComposerDraft & { id: string; mode: 'steer' | 'queue' };
+export type StagedGuidance = ComposerDraft & { id: string; targetTurn?: string; mode: 'steer' | 'queue' };
 type GuidanceSubmission = ComposerDraft & { id: string; mode: 'steer' | 'queue' };
 type ComposerPrediction = { messageId: string; text: string };
 type Entry = ComposerDraft & {
@@ -60,7 +61,8 @@ function sanitizeFiles(files: unknown, key: string): AttachedFile[] {
       && typeof file.excerpt?.locator?.sha256 === 'string' && typeof file.excerpt?.annotation === 'string'
       && typeof file.excerpt?.display_path === 'string')
     && file.sessionId === sessionId && typeof file.name === 'string'
-    && (typeof file.path === 'string' || typeof file.content === 'string')) : [];
+    && (typeof file.path === 'string' || typeof file.content === 'string'
+        || namedSite && file.siteRef?.kind === 'artifact' && typeof file.siteRef.version === 'string')) : [];
 }
 
 function sanitizeStructureRefs(refs: unknown, key: string): StructureRef[] {
@@ -80,6 +82,7 @@ function sanitizeStagedGuidance(items: unknown, key: string): StagedGuidance[] {
       || !['steer', 'queue'].includes(String(candidate.mode || ''))) return [];
     return [{
       id: candidate.id,
+      targetTurn: typeof candidate.targetTurn === 'string' ? candidate.targetTurn : undefined,
       mode: candidate.mode as 'steer' | 'queue',
       text: candidate.text,
       files: sanitizeFiles(candidate.files, key),
@@ -158,13 +161,13 @@ export const composerDrafts = {
       this.update(key, { guidance: undefined, failed: current.failed?.id === id ? undefined : current.failed });
     }
   },
-  stageGuidance(key: string, sent: ComposerDraft, mode: 'steer' | 'queue', id: string): string {
+  stageGuidance(key: string, sent: ComposerDraft, mode: 'steer' | 'queue', id: string, targetTurn?: string): string {
     const current = this.get(key);
     this.update(key, {
       text: '',
       files: [],
       structureRefs: [],
-      stagedGuidance: [...(current.stagedGuidance || []), { ...sent, mode, id }].slice(-12),
+      stagedGuidance: [...(current.stagedGuidance || []), { ...sent, mode, id, targetTurn }].slice(-12),
     });
     return id;
   },

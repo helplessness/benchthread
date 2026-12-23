@@ -12,7 +12,7 @@ export default function RunningActions(props: {
         type="submit"
         disabled={
           props.busy
-          || props.empty
+          || props.empty || !!props.reason
         }
         class={`inline-flex items-center justify-center gap-2 rounded-full border border-[#38bdf8]/28 bg-[#38bdf8]/12 font-semibold text-[#8ed5ff] disabled:opacity-50 ${props.compact ? 'px-3 py-2 text-xs' : 'px-4 py-2.5 text-sm'}`}
         aria-description={props.reason} title={props.reason || (props.goal ? '指导保存到当前目标，在下一轮接收' : '先暂存到输入框上方，确认后追加')}

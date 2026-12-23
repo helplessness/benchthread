@@ -1239,6 +1239,17 @@ class EvidenceStore:
         normalized = _clean_string(evidence_id)
         if not normalized:
             return None
+        # An empty workspace has no evidence database. A lookup should not
+        # create one. Existing and legacy stores retain their migration path.
+        paths = (cls.evidence_path, cls.legacy_evidence_path, cls.previous_evidence_path,
+                 cls.previous_legacy_evidence_path)
+        candidates = [path(workdir) for path in paths]
+        from .. import desktop_scope
+        if desktop_scope.managed():
+            for path in candidates:
+                desktop_scope.checked(path)
+        if not any(path.is_file() for path in candidates):
+            return None
         with cls._open(workdir) as connection:
             row = connection.execute(
                 "SELECT evidence_id, payload_json FROM evidence_records WHERE evidence_id = ?",

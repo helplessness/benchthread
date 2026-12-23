@@ -971,6 +971,10 @@ function createSessionStore() {
         nextById.set(session.session_id, {
           ...existing,
           ...session,
+          // The job pointer belongs to the full session. Lightweight lists
+          // omit it and must not reset a running job on every refresh.
+          ...(existing?.metadata?.site_job_request && !('site_job_request' in (session.metadata ?? {}))
+            ? { metadata: { ...session.metadata, site_job_request: existing.metadata.site_job_request } } : {}),
           // The first snapshot is the baseline. Polls and reloads must not
           // mark an existing reply as read or light up the entire history.
           viewed_reply_id: existing?.viewed_reply_id ?? session.completed_reply_id,

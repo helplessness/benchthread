@@ -28,7 +28,7 @@ export function SiteViews(props: { hub: Workbench }) {
         src={frame.url + '/'} ref={el => queueMicrotask(() => { frame.window = el.contentWindow || undefined; })}
         onLoad={e => { frame.window = e.currentTarget.contentWindow || undefined; }}
         hidden={!active()} inert={!active() || !!h.navigating() || h.reconnecting()}
-        referrerpolicy="no-referrer" sandbox="allow-same-origin allow-scripts allow-downloads"/>;
+        referrerpolicy="no-referrer" sandbox="allow-same-origin allow-scripts allow-forms allow-downloads"/>;
     }}</For>
     <Show when={h.active() && !h.view()}>
       <div class="wb-welcome">

@@ -4,6 +4,7 @@ import { showFeedback } from './FeedbackDialog';
 
 export default function AccountMenu(props: {
   identity: string;
+  location?: string;
   managementLabel: string;
   onManage: () => void;
   onConnections?: () => void;
@@ -40,7 +41,7 @@ export default function AccountMenu(props: {
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
           <circle cx="12" cy="8" r="3.5"/><path d="M5 20v-2a7 7 0 0 1 14 0v2" stroke-linecap="round"/>
         </svg>
-        {props.onLogout ? '账号' : '本机'}
+        {props.onLogout ? '账号' : props.location ? <bdi class="truncate max-w-32">{props.location}</bdi> : '本机'}
       </summary>
       <div class="studio-account-popup">
         <header><small>{props.onLogout ? '当前账号' : '当前位置'}</small><strong>{props.identity}</strong></header>

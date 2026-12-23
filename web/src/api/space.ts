@@ -1,4 +1,4 @@
-import { capabilities, siteName, siteUser } from '../siteSession';
+import { capabilities, siteName, siteOrigin, siteUser } from '../siteSession';
 
 export type Station = {
   site: string; binding: string; label: string; account: string; tenant: string; origin: string;
@@ -56,7 +56,7 @@ export async function stations(workspace: string, desktop: boolean): Promise<Sta
   }
   const user = siteUser();
   if (!user?.tenant_id || !capabilities()?.files) return [];
-  return [{ site: '', binding: '', origin: location.origin, label: siteName() || location.hostname,
+  return [{ site: '', binding: '', origin: siteOrigin(), label: siteName() || location.hostname,
     tenant: user.tenant_name || user.tenant_id, account: user.email }];
 }
 
@@ -95,7 +95,7 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
       files: [{ relative_path: label, size: file.size, sha256: checksum }] };
     // Reselecting the same file after a lost response recovers its exact receipt.
     let id = await sha(new TextEncoder().encode(JSON.stringify([binding, manifest])).buffer);
-    type Reservation = { id: string; state: string; received: number[]; manifest?: Receipt['manifest'] };
+    type Reservation = { id: string; state: string; received: number[]; manifest?: Receipt['manifest']; ref?: Entry['ref'] };
     let entry = await site<Reservation>('reserve', { manifest, id });
     for (let i = 0; i < 32 && ['deleted', 'abandoned'].includes(entry.state); i++) {
       id = await sha(new TextEncoder().encode(id).buffer);
@@ -116,6 +116,7 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
       entry = await site<Reservation>('seal', { id });
     }
     verify(entry.id === id && entry.state === 'sealed' && entry.manifest?.files[0]?.sha256 === checksum);
+    return entry.ref;
   }
 
   async function download(entry: Receipt, member: number, progress: (n: number) => void) {

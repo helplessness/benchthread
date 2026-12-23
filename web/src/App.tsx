@@ -447,6 +447,7 @@ export default function App(props: AppProps) {
   const asyncMCPServers = () => mcpServers().filter((server) => server.route_mode === 'job_protocol');
   const asyncMCPConnectedCount = () => asyncMCPServers().filter((server) => server.connected).length;
   const mcpTooltip = () => {
+    if (namedSite) return pageAvailable('mcp') ? '查看本站可用的工具' : '本站未开放计算工具';
     if (mcpStatusError()) return mcpStatusError();
     if (!mcpStatusLoaded()) return '正在读取 MCP 状态';
     if (mcpServers().length === 0) return '尚未配置 MCP 服务，点击打开配置';
@@ -477,7 +478,7 @@ export default function App(props: AppProps) {
   };
 
   const loadStatus = async (signal?: AbortSignal) => {
-    void refreshMcpStatus();
+    if (!namedSite) void refreshMcpStatus();
     const activeSession = sessionStore.currentSession();
 
     const [skillsResult, teamsResult] = await Promise.allSettled([
@@ -729,7 +730,7 @@ export default function App(props: AppProps) {
         <div class="studio-session-actions" aria-label="当前任务上下文">
           <button type="button" data-ripple title={`打开工作区：${workspaceLabel(currentWorkspaceId()) || '未选择'}`} onClick={()=>{sessionInfoDetails.open=false;openCompanion('assets');navigate('console');}}><span>工作区</span><b>{workspaceLabel(currentWorkspaceId()) || '未选择'}</b></button>
           <div class="task-context-agent" title="当前 Agent"><span>执行</span><b>{currentAgentLabel()}</b></div>
-          <button type="button" data-ripple title={`打开 MCP 服务设置 · ${mcpTooltip()}`} onClick={()=>{sessionInfoDetails.open=false;navigate('mcp');}}><span>MCP</span><b>{mcpStatusLabel()}</b></button>
+          <button type="button" data-ripple disabled={!pageAvailable('mcp')} title={mcpTooltip()} onClick={()=>{sessionInfoDetails.open=false;navigate('mcp');}}><span>MCP</span><b>{mcpStatusLabel()}</b></button>
           <button type="button" data-ripple title="打开协作" onClick={()=>{sessionInfoDetails.open=false;openCompanion('collaboration');}}><span>协作</span><b>{sessionStore.subagentStates().length ? `${sessionStore.subagentStates().length} 个任务` : '未启动'}</b></button>
         </div>
       </Show>
@@ -855,6 +856,7 @@ export default function App(props: AppProps) {
         navigate('review');
       },
       'tcode-open-side-chat': event => {
+        if (!pageAvailable('sidechat')) return;
         const detail = (event as CustomEvent).detail || {};
         const parent = String(detail.parentSessionId || '');
         if (parent && sessionStore.sessions().some(s=>s.session_id===parent)) sessionStore.switchSession(parent);
@@ -1115,6 +1117,7 @@ export default function App(props: AppProps) {
     return sessionStore.getSessionRuntimeState(sessionId);
   });
   const mcpStatusLabel = createMemo(() => {
+    if (namedSite) return pageAvailable('mcp') ? '本站工具' : '未开放';
     if (!mcpStatusLoaded()) return '读取中';
     if (mcpStatusError()) return '状态异常';
     if (mcpServers().length === 0) return '未配置';
@@ -1271,7 +1274,7 @@ export default function App(props: AppProps) {
     } catch (error) { await showFeedback(error instanceof Error ? error.message : '无法打开搜索结果，请重试'); }
   };
   bindWorkspace({ ready: () => workspaceInitState() === 'ready', navigation, navigate,
-    history: openHistoryModal, search: () => setShowCommandPalette(true), create: openSessionLauncher });
+    history: openHistoryModal });
   const handleStartConversation = () => {
     if (sessionStore.currentSessionId()) window.dispatchEvent(new CustomEvent('tcode-focus-composer'));
     else openSessionLauncher();
@@ -1354,7 +1357,9 @@ export default function App(props: AppProps) {
             </Show>
             <Show when={!currentGoalLabel() && currentStatusLabel() !== '空闲'}><span class={`studio-chat-status shrink-0 rounded-full border px-2 text-[10px] ${currentStatusClass()}`}>{currentStatusLabel()}</span></Show>
             <Show when={currentSessionIsArchived()}><span class="shrink-0 text-[10px]">已归档</span></Show>
-            <button class="side-chat-trigger" aria-label="打开侧边聊天" data-hint="" disabled={!sessionStore.currentSessionId()} onClick={()=>navigate('sidechat')}><StudioGlyph name="chat" size={16}/></button>
+            <button class="side-chat-trigger" aria-label="打开侧边聊天" data-hint="" disabled={!sessionStore.currentSessionId() || !pageAvailable('sidechat')}
+              title={pageAvailable('sidechat') ? '打开侧边聊天' : '本站暂未开放侧聊'}
+              onClick={()=>navigate('sidechat')}><StudioGlyph name="chat" size={16}/></button>
             <details ref={sessionInfoDetails} class="studio-chat-info">
               <summary aria-label="会话信息与操作" data-hint="">⋯</summary>
               {sessionInfoContent(true)}
@@ -1507,7 +1512,9 @@ export default function App(props: AppProps) {
                           onResearchTabChange={setResearchSessionTab}
                           searchFocus={searchMessageFocus()}
                         />
-                        <MessageInput onSiteJob={focus=>{
+                        <MessageInput onStationJob={id => {
+                          setSearchRecordFocus({kind: 'job', id, key: Date.now()}); navigate('jobs');
+                        }} onSiteJob={focus=>{
                           if (focus) { setLinkedJob(focus); navigate('jobs'); return; }
                           const id = sessionStore.currentSessionId();
                           if (id) void navigation.open(id,{hydrate:true});

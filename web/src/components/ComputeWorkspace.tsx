@@ -8,7 +8,7 @@ import {
   parameters,
   supportedForm,
   terminal,
-  type Job, type WorkbenchSubmission,
+  type Job,
   type Location,
   type Pending,
   type Target,
@@ -144,7 +144,7 @@ export default function ComputeWorkspace(props: Panel) {
           </Show>
         }
       >
-        {(context) => <StationJobs {...context} returnTo={props.returnTo} desktop={props.desktop} active={props.active} />}
+        {(context) => <StationJobs {...context} focus={props.focus} returnTo={props.returnTo} desktop={props.desktop} active={props.active} />}
       </Show>
     </section>
   );
@@ -162,9 +162,9 @@ const problem = (error: unknown) =>
     ? error.message
     : '连接暂时不可用，请稍后刷新';
 
-export function StationJobs(props: Panel & { site: Location; submitRemote?: WorkbenchSubmission }) {
+function StationJobs(props: Panel & { site: Location }) {
   const { site, desktop, workspace, session } = props;
-  const client = computeClient(site, desktop, workspace, session, props.submitRemote);
+  const client = computeClient(site, desktop, workspace, session);
   const [items, setItems] = createSignal<Job[]>([]);
   const [targets, setTargets] = createSignal<Target[]>([]);
   const [pending, setPending] = createSignal<Pending[]>([]);
@@ -185,7 +185,7 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
   const [now, setNow] = createSignal(Date.now());
   const phase = (row: Job) => handoff(row, {
     stale: !props.active || now() - checked() > 9000 || now() < checked(),
-    later: desktop && !props.submitRemote && row.local_link?.later,
+    later: desktop && row.local_link?.later,
   }, now());
   async function goBack(row:Job) {
     if (!row.local_link || !props.returnTo || busy()) return;
@@ -243,7 +243,7 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
         return {jobs:[{...job,local_link:{reference,later}}],pending:[],next:null};
       }) : await client.list(path[path.length - 1]);
       if (id !== fetchId || client.signal.aborted) return;
-      setPending(props.submitRemote ? [] : page.pending || []);
+      setPending(page.pending || []);
       apply(page.jobs);
       if (focus && !quiet) setInspect(page.jobs[0].execution_id);
       if (path !== cursors()) {
@@ -339,7 +339,7 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
   async function check(key: string) {
     setBusy(true);
     try {
-      const row = await client.request(key, !props.submitRemote);
+      const row = await client.request(key, desktop);
       const prior = pending().find((p) => p.request_id === key);
       if (prior && prior.request_digest !== row.request_digest)
         throw new JobError(409, 'idempotency_conflict');
@@ -353,6 +353,12 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
       setBusy(false);
     }
   }
+  createEffect(on(() => props.focus, focus => {
+    if (namedSite && focus && /^chat-[a-f0-9]{64}$/.test(focus.id)) {
+      setFiles(); setConfirm(); setFormTool('');
+      void check(focus.id);
+    }
+  }));
   async function stop(row: Job) {
     setBusy(true);
     try {
@@ -368,7 +374,7 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
   }
   const returnFromFiles = () => {
     setFiles();
-    if (desktop && !props.submitRemote) window.dispatchEvent(new Event('tcode:local-refresh'));
+    if (desktop) window.dispatchEvent(new Event('tcode:local-refresh'));
     setIdentity((n) => n + 1);
   };
 
@@ -442,7 +448,6 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
             site={site}
             desktop={desktop}
             workspace={workspace}
-            remote={!!props.submitRemote}
             targets={targets()}
             tool={formTool()}
             choose={setFormTool}
@@ -461,7 +466,7 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
             <strong>{loading() ? '正在读取任务…' : '还没有计算任务'}</strong>
             <Show when={!loading()}>
               <small>
-                {props.desktop ? (props.submitRemote ? '在本站会话中发起的计算会显示在这里。' : '打开对应服务器的会话发起计算。') : targets().length ? '在此站点提交的计算和结果会显示在这里。' : '当前账号暂无可用的计算工具。'}
+                {props.desktop ? '打开对应服务器的会话发起计算。' : targets().length ? '在此站点提交的计算和结果会显示在这里。' : '当前账号暂无可用的计算工具。'}
               </small>
             </Show>
           </div>
@@ -518,7 +523,7 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
                       <small>本次期限 <time dateTime={new Date(value()).toISOString()}>{new Date(value()).toLocaleString('zh-CN',{hour12:false})}</time></small>
                     }</Show>
                   </Show>
-                  <Show when={row.local_link && props.returnTo && desktop && !props.submitRemote}>
+                  <Show when={row.local_link && props.returnTo && desktop}>
                     <button type="button" class="bench-action" disabled={busy()} onClick={()=>void goBack(row)}>回到本机会话</button>
                   </Show>
                   <Show when={row.allowed_actions.includes('cancel')}>
@@ -585,7 +590,6 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
 }
 
 function NewTask(props: {
-  remote?: boolean;
   site: Location;
   desktop: boolean;
   workspace: string;
@@ -899,7 +903,7 @@ function NewTask(props: {
           </Show>
         </div>
       </Show>
-      <Show when={props.desktop && !props.remote && !props.workspace}>
+      <Show when={props.desktop && !props.workspace}>
         <small>请先选择本机项目，以便找回任务。</small>
       </Show>
       <div class="compute-line">
@@ -915,7 +919,7 @@ function NewTask(props: {
           disabled={
             disabled() ||
             !target() ||
-            (props.desktop && !props.remote && !props.workspace) ||
+            (props.desktop && !props.workspace) ||
             (needsFile() ? !ready() : !input().trim())
           }
         >

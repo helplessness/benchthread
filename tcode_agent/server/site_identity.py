@@ -350,9 +350,9 @@ def viewer(db, value):
     tenant = db.execute("SELECT name FROM tenants WHERE id=?", (user.tenant_id,)).fetchone()
     return {**auth.serialize_user(user), "context_version": value.context,
             "tenant_name": tenant[0] if tenant else "",
-            "instance_id": site().instance, "site_admin": privileged(db, user),
+            "instance_id": site().instance, "site_admin": not value.workspace_device and privileged(db, user),
             "registration": site().registration, "device_id": value.device,
-            "password_mode": "change" if user.tenant_id else None}
+            "password_mode": "change" if user.tenant_id and not value.workspace_device else None}
 
 
 def authenticated(db, response, raw):

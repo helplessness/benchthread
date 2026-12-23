@@ -10,6 +10,7 @@ export const SessionSources = createContext<{
   homeAction: () => void;
   historyAction: () => void;
   currentLocal: () => boolean;
+  currentSite?: () => string;
   localOpen: () => boolean;
   home: JSX.Element;
   stations: (query: () => string, filter: () => SessionFilter) => JSX.Element;

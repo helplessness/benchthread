@@ -499,10 +499,11 @@ test('P6 native projection rejects foreign responses and never handles file path
   const id = await f.login(A, false);
   const binding = (await f.act('list')).sites[0].binding;
   const call = command => f.act('workspace', id, { binding, command });
-  const selector = { action: 'read', workspace_id: 'demo', generation: 1, session_id: 'same' };
+  const selector = { action: 'create', workspace_id: 'demo', generation: 1, operation_id: 'same' };
   const size = f.calls.length;
   for (const extra of [{ path: '/tmp/file' }, { url: 'https://two.test/' }, { action: 'clipboard' },
-    { generation: 0 }, { action: 'constructor' }, { workspace_id: '../bad' }]) {
+    { generation: 0 }, { action: 'constructor' }, { workspace_id: '../bad' },
+    ...['read','save','send','guide','calls','sides','submit','stop'].map(action => ({ action }))]) {
     await assert.rejects(call({ ...selector, ...extra }));
   }
   assert.equal(f.calls.length, size);
@@ -510,8 +511,7 @@ test('P6 native projection rejects foreign responses and never handles file path
   await assert.rejects(call());
   f.server(A).workbench = row => ({ ...row, token: 'discard', projects: [
     { ...row.projects[0], launch: 'file://bad', html: '<script>unsafe</script>' }] });
-  assert.deepEqual((await call()).workspace, { compute: false, files: false,
-    projects: [{ name: 'demo', workspace_id: 'demo', generation: 1, sessions: [] }] });
+  assert.deepEqual((await call()).workspace, { projects: [{ name: 'demo', workspace_id: 'demo', generation: 1, sessions: [] }] });
   assert.equal((await f.act('alias', id, { alias: '研发' })).sites[0].alias, '研发');
   assert.equal((await call()).sites[0].binding, binding);
 });

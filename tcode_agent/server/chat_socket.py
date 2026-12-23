@@ -622,6 +622,12 @@ async def websocket_chat(websocket: WebSocket):
                 return
 
             session_id = resource_session_id
+            if cancelling and getattr(websocket.state, "site_principal", None):
+                # Site cancellation is handled once, by the turn-bound HTTP
+                # endpoint. A delayed socket frame cannot cancel the next turn.
+                await websocket.send_json({"type": "error", "code": "turn_required",
+                                           "session_id": session_id, "done": True})
+                continue
             if cancelling:
                 # Stop frames normally carry only a session ID. Validate the
                 # owner-bound session *before* touching cancellation state;
@@ -1143,7 +1149,6 @@ async def websocket_chat(websocket: WebSocket):
                 workdir=resource_workdir,
             )
             if site_send:
-                # Desktop workbench and browser turns have the same site owner.
                 # Validate selected versions before admitting (and consuming) a draft.
                 from .compute.chat import catalog as chat_catalog
 
@@ -1162,9 +1167,6 @@ async def websocket_chat(websocket: WebSocket):
                                           message, session_workspace_owner)
                     if tools is not None:
                         catalog_token = turn_catalog.set(tools)
-                    admitted = getattr(websocket.state, "site_admitted", None)
-                    if admitted is not None and not admitted.done():
-                        admitted.set_result("accepted")
                 except site_turns.Conflict as exc:
                     await reject_site_turn(exc)
                     return
@@ -1682,6 +1684,7 @@ async def websocket_chat(websocket: WebSocket):
                     "type": "session",
                     "session_id": session_id,
                     "user_message_id": active_origin.get()["message_id"],
+                    **({"accepted_request_id": site_send.request} if site_send else {}),
                     "agent_name": session.get("agent_name", "build"),
                     "execution_profile": session.get("execution_profile", "standard"),
                     "scheduler_mode": session.get("scheduler_mode", "supervisor"),

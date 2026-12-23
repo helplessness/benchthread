@@ -366,7 +366,9 @@ function markLastAssistantErrorForSession(targetSessionId: string, errorText: st
 export type SendMessageOptions = {
   desktopDraft?: string;
   savedDraftRevision?: number;
+  siteAttachments?: import('./space').Entry['ref'][];
   siteTurn?: object;
+  onSiteAdmission?: () => void;
   onDraftDelivery?: (state: 'sent' | 'rejected' | 'received') => void;
   onNativeReplyCompleted?: (sessionId: string, assistantMessageId: string) => void;
   async_continuation_id?: string;
@@ -540,7 +542,8 @@ export async function sendMessage(message: string, options: SendMessageOptions =
       if (!latest || !Array.isArray(latest.messages)) return false;
       if (namedSite && latest.metadata?.chat_version) {
         sessionStore.setSessions(items => items.map(row => row.session_id === targetSessionId
-          ? { ...row, metadata: { ...row.metadata, chat_version: latest.metadata!.chat_version } } : row));
+          ? { ...row, metadata: { ...row.metadata, chat_version: latest.metadata!.chat_version,
+              site_job_request: latest.metadata!.site_job_request } } : row));
       }
       updateSessionMessages(targetSessionId, (current) =>
         mergeAndStabilizeVisibleMessages(current, latest.messages)
@@ -558,6 +561,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
         session_id: sessionId,
         request_id: clientRequestId,
         desktop_draft: options.desktopDraft,
+        site_attachments: namedSite ? options.siteAttachments : undefined,
         saved_draft_revision: namedSite ? options.savedDraftRevision : undefined,
         site_turn: options.siteTurn,
         chat_version: chatVersion,
@@ -673,7 +677,12 @@ export async function sendMessage(message: string, options: SendMessageOptions =
               const incomingSessionId = String(data.session_id || '').trim();
               // Preserve the optimistic key used by the stream and rewind handlers.
               const modelCallUserId = String(data.user_message_id || '').trim();
-              if (incomingSessionId === sessionId) admitted = true;
+              if (incomingSessionId === sessionId) {
+                admitted = true;
+                if (namedSite && modelCallUserId && clientRequestId && data.accepted_request_id === clientRequestId) {
+                  options.onSiteAdmission?.();
+                }
+              }
               if (modelCallUserId && incomingSessionId === sessionId && selectedRuntimeId === 'tcode-native') {
                 updateSessionMessages(incomingSessionId, messages => messages.map(item =>
                   item.role === 'user' && item.id === optimisticUserMessageId
@@ -1902,7 +1911,7 @@ export async function respondPermission(requestId: string, response: 'once' | 'a
   }
 }
 
-export async function cancelMessage(): Promise<void> {
+export async function cancelMessage(targetTurn?: string): Promise<void> {
   const { currentSessionId } = sessionStore;
   const sessionId = currentSessionId();
   const identity = composerIdentity();
@@ -1916,7 +1925,7 @@ export async function cancelMessage(): Promise<void> {
 
   try {
     const resp = await cancelSessionRun(sessionId, {
-      clear_guidance: true,
+      clear_guidance: true, target_turn_id: targetTurn,
     });
     if (composerIdentity() !== identity) return;
 
@@ -2009,12 +2018,14 @@ export type ChatGuidanceQueueItem = {
 };
 
 export type ChatGuidanceQueue = ChatRuntimeStatus & {
+  active_turn_id?: string;
   status: string;
   items: ChatGuidanceQueueItem[];
   deleted_guidance_id?: string;
 };
 
 export type CancelSessionOptions = {
+  target_turn_id?: string;
   notify_parent?: boolean;
   auto_replan?: boolean;
   controller_session_id?: string;
@@ -2027,6 +2038,7 @@ function normalizeChatGuidanceQueue(
   fallbackStatus = 'ok',
 ): ChatGuidanceQueue {
   const normalized: ChatGuidanceQueue = {
+    active_turn_id: typeof data?.active_turn_id === 'string' ? data.active_turn_id : undefined,
     status: String(data?.status || fallbackStatus),
     session_id: String(data?.session_id || sessionId),
     running: isForegroundChatRunning(data || {}),
@@ -2265,7 +2277,7 @@ export async function cancelSessionRun(
   }
 
   const sessionSocket = activeChatSockets.get(sessionId);
-  if (sessionSocket && sessionSocket.readyState === WebSocket.OPEN) {
+  if (!namedSite && sessionSocket && sessionSocket.readyState === WebSocket.OPEN) {
     sessionSocket.send(
       JSON.stringify({
         action: 'cancel',
@@ -2280,6 +2292,7 @@ export async function cancelSessionRun(
   if (options.auto_replan) params.set('auto_replan', 'true');
   if (options.controller_session_id) params.set('controller_session_id', options.controller_session_id);
   if (options.clear_guidance) params.set('clear_guidance', 'true');
+  if (namedSite && options.target_turn_id) params.set('target_turn_id', options.target_turn_id);
 
   const resp = await fetch(`${API_BASE}/api/chat/cancel?${params.toString()}`, {
     method: 'POST',

@@ -1,0 +1,158 @@
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
+import { siteTargets } from '../../api/compute';
+import { inputTypes } from '../../api/computeFiles';
+import { fileSession, stations, type Entry, type Page } from '../../api/space';
+import { capabilities, namedSite, siteName, siteOrigin, siteScope } from '../../siteSession';
+import { sessionStore } from '../../stores/session';
+
+export type SiteAttachment = Pick<Entry, 'name' | 'ref'>;
+
+type Review = { files: File[]; personal: File[]; project: File[] };
+type Upload = (files: File[], signal: AbortSignal) => Promise<void>;
+
+export function createSiteAttachments(attach: () => ((entries: SiteAttachment[], complete: boolean) => void) | undefined, projectUpload: Upload) {
+  const enabled = () => !!(namedSite && attach() && capabilities()?.compute && capabilities()?.files);
+  const session = () => sessionStore.currentSessionId() || '';
+  const workspace = () => sessionStore.currentSession()?.workspace_id || sessionStore.currentSession()?.workdir_name || '';
+  const [review, setReview] = createSignal<Review>();
+  const [library, setLibrary] = createSignal<Page>();
+  const [message, setMessage] = createSignal('');
+  const [busy, setBusy] = createSignal('');
+  const [onlyProject, setOnlyProject] = createSignal(false);
+  const [previous, setPrevious] = createSignal<number[]>([]);
+  let current: AbortController | undefined;
+  const close = () => {
+    current?.abort(); current = undefined;
+    setReview(); setLibrary(); setBusy(''); setMessage(''); setOnlyProject(false); setPrevious([]);
+  };
+  const selection = createMemo(() => JSON.stringify([session(), workspace()]));
+  createEffect(on(selection, close, { defer: true }));
+  onCleanup(close);
+
+  async function run(label: string, work: (signal: AbortSignal) => Promise<void>) {
+    if (!enabled() || !session() || !workspace() || busy()) return;
+    current?.abort();
+    current = new AbortController();
+    const { signal } = current;
+    const scope = siteScope();
+    setBusy(label); setMessage('');
+    try { await work(signal); }
+    catch (e) {
+      if (!signal.aborted && scope === siteScope()) setMessage(e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)
+        ? e.message : '无法确认本站文件，请重试。');
+    } finally { if (!signal.aborted) setBusy(''); }
+  }
+
+  async function reviewFiles(files: File[]) {
+    if (!files.length || !enabled()) return;
+    close();
+    if (files.length > 8 || files.some(f => f.size > 100 * 1024**2 || f.webkitRelativePath ||
+        /[\/\\\u0000-\u001f]/.test(f.name)) || new Set(files.map(f => f.name)).size !== files.length) {
+      setMessage('请选择至多 8 个名称不同、单个不超过 100 MB 的文件。'); return;
+    }
+    await run('正在核对本站支持的文件类型…', async signal => {
+      const types = inputTypes(await siteTargets(signal));
+      signal.throwIfAborted();
+      const personal = files.filter(f => types.some(ext => f.name.toLowerCase().endsWith(ext)));
+      setReview({ files, personal, project: files.filter(f => !personal.includes(f)) });
+    });
+  }
+
+  async function openSpace(signal: AbortSignal) {
+    const [site] = await stations(workspace(), false);
+    signal.throwIfAborted();
+    if (!site) throw Error('站点文件服务不可用');
+    const client = fileSession(workspace(), site, false);
+    signal.addEventListener('abort', client.close, { once: true });
+    try { await client.open(); signal.throwIfAborted(); return client; }
+    catch (e) { client.close(); throw e; }
+  }
+
+  function browse(offset = 0, trail: number[] = []) {
+    void run('正在读取文件列表…', async signal => {
+      const client = await openSpace(signal);
+      try {
+        const page = await client.list(offset);
+        signal.throwIfAborted();
+        setLibrary(page); setPrevious(trail);
+      } finally { client.close(); }
+    });
+  }
+
+  function confirm(item: Review) {
+    const personal = onlyProject() ? [] : item.personal;
+    const project = onlyProject() ? item.files : item.project;
+    void run('正在上传…', async signal => {
+      const entries: SiteAttachment[] = [];
+      if (personal.length) {
+        const client = await openSpace(signal);
+        try {
+          if (personal.some(file => file.size > 64 * 1024**2)) throw Error('个人文件单个上限为 64 MB。');
+          for (const file of personal) {
+            signal.throwIfAborted();
+            setBusy('正在上传 ' + file.name);
+            const ref = await client.upload(file, file.name, size => {
+              if (!signal.aborted) setBusy(file.name + ' · ' + Math.round(100 * size / Math.max(file.size, 1)) + '%');
+            });
+            signal.throwIfAborted();
+            if (ref?.kind !== 'artifact' || !ref.version) throw Error('上传尚未确认，请核对本站文件。');
+            entries.push({ name: file.name, ref });
+          }
+        } finally { client.close(); }
+      }
+      signal.throwIfAborted();
+      if (entries.length) attach()?.(entries, !project.length);
+      if (project.length) await projectUpload(project, signal);
+      if (!signal.aborted) close();
+    });
+  }
+
+  const pending = () => !!(review() || library() || busy());
+  function Panel() {
+    return <Show when={enabled()}>
+      <div class="station-pick">
+        <Show when={!pending()}><button type="button" onClick={() => browse()}>从本站文件选择</button></Show>
+        <Show when={review()} keyed>{r => <>
+          <div class="station-pick-line">
+            <strong title={siteOrigin()}>上传到 {siteName()}</strong>
+            <span>{r.files.length} 个文件</span>
+          </div>
+          <div class="station-pick-files">
+            <For each={r.files}>{file => <div><bdi>{file.name}</bdi>
+              <span>{onlyProject() || r.project.includes(file) ? '项目文件' : '个人文件 · 可用于计算'}</span>
+            </div>}</For>
+          </div>
+          <Show when={!busy()}>
+            <div class="station-pick-line">
+              <Show when={r.personal.length}><button type="button" onClick={() => setOnlyProject(!onlyProject())}>
+                {onlyProject() ? '按文件类型选择' : '仅存入项目'}</button></Show>
+              <button type="button" onClick={close}>取消上传</button>
+              <button type="button" class="station-confirm" onClick={() => confirm(r)}>上传并添加</button>
+            </div>
+          </Show>
+        </>}</Show>
+        <Show when={library()} keyed>{page => <>
+          <div class="station-pick-line"><strong>本站个人文件</strong>
+            <button type="button" onClick={close}>返回</button>
+          </div>
+          <div class="station-pick-files">
+            <For each={page.entries.filter(e => e.ref.kind === 'artifact')} fallback={<span>本页没有可添加的单个文件</span>}>
+              {e => <button type="button" disabled={!!busy()} onClick={() => { attach()?.([e], true); close(); }}>
+                <bdi>{e.name}</bdi><span>添加</span>
+              </button>}
+            </For>
+          </div>
+          <div class="station-pick-line">
+            <Show when={previous().length}><button type="button" onClick={() => {
+              const trail = previous().slice(0,-1); browse(trail[trail.length - 1] || 0, trail);
+            }}>上一页</button></Show>
+            <Show when={page.next !== null}><button type="button" onClick={() => browse(page.next!, [...previous(), page.next!])}>下一页</button></Show>
+          </div>
+        </>}</Show>
+        <Show when={busy()}><span role="status">{busy()}</span></Show>
+        <Show when={message()}><span role="alert">{message()}</span></Show>
+      </div>
+    </Show>;
+  }
+  return { enabled, reviewFiles, pending, Panel };
+}

@@ -284,6 +284,21 @@ describe('composer guidance queue', () => {
     expect(queue.activeGuidanceItems()).toEqual([]);
   });
 
+  it('a slow read survives multiple polling intervals without losing its active turn', async () => {
+    store.isRunning = () => true;
+    let complete!: (value: unknown) => void;
+    api.getChatGuidanceQueue.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    const queue = createRoot(dispose => {
+      disposers.push(dispose);
+      return createGuidanceQueue();
+    });
+    await vi.advanceTimersByTimeAsync(7800);
+    expect(api.getChatGuidanceQueue).toHaveBeenCalledTimes(1);
+    complete({ session_id: 'session-1', active_turn_id: 'one', items: [] });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(queue.activeTurn()).toBe('one');
+  });
+
   it('polls only active queues and stops on disposal', async () => {
     store.isRunning = () => true;
     api.getChatGuidanceQueue.mockResolvedValue({ session_id: 'session-1', items: [] });

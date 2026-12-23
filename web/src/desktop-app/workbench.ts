@@ -50,7 +50,7 @@ export function createWorkbench() {
   const bound = (site: Site) => !closed && section(site.id)?.site.binding === site.binding;
   const reconnecting = () => !!selected()?.recovery;
   const post = (f: Frame, data: Record<string, unknown>) => f.window?.postMessage(data, f.url);
-  function command(kind: 'history' | 'search' | 'create' | 'navigate', page?: ReturnType<typeof current>) {
+  function command(kind: 'history' | 'navigate', page?: ReturnType<typeof current>) {
     const frame = frameFor(selected()?.site);
     if (!frame?.ready || !bound(frame.site) || navigating() || reconnecting()) return;
     if (page) changePage(page);
@@ -199,7 +199,11 @@ export function createWorkbench() {
         setFrames(prev => [...prev, frame!]);
       }
       const timer = window.setTimeout(() => {
-        if (seq === navigation) endNavigation('打开较慢，请检查连接后重新选择会话。');
+        if (seq !== navigation) return;
+        // An interrupted bootstrap has no listener for the next selection.
+        // Retain an established session, including any unsent Web draft.
+        if (frame && !frame.ready) release(frame);
+        endNavigation('打开较慢，请检查连接后重新选择会话。');
       }, 45000);
       pending = { seq, frame, item, timer };
       sendOpen();
@@ -257,6 +261,9 @@ export function createWorkbench() {
       f.ready = true; f.pages = data.pages;
       post(f, { kind: 'theme', dark });
       if (pending?.frame === f) sendOpen();
+    } else if (data.kind === 'startup-failed' && !f.ready) {
+      release(f);
+      if (pending?.frame === f) endNavigation('站点暂时无法连接，请稍后重试。');
     } else if (data.kind === 'retired') {
       retire(s.id, '当前登录已失效，请重新连接。'); void sync(s.id);
     } else if (data.kind === 'opened' && pending?.frame === f && pending.seq === data.request) {

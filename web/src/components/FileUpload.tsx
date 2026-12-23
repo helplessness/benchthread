@@ -1,5 +1,6 @@
 import { namedSite } from '../siteSession';
-import { createSignal, Show, For, onMount, onCleanup } from 'solid-js';
+import { createSiteAttachments, type SiteAttachment } from './composer/siteAttachments';
+import { createEffect, createSignal, Show, For, onMount, onCleanup } from 'solid-js';
 import FeedbackDialog from './FeedbackDialog';
 import { useClientPlatform } from '../clientPlatform';
 import { installUploadFeedback } from '../utils/uploadFeedback';
@@ -22,6 +23,8 @@ export interface UploadedFile {
 interface FileUploadProps {
   onUpload?: (files: UploadedFile[], failed?: number) => void;
   sitePreview?: boolean;
+  onSiteAttachments?: (entries: SiteAttachment[], complete: boolean) => void;
+  onReview?: (pending: boolean) => void;
   disabled?: boolean;
   sessionId?: string;
   allowFolders?: boolean;
@@ -49,7 +52,11 @@ export default function FileUpload(props: FileUploadProps) {
   let dragDepth = 0;
   onMount(() => onCleanup(installUploadFeedback(dropTarget, () => !props.disabled && !uploadingInFlight && Boolean(props.sessionId ?? sessionStore.currentSessionId()))));
 
-  const handleFiles = async (files: FileList | File[] | null) => {
+  const station = createSiteAttachments(() => props.onSiteAttachments, (files, signal) => handleFiles(files, signal));
+  createEffect(() => props.onReview?.(station.pending()));
+  onCleanup(() => props.onReview?.(false));
+
+  const handleFiles = async (files: FileList | File[] | null, approved?: AbortSignal): Promise<void> => {
     if (!files || files.length === 0 || uploadingInFlight || props.disabled) return;
 
     const targetSessionId = () => props.sessionId ?? sessionStore.currentSessionId();
@@ -74,6 +81,11 @@ export default function FileUpload(props: FileUploadProps) {
       }) === index;
     });
 
+    if (!approved && station.enabled()) {
+      setFailures([]); setProgress('');
+      await station.reviewFiles(dedupedFiles);
+      return;
+    }
     uploadingInFlight = true;
     setUploading(true);
     props.onUploadingChange?.(true);
@@ -144,6 +156,7 @@ export default function FileUpload(props: FileUploadProps) {
       // Artifact transport is deferred until an MCP call actually needs it.
       for (const file of dedupedFiles.filter(file => !String((file as any).webkitRelativePath || '').trim())) {
         try {
+          if (approved?.aborted) break;
           if (!targetIsCurrent()) {
             sessionStore.setSessionStatus(sessionId, '会话已切换，本次上传附件未加入新会话；请重新选择文件。');
             break;
@@ -155,7 +168,7 @@ export default function FileUpload(props: FileUploadProps) {
           const params = new URLSearchParams({ session_id: sessionId });
         
           const resp = await fetch(`/api/files/upload?${params.toString()}`, {
-            method: 'POST',
+            method: 'POST', signal: approved,
             body: formData,
           });
         
@@ -189,8 +202,8 @@ export default function FileUpload(props: FileUploadProps) {
       }
       
       // Notify parent component with uploaded file info
-      if (uploadedFiles.length && composerIdentity() === identity && targetIsCurrent()) {
-        if (props.sitePreview) props.onUpload?.(uploadedFiles, failed.length);
+      if (!approved?.aborted && uploadedFiles.length && composerIdentity() === identity && targetIsCurrent()) {
+        if (props.sitePreview || station.enabled()) props.onUpload?.(uploadedFiles, failed.length);
         else props.onUpload?.(uploadedFiles);
       }
       setProgress(uploadedFiles.length ? `已添加 ${uploadedFiles.length} 个附件` : '');
@@ -251,7 +264,7 @@ export default function FileUpload(props: FileUploadProps) {
         <footer class="feedback-dialog-actions"><button type="button" onClick={() => chooseService('')}>取消</button></footer>
       </FeedbackDialog></Show>
       <div
-        ref={dropTarget}
+        ref={dropTarget} hidden={station.pending()}
         class={`upload-drop-target border-2 border-dashed rounded-lg p-4 text-center transition-colors ${
           dragOver()
             ? 'border-[#58a6ff] bg-[#21262d]'
@@ -294,7 +307,7 @@ export default function FileUpload(props: FileUploadProps) {
                 将文件拖到这里，或 <button type="button" class="text-[#58a6ff] underline underline-offset-2" disabled={props.disabled} onClick={() => inputRef?.click()}>浏览选择</button>
               </div>
               <div class="text-xs text-[#8b949e] mt-1">
-                {props.sitePreview ? '先保存到本机，确认后才发送。最多 4 个文件，图片仅支持 1 张 PNG。' : '单文件上限 100MB；先保存到当前 Workspace，远端 MCP 按需传输'}
+                {station.enabled() ? '确认后上传到当前站点' : props.sitePreview ? '先保存到本机，确认后才发送。最多 4 个文件，图片仅支持 1 张 PNG。' : '单文件上限 100MB；先保存到当前 Workspace，远端 MCP 按需传输'}
               </div>
               <Show when={props.allowFolders !== false}><button
                 type="button"
@@ -318,6 +331,7 @@ export default function FileUpload(props: FileUploadProps) {
           </div>
         </Show>
       </div>
+      <station.Panel/>
       <Show when={!uploading() && progress()}><p role="status" class="text-sm text-green-300">{progress()}</p></Show>
       <Show when={failures().length > 0}>
         <div role="alert" class="rounded-lg border border-red-500/40 p-3 text-sm text-red-300">

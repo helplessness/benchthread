@@ -465,6 +465,10 @@ class Station:
                 limits=limits,
                 grant=worker,
             )
+            if getattr(actor, "workspace_device", ""):
+                # A Web workspace always uses the server catalog, even inside
+                # the app. Record the submission channel independently.
+                spec["via_studio"] = True
             if isinstance(actor, Client):
                 spec["client_id"] = actor.client_id
             if session is not None:
@@ -578,7 +582,7 @@ class Station:
             # Keep the owning workspace separate from the UI that submitted it.
             # A device can submit inside a server session without a local copy.
             source="integration" if spec.get("client_id") else "desktop" if spec["device"] and not spec.get("session") else "site",
-            submitted_via="integration" if spec.get("client_id") else "desktop" if spec["device"] else "web",
+            submitted_via="integration" if spec.get("client_id") else "desktop" if spec["device"] or spec.get("via_studio") else "web",
             accepted_at=datetime.fromtimestamp(row["accepted_ms"] / 1000, timezone.utc).isoformat(),
             target_label=spec["target"]["label"],
             time_limits=spec["limits"],
