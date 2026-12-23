@@ -399,7 +399,7 @@ function installNativeHandlers() {
   ipcMain.handle('desktop:site-account', async (event, payload) => {
     assertSender(event, window, origin);
     if (!siteProfile || quitting) return { error: '本机还未就绪' };
-    const { SiteError } = require('./site-transport.cjs');
+    const { SiteError, transient } = require('./site-transport.cjs');
     try {
       const accounts = getSiteConnections();
       const profile = siteProfile;
@@ -409,7 +409,8 @@ function installNativeHandlers() {
       return result;
     } catch (error) {
       return { error: error instanceof SiteError ? error.message : '未能完成站点操作，请检查连接和系统凭据存储',
-        status: error instanceof SiteError ? error.status : undefined };
+        status: error instanceof SiteError ? error.status : undefined,
+        retryable: error instanceof SiteError && transient(error) };
     }
   });
   ipcMain.handle('desktop:model-settings', async (event, payload) => {

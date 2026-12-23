@@ -295,6 +295,7 @@ class GuidanceSQLiteStore:
         supersedes_guidance_id: str,
         received_phase: str,
         workdir: str,
+        expected_queue_turn: str = "",
         initial_effect: str = "",
         created_at: Optional[float] = None,
         runtime_id: str = "tcode-native",
@@ -399,6 +400,14 @@ class GuidanceSQLiteStore:
                         bound_turn_id = ""
                         effect = "downgraded_no_active_turn"
             else:
+                # Enqueuing from an observed live turn is optional. When requested,
+                # test the owner inside this transaction, then queue normally.
+                if expected_queue_turn and not conn.execute(
+                    """SELECT 1 FROM guidance_turn_owners WHERE session_id = ? AND turn_id = ?
+                       AND completion_fenced = 0 AND lease_expires_at >= ?""",
+                    (normalized_session_id, expected_queue_turn, time.time()),
+                ).fetchone():
+                    raise GuidanceStaleTurn("target turn is not active")
                 bound_turn_id = ""
 
             next_sequence = int(
@@ -1087,6 +1096,21 @@ class GuidanceSQLiteStore:
                 cls._outbox(conn, row=updated, event_type="guidance.cancelled")
                 cancelled.append(cls._item_from_row(updated))
             return cancelled
+
+    @classmethod
+    def for_request(cls, *, session_id: str, owner: OwnerScope, workdir: str, request_id: str):
+        """Look up the original receipt without running a classifier or resuming a queue."""
+        conn = SessionSQLiteStore._connect(workdir)
+        try:
+            cls._session_row(conn, session_id, owner)
+            row = conn.execute(
+                """SELECT * FROM guidance_items WHERE session_id=? AND client_request_id=?
+                   AND tenant_id=? AND user_id=? AND workspace_id=?""",
+                (session_id, request_id, *cls._owner_tuple(owner)),
+            ).fetchone()
+            return cls._item_from_row(row) if row else None
+        finally:
+            conn.close()
 
     @classmethod
     def list_for_session(

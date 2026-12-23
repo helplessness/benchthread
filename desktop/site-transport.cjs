@@ -12,7 +12,13 @@ const path = require('node:path');
 class SiteError extends Error {
   constructor(message, status) { super(message); this.status = status; }
 }
-class SiteTimeout extends SiteError {}
+class SiteNetworkError extends SiteError {}
+class SiteTimeout extends SiteNetworkError {}
+// Only transport failures and explicitly temporary HTTP statuses qualify.
+// A malformed response, TLS failure or cancelled account is never transient.
+function transient(error) {
+  return error instanceof SiteNetworkError || [408, 429, 500, 502, 503, 504].includes(error?.status);
+}
 function expect(ok, message = '服务器响应无法核实') {
   if (!ok) throw new SiteError(message);
 }
@@ -292,9 +298,11 @@ function transport(root, { resolve = lookup, localFixture = false } = {}) {
       if (error instanceof SiteError) throw error;
       if (/CERT|SSL|TLS|ISSUER|SELF_SIGNED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|ERR_OSSL/.test(error?.code)) throw new SiteError('证书验证失败，请核对域名和信任链');
       if (timer.aborted && !signal?.aborted) throw new SiteTimeout('连接站点超时，请检查网络后重试');
+      if (!signal?.aborted && /^(E(?:HOSTUNREACH|CONNRESET|CONNREFUSED|PIPE|NETUNREACH|TIMEDOUT|AI_AGAIN|NOTFOUND|NETDOWN|HOSTDOWN)|ERR_STREAM_PREMATURE_CLOSE)$/.test(error?.code))
+        throw new SiteNetworkError('连接暂时中断，请稍后重试');
       throw new SiteError('暂时无法连接站点，请检查网络后重试');
     }
   };
 }
 
-module.exports = { transport, browserBundle, canonical, addresses, privateFile, SiteError, SiteTimeout, expect, computeRoute };
+module.exports = { transport, browserBundle, canonical, addresses, privateFile, SiteError, SiteTimeout, transient, expect, computeRoute };

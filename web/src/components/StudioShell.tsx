@@ -59,8 +59,8 @@ function NavigationDivider(props: {value: number; onChange: (value: number) => v
 }
 
 export default function StudioShell(props: StudioShellProps & {
-  remote?: { locations: JSX.Element; tree: JSX.Element; title: JSX.Element;
-    body: JSX.Element; canCreate: boolean; start: () => void; search: () => void; searching: boolean; reveal: number };
+  remote?: { title: JSX.Element; inspector: JSX.Element;
+    body: JSX.Element; canCreate: boolean; start: () => void; search: () => void; reveal: number };
   nativeTools?: JSX.Element; commandTrigger?: JSX.Element; onOpenBrowser?: () => void;
   onThemeChange?: (theme: 'light' | 'dark') => void;
 }) {
@@ -102,8 +102,9 @@ export default function StudioShell(props: StudioShellProps & {
             <StudioGlyph name="file" size={17}/>
           </button>
           <ui.FocusButton/>
-          <button type="button" class="studio-right-toggle" aria-disabled="true" aria-label="右侧面板"
-            aria-description="本站暂未提供会话上下文面板" data-hint="本站暂未提供会话上下文面板"><StudioGlyph name="right"/></button>
+          <button type="button" class="studio-right-toggle" aria-controls="station-inspector"
+            aria-expanded={!ui.hidden('inspector')} aria-label={ui.hidden('inspector') ? '展开右侧面板' : '收起右侧面板'}
+            onClick={() => ui.toggle('inspector')}><StudioGlyph name="right"/></button>
         </div>
       </Show>
       <div class="studio-tools" hidden={props.remoteActive} data-testid="app-topbar-actions">
@@ -141,23 +142,19 @@ export default function StudioShell(props: StudioShellProps & {
       <header>
         <Show when={!props.remoteActive} fallback={<>
           <button type="button" class="studio-new-task" disabled={!props.remote?.canCreate} onClick={() => props.remote?.start()}><StudioGlyph name="new" size={18}/>新建任务</button>
-          <button type="button" aria-label="搜索所有工作区的会话" aria-pressed={props.remote?.searching} onClick={() => props.remote?.search()}><StudioGlyph name="search"/></button>
+          <button type="button" aria-label="搜索所有工作区的会话" onClick={() => props.remote?.search()}><StudioGlyph name="search"/></button>
         </>}>
         <button type="button" class="studio-new-task" title="新建会话，选择工作区" onClick={props.onNewSession}><StudioGlyph name="new" size={18}/>新建任务</button>
         {props.commandTrigger}
         </Show>
       </header>
-      {props.remote?.locations}
-      <Show when={!props.remote?.searching}>
       <ui.FeatureList/>
       <NavigationDivider value={ui.layout().navigationShare}
         onChange={navigationShare => ui.setLayout(previous => ({...previous, navigationShare}))} onSave={ui.save}/>
-      </Show>
-      <div class="studio-sessions" hidden={!!props.remoteActive || props.remote?.searching}>{props.sidebar}</div>
-      <Show when={props.remoteActive || props.remote?.searching}>{props.remote?.tree}</Show>
+      <div class="studio-sessions">{props.sidebar}</div>
     </aside>
     <Show when={props.remoteActive}>
-      <section class="studio-work wb-remote" hidden={ui.narrow() && !ui.hidden('tree')}>
+      <section class="studio-work wb-remote" hidden={ui.narrow() && (!ui.hidden('tree') || !ui.hidden('inspector'))}>
         <main tabindex="-1" aria-label="远端工作区">{props.remote?.body}</main>
       </section>
     </Show>
@@ -165,6 +162,12 @@ export default function StudioShell(props: StudioShellProps & {
       <ui.WorkTabs/>
       <main id="studio-main" tabindex="-1" aria-label={ui.activeTitle()}>{props.children}</main>
     </section>
+    <Show when={props.remoteActive && !ui.hidden('inspector')}>
+      <aside id="station-inspector" class="studio-context wb-context" data-collaboration="true" aria-label="伴随查看">
+        <header><b>伴随查看</b><button aria-label="收起右侧面板" data-hint="" onClick={()=>ui.toggle('inspector')}><StudioGlyph name="right"/></button></header>
+        <div>{props.remote?.inspector}</div>
+      </aside>
+    </Show>
     <aside id="studio-inspector" class="studio-context" data-browser={!!props.browserActive} data-collaboration={!props.browserActive && (props.inspectorTitle === '协作' || props.inspectorTitle === '伴随查看')} hidden={props.remoteActive || ui.hidden('inspector')} aria-label={props.inspectorTitle || '会话上下文'}>
       <header><b>{props.inspectorTitle || '会话上下文'}</b><button aria-label="收起右侧面板" data-hint="" onClick={()=>ui.toggle('inspector')}><StudioGlyph name="right"/></button></header>
       <div><Show when={props.inspectorScope} keyed>{_scope => <>

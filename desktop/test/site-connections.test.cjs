@@ -592,3 +592,24 @@ test('Pinned LAN connections stay inside one profile, credential and CA. No writ
   for (const i of [2, 3, 4]) assert.notEqual(attempts[i], attempts[0]);
   assert.equal(attempts[5].keepAlive, false);
 });
+
+test('only a temporary network failure on an intact device offers read recovery', async t => {
+  const f = scenario(t);
+  const key = await f.login(A, false);
+  const view = async () => (await f.act('check', key)).sites[0];
+  const original = await view();
+  const station = f.server(A);
+  station.readFault = () => { throw new SiteTimeout('unreachable'); };
+  const offline = await view();
+  assert.equal(offline.status, 'offline');
+  assert.equal(offline.retryable, true);
+  assert.equal(offline.binding, original.binding);
+  assert.equal(offline.validUntil, original.validUntil);
+  delete station.readFault;
+  assert.equal((await view()).status, 'online');
+  station.revoked = true;
+  const denied = await view();
+  assert.equal(denied.status, 'reauth');
+  assert.equal(denied.retryable, undefined);
+  assert.equal(denied.binding, undefined);
+});

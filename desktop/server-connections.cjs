@@ -1,6 +1,6 @@
 // Native account and typed workspace connections. No renderer HTTP proxy or remote page.
 const { relay, REFRESH_WINDOW } = require('./site-inference.cjs');
-const { transport, canonical, SiteError, SiteTimeout, expect } = require('./site-transport.cjs');
+const { transport, canonical, SiteError, SiteTimeout, transient, expect } = require('./site-transport.cjs');
 const { id, isId, label, principal, same, store } = require('./site-store.cjs');
 const { listen, digest, token } = require('./site-callback.cjs');
 
@@ -79,6 +79,8 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
     const status = row.review ? 'review' : pending.has(id) ? 'authorizing' : waiting ? 'checking' : row.offline ? 'offline' :
       row.live && row.live.expires > clock() ? 'online' : row.sealed ? 'checking' : 'reauth';
     return { id, name, origin, registration, alias, status, subject,
+      ...(row.live ? { validUntil: row.live.expires * 1000 } : {}),
+      ...(row.offline && row.live && row.retryable ? { retryable: true } : {}),
       instance: row.instance, binding: (row.live || waiting) ? inference.binding(row) : undefined,
       remember: renewing.get(row) ?? !!row.sealed, warning: !waiting && !!row.warning, official: origin === officialUrl && row.instance === official?.instance };
   }
@@ -266,7 +268,10 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
       if (rows.get(row.id) !== current || closed) return;
       if (rotating || error?.status === 401 || error?.status === 403) {
         if (!rotating) invalidate(current, { warning: false });
-      } else current.offline = true;
+      } else {
+        current.offline = true;
+        current.retryable = transient(error);
+      }
     } finally {
       renewing.delete(current);
     }

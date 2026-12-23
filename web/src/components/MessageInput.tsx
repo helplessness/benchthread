@@ -1,3 +1,4 @@
+import RunningActions from './composer/RunningActions';
 import { namedSite } from '../siteSession';
 import { createSiteDraft } from './composer/SiteDraft';
 import LocalDrafts, { DraftBoxButton } from './composer/LocalDrafts';
@@ -2396,63 +2397,10 @@ export default function MessageInput(props: { onSiteJob?: (focus?: Focus) => voi
                 />
               }
             >
-              <div class="flex flex-wrap items-center gap-2">
-                <button
-                  type="submit"
-                  disabled={
-                    runtimeChangePending()
-                    || modelChangePending()
-                    || (!input().trim() && attachedFiles().length === 0)
-                  }
-                  class={`inline-flex items-center justify-center gap-2 rounded-full border border-[#38bdf8]/28 bg-[#38bdf8]/12 font-semibold text-[#8ed5ff] disabled:opacity-50 ${isMinimalComposer() ? 'px-3 py-2 text-xs' : 'px-4 py-2.5 text-sm'}`}
-                  title={goalMode() ? '指导保存到当前目标，在下一轮接收' : '先暂存到输入框上方，确认后追加'}
-                >
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class={isMinimalComposer() ? 'h-3.5 w-3.5' : 'h-4 w-4'}>
-                    <path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z" />
-                  </svg>
-                  {goalMode() ? '发送指导' : isMinimalComposer() ? '暂存' : '暂存指导'}
-                </button>
-                <Show when={!goalMode()}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void handleSideQuestionSubmit();
-                  }}
-                  disabled={askingSideQuestion() || (!input().trim() && attachedFiles().length === 0)}
-                  class={`inline-flex items-center justify-center rounded-full border border-[#7b61ff]/28 bg-[#7b61ff]/12 font-semibold text-[#d8ceff] disabled:opacity-50 ${isMinimalComposer() ? 'px-3 py-2 text-xs' : 'px-4 py-2.5 text-sm'}`}
-                  title="主任务继续运行，这条消息走旁路子会话"
-                >
-                  {askingSideQuestion() ? '发送中…' : '单独提问'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void handleGuideSubmit('queue');
-                  }}
-                  disabled={permissionPending() || (!input().trim() && attachedFiles().length === 0)}
-                  class={`inline-flex items-center justify-center gap-2 rounded-full border border-[#f1a02b]/28 bg-[#f1a02b]/12 font-semibold text-[#ffe1b3] disabled:opacity-50 ${isMinimalComposer() ? 'px-3 py-2 text-xs' : 'px-4 py-2.5 text-sm'}`}
-                  title="明确作为下一轮消息执行"
-                >
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class={isMinimalComposer() ? 'h-3.5 w-3.5' : 'h-4 w-4'}>
-                    <path d="M19 11H13V5h-2v6H5v2h6v6h2v-6h6z" />
-                  </svg>
-                  {isMinimalComposer() ? '排队' : '排到下一轮'}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleCancel}
-                  disabled={cancelling()}
-                  aria-busy={cancelling()}
-                  class={`inline-flex items-center justify-center gap-2 rounded-full border border-[#ff9c96]/28 bg-[#ff9c96]/12 font-semibold text-[#ffd0cb] ${isMinimalComposer() ? 'px-3 py-2 text-xs' : 'px-4 py-2.5 text-sm'}`}
-                  title={cancelling() ? '正在向后端发送中止请求' : '中止当前回合及其执行中的工作'}
-                >
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class={isMinimalComposer() ? 'h-3.5 w-3.5' : 'h-4 w-4'}>
-                    <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm5 11H7v-2h10v2z" />
-                  </svg>
-                  {cancelling() ? '正在中止…' : isMinimalComposer() ? '停止' : '停止当前回合'}
-                </button>
-                </Show>
-              </div>
+              <RunningActions compact={isMinimalComposer()} empty={!input().trim() && attachedFiles().length === 0}
+                goal={goalMode()} busy={runtimeChangePending() || modelChangePending()} asking={askingSideQuestion()}
+                queueDisabled={permissionPending()} cancelling={cancelling()} ask={() => void handleSideQuestionSubmit()}
+                queue={() => void handleGuideSubmit('queue')} cancel={handleCancel}/>
             </Show>
             </div>
           </div>

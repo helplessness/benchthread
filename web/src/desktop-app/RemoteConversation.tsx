@@ -1,10 +1,12 @@
-import { For, Show, createEffect, createSignal, on, createUniqueId, onMount, onCleanup } from 'solid-js';
+import { For, Show, createMemo, createEffect, createSignal, on, createUniqueId, onMount, onCleanup } from 'solid-js';
 import { ComposerInputCard, ComposerTextArea, ComposerAttachmentButton, ComposerSendButton } from '../components/composer/ComposerInput';
 import { bindModelSlot } from '../components/composer/ExecutionSettings';
 import { DraftBoxButton } from '../components/composer/LocalDrafts';
 import { computeClient, handoff, handoffText, jobStatus, terminal, type Job } from '../api/compute';
 import { fileSession, type Entry } from '../api/space';
 import { StudioGlyph } from '../components/StudioGlyph';
+import StationTranscript, { stationTurns } from './StationTranscript';
+import { createStationControls } from './StationControls';
 import { request, target, uid, where, type View, type Workbench } from './workbench';
 
 type Decision = { revision: number; status?: string };
@@ -16,7 +18,7 @@ export default function RemoteConversation(props: { hub: Workbench; workspace: s
   const detail = () => view().detail;
   const editor = () => h.editor()!;
   const [loading, setLoading] = createSignal(false);
-  const locked = () => !!(uploading() || editor().pending || editor().saving || editor().sending || h.navigating());
+  const locked = () => !!(h.reconnecting() || uploading() || editor().pending || editor().saving || editor().sending || h.navigating());
   const blocked = () => !!(locked() || detail().running || editor().conflict || !editor().model || !editor().text.trim());
   const [uploading, setUploading] = createSignal(false);
   const [tray, setTray] = createSignal<'drafts' | 'files'>();
@@ -33,14 +35,22 @@ export default function RemoteConversation(props: { hub: Workbench; workspace: s
   const noPredictions = { text: () => '', isGenerating: () => false, dismiss() {} };
   const availableFiles = () => h.selected()?.data?.files === true;
   const count = () => selected().length + files().length;
+  const live = () => detail().running || !!editor().waiting;
+  const controls = createStationControls(h, locked, count);
+  const turns = createMemo(() => stationTurns(detail().messages, live()));
   let modelSlot!: HTMLDetailsElement;
   onMount(() => bindModelSlot(modelSlot));
   let choose!: HTMLInputElement;
   let history!: HTMLDivElement;
   let input!: HTMLTextAreaElement;
 
+  let pinned = true;
   createEffect(on(() => detail().messages[detail().messages.length-1]?.id, () => {
-    if (history) queueMicrotask(() => { history.scrollTop = history.scrollHeight; });
+    if (pinned && !loading()) queueMicrotask(() => { if (history) history.scrollTop = history.scrollHeight; });
+  }));
+
+  createEffect(on(h.reconnecting, paused => {
+    if (paused) { setTray(); confirm(false); listing?.close(); setAvailable([]); }
   }));
 
   let listing: ReturnType<typeof fileSession> | undefined;
@@ -55,7 +65,7 @@ export default function RemoteConversation(props: { hub: Workbench; workspace: s
     if (input) { input.style.height = 'auto'; input.style.height = input.scrollHeight + 'px'; }
   }));
   function addFiles(items: FileList | null) {
-    if (!items?.length || !availableFiles() || locked()) return;
+    if (live() || !items?.length || !availableFiles() || locked()) return;
     const next = [...files(), ...Array.from(items)];
     if (next.length + selected().length > 8 || next.some(f => !f.size || f.size > 64 * 1024 ** 2)) {
       notify('最多 8 个非空文件，每个不超过 64 MB。');
@@ -159,6 +169,7 @@ export default function RemoteConversation(props: { hub: Workbench; workspace: s
   }
 
   async function send() {
+    if (live()) { controls.stage(); return; }
     if (blocked()) return;
     const v = view(), e = editor(), rid = uid();
     if (count() && !availableFiles()) return;
@@ -169,7 +180,7 @@ export default function RemoteConversation(props: { hub: Workbench; workspace: s
       setUploading(true);
       try {
         entries = await selectedInputs(v);
-        if (!h.isView(v) || controller.signal.aborted || !availableFiles() || e.version !== editor().version
+        if (!h.isView(v) || h.reconnecting() || controller.signal.aborted || !availableFiles() || e.version !== editor().version
             || e.text !== editor().text || e.model !== editor().model || editor().conflict || detail().running) {
           notify('会话已变化，请核对本站文件和原稿。');
           return;
@@ -212,7 +223,8 @@ export default function RemoteConversation(props: { hub: Workbench; workspace: s
   }
 
   return <div class="wb-conversation">
-    <div class="wb-history tcode-scrollbar" ref={history} role="log" aria-label="本站对话">
+    <div class="wb-history tcode-scrollbar" ref={history} role="log" aria-label="本站对话"
+      onScroll={() => { pinned = history.scrollHeight - history.clientHeight - history.scrollTop < 72; }}>
       <Show when={detail().before}><button class="wb-link" disabled={loading()} onClick={() => void older()}>查看更早的消息</button></Show>
       <Show when={detail().messages.length} fallback={
         <div class="wb-welcome">
@@ -221,26 +233,30 @@ export default function RemoteConversation(props: { hub: Workbench; workspace: s
           <p>会话保存在<bdi>{where(view().site)}</bdi>。附件可从本机或本站选择。</p>
         </div>
       }>
-        <For each={detail().messages}>{m => <article class="wb-message" data-role={m.role}>
-          <p dir="auto">{m.text}</p>
-          <Show when={m.truncated}><small>内容较长，请在本站浏览器中查看全文。</small></Show>
-        </article>}</For>
+        <StationTranscript hub={h} turns={turns()} messages={detail().messages}/>
       </Show>
       <Show keyed when={h.selected()?.data?.compute && detail().job}>{id =>
         <StationProgress hub={h} view={view()} workspace={props.workspace} id={id}/>
       }</Show>
-      <Show when={detail().running || editor().waiting}><p class="wb-running" role="status">本站正在回复…</p></Show>
+      <Show when={live() && !h.reconnecting()}>
+        <div class="chat-running-dock wb-running" role="status">
+          <div class="chat-running-card mx-auto flex max-w-6xl items-center gap-2">
+            <span class="wb-active-dot"/>{editor().stopping ? '正在停止当前回合' : '正在运行'}
+          </div>
+        </div>
+      </Show>
       <Show when={!detail().running && !editor().pending && !editor().sending && detail().latest?.status === 'unknown'}>
         <p class="wb-running">上一条发送待核实，请先查阅历史。未自动重发。</p>
       </Show>
     </div>
-    <div class="wb-compose-area" data-composer data-running="false"
+    <div class="wb-compose-area" data-composer data-running={live()}
       onKeyDown={e => { if (e.key === 'Escape') { confirm(false); setTray(); notify(''); } }}
       onDrop={e => { e.preventDefault(); if (availableFiles()) addFiles(e.dataTransfer?.files || null); }}
       onDragOver={e => e.preventDefault()}
       onPaste={e => { if (e.clipboardData?.files.length) { e.preventDefault(); addFiles(e.clipboardData.files); } }}>
       <form onSubmit={e => { e.preventDefault(); void send(); }}>
 
+      <controls.Staged/>
       <Show when={editor().conflict}>
         <div class="wb-feedback" role="alert">{editor().conflict}
           <button type="button" onClick={() => adopt(false)}>继续编辑原文</button>
@@ -314,7 +330,7 @@ export default function RemoteConversation(props: { hub: Workbench; workspace: s
       </Show>
       <ComposerInputCard>
         <div class="relative">
-          <ComposerTextArea label="本站消息" placeholder={'发消息给' + where(view().site)}
+          <ComposerTextArea label="本站消息" placeholder={live() ? '输入补充内容，回车暂存…' : '发消息给' + where(view().site)}
             ref={element => { input = element; }} value={editor().text} readOnly={locked()} maxLength={128000}
             onComposition={active => { composing = active; }} prediction={noPredictions} onAccept={() => {}}
             onInput={event => {
@@ -340,7 +356,7 @@ export default function RemoteConversation(props: { hub: Workbench; workspace: s
               <details class="composer-model-slot" ref={modelSlot}>
                 <summary aria-label="展开模型选择">模型</summary>
                 <div class="composer-model-fields">
-                  <select aria-label="本站模型" disabled={locked() || !detail().models.length} value={editor().model}
+                  <select aria-label="本站模型" disabled={live() || locked() || !detail().models.length} value={editor().model}
                     title={detail().models.find(m => m.id === editor().model)?.name || '本站模型'}
                     class="select select-sm h-8 w-[190px] min-w-0 shrink px-2 text-[11px] sm:w-[220px]"
                     onChange={e => { confirm(false); h.replace(view(), { model: e.currentTarget.value }); }}>
@@ -356,18 +372,20 @@ export default function RemoteConversation(props: { hub: Workbench; workspace: s
         <div class="composer-toolbar">
           <div class="composer-tools-left">
             <ComposerAttachmentButton open={tray() === 'files'} controls={picker} onClick={() => void browse()}
-              disabled={locked() || !availableFiles()} label={availableFiles() ? '添加附件' : '本站未提供文件服务'}/>
+              disabled={live() || locked() || !availableFiles()} label={live() ? '本轮追加只支持文字' : availableFiles() ? '添加附件' : '本站未提供文件服务'}/>
             <DraftBoxButton id={box} open={tray() === 'drafts'} count={editor().base.text ? 1 : 0}
               toggle={() => { setTray(v => v === 'drafts' ? undefined : 'drafts'); confirm(false); }}/>
             <button type="button" aria-disabled="true" class="wb-sketch" aria-label="绘制草图" aria-description={guide} data-hint={guide}>
               <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 17Q14 -3 10 11T16 11T21 15"/></svg>
             </button>
-            <span class="composer-key-hint">回车发送</span><span class="composer-inline-hint">Shift+回车换行</span>
+            <span class="composer-key-hint">{live() ? "回车暂存" : "回车发送"}</span><span class="composer-inline-hint">Shift+回车换行</span>
           </div>
           <div class="composer-tools-right">
             <button type="button" class="wb-policy" aria-label="权限模式" aria-disabled="true"
               data-hint="本站权限独立于本机的完全访问" aria-description="本站权限独立于本机的完全访问">本站权限</button>
-            <ComposerSendButton disabled={blocked() || confirming()} sending={!!editor().sending}/>
+            <Show when={live()} fallback={<ComposerSendButton disabled={blocked() || confirming()} sending={!!editor().sending}/>}>
+              <controls.Actions/>
+            </Show>
           </div>
         </div>
       </ComposerInputCard>
@@ -387,7 +405,7 @@ function StationProgress(props: { hub: Workbench; view: View; workspace: string;
   onMount(() => {
     let active = false;
     async function poll() {
-      if (active || client.signal.aborted) return;
+      if (active || client.signal.aborted || props.hub.reconnecting()) return;
       active = true;
       try {
         const row = await client.request(props.id);

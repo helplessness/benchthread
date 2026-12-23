@@ -1,6 +1,6 @@
 import { namedSite } from '../siteSession';
 import { BenchThreadMark, StudioGlyph } from './StudioGlyph';
-import { ModelCallDetails } from './ModelCallDetails';
+import { ModelCallDetails, type CallReader } from './ModelCallDetails';
 import ResearchActionCard from './ResearchActionCard';
 import {researchActionReceipts,researchActionDisplayKey} from '../utils/researchAction';
 import {hypothesisMapLinks} from '../api/hypothesisMap';
@@ -47,6 +47,7 @@ export function MainProcessGroup(props: {
   hasFinalResult?: boolean;
   preferenceId: string;
   modelMessageId?: string;
+  readCalls?: CallReader;
   allowSessionActions?: boolean;
   defaultToolsCollapsed?: boolean;
   includeOrphanOutputs?: boolean;
@@ -82,10 +83,10 @@ export function MainProcessGroup(props: {
   const narrationKey = () => `commentary:${props.preferenceId}${props.hasFinalResult ? ':result' : ''}`;
   const toolsKey = () => `tools:${props.preferenceId}`;
   const narrationCollapsed = createMemo(() =>
-    sessionStore.messageToolsCollapsePreference(narrationKey()) ?? Boolean(props.hasFinalResult)
+    (props.readCalls ? undefined : sessionStore.messageToolsCollapsePreference(narrationKey())) ?? Boolean(props.hasFinalResult)
   );
   const toolsCollapsed = createMemo(() =>
-    sessionStore.messageToolsCollapsePreference(toolsKey()) ?? (props.defaultToolsCollapsed ?? true)
+    (props.readCalls ? undefined : sessionStore.messageToolsCollapsePreference(toolsKey())) ?? (props.defaultToolsCollapsed ?? true)
   );
 
   // Playback only moves a local cursor over stored receipts. Never rerun a tool.
@@ -227,7 +228,7 @@ export function MainProcessGroup(props: {
       </Show>
       <Show when={props.modelMessageId}>{id => <section class="process-model-calls">
         {sectionHeader('模型调用', () => !showCalls(), () => setShowCalls(value => !value))}
-        <Show when={showCalls()}><ModelCallDetails messageId={id()} running={props.running}/></Show>
+        <Show when={showCalls()}><ModelCallDetails messageId={id()} running={props.running} read={props.readCalls}/></Show>
       </section>}</Show>
     </div>
   );

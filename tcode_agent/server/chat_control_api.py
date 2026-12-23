@@ -236,6 +236,7 @@ async def cancel_chat(
 
 async def _guide_chat_v2(
     *,
+    expected_queue_turn: str = "",
     payload: ChatGuideRequest,
     message: str,
     persisted: Session,
@@ -339,6 +340,7 @@ async def _guide_chat_v2(
                         else None
                     ),
                     contract_revision=None,
+                    expected_queue_turn=expected_queue_turn,
                     apply_policy=str(payload.apply_policy or "next_safe_point"),
                     descendant_policy=descendant_policy,
                     supersedes_guidance_id=str(payload.supersedes_guidance_id or ""),

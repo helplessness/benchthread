@@ -23,7 +23,7 @@ const props: StudioShellProps = {
 describe('工作区布局', () => {
   it.each([false, true])('远端新建入口跟随本站可用状态 %s，本机操作保持分开', canCreate => {
     const remote = {
-      locations: '位置', title: '站点', body: '远端内容', tree: '项目',
+      title: '站点', body: '远端内容', inspector: '远程会话信息',
       start: noop, canCreate, search: noop, searching: false, reveal: 0,
     };
     const html = renderToString(() => <StudioShell {...props} remoteActive remote={remote}/>);
@@ -36,6 +36,9 @@ describe('工作区布局', () => {
     expect(computer).toContain('aria-disabled="true"');
     expect(html).toContain('远程计算');
     expect(html).toContain('远端内容');
+    expect(html).toContain('aria-controls="station-inspector"');
+    expect(html).toContain('会话列表');
+    expect(html).not.toContain('wb-locations');
   });
 
   it.each([['desktop', DesktopStudioShell], ['web', StudioShell]] as const)('%s 共用工作区布局，按平台提供原生入口', (surface, Shell) => {

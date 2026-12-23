@@ -49,6 +49,7 @@ const paths = {
   expand: 'M14 4h6v6m-7 1 7-7M10 20H4v-6m7-1-7 7',
   chat: 'M4 4h16q1 0 1 1v12q0 1-1 1H8l-5 4V5q0-1 1-1zM8 9h8m-8 4h5',
   file: 'M5 2h9l5 5v15H5zM13 2v6h6M9 12h6m-6 4h6',
+  server: 'M4 4h16v6H4zM4 14h16v6H4zM7 7h1M7 17h1',
   cloud: 'M7 19a5 5 0 1 1 0-10 6 6 0 0 1 12 1 4.5 4.5 0 0 1-1 9z',
   bell: 'M5 10a7 7 0 0 1 14 0v4l2 3H3l2-3zM10 20a2.5 2.5 0 0 0 4 0',
   close: 'M6 6l12 12M18 6 6 18',

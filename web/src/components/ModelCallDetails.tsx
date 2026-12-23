@@ -38,25 +38,28 @@ export function ModelCallList(props: { calls: TurnModelCall[]; running: boolean 
 }
 
 // Mounted only inside the open disclosure. Don't repeatedly read event logs for collapsed turns.
-export function ModelCallDetails(props: { messageId: string; running: boolean }) {
+export type CallReader = (messageId: string, signal: AbortSignal) => Promise<TurnModelCall[]>;
+
+export function ModelCallDetails(props: { messageId: string; running: boolean; read?: CallReader }) {
   const [calls, setCalls] = createSignal<TurnModelCall[]>();
   const [failed, setFailed] = createSignal(false);
   const [refresh, setRefresh] = createSignal(0);
-  const workspaceId = createMemo(() => sessionWorkspaceId(sessionStore.currentSession()));
+  const workspaceId = createMemo(() => props.read ? '' : sessionWorkspaceId(sessionStore.currentSession()));
   createEffect(() => {
     refresh();
-    const sid = sessionStore.currentSessionId();
+    const sid = props.read ? '' : sessionStore.currentSessionId();
     const wid = workspaceId();
     const mid = props.messageId;
     const live = props.running;
     setCalls(undefined);
     setFailed(false);
-    if (!sid || !wid || !mid) { setFailed(true); return; }
+    if ((!props.read && (!sid || !wid)) || !mid) { setFailed(true); return; }
     const controller = new AbortController();
     let timer: number | undefined;
     const load = async () => {
       try {
-        const result = await getTurnModelCalls(sid, wid, mid, controller.signal);
+        const result = await (props.read ? props.read(mid, controller.signal)
+          : getTurnModelCalls(sid!, wid!, mid, controller.signal));
         if (controller.signal.aborted) return;
         setCalls(result);
         if (live) timer = window.setTimeout(load, 4000);

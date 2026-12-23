@@ -1,6 +1,9 @@
 import { createSignal, createEffect, on, onCleanup, onMount } from 'solid-js';
 import { createWorkbench } from './workbench';
-import { Locations, RemoteBody, remoteNavigation, RemoteTitle, RemoteTree } from './Workspaces';
+import { RemoteBody, remoteNavigation, RemoteTitle } from './Workspaces';
+import { SessionSources } from '../components/sessionSources';
+import { LocalHeading, SiteGroups } from './SessionGroups';
+import StationInspector from './StationInspector';
 import StudioShell from '../components/StudioShell';
 import type { StudioShellProps } from '../components/studioControls';
 import { openDesktopBrowser } from './browserTabs';
@@ -10,22 +13,31 @@ import { desktop } from './bridge';
 
 export default function DesktopStudioShell(props: StudioShellProps) {
   const hub = createWorkbench();
-  const [searching, setSearch] = createSignal(false);
-  const [adding, add] = createSignal(false);
+  const [expanded, expand] = createSignal(true);
+  const [adding, add] = createSignal('');
   const [openRequest, ask] = createSignal(0);
+  const [searchRequest, find] = createSignal(0);
   const [closeRequest, hide] = createSignal(0);
-  const close = () => setSearch(false);
-  const search = () => {
-    if (!searching()) ask(n => n + 1);
-    setSearch(value => !value);
+  const search = () => { ask(n => n + 1); find(n => n + 1); };
+  const project = () => { add(hub.selected()?.site.binding || ''); ask(n => n + 1); };
+  const sources = {
+    combined: () => hub.groups().length > 0,
+    currentLocal: () => !hub.active(),
+    onLocal: () => { if (hub.active() || hub.navigating()) hub.local(); },
+    localOpen: expanded, searchRequest,
+    get home() {
+      return <LocalHeading hub={hub} expanded={expanded()} toggle={() => expand(!expanded())}
+        status={props.status} create={props.onNewSession}/>;
+    },
+    stations: (query: () => string, filter: () => string) => <SiteGroups hub={hub} query={query()}
+      filter={filter()} adding={adding()} add={add}/>,
   };
-  const project = () => { close(); add(true); ask(n => n + 1); };
   const start = () => {
     const v = hub.view();
-    if (v) { close(); void hub.create(hub.active(), v.project); }
+    if (v) void hub.create(hub.active(), v.project);
     else project();
   };
-  createEffect(on([hub.active, hub.collapsed], () => { close(); add(false); }));
+  createEffect(on([hub.active, hub.collapsed], () => add('')));
   createEffect(on(() => props.identity, () => hub.reset(), { defer: true }));
   createEffect(on(() => props.page, page => { if (page === 'settings') hub.local(); }));
   onMount(() => {
@@ -47,16 +59,17 @@ export default function DesktopStudioShell(props: StudioShellProps) {
     onCleanup(() => window.removeEventListener('keydown', keys, true));
   });
   return <StudioShell {...props} remoteActive={!!hub.active()}
+    sidebar={<SessionSources.Provider value={sources}>{props.sidebar}</SessionSources.Provider>}
     remotePages={remoteNavigation(hub, () => hide(n => n + 1))}
     sidebarCloseRequest={(props.sidebarCloseRequest || 0) + hub.collapsed() + closeRequest()}
+    inspectorRequest={(props.inspectorRequest || 0) + hub.reveal()}
     onInspectorVisibility={v => props.onInspectorVisibility?.(!hub.active() && v)}
     remote={{
-      get locations() { return <Locations hub={hub} search={search} searching={searching()}/>; },
-      get tree() { return <RemoteTree hub={hub} shell={props} adding={adding()} add={add} searching={searching()} close={close}/>; },
+      get inspector() { return <StationInspector hub={hub} workspace={props.workspace}/>; },
       get title() { return <RemoteTitle hub={hub} localStatus={props.status}/>; },
       get body() { return <RemoteBody hub={hub} shell={props} add={project}/>; },
-      get searching() { return searching(); }, get reveal() { return openRequest(); },
-      get canCreate() { return !!hub.selected()?.data && !hub.navigating(); },
+      get reveal() { return openRequest(); },
+      get canCreate() { return !!hub.selected()?.data && !hub.navigating() && !hub.reconnecting(); },
       start, search
     }}
     onOpenBrowser={openDesktopBrowser} nativeTools={<ComputerUsePanel/>}

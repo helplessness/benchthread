@@ -1,4 +1,6 @@
-import { For, Show, createMemo, createSignal, on, createEffect, onMount, onCleanup } from 'solid-js';
+import { For, Show, createMemo, createSignal, onMount, onCleanup } from 'solid-js';
+import RunDirectory from '../components/RunDirectory';
+import { stationTurns } from './StationTranscript';
 import { StudioGlyph } from '../components/StudioGlyph';
 import type { StudioShellProps } from '../components/studioControls';
 import type { StudioPage } from '../utils/studioLayout';
@@ -11,52 +13,24 @@ import { host, manage, request, target, title, where, type View, type Workbench 
 import './Workspaces.css';
 
 type Props = { hub: Workbench };
-const status = { online: '', offline: '离线', reauth: '待登录', review: '待核对', authorizing: '授权中', checking: '连接中' };
 const label = (v: View) => [where(v.site), host(v.site), v.site.subject.email, v.site.subject.tenant, v.project.name].join(' · ');
-
-export function Locations(props: Props & { search: () => void; searching: boolean }) {
-  const h = props.hub;
-  const connected = () => h.groups().length > 0;
-  return <div class="wb-locations" aria-label="工作区位置">
-    <div class="wb-location-head">
-      <button type="button" aria-pressed={!h.active()} class="wb-place" onClick={h.local}>
-        <StudioGlyph name="computer" size={15}/>这台电脑
-      </button>
-      <Show when={connected() && !h.active()}>
-        <button type="button" class="wb-icon" title="搜索所有工作区的会话" aria-label="查找会话" aria-pressed={props.searching}
-          onClick={props.search}><StudioGlyph name="search" size={15}/></button>
-      </Show>
-      <button class="wb-icon" title="添加或管理服务器" aria-label="管理服务器" onClick={manage}>
-        <Show when={connected()} fallback={<><StudioGlyph name="new" size={14}/>连接服务器</>}>
-          <StudioGlyph name="more" size={15}/>
-        </Show>
-      </button>
-    </div>
-    <div class="wb-stations tcode-scrollbar">
-      <For each={h.groups()}>{g => {
-        const s = g.site;
-        const count = () => g.data?.projects.flatMap(p => p.sessions).filter(i => i.running).length;
-        return <button type="button" class="wb-place" aria-pressed={h.active() === s.id}
-            title={[s.origin, s.subject?.email, s.subject?.tenant, g.error].filter(Boolean).join(' · ')}
-            onClick={() => void h.open(s.id)}>
-          <StudioGlyph name="cloud" size={15}/>
-          <span class="wb-label">
-            <span><Show when={!s.official}>自建 · </Show><bdi>{where(s)}</bdi></span>
-            <small><bdi>{host(s)}</bdi></small>
-          </span>
-          <small>{h.navigating() === s.id ? '打开中' : status[s.status] || (g.error ? '重试' : count() ? count() + ' 运行' : '')}</small>
-        </button>;
-      }}</For>
-    </div>
-    <Show when={h.note() && !h.active()}><p class="wb-warning" role="alert">{h.note()}</p></Show>
-  </div>;
-}
 
 export function RemoteTitle(props: Props & { localStatus: string }) {
   const h = props.hub;
-  const waiting = () => ['待确认', '等待回答'].includes(props.localStatus);
-  const activity = () => waiting() ? '待确认' : ['运行中', '异步运行'].includes(props.localStatus) ? '运行中' : '';
-  return <div class="wb-title">
+  const runs = createMemo(() => stationTurns(h.view()?.detail.messages || [], !!h.view()?.detail.running));
+  const jump = (id?: string) => {
+    const original = h.view();
+    if (!original || !h.isView(original)) return;
+    h.setPanel('chat');
+    requestAnimationFrame(() => {
+      if (!h.isView(original)) return;
+      const history = document.querySelector<HTMLElement>('.wb-remote .wb-history');
+      if (!history) return;
+      if (!id) { history.scrollTop = history.scrollHeight; return; }
+      history.querySelector<HTMLElement>('[data-message-id="' + CSS.escape(id) + '"]')?.scrollIntoView({block:'center'});
+    });
+  };
+  return <div class="studio-chat-header wb-title">
     <Show when={h.selected()}>{g => <>
       <button type="button" class="wb-destination" onClick={manage} title={h.view() ? label(h.view()!) : g().site.origin}>
         <StudioGlyph name="cloud" size={16}/>
@@ -66,6 +40,12 @@ export function RemoteTitle(props: Props & { localStatus: string }) {
       <Show when={h.view()}>{v => <>
         <span class="wb-crumb"><bdi>{v().project.name}</bdi> / <bdi>{title(v().detail)}</bdi></span>
         <span class="wb-fill"/>
+        <RunDirectory turns={runs()} disabled={!runs().length} onNavigate={jump}/>
+        <Show when={v().detail.running}><span class="studio-chat-status">运行中</span></Show>
+        <button type="button" class="side-chat-trigger" aria-label="打开侧边聊天" data-hint="侧边聊天"
+          onClick={() => h.inspect('sides')}><StudioGlyph name="chat" size={16}/></button>
+        <button type="button" class="side-chat-trigger" aria-label="会话信息与操作" data-hint="会话信息与操作"
+          onClick={() => h.inspect('info')}><StudioGlyph name="more" size={16}/></button>
         <Show when={h.panel() !== 'chat'}>
           <button type="button" class="wb-link" aria-label="返回本站会话" onClick={() => h.setPanel('chat')}>
             <StudioGlyph name="chat" size={15}/>返回会话
@@ -73,10 +53,6 @@ export function RemoteTitle(props: Props & { localStatus: string }) {
         </Show>
       </>}</Show>
     </>}</Show>
-    <button type="button" class="wb-link" aria-label="返回本机" aria-describedby="wb-local-status"
-      data-waiting={waiting() || undefined} onClick={h.local}>
-      <StudioGlyph name="computer" size={15}/>本机<span id="wb-local-status" role="status">{activity()}</span>
-    </button>
   </div>;
 }
 
@@ -90,6 +66,7 @@ export function remoteNavigation(h: Workbench, close: () => void): NonNullable<S
   function unavailable(page: StudioPage) {
     if (!h.view()) return '请先打开本站会话';
     if (h.navigating()) return '正在切换会话';
+    if (h.reconnecting()) return '正在恢复连接';
     if (page === 'assets' && !h.selected()?.data?.files) return '本站未提供文件服务或暂无权限';
     if ((page === 'jobs' || page === 'mcp') && !h.selected()?.data?.compute) return '本站未提供计算服务或暂无权限';
     return Object.values(pages).includes(page) ? '' : '当前远程会话暂不支持此功能';
@@ -103,88 +80,6 @@ export function remoteNavigation(h: Workbench, close: () => void): NonNullable<S
       if (panel) { h.setPanel(panel); close(); }
     },
   };
-}
-
-function Search(props: Props & { shell: StudioShellProps; close: () => void }) {
-  const h = props.hub;
-  const [query, setQuery] = createSignal('');
-  let input!: HTMLInputElement;
-  onMount(() => queueMicrotask(() => input?.focus()));
-  const matches = (value: string) => value.toLocaleLowerCase().includes(query().trim().toLocaleLowerCase());
-  return <div class="wb-tree" role="search" onKeyDown={e => { if (e.key === 'Escape') props.close(); }}>
-    <div class="wb-row">
-      <input ref={input} type="search" aria-label="会话标题" placeholder="在已连接的会话中查找" maxlength={160}
-        value={query()} onInput={e => setQuery(e.currentTarget.value)}/>
-      <button class="wb-icon" type="button" aria-label="关闭查找" onClick={props.close}><StudioGlyph name="close" size={14}/></button>
-    </div>
-    <div class="wb-tree-list tcode-scrollbar">
-      <h3>这台电脑</h3>
-      <For each={props.shell.localSessions?.filter(s => matches(s.workspace + ' ' + s.title))} fallback={<small>没有匹配的会话</small>}>{s =>
-        <button class="wb-session" onClick={() => { props.close(); h.local(); props.shell.onOpenLocalSession?.(s.id); }}>
-          <bdi>{s.workspace} / {s.title}</bdi>
-        </button>
-      }</For>
-      <For each={h.groups().filter(g => g.data)}>{g => <>
-        <h3><bdi>{where(g.site)} · {host(g.site)}</bdi></h3>
-        <For each={g.data!.projects.flatMap(p => p.sessions.map(s => ({ s, name: p.name })))
-          .filter(item => matches(item.name + ' ' + title(item.s)))} fallback={<small>没有匹配的会话</small>}>
-          {item => <button class="wb-session" onClick={() => { props.close(); void h.open(g.site.id, item.s); }}>
-            <bdi>{item.name} / {title(item.s)}</bdi>
-          </button>}
-        </For>
-      </>}</For>
-    </div>
-  </div>;
-}
-
-export function RemoteTree(props: Props & {
-  shell: StudioShellProps; searching: boolean; close: () => void; adding: boolean; add: (open: boolean) => void;
-}) {
-  const h = props.hub;
-  const [name, setName] = createSignal('');
-  const data = () => h.selected()?.data;
-  createEffect(on(h.active, () => setName('')));
-  return <Show when={!props.searching} fallback={<Search {...props}/>}>
-    <Show when={data()}>
-      <div class="wb-tree">
-        <div class="wb-row">
-          <h3>本站项目</h3><span class="wb-fill"/>
-          <button type="button" class="wb-icon" aria-label="刷新本站会话" title="刷新" disabled={h.selected()?.loading}
-            onClick={() => void h.refresh(h.active())}><StudioGlyph name="refresh" size={14}/></button>
-          <button type="button" class="wb-icon" aria-label="新建本站项目" title="新建项目" disabled={!!h.navigating()} onClick={() => props.add(!props.adding)}>
-            <StudioGlyph name="new" size={16}/>
-          </button>
-        </div>
-        <Show when={props.adding || data()?.projects.length === 0}>
-          <form class="wb-row" onSubmit={e => {
-            e.preventDefault();
-            if (name().trim()) void h.create(h.active(), undefined, name()).then(() => {
-              if (!h.note()) { props.add(false); setName(''); }
-            });
-          }}>
-            <input placeholder="新项目名称" aria-label="新项目名称" maxlength={80} value={name()} required onInput={e => setName(e.currentTarget.value)}/>
-            <button class="wb-link" type="submit" disabled={!name().trim() || !!h.navigating()}>新建</button>
-          </form>
-        </Show>
-        <div class="wb-tree-list tcode-scrollbar">
-          <For each={data()?.projects}>{p => <>
-            <div class="wb-row">
-              <bdi title={p.name}>{p.name}</bdi>
-              <button type="button" class="wb-icon" aria-label={'在' + p.name + '新建会话'} disabled={!!h.navigating()}
-                onClick={() => void h.create(h.active(), p)}><StudioGlyph name="compose" size={14}/></button>
-            </div>
-            <For each={p.sessions} fallback={<small>暂无会话</small>}>{s =>
-              <button type="button" class="wb-session" title={title(s)}
-                aria-current={h.view()?.detail.session_id === s.session_id ? 'page' : undefined}
-                onClick={() => void h.open(h.active(), s)}>
-                <bdi>{title(s)}</bdi><Show when={s.running}><small>回复中</small></Show>
-              </button>
-            }</For>
-          </>}</For>
-        </div>
-      </div>
-    </Show>
-  </Show>;
 }
 
 function Tools(props: { hub: Workbench; workspace: string; name: string; view: View }) {
@@ -287,6 +182,12 @@ export function RemoteBody(props: Props & { shell: StudioShellProps; add: () => 
     if (h.active() === id && result?.error) h.setNote(result.error);
   }
   return <div class="wb-body">
+    <Show when={h.reconnecting()}>
+      <div class="wb-feedback wb-reconnecting" role="status">
+        <StudioGlyph name="cloud" size={15}/>正在重连，已暂停发送
+        <button type="button" onClick={() => void h.reconnect(h.active())}>立即重试</button>
+      </div>
+    </Show>
     <Show when={h.note()}><div role="alert" class="wb-feedback">{h.note()}
       <button type="button" onClick={() => h.setNote('')}>知道了</button></div></Show>
     <Show keyed when={key()} fallback={
@@ -294,7 +195,7 @@ export function RemoteBody(props: Props & { shell: StudioShellProps; add: () => 
         <StudioGlyph name="cloud" size={28}/>
         <h2>{h.selected()?.error || (h.selected()?.data ? '开始本站会话' : '站点暂不可用')}</h2>
         <Show when={h.selected()?.data} fallback={<div class="wb-row">
-          <button type="button" class="wb-link" disabled={!!h.navigating()} onClick={() => void h.open(h.active())}>
+          <button type="button" class="wb-link" disabled={!!h.navigating()} onClick={() => void h.reconnect(h.active())}>
             {h.navigating() ? '正在连接…' : '重新连接'}
           </button>
           <button type="button" class="wb-link" onClick={manage}>管理连接</button>

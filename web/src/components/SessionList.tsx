@@ -4,7 +4,9 @@ import FeedbackDialog, { confirmAction, showFeedback } from './FeedbackDialog';
 import WorkspaceBatchDialog from './WorkspaceBatchDialog';
 import FolderIcon from './FolderIcon';
 import { useClientPlatform } from '../clientPlatform';
-import { For, Show, createSignal, createEffect, createMemo, on, onMount, onCleanup } from 'solid-js';
+import { StudioGlyph } from './StudioGlyph';
+import { SessionSources } from './sessionSources';
+import { For, Show, useContext, createSignal, createEffect, createMemo, on, onMount, onCleanup } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import { sessionStore, type Session } from '../stores/session';
 import { sessionFromSummary, sessionTimestamp as normalizeTimestampMs, type SessionNavigator } from '../stores/sessionNavigation';
@@ -140,7 +142,16 @@ export default function SessionList(props: SessionListProps) {
   const desktop = () => platform.surface === 'desktop';
   const workspacePreferenceKey=`${orderKey}:workspaces`;
   const [workspacePreferences,setWorkspacePreferences]=createSignal(parseWorkspaceList(readPreference(workspacePreferenceKey,'')));
-  const grouped=()=>workspacePreferences().grouped;
+  const sources = useContext(SessionSources);
+  const combined = () => !!sources?.combined();
+  const localActive = () => !sources || sources.currentLocal();
+  const grouped=()=>combined() || workspacePreferences().grouped;
+  createEffect(on(() => sources?.searchRequest(), request => {
+    if (!request) return;
+    setSearchOpen(true);
+    queueMicrotask(() => searchInput?.focus());
+  }));
+  createEffect(on(localActive, () => setContextMenu(null), { defer: true }));
   const [renamingWorkspace,setRenamingWorkspace]=createSignal<{id:string;name:string}|null>(null);
   const [editingProject, setEditingProject] = createSignal('');
   const [creatingProject, setCreatingProject] = createSignal(false);
@@ -345,10 +356,10 @@ export default function SessionList(props: SessionListProps) {
     return items;
   };
 
-  const openWorkdirModal = async () => {
+  const openWorkdirModal = async (preferred?: string) => {
     setWorkdirError('');
     const current = await refreshWorkdirs();
-    const active = sessionWorkspaceId(sessionStore.currentSession());
+    const active = preferred || sessionWorkspaceId(sessionStore.currentSession());
     setSelectedWorkdirName(current.find(row => row.name === active)?.name || current[0]?.name || '');
     setManageWorkdirs(false);
     setShowWorkdirModal(true);
@@ -516,6 +527,7 @@ export default function SessionList(props: SessionListProps) {
   };
 
   const handleSelectSession = async (sessionId: string) => {
+    sources?.onLocal();
     const opened = await props.navigation.open(sessionId);
     if (!disposed && opened && window.innerWidth < 1024) props.onSelect?.();
     return opened;
@@ -737,7 +749,7 @@ export default function SessionList(props: SessionListProps) {
   const openSessionRow = (session: Session) => {
     const id = session.session_id;
     const action = sessionFilter() === 'attention' ? attention(session) : null;
-    if (action?.kind === 'review') return props.onOpenReview(action.notice);
+    if (action?.kind === 'review') { sources?.onLocal(); return props.onOpenReview(action.notice); }
     void handleSelectSession(id).then(async opened => {
       if (!opened || !action || sessionStore.currentSessionId() !== id) return;
       await getChatRuntimeStatus(id);
@@ -791,7 +803,7 @@ export default function SessionList(props: SessionListProps) {
     if (!sessionSearch().trim() && sessionFilter() === 'all') {
       for (const workspace of workdirs()) {
         const id = `id:${workspace.name}`;
-        if (groups.has(id) || !archiveCounts().get(workspace.name)) continue;
+        if (groups.has(id) || (!combined() && !archiveCounts().get(workspace.name))) continue;
         const title = workspacePreferences().names[id] || props.workspaceLabel?.(workspace.name)
           || workspace.project_name || workspace.display_name || workspace.name;
         groups.set(id, { id, title, sessions: [] });
@@ -850,7 +862,7 @@ export default function SessionList(props: SessionListProps) {
             type="button"
             aria-label="返回当前聊天" data-hint=""
             class="flex w-full items-center gap-3 rounded-lg border border-[#38bdf8]/25 bg-[#38bdf8]/10 px-3 py-2 text-[#8ed5ff] transition-colors hover:bg-[#38bdf8]/16"
-            onClick={() => props.onOpenHome?.()}
+            onClick={() => { sources?.onLocal(); props.onOpenHome?.(); }}
           >
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="h-4 w-4">
               <path d="M3 13h8V3H3v10Zm0 8h8v-6H3v6Zm10 0h8V11h-8v10Zm0-18v6h8V3h-8Z" />
@@ -861,7 +873,7 @@ export default function SessionList(props: SessionListProps) {
             type="button"
             aria-label="历史记录" data-hint="查看历史记录"
             class="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-[#7f8b93] transition-colors hover:bg-[#171c20] hover:text-[#dee3e8]"
-            onClick={() => props.onOpenHistory?.()}
+            onClick={() => { sources?.onLocal(); props.onOpenHistory?.(); }}
           >
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="h-4 w-4">
               <path d="M13 3a9 9 0 1 0 8.95 10H20a7 7 0 1 1-2.05-4.95l-3.95 3.95H21V5l-3.64 3.64A8.96 8.96 0 0 0 13 3Z" />
@@ -874,7 +886,7 @@ export default function SessionList(props: SessionListProps) {
       <div class="session-list-header shrink-0 px-2 py-2">
         <div ref={recentSessionsRef} class="mb-2 flex items-center justify-between">
           <div>
-            <div class="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#7bd0ff]">{grouped() ? '工作区' : '最近任务'}</div>
+            <div class="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#7bd0ff]">{combined() ? '会话' : grouped() ? '工作区' : '最近任务'}</div>
           </div>
           <div class="rounded-full border border-[#3e484f] bg-[#171c20] px-2 py-1 text-[10px] text-[#bdc8d1]">
             {visibleSessions().length}
@@ -895,13 +907,15 @@ export default function SessionList(props: SessionListProps) {
           <select value={sessionFilter()} onChange={event=>setSessionFilter(event.currentTarget.value as 'all' | 'active' | 'attention' | 'completed')} aria-label="筛选任务状态">
             <option value="all">全部状态</option><option value="active">运行中</option><option value="attention">待处理</option><option value="completed">已完成</option>
           </select>
-          <button type="button" class="session-workspace-toggle" data-hint={grouped() ? '切换为平铺任务列表' : '按工作区分组显示任务'} aria-label="按工作区分组" aria-pressed={grouped()} onClick={()=>{setContextMenu(null);saveWorkspaces({grouped:!grouped()});}}>
+          <button type="button" hidden={combined()} class="session-workspace-toggle" data-hint={grouped() ? '切换为平铺任务列表' : '按工作区分组显示任务'} aria-label="按工作区分组" aria-pressed={grouped()} onClick={()=>{setContextMenu(null);saveWorkspaces({grouped:!grouped()});}}>
             <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7h7l2 2h9v11H3zM3 7V4h7l2 3M6 13h12M6 17h8"/></svg>
           </button>
         </div>
       </div>
       <div class="sr-only" role="status" aria-live="polite">{sortAnnouncement()}</div>
-      <div ref={sessionScroll} class="session-list-scroll min-h-0 flex-1 overflow-y-auto px-2 py-2" data-context-open={Boolean(contextMenu())}>
+      <div ref={sessionScroll} class="session-list-scroll min-h-0 flex-1 overflow-y-auto px-2 py-2" data-context-open={Boolean(contextMenu())} data-multi-site={combined() || undefined}>
+        {sources?.home}
+        <Show when={!sources || sources.localOpen() || filtering()}>
         <Show
           when={grouped() ? workspaceGroups().length > 0 : visibleSessions().length > 0}
           fallback={
@@ -935,7 +949,7 @@ export default function SessionList(props: SessionListProps) {
               const archivedOnly = () => group.sessions.length ? 0 : archiveCounts().get(workspaceId) || 0;
               const countLabel = () => archivedOnly() ? `${archivedOnly()} 个已归档会话`
                 : `${group.sessions.length} 个${sessionSearch().trim() ? '匹配' : ''}会话`;
-              return <section classList={{'session-workspace-group':grouped()}} style={grouped()?{'--workspace-hue':String(workspaceAccentHue(group.id))}:undefined} data-current={grouped()&&group.sessions.some(session=>session.session_id===sessionStore.currentSessionId())?'true':undefined} data-workspace-sort-id={grouped()?group.id:undefined} data-sort-group={grouped()?String(workspacePreferences().pinned.includes(group.id)):undefined}>
+              return <section classList={{'session-workspace-group':grouped()}} style={grouped()?{'--workspace-hue':String(workspaceAccentHue(group.id))}:undefined} data-current={localActive()&&grouped()&&group.sessions.some(session=>session.session_id===sessionStore.currentSessionId())?'true':undefined} data-workspace-sort-id={grouped()?group.id:undefined} data-sort-group={grouped()?String(workspacePreferences().pinned.includes(group.id)):undefined}>
               <Show when={grouped()}>
                 <div class="session-workspace-heading" role="button" tabIndex={0} aria-label={`工作区：${group.title}`} aria-description={activityLabel()} aria-expanded={!collapsed()} title={`${activityLabel() ? activityLabel() + ' · ' : ''}点击${collapsed() ? '展开' : '折叠'}，长按拖动工作区，Alt + ↑/↓ 排序`}
                   onClick={()=>toggleWorkspace('collapsed',group.id)} onKeyDown={event=>{if(event.target!==event.currentTarget)return;if(event.altKey&&['ArrowUp','ArrowDown'].includes(event.key)){event.preventDefault();stepWorkspace(group.id,event.key==='ArrowUp'?-1:1);}else if(['Enter',' '].includes(event.key)){event.preventDefault();toggleWorkspace('collapsed',group.id);}}}>
@@ -947,6 +961,12 @@ export default function SessionList(props: SessionListProps) {
                     <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M20 14a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2Z"/></svg>
                     <span>{archivedOnly() ? `归档 ${archivedOnly()}` : group.sessions.length}</span>
                   </span>
+                  <Show when={combined() && workspaceId}>
+                    <button type="button" class="wb-icon" data-hint="新建会话" aria-label={'在本机' + group.title + '新建会话'}
+                      onKeyDown={e => e.stopPropagation()} onClick={e => { e.stopPropagation(); void openWorkdirModal(workspaceId); }}>
+                      <StudioGlyph name="compose" size={14}/>
+                    </button>
+                  </Show>
                   <details class="session-workspace-menu" onClick={event=>event.stopPropagation()} onKeyDown={event=>{event.stopPropagation();if(event.key==='Escape'){event.currentTarget.open=false;event.currentTarget.querySelector('summary')?.focus();}}}>
                     <summary data-hint={activityLabel() ? `${activityLabel()} · 工作区操作` : '工作区操作'} aria-label={`工作区操作：${group.title}`}>
                       <ActivityMenuIcon state={activity()}/>
@@ -1038,7 +1058,7 @@ export default function SessionList(props: SessionListProps) {
                   data-session-pinned={!desktop()&&pinnedSessions().includes(sessionId)}
                   data-sort-group={sessionSortGroup(session())}
                   aria-label={sessionDescription()}
-                  aria-current={sessionStore.currentSessionId() === sessionId ? 'true' : undefined}
+                  aria-current={localActive() && sessionStore.currentSessionId() === sessionId ? 'true' : undefined}
                   data-research-session={isResearchSession() ? 'true' : undefined}
                   data-context-focused={contextMenu()?.sessionId === sessionId}
                   onClick={() => openSessionRow(session())}
@@ -1052,7 +1072,7 @@ export default function SessionList(props: SessionListProps) {
                       openSessionRow(session());
                     }
                   }}
-                  class={`session-row group w-full rounded-md border p-2 text-left transition-colors ${sessionStore.currentSessionId() === sessionId ? 'border-[#38bdf8]/38 bg-[#132028]' : 'border-transparent hover:border-[#3e484f] hover:bg-[#171f24]'}`}
+                  class={`session-row group w-full rounded-md border p-2 text-left transition-colors ${localActive() && sessionStore.currentSessionId() === sessionId ? 'border-[#38bdf8]/38 bg-[#132028]' : 'border-transparent hover:border-[#3e484f] hover:bg-[#171f24]'}`}
                 >
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0 flex-1">
@@ -1084,6 +1104,8 @@ export default function SessionList(props: SessionListProps) {
             </section>;}}</For>
           </div>
         </Show>
+        </Show>
+        {sources?.stations(sessionSearch, sessionFilter)}
       </div>
 
       <Show when={contextMenu()} keyed>{menu =>

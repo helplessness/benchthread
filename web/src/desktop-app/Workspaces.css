@@ -1,8 +1,8 @@
 /* Both sessions stay mounted. Only the selected context is exposed to focus and layout. */
 .studio-shell .studio-explorer>.studio-sessions[hidden],
-.studio-shell[data-remote=true] :is(.studio-context,.studio-divider-inspector,.studio-execution,.studio-divider-dock,.studio-status,.studio-profile,.studio-tools[hidden]),
+.studio-shell[data-remote=true] :is(.studio-context[hidden],.studio-execution,.studio-divider-dock,.studio-status,.studio-profile,.studio-tools[hidden]),
 .studio-shell[data-remote=true]>.studio-work[hidden] { display:none!important }
-.studio-shell[data-remote=true] { --studio-inspector:0px!important; --studio-dock:0px!important; --bench-tray:0px }
+.studio-shell[data-remote=true] { --studio-dock:0px!important; --bench-tray:0px }
 html.studio-theme .studio-shell[data-remote=true] .studio-work.wb-remote {
   padding:0; min-height:0; min-width:0; overflow:hidden; background:var(--bench-bg);
 }
@@ -10,39 +10,72 @@ html.studio-theme .studio-shell[data-remote=true] .studio-work.wb-remote {
   height:100%; width:100%; overflow:hidden; min-height:0; padding:0; background:var(--bench-bg);
 }
 .wb-fill { flex:1 }
-.wb-title,.wb-destination,.wb-place,.wb-icon,.wb-row,.wb-session,.wb-location-head,.wb-link {
+.wb-panel-content,.wb-panel-empty {
+  min-width:0; min-height:0; overflow:auto; padding:16px; font-size:13px; line-height:1.6; color:var(--bench-text);
+}
+.wb-panel-content>h3 { font-size:15px; margin-bottom:12px; overflow-wrap:anywhere }
+.wb-panel-content dl { display:grid; grid-template-columns:auto minmax(0,1fr); gap:6px 18px; margin:0 0 14px }
+.wb-panel-content dt,.wb-panel-content>p,.wb-panel-empty { color:var(--bench-muted) }
+.wb-panel-content dd { margin:0; overflow-wrap:anywhere }
+.wb-panel-content button.wb-session:hover { background:var(--bench-hover) }
+.wb-panel-content div.wb-session { cursor:default }
+.wb-context .companion-tab-list { flex:1 }
+.wb-context .companion-tab { min-width:60px; flex:auto }
+.wb-context .companion-tab button { justify-content:center }
+.wb-context .companion-tab button:disabled { opacity:.55 }
+.wb-remote .wb-compose-area .composer-tools-right { flex-wrap:wrap; min-width:0; max-width:100% }
+.wb-remote .wb-compose-area .composer-tools-right>div { min-width:0; max-width:100% }
+.wb-remote .wb-compose-area[data-running=true] .composer-toolbar { flex-wrap:wrap; gap:6px }
+.wb-remote .wb-compose-area[data-running=true] .composer-tools-right { margin-left:auto }
+.wb-remote .wb-compose-area[data-running=true] .wb-policy { display:none }
+.wb-remote .wb-compose-area[data-running=true] .composer-tools-right button { white-space:nowrap }
+
+.wb-title,.wb-destination,.wb-icon,.wb-row,.wb-session,.wb-link {
   display:flex; align-items:center; gap:7px; min-width:0;
 }
-.wb-icon,.wb-place,.wb-session,.wb-link,.wb-destination,.wb-feedback button {
+.wb-icon,.wb-session,.wb-link,.wb-destination,.wb-feedback button {
   color:inherit; cursor:pointer; font:inherit; border:0; background:none; border-radius:7px;
 }
 .wb-icon,.wb-link { justify-content:center; gap:4px; padding:5px; flex:none; font-size:12px; white-space:nowrap }
 .wb-link,.wb-feedback button { color:var(--bench-accent) }
-.wb-icon:hover,.wb-place:hover,.wb-session:hover,.wb-link:enabled:hover,.wb-feedback button:hover { background:var(--bench-hover) }
-:is(.wb-icon,.wb-place,.wb-session):is([aria-pressed=true],[aria-current=page]) { background:var(--bench-active); color:var(--bench-accent) }
+.wb-icon:hover,.wb-session:hover,.wb-link:enabled:hover,.wb-feedback button:hover { background:var(--bench-hover) }
+:is(.wb-icon,.wb-session):is([aria-pressed=true],[aria-current=page]) { background:var(--bench-active); color:var(--bench-accent) }
 :is(.wb-icon,.wb-link):disabled { opacity:.54; cursor:default }
-:is(.wb-title,.wb-tree,.wb-locations,.wb-body) :is(button,select,input):focus-visible { outline:2px solid var(--bench-accent); outline-offset:-2px }
-.wb-locations,.wb-tree { display:flex; flex-direction:column; gap:3px; padding:0 12px; font-size:13px; color:var(--bench-muted); min-height:0 }
-.wb-locations { flex:none; padding-bottom:8px; border-bottom:1px solid var(--bench-line) }
-.wb-location-head { gap:2px }
-.wb-location-head .wb-place { flex:1 }
-.wb-stations { max-height:min(20vh,175px); overflow-y:auto }
-.wb-place { width:100%; min-height:30px; padding:4px 8px; text-align:left; gap:8px }
-.wb-place svg,.wb-title svg,.wb-row button { flex:none }
-.wb-label { display:grid; flex:1; min-width:0; gap:1px }
-.wb-place small,.wb-tree small { color:var(--bench-subtle); font-size:11px }
+:is(.wb-title,.wb-source,.wb-body) :is(button,select,input):focus-visible { outline:2px solid var(--bench-accent); outline-offset:-2px }
+/* Use the original task list scroller and workspace/session selectors on both sides. */
+.wb-group-head,.wb-group-label,.wb-add-site {
+  display:flex; align-items:center; gap:6px; min-width:0; border:0;
+  color:var(--bench-muted); background:transparent; font-size:13px; text-align:left;
+}
+.wb-group-head { min-height:31px; gap:1px; margin-top:3px; border-radius:7px }
+.wb-group-label { flex:1; padding:5px 2px; font-weight:570; cursor:pointer }
+.wb-group-label>svg { flex:none }
+.wb-group-label[aria-expanded=true]>svg:first-child { transform:rotate(90deg) }
+.wb-group-label bdi { min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.wb-group-label small,.wb-no-rows { font-size:11px; color:var(--bench-subtle); font-weight:400 }
+.wb-group-label small { max-width:45%; text-overflow:ellipsis; white-space:nowrap; overflow:hidden }
+.wb-group-head[data-active=true] .wb-group-label,.wb-group-label:hover { color:var(--bench-accent) }
+.wb-group-head .wb-icon,.wb-project .wb-icon { padding:5px; color:var(--bench-muted) }
+.wb-add-site { padding:7px 8px; cursor:pointer; border-radius:7px; margin-top:5px; width:100%; font-size:12px }
+.wb-add-site:hover,.wb-group-head:hover { background:var(--bench-hover) }
+.wb-source { margin-top:5px }
+.wb-no-rows { display:block; margin:4px 0 7px 32px }
+.wb-project-add { padding:4px 0 4px 12px }
+.wb-project .wb-group-label { padding:0; font-weight:inherit; color:inherit; font-size:inherit }
+.wb-project .wb-group-label small { margin-left:auto }
+.wb-active-dot { width:6px; height:6px; background:var(--bench-accent); border-radius:50%; flex:none }
+html.studio-theme .studio-shell .studio-sessions .session-list-scroll[data-multi-site] .session-workspace-group { margin-left:13px }
+html.studio-theme .studio-shell .studio-sessions .session-list-scroll[data-multi-site] .session-workspace-heading { gap:4px }
+html.studio-theme .studio-shell .studio-sessions .session-list-scroll[data-multi-site] .wb-project { display:flex; align-items:center }
+html.studio-theme .studio-shell .studio-sessions .session-workspace-toggle[hidden] { display:none!important }
+.wb-title svg,.wb-row button { flex:none }
 .wb-warning { color:var(--bench-warn); overflow-wrap:anywhere; padding:3px 6px; font-size:12px }
-.wb-label>*,.wb-session>bdi,.wb-row>bdi,.wb-title :is(.wb-destination span,small,.wb-crumb,.wb-byline),.wb-caption,.wb-tree h3 {
+.wb-session>bdi,.wb-row>bdi,.wb-title :is(.wb-destination span,small,.wb-crumb,.wb-byline),.wb-caption {
   white-space:nowrap; text-overflow:ellipsis; overflow:hidden; min-width:0;
 }
-.wb-tree { flex:1; padding-block:10px; gap:6px }
-.wb-tree h3 { margin:0; font-size:12px; font-weight:550 }
 .wb-row>bdi { flex:1; font-weight:550; color:var(--bench-text) }
 .wb-row { min-height:26px; gap:3px }
 .wb-row input { padding:6px 8px; background:var(--bench-bg); border:1px solid var(--bench-edge); border-radius:7px; min-width:0; width:100%; font:inherit }
-.wb-tree-list { flex:1; min-height:0; overflow-y:auto; padding-bottom:12px }
-.wb-tree-list :is(.wb-row,h3) { margin-top:10px }
-.wb-tree-list>small { display:block; padding:5px 8px }
 .wb-session { width:100%; padding:8px 9px; text-align:left; line-height:1.4 }
 .wb-session>bdi { flex:1 }
 .wb-title { flex:1; font-size:13px; gap:12px; color:var(--bench-text); -webkit-app-region:no-drag }
@@ -59,12 +92,17 @@ html.studio-theme .studio-shell[data-remote=true] .studio-work.wb-remote {
 .wb-welcome h2 { margin:0; font-size:19px; color:var(--bench-text); font-weight:560 }
 .wb-welcome p { margin:0; font-size:13px; line-height:1.65 }
 .wb-welcome svg { color:var(--bench-accent) }
-.wb-history { display:flex; flex:1; min-height:0; flex-direction:column; overflow-y:auto; gap:22px; padding:28px max(20px,calc((100% - 752px)/2)) 22px }
+.wb-history { display:flex; flex:1; min-height:0; flex-direction:column; overflow-y:auto; gap:12px; padding:12px 20px }
 .wb-history>.wb-link { align-self:center }
-.wb-message { flex:none; max-width:100%; font-size:15px; line-height:1.82; overflow-wrap:anywhere }
-.wb-message p { margin:0; white-space:pre-wrap; user-select:text }
-.wb-message[data-role=user] { max-width:86%; padding:9px 15px; background:var(--bench-side); border-radius:15px 15px 4px 15px; align-self:flex-end }
-.wb-message small,.wb-running { color:var(--bench-subtle); font-size:12px }
+.wb-running { font-size:12px; margin-inline:auto; width:min(100%,780px); flex:none }
+.wb-running .chat-running-card { padding:8px 0; color:var(--bench-muted) }
+.wb-history .main-chat-transcript { flex:none }
+.wb-markdown { user-select:text; overflow-wrap:anywhere; max-width:100%; overflow-x:auto }
+.wb-markdown pre { overflow:auto; padding:10px; background:var(--bench-side); border-radius:8px }
+.wb-markdown :is(td,th) { padding:5px 8px; border:1px solid var(--bench-line) }
+.wb-markdown table { border-collapse:collapse }
+.wb-markdown tr:nth-child(even) { background:var(--bench-side) }
+.wb-reconnecting { color:var(--bench-muted) }
 .wb-feedback {
   display:flex; align-items:center; justify-content:center; flex-wrap:wrap; gap:6px; padding:7px 10px;
   font-size:12px; color:var(--bench-warn); background:var(--bench-panel); overflow-wrap:anywhere

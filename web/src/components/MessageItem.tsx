@@ -58,6 +58,8 @@ interface MessageItemProps {
   allowSessionActions?: boolean;
   displayMode?: 'default' | 'process' | 'commentary';
   renderResultContent?: () => JSX.Element;
+  // Restricted remote text must not be interpreted as local resources or actions.
+  renderText?: (text: string) => JSX.Element;
   fileAliases?: ReadonlyMap<string, string>;
 }
 
@@ -1232,7 +1234,7 @@ export function ToolCallItem(props: {
 function MessageItem(props: MessageItemProps) {
   const platform = useClientPlatform();
   const desktop = platform.surface === 'desktop';
-  const allowSessionActions = () => props.allowSessionActions !== false;
+  const allowSessionActions = () => !props.renderText && props.allowSessionActions !== false;
   const [recoveredReport, setRecoveredReport] = createSignal('');
   const [fullReportOpen, setFullReportOpen] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
@@ -1269,7 +1271,7 @@ function MessageItem(props: MessageItemProps) {
   const [forking, setForking] = createSignal(false);
   const [forkError, setForkError] = createSignal('');
   const isWorkflowFinalReport = createMemo(() => Boolean(completedWorkflowRunId(props.message)));
-  const userMessage = createMemo(() => props.message.role === 'user' ? splitSmartReferences(props.message.content || '') : undefined);
+  const userMessage = createMemo(() => !props.renderText && props.message.role === 'user' ? splitSmartReferences(props.message.content || '') : undefined);
   const displayContent = createMemo(() => userMessage()?.text ?? props.message.content);
   createEffect(() => {
     const message = props.message;
@@ -1400,6 +1402,7 @@ function MessageItem(props: MessageItemProps) {
   };
   const isCollapsed = createMemo(() => {
     if (isLiveProcess()) return false;
+    if (props.renderText) return true;
     const preference = sessionStore.messageToolsCollapsePreference(props.message.id);
     if (preference !== undefined) return preference;
     if (props.displayMode === 'commentary') return false;
@@ -1552,6 +1555,7 @@ function MessageItem(props: MessageItemProps) {
     return ['waiting_user', 'waiting_review'].some(key => Number(counts[key] || 0) > 0);
   });
   const deliveryTurnRunning = createMemo(() => {
+    if (props.renderText) return !!props.running;
     if (!props.message.verification?.advisory) return sessionStore.isRunning();
     const sessionId = sessionStore.currentSessionId() || '';
     const runtime = sessionStore.getSessionRuntimeState?.(sessionId);
@@ -1926,11 +1930,11 @@ function MessageItem(props: MessageItemProps) {
                         when={asyncCompletionAlert()}
                         fallback={
                           <Show
-                            when={isJsonText(String(displayContent() || ''))}
+                            when={!props.renderText && isJsonText(String(displayContent() || ''))}
                             fallback={
                               <Show
                                  when={allowSessionActions() && isWorkflowNarration() && String(props.message.id || '').startsWith('workflow-run:')}
-                                fallback={<MarkdownContent
+                                fallback={props.renderText ? props.renderText(String(displayContent() || '')) : <MarkdownContent
                                 content={desktop && props.message.role === 'user' ? String(displayContent() || '').replace(
                                   /^(### File: [^\n]+\n)Path: (@roots\/[^\n]+)/gm,
                                   (_, heading, path) => heading + '项目文件：' + displayWorkspacePath(path, desktop),

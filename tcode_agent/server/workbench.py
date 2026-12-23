@@ -52,6 +52,7 @@ class Read(Selection):
     action: Literal["read"]
     before: int | None = Field(default=None, ge=1)
     version: Token | None = None
+    known: Token | None = None
 
 
 class Tools(Selection):
@@ -79,6 +80,37 @@ class Lookup(Selection):
     operation_id: Token
 
 
+class Controls(Selection):
+    action: Literal["stop"]
+    turn: Token
+
+
+class Guide(Controls):
+    action: Literal["guide"]
+    mode: Literal["steer", "queue"]
+    request_id: Token
+    message: str = Field(min_length=1, max_length=128000)
+
+
+class GuideStatus(Selection):
+    action: Literal["guide_status"]
+    request_id: Token
+
+
+class ModelCalls(Selection):
+    action: Literal["calls"]
+    message_id: Token
+
+
+class SideList(Selection):
+    action: Literal["sides"]
+
+
+class Side(Selection):
+    action: Literal["side"]
+    side_id: Identifier
+
+
 class Submit(Selection):
     action: Literal["submit"]
     task: Submission
@@ -94,7 +126,8 @@ class Send(Selection):
     model: str = Field(min_length=1, max_length=200)
 
 
-Command = TypeAdapter(Annotated[Union[Read, Draft, Tools, Library, Save, Lookup, NewSession, NewProject, Submit, Send],
+Command = TypeAdapter(Annotated[Union[Read, Draft, Tools, Library, Save, Lookup, NewSession, NewProject, Submit, Send,
+                                   Controls, Guide, GuideStatus, ModelCalls, SideList, Side],
                                 Field(discriminator="action")])
 
 
@@ -131,9 +164,17 @@ def _verify(user, selected):
 
 
 def _item(session):
-    return dict(session_id=session.id, title=(session.title or "")[:160], updated=session.last_active_at,
+    running = bool(ServerState.get_turn_task(session.id))
+    attention = bool(ServerState.question_requests.get(session.id) or ServerState.permission_requests.get(session.id))
+    state = "attention" if attention else "active" if running else (
+        "completed" if getattr(session, "status", None) in {"completed", "complete", "succeeded", "success"} else "idle")
+    title = session.title or ""
+    if title in {"", "New Chat"}:
+        title = next((m.content.strip().splitlines()[0][:52] for m in (session.display_messages or session.messages)
+                      if m.role == "user" and isinstance(m.content, str) and m.content.strip()), title)
+    return dict(session_id=session.id, title=title[:160], updated=session.last_active_at,
                 workspace_id=session.workspace_id, generation=session.metadata["workspace_generation"],
-                running=bool(ServerState.get_turn_task(session.id)))
+                running=running, state=state)
 
 
 def _index(user, sessions):
@@ -198,9 +239,15 @@ def _projection(session, cmd):
             if rows and size + len(text) > 180000:
                 break
             size += len(text)
-            rows.append(dict(id=m.id, role=m.role, text=text, truncated=len(text) != len(m.content)))
+            rows.append(dict(id=m.id, role=m.role, text=text, created_at=float(getattr(m, "created_at", 0) or 0),
+                             truncated=len(text) != len(m.content)))
         start -= 1
-    return dict(**_item(session), chat_version=rev, messages=rows[::-1], before=start or None,
+    # Revisions fence edits, but streaming updates can share a revision.
+    # A poll may omit the page only if the actual projected content is equal.
+    page = digest([rev, start, rows])
+    same = not cmd.before and page == getattr(cmd, "known", None)
+    return dict(**_item(session), chat_version=rev, page=page, unchanged=same,
+                messages=[] if same else rows[::-1], before=start or None,
                 draft=site_turns.draft(session), latest=site_turns.latest(session))
 
 
@@ -297,12 +344,19 @@ async def _perform(request, actor, cmd):
         return _item(await _session(actor, Selection(workspace_id=cmd.workspace_id,
                                                       generation=cmd.generation, session_id=sid)))
     session = await _session(actor, cmd)
+    if isinstance(cmd, (Controls, GuideStatus, ModelCalls, SideList, Side)):
+        from .workbench_controls import act
+        result = await act(request, actor, session, _verify(user, cmd), cmd)
+        actor.check()
+        return result
     if isinstance(cmd, Read):
+        from .workbench_controls import controls
         models = await _models(request, session)
         from .compute.chat import latest_job
         detail = await asyncio.to_thread(_projection, session, cmd)
         key = await asyncio.to_thread(latest_job, actor, session, detail["latest"])
-        return {**models, **detail, **({"job": key} if key else {})}
+        active = controls(session, _verify(actor.check(), cmd))
+        return {**models, **detail, "controls": active, **({"job": key} if key else {})}
     if isinstance(cmd, Tools):
         service = getattr(current(), "compute", None)
         require(service and service.enabled, 403)
