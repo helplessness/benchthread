@@ -559,3 +559,36 @@ test('Dedicated HTTPS LAN addresses require canonical IPv4, an exact network and
   install({ ...grant, ca, macOSBrowserBundleId: '/Applications/foo.app' });
   assert.throws(() => browserBundle(root, origin), /浏览器/);
 });
+
+
+test('Pinned LAN connections stay inside one profile, credential and CA. No write replay', async t => {
+  const { transport } = require('../site-transport.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lan-pool-'));
+  t.after(() => fs.rmSync(root, { recursive: true }));
+  const endpoint = 'https://10.20.30.40:18663';
+  const install = i => fs.writeFileSync(path.join(root, 'site-trust.json'), JSON.stringify({
+    version: 1, sites: [{ origin: endpoint, purpose: 'account', networks: ['10.20.30.40/32'],
+      ca: require('node:tls').rootCertificates[i] }],
+  }), { mode: 0o600 });
+  const attempts = [];
+  t.mock.method(require('node:https'), 'request', opts => {
+    attempts.push(opts.agent);
+    throw Error('stop before connecting');
+  });
+  const send = transport(root);
+  const write = (bearer, call = send) => assert.rejects(
+    call(endpoint, '/api/v1/workbench', { bearer, body: { action: 'save' } }), /无法连接/);
+  install(0);
+  await write('first');
+  await write('first');
+  await write('other');
+  await write('first', transport(root));
+  install(1);
+  await write('first');
+  await assert.rejects(send(endpoint, '/.well-known/tcode-configuration'));
+  assert.equal(attempts.length, 6);
+  assert.equal(attempts[0].keepAlive, true);
+  assert.equal(attempts[0], attempts[1]);
+  for (const i of [2, 3, 4]) assert.notEqual(attempts[i], attempts[0]);
+  assert.equal(attempts[5].keepAlive, false);
+});

@@ -40,6 +40,27 @@ type ExecutionSettingsProps = {
   };
 };
 
+// The model selector follows the input card's width, including split panes.
+export function bindModelSlot(details: HTMLDetailsElement) {
+  const pane = details.closest('.composer-input-card');
+  let compact: boolean | undefined;
+  const observer = new ResizeObserver(([entry]) => {
+    const next = entry.contentRect.width <= 420;
+    if (next !== compact) details.open = !next;
+    compact = next;
+  });
+  if (pane) observer.observe(pane);
+  else details.open = true;
+  const dismiss = (e: PointerEvent) => {
+    if (compact && details.open && !details.contains(e.target as Node)) details.open = false;
+  };
+  document.addEventListener('pointerdown', dismiss);
+  onCleanup(() => {
+    observer.disconnect();
+    document.removeEventListener('pointerdown', dismiss);
+  });
+}
+
 export default function ExecutionSettings(props: ExecutionSettingsProps) {
   const [showExecution, setShowExecution] = createSignal(false);
   const panelId=createUniqueId();
@@ -48,26 +69,16 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
   let executionPanel: HTMLDivElement | undefined;
   let modelSelectRef: HTMLSelectElement | undefined;
   onMount(()=>{
-    const pane = root.closest('.composer-input-card');
     const details = root.querySelector<HTMLDetailsElement>('.composer-model-slot')!;
+    bindModelSlot(details);
     props.model.onMenuReady?.(() => {
       if (!modelSelectRef?.isConnected || modelSelectRef.disabled) return;
       details.open = true;
       modelSelectRef.focus();
       try { modelSelectRef.showPicker?.(); } catch { /* Open via keyboard if unsupported. */ }
     });
-    let compact: boolean | undefined;
-    const observer = new ResizeObserver(([entry]) => {
-      const next = entry.contentRect.width <= 420;
-      if (next !== compact) details.open = !next;
-      compact = next;
-    });
-    if (pane) observer.observe(pane);
-    else details.open = true;
-    onCleanup(() => observer.disconnect());
     const dismiss = (event: PointerEvent) => {
       const target = event.target as Node;
-      if (compact && details.open && !details.contains(target)) details.open = false;
       if (showExecution() && !trigger.contains(target) && !executionPanel?.contains(target)) setShowExecution(false);
     };
     document.addEventListener('pointerdown',dismiss);

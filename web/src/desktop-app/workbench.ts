@@ -173,7 +173,7 @@ export function createWorkbench() {
     }
   }
 
-  async function sync(check = '') {
+  async function sync(check = '', defer = '') {
     const seq = ++lifecycle;
     const result = await desktop?.siteAccount?.({ action: check ? 'check' : 'list', id: check }).catch(() => undefined);
     if (closed || lifecycle !== seq) return;
@@ -191,7 +191,7 @@ export function createWorkbench() {
       return usable(site) && match ? { ...match, site } : { site };
     }));
     for (const { site } of groups()) {
-      if (usable(site) && (site.id === check || !section(site.id)?.data)) void refresh(site.id);
+      if (usable(site) && site.id !== defer && (site.id === check || !section(site.id)?.data)) void refresh(site.id);
     }
   }
 
@@ -213,10 +213,29 @@ export function createWorkbench() {
   }
 
   async function open(id: string, item?: Selection) {
-    const entry = section(id);
+    if (!item && navigating() === id) return;
+    const seq = ++navigation;
+    let entry = section(id);
+    if (entry?.site.status === 'offline' || entry?.site.status === 'checking') {
+      const old = entry.site.binding;
+      setNavigating(id);
+      try {
+        await sync(id, id);
+        if (seq !== navigation) return;
+        entry = section(id);
+        if (entry?.site.status === 'offline' || entry?.site.status === 'checking') {
+          setNote('暂时无法连接' + where(entry.site) + '，请稍后重试。');
+          return;
+        }
+        // A reconnect must not carry a selection into a different account.
+        if (!entry || (old && entry.site.binding !== old)) {
+          setNote('站点账号已变更，请重新选择。');
+          return;
+        }
+      } finally { if (seq === navigation) setNavigating(''); }
+    }
     if (!entry || !usable(entry.site)) { manage(); return; }
     const site = entry.site;
-    const seq = ++navigation;
     setNavigating(id);
     setNote('');
     try {

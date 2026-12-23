@@ -92,8 +92,10 @@ export default function SiteConnections(props: { onClose: () => void }) {
       const result = await desktop?.siteAccount?.(payload);
       if (request !== number) return;
       if (!result || result.error) throw Error(result?.error || '请从本机桌面连接站点');
+      const changed = JSON.stringify(data()?.sites) !== JSON.stringify(result.sites);
       setData(result);
-      if (['login', 'logout', 'remove', 'check', 'alias', 'save'].includes(payload.action)) {
+      if ((payload.action === 'list' && changed) ||
+          ['login', 'logout', 'remove', 'check', 'alias', 'save'].includes(payload.action)) {
         window.dispatchEvent(new Event('tcode:site-connections'));
       }
       setTarget(result.candidate);

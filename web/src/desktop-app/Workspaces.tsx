@@ -265,9 +265,7 @@ function StationTools(props: Props) {
     } catch { if (!closed) setError(true); }
   });
   return <section class="wb-library tcode-scrollbar">
-    <div class="wb-row"><h2>MCP 服务</h2><span class="wb-fill"/>
-      <button class="wb-link" onClick={() => props.hub.setPanel('chat')}>返回会话</button>
-    </div>
+    <h2>MCP 服务</h2>
     <p>当前会话可用的站点计算工具 · <bdi>{where(v.site)}</bdi></p>
     <Show when={items()} fallback={<p role="status">{error() ? '暂时无法读取本站工具。' : '正在读取…'}</p>}>{list =>
       <ul><For each={list()} fallback={<li>此账号暂无获准的站点计算工具</li>}>
@@ -296,7 +294,9 @@ export function RemoteBody(props: Props & { shell: StudioShellProps; add: () => 
         <StudioGlyph name="cloud" size={28}/>
         <h2>{h.selected()?.error || (h.selected()?.data ? '开始本站会话' : '站点暂不可用')}</h2>
         <Show when={h.selected()?.data} fallback={<div class="wb-row">
-          <button type="button" class="wb-link" disabled={!!h.navigating()} onClick={() => void h.open(h.active())}>重新连接</button>
+          <button type="button" class="wb-link" disabled={!!h.navigating()} onClick={() => void h.open(h.active())}>
+            {h.navigating() ? '正在连接…' : '重新连接'}
+          </button>
           <button type="button" class="wb-link" onClick={manage}>管理连接</button>
           <Show when={h.selected()?.site.status === 'online' && !h.selected()?.unavailable}>
             <button type="button" class="wb-link" onClick={() => void browser()}>在浏览器中打开</button>

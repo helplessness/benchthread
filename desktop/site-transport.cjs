@@ -1,8 +1,10 @@
-// A new, pinned TLS connection for each discovery or credential-bearing request.
+// Discovery and credentials always use pinned TLS. On approved LAN addresses
+// only, authenticated polling can reuse the same short-lived verified channel.
 // No Electron cookies, environment proxy, redirects, or trust supplied by a site.
 const { lookup } = require('node:dns/promises');
 const { BlockList, isIP } = require('node:net');
 const https = require('node:https');
+const { createHash } = require('node:crypto');
 const tls = require('node:tls');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -103,35 +105,58 @@ function browserBundle(root, url) {
   return value;
 }
 
-function direct(url, ip, ca, route, method, payload, bearer, signal, stream) {
-  return new Promise((resolve, reject) => {
-    const agent = new https.Agent({ keepAlive: false, maxCachedSessions: 0 });
-    agent.createConnection = (_, done) => {
-      const socket = tls.connect({
-        host: ip, port: Number(url.port || 443), servername: isIP(url.hostname) ? undefined : url.hostname,
-        ca: ca || undefined, rejectUnauthorized: true, minVersion: 'TLSv1.2', signal,
-        checkServerIdentity: (_, certificate) => tls.checkServerIdentity(url.hostname, certificate),
-      });
-      function failure(error) { done(error); }
-      socket.once('error', failure);
-      socket.once('secureConnect', () => {
-        const pinned = new BlockList();
-        const kind = isIP(ip) === 4 ? 'ipv4' : 'ipv6';
-        pinned.addAddress(ip, kind);
-        if (!socket.authorized || !socket.remoteAddress || !pinned.check(socket.remoteAddress, kind)) {
-          socket.destroy(new SiteError('站点证书或网络目标无法核实'));
-          return;
-        }
-        socket.off('error', failure);
-        done(null, socket);
-      });
+function pinnedAgent(url, ip, ca, keepAlive) {
+  const agent = new https.Agent({ keepAlive, maxFreeSockets: 2, maxCachedSessions: 0 });
+  agent.createConnection = (options, done) => {
+    const signal = options.connectGuard;
+    const socket = tls.connect({
+      host: ip, port: Number(url.port || 443), servername: isIP(url.hostname) ? undefined : url.hostname,
+      ca: ca || undefined, rejectUnauthorized: true, minVersion: 'TLSv1.2',
+      checkServerIdentity: (_, certificate) => tls.checkServerIdentity(url.hostname, certificate),
+    });
+    const abort = () => socket.destroy(new Error('aborted'));
+    function failure(error) {
+      signal.removeEventListener('abort', abort);
+      done(error);
+    }
+    socket.once('error', failure);
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+    socket.once('secureConnect', () => {
+      const pinned = new BlockList();
+      const kind = isIP(ip) === 4 ? 'ipv4' : 'ipv6';
+      pinned.addAddress(ip, kind);
+      if (!socket.authorized || !socket.remoteAddress || !pinned.check(socket.remoteAddress, kind)) {
+        socket.destroy(new SiteError('站点证书或网络目标无法核实'));
+        return;
+      }
+      // After handshake the request owns cancellation. A finished request's
+      // timeout must never close a socket another operation is now using.
+      signal.removeEventListener('abort', abort);
+      socket.off('error', failure);
+      done(null, socket);
+    });
+  };
+  if (keepAlive) {
+    const keep = agent.keepSocketAlive.bind(agent);
+    agent.keepSocketAlive = socket => {
+      const until = Date.parse(socket.getPeerCertificate()?.valid_to);
+      if (!(until > Date.now() + 30000) || !keep(socket)) return false;
+      socket.setTimeout(14000);
+      return true;
     };
+  }
+  return agent;
+}
+
+function direct(url, ip, agent, route, method, payload, bearer, signal, stream) {
+  return new Promise((resolve, reject) => {
     const part = route === '/api/v1/space/part';
     const binary = route === '/api/v1/space/read';
     if (part) expect(Buffer.isBuffer(payload?.bytes) && payload.bytes.length > 0 &&
       payload.bytes.length <= 524288 && /^[a-f0-9]{64}\.[a-f0-9]{64}\.\d{1,4}\.\d{1,10}$/.test(payload.header));
     const body = part ? payload.bytes : payload ? Buffer.from(stream ? payload : JSON.stringify(payload)) : null;
-    const headers = { Accept: 'application/json', Host: url.host, Connection: 'close' };
+    const headers = { Accept: 'application/json', Host: url.host, Connection: agent.keepAlive ? 'keep-alive' : 'close' };
     if (body) Object.assign(headers, { 'Content-Type': 'application/json', 'Content-Length': body.length });
     if (part) {
       headers['Content-Type'] = 'application/octet-stream';
@@ -144,7 +169,7 @@ function direct(url, ip, ca, route, method, payload, bearer, signal, stream) {
     }
     if (bearer) headers.Authorization = 'Bearer ' + bearer;
     const req = https.request({ hostname: url.hostname, port: url.port || 443, agent,
-      method, path: route, headers, signal }, res => {
+      method, path: route, headers, signal, connectGuard: signal }, res => {
       if (stream && res.statusCode === 200 && /^application\/x-ndjson\b/i.test(res.headers['content-type'] || '')) {
         const decoder = new TextDecoder('utf-8', { fatal: true });
         let remaining = 6 * 1024 * 1024, line = '';
@@ -222,6 +247,9 @@ function computeRoute(route, method) {
 }
 
 function transport(root, { resolve = lookup, localFixture = false } = {}) {
+  // The pool belongs to this profile. Partition by the actual bearer without
+  // storing it. No shared DNS entries or cross-credential socket reuse.
+  const pools = new Map();
   return async (origin, route, { body, bearer, method = body ? 'POST' : 'GET', signal, stream } = {}) => {
     if (stream) expect(route === '/api/v1/inference/requests' && method === 'POST' &&
       bearer && typeof body === 'string' && /^[A-Za-z0-9_-]{43}$/.test(stream.permit) && typeof stream.frame === 'function');
@@ -249,7 +277,17 @@ function transport(root, { resolve = lookup, localFixture = false } = {}) {
       ]);
       const ip = addresses(rows, rule, localFixture && url.hostname.endsWith('.test') && rule?.ca);
       guard.throwIfAborted();
-      return await direct(url, ip, rule?.ca, route, method, body, bearer, guard, stream);
+      let agent;
+      if (literal && bearer && !stream) {
+        const scope = createHash('sha256').update(JSON.stringify([origin, ip, rule.ca, bearer])).digest('hex');
+        agent = pools.get(scope);
+        if (!agent) {
+          if (pools.size >= 12) pools.delete(pools.keys().next().value);
+          agent = pinnedAgent(url, ip, rule.ca, true);
+          pools.set(scope, agent);
+        }
+      } else agent = pinnedAgent(url, ip, rule?.ca, false);
+      return await direct(url, ip, agent, route, method, body, bearer, guard, stream);
     } catch (error) {
       if (error instanceof SiteError) throw error;
       if (/CERT|SSL|TLS|ISSUER|SELF_SIGNED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|ERR_OSSL/.test(error?.code)) throw new SiteError('证书验证失败，请核对域名和信任链');

@@ -100,7 +100,9 @@ html.studio-theme .studio-shell[data-remote=true] .studio-work.wb-remote {
 .studio-shell[data-remote=true] [aria-disabled=true]:focus-visible {
   opacity:1; outline:2px solid var(--bench-accent); outline-offset:-2px;
 }
-.studio-shell .wb-site-actions .wb-unavailable-computer { display:inline-flex; align-items:center; gap:6px; }
+html.studio-theme .studio-shell .studio-topbar .wb-site-actions>button.wb-unavailable-computer {
+  display:inline-flex; align-items:center; gap:6px; width:auto; padding:0 8px; white-space:nowrap;
+}
 .wb-title .wb-destination { min-width:0; flex-shrink:1; }
 .wb-title .wb-crumb { flex-shrink:2; }
 @media (max-width: 1000px) {

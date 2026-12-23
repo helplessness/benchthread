@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createSignal, on, createUniqueId, onMount, onCleanup } from 'solid-js';
 import { ComposerInputCard, ComposerTextArea, ComposerAttachmentButton, ComposerSendButton } from '../components/composer/ComposerInput';
+import { bindModelSlot } from '../components/composer/ExecutionSettings';
 import { DraftBoxButton } from '../components/composer/LocalDrafts';
 import { computeClient, handoff, handoffText, jobStatus, terminal, type Job } from '../api/compute';
 import { fileSession, type Entry } from '../api/space';
@@ -32,6 +33,8 @@ export default function RemoteConversation(props: { hub: Workbench; workspace: s
   const noPredictions = { text: () => '', isGenerating: () => false, dismiss() {} };
   const availableFiles = () => h.selected()?.data?.files === true;
   const count = () => selected().length + files().length;
+  let modelSlot!: HTMLDetailsElement;
+  onMount(() => bindModelSlot(modelSlot));
   let choose!: HTMLInputElement;
   let history!: HTMLDivElement;
   let input!: HTMLTextAreaElement;
@@ -334,7 +337,7 @@ export default function RemoteConversation(props: { hub: Workbench; workspace: s
           </div>
           <div class="composer-execution-settings">
             <div class="composer-execution-controls">
-              <details class="composer-model-slot">
+              <details class="composer-model-slot" ref={modelSlot}>
                 <summary aria-label="展开模型选择">模型</summary>
                 <div class="composer-model-fields">
                   <select aria-label="本站模型" disabled={locked() || !detail().models.length} value={editor().model}
