@@ -42,11 +42,12 @@ class AgentSpecificMCPManager:
         # Determine which tools to enable for this agent based on agent type
         filtered_tools = self._filter_tools_by_agent(agent_info, all_mcp_tools)
         
-        # Create collection for this agent
+        # The shared cache must not retain per-message attachment choices.
+        cacheable = [t for t in filtered_tools if not getattr(t, "_metadata", {}).get("siteTurn")]
         collection = AgentMCPCollection(
             agent_name=agent_info.name,
-            tools=filtered_tools,
-            enabled_tools=[tool._tool_name for tool in filtered_tools]
+            tools=cacheable,
+            enabled_tools=[tool._tool_name for tool in cacheable]
         )
         
         self._agent_tool_collections[agent_info.name] = collection

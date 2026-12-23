@@ -10,17 +10,7 @@
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-.local-compute.review {
-  padding: 8px 12px;
-  border: 1px solid var(--bench-line);
-  border-radius: 12px;
-  background: var(--bench-bg);
-  display: grid;
-  gap: 5px;
-}
-.lc-line,
-.lc-fields,
-.lc-fields label {
+.lc-line {
   display: flex;
   align-items: center;
   gap: 5px 8px;
@@ -83,26 +73,4 @@
 .lc-end small,
 .lc-caption {
   flex: 1 1 10em;
-}
-.lc-attach {
-  white-space: nowrap;
-}
-.lc-fields label {
-  flex: 1 1 13em;
-}
-.lc-fields select {
-  flex: 1 1 7em;
-  min-width: 0;
-}
-/* Only the draft and explicit compute actions are in use during review.
-   Keep the transcript readable on small windows and with display zoom. */
-html.studio-theme [data-composer]:has(.local-compute.review) :is(.composer-config-row, .composer-toolbar) {
-  display: none !important;
-}
-@media (max-height: 680px) {
-  .local-compute.review {
-    max-height: 30vh;
-    padding-block: 4px;
-    gap: 3px;
-  }
 }

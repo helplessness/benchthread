@@ -305,6 +305,15 @@ async def _submit(payload, user, station):
 
 
 @router.post("/compute")
+async def manage_desktop_jobs(payload: Operation, request: Request, response: Response):
+    """A device login permits management, never implicit use of a site's MCP."""
+    if payload.action in ("submit", "targets"):
+        desktop_drafts.trusted_window(request)
+        require_current_user(request)
+        raise HTTPException(403, "请在对应服务器的会话中使用本站工具")
+    return await desktop_compute(payload, request, response)
+
+
 async def desktop_compute(payload: Operation, request: Request, response: Response):
     desktop_drafts.trusted_window(request)
     user = require_current_user(request)

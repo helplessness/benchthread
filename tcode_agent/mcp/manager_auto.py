@@ -1327,6 +1327,15 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                     "inputSchema": tool.get("inputSchema", {}),
                     "_meta": dict(tool.get("_meta") or {}),
                 }
+        from .site_targets import current_catalog
+        catalog = current_catalog()
+        if catalog is not None:
+            for key, entry in catalog.definitions().items():
+                if key in tools:
+                    # A configured service cannot shadow a station definition.
+                    del tools[key]
+                else:
+                    tools[key] = entry
         return tools
 
     @classmethod

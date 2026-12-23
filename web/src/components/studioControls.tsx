@@ -16,6 +16,11 @@ export type StudioShellProps = {
   localSessions?: { id: string; title: string; workspace: string }[];
   onOpenLocalSession?: (id: string) => void;
   remoteActive?: boolean;
+  remotePages?: {
+    current: () => StudioPage;
+    unavailable: (page: StudioPage) => string;
+    open: (page: StudioPage) => void;
+  };
   actions: JSX.Element; sidebarRequest: number; sidebarCloseRequest?: number; onNewSession: () => void; onCommandPalette: () => void;
   pluginNavigation?: JSX.Element;
   onOpenSkillCenter: () => void; skillCount: number; subagentCount: number;
@@ -93,7 +98,14 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   let motionFrame=0;
   let transitionAnimations:Animation[]=[];
   const [opened,setOpened]=createSignal<StudioPage[]>(['console']);
-  const [activity,setActivity]=createSignal<'任务'|'研究库'|'自动化'|'扩展'|'设置'>('任务');
+  const [localActivity,setActivity]=createSignal<'任务'|'研究库'|'自动化'|'扩展'|'设置'>('任务');
+  // Navigation chrome is shared. Keep the local tab and selection while
+  // browsing a site, and never fall through to a local page on missing data.
+  const [siteGroup, selectSiteGroup] = createSignal<ReturnType<typeof localActivity>>('任务');
+  const activity = () => props.remoteActive ? siteGroup() : localActivity();
+  const unavailable = (page: StudioPage) => props.remoteActive
+    ? (props.remotePages?.unavailable(page) ?? '当前站点不可用') : '';
+  createEffect(on(() => props.remoteActive, () => selectSiteGroup('任务')));
   const settingsMode=()=>props.page==='settings';
   let previousWorkspace = '';
   let root!: HTMLDivElement;
@@ -121,6 +133,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   const drawerWidth = () => drawerLiveWidth() ?? (merged() ? maxWidth() : splitWidth());
   const reservedWidth = () => hidden('inspector') || merged() ? 0 : Math.max(0, Math.min(drawerWidth(), maxWidth() - splitChatMinimum));
   const selectedFeature = () => {
+    if (props.remoteActive) return props.remotePages?.current();
     const tab = !hidden('inspector') && props.activeInspectorTab;
     if (!tab) return props.page;
     if (tab === 'collaboration') return 'subagents';
@@ -531,13 +544,14 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   const GroupButton = (slot: {group: ReturnType<typeof activity>}) => (
     <button data-hint="" aria-label={slot.group} aria-current={activity()===slot.group?'page':undefined} onClick={()=>{
       if(slot.group==='设置'){props.onNavigate('settings');return;}
-      setActivity(slot.group);setFocused(false);
+      if (props.remoteActive) selectSiteGroup(slot.group); else setActivity(slot.group);
+      setFocused(false);
       if (featureGroup) {
         featureGroup.open = true;
         featureGroup.parentElement?.scrollTo({top:0});
         if (narrow()) featureGroup.closest('.studio-explorer')?.scrollTo({top:0});
       }
-      const target=settingsMode()?pages.find(item=>item.group===slot.group)?.id:null;
+      const target=!props.remoteActive && settingsMode()?pages.find(item=>item.group===slot.group)?.id:null;
       if(target)props.onNavigate(target);
       if (!narrow()) {setLayout(previous=>({...previous,hidden:{...previous.hidden,tree:false}}));save();}
     }}><StudioGlyph name={slot.group} size={19}/><span class="studio-group-label">{slot.group}</span></button>
@@ -553,6 +567,10 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
     save();
   };
   const openFeature = (id: StudioPage) => {
+    if (props.remoteActive) {
+      if (!unavailable(id)) { props.remotePages?.open(id); closeNavigation(); }
+      return;
+    }
     closeNavigation();
     props.onNavigate(id);
   };
@@ -562,29 +580,37 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
         <div class="studio-pinned" role="group" aria-label="常用工具">
           <For each={pinned()}>{item =>
             <button type="button" aria-current={selectedFeature()===item.id?'page':undefined}
+              aria-disabled={unavailable(item.id) ? 'true' : undefined}
+              data-hint={unavailable(item.id) || undefined}
+              aria-description={unavailable(item.id) || undefined}
               aria-label={`打开固定的${item.label}`} onClick={() => openFeature(item.id)}>{item.label}</button>
           }</For>
         </div>
       </Show>
       <For each={[activity()]}>{group=><div class="studio-nav-group" data-group={group}>
         <For each={pages.filter(item=>item.group===group)}>{item=>{
-          const count=()=>props.noticeCounts[item.id as keyof StudioShellProps['noticeCounts']] || 0;
+          const count=()=>props.remoteActive ? 0 : props.noticeCounts[item.id as keyof StudioShellProps['noticeCounts']] || 0;
           const isPinned=()=>layout().pinnedPages.includes(item.id);
           const pinLabel=()=>`${isPinned()?'取消固定':'固定'}${item.label}`;
           return <div class="studio-feature-row">
             <button type="button" aria-current={selectedFeature()===item.id?'page':undefined}
+              aria-disabled={unavailable(item.id) ? 'true' : undefined}
+              data-hint={unavailable(item.id) || undefined}
+              aria-description={unavailable(item.id) || undefined}
               aria-label={`${item.label}${count()?`，${count()} 项提醒`:''}`} onClick={()=>openFeature(item.id)}>
               <StudioGlyph name={item.id} size={16}/>{item.label}<Show when={count()>0}><strong class="studio-nav-count">{count()}</strong></Show>
             </button>
             <button type="button" class="studio-pin" data-hint="" aria-label={pinLabel()}
-              aria-pressed={isPinned()} onClick={() => togglePin(item.id)}>
+              aria-pressed={isPinned()} disabled={!!unavailable(item.id)} onClick={() => togglePin(item.id)}>
               <svg width="15" height="15" viewBox="0 0 24 24" fill={isPinned()?'currentColor':'none'} stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="m15 3 6 6-2 1-5 5v4l-9-9h4l5-5zM9.5 14.5 3 21"/>
               </svg>
             </button>
           </div>;
         }}</For>
-        <Show when={group==='扩展'}>{props.pluginNavigation}<button data-testid="skill-center-trigger" aria-label={`Skill Center，${props.skillCount} 个 Skill`} onClick={props.onOpenSkillCenter}><StudioGlyph name="skill" size={16}/>Skill Center<strong class="studio-nav-count">{props.skillCount}</strong></button></Show>
+        <Show when={group==='扩展'}><Show when={!props.remoteActive} fallback={
+          <button type="button" aria-disabled="true" data-hint="请在本站 Web 管理 Skills" aria-description="请在本站 Web 管理 Skills"><StudioGlyph name="skill" size={16}/>Skill Center</button>
+        }>{props.pluginNavigation}<button data-testid="skill-center-trigger" aria-label={`Skill Center，${props.skillCount} 个 Skill`} onClick={props.onOpenSkillCenter}><StudioGlyph name="skill" size={16}/>Skill Center<strong class="studio-nav-count">{props.skillCount}</strong></button></Show></Show>
       </div>}</For>
     </details></nav>
   );

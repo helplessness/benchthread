@@ -15,6 +15,8 @@ export function ComposerTextArea(props: {
   value: string;
   compact?: boolean;
   disabled?: boolean;
+  readOnly?: boolean;
+  maxLength?: number;
   ref?: (element: HTMLTextAreaElement) => void;
   onInput: JSX.EventHandler<HTMLTextAreaElement, InputEvent>;
   onKeyDown: JSX.EventHandler<HTMLTextAreaElement, KeyboardEvent>;
@@ -43,7 +45,7 @@ export function ComposerTextArea(props: {
     }
   };
   return <>
-    <textarea ref={element => props.ref?.(element)} value={props.value} disabled={props.disabled}
+    <textarea ref={element => props.ref?.(element)} value={props.value} disabled={props.disabled} readOnly={props.readOnly} maxLength={props.maxLength}
       onInput={event => props.onInput(event)} onKeyDown={keyDown} onClick={event => props.onClick?.(event)}
       onCompositionStart={() => props.onComposition(true)} onCompositionEnd={() => props.onComposition(false)}
       aria-label={props.label} aria-describedby={hint() ? hintId : undefined}

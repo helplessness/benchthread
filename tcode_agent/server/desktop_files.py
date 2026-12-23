@@ -296,10 +296,42 @@ def _available(decision):
             raise HTTPException(409, "本机有同名文件，请换一个名字另存")
 
 
-async def _upload(decision, operation):
+async def _deliver(target, channel, manifest, operation, read, check, progress, *, picked=False):
+    """Project uploads and explicitly picked bytes share the same SDK transfer."""
     from tcode_artifacts.space import SEGMENT, inspect_receipt
+    info = {"id": operation, "binding": channel["binding"]}
+    check()
+    status = await _remote(target, "reserve", {**info, "manifest": manifest})
+    if picked:
+        # Reuse an interrupted selection, but never resurrect a deleted version.
+        for _ in range(32):
+            if status["state"] not in ("deleted", "abandoned"):
+                break
+            check()
+            operation = info["id"] = hashlib.sha256(operation.encode()).hexdigest()
+            status = await _remote(target, "reserve", {**info, "manifest": manifest})
+    if status["state"] == "receiving":
+        offset = status["received"][0]
+        length = manifest["files"][0]["size"]
+        _assert(type(offset) is int and 0 <= offset <= length and (offset == length or offset % SEGMENT == 0))
+        while offset < length:
+            check()
+            block = await read(offset)
+            _assert(len(block) == min(SEGMENT, length - offset))
+            reply = await _remote(target, "part", {**info, "index": 0, "offset": offset}, data=block)
+            offset += len(block)
+            _assert(reply["received"] == offset)
+            progress(offset)
+        check()
+        status = await _remote(target, "seal", info)
+    inspect_receipt(status, channel["service_id"], channel["space_id"])
+    _assert(status["id"] == operation and status["manifest"] == manifest)
+    return status["ref"]
+
+
+async def _upload(decision, operation):
+    from tcode_artifacts.space import SEGMENT
     a = decision.request
-    info = {"id": operation, "binding": a.channel}
     grant, rel = decision.project.local(a.file)
     with project_files.opened(grant, rel) as fd:
         def check():
@@ -307,25 +339,60 @@ async def _upload(decision, operation):
             _assert(_file_version(fd) == decision.version)
             with project_files.opened(grant, rel) as latest:
                 _assert(_file_version(latest) == decision.version)
-        check()
-        status = await _remote(a.target, "reserve", {**info, "manifest": decision.plan})
-        if status["state"] == "receiving":
-            offset = status["received"][0]
-            length = decision.version[2]
-            _assert(type(offset) is int and 0 <= offset <= length and (offset == length or offset % SEGMENT == 0))
-            while offset < length:
-                check()
-                block = os.pread(fd, min(SEGMENT, length - offset), offset)
-                _assert(hashlib.sha256(block).hexdigest() == decision.parts[offset // SEGMENT])
-                reply = await _remote(a.target, "part", {**info, "index": 0, "offset": offset}, data=block)
-                offset += len(block)
-                _assert(reply["received"] == offset)
-                decision.transferred = offset
-            check()
-            status = await _remote(a.target, "seal", info)
-        inspect_receipt(status, decision.channel["service_id"], decision.channel["space_id"])
-        _assert(status["id"] == operation and status["manifest"] == decision.plan)
-    return status["ref"]
+
+        async def read(offset):
+            block = os.pread(fd, min(SEGMENT, decision.version[2] - offset), offset)
+            _assert(hashlib.sha256(block).hexdigest() == decision.parts[offset // SEGMENT])
+            return block
+
+        return await _deliver(a.target, decision.channel, decision.plan, operation, read, check,
+                              lambda n: setattr(decision, "transferred", n))
+
+
+@router.post("/space/picked")
+async def upload_picked(request: Request, response: Response):
+    """Only bytes chosen in the trusted desktop window. No local project paths."""
+    from starlette.datastructures import UploadFile
+    desktop_drafts.trusted_window(request)
+    require_current_user(request)
+    response.headers["Cache-Control"] = "private, no-store"
+    length = request.headers.get("content-length", "")
+    if not length.isdecimal() or len(length) > 9 or int(length) > 64 * 1024**2 + 16384:
+        raise HTTPException(413, "附件过大")
+    try:
+        sdk()
+    except ImportError:
+        raise HTTPException(503, "本机文件组件不可用") from None
+    from tcode_artifacts.space import SEGMENT, Problem, fingerprint, name
+    try:
+        async with request.form(max_files=1, max_fields=1) as form:
+            source = form.get("file")
+            destination = form.get("target")
+            _assert(isinstance(source, UploadFile) and isinstance(destination, str) and len(destination) < 1024)
+            target = Source.model_validate_json(destination)
+            label = name(source.filename, leaf=True)
+            channel = await _open(Action(action="open", target=target, workspace_id="picked"))
+            _assert("reserve" in channel["actions"], "本站未授权上传")
+            _assert(source.size and 0 < source.size <= min(channel["limit"], 64 * 1024**2))
+            sha = hashlib.sha256()
+            while block := await source.read(SEGMENT):
+                sha.update(block)
+            manifest = {"kind": "artifact", "name": label, "files": [
+                {"relative_path": label, "size": source.size, "sha256": sha.hexdigest()}]}
+            operation = fingerprint("picked-v1", target.model_dump(), channel["binding"], manifest)
+
+            async def read(offset):
+                _assert(not await request.is_disconnected(), "上传已取消")
+                await source.seek(offset)
+                return await source.read(SEGMENT)
+
+            _assert(not await request.is_disconnected(), "上传已取消")
+            ref = await _deliver(target, channel, manifest, operation, read, lambda: None, lambda n: None, picked=True)
+            return {"ref": ref, "object_id": ref["artifact_id"], "name": label, "size": source.size, "count": 1}
+    except site.InferenceError as exc:
+        raise HTTPException(409, ERRORS.get(exc.code, "未能确认文件，请核对原站点")) from None
+    except (Problem, KeyError, TypeError, ValueError, OSError, IndexError):
+        raise HTTPException(409, "文件或站点已变化，请重新选择") from None
 
 
 def _install(decision, stream, checksum):

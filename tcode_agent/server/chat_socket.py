@@ -211,6 +211,8 @@ async def websocket_chat(websocket: WebSocket):
     resume_token = None
     resume_completed = False
     origin_token = None
+    from ..mcp.site_targets import turn_catalog
+    catalog_token = None
     from .wiki_turn import WikiTurn, finish_turn, receipt, turn_jobs
     from ..runtime.async_resume import before_next_model
     collect_token = None
@@ -228,7 +230,11 @@ async def websocket_chat(websocket: WebSocket):
         """Release the foreground turn and capacity lease on every exit path."""
         nonlocal claimed_turn_session_id, claimed_turn_task, claimed_turn_lease
         nonlocal resume_scope, resume_token, resume_completed
-        nonlocal origin_token, wiki_token, collect_token
+        nonlocal origin_token, wiki_token, collect_token, catalog_token
+        if catalog_token is not None:
+            turn_catalog.get().active = False
+            turn_catalog.reset(catalog_token)
+            catalog_token = None
         if collect_token is not None:
             before_next_model.reset(collect_token)
             collect_token = None
@@ -1137,9 +1143,25 @@ async def websocket_chat(websocket: WebSocket):
                 workdir=resource_workdir,
             )
             if site_send:
+                # Desktop workbench and browser turns have the same site owner.
+                # Validate selected versions before admitting (and consuming) a draft.
+                from .compute.chat import catalog as chat_catalog
+
+                refs = request.get("site_attachments", [])
+                try:
+                    tools = await asyncio.to_thread(
+                        chat_catalog, websocket.state.site_principal, active_origin.get(), refs)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("Station catalog unavailable (%s)", type(exc).__name__)
+                    if refs or not isinstance(refs, list):
+                        await reject_site_turn(site_turns.Conflict("context_stale"))
+                        return
+                    tools = None
                 try:
                     await site_send.admit(resource_persisted, active_origin.get()["message_id"],
                                           message, session_workspace_owner)
+                    if tools is not None:
+                        catalog_token = turn_catalog.set(tools)
                     admitted = getattr(websocket.state, "site_admitted", None)
                     if admitted is not None and not admitted.done():
                         admitted.set_result("accepted")

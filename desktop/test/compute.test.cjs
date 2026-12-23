@@ -53,17 +53,22 @@ test('P4-A-13 use the original device after refresh and reject retired site bind
   assert.equal(first.label, second.label);
   assert.notEqual(first.binding, second.binding);
   assert.ok(!JSON.stringify(first).includes('old-s1'));
-  const body = { target_id: 'sum', request_id: 'same', contract_digest: 'original' };
-  const receipt = await t.send('compute', { target: first, op: 'jobs', body });
+  const body = { action: 'cancel', operation_id: 'same' };
+  // The desktop's local relay only manages existing station jobs.
+  await assert.rejects(t.send('compute', { target: first, op: 'targets' }));
+  await assert.rejects(t.send('compute', { target: first, op: 'targets/example' }));
+  await assert.rejects(t.send('compute', { target: first, op: 'jobs', body: { request_id: 'same' } }));
+  assert.equal(t.log.length, 0);
+  const receipt = await t.send('compute', { target: first, op: 'jobs/exec-a/actions', body });
   assert.equal(receipt.status, 201);
   const lookup = await t.send('compute', { target: first, op: 'requests/same' });
   assert.equal(lookup.value.instance_id, receipt.value.instance_id);
   assert.deepEqual(t.renewals, ['s1']);
   assert.deepEqual(t.log, [
-    ['s1', root + 'jobs', body],
+    ['s1', root + 'jobs/exec-a/actions', body],
     ['s1', root + 'requests/same', undefined],
   ]);
-  await assert.rejects(t.send('compute', { target: { ...first, site: 's2' }, op: 'jobs', body }));
+  await assert.rejects(t.send('compute', { target: { ...first, site: 's2' }, op: 'jobs/exec-a/actions', body }));
   t.rows.get('s1').subject = { ...t.rows.get('s1').subject, userId: 'changed' };
   await assert.rejects(t.send('compute', { target: first, op: 'requests/same' }));
   assert.equal(t.log.length, 2);
@@ -114,6 +119,6 @@ test('P4-A authenticated relay is limited to named job operations', async () => 
   }
   for (const op of ['jobs?after=0&limit=10', 'targets', 'requests/request', 'jobs/x/events', 'file'])
     await assert.rejects(t.send('compute', { target, op, body: {} }));
-  await assert.rejects(t.send('compute', { target, op: 'jobs', body: { value: 'x'.repeat(262145) } }));
+  await assert.rejects(t.send('compute', { target, op: 'jobs/exec-a/actions', body: { value: 'x'.repeat(262145) } }));
   assert.equal(t.log.length, 0);
 });

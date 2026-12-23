@@ -1,5 +1,4 @@
-import { type Job, type Location, type Target, supportedForm } from './compute';
-import { fileForm } from './computeFiles';
+import type { Job, Location } from './compute';
 
 export type Context = { workspace_id: string; session_id: string };
 type Binding = Pick<Location, 'site' | 'binding'>;
@@ -79,37 +78,6 @@ export async function readLink(context: Context, link: Link, signal: AbortSignal
 export const host = (s: Location) => new URL(s.origin).host;
 export const live = (row: Job) =>
   row.publication_state === 'pending' || !['failed', 'succeeded', 'cancelled'].includes(row.execution_state);
-
-export function fileTargets(items: Target[]) {
-  return items.filter((t) => {
-    if (!supportedForm(t) || t.output.contract !== 'artifact-bundle-v1') return false;
-    const fields = fileForm(t).filter((field) => !field.optional);
-    return fields.length && fields.length <= 8 && fields.every((f) => f.kind !== 'directory');
-  });
-}
-
-// Only preselect an unambiguous catalog match. A suggestion cannot upload or submit anything.
-export function suggest(text: string, list: Target[]) {
-  const norm = (s: string) => s.normalize('NFKC').toLowerCase().trim();
-  const prompt = norm(text);
-  const found = list.filter((t) =>
-    [t.target_id, t.label, t.tool].some(
-      (id) => typeof id === 'string' && norm(id).length >= 2 && prompt.includes(norm(id))
-    )
-  );
-  return found.length === 1 ? found[0].target_id : list.length === 1 ? list[0].target_id : '';
-}
-
-export function localPath(input: string) {
-  const value = input.replace(/^\/workspace\//, '');
-  if (
-    !value ||
-    /[\u0000-\u001f\\]/.test(value) ||
-    value.split('/').some((p) => !p || p === '.' || p === '..')
-  )
-    throw Error('请从本机项目重新选择文件');
-  return value;
-}
 
 export function deadline(row: Job) {
   const limits = [row.time_limits?.total_deadline_ms, row.run_deadline_ms];

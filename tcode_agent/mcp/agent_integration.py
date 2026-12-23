@@ -352,6 +352,15 @@ class MCPTool(Tool):
                     },
                 )
 
+            if self._metadata.get("siteTurn"):
+                # Typed station jobs already use the site's Job Protocol.
+                # Never reinterpret these aliases as local paths or a direct RPC.
+                from .site_targets import current_catalog
+                catalog = current_catalog()
+                if catalog is None:
+                    return ToolResult(title="本站计算", output="", error="本轮文件授权已失效。")
+                return await catalog.submit(self, args, context)
+
             if should_route:
                 args, lazy_artifact_uploads = await prepare_mcp_artifact_arguments(
                     self.server_name,

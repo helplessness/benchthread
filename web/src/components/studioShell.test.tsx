@@ -23,15 +23,18 @@ const props: StudioShellProps = {
 describe('工作区布局', () => {
   it.each([false, true])('远端新建入口跟随本站可用状态 %s，本机操作保持分开', canCreate => {
     const remote = {
-      locations: '位置', title: '站点', body: '远端内容', rail: '本站导航', tree: '项目',
+      locations: '位置', title: '站点', body: '远端内容', tree: '项目',
       start: noop, canCreate, search: noop, searching: false, reveal: 0,
     };
     const html = renderToString(() => <StudioShell {...props} remoteActive remote={remote}/>);
     const create = html.match(/<button[^>]*class="studio-new-task"[^>]*>/)?.[0];
     expect(create).toBeDefined();
     expect(create?.includes('disabled')).toBe(!canCreate);
-    expect(html).toContain('新建会话');
-    expect(html).not.toContain('新建任务');
+    expect(html).toContain('新建任务');
+    expect(html).toContain('查看本站文件');
+    const computer = html.match(/<button[^>]*aria-label="电脑控制"[^>]*>/)?.[0];
+    expect(computer).toContain('aria-disabled="true"');
+    expect(html).toContain('远程计算');
     expect(html).toContain('远端内容');
   });
 

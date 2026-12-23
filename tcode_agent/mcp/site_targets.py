@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 import ipaddress
 import os
 from pathlib import Path
@@ -56,3 +57,18 @@ def reserved(name="", url=""):
 def standalone(name="", url=""):
     if reserved(name, url):
         raise ValueError("请使用本站的远程计算入口，原有第三方连接请使用独立服务地址")
+
+
+# A server-admitted turn can supply job-protocol definitions. Never persist
+# these in a workspace's MCP settings, cached clients or global tool registry.
+turn_catalog = ContextVar("site_turn_catalog", default=None)
+
+
+def current_catalog():
+    turn = turn_catalog.get()
+    if turn is not None and turn.active:
+        from ..runtime.async_resume import active_origin
+
+        if active_origin.get() is turn.origin:
+            return turn
+    return None

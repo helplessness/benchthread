@@ -1,14 +1,11 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { type Job, type Target, computeClient, handoff } from './compute';
+import { type Job, computeClient, handoff } from './compute';
 import {
   connections,
   deadline,
-  fileTargets,
-  localPath,
   matches,
   original,
   readLink,
-  suggest,
   unlink,
 } from './localCompute';
 
@@ -35,43 +32,9 @@ const live: Job = {
 const source = { session_id: 'same', workspace_id: 'project' };
 const target = { site: 'station', binding: 'original-device' };
 const link = { reference: 'SITE-LINK-b', target };
-const sample: Target = {
-  target_id: 'copy',
-  tool: 'read_file',
-  target_version: '1',
-  contract_digest: 'c',
-  label: '文件核对',
-  output: { contract: 'artifact-bundle-v1' },
-  files: [{ pointer: '/data', kind: 'file' }],
-  input_schema: { properties: { data: { type: 'object' } }, required: ['data'] },
-};
-
 afterEach(() => vi.unstubAllGlobals());
 
 describe('P7-A Desktop links', () => {
-  it('offers only compatible file tools from the current catalog', () => {
-    const alt = { ...sample, target_id: 'text', tool: 'other', label: '计算件数' };
-    const offered = fileTargets([
-      sample,
-      { ...sample, context_revision: 'remote' },
-      alt,
-      { ...sample, files: [] },
-      { ...sample, output: { contract: 'json' } },
-      { ...sample, input_schema: {} },
-    ]);
-    expect(offered).toEqual([sample, alt]);
-    expect(suggest('请帮我做文件核对。', offered)).toBe('copy');
-    expect(suggest('请使用 ＣＯＰＹ。', offered)).toBe('copy');
-    expect(suggest('请先做文件核对，再计算件数', offered)).toBe('');
-    expect(suggest('不确定', offered)).toBe('');
-    expect(suggest('请处理', [])).toBe('');
-  });
-  it('accepts only a project-relative path', () => {
-    expect(localPath('/workspace/dir/file')).toBe('dir/file');
-    expect(localPath('dir/test.txt')).toBe('dir/test.txt');
-    for (const name of ['../x', 'dir/../x', '/other/dir', '/workspace/', '//x', 'a\\b', 'a\x00b'])
-      expect(() => localPath(name)).toThrow();
-  });
   it('uses the original absolute deadline and withdraws a positive hint at expiry', () => {
     expect(deadline(live)).toBe(20000);
     expect(deadline({ ...live, execution_state: 'queued' })).toBe(4000);

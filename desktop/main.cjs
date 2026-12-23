@@ -862,7 +862,7 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
           && details.frame === window.webContents.mainFrame
           && window.webContents.getURL().split(/[?#]/)[0] === origin + '/desktop.html'
           && isLocalNavigation(details.url.replace(/^ws/, 'http'), origin)
-          && /^\/(api\/(desktop\/(?:drafts|space|compute|inference\/(?:choices|select|preview|status))|chat\/(?:guide|permission)|subagents\/chat|sessions\/[^/]+\/goal(\/action)?)|ws\/chat)$/.test(new URL(details.url).pathname)) {
+          && /^\/(api\/(desktop\/(?:drafts|space(?:\/picked)?|compute|inference\/(?:choices|select|preview|status))|chat\/(?:guide|permission)|subagents\/chat|sessions\/[^/]+\/goal(\/action)?)|ws\/chat)$/.test(new URL(details.url).pathname)) {
         details.requestHeaders['X-TCode-Desktop-Window'] = createHash('sha256')
           .update('desktop-editor:' + backend.token).digest('hex');
       }

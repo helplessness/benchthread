@@ -275,3 +275,39 @@ def test_manifest_does_not_mean_local_results_or_fall_back_to_another_job(tmp_pa
             _shared._resolve_job_artifact_access(obj, root=str(tmp_path), path='private.txt')
         assert stopped.value.status_code == 409
         assert not remote_task_needs_recovery(dict(workspace=obj, status='completed'), 0)
+
+
+def test_picked_bytes_only_bound_reuse_delete_and_abort(local):
+    import httpx
+    import json
+    from starlette.requests import Request
+
+    def send(name="picked.txt", site="lab", cancel=False, trusted=True):
+        target = json.dumps(dict(site=site, binding="b"*64))
+        req = httpx.Request("POST", "http://127.0.0.1/api/desktop/space/picked",
+                            data=dict(target=target), files={"file": (name, b"hello")})
+        data = req.read()
+        headers = local.window.scope["headers"][:2 if trusted else 1]
+        headers += [(b"content-length", str(len(data)).encode()),
+                    (b"content-type", req.headers["content-type"].encode())]
+        scope = {**local.window.scope, "headers": headers}
+        content = iter([{"type": "http.request", "body": data}])
+
+        async def receive():
+            return next(content, {"type": "http.disconnect" if cancel else "http.request"})
+
+        return asyncio.run(files.upload_picked(Request(scope, receive), Response()))
+
+    with pytest.raises(HTTPException):
+        send(trusted=False)
+    with pytest.raises(HTTPException):
+        send(name="../path")
+    with pytest.raises(HTTPException):
+        send(cancel=True)
+    assert "part" not in local.events and not local.call("list")["entries"]
+    first = send()
+    assert first["size"] == 5 and first["object_id"] == first["ref"]["artifact_id"]
+    assert send() == first and local.events.count("part") == 1
+    local.call("confirm", ticket=local.call("delete", ref=first["ref"])["ticket"])
+    assert send()["ref"] != first["ref"] and local.events.count("part") == 2
+    assert not (local.base / "picked.txt").exists()

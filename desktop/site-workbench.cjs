@@ -5,10 +5,10 @@ const { label } = require('./site-store.cjs');
 
 const ROUTE = '/api/v1/workbench';
 const actions = {
-  library: [], project: ['name'], create: ['operation_id'], read: ['before', 'version'],
+  tools: [], library: [], project: ['name'], create: ['operation_id'], read: ['before', 'version'],
   save: ['draft_id', 'revision', 'operation_id', 'text'],
   clear: ['draft_id', 'revision', 'operation_id'], decision: ['operation_id'], receipt: ['operation_id'],
-  send: ['request_id', 'chat_version', 'saved_draft_revision', 'message', 'model'], submit: ['task'],
+  send: ['request_id', 'chat_version', 'saved_draft_revision', 'message', 'model', 'attachments'], submit: ['task'],
 };
 const id = value => {
   expect(typeof value === 'string' && /^[\p{L}\p{N}_:.-]{1,160}$/u.test(value));
@@ -90,11 +90,16 @@ function projectReply(data, cmd, row) {
     return { ...info, chat_version: id(value.chat_version), before: value.before ? integer(value.before, 1) : null,
       draft: { draft_id: id(draft.draft_id), revision: integer(draft.revision), text: text(draft.text, 256000) },
       latest: value.latest ? receipt(value.latest) : null,
+      ...(value.job ? { job: id(value.job) } : {}),
       model: label(value.model, 200), models: value.models.map(m => ({ id: label(m.id, 200), name: label(m.name, 200) })),
       messages: value.messages.map(m => {
         expect(['user', 'assistant'].includes(m.role));
         return { id: id(m.id), role: m.role, text: text(m.text, 160000), truncated: m.truncated === true };
       }) };
+  }
+  if (cmd.action === 'tools') {
+    expect(Array.isArray(value.tools) && value.tools.length <= 128);
+    return { tools: value.tools.map(name => label(name, 100)) };
   }
   if (cmd.action === 'library') {
     const result = {};

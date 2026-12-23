@@ -260,3 +260,15 @@ def test_exact_refused_preflight_retries_only_by_explicit_action(machine):
     assert a.submit()["status"] == 200
     assert len(a.jobs) == len(a.refs()) == 1
     assert len([e for e in a.events if e[1] == "jobs"]) == 2
+
+
+@pytest.mark.parametrize("action", ["targets", "submit"])
+def test_local_session_cannot_borrow_a_device_to_run_site_tools(action, monkeypatch):
+    window = object()
+    monkeypatch.setattr(api.desktop_drafts, "trusted_window", lambda w: w is window)
+    monkeypatch.setattr(api, "require_current_user", lambda w: object())
+    monkeypatch.setattr(api.site, "call", lambda *args, **kw: pytest.fail("unexpected site request"))
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(api.manage_desktop_jobs(api.Operation(action=action), window, Response()))
+    assert error.value.status_code == 403
+    assert next(r.endpoint for r in api.router.routes if r.path == "/compute") is api.manage_desktop_jobs

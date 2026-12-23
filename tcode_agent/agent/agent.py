@@ -2142,6 +2142,13 @@ class Agent:
         self._tool_definition_candidates = definitions
         # 目录保留完整候选，但专用工具只有激活后才送入模型，避免首轮膨胀。
         activated = self._discovered_tool_ids()
+        # Current station attachments select already-admitted schemas for this
+        # turn only. The router still applies the agent's policy and tool budget.
+        from ..mcp.site_targets import current_catalog
+        station = current_catalog()
+        if station is not None and station.selected:
+            activated = list(dict.fromkeys([*activated, *(d.name for d in definitions
+                                                         if d.name in station.choices)]))
         if (getattr(self, "_subtask_continuation", None)
                 or (getattr(self, "_scheduler_mode", "supervisor") != "supervisor" and not goal_routing)):
             activated = list(dict.fromkeys([*activated, "task"]))

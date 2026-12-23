@@ -278,7 +278,7 @@ export function computeClient(station: Location, desktop: boolean, workspace: st
       return job;
     },
     submit: async (task: { request_id: string }, local?: {instruction: string; follow_up: boolean}) => {
-      if (local && (!desktop || submitRemote || !session)) throw new JobError(403, "forbidden");
+      if (local) throw new JobError(403, "forbidden");
       let receipt: Job;
       if (submitRemote) {
         const reply = await submitRemote(task);
@@ -286,7 +286,7 @@ export function computeClient(station: Location, desktop: boolean, workspace: st
         if (![200, 201].includes(reply.status) || !reply.value)
           throw new JobError(reply.status, reply.reason_code || '');
         receipt = reply.value;
-      } else receipt = await call<Job>('submit', 'jobs', { task, session_id: session, ...local }, task);
+      } else receipt = await call<Job>('submit', 'jobs', { task, session_id: session }, task);
       // A malformed "success" is not proof that the site refused to execute.
       try {
         const job = verify(receipt);

@@ -54,6 +54,10 @@ class Read(Selection):
     version: Token | None = None
 
 
+class Tools(Selection):
+    action: Literal["tools"]
+
+
 class Library(Selection):
     action: Literal["library"]
 
@@ -86,10 +90,11 @@ class Send(Selection):
     chat_version: Token
     saved_draft_revision: int | None = Field(default=None, ge=1)
     message: str = Field(min_length=1, max_length=128000)
+    attachments: list[dict[str, Token]] = Field(default_factory=list, max_length=8)
     model: str = Field(min_length=1, max_length=200)
 
 
-Command = TypeAdapter(Annotated[Union[Read, Draft, Library, Save, Lookup, NewSession, NewProject, Submit, Send],
+Command = TypeAdapter(Annotated[Union[Read, Draft, Tools, Library, Save, Lookup, NewSession, NewProject, Submit, Send],
                                 Field(discriminator="action")])
 
 
@@ -211,6 +216,8 @@ async def _turn(actor, session, cmd, ready):
                  chat_version=cmd.chat_version, stream=True, model=cmd.model, runtime_id="tcode-native",
                  workdir_name=session.workspace_id, scheduler_mode="supervisor",
                  agent_name=session.agent_name or "build", route_symphony_on_mcp_tool=False)
+    if cmd.attachments:
+        frame["site_attachments"] = cmd.attachments
     if cmd.saved_draft_revision:
         frame["saved_draft_revision"] = cmd.saved_draft_revision
     events = iter([{"type": "websocket.connect"},
@@ -292,7 +299,18 @@ async def _perform(request, actor, cmd):
     session = await _session(actor, cmd)
     if isinstance(cmd, Read):
         models = await _models(request, session)
-        return {**models, **await asyncio.to_thread(_projection, session, cmd)}
+        from .compute.chat import latest_job
+        detail = await asyncio.to_thread(_projection, session, cmd)
+        key = await asyncio.to_thread(latest_job, actor, session, detail["latest"])
+        return {**models, **detail, **({"job": key} if key else {})}
+    if isinstance(cmd, Tools):
+        service = getattr(current(), "compute", None)
+        require(service and service.enabled, 403)
+        # Resolve through the session's own actor. Never send provider secrets,
+        # internal endpoints, inputs or another tenant's catalog to a renderer.
+        items = service.targets(actor)["targets"]
+        require(len(items) <= 128, 413)
+        return {"tools": [item["label"] for item in items]}
     if isinstance(cmd, Library):
         from .workbench_library import recent
         return await asyncio.to_thread(recent, user, cmd)

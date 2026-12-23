@@ -1,6 +1,7 @@
 import { For, Show, createMemo, createSignal, on, createEffect, onMount, onCleanup } from 'solid-js';
 import { StudioGlyph } from '../components/StudioGlyph';
 import type { StudioShellProps } from '../components/studioControls';
+import type { StudioPage } from '../utils/studioLayout';
 import type { WorkbenchSubmission } from '../api/compute';
 import { StationJobs } from '../components/ComputeWorkspace';
 import SiteFiles from '../components/SiteFiles';
@@ -60,12 +61,16 @@ export function RemoteTitle(props: Props & { localStatus: string }) {
       <button type="button" class="wb-destination" onClick={manage} title={h.view() ? label(h.view()!) : g().site.origin}>
         <StudioGlyph name="cloud" size={16}/>
         <span><Show when={!g().site.official}>自建 · </Show><bdi>{where(g().site)}</bdi></span>
-        <small>{host(g().site)}</small>
+
       </button>
       <Show when={h.view()}>{v => <>
         <span class="wb-crumb"><bdi>{v().project.name}</bdi> / <bdi>{title(v().detail)}</bdi></span>
         <span class="wb-fill"/>
-        <span class="wb-byline" title={label(v())}><bdi>{v().site.subject.email}</bdi> · <bdi>{v().site.subject.tenant}</bdi></span>
+        <Show when={h.panel() !== 'chat'}>
+          <button type="button" class="wb-link" aria-label="返回本站会话" onClick={() => h.setPanel('chat')}>
+            <StudioGlyph name="chat" size={15}/>返回会话
+          </button>
+        </Show>
       </>}</Show>
     </>}</Show>
     <button type="button" class="wb-link" aria-label="返回本机" aria-describedby="wb-local-status"
@@ -75,21 +80,29 @@ export function RemoteTitle(props: Props & { localStatus: string }) {
   </div>;
 }
 
-export function RemoteRail(props: Props & { close: () => void }) {
-  const h = props.hub;
-  const items = [
-    ['chat', 'chat', '会话'], ['files', 'file', '文件'], ['jobs', 'jobs', '计算'], ['research', '研究库', '研究库']
-  ] as const;
-  return <>
-    <For each={items}>{([id, icon, name]) =>
-      <Show when={h.view() && (id === 'chat' || id === 'research' || (id === 'files' ? h.selected()?.data?.files : h.selected()?.data?.compute))}>
-        <button type="button" aria-current={h.panel() === id ? 'page' : undefined} aria-label={'本站' + name}
-          onClick={() => { h.setPanel(id); props.close(); }}>
-          <StudioGlyph name={icon} size={19}/><span class="studio-group-label">{name}</span>
-        </button>
-      </Show>
-    }</For>
-  </>;
+type Panel = ReturnType<Workbench['panel']>;
+const pages: Record<Panel, StudioPage> = {
+  chat: 'console', files: 'assets', jobs: 'jobs', mcp: 'mcp', research: 'research',
+  library: 'library', 'evidence-library': 'evidence-library', wiki: 'wiki',
+};
+
+export function remoteNavigation(h: Workbench, close: () => void): NonNullable<StudioShellProps['remotePages']> {
+  function unavailable(page: StudioPage) {
+    if (!h.view()) return '请先打开本站会话';
+    if (h.navigating()) return '正在切换会话';
+    if (page === 'assets' && !h.selected()?.data?.files) return '本站未提供文件服务或暂无权限';
+    if ((page === 'jobs' || page === 'mcp') && !h.selected()?.data?.compute) return '本站未提供计算服务或暂无权限';
+    return Object.values(pages).includes(page) ? '' : '当前远程会话暂不支持此功能';
+  }
+  return {
+    current: () => pages[h.panel()],
+    unavailable,
+    open(page) {
+      if (unavailable(page)) return;
+      const panel = (Object.keys(pages) as Panel[]).find(p => pages[p] === page);
+      if (panel) { h.setPanel(panel); close(); }
+    },
+  };
 }
 
 function Search(props: Props & { shell: StudioShellProps; close: () => void }) {
@@ -196,6 +209,14 @@ type Collection = keyof typeof collections;
 
 function RecentLibrary(props: Props & { browser: () => void }) {
   const v = props.hub.view()!;
+  const sections = (): Collection[] => {
+    switch (props.hub.panel()) {
+      case 'evidence-library': return ['evidence'];
+      case 'wiki': return ['pages'];
+      case 'research': return ['subjects', 'decisions'];
+      default: return Object.keys(collections) as Collection[];
+    }
+  };
   const [all, set] = createSignal<Record<Collection, string[]>>();
   const [error, problem] = createSignal(false);
   const [busy, pending] = createSignal(false);
@@ -217,18 +238,43 @@ function RecentLibrary(props: Props & { browser: () => void }) {
   });
   return <div class="wb-library tcode-scrollbar">
     <div class="wb-row">
-      <h2>本站研究库</h2>
+      <h2>{sections().length === 1 ? collections[sections()[0]] : props.hub.panel() === 'research' ? '研究中心' : '资料库'}</h2>
       <button type="button" class="wb-icon" aria-label="刷新研究库" disabled={busy()} onClick={() => void update()}><StudioGlyph name="refresh" size={15}/></button>
       <span class="wb-fill"/><button type="button" class="wb-link" onClick={props.browser}>浏览器中管理</button>
     </div>
     <p>仅显示本项目每类最近 12 条标题。核对原文、查看记忆和本体请在本站浏览器中登录。</p>
     <Show when={all()} fallback={<p role="status">{error() ? '暂时无法核对资料，请刷新或重新连接。' : '正在读取…'}</p>}>{rows =>
-      <For each={Object.keys(collections) as Collection[]}>{key => <section>
+      <For each={sections()}>{key => <section>
         <h3>{collections[key]}<Show when={key === 'evidence'}><small>仅为索引，未核验原件</small></Show></h3>
         <ul><For each={rows()[key]} fallback={<li class="wb-library-empty">暂无记录</li>}>{item => <li dir="auto">{item || '未命名'}</li>}</For></ul>
       </section>}</For>
     }</Show>
   </div>;
+}
+
+function StationTools(props: Props) {
+  const v = props.hub.view()!;
+  const [items, setItems] = createSignal<string[]>();
+  const [error, setError] = createSignal(false);
+  let closed = false;
+  onCleanup(() => { closed = true; });
+  onMount(async () => {
+    try {
+      const response = await request<{ tools: string[] }>(v.site, { action: 'tools', ...target(v.detail) });
+      if (!closed && props.hub.isView(v)) setItems(response.tools);
+    } catch { if (!closed) setError(true); }
+  });
+  return <section class="wb-library tcode-scrollbar">
+    <div class="wb-row"><h2>MCP 服务</h2><span class="wb-fill"/>
+      <button class="wb-link" onClick={() => props.hub.setPanel('chat')}>返回会话</button>
+    </div>
+    <p>当前会话可用的站点计算工具 · <bdi>{where(v.site)}</bdi></p>
+    <Show when={items()} fallback={<p role="status">{error() ? '暂时无法读取本站工具。' : '正在读取…'}</p>}>{list =>
+      <ul><For each={list()} fallback={<li>此账号暂无获准的站点计算工具</li>}>
+        {item => <li><bdi>{item}</bdi></li>}
+      </For></ul>
+    }</Show>
+  </section>;
 }
 
 export function RemoteBody(props: Props & { shell: StudioShellProps; add: () => void }) {
@@ -261,13 +307,14 @@ export function RemoteBody(props: Props & { shell: StudioShellProps; add: () => 
         </Show>
       </div>
     }>{_key => <>
-      <Show when={h.panel() === 'chat'}><RemoteConversation hub={h}/></Show>
+      <Show when={h.panel() === 'chat'}><RemoteConversation hub={h} workspace={props.shell.workspace}/></Show>
       <Show when={h.panel() === 'files' || h.panel() === 'jobs'}>
         <Show keyed when={JSON.stringify([h.panel(), props.shell.workspace])}>{_id =>
           <Tools hub={h} view={h.view()!} workspace={props.shell.workspace} name={props.shell.workspaceLabel || props.shell.workspace}/>
         }</Show>
       </Show>
-      <Show when={h.panel() === 'research'}>
+      <Show when={h.panel() === 'mcp'}><StationTools hub={h}/></Show>
+      <Show when={['research', 'library', 'wiki', 'evidence-library'].includes(h.panel())}>
         <RecentLibrary hub={h} browser={() => void browser()}/>
       </Show>
     </>}</Show>

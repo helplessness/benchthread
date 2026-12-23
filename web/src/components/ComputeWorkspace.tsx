@@ -255,7 +255,7 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
       setChecked(at);
       setNext(page.next);
       setError('');
-      if (!quiet && !focus) {
+      if (!props.desktop && !quiet && !focus) {
         const list = await client.targets();
         if (id === fetchId && !client.signal.aborted) {
           const allowed = list.filter(supportedForm);
@@ -461,7 +461,7 @@ export function StationJobs(props: Panel & { site: Location; submitRemote?: Work
             <strong>{loading() ? '正在读取任务…' : '还没有计算任务'}</strong>
             <Show when={!loading()}>
               <small>
-                {targets().length ? '在此站点提交的计算和结果会显示在这里。' : '当前账号暂无可用的计算工具。'}
+                {props.desktop ? (props.submitRemote ? '在本站会话中发起的计算会显示在这里。' : '打开对应服务器的会话发起计算。') : targets().length ? '在此站点提交的计算和结果会显示在这里。' : '当前账号暂无可用的计算工具。'}
               </small>
             </Show>
           </div>

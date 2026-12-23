@@ -59,7 +59,7 @@ function NavigationDivider(props: {value: number; onChange: (value: number) => v
 }
 
 export default function StudioShell(props: StudioShellProps & {
-  remote?: { locations: JSX.Element; tree: JSX.Element; rail: JSX.Element; title: JSX.Element;
+  remote?: { locations: JSX.Element; tree: JSX.Element; title: JSX.Element;
     body: JSX.Element; canCreate: boolean; start: () => void; search: () => void; searching: boolean; reveal: number };
   nativeTools?: JSX.Element; commandTrigger?: JSX.Element; onOpenBrowser?: () => void;
   onThemeChange?: (theme: 'light' | 'dark') => void;
@@ -91,6 +91,21 @@ export default function StudioShell(props: StudioShellProps & {
         </button>
       </div>
       <Show when={props.remoteActive} fallback={props.chatHeader}>{props.remote?.title}</Show>
+      <Show when={props.remoteActive}>
+        <div class="studio-tools wb-site-actions" aria-label="本站工具栏">
+          <button type="button" aria-disabled="true" aria-label="电脑控制" class="wb-unavailable-computer"
+            aria-description="仅本机会话可操作这台电脑" data-hint="仅本机会话可操作这台电脑">
+            <StudioGlyph name="computer" size={17}/><span>电脑控制</span>
+          </button>
+          <button type="button" aria-label="查看本站文件" data-hint={props.remotePages?.unavailable('assets') || '本站文件'}
+            aria-disabled={!!props.remotePages?.unavailable('assets')} onClick={() => props.remotePages?.open('assets')}>
+            <StudioGlyph name="file" size={17}/>
+          </button>
+          <ui.FocusButton/>
+          <button type="button" class="studio-right-toggle" aria-disabled="true" aria-label="右侧面板"
+            aria-description="本站暂未提供会话上下文面板" data-hint="本站暂未提供会话上下文面板"><StudioGlyph name="right"/></button>
+        </div>
+      </Show>
       <div class="studio-tools" hidden={props.remoteActive} data-testid="app-topbar-actions">
         <ui.Notices/>
         {props.nativeTools}
@@ -111,22 +126,21 @@ export default function StudioShell(props: StudioShellProps & {
       </div>
     </header>
     <nav class="studio-rail" aria-label="活动导航" hidden={ui.hidden('rail')}>
-      <Show when={!props.remoteActive} fallback={props.remote?.rail}>
       <Show when={ui.hidden('tree')}>
-        <button type="button" class="studio-rail-new" aria-label="新建任务" data-hint="" onClick={props.onNewSession}><StudioGlyph name="new" size={20}/></button>
+        <button type="button" class="studio-rail-new" aria-label="新建任务" data-hint="" onClick={props.remoteActive ? props.remote?.start : props.onNewSession} disabled={props.remoteActive && !props.remote?.canCreate}><StudioGlyph name="new" size={20}/></button>
       </Show>
       <For each={groups}>{group => <>
         <ui.GroupButton group={group}/>
-        <Show when={group === '扩展' && props.onOpenBrowser}><button aria-label="浏览器" data-hint="打开浏览器 · Bing 搜索" onClick={props.onOpenBrowser}><StudioGlyph name="浏览器" size={19}/><span class="studio-group-label">浏览器</span></button></Show>
+        <Show when={group === '扩展' && props.onOpenBrowser}><button aria-label="浏览器" aria-disabled={props.remoteActive || undefined} aria-description={props.remoteActive ? '仅本机会话可操作本机浏览器' : undefined}
+          data-hint={props.remoteActive ? '仅本机会话可操作本机浏览器' : '打开浏览器 · Bing 搜索'} onClick={() => { if (!props.remoteActive) props.onOpenBrowser?.(); }}><StudioGlyph name="浏览器" size={19}/><span class="studio-group-label">浏览器</span></button></Show>
       </>}</For>
-      </Show>
     </nav>
     <aside id="studio-tree" class="studio-explorer" hidden={ui.hidden('tree')} aria-label="资源与会话"
       data-fit-nav={ui.layout().navigationShare === defaultStudioLayout().navigationShare}
       style={{'--studio-navigation-share': `${ui.layout().navigationShare * 100}%`}}>
       <header>
         <Show when={!props.remoteActive} fallback={<>
-          <button type="button" class="studio-new-task" disabled={!props.remote?.canCreate} onClick={() => props.remote?.start()}><StudioGlyph name="new" size={18}/>新建会话</button>
+          <button type="button" class="studio-new-task" disabled={!props.remote?.canCreate} onClick={() => props.remote?.start()}><StudioGlyph name="new" size={18}/>新建任务</button>
           <button type="button" aria-label="搜索所有工作区的会话" aria-pressed={props.remote?.searching} onClick={() => props.remote?.search()}><StudioGlyph name="search"/></button>
         </>}>
         <button type="button" class="studio-new-task" title="新建会话，选择工作区" onClick={props.onNewSession}><StudioGlyph name="new" size={18}/>新建任务</button>
@@ -134,7 +148,7 @@ export default function StudioShell(props: StudioShellProps & {
         </Show>
       </header>
       {props.remote?.locations}
-      <Show when={!props.remoteActive && !props.remote?.searching}>
+      <Show when={!props.remote?.searching}>
       <ui.FeatureList/>
       <NavigationDivider value={ui.layout().navigationShare}
         onChange={navigationShare => ui.setLayout(previous => ({...previous, navigationShare}))} onSave={ui.save}/>
@@ -160,7 +174,7 @@ export default function StudioShell(props: StudioShellProps & {
       </>}</Show></div>
     </aside>
     <ui.Dock/>
-    <Show when={!props.remoteActive}><WorkbenchHint/></Show>
+    <WorkbenchHint/>
     {ui.divider('tree')}{ui.divider('inspector')}{ui.divider('dock')}
     <footer class="studio-status sr-only" hidden={ui.focused() || ui.settingsMode()}><span>{props.sessionTitle}</span><span>{props.status}</span><span>{desktop ? '本机工作区' : '当前账号工作区'}</span></footer>
   </ui.Frame>;

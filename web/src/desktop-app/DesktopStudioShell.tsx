@@ -1,6 +1,6 @@
 import { createSignal, createEffect, on, onCleanup, onMount } from 'solid-js';
 import { createWorkbench } from './workbench';
-import { Locations, RemoteBody, RemoteRail, RemoteTitle, RemoteTree } from './Workspaces';
+import { Locations, RemoteBody, remoteNavigation, RemoteTitle, RemoteTree } from './Workspaces';
 import StudioShell from '../components/StudioShell';
 import type { StudioShellProps } from '../components/studioControls';
 import { openDesktopBrowser } from './browserTabs';
@@ -47,13 +47,13 @@ export default function DesktopStudioShell(props: StudioShellProps) {
     onCleanup(() => window.removeEventListener('keydown', keys, true));
   });
   return <StudioShell {...props} remoteActive={!!hub.active()}
+    remotePages={remoteNavigation(hub, () => hide(n => n + 1))}
     sidebarCloseRequest={(props.sidebarCloseRequest || 0) + hub.collapsed() + closeRequest()}
     onInspectorVisibility={v => props.onInspectorVisibility?.(!hub.active() && v)}
     remote={{
       get locations() { return <Locations hub={hub} search={search} searching={searching()}/>; },
       get tree() { return <RemoteTree hub={hub} shell={props} adding={adding()} add={add} searching={searching()} close={close}/>; },
       get title() { return <RemoteTitle hub={hub} localStatus={props.status}/>; },
-      get rail() { return <RemoteRail hub={hub} close={() => hide(n => n + 1)}/>; },
       get body() { return <RemoteBody hub={hub} shell={props} add={project}/>; },
       get searching() { return searching(); }, get reveal() { return openRequest(); },
       get canCreate() { return !!hub.selected()?.data && !hub.navigating(); },

@@ -14,7 +14,7 @@ type Draft = { draft_id: string; revision: number; text: string };
 type Receipt = { request_id?: string; user_message_id?: string; status: 'accepted' | 'unknown' | 'not_found' };
 type Message = { id: string; text: string; truncated: boolean; role: 'user' | 'assistant' };
 export type Detail = Summary & {
-  draft: Draft; latest?: Receipt; chat_version: string; messages: Message[]; before: number | null;
+  draft: Draft; job?: string; latest?: Receipt; chat_version: string; messages: Message[]; before: number | null;
   models: { id: string; name: string }[]; model: string;
 };
 export type View = { site: Site; project: Project; detail: Detail; station: Location };
@@ -81,7 +81,7 @@ export function createWorkbench() {
   const [view, setView] = createSignal<View>();
   const [note, setNote] = createSignal('');
   const [navigating, setNavigating] = createSignal('');
-  const [panel, setPanel] = createSignal<'chat' | 'files' | 'jobs' | 'research'>('chat');
+  const [panel, setPanel] = createSignal<'chat' | 'files' | 'jobs' | 'research' | 'library' | 'evidence-library' | 'wiki' | 'mcp'>('chat');
   const [collapsed, closeSidebar] = createSignal(0);
   const [edit, redraw] = createSignal(0);
   const editors = new Map<string, Editor>();
@@ -165,7 +165,7 @@ export function createWorkbench() {
           recent.delete(site.binding);
           setView(); setPanel('chat'); setNote('原会话已关闭或不可访问，请重新选择。');
         }
-        if ((panel() === 'files' && !data.files) || (panel() === 'jobs' && !data.compute)) setPanel('chat');
+        if ((panel() === 'files' && !data.files) || ((panel() === 'jobs' || panel() === 'mcp') && !data.compute)) setPanel('chat');
       }
       return data;
     } catch (error) {
