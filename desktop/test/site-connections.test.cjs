@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { connections } = require('../server-connections.cjs');
 const { id } = require('../site-store.cjs');
-const { addresses, canonical } = require('../site-transport.cjs');
+const { addresses, canonical, SiteTimeout } = require('../site-transport.cjs');
 const { digest } = require('../site-callback.cjs');
 
 const A = 'https://one.test', B = 'https://two.test';
@@ -39,6 +39,7 @@ function scenario(t, options = {}) {
     };
     if (bearer) {
       if (bearer !== s.access || s.revoked) throw Object.assign(Error('revoked'), { status: 401 });
+      if (s.readFault) await s.readFault(route);
       if (route.endsWith('me')) return { user: { ...user, instance_id: s.instance, device_id: s.device } };
       if (route.endsWith('tenants')) return { current_tenant_id: s.tenant,
         tenants: [{ tenant_id: s.tenant, status: 'active', membership_status: 'active' }] };
@@ -260,6 +261,58 @@ for (const mode of ['saved', 'temporary', 'logout', 'lost']) {
     }
   });
 }
+
+for (const mode of ['identity', 'membership', 'twice', 'denied', 'logout']) {
+  test('P7-A-10 verify an acknowledged refresh with at most one extra account GET: ' + mode, async t => {
+    const f = scenario(t);
+    const id = await f.login(A);
+    const s = f.server(A);
+    const target = mode === 'membership' ? '/api/tenants' : '/api/auth/me';
+    let reads = 0;
+    const started = wait(), release = wait();
+    s.readFault = async route => {
+      if (route !== target) return;
+      ++reads;
+      if (mode === 'denied') throw Object.assign(Error('denied'), { status: 403 });
+      if (mode === 'logout') { started.resolve(); await release.promise; }
+      if (reads === 1 || mode === 'twice') throw new SiteTimeout('identity check timed out');
+    };
+    f.restart();
+    const cold = f.act('check', id);
+    if (mode === 'logout') {
+      await started.promise;
+      await f.act('logout', id);
+      release.resolve();
+    }
+    const result = (await cold).sites[0];
+    const ok = mode === 'identity' || mode === 'membership';
+    assert.equal(s.count, 1);
+    assert.equal(reads, ['denied', 'logout'].includes(mode) ? 1 : 2);
+    assert.equal(result.status, ok ? 'online' : 'reauth');
+    assert.equal(!!result.binding, ok);
+    assert.equal(result.remember, ok);
+    if (!ok) {
+      f.restart();
+      assert.equal((await f.act('check')).sites[0].status, 'reauth');
+      assert.equal(s.count, 1);
+    }
+  });
+}
+
+test('P7-A-10 one timeout budget covers both account reads, never a second refresh', async t => {
+  const f = scenario(t);
+  const id = await f.login(A);
+  const s = f.server(A);
+  const reads = [];
+  s.readFault = async route => {
+    reads.push(route);
+    if (reads.length !== 2) throw new SiteTimeout('network stalled');
+  };
+  f.restart();
+  assert.equal((await f.act('check', id)).sites[0].status, 'reauth');
+  assert.deepEqual(reads, ['/api/auth/me', '/api/auth/me', '/api/tenants']);
+  assert.equal(s.count, 1);
+});
 
 test('P1-B-8 network loss and missing revoke ACK clear current binding permanently', async t => {
   const f = scenario(t);

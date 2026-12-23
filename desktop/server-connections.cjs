@@ -1,5 +1,5 @@
 // Native account and typed workspace connections. No renderer HTTP proxy or remote page.
-const { transport, canonical, SiteError, expect } = require('./site-transport.cjs');
+const { transport, canonical, SiteError, SiteTimeout, expect } = require('./site-transport.cjs');
 const { id, isId, label, principal, same, store } = require('./site-store.cjs');
 const { listen, digest, token } = require('./site-callback.cjs');
 
@@ -125,12 +125,24 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
     } finally { opening.delete(hostname); }
   }
 
-  async function inspect(row, bearer, device, user, guard = signal) {
+  async function inspect(row, bearer, device, user, guard = signal, afterRefresh = false) {
     const options = { bearer, signal: guard };
-    const me = (await send(row.origin, '/api/auth/me', options)).user;
+    // One read retry across both identity checks after an acknowledged rotation.
+    // A lost refresh reply, a denial or a cancelled account must never be replayed.
+    let canRetry = afterRefresh;
+    async function read(route) {
+      try { return await send(row.origin, route, options); }
+      catch (error) {
+        if (!canRetry || !(error instanceof SiteTimeout)) throw error;
+        guard.throwIfAborted();
+        canRetry = false;
+        return send(row.origin, route, options);
+      }
+    }
+    const me = (await read('/api/auth/me')).user;
     expect(me?.instance_id === row.instance && me.device_id === device && same(principal(me), user), '账号或设备已变化');
     guard.throwIfAborted();
-    const membership = await send(row.origin, '/api/tenants', options);
+    const membership = await read('/api/tenants');
     expect(membership.current_tenant_id === user.tenant && membership.tenants.some(t =>
       t.tenant_id === user.tenant && t.membership_status === 'active' && t.status === 'active'), '原空间不再可用');
     return principal(me);
@@ -144,7 +156,8 @@ function connections({ root, profile, secure, open, confirm, official = OFFICIAL
       Number.isFinite(reply.expires_at) && reply.expires_at > clock() && reply.expires_at <= clock() + 360 &&
       Number.isFinite(reply.refresh_until) && reply.refresh_until >= reply.expires_at &&
       reply.refresh_until <= clock() + 31 * 86400 && same(principal(reply.user), user));
-    const subject = await inspect(row, reply.access_token, reply.device_id, user, guard);
+    const subject = await inspect(row, reply.access_token, reply.device_id, user, guard, gen > 1);
+    expect(reply.expires_at > clock(), '授权已过期，请重新登录');
     const next = { ...row, subject, device: reply.device_id, sealed: undefined, offline: false,
       live: { access: reply.access_token, expires: reply.expires_at, refresh: reply.refresh_token, generation: gen } };
     guard.throwIfAborted();

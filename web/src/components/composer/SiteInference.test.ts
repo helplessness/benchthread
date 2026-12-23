@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { selectedPixels } from './SiteImageSelection';
-import { textConsentKey } from './SiteInference';
+import { receiptSummary, textConsentKey } from './SiteInference';
 
 type Context = Parameters<typeof textConsentKey>[0];
 type View = Parameters<typeof textConsentKey>[1];
@@ -63,4 +63,16 @@ it('clips an out-of-bounds selection and never enlarges a click to a whole image
   const click = { x: 55, y: 20 };
   expect(selectedPixels(click, click, screen, size)).toEqual({ x: 10, y: 20, width: 0, height: 0 });
   expect(selectedPixels(click, { x: -1, y: 88 }, screen, size)).toEqual({ x: 0, y: 20, width: 10, height: 60 });
+});
+
+it('separates a successful remote inference from a failed local step and preserves uncertainty', () => {
+  expect(receiptSummary({ status: 'failed', reason_code: 'unavailable', remote_status: 'completed' }))
+    .toBe('站点已完成推理，本机未完成本轮操作。不会自动重发。');
+  expect(receiptSummary({ status: 'failed', reason_code: 'write_failed', remote_status: 'completed' }))
+    .toBe('站点已生成建议，本机写入失败。');
+  expect(receiptSummary({ status: 'unknown', remote_status: 'completed' }))
+    .toBe('站点已完成推理，本机结果待核实。请勿重复提交。');
+  expect(receiptSummary({ status: 'completed', remote_status: 'completed' })).toBe('已完成');
+  expect(receiptSummary({ status: 'refused', remote_status: 'completed' })).toContain('本机已拒绝');
+  expect(receiptSummary({ status: 'failed', remote_error: 'unavailable' })).not.toContain('站点已完成');
 });

@@ -36,6 +36,20 @@ const states: Record<string, string> = {
   cancelled: '已停止', unknown: '结果待核实，请勿重复提交', not_found: '暂无推理回执',
 };
 
+// The remote receipt covers the inference only. Approval and writing are local.
+export function receiptSummary(r: Receipt): string {
+  if (r.remote_status === 'completed') {
+    if (r.status === 'failed') return r.reason_code === 'write_failed'
+      ? '站点已生成建议，本机写入失败。'
+      : '站点已完成推理，本机未完成本轮操作。不会自动重发。';
+    if (r.status === 'unknown') return '站点已完成推理，本机结果待核实。请勿重复提交。';
+  }
+  const local = states[r.status] || '待核实';
+  return r.remote_status && r.remote_status !== r.status
+    ? local + ' · 站点' + (states[r.remote_status] || '待核实')
+    : local;
+}
+
 async function post<T>(name: string, data: object): Promise<T> {
   const res = await fetch('/api/desktop/inference/' + name, {
     method: 'POST', cache: 'no-store', signal: AbortSignal.timeout(63000),
@@ -230,6 +244,8 @@ export function SitePanel(props: { models: Models }) {
   const issue = () => {
     const r = m.receipt();
     if (!r || r.status === 'refused') return '';
+    if (r.remote_status === 'completed' && (r.status === 'unknown' ||
+        (r.status === 'failed' && r.reason_code === 'unavailable'))) return inspect() ? '' : receiptSummary(r);
     return errors[r.reason_code || r.remote_error || ''] || (r.status === 'unknown' ? states.unknown : '');
   };
   return <Show when={m.selected()}>{target => (
@@ -259,8 +275,7 @@ export function SitePanel(props: { models: Models }) {
         </Show>
         <Show when={inspect() && !m.blocked() && m.receipt()}>{r => (
           <div class="site-lookup break-all" role="status">
-            {states[r().status] || '待核实'}
-            <Show when={r().remote_status && r().remote_status !== r().status}> · 站点{states[r().remote_status!] || '待核实'}</Show>
+            {receiptSummary(r())}
             <Show when={r().inference_id}><span> · {r().origin} · {r().inference_id}</span></Show>
           </div>
         )}</Show>

@@ -10,6 +10,7 @@ const path = require('node:path');
 class SiteError extends Error {
   constructor(message, status) { super(message); this.status = status; }
 }
+class SiteTimeout extends SiteError {}
 function expect(ok, message = '服务器响应无法核实') {
   if (!ok) throw new SiteError(message);
 }
@@ -227,9 +228,10 @@ function transport(root, { resolve = lookup, localFixture = false } = {}) {
     } catch (error) {
       if (error instanceof SiteError) throw error;
       if (/CERT|SSL|TLS|ISSUER|SELF_SIGNED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|ERR_OSSL/.test(error?.code)) throw new SiteError('证书验证失败，请核对域名和信任链');
+      if (timer.aborted && !signal?.aborted) throw new SiteTimeout('连接站点超时，请检查网络后重试');
       throw new SiteError('暂时无法连接站点，请检查网络后重试');
     }
   };
 }
 
-module.exports = { transport, canonical, addresses, privateFile, SiteError, expect, computeRoute };
+module.exports = { transport, canonical, addresses, privateFile, SiteError, SiteTimeout, expect, computeRoute };
