@@ -19,6 +19,7 @@ from .site_identity import (actor, cleanup, fingerprint, membership, now, publis
 router = APIRouter()
 NATIVE = {"/api/devices/" + path for path in ("begin", "inspect", "exchange", "refresh", "cancel")}
 ACCESS_TTL = 300
+MAX_WORKSPACE_TTL = 7 * 86400
 DEVICE_TTL = 30 * 86400
 REQUEST_TTL = 300
 CODE_TTL = 60
@@ -130,12 +131,15 @@ def inspect(payload: dict, request: Request):
         return {"user": auth.serialize_user(user)}
 
 
-def _pair(db, user, installation, device="", *, generation=1, expiry=None):
+def _pair(db, user, installation, device="", *, generation=1, expiry=None, workspace=False):
     at = now()
     cfg = site()
     access, refresh = secret(), secret()
     refresh_until = expiry or at + DEVICE_TTL
-    access_until = min(at + ACCESS_TTL, refresh_until)
+    # This access token stays in the desktop main process. The same approval
+    # as a Web workspace is required, even on refresh of a saved device.
+    lifetime = min(auth._SESSION_TTL_SECONDS, MAX_WORKSPACE_TTL) if workspace else ACCESS_TTL
+    access_until = min(at + lifetime, refresh_until)
     params = (fingerprint("access", access), access_until, fingerprint("refresh", refresh), refresh_until, generation)
     if not device:
         device = uuid.uuid4().hex
@@ -147,7 +151,7 @@ def _pair(db, user, installation, device="", *, generation=1, expiry=None):
     return {"user": auth.serialize_user(user), "instance_id": cfg.instance, "issuer": cfg.origin,
             "audience": cfg.origin, "scope": SCOPE, "device_id": device, "generation": generation,
             "access_token": access, "refresh_token": refresh, "expires_at": access_until,
-            "refresh_until": refresh_until}
+            "refresh_until": refresh_until, **({"workspace_session": "web"} if workspace else {})}
 
 
 @router.post("/api/devices/exchange")
@@ -160,8 +164,9 @@ def exchange(payload: dict, request: Request):
         db.execute("DELETE FROM site_codes WHERE id=?", (key,))
         db.execute("""UPDATE site_devices SET access=NULL,refresh=NULL,revoked=?
              WHERE installation=? AND user=? AND revoked IS NULL""", (now(), installation, user.user_id))
-        tokens = _pair(db, user, installation)
         workspace = key == fingerprint("web-studio-code", payload["code"])
+        tokens = _pair(db, user, installation,
+                       workspace=workspace and payload.get("workspace_session") == "web")
         if workspace or key == fingerprint("studio-code", payload["code"]):
             db.execute("INSERT INTO site_studio_access VALUES (?)", (tokens["device_id"],))
         if workspace:
@@ -192,7 +197,8 @@ def refresh(payload: dict, request: Request):
                 401, "设备授权已失效")
         user = membership(db, row["user"], row["tenant"])
         require(user, 401)
-        result = _pair(db, user, row["installation"], row["id"],
+        workspace = payload.get("workspace_session") == "web" and identity.workspace_granted(db, row["id"])
+        result = _pair(db, user, row["installation"], row["id"], workspace=workspace,
                        generation=row["generation"]+1, expiry=row["refresh_until"])
         publish(db, "rotate", user.user_id, row["id"])
     return result

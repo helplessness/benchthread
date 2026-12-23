@@ -140,6 +140,27 @@ describe('installed Web selection', () => {
     }
     expect(child.postMessage).not.toHaveBeenCalled();
   });
+  it('refreshes the access deadline without navigation and keeps unrelated drafts after a deletion', async () => {
+    const {h,event,child} = await opened();
+    const frame = h.frames()[0];
+    const expiry = site.validUntil+600000;
+    station.mockResolvedValue({...response,sites:[{...site,validUntil:expiry}]});
+    await event({kind:'unreachable'});
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.reconnecting()).toBe(true);
+    expect(h.selected()?.site.validUntil).toBe(expiry);
+    await h.reconnect(site.id);
+    expect(h.reconnecting()).toBe(false);
+    expect(h.frames()[0]).toBe(frame);
+    station.mockResolvedValue({...response,workspace:{projects:[{...item,sessions:[]}]}});
+    await h.refresh(site.id);
+    expect(h.frames()[0]).toBe(frame);
+    expect(h.view()).toBeUndefined();
+    expect(child.postMessage).toHaveBeenLastCalledWith({kind:'unavailable',session_id:'one',workspace_id:'work',generation:1},url);
+    station.mockResolvedValue({...response,sites:[]});
+    await h.sync();
+    expect(h.frames()).toHaveLength(0);
+  });
   it('retires content on account change and ignores late page events', async () => {
     const {h,event} = await opened();
     station.mockResolvedValueOnce({ sites: [{ ...site, binding: 'b' }] });

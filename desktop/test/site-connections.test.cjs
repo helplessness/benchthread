@@ -81,8 +81,11 @@ function scenario(t, options = {}) {
     }
     s.access = digest(id());
     s.refresh = digest(id());
+    const workspace = s.web && body.workspace_session === 'web';
     return { user, instance_id: s.instance, issuer: origin, audience: origin, device_id: s.device, generation: s.generation,
-      access_token: s.access, refresh_token: s.refresh, expires_at: at + 300, refresh_until: at + 2000, scope: 'account' };
+      ...(workspace ? {workspace_session:'web'} : {}),
+      access_token: s.access, refresh_token: s.refresh, expires_at: at + (s.ttl || (workspace ? 604800 : 300)),
+      refresh_until: at + (workspace || s.ttl ? 2592000 : 2000), scope: 'account' };
   }
   async function post(origin, swap = {}) {
     const s = server(origin);
@@ -210,6 +213,48 @@ test('P1-B-2 three waiters rotate once, lost reply does not replay after restart
   const sites = (await f.act('check')).sites;
   assert.equal(sites.find(row => row.id === b).status, 'online');
   assert.equal(f.server(A).count, 2);
+});
+
+test('P7-A a Web workspace retains the same live grant across idle, network recovery, reads and expiry', async t => {
+  const f = scenario(t), s = f.server(A);
+  s.web = true;
+  const id = await f.login(A, false);
+  const [target] = await f.run({action:'compute-sites'});
+  const initial = s.access;
+  for (let i = 1; i <= 3; ++i) {
+    f.elapse(301);
+    s.readFault = () => { throw new SiteTimeout('interrupted'); };
+    assert.equal((await f.act('check',id)).sites[0].status, 'offline');
+    delete s.readFault;
+    const [workspace, files, models, status] = await Promise.all([
+      f.act('workspace',id,{binding:target.binding}),
+      f.run({action:'file',op:'open',target,body:{}}),
+      f.run({action:'models'}),
+      f.act('check',id),
+    ]);
+    assert.equal(workspace.workspace.projects[0].workspace_id,'demo');
+    assert.equal(status.sites[0].binding,target.binding);
+    assert.equal(files.available,true);
+    assert.ok(!models[0].error);
+    assert.equal(s.count,0);
+    assert.equal(s.access,initial);
+    assert.ok(!f.raw().includes(initial));
+  }
+  f.elapse(604800-3*301-20);
+  await Promise.all([f.act('check',id),f.act('workspace',id,{binding:target.binding}),f.run({action:'models'})]);
+  assert.equal(s.count,1);
+  assert.notEqual(s.access,initial);
+  assert.equal((await f.act('list')).sites[0].validUntil, (INITIAL+2*604800-20)*1000);
+  s.revoked = true;
+  assert.equal((await f.act('check',id)).sites[0].status,'reauth');
+});
+test('long session bounds apply only to the negotiated workspace mode', async t => {
+  const f = scenario(t);
+  f.server(A).ttl = 604800;
+  await assert.rejects(f.login(A,false));
+  f.server(B).web = true;
+  f.server(B).ttl = 8*86400;
+  await assert.rejects(f.login(B,false));
 });
 
 test('P7-A-10 requests inside the background refresh window wait for the new grant', async t => {

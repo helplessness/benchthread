@@ -6,6 +6,8 @@ const { listen, digest, token } = require('./site-callback.cjs');
 
 const DISCOVERY = '/.well-known/tcode-configuration';
 const AUTHORIZE = '/desktop-authorize';
+const WORKSPACE_SESSION = 'web';
+const MAX_WORKSPACE_SECONDS = 7 * 86400;
 // Set only in the distribution. A site cannot declare itself official.
 const OFFICIAL = null;
 const now = () => Math.floor(Date.now() / 1000);
@@ -163,11 +165,13 @@ function connections({ root, profile, secure, open, confirm, studio, official = 
   }
 
   async function pair(row, reply, user, remember, gen, guard) {
+    const workspace = reply?.workspace_session === WORKSPACE_SESSION;
+    const maxSeconds = workspace ? MAX_WORKSPACE_SECONDS : 300;
     expect(reply?.issuer === row.origin && reply.audience === row.origin && reply.instance_id === row.instance &&
       reply.scope === 'account' && reply.generation === gen && isId(reply.device_id) &&
       (gen === 1 || reply.device_id === row.device) &&
       token(reply.access_token) && token(reply.refresh_token) && reply.access_token !== reply.refresh_token &&
-      Number.isFinite(reply.expires_at) && reply.expires_at > clock() && reply.expires_at <= clock() + 360 &&
+      Number.isFinite(reply.expires_at) && reply.expires_at > clock() && reply.expires_at <= clock() + maxSeconds + 60 &&
       Number.isFinite(reply.refresh_until) && reply.refresh_until >= reply.expires_at &&
       reply.refresh_until <= clock() + 31 * 86400 && same(principal(reply.user), user));
     const next = { ...row, device: reply.device_id, sealed: undefined, pendingSave: undefined, offline: false, retryable: false,
@@ -233,7 +237,7 @@ function connections({ root, profile, secure, open, confirm, studio, official = 
       }
       active();
       const response = await request('exchange', { ...proof, installation: installation(row),
-        user_id: user.userId, tenant_id: user.tenant });
+        user_id: user.userId, tenant_id: user.tenant, workspace_session: WORKSPACE_SESSION });
       const replaced = await pair({ ...row, ...target }, response, user, remember && probeVault(), 1, guard);
       active();
       const other = row.device && row.subject?.userId !== user.userId;
@@ -288,6 +292,7 @@ function connections({ root, profile, secure, open, confirm, studio, official = 
       const result = await send(row.origin, '/api/devices/refresh', { signal: guard, body: {
         ...identity(row), device_id: row.device, user_id: row.subject.userId, tenant_id: row.subject.tenant,
         generation: value.generation, installation: installation(row), refresh_token: value.refresh,
+        workspace_session: WORKSPACE_SESSION,
       } });
       expect(rows.get(row.id) === current && !closed, invalid);
       const updated = await pair(row, result, row.subject, !!(row.sealed || row.pendingSave), value.generation + 1, guard);

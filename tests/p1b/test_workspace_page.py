@@ -4,16 +4,17 @@ import secrets
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
+from tcode_agent.server import auth, desktop_authorization as devices, site_identity
 from test_devices import Device
 from test_surface import start
 
 
-def approved(lab, owner, *, full=True):
+def approved(lab, owner, *, full=True, **extra):
     d = Device(lab, owner)
     grant = owner.call("devices/approve", request_id=d.request, tenant_id=owner.tid,
                        allow=True, workspace_access=True, web_workspace=full)
     d.material = dict(grant["fields"], redirect_uri=d.redirect, verifier=d.verifier)
-    return d.adopt(d.exchange())
+    return d.adopt(d.exchange(**extra))
 
 
 def page(d):
@@ -29,6 +30,49 @@ def context(d, headers):
     assert not attrs["user"].get("password_mode")
     return headers | {"X-TCode-Context-Version": attrs["user"]["context_version"],
                       "X-TCode-CSRF": attrs["csrf_token"]}
+
+
+def test_live_page_uses_site_login_lifetime_and_rechecks_revocation(lab, monkeypatch):
+    owner = lab.owner()
+    before = devices.now()
+    d = approved(lab, owner, workspace_session="web")
+    h = context(d, page(d))
+    with auth._connect() as db:
+        row = db.execute("SELECT created,access_until FROM site_devices WHERE id=?", (d.device,)).fetchone()
+    assert row[0] >= before
+    assert row[1] - row[0] == pytest.approx(min(auth._SESSION_TTL_SECONDS, 7 * 86400))
+    with monkeypatch.context() as clock:
+        for elapsed in (301, 601, 901, 1800):
+            clock.setattr(site_identity, "now", lambda: before + elapsed)
+            assert context(d, h) == h
+            assert d.client.get("/api/sessions", headers=h).status_code == 200
+    # A saved device can start a fresh page even after access itself expired.
+    with auth._connect() as db:
+        db.execute("UPDATE site_devices SET access_until=? WHERE id=?", (before-1, d.device))
+        db.commit()
+    assert d.client.get("/api/auth/me", headers=h).status_code == 401
+    result = d.refresh(workspace_session="web")
+    assert result.json()["workspace_session"] == "web"
+    d.adopt(result)
+    h.update(d.auth)
+    assert context(d, h) == h
+    owner.call("devices/" + d.device, "DELETE")
+    assert d.client.get("/api/sessions", headers=h).status_code == 401
+    assert d.refresh(workspace_session="web").status_code == 401
+
+
+def test_only_explicit_workspace_consent_can_request_long_session(lab, monkeypatch):
+    owner = lab.owner()
+    monkeypatch.setattr(auth, "_SESSION_TTL_SECONDS", 7200)
+    for full, requested in [(False, "web"), (True, "legacy"), (True, "web")]:
+        d = approved(lab, owner, full=full, workspace_session=requested)
+        lifetime = 7200 if full and requested == "web" else 300
+        with auth._connect() as db:
+            r = db.execute("SELECT access_until-created FROM site_devices WHERE id=?", (d.device,)).fetchone()
+        assert r[0] == pytest.approx(lifetime)
+        next_session = d.refresh(workspace_session="web").json()
+        assert (next_session.get("workspace_session") == "web") is full
+        assert next_session["expires_at"] - devices.now() == pytest.approx(7200 if full else 300, abs=3)
 
 
 def test_distinct_workspace_grant_origin_and_privilege(lab):

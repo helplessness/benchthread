@@ -101,9 +101,12 @@ export function createWorkbench() {
   function interrupt(site: Connection) {
     const prior = section(site.id)?.recovery;
     const attempt = (prior?.attempt || 0) + 1;
+    // A background page may have advanced the session since the tree was
+    // last touched. Read the current deadline locally, without a network probe.
+    if (!prior && site.binding) void sync();
     patch(site, { loading: false, error: '', recovery: {
-      attempt, due: Date.now() + Math.min(30000, 1500 * 2 ** Math.min(5, attempt - 1)),
-      until: Math.min(prior?.until ?? Date.now() + 60000, site.validUntil || Date.now()),
+      attempt, due: Date.now() + Math.min(8000, 1500 * 2 ** Math.min(3, attempt - 1)),
+      until: prior?.until ?? Date.now() + 90000,
     } });
   }
 
@@ -118,9 +121,17 @@ export function createWorkbench() {
         patch(site, { data, loading: false, error: '', locked: false, recovery: undefined });
       const v = view();
       if (v?.site.binding === site.binding && !locate(data, v.detail)) {
-        const f = frameFor(site);
-        if (f) release(f);
-        setView(); setNote('原会话已不可用，请重新选择。');
+        const frame = frameFor(site);
+        const sameProject = data.projects.some(p => p.workspace_id === v.detail.workspace_id && p.generation === v.detail.generation);
+        // Archiving or deleting one conversation must not unmount the Web
+        // app and throw away every other session's in-memory attachments.
+        if (frame && sameProject) post(frame, { kind: 'unavailable', ...target(v.detail) });
+        else if (frame) release(frame);
+        batch(() => {
+          setView();
+          setEmpty(frame && sameProject ? site.binding : '');
+          if (!sameProject) setNote('原项目已不可用，请重新选择。');
+        });
       }
       return data;
     } catch (error) {
@@ -156,8 +167,8 @@ export function createWorkbench() {
     const list = result.sites;
     for (const prior of groups()) {
       const next = list.find(s => s.id === prior.site.id);
-      if (!next || next.binding !== prior.site.binding || next.status === 'review' || next.status === 'reauth' ||
-          (next.status === 'offline' && !next.retryable)) {
+      if (prior.site.binding && (!next || next.binding !== prior.site.binding || next.status === 'review' || next.status === 'reauth' ||
+          (next.status === 'offline' && !next.retryable))) {
         retire(prior.site.id, '连接身份已变化，请重新登录或选择会话。');
         if (!next && prior.site.id === active()) local();
       }
@@ -271,6 +282,9 @@ export function createWorkbench() {
     } else if (data.kind === 'startup-failed' && !f.ready) {
       release(f);
       if (pending?.frame === f) endNavigation('站点暂时无法连接，请稍后重试。');
+    } else if (data.kind === 'unreachable') {
+      const group = section(s.id);
+      if (group && !group.recovery) interrupt(group.site);
     } else if (data.kind === 'retired') {
       retire(s.id, '当前登录已失效，请重新连接。'); void sync(s.id);
     } else if (data.kind === 'opened' && pending?.frame === f && pending.seq === data.request) {
@@ -311,7 +325,7 @@ export function createWorkbench() {
     const timer = window.setInterval(() => {
       for (const { site, recovery } of groups()) {
         if (!recovery) continue;
-        if (recovery.until <= Date.now() && !section(site.id)?.locked) {
+        if (Math.min(recovery.until, site.validUntil ?? recovery.until) <= Date.now() && !section(site.id)?.locked) {
           // Conceal private content during an extended outage. A transient
           // network failure is not an identity change; keep the editor alive.
           patch(site, { locked: true, data: undefined });

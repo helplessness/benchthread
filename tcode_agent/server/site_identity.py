@@ -306,14 +306,19 @@ def resolve(db, key, *, device=False):
         return Principal(user, key, version(db, key, user), row[2] if device else "")
 
 
+def workspace_granted(db, device):
+    return db.execute("""SELECT 1 FROM site_studio_access a
+        JOIN site_ephemeral s ON s.session=a.device AND s.purpose='web-workspace'
+        WHERE a.device=? AND s.id=? AND s.expires>?""",
+        (device, fingerprint("web-workspace", device), now())).fetchone() is not None
+
+
 def workspace_principal(db, device, key):
     """A page lives across token rotation, never across revocation or re-pairing."""
-    row = db.execute("""SELECT d.user,d.tenant FROM site_devices d
-        JOIN site_studio_access a ON a.device=d.id
-        JOIN site_ephemeral s ON s.session=d.id AND s.purpose='web-workspace'
-        WHERE d.id=? AND d.revoked IS NULL AND d.access IS NOT NULL
-        AND d.access_until>? AND d.refresh_until>? AND s.id=? AND s.expires>?""",
-        (device, now(), now(), fingerprint("web-workspace", device), now())).fetchone()
+    if not workspace_granted(db, device):
+        return None
+    row = db.execute("""SELECT user,tenant FROM site_devices WHERE id=? AND revoked IS NULL
+        AND access IS NOT NULL AND access_until>? AND refresh_until>?""", (device, now(), now())).fetchone()
     user = membership(db, row[0], row[1]) if row else None
     if user:
         return Principal(user, key, version(db, key, user), workspace_device=device)

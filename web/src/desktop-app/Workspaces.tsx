@@ -39,10 +39,10 @@ export function SiteViews(props: { hub: Workbench }) {
         <button type="button" class="wb-link" onClick={manage}>管理连接</button>
       </div>
     </Show>
-    <Show when={h.view() && !h.selected()?.locked && (h.reconnecting() || h.active() === h.noteSite() && h.note() || h.navigating())}>
+    <Show when={h.view() && !h.selected()?.locked && !h.reconnecting() && (h.active() === h.noteSite() && h.note() || h.navigating())}>
       <div class="wb-feedback" role="status">
-        {h.reconnecting() ? '正在重连' : h.note() || '正在打开会话…'}
-        <Show when={h.note() && !h.reconnecting()}>
+        {h.note() || '正在打开会话…'}
+        <Show when={h.note()}>
           <button type="button" aria-label="关闭提示" onClick={() => h.setNote('')}><StudioGlyph name="close" size={14}/></button>
         </Show>
       </div>

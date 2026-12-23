@@ -54,6 +54,12 @@ export function bindWorkspace(props: {
       return;
     }
     if (!selected || opening) return;
+    if (data.kind === 'unavailable' && current() === JSON.stringify([data.session_id, data.workspace_id, data.generation])) {
+      receipt = undefined;
+      deliver();
+      sessionStore.deleteSession(data.session_id);
+      return;
+    }
     if (data.kind === 'manage' && receipt !== undefined && receipt === data.request &&
         current() === JSON.stringify([data.session_id, data.workspace_id, data.generation]) &&
         ['rename','archive','delete','research'].includes(data.action)) {

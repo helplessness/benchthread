@@ -130,6 +130,7 @@ export async function startSite() {
     return values;
   };
 
+  let outage = 0;
   // One API boundary for all feature modules including uploads, delayed
   // form submits and the single-use socket ticket. Never retry a mutation.
   window.fetch = async (input, init) => {
@@ -139,6 +140,7 @@ export async function startSite() {
     if (ended || changing?.stale) throw Error('此页面已过期');
     const method = (init?.method || request?.method || 'GET').toUpperCase();
     const write = !['GET', 'HEAD'].includes(method);
+    if (write && installedOwner && outage) throw Error('连接正在恢复，草稿仍在本页');
     if (write && changing) {
       if (changing.sent) throw Error('正在核对账号和空间，请稍候');
       changing.sent = true;
@@ -166,14 +168,17 @@ export async function startSite() {
     if (!installedOwner || ended) return;
     if (online) {
       verified = Date.now();
-      delete document.documentElement.dataset.reconnecting;
+      outage = 0;
       window.clearTimeout(retry); retry = 0;
       shield();
     } else {
       // The page has its own device and volatile identity. Focus and occasional
       // timeouts must not replace the entire conversation or remount its editor.
-      document.documentElement.dataset.reconnecting = '正在重连';
-      const stale = Date.now() - verified > 60000;
+      if (!outage) {
+        outage = Date.now();
+        tellShell({kind: 'unreachable'});
+      }
+      const stale = Date.now() - outage >= 90000;
       if (stale) shield('正在恢复连接…');
       if (!retry) retry = window.setTimeout(() => { retry = 0; void verify(); }, stale ? 10000 : 2500);
     }
@@ -181,7 +186,7 @@ export async function startSite() {
   async function verify(resuming = false) {
     if (ended || !version || changing?.stale) return;
     if (resuming && !installedOwner) shield('正在核对当前账号和空间…');
-    if (resuming && installedOwner && !document.body.inert && Date.now() - verified < 10000) return;
+    if (resuming && installedOwner && !outage && Date.now() - verified < 10000) return;
     if (document.hidden || checking) return;
     checking = (async () => {
       try {

@@ -92,9 +92,3 @@ html[data-checking-site]::before { content: attr(data-checking-site); }
 .site-integrations .site-row > span { flex: 1 1 170px; overflow-wrap: anywhere; }
 .site-integrations .site-row > label { min-width: 0; max-width: 100%; }
 .site-integrations .site-row > label:first-child { flex: 1 1 200px; }
-
-html[data-reconnecting]::before {
-  content:attr(data-reconnecting); position:fixed; left:50%; top:64px; transform:translateX(-50%);
-  z-index:1000; font-size:12px; padding:4px 10px; border-radius:14px;
-  color:var(--bench-muted); background:var(--bench-panel); pointer-events:none;
-}
