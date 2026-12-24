@@ -61,6 +61,7 @@ function NavigationDivider(props: {value: number; onChange: (value: number) => v
 export default function StudioShell(props: StudioShellProps & {
   remote?: { body: JSX.Element; canCreate: boolean; start: () => void; search: () => void; reveal: number };
   nativeTools?: JSX.Element; commandTrigger?: JSX.Element; onOpenBrowser?: () => void;
+  onOpenTaskBoard?: () => void;
   onThemeChange?: (theme: 'light' | 'dark') => void;
 }) {
   const desktop = useClientPlatform().surface === 'desktop';
@@ -82,6 +83,12 @@ export default function StudioShell(props: StudioShellProps & {
     <header class="studio-topbar" hidden={ui.settingsMode()}>
       <div class="studio-identity">
         <ui.Brand/>
+        <Show when={props.onOpenTaskBoard}>
+          <button type="button" class="studio-all-tasks" aria-haspopup="dialog" aria-label="全部任务"
+            data-hint="全部任务 · 本机和已连接的服务器" onClick={() => props.onOpenTaskBoard?.()}>
+            <StudioGlyph name="kanban" size={17}/><span>全部任务</span>
+          </button>
+        </Show>
         <button type="button" class="studio-nav-toggle"
           aria-label={ui.hidden('tree') ? '工具与会话' : '收起资源与会话'} aria-expanded={!ui.hidden('tree')}
           data-hint={ui.hidden('tree') ? '展开工具与会话' : '收起工具与会话'}

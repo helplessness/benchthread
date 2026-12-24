@@ -21,11 +21,12 @@ const props: StudioShellProps = {
 };
 
 describe('工作区布局', () => {
-  it('全部任务只在桌面功能导航中显示一次，独立于会话列表和站点页面', () => {
+  it('全部任务只在桌面顶部显示，独立于功能导航、会话列表和站点页面', () => {
     const html = renderToString(() => <DesktopStudioShell {...props}/>);
-    const nav = html.match(/<nav[^>]*aria-label="功能导航"[^>]*>[\s\S]*?<\/nav>/)?.[0];
-    expect(nav).toMatch(/data-group="任务"[\s\S]*全部任务[\s\S]*远程计算/);
-    expect(html.match(/全部任务/g)).toHaveLength(1);
+    const header = html.match(/<header[^>]*class="studio-topbar"[\s\S]*?<\/header>/)?.[0];
+    expect(header).toMatch(/studio-identity[\s\S]*aria-label="全部任务"[\s\S]*studio-nav-toggle/);
+    expect(html.match(/aria-label="全部任务"/g)).toHaveLength(1);
+    expect(html.replace(header || '', '')).not.toContain('全部任务');
     expect(renderToString(() => <StudioShell {...props}/>)).not.toContain('全部任务');
   });
 
