@@ -54,6 +54,9 @@ const API_BASE = '';
 let activeWs: WebSocket | null = null;
 let activeWsSessionId: string | null = null;
 const activeChatSockets = new Map<string, WebSocket>();
+// A TCP connection may stay OPEN long after the server finished the turn.
+// Use the existing status poll, never a second message or a second socket.
+const siteStreams = new WeakMap<WebSocket, { last: number; idle: number; reconcile: () => Promise<void> }>();
 const activeChatRejects = new Map<string, (reason?: any) => void>();
 const cancelRequestedSessions = new Set<string>();
 const pendingGuidanceCounts = new Map<string, number>();
@@ -137,6 +140,7 @@ export function hasActiveChatSocket(sessionId?: string): boolean {
 }
 
 function unregisterChatSocket(socket: WebSocket) {
+  siteStreams.delete(socket);
   for (const [sessionId, candidate] of activeChatSockets.entries()) {
     if (candidate === socket) activeChatSockets.delete(sessionId);
   }
@@ -536,10 +540,12 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     };
     activeChatRejects.set(sessionId, settleRejected);
 
-    const syncSessionSnapshot = async (targetSessionId: string) => {
+    const syncSessionSnapshot = async (targetSessionId: string, current = () => true, userId = '') => {
       if (!targetSessionId) return false;
       const latest = await getSession(targetSessionId, { bustCache: true });
-      if (!latest || !Array.isArray(latest.messages)) return false;
+      if (!current() || !latest || latest.session_id !== targetSessionId || !Array.isArray(latest.messages)) return false;
+      if (userId && (!latest.metadata?.chat_version || latest.metadata.chat_version === chatVersion ||
+        !latest.messages.some(item => item.role === 'user' && item.id === userId))) return false;
       if (namedSite && latest.metadata?.chat_version) {
         sessionStore.setSessions(items => items.map(row => row.session_id === targetSessionId
           ? { ...row, metadata: { ...row.metadata, chat_version: latest.metadata!.chat_version } } : row));
@@ -597,6 +603,9 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     };
 
     ws.onmessage = async (event) => {
+      if (settled) return;
+      const stream = siteStreams.get(ws);
+      if (stream) { stream.last = Date.now(); stream.idle = 0; }
       try {
         const rawData: unknown = JSON.parse(event.data);
         const adaptedFrame = runtimeWebSocketAdapter.consume(rawData);
@@ -679,6 +688,27 @@ export async function sendMessage(message: string, options: SendMessageOptions =
               if (incomingSessionId === sessionId) {
                 admitted = true;
                 if (namedSite && modelCallUserId && clientRequestId && data.accepted_request_id === clientRequestId) {
+                  const siteSessionId = incomingSessionId;
+                  const identity = composerIdentity();
+                  let checking = false;
+                  const tracker = { last: Date.now(), idle: 0, reconcile: async () => {
+                    if (checking) return;
+                    const last = tracker.last;
+                    const current = () => !settled && tracker.last === last && tracker.idle >= 2
+                      && composerIdentity() === identity && activeChatSockets.get(siteSessionId) === ws
+                      && siteStreams.get(ws) === tracker;
+                    checking = true;
+                    try {
+                      if (!await syncSessionSnapshot(siteSessionId, current, modelCallUserId) || !current()) return;
+                      sessionStore.setSessionIsRunning(siteSessionId, false);
+                      sessionStore.setSessionRunningTool(siteSessionId, null);
+                      sessionStore.setSessionStatus(siteSessionId, '');
+                      closeDisposition = 'terminal';
+                      settleResolved();
+                      ws.close();
+                    } finally { checking = false; }
+                  } };
+                  siteStreams.set(ws, tracker);
                   options.onSiteAdmission?.();
                 }
               }
@@ -1597,6 +1627,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     };
 
     ws.onerror = (error) => {
+      if (settled) return;
       console.error('WebSocket error:', error);
       socketErrored = true;
       const targetSessionId = socketSessionId;
@@ -2130,12 +2161,15 @@ export async function getChatRuntimeStatus(sessionId: string): Promise<ChatRunti
   const identity = untrack(composerIdentity);
   const pollKey = JSON.stringify([identity, sessionId]);
   const poll = Symbol();
+  const socket = activeChatSockets.get(sessionId);
+  const tracker = socket && siteStreams.get(socket);
+  const last = tracker?.last;
   latestPermissionPoll.set(pollKey, poll);
   try {
     const resp = await fetch(`${API_BASE}/api/chat/status/${encodeURIComponent(sessionId)}`);
     if (!resp.ok) return null;
     const data = await resp.json();
-    if (composerIdentity() !== identity) return null;
+    if (composerIdentity() !== identity || (data.session_id && data.session_id !== sessionId)) return null;
     if (latestPermissionPoll.get(pollKey) === poll && 'active_desktop_permission_mode' in data) {
       sessionStore.setSessionDesktopApprovalStatus(sessionId, data.permission_review ?? null,
         data.active_desktop_permission_mode ?? null);
@@ -2218,6 +2252,12 @@ export async function getChatRuntimeStatus(sessionId: string): Promise<ChatRunti
       Boolean(normalized.guidance_worker_active),
       Boolean(normalized.pending_guidance_interrupt),
     );
+    if (tracker && tracker.last === last && latestPermissionPoll.get(pollKey) === poll &&
+        activeChatSockets.get(sessionId) === socket && data.session_id === sessionId) {
+      if (normalized.running || data.chat_running !== false || data.permission_request || data.question_request ||
+          normalized.question_requests?.length || normalized.pending_guidance_count || normalized.guidance_worker_active) tracker.idle = 0;
+      else if (Date.now() - tracker.last > 8000 && ++tracker.idle >= 2) void tracker.reconcile().catch(() => {});
+    }
     return normalized;
   } catch {
     return null;

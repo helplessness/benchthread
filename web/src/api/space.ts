@@ -62,7 +62,25 @@ export async function stations(workspace: string, desktop: boolean): Promise<Sta
     tenant: user.tenant_name || user.tenant_id, account: user.email }];
 }
 
-// Retry only the read-only list. Upload, delete and task submission never pass here.
+export function networkFailure(error: unknown) {
+  return error instanceof TypeError ||
+    error instanceof DOMException && ['NetworkError', 'TimeoutError'].includes(error.name);
+}
+
+// A retry here must be an observation (open, inspect, receipt or list).
+export async function readSite<T>(signal: AbortSignal, read: (guard: AbortSignal) => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; ++attempt) {
+    signal.throwIfAborted();
+    try {
+      const value = await read(AbortSignal.any([signal, AbortSignal.timeout(9000)]));
+      signal.throwIfAborted();
+      return value;
+    } catch (error) {
+      if (signal.aborted || attempt || !networkFailure(error)) throw error;
+    }
+  }
+}
+
 export async function listSiteFiles(workspace: string, station: Station, offset: number,
   signal: AbortSignal, recovering: () => void): Promise<Page> {
   const until = Date.now() + 90000;
@@ -75,8 +93,7 @@ export async function listSiteFiles(workspace: string, station: Station, offset:
       signal.throwIfAborted();
       return await client.list(offset);
     } catch (cause) {
-      if (signal.aborted || Date.now() >= until ||
-        !(cause instanceof TypeError || (cause instanceof DOMException && cause.name === 'NetworkError'))) throw cause;
+      if (signal.aborted || Date.now() >= until || !networkFailure(cause)) throw cause;
     } finally {
       signal.removeEventListener('abort', client.close);
       client.close();
@@ -119,6 +136,9 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
   };
   const site = async <T>(op: string, values = {}): Promise<T> => {
     const data = op === 'open' ? values : { ...values, binding };
+    if (op === 'open' || op === 'receipt') {
+      return readSite(signal, async guard => (await post(base + op, data, guard)).json());
+    }
     return (await post(base + op, data, signal)).json();
   };
   const call = desktop ? local : site;
@@ -130,24 +150,49 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
     // Reselecting the same file after a lost response recovers its exact receipt.
     let id = await sha(new TextEncoder().encode(JSON.stringify([binding, manifest])).buffer);
     type Reservation = { id: string; state: string; received: number[]; manifest?: Receipt['manifest']; ref?: Entry['ref'] };
-    let entry = await site<Reservation>('reserve', { manifest, id });
+    // A missing ACK is not permission to repeat a write. Recover exactly
+    // this owner's deterministic transfer and its committed byte offset.
+    const recover = async (error: unknown) => {
+      if (signal.aborted || !networkFailure(error)) throw error;
+      const saved = await site<Reservation>('receipt', { id });
+      verify(saved.id === id);
+      return saved;
+    };
+    const reserve = () => site<Reservation>('reserve', { manifest, id }).catch(recover);
+    let entry = await reserve();
     for (let i = 0; i < 32 && ['deleted', 'abandoned'].includes(entry.state); i++) {
       id = await sha(new TextEncoder().encode(id).buffer);
-      entry = await site<Reservation>('reserve', { manifest, id });
+      entry = await reserve();
     }
     if (['deleted', 'abandoned'].includes(entry.state)) throw Error('请换一个保存名称后重试');
     if (entry.state === 'receiving') {
       let offset = entry.received[0];
       verify(Number.isSafeInteger(offset) && offset >= 0 && offset <= file.size);
       progress(offset);
+      let step = segment, stalled = 0;
       while (offset < file.size) {
-        const bytes = file.slice(offset, offset + segment);
-        const reply = await post(base + 'part', bytes, signal, [binding, id, 0, offset].join('.'));
+        const bytes = file.slice(offset, offset + step);
+        try {
+          const reply = await post(base + 'part', bytes, signal, [binding, id, 0, offset].join('.'));
+          const ack = await reply.json();
+          verify(ack.id === id && ack.received === offset + bytes.size);
+        } catch (error) {
+          const saved = await recover(error);
+          if (saved.state === 'sealed') { entry = saved; break; }
+          verify(saved.state === 'receiving' && saved.received.length === 1);
+          const received = saved.received[0];
+          if (received === offset && stalled++ < 2) {
+            step = Math.max(1024, Math.floor(bytes.size / 2));
+            continue;
+          }
+          verify(received === offset + bytes.size);
+        }
         offset += bytes.size;
-        verify((await reply.json()).received === offset);
+        stalled = 0;
+        step = Math.min(segment, step * 2);
         progress(offset);
       }
-      entry = await site<Reservation>('seal', { id });
+      if (entry.state !== 'sealed') entry = await site<Reservation>('seal', { id }).catch(recover);
     }
     verify(entry.id === id && entry.state === 'sealed' && entry.manifest?.files[0]?.sha256 === checksum);
     return entry.ref;

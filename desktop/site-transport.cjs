@@ -148,7 +148,7 @@ function candidate(url, peer) {
 }
 
 function pinnedAgent(root, url, ip, ca, keepAlive, pin) {
-  const agent = new https.Agent({ keepAlive, maxFreeSockets: 2, maxCachedSessions: 0 });
+  const agent = new https.Agent({ keepAlive, maxFreeSockets: 4, maxCachedSessions: 0 });
   agent.createConnection = (options, done) => {
     const signal = options.connectGuard;
     const pinned = new BlockList();
@@ -156,7 +156,7 @@ function pinnedAgent(root, url, ip, ca, keepAlive, pin) {
     pinned.addAddress(ip, kind);
     const matches = socket => socket.remoteAddress && pinned.check(socket.remoteAddress, kind);
     const expected = pin && keyId(pin);
-    const connect = (leaf, renewed = false) => {
+    const connect = (leaf, renewed = false, retried = false) => {
       if (signal.aborted) return done(signal.reason);
       const socket = tls.connect({
         host: ip, port: Number(url.port || 443), servername: isIP(url.hostname) ? undefined : url.hostname,
@@ -170,9 +170,20 @@ function pinnedAgent(root, url, ip, ca, keepAlive, pin) {
       socket.prependOnceListener('secure', () => {
         if (matches(socket)) peer = socket.getPeerCertificate(true);
       });
+      // One replacement handshake on a stalled LAN path. The HTTP client
+      // has no socket until done() so even a pending upload is never replayed.
+      let completed = false;
+      const expire = !retried && isIP(url.hostname) ? setTimeout(() => {
+        if (!completed && !peer && !signal.aborted)
+          socket.destroy(Object.assign(new Error('connect timeout'), { code: 'ETIMEDOUT' }));
+      }, 4500) : undefined;
       const abort = () => socket.destroy(new Error('aborted'));
       const failure = error => {
+        completed = true;
+        clearTimeout(expire);
         signal.removeEventListener('abort', abort);
+        if (!retried && !signal.aborted && !peer && isIP(url.hostname) &&
+            ['ETIMEDOUT', 'ECONNRESET', 'EPIPE'].includes(error.code)) return connect(leaf, renewed, true);
         if (!ca && !signal.aborted && untrusted.has(error.code)) {
           const next = candidate(url, peer);
           if (next) {
@@ -187,6 +198,8 @@ function pinnedAgent(root, url, ip, ca, keepAlive, pin) {
       signal.addEventListener('abort', abort, { once: true });
       if (signal.aborted) abort();
       socket.once('secureConnect', () => {
+        if (completed) return;
+        clearTimeout(expire);
         if (!socket.authorized || !matches(socket)) {
           socket.destroy(new SiteError('站点证书或网络目标无法核实'));
           return;
@@ -214,8 +227,11 @@ function pinnedAgent(root, url, ip, ca, keepAlive, pin) {
             }
           }
         }
+        completed = true;
         signal.removeEventListener('abort', abort);
         socket.off('error', failure);
+        // Keep records below the typical tunneled LAN packet size.
+        if (isIP(url.hostname)) socket.setMaxSendFragment?.(1024);
         done(null, socket);
       });
     };
@@ -226,7 +242,8 @@ function pinnedAgent(root, url, ip, ca, keepAlive, pin) {
     agent.keepSocketAlive = socket => {
       const until = Date.parse(socket.getPeerCertificate()?.valid_to);
       if (!(until > Date.now() + 30000) || !keep(socket)) return false;
-      socket.setTimeout(14000);
+      // Avoid selecting an idle socket that the Web server closes at 5 s.
+      socket.setTimeout(3500);
       return true;
     };
   }

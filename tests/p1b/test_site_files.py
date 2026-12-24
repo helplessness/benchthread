@@ -118,6 +118,34 @@ def test_policy_rechecked_between_parts_and_after_regrant(sites, tmp_path):
         assert operation(a, 'read', binding=revision, ref=ref, index=0, offset=0) == b'secret'
 
 
+def test_studio_reopen_recovers_transfer_on_same_device_only(sites):
+    from types import SimpleNamespace
+    from test_workspace_page import signed_in, page, context
+
+    def window(device):
+        return SimpleNamespace(client=device.client, headers=context(device, page(device)))
+
+    with sites(TCODE_SITE_FILES='lab') as s:
+        owner = s.owner()
+        device, other = signed_in(s, owner), signed_in(s, owner)
+        first = window(device)
+        info = reserve(first, b'1234')
+        operation(first, 'part', **info, body=b'12', index=0, offset=0)
+        reopened = window(device)
+        assert reopened.headers['X-TCode-Studio'] != first.headers['X-TCode-Studio']
+        assert operation(reopened, 'open')['binding'] == info['binding']
+        assert operation(reopened, 'receipt', **info)['received'] == [2]
+        foreign = window(other)
+        foreign_binding = operation(foreign, 'open')['binding']
+        assert foreign_binding != info['binding']
+        operation(foreign, 'receipt', 403, binding=foreign_binding, id=info['id'])
+        operation(reopened, 'part', **info, body=b'34', index=0, offset=2)
+        ref = operation(reopened, 'seal', **info)['ref']
+        assert operation(reopened, 'read', binding=info['binding'], ref=ref, index=0, offset=0) == b'1234'
+        owner.call('devices/' + device.device, 'DELETE')
+        operation(reopened, 'receipt', 401, **info)
+
+
 def test_two_devices_reconnect_and_revoke_only_one(sites):
     import concurrent.futures
     with sites(TCODE_SITE_FILES='lab') as s:

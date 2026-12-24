@@ -169,9 +169,14 @@ def _resolve(principal, token="", *, scheduler=False, task_owner=None):
     def check():
         require(_authority(service, tenant, user, principal) == (mode, auth_version), 403, "文件授权已变化")
 
-    # A refreshed access token keeps the same device, while a new login has a
-    # new device or Web session. A worker is independent of the user's browser.
-    channel = "job" if token or task_owner else (principal.device or principal.key)
+    # A restored desktop page has a new CSRF key but is still the same login.
+    # Scope its transfers to that device, separately from native transfers.
+    if token or task_owner:
+        channel = "job"
+    elif getattr(principal, "workspace_device", ""):
+        channel = "studio:" + principal.workspace_device
+    else:
+        channel = principal.device or principal.key
     def check_job(execution, job):
         from .compute.worker import guard
         guard((issuer.instance, tenant, user), execution, job)

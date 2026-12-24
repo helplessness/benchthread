@@ -20,6 +20,19 @@ const target = (s: Selection) => ({ workspace_id: s.workspace_id, generation: s.
 const locate = (data: Index | undefined, s: Selection) => data?.projects.find(p =>
   p.workspace_id === s.workspace_id && p.generation === s.generation && p.sessions.some(item => item.session_id === s.session_id));
 
+// Same sorted, scalar-only create command as server/workbench.py. A hash is
+// only a lookup key: the caller still needs the current owner's verified list.
+async function createdSession(site: Site, project: ProjectRef, operation_id: string, data?: Index) {
+  const { workspace_id, generation } = project;
+  const entries = data?.projects.find(p => p.workspace_id === workspace_id && p.generation === generation);
+  if (!entries || !site.subject.userId) return;
+  const key = JSON.stringify([site.instance, site.subject.userId, site.subject.tenant,
+    { action: 'create', generation, operation_id, workspace_id }]);
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
+  const id = 'site-' + Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+  return entries.sessions.find(item => item.session_id === id);
+}
+
 async function request<T>(site: Site, command?: Record<string, unknown>): Promise<T> {
   const result = await desktop?.siteAccount?.({ action: 'workspace', id: site.id, binding: site.binding, command });
   if (!result || result.error || !result.sites?.some(s => s.id === site.id && s.binding === site.binding))
@@ -47,7 +60,7 @@ export function createWorkbench() {
   const recovering = new Set<string>();
   const updates = new Map<string, number>();
   const checked = new Map<string, number>();
-  let pending: { seq: number; frame: Frame; item: Summary; action?: SessionCommand; timer: number } | undefined;
+  let pending: { seq: number; frame: Frame; item: Summary; action?: SessionCommand; timer: number; until: number } | undefined;
   let lifecycle = 0, navigation = 0, closed = false, dark = false;
   const section = (id: string) => groups().find(g => g.site.id === id);
   const selected = () => section(active());
@@ -67,7 +80,10 @@ export function createWorkbench() {
   }
   function endNavigation(message = '') {
     ++navigation;
-    if (pending) clearTimeout(pending.timer);
+    if (pending) {
+      clearTimeout(pending.timer);
+      if (pending.frame.ready) post(pending.frame, { kind: 'cancel-open', request: pending.seq });
+    }
     pending = undefined;
     batch(() => { setNote(message); setNavigating(''); });
   }
@@ -178,7 +194,7 @@ export function createWorkbench() {
   }
   async function sync(check?: string) {
     const seq = ++lifecycle;
-    const result = await desktop?.siteAccount?.({ action: check ? 'check' : 'list', id: check }).catch(() => undefined);
+    const result = await desktop?.siteAccount?.({ action: check ? 'check' : 'list', id: check, background: true }).catch(() => undefined);
     if (closed || lifecycle !== seq || !result?.sites) return;
     const list = result.sites;
     for (const prior of groups()) {
@@ -215,7 +231,7 @@ export function createWorkbench() {
 
   const sendOpen = () => {
     if (!pending?.frame.ready) return;
-    post(pending.frame, { kind: 'open', request: pending.seq, ...target(pending.item) });
+    post(pending.frame, { kind: 'open', request: pending.seq, until: pending.until, ...target(pending.item) });
   };
   async function open(id: string, item: Summary, action?: SessionCommand) {
     const entry = section(id);
@@ -232,6 +248,7 @@ export function createWorkbench() {
         frame = { site, url: result.page, ready: false };
         setFrames(prev => [...prev, frame!]);
       }
+      const until = Date.now() + 44000;
       const timer = window.setTimeout(() => {
         if (seq !== navigation) return;
         // An interrupted bootstrap has no listener for the next selection.
@@ -239,7 +256,7 @@ export function createWorkbench() {
         if (frame && !frame.ready) release(frame);
         endNavigation('打开较慢，请检查连接后重新选择会话。');
       }, 45000);
-      pending = { seq, frame, item, action, timer };
+      pending = { seq, frame, item, action, timer, until };
       sendOpen();
     } catch (e) {
       if (seq === navigation) endNavigation(e instanceof Error ? e.message : '无法打开本站工作区');
@@ -251,6 +268,7 @@ export function createWorkbench() {
     if (!group?.data || group.recovery || !usable(group.site) || navigating()) return;
     const site = group.site;
     const seq = ++navigation;
+    let operation = '';
     setNavigating(id); setNote('');
     try {
       if (!project && name?.trim()) {
@@ -260,17 +278,28 @@ export function createWorkbench() {
         if (!project && bound(site) && navigation === seq) setNote('项目已创建，请刷新列表。');
       }
       if (!project || !bound(site) || navigation !== seq) return;
+      operation = crypto.randomUUID().replace(/-/g, '');
       const created = await request<Summary>(site, { action: 'create', workspace_id: project.workspace_id,
-        generation: project.generation, operation_id: crypto.randomUUID().replace(/-/g, '') });
+        generation: project.generation, operation_id: operation });
       const data = await refresh(id, true, true);
       if (!bound(site) || seq !== navigation) return;
       if (locate(data, created)) await open(id, created);
       else setNote('会话已创建，请刷新列表。');
     } catch (e) {
       if (!bound(site) || seq !== navigation) return;
-      const error = e as { status?: number; message?: string };
-      setNote(error.status && error.status < 500 ? error.message || '新建失败' : '未收到创建回执，请先核对列表，避免重复创建。');
-      await refresh(id, true, true);
+      const error = e as { status?: number; message?: string; retryable?: boolean };
+      if (error.status && error.status < 500 && !error.retryable) {
+        setNote(error.message || '新建失败');
+        await refresh(id, true, true);
+        return;
+      }
+      // The server may already have accepted the write. Look it up without
+      // issuing another create or guessing from the latest project/title.
+      const data = await refresh(id, true, true);
+      const found = project && operation && await createdSession(site, project, operation, data);
+      if (!bound(site) || seq !== navigation) return;
+      if (found) await open(id, found);
+      else setNote('未确认创建结果，请先查看会话列表。');
     } finally { if (navigation === seq) setNavigating(''); }
   }
 
@@ -305,6 +334,8 @@ export function createWorkbench() {
       retire(s.id, '当前登录已失效，请重新连接。'); void sync(s.id);
     } else if (data.kind === 'opened' && pending?.frame === f && pending.seq === data.request) {
       const op = pending;
+      clearTimeout(op.timer);
+      pending = undefined;
       if (data.ok === true && select(s, op.item)) {
         endNavigation();
         if (op.action) post(f, { kind: 'manage', request: op.seq, ...target(op.item), action: op.action });

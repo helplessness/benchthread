@@ -70,7 +70,7 @@ export function sessionFromDetail(data: SessionDetailView): Session {
 type OpenOptions = {
   // A selection in the desktop's combined tree comes from a different
   // catalogue snapshot. Check the real Web detail before changing selection.
-  station?: { workspace_id: string; generation: number };
+  station?: { workspace_id: string; generation: number; signal?: AbortSignal; until?: number };
   hydrate?: boolean;
   // Draft changes and links from the research center require a fresh server
   // record matching the exact target shown in the preview before navigating.
@@ -103,8 +103,9 @@ export function createSessionNavigator(
     }
     try {
       let unavailable = false;
-      const data = await getSession(id, { bustCache: true, onUnavailable: () => { unavailable = true; } });
-      if (!valid()) return false;
+      const station = options.station;
+      const data = await getSession(id, { bustCache: true, signal: station?.signal, onUnavailable: () => { unavailable = true; } });
+      if (!valid() || station?.signal?.aborted || (station?.until !== undefined && Date.now() >= station.until)) return false;
       if (options.expected || options.station) {
         if (initial !== sessionStore.currentSessionId()) return false;
       } else if ((!options.hydrate || initial) && sessionStore.currentSessionId() !== id ||

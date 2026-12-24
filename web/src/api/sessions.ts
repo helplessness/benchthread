@@ -194,13 +194,14 @@ export async function getUsageActivity(): Promise<UsageActivityDay[]> {
 
 export async function getSession(
   sessionId: string,
-  options: { includeToolMessages?: boolean; bustCache?: boolean; onUnavailable?: () => void } = {},
+  options: { includeToolMessages?: boolean; bustCache?: boolean; onUnavailable?: () => void; signal?: AbortSignal } = {},
 ): Promise<SessionDetailView | null> {
   try {
     const includeToolMessages = Boolean(options.includeToolMessages);
     const cacheKey = `session:${sessionId}:${includeToolMessages ? 'with-tools' : 'default'}`;
     const load = async () => {
-      const resp = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}`);
+      const url = `${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}`;
+      const resp = await (options.signal ? fetch(url, { signal: options.signal }) : fetch(url));
       if (!resp.ok) {
         if ([403, 404, 410].includes(resp.status)) options.onUnavailable?.();
         return null;
@@ -213,10 +214,10 @@ export async function getSession(
     };
     // An explicit refresh must not reuse an in-flight snapshot or the 800 ms cache.
     if (options.bustCache) invalidateSessionGetCache(sessionId);
-    if (options.onUnavailable) return await load();
+    if (options.onUnavailable || options.signal) return await load();
     return await withShortLivedGetCache(cacheKey, 800, load);
   } catch (error) {
-    console.error('Get session error:', error);
+    if (!options.signal?.aborted) console.error('Get session error:', error);
     return null;
   }
 }

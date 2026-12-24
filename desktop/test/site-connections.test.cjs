@@ -483,6 +483,7 @@ test('P1-B-5 locked vault can recover, misbound vault requires explicit reauthor
   let prompts = 0, unlocked = false;
   f.secure.isEncryptionAvailable = () => { prompts++; return unlocked; };
   for (let i = 0; i < 5; ++i) assert.equal((await f.act('check')).sites[0].status, 'offline');
+  assert.equal((await f.act('check', a, { background: true })).sites[0].status, 'offline');
   assert.equal(prompts, 1);
   assert.equal(f.server(A).count, 0);
   unlocked = true;
@@ -505,6 +506,18 @@ test('P1-B-8 removing a memory-only login after restart cannot assert server rev
   const address = await f.add(B);
   await f.act('save', address);
   assert.equal((await f.act('remove', address)).unconfirmed, false);
+});
+
+test('a recent workspace read avoids redundant probes, never an explicit revocation check', async t => {
+  const f = scenario(t);
+  const a = await f.login(A, false);
+  const { binding } = (await f.act('list')).sites[0];
+  await f.act('workspace', a, { binding });
+  const before = f.calls.length;
+  assert.equal((await f.act('check', a, { background: true })).sites[0].status, 'online');
+  assert.equal(f.calls.length, before);
+  f.server(A).revoked = true;
+  assert.equal((await f.act('check', a)).sites[0].status, 'reauth');
 });
 
 test('P6 same-name origins, cross-site bindings and late replies after logout', async t => {

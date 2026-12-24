@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { handoffText, siteTargets } from '../../api/compute';
 import { inputTypes } from '../../api/computeFiles';
-import { fileSession, listSiteFiles, stations, type Entry, type Page } from '../../api/space';
+import { fileSession, listSiteFiles, readSite, stations, type Entry, type Page } from '../../api/space';
 import { capabilities, namedSite, siteName, siteOrigin, siteScope } from '../../siteSession';
 import { sessionStore } from '../../stores/session';
 
@@ -15,6 +15,8 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
   const session = () => sessionStore.currentSessionId() || '';
   const workspace = () => sessionStore.currentSession()?.workspace_id || sessionStore.currentSession()?.workdir_name || '';
   const [review, setReview] = createSignal<Review>();
+  const [unverified, setUnverified] = createSignal<File[]>();
+  const [started, setStarted] = createSignal(false);
   const [library, setLibrary] = createSignal<Page>();
   const [message, setMessage] = createSignal('');
   const [busy, setBusy] = createSignal('');
@@ -23,6 +25,7 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
   let current: AbortController | undefined;
   const close = () => {
     current?.abort(); current = undefined;
+    setStarted(false); setUnverified();
     setReview(); setLibrary(); setBusy(''); setMessage(''); setOnlyProject(false); setPrevious([]);
   };
   const selection = createMemo(() => JSON.stringify([siteScope(), session(), workspace()]));
@@ -50,11 +53,13 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
         /[\/\\\u0000-\u001f]/.test(f.name)) || new Set(files.map(f => f.name)).size !== files.length) {
       setMessage('请选择至多 8 个名称不同、单个不超过 100 MB 的文件。'); return;
     }
+    setUnverified(files);
     await run('正在核对本站支持的文件类型…', async signal => {
-      const types = inputTypes(await siteTargets(signal));
+      const types = inputTypes(await readSite(signal, siteTargets));
       signal.throwIfAborted();
       const personal = files.filter(f => types.some(ext => f.name.toLowerCase().endsWith(ext)));
       setReview({ files, personal, project: files.filter(f => !personal.includes(f)) });
+      setUnverified();
     });
   }
 
@@ -85,6 +90,7 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
     const personal = onlyProject() ? [] : item.personal;
     const project = onlyProject() ? item.files : item.project;
     void run('正在上传…', async signal => {
+      setStarted(true);
       const entries: SiteAttachment[] = [];
       if (personal.length) {
         const client = await openSpace(signal);
@@ -109,11 +115,18 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
     });
   }
 
-  const pending = () => !!(review() || library() || busy());
+  const pending = () => !!(unverified() || review() || library() || busy());
   function Panel() {
     return <Show when={enabled()}>
       <div class="station-pick">
         <Show when={!pending()}><button type="button" onClick={() => browse()}>从本站文件选择</button></Show>
+        <Show when={!busy() && unverified()} keyed>{files =>
+          <div class="station-pick-line">
+            <bdi>{files.length === 1 ? files[0].name : `已选 ${files.length} 个文件`}</bdi>
+            <button type="button" onClick={close}>取消</button>
+            <button type="button" onClick={() => reviewFiles(files)}>重新核对</button>
+          </div>}
+        </Show>
         <Show when={review()} keyed>{r => <>
           <div class="station-pick-line">
             <strong title={siteOrigin()}>上传到 {siteName()}</strong>
@@ -126,11 +139,11 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
           </div>
           <Show when={!busy()}>
             <div class="station-pick-line">
-              <small class="station-pick-hint">待本机确认 · 尚未上传</small>
-              <Show when={r.personal.length}><button type="button" onClick={() => setOnlyProject(!onlyProject())}>
+              <small class="station-pick-hint">{started() ? '已保留选择，继续时核对进度' : '待本机确认 · 尚未上传'}</small>
+              <Show when={r.personal.length && !started()}><button type="button" onClick={() => setOnlyProject(!onlyProject())}>
                 {onlyProject() ? '按文件类型选择' : '仅存入项目'}</button></Show>
               <button type="button" onClick={close}>取消上传</button>
-              <button type="button" class="station-confirm" onClick={() => confirm(r)}>上传并添加</button>
+              <button type="button" class="station-confirm" onClick={() => confirm(r)}>{started() ? '继续上传' : '上传并添加'}</button>
             </div>
           </Show>
         </>}</Show>

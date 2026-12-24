@@ -122,7 +122,8 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
       headers: fields, signal, connectGuard: guard });
     const retry = () => forward(req, out, head, signal, true).catch(() => problem(out, 503));
     let received = false;
-    call.setTimeout(socket ? 25000 : 65000, () => call.destroy());
+    call.setTimeout(socket ? 25000 : read ? 15000 : 65000,
+      () => call.destroy(Object.assign(new Error('station timeout'), { code: 'ETIMEDOUT' })));
     call.once('error', error => {
       if (received || signal.aborted) return;
       if (read && !retried && alive() && ['ECONNRESET','ETIMEDOUT','EPIPE'].includes(error.code)) {

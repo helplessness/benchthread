@@ -38,6 +38,30 @@ describe('installed Web selection', () => {
   });
   afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
+  it.each([true, false])('resolves a lost creation receipt by the original operation only, match=%s', async match => {
+    const { h, child, confirm } = await opened();
+    const id = 'site-68ad3d874aa125e1c31a567f5c6d39c2d354190a00b27e36ebb171297399e229';
+    const uuid = vi.spyOn(crypto, 'randomUUID').mockReturnValue('44444444-4444-4444-4444-444444444444');
+    try {
+      child.postMessage.mockClear();
+      const sameTitle = { ...item, session_id: 'other' };
+      const sessions = [item, sameTitle, ...(match ? [{ ...item, session_id: id }] : [])];
+      station.mockClear().mockResolvedValueOnce({ error: 'timeout', retryable: true })
+        .mockResolvedValue({ ...response, workspace: { projects: [{ ...item, sessions }] } });
+      await h.create(site.id, item);
+      expect(station.mock.calls.map(([arg]) => arg.command?.action || 'index')).toEqual(['create', 'index']);
+      if (match) {
+        expect(child.postMessage).toHaveBeenCalledWith(expect.objectContaining({ kind:'open', session_id:id }), url);
+        await confirm();
+        expect(h.view()?.detail.session_id).toBe(id);
+        expect(h.note()).toBe('');
+      } else {
+        expect(h.view()?.detail.session_id).toBe(item.session_id);
+        expect(child.postMessage).not.toHaveBeenCalled();
+      }
+    } finally { uuid.mockRestore(); }
+  });
+
   it('requires the exact child window and origin before disclosing even a station selection', async () => {
     const {h, child,event,confirm} = await opening();
     await event(hello,'https://campus.test');
@@ -45,10 +69,12 @@ describe('installed Web selection', () => {
     expect(child.postMessage).not.toHaveBeenCalled();
     await event(hello);
     expect(child.postMessage.mock.calls.slice(-1)[0]?.[0]).toEqual({kind:'open',session_id:'one',workspace_id:'work',
-      generation:1,request:expect.any(Number)});
+      generation:1,request:expect.any(Number),until:expect.any(Number)});
     await event({kind:'opened',request:7,ok:true});
     expect(h.view()).toBeUndefined();
+    const request = child.postMessage.mock.calls.slice(-1)[0][0].request;
     h.local();
+    expect(child.postMessage).toHaveBeenLastCalledWith({kind:'cancel-open', request}, url);
     await confirm();
     expect(h.active()).toBe('');
   });

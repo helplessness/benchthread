@@ -67,6 +67,22 @@ describe('session navigation', () => {
     poll('another');
     expect(unread()).toBe('another');
   });
+  it.each(['cancel', 'timeout'])('drops a late station selection on %s even when the transport finishes', async mode => {
+    const reply = deferred();
+    vi.stubGlobal('fetch', vi.fn().mockReturnValue(reply.promise));
+    const cancel = new AbortController();
+    const home = vi.fn();
+    const nav = createSessionNavigator(() => 'owner', () => false, home);
+    const before = sessionStore.currentSessionId();
+    const read = nav.open('b', { station: {
+      workspace_id:'one', generation:1, signal:cancel.signal, until:Date.now() + (mode === 'timeout' ? -1 : 10000),
+    } });
+    if (mode === 'cancel') cancel.abort();
+    reply.finish(Response.json({ ...b, metadata: { workspace_generation:1 } }));
+    expect(await read).toBe(false);
+    expect(sessionStore.currentSessionId()).toBe(before);
+    expect(home).not.toHaveBeenCalled();
+  });
   it('suppresses an old response even when returning to the same session ID', async () => {
     const old = deferred();
     const fetch = vi.fn().mockReturnValueOnce(old.promise)

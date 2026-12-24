@@ -159,6 +159,7 @@ export async function siteTargets(signal: AbortSignal) {
   signal.throwIfAborted();
   if (!site) throw Error('站点连接已变化，请重新选择。');
   const response = await fetch('/api/v1/compute/targets', {signal, redirect: 'error', cache: 'no-store'});
+  if ([408, 502, 503, 504].includes(response.status)) throw new DOMException('当前连接较慢，文件仍保留在本机', 'NetworkError');
   if (!response.ok) throw Error('无法获取本站可用的工具');
   const data = await response.json();
   signal.throwIfAborted();

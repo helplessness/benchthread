@@ -14,6 +14,7 @@ export function bindWorkspace(props: {
   if (!installedOwner) return;
   const [command, deliver] = createSignal<StationCommand>();
   let revision = 0, opening = false, selected = false, receipt: number | undefined;
+  let lookup: { request: number; cancel: AbortController } | undefined;
   const current = createMemo(() => {
     const item = sessionStore.currentSession();
     return JSON.stringify([item?.session_id, item?.workspace_id || item?.workdir_name, item?.metadata?.workspace_generation]);
@@ -34,22 +35,36 @@ export function bindWorkspace(props: {
     if (event.origin !== installedOwner || event.source !== window.parent || !props.ready()) return;
     const data = event.data;
     if (!data || typeof data !== 'object') return;
-    if (data.kind === 'open' && Number.isSafeInteger(data.request)) {
+    if (data.kind === 'cancel-open' && lookup && lookup.request === data.request) {
+      ++revision;
+      lookup.cancel.abort();
+      lookup = undefined;
+      opening = false;
+      return;
+    }
+    if (data.kind === 'open' && Number.isSafeInteger(data.request) && Number.isSafeInteger(data.until)) {
       const { session_id, workspace_id, generation } = data;
       if (typeof session_id !== 'string' || typeof workspace_id !== 'string' || !Number.isSafeInteger(generation)) return;
+      lookup?.cancel.abort();
+      const cancel = new AbortController();
+      lookup = { request: data.request, cancel };
       const seq = ++revision;
       receipt = undefined;
       deliver();
       opening = true;
       let ok = false;
       try {
-        if (current() === JSON.stringify([session_id, workspace_id, generation])) {
+        if (data.until <= Date.now()) {
+          ok = false;
+        } else if (current() === JSON.stringify([session_id, workspace_id, generation])) {
           props.navigate('console'); ok = true;
         } else {
-          ok = await props.navigation.open(session_id, { station: { workspace_id, generation } });
+          const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(Math.max(0, data.until - Date.now()))]);
+          ok = await props.navigation.open(session_id, { station: { workspace_id, generation, signal, until: data.until } });
         }
       } catch { /* the outer tree retains its prior selection */ }
       if (seq !== revision) return;
+      lookup = undefined;
       opening = false;
       selected = selected || ok;
       if (ok) receipt = data.request;
@@ -106,6 +121,6 @@ export function bindWorkspace(props: {
   createEffect(on(activity, () => {
     if (selected && !opening) tellShell({ kind: 'updated' });
   }));
-  onCleanup(() => { ++revision; window.removeEventListener('message', receive); });
+  onCleanup(() => { ++revision; lookup?.cancel.abort(); window.removeEventListener('message', receive); });
   return command;
 }

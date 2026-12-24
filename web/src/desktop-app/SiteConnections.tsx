@@ -12,7 +12,7 @@ export type Connection = {
 };
 export type SiteAction = {
   action: 'list' | 'discover' | 'cancel' | 'save' | 'login' | 'logout' | 'remove' | 'check' | 'workspace' | 'alias' | 'browser' | 'mount' | 'release';
-  page?: string;
+  page?: string; background?: boolean;
   command?: Record<string, unknown>; binding?: string;
   id?: string; origin?: string; alias?: string; remember?: boolean; invite?: boolean;
   email?: string; password?: string; invitation?: string; tenant?: string;
@@ -47,27 +47,37 @@ export async function cancelLogin(id: string) {
 export function monitorConnections() {
   onMount(() => {
     if (!desktop?.siteAccount) return;
-    let pending = false, last = 0;
+    const pending = new Set<string>();
+    let stopped = false, last = 0;
+    const publish = (result?: SiteResult) => {
+      if (stopped || !result?.sites || result.error) return;
+      const changed = JSON.stringify(checked()?.sites) !== JSON.stringify(result.sites);
+      setChecked(result);
+      if (!changed) return;
+      const only = result.sites.length === 1 ? result.sites[0] : undefined;
+      const verifiedBinding = only?.status === 'online' ? only.binding : undefined;
+      window.dispatchEvent(new CustomEvent('tcode:site-connections', { detail: { verifiedBinding } }));
+    };
     const check = () => {
-      if (document.hidden || pending || Date.now() - last < 12000) return;
-      last = Date.now(); pending = true;
-      void desktop?.siteAccount?.({ action: 'check' }).then(result => {
-        if (result?.sites && !result.error) {
-          const changed = JSON.stringify(checked()?.sites) !== JSON.stringify(result.sites);
-          setChecked(result);
-          if (changed) {
-            // A cold status check may arrive after a picker has already pinned this device.
-            const only = result.sites.length === 1 ? result.sites[0] : undefined;
-            const verifiedBinding = only?.status === 'online' ? only.binding : undefined;
-            window.dispatchEvent(new CustomEvent('tcode:site-connections', { detail: { verifiedBinding } }));
-          }
+      if (document.hidden || Date.now() - last < 12000) return;
+      last = Date.now();
+      // Publish each site's current snapshot independently. An offline server
+      // must not delay another server's login, revocation or token refresh.
+      void desktop?.siteAccount?.({ action: 'list' }).then(result => {
+        if (stopped || !result?.sites) return;
+        publish(result);
+        for (const { id, status } of result.sites) {
+          if (pending.has(id) || ['authorizing', 'review', 'reauth'].includes(status)) continue;
+          pending.add(id);
+          void desktop?.siteAccount?.({ action: 'check', id, background: true }).then(publish)
+            .catch(() => {}).finally(() => pending.delete(id));
         }
-      }).catch(() => {}).finally(() => { pending = false; });
+      }).catch(() => {});
     };
     check();
     window.addEventListener('focus', check);
     const timer = window.setInterval(check, 60000);
-    onCleanup(() => { window.removeEventListener('focus', check); window.clearInterval(timer); });
+    onCleanup(() => { stopped = true; window.removeEventListener('focus', check); window.clearInterval(timer); });
   });
 }
 

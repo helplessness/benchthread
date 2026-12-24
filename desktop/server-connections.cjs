@@ -98,6 +98,9 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
   // Reading status (including startup, focus and timer checks) must not
   // open a keychain dialog. Probe when offering persistence or using it.
   let vaultReady;
+  // Only a successful, identity-checked workspace read can defer the next
+  // background probe. An explicit check or imminent renewal always runs.
+  const workspaceSeen = new WeakMap();
   function probeVault() {
     vaultReady = storage.available();
     return vaultReady;
@@ -411,8 +414,13 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
       const selected = id ? [rows.get(id)].filter(Boolean) : [...rows.values()];
       // A denied/locked vault stays quiet until the user selects a site
       // and explicitly retries. Do not erase the saved binding on denial.
-      if (id && selected[0]?.sealed && !selected[0].live && vaultReady === false) vaultReady = undefined;
-      await Promise.all(selected.map(item => check(item)));
+      if (id && !payload.background && selected[0]?.sealed && !selected[0].live && vaultReady === false) vaultReady = undefined;
+      await Promise.all(selected.map(item => {
+        const age = clock() - workspaceSeen.get(item);
+        if (payload.background && !item.offline && !item.pendingSave && item.live?.expires > clock() + REFRESH_WINDOW &&
+            age >= 0 && age < 30) return;
+        return check(item);
+      }));
       return snapshot();
     }
     const row = rows.get(id) || drafts.get(id);
@@ -432,6 +440,7 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
     if (action === 'workspace') {
       expect(rows.get(id) === row && !pending.has(id), invalid);
       const workspace = await inference.workspace(payload);
+      if (rows.get(id) === row && !row.offline) workspaceSeen.set(row, clock());
       return { ...snapshot(), workspace };
     }
     if (action === 'alias') {
