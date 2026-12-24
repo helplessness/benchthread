@@ -494,9 +494,6 @@ function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolTex
           <Show when={continuationAvailable() && notice()}>
             <div class={`mt-3 text-xs ${tone().soft}`}>{notice()}</div>
           </Show>
-          <Show when={continuationAvailable() && alreadyContinued() && !notice()}>
-            <div class={`mt-3 text-xs ${tone().soft}`}>这个异步任务已经发起过继续。</div>
-          </Show>
         </div>
 
         <Show when={props.goalReceipt}>
@@ -1287,7 +1284,13 @@ function MessageItem(props: MessageItemProps) {
   const [forkError, setForkError] = createSignal('');
   const isWorkflowFinalReport = createMemo(() => Boolean(completedWorkflowRunId(props.message)));
   const userMessage = createMemo(() => props.message.role === 'user' ? splitSmartReferences(props.message.content || '') : undefined);
-  const displayContent = createMemo(() => userMessage()?.text ?? props.message.content);
+  const displayContent = createMemo(() => {
+    const text = userMessage()?.text;
+    const next = text?.match(/^继续异步任务 ([A-Za-z0-9_-]+)。$/);
+    if (next && sessionStore.currentSession()?.metadata?.async_completion_events
+      ?.some((event: {identifier: string}) => event.identifier === next[1])) return '继续分析这次任务的结果';
+    return text ?? props.message.content;
+  });
   createEffect(() => {
     const message = props.message;
     setRecoveredReport('');

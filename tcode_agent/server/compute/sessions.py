@@ -142,7 +142,7 @@ def job_summaries(actor, after, limit):
     return dict(jobs=rows, next=page["next"])
 
 
-def board_issues(actor, workspace, sessions, query, limit, account=False, after=0):
+def board_issues(actor, workspace, sessions, query, limit, account=False, after=0, receipt_session=""):
     """Read the owning installation's Job Protocol jobs in the normal async board."""
     from ...maintenance.runtime import current
 
@@ -154,8 +154,22 @@ def board_issues(actor, workspace, sessions, query, limit, account=False, after=
     overview = account and not workspace and not sessions
     if service and service.enabled:
         try:
-            page = service.jobs(actor, q=query, limit=min(500, max(1, limit)), after=after,
-                                board=None if overview else (workspace, sessions), overview=overview)
+            if receipt_session:
+                # Removing a row from the board does not erase the original chat receipt.
+                # Resolve only that single result, never change a board search or its totals.
+                require(not (account or sessions or after) and workspace and re.fullmatch(r"exec-[a-f0-9]{32}", query), 400)
+                with service.store.open() as db:
+                    row = service.read(db, actor, query)
+                    link = json.loads(row["approved_spec_ref"]).get("session")
+                    require(link and link["session_id"] == receipt_session and link["workspace_id"] == workspace
+                            and row["execution_state"] in {"succeeded", "failed", "cancelled"}, 404)
+                    hidden = db.execute("SELECT 1 FROM station_board_dismissal WHERE execution_id=?", (query,)).fetchone()
+                    job = service.view(row, actor)
+                    job.update(session=link, board_delete=not hidden and service.can_dismiss(row))
+                    page = dict(jobs=[job])
+            else:
+                page = service.jobs(actor, q=query, limit=min(500, max(1, limit)), after=after,
+                                    board=None if overview else (workspace, sessions), overview=overview)
         except Rejected as exc:
             raise HTTPException(exc.status, "无法读取当前账号的任务") from None
         cursor = page.get("next")

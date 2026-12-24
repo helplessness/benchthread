@@ -103,6 +103,12 @@ it('opens the matching station result and only offers to continue a successful j
     expect(success).toContain('查看完整结果');
     expect(success).toContain('继续此任务');
     expect(success).toContain('statistics.json');
+    const reply = (id: string) => renderToString(() => <MessageItem message={{
+      id:'resume', role:'user', content:'继续异步任务 ' + id + '。',
+    }}/>);
+    expect(reply(identifier)).toContain('继续分析这次任务的结果');
+    expect(reply(identifier)).not.toContain(identifier);
+    expect(reply('another')).toContain('继续异步任务 another。');
     for (const state of ['失败', '取消']) {
       const other = card(state);
       expect(other).toContain('查看任务详情');

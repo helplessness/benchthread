@@ -1,6 +1,19 @@
 import { sanitizeMessageVerification, type Message } from '../stores/session';
 import { sanitizeMessageContentBlocks } from './contentBlocks';
 
+// A background GET must not silently rebase an unrelated send or an older draft.
+// Accept a station receipt update only together with the actual visible card.
+type ReceiptState = { identifier: string; continuation_status?: string };
+export function hasNewVisibleReceipt(
+  before: ReceiptState[] | undefined, next: ReceiptState[] | undefined, messages: Message[],
+): boolean {
+  if (!next?.length) return false;
+  const status = new Map((before || []).map(event => [event.identifier, event.continuation_status]));
+  return next.some(event =>
+    (!status.has(event.identifier) || status.get(event.identifier) !== event.continuation_status)
+    && messages.some(item => item.id === 'msg-async-continuation-' + event.identifier && item.presentation === 'async_completion'));
+}
+
 export function shouldApplyHydratedSession(
   activeSessionId: string | null | undefined,
   hydratedSessionId: string | null | undefined,

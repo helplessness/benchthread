@@ -4,7 +4,7 @@ from functools import partial
 
 import pytest
 
-from test_compute_dispatch import rig, submit_session_job, records_digest
+from test_compute_dispatch import rig, submit_session_job, records_digest, set_target
 from test_surface import start
 from test_site_workflows import signed
 from tcode_agent.runtime import async_resume
@@ -112,6 +112,30 @@ def test_unsuccessful_job_is_a_notification_without_continuation(rig, state):
         with signed(owner), pytest.raises(ValueError, match="result_unavailable"):
             async_resume.claim_resume(s.client().portal.call(SessionManager.get, sid),
                                       key, "bad", station_actor=principal(owner))
+
+
+def test_revocation_prevents_resume_and_result_commit(rig):
+    rig.remote = "completed"
+    with rig.server() as s:
+        owner = s.owner()
+        key, sid = bind(s, owner, rig)
+        portal = s.client().portal
+        portal.call(completions.deliver, rig.svc, key)
+        auth = principal(owner)
+        with signed(owner):
+            session = portal.call(SessionManager.get, sid)
+            scope = async_resume.claim_resume(session, key, "first", station_actor=auth)
+            try:
+                set_target(rig.home, members={})
+                with pytest.raises(ValueError, match="原任务结果"):
+                    portal.call(partial(async_resume.commit_resume, scope, session_id=sid,
+                                        tenant_id=owner.tid, user_id=owner.uid, workspace_id="demo"))
+            finally:
+                async_resume.finish_resume(scope, completed=False)
+            with pytest.raises(ValueError, match="原任务结果"):
+                async_resume.claim_resume(session, key, "later", station_actor=auth)
+        [event] = owner.get("async-completions")["events"]
+        assert event["continuation_status"] != "continued"
 
 
 def test_no_delivery_to_a_deleted_or_replaced_origin(rig):

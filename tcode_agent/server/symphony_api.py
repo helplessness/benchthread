@@ -154,6 +154,7 @@ async def list_symphony_local_issues(
     q: str = "",
     account: bool = False,
     after: int = Query(default=0, ge=0, lt=2**53),
+    receipt_session_id: str = "",
 ):
     session_filters = [
         item.strip()
@@ -166,7 +167,7 @@ async def list_symphony_local_issues(
 
         return await asyncio.to_thread(
             board_issues, actor(request), workspace_id.strip(), session_filters, q.strip(), limit,
-            account, after,
+            account, after, receipt_session_id.strip(),
         )
     context = _workspace_context_from_request(request, workspace_id=workspace_id)
     if account and not session_id and not session_filters and not workspace_id:

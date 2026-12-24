@@ -17,7 +17,7 @@ import HumanReviewCard, { reviewReferences } from './HumanReviewCard';
 import MarkdownContent from './MarkdownContent';
 import { getChatRuntimeStatus, getSession, getSymphonyLocalIssues, hasActiveChatSocket } from '../api/client';
 import { collectProcessTools, isSubmissionReceipt, processElapsedLabel, type PresentedChatTurn } from '../utils/chatPresentation';
-import { mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
+import { hasNewVisibleReceipt, mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
 import { chatPollDelayMs } from '../utils/chatSocketLifecycle';
 import { followsChatBottom } from '../utils/scrollBoundary';
 import { createPageVisibleSignal } from '../utils/pageVisibility';
@@ -658,8 +658,9 @@ export default function ChatView(props: ChatViewProps) {
             // The server commits the card and its claimable receipt together.
             // Adopt the revision only alongside the matching visible history.
             const metadata = latest.metadata;
-            if (namedSite && metadata?.chat_version && metadata.chat_version !== sessionStore.currentSession()?.metadata?.chat_version
-                && metadata.async_completion_events?.length && ownsSnapshot()) {
+            if (namedSite && metadata?.chat_version && ownsSnapshot() && hasNewVisibleReceipt(
+              sessionStore.currentSession()?.metadata?.async_completion_events, metadata.async_completion_events, stableNext,
+            )) {
               sessionStore.setSessions(rows => rows.map(row => row.session_id === sessionId
                 ? { ...row, metadata: { ...row.metadata, chat_version: metadata.chat_version,
                     async_completion_events: metadata.async_completion_events } } : row));
@@ -682,6 +683,12 @@ export default function ChatView(props: ChatViewProps) {
       timer = undefined;
       void poll();
     };
+
+    // Reuse the existing unread-notification poll. Only a new receipt for this
+    // conversation wakes the idle view, without another timer or a page reload.
+    createEffect(on(() => currentSession()?.async_completion_unread_count || 0, (count, previous) => {
+      if (count > (previous ?? 0) && !polling && ownsSnapshot()) handleOnline();
+    }, {defer: true}));
 
     // Refresh immediately so page reload or a newly visible tab recovers state.
     void poll();

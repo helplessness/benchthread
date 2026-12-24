@@ -83,6 +83,7 @@ export async function getSymphonyLocalIssues(
     sessionIds?: Iterable<string>;
     workspaceId?: string;
     query?: string;
+    receiptSessionId?: string;
     account?: boolean;
     after?: number;
   } = {},
@@ -116,6 +117,7 @@ export async function getSymphonyLocalIssues(
       search.set('workspace_id', String(filters.workspaceId || '').trim());
     }
     if (filters.query) search.set('q', filters.query);
+    if (filters.receiptSessionId) search.set('receipt_session_id', filters.receiptSessionId);
     if (filters.account) search.set('account', 'true');
     if (filters.after) search.set('after', String(filters.after));
     const resp = await fetch(`${API_BASE}/api/symphony/local-issues?${search.toString()}`);

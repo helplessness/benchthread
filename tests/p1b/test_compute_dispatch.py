@@ -1126,6 +1126,14 @@ def test_board_delete_terminal_only_preserves_receipts_and_history(rig):
         peer_result = peer.call(batch, issues=[dict(id=first)], cancel_active=False)
         assert peer_result["results"][0]["status_code"] == 404
         assert not owner.get(board + "?q=" + second)["issues"]
+        receipt = board + "?workspace_id=demo&receipt_session_id=one&q=" + second
+        [original_issue] = owner.get(receipt)["issues"]
+        assert original_issue["id"] == second and original_issue["state"] == "completed"
+        assert not original_issue["workspace"]["action_policy"]["delete"]
+        assert peer.client.get("/api/" + receipt, headers=peer.headers).status_code == 404
+        for changed in (receipt.replace("=one", "=different"), receipt.replace("=demo", "=other")):
+            assert owner.client.get("/api/" + changed, headers=owner.headers).status_code == 404
+        assert owner.client.get("/api/" + receipt + "&account=true", headers=owner.headers).status_code == 400
         for filters in ("", "?workspace_id=demo", "?filter_session_ids=one", "?limit=2"):
             assert [row["id"] for row in owner.get(board + filters)["issues"]] == [active, first]
         assert original == call(owner, "jobs/" + second)

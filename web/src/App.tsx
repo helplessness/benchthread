@@ -415,6 +415,9 @@ export default function App(props: AppProps) {
   const chatTurns = createMemo(() => presentChatTurns(sessionStore.messages(), sessionStore.isRunning()));
   const [searchSkill, setSearchSkill] = createSignal('');
   const [searchRecordFocus, setSearchRecordFocus] = createSignal<{kind: string; id: string; key: number; account?: boolean; project?: SearchHit['project']; comparison?:ResearchChangeFocus;hypothesis?:HypothesisFocus}>();
+  const clearJobFocus = (key?: number) => setSearchRecordFocus(current =>
+    current?.kind === 'job' && (key === undefined || current.key === key) ? undefined : current);
+  createEffect(on(sessionStore.currentSessionId, () => clearJobFocus(), {defer: true}));
   const [structureRequest,setStructureRequest] = createSignal<StructureRequest>();
   const identity = () => props.user ? `${props.user.user_id}:${props.user.tenant_id}` : '';
   const [directory, setDirectory] = createSignal<{owner: string; rows: WorkdirItem[]}>();
@@ -1451,7 +1454,7 @@ export default function App(props: AppProps) {
               return <>
                 <WorkspaceSlot active={companionView()===tab && page()==='jobs'}><Suspense fallback={<LazyPanelFallback/>}><SymphonyWorkspace jobsOnly
                   active={companionView()===tab && page()==='jobs'}
-                  focusRequest={searchRecordFocus()?.kind==='job'?searchRecordFocus():undefined}/></Suspense></WorkspaceSlot>
+                  focusRequest={searchRecordFocus()?.kind==='job'?searchRecordFocus():undefined} onDismissFocus={clearJobFocus}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='symphony'}><Suspense fallback={<LazyPanelFallback/>}><SymphonyWorkspace active={companionView()===tab}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='review'} scroll><Suspense fallback={<LazyPanelFallback/>}><HumanReviewPanel active={companionView()===tab} focusRequest={reviewRequest()}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='runtime-workflow'} scroll><Suspense fallback={<LazyPanelFallback/>}><WorkflowWorkspacePanel mode="temporary" active={companionView()===tab} focusRequest={workflowRequest()}/></Suspense></WorkspaceSlot>

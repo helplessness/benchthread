@@ -127,7 +127,7 @@ function saveAnnouncedIssueKeys(keys: Set<string>) {
   }
 }
 
-export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: boolean; overview?: BoardOverview; focusRequest?: {id: string; key: number; account?: boolean}} = {}) {
+export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: boolean; overview?: BoardOverview; focusRequest?: {id: string; key: number; account?: boolean}; onDismissFocus?: (key: number) => void} = {}) {
   const [localIssues, setIssues] = createSignal<SymphonyLocalIssue[]>([]);
   const [source, filterSource] = createSignal('');
   const [query, search] = createSignal('');
@@ -176,12 +176,22 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
   const [loading, setLoading] = createSignal(false);
   const [expandedIssue, setExpandedIssue] = createSignal<string | null>(null);
   const [selectedIssueModal, setSelectedIssueModal] = createSignal<SymphonyLocalIssue | null>(null);
+  const receiptSession = (id?: string) => namedSite && id && sessionStore.currentSession()?.metadata
+    ?.async_completion_events?.some((event: {identifier: string}) => event.identifier === id)
+    ? sessionStore.currentSessionId() || undefined : undefined;
+  const closeIssue = () => {
+    if (props.focusRequest) props.onDismissFocus?.(props.focusRequest.key);
+    setSelectedIssueModal(null);
+  };
   createEffect(on(() => props.focusRequest, request => {
     if (!request) {setSelectedIssueModal(null);return;}
     const workspace = currentWorkspaceId();
     const account = namedSite && request.account === true;
     if (namedSite) setIssueFilterMode(account ? 'all' : 'workspace');
-    void getSymphonyLocalIssues(10, '', {workspaceId: account ? undefined : workspace, account, query: request.id}).then(data => {
+    const receiptSessionId = account ? undefined : receiptSession(request.id);
+    void getSymphonyLocalIssues(10, '', {
+      workspaceId: account ? undefined : workspace, account, query: request.id, receiptSessionId,
+    }).then(data => {
       if (props.focusRequest?.key !== request.key || currentWorkspaceId() !== workspace) return;
       if (data.unavailable) { void showFeedback('暂时无法读取原任务，请稍后重试。'); return; }
       const issue = data.issues.find(item => item.id === request.id || item.identifier === request.id);
@@ -917,7 +927,8 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
     const key = issueKey(selected);
     if (!key) return;
     const latest = localIssues().find((issue) => issueKey(issue) === key);
-    if (!latest && namedSite && !loading() && !partial()) {
+    if (!latest && namedSite && !loading() && !partial()
+        && !(props.focusRequest?.id === key && receiptSession(key))) {
       setSelectedIssueModal(null);
     } else if (latest && latest !== selected) {
       setSelectedIssueModal(latest);
@@ -1365,13 +1376,13 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
       </Show>
 
       <Show when={selectedIssueModal()}>
-        <QueueDialog label="异步任务详情" detail onClose={() => setSelectedIssueModal(null)}>
+        <QueueDialog label="异步任务详情" detail onClose={closeIssue}>
             <div class="px-5 py-4 border-b border-[#2a3136] bg-[#10161a] flex items-center justify-between">
               <div class="min-w-0">
                 <div class="text-xs text-[#8b949e] truncate">{selectedIssueModal()?.identifier || selectedIssueModal()?.id}</div>
                 <div class="text-sm font-semibold text-[#e6edf3] truncate">{selectedIssueModal()?.title || '(未命名)'}</div>
               </div>
-              <button class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-2 text-xs font-semibold text-[#bdc8d1]" onClick={() => setSelectedIssueModal(null)}>关闭</button>
+              <button class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-2 text-xs font-semibold text-[#bdc8d1]" onClick={closeIssue}>关闭</button>
             </div>
             <div class="tcode-scrollbar min-h-0 p-5 space-y-4 overflow-auto">
               <div>
@@ -1403,7 +1414,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
               <JobWorkspacePanel
                 workspace={selectedIssueModal()?.workspace}
                 questionContext={questionContext(selectedIssueModal())}
-                onQuestionAttached={() => { setSelectedIssueModal(null); closeIssuePanel(); }}
+                onQuestionAttached={() => { closeIssue(); closeIssuePanel(); }}
                 title="任务工作区"
                 onBrowserOpenChange={setWorkspaceBrowserOpen}
                 onActionComplete={() => {

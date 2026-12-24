@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Message } from '../stores/session';
 import {
+  hasNewVisibleReceipt,
   mergeAndStabilizeVisibleMessages,
   shouldApplyHydratedSession,
   shouldApplySessionSelection,
@@ -8,6 +9,18 @@ import {
 } from './messageSnapshots';
 
 describe('messageSnapshots', () => {
+  it('advances the station revision only for a changed receipt displayed with its original card', () => {
+    const identifier = 'exec-' + 'f'.repeat(32);
+    const event = {identifier, continuation_status: 'available'};
+    const card: Message = {role:'assistant', id:'msg-async-continuation-' + identifier,
+      content:'done', presentation:'async_completion'};
+    expect(hasNewVisibleReceipt([], [event], [card])).toBe(true);
+    expect(hasNewVisibleReceipt([event], [event], [card])).toBe(false);
+    expect(hasNewVisibleReceipt([event], [{...event, continuation_status:'continued'}], [card])).toBe(true);
+    expect(hasNewVisibleReceipt([], [event], [{...card, id:'not-the-same'}])).toBe(false);
+    expect(hasNewVisibleReceipt([], [event], [{...card, presentation:undefined}])).toBe(false);
+  });
+
   it('refreshes a goal reply when delayed verification arrives without changing ordinary replies', () => {
     const final: Message = {id:'goal-final',role:'assistant',content:'研究结果',
       verification:{verification_status:'UNVERIFIED',confidence:0.5}};

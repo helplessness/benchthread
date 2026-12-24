@@ -187,7 +187,7 @@ def _busy(sid):
     return bool(ServerState.get_turn_task(sid) or ServerState.get_guidance_task(sid) or ServerState.is_running(sid))
 
 
-async def deliver(service, key):
+def _delivery_context(service, key):
     with service.store.open() as db:
         row = find(db, key)
         if (not row or not _final(row) or not row["request_id"].startswith("chat-")
@@ -202,6 +202,14 @@ async def deliver(service, key):
     service.can_read(row, scope, Catalog())
     epoch = site_policy.authority(*scope[1:])
     require(epoch, 403)
+    return row, spec, link, scope, epoch
+
+
+async def deliver(service, key):
+    context = await asyncio.to_thread(_delivery_context, service, key)
+    if not context:
+        return
+    row, spec, link, scope, epoch = context
     token = site_identity.job_owner.set((*scope[1:], epoch))
     try:
         await _deliver_owned(service, row, spec, link, scope)
@@ -256,26 +264,34 @@ def _page(service, after):
 
 
 async def notify_sessions(service):
-    after, retry = 0, set()
+    after = 0
+    retry = {}
+    clock = asyncio.get_running_loop().time
     while service.enabled:
         try:
             if not service.paused:
-                page = _page(service, after)
-                if page:
-                    after = page[-1][0]
-                pending = retry.union(key for _, key in page)
-                retry = set()
-                for key in pending:
+                page = await asyncio.to_thread(_page, service, after)
+                # Preserve completion order when catching up several jobs in one chat.
+                # A bad receipt must not keep the whole page from progressing.
+                pending = [key for key, (due, _) in retry.items() if due <= clock()][:32]
+                pending.extend(key for _, key in page)
+                for key in dict.fromkeys(pending):
+                    _, delay = retry.pop(key, (0, 1))
                     try:
                         await deliver(service, key)
+                        continue
                     except _Busy:
-                        retry.add(key)
+                        delay = 1
                     except (HTTPException, Rejected) as exc:
-                        if getattr(exc, "status_code", getattr(exc, "status", 0)) >= 500:
-                            retry.add(key)
+                        status = exc.status_code if isinstance(exc, HTTPException) else exc.status
+                        if status < 500 and status not in (408, 429):
+                            continue
                     except Exception as exc:
                         log.warning("Station notice deferred for %s (%s)", key, type(exc).__name__)
-                        retry.add(key)
+                    delay = min(delay * 2, 60)
+                    retry[key] = (clock() + delay, delay)
+                if page:
+                    after = page[-1][0]
         except Exception as exc:
             log.warning("Station notice scan deferred (%s)", type(exc).__name__)
         await asyncio.sleep(2)

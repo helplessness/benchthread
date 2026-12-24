@@ -548,7 +548,8 @@ export async function sendMessage(message: string, options: SendMessageOptions =
         !latest.messages.some(item => item.role === 'user' && item.id === userId))) return false;
       if (namedSite && latest.metadata?.chat_version) {
         sessionStore.setSessions(items => items.map(row => row.session_id === targetSessionId
-          ? { ...row, metadata: { ...row.metadata, chat_version: latest.metadata!.chat_version } } : row));
+          ? { ...row, metadata: { ...row.metadata, chat_version: latest.metadata!.chat_version,
+                async_completion_events: latest.metadata!.async_completion_events } } : row));
       }
       updateSessionMessages(targetSessionId, (current) =>
         mergeAndStabilizeVisibleMessages(current, latest.messages)
