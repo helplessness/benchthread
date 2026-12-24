@@ -75,6 +75,31 @@ def test_optional_file_slots_do_not_hide_a_target_or_grant_extra_inputs(target):
         choice.submission(dict(index="A.idx", source="B.csv", optional_1="C.dat"), selected, "a" * 64)
 
 
+def test_two_services_expose_actual_fields_and_bind_only_the_unique_selection(target, monkeypatch):
+    monkeypatch.setattr(chat, "subject", lambda actor: ("site", "tenant", "subject"))
+    text = dict(target, target_id="sample", tool="words", label="统计",
+                files=[dict(pointer="/file", kind="file", transport="artifact")],
+                input_schema=dict(type="object", required=["file"], properties={
+                    "file": {"type": "object", "title": "文本", "x-file-extensions": [".txt"]}}))
+    selected = {"notes.txt": item("notes.txt", "id-x")}
+    service = SimpleNamespace(targets=lambda _: {"targets": [target, text]})
+    turn = chat.Turn(None, dict(session_id="session", request_id="request"), selected, service)
+    tool = turn.definitions()["mcp_job-protocol-mcp_submit_job"]
+    fields = tool["inputSchema"]["properties"]["input"]
+    assert not fields["additionalProperties"]
+    assert fields["properties"]["file"]["enum"] == ["notes.txt"]
+    assert fields["required"] == ["target_server", "target_tool"]
+    chosen = turn.choices[("sample", "words")]
+    task = chosen.submission({}, selected, turn.stamp)
+    assert task.inputs[0].ref == selected["notes.txt"]["ref"]
+    assert task == chosen.submission({"file": "notes.txt"}, selected, turn.stamp)
+    for invalid in [{"attachment": "notes.txt"}, {"file": "other.txt"}, {"file": "/tmp/notes.txt"}]:
+        with pytest.raises(chat.Rejected):
+            chosen.submission(invalid, selected, turn.stamp)
+    with pytest.raises(chat.Rejected):
+        turn.choices[("pair", "compare")].submission({}, selected, turn.stamp)
+
+
 def test_exact_version_and_scope_only(monkeypatch):
     info = item("A.idx", "a")
     monkeypatch.setattr(chat, "subject", lambda actor: "scope")

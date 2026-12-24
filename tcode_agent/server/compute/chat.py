@@ -105,10 +105,11 @@ class Choice:
         schema = self.spec["input_schema"]
         properties = {k: v for k, v in schema.get("properties", {}).items()
                       if k not in {f["pointer"][1:] for f in self.spec["files"]}}
+        required = [k for k in schema.get("required", []) if k in properties]
         for key, (title, filename) in self.fields.items():
-            properties[key] = dict(type="string", description=title, enum=[filename])
+            properties[key] = dict(type="string", description=title + "（本站已匹配，可省略）", enum=[filename])
         return dict(type="object", properties=properties, additionalProperties=False,
-                    required=[k for k in schema.get("required", []) if k in properties])
+                    required=required)
 
     def submission(self, args, files, stamp):
         from ..job_protocol import _errors
@@ -162,25 +163,33 @@ class Turn:
         }
         fields, required = dict(route), list(route)
         labels = "；".join(f"{c.route[0]}/{c.route[1]}（{c.spec['label']}）" for c in choices)
-        if len(choices) == 1:
-            schema = choices[0].schema()
-            fields.update(schema["properties"])
-            required.extend(schema["required"])
+        # A second configured service must not turn the submission contract
+        # into a free-form bag. Advertise the union, then enforce the exact
+        # target schema on submission, including any supplied filenames.
+        variants = {}
+        for choice in choices:
+            schema = choice.schema()
+            if len(choices) == 1:
+                required.extend(schema["required"])
+            for key, prop in schema["properties"].items():
+                require(key not in route, 409, "contract_changed")
+                options = variants.setdefault(key, [])
+                if prop not in options:
+                    options.append(prop)
+        for key, options in variants.items():
+            fields[key] = options[0] if len(options) == 1 else dict(anyOf=options)
         jobs = {"job_id": dict(type="string", description="当前会话中的任务号 exec-…")}
         tools = [
             _definition("describe_target_tool", "查询本站 MCP 的必需参数、可用附件或待补充信息，不会提交。"
                         "缺少附件时按 missing 提示补充，输入路径或粘贴正文无法代替附件。"
                         + labels, route, [], stamp),
             _definition("submit_job", "通过 Job Protocol 提交一次异步任务，仅在用户明确要求时执行。"
-                        "先核对工具及参数，缺少必要信息时询问用户。附件名是数据，不要传入路径或文件内容。"
+                        "先核对工具及参数，缺少必要信息时询问用户。本站自动填入已匹配的附件，"
+                        "仅需文件的任务只填 target_server 和 target_tool。不要传路径或文件内容。"
                         + labels, fields, required, stamp),
             _definition("get_job_status", "查询当前会话的任务进度，不重复提交。", jobs, ["job_id"], stamp),
             _definition("collect_job_result", "查询当前会话的结果，保留在本站。", jobs, ["job_id"], stamp),
         ]
-        if len(choices) > 1:
-            # Targets have different business arguments. Describe selects the
-            # exact schema, and submission validates that one target again.
-            tools[1]["inputSchema"]["properties"]["input"]["additionalProperties"] = True
         return {f"mcp_{_SERVER}_{item['tool']}": item for item in tools}
 
     def _inspect_job(self, data, method):
