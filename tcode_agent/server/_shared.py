@@ -41,6 +41,8 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from ..file_lock import StateLockBusy
 from ..maintenance import runtime as _maintenance
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
+from starlette.middleware.gzip import GZipMiddleware
 import uvicorn
 
 from dataclasses import asdict, replace
@@ -7452,10 +7454,25 @@ async def _refresh_runtime_providers():
 class ImmutableStaticFiles(StaticFiles):
     """Serve Vite's content-hashed assets with long-lived browser caching."""
 
+    async def __call__(self, scope, receive, send):
+        # Only compress public, immutable bundles. A resumed range must still
+        # address the exact bytes of the original file. Never wrap API streams.
+        serve = super().__call__
+        if scope["method"] == "GET" and scope["path"].endswith((".js", ".css", ".svg", ".json")):
+            headers = Headers(scope=scope)
+            encodings = headers.get("accept-encoding", "").split(",")
+            if "range" not in headers and any(item.strip() == "gzip" for item in encodings):
+                serve = GZipMiddleware(serve, minimum_size=1024, compresslevel=4)
+        await serve(scope, receive, send)
+
     async def get_response(self, path: str, scope: dict[str, Any]) -> Response:
         response = await super().get_response(path, scope)
         if response.status_code in {200, 304}:
             response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            response.headers.add_vary_header("Accept-Encoding")
+            # Identical source, potentially different content codings.
+            if "etag" in response.headers and not response.headers["etag"].startswith("W/"):
+                response.headers["etag"] = "W/" + response.headers["etag"]
         return response
 
 
