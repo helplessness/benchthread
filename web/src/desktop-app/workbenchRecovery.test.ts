@@ -38,6 +38,30 @@ describe('installed Web selection', () => {
   });
   afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
+  it('loads the first verified index on a cold reconnect without opening a session', async () => {
+    const h = createRoot(() => createWorkbench());
+    const offline = { ...site, status: 'offline', binding: undefined, retryable: true };
+    station.mockResolvedValueOnce({ sites: [offline] });
+    await h.sync();
+    expect(h.section(site.id)?.recovery?.attempt).toBe(1);
+    station.mockClear();
+    await Promise.all([h.reconnect(site.id), h.reconnect(site.id)]);
+    expect(station.mock.calls.map(([cmd]) => cmd.action)).toEqual(['check', 'workspace']);
+    expect(h.section(site.id)?.data).toEqual(index);
+    expect(h.frames()).toHaveLength(0);
+  });
+
+  it('stops cold retries when a saved login becomes unavailable', async () => {
+    const h = createRoot(() => createWorkbench());
+    const offline = { ...site, status: 'offline', binding: undefined };
+    station.mockResolvedValueOnce({ sites: [{ ...offline, retryable: true }] })
+      .mockResolvedValueOnce({ sites: [offline] });
+    await h.sync();
+    await h.reconnect(site.id);
+    expect(h.section(site.id)?.recovery).toBeUndefined();
+    expect(h.section(site.id)?.data).toBeUndefined();
+  });
+
   it('opens the desktop board only from the verified active header', async () => {
     const board = vi.fn();
     const { h, event, confirm } = await opening(board);

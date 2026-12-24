@@ -91,7 +91,7 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
       row.live && row.live.expires > clock() ? 'online' : row.live || row.sealed ? 'checking' : 'reauth';
     return { id, name, origin, registration, alias, status, subject,
       ...(row.live ? { validUntil: row.live.expires * 1000 } : {}),
-      ...(row.offline && row.live && row.retryable ? { retryable: true } : {}),
+      ...(row.offline && (row.live || row.sealed) && row.retryable ? { retryable: true } : {}),
       instance: row.instance, binding: (row.live || waiting) ? inference.binding(row) : undefined,
       remember: renewing.get(row) ?? !!(row.sealed || row.pendingSave), warning: !waiting && !!row.warning, official: origin === officialUrl && row.instance === official?.instance };
   }
@@ -298,7 +298,7 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
       if (!value) {
         // Locked storage may become available again. Broken or mismatched
         // bindings, however, must never be sent over the network.
-        if (vaultReady === false || !probeVault()) { row.offline = true; return; }
+        if (vaultReady === false || !probeVault()) { row.offline = true; row.retryable = false; return; }
         try { value = storage.open(row); }
         catch { invalidate(row, { warning: true }); return; }
         if (value.access && value.expires > clock() + minimum) {

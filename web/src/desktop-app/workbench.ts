@@ -209,6 +209,7 @@ export function createWorkbench(openTaskBoard?: () => void) {
     const before = groups();
     const next = list.map(site => {
       const match = before.find(g => g.site.id === site.id && g.site.binding === site.binding);
+      if (!site.binding && !site.retryable && match?.recovery) return { site };
       return match && JSON.stringify(match.site) === JSON.stringify(site) ? match : { ...match, site };
     });
     if (next.length !== before.length || next.some((g, i) => g !== before[i])) setGroups(next);
@@ -224,7 +225,9 @@ export function createWorkbench(openTaskBoard?: () => void) {
       const before = section(id)?.site;
       if (!before || !usable(before)) await sync(id);
       const site = section(id)?.site;
-      if (!site || before?.binding !== site.binding) return;
+      // Cold discovery can acquire its first verified binding. Never carry
+      // an existing page across a change of account.
+      if (!site || !before || (before.binding && before.binding !== site.binding)) return;
       if (usable(site)) await refresh(id, true);
       else if (site.retryable) interrupt(site);
     } finally { recovering.delete(id); }

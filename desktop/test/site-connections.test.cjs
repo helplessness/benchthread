@@ -32,7 +32,7 @@ function scenario(t, options = {}) {
   async function send(origin, route, { body, bearer } = {}) {
     const s = server(origin);
     calls.push([origin, route, !!body || !!bearer]);
-    if (s.offline) throw Error('offline');
+    if (s.offline) throw new SiteTimeout('offline');
     const user = { user_id: s.user, email: 'same@example.test', tenant_id: s.tenant, role: 'member' };
     if (route.startsWith('/.well-known/')) return {
       origin, instance_id: s.instance, issuer: s.issuer || origin, display_name: 'lab',
@@ -474,6 +474,28 @@ test('P1-B-5 idle, focus, lists and memory-only sessions never request the keych
   f.restart();
   await poll();
   assert.equal((await f.act('list')).sites[0].status, 'reauth');
+});
+
+test('P7-A a cold start before the server is reachable retries discovery without a live binding', async t => {
+  const f = scenario(t);
+  const id = await f.login(A);
+  f.restart();
+  f.server(A).offline = true;
+  const check = async () => (await f.act('check', id, { background: true })).sites[0];
+  const first = await check();
+  assert.equal(first.status, 'offline');
+  assert.equal(first.binding, undefined);
+  assert.equal(first.retryable, true);
+  assert.equal(f.calls.at(-1)[2], false);
+  f.server(A).offline = false;
+  assert.equal((await check()).status, 'online');
+  assert.equal(f.server(A).count, 0);
+  f.restart();
+  f.server(A).offline = true;
+  assert.equal((await check()).retryable, true);
+  f.server(A).offline = false;
+  f.secure.isEncryptionAvailable = () => false;
+  assert.equal((await check()).retryable, undefined);
 });
 
 test('P1-B-5 locked vault can recover, misbound vault requires explicit reauthorization', async t => {
