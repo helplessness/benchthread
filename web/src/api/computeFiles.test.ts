@@ -1,5 +1,14 @@
 import { expect, it } from 'vitest';
-import { inputTypes } from './computeFiles';
+import { copyName, inputTypes } from './computeFiles';
+
+it('另存时保留复合扩展名并避开已选名称', () => {
+  expect(copyName('input.csv.gz',['Input-2.csv.gz'])).toBe('input-3.csv.gz');
+  expect(copyName('文件-2.sdf',[])).toBe('文件-3.sdf');
+  expect(copyName('notes',[])).toBe('notes-2');
+  const name = copyName('文'.repeat(83) + '.pdb', []);
+  expect(new TextEncoder().encode(name).length).toBeLessThanOrEqual(255);
+  expect(name).toMatch(/-2\.pdb$/);
+});
 import type { Target } from './compute';
 
 function target(fields: Record<string, string>, required: string[] = []): Target {

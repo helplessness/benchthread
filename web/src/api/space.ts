@@ -32,6 +32,10 @@ const userError: Record<string, string> = {
   storage_unavailable: '本站个人文件暂不可用',
 };
 
+export class FileNameConflict extends Error {
+  constructor() { super(userError.name_conflict); }
+}
+
 async function post(url: string, body: object, signal?: AbortSignal, fragment?: string) {
   const response = await fetch(url, {
     method: 'POST', signal, cache: 'no-store', redirect: 'error',
@@ -42,6 +46,7 @@ async function post(url: string, body: object, signal?: AbortSignal, fragment?: 
   });
   if (!response.ok) {
     const detail = (await response.json().catch(() => ({}))).detail;
+    if (response.status === 409 && detail === 'name_conflict') throw new FileNameConflict();
     const message = typeof detail === 'string' && detail.length < 80 && /[\u4e00-\u9fff]/.test(detail)
       ? detail : userError[detail];
     if ([408, 502, 503, 504].includes(response.status) && !userError[detail])
@@ -143,7 +148,7 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
   };
   const call = desktop ? local : site;
 
-  async function upload(file: File, label: string, progress: (n: number) => void) {
+  async function upload(file: File, label: string, progress: (n: number) => void, reuseIdentical = false) {
     const checksum = await sha(await file.arrayBuffer());
     const manifest = { kind: 'artifact', name: label,
       files: [{ relative_path: label, size: file.size, sha256: checksum }] };
@@ -159,10 +164,30 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
       return saved;
     };
     const reserve = () => site<Reservation>('reserve', { manifest, id }).catch(recover);
-    let entry = await reserve();
-    for (let i = 0; i < 32 && ['deleted', 'abandoned'].includes(entry.state); i++) {
-      id = await sha(new TextEncoder().encode(id).buffer);
+    let entry: Reservation;
+    try {
       entry = await reserve();
+      for (let i = 0; i < 32 && ['deleted', 'abandoned'].includes(entry.state); i++) {
+        id = await sha(new TextEncoder().encode(id).buffer);
+        entry = await reserve();
+      }
+    } catch (error) {
+      if (!reuseIdentical || !(error instanceof FileNameConflict)) throw error;
+      // Desktop and Web channels can have different transfer ids. Reuse only
+      // a current, verifiable reference in this same personal space.
+      const found = await site<Page>('list', {name:label});
+      const fileEntry = found.entries.find(e =>
+        e.name === label && e.size === file.size && e.count === 1 && e.ref.kind === 'artifact');
+      if (!fileEntry) throw error;
+      const {ref} = fileEntry;
+      const info = await site<Receipt>('stat', {ref});
+      const [part] = info.manifest.files;
+      if (!ref.version || info.ref.version !== ref.version || info.name !== label ||
+          info.manifest.files.length !== 1 || part.relative_path !== label ||
+          part.size !== file.size || part.sha256 !== checksum) throw error;
+      verify((await site<{ valid:boolean }>('verify', {ref})).valid === true);
+      signal.throwIfAborted();
+      return ref;
     }
     if (['deleted', 'abandoned'].includes(entry.state)) throw Error('请换一个保存名称后重试');
     if (entry.state === 'receiving') {

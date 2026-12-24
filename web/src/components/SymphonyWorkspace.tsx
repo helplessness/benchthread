@@ -141,6 +141,9 @@ export default function SymphonyWorkspace(props: {
   const [localIssues, setIssues] = createSignal<SymphonyLocalIssue[]>([]);
   const [source, filterSource] = createSignal('');
   const [query, search] = createSignal('');
+  createEffect(on(() => props.overview?.focusSource?.(), target => {
+    if (target) { filterSource(target.value); search(''); }
+  }));
   const title = () => boardOnly ? '全部任务' : '异步任务看板';
   const remote = createMemo(() => new Map((props.overview?.rows() || []).map(row => [row.issue, row])));
   const external = (issue: SymphonyLocalIssue) => issue.workspace?.execution_location === 'external' ||

@@ -23,12 +23,24 @@ export function taskHistory(storage: StorageLike) {
     } catch { /* The live account index remains usable without a persistent cache. */ }
   }
   return {
-    running(scope: string) {
-      return new Map(Object.entries(read(path(scope, 'active'))).filter((e): e is [string, number] =>
-        /^[a-f0-9]{64}$/.test(e[0]) && typeof e[1] === 'number' && Number.isSafeInteger(e[1]) && e[1] >= 1));
+    // A missing snapshot is different from an account whose inbox was empty.
+    // Each cursor is the station_event revision of *one* execution/attempt.
+    cursors(scope: string): Map<string, TaskCursor> | undefined {
+      const snapshot = read(path(scope, 'cursors'));
+      if (snapshot.version !== 1 || !Array.isArray(snapshot.rows)) return;
+      const cursors = new Map<string, TaskCursor>();
+      for (const entry of snapshot.rows) {
+        if (!Array.isArray(entry) || entry.length !== 3) return;
+        const [key, revision, settled] = entry;
+        if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key) || cursors.has(key) ||
+            !Number.isSafeInteger(revision) || revision < 1 || typeof settled !== 'boolean') return;
+        cursors.set(key, {revision, settled});
+      }
+      return cursors;
     },
-    remember(scope: string, active: Map<string, number>) {
-      write(path(scope, 'active'), Object.fromEntries(active));
+    checkpoint(scope: string, cursors: Map<string, TaskCursor>) {
+      write(path(scope, 'cursors'), {version: 1,
+        rows: [...cursors].map(([key, state]) => [key, state.revision, state.settled])});
     },
     saved(scope: string) {
       const entries = new Map<string, Set<number>>();
@@ -46,8 +58,10 @@ export function taskHistory(storage: StorageLike) {
       write(path(scope, 'saved'), Object.fromEntries([...entries].slice(-1000).map(([key, files]) => [key, [...files]])));
     },
     clear(scope: string) {
-      write(path(scope, 'active'), {});
+      write(path(scope, 'cursors'), {});
       write(path(scope, 'saved'), {});
     },
   };
 }
+
+export type TaskCursor = { revision: number; settled: boolean };

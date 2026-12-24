@@ -251,6 +251,14 @@ class Access:
                     'actions': sorted(WORKER if self.worker else self.permissions)}
         if action == 'list':
             offset = number(body.get('offset', 0))
+            if 'name' in body:
+                # Same list permission, owner scope and visibility as the paged
+                # list. An unsealed reservation is never a reusable attachment.
+                title = name(body['name'], leaf=True).casefold()
+                require(offset == 0)
+                row = db.execute("SELECT * FROM space_transfers WHERE binding=? AND state='sealed' "
+                                 "AND title=?", (self.scope, title)).fetchone()
+                return {'entries': [objects.summary(self.store, row)] if row else [], 'next': None}
             rows = db.execute("SELECT * FROM space_transfers WHERE binding=? AND state='sealed' "
                               'ORDER BY rowid DESC LIMIT 51 OFFSET ?', (self.scope, offset)).fetchall()
             return {'entries': [objects.summary(self.store, row) for row in rows[:50]],

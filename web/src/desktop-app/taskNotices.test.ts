@@ -1,0 +1,148 @@
+import { createRoot, createSignal } from 'solid-js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AsyncCompletionEvent } from '../api/generated/protocol';
+import { createTaskOverview, type TaskSummary } from './taskOverview';
+import { connectDesktopNotifications } from './notifications';
+import type { Site, Workbench } from './workbench';
+
+vi.mock('solid-js', () => vi.importActual('solid-js/dist/solid.js'));
+const bridge = vi.hoisted(() => ({
+  notify: vi.fn(), dismissTaskNotice: vi.fn(), siteAccount: vi.fn(), onNotification: vi.fn(),
+}));
+vi.mock('./bridge', () => ({ desktop: bridge }));
+
+const a: Site = { id:'one', origin:'https://one.test', alias:'实验室', name:'station', binding:'session-a',
+  instance:'s1',subject:{userId:'A',email:'a@test',tenant:'lab'},status:'online',official:false,
+  registration:'invite',remember:true,warning:false };
+const b: Site = {...a, id:'two',origin:'https://two.test',instance:'s2',binding:'session-b'};
+const run: TaskSummary = {execution_id:'exec-1',source:'site',target_label:'private',revision:1,attempt:1,
+  execution_state:'running',publication_state:'none',check_state:'known',file_required:false,stopping:false,
+  accepted_ms:2,updated_ms:4,session:null,detached:false,allowed_actions:['cancel']};
+const done = {...run,revision:3,execution_state:'succeeded' as const,allowed_actions:[]};
+const batch = Array.from({length:10},(_,i) => ({...done,execution_id:'exec-'+(i+1)}));
+const storage = new Map<string,string>();
+const results = new Map<string,TaskSummary[]>();
+let dispose: () => void;
+let click: (id:string) => void;
+
+function app(initial: Site[] = [a]) {
+  return createRoot(end => {
+    dispose = end;
+    const [sites, update] = createSignal(initial);
+    const groups = () => sites().map(site => ({ site }));
+    const hub = { groups, section: (id:string) => groups().find(g => g.site.id === id),
+      download: () => undefined, open: vi.fn(), sync:vi.fn(), refresh: vi.fn().mockResolvedValue({projects:[]}) };
+    const state = createTaskOverview(hub as unknown as Workbench, () => 'me', vi.fn());
+    return {...state, hub, update};
+  });
+}
+const wait = (test: () => boolean) => vi.waitUntil(test, {timeout:2000, interval:5});
+const idle = (state: ReturnType<typeof app>) => wait(() => !state.board.busy());
+const page = (id:string) => ({sites:[id === a.id ? a : b], workspace:{jobs:results.get(id) || [],next:null}});
+
+describe('task notification recovery', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    storage.clear(); results.clear();
+    vi.stubGlobal('localStorage',{getItem:(key:string)=>storage.get(key) ?? null,
+      setItem:(key:string,value:string)=>storage.set(key,value),removeItem:(key:string)=>storage.delete(key)});
+    vi.stubGlobal('document',new EventTarget());
+    vi.stubGlobal('window',Object.assign(new EventTarget(),{setInterval,clearInterval}));
+    vi.stubGlobal('fetch',vi.fn().mockResolvedValue({ok:true,json:async()=>({links:[]})}));
+    bridge.siteAccount.mockImplementation(async ({id})=>page(id));
+    bridge.notify.mockResolvedValue(true);
+    bridge.dismissTaskNotice.mockResolvedValue(undefined);
+    bridge.onNotification.mockImplementation(handler => { click=handler; return () => {}; });
+  });
+  afterEach(() => { dispose?.(); vi.unstubAllGlobals(); });
+
+  it('recovers all newly settled jobs on cold open, clicks a private batch safely and never replays it',async()=>{
+    results.set(a.id,[run]); results.set(b.id,[run]);
+    let state = app([a,b]);
+    await wait(() => storage.size === 2);
+    expect(bridge.notify).not.toHaveBeenCalled();
+    dispose();
+    results.set(a.id,batch); results.set(b.id,[done]);
+    state = app([a,b]);
+    await wait(() => bridge.notify.mock.calls.length === 2);
+    const notices = bridge.notify.mock.calls.map(call=>call[0]);
+    expect(JSON.stringify(notices)).not.toMatch(/exec-|private|实验室|session-a|https/);
+    const group = notices.find(item=>item.title.includes('10 项'));
+    expect(group.id).toMatch(/^site-task:[a-f0-9]{64}$/);
+    click(group.id);
+    await wait(() => state.visible() && state.board.focusSource?.()?.value === 'site:one');
+    expect(state.board.rows()).toHaveLength(11);
+    expect(state.hub.open).not.toHaveBeenCalled();
+    state.board.close();
+    state.update([b]);
+    click(group.id);
+    expect(state.visible()).toBe(false);
+    expect(state.board.rows()).toHaveLength(1);
+    expect(bridge.dismissTaskNotice).toHaveBeenCalledWith(group.id);
+    click(notices.find(item=>item!==group).id);
+    await wait(() => state.hub.open.mock.calls.length === 1);
+    expect(state.hub.open).toHaveBeenCalledWith('two',undefined,undefined,done.execution_id);
+    dispose(); state=app([b]);
+    await wait(()=>state.board.rows().length===1);
+    expect(bridge.notify).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a failed dispatch pending and ignores an old request after replacement', async()=>{
+    const state = app();
+    await wait(()=>storage.size===1);
+    results.set(a.id,batch);
+    bridge.notify.mockRejectedValueOnce(Error('transport'));
+    state.board.refresh(); await idle(state);
+    expect(bridge.notify).toHaveBeenCalledOnce();
+    state.board.refresh(); await idle(state);
+    expect(bridge.notify.mock.calls[1][0]).toEqual(bridge.notify.mock.calls[0][0]);
+    state.board.refresh(); await idle(state);
+    expect(bridge.notify).toHaveBeenCalledTimes(2);
+    let late!: () => void;
+    bridge.siteAccount.mockImplementationOnce(()=>new Promise(resolve=>{late=()=>resolve(page(a.id));}));
+    state.board.refresh();
+    state.update([b]);
+    late(); await wait(()=>state.board.rows().length===0);
+    expect(bridge.notify).toHaveBeenCalledTimes(2);
+    expect(state.board.sources()[0].value).toBe('site:two');
+  });
+
+  it('routes clicks to the original attempt only and distinguishes a later attempt', async()=>{
+    const state = app();
+    await wait(()=>storage.size===1);
+    results.set(a.id,[done]);
+    state.board.refresh(); await idle(state);
+    const first = bridge.notify.mock.calls[0][0].id;
+    results.set(a.id,[{...done,attempt:done.attempt + 1,revision:4}]);
+    click(first);
+    await wait(()=>bridge.notify.mock.calls.length === 2);
+    expect(bridge.dismissTaskNotice).toHaveBeenCalledWith(first);
+    expect(state.hub.open).not.toHaveBeenCalled();
+    const second = bridge.notify.mock.calls[1][0].id;
+    expect(second).not.toBe(first);
+    state.board.close(); click(first);
+    expect(state.visible()).toBe(false);
+    click(second);
+    await wait(()=>state.hub.open.mock.calls.length === 1);
+  });
+
+  it('aggregates local completions without opening or marking any one receipt read',async()=>{
+    const state = app([]);
+    const open = vi.fn();
+    const local = connectDesktopNotifications('local',()=>true,()=>({title:'one',body:'result'}),open);
+    const unsubscribe=local.subscribe();
+    const events = batch.map(j=>({id:j.execution_id} as AsyncCompletionEvent));
+    await Promise.all([local.sync(events),local.sync(events.slice().reverse())]);
+    await local.sync(events.slice().reverse());
+    expect(bridge.notify).toHaveBeenCalledOnce();
+    const notice = bridge.notify.mock.calls[0][0];
+    expect(notice.title).toContain('10 项本机任务');
+    click(notice.id);
+    expect(state.board.focusSource?.()?.value).toBe('local');
+    expect(open).not.toHaveBeenCalled();
+    await local.sync([]);
+    state.board.close(); click(notice.id);
+    expect(state.visible()).toBe(false);
+    unsubscribe();
+  });
+});

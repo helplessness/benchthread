@@ -52,6 +52,31 @@ def test_no_file_requirement_for_chat_and_no_cookie_delegation(lab):
     operation(who, 'delegate', 403)
 
 
+def test_conflict_lookup_uses_current_owner_and_sealed_file_only(sites):
+    with sites(TCODE_SITE_FILES='lab') as s:
+        owner = s.owner()
+        owner.create('member@example.test')
+        peer = s.web('member@example.test')
+        binding = operation(owner, 'open')['binding']
+        first = reserve(owner, b'not yet sealed', 'input.txt')
+        upload(owner, b'different', 'other.txt')
+        other = upload(peer, b'another account', 'input.txt')
+
+        def matching():
+            return operation(owner, 'list', binding=binding, name='INPUT.txt')
+
+        assert matching() == {'entries': [], 'next': None}
+        operation(owner, 'part', body=b'not yet sealed', **first, index=0, offset=0)
+        original = operation(owner, 'seal', **first)['ref']
+        assert [entry['ref'] for entry in matching()['entries']] == [original]
+        operation(owner, 'list', 400, binding=binding, name='../input.txt')
+        operation(owner, 'list', 400, binding=binding, name='input.txt', offset=1)
+        operation(owner, 'delete', binding=binding, ref=original)
+        assert not matching()['entries']
+        assert operation(peer, 'list', name='input.txt',
+                         binding=operation(peer, 'open')['binding'])['entries'][0]['ref'] == other
+
+
 def test_same_name_two_accounts_and_device_only_reads_its_owner(sites):
     with sites(TCODE_SITE_FILES='lab') as s:
         a = s.owner()

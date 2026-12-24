@@ -1,5 +1,14 @@
 import type { ConnectNotifications } from '../clientPlatform';
 import { desktop } from './bridge';
+import { marker } from './taskHistory';
+
+export const LOCAL_BATCH = 'tcode:local-task-batch';
+
+export function completionBanner(count: number, remote: boolean) {
+  const subject = remote ? '站点任务' : '本机任务';
+  return {title: count === 1 ? '异步任务' : `${count} 项${subject}已结束`,
+    body: count === 1 ? `有一项${subject}已结束，点击查看。` : '打开全部任务查看结果'};
+}
 
 /** Keep OS banners independent of unread state; reading remains an explicit action. */
 export function desktopNotificationLedger(identity: string, storage: Pick<Storage, 'getItem' | 'setItem'>) {
@@ -11,9 +20,9 @@ export function desktopNotificationLedger(identity: string, storage: Pick<Storag
   } catch { seen = new Set(); }
   return {
     has: (id: string) => seen.has(id),
-    remember(id: string) {
-      seen.add(id);
-      if (seen.size > 1000) seen.delete(seen.values().next().value!);
+    remember(...ids: string[]) {
+      for (const id of ids) seen.add(id);
+      while (seen.size > 1000) seen.delete(seen.values().next().value!);
       try { storage.setItem(key, JSON.stringify([...seen])); } catch { /* In-memory dedupe still works. */ }
     },
   };
@@ -21,12 +30,16 @@ export function desktopNotificationLedger(identity: string, storage: Pick<Storag
 
 export const connectDesktopNotifications: ConnectNotifications = (identity, isCurrent, format, open) => {
   const ledger = desktopNotificationLedger(identity, localStorage);
-  const events = new Map<string, Parameters<typeof open>[0]>();
+  type Receipt = Parameters<typeof open>[0];
+  const events = new Map<string, Receipt | Receipt[]>();
+  const pending = new Set<string>();
   return {
     subscribe() {
       const unsubscribe = desktop!.onNotification(id => {
         const event = events.get(id);
-        if (event && isCurrent()) open(event);
+        if (!event || !isCurrent()) return;
+        if (Array.isArray(event)) window.dispatchEvent(new Event(LOCAL_BATCH));
+        else open(event);
       });
       return () => {
         unsubscribe();
@@ -34,19 +47,28 @@ export const connectDesktopNotifications: ConnectNotifications = (identity, isCu
       };
     },
     async sync(unread) {
-      if (localStorage.getItem('tcode.settings.notify') === '0') return;
-      for (const event of unread) events.set(JSON.stringify([identity, event.id]), event);
-      // Bound banners after reopening while keeping every unread card in the app.
-      const fresh = unread.filter(event => !ledger.has(event.id));
-      for (const event of fresh.slice(3)) ledger.remember(event.id);
-      for (const event of fresh.slice(0, 3)) {
+      const visible = new Set(unread.map(event => event.id));
+      for (const [id, value] of events) {
+        const items = Array.isArray(value) ? value : [value];
+        if (items.every(item => !visible.has(item.id))) events.delete(id);
+      }
+      if (!isCurrent() || localStorage.getItem('tcode.settings.notify') === '0') return;
+      const fresh = unread.filter(event => !pending.has(event.id) && !ledger.has(event.id));
+      if (!fresh.length) return;
+      const ids = fresh.map(event => event.id).sort();
+      ids.forEach(id => pending.add(id));
+      let id: string | undefined;
+      try {
+        id = 'local-task:' + await marker(JSON.stringify([identity, ids]));
         if (!isCurrent()) return;
-        const id = JSON.stringify([identity, event.id]);
-        if (events.size > 1000) events.delete(events.keys().next().value!);
-        try {
-          await desktop!.notify({ id, ...format(event) });
-          if (isCurrent()) ledger.remember(event.id);
-        } catch { /* The event remains visible in the app. */ }
+        events.set(id, fresh.length === 1 ? fresh[0] : fresh);
+        const banner = fresh.length === 1 ? format(fresh[0]) : completionBanner(fresh.length, false);
+        if (!await desktop!.notify({id, ...banner})) events.delete(id);
+        if (isCurrent()) ledger.remember(...ids);
+      } catch {
+        if (id) events.delete(id);
+      } finally {
+        ids.forEach(item => pending.delete(item));
       }
     },
   };

@@ -17,3 +17,21 @@ export function inputTypes(targets: Target[]) {
   }
   return [...extensions];
 }
+
+// Preserve compound extensions and never offer another selected file's name.
+export function copyName(name: string, taken: string[]) {
+  const dot = name.indexOf('.');
+  const base = dot > 0 ? name.slice(0, dot) : name;
+  const ext = name.slice(base.length);
+  const match = /^(.*)-(\d{1,6})$/.exec(base);
+  const occupied = new Set(taken.map(n => n.toLowerCase()));
+  const stem = Array.from(match?.[1] || base);
+  const utf8 = new TextEncoder();
+  for (let n = match ? Number(match[2]) + 1 : 2; ; n++) {
+    const suffix = '-' + n + ext;
+    while (stem.length && utf8.encode(stem.join('') + suffix).length > 255) stem.pop();
+    if (!stem.length) throw Error('文件名过长，请缩短名称后再选择。');
+    const candidate = stem.join('') + suffix;
+    if (!occupied.has(candidate.toLowerCase())) return candidate;
+  }
+}

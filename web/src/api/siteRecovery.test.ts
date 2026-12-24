@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { getChatRuntimeStatus, hasActiveChatSocket, sendMessage } from './chat';
 import { sessionStore } from '../stores/session';
-import { fileSession, readSite, type Station } from './space';
+import { FileNameConflict, fileSession, readSite, type Station } from './space';
 
 vi.mock('../siteSession', async importOriginal => ({
   ...await importOriginal<typeof import('../siteSession')>(), namedSite: true, siteSocket: async () => [],
@@ -120,6 +120,50 @@ it.each(['reserve','part','seal','partial','unverified'])('recovers %s via the o
   expect(writes).toEqual(mode === 'partial' ? [0, 2050] : [0]);
   client.close();
 });
+
+it.each(['same','changed','different-channel','absent','revoked','regular-upload'])(
+  'resolves a name collision only by an exact verified attachment reference (%s)', async mode => {
+    const file = new File(['data'], 'orbit.txt');
+    const client = fileSession('project', {} as Station, false);
+    const calls: string[] = [];
+    const ref = {kind:'artifact',version:'v1',artifact_id:'object-A'};
+    const entry = {name:file.name,count:1,size:file.size,ref};
+    let manifest: {files:{sha256:string}[]};
+    vi.stubGlobal('fetch', vi.fn(async (url:string, init:RequestInit) => {
+      const op = url.split('/').pop()!;
+      calls.push(op);
+      const data = JSON.parse(init.body as string);
+      if (op === 'open') return Response.json({binding:'mine'});
+      expect(data.binding).toBe('mine');
+      if (op === 'reserve') {
+        manifest=data.manifest;
+        return Response.json({detail:'name_conflict'}, {status:409});
+      }
+      if (op === 'list') {
+        expect(data.name).toBe(file.name);
+        return Response.json({entries:mode==='absent'?[]:[entry],next:null});
+      }
+      expect(data.ref).toEqual(ref);
+      if (op === 'stat') {
+        if (mode === 'changed') manifest.files[0].sha256 = '0'.repeat(64);
+        return Response.json({...entry,manifest,ref:mode==='different-channel'?{...ref,version:'v2'}:ref});
+      }
+      if (op === 'verify') return mode==='revoked' ? Response.json({detail:'authorization_revoked'},{status:403})
+        : Response.json({valid:true});
+      throw Error('Unexpected write or download: ' + op);
+    }));
+    await client.open();
+    const task = client.upload(file, file.name, vi.fn(), mode!=='regular-upload');
+    if (mode === 'same') {
+      await expect(task).resolves.toEqual(ref);
+      expect(calls).toEqual(['open','reserve','list','stat','verify']);
+    } else if (mode === 'revoked') await expect(task).rejects.toThrow('权限');
+    else await expect(task).rejects.toBeInstanceOf(FileNameConflict);
+    if (mode === 'regular-upload') expect(calls).toEqual(['open','reserve']);
+    expect(calls.filter(op => ['part','seal','delete','read'].includes(op))).toEqual([]);
+    client.close();
+  }
+);
 
 it('drops a late file response after switching identities and does not retry refusals', async () => {
   const c = new AbortController();

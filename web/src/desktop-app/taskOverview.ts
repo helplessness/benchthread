@@ -1,8 +1,8 @@
 import { createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
 import type { SymphonyLocalIssue } from '../api/symphony';
 import { desktop } from './bridge';
-import { desktopNotificationLedger } from './notifications';
-import { marker, taskHistory } from './taskHistory';
+import { completionBanner, LOCAL_BATCH } from './notifications';
+import { marker, taskHistory, type TaskCursor } from './taskHistory';
 import { host, request, usable, where, type Selection, type Site, type Workbench } from './workbench';
 
 // A site supplies display facts. Only the shell adds routing and navigation.
@@ -28,10 +28,12 @@ export type BoardRow = {
 export type BoardOverview = {
   rows: () => BoardRow[]; sources: () => Source[]; refresh: () => void;
   busy: () => boolean; error: () => string; close: () => void;
+  focusSource?: () => { value: string } | undefined;
 };
 
 const scope = (s: Site) => [s.origin, s.instance, s.subject.tenant, s.subject.userId];
 const taskKey = (s: Site, id: string) => JSON.stringify([...scope(s), id]);
+const noticeKey = (job: TaskSummary) => JSON.stringify([job.execution_id, job.attempt]);
 const location = (s: Site) => 'site:' + s.id;
 const active = (j: TaskSummary) => ['queued', 'dispatching', 'running'].includes(j.execution_state);
 const needsCheck = (j: TaskSummary) => j.check_state !== 'known';
@@ -109,8 +111,30 @@ export function mergeTasks(snapshots: Snapshot[], links: LocalRef[], copies: Map
   return [...rows.values()];
 }
 
+// The authenticated projection already carries the head of each job's event
+// stream. Reconcile a complete page set, never a page cursor or a wall clock.
+// Details/timelines stay at the source. No task data is copied to local storage.
+export async function reconcileTasks(site: Site, jobs: TaskSummary[], previous?: Map<string, TaskCursor>) {
+  const keys = await Promise.all(jobs.map(j => marker(taskKey(site, j.execution_id) + ':' + j.attempt)));
+  const cursors = new Map<string, TaskCursor>();
+  const finished: string[] = [];
+  const rows = jobs.map((job, i) => {
+    const key = keys[i], prior = previous?.get(key);
+    if (prior && prior.revision > job.revision) {
+      // A restored or out-of-order feed must not revive actions or old notices.
+      cursors.set(key, prior);
+      return { ...job, check_state: 'unknown' as const, allowed_actions: [] };
+    }
+    const settled = ready(job);
+    cursors.set(key, {revision: job.revision, settled: settled || !!prior?.settled});
+    if (previous && !prior?.settled && settled && !job.detached) finished.push(job.execution_id);
+    return job;
+  });
+  return {rows, cursors, finished};
+}
+
 type Index = { site: Site; running: boolean; due: number; failures: number;
-  scope: Promise<string>; active?: Map<string, number>; focus?: string };
+  scope: Promise<string>; cursors?: Map<string, TaskCursor>; focus?: string };
 
 export function createTaskOverview(hub: Workbench, identity: () => string, openLocal: (id: string) => void) {
   const [visible, show] = createSignal(false);
@@ -120,7 +144,8 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
   const [listing, setListing] = createSignal(false);
   const [problem, setProblem] = createSignal('');
   const sources = new Map<string, Index>();
-  const banners = new Map<string, { index: Index; id: string }>();
+  const banners = new Map<string, { index: Index; ids: string[] }>();
+  const [focusSource, setFocusSource] = createSignal<{ value: string }>();
   const downloads = new Map<string, { event: NonNullable<ReturnType<Workbench['download']>>; time: number }>();
   // Embedded storage can also be unavailable in a read-only profile. A board
   // must still open, even when it cannot persist receipts between launches.
@@ -131,7 +156,6 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
   const enabled = () => {
     try { return storage.getItem('tcode.settings.notify') !== '0'; } catch { return false; }
   };
-  const ledger = desktopNotificationLedger('site-jobs', storage);
   const history = taskHistory(storage);
   let stopped = false, version = 0, opening = 0, loading: AbortController | undefined;
   const valid = (s: Site) => {
@@ -145,7 +169,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
     return same ? where(site) + ' · ' + host(site) : where(site);
   };
   const cleanup = (index: Index, keep = new Set<string>()) => {
-    for (const [id, value] of banners) if (value.index === index && !keep.has(value.id)) {
+    for (const [id, value] of banners) if (value.index === index && value.ids.some(key => !keep.has(key))) {
       banners.delete(id);
       void desktop?.dismissTaskNotice?.(id).catch(() => {});
     }
@@ -163,7 +187,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
   const close = () => {
     opening++;
     for (const ix of sources.values()) ix.focus = undefined;
-    show(false); setLinks([]); loading?.abort(); loading = undefined;
+    setFocusSource(); show(false); setLinks([]); loading?.abort(); loading = undefined;
   };
   const launch = async (site: Site, job: TaskSummary) => {
     const ix = sources.get(site.id);
@@ -178,16 +202,20 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
     close();
     await hub.open(site.id, target || undefined, undefined, job.execution_id);
   };
-  const notify = async (ix: Index, job: TaskSummary, key: string) => {
-    const id = 'site-task:' + key;
-    if (!current(ix) || ledger.has(id) || !desktop?.notify || !enabled()) return;
-    const fresh = () => pages().get(ix.site.id)?.jobs.some(j => j.execution_id === job.execution_id && ready(j));
-    if (!fresh()) return;
-    banners.set(id, {index: ix, id: job.execution_id});
+  const notify = async (ix: Index, ids: string[]) => {
+    if (!ids.length || !desktop?.notify || !enabled()) return true;
+    const id = 'site-task:' + await marker(JSON.stringify([scope(ix.site), ids.slice().sort()]));
+    if (!current(ix)) return false;
+    banners.set(id, {index: ix, ids});
     try {
-      await desktop.notify({ id, title: '异步任务', body: '有一项站点任务已结束，点击查看。' });
-      if (current(ix) && fresh()) ledger.remember(id);
-    } catch { banners.delete(id); }
+      // false means the shell has deliberately suppressed the banner (duplicate,
+      // unsupported OS or background window). The Web receipt stays unread.
+      if (!await desktop.notify({ id, ...completionBanner(ids.length, true) })) banners.delete(id);
+      return true;
+    } catch {
+      banners.delete(id);
+      return false;
+    }
   };
   const read = async (ix: Index, focus?: string) => {
     if (focus) ix.focus = focus;
@@ -198,25 +226,17 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
       if (!current(ix) || !jobs) return;
       const owner = await ix.scope;
       if (!current(ix)) return;
-      const next = new Map<string, number>(), previous = ix.active || history.running(owner);
+      const {rows, cursors, finished} = await reconcileTasks(ix.site, jobs, ix.cursors ?? history.cursors(owner));
+      if (!current(ix)) return;
       const saved = history.saved(owner);
       const restored = new Map<string, Set<number>>();
-      const finished: [TaskSummary, string][] = [];
-      await Promise.all(jobs.map(async job => {
-        if (!ready(job) || previous.size) {
-          const key = await marker(taskKey(ix.site, job.execution_id) + ':' + job.attempt);
-          const cursor = previous.get(key);
-          if (!ready(job)) next.set(key, job.revision);
-          else if (cursor !== undefined && job.revision >= cursor) finished.push([job, key]);
-        }
-        if (job.delivery && saved.size) {
-          const key = savedKey(ix.site, job.execution_id, job.delivery.version);
-          const found = saved.get(await marker(key));
-          if (found) restored.set(key, found);
-        }
+      if (saved.size) await Promise.all(rows.map(async job => {
+        if (!job.delivery) return;
+        const key = savedKey(ix.site, job.execution_id, job.delivery.version);
+        const found = saved.get(await marker(key));
+        if (found) restored.set(key, found);
       }));
       if (!current(ix)) return;
-      history.remember(owner, next);
       if (restored.size) setCopies(old => {
         let map = old;
         for (const [key, set] of restored) if (!old.has(key)) {
@@ -225,13 +245,21 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
         }
         return map;
       });
-      ix.active = next;
       ix.failures = 0;
-      ix.due = Date.now() + (visible() ? 6000 : next.size ? 15000 : 45000);
-      cleanup(ix, new Set(jobs.map(j => j.execution_id)));
-      replace(ix.site.id, { site: ix.site, jobs });
-      for (const [job, id] of finished.slice(0, 3)) void notify(ix, job, id);
-      const job = ix.focus && jobs.find(j => j.execution_id === ix.focus);
+      ix.due = Date.now() + (visible() ? 6000 : rows.some(j => !ready(j)) ? 15000 : 45000);
+      const settled = new Map(rows.filter(j => ready(j) && !j.detached).map(j => [j.execution_id, noticeKey(j)]));
+      cleanup(ix, new Set(settled.values()));
+      replace(ix.site.id, { site: ix.site, jobs: rows });
+      const delivered = await notify(ix, finished.map(id => settled.get(id)!));
+      if (!current(ix)) return;
+      if (delivered) {
+        ix.cursors = cursors;
+        history.checkpoint(owner, cursors);
+      } else {
+        // Retry the same batch at the next read without hiding the current board.
+        ix.due = Date.now() + 5000;
+      }
+      const job = ix.focus && rows.find(j => noticeKey(j) === ix.focus && !j.detached && ready(j));
       ix.focus = undefined;
       if (job) void launch(ix.site, job);
     } catch (err) {
@@ -278,7 +306,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
     for (const [url, v] of downloads)
       if (v.event.site.id === ix.site.id && v.event.site.binding === ix.site.binding) downloads.delete(url);
     if (!clear) return;
-    ix.active?.clear();
+    ix.cursors = undefined;
     void ix.scope.then(history.clear);
     const prefix = JSON.stringify(scope(ix.site)).slice(0, -1) + ',';
     setCopies(old => new Map([...old].filter(([key]) => !key.startsWith(prefix))));
@@ -287,7 +315,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
     version++;
     for (const ix of sources.values()) cleanup(ix);
     sources.clear(); banners.clear(); downloads.clear(); loading?.abort(); loading = undefined;
-    setLinks([]); setPages(new Map()); setCopies(new Map()); show(false);
+    setLinks([]); setPages(new Map()); setCopies(new Map()); setFocusSource(); show(false);
   };
   createEffect(on(identity, reset, { defer: true }));
   createEffect(on(hub.groups, groups => {
@@ -311,7 +339,9 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
     const unsubscribe = desktop?.onNotification?.(id => {
       const item = banners.get(id);
       if (item && current(item.index)) {
-        show(true); void read(item.index, item.id);
+        setFocusSource({value: location(item.index.site)});
+        show(true);
+        void read(item.index, item.ids.length === 1 ? item.ids[0] : undefined);
       }
     });
     const finished = desktop?.onDownloadResult?.(({ url, state }) => {
@@ -326,6 +356,8 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
         if (current(index)) history.record(account, delivery, member);
       });
     });
+    const localBatch = () => { setFocusSource({value: 'local'}); show(true); tick(true); };
+    window.addEventListener(LOCAL_BATCH, localBatch);
     const resume = () => { if (!document.hidden) tick(true); };
     document.addEventListener('visibilitychange', resume);
     window.addEventListener('online', resume);
@@ -338,6 +370,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
       reset(); unsubscribe?.(); finished?.(); clearInterval(timer);
       document.removeEventListener('visibilitychange', resume);
       window.removeEventListener('online', resume);
+      window.removeEventListener(LOCAL_BATCH, localBatch);
     });
   });
   const choices = createMemo(() => hub.groups().map(g => ({
@@ -353,6 +386,6 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
   });
   return {
     visible, display: () => { show(true); tick(true); },
-    board: { rows, sources: choices, refresh: () => tick(true), busy: listing, error: problem, close } satisfies BoardOverview,
+    board: { rows, sources: choices, focusSource, refresh: () => tick(true), busy: listing, error: problem, close } satisfies BoardOverview,
   };
 }

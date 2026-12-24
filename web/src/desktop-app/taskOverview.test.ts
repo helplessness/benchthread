@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { deliveryLabel, mergeTasks, readTaskPages, type TaskSummary } from './taskOverview';
+import { deliveryLabel, mergeTasks, readTaskPages, reconcileTasks, type TaskSummary } from './taskOverview';
 import { marker, taskHistory } from './taskHistory';
 import { type Site, where } from './workbench';
 
@@ -97,19 +97,72 @@ describe('P7-B execution identity, routing and delivery', () => {
     expect(load).toHaveBeenCalledTimes(11);
     await expect(readTaskPages(a, () => true, async () => ({jobs:[job],next:1}))).rejects.toThrow();
   });
+  it('starts quietly, catches jobs created and finished between reads, and merges an offline burst after restart', async () => {
+    const snapshot = new Map<string,string>();
+    const storage = {getItem:(key:string)=>snapshot.get(key) ?? null,
+      setItem:(key:string,v:string)=>{snapshot.set(key,v);}, removeItem:(key:string)=>{snapshot.delete(key);}};
+    const owner = await marker('one');
+    const completed: TaskSummary = {...siteJob, revision:10, execution_state:'succeeded',
+      publication_state:'published',delivery:{version:'v1',count:1}};
+    const first = await reconcileTasks(a, [completed]);
+    expect(first.finished).toEqual([]);
+    const initial = await reconcileTasks(a, []);
+    taskHistory(storage).checkpoint(owner, initial.cursors);
+    const old = taskHistory(storage).cursors(owner);
+    expect(old?.size).toBe(0);
+    const burst = Array.from({length: 1041}, (_, i) => ({...completed, execution_id:'fast-' + i}));
+    const resumed = await reconcileTasks(a, burst, old);
+    expect(resumed.finished).toEqual(burst.map(j => j.execution_id));
+    taskHistory(storage).checkpoint(owner, resumed.cursors);
+    const saved = taskHistory(storage).cursors(owner);
+    const replay = await reconcileTasks(a, [...burst].reverse(), saved);
+    expect(replay.finished).toEqual([]);
+    expect(JSON.stringify([...snapshot])).not.toMatch(/fast-|siteJob|workspace_id/);
+    const duplicate = await reconcileTasks(a, [{...burst[0],revision:13}], replay.cursors);
+    expect(duplicate.finished).toEqual([]);
+    expect(duplicate.cursors.size).toBe(1);
+  });
+  it('keeps pending publication, stale revisions, deleted sources and a second account independent', async () => {
+    const publishing = {...siteJob, execution_state:'succeeded' as const, revision:5};
+    const initial = await reconcileTasks(a, [publishing]);
+    const gap = await reconcileTasks(a, [siteJob], initial.cursors);
+    expect(gap.finished).toEqual([]);
+    expect(gap.rows[0].check_state).toBe('unknown');
+    expect(gap.rows[0].allowed_actions).toEqual([]);
+    expect(gap.cursors).toEqual(initial.cursors);
+    const done = {...publishing, revision:7, publication_state:'published' as const};
+    const terminal = await reconcileTasks(a, [done], gap.cursors);
+    expect(terminal.finished).toEqual([done.execution_id]);
+    expect((await reconcileTasks(a, [done], terminal.cursors)).finished).toEqual([]);
+    expect((await reconcileTasks(a, [{...done, detached:true}], initial.cursors)).finished).toEqual([]);
+    const second = await reconcileTasks(b, [siteJob]);
+    expect((await reconcileTasks(b, [done], second.cursors)).finished).toEqual([done.execution_id]);
+    expect([...second.cursors.keys()]).not.toEqual([...terminal.cursors.keys()]);
+    expect((await reconcileTasks(a, [{...siteJob,execution_state:'cancelled',publication_state:'none',revision:8}],
+      initial.cursors)).finished).toEqual([siteJob.execution_id]);
+  });
+  it('rebuilds damaged cursors without announcing an entire station history', async () => {
+    const broken = taskHistory({getItem:()=>JSON.stringify({version:1,rows:[['invalid',-1,true]]}),
+      setItem:()=>{throw Error('quota')},removeItem:()=>{}});
+    const done = {...siteJob,execution_state:'failed' as const,publication_state:'none' as const};
+    const next = await reconcileTasks(a, [done], broken.cursors('broken'));
+    expect(next.finished).toEqual([]);
+    expect(() => broken.checkpoint('broken', next.cursors)).not.toThrow();
+  });
   it('keeps only opaque per-user markers through a restart, never file paths or session ids', async () => {
     const map = new Map<string,string>();
     const memory = {getItem:(k:string)=>map.get(k)||null,setItem:(k:string,v:string)=>{map.set(k,v);},removeItem:(k:string)=>{map.delete(k);}};
     const key = await marker('site.account-A'), other = await marker('site.account-B'), version = await marker('secret/private.dat');
     const old = taskHistory(memory);
     old.record(key,version,0); old.record(key,version,0); old.record(key,version,1);
-    old.remember(key, new Map([[version,9]]));
+    old.checkpoint(key, new Map([[version, {revision:9,settled:false}]]));
     const next = taskHistory(memory);
     expect(next.saved(other).size).toBe(0);
-    expect(next.running(key).get(version)).toBe(9);
+    expect(next.cursors(key)?.get(version)).toEqual({revision:9,settled:false});
     expect(next.saved(key).get(version)).toEqual(new Set([0,1]));
     expect(JSON.stringify([...map])).not.toMatch(/account|private/);
     next.clear(key);
-    expect(next.saved(key).size + next.running(key).size).toBe(0);
+    expect(next.saved(key).size).toBe(0);
+    expect(next.cursors(key)).toBeUndefined();
   });
 });

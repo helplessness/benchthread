@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { handoffText, siteTargets } from '../../api/compute';
-import { inputTypes } from '../../api/computeFiles';
-import { fileSession, listSiteFiles, readSite, stations, type Entry, type Page } from '../../api/space';
+import { copyName, inputTypes } from '../../api/computeFiles';
+import { FileNameConflict, fileSession, listSiteFiles, readSite, stations, type Entry, type Page } from '../../api/space';
 import { capabilities, namedSite, siteName, siteOrigin, siteScope } from '../../siteSession';
 import { sessionStore } from '../../stores/session';
 
@@ -17,6 +17,8 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
   const [review, setReview] = createSignal<Review>();
   const [unverified, setUnverified] = createSignal<File[]>();
   const [started, setStarted] = createSignal(false);
+  const [copies, setCopies] = createSignal(new Map<File, string>());
+  const label = (file: File) => copies().get(file) ?? file.name;
   const [library, setLibrary] = createSignal<Page>();
   const [message, setMessage] = createSignal('');
   const [busy, setBusy] = createSignal('');
@@ -25,7 +27,7 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
   let current: AbortController | undefined;
   const close = () => {
     current?.abort(); current = undefined;
-    setStarted(false); setUnverified();
+    setStarted(false); setUnverified(); setCopies(new Map());
     setReview(); setLibrary(); setBusy(''); setMessage(''); setOnlyProject(false); setPrevious([]);
   };
   const selection = createMemo(() => JSON.stringify([siteScope(), session(), workspace()]));
@@ -98,13 +100,20 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
           if (personal.some(file => file.size > 64 * 1024**2)) throw Error('个人文件单个上限为 64 MB。');
           for (const file of personal) {
             signal.throwIfAborted();
-            setBusy('正在上传 ' + file.name);
-            const ref = await client.upload(file, file.name, size => {
-              if (!signal.aborted) setBusy(file.name + ' · ' + Math.round(100 * size / Math.max(file.size, 1)) + '%');
+            const name = label(file);
+            setBusy('正在上传 ' + name);
+            const ref = await client.upload(file, name, size => {
+              if (!signal.aborted) setBusy(name + ' · ' + Math.round(100 * size / Math.max(file.size, 1)) + '%');
+            }, true).catch(error => {
+              signal.throwIfAborted();
+              if (!(error instanceof FileNameConflict)) throw error;
+              const next = copyName(name, item.files.map(label));
+              setCopies(old => new Map(old).set(file, next));
+              throw Error('“' + name + '”已被使用。另存为“' + next + '”将保留原文件。');
             });
             signal.throwIfAborted();
             if (ref?.kind !== 'artifact' || !ref.version) throw Error('上传尚未确认，请核对本站文件。');
-            entries.push({ name: file.name, ref });
+            entries.push({ name, ref });
           }
         } finally { client.close(); }
       }
@@ -133,17 +142,19 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
             <span>{r.files.length} 个文件</span>
           </div>
           <div class="station-pick-files">
-            <For each={r.files}>{file => <div><bdi>{file.name}</bdi>
+            <For each={r.files}>{file => <div><bdi title={label(file)}>{label(file)}</bdi>
               <span>{onlyProject() || r.project.includes(file) ? '项目文件' : '个人文件 · 可用于计算'}</span>
             </div>}</For>
           </div>
           <Show when={!busy()}>
             <div class="station-pick-line">
-              <small class="station-pick-hint">{started() ? '已保留选择，继续时核对进度' : '待本机确认 · 尚未上传'}</small>
+              <Show when={!copies().size}><small class="station-pick-hint">{started() ? '已保留选择，继续时核对进度' : '待本机确认 · 尚未上传'}</small></Show>
               <Show when={r.personal.length && !started()}><button type="button" onClick={() => setOnlyProject(!onlyProject())}>
                 {onlyProject() ? '按文件类型选择' : '仅存入项目'}</button></Show>
               <button type="button" onClick={close}>取消上传</button>
-              <button type="button" class="station-confirm" onClick={() => confirm(r)}>{started() ? '继续上传' : '上传并添加'}</button>
+              <button type="button" class="station-confirm" onClick={() => confirm(r)}>
+                {copies().size ? '另存并添加' : started() ? '继续上传' : '上传并添加'}
+              </button>
             </div>
           </Show>
         </>}</Show>
