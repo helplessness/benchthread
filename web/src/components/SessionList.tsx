@@ -1026,8 +1026,9 @@ export default function SessionList(props: SessionListProps) {
         <Show
           when={grouped() ? workspaceGroups().length > 0 : visibleSessions().length > 0}
           fallback={
-            <div class="rounded-2xl border border-dashed border-[#3e484f] bg-[#171c20]/80 px-4 py-6 text-center text-[#8b949e]">
-              <div class="text-sm" role="status">{filtering() ? '没有匹配的任务' : '还没有任务'}</div>
+            <div class={combined() ? 'wb-no-rows' : 'rounded-2xl border border-dashed border-[#3e484f] bg-[#171c20]/80 px-4 py-6 text-center text-[#8b949e]'}>
+              <span class={combined() ? 'text-xs' : 'block text-sm'} role="status">{filtering() ? '没有匹配的任务' : '还没有任务'}</span>
+              <Show when={!combined() || filtering()}>
               <button
                 type="button"
                 onClick={() => {
@@ -1035,10 +1036,11 @@ export default function SessionList(props: SessionListProps) {
                   setSessionFilter('all');
                   closeSessionSearch();
                 }}
-                class="mt-3 rounded-lg border border-[#38bdf8]/35 bg-[#38bdf8]/10 px-3 py-2 text-xs font-semibold text-[#8ed5ff] transition-colors hover:bg-[#38bdf8]/18"
+                class={combined() ? 'ml-2 text-xs underline' : 'mt-3 rounded-lg border border-[#38bdf8]/35 bg-[#38bdf8]/10 px-3 py-2 text-xs font-semibold text-[#8ed5ff] transition-colors hover:bg-[#38bdf8]/18'}
               >
                 {filtering() ? '清除筛选' : '创建第一个任务'}
               </button>
+              </Show>
             </div>
           }
         >

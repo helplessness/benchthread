@@ -59,9 +59,3 @@ html.studio-theme .studio-shell .studio-sessions .session-workspace-toggle[hidde
 .wb-warning { color:var(--bench-warn); overflow-wrap:anywhere; padding:3px 6px; font-size:12px }
 .wb-row { min-height:26px; gap:3px }
 .wb-row input { padding:6px 8px; background:var(--bench-bg); border:1px solid var(--bench-edge); border-radius:7px; min-width:0; width:100%; font:inherit }
-.wb-all-jobs {
-  width: 100%; display: flex; align-items: center; gap: 7px; padding: 7px 9px;
-  border-radius: 8px; font-size: 13px; font-weight: 550; color: var(--tcode-text);
-}
-.wb-all-jobs svg:last-child { margin-left: auto; color: var(--tcode-text-muted); }
-.wb-all-jobs:hover { background: var(--tcode-surface-hover); }

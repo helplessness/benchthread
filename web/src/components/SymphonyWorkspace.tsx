@@ -438,6 +438,11 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
     const workdir = String(workspace.workdir || '').trim().replace(/\/+$/, '');
     return workdir ? workdir.split('/').pop() || '-' : '-';
   };
+  const cardContext = (issue: SymphonyLocalIssue) => {
+    const project = issueWorkspaceLabel(issue);
+    if (!props.overview) return '工作区：' + project;
+    return [project === '-' ? '' : project, delivery(issue)].filter(Boolean).join(' · ');
+  };
 
   const buildIssueDetailRows = (issue: SymphonyLocalIssue) => {
     const workspace = issue.workspace && typeof issue.workspace === 'object'
@@ -1254,9 +1259,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                                   <div class="mt-2 line-clamp-3 text-sm font-semibold leading-5 text-[#f1f5f8]">{issue().title || '(未命名)'}</div>
                                   <Show when={hint(issue())}>{value => <small class="block mt-1">{value()}</small>}</Show>
                                   <div class="mt-3 flex items-center justify-between gap-2 text-[10px] text-[#6f7d87]">
-                                    <span class="truncate" title={issueWorkspaceLabel(issue())}>
-                                      {props.overview ? (delivery(issue()) || issueWorkspaceLabel(issue())) : '工作区：' + issueWorkspaceLabel(issue())}
-                                    </span>
+                                    <span class="truncate" title={cardContext(issue())}>{cardContext(issue())}</span>
                                     <span>{formatTimestamp(issue().updated_at)}</span>
                                   </div>
                                   <div class="mt-2 flex items-center gap-1.5 text-[10px] text-[#8b949e]">

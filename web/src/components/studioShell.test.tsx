@@ -21,6 +21,14 @@ const props: StudioShellProps = {
 };
 
 describe('工作区布局', () => {
+  it('全部任务只在桌面功能导航中显示一次，独立于会话列表和站点页面', () => {
+    const html = renderToString(() => <DesktopStudioShell {...props}/>);
+    const nav = html.match(/<nav[^>]*aria-label="功能导航"[^>]*>[\s\S]*?<\/nav>/)?.[0];
+    expect(nav).toMatch(/data-group="任务"[\s\S]*全部任务[\s\S]*远程计算/);
+    expect(html.match(/全部任务/g)).toHaveLength(1);
+    expect(renderToString(() => <StudioShell {...props}/>)).not.toContain('全部任务');
+  });
+
   it.each([false, true])('远端新建入口跟随本站可用状态 %s，本机操作保持分开', canCreate => {
     const remote = {
       body: '远端内容',

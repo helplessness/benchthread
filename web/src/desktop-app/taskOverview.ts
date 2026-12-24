@@ -39,6 +39,9 @@ const ready = (j: TaskSummary) => !active(j) && !needsCheck(j) && j.publication_
 const savedKey = (s: Site, id: string, version: string) => JSON.stringify([...scope(s), id, version]);
 const iso = (ms: number) => new Date(ms).toISOString();
 const byReceipt = (s: {binding: string; id: string}, receipt: string) => JSON.stringify([s.id, s.binding, receipt]);
+// Compare only the bounded, data-only projections returned by the shell. A
+// background poll must not recreate the controls that currently have focus.
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 export async function readTaskPages(site: Site, valid: () => boolean, load = request<JobPage>) {
   const records = new Map<string, TaskSummary>();
@@ -112,7 +115,7 @@ type Index = { site: Site; running: boolean; due: number; failures: number;
 export function createTaskOverview(hub: Workbench, identity: () => string, openLocal: (id: string) => void) {
   const [visible, show] = createSignal(false);
   const [pages, setPages] = createSignal<Map<string, Snapshot>>(new Map());
-  const [links, setLinks] = createSignal<LocalRef[]>([]);
+  const [links, setLinks] = createSignal<LocalRef[]>([], { equals: same });
   const [copies, setCopies] = createSignal<Map<string, Set<number>>>(new Map());
   const [listing, setListing] = createSignal(false);
   const [problem, setProblem] = createSignal('');
@@ -130,7 +133,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
   };
   const ledger = desktopNotificationLedger('site-jobs', storage);
   const history = taskHistory(storage);
-  let stopped = false, version = 0, loading: AbortController | undefined;
+  let stopped = false, version = 0, opening = 0, loading: AbortController | undefined;
   const valid = (s: Site) => {
     const g = hub.section(s.id);
     return !stopped && g && usable(g.site) && g.site.binding === s.binding && !g.locked && !g.recovery && !g.error;
@@ -148,19 +151,31 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
     }
   };
   const replace = (id: string, item?: Snapshot) => setPages(previous => {
+    const before = previous.get(id);
+    if (!item ? !before : before?.site === item.site && before.error === item.error && same(before.jobs, item.jobs)) return previous;
     const next = new Map(previous);
     if (item) next.set(id, item); else next.delete(id);
     return next;
   });
-  const authorized = () => [...pages().values()].filter(p => valid(p.site));
+  const authorized = createMemo(() => [...pages().values()].filter(p => valid(p.site)), [], {
+    equals: (a, b) => a.length === b.length && a.every((p, i) => p === b[i]),
+  });
+  const close = () => {
+    opening++;
+    for (const ix of sources.values()) ix.focus = undefined;
+    show(false); setLinks([]); loading?.abort(); loading = undefined;
+  };
   const launch = async (site: Site, job: TaskSummary) => {
-    if (!valid(site)) return;
+    const ix = sources.get(site.id);
+    if (!visible() || !ix || !valid(site)) return;
+    const attempt = ++opening;
     const data = await hub.refresh(site.id, true, true);
-    if (!data || !valid(site)) { setProblem('站点暂时不可用，请重试'); return; }
+    if (attempt !== opening || !current(ix)) return;
+    if (!data) { setProblem('站点暂时不可用，请重试'); return; }
     const link = job.session;
     const target = link && data.projects.find(p => p.workspace_id === link.workspace_id &&
       p.generation === link.generation)?.sessions.find(item => item.session_id === link.session_id);
-    show(false);
+    close();
     await hub.open(site.id, target || undefined, undefined, job.execution_id);
   };
   const notify = async (ix: Index, job: TaskSummary, key: string) => {
@@ -203,8 +218,11 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
       if (!current(ix)) return;
       history.remember(owner, next);
       if (restored.size) setCopies(old => {
-        const map = new Map(old);
-        for (const [key, set] of restored) if (!map.has(key)) map.set(key, set);
+        let map = old;
+        for (const [key, set] of restored) if (!old.has(key)) {
+          if (map === old) map = new Map(old);
+          map.set(key, set);
+        }
         return map;
       });
       ix.active = next;
@@ -220,10 +238,9 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
       if (!current(ix)) return;
       ix.due = Date.now() + Math.min(60000, 3000 * 2 ** Math.min(5, ix.failures++));
       replace(ix.site.id, {site: ix.site, jobs: [], error: true});
+      ix.focus = undefined;
       if ([401, 403].includes((err as {status?: number})?.status || 0)) {
-        cleanup(ix);
-        ix.active?.clear();
-        void ix.scope.then(history.clear);
+        retire(ix, true);
         void hub.sync(ix.site.id);
       }
     } finally {
@@ -255,6 +272,17 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
     if (force) setListing([...sources.values()].some(v => v.running));
     if (visible()) void loadLinks();
   };
+  const retire = (ix: Index, clear: boolean) => {
+    cleanup(ix);
+    ix.focus = undefined;
+    for (const [url, v] of downloads)
+      if (v.event.site.id === ix.site.id && v.event.site.binding === ix.site.binding) downloads.delete(url);
+    if (!clear) return;
+    ix.active?.clear();
+    void ix.scope.then(history.clear);
+    const prefix = JSON.stringify(scope(ix.site)).slice(0, -1) + ',';
+    setCopies(old => new Map([...old].filter(([key]) => !key.startsWith(prefix))));
+  };
   const reset = () => {
     version++;
     for (const ix of sources.values()) cleanup(ix);
@@ -265,11 +293,10 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
   createEffect(on(hub.groups, groups => {
     for (const [id, ix] of sources) {
       if (groups.some(g => g.site.id === id && g.site.binding === ix.site.binding && usable(g.site) && !g.locked && !g.error && !g.recovery)) continue;
-      cleanup(ix); sources.delete(id); replace(id);
+      sources.delete(id); replace(id);
       const next = groups.find(g => g.site.id === id);
-      if (!next || ['reauth','review'].includes(next.site.status) ||
-          (next.site.binding && next.site.binding !== ix.site.binding)) void ix.scope.then(history.clear);
-      for (const [url, v] of downloads) if (v.event.site.binding === ix.site.binding) downloads.delete(url);
+      retire(ix, !next || ['reauth','review'].includes(next.site.status) ||
+          (!!next.site.binding && next.site.binding !== ix.site.binding));
     }
     for (const {site, recovery, locked, error} of groups) {
       if (sources.has(site.id) || !usable(site) || recovery || locked || error) continue;
@@ -316,13 +343,16 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
   const choices = createMemo(() => hub.groups().map(g => ({
     value: location(g.site as Site), name: name(g.site as Site),
     offline: !usable(g.site) || !valid(g.site) || !!pages().get(g.site.id)?.error,
-  })));
-  const rows = createMemo(() => mergeTasks(authorized(), links(), copies(), name, launch, link => {
-    show(false); hub.local(); openLocal(link.session_id);
-  }));
+  })), [], { equals: same });
+  const rows = createMemo(() => {
+    const names = new Map(choices().map(c => [c.value, c.name]));
+    return mergeTasks(authorized(), links(), copies(), site => names.get(location(site))!, launch, link => {
+      if (!visible() || !links().includes(link)) return;
+      close(); hub.local(); openLocal(link.session_id);
+    });
+  });
   return {
     visible, display: () => { show(true); tick(true); },
-    board: { rows, sources: choices, refresh: () => tick(true), busy: listing, error: problem,
-      close: () => { show(false); setLinks([]); loading?.abort(); loading = undefined; } } satisfies BoardOverview,
+    board: { rows, sources: choices, refresh: () => tick(true), busy: listing, error: problem, close } satisfies BoardOverview,
   };
 }

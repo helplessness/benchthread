@@ -31,7 +31,7 @@ export default function DesktopStudioShell(props: StudioShellProps) {
     localOpen: expanded, searchRequest, homeAction: () => hub.command('navigate', 'console'),
     historyAction: () => hub.command('history'),
     get home() {
-      return <LocalHeading hub={hub} tasks={tasks.display} expanded={expanded()} toggle={() => expand(!expanded())}
+      return <LocalHeading hub={hub} expanded={expanded()} toggle={() => expand(!expanded())}
         status={props.status} create={props.onNewSession}/>;
     },
     stations: (query: () => string, filter: () => string, render: RenderStation) => <SiteGroups hub={hub} query={query()} render={render}
@@ -64,6 +64,7 @@ export default function DesktopStudioShell(props: StudioShellProps) {
     onCleanup(() => window.removeEventListener('keydown', keys, true));
   });
   return <><StudioShell {...props} remoteActive={!!hub.active()}
+    onOpenTaskBoard={tasks.display}
     actions={<SessionSources.Provider value={sources}>{props.actions}</SessionSources.Provider>}
     sidebar={<SessionSources.Provider value={sources}>{props.sidebar}</SessionSources.Provider>}
     remotePages={remoteNavigation(hub)}

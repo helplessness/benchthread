@@ -11,6 +11,7 @@ export type StudioShellProps = {
   companionBar: CompanionBarProps;
   page: StudioPage; onNavigate: (page: StudioPage)=>void; identity: string;
   onOpenLocalSession?: (id: string) => void;
+  onOpenTaskBoard?: () => void;
   workspace: string; workspaceLabel?: string; sessionTitle: string; status: string;
   sidebar: JSX.Element; inspector: JSX.Element; dock: JSX.Element; children: JSX.Element;
   chatHeader: JSX.Element;
@@ -593,6 +594,14 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
         </div>
       </Show>
       <For each={[activity()]}>{group=><div class="studio-nav-group" data-group={group}>
+        <Show when={group === '任务' && props.onOpenTaskBoard}>
+          <div class="studio-feature-row">
+            <button type="button" aria-haspopup="dialog" aria-description="查看本机和已连接服务器上的异步任务"
+              onClick={() => { closeNavigation(); props.onOpenTaskBoard?.(); }}>
+              <StudioGlyph name="kanban" size={16}/>全部任务
+            </button>
+          </div>
+        </Show>
         <For each={pages.filter(item=>item.group===group)}>{item=>{
           const count=()=>props.remoteActive ? 0 : props.noticeCounts[item.id as keyof StudioShellProps['noticeCounts']] || 0;
           const isPinned=()=>layout().pinnedPages.includes(item.id);
