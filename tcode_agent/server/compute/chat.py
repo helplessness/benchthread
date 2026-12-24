@@ -48,15 +48,16 @@ def file_choices(target, names):
         return None
     if not target["files"]:
         return {}, ""
-    fields = [f["pointer"][1:] for f in target["files"] if f["kind"] == "file"]
-    required = [key for key in schema.get("required", []) if key in fields]
-    if (not required or len(fields) != len(required) or len(fields) != len(target["files"])
-            or "oneOf" in schema or len(required) > 8):
+    # Optional slots without a role mapping stay absent, including from the
+    # model's schema. Preserve declaration order for the SDK input manifest.
+    required = set(schema.get("required", []))
+    slots = [f for f in target["files"] if f["pointer"][1:] in required]
+    if (not 1 <= len(slots) <= 8 or "oneOf" in schema
+            or any(f["kind"] != "file" for f in slots)):
         return None
     choices, titles, formats = {}, {}, {}
-    for key in fields:
-        if key not in required:
-            continue
+    for slot in slots:
+        key = slot["pointer"][1:]
         spec = schema["properties"][key]
         extensions = spec.get("x-file-extensions")
         if (not isinstance(extensions, list) or not extensions or spec.get("type") != "object"

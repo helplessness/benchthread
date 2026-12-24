@@ -52,6 +52,29 @@ def test_match_unique_or_explain_only_missing(target):
     assert chat.file_choices(target, ["A.idx", "B.csv"]) is None
 
 
+def test_optional_file_slots_do_not_hide_a_target_or_grant_extra_inputs(target):
+    # A real station can advertise additional optional file fields that do
+    # not have a safe, unambiguous automatic attachment mapping.
+    for i in range(7):
+        key = f"optional_{i}"
+        target["input_schema"]["properties"][key] = {
+            "type": "object", "properties": {"kind": {"const": "artifact"}, "artifact_id": {"type": "string"}}
+        }
+        target["files"].append(dict(pointer="/" + key, kind="file", transport="artifact"))
+    _, question = chat.file_choices(target, [])
+    assert "原始文件" in question and "索引" in question and "optional" not in question
+    assigned, question = chat.file_choices(target, ["A.idx", "B.csv"])
+    assert not question and set(assigned) == {"index", "source"}
+    choice = chat.Choice(target, assigned, question)
+    assert set(choice.schema()["properties"]) == {"index", "source"}
+    selected = {"A.idx": item("A.idx", "a"), "B.csv": item("B.csv", "b")}
+    task = choice.submission(dict(index="A.idx", source="B.csv"), selected, "a" * 64)
+    assert chat.file_choices(target, ["A.idx", "B.csv", "C.dat"])[1]
+    assert valid_inputs(target["files"], target["input_schema"], task)
+    with pytest.raises(chat.Rejected):
+        choice.submission(dict(index="A.idx", source="B.csv", optional_1="C.dat"), selected, "a" * 64)
+
+
 def test_exact_version_and_scope_only(monkeypatch):
     info = item("A.idx", "a")
     monkeypatch.setattr(chat, "subject", lambda actor: "scope")
