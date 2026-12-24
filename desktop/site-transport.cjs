@@ -4,7 +4,7 @@
 const { lookup } = require('node:dns/promises');
 const { BlockList, isIP } = require('node:net');
 const https = require('node:https');
-const { createHash } = require('node:crypto');
+const { createHash, X509Certificate } = require('node:crypto');
 const tls = require('node:tls');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -24,7 +24,8 @@ function expect(ok, message = '服务器响应无法核实') {
 }
 
 function canonical(value) {
-  const error = '请填写 HTTPS 站点地址（域名或已获准的内网 IPv4），不含路径、账号或参数';
+  const error = '请填写服务器地址，例如 192.168.1.10:8080，或 HTTPS 域名';
+  if (typeof value === 'string' && !value.includes('://')) value = 'https://' + value;
   expect(typeof value === 'string' && value.length <= 320 &&
     /^https:\/\/[^:/\\?#%@\s]+(?::[1-9]\d{0,4})?\/?$/iu.test(value) &&
     !/[\p{C}]/u.test(value), error);
@@ -111,37 +112,114 @@ function browserBundle(root, url) {
   return value;
 }
 
-function pinnedAgent(url, ip, ca, keepAlive) {
+const untrusted = new Set(['DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY']);
+const keyId = cert => createHash('sha256').update(cert.publicKey.export({ type: 'spki', format: 'der' }))
+  .digest('hex').match(/../g).join(':').toUpperCase();
+const pinFile = (root, origin) => path.join(root, 'site-pin-' + createHash('sha256').update(origin).digest('hex') + '.pem');
+
+class CertificateReview extends SiteError {
+  constructor(origin, cert, previous) {
+    super(previous ? '服务器身份已变化，请重新核对证书' : '请先核对服务器证书');
+    this.origin = origin;
+    this.fingerprint = keyId(cert);
+    this.previous = previous;
+    this.pem = cert.toString();
+  }
+  remember(root) {
+    const file = pinFile(root, this.origin);
+    const disk = privateFile(file, 32768);
+    expect((disk ? keyId(new X509Certificate(disk)) : undefined) === this.previous, '站点信任已变化，请重新核对');
+    require('./site-store.cjs').atomic(file, this.pem);
+  }
+}
+
+function forgetTrust(root, origin) {
+  const file = pinFile(root, origin);
+  if (privateFile(file, 32768)) fs.unlinkSync(file);
+}
+
+function candidate(url, peer) {
+  if (!peer?.raw || tls.checkServerIdentity(url.hostname, peer)) return;
+  const cert = new X509Certificate(peer.raw);
+  if (!(Date.parse(cert.validFrom) <= Date.now() && Date.now() < Date.parse(cert.validTo))) return;
+  if (cert.keyUsage && !cert.keyUsage.includes('1.3.6.1.5.5.7.3.1')) return;
+  return cert;
+}
+
+function pinnedAgent(root, url, ip, ca, keepAlive, pin) {
   const agent = new https.Agent({ keepAlive, maxFreeSockets: 2, maxCachedSessions: 0 });
   agent.createConnection = (options, done) => {
     const signal = options.connectGuard;
-    const socket = tls.connect({
-      host: ip, port: Number(url.port || 443), servername: isIP(url.hostname) ? undefined : url.hostname,
-      ca: ca || undefined, rejectUnauthorized: true, minVersion: 'TLSv1.2',
-      checkServerIdentity: (_, certificate) => tls.checkServerIdentity(url.hostname, certificate),
-    });
-    const abort = () => socket.destroy(new Error('aborted'));
-    function failure(error) {
-      signal.removeEventListener('abort', abort);
-      done(error);
-    }
-    socket.once('error', failure);
-    signal.addEventListener('abort', abort, { once: true });
-    if (signal.aborted) abort();
-    socket.once('secureConnect', () => {
-      const pinned = new BlockList();
-      const kind = isIP(ip) === 4 ? 'ipv4' : 'ipv6';
-      pinned.addAddress(ip, kind);
-      if (!socket.authorized || !socket.remoteAddress || !pinned.check(socket.remoteAddress, kind)) {
-        socket.destroy(new SiteError('站点证书或网络目标无法核实'));
-        return;
-      }
-      // After handshake the request owns cancellation. A finished request's
-      // timeout must never close a socket another operation is now using.
-      signal.removeEventListener('abort', abort);
-      socket.off('error', failure);
-      done(null, socket);
-    });
+    const pinned = new BlockList();
+    const kind = isIP(ip) === 4 ? 'ipv4' : 'ipv6';
+    pinned.addAddress(ip, kind);
+    const matches = socket => socket.remoteAddress && pinned.check(socket.remoteAddress, kind);
+    const expected = pin && keyId(pin);
+    const connect = (leaf, renewed = false) => {
+      if (signal.aborted) return done(signal.reason);
+      const socket = tls.connect({
+        host: ip, port: Number(url.port || 443), servername: isIP(url.hostname) ? undefined : url.hostname,
+        ca: leaf?.toString() || ca || undefined, allowPartialTrustChain: !!leaf,
+        rejectUnauthorized: true, minVersion: 'TLSv1.2',
+        checkServerIdentity: (_, cert) => tls.checkServerIdentity(url.hostname, cert),
+      });
+      // Capture only the public leaf before Node rejects an unknown private issuer.
+      // HTTP has no socket until secureConnect and all identity checks succeed.
+      let peer;
+      socket.prependOnceListener('secure', () => {
+        if (matches(socket)) peer = socket.getPeerCertificate(true);
+      });
+      const abort = () => socket.destroy(new Error('aborted'));
+      const failure = error => {
+        signal.removeEventListener('abort', abort);
+        if (!ca && !signal.aborted && untrusted.has(error.code)) {
+          const next = candidate(url, peer);
+          if (next) {
+            if (expected !== keyId(next)) return done(new CertificateReview(url.origin, next, expected));
+            // A new certificate for the same key still goes through a fresh verified handshake.
+            if (leaf && !renewed && !leaf.raw.equals(next.raw)) return connect(next, true);
+          }
+        }
+        done(error);
+      };
+      socket.once('error', failure);
+      signal.addEventListener('abort', abort, { once: true });
+      if (signal.aborted) abort();
+      socket.once('secureConnect', () => {
+        if (!socket.authorized || !matches(socket)) {
+          socket.destroy(new SiteError('站点证书或网络目标无法核实'));
+          return;
+        }
+        if (pin) {
+          const verified = candidate(url, socket.getPeerCertificate(true));
+          if (!verified || keyId(verified) !== expected) {
+            socket.destroy(verified ? new CertificateReview(url.origin, verified, expected)
+              : new SiteError('服务器身份已变化，请重新核对证书'));
+            return;
+          }
+          if (!verified.raw.equals(pin.raw)) {
+            try {
+              // Persist a renewed leaf only after a fully authenticated TLS
+              // handshake. Never recreate a forgotten pin or roll back a newer one.
+              const file = pinFile(root, url.origin);
+              const disk = privateFile(file, 32768);
+              const current = disk && new X509Certificate(disk);
+              expect(current && keyId(current) === expected, '站点信任已变化，请重新连接');
+              if (current.raw.equals(pin.raw) && Date.parse(verified.validTo) >= Date.parse(current.validTo))
+                require('./site-store.cjs').atomic(file, verified.toString());
+            } catch (err) {
+              socket.destroy(err);
+              return;
+            }
+          }
+        }
+        signal.removeEventListener('abort', abort);
+        socket.off('error', failure);
+        done(null, socket);
+      });
+    };
+    connect(pin);
   };
   if (keepAlive) {
     const keep = agent.keepSocketAlive.bind(agent);
@@ -218,19 +296,20 @@ function direct(url, ip, agent, route, method, payload, bearer, signal, stream) 
           try {
             const value = JSON.parse(Buffer.concat(parts).toString());
             const status = res.statusCode;
-            if (status === 200 || status === 201 && route === '/api/v1/compute/jobs' && method === 'POST')
-              return resolve({ status, value });
-            if (status === 503 && method === 'POST' && route === '/api/v1/compute/jobs' &&
-                value?.reason_code === 'temporarily_unavailable' && value.acceptance === 'rejected' &&
-                value.request_id && value.request_id === payload?.request_id)
-              return resolve({ status, reason: value.reason_code, acceptance: 'rejected', request_id: value.request_id });
+            if (status === 200) return resolve({ status, value });
             if ([202, 400, 401, 403, 404, 409, 413, 422, 429, 503, 507].includes(status))
               return resolve({ status, reason: /^[a-z_]{1,48}$/.test(value?.reason_code) ? value.reason_code : 'unavailable' });
           } catch { /* A bad receipt cannot authorize a retry. */ }
           return reject(new SiteError('请按原任务核对结果', 502));
         }
         if (res.statusCode !== 200 || !/^application\/json\b/i.test(res.headers['content-type'] || '')) {
-          reject(new SiteError(res.statusCode === 401 ? '授权已失效，请重新登录' : '站点拒绝了本次操作', res.statusCode));
+          const signingIn = route === '/api/devices/login' || route === '/api/devices/register';
+          const message = signingIn && ({
+            400: '请核对邮箱、密码长度和邀请信息', 401: '邮箱或密码不正确',
+            403: route.endsWith('register') ? '邀请不可用，请核对邮箱和邀请码' : '此账号尚未加入可用空间',
+            409: '账号可能已存在，请尝试登录', 429: '尝试次数过多，请稍后再试',
+          })[res.statusCode];
+          reject(new SiteError(message || (res.statusCode === 401 ? '登录已失效，请重新登录' : '站点拒绝了本次操作'), res.statusCode));
           return;
         }
         try { resolve(JSON.parse(Buffer.concat(parts).toString())); }
@@ -242,14 +321,11 @@ function direct(url, ip, agent, route, method, payload, bearer, signal, stream) 
   });
 }
 
-const computeKey = '[A-Za-z0-9][A-Za-z0-9_.-]{0,127}';
-const readJob = new RegExp('^/api/v1/compute/(?:targets(?:/' + computeKey +
-  ')?|requests/' + computeKey + '|jobs(?:\\?after=\\d{1,16}&limit=10|/' + computeKey +
-  '(?:/(?:artifacts|events|actions/' + computeKey + '))?)?)$');
-const writeJob = new RegExp('^/api/v1/compute/jobs(?:/' + computeKey + '/actions)?$');
+// The desktop backend can only recover an existing link by its original
+// request ID. A site session's own Web application owns its job lifecycle.
 function computeRoute(route, method) {
-  return typeof route === 'string' && !/\s/.test(route) &&
-    (method === 'GET' ? readJob.test(route) : method === 'POST' && writeJob.test(route));
+  return method === 'GET' && typeof route === 'string' && !/\s/.test(route) &&
+    /^\/api\/v1\/compute\/requests\/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(route);
 }
 
 // Both the typed device endpoints and the installed Web client pass through
@@ -257,14 +333,16 @@ function computeRoute(route, method) {
 async function siteChannel(root, origin, guard, pools, bearer, resolve = lookup, localFixture = false) {
   const url = new URL(canonical(origin));
   expect(origin === url.origin);
-  const rule = policy(root, origin);
-  expect(!url.port || rule || +url.port >= 1024, '站点端口未获准');
+  const managed = policy(root, origin);
+  expect(!url.port || managed || +url.port >= 1024, '站点端口未获准');
   const literal = isIP(url.hostname) === 4;
-  if (literal) {
-    expect(rule?.networks.length === 1 && rule.networks[0] === url.hostname + '/32',
-      '该内网地址尚未获准。请向管理员索取本站的信任配置');
-    expect(rule.ca, '请先配置本站的内网证书');
+  const rule = managed || (literal ? { networks: [url.hostname + '/32'] } : undefined);
+  if (literal && managed) {
+    expect(rule.networks.length === 1 && rule.networks[0] === url.hostname + '/32' && rule.ca,
+      '请检查管理员配置的站点地址和证书');
   }
+  const saved = !managed && privateFile(pinFile(root, origin), 32768);
+  const pin = saved ? new X509Certificate(saved) : undefined;
   const rows = literal ? [{ address: url.hostname }] : await Promise.race([
     resolve(url.hostname, { all: true, verbatim: false }),
     new Promise((_, reject) => guard.addEventListener('abort', () => reject(guard.reason), { once: true })),
@@ -273,14 +351,14 @@ async function siteChannel(root, origin, guard, pools, bearer, resolve = lookup,
   guard.throwIfAborted();
   let agent;
   if (literal && bearer && pools) {
-    const scope = createHash('sha256').update(JSON.stringify([origin, ip, rule.ca, bearer])).digest('hex');
+    const scope = createHash('sha256').update(JSON.stringify([origin, ip, rule.ca, pin?.fingerprint256, bearer])).digest('hex');
     agent = pools.get(scope);
     if (!agent) {
       if (pools.size >= 12) pools.delete(pools.keys().next().value);
-      agent = pinnedAgent(url, ip, rule.ca, true);
+      agent = pinnedAgent(root, url, ip, rule.ca, true, pin);
       pools.set(scope, agent);
     }
-  } else agent = pinnedAgent(url, ip, rule?.ca, false);
+  } else agent = pinnedAgent(root, url, ip, rule?.ca, false, pin);
   return { url, ip, agent };
 }
 
@@ -315,4 +393,4 @@ function transport(root, { resolve = lookup, localFixture = false } = {}) {
   };
 }
 
-module.exports = { transport, siteChannel, browserBundle, canonical, addresses, privateFile, SiteError, SiteTimeout, transient, expect, computeRoute };
+module.exports = { CertificateReview, forgetTrust, transport, siteChannel, browserBundle, canonical, addresses, privateFile, SiteError, SiteTimeout, transient, expect, computeRoute };

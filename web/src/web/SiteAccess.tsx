@@ -3,7 +3,6 @@ import { listTenants, login, logout, setTenantEnabled, switchTenant, type Tenant
 import { changeSiteSession, leavePage, siteName, siteRegistration, siteRequest, siteUser } from '../siteSession';
 import '../components/SiteAccount.css';
 
-export const approving = () => location.pathname === '/desktop-authorize';
 export const roleLabel = (value?: string) => value === 'owner' ? '所有者' : value === 'admin' ? '管理员' : '成员';
 
 function submitIdentity(action: () => Promise<unknown>) {
@@ -86,7 +85,6 @@ export function Spaces(props: { manage?: boolean; join: () => void }) {
   const [error, setError] = createSignal('');
   const [busy, setBusy] = createSignal(false);
   const [loaded, setLoaded] = createSignal(false);
-  const selected = () => spaces().find(t => t.tenant_id === me.tenant_id && t.status === 'active');
 
   async function run(job: () => Promise<void>) {
     if (busy()) return;
@@ -100,27 +98,6 @@ export function Spaces(props: { manage?: boolean; join: () => void }) {
     setSpaces((await listTenants()).tenants);
     setLoaded(true);
   }));
-  async function decide(allow: boolean) {
-    const request_id = new URLSearchParams(location.search).get('request');
-    if (!request_id || !/^[\w-]{43}$/.test(request_id)) throw Error('无效的桌面请求，请回到桌面重新连接');
-    const result = await siteRequest<{redirect_uri: string; fields: Record<string, string>}>('devices/approve',
-      { request_id, tenant_id: me.tenant_id, allow, workspace_access: allow, web_workspace: allow });
-    if (!/^http:\/\/127\.0\.0\.1:\d{4,5}\/tcode\/return\/[\w-]{32}$/.test(result.redirect_uri) ||
-        result.fields.iss !== location.origin) throw Error('无法确认桌面接收地址');
-    const form = document.createElement('form');
-    form.action = result.redirect_uri;
-    form.method = 'post';
-    for (const key of ['state', 'iss', allow ? 'code' : 'error']) {
-      const item = document.createElement('input');
-      item.type = 'hidden';
-      item.name = key;
-      item.value = result.fields[key];
-      form.appendChild(item);
-    }
-    document.body.appendChild(form);
-    form.submit();
-    window.addEventListener('pagehide', () => form.remove(), { once: true });
-  }
   return <section class="site-stack">
     <Show when={!props.manage}><strong>{me.email}</strong></Show>
     <Show when={loaded() && !spaces().length}><p>你还没有可用空间。请接受邀请或联系管理员。</p></Show>
@@ -139,13 +116,6 @@ export function Spaces(props: { manage?: boolean; join: () => void }) {
         </Show>
       </Show>
     </div>}</For>
-    <Show when={approving() && selected()}>
-      <p>仅允许你刚刚发起的连接。桌面可以用当前身份操作本站工作区，收发消息，管理项目、文件、任务和研究资料。不会自动同步本机文件或授予电脑控制权限。</p>
-      <div class="site-actions">
-        <button class="site-primary" disabled={busy()} onClick={() => void run(() => decide(true))}>允许连接桌面</button>
-        <button disabled={busy()} onClick={() => void run(() => decide(false))}>拒绝</button>
-      </div>
-    </Show>
     <div class="site-actions">
       <Show when={siteRegistration() === 'invite'}><button disabled={busy()} onClick={props.join}>接受其他邀请</button></Show>
       <Show when={!props.manage}>
@@ -161,7 +131,7 @@ export default function SiteAccess() {
   const [join, setJoin] = createSignal(siteRegistration() === 'invite' &&
     new URLSearchParams(location.search).get('join') === '1');
   const title = () => join() ? (me ? '接受邀请' : '使用邀请注册') : !me ? '登录站点'
-    : approving() && me.tenant_id ? '确认桌面连接' : '选择空间';
+    : '选择空间';
   return <main class="site-access">
     <section class="site-pane site-access-form">
       <header class="site-stack">

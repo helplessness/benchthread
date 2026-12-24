@@ -36,10 +36,12 @@ class Target:
     key: str = field(repr=False)
     ca: str = field(repr=False)
     dedicated: bool
+    tunnel: bool = False
 
     def client(self):
         if not self.dedicated:
-            return guarded_client(allow_loopback=False)
+            return guarded_client(allow_loopback=False,
+                                  tunnel_endpoint=self.url + "/chat/completions" if self.tunnel else None)
         # Dedicated targets are explicit numeric IPs. There is no DNS,
         # redirect, HTTP proxy or cross-origin connection pool on this path.
         return httpx.AsyncClient(trust_env=False, follow_redirects=False,
@@ -91,6 +93,14 @@ def _target(ref, rule, config):
     info = spec["models"][model]
     managed = opts.get("webModelService")
     url, private, ca = _endpoint(resolve_option_value(opts, "baseURL", "base_url").rstrip("/"), rule, managed)
+    tunnel = "tunnel_url" in rule
+    if tunnel:
+        # An explicit deployer decision for this exact provider, never a
+        # browser-editable service, numeric address or private CA.
+        u = urlsplit(url)
+        if (private or managed or rule["tunnel_url"] != url or u.port not in (443, None)
+                or not re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*", u.hostname or "")):
+            raise ValueError()
     revision = _label(rule["revision"])
     if managed:
         service = web_model_settings.read_settings()["services"][managed]
@@ -104,8 +114,11 @@ def _target(ref, rule, config):
     meta = dict(id=_label(ref, 200), name=_label(info.get("name") or model, 160),
                 recipient=_label(rule["recipient"]), tools=rule.get("tools") is True,
                 inputs=["text", "png"] if vision else ["text"], streaming=True, purpose="chat")
-    meta["version"] = digest([site().instance, meta, url, spec["npm"], revision, ca, rule["members"]])
-    return Target(model, meta, url, key, ca, private)
+    binding = [site().instance, meta, url, spec["npm"], revision, ca, rule["members"]]
+    if tunnel:
+        binding.append("tunnel_url")
+    meta["version"] = digest(binding)
+    return Target(model, meta, url, key, ca, private, tunnel)
 
 
 def catalog(principal):

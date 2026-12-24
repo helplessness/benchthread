@@ -6,6 +6,10 @@ alone is never evidence to discard a draft. A message insert is.
 """
 from __future__ import annotations
 
+import asyncio
+import json
+import logging
+import uuid
 from contextlib import closing
 from dataclasses import dataclass
 import re
@@ -116,15 +120,6 @@ def draft(session, *, operation="", revision=None, text=None):
         return dict(draft_id=scope, revision=current+1, current=current+1, operation=operation)
 
 
-def latest(session):
-    with closing(Store._connect()) as db:
-        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='site_chat_receipts'").fetchone():
-            return None
-        row = db.execute("SELECT request FROM site_chat_receipts WHERE scope=? ORDER BY rowid DESC LIMIT 1",
-                         (_scope(session),)).fetchone()
-    return receipt(session, row[0]) if row else None
-
-
 def version(session, db=None):
     # A crash *before* the user row commits leaves an unknown receipt. Fence
     # old tabs, but allow an explicit new send after the user refreshes and
@@ -211,6 +206,70 @@ class Send:
                 raise Conflict("outcome_unknown")
             if self.draft_revision is not None:
                 db.execute("INSERT INTO site_draft_sends VALUES(?,?,?)", (self.scope, self.request, self.draft_revision))
+
+
+class ForegroundGuidance:
+    """Feed the existing Guidance v2 queue into the same authenticated Web turn loop.
+
+    A basic site has no background executor. Only this turn's own queue may follow
+    it, with a new message receipt and without inheriting attachments or approvals.
+    """
+
+    def __init__(self, session, runtime, principal):
+        from ._shared import _guidance_owner_scope_from_session, _guidance_store_workdir
+        self.sid = session.id
+        self.owner = _guidance_owner_scope_from_session(session)
+        self.workdir = _guidance_store_workdir()
+        self.principal = principal
+        self.run = "site-chat:" + uuid.uuid4().hex
+        self.runtime = runtime
+        runtime["site_chat_run"] = self.run
+        self.message_id = None
+        self.applying = None
+
+    async def next_frame(self, previous):
+        from ..runtime.guidance_store import GuidanceSQLiteStore
+        from .state import ServerState
+
+        if (ServerState.session_cancelled(self.sid) or not self.principal.valid()
+                or not site_history.basic_project_reads() or self.runtime.get("site_chat_run") != self.run):
+            return None
+        session = await SessionManager.get(self.sid, tenant_id=self.owner.tenant_id,
+                                           user_id=self.owner.user_id, workspace_id=self.owner.workspace_id)
+        if not site_history.private(session) or SessionManager.is_archived_session(session):
+            return None
+        self.message_id = str(uuid.uuid4())
+        item = await asyncio.to_thread(
+            GuidanceSQLiteStore.claim_next_queue, session_id=self.sid, owner_id=self.run,
+            foreground_run=self.run, new_turn_id="turn-" + self.message_id,
+            owner=self.owner, workdir=self.workdir,
+        )
+        if item is None:
+            return None
+        self.applying, = await asyncio.to_thread(
+            GuidanceSQLiteStore.mark_applying, items=[item], owner=self.owner, workdir=self.workdir,
+        )
+        frame = {k: previous[k] for k in ("model", "model_ref", "agent_name") if k in previous}
+        frame.update(session_id=self.sid, workspace_id=self.owner.workspace_id, request_id="queue-" + item.id,
+                     message=item.message, chat_version=version(session), stream=True)
+        return json.dumps(frame, ensure_ascii=False)
+
+    async def admitted(self):
+        from ..runtime.guidance_store import GuidanceSQLiteStore
+        await asyncio.to_thread(
+            GuidanceSQLiteStore.mark_applied, items=[self.applying], effect="started_next_turn",
+            owner=self.owner, workdir=self.workdir,
+        )
+        self.applying = None
+
+    async def close(self):
+        from ..runtime.guidance_store import GuidanceSQLiteStore
+        if self.runtime.get("site_chat_run") == self.run:
+            self.runtime.pop("site_chat_run", None)
+        try:
+            await asyncio.to_thread(GuidanceSQLiteStore.expire_site_foreground, workdir=self.workdir, run_id=self.run)
+        except Exception:
+            logging.getLogger(__name__).exception("Could not settle interrupted site guidance")
 
 
 def prepare(session, frame):

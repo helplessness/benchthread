@@ -8,19 +8,21 @@ from .. import desktop_scope
 from ..evidence.store import EvidenceStore
 from ..runtime.platform_knowledge.contracts import KnowledgeOwner, PlatformKnowledgeValidationError
 from ..runtime.platform_knowledge.wiki_service import WikiService
+from .experience_store import ResearchExperienceStore
 from .hypothesis_map import HypothesisMap
 from .models import canonical_json, sha256_text
-from .read_service import ResearchReadService
+from .read_service import ResearchReadService, _terms
 from .topic_store import ResearchTopicStore
 
 
 class KnowledgeSearch:
     _inactive = {'archived', 'retracted', 'withdrawn', 'superseded', 'removed', 'missing', 'stale', 'disabled', 'invalid', 'deleted'}
 
-    def __init__(self, **owner):
+    def __init__(self, *, wiki_allowed=True, personal_notes=False, **owner):
+        self.personal_notes = personal_notes
         self.owner = {k: str(owner.get(k) or '') for k in ('tenant_id', 'user_id', 'workspace_id', 'workdir')}
         identity = KnowledgeOwner(**self.owner)
-        self.wiki = WikiService(identity)
+        self.wiki = WikiService(identity) if wiki_allowed else None
         self.reader = ResearchReadService(**self.owner)
         self.map = HypothesisMap(**self.owner)
         self.scope = sha256_text(canonical_json(desktop_scope.logical_owner(self.owner)))
@@ -56,6 +58,8 @@ class KnowledgeSearch:
         if key in cache:
             return cache[key]
         if kind == 'wiki':
+            if self.wiki is None:
+                raise LookupError('知识来源不存在或不可访问')
             try:
                 page = self.wiki.read(identifier)
             except Exception as exc:
@@ -73,7 +77,16 @@ class KnowledgeSearch:
                 raise LookupError('来源缺失或原文校验未通过')
             data = {**data, 'kind': data.get('source_label') or '来源证据', 'evidence_ids': []}
         elif kind in {'finding', 'episode', 'experience'}:
-            item = self.reader.get_object(project, kind, identifier)['item']
+            if kind == 'experience' and not project:
+                if not self.personal_notes or not identifier:
+                    raise LookupError('个人经验不可用')
+                notes = ResearchExperienceStore.list_items(**self.owner, unassigned_only=True,
+                                                           personal_id=identifier, limit=1)
+                if not notes:
+                    raise LookupError('个人经验不可用')
+                item = notes[0].to_dict()
+            else:
+                item = self.reader.get_object(project, kind, identifier)['item']
             def readable(value):
                 if isinstance(value, dict):
                     return '\n'.join(readable(v) for k, v in value.items() if not k.endswith('_id') and not k.endswith('_ids'))
@@ -88,7 +101,7 @@ class KnowledgeSearch:
                     'content': content, 'provenance': item.get('provenance'),
                     'status': item.get('status') or item.get('state') or 'active',
                     'evidence_ids': item.get('evidence_ids') or [], 'source_revision': item.get('revision'),
-                    'kind': '研究结论' if kind == 'finding' else '研究经历'}
+                    'kind': ('个人研究经验' if not project else '研究结论' if kind == 'finding' else '研究经历')}
         else:
             raise ValueError('未知来源类型')
         linked = list(dict.fromkeys(str(value) for value in data.get('evidence_ids', [])))
@@ -204,10 +217,10 @@ class KnowledgeSearch:
             warnings.append('研究历史暂不可用，不能据此判断没有相关资料。')
         for query in queries:
             try:
-                wiki_results = [self.wiki.search(query, limit=limit)]
+                wiki_results = [self.wiki.search(query, limit=limit)] if self.wiki is not None else []
                 # Chinese FTS may keep a complete phrase as one token. Existing
                 # LIKE fallback needs each rewritten term, not the whole term list.
-                if not wiki_results[0].get('hits') and len(query.split()) > 1:
+                if wiki_results and not wiki_results[0].get('hits') and len(query.split()) > 1:
                     wiki_results.extend(self.wiki.search(term, limit=limit) for term in query.split()[:3] if len(term) >= 2)
                 for wiki in wiki_results:
                     modes.add(str(wiki.get('search_mode') or '词项检索'))
@@ -222,6 +235,15 @@ class KnowledgeSearch:
                     add('evidence', item.evidence_id, '', item.title, item.content, rank)
             except Exception:
                 warnings.append('证据检索暂不可用，不能据此判断没有相关资料。')
+            if self.personal_notes and not project_offset:
+                try:
+                    terms = tuple(sorted(_terms(query), key=lambda t: (-len(t), t))) or (query,)
+                    notes = ResearchExperienceStore.list_items(**self.owner, unassigned_only=True,
+                                                               personal_terms=terms, limit=limit)
+                    for rank, note in enumerate(notes, 1):
+                        add('experience', note.experience_id, '', note.title, note.summary, rank)
+                except Exception:
+                    warnings.append('个人研究经验暂不可用，检索覆盖不完整。')
             for project in projects[:50]:
                 for kind, method, id_key in (('finding', self.reader.list_findings, 'finding_id'),
                         ('episode', self.reader.list_episodes, 'episode_id'),
@@ -245,7 +267,8 @@ class KnowledgeSearch:
         if exact and ranked and exact not in ranked:
             ranked[-1] = exact
         return {'schema': 'tcode.knowledge-search.v1', 'items': ranked, 'queries': queries,
-                'scope': '当前用户、当前工作区 Wiki、证据和历史课题（含归档课题）',
+                'scope': ('当前用户、当前工作区' + (' Wiki、' if self.wiki is not None else '的')
+                          + ('个人研究经验、' if self.personal_notes else '') + '证据和历史课题（含归档课题）'),
                 'projects_scanned': min(len(projects), 50),
                 'next_project_offset': project_offset + 50 if len(projects) > 50 else None,
                 'retrieval': {'wiki_modes': sorted(modes), 'query_expansion': len(queries) > 1, 'degraded': bool(warnings)},

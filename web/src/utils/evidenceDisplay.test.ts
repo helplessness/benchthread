@@ -13,6 +13,12 @@ import {
 } from './evidenceDisplay';
 
 describe('evidence display helpers', () => {
+  it('保留可查询的完整异步任务编号，仍隐藏裸内部标识和研究包标识', () => {
+    const id = '7f99205c100d48d39c4c884a466afafc';
+    expect(userFacingEvidenceText(`任务号 exec-${id} 和 tcode-job-${id}，${id} / pack-${id}`))
+      .toBe(`任务号 exec-${id} 和 tcode-job-${id}，来源资料 / 研究包`);
+  });
+
   it('正文隐藏内部标识但保留引用标记和科学标识', () => {
     const content = '研究包 pack-7f99205c100d48d39c4c884a466afafc，paper_library_get_record 已完成。[evidence:ev-123456abcdef] PMID:19004819 DOI:10.1074/jbc.M807718200 A123V';
     const displayed = userFacingEvidenceText(content);

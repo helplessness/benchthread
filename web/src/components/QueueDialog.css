@@ -7,6 +7,11 @@ html.studio-theme .bench-queue-dialog {
 }
 .bench-queue-meta .bench-queue-select { border: 1px solid var(--tcode-border-strong); color: var(--tcode-text) }
 .bench-queue-meta .bench-queue-select:hover { background: var(--tcode-surface-muted) }
+.bench-queue-dialog .bench-board-delete {
+  position: absolute; inset: auto 6px 5px auto; display: grid; place-items: center;
+  width: 32px; height: 32px; color: var(--tcode-text-muted); border-radius: 8px;
+}
+.bench-queue-dialog .bench-board-delete:hover { color: var(--tcode-danger); background: var(--tcode-surface-muted) }
 .bench-queue-dialog::backdrop { background-color: rgb(10 24 20 / 36%); backdrop-filter: blur(2px) }
 .bench-queue-dialog .bench-queue-content {
   display: flex; flex-direction: column; min-height: 0; max-height: calc(100dvh - 28px);

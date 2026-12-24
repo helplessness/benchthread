@@ -17,6 +17,7 @@ REASONS = {
     "context_stale": "账号、模型或发送内容已变更，请重新核对",
     "quota_exceeded": "文件空间不足",
     "rate_limited": "站点或上游的限额已用尽，请稍后查看",
+    "upstream_unavailable": "站点无法连接模型服务，请稍后再试或联系站点管理员",
     "unavailable": "无法连接所选站点，请检查网络或手动更换模型",
     "outcome_unknown": "推理中断，结果待核实。不会自动重新发送",
     "cancelled": "已停止本次推理",

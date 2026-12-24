@@ -1,10 +1,58 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { batchDeleteSymphonyLocalIssues } from './client';
+import { batchDeleteSymphonyLocalIssues, deleteSymphonyLocalIssue, getSymphonyLocalIssues } from './client';
+
+describe('异步任务看板', () => {
+  afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+  it('keeps the selected scope and only broadens it on an explicit change', async () => {
+    const fetchMock = vi.fn(async (_url: string) =>
+      ({ ok: true, json: async () => ({ issues: [{ id: 'task' }], has_more: true }) }));
+    vi.stubGlobal('fetch', fetchMock);
+    const list = await getSymphonyLocalIssues(500, 'parent', { sessionIds: new Set(['parent', 'child']) });
+    await getSymphonyLocalIssues(500, 'second', { workspaceId: '项目 A' });
+    await getSymphonyLocalIssues(500, 'second');
+    expect(list.has_more).toBe(true);
+    expect(fetchMock.mock.calls.map(([url]) => Object.fromEntries(new URL(url, 'https://site.test').searchParams)))
+      .toEqual([
+        { limit: '500', session_id: 'parent', filter_session_ids: 'parent,child' },
+        { limit: '500', session_id: 'second', workspace_id: '项目 A' },
+        { limit: '500', session_id: 'second' },
+      ]);
+  });
+
+  it('does not report a failed refresh or an unreadable response as an empty board', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({}) })
+      .mockRejectedValueOnce(Error('offline'))
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ issues: [] }) }));
+    expect((await getSymphonyLocalIssues()).unavailable).toBe(true);
+    expect((await getSymphonyLocalIssues()).unavailable).toBe(true);
+    expect((await getSymphonyLocalIssues()).unavailable).toBeFalsy();
+  });
+});
 
 describe('Symphony batch delete API client', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it('uses the same board routes without cancelling jobs on a site', async () => {
+    const issues = [{ id: 'exec-1', identifier: 'exec-1' }];
+    const request = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'already_deleted' }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ results: [{ ...issues[0], status: 'deleted' }] }) })
+      .mockResolvedValue({ ok: true, json: async () => ({}) });
+    vi.stubGlobal('fetch', request);
+    await deleteSymphonyLocalIssue(issues[0]);
+    await batchDeleteSymphonyLocalIssues(issues, false);
+    expect(request.mock.calls[0][0]).toBe('/api/symphony/local-issue');
+    expect(request.mock.calls[0][1].method).toBe('DELETE');
+    expect(JSON.parse(request.mock.calls[0][1].body)).toEqual(issues[0]);
+    expect(JSON.parse(request.mock.calls[1][1].body)).toEqual({ issues, cancel_active: false });
+    await expect(deleteSymphonyLocalIssue(issues[0])).rejects.toThrow('刷新看板');
+    await expect(batchDeleteSymphonyLocalIssues(issues, false)).rejects.toThrow('刷新看板');
   });
 
   it('submits selected issues and requests cancellation of active tasks', async () => {

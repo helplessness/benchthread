@@ -40,7 +40,12 @@ export type MCPFileTransfer = {
 };
 export type MCPFileDiscovery = Array<{name: string; inputSchema: Record<string, unknown>; fields: Array<{pointer: string; label: string; schema: Record<string, unknown>}>}>;
 
+type SiteMcpSettings = { site_async: true; url: string; enabled: boolean; members: string[]; token?: string; create_only?: boolean };
+
 export type MCPConfigServer = {
+  site_async?: boolean;
+  members?: string[];
+  tools?: string[];
   name: string;
   url: string;
   transport: 'streamable-http' | 'sse';
@@ -71,7 +76,7 @@ export async function getMCPConfig(workdirName?: string): Promise<{ servers: MCP
   return mcpConfigRequest(workdirName ? `?workdir_name=${encodeURIComponent(workdirName)}` : '');
 }
 
-export async function saveMCPConfig(name: string, config: Omit<MCPConfigServer, 'name' | 'header_names'> & { headers?: Record<string, string>; remove_headers?: string[]; create_only?: boolean }, workdirName?: string) {
+export async function saveMCPConfig(name: string, config: SiteMcpSettings | Omit<MCPConfigServer, 'name' | 'header_names'> & { headers?: Record<string, string>; remove_headers?: string[]; create_only?: boolean }, workdirName?: string) {
   return mcpConfigRequest(`/${encodeURIComponent(name)}${workdirName ? `?workdir_name=${encodeURIComponent(workdirName)}` : ''}`, {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(config),
   });

@@ -4,6 +4,7 @@ Routes retain their original paths and are registered by app.py.
 """
 
 import mimetypes
+import os
 import json
 import asyncio
 from typing import Literal
@@ -19,6 +20,7 @@ from .workspace_scope import (
     _session_owner_kwargs,
     _workspace_context_from_request,
 )
+from .server_discovery import configured
 from .state import ServerState
 
 router = APIRouter()
@@ -94,6 +96,26 @@ async def _resolve_evidence_workdir(
     )
     requested_name = str(workdir_name or "").strip()
     requested_path = str(workdir_path or "").strip()
+    if configured():
+        from .. import desktop_scope
+        from .workdirs import verified_site_path
+
+        # A reference may name a project or an owned session, never a server path
+        # or the installation root. Check any supplied session against that project.
+        if requested_path or not (requested_name or session_id.strip()):
+            raise HTTPException(403, "请在原工作区查看来源")
+        owner = workspace_context
+        directory = (verified_site_path(owner.tenant_id, owner.user_id, requested_name)
+                     if requested_name else None)
+        if session_id.strip():
+            try:
+                directory, _, _ = await asyncio.to_thread(
+                    desktop_scope.session_record, session_id.strip(), directory=directory,
+                    tenant_id=owner.tenant_id, user_id=owner.user_id, workspace_id=requested_name,
+                )
+            except desktop_scope.Unavailable:
+                raise HTTPException(404, "引用所在会话不可用") from None
+        return str(directory)
     if requested_name or requested_path:
         return _resolve_workdir_from_name_or_path(
             workdir_name=requested_name,
@@ -170,14 +192,23 @@ async def resolve_evidence(body: CitationResolveBody, request: Request):
     """Resolve a typed citation without treating ontology IDs as EvidenceStore IDs."""
 
     normalized_id = body.id.strip()
+    if not body.workspace_id.strip():
+        raise HTTPException(400, "请选择工作区")
+    context = _workspace_context_from_request(request, workspace_id=body.workspace_id)
+    if configured() or body.kind in ("knowledge", "evidence"):
+        workdir = await _resolve_evidence_workdir(
+            request, workdir_name=body.workspace_id, session_id=body.session_id
+        )
     if body.kind == 'knowledge':
         from ..research.knowledge_search import KnowledgeSearch
-        context = _workspace_context_from_request(request, workspace_id=body.workspace_id)
-        workdir = await _resolve_evidence_workdir(request, workdir_name=body.workspace_id)
         try:
+            # A click reads one owner-scoped reference. It never widens the
+            # agent's default search to include unassigned personal notes.
             result = await asyncio.to_thread(KnowledgeSearch(
                 tenant_id=context.tenant_id, user_id=context.user_id, workspace_id=context.workspace_id,
-                workdir=workdir).read, normalized_id)
+                workdir=workdir, personal_notes=True,
+                wiki_allowed=not configured() or os.getenv("TCODE_SITE_WIKI") == "1",
+            ).read, normalized_id)
         except ValueError:
             return {'state': 'forbidden'}
         except LookupError:
@@ -210,16 +241,12 @@ async def resolve_evidence(body: CitationResolveBody, request: Request):
     if body.kind == "evidence":
         from ..evidence import EvidenceStore
 
-        workdir = await _resolve_evidence_workdir(
-            request, workdir_name=body.workspace_id
-        )
         record = await asyncio.to_thread(EvidenceStore.get, normalized_id, workdir=workdir)
         if record is None:
             return {"state": "missing"}
         details = await asyncio.to_thread(_evidence_details, record, workdir)
         payload = {**details["evidence"], "graph": details["graph"], "doctor": details["doctor"], "maintenance": details['maintenance']}
         from ..research.hypothesis_map import HypothesisMap
-        context = _workspace_context_from_request(request, workspace_id=body.workspace_id)
         source = await asyncio.to_thread(HypothesisMap(
             tenant_id=context.tenant_id, user_id=context.user_id, workspace_id=context.workspace_id,
             workdir=workdir).source, 'evidence', normalized_id)
@@ -238,7 +265,6 @@ async def resolve_evidence(body: CitationResolveBody, request: Request):
 
     from ..ontology_host import open_store, ontology_source_policy
 
-    context = _workspace_context_from_request(request, workspace_id=body.workspace_id)
     owner = (context.tenant_id, context.user_id, context.workspace_id)
     store = open_store(ServerState.get_workdir(), owner)
     try:

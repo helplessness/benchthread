@@ -12,8 +12,8 @@ from ..base import ParameterSchema, Tool, ToolContext
 class OntologyQueryParameters(ParameterSchema):
     operation: Literal['query', 'check_claims'] = 'query'
     claims: list[dict[str, Any]] | None = Field(default=None, min_length=1, max_length=100)
-    text: str | None = ""
-    entity_id: str | None = ""
+    text: str | None = Field(default="", description="Search by a short entity name, label or keyword.")
+    entity_id: str | None = Field(default="", description="Exact internal id returned by a prior query. Never a name.")
     predicate: str | None = ""
     scope: Literal["public", "private", "both"] = "both"
     evidence_basis: Literal['', 'experimental', 'computational', 'literature_report', 'hypothesis', 'unspecified'] = ''
@@ -34,7 +34,7 @@ class OntologyQueryTool(Tool):
             "Search ontology facts visible to the current user: the read-only system "
             "ontology plus that user's current workspace ontology. Use this before "
             "answering questions about known entities, relations, papers, or their evidence. "
-            "Search using a short entity name or identifier, not the whole question. "
+            "Start with text set to the short entity name or keyword. Omit entity_id until a result supplies an ID. "
             "Translate the user's question into an entity and explicit predicate, evidence_basis, polarity "
             "and exact qualifiers filters (for example {\"pH\":7}); never invent conditions or silently drop them. "
             "When requires_selection is true, compare candidate names and types, then query the appropriate "
@@ -116,6 +116,17 @@ class OntologyQueryTool(Tool):
             ) if key in item}, **item}
             for item in items
         ]
+        message = ""
+        if result.get('requires_selection'):
+            message = "Choose an entity_id before retrieving facts."
+        elif not items:
+            if result.get("candidates"):
+                message = ("Entity matched, but there are no recorded assertions under these filters. "
+                           "Report the label separately from facts. Repeating this query will not add evidence.")
+            elif parsed.entity_id and result.get("match_type") == "not_found":
+                message = "If you have a name, retry using text without entity_id."
+            else:
+                message = "No matching ontology facts found. Absence is unknown, not evidence of falsity."
         return ToolResult(
             title="Ontology query",
             output=json.dumps({
@@ -124,8 +135,7 @@ class OntologyQueryTool(Tool):
                 "candidates_truncated": result.get('candidates_truncated', False),
                 "match_type": result.get('match_type'), "next_cursor": result.get('next_cursor'),
                 "applied_filters": result.get('applied_filters', {}),
-                "message": ('Choose an entity_id before retrieving facts.' if result.get('requires_selection') else
-                            '' if items else 'No matching ontology facts found. Absence is unknown, not evidence of falsity.'),
+                "message": message,
             }, ensure_ascii=False),
             metadata={**result, "items": items, "available": True},
         )

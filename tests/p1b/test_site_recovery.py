@@ -28,7 +28,6 @@ def test_s0_cannot_restore_consumed_invite_password_device_or_member(sites, monk
         removed = a.create(revoked)["user_id"]
         b = lab.web(existing)
         d = Device(lab, a).connect()
-        code = Device(lab, a).approve()
         entry = a.invite(joined)
         one, two = prepare(lab, a), prepare(lab, b, "two")
         with signed(a):
@@ -90,7 +89,6 @@ def test_s0_cannot_restore_consumed_invite_password_device_or_member(sites, monk
         assert approved[1]["users"] == 4 and approved[1]["site_removed"] == 1
         with immutable(new/".tcode/auth.sqlite") as db:
             assert db.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0] == 0
-            assert db.execute("SELECT COUNT(*) FROM site_codes").fetchone()[0] == 0
             assert db.execute("SELECT COUNT(*) FROM site_invites WHERE status='consumed'").fetchone()[0] == 1
     with pytest.raises(Blocked):
         with sites():
@@ -99,9 +97,9 @@ def test_s0_cannot_restore_consumed_invite_password_device_or_member(sites, monk
     with sites(root=new, TCODE_SITE_WIKI="1") as moved:
         moved.web().login("owner@example.test", status=401)
         a = moved.owner(password=changed)
-        d.client = code.client = moved.client()
+        d.client = moved.client()
         d.me(401)
-        assert d.refresh().status_code == 401 and code.exchange().status_code == 401
+        assert d.refresh().status_code == 401
         moved.web().call("invitations/accept", status=403, **payload)
         assert a.uid == who and a.user["instance_id"] == instance
         b = moved.web(existing)

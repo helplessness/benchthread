@@ -98,7 +98,14 @@ def permit(path, method, user):
     if path.startswith(("/api/config/web-models", "/api/config/websearch", "/api/mcp/config",
                         "/api/config/internet-content", "/api/artifact-services/config", "/api/artifact-services/test")):
         if path.endswith(("/test", "/check", "/discover")) or path.startswith("/api/mcp/config") and not read:
-            _require_capability(isolated())
+            # On-host async MCP registration does not expose a shell or a raw
+            # client. The route still checks the administrator and row type.
+            if not isolated():
+                from .compute.mcp_config import available
+                prefix = r"/api/mcp/config/[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+                allowed = (method in {"DELETE", "PUT"} and re.fullmatch(prefix, path)
+                           or method == "POST" and re.fullmatch(prefix + "/test", path))
+                _require_capability(allowed and available())
         return
     if path.startswith(("/api/scheduled-tasks", "/api/notifications")):
         _require_capability(schedules_enabled())
@@ -123,7 +130,8 @@ def permit(path, method, user):
         _require_capability(not path.endswith("html-preview"))
         return
     if path.startswith("/api/chat/guidance/") or path == "/api/chat/guide":
-        _require_capability(isolated() and (read or method in {"POST", "DELETE"}))
+        from .site_history import basic_project_reads
+        _require_capability((isolated() or basic_project_reads()) and (read or method in {"POST", "DELETE"}))
         return
     if path.startswith("/api/workflow/"):
         # Tenant-owned drafts/templates can be edited without granting an executor.
@@ -133,11 +141,19 @@ def permit(path, method, user):
         return
     if path.startswith("/api/paper-wiki/"):
         _require_capability(os.getenv("TCODE_SITE_WIKI") == "1" and not path.startswith("/api/paper-wiki/service/")
-                            and (read or path.startswith(("/api/paper-wiki/share-collections",
+                            and (read or method == "POST" and path in {
+                                "/api/paper-wiki/evidence-center/saved", "/api/paper-wiki/evidence-center/bookmark",
+                                "/api/paper-wiki/evidence-center/list", "/api/paper-wiki/evidence-center/detail",
+                            } or path.startswith(("/api/paper-wiki/share-collections",
                                                          "/api/paper-wiki/shares"))))
         return
     if path.startswith("/api/skills"):
         _require_capability(read or path.endswith("/activation"))
+        return
+    if (read and path == "/api/symphony/local-issues"
+            or method == "DELETE" and path == "/api/symphony/local-issue"
+            or method == "POST" and path == "/api/symphony/local-issues/batch-delete"):
+        # Read or dismiss an owned board record. No access to the local tracker.
         return
     if method=='POST' and re.fullmatch(r'/api/runtime/jobs/[A-Za-z0-9._:-]{1,160}/cancel',path):
         _require_capability(bool(getattr(runtime.current(),'compute',None)))
@@ -145,6 +161,8 @@ def permit(path, method, user):
     if read and path.startswith(("/api/swarm/sessions/", "/api/runtime/jobs/", "/api/chat/status/",
                                 "/api/evidence", "/api/ontology", "/api/research/", "/api/subagents/")):
         return
+    if method == "POST" and path == "/api/evidence/resolve":
+        return  # A typed read. Index rebuilds and asset maintenance remain closed.
     if method == "POST" and path == "/api/ontology/source-policy":
         return  # Only one verified workspace setting. Schema/ingestion remain closed.
     if path in {"/api/config/learning", "/api/config/rsi", "/api/chat/cancel",

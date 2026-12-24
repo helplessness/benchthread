@@ -14,7 +14,6 @@ from ..maintenance.paths import Blocked
 from ..maintenance.runtime import current
 
 DISCOVERY = "/.well-known/tcode-configuration"
-AUTHORIZATION = "/desktop-authorize"
 PROTOCOL = 1
 router = APIRouter()
 
@@ -88,7 +87,7 @@ def site() -> Site:
                   os.getenv("TCODE_SITE_MODE", "lab"))
 
 
-def preflight(*, local=False, host=None):
+def preflight(*, local=False, host=None, direct_tls=False):
     if not configured():
         if host and host not in {"127.0.0.1", "::1", "localhost"}:
             raise Blocked("site_origin_required")
@@ -101,7 +100,9 @@ def preflight(*, local=False, host=None):
         raise Blocked("site_requires_single_owner")
     if cfg.mode == "public" and os.getenv("TCODE_ISOLATION_MODE") != "strict":
         raise Blocked("site_requires_strict_isolation")
-    if host and not cfg.proxy:
+    if direct_tls and (cfg.proxy or cfg.mode != "lab" or urlsplit(cfg.origin).hostname != host):
+        raise Blocked("invalid_site_origin")
+    if host and not (cfg.proxy or direct_tls):
         raise Blocked("https_proxy_required")
 
 
@@ -110,5 +111,5 @@ def discovery():
     cfg = site()
     return {"instance_id": cfg.instance, "origin": cfg.origin, "issuer": cfg.origin,
             "display_name": cfg.name, "protocol_min": PROTOCOL, "protocol_max": PROTOCOL,
-            "registration": cfg.registration, "authorization_path": AUTHORIZATION,
+            "registration": cfg.registration, "desktop_login": 1,
             "workspace_protocol": 1}

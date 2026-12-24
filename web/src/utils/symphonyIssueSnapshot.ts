@@ -4,6 +4,7 @@ export const issueListSignature = (items: SymphonyLocalIssue[]) => JSON.stringif
   items.map((issue) => ({
     id: issue.id,
     identifier: issue.identifier,
+    title: issue.title,
     state: issue.state,
     tracker_status: issue.tracker_status,
     updated_at: issue.updated_at,
@@ -11,6 +12,8 @@ export const issueListSignature = (items: SymphonyLocalIssue[]) => JSON.stringif
     error_summary: issue.error_summary,
     // The watcher can update the workspace after the cancellation response.
     workspace: issue.workspace && {
+      workspace_id: issue.workspace.workspace_id,
+      session_id: issue.workspace.session_id,
       lifecycle_status: issue.workspace.lifecycle_status,
       status: issue.workspace.status,
       tracker_status: issue.workspace.tracker_status,
@@ -20,8 +23,11 @@ export const issueListSignature = (items: SymphonyLocalIssue[]) => JSON.stringif
       cancellation: issue.workspace.cancellation,
       recovery: issue.workspace.recovery,
       transfer_state: issue.workspace.transfer_state,
+      artifact_catalog: issue.workspace.artifact_catalog,
+      handoff: issue.workspace.handoff,
       job_id: issue.workspace.job_id,
       job_ref: issue.workspace.job_ref && {
+        broker: issue.workspace.job_ref.broker,
         job_id: issue.workspace.job_ref.job_id,
         process_id: issue.workspace.job_ref.process_id,
       },

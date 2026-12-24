@@ -47,7 +47,7 @@ export async function searchWorkspace(query: string, workspaceId: string, signal
     {label: '远程计算', run: async () => {
       const data = await read('/api/symphony/local-issues', {q: query, limit: String(limit)});
       return {hits: data.issues.map((row: any) => ({kind: 'job', id: row.id, title: userFacingTitle(row.title, '计算任务'),
-        snippet: '远程计算记录'})), more: data.total > data.issues.length};
+        snippet: '远程计算记录'})), more: !!data.has_more || data.total > data.issues.length};
     }},
     {label: '任务与聊天', run: async () => {
       const data = await read('/api/session-search', {q: query, limit: String(limit), include_archived: String(includeArchived)});
@@ -103,7 +103,8 @@ export async function searchWorkspace(query: string, workspaceId: string, signal
   const hits: SearchHit[] = [], warnings: string[] = [];
   const found = new Map<number, SearchHit[]>();
   await Promise.all(sources.map(async (source, index) => {
-    if (namedSite && (['远程计算', '蛋白 Run', '文献'].includes(source.label)
+    if (namedSite && (['蛋白 Run', '文献'].includes(source.label)
+        || (source.label === '远程计算' && !pageAvailable('jobs'))
         || (source.label === 'Wiki' && !pageAvailable('wiki'))
         || (source.label === '定时任务' && !pageAvailable('scheduled')))) return;
     try {

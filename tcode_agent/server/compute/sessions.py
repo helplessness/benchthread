@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from dataclasses import replace
+from datetime import datetime, timezone
+
+from fastapi import HTTPException
 
 from ... import desktop_scope
 from ...protocol.compute import Action
@@ -37,6 +41,146 @@ def session_link(actor, sid):
     except desktop_scope.Unavailable:
         raise Rejected(404, "not_found") from None
     return path, dict(session_id=sid, workspace_id=context["workspace_id"], generation=context["generation"])
+
+
+def _stamp(ms):
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat()
+
+
+def _issue(job, link):
+    """Use the board's existing wire format. Never enqueue a second tracker issue."""
+    key = job["execution_id"]
+    status = {"succeeded": "completed", "dispatching": "queued"}.get(
+        job["execution_state"], job["execution_state"]
+    )
+    pending = bool(job["stop_origin"]) and status not in TASK_RUNTIME_TERMINAL_STATUSES
+    workspace = dict(
+        workspace_id=link["workspace_id"], session_id=link["session_id"],
+        tool=job["target_server"], task_type=job["target_tool"], job_id=key,
+        job_ref=dict(broker="tcode-site", job_id=key), issue_identifier=key,
+        issue_state=status, tracker_status=status, status=status, lifecycle_status=status,
+        submitted_at=job["accepted_at"], execution_channel="job-protocol",
+        action_policy=dict(cancel="cancel" in job["allowed_actions"], delete=job.get("board_delete", False)),
+    )
+    if pending:
+        workspace["cancellation"] = dict(state="pending")
+    if job["started_ms"] is not None:
+        workspace["started_at"] = _stamp(job["started_ms"])
+    summary = ""
+    if status in TASK_RUNTIME_TERMINAL_STATUSES:
+        workspace["completed_at"] = _stamp(job["updated_ms"])
+        artifact = job.get("artifact")
+        if artifact:
+            workspace["transfer_state"] = "catalog"
+            workspace["artifact_catalog"] = dict(source="site", total_files=artifact["count"], ref=artifact["ref"])
+            summary = f"已生成 {artifact['count']} 个文件，可按需下载。"
+        elif job["file_required"] and status == "completed":
+            summary = ("计算已完成，正在保存结果。" if job["publication_state"] == "pending"
+                       else "计算已完成，暂时无法读取结果文件。")
+        elif job.get("result") is not None:
+            summary = json.dumps(job["result"], ensure_ascii=False)[:2000]
+    else:
+        # Keep the handoff hint conditional on the same proof and deadlines
+        # as a single job read. This contains no file contents or credentials.
+        workspace["handoff"] = {k: job[k] for k in (
+            "execution_id", "instance_id", "request_id", "acceptance", "attempt", "revision",
+            "execution_state", "handoff_state", "check_state", "stop_origin",
+            "time_limits", "run_deadline_ms",
+        )}
+        if job["check_state"] != "known" and not pending:
+            workspace["recovery"] = dict(state="retry_wait")
+    return dict(id=key, identifier=key, title=job["target_label"], state=status, tracker_status=status,
+                created_at=job["accepted_at"], updated_at=_stamp(job["updated_ms"]),
+                execution_channel="job-protocol", result_summary=summary, workspace=workspace)
+
+
+def board_issues(actor, workspace, sessions, query, limit):
+    """Read the owning installation's Job Protocol jobs in the normal async board."""
+    from ...maintenance.runtime import current
+
+    if len(sessions) > 500 or len(query) > 512:
+        raise HTTPException(400, "任务筛选条件过长")
+    service = getattr(current(), "compute", None)
+    issues = []
+    more = False
+    if service and service.enabled:
+        try:
+            page = service.jobs(actor, q=query, limit=min(500, max(1, limit)), board=(workspace, sessions))
+        except Rejected as exc:
+            raise HTTPException(exc.status, "无法读取当前账号的任务") from None
+        more = page.get("next") is not None
+        valid = {}
+        for job in page["jobs"]:
+            link = job["session"]
+            sid = link["session_id"]
+            if sid not in valid:
+                try:
+                    valid[sid] = session_link(actor, sid)[1]
+                except Rejected as exc:
+                    if exc.status != 404:
+                        raise HTTPException(exc.status, "无法核对任务归属") from None
+                    valid[sid] = None
+            if link == valid[sid]:
+                issues.append(_issue(job, link))
+        actor.check()
+    return dict(count=len(issues), total=len(issues), issues=issues, has_more=more,
+                filters=dict(session_ids=sessions, workspace_id=workspace))
+
+
+def require_session_idle(session):
+    """Do not orphan a job while the server still has work or an unresolved handoff."""
+    from ...maintenance.runtime import current
+
+    service = getattr(current(), "compute", None)
+    if not service:
+        return
+    try:
+        with service.store.open() as db:
+            active = db.execute(
+                """SELECT 1 FROM station_request r JOIN dispatch_attempt d USING(execution_id)
+                   WHERE r.instance_id=? AND r.tenant_id=? AND r.user_id=?
+                   AND json_extract(r.approved_spec_ref,'$.session.session_id')=?
+                   AND (d.queue_state!='done' OR d.publication_state='pending') LIMIT 1""",
+                (service.instance, session.tenant_id, session.user_id, session.id),
+            ).fetchone()
+    except (Rejected, OSError, sqlite3.Error):
+        raise HTTPException(503, "暂时无法核对会话任务，请稍后再试") from None
+    if active:
+        raise HTTPException(409, "会话还有未结束的计算，请在任务看板中取消或等待完成后再删除")
+
+
+def dismiss_issue(actor, payload):
+    """Remove a finished job from this owner's board. Never cancel or erase its receipt."""
+    from ...maintenance.runtime import current
+
+    keys = {k.strip() for k in (payload.id, payload.identifier) if k and k.strip()}
+    if payload.forget_unresolved_submission or len(keys) != 1:
+        raise HTTPException(400, "请指定一条本站任务记录")
+    key = keys.pop()
+    service = getattr(current(), "compute", None)
+    if not service or not re.fullmatch(r"exec-[a-f0-9]{32}", key):
+        raise HTTPException(404, "找不到任务记录")
+    try:
+        service.writable()
+        with service.store.open(write=True) as db:
+            row = service.read(db, actor, key)
+            link = json.loads(row["approved_spec_ref"]).get("session")
+            require(link and session_link(actor, link["session_id"])[1] == link, 404, "not_found")
+            require(service.can_dismiss(row), 409, "not_finished")
+            actor.check()
+            changed = db.execute(
+                "INSERT INTO station_board_dismissal VALUES (?,?) ON CONFLICT(execution_id) DO NOTHING",
+                (key, service.clock()),
+            ).rowcount
+    except Rejected as exc:
+        if exc.status == 404:
+            raise HTTPException(404, "找不到任务记录") from None
+        if exc.status in (202, 409):
+            raise HTTPException(409, "请等待任务结束并保存结果后再删除") from None
+        raise HTTPException(exc.status, "暂时无法删除任务记录") from None
+    except (OSError, sqlite3.Error):
+        raise HTTPException(503, "暂时无法删除任务记录") from None
+    return dict(status="deleted" if changed else "already_deleted", issue=dict(id=key, identifier=key))
 
 
 def index_receipt(actor, link, receipt):
@@ -100,6 +244,25 @@ def _continuous(db, scope, record, cursor):
             raise JobCursorConflict("version_conflict")
 
 
+def _timeline(events):
+    """Do not mix station revisions with the runtime cursor used for cancellation."""
+    entries = []
+    for event in events:
+        state = event["execution_state"]
+        if state == "succeeded":
+            state = "published" if event["publication_state"] == "published" else "completed"
+        elif state not in TASK_RUNTIME_TERMINAL_STATUSES:
+            if event["stop_origin"]:
+                state = "cancel_pending"
+            elif event["check_state"] != "known":
+                state = "unknown"
+            elif state == "dispatching" and event["handoff_state"] == "independent":
+                state = "accepted"
+        if not entries or entries[-1]["kind"] != state:
+            entries.append(dict(kind=state, at=_stamp(event["updated_ms"])))
+    return entries
+
+
 class SessionJobs(TaskRuntimeJobProvider):
     """Old Session route with one reliable adapter: a verified link to the station's real decision."""
 
@@ -108,7 +271,7 @@ class SessionJobs(TaskRuntimeJobProvider):
         self.actor = actor
         self.service = service
 
-    def _station(self, record, owner):
+    def _station(self, record, owner, *, detail=False):
         info = record["metadata"]
         key = info["site_execution"]
         path, link = session_link(self.actor, self._session_id)
@@ -133,7 +296,11 @@ class SessionJobs(TaskRuntimeJobProvider):
             spec = json.loads(row["approved_spec_ref"])
             if spec.get("session") != link or info.get("origin_ref") != spec["request"]["origin_ref"]:
                 raise JobAccessError("invalid link")
-            return self.service.view(row, self.actor)
+            job = self.service.view(row, self.actor)
+            if detail:
+                events = self.service.event_page(db, row, max(0, row["revision"] - 100))
+                job["timeline"] = _timeline(events)
+            return job
 
     async def _assert_owner(self, record, owner):
         await super()._assert_owner(record, owner)
@@ -149,7 +316,7 @@ class SessionJobs(TaskRuntimeJobProvider):
         if not info.get("site_execution"):
             return view
         try:
-            row = self._station(record, owner)
+            row = self._station(record, owner, detail=True)
         except Rejected as error:
             raise JobAccessError("invalid link") from error
         ok = False
@@ -179,6 +346,7 @@ class SessionJobs(TaskRuntimeJobProvider):
             attempt=row["attempt"],
             revision=row["revision"],
             cancellation_supported=ok,
+            metadata={**view.metadata, "site_timeline": row["timeline"]},
         )
 
     def _decide(self, job_id, owner, expected_cursor, action):

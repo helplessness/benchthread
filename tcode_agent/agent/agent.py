@@ -2146,9 +2146,9 @@ class Agent:
         # turn only. The router still applies the agent's policy and tool budget.
         from ..mcp.site_targets import current_catalog
         station = current_catalog()
-        if station is not None and station.selected:
-            activated = list(dict.fromkeys([*activated, *(d.name for d in definitions
-                                                         if d.name in station.choices)]))
+        if station is not None and station.choices:
+            enabled = station.definitions()
+            activated = list(dict.fromkeys([*activated, *(d.name for d in definitions if d.name in enabled)]))
         if (getattr(self, "_subtask_continuation", None)
                 or (getattr(self, "_scheduler_mode", "supervisor") != "supervisor" and not goal_routing)):
             activated = list(dict.fromkeys([*activated, "task"]))

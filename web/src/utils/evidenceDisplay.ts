@@ -101,7 +101,8 @@ const PATH_FIELDS = new Set([
   'visual_manifest_path',
 ]);
 
-const INTERNAL_ID = /\b(?:pack|ev|asset|research|event|session|workflow|run|activity|finding|conflict|claim|chunk|anchor|paper|fact|proposal|revision|experiment|episode|link)-[0-9a-f]{8,}[a-z0-9_.:-]*\b|\b(?:evidence|paper|source|artifact|workflow_run|stage|private-evidence|private-assertion):[^\s,，;；\]\)]+|\b[0-9a-f]{32}\b|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+// The site and Job Protocol expose these task numbers to the user for lookup.
+const INTERNAL_ID = /\b(?:pack|ev|asset|research|event|session|workflow|run|activity|finding|conflict|claim|chunk|anchor|paper|fact|proposal|revision|experiment|episode|link)-[0-9a-f]{8,}[a-z0-9_.:-]*\b|\b(?:evidence|paper|source|artifact|workflow_run|stage|private-evidence|private-assertion):[^\s,，;；\]\)]+|(?<!\bexec-)(?<!\btcode-job-)\b[0-9a-f]{32}\b|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 const INTERNAL_LABEL = /^(?:pack|ev|asset|research|event|session|workflow|run|activity|finding|conflict|claim|chunk|anchor|paper|fact|proposal|revision|experiment|episode|link)-[a-z0-9][a-z0-9_.:-]*$/i;
 const INTERNAL_TOOL = /\b(?:paper_(?:library|literature|prepare|wiki|research)[a-z0-9_]*|tcode_evidence_[a-z0-9_]+|evidence_(?:search|graph|doctor|write)|assign_task|job_submit|job_describe_target_tool|mcp__[a-z0-9_]+)\b/gi;
 

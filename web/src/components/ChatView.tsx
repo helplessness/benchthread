@@ -16,9 +16,10 @@ import MessageItem, { ToolCallItem } from './MessageItem';
 import HumanReviewCard, { reviewReferences } from './HumanReviewCard';
 import MarkdownContent from './MarkdownContent';
 import { getChatRuntimeStatus, getSession, getSymphonyLocalIssues, hasActiveChatSocket } from '../api/client';
-import { collectProcessTools, processElapsedLabel, type PresentedChatTurn } from '../utils/chatPresentation';
+import { collectProcessTools, isSubmissionReceipt, processElapsedLabel, type PresentedChatTurn } from '../utils/chatPresentation';
 import { mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
 import { chatPollDelayMs } from '../utils/chatSocketLifecycle';
+import { followsChatBottom } from '../utils/scrollBoundary';
 import { createPageVisibleSignal } from '../utils/pageVisibility';
 import { agentDisplayLabel } from './composer/executionLabels';
 import { isDelegationTool, processStepState } from '../utils/delegation';
@@ -295,7 +296,8 @@ export function MainChatTurn(props: { turn: PresentedChatTurn; latestAssistantMe
     </div>}</For>
     <Show when={props.turn.result}>
       {message => <div class="main-chat-row main-chat-row--agent">
-        <MessageItem message={cleanDirectoryEcho(message())} latestAssistantMessageId={props.latestAssistantMessageId}
+        <MessageItem message={isSubmissionReceipt(props.turn) ? { ...message(), verification: undefined } : cleanDirectoryEcho(message())}
+          latestAssistantMessageId={props.latestAssistantMessageId}
           fileAliases={fileAliases()}
           renderResultContent={directories().length ? renderDirectories : undefined}/>
       </div>}
@@ -360,6 +362,7 @@ export default function ChatView(props: ChatViewProps) {
   });
   // 离开底部即暂停跟随，避免小幅向上滚动后又被内容更新拉回。
   const [userScrolledUp, setUserScrolledUp] = createSignal(false);
+  let followedTop: number | undefined;
   let appliedSearchKey: number | undefined;
   const searchTargetReady = createMemo(() => {
     const id = props.searchFocus?.messageId;
@@ -408,7 +411,8 @@ export default function ChatView(props: ChatViewProps) {
     const pane = chatContainer;
     if (!pane?.clientHeight || pendingPosition) return;
     const key = props.places.key(), tab = activeTab();
-    const follow = tab === 'task' && pane.scrollHeight - pane.scrollTop - pane.clientHeight <= 4;
+    const follow = tab === 'task' && followsChatBottom(pane, userScrolledUp() ? undefined : followedTop);
+    followedTop = undefined;
     setUserScrolledUp(!follow && tab === 'task');
     const saved: ReadingPosition | undefined = follow ? undefined : { top: pane.scrollTop };
     if (saved && tab === 'task') {
@@ -439,11 +443,13 @@ export default function ChatView(props: ChatViewProps) {
     // Wheel intent arrives before scroll/ResizeObserver: cancel pending bottom
     // following immediately so freshly loaded content cannot pull history back.
     cancelRestore();
+    followedTop = undefined;
     if (activeTab() === 'task' && event.deltaY < 0) setUserScrolledUp(true);
   };
 
   const handleContentInteraction = (event: PointerEvent | KeyboardEvent) => {
     cancelRestore();
+    followedTop = undefined;
     // Local diagram disclosures/forms can resize the last message. Reading or
     // editing them is explicit intent to keep position, even at the chat bottom.
     if (event.target instanceof Element && event.target.closest('.intelligent-canvas, .smart-results, .sent-smart-ref')) {
@@ -454,6 +460,7 @@ export default function ChatView(props: ChatViewProps) {
   const scrollToBottom = () => {
     if (chatContainer) {
       chatContainer.scrollTop = chatContainer.scrollHeight;
+      followedTop = chatContainer.scrollTop;
     }
   };
 
@@ -516,6 +523,7 @@ export default function ChatView(props: ChatViewProps) {
   // Record each conversation and each research page separately. During an
   // async load scrollTop may be clamped until the actual content is rendered.
   createEffect(on([props.places.key, activeTab], ([key, tab]) => {
+    followedTop = undefined;
     pendingPosition = positions.get(key)?.[tab];
     setUserScrolledUp(tab === 'task' && !!pendingPosition);
     if (chatContainer && !pendingPosition && tab !== 'task') chatContainer.scrollTop = 0;
@@ -537,9 +545,9 @@ export default function ChatView(props: ChatViewProps) {
     if (!list || typeof ResizeObserver === 'undefined') return;
     contentResizeObserver = new ResizeObserver(scheduleScrollAfterContentResize);
     contentResizeObserver.observe(list);
-    // The composer changes the timeline's bottom padding as it grows. Only
-    // its outer size indicates a viewport change, not those padding updates.
-    if (chatContainer) contentResizeObserver.observe(chatContainer, {box:'border-box'});
+    // The composer and running status change the bottom padding without
+    // changing the outer box. Follow the actual space left for messages.
+    if (chatContainer) contentResizeObserver.observe(chatContainer);
   });
 
   onCleanup(() => {
@@ -575,7 +583,7 @@ export default function ChatView(props: ChatViewProps) {
       try {
         const [runtime, localIssuesData] = await Promise.all([
           getChatRuntimeStatus(sessionId),
-          namedSite ? { issues: [] } : getSymphonyLocalIssues(200, sessionId),
+          getSymphonyLocalIssues(200, sessionId, namedSite ? { sessionIds: [sessionId] } : undefined),
         ]);
         if (!runtime) return false;
         // A new user turn may have started while this background poll was in

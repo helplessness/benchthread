@@ -149,7 +149,8 @@ def _observed_site_turn(request, persisted, expected=None):
     """Only act on the exact, personal turn visible when the user clicked."""
     if not getattr(request.state, "site_principal", None):
         return ""
-    if persisted is None:
+    from .site_history import private
+    if persisted is None or not private(persisted):
         raise HTTPException(404, "Session not found")
     sid = persisted.id
     runtime = ServerState.sessions.get(sid)
@@ -207,7 +208,16 @@ async def cancel_chat(
     cancel_browser_read((*(
         str(session_owner.get(key) or "") for key in ("tenant_id", "user_id", "workspace_id")
     ), session_id))
-    await ServerState.cancel_session(session_id, clear_guidance=clear_guidance)
+    from .site_history import basic_project_reads
+    foreground = bool(getattr(request.state, "site_principal", None)) and basic_project_reads()
+    await ServerState.cancel_session(session_id, clear_guidance=clear_guidance or foreground)
+    if foreground:
+        # Stopping a text turn must neither start a background runtime nor
+        # cancel an independently accepted Job Protocol task.
+        return {"status": "cancelled", "session_id": session_id,
+                "cancelled_descendant_session_ids": [], "cancelled_worker_task": False,
+                "cancelled_harness_run": False, "cancelled_team_task_details": {},
+                **(await _chat_runtime_status_async(session_id))}
     cancelled_team_task_details: dict[str, dict[str, Any]] = {}
     cancelled_worker_task = cancel_worker_task(session_id)
     cancelled_harness_run = await run_coordinator.cancel_active(
@@ -262,6 +272,7 @@ async def cancel_chat(
 async def _guide_chat_v2(
     *,
     expected_queue_turn: str = "",
+    foreground_run: str = "",
     payload: ChatGuideRequest,
     message: str,
     persisted: Session,
@@ -295,12 +306,16 @@ async def _guide_chat_v2(
         or getattr(persisted, "model", "")
         or ""
     ).strip()
-    active_harness_run = run_coordinator.store.active_for_session(
-        f"{owner_scope.tenant_id}:{owner_scope.user_id}",
-        persisted.id,
-    )
-    source_run_id = str((active_harness_run or {}).get("run_id") or "").strip()
-    runtime_guidance_mode = await guidance_mode_for_runtime(guidance_runtime_id)
+    if foreground_run:
+        if guidance_runtime_id != "tcode-native":
+            raise HTTPException(409, "当前会话不支持追加")
+        source_run_id, runtime_guidance_mode = foreground_run, "in_turn"
+    else:
+        active_harness_run = run_coordinator.store.active_for_session(
+            f"{owner_scope.tenant_id}:{owner_scope.user_id}", persisted.id,
+        )
+        source_run_id = str((active_harness_run or {}).get("run_id") or "").strip()
+        runtime_guidance_mode = await guidance_mode_for_runtime(guidance_runtime_id)
     if runtime_guidance_mode == "unsupported":
         raise HTTPException(
             409,
@@ -379,6 +394,9 @@ async def _guide_chat_v2(
                     initial_effect=initial_effect,
                     require_active_steer=native_steer,
                     desktop_user_queue=desktop_user_queue,
+                    # Foreground-only guidance is text for the current agent.
+                    # It cannot revise contracts or trigger a descendant worker.
+                    classify_steer=not foreground_run,
                 )
                 break
             except GuidanceStaleTurn:
@@ -409,9 +427,14 @@ async def _guide_chat_v2(
     except ValueError as exc:
         raise HTTPException(422, {"code": "invalid_guidance", "message": str(exc)}) from exc
 
-    if duplicate and expected_queue_turn and (item.message != message or item.mode is not requested_mode):
-        raise HTTPException(409, "此追加请求已被其他内容使用")
-    guidance_runtime.ensure_workdir(guidance_workdir)
+    if duplicate and expected_queue_turn and (
+        item.message != message or item.mode is not requested_mode
+        or (foreground_run and item.source_run_id != foreground_run)
+        or (requested_mode is GuidanceMode.STEER and item.target_turn_id != expected_queue_turn)
+    ):
+        raise HTTPException(409, "此追加请求已被其他内容或回合使用")
+    if not foreground_run:
+        guidance_runtime.ensure_workdir(guidance_workdir)
     TelemetryGateway.emit(
         "guidance.accept",
         {
@@ -632,7 +655,7 @@ async def _guide_chat_v2(
             cancel_turn=lambda classified: _cancel_classified_guidance(classified, session_owner=session_owner),
             post_classify=_after_guidance_classified,
         )
-    if start_if_idle and item.mode is GuidanceMode.QUEUE and not ServerState.is_running(item.session_id):
+    if start_if_idle and not foreground_run and item.mode is GuidanceMode.QUEUE and not ServerState.is_running(item.session_id):
         if not duplicate:
             ServerState.clear_session_cancelled(item.session_id)
         _ensure_session_guidance_drain_v2(item.session_id)
@@ -660,7 +683,7 @@ async def _guide_chat_v2(
         "apply_state": (
             "understanding_guidance"
             if item.status.value == "classifying"
-            else "queued_for_next_turn"
+            else "queued_for_next_turn" if item.mode is GuidanceMode.QUEUE else "pending"
         ),
         "received_phase": item.received_phase,
         "downgrade_reason": item.effect if item.effect.startswith("downgraded_") else "",
@@ -693,6 +716,17 @@ async def guide_chat(payload: ChatGuideRequest, request: Request):
     if not persisted and not runtime:
         raise HTTPException(404, "Session not found")
     expected_turn = _observed_site_turn(request, persisted, payload.target_turn_id or "")
+    from .site_history import basic_project_reads
+    foreground_run = ""
+    if expected_turn and basic_project_reads():
+        foreground_run = (runtime or {}).get("site_chat_run", "")
+        if not foreground_run.startswith("site-chat:"):
+            raise HTTPException(403, "当前会话未开放追加")
+        if (payload.file_refs or payload.output_format or payload.outcome_contract or payload.interrupt
+                or payload.cancel_descendants or payload.descendant_policy != "preserve"
+                or payload.supersedes_guidance_id or not payload.client_request_id
+                or payload.mode not in ("queue", "steer")):
+            raise HTTPException(400, "请只追加文字，附件请在下一条消息中发送")
     if persisted is not None and (persisted.metadata or {}).get("side_question"):
         raise HTTPException(409, "侧边聊天不支持追加指导；请中止当前回复或等待结束后发送。")
     session_owner = (
@@ -717,7 +751,7 @@ async def guide_chat(payload: ChatGuideRequest, request: Request):
         or await _resolve_session_workdir(session_id, session_context)
     ).strip()
     try:
-        incoming_resource_context = _build_message_resource_context(
+        incoming_resource_context = None if foreground_run else _build_message_resource_context(
             message,
             session_id=session_id,
             workdir=session_workdir,
@@ -772,6 +806,7 @@ async def guide_chat(payload: ChatGuideRequest, request: Request):
                                          request_id=payload.client_request_id)
     result = await _guide_chat_v2(
         expected_queue_turn=expected_turn,
+        foreground_run=foreground_run,
         payload=payload,
         message=message,
         persisted=persisted,
@@ -867,6 +902,7 @@ async def delete_chat_guidance(
     )
     if persisted is None:
         raise HTTPException(404, "Session not found")
+    _observed_site_turn(request, persisted)
     await _migrate_session_guidance_v2(persisted)
     owner_scope = OwnerScope(
         tenant_id=str(getattr(persisted, "tenant_id", "") or ""),

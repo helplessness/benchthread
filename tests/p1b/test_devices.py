@@ -1,4 +1,4 @@
-"""Native exchange, cookie and WebSocket never share credentials."""
+"""Native login, cookie and WebSocket never share credentials."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
@@ -7,7 +7,7 @@ import secrets
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
-from tcode_agent.server import auth, desktop_authorization as devices
+from tcode_agent.server import auth
 
 
 class Device:
@@ -15,34 +15,15 @@ class Device:
         self.client = lab.client()
         self.web = user
         self.params = dict(instance_id=user.user["instance_id"], issuer=lab.origin, audience=lab.origin)
-        self.verifier = secrets.token_urlsafe(32)
-        self.state = secrets.token_urlsafe(32)
         self.installation = installation or secrets.token_urlsafe(32)
-        self.redirect = "http://127.0.0.1:39712/tcode/return/" + secrets.token_urlsafe(24)
-        self.request = self.begin().json()["request_id"]
-
-    def begin(self, **opts):
-        return self.post("begin", dict(redirect_uri=self.redirect, challenge=devices._challenge(self.verifier),
-                                       state=self.state, method="S256", scope="account") | opts)
+        self.credentials = dict(installation=self.installation, email=user.user["email"],
+                                password=user.password, tenant_id=user.tid)
 
     def post(self, path, body):
         return self.client.post("/api/devices/" + path, json=self.params | body)
 
-    def approve(self, allow=True, status=200):
-        response = self.web.call("devices/approve", status=status, request_id=self.request,
-                                 tenant_id=self.web.tid, allow=allow)
-        if status != 200:
-            return
-        assert response["redirect_uri"] == self.redirect
-        fields = response["fields"]
-        assert fields.pop("iss") == self.params["issuer"] and fields["state"] == self.state
-        self.material = fields | dict(redirect_uri=self.redirect, verifier=self.verifier)
-        assert ("code" in fields) == allow
-        return self
-
-    def exchange(self, **extra):
-        return self.post("exchange", self.material | dict(installation=self.installation,
-                         user_id=self.web.uid, tenant_id=self.web.tid) | extra)
+    def login(self, **extra):
+        return self.post("login", self.credentials | extra)
 
     def adopt(self, response):
         assert response.status_code == 200, response.status_code
@@ -55,8 +36,7 @@ class Device:
         return self
 
     def connect(self):
-        self.approve()
-        return self.adopt(self.exchange())
+        return self.adopt(self.login())
 
     def me(self, status=200):
         res = self.client.get("/api/auth/me", headers=self.auth)
@@ -67,29 +47,42 @@ class Device:
         return self.post("refresh", self.renew | opts)
 
 
-def test_refuse_timeout_cancel_issuer_state_pkce_replay(lab, monkeypatch):
+def test_direct_login_checks_station_password_and_tenant(lab):
     owner = lab.owner()
     d = Device(lab, owner)
-    assert d.begin(redirect_uri="https://lab.test").status_code == 400
-    assert d.begin(method="plain").status_code == 400
-    d.approve(False)
-    d.approve(status=409)
-    dropped = Device(lab, owner).approve()
-    assert dropped.post("cancel", dropped.material).status_code == 200
-    assert dropped.exchange().status_code == 401
-    timed = Device(lab, owner).approve()
-    with monkeypatch.context() as m:
-        m.setattr(devices, "now", lambda: 1e11)
-        assert timed.exchange().status_code == 401
-
-    check = Device(lab, owner).approve()
-    for k in ("state", "redirect_uri", "verifier", "code", "audience", "issuer", "user_id", "tenant_id", "instance_id"):
-        assert check.exchange(**{k: secrets.token_urlsafe(32)}).status_code in (401, 403)
+    for name in ("instance_id", "issuer", "audience", "tenant_id"):
+        assert d.login(**{name: "elsewhere"}).status_code == 403
+    assert d.login(password="wrong").status_code == 401
+    assert d.login(user_id=owner.uid).status_code == 400
+    body = d.params | d.credentials
+    for headers in ({"Origin": lab.origin}, {"Cookie": "a=b"}, {"Authorization": "Bearer other"},
+                    {"X-TCode-Studio": "a"*64}):
+        assert d.client.post("/api/devices/login", headers=headers, json=body).status_code == 403
     assert not owner.get("devices")["devices"]
-    assert check.post("inspect", check.material).json()["user"]["user_id"] == owner.uid
-    check.adopt(check.exchange())
-    assert check.exchange().status_code == 401
-    assert len(owner.get("devices")["devices"]) == 1
+    d.connect().me()
+    assert not d.client.cookies
+
+
+def test_native_invite_is_consumed_once_and_browser_can_login(lab):
+    owner = lab.owner()
+    d = Device(lab, owner)
+    email = "new-invite@example.test"
+    invitation = owner.invite(email)["invitation"]
+    args = dict(installation=d.installation, email=email, password=lab.password, invitation=invitation,
+                request_id=secrets.token_urlsafe(24), workspace_session="web")
+    assert d.post("register", args | {"email": "wrong@example.test"}).status_code == 403
+    assert d.post("register", args | {"password": "short"}).status_code == 400
+    d.adopt(d.post("register", args))
+    assert d.me()["user"]["email"] == email
+    assert d.post("register", args).status_code == 403
+    assert lab.web(email).uid == d.renew["user_id"]
+    assert not d.client.cookies
+
+
+def test_native_respects_admin_only_policy(sites):
+    with sites(TCODE_SITE_REGISTRATION="admin") as site:
+        d = Device(site, site.owner())
+        assert d.post("register", dict(installation=d.installation)).status_code == 403
 
 
 def test_two_devices_live_revoke_expiry_and_cookie_separation(lab, monkeypatch):
@@ -141,7 +134,7 @@ def test_password_from_each_side_revokes_every_old_credential(lab, native):
     first, second = lab.owner(), lab.owner()
     old = lab.owner()
     active = Device(lab, first).connect()
-    pending = Device(lab, second).approve()
+    pending = Device(lab, second)
     other = Device(lab, second).connect()
     target = "auth/password"
     body = dict(current_password=lab.password, new_password="Fresh-pass!42.changed")
@@ -168,25 +161,23 @@ def test_password_from_each_side_revokes_every_old_credential(lab, native):
     old.get("auth/me", 401)
     second.get("auth/me", 401)
     other.me(401)
-    assert other.refresh().status_code == pending.exchange().status_code == 401
+    assert other.refresh().status_code == pending.login().status_code == 401
     web = lab.web()
     web.login(first.user["email"], status=401)
     web.login(first.user["email"], password=body["new_password"])
     for path in ("auth/recovery", "auth/reset", "registration/start", "registration/complete"):
         assert lab.client().post("/api/" + path).status_code == 403
 
-def test_restart_preserves_devices_but_invalidates_pending_handshakes(sites):
+def test_restart_preserves_devices_but_invalidates_socket_tickets(sites):
     with sites() as first:
         user = first.owner()
         active = Device(first, user).connect()
-        pending = Device(first, user).approve()
         user.call("auth/socket")
         assert active.refresh(generation=2**1024).status_code == 400
         with auth._connect() as db:
             assert db.execute("SELECT COUNT(*) FROM site_ephemeral WHERE purpose='socket'").fetchone()[0] == 1
     with sites() as second:
-        active.client = pending.client = second.client()
-        assert pending.exchange().status_code == 401
+        active.client = second.client()
         active.adopt(active.refresh()).me()
         with auth._connect() as db:
             assert db.execute("SELECT COUNT(*) FROM site_ephemeral WHERE purpose='socket'").fetchone()[0] == 0

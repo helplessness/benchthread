@@ -1,11 +1,9 @@
 // Native account and typed workspace connections. No renderer HTTP proxy or remote page.
 const { relay, REFRESH_WINDOW } = require('./site-inference.cjs');
-const { transport, canonical, SiteError, SiteTimeout, transient, expect } = require('./site-transport.cjs');
-const { id, isId, label, principal, same, store } = require('./site-store.cjs');
-const { listen, digest, token } = require('./site-callback.cjs');
+const { CertificateReview, forgetTrust, transport, canonical, SiteError, SiteTimeout, transient, expect } = require('./site-transport.cjs');
+const { id, isId, label, principal, same, store, digest, token } = require('./site-store.cjs');
 
 const DISCOVERY = '/.well-known/tcode-configuration';
-const AUTHORIZE = '/desktop-authorize';
 const WORKSPACE_SESSION = 'web';
 const MAX_WORKSPACE_SECONDS = 7 * 86400;
 // Set only in the distribution. A site cannot declare itself official.
@@ -17,7 +15,7 @@ const invalid = '此操作已失效，请重新核对站点';
 
 function describe(origin, data) {
   expect(data?.origin === origin && data.issuer === origin && isId(data.instance_id) &&
-    data.authorization_path === AUTHORIZE && ['invite', 'admin'].includes(data.registration),
+    data.desktop_login === 1 && ['invite', 'admin'].includes(data.registration),
   '站点来源或身份无法核实');
   expect(Number.isInteger(data.protocol_min) && data.protocol_min === 1 &&
     Number.isInteger(data.protocol_max) && data.protocol_max >= 1, '不支持此站点版本，请联系管理员升级');
@@ -25,8 +23,8 @@ function describe(origin, data) {
     registration: data.registration };
 }
 
-function connections({ root, profile, secure, open, confirm, studio, official = OFFICIAL,
-  send = transport(root), storage = store(root, profile, secure), timeout, clock = now }) {
+function connections({ root, profile, secure, open, confirm, confirmTrust, studio, official = OFFICIAL,
+  send = transport(root), storage = store(root, profile, secure), clock = now }) {
   const rows = new Map(storage.load().map(row => [row.id, row]));
   const drafts = new Map();
   const pages = new Map(), openingPages = new Map();
@@ -106,9 +104,27 @@ function connections({ root, profile, secure, open, confirm, studio, official = 
   }
   const snapshot = () => ({ sites: [...rows.values()].map(summary), secure: vaultReady === true, official: officialUrl || '' });
 
-  async function verify(row, guard = signal) {
+  async function verify(row, guard = signal, interactive = false) {
     unique(row);
-    const data = await send(row.origin, DISCOVERY, { signal: guard });
+    let data;
+    try {
+      data = await send(row.origin, DISCOVERY, { signal: guard });
+    } catch (error) {
+      if (!(error instanceof CertificateReview) || row.origin === officialUrl) throw error;
+      if (!interactive || !confirmTrust) throw error;
+      const { origin, fingerprint, previous } = error;
+      expect(origin === row.origin && await confirmTrust({ origin, fingerprint, previous }), '已取消连接');
+      guard.throwIfAborted();
+      expect(!rows.has(row.id) || rows.get(row.id) === row, invalid);
+      // Never carry a credential across a change of server key.
+      if (rows.has(row.id)) {
+        const cleared = invalidate(row, { review: false, warning: !!row.device });
+        Object.assign(row, cleared);
+        rows.set(row.id, row);
+      }
+      error.remember(root);
+      data = await send(row.origin, DISCOVERY, { signal: guard });
+    }
     try {
       const details = describe(row.origin, data);
       expect(!row.instance || details.instance === row.instance, '服务器实例已变更，请核对后移除并重新添加');
@@ -126,11 +142,10 @@ function connections({ root, profile, secure, open, confirm, studio, official = 
     const known = [...rows.values(), ...drafts.values()].find(row => row.origin === origin);
     const row = known || { origin, id: id(), alias: label(alias, 50) };
     expect(!opening.has(hostname) && !pending.has(row.id), '正在核对该站点，请稍候');
-    expect(!row.review, '请核对地址后移除原连接并重新添加');
-    expect(known || drafts.size < 8, '请先完成其他站点的授权');
+    expect(known || drafts.size < 8, '请先完成其他站点的登录');
     opening.add(hostname);
     try {
-      const details = await verify(row);
+      const details = await verify(row, signal, true);
       if (known) {
         expect((rows.get(row.id) || drafts.get(row.id)) === known, invalid);
         return summary({ ...row, ...details });
@@ -201,57 +216,57 @@ function connections({ root, profile, secure, open, confirm, studio, official = 
     } catch { return false; }
   }
 
-  async function authorize(row, remember, invite) {
+  async function login(row, payload) {
+    const email = label(payload.email, 254).toLowerCase();
+    const invite = !!payload.invite;
+    expect(email && typeof payload.password === 'string' && payload.password.length > 0 && payload.password.length <= 1024,
+      '请输入邮箱和密码');
     expect(!row.review && !pending.has(row.id) && !checking.has(row.id), '正在核对站点，请稍后重试');
     const cancel = new AbortController();
     const guard = AbortSignal.any([signal, cancel.signal]);
-    discardPage(row.id);
-    inference.detach(row.id);
     pending.set(row.id, cancel);
     function active() {
       expect(!guard.aborted && (rows.get(row.id) || drafts.get(row.id)) === row && pending.get(row.id) === cancel, invalid);
     }
-    const request = (route, payload) => {
-      active();
-      return send(row.origin, '/api/devices/' + route, { body: { ...identity(row), ...payload }, signal: guard });
-    };
-    let callback, completed = false;
+    let replacement, saved = false;
     try {
       const target = await verify(row, guard);
       active();
       expect(!invite || target.registration === 'invite', '此站点需要联系管理员开户');
-      callback = await listen(row.origin, guard, timeout);
-      const { state, verifier, redirect_uri } = callback.proof;
-      const begin = await request('begin', { state, redirect_uri, challenge: digest(verifier), method: 'S256', scope: 'account' });
+      const body = { ...identity(row), email, password: payload.password, installation: installation(row),
+        workspace_session: WORKSPACE_SESSION };
+      if (invite) {
+        body.invitation = label(payload.invitation, 256);
+        expect(body.invitation && body.password.length >= 12, '填写邀请码，密码至少需要 12 个字符');
+        body.request_id = id();
+        body.name = email.split('@')[0];
+      } else if (payload.tenant) body.tenant_id = label(payload.tenant, 128);
+      const reply = await send(row.origin, '/api/devices/' + (invite ? 'register' : 'login'), { body, signal: guard });
       active();
-      expect(begin.authorization_path === AUTHORIZE && token(begin.request_id));
-      const url = new URL(AUTHORIZE, row.origin);
-      url.searchParams.set('request', begin.request_id);
-      if (invite) url.searchParams.set('join', '1');
-      await open(url.href);
-      const proof = { ...callback.proof, code: await callback.code };
-      const user = principal((await request('inspect', proof)).user);
+      if (reply?.spaces) {
+        expect(!invite && !body.tenant_id && Array.isArray(reply.spaces) && reply.spaces.length > 1 && reply.spaces.length <= 256);
+        return reply.spaces.map(space => ({ id: label(space.id, 128), name: label(space.name, 160) }));
+      }
+      const user = principal(reply?.user);
+      expect(user.email.toLowerCase() === email && (!body.tenant_id || user.tenant === body.tenant_id) &&
+        reply?.workspace_session === WORKSPACE_SESSION, '请核对站点账号和空间');
+      replacement = await pair({ ...row, ...target }, reply, user,
+        payload.remember === true && probeVault(), 1, guard);
       active();
       if (row.subject && !same(row.subject, user)) {
         expect(await confirm({ origin: row.origin, previous: row.subject, user }), '已取消账号或空间变更');
+        active();
       }
-      active();
-      const response = await request('exchange', { ...proof, installation: installation(row),
-        user_id: user.userId, tenant_id: user.tenant, workspace_session: WORKSPACE_SESSION });
-      const replaced = await pair({ ...row, ...target }, response, user, remember && probeVault(), 1, guard);
-      active();
-      const other = row.device && row.subject?.userId !== user.userId;
-      replaced.warning = !!other;
-      write(row, replaced);
-      completed = true;
-      if (other && await revoke(row) && rows.get(row.id) === replaced) write(replaced, { ...replaced, warning: false });
-      return snapshot();
+      discardPage(row.id);
+      inference.detach(row.id);
+      const other = row.device && !same(row.subject, user);
+      replacement.warning = !!other;
+      write(row, replacement);
+      saved = true;
+      if (other && await revoke(row) && rows.get(row.id) === replacement) write(replacement, { ...replacement, warning: false });
     } finally {
-      callback?.cancel();
       if (pending.get(row.id) === cancel) pending.delete(row.id);
-      if (!completed && callback && !closed && !rows.get(row.id)?.review) {
-        void send(row.origin, '/api/devices/cancel', { signal, body: { ...identity(row), ...callback.proof } }).catch(() => {});
-      }
+      if (replacement && !saved && !closed) await revoke(replacement);
     }
   }
 
@@ -283,6 +298,15 @@ function connections({ root, profile, secure, open, confirm, studio, official = 
         if (vaultReady === false || !probeVault()) { row.offline = true; return; }
         try { value = storage.open(row); }
         catch { invalidate(row, { warning: true }); return; }
+        if (value.access && value.expires > clock() + minimum) {
+          const subject = await inspect(row, value.access, row.device, row.subject, guard);
+          guard.throwIfAborted();
+          expect(rows.get(row.id) === row && !closed, invalid);
+          row.live = value;
+          row.subject = subject;
+          row.offline = row.retryable = false;
+          return;
+        }
       }
       // Durable fail-closed fence. A crash after this point can never replay
       // the consumed generation, even when the HTTPS reply was lost.
@@ -299,7 +323,9 @@ function connections({ root, profile, secure, open, confirm, studio, official = 
       write(current, updated);
     } catch (error) {
       if (rows.get(row.id) !== current || closed) return;
-      if (rotating || error?.status === 401 || error?.status === 403) {
+      if (error instanceof CertificateReview) {
+        invalidate(current, { review: true, warning: !!current.device });
+      } else if (rotating || error?.status === 401 || error?.status === 403) {
         if (!rotating) invalidate(current, { warning: false });
         else { discardPage(row.id); inference.detach(row.id); }
       } else {
@@ -338,6 +364,7 @@ function connections({ root, profile, secure, open, confirm, studio, official = 
     const cleared = invalidate(row, { warning, subject: undefined, device: warning ? row.device : undefined });
     if (remove) write(cleared);
     const unconfirmed = warning && !(await revoke(row));
+    if (remove && !rows.has(row.id)) forgetTrust(root, row.origin);
     if (!remove && warning && !unconfirmed && rows.get(row.id) === cleared) {
       write(cleared, { ...cleared, warning: false, device: undefined });
     }
@@ -426,7 +453,8 @@ function connections({ root, profile, secure, open, confirm, studio, official = 
     }
     if (action === 'save' && drafts.has(id) && !pending.has(id)) write(row, row);
     else if (action === 'login') {
-      await authorize(row, payload.remember === true, payload.invite === true);
+      const spaces = await login(row, payload);
+      if (spaces) return { ...snapshot(), spaces };
     } else if (rows.has(id) && (action === 'remove' || action === 'logout')) {
       return signOut(row, action === 'remove');
     } else throw new SiteError('不支持的站点操作');

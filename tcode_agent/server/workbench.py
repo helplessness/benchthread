@@ -98,13 +98,14 @@ def _verify(user, selected):
 
 
 def _item(session):
-    running = bool(ServerState.get_turn_task(session.id))
+    running = bool(ServerState.get_turn_task(session.id) or ServerState.get_guidance_task(session.id))
+    outcome = site_history.list_outcome(session)
     attention = bool(ServerState.question_requests.get(session.id) or ServerState.permission_requests.get(session.id))
     state = "attention" if attention else "active" if running else (
-        "completed" if getattr(session, "status", None) in {"completed", "complete", "succeeded", "success"} else "idle")
+        "completed" if (outcome or getattr(session, "status", None)) in {"completed", "complete", "succeeded", "success"} else "idle")
     return dict(session_id=session.id, title=site_history.display_title(session), updated=session.last_active_at,
                 workspace_id=session.workspace_id, generation=session.metadata["workspace_generation"],
-                running=running, state=state)
+                running=running, state=state, outcome=outcome)
 
 
 def _index(user, sessions):

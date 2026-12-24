@@ -17,6 +17,7 @@ from ..protocol.inference import (Completion, ID, LIMIT, Permit, ROOT, RequestBo
                                   canonical, decode, digest)
 from ..providers.base import ChatResponse
 from ..providers.openai import OpenAIProvider
+from ..providers.opencode_go import opencode_go_headers
 from . import auth, inference_catalog, site_identity as identity
 from .server_discovery import site
 from .site_identity import actor, fingerprint, now, require, transaction
@@ -194,7 +195,7 @@ async def _upstream(target, body, live):
                    stream=True, stream_options={"include_usage": True})
     if tools:
         payload["tools"] = tools
-    headers = {"Accept": "text/event-stream"}
+    headers = {"Accept": "text/event-stream", **opencode_go_headers(target.url)}
     if target.key:
         headers["Authorization"] = "Bearer " + target.key
     async with target.client() as client:
@@ -298,7 +299,11 @@ async def _generate(p, body, target):
     except Exception as exc:
         code = {401: "credential_expired", 403: "authorization_revoked", 409: "context_stale",
                 429: "rate_limited"}.get(getattr(exc, "status_code", None), "outcome_unknown")
-        if _finish(p, body, "failed" if code == "rate_limited" else "interrupted", result.usage, code):
+        if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)) and seq == 1:
+            # Connection failed before a request could reach the provider.
+            code = "upstream_unavailable"
+        failed = code in {"rate_limited", "upstream_unavailable"}
+        if _finish(p, body, "failed" if failed else "interrupted", result.usage, code):
             done = True
         else:
             code = "cancelled"

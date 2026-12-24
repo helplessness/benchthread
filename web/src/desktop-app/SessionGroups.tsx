@@ -7,7 +7,7 @@ import { host, manage, where, type Project, type Summary, type Workbench } from 
 
 type Source = { hub: Workbench };
 type Filters = { render: RenderStation; query: string; filter: string; adding: string; add: (binding: string) => void };
-const labels = { online: '', offline: '离线', reauth: '登录', review: '核对', authorizing: '授权中', checking: '连接中' };
+const labels = { online: '', offline: '离线', reauth: '登录', review: '核对', authorizing: '登录中', checking: '连接中' };
 
 export function LocalHeading(props: Source & { expanded: boolean; toggle: () => void; status: string; create: () => void }) {
   const activity = () => ['待确认', '等待回答', '运行中', '异步运行'].includes(props.status) ? props.status : '';
@@ -157,6 +157,7 @@ function Station(props: Source & Filters & { id: string }) {
                   get current() { return current() && h.view()?.detail.session_id === id; },
                   get enabled() { return enabled(); },
                   get running() { return entry().running; },
+                  get outcome() { return entry().outcome; },
                   get attention() { return entry().state === 'attention'; },
                   get pinned() { return isPinned(); },
                   togglePin() {

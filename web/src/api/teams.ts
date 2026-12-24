@@ -3,6 +3,8 @@ import type { TeamWorkerCatalogEntry } from '../utils/teamRegistry';
 import { withShortLivedGetCache } from './cache';
 import type { SendMessageOptions } from './chat';
 
+import { namedSite } from '../siteSession';
+
 const API_BASE = '';
 
 // ─── Team API ────────────────────────────────────────────────────────────────
@@ -66,6 +68,8 @@ export type TeamPeerThread = {
 };
 
 export async function getTeamWorkers(teamId: string): Promise<WorkerItem[]> {
+  // The private worker registry is not part of the named-site API.
+  if (namedSite) return [];
   try {
     return await withShortLivedGetCache(`team-workers:${teamId}`, 1200, async () => {
       const resp = await fetch(`${API_BASE}/api/team/${encodeURIComponent(teamId)}/workers`);

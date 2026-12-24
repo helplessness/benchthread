@@ -347,6 +347,7 @@ def test_file_worker_finishes_before_first_read(sites, tmp_path, monkeypatch):
             same = s.owner()
             existing = call(same, "requests/r1")
             assert existing["execution_id"] == key and existing["result_available"]
+            assert existing["continuation_ready"] is True
             out = call(same, "jobs/" + key + "/artifacts")
             assert out["verification"] == "registered" and out["conclusion"] == "unconfirmed"
             for actor in (intruder, same):
@@ -381,7 +382,10 @@ def test_file_worker_finishes_before_first_read(sites, tmp_path, monkeypatch):
 
                 m.setattr(site_files, "_repo", lambda *args: pytest.fail("read attempted initialization"))
                 for _ in range(3):
-                    assert call(who, "jobs")["jobs"] == [existing]
+                    # Pausing dispatch withdraws the right to continue locally.
+                    # The registered result and every other fact stay readable.
+                    paused = {k: v for k, v in existing.items() if k != "continuation_ready"}
+                    assert call(who, "jobs")["jobs"] == [paused]
                     assert call(who, "jobs/" + key + "/artifacts") == out
                 policy = tmp_path / "blocked-policy.json"
                 policy.write_text("{}")
@@ -405,6 +409,9 @@ def test_file_worker_finishes_before_first_read(sites, tmp_path, monkeypatch):
 @pytest.mark.parametrize("drop", ["read", "part", "seal"])
 def test_worker_recovers_interrupted_phase(sites, tmp_path, drop):
     from test_site_files import operation
+    from tcode_agent.server.compute.sessions import _issue
+
+    link = dict(workspace_id="demo", session_id="one")
 
     with file_relay() as relay:
         bound = port()
@@ -430,6 +437,10 @@ def test_worker_recovers_interrupted_phase(sites, tmp_path, drop):
                     assert select(s.root / storage.STATION, "SELECT executions FROM station_usage") == [
                         {"executions": 1}
                     ]
+            if drop == "part":
+                pending = _issue(call(d, "requests/r1"), link)
+                assert "正在保存" in pending["result_summary"]
+                assert "artifact_catalog" not in pending["workspace"]
             split = len(relay.traffic)
             assert [p[0] for p in relay.traffic].count("renew") == 1, relay.traffic
             d.adopt(d.refresh())
@@ -442,6 +453,7 @@ def test_worker_recovers_interrupted_phase(sites, tmp_path, drop):
                 wait(lambda: published(s, key))
                 after = call(d, "requests/r1")
                 assert after["execution_id"] == key and after["artifact"]["count"] == 2
+                assert "可按需下载" in _issue(after, link)["result_summary"]
                 [activity] = select(db, "SELECT * FROM activity")
                 assert activity["executions"] == 1
                 assert [p[0] for p in relay.traffic].count("seal") == 1

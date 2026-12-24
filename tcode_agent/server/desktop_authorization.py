@@ -1,28 +1,23 @@
-"""Browser consent and single-use native authorization. The Electron renderer never
-receives an authorization code, verifier, refresh secret or browser cookie."""
+"""Native station login and bounded, revocable desktop sessions."""
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
-import hmac
 import re
 import uuid
 
-from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 
 from . import auth, site_identity as identity
-from .server_discovery import AUTHORIZATION, site
+from . import registration
+from .server_discovery import site
 from .site_identity import (actor, cleanup, fingerprint, membership, now, publish, require,
-                            resolve, revoke_device, secret, transaction, viewer)
+                            revoke_device, secret, transaction)
 
 router = APIRouter()
-NATIVE = {"/api/devices/" + path for path in ("begin", "inspect", "exchange", "refresh", "cancel")}
+NATIVE = {"/api/devices/" + path for path in ("login", "register", "refresh")}
 ACCESS_TTL = 300
 MAX_WORKSPACE_TTL = 7 * 86400
 DEVICE_TTL = 30 * 86400
-REQUEST_TTL = 300
-CODE_TTL = 60
 SCOPE = "account"
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 
@@ -41,103 +36,12 @@ def _native(request, payload):
     return cfg
 
 
-def _challenge(verifier):
-    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode().rstrip("=")
-
-
-def _request_key(payload):
-    return fingerprint("request", _token(payload, "request_id"))
-
-
-@router.post("/api/devices/begin")
-def begin(payload: dict, request: Request):
-    _native(request, payload)
-    redirect = str(payload.get("redirect_uri", ""))
-    m = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{3,4})/tcode/return/[a-zA-Z0-9_-]{32}", redirect)
-    require(m and 1024 <= int(m[1]) <= 65535 and payload.get("method") == "S256"
-            and payload.get("scope") == SCOPE, 400)
-    challenge, state, req = _token(payload, "challenge"), _token(payload, "state"), secret()
-    with transaction() as db:
-        cleanup(db)
-        require(not db.execute("SELECT 1 FROM site_codes WHERE state=?", (state,)).fetchone(), 409)
-        db.execute("INSERT INTO site_codes VALUES (?,?,?,'','','',?,?)",
-                   (fingerprint("request", req), challenge, redirect, now()+REQUEST_TTL, state))
-    return {"request_id": req, "authorization_path": AUTHORIZATION, "expires_in": REQUEST_TTL}
-
-
-@router.post("/api/devices/approve")
-def approve(payload: dict, request: Request):
-    cfg = site()
-    with transaction() as db:
-        p = actor(request, db)
-        require(p.user.tenant_id and payload.get("tenant_id") == p.user.tenant_id)
-        record = db.execute("DELETE FROM site_codes WHERE id=? AND expires>? AND session='' RETURNING *",
-                            (_request_key(payload), now())).fetchone()
-        require(record, 409, "此请求已结束，请回到桌面重新连接")
-        # Delivered only through the browser's one-time form POST to the exact loopback URI.
-        fields = {"iss": cfg.origin, "state": record["state"]}
-        if payload.get("allow") is True:
-            code = secret()
-            fields["code"] = code
-            grant = "code"
-            if payload.get("workspace_access") is True:
-                grant = "web-studio-code" if payload.get("web_workspace") is True else "studio-code"
-            db.execute("INSERT INTO site_codes VALUES (?,?,?,?,?,?,?,?)", (
-                fingerprint(grant, code), record["challenge"], record["redirect"], p.key,
-                p.user.user_id, p.user.tenant_id, min(now()+CODE_TTL, record["expires"]), record["state"]))
-        else:
-            fields["error"] = "access_denied"
-        publish(db, "consent" if "code" in fields else "deny", p.user.user_id, p.user.tenant_id)
-    return {"redirect_uri": record["redirect"], "fields": fields}
-
-
-def _bound(row, payload):
-    require(row and row["expires"] > now() and row["redirect"] == payload.get("redirect_uri")
-            and hmac.compare_digest(row["state"], _token(payload, "state"))
-            and hmac.compare_digest(row["challenge"], _challenge(_token(payload, "verifier"))),
-            401, "本次授权已失效")
-
-
-@router.post("/api/devices/cancel")
-def cancel(payload: dict, request: Request):
-    _native(request, payload)
-    with transaction() as db:
-        row = db.execute("SELECT * FROM site_codes WHERE state=?", (_token(payload, "state"),)).fetchone()
-        if row:
-            _bound(row, payload)
-            db.execute("DELETE FROM site_codes WHERE id=?", (row["id"],))
-            publish(db, "cancel", row["user"], row["tenant"])
-    return {"cancelled": True}
-
-
-def _authorized(db, payload):
-    code = _token(payload, "code")
-    for name in ("code", "studio-code", "web-studio-code"):
-        key = fingerprint(name, code)
-        row = db.execute("SELECT * FROM site_codes WHERE id=? AND session<>''", (key,)).fetchone()
-        if row:
-            break
-    _bound(row, payload)
-    web = resolve(db, row["session"])
-    require(web and web.user.user_id == row["user"] and web.user.tenant_id == row["tenant"], 401)
-    return key, web.user
-
-
-@router.post("/api/devices/inspect")
-def inspect(payload: dict, request: Request):
-    _native(request, payload)
-    with auth._connect() as db:
-        _, user = _authorized(db, payload)
-        return {"user": auth.serialize_user(user)}
-
-
 def _pair(db, user, installation, device="", *, generation=1, expiry=None, workspace=False):
     at = now()
     cfg = site()
     access, refresh = secret(), secret()
     refresh_until = expiry or at + DEVICE_TTL
-    # This access token stays in the desktop main process. The same approval
-    # as a Web workspace is required, even on refresh of a saved device.
+    # Only a signed-in Web workspace receives the longer foreground lifetime.
     lifetime = min(auth._SESSION_TTL_SECONDS, MAX_WORKSPACE_TTL) if workspace else ACCESS_TTL
     access_until = min(at + lifetime, refresh_until)
     params = (fingerprint("access", access), access_until, fingerprint("refresh", refresh), refresh_until, generation)
@@ -154,27 +58,51 @@ def _pair(db, user, installation, device="", *, generation=1, expiry=None, works
             "refresh_until": refresh_until, **({"workspace_session": "web"} if workspace else {})}
 
 
-@router.post("/api/devices/exchange")
-def exchange(payload: dict, request: Request):
-    _native(request, payload)
-    installation = fingerprint("installation", _token(payload, "installation"))
-    with transaction() as db:
-        key, user = _authorized(db, payload)
-        require(payload.get("user_id") == user.user_id and payload.get("tenant_id") == user.tenant_id)
-        db.execute("DELETE FROM site_codes WHERE id=?", (key,))
-        db.execute("""UPDATE site_devices SET access=NULL,refresh=NULL,revoked=?
-             WHERE installation=? AND user=? AND revoked IS NULL""", (now(), installation, user.user_id))
-        workspace = key == fingerprint("web-studio-code", payload["code"])
-        tokens = _pair(db, user, installation,
-                       workspace=workspace and payload.get("workspace_session") == "web")
-        if workspace or key == fingerprint("studio-code", payload["code"]):
-            db.execute("INSERT INTO site_studio_access VALUES (?)", (tokens["device_id"],))
-        if workspace:
-            device = tokens["device_id"]
-            db.execute("INSERT INTO site_ephemeral VALUES (?,?,?,?)",
-                       (fingerprint("web-workspace", device), "web-workspace", device, tokens["refresh_until"]))
-        publish(db, "bind", user.user_id, tokens["device_id"])
+def _session(db, user, installation, workspace):
+    db.execute("""UPDATE site_devices SET access=NULL,refresh=NULL,revoked=?
+         WHERE installation=? AND user=? AND tenant=? AND revoked IS NULL""",
+               (now(), installation, user.user_id, user.tenant_id))
+    db.execute("UPDATE users SET last_login_at=? WHERE id=?", (now(), user.user_id))
+    tokens = _pair(db, user, installation, workspace=workspace)
+    if workspace:
+        db.execute("INSERT INTO site_studio_access(device,workspace) VALUES (?,1)", (tokens["device_id"],))
+    publish(db, "login-desktop", user.user_id, tokens["device_id"])
     return tokens
+
+
+def _credentials(request, payload, purpose):
+    _native(request, payload)
+    registration._rate(request, purpose)
+    allowed = {"issuer", "audience", "instance_id", "installation", "email", "password", "workspace_session"}
+    allowed.update({"tenant_id"} if purpose == "login" else {"name", "invitation", "request_id"})
+    require(not payload.keys() - allowed and payload.get("workspace_session") in (None, "web"), 400)
+    return fingerprint("installation", _token(payload, "installation"))
+
+
+@router.post("/api/devices/login")
+def login(payload: dict, request: Request):
+    installation = _credentials(request, payload, "login")
+    with transaction() as db:
+        uid, active = registration.password_spaces(db, payload)
+        spaces = [tid for tid in active if membership(db, uid, tid)]
+        require(spaces, 403, "账号尚未加入可用空间，请联系站点管理员")
+        tid = payload.get("tenant_id")
+        if tid is None and len(spaces) > 1:
+            return {"spaces": [dict(id=t, name=db.execute("SELECT name FROM tenants WHERE id=?", (t,)).fetchone()[0])
+                               for t in spaces]}
+        tid = spaces[0] if tid is None else tid
+        require(isinstance(tid, str) and tid in spaces, 403, "请选择当前账号已加入的可用空间")
+        return _session(db, membership(db, uid, tid), installation, payload.get("workspace_session") == "web")
+
+
+@router.post("/api/devices/register")
+def register(payload: dict, request: Request):
+    installation = _credentials(request, payload, "accept")
+    details = {k: payload[k] for k in ("email", "password", "name", "invitation", "request_id") if k in payload}
+    with transaction() as db:
+        user, invitation = registration.accept_invite(db, details)
+        identity.record_decision(db, "accept", user.user_id, invitation)
+        return _session(db, user, installation, payload.get("workspace_session") == "web")
 
 
 def renew_changed_password(db, p):
@@ -194,7 +122,7 @@ def refresh(payload: dict, request: Request):
                          (fingerprint("refresh", _token(payload, "refresh_token")), payload.get("device_id"),
                           payload.get("generation"), fingerprint("installation", _token(payload, "installation")), now())).fetchone()
         require(row and row["user"] == payload.get("user_id") and row["tenant"] == payload.get("tenant_id"),
-                401, "设备授权已失效")
+                401, "站点登录已失效")
         user = membership(db, row["user"], row["tenant"])
         require(user, 401)
         workspace = payload.get("workspace_session") == "web" and identity.workspace_granted(db, row["id"])

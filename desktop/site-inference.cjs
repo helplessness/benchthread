@@ -122,9 +122,7 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
     if (action === 'file' || action === 'compute') {
       const { op, fragment } = command;
       const route = action === 'compute' ? '/api/v1/compute/' + op : '/api/v1/space/' + op;
-      if (action === 'compute') expect(typeof op === 'string' && op !== 'targets' && !op.startsWith('targets/') &&
-        !(op === 'jobs' && body) && computeRoute(route, body ? 'POST' : 'GET') &&
-        (!body || typeof body === 'object' && Buffer.byteLength(JSON.stringify(body)) <= 262144));
+      if (action === 'compute') expect(typeof op === 'string' && body == null && computeRoute(route, 'GET'));
       else expect(['open', 'stat', 'list', 'reserve', 'part', 'seal', 'abandon', 'delete',
         'receipt', 'read', 'verify'].includes(op));
       const candidate = rows.get(target?.site);

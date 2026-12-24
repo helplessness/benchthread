@@ -24,6 +24,7 @@ type Receipt = { request_id?: string; inference_id?: string; origin?: string; st
 const errors: Record<string, string> = {
   credential_expired: '授权已过期，请重新登录原站点。', authorization_revoked: '模型授权已变化，请重新选择。',
   state_lock_busy: '本机会话正忙，请稍后查看本次结果。不会自动重发。',
+  upstream_unavailable: '站点无法连接模型服务，请稍后再试或联系站点管理员。',
   rate_limited: '站点或上游限额已用尽。没有切换模型，请稍后重试。',
   outcome_unknown: '推理中断，结果待核实。请勿重复发送。', cancelled: '本次推理已停止。',
   duplicate: '已有此请求的回执，请勿重复提交。', write_failed: '请检查本机文件和写入权限。',

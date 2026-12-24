@@ -185,7 +185,8 @@ class ToolRegistry(metaclass=WorkspaceRegistryMeta):
         """Get a tool by ID"""
         from ..maintenance.runtime import background_allowed
         if not background_allowed():
-            return None
+            from ..server.site_history import foreground_readers
+            return foreground_readers(cls._tools).get(tool_id)
         if os.environ.get('TCODE_DESKTOP_MANAGED') == '1' and sandbox_tool_block_reason(tool_id):
             return None
         return cls._tools.get(tool_id) or cls._custom_tools.get(tool_id)
@@ -375,11 +376,13 @@ class ToolRegistry(metaclass=WorkspaceRegistryMeta):
         never permissions, sandbox, agent availability, or execution-profile filters.
         """
         from ..maintenance.runtime import background_allowed
-        if not background_allowed():
-            return []
+        if background_allowed():
+            tools = list(cls._tools.values()) + list(cls._custom_tools.values())
+        else:
+            from ..server.site_history import foreground_readers
+            tools = list(foreground_readers(cls._tools).values())
         # 构建模式按需发现全部获准工具；仅绕过默认展示，不绕过后续安全检查。
         build_discovery = discoverable and str(getattr(agent, "name", "") or "").strip().lower() == "build"
-        tools = list(cls._tools.values()) + list(cls._custom_tools.values())
         tools = [
             t
             for t in tools

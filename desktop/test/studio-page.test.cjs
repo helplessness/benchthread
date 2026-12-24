@@ -7,7 +7,7 @@ const { createPage, pageRequest, routeAllowed } = require('../studio-page.cjs');
 
 test('installed page has no external address or privileged route parameter', () => {
   for (const denied of ['https://example.test/api/models','/api/../auth','/api/files/%2e%2e/auth','/api/files/%2Fadmin',
-    '/api//admin','/api/desktop/space','/api/auth/logout','/api/devices/approve','/api/v1/integrations','/api/config/web-models',
+    '/api//admin','/api/desktop/space','/api/auth/logout','/api/devices/register','/api/devices/login','/api/v1/integrations','/api/config/web-models',
     '/api/admin/users','/api/v1/inference/requests','/api/v1/mcp','/assets/app.js']) {
     assert.equal(routeAllowed(denied, 'POST', false), false, denied);
   }

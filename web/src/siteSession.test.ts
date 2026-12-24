@@ -1,13 +1,13 @@
 import { afterEach, expect, it, vi } from 'vitest';
 
-async function page(installed = false) {
+async function page(installed = false, anonymous = false) {
   vi.resetModules();
   vi.useFakeTimers();
   const post = vi.fn();
   const reload = vi.fn();
   const response = vi.fn(async (path: string) => {
     if (path === '/api/auth/context') return Response.json({
-      site: true, instance_id: 'lab', csrf_token: 'csrf', user: { instance_id: 'lab', context_version: 'before' },
+      site: true, instance_id: 'lab', csrf_token: 'csrf', user: anonymous ? undefined : { instance_id: 'lab', context_version: 'before' },
     });
     if (path === '/api/auth/me') return Response.json({}, { status: 401 });
     return Response.json({ ok: true });
@@ -29,6 +29,29 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
+
+it('renews an old anonymous form before a single login attempt without reloading on rejection', async () => {
+  const { changeSiteSession, response, reload } = await page(false, true);
+  response.mockResolvedValueOnce(Response.json({site: true, instance_id: 'lab', csrf_token: 'new'}));
+  await expect(changeSiteSession(async () => {
+    await window.fetch('/api/auth/login', { method: 'POST' });
+    throw Error('incorrect');
+  })).rejects.toThrow('incorrect');
+  expect(response.mock.calls.map(row => row[0])).toEqual(['/api/auth/context','/api/auth/context','/api/auth/login']);
+  const request = response.mock.calls[2] as unknown as [string, RequestInit];
+  expect(new Headers(request[1].headers).get('X-TCode-CSRF')).toBe('new');
+  expect(reload).not.toHaveBeenCalled();
+});
+
+it.each([{ instance_id: 'new' }, { instance_id: 'lab', user: { user_id: 'another' } }])(
+  'does not send credentials after the signed-out page changes origin identity or account', async state => {
+    const { changeSiteSession, response, reload } = await page(false, true);
+    response.mockResolvedValueOnce(Response.json({site:true, ...state, csrf_token:'new'}));
+    const login = vi.fn();
+    await expect(changeSiteSession(login)).rejects.toThrow('登录状态已变化');
+    expect(login).not.toHaveBeenCalled();
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
 
 it('keeps the same desktop editor active during an outage and never queues a write', async () => {
   const { post, response, reload } = await page(true);

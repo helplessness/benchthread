@@ -5,13 +5,13 @@ import type { Connection } from './SiteConnections';
 
 export type ProjectRef = { workspace_id: string; generation: number };
 export type Selection = ProjectRef & { session_id: string };
-export type Summary = Selection & { title: string; updated: number; running: boolean; state?: 'active' | 'attention' | 'completed' | 'idle' };
+export type Summary = Selection & { title: string; updated: number; running: boolean; outcome?: string; state?: 'active' | 'attention' | 'completed' | 'idle' };
 export type Project = ProjectRef & { name: string; sessions: Summary[] };
 type Index = { projects: Project[] };
 type Site = Connection & { binding: string; instance: string; subject: NonNullable<Connection['subject']> };
-type Group = { site: Connection; data?: Index; error?: string; loading?: boolean; locked?: boolean; recovery?: { due: number; attempt: number; until: number } };
+type Group = { site: Connection; data?: Index; error?: string; loading?: boolean; locked?: boolean; recovery?: { due: number; attempt: number; fallbackExpiry: number } };
 type View = { site: Site; project: Project; detail: Summary };
-type Frame = { site: Site; url: string; window?: Window; pages?: string[]; ready: boolean };
+type Frame = { site: Site; url: string; window?: Window; restoreEditor?: boolean; pages?: string[]; ready: boolean };
 const usable = (site: Connection): site is Site => !!(site.status === 'online' && site.instance && site.binding && site.subject);
 export const where = (site: Connection) => site.official ? '官方云端' : site.alias || site.name || new URL(site.origin).hostname;
 export const host = (site: Connection) => new URL(site.origin).host;
@@ -55,7 +55,7 @@ export function createWorkbench() {
   const bound = (site: Site) => !closed && section(site.id)?.site.binding === site.binding;
   const reconnecting = () => !!selected()?.recovery;
   const post = (f: Frame, data: Record<string, unknown>) => f.window?.postMessage(data, f.url);
-  function command(kind: 'history' | 'navigate', page?: ReturnType<typeof current>) {
+  function command(kind: 'history' | 'skills' | 'navigate', page?: ReturnType<typeof current>) {
     const frame = frameFor(selected()?.site);
     if (!frame?.ready || !bound(frame.site) || navigating() || reconnecting()) return;
     if (page) changePage(page);
@@ -105,7 +105,7 @@ export function createWorkbench() {
     if (!prior && site.binding) void sync();
     patch(site, { loading: false, error: '', recovery: {
       attempt, due: Date.now() + Math.min(8000, 1500 * 2 ** Math.min(3, attempt - 1)),
-      until: prior?.until ?? Date.now() + 90000,
+      fallbackExpiry: prior?.fallbackExpiry ?? Date.now() + 90000,
     } });
   }
 
@@ -121,6 +121,14 @@ export function createWorkbench() {
       const v = view();
       const project = v?.site.binding === site.binding ? locate(data, v.detail) : undefined;
       if (v && project) {
+        if (previous.recovery) {
+          const frame = frameFor(site);
+          if (frame?.ready) {
+            const restore = !!(previous.locked && frame.restoreEditor && document.activeElement === document.body);
+            frame.restoreEditor = false;
+            post(frame, { kind: 'reconnected', restore, ...target(v.detail) });
+          }
+        }
         const item = project.sessions.find(session => session.session_id === v.detail.session_id)!;
         if (item.title !== v.detail.title) {
           setView({ site, project, detail: item });
@@ -308,11 +316,10 @@ export function createWorkbench() {
         batch(() => { setView(); setEmpty(s.binding); setNote(''); });
       }
       void refresh(s.id, true, true);
-    } else if (data.kind === 'selection' && active() === s.id && !navigating()) {
+    } else if (data.kind === 'selection' && active() === s.id && !navigating() && Number.isSafeInteger(data.generation)) {
       const seq = navigation;
       const next = await refresh(s.id, true, true);
-      const project = next?.projects.find(p => p.workspace_id === data.workspace_id &&
-        (data.generation === undefined || p.generation === data.generation));
+      const project = locate(next, data);
       const item = project?.sessions.find(i => i.session_id === data.session_id);
       if (item && active() === s.id && seq === navigation && bound(s)) select(s, item);
     } else if (data.kind === 'updated' && !updates.has(s.binding)) {
@@ -333,9 +340,12 @@ export function createWorkbench() {
     const timer = window.setInterval(() => {
       for (const { site, recovery } of groups()) {
         if (!recovery) continue;
-        if (Math.min(recovery.until, site.validUntil ?? recovery.until) <= Date.now() && !section(site.id)?.locked) {
-          // Conceal private content during an extended outage. A transient
-          // network failure is not an identity change; keep the editor alive.
+        if ((site.validUntil ?? recovery.fallbackExpiry) <= Date.now() && !section(site.id)?.locked) {
+          // Only conceal a page when its last verified session expires.
+          // A long network outage alone must not remove the focused editor.
+          const frame = frameFor(site);
+          if (frame) frame.restoreEditor = document.activeElement instanceof HTMLIFrameElement
+            && document.activeElement.contentWindow === frame.window;
           patch(site, { locked: true, data: undefined });
         }
         if (!document.hidden && recovery.due <= Date.now()) void reconnect(site.id);

@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from ..agent.agents import BuiltinAgents
 from ..maintenance.runtime import background_allowed
 from .server_discovery import configured as named_site
+from .site_history import basic_project_reads
 from ..skill import site_catalog
 from ..skill.activation import SkillActivationStore
 from ..skill.manager import SkillManager
@@ -162,6 +163,7 @@ def _serialize_skill_summary(skill, agents: list[dict[str, Any]], workdir: str) 
     if not isinstance(tags, list):
         tags = []
     binding = skill_runtime_binding(skill.name)
+    states = _skill_agent_states(skill, agents, workdir)
     return {
         "name": skill.name,
         "skill_id": skill.skill_id,
@@ -175,8 +177,9 @@ def _serialize_skill_summary(skill, agents: list[dict[str, Any]], workdir: str) 
         "tags": [str(item) for item in tags if str(item).strip()],
         "required_agent": binding.agent if binding else "",
         # A member can manage their activation preference even on a chat-only site.
-        "invocable": not named_site() or background_allowed(),
-        "agent_states": _skill_agent_states(skill, agents, workdir),
+        "invocable": not named_site() or background_allowed() or (
+            basic_project_reads() and any(state["enabled"] for state in states.values())),
+        "agent_states": states,
     }
 
 

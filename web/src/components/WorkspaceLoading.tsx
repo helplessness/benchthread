@@ -1,4 +1,16 @@
-import { For } from 'solid-js';
+import { ErrorBoundary, For, type JSX } from 'solid-js';
+
+// An optional panel may be requested after an upgrade retired its old chunk.
+// Keep the editor and in-memory attachments mounted even if that import fails.
+export const PanelBoundary = (props: { children: JSX.Element }) => (
+  <ErrorBoundary fallback={(_error, reset) => (
+    <section class="m-4 text-sm" role="alert">
+      <p>暂时无法打开此面板。会话和草稿已保留。</p>
+      <p class="my-2 text-xs text-[var(--tcode-text-muted)]">若站点刚更新，请保存草稿后重新打开工作区。</p>
+      <button type="button" class="btn btn-sm" onClick={reset}>重试</button>
+    </section>
+  )}>{props.children}</ErrorBoundary>
+);
 
 export const LazyPanelFallback = (props: { label?: string }) => (
   <div

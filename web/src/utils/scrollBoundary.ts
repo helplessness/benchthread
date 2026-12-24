@@ -1,3 +1,13 @@
+// A scroll event for the previous bottom can arrive after the next streamed
+// block has already increased scrollHeight. A user gesture clears that target.
+export function followsChatBottom(
+  pane: Pick<HTMLElement, 'scrollTop' | 'scrollHeight' | 'clientHeight'>,
+  followedTop?: number,
+) {
+  return pane.scrollHeight - pane.scrollTop - pane.clientHeight <= 4
+    || pane.scrollTop === followedTop;
+}
+
 // Fixed/popover scroll regions do not reliably chain to their DOM ancestors.
 // Keep native scrolling inside the region; only forward at its vertical edge.
 export function passVerticalScrollToParent(event: WheelEvent) {

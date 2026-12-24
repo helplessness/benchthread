@@ -494,7 +494,10 @@ def _serialize_session_summary(session: Session) -> dict[str, Any]:
         session_context=session_context,
         workdir_name=_workdir_name_from_path,
     )
-    summary["title"] = site_history.display_title(session)
+    if site_history.configured():
+        summary["title"] = site_history.display_title(session)
+        runtime_summary = summary["task_runtime"]
+        runtime_summary["session_outcome_status"] = site_history.list_outcome(session, runtime_summary["session_outcome_status"])
     if not session.parent_id:
         summary["agent_name"] = normalize_primary_agent_name(summary.get("agent_name"))
         summary["chat_running"] = False
@@ -1328,6 +1331,10 @@ async def delete_session(session_id: str, request: Request):
             raise HTTPException(409, "会话已锁定，无法删除")
         if _is_chat_session_busy(session_id) or ServerState.get_turn_task(session_id):
             raise HTTPException(409, "会话正在运行，请先停止")
+        # Same event-loop turn as the pending mark. Admission rechecks that
+        # mark after MCP discovery, inside its acceptance transaction.
+        from .compute.sessions import require_session_idle
+        require_session_idle(target)
     scheduled = _schedule_session_delete(session_id, owner_kwargs=session_owner)
     return {
         "status": "deleting",
@@ -1644,13 +1651,7 @@ async def get_session(session_id: str, request: Request):
     if (site_history.configured() and getattr(getattr(request, "state", None), "site_principal", None)
             and session and site_history.private(session)):
         from . import site_turns
-        from .compute.chat import latest_job
         response_metadata["chat_version"] = await asyncio.to_thread(site_turns.version, session)
-        # This is a reference only. Opening a conversation never publishes or
-        # downloads results and never dispatches a missing job.
-        prior = await asyncio.to_thread(site_turns.latest, session)
-        response_metadata["site_job_request"] = await asyncio.to_thread(
-            latest_job, request.state.site_principal, session, prior)
     response_metadata.pop("goal_notebooks", None)  # Read historical measurements only on demand.
     response_metadata.pop("past_goal_messages", None)
     if isinstance(response_metadata.get("goal_mode"), dict):

@@ -49,6 +49,85 @@ def test_stale_view_and_same_number_after_cold_reload(opened):
         assert err.value.code == code
 
 
+def test_basic_lab_exposes_personal_readers_only_during_the_committed_turn(opened, lab, monkeypatch):
+    from pathlib import Path
+
+    from test_assets import seed
+    from tcode_agent.maintenance import runtime
+    from tcode_agent.runtime.async_resume import active_origin
+    from tcode_agent.runtime.workspace_registry import registry_workspace
+    from tcode_agent.server import site_history
+    from tcode_agent.server.state import ServerState
+    from tcode_agent.tools import ToolContext, ToolRegistry
+
+    web, _, session, scope, frame = opened
+    web.create("other@example.test")
+    other = lab.web("other@example.test")
+    other.call("workdirs", name="demo")
+    root, sid, mid = session.workdir, session.id, uuid4().hex
+    seed(lab.root, Path(root), "GOLD")
+    op = turns.prepare(session, frame)
+    ctx = ToolContext(session_id=sid, message_id="call", agent="build", abort=None,
+                      extra={**scope, "workdir": root})
+    assert not runtime.background_allowed()
+    assert not ToolRegistry.get("skill")
+    assert not ToolRegistry.all()
+
+    async def exercise():
+        task = asyncio.current_task()
+        assert ServerState.claim_chat_turn(sid, op.request, task) == "accepted"
+        token = active_origin.set(dict(session_id=sid, request_id=op.request, message_id=mid))
+        try:
+            with pytest.raises(ValueError, match="无法读取"):
+                await site_history.personal_read_root(ctx)
+            await op.admit(session, mid, frame["message"], scope)
+            assert await site_history.personal_read_root(ctx) == root
+            readers = {"skill", "memory_read", "knowledge_search", "ontology_query", "evidence_search"}
+            from tcode_agent.agent.agents import BuiltinAgents
+            available = ToolRegistry.all(BuiltinAgents.get("build"), discoverable=True)
+            assert {t.id for t in available} == readers
+            assert {t.id for t in ToolRegistry.all()} <= readers
+            assert all(ToolRegistry.get(name) for name in readers)
+            for name in ("bash", "read", "write", "edit", "task", "skill_run", "memory_write", "workflow_run"):
+                assert ToolRegistry.get(name) is None
+            assert not site_history.foreground_readers({"skill": object()})
+            mem = ToolRegistry.get("memory_read")
+            assert "GOLD" in (await mem.execute({"scope": "global", "query": "GOLD", "level": "l2"}, ctx)).output
+            assert (await mem.execute({"scope": "session"}, ctx)).error
+            kn = ToolRegistry.get("knowledge_search")
+            assert "GOLD page" not in (await kn.execute({"question": "GOLD"}, ctx)).output
+            monkeypatch.setenv("TCODE_SITE_WIKI", "1")
+            from types import SimpleNamespace
+            ctx.messages = [SimpleNamespace(role="user", content="请复查当前项目的知识库")]
+            wiki = await kn.execute({"question": "GOLD", "alternatives": ["个人经验"]}, ctx)
+            assert "GOLD page" in wiki.output and "个人研究经验" not in wiki.output
+            ctx.messages = [SimpleNamespace(role="user", content="请复查当前项目的个人研究经验")]
+            assert "个人研究经验" in (await kn.execute({"question": "GOLD"}, ctx)).output
+            with signed(other), pytest.raises(ValueError, match="无法读取"):
+                await site_history.personal_read_root(ctx)
+            from tcode_agent.server.site_identity import job_owner
+            background = job_owner.set((web.tid, web.uid, "other"))
+            try:
+                assert not ToolRegistry.all()
+                with pytest.raises(ValueError):
+                    await site_history.personal_read_root(ctx)
+            finally:
+                job_owner.reset(background)
+            ctx.extra["workdir"] = str(lab.root)
+            with pytest.raises(ValueError, match="无法读取"):
+                await site_history.personal_read_root(ctx)
+            ctx.extra["workdir"] = root
+            assert ServerState.finish_chat_turn(sid, task)
+            assert not ToolRegistry.all() and not ToolRegistry.get("skill")
+            assert (await mem.execute({"scope": "global", "query": "GOLD", "level": "l2"}, ctx)).error
+        finally:
+            ServerState.finish_chat_turn(sid, task)
+            active_origin.reset(token)
+
+    with registry_workspace(root):
+        run(exercise())
+
+
 def test_writer_failure_never_proves_acceptance(opened, monkeypatch):
     web, path, session, scope, frame = opened
     op = turns.prepare(session, frame)

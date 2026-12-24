@@ -11,6 +11,7 @@ import { openCitation, type CitationRef } from '../utils/citations';
 import { evidenceKindLabel, graphEdgeTypeLabel, graphNodeTypeLabel, readableSourceLabel, shortDisplayPath, stringifyEvidenceItem } from '../utils/evidenceDisplay';
 import { evidenceCheckLabel, evidenceImageUrl, evidenceMaintenance, resolveCitation, type CitationRecord, type EvidenceNode, type EvidenceMaintenance } from '../api/evidence';
 import ImageLightbox, { type LightboxImageSource } from './ImageLightbox';
+import { namedSite } from '../siteSession';
 import './EvidencePanel.css';
 import type { SessionReading } from '../stores/sessionPlaces';
 
@@ -226,7 +227,7 @@ export default function EvidencePanel(props: {
                       <p class="evidence-source">{semanticCopy[job().semantic]}</p>
                       <Show when={job().lexical_ready === false}><p class="evidence-source">历史证据索引准备中，当前检索覆盖尚不完整。</p></Show>
                       <Show when={['queued', 'running', 'completed', 'failed'].includes(job().status)}><p role="status">{job().status === 'failed' ? '维护中断，可继续处理' : job().status === 'queued' ? '维护已排队' : phaseCopy[job().phase] || '维护进行中'} · <strong class="evidence-progress-count">{job().processed}</strong> / {job().total}</p></Show>
-                      <div class="evidence-maintenance-actions"><button type="button" disabled={busy()} onClick={() => void maintain(false)}>{job().retryable ? '继续维护' : '更新检索索引'}</button><button type="button" disabled={busy()} onClick={() => void maintain(true)}>校验来源文件</button></div>
+                      <div class="evidence-maintenance-actions" title={namedSite ? '本站仅支持查看证据' : undefined}><button type="button" disabled={namedSite || busy()} onClick={() => void maintain(false)}>{job().retryable ? '继续维护' : '更新检索索引'}</button><button type="button" disabled={namedSite || busy()} onClick={() => void maintain(true)}>校验来源文件</button></div>
                       <Show when={maintenanceError()}><p role="alert">{maintenanceError()}</p></Show>
                     </div>}</Show>
                     <Show when={item().doctor} fallback={<p class="evidence-empty">该来源类型暂不提供证据账本健康检查。</p>}>{doctor => <>

@@ -1,4 +1,4 @@
-"""Desktop uses ordinary Web endpoints, with a separately consented page identity."""
+"""Desktop uses ordinary Web endpoints, with a scoped page identity."""
 import secrets
 
 import pytest
@@ -9,12 +9,9 @@ from test_devices import Device
 from test_surface import start
 
 
-def approved(lab, owner, *, full=True, **extra):
+def signed_in(lab, owner):
     d = Device(lab, owner)
-    grant = owner.call("devices/approve", request_id=d.request, tenant_id=owner.tid,
-                       allow=True, workspace_access=True, web_workspace=full)
-    d.material = dict(grant["fields"], redirect_uri=d.redirect, verifier=d.verifier)
-    return d.adopt(d.exchange(**extra))
+    return d.adopt(d.login(workspace_session="web"))
 
 
 def page(d):
@@ -35,7 +32,7 @@ def context(d, headers):
 def test_live_page_uses_site_login_lifetime_and_rechecks_revocation(lab, monkeypatch):
     owner = lab.owner()
     before = devices.now()
-    d = approved(lab, owner, workspace_session="web")
+    d = signed_in(lab, owner)
     h = context(d, page(d))
     with auth._connect() as db:
         row = db.execute("SELECT created,access_until FROM site_devices WHERE id=?", (d.device,)).fetchone()
@@ -61,25 +58,38 @@ def test_live_page_uses_site_login_lifetime_and_rechecks_revocation(lab, monkeyp
     assert d.refresh(workspace_session="web").status_code == 401
 
 
-def test_only_explicit_workspace_consent_can_request_long_session(lab, monkeypatch):
+def test_only_workspace_login_can_refresh_as_a_workspace(lab, monkeypatch):
     owner = lab.owner()
     monkeypatch.setattr(auth, "_SESSION_TTL_SECONDS", 7200)
-    for full, requested in [(False, "web"), (True, "legacy"), (True, "web")]:
-        d = approved(lab, owner, full=full, workspace_session=requested)
-        lifetime = 7200 if full and requested == "web" else 300
+    for full in (False, True):
+        d = signed_in(lab, owner) if full else Device(lab, owner).connect()
+        lifetime = 7200 if full else 300
         with auth._connect() as db:
             r = db.execute("SELECT access_until-created FROM site_devices WHERE id=?", (d.device,)).fetchone()
         assert r[0] == pytest.approx(lifetime)
         next_session = d.refresh(workspace_session="web").json()
         assert (next_session.get("workspace_session") == "web") is full
-        assert next_session["expires_at"] - devices.now() == pytest.approx(7200 if full else 300, abs=3)
+        assert next_session["expires_at"] - devices.now() == pytest.approx(lifetime, abs=3)
+
+
+def test_workspace_login_survives_server_restart_and_still_obeys_revocation(sites):
+    with sites() as first:
+        d = signed_in(first, first.owner())
+        headers = context(d, page(d))
+    with sites() as second:
+        d.client = second.client()
+        assert context(d, headers) == headers
+        d.adopt(d.refresh(workspace_session="web"))
+        assert context(d, page(d))
+        second.owner().call("devices/" + d.device, "DELETE")
+        assert d.refresh(workspace_session="web").status_code == 401
 
 
 def test_distinct_workspace_grant_origin_and_privilege(lab):
     owner = lab.owner()
-    for old in [Device(lab, owner).connect(), approved(lab, owner, full=False)]:
-        assert old.client.get("/api/sessions", headers=page(old)).status_code == 403
-    d = approved(lab, owner)
+    old = Device(lab, owner).connect()
+    assert old.client.get("/api/sessions", headers=page(old)).status_code == 403
+    d = signed_in(lab, owner)
     h = page(d)
     assert d.client.get("/api/sessions", headers=d.auth).status_code == 403
     assert d.client.get("/api/sessions", headers=h | {"Origin": lab.origin}).status_code == 403
@@ -87,7 +97,7 @@ def test_distinct_workspace_grant_origin_and_privilege(lab):
     h = context(d, h)
     for path in ("devices", "tenants", "admin/users", "config/web-models", "v1/integrations", "desktop/space"):
         assert d.client.get("/api/" + path, headers=h).status_code == 403
-    for path in ("devices/begin", "auth/password", "devices/approve", "auth/logout"):
+    for path in ("devices/login", "auth/password", "devices/register", "auth/logout"):
         assert d.client.post("/api/" + path, json={}, headers=h).status_code == 403
     assert d.client.post("/api/workdirs", headers=page(d), json={"name": "blocked"}).status_code == 409
     assert d.client.post("/api/workdirs", headers=h | {"X-TCode-CSRF": "bad"}, json={}).status_code == 403
@@ -99,7 +109,7 @@ def test_distinct_workspace_grant_origin_and_privilege(lab):
 def test_real_web_session_socket_single_use_rotation_and_revoke(lab):
     web = lab.owner()
     _, sid = start(lab, web)
-    d = approved(lab, web)
+    d = signed_in(lab, web)
     h = context(d, page(d))
     assert d.client.get("/api/sessions/" + sid, headers=h).json()["session_id"] == sid
     result = d.client.post("/api/auth/socket", json={}, headers=h)

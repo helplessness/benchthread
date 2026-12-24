@@ -48,9 +48,22 @@ export type PresentedChatTurn = {
 
 export const runDirectoryLabels = {
   completed: '已完成', running: '运行中', failed: '失败', interrupted: '已中断', incomplete: '未完成',
-  blocked: '已阻塞', partial: '待验收', revision_requested: '待修改',
+  submitted: '已提交', blocked: '已阻塞', partial: '待验收', revision_requested: '待修改',
   ...delegationLabels,
 } as const;
+
+/** A queue receipt is not the deliverable. Leave the recorded verification untouched. */
+export function isSubmissionReceipt(turn: PresentedChatTurn) {
+  const check = turn.result?.verification;
+  if (!turn.result || turn.running || turn.result.metadata?.outcome_status !== 'blocked'
+      || check?.validator !== 'terminal_fallback' || check.verification_status !== 'UNVERIFIED'
+      || check.advisory || check.needs_user_confirmation || check.confirmation_state || check.findings?.length) return false;
+  const entries = collectProcessTools([...turn.processMessages, turn.result]);
+  const call = entries[entries.length - 1]?.tool;
+  return call?.tool_name === 'mcp_job-protocol-mcp_submit_job' && call.state === 'completed' && !call.error
+    && call.metadata?.accepted_async === true && typeof call.metadata.execution_id === 'string'
+    && /^exec-[a-f0-9]{32}$/.test(call.metadata.execution_id);
+}
 
 export function chatRunStatus(turn: PresentedChatTurn): keyof typeof runDirectoryLabels {
   if (turn.running) return 'running';
@@ -61,6 +74,7 @@ export function chatRunStatus(turn: PresentedChatTurn): keyof typeof runDirector
   const content = last?.content.trim() ?? '';
   if (['interrupted', 'cancelled', 'canceled'].includes(status)
       || content === '已中止' || content.endsWith('\n\n[已中止]')) return 'interrupted';
+  if (isSubmissionReceipt(turn)) return 'submitted';
   if (status === 'blocked') return 'blocked';
   if (['failed', 'error'].includes(status) || /^发生错误[:：]/.test(content)) return 'failed';
   if (verification?.delivery_state === 'modification_requested' || verification?.confirmation_state === 'modification_requested')

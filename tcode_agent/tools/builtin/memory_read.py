@@ -23,6 +23,10 @@ class MemoryReadTool(Tool):
 
     @property
     def description(self) -> str:
+        from ...server.site_history import basic_project_reads
+        if basic_project_reads():
+            return ("Read the signed-in user's personal memory in this workspace. Use scope=global only. "
+                    "Search by a short query. For the actual saved content use level=l2.")
         return """Read scoped memories saved from previous turns/sessions.
 
 Parameters:
@@ -55,6 +59,8 @@ Default scope:
 
         try:
             from ...server import site_history
+            if site_history.basic_project_reads() and resolved.resolved_scope != "global":
+                raise ValueError("仅可读取本人当前项目的记忆。")
             if site_history.configured() and resolved.resolved_scope == "global":
                 workdir = await site_history.personal_read_root(context)
             items = query_memory_scope(

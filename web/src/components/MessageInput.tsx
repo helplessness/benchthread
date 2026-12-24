@@ -1,7 +1,6 @@
 import RunningActions from './composer/RunningActions';
-import { namedSite } from '../siteSession';
+import { namedSite, siteUser } from '../siteSession';
 import { createSiteDraft } from './composer/SiteDraft';
-import SiteJobBar from './composer/SiteJobBar';
 import LocalDrafts, { DraftBoxButton } from './composer/LocalDrafts';
 import { desktopPrincipal, openSessionEditor, type TextReservation } from '../stores/desktopDraft';
 import {confirmAction} from './FeedbackDialog';
@@ -29,7 +28,6 @@ import SlashCommandMenu from './composer/SlashCommandMenu';
 import { builtinCommands, filterCommands, findCommandTrigger, parseBuiltinCommand, skillCommandItems, type CommandItem } from './composer/slashCommands';
 import { compactSession, getSkillCatalog, type SkillCatalogItem } from '../api/client';
 import { createSignal, createUniqueId, Show, For, onMount, createEffect, onCleanup, createMemo, on, untrack } from 'solid-js';
-import type { Focus } from '../api/localCompute';
 import LocalJobBar from './composer/LocalJobBar';
 import { sendMessage, hasActiveChatSocket, isDesktopPermissionPending, cancelMessage, getAgents, getModels, getChatRuntimes, selectModel, getPluginCommands, pluginPanelQuery, bootstrapSession, guideRunningSession, askSideQuestion, chatWithSubagent, getTeamCatalog, type ChatRuntimeOption, type PluginCommand } from '../api/client';
 import { sessionWorkspaceId } from '../utils/sessionRuntimeNotices';
@@ -80,9 +78,10 @@ type WikiChatPage = {
   access?: 'owner' | 'shared_read_only' | string;
 };
 
-export default function MessageInput(props: { onStationJob?: (id: string) => void; onSiteJob?: (focus?: Focus) => void; onOpenSkills?: () => void; onOpenModelSettings?: () => void } = {}) {
+export default function MessageInput(props: { onOpenSkills?: () => void; onOpenModelSettings?: () => void } = {}) {
   const platform = useClientPlatform();
   const desktop = platform.surface === 'desktop';
+  const canManageModels = () => !namedSite || !!siteUser()?.site_admin;
   const [goalMode, setGoalMode] = createSignal(false);
   const [guidingExistingGoal, setGuidingExistingGoal] = createSignal(false);
   const [goalStatus, setGoalStatus] = createSignal('');
@@ -1052,12 +1051,27 @@ export default function MessageInput(props: { onStationJob?: (id: string) => voi
       }
     };
     window.addEventListener('tcode:settings-changed', reloadAfterModelSetup);
+    // An extended outage briefly conceals the Web frame. Restore the user's
+    // caret only if neither the frame nor the shell has taken another focus.
+    let editing = false;
+    const trackFocus = (event: FocusEvent) => { editing = event.target === textareaRef; };
+    const recover = (event: Event) => {
+      reloadAfterModelSetup();
+      if ((event as CustomEvent).detail && editing && document.activeElement === document.body)
+        textareaRef?.focus({ preventScroll: true });
+    };
+    if (namedSite) {
+      document.addEventListener('focusin', trackFocus);
+      window.addEventListener('tcode:workspace-reconnected', recover);
+    }
     window.addEventListener('tcode-focus-composer', focusComposer as EventListener);
     document.addEventListener('pointerdown', dismissSuggestions);
     window.addEventListener('tcode-set-research-context', setResearchContext as EventListener);
     window.addEventListener('tcode-set-wiki-context', setWikiContext as EventListener);
     onCleanup(() => {
       window.removeEventListener('tcode:settings-changed', reloadAfterModelSetup);
+      document.removeEventListener('focusin', trackFocus);
+      window.removeEventListener('tcode:workspace-reconnected', recover);
       window.removeEventListener('tcode-focus-composer', focusComposer as EventListener);
       document.removeEventListener('pointerdown', dismissSuggestions);
       window.removeEventListener('tcode-set-research-context', setResearchContext as EventListener);
@@ -1792,12 +1806,9 @@ export default function MessageInput(props: { onStationJob?: (id: string) => voi
     <div data-composer data-site-model={siteModels.selected() ? "true" : undefined} ref={element => {
       onMount(() => {
         const body = element.closest<HTMLElement>('.studio-chat-body');
-        const timeline = body?.querySelector<HTMLElement>('[data-chat-timeline]');
-        if (!body || !timeline) return;
+        if (!body) return;
         const observer = new ResizeObserver(() => {
-          const atBottom = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop <= 2;
           body.style.setProperty('--chat-composer-height', `${element.offsetHeight}px`);
-          if (atBottom) timeline.scrollTop = timeline.scrollHeight;
         });
         observer.observe(element);
         onCleanup(() => {
@@ -1842,10 +1853,11 @@ export default function MessageInput(props: { onStationJob?: (id: string) => voi
             <span role="status" class="py-2">{modelTurnBlock() === 'site' ? siteModels.warning() : modelsLoading() ? '正在确认可用模型…'
               : modelTurnBlock() === 'empty' && siteModels.options().length ? '请在下方选择站点模型，或添加本机模型。'
               : modelLoadError() ? '暂时无法加载模型列表。消息草稿已保留，请重试。'
-              : modelTurnBlock() === 'empty' ? '没有可用的对话模型。请在设置中添加模型，或在 tcode.json 中填写实际模型 ID。'
+              : modelTurnBlock() === 'empty' && !canManageModels() ? '本站暂未提供对话模型，请联系管理员。'
+              : modelTurnBlock() === 'empty' ? '请先在设置中添加对话模型。'
               : '尚未确认可用模型，请重新加载模型列表。'}</span>
-            <Show when={!modelsLoading() && !modelLoadError() && modelTurnBlock() === 'empty'} fallback={
-              <button type="button" class="min-h-11 shrink-0 font-medium underline underline-offset-4 disabled:opacity-50" disabled={modelsLoading()} onClick={() => {void siteModels.refresh(); void loadAvailableModels(sessionStore.currentSessionId(), true);}}>重新加载模型</button>
+            <Show when={canManageModels() && !modelsLoading() && !modelLoadError() && modelTurnBlock() === 'empty'} fallback={
+              <button type="button" class="min-h-11 shrink-0 font-medium underline underline-offset-4 disabled:opacity-50" disabled={modelsLoading()} onClick={() => {void siteModels.refresh(); void loadAvailableModels(sessionStore.currentSessionId(), true);}}>刷新模型</button>
             }>
               <Show when={props.onOpenModelSettings}>
                 <button type="button" class="min-h-11 shrink-0 font-medium underline underline-offset-4" onClick={() => props.onOpenModelSettings?.()}>去设置添加模型</button>
@@ -2002,13 +2014,9 @@ export default function MessageInput(props: { onStationJob?: (id: string) => voi
             }</For>
           </div>
         </Show>
-        <Show when={namedSite && sessionStore.currentSession()?.metadata?.site_job_request} keyed>
-          {request => <SiteJobBar request={request} workspace={currentWorkspaceId()}
-            session={sessionStore.currentSessionId()!} open={id => props.onStationJob?.(id)}/>}
-        </Show>
         <Show when={localContext() && !siteModels.pending()}>
           <LocalJobBar workspace={currentWorkspaceId()} session={sessionStore.currentSessionId()!}
-            open={focus=>props.onSiteJob?.(focus)} model={activeModel()} siteModel={!!siteModels.selected()}
+            model={activeModel()} siteModel={!!siteModels.selected()}
             disabled={sessionStore.isRunning() || permissionPending() || !!modelTurnBlock() || goalMode()
               || selectedRuntimeId() !== 'tcode-native' || modelChangePending() || runtimeChangePending()}/>
         </Show>

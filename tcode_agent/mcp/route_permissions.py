@@ -35,7 +35,7 @@ def normalize_allowed_routed_servers(allowed_tools: Any) -> Optional[set[str]]:
     return servers
 
 
-def get_agent_allowed_routed_servers(context: Any) -> Optional[set[str]]:
+def get_agent_allowed_routed_servers(context: Any, *, station: bool = False) -> Optional[set[str]]:
     if context is None:
         return None
     agent_name = str(getattr(context, "agent", "") or "").strip()
@@ -46,6 +46,13 @@ def get_agent_allowed_routed_servers(context: Any) -> Optional[set[str]]:
 
         extra = getattr(context, "extra", None)
         workdir = extra.get("workdir") if isinstance(extra, dict) else None
+        if station:
+            # Never read agent permissions from the member's project. A fresh
+            # site gives the default agents its member-authorized tools only.
+            import os
+            workdir = os.getenv("TCODE_CONFIG_ROOT") or os.getenv("TCODE_WORKDIR")
+            if BuiltinAgents._agent_mcp_config_path(workdir) is None:
+                return None if agent_name in {"build", "general"} else set()
         config = BuiltinAgents.get_agent_mcp_config(agent_name, workdir)
         if not isinstance(config, dict):
             return set()
@@ -53,6 +60,8 @@ def get_agent_allowed_routed_servers(context: Any) -> Optional[set[str]]:
         if routed is None:
             routed = config.get("allowed_tools")
         result = normalize_allowed_routed_servers(routed)
+        if station:
+            return result
         tool_servers = normalize_allowed_routed_servers(config.get('allowed_tools'))
         if result is not None and config.get('allow_plugin_async_targets', True) and (tool_servers is None or 'job-protocol-mcp' in tool_servers):
             from ..plugins.async_targets import approved_servers

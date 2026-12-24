@@ -61,12 +61,6 @@
   background: var(--bench-accent);
   filter: brightness(1.13);
 }
-.local-compute input {
-  accent-color: var(--bench-accent);
-}
-.local-compute [role='alert'] {
-  color: var(--bench-danger);
-}
 .lc-end {
   justify-content: flex-end;
 }

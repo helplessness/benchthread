@@ -123,7 +123,7 @@ def preflight():
         "desktop_authorization", "registration", "server_discovery", "site_boundary",
         "site_history", "site_identity", "site_policy", "site_wiki",
     ))
-    required.update(["desktop/server-connections.cjs", "desktop/site-callback.cjs",
+    required.update(["desktop/server-connections.cjs",
                      "desktop/site-store.cjs", "desktop/site-transport.cjs",
                      "desktop/test/site-connections.test.cjs", "web/src/siteSession.ts",
                      "web/src/desktop-app/SiteConnections.tsx", "web/src/web/SiteAccess.tsx",

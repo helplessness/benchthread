@@ -17,6 +17,7 @@ from ...protocol.inference import decode
 from .. import site_identity
 from .catalog import CONFIG, Catalog, Rejected, require
 from .dispatch import Dispatcher
+from .mcp_config import registry
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -24,7 +25,7 @@ log = logging.getLogger(__name__)
 
 def start(stack):
     control = current()
-    if not os.getenv(CONFIG) or control.scope["profile"] != "full":
+    if not (os.getenv(CONFIG) or registry()) or control.scope["profile"] != "full":
         return
     try:
         Catalog()
@@ -150,7 +151,7 @@ def failure(status, reason=None, *, request_id=None):
 @router.api_route(ROOT + "/{route:path}", methods=["GET", "POST"], include_in_schema=False)
 async def api(request: Request, route: str):
     try:
-        require(os.getenv(CONFIG) and accepts(request.url.path, request.method), 404, "not_found")
+        require((os.getenv(CONFIG) or registry()) and accepts(request.url.path, request.method), 404, "not_found")
         service = getattr(current(), "compute", None)
         require(service and service.enabled, 503, "site_unavailable")
         actor = site_identity.actor(request, web=False)

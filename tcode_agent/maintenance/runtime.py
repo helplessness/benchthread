@@ -26,6 +26,13 @@ def status() -> dict:
     return _active.status() if _active else {"mode": "OFF", "admission": "closed"}
 
 
+def foreground_allowed() -> bool:
+    """Only a live full owner can admit an interactive project read."""
+    owner = current()
+    return bool(not _stopping and owner and owner.lease and owner.scope.get("profile") == "full"
+                and owner.state.get("admission") == "normal")
+
+
 def background_allowed() -> bool:
     # Async callbacks keep the context of the epoch which scheduled them.
     # They cannot inherit authority from the next lifespan.
@@ -94,14 +101,15 @@ def child_options(env: dict | None = None) -> dict:
 
 @contextmanager
 def running(root: str | Path, *, worker: bool = False,
-            desktop: Callable[[Control, bool], None] | None = None) -> Iterator[Control]:
+            desktop: Callable[[Control, bool], None] | None = None,
+            prepare: Callable[[Control], None] | None = None) -> Iterator[Control]:
     """Do not leak a chat profile or runtime root into another lifespan."""
     keys = ("TCODE_WORKDIR", "TCODE_SITE_PROFILE", "TCODE_ASYNC_WATCHER_ENABLED",
             "TCODE_RESEARCH_ENABLED", "TCODE_COMPUTER_USE_ENABLED", "TCODE_AUTH_REQUIRED",
             "TCODE_ENTERPRISE_MODE")
     previous = {name: os.environ.get(name) for name in keys}
     try:
-        with _running(root, worker=worker, desktop=desktop) as owner:
+        with _running(root, worker=worker, desktop=desktop, prepare=prepare) as owner:
             yield owner
     finally:
         for name, value in previous.items():
@@ -112,7 +120,7 @@ def running(root: str | Path, *, worker: bool = False,
 
 
 @contextmanager
-def _running(root: str | Path, *, worker: bool, desktop=None) -> Iterator[Control]:
+def _running(root: str | Path, *, worker: bool, desktop=None, prepare=None) -> Iterator[Control]:
     global _active, _stopping, _failed
     if _active is not None:
         raise Blocked("already_running")
@@ -142,6 +150,8 @@ def _running(root: str | Path, *, worker: bool, desktop=None) -> Iterator[Contro
             from ..session import preflight
             preflight.scan(str(path), boundary=control.scope.get("sessions"))
             profile = "chat" if "chat" in {requested, control.scope["profile"]} else "full"
+            if prepare is not None:
+                prepare(control)
             if desktop is not None:
                 # No scheduler or business writes until the private parent handshake.
                 desktop(control, profile == "full")

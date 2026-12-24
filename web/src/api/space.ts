@@ -44,6 +44,8 @@ async function post(url: string, body: object, signal?: AbortSignal, fragment?: 
     const detail = (await response.json().catch(() => ({}))).detail;
     const message = typeof detail === 'string' && detail.length < 80 && /[\u4e00-\u9fff]/.test(detail)
       ? detail : userError[detail];
+    if ([408, 502, 503, 504].includes(response.status) && !userError[detail])
+      throw new DOMException(message || '站点连接暂不可用，请稍后重试', 'NetworkError');
     throw Error(message || '文件操作未完成，请刷新后重试');
   }
   return response;
@@ -58,6 +60,38 @@ export async function stations(workspace: string, desktop: boolean): Promise<Sta
   if (!user?.tenant_id || !capabilities()?.files) return [];
   return [{ site: '', binding: '', origin: siteOrigin(), label: siteName() || location.hostname,
     tenant: user.tenant_name || user.tenant_id, account: user.email }];
+}
+
+// Retry only the read-only list. Upload, delete and task submission never pass here.
+export async function listSiteFiles(workspace: string, station: Station, offset: number,
+  signal: AbortSignal, recovering: () => void): Promise<Page> {
+  const until = Date.now() + 90000;
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    const client = fileSession(workspace, station, false);
+    signal.addEventListener('abort', client.close, { once: true });
+    try {
+      await client.open();
+      signal.throwIfAborted();
+      return await client.list(offset);
+    } catch (cause) {
+      if (signal.aborted || Date.now() >= until ||
+        !(cause instanceof TypeError || (cause instanceof DOMException && cause.name === 'NetworkError'))) throw cause;
+    } finally {
+      signal.removeEventListener('abort', client.close);
+      client.close();
+    }
+    recovering();
+    await new Promise<void>((resolve, reject) => {
+      function cancelled() { clearTimeout(timer); reject(signal.reason); }
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', cancelled);
+        resolve();
+      }, Math.min(1000 * (attempt + 1), 5000));
+      if (signal.aborted) cancelled();
+      else signal.addEventListener('abort', cancelled, { once: true });
+    });
+  }
 }
 
 async function sha(buffer: ArrayBuffer) {

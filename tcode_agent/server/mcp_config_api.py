@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import re
+import tempfile
 from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from .site_identity import is_admin as site_admin
 from .auth import auth_required, require_current_user, workdir_utils
 from .desktop_config import desktop_remote_personal_http, local_development_services, personal_url, remote_url
 from .state import ServerState
+from .compute import mcp_config as station_mcp
 
 router = APIRouter(prefix="/api/mcp/config", tags=["mcp-config"])
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -82,6 +84,12 @@ def _config_path() -> Path:
 
 def _read() -> dict[str, Any]:
     path = _config_path()
+    if station_mcp.registry():
+        from .compute.catalog import Rejected
+        try:
+            return station_mcp.read(path)
+        except (Rejected, OSError, ValueError, TypeError):
+            raise HTTPException(409, "站点 MCP 配置无效，请检查文件格式和权限") from None
     if not path.is_file():
         return {}
     try:
@@ -93,13 +101,24 @@ def _read() -> dict[str, Any]:
     return value
 
 
-def _write(config: dict[str, Any]) -> None:
-    path = _config_path()
+def _replace(path: Path, config: dict[str, Any]) -> None:
+    data = (json.dumps(config, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode()
+    if station_mcp.registry() and len(data) > 256000:
+        raise HTTPException(413, "站点 MCP 配置过大，原配置已保留")
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.chmod(temp, 0o600)
-    temp.replace(path)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".mcp-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def _write(config: dict[str, Any]) -> None:
+    _replace(_config_path(), config)
     # Desktop runs from a filtered effective file. Keep it in sync without
     # copying desktop-only metadata into the MCP manager.
     effective = os.environ.get("TCODE_MCP_CONFIG")
@@ -108,12 +127,7 @@ def _write(config: dict[str, Any]) -> None:
 
         safe = {name: entry for name, entry in effective_config(config).items()
                 if not name.startswith("$") and isinstance(entry, dict)}
-        target = Path(effective)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target_temp = target.with_suffix(target.suffix + ".tmp")
-        target_temp.write_text(json.dumps(safe, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.chmod(target_temp, 0o600)
-        target_temp.replace(target)
+        _replace(Path(effective), safe)
 
 
 def _require_admin(request: Request) -> None:
@@ -169,6 +183,10 @@ async def list_mcp_config(request: Request):
     user = require_current_user(request)
     from .managed_job_protocol import effective_config
     config = effective_config(_read())
+    if station_mcp.registry():
+        _require_admin(request)
+        config = {key: row for key, row in config.items() if not isinstance(row, dict)
+                  or "site_async" not in row or user.tenant_id in row["site_async"]["members"]}
     return {
         "servers": [await _public_scoped(name, entry, request) for name, entry in sorted(config.items())
                     if not name.startswith("$") and isinstance(entry, dict) and allows_owner(entry, user.tenant_id, user.user_id)],
@@ -187,6 +205,11 @@ async def _transfer_scope(request):
 
 async def _public_scoped(name, entry, request):
     public = _public(name, entry)
+    if "site_async" in entry and station_mcp.registry():
+        user = require_current_user(request)
+        settings = entry["site_async"]
+        public.update(site_async=True, members=settings["members"].get(user.tenant_id, []),
+                      tools=[tool["name"] for tool in settings["declaration"]["tools"]])
     settings = entry.get('file_transfer')
     if settings:
         from ..mcp.custom_targets import fingerprint, ORIGIN
@@ -216,6 +239,8 @@ async def discover_mcp_files(request: Request):
         raise HTTPException(400, "地址必须是有效的 HTTP(S) MCP URL")
     old = _read().get(str(payload.get("name") or ""), {})
     _check_binding(old, request)
+    if "site_async" in old:
+        raise HTTPException(403, "请使用站点 MCP 的连接测试")
     same_url = url == str(old.get("url") or "")
     if same_url and not personal_transport_allowed(old):
         raise HTTPException(400, "该个人 MCP 的 HTTP 地址未获得授权")
@@ -244,6 +269,13 @@ async def put_mcp_config(name: str, request: Request):
         return await _put_mcp_config(name, request)
 
 
+def _ordinary_edit():
+    if station_mcp.registry():
+        from .site_policy import isolated
+        if not isolated():
+            raise HTTPException(403, "本站仅开放经验证的异步 MCP")
+
+
 @router.post("/{name}/test")
 async def test_mcp_service(name: str, request: Request):
     """Open a short-lived session using only the saved service configuration."""
@@ -254,6 +286,9 @@ async def test_mcp_service(name: str, request: Request):
     entry = effective_config(_read()).get(name)
     if name.startswith("$") or not isinstance(entry, dict):
         raise HTTPException(404, "未找到此 MCP 服务")
+    if "site_async" in entry:
+        return await station_mcp.check(name, entry, require_current_user(request))
+    _ordinary_edit()
     _check_binding(entry, request)
     if not personal_transport_allowed(entry):
         raise HTTPException(400, "该个人 MCP 的 HTTP 地址未获得授权")
@@ -327,6 +362,14 @@ async def _put_mcp_config(name: str, request: Request):
     if not _NAME.fullmatch(name) or name.startswith("$"):
         raise HTTPException(400, "名称只能包含字母、数字、点、横线和下划线")
     payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "MCP 设置格式错误")
+    config = _read()
+    if "site_async" in payload or name in station_mcp.managed(config):
+        row = await station_mcp.prepare(name, payload, config, require_current_user(request))
+        station_mcp.save(name, row, config, request, _write)
+        return {"saved": True, "server": await _public_scoped(name, row, request)}
+    _ordinary_edit()
     url = str(payload.get("url") or "").strip()
     transport = str(payload.get("transport") or "streamable-http")
     if not remote_url(url, allow_loopback=local_development_services()):
@@ -337,7 +380,6 @@ async def _put_mcp_config(name: str, request: Request):
     submit_via = str(payload.get("submit_via") or "job-protocol-mcp").strip()
     if invocation_mode not in {"auto", "direct", "async"}:
         raise HTTPException(400, "调用方式仅支持 auto、direct 或 async")
-    config = _read()
     requested_name = name
     if (name not in config and desktop_opt_in_async(GNINA_SERVER)
             and name.lower() in {"gnina", GNINA_SERVER}):
@@ -439,6 +481,10 @@ async def _delete_mcp_config(name: str, request: Request):
     config = _read()
     if name not in config or name.startswith("$"):
         raise HTTPException(404, "MCP 服务不存在")
+    if name in station_mcp.managed(config):
+        station_mcp.save(name, None, config, request, _write)
+        return {"deleted": True}
+    _ordinary_edit()
     _check_binding(config[name], request)
     transfer_workdir = None
     if config[name].get("file_transfer"):

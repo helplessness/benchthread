@@ -163,6 +163,10 @@ const STATUS_BADGE_CLASSES: Record<TaskRuntimeNoticeStatus, string> = {
 };
 
 const SESSION_OUTCOME_BADGES: Record<string, { label: string; class: string }> = {
+  submitted: {
+    label: '已提交',
+    class: STATUS_BADGE_CLASSES.waiting_external,
+  },
   completed: {
     label: '已完成',
     class: 'border-[#38b46a]/30 bg-[#38b46a]/10 text-[#9ee6bb]',
@@ -222,7 +226,7 @@ export function taskRuntimeNoticeGroups(summary?: SessionTaskRuntimeSummary | nu
 
 
 export function taskRuntimeSessionOutcomeBadge(
-  summary?: SessionTaskRuntimeSummary | null,
+  summary?: Partial<SessionTaskRuntimeSummary> | null,
   goalTerminalStatus?: Session['goal_terminal_status'],
   currentGoal?: Session['goal_status'],
 ) {

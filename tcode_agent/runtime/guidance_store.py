@@ -305,6 +305,7 @@ class GuidanceSQLiteStore:
         allow_unbound_steer: bool = False,
         require_active_steer: bool = False,
         desktop_user_queue: bool = False,
+        classify_steer: bool = True,
     ) -> tuple[GuidanceItem, bool]:
         normalized_session_id = str(session_id or "").strip()
         normalized_request_id = str(client_request_id or "").strip()
@@ -447,7 +448,7 @@ class GuidanceSQLiteStore:
             guidance_id = str(uuid.uuid4())
             initial_status = (
                 GuidanceStatus.CLASSIFYING.value
-                if accepted_mode is GuidanceMode.STEER
+                if accepted_mode is GuidanceMode.STEER and classify_steer
                 else GuidanceStatus.PENDING.value
             )
             conn.execute(
@@ -713,6 +714,7 @@ class GuidanceSQLiteStore:
         cls,
         *,
         session_id: str,
+        foreground_run: str = "",
         new_turn_id: str,
         owner_id: str,
         owner: OwnerScope,
@@ -735,9 +737,10 @@ class GuidanceSQLiteStore:
                 """
                 SELECT * FROM guidance_items
                 WHERE session_id = ? AND mode = 'queue' AND status = 'pending'
+                  AND (CASE WHEN source_run_id LIKE 'site-chat:%' THEN source_run_id ELSE '' END) = ?
                 ORDER BY sequence LIMIT 1
                 """,
-                (session_id,),
+                (session_id, foreground_run),
             ).fetchone()
             if row is None:
                 return None
@@ -1053,6 +1056,32 @@ class GuidanceSQLiteStore:
             updated = cls._owned_item(conn, guidance_id, owner)
             cls._outbox(conn, row=updated, event_type="guidance.cancelled")
             return cls._item_from_row(updated)
+
+    @classmethod
+    def expire_site_foreground(cls, *, workdir: str, run_id: Optional[str]) -> int:
+        """End unconsumed text on its owning socket, or on exclusive site startup.
+
+        A stopped server cannot resume the authenticated chat which owned this
+        input. Never convert a lost turn into a background job or resend it.
+        """
+        if run_id is not None and not run_id.startswith("site-chat:"):
+            raise ValueError("expected a site foreground run")
+        with cls._transaction(workdir) as conn:
+            rows = conn.execute(
+                """UPDATE guidance_items
+                   SET status = 'failed', failure_code = 'expired_turn_unapplied',
+                       failure_detail = '本轮已结束，请核对会话记录后再决定是否发送',
+                       claim_owner = '', claim_token = '', claim_lease_expires_at = NULL,
+                       updated_at = ?, version = version + 1
+                   WHERE status IN ('classifying','pending','claimed','deferred','applying')
+                     AND source_run_id GLOB 'site-chat:*'
+                     AND (? IS NULL OR source_run_id = ?)
+                   RETURNING *""",
+                (time.time(), run_id, run_id),
+            ).fetchall()
+            for row in rows:
+                cls._outbox(conn, row=row, event_type="guidance.failed")
+            return len(rows)
 
     @classmethod
     def cancel_all_for_session(

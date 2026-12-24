@@ -5,6 +5,8 @@ import { restoredSchedulerMode } from '../utils/schedulerCapabilities';
 import { invalidateSessionGetCache, withShortLivedGetCache } from './cache';
 import type { SendMessageOptions } from './chat';
 
+import { namedSite } from '../siteSession';
+
 const API_BASE = '';
 
 export async function controlWorkerExecution(sessionId: string, taskId: string,
@@ -166,6 +168,8 @@ export type SubagentItem = {
 };
 
 export async function getSubagents(parentSessionId: string): Promise<SubagentItem[]> {
+  // The private worker registry is not part of the named-site API.
+  if (namedSite) return [];
   try {
     return await withShortLivedGetCache(`subagents:${parentSessionId}`, 1200, async () => {
       const resp = await fetch(`${API_BASE}/api/subagents?parent_session_id=${encodeURIComponent(parentSessionId)}`);

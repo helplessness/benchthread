@@ -1,7 +1,7 @@
 import { createSignal, lazy, onCleanup, onMount, Show, Suspense, type Accessor } from 'solid-js';
 import type { AuthUser } from '../api/auth';
 import type { SettingsSection } from '../utils/settingsSections';
-import { LazyPanelFallback } from './WorkspaceLoading';
+import { LazyPanelFallback, PanelBoundary } from './WorkspaceLoading';
 
 const SettingsWorkspace = lazy(() => import('./SettingsWorkspace'));
 
@@ -30,8 +30,8 @@ export function createSettingsWindow(account: Accessor<AuthUser | undefined>, on
       onKeyDown={event => event.stopPropagation()}
       onCancel={event => { event.preventDefault(); close(); }}>
       <header><b>设置</b><button aria-label="关闭设置窗口" onClick={close}>×</button></header>
-      <div><Suspense fallback={<LazyPanelFallback/>}><SettingsWorkspace initialSection={section()} workspaceId={props.workspaceId}
-        account={account()} onPasswordSaved={onPasswordSaved}/></Suspense></div>
+      <div><PanelBoundary><Suspense fallback={<LazyPanelFallback/>}><SettingsWorkspace initialSection={section()} workspaceId={props.workspaceId}
+        account={account()} onPasswordSaved={onPasswordSaved}/></Suspense></PanelBoundary></div>
     </dialog>;
   }
   function SettingsWindow(props: { workspaceId?: string }) {

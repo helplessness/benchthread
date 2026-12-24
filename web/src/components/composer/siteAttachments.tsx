@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
-import { siteTargets } from '../../api/compute';
+import { handoffText, siteTargets } from '../../api/compute';
 import { inputTypes } from '../../api/computeFiles';
-import { fileSession, stations, type Entry, type Page } from '../../api/space';
+import { fileSession, listSiteFiles, stations, type Entry, type Page } from '../../api/space';
 import { capabilities, namedSite, siteName, siteOrigin, siteScope } from '../../siteSession';
 import { sessionStore } from '../../stores/session';
 
@@ -25,7 +25,7 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
     current?.abort(); current = undefined;
     setReview(); setLibrary(); setBusy(''); setMessage(''); setOnlyProject(false); setPrevious([]);
   };
-  const selection = createMemo(() => JSON.stringify([session(), workspace()]));
+  const selection = createMemo(() => JSON.stringify([siteScope(), session(), workspace()]));
   createEffect(on(selection, close, { defer: true }));
   onCleanup(close);
 
@@ -70,12 +70,14 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
 
   function browse(offset = 0, trail: number[] = []) {
     void run('正在读取文件列表…', async signal => {
-      const client = await openSpace(signal);
-      try {
-        const page = await client.list(offset);
-        signal.throwIfAborted();
-        setLibrary(page); setPrevious(trail);
-      } finally { client.close(); }
+      const scope = siteScope();
+      const [site] = await stations(workspace(), false);
+      signal.throwIfAborted();
+      if (!site) throw Error('站点文件服务不可用');
+      const page = await listSiteFiles(workspace(), site, offset, signal, () => setBusy('正在恢复文件列表…'));
+      signal.throwIfAborted();
+      if (scope !== siteScope()) return;
+      setLibrary(page); setPrevious(trail);
     });
   }
 
@@ -124,6 +126,7 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
           </div>
           <Show when={!busy()}>
             <div class="station-pick-line">
+              <small class="station-pick-hint">待本机确认 · 尚未上传</small>
               <Show when={r.personal.length}><button type="button" onClick={() => setOnlyProject(!onlyProject())}>
                 {onlyProject() ? '按文件类型选择' : '仅存入项目'}</button></Show>
               <button type="button" onClick={close}>取消上传</button>
@@ -149,7 +152,9 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
             <Show when={page.next !== null}><button type="button" onClick={() => browse(page.next!, [...previous(), page.next!])}>下一页</button></Show>
           </div>
         </>}</Show>
-        <Show when={busy()}><span role="status">{busy()}</span></Show>
+        <Show when={busy()}><div class="station-pick-line"><span role="status">{busy()}<Show when={review()}> · {handoffText('uploading')}</Show></span>
+          <Show when={!review() && !library()}><button type="button" onClick={close}>取消</button></Show>
+        </div></Show>
         <Show when={message()}><span role="alert">{message()}</span></Show>
       </div>
     </Show>;

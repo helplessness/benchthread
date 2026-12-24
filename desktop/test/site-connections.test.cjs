@@ -6,7 +6,8 @@ const path = require('node:path');
 const { connections } = require('../server-connections.cjs');
 const { id } = require('../site-store.cjs');
 const { addresses, canonical, SiteTimeout } = require('../site-transport.cjs');
-const { digest } = require('../site-callback.cjs');
+const { digest } = require('../site-store.cjs');
+const credentials = { email: 'same@example.test', password: 'synthetic-private-demo' };
 
 const A = 'https://one.test', B = 'https://two.test';
 const T = 'team', INITIAL = 1800000000;
@@ -35,7 +36,7 @@ function scenario(t, options = {}) {
     const user = { user_id: s.user, email: 'same@example.test', tenant_id: s.tenant, role: 'member' };
     if (route.startsWith('/.well-known/')) return {
       origin, instance_id: s.instance, issuer: s.issuer || origin, display_name: 'lab',
-      registration: 'invite', protocol_min: s.protocol, protocol_max: s.protocol, authorization_path: '/desktop-authorize',
+      registration: 'invite', protocol_min: s.protocol, protocol_max: s.protocol, desktop_login: 1,
     };
     if (bearer) {
       if (bearer !== s.access || s.revoked) throw Object.assign(Error('revoked'), { status: 401 });
@@ -45,7 +46,7 @@ function scenario(t, options = {}) {
         tenants: [{ tenant_id: s.tenant, status: 'active', membership_status: 'active' }] };
       if (route === '/api/v1/inference/models') return { instance_id: s.instance, models: [] };
       if (route === '/api/v1/space/open') return { available: true };
-      if (route === '/api/v1/compute/jobs') return { jobs: [] };
+      if (route === '/api/v1/compute/requests/original') return { jobs: [] };
       if (route === '/api/v1/workbench') {
         const answer = { instance_id: s.instance, tenant_id: s.tenant, user_id: s.user, device_id: s.device,
           projects: [{ name: 'demo', workspace_id: 'demo', generation: 1, sessions: [] }] };
@@ -56,11 +57,6 @@ function scenario(t, options = {}) {
     }
     assert.equal(body.instance_id, s.instance);
     assert.equal(body.audience, origin);
-    if (route.endsWith('begin')) {
-      s.request = body;
-      return { authorization_path: '/desktop-authorize', request_id: digest(id()) };
-    }
-    if (route.endsWith('cancel')) return {};
     if (route.endsWith('refresh')) {
       assert.equal(body.refresh_token, s.refresh);
       assert.equal(body.generation, s.generation);
@@ -72,46 +68,30 @@ function scenario(t, options = {}) {
       }
       if (s.loss) throw Error('lost HTTPS response');
     } else {
-      assert.equal(body.state, s.request.state);
-      assert.equal(digest(body.verifier), s.request.challenge);
-      assert.equal(body.code, s.code);
-      if (route.endsWith('inspect')) return { user };
+      assert.ok(['/api/devices/login', '/api/devices/register'].includes(route));
+      assert.equal(body.email, credentials.email);
+      if (body.password !== credentials.password) throw Object.assign(Error('邮箱或密码不正确'), {status:401});
+      if (s.login) return s.login(body);
       s.device = id();
       s.generation = 1;
     }
     s.access = digest(id());
     s.refresh = digest(id());
-    const workspace = s.web && body.workspace_session === 'web';
+    const workspace = s.web !== false && body.workspace_session === 'web';
     return { user, instance_id: s.instance, issuer: origin, audience: origin, device_id: s.device, generation: s.generation,
       ...(workspace ? {workspace_session:'web'} : {}),
-      access_token: s.access, refresh_token: s.refresh, expires_at: at + (s.ttl || (workspace ? 604800 : 300)),
+      access_token: s.access, refresh_token: s.refresh, expires_at: at + (s.ttl || (s.web ? 604800 : 300)),
       refresh_until: at + (workspace || s.ttl ? 2592000 : 2000), scope: 'account' };
   }
-  async function post(origin, swap = {}) {
-    const s = server(origin);
-    const { state, redirect_uri } = s.request;
-    const fields = { state, iss: origin, code: s.code, ...swap };
-    if (swap.error) delete fields.code;
-    const r = await fetch(redirect_uri, { method: 'POST', headers: { Origin: origin }, body: new URLSearchParams(fields) });
-    await r.text();
-    return r.status;
-  }
-  async function open(url) {
-    urls.push(url);
-    const { origin } = new URL(url);
-    const s = server(origin);
-    s.code = digest(id());
-    if (s.open) return s.open(url);
-    assert.equal(await post(origin), 200);
-  }
+  async function open(url) { urls.push(url); }
   const start = () => connections({ root, profile, secure, open, confirm: async () => false,
     send, clock: () => at, ...options });
   let current = start();
-  const act = (action, id, params = {}) => current.act({ action, id, ...params });
+  const act = (action, id, params = {}) => current.act({ action, id, ...(action === 'login' ? credentials : {}), ...params });
   const add = async origin => (await act('discover', null, { origin })).candidate.id;
   t.after(() => { current.close(); fs.rmSync(root, { recursive: true, force: true }); });
   return {
-    act, calls, add, urls, server, post, secure,
+    act, calls, add, urls, server, secure,
     run: cmd => current.inference.run(cmd, null, new AbortController().signal),
     async login(origin, remember = true) {
       const id = await add(origin);
@@ -156,28 +136,31 @@ test('P1-B-2,7 conflicting port and duplicate, wrong issuer, new instance and in
   f.server(A).instance = id();
   await assert.rejects(f.add(A), /实例/);
   assert.equal((await f.act('check')).sites[0].status, 'review');
-  assert.equal(f.urls.length, 1);
+  assert.equal(f.urls.length, 0);
   assert.ok(f.calls.slice(sent).every(c => !c[2]));
 });
 
-test('P1-B-2,3 reject incorrect state, swapped issuer, denial, timeout, cancel and replay', async t => {
-  const f = scenario(t, { timeout: 180 });
+test('P1-B-2,3 login stays in the app, tenant selection is explicit, and cancellation discards late replies', async t => {
+  const f = scenario(t);
   const a = await f.add(A);
-  f.server(A).open = async () => {
-    assert.equal(await f.post(A, { iss: B }), 400);
-    assert.equal(await f.post(A, { state: digest(id()) }), 400);
-    assert.equal(await f.post(A, { error: 'access_denied' }), 200);
-  };
-  await assert.rejects(f.act('login', a), /拒绝/);
-  await assert.rejects(f.post(A));
-  f.server(A).open = () => {};
-  await assert.rejects(f.act('login', a), /超时/);
+  await assert.rejects(f.act('login', a, {password: 'wrong'}), /密码/);
+  const s = f.server(A);
+  s.login = () => ({spaces:[{id:'a',name:'One'}, {id:'b',name:'Two'}]});
+  const result = await f.act('login', a);
+  assert.equal(result.spaces.length, 2);
+  assert.equal(result.sites.length, 0);
+  const started = wait(), pending = wait();
+  s.login = () => { started.resolve(); return pending.promise; };
+  const finish = f.act('login', a);
+  await started.promise;
   await f.act('cancel', a);
+  pending.resolve({});
+  await assert.rejects(finish);
   assert.equal((await f.act('list')).sites.length, 0);
-  assert.ok(!f.calls.find(c => c[1].endsWith('exchange')));
+  assert.deepEqual(f.urls, []);
 });
 
-test('P1-B-5,7 parallel native callbacks, no secrets in summary/disk/URL, remember one, deny replaced account', async t => {
+test('P1-B-5,7 parallel native logins, no secrets in summary/disk/URL, remember one, deny replaced account', async t => {
   const f = scenario(t);
   const [a, b] = await Promise.all([f.login(A), f.login(B, false)]);
   const summary = await f.act('list');
@@ -185,17 +168,21 @@ test('P1-B-5,7 parallel native callbacks, no secrets in summary/disk/URL, rememb
   assert.ok(summary.sites.every(s => s.status === 'online'));
   const visible = f.raw() + JSON.stringify([summary, f.urls]);
   for (const s of [f.server(A), f.server(B)]) {
-    for (const k of [s.access, s.refresh, s.request.state, s.request.challenge, s.code]) assert.ok(!visible.includes(k));
+    for (const k of [s.access, s.refresh, credentials.password]) assert.ok(!visible.includes(k));
   }
+  // Each principal has its own server session. A cancelled switch revokes
+  // only the new one. Restore the test server's view of the first principal.
+  const original = { ...f.server(A) };
   f.server(A).user = 'beta';
   await assert.rejects(f.act('login', a), /取消/);
-  f.server(A).user = 'alpha';
+  assert.ok(f.calls.some(([,route]) => route === '/api/devices/' + f.server(A).device));
+  Object.assign(f.server(A), original);
   f.restart();
   const sites = (await f.act('check')).sites;
   assert.equal(sites.find(s => s.id === a).subject.userId, 'alpha');
   assert.equal(sites.find(s => s.id === a).status, 'online');
   assert.equal(sites.find(s => s.id === b).status, 'reauth');
-  assert.equal(f.server(A).count, 1);
+  assert.equal(f.server(A).count, 0);
   assert.equal(f.server(B).count, 0);
 });
 
@@ -250,6 +237,7 @@ test('P7-A a Web workspace retains the same live grant across idle, network reco
 });
 test('long session bounds apply only to the negotiated workspace mode', async t => {
   const f = scenario(t);
+  f.server(A).web = false;
   f.server(A).ttl = 604800;
   await assert.rejects(f.login(A,false));
   f.server(B).web = true;
@@ -265,7 +253,7 @@ test('P7-A-10 requests inside the background refresh window wait for the new gra
   const baseline = f.calls.length;
   const calls = await Promise.all([
     f.run({ action: 'file', target, op: 'open', body: {} }),
-    f.run({ action: 'compute', target, op: 'jobs' }),
+    f.run({ action: 'compute', target, op: 'requests/original' }),
     f.act('workspace', id, { binding: target.binding }),
     f.run({ action: 'models' }),
     f.act('check', id),
@@ -299,7 +287,7 @@ for (const mode of ['saved', 'temporary', 'logout', 'lost']) {
       f.act('workspace', id, { binding: target.binding }),
       f.run({ action: 'models' }),
       f.run({ action: 'file', target, op: 'open', body: {} }),
-      f.run({ action: 'compute', target, op: 'jobs' }),
+      f.run({ action: 'compute', target, op: 'requests/original' }),
     ]);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(f.calls.length, calls);
@@ -342,6 +330,7 @@ for (const mode of ['identity', 'membership', 'twice', 'denied', 'logout']) {
       if (mode === 'logout') { started.resolve(); await release.promise; }
       if (reads === 1 || mode === 'twice') throw new SiteTimeout('identity check timed out');
     };
+    f.elapse(); // An unexpired saved session would resume without rotating.
     f.restart();
     const cold = f.act('check', id);
     if (mode === 'logout') {
@@ -373,6 +362,7 @@ test('P7-A-10 one timeout budget covers both account reads, never a second refre
     reads.push(route);
     if (reads.length !== 2) throw new SiteTimeout('network stalled');
   };
+  f.elapse();
   f.restart();
   assert.equal((await f.act('check', id)).sites[0].status, 'reauth');
   assert.deepEqual(reads, ['/api/auth/me', '/api/auth/me', '/api/tenants']);
@@ -500,7 +490,7 @@ test('P1-B-5 locked vault can recover, misbound vault requires explicit reauthor
   f.restart();
   f.secure.decryptString = () => '{"binding":["different-profile"]}';
   assert.equal((await f.act('check')).sites[0].status, 'reauth');
-  assert.equal(f.server(A).count, 1);
+  assert.equal(f.server(A).count, 0);
 });
 
 test('P1-B-8 removing a memory-only login after restart cannot assert server revocation', async t => {
@@ -577,7 +567,7 @@ test('P6 a gateway outage is distinct from an expired login or a forbidden opera
 });
 
 test('Dedicated HTTPS LAN addresses require canonical IPv4, an exact network and a site CA', async t => {
-  const { transport, browserBundle } = require('../site-transport.cjs');
+  const { transport, browserBundle, siteChannel } = require('../site-transport.cjs');
   const origin = 'https://10.20.30.40:18663';
   assert.equal(canonical(origin + '/'), origin);
   assert.equal(canonical('HTTPS://192.168.2.1:443/'), 'https://192.168.2.1');
@@ -592,14 +582,17 @@ test('Dedicated HTTPS LAN addresses require canonical IPv4, an exact network and
     JSON.stringify({ version: 1, sites: [rule] }), { mode: 0o600 });
   const send = transport(root, { resolve: () => assert.fail('literal was resolved') });
   const discover = () => send(origin,'/.well-known/tcode-configuration');
-  await assert.rejects(discover(), /内网/);
+  assert.equal(canonical('10.20.30.40:18663'), origin);
+  const channel = await siteChannel(root, origin, new AbortController().signal);
+  assert.equal(channel.ip, '10.20.30.40');
+  channel.agent.destroy();
   install(grant);
   await assert.rejects(discover(), /证书/);
   const ca = require('node:tls').rootCertificates[0];
   install({ ...grant, ca, networks: ['10.20.30.0/24'] });
-  await assert.rejects(discover(), /内网/);
+  await assert.rejects(discover(), /地址/);
   install({ ...grant, ca, macOSBrowserBundleId: 'org.mozilla.firefox' });
-  assert.equal(browserBundle(root, origin+'/desktop-authorize?request=public'), 'org.mozilla.firefox');
+  assert.equal(browserBundle(root, origin+'/'), 'org.mozilla.firefox');
   assert.equal(browserBundle(root, 'https://lab.example.org/'), undefined);
   install({ ...grant, ca, macOSBrowserBundleId: '/Applications/foo.app' });
   assert.throws(() => browserBundle(root, origin), /浏览器/);

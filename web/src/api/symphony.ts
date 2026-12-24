@@ -87,11 +87,13 @@ export async function getSymphonyLocalIssues(
 ): Promise<{
   count: number;
   total: number;
+  has_more?: boolean;
   filters?: {
     session_ids: string[];
     workspace_id: string;
   };
   issues: SymphonyLocalIssue[];
+  unavailable?: boolean;
 }> {
   try {
     const search = new URLSearchParams({
@@ -112,19 +114,20 @@ export async function getSymphonyLocalIssues(
     if (filters.query) search.set('q', filters.query);
     const resp = await fetch(`${API_BASE}/api/symphony/local-issues?${search.toString()}`);
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      throw new Error(data.detail || '获取本地 Symphony 任务失败');
+    if (!resp.ok || !Array.isArray(data?.issues)) {
+      throw new Error(data?.detail || '暂时无法获取异步任务');
     }
     return {
       count: Number(data.count || 0),
       total: Number(data.total || 0),
+      has_more: data.has_more === true,
       filters: data.filters && typeof data.filters === 'object'
         ? {
             session_ids: Array.isArray(data.filters.session_ids) ? data.filters.session_ids : [],
             workspace_id: String(data.filters.workspace_id || ''),
           }
         : undefined,
-      issues: Array.isArray(data.issues) ? data.issues : [],
+      issues: data.issues,
     };
   } catch (e) {
     console.error('Symphony local issues error:', e);
@@ -132,6 +135,7 @@ export async function getSymphonyLocalIssues(
       count: 0,
       total: 0,
       issues: [],
+      unavailable: true,
     };
   }
 }
@@ -150,8 +154,8 @@ export async function deleteSymphonyLocalIssue(payload: {
     body: JSON.stringify(payload),
   });
   const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    throw new Error(data.detail || '删除本地 Symphony 任务失败');
+  if (!resp.ok || !['deleted', 'already_deleted'].includes(data?.status)) {
+    throw new Error(data?.detail || '未能确认删除结果，请刷新看板核对。');
   }
   return data;
 }
@@ -181,15 +185,17 @@ export async function batchDeleteSymphonyLocalIssues(
     body: JSON.stringify({ issues, cancel_active: cancelActive }),
   });
   const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    throw new Error(data.detail || '批量删除本地 Symphony 任务失败');
+  if (!resp.ok || !Array.isArray(data?.results) || data.results.length !== issues.length
+      || !data.results.every((row: SymphonyLocalIssueBatchDeleteResult) =>
+        ['deleted', 'already_deleted', 'duplicate', 'failed'].includes(row?.status))) {
+    throw new Error(data?.detail || '未能确认批量删除结果，请刷新看板核对。');
   }
   return {
     status: String(data.status || ''),
     requested_count: Number(data.requested_count || 0),
     deleted_count: Number(data.deleted_count || 0),
     failed_count: Number(data.failed_count || 0),
-    results: Array.isArray(data.results) ? data.results : [],
+    results: data.results,
   };
 }
 

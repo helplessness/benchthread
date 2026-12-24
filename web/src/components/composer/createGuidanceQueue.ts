@@ -75,7 +75,7 @@ export function createGuidanceQueue() {
       setActiveTurn('');
       setGuidanceQueue([]);
     }
-    if (!sessionId || (namedSite && !capabilities()?.execution)) {
+    if (!sessionId || (namedSite && !capabilities()?.execution && !capabilities()?.chat_guidance)) {
       setGuidanceQueue([]);
       refreshing = false;
       return null;
@@ -128,12 +128,21 @@ export function createGuidanceQueue() {
   };
   createEffect(on(
     [sessionStore.currentSessionId, sessionStore.isRunning],
-    () => void refreshGuidanceQueue(true),
+    ([id, running]) => {
+      void refreshGuidanceQueue(true);
+      if (!namedSite || !id || !running) return;
+      // The first read often precedes server-side turn registration. Enable
+      // controls promptly without polling rapidly throughout a long reply.
+      const early = [450, 1250].map(delay => setTimeout(() => {
+        if (!refreshing && !activeTurn() && !globalThis.document?.hidden) void refreshGuidanceQueue();
+      }, delay));
+      onCleanup(() => early.forEach(timer => clearTimeout(timer)));
+    },
   ));
   onMount(() => {
     const timer = window.setInterval(() => {
       if (refreshing || !sessionStore.currentSessionId() || globalThis.document?.hidden) return;
-      if (!sessionStore.isRunning() && guidanceQueue().length === 0) return;
+      if (!sessionStore.isRunning() && !activeGuidanceItems().length) return;
       void refreshGuidanceQueue(false);
     }, 2500);
     onCleanup(() => {

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hmac
 import json
-import os
 import re
 import time
 
@@ -43,7 +42,7 @@ def _active(execution):
     # A cancellation request is not evidence of termination. Suspend file
     # access until the original gateway observes a definitive outcome.
     require(not row["stop_origin"] or job["status"] == "succeeded", 503)
-    return row, spec["grant"], target.mapping["token_name"], job
+    return row, spec["grant"], target.credential(), job
 
 
 def guard(scope, execution, job):
@@ -88,8 +87,7 @@ async def renew(request, signature):
             and abs(int(time.time()) - params["stamp"]) <= 30,
             403,
         )
-        row, grant, token_name, job = _active(key)
-        credential = os.environ.get(token_name)
+        row, grant, credential, job = _active(key)
         require(
             credential
             and job["job_id"] == params["gateway"]

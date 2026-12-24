@@ -938,6 +938,13 @@ async def _cancel_owned(task: asyncio.Task) -> None:
 
 
 async def _close_sessions(previous: set[str]) -> None:
+    # An accepted removal can outlive its HTTP response. Drain it before
+    # releasing session storage and the exclusive site lock.
+    loop = asyncio.get_running_loop()
+    removals = [task for task in tuple(_SESSION_DELETE_TASKS.values())
+                if task.get_loop() is loop and task is not asyncio.current_task() and not task.done()]
+    if removals:
+        await asyncio.gather(*removals, return_exceptions=True)
     owned = (ServerState.sessions.keys() | ServerState.agents.keys()) - previous
     async with AsyncExitStack() as closing:
         for sid in owned:
@@ -1008,7 +1015,6 @@ async def _start_services(stack: AsyncExitStack) -> None:
         # different process epoch, even if a read-only snapshot is restored.
         with transaction() as db:
             db.execute("DELETE FROM site_ephemeral")
-            db.execute("DELETE FROM site_codes")
         await site_policy.admit_execution()
         await site_policy.retry_pauses()
     elif strict_isolation_enabled():
@@ -1037,6 +1043,10 @@ async def _start_services(stack: AsyncExitStack) -> None:
     print("[startup] session projection ready "
           f"duration_ms={int((asyncio.get_running_loop().time() - started) * 1000)}")
     if configured():
+        if maintenance.foreground_allowed():
+            from ..runtime.guidance_store import GuidanceSQLiteStore
+            # Startup holds the state lock and has not admitted any chat sockets.
+            await _owned_io(GuidanceSQLiteStore.expire_site_foreground, workdir=_guidance_store_workdir(), run_id=None)
         # Only a private, explicitly registered HTTP Job Protocol service. No local runner or plugin.
         site_compute.start(stack)
     if not maintenance.background_allowed():
@@ -1123,20 +1133,24 @@ def create_static_dir():
     return static_dir
 
 
-def run_server(host: str = "127.0.0.1", port: int = 8080, reload: bool = False):
+def run_server(host: str = "127.0.0.1", port: int = 8080, reload: bool = False, *, tls=None):
     create_static_dir()
     # The actual listener, not the independently configurable tracker endpoint.
     local_host = "::1" if host == "::" else "127.0.0.1" if host == "0.0.0.0" else host
     os.environ["TCODE_WEB_SELF_BASE"] = f"http://{'[' + local_host + ']' if ':' in local_host else local_host}:{port}"
+    if tls is not None:
+        os.environ["TCODE_WEB_SELF_BASE"] = os.environ["TCODE_SITE_ORIGIN"]
     if os.getenv("HUMAN_REVIEW_ENABLED", "").lower() == "true" and not os.getenv("TCODE_HUMAN_REVIEW_API_BASE"):
         os.environ["TCODE_HUMAN_REVIEW_API_BASE"] = os.environ["TCODE_WEB_SELF_BASE"]
     os.environ["TCODE_WEB_MODEL_LOOPBACK"] = "1" if host in {"127.0.0.1", "::1"} else "0"
     from .server_discovery import configured
-    uvicorn.run(
-        "tcode_agent.server.app:app",
+    options = dict(
         proxy_headers=not configured(),
         host=host,
         port=port,
         reload=reload,
         log_config=uvicorn_log_config(),
     )
+    if tls is not None:
+        return tls.serve("tcode_agent.server.app:app", options)
+    uvicorn.run("tcode_agent.server.app:app", **options)

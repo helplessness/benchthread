@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import hmac
 import ipaddress
+import os
 import re
 import tempfile
 import time
@@ -21,10 +22,10 @@ from .compute import clients
 from .workbench import ROOT as WORKBENCH
 from ..protocol.inference import ROOT as INFERENCE
 from ..protocol import compute
-from .server_discovery import AUTHORIZATION, DISCOVERY, configured, site
+from .server_discovery import DISCOVERY, configured, site
 from .site_identity import require
 
-PUBLIC = {"/", "/favicon.ico", "/molstar.html", "/api/health", AUTHORIZATION, DISCOVERY}
+PUBLIC = {"/", "/favicon.ico", "/molstar.html", "/api/health", DISCOVERY}
 PREAUTH = {"/api/auth/login", "/api/invitations/accept"}
 CLOSED = {"/api/registration/start", "/api/registration/complete", "/api/auth/recovery", "/api/auth/reset"}
 IDENTITY = ("/api/auth/", "/api/tenants/", "/api/invitations/", "/api/devices/")
@@ -50,11 +51,13 @@ def _source(scope, headers):
             peer = str(ipaddress.ip_address(headers.get("x-forwarded-for", peer)))
         except ValueError as exc:
             raise HTTPException(403) from exc
+    if allowed := os.getenv("TCODE_SITE_CLIENT_IP"):
+        require(peer in {allowed, cfg.host.partition(":")[0]})
     scope.setdefault("state", {})["site_source"] = peer
     if "origin" in headers:
         require(headers["origin"] == cfg.origin)
     require(headers.get("sec-fetch-site") not in {"cross-site", "same-site"}
-            or (scope["path"] in {"/", AUTHORIZATION} and scope.get("method") == "GET"))
+            or (scope["path"] == "/" and scope.get("method") == "GET"))
 
 
 def _socket(scope, p):
@@ -277,7 +280,7 @@ class SiteGate:
         path = scope["path"]
         socket = scope["type"] == "websocket"
         if not configured():
-            if path in (DISCOVERY, AUTHORIZATION, clients.MCP, clients.ROOT, WORKBENCH) or path.startswith(clients.ROOT + "/") or path.startswith((INFERENCE + "/", site_files.ROOT, compute.ROOT + "/")) or path.startswith(
+            if path in (DISCOVERY, clients.MCP, clients.ROOT, WORKBENCH) or path.startswith(clients.ROOT + "/") or path.startswith((INFERENCE + "/", site_files.ROOT, compute.ROOT + "/")) or path.startswith(
                     ("/api/devices", "/ws/device", "/api/invitations", "/api/registration",
                      "/api/auth/socket")) or re.fullmatch(r"/api/tenants/[^/]+/invitations(?:/[^/]+)?", path):
                 return await self.reject(scope, receive, send, 404, "未启用站点连接")
@@ -334,12 +337,8 @@ class SiteGate:
                         acquired = False
                     headers = MutableHeaders(scope=msg)
                     headers["x-content-type-options"] = "nosniff"
-                    headers["referrer-policy"] = "origin" if path == AUTHORIZATION else "no-referrer"
-                    if path == AUTHORIZATION:
-                        headers["content-security-policy"] = ("default-src 'self'; frame-ancestors 'none'; "
-                            "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-                            "base-uri 'none'; form-action http://127.0.0.1:*")
-                    elif path.startswith(("/api/files/", "/api/media/")):
+                    headers["referrer-policy"] = "no-referrer"
+                    if path.startswith(("/api/files/", "/api/media/")):
                         headers["content-security-policy"] = "default-src 'none'; sandbox; frame-ancestors 'self'"
                     else:
                         headers["content-security-policy"] = "base-uri 'self'; object-src 'none'; frame-ancestors 'none'"

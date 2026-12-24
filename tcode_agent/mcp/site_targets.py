@@ -36,13 +36,16 @@ def reserved(name="", url=""):
     configured tools, and third parties on other machines with the same port.
     """
     raw = os.getenv("TCODE_SITE_COMPUTE")
-    if not raw or not os.getenv("TCODE_SITE_ORIGIN") or os.getenv("TCODE_DESKTOP_MANAGED") == "1":
+    if not os.getenv("TCODE_SITE_ORIGIN") or os.getenv("TCODE_DESKTOP_MANAGED") == "1":
         return False
     from ..server.compute.catalog import Rejected, _read
 
     try:
         port = _local_port(url)
-        rows = _read(Path(raw))["targets"]
+        from ..server.compute.mcp_config import managed, read, registry
+        rows = list(_read(Path(raw))["targets"]) if raw else []
+        if path := registry():
+            rows.extend(dict(id=key, url=entry.get("url")) for key, entry in managed(read(path)).items())
         for row in rows:
             if (name and str(name).lower() == row["id"].lower()) or (
                 port and port == _local_port(row.get("url"))
@@ -56,7 +59,7 @@ def reserved(name="", url=""):
 
 def standalone(name="", url=""):
     if reserved(name, url):
-        raise ValueError("请使用本站的远程计算入口，原有第三方连接请使用独立服务地址")
+        raise ValueError("本站管理的工具请在会话中使用，第三方连接请使用独立服务地址")
 
 
 # A server-admitted turn can supply job-protocol definitions. Never persist

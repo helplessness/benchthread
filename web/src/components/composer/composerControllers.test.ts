@@ -15,6 +15,12 @@ const store = vi.hoisted(() => ({
   isRunning: (): boolean => false,
   setIsRunning: vi.fn(), setStatus: vi.fn(),
 }));
+const site = vi.hoisted(() => ({ enabled: false }));
+vi.mock('../../siteSession', async importOriginal => ({
+  ...await importOriginal<typeof import('../../siteSession')>(),
+  get namedSite() { return site.enabled; },
+  capabilities: () => ({ execution: false, chat_guidance: true }),
+}));
 vi.mock('../../api/client', () => api);
 vi.mock('../../stores/session', () => ({ sessionStore: store }));
 
@@ -46,6 +52,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   disposers.splice(0).forEach(dispose => dispose());
+  site.enabled = false;
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -297,6 +304,41 @@ describe('composer guidance queue', () => {
     complete({ session_id: 'session-1', active_turn_id: 'one', items: [] });
     await vi.advanceTimersByTimeAsync(1);
     expect(queue.activeTurn()).toBe('one');
+  });
+
+  it('stops polling once only settled guidance remains', async () => {
+    api.getChatGuidanceQueue.mockResolvedValue({
+      session_id: 'session-1',
+      items: [{ id: 'finished', message: 'fixture', status: 'applied', mode: 'steer' }],
+    });
+    createRoot(dispose => {
+      disposers.push(dispose);
+      createGuidanceQueue();
+    });
+    await vi.advanceTimersByTimeAsync(7500);
+    expect(api.getChatGuidanceQueue).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks a new site turn promptly and drops all its timers when the session closes', async () => {
+    site.enabled = true;
+    store.isRunning = () => true;
+    const [id, setId] = createSignal<string | null>('session-1');
+    store.currentSessionId = id;
+    api.getChatGuidanceQueue.mockResolvedValueOnce({ session_id: id(), items: [] })
+      .mockResolvedValue({ session_id: id(), active_turn_id: 'ready', items: [] });
+    const queue = createRoot(dispose => {
+      disposers.push(dispose);
+      return createGuidanceQueue();
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(queue.activeTurn()).toBe('ready');
+    await vi.advanceTimersByTimeAsync(900);
+    expect(api.getChatGuidanceQueue).toHaveBeenCalledTimes(2);
+    setId('session-2');
+    setId(null);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(queue.activeTurn()).toBe('');
+    expect(api.getChatGuidanceQueue).toHaveBeenCalledTimes(3);
   });
 
   it('polls only active queues and stops on disposal', async () => {

@@ -141,6 +141,17 @@ def _client(target, context=None, timeout=20, *, station=False):
     return Client(transport, timeout=timeout, init_timeout=20)
 
 
+async def read_async_declaration(client):
+    """Read the same MCP resource for a personal or a site-owned service."""
+    parts = await client.read_resource("tcode://async-target/v1")
+    if len(parts) != 1 or len(getattr(parts[0], "text", "").encode()) > 262144:
+        raise ValueError("服务未发布有效的异步声明")
+    declaration = json.loads(parts[0].text)
+    if not isinstance(declaration, dict) or declaration.get("version") != 1:
+        raise ValueError("服务未发布受支持的异步声明")
+    return declaration
+
+
 def _wire(data):
     if not isinstance(data, dict):
         raise ValueError("需要对象参数")
@@ -232,12 +243,7 @@ class JobProtocol:
         target = self.personal_target({"server":name, "owner":"/".join(scope[:2]), "url":entry["url"],
                     "credential_binding":name, "execution":{"mode":"remote-job"}}, pin=True)
         async with self.target_client(target) as client:
-            parts = await client.read_resource("tcode://async-target/v1")
-            if len(parts) != 1 or len(getattr(parts[0], "text", "").encode()) > 262144:
-                raise ValueError("服务未发布有效的异步声明")
-            declaration = json.loads(parts[0].text)
-            if not isinstance(declaration, dict) or declaration.get("version") != 1:
-                raise ValueError("服务未发布受支持的异步声明")
+            declaration = await read_async_declaration(client)
             if "computeCredential" in declaration:
                 if declaration["computeCredential"] != "account":
                     raise ValueError("服务声明了不支持的计算授权方式，请服务提供者更新异步接口")

@@ -2,7 +2,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { privateFile, canonical, expect, SiteError } = require('./site-transport.cjs');
-const { token } = require('./site-callback.cjs');
+const token = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
+const digest = value => crypto.createHash('sha256').update(value).digest('base64url');
 
 const id = () => crypto.randomBytes(16).toString('hex');
 const isId = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
@@ -28,7 +29,41 @@ function atomic(file, contents) {
   } finally { fs.rmSync(tmp, { force: true }); }
 }
 
-function store(root, profile, secure) {
+// Like a private browser profile, persistence trusts the current OS user.
+// Never store a password or use the model/keychain credential backend.
+function sessionKey(root, profile) {
+  const file = path.join(root, 'site-session.' + profile + '.key');
+  function key(create) {
+    expect(isId(profile));
+    let bytes = privateFile(file, 32);
+    if (!bytes && create) {
+      bytes = crypto.randomBytes(32);
+      fs.writeFileSync(file, bytes, { mode: 0o600, flag: 'wx', flush: true });
+    }
+    expect(bytes?.length === 32, '请重新登录本站');
+    return bytes;
+  }
+  return {
+    isEncryptionAvailable() {
+      if (process.platform === 'win32') return false;
+      const info = fs.lstatSync(root);
+      return info.isDirectory() && info.uid === process.getuid() && !(info.mode & 0o022);
+    },
+    encryptString(value) {
+      const iv = crypto.randomBytes(12);
+      const enc = crypto.createCipheriv('aes-256-gcm', key(true), iv);
+      const body = Buffer.concat([enc.update(value, 'utf8'), enc.final()]);
+      return Buffer.concat([iv, enc.getAuthTag(), body]);
+    },
+    decryptString(raw) {
+      const dec = crypto.createDecipheriv('aes-256-gcm', key(false), raw.subarray(0, 12));
+      dec.setAuthTag(raw.subarray(12, 28));
+      return Buffer.concat([dec.update(raw.subarray(28)), dec.final()]).toString('utf8');
+    },
+  };
+}
+
+function store(root, profile, secure = sessionKey(root, profile)) {
   expect(isId(profile), '尚未确认本机身份');
   const file = path.join(root, 'site-accounts.' + profile + '.json');
   function available() {
@@ -40,15 +75,17 @@ function store(root, profile, secure) {
     return [profile, row.id, row.origin, row.instance, row.subject.userId, row.subject.tenant, row.device];
   }
   function seal(row, result) {
-    expect(available(), '请解锁系统凭据存储');
+    expect(available(), '本机登录存储不可用');
     return secure.encryptString(JSON.stringify({
       binding: binding(row), refresh: result.refresh_token, generation: result.generation,
+      ...(result.workspace_session === 'web' ? { access: result.access_token, expires: result.expires_at } : {}),
     })).toString('base64');
   }
   function open(row) {
-    expect(available(), '请解锁系统凭据存储');
+    expect(available(), '本机登录存储不可用');
     const value = JSON.parse(secure.decryptString(Buffer.from(row.sealed, 'base64')));
     expect(JSON.stringify(value.binding) === JSON.stringify(binding(row)) && token(value.refresh) &&
+      (!value.access || (token(value.access) && Number.isFinite(value.expires))) &&
       Number.isSafeInteger(value.generation) && value.generation > 0, '请重新登录本站');
     return value;
   }
@@ -91,4 +128,4 @@ function store(root, profile, secure) {
   return { load, save, seal, open, available };
 }
 
-module.exports = { id, isId, label, principal, same, store };
+module.exports = { atomic, token, digest, id, isId, label, principal, same, store };

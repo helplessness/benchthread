@@ -14,7 +14,7 @@ export const tellShell = (event: Record<string, unknown>) => {
 };
 type Site = {
   site: true; display_name: string; registration: 'admin' | 'invite'; instance_id: string;
-  user?: AuthUser; csrf_token: string; capabilities?: { execution: boolean; schedules: boolean; wiki: boolean; files?: boolean; compute?: boolean };
+  user?: AuthUser; csrf_token: string; capabilities?: { execution: boolean; chat_guidance?: boolean; schedules: boolean; wiki: boolean; files?: boolean; compute?: boolean; site_mcp?: boolean };
 };
 let current: Site | undefined;
 // Display only. Fetch and socket destinations always use this page's own origin.
@@ -83,6 +83,20 @@ export async function changeSiteSession(update: () => Promise<unknown>): Promise
     leavePage(false);
   }, 30000);
   try {
+    if (current && !current.user) {
+      // The anonymous form may outlive its short pre-login cookie or a
+      // service restart. Renew only that cookie before sending credentials.
+      const before = current;
+      const response = await window.fetch('/api/auth/context', { cache: 'no-store' });
+      if (!response.ok) throw Error('暂时无法连接站点，请稍后重试。');
+      const fresh: Site = await response.json();
+      if (ended || pending.stale || before !== current || !fresh.site || fresh.user ||
+          fresh.instance_id !== before.instance_id || !fresh.csrf_token) {
+        pending.stale = true;
+        throw Error('登录状态已变化，请核对当前站点和账号。');
+      }
+      before.csrf_token = fresh.csrf_token;
+    }
     await update();
     leavePage();
   } finally {
@@ -113,6 +127,9 @@ export function leavePage(notify = true) {
   else location.reload();
 }
 
+// A restored desktop connection can wake the page before its next scheduled probe.
+export let resumeInstalledPage = async () => false;
+
 export async function startSite() {
   if (!namedSite) return;
   const send = window.fetch.bind(window);
@@ -140,7 +157,7 @@ export async function startSite() {
     if (ended || changing?.stale) throw Error('此页面已过期');
     const method = (init?.method || request?.method || 'GET').toUpperCase();
     const write = !['GET', 'HEAD'].includes(method);
-    if (write && installedOwner && outage) throw Error('连接正在恢复，草稿仍在本页');
+    if (write && installedOwner && outage) throw new DOMException('连接正在恢复，草稿仍在本页', 'NetworkError');
     if (write && changing) {
       if (changing.sent) throw Error('正在核对账号和空间，请稍候');
       changing.sent = true;
@@ -179,7 +196,8 @@ export async function startSite() {
         tellShell({kind: 'unreachable'});
       }
       const stale = Date.now() - outage >= 90000;
-      if (stale) shield('正在恢复连接…');
+      // The desktop shell handles expiry. A second overlay here would steal
+      // focus even while this session is still valid and the user is typing.
       if (!retry) retry = window.setTimeout(() => { retry = 0; void verify(); }, stale ? 10000 : 2500);
     }
   }
@@ -205,6 +223,10 @@ export async function startSite() {
       } finally { checking = undefined; }
     })();
   }
+  if (installedOwner) resumeInstalledPage = async () => {
+    if (outage) await (checking || verify());
+    return !outage && !ended && !changing && !document.hidden;
+  };
   window.addEventListener('focus', () => void verify(true));
   window.addEventListener('online', () => void verify(true));
   document.addEventListener('visibilitychange', () => void verify(true));

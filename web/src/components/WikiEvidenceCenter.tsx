@@ -7,6 +7,7 @@ import { evidenceKindLabel } from '../utils/evidenceDisplay';
 import { evidenceStates, issueLabels, sourceExcerpt, sourceTitle, wikiLocator } from '../utils/wikiSources';
 import WikiEvidenceExcerpt from './WikiEvidenceExcerpt';
 import { confirmAction } from './FeedbackDialog';
+import { namedSite } from '../siteSession';
 import './WikiEvidenceCenter.css';
 
 type Props = {
@@ -314,7 +315,7 @@ export default function WikiEvidenceCenter(props: Props) {
         </Show>
       </details>
       <Show when={action()} fallback={
-        <button type="button" class="we-link" onClick={()=>setAction(data().record.status==='active'?'stale':'active')}>更改状态</button>
+        <button type="button" class="we-link" disabled={namedSite} title={namedSite ? '本站仅支持查看和收藏' : undefined} onClick={()=>setAction(data().record.status==='active'?'stale':'active')}>更改状态</button>
       }>
         <form class="we-form" onSubmit={e=>{e.preventDefault(); saveStatus();}}>
           <label>新状态<select value={action()} onChange={e=>setAction(e.currentTarget.value)} disabled={busy()}>
@@ -399,8 +400,8 @@ export default function WikiEvidenceCenter(props: Props) {
               <Show when={coverage().inactive}><p class="we-warning">{coverage().inactive} 条已停用，不计入可用来源。</p></Show>
               <Show when={coverage().truncated && !running()}><p>尚未全量同步，其余条目随引用补齐。</p></Show>
               <div class="we-line">
-                <button class="we-link" disabled={busy()||running()} onClick={()=>synchronize(false)}>同步证据</button>
-                <button class="we-link" disabled={busy()||running()} onClick={()=>synchronize(true)}>恢复来源图像</button>
+                <button class="we-link" disabled={namedSite||busy()||running()} title={namedSite ? '本站未启用来源同步' : undefined} onClick={()=>synchronize(false)}>同步证据</button>
+                <button class="we-link" disabled={namedSite||busy()||running()} title={namedSite ? '本站未启用来源同步' : undefined} onClick={()=>synchronize(true)}>恢复来源图像</button>
               </div>
             </Show>
           </section>

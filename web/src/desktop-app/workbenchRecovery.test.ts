@@ -81,6 +81,7 @@ describe('installed Web selection', () => {
     await Promise.all([h.reconnect(site.id), h.reconnect(site.id)]);
     expect(h.frames()[0]).toBe(prior);
     expect(h.reconnecting()).toBe(false);
+    expect(child.postMessage.mock.calls.filter(([v]) => v.kind === 'reconnected')).toHaveLength(1);
     expect(station.mock.calls.map(([arg]) => arg.command?.action || arg.action)).toEqual(['workspace']);
     expect(child.postMessage.mock.calls.filter(([v])=>v.kind==='open')).toHaveLength(1);
   });
@@ -122,6 +123,8 @@ describe('installed Web selection', () => {
     await event({kind:'removed',session_id:'one'});
     expect(h.view()).toBeUndefined();
     expect(h.empty()).toBe(site.binding);
+    h.command('skills');
+    expect(child.postMessage).toHaveBeenLastCalledWith({ kind: 'skills', page: undefined }, url);
     h.command('history');
     expect(child.postMessage.mock.calls.slice(-1)[0]?.[0].kind).toBe('history');
   });
@@ -172,6 +175,23 @@ describe('installed Web selection', () => {
     expect(h.frames()[0]).toBe(frame);
     expect(child.postMessage.mock.calls).toEqual([[{kind:'title',session_id:'one',
       workspace_id:'work',generation:1,title:'实验改名'},url]]);
+  });
+  it('follows a verified fallback after deletion without replacing the Web frame', async () => {
+    const { h, event, child } = await opened();
+    child.postMessage.mockClear();
+    const other = {...item, session_id: 'two'};
+    station.mockResolvedValue({...response, workspace:{projects:[{...item,sessions:[other]}]}});
+    await event({kind:'removed',session_id:item.session_id});
+    expect(h.view()).toBeUndefined();
+    for (const generation of [null, undefined, 2]) {
+      await event({kind:'selection', ...other, generation});
+      expect(h.view()).toBeUndefined();
+    }
+    await event({kind:'selection', ...other});
+    expect(h.view()?.detail.session_id).toBe('two');
+    expect(h.empty()).toBe('');
+    h.command('navigate', 'mcp');
+    expect(child.postMessage).toHaveBeenLastCalledWith({kind:'navigate', page:'mcp'}, url);
   });
   it('retires content on account change and ignores late page events', async () => {
     const {h,event} = await opened();

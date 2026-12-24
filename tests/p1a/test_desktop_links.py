@@ -10,7 +10,9 @@ from fastapi import HTTPException, Response
 from test_drafts import page, seed
 
 from tcode_agent.runtime import async_resume as resume
+from tcode_agent.protocol.compute import Submission
 from tcode_agent.server import desktop_compute as compute
+from tcode_agent.server import project_roots
 from tcode_agent.server import desktop_files as files
 from tcode_agent.server import desktop_links as links
 from tcode_agent.server.compute.gateway import outcome
@@ -30,7 +32,12 @@ def linked(desktop, monkeypatch):
     with desktop() as (root, owner, _):
         cold(monkeypatch)
         monkeypatch.setattr(ServerState, "_workdir", str(root))
-        seed(root, owner, messages=[{"role": "user", "id": "one", "content": "private previous turn"}])
+        original = "请在计算完成后核对保存数量。"
+        reference = resume.SITE_PREFIX + "f" * 32
+        seed(root, owner, messages=[
+            {"role": "user", "id": "one", "content": "private previous turn"},
+            {"role": "user", "id": links._message(reference), "content": original},
+        ])
         station = {
             "site": "s1",
             "origin": "https://s1.test",
@@ -42,9 +49,8 @@ def linked(desktop, monkeypatch):
         }
         project = files.Project.get(owner)
         window = page(owner)
-        original = "请在计算完成后核对保存数量。"
         scope = {"workspace_id": owner.workspace_id, "session_id": "same"}
-        task = compute.Submission(
+        task = Submission(
             request_id="my-origin",
             origin_ref="opaque",
             target_id="example",
@@ -55,13 +61,6 @@ def linked(desktop, monkeypatch):
             output_contract="artifact-bundle-v1",
             contract_digest="sha256:" + "1" * 64,
         )
-        spec = {
-            "external": True,
-            "target_id": task.target_id,
-            "tool": "process",
-            "target_version": task.target_version,
-            "contract_digest": task.contract_digest,
-        }
         manifest = {
             "files": [
                 {"relative_path": "never-saved.txt", "size": 4},
@@ -80,6 +79,7 @@ def linked(desktop, monkeypatch):
             "attempt": 1,
             "revision": 7,
             "target_id": task.target_id,
+            "target_tool": "process",
             "target_version": task.target_version,
             "contract_digest": task.contract_digest,
             "execution_state": "succeeded",
@@ -105,12 +105,10 @@ def linked(desktop, monkeypatch):
             project=project,
             root=root,
             receipt=job,
-            spec=spec,
             calls=[],
             copies={1: "delivered"},
             window=window,
             original=original,
-            task=task,
             status=200,
         )
 
@@ -121,8 +119,8 @@ def linked(desktop, monkeypatch):
             assert kwargs["target"]["binding"] == t.actors[0]["binding"]
             op = kwargs["op"]
             t.calls.append(op)
-            assert op in ("requests/my-origin", "targets/example")
-            return {"status": t.status, "value": dict(job if op.startswith("requests") else spec)}
+            assert op == "requests/my-origin"
+            return {"status": t.status, "value": dict(job)}
 
         async def channel(a):
             return {"binding": station["binding"]}
@@ -140,9 +138,19 @@ def linked(desktop, monkeypatch):
         monkeypatch.setattr(files, "_open", channel)
         monkeypatch.setattr(files, "_info", info)
         monkeypatch.setattr(files, "_copies", lambda *a, **kwargs: t.copies)
-        assert compute._prepare(project, station, task, "same", instruction=original, follow_up=True)
-        record = compute.Operation(action="submit", task=task, instruction=original, follow_up=True, **scope)
-        run(links.record_prompt(project, station, record))
+        # The public desktop handler cannot create a link. Seed an existing
+        # record as it appeared on disk before that entry point was removed.
+        with project_roots.database(str(root)) as db, db:
+            db.execute("""CREATE TABLE desktop_compute_refs (
+                subject TEXT,request_id TEXT,digest TEXT,source TEXT,workspace_id TEXT,generation INTEGER,
+                session_id TEXT,target_id TEXT,target_version TEXT,delivery TEXT,binding TEXT,execution_id TEXT,
+                state TEXT,created INTEGER,local_task_ref TEXT,session_stamp TEXT,instruction_hash TEXT,
+                follow_up INTEGER,contract_digest TEXT,PRIMARY KEY(subject,request_id))""")
+            db.execute("""INSERT INTO desktop_compute_refs VALUES
+                (?,?,?,?,?,?,?,?,?,'site',?,NULL,'pending',unixepoch(),?,?,?,1,?)""",
+                (compute._scope(station), task.request_id, job["request_digest"], task.origin_ref, owner.workspace_id,
+                 project.generation, "same", task.target_id, task.target_version, station["binding"], reference,
+                 links.stamp(project, "same"), compute.digest(original), task.contract_digest))
         t.call = call
         t.ref = call("links")["links"][0]["reference"]
         t.read = lambda: call("linked", key=t.ref)
@@ -178,15 +186,15 @@ def test_cold_recover_and_detach(linked, monkeypatch):
     cold(monkeypatch)
     assert t.read()["continuation"] == "ready"
     assert t.calls == ["requests/my-origin"]
-    assert t.call("origin", key=t.ref) == {"workspace": "demo", "session": "same"}
+    assert links._link(t.ref)["session_id"] == "same"
     assert len(t.call("links")["links"]) == 1
-    assert not compute._pending(t.station)
+    assert links._link(t.ref)["state"] == "accepted"
     assert t.call("unlink", key=t.ref)["detached"]
     assert not t.call("links")["links"]
     with pytest.raises(HTTPException):
         t.read()
     with pytest.raises(HTTPException):
-        compute._prepare(t.project, t.station, t.task, "same", instruction=t.original, follow_up=True)
+        t.call("unlink", key=t.ref)
     assert t.calls == ["requests/my-origin"]
     assert t.receipt["execution_state"] == "succeeded"
 
@@ -251,6 +259,8 @@ def test_only_original_user_and_selected_copy(linked, monkeypatch):
     "field,bad",
     [
         ("target_id", "other"),
+        ("target_tool", ""),
+        ("target_tool", "another-tool"),
         ("target_version", "v2"),
         ("source", "site"),
         ("instance_id", "copy"),
@@ -290,7 +300,7 @@ def test_reject_before_claim_or_prompt(linked, case):
     if case == "context":
         run(SessionManager.mutate("same", lambda s: s.messages.pop()))
     if case == "contract":
-        t.spec["target_version"] = "v9"
+        t.receipt["continuation_ready"] = False
     if case == "gate":
         t.window.scope["headers"].pop()
     if case == "fake":

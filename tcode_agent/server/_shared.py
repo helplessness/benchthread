@@ -592,7 +592,8 @@ def _guidance_owner_scope_from_session(session: Session) -> OwnerScope:
 
 
 async def _clear_session_guidance(session: Session) -> None:
-    if not _maintenance.background_allowed():
+    from .site_history import basic_project_reads
+    if not _maintenance.background_allowed() and not basic_project_reads():
         return
     await _migrate_session_guidance_v2(session)
     await asyncio.to_thread(
@@ -615,8 +616,8 @@ def _guidance_store_workdir() -> str:
     return str(ServerState.get_workdir() or os.getcwd()).strip() or os.getcwd()
 
 
-def _bind_guidance_v2_to_agent(agent: Agent, session: Session) -> None:
-    if not _maintenance.background_allowed():
+def _bind_guidance_v2_to_agent(agent: Agent, session: Session, *, foreground=False) -> None:
+    if not foreground and not _maintenance.background_allowed():
         return
     from .guidance_runtime import guidance_runtime
 
@@ -625,7 +626,8 @@ def _bind_guidance_v2_to_agent(agent: Agent, session: Session) -> None:
     owner_id = str(getattr(agent, "_guidance_owner_id", "") or "").strip()
     if not owner_id:
         owner_id = f"turn-owner:{uuid.uuid4()}"
-    guidance_runtime.ensure_workdir(workdir)
+    if not foreground:
+        guidance_runtime.ensure_workdir(workdir)
     agent.set_guidance_port(
         guidance_runtime.controller(workdir=workdir, owner=owner_scope),
         owner_id=owner_id,
@@ -5095,6 +5097,7 @@ def _chat_runtime_status_payload(
             harness_running = False
         workflow_background_active = _workflow_background_task_active(session_id)
         child_session_active = _descendant_session_active(session_id, descendant_ids)
+    if _maintenance.background_allowed() or (ServerState.sessions.get(session_id) or {}).get("site_chat_run"):
         guidance_counts = GuidanceSQLiteStore.active_counts(
             session_id=session_id, workdir=_guidance_store_workdir(),
         ).get(session_id, {})
@@ -7535,7 +7538,6 @@ def uvicorn_log_config(*, desktop: bool = False) -> dict[str, Any]:
 
 
 @app.get("/")
-@app.get("/desktop-authorize", include_in_schema=False)
 async def root():
     from .server_discovery import configured
     if configured():

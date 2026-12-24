@@ -2,20 +2,21 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from
 import { computeSites, handoff, handoffText, jobStatus, type Location } from '../../api/compute';
 import {
   connections,
+  deadline,
   live,
   readLink,
   unlink,
   type Card,
-  type Focus,
   type Link,
 } from '../../api/localCompute';
 import { sendMessage } from '../../api/client';
+import { QueueDialog } from '../PanelToolbar';
+import SiteFiles from '../SiteFiles';
 import '../LocalCompute.css';
 
 type Props = {
   workspace: string;
   session: string;
-  open: (focus: Focus) => void;
   disabled: boolean;
   model: string;
   siteModel: boolean;
@@ -55,20 +56,12 @@ export default function LocalJobBar(p: Props) {
       warn('');
       tick(0);
       working(false);
-      const newest = () => {
-        select('');
-        refresh();
-      };
       const visible = () => refresh();
-      window.addEventListener('tcode:local-job', newest);
-      window.addEventListener('tcode:local-refresh', refresh);
       window.addEventListener('tcode:site-connections', refresh);
       document.addEventListener('visibilitychange', visible);
       let timer: number | undefined;
       let watch: number | undefined;
       onCleanup(() => {
-        window.removeEventListener('tcode:local-job', newest);
-        window.removeEventListener('tcode:local-refresh', refresh);
         window.removeEventListener('tcode:site-connections', refresh);
         document.removeEventListener('visibilitychange', visible);
         controller.abort();
@@ -118,10 +111,8 @@ export default function LocalJobBar(p: Props) {
       void load().catch(failed);
     })
   );
-  function open() {
-    const link = chosen();
-    if (link?.target && location()) p.open({ ...context(), reference: link.reference, target: link.target });
-  }
+  const [result, setResult] = createSignal(false);
+  createEffect(on([scope, current, () => location()?.binding], () => setResult(false)));
   async function act() {
     const link = chosen(),
       row = card(),
@@ -168,7 +159,7 @@ export default function LocalJobBar(p: Props) {
             </select>
           </Show>
           <strong>
-            <bdi>{location()?.label || '站点计算'}</bdi>
+            <bdi>{location()?.label || '已关联任务'}</bdi>
           </strong>
           <span class="lc-caption" role="status">
             {warning() ||
@@ -180,10 +171,17 @@ export default function LocalJobBar(p: Props) {
             <Show when={!warning() && card()?.continuation === 'continued'}> · 已继续</Show>
             <Show when={!warning() && card()?.continuation === 'review'}> · 已领取，待核实</Show>
           </span>
-          <Show when={location()}>
-            <button type="button" disabled={busy()} onClick={open}>
-              查看任务
-            </button>
+          <Show when={card() && live(card()!.job) && deadline(card()!.job)}>{time =>
+            <small>期限 {new Date(time()).toLocaleString()}</small>}
+          </Show>
+          <Show when={!warning() && location() && card()?.job.artifact?.ref}>
+            <button type="button" disabled={busy()} onClick={() => setResult(true)}>查看结果文件</button>
+            <Show when={result()}>
+              <QueueDialog label="任务结果" detail onClose={() => setResult(false)}>
+                <SiteFiles desktop sites={[location()!]} workspace={p.workspace} result={card()!.job.artifact!.ref}
+                  fromJob leave={() => setResult(false)}/>
+              </QueueDialog>
+            </Show>
           </Show>
           <Show when={warning()}>
             <button type="button" disabled={busy()} onClick={refresh}>

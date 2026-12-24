@@ -18,6 +18,7 @@ export type StudioShellProps = {
     current: () => StudioPage;
     unavailable: (page: StudioPage) => string;
     open: (page: StudioPage) => void;
+    skills: () => void;
   };
   actions: JSX.Element; sidebarRequest: number; sidebarCloseRequest?: number; onNewSession: () => void; onCommandPalette: () => void;
   pluginNavigation?: JSX.Element;
@@ -611,9 +612,23 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
             </button>
           </div>;
         }}</For>
-        <Show when={group==='扩展'}><Show when={!props.remoteActive} fallback={
-          <button type="button" aria-disabled="true" data-hint="请在本站 Web 管理 Skills" aria-description="请在本站 Web 管理 Skills"><StudioGlyph name="skill" size={16}/>Skill Center</button>
-        }>{props.pluginNavigation}<button data-testid="skill-center-trigger" aria-label={`Skill Center，${props.skillCount} 个 Skill`} onClick={props.onOpenSkillCenter}><StudioGlyph name="skill" size={16}/>Skill Center<strong class="studio-nav-count">{props.skillCount}</strong></button></Show></Show>
+        <Show when={group === '扩展'}>
+          <Show when={!props.remoteActive}>{props.pluginNavigation}</Show>
+          <button type="button" data-testid="skill-center-trigger"
+            aria-label={props.remoteActive ? '本站 Skill Center' : `Skill Center，${props.skillCount} 个 Skill`}
+            aria-disabled={props.remoteActive && unavailable('console') ? 'true' : undefined}
+            data-hint={props.remoteActive && unavailable('console') || undefined}
+            onClick={() => {
+              if (props.remoteActive) {
+                if (unavailable('console')) return;
+                props.remotePages?.skills();
+              } else props.onOpenSkillCenter();
+              closeNavigation();
+            }}>
+            <StudioGlyph name="skill" size={16}/>Skill Center
+            <Show when={!props.remoteActive}><strong class="studio-nav-count">{props.skillCount}</strong></Show>
+          </button>
+        </Show>
       </div>}</For>
     </details></nav>
   );

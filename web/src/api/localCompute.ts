@@ -3,7 +3,6 @@ import type { Job, Location } from './compute';
 export type Context = { workspace_id: string; session_id: string };
 type Binding = Pick<Location, 'site' | 'binding'>;
 export type Link = { reference: string; target: Binding | null };
-export type Focus = Context & { reference: string; target: Binding };
 export type Card = {
   job: Job;
   reference: string;
@@ -37,14 +36,6 @@ async function invoke<T>(action: string, context: Context, signal: AbortSignal, 
 export const connections = (context: Context, signal: AbortSignal) =>
   invoke<{ links: Link[] }>('links', context, signal);
 
-export const original = (link: Link, signal: AbortSignal) =>
-  invoke<{ session: string; workspace: string }>(
-    'origin',
-    { workspace_id: '', session_id: '' },
-    signal,
-    link
-  );
-
 export const unlink = (context: Context, link: Link, signal: AbortSignal) =>
   invoke<{ detached: boolean }>('unlink', context, signal, link);
 
@@ -75,7 +66,6 @@ export async function readLink(context: Context, link: Link, signal: AbortSignal
   return row;
 }
 
-export const host = (s: Location) => new URL(s.origin).host;
 export const live = (row: Job) =>
   row.publication_state === 'pending' || !['failed', 'succeeded', 'cancelled'].includes(row.execution_state);
 

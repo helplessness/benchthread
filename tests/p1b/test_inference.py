@@ -87,6 +87,88 @@ def model(lab, monkeypatch):
     return Model(lab, monkeypatch)
 
 
+def test_site_chat_uses_provider_routing_headers_only_for_opencode(model):
+    model.rule.pop("dedicated_url")
+    for base, official in [("https://opencode.ai/inference/go/openai/v1", True),
+                           ("https://models.example.test/inference/go/openai/v1", False)]:
+        model.spec["options"]["baseURL"] = base
+        model.write()
+        assert model.submit(model.body())[-1]["type"] == "end"
+        request = model.calls[-1]
+        assert str(request.url) == base + "/chat/completions"
+        if official:
+            session = request.headers["x-opencode-session"]
+            assert session.startswith("tcode-") and len(session) == 70 and MARKER not in session
+        else:
+            assert "x-opencode-session" not in request.headers
+
+
+def test_only_deployment_can_pin_a_tunnel_endpoint(model):
+    model.rule.pop("dedicated_url")
+    url = "https://provider.example.test/v1"
+    model.spec["options"]["baseURL"] = url
+    model.write()
+    prior = model.body()
+    model.rule["tunnel_url"] = url
+    model.write()
+    model.authorize(prior, status=409)
+    assert model.submit(model.body())[-1]["type"] == "end"
+    for value in ["https://other.example.test/v1", url + "/v2", True]:
+        model.rule["tunnel_url"] = value
+        model.write()
+        model.call("/models", status=503)
+    for base in ["https://provider.example.test:8000/v1", "https://198.18.0.7/v1", "https://8.8.8.8/v1"]:
+        model.spec["options"]["baseURL"] = model.rule["tunnel_url"] = base
+        model.write()
+        model.call("/models", status=503)
+    model.spec["options"]["baseURL"] = model.rule["tunnel_url"] = url
+    model.spec["options"]["webModelService"] = "editor-service"
+    model.write()
+    model.call("/models", status=503)
+
+
+def test_tunnel_keeps_tls_hosts_and_checks_all_answers(monkeypatch):
+    from tcode_agent.providers.web_model_transport import guarded_client
+
+    async def check():
+        endpoint = "https://provider.example.test/v1/chat/completions"
+        addresses = ["198.18.0.7"]
+
+        async def resolve(*args, **kwargs):
+            return [(0, 0, 0, "", (address, 443)) for address in addresses]
+
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+        async with guarded_client(allow_loopback=False) as regular:
+            with pytest.raises(httpx.ConnectError):
+                await regular._transport._pin(httpx.Request("POST", endpoint))
+        async with guarded_client(allow_loopback=False, tunnel_endpoint=endpoint) as client:
+            pin = client._transport._pin
+            actual = await pin(httpx.Request("POST", endpoint))
+            assert actual.url.host == addresses[0]
+            assert actual.headers["Host"] == actual.extensions["sni_hostname"] == "provider.example.test"
+            for url in [endpoint.replace("provider", "other"), endpoint + "/other"]:
+                with pytest.raises(httpx.ConnectError):
+                    await pin(httpx.Request("POST", url))
+            for rejected in ["127.0.0.1", "169.254.169.254", "10.5.1.2", "::1"]:
+                addresses[:] = ["198.18.0.7", rejected]
+                with pytest.raises(httpx.ConnectError):
+                    await pin(httpx.Request("POST", endpoint))
+    asyncio.run(check())
+
+
+def test_unreachable_provider_returns_a_specific_non_replayed_receipt(model, monkeypatch):
+    def offline(_):
+        raise httpx.ConnectError("unavailable private endpoint")
+
+    monkeypatch.setattr(catalog.Target, "client", lambda _: httpx.AsyncClient(transport=httpx.MockTransport(offline)))
+    body = model.body()
+    response = model.submit(body)
+    assert response[-1]["reason_code"] == "upstream_unavailable"
+    receipt = model.call("/requests/" + body["inference_id"])
+    assert receipt["status"] == "failed" and not receipt["retryable"]
+    assert "private endpoint" not in str(response)
+
+
 def test_real_gate_stream_receipt_and_replay(model):
     m = model
     meta = m.call("/models")

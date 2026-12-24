@@ -3,7 +3,7 @@ import { workspaceStorage, namedSite, installedOwner, tellShell, pageAvailable }
 import { useClientPlatform } from './clientPlatform';
 import { getWorkdirs, type WorkdirItem } from './api/workdirs';
 import {hypothesisMapLink,type HypothesisFocus} from './api/hypothesisMap';
-import { AppLoading, LazyPanelFallback, WorkspaceInitError } from './components/WorkspaceLoading';
+import { AppLoading, LazyPanelFallback, PanelBoundary, WorkspaceInitError } from './components/WorkspaceLoading';
 import { displayWorkspacePath } from './utils/filePreview';
 import { generateId } from './utils/id';
 import { confirmAction, showFeedback } from './components/FeedbackDialog';
@@ -61,7 +61,6 @@ import { askSideQuestion, deleteSession, getSideChats, pluginPanelQuery, type Su
 // 应用入口只保留鉴权与页面骨架；会话、聊天在登录确认后加载，其他工作区
 // 在用户打开时加载，避免 Wiki、研究、CodeMirror 等功能进入初始入口。
 const ChatView = lazy(() => import('./components/ChatView'));
-import type { Focus as LocalJobFocus } from './api/localCompute';
 const MessageInput = lazy(() => import('./components/MessageInput'));
 const SessionExcerptDialog = lazy(() => import('./components/SessionExcerptDialog'));
 const SessionSwitcher = lazy(() => import('./components/SessionSwitcher'));
@@ -71,7 +70,6 @@ const CommandPalette = lazy(() => import('./components/CommandPalette'));
 const FileBrowser = lazy(() => import('./components/FileBrowser'));
 const CollaborationPanel = lazy(() => import('./components/CollaborationPanel'));
 const SideChatWorkspace = lazy(() => import('./components/SideChatWorkspace'));
-const ComputeWorkspace = lazy(() => import('./components/ComputeWorkspace'));
 const SymphonyWorkspace = lazy(() => import('./components/SymphonyWorkspace'));
 const PluginPanel = lazy(() => import('./components/PluginPanel'));
 const ArchivedSessionsModal = lazy(() => import('./components/ArchivedSessionsModal'));
@@ -94,7 +92,7 @@ const WikiSaveAnswerDialog = lazy(() => import('./components/WikiSaveAnswerDialo
 function WorkspaceSlot(props: { active: boolean; children: JSX.Element; scroll?: boolean }) {
   const [visited, setVisited] = createSignal(false);
   createEffect(() => { if (props.active) setVisited(true); });
-  return <Show when={visited()}><div class={props.scroll ? 'studio-page studio-page-scroll' : 'studio-page'} hidden={!props.active}>{props.children}</div></Show>;
+  return <Show when={visited()}><div class={props.scroll ? 'studio-page studio-page-scroll' : 'studio-page'} hidden={!props.active}><PanelBoundary>{props.children}</PanelBoundary></div></Show>;
 }
 
 type SchedulerMode = 'supervisor' | 'chain' | 'swarm' | 'auto_swarm_builder';
@@ -749,7 +747,6 @@ export default function App(props: AppProps) {
     </div>
   );
 
-  const [linkedJob, setLinkedJob] = createSignal<LocalJobFocus>();
   const navigate = (page: StudioPage, section?: SettingsSection) => {
     if (!pageAvailable(page)) return;
     if (page === 'mcp' || page === 'settings') {
@@ -1063,7 +1060,7 @@ export default function App(props: AppProps) {
         const results = await Promise.allSettled([
           listWorkflowRuns({ workdir_name: workspace }),
           namedSite ? { reviews: [] } : getPendingReviewNotices(),
-          namedSite ? { issues: [] } : getSymphonyLocalIssues(500, '', { workspaceId: workspace }),
+          getSymphonyLocalIssues(500, '', { workspaceId: workspace }),
         ]);
         if (disposed) return;
         if (results[0].status === 'fulfilled') setWorkflowAlertRuns(results[0].value.runs);
@@ -1282,7 +1279,7 @@ export default function App(props: AppProps) {
     } catch (error) { await showFeedback(error instanceof Error ? error.message : '无法打开搜索结果，请重试'); }
   };
   const stationCommand = bindWorkspace({ ready: () => workspaceInitState() === 'ready', navigation, navigate,
-    history: openHistoryModal });
+    history: openHistoryModal, skills: openSkillCenter });
   const handleStartConversation = () => {
     if (sessionStore.currentSessionId()) window.dispatchEvent(new CustomEvent('tcode-focus-composer'));
     else openSessionLauncher();
@@ -1450,16 +1447,9 @@ export default function App(props: AppProps) {
             <For each={companionTabs().filter(isPageView)}>{tab => {
               const page=()=>companionPage(tab);
               return <>
-                <WorkspaceSlot active={companionView()===tab && page()==='jobs'}><Suspense fallback={<LazyPanelFallback/>}><ComputeWorkspace desktop={isDesktop} active={companionView()===tab && page()==='jobs'}
-                  workspace={currentWorkspaceId() || ''} session={sessionStore.currentSessionId() || ''}
-                  linked={linkedJob()} clearLinked={()=>setLinkedJob()}
-                  returnTo={(session) => {
-                    setLinkedJob();
-                    void closeCompanion('page:jobs');
-                    setInspectorCloseRequest(value => value + 1);
-                    if (session !== sessionStore.currentSessionId()) void navigation.open(session);
-                  }}
-                  focus={searchRecordFocus()?.kind==='job'?searchRecordFocus():undefined}/></Suspense></WorkspaceSlot>
+                <WorkspaceSlot active={companionView()===tab && page()==='jobs'}><Suspense fallback={<LazyPanelFallback/>}><SymphonyWorkspace jobsOnly
+                  active={companionView()===tab && page()==='jobs'}
+                  focusRequest={searchRecordFocus()?.kind==='job'?searchRecordFocus():undefined}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='symphony'}><Suspense fallback={<LazyPanelFallback/>}><SymphonyWorkspace active={companionView()===tab}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='review'} scroll><Suspense fallback={<LazyPanelFallback/>}><HumanReviewPanel active={companionView()===tab} focusRequest={reviewRequest()}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='runtime-workflow'} scroll><Suspense fallback={<LazyPanelFallback/>}><WorkflowWorkspacePanel mode="temporary" active={companionView()===tab} focusRequest={workflowRequest()}/></Suspense></WorkspaceSlot>
@@ -1520,13 +1510,7 @@ export default function App(props: AppProps) {
                           onResearchTabChange={setResearchSessionTab}
                           searchFocus={searchMessageFocus()}
                         />
-                        <MessageInput onStationJob={id => {
-                          setSearchRecordFocus({kind: 'job', id, key: Date.now()}); navigate('jobs');
-                        }} onSiteJob={focus=>{
-                          if (focus) { setLinkedJob(focus); navigate('jobs'); return; }
-                          const id = sessionStore.currentSessionId();
-                          if (id) void navigation.open(id,{hydrate:true});
-                        }} onOpenSkills={openSkillCenter} onOpenModelSettings={() => navigate('settings', 'models')} />
+                        <MessageInput onOpenSkills={openSkillCenter} onOpenModelSettings={() => navigate('settings', 'models')} />
                       </Suspense>
                     </div>
                   </section>

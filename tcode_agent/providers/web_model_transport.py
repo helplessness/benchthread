@@ -57,12 +57,19 @@ def _public(address) -> bool:
     return address.is_global and not (address.is_multicast or address.is_reserved)
 
 
+# Some deployment networks resolve public names to a virtual address for
+# transparent proxying. Never infer this policy from a DNS answer alone.
+_TUNNEL_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
 class _PinnedTransport(httpx.AsyncHTTPTransport):
-    def __init__(self, *, allow_loopback: bool, probe: bool, trusted_config: bool):
+    def __init__(self, *, allow_loopback: bool, probe: bool, trusted_config: bool,
+                 tunnel_endpoint: str | None = None):
         super().__init__(trust_env=False)
         self.allow_loopback = allow_loopback
         self.probe = probe
         self.trusted_config = trusted_config
+        self.tunnel_endpoint = httpx.URL(tunnel_endpoint) if tunnel_endpoint else None
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         outbound = request if self.trusted_config else await self._pin(request)
@@ -90,7 +97,16 @@ class _PinnedTransport(httpx.AsyncHTTPTransport):
                 asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM), 5,
             )
             addresses = list(dict.fromkeys(ipaddress.ip_address(row[4][0]) for row in infos))
-            if not addresses or any(not (ip.is_loopback if local else _public(ip)) for ip in addresses):
+            # Only the exact, deployment-pinned HTTPS endpoint can use the
+            # virtual network. Still vet every answer, pin the IP and check TLS.
+            tunnel = request.url == self.tunnel_endpoint and request.url.scheme == "https" and port == 443
+
+            def allowed(ip):
+                if local:
+                    return ip.is_loopback
+                return _public(ip) or (tunnel and ip in _TUNNEL_NET)
+
+            if not addresses or not all(map(allowed, addresses)):
                 raise ValueError()
         except (OSError, ValueError, TimeoutError):
             raise httpx.ConnectError("模型地址解析失败或指向未允许的网络", request=request) from None
@@ -107,8 +123,10 @@ class _PinnedTransport(httpx.AsyncHTTPTransport):
         )
 
 
-def guarded_client(*, allow_loopback: bool, probe: bool = False, trusted_config: bool = False) -> httpx.AsyncClient:
+def guarded_client(*, allow_loopback: bool, probe: bool = False, trusted_config: bool = False,
+                   tunnel_endpoint: str | None = None) -> httpx.AsyncClient:
     return httpx.AsyncClient(
-        transport=_PinnedTransport(allow_loopback=allow_loopback, probe=probe, trusted_config=trusted_config),
+        transport=_PinnedTransport(allow_loopback=allow_loopback, probe=probe, trusted_config=trusted_config,
+                                   tunnel_endpoint=tunnel_endpoint),
         trust_env=False, follow_redirects=False,
     )

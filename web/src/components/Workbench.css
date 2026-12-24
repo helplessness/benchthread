@@ -809,20 +809,10 @@ html.studio-theme .usage-activity button[aria-pressed=true] {
 }
 
 .station-draft-preview { max-height:8dvh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--bench-text) }
-.station-chips,.station-pick,.station-job {
+.station-chips,.station-pick {
   width:var(--chat-composer-width, clamp(640px, 86%, 780px)); max-width:100%; margin:0 auto 6px;
   color:var(--bench-muted); font-size:13px; pointer-events:auto;
 }
-.station-job {
-  display:flex; align-items:center; gap:7px; padding:6px 9px; border-radius:9px;
-  background:var(--bench-hover); text-align:start; cursor:pointer;
-}
-.station-job strong { font-weight:550; color:var(--bench-text); white-space:nowrap }
-.station-job bdi { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:38%; min-width:2em }
-.station-job span { min-width:0; flex:1; line-height:1.35 }
-.station-job svg { flex:none }
-.station-job svg:last-child { margin-inline-start:auto }
-.station-job:hover,.station-job:focus-visible { color:var(--bench-text); outline:1px solid var(--bench-border) }
 .station-chips { display:flex; align-items:center; gap:6px; overflow-x:auto }
 .station-chips span { display:flex; flex:none; align-items:center; gap:4px; padding-inline:9px 2px;
   max-width:70%; border-radius:8px; background:var(--bench-hover); color:var(--bench-text) }
@@ -836,7 +826,9 @@ html.studio-theme .usage-activity button[aria-pressed=true] {
 }
 .station-pick-line,.station-pick-files>* { display:flex; gap:8px; align-items:center; width:100% }
 .station-pick-line { flex-wrap:wrap; justify-content:flex-end }
-.station-pick-line strong,.station-pick-line button:first-child:nth-last-child(3) { margin-inline-end:auto }
+.station-pick-line strong,.station-pick-hint { margin-inline-end:auto }
+.station-pick-hint { color:var(--bench-muted); font-size:12px }
+.station-pick-line [role="status"] { overflow-wrap:anywhere }
 .station-pick-files { min-width:0; max-height: min(18dvh,160px); overflow:auto; overscroll-behavior:contain }
 .station-pick-files>* { justify-content:space-between; min-height:26px }
 .station-pick-files span { flex:none; font-size:12px; color:var(--bench-muted) }

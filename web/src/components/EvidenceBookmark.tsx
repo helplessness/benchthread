@@ -1,6 +1,7 @@
 import {createSignal, createEffect, onCleanup, on, Show} from 'solid-js';
 import {evidenceCenter} from '../api/paperWiki';
 import {openEvidenceLibrary} from '../utils/wikiNavigation';
+import { namedSite, capabilities } from '../siteSession';
 import './EvidenceBookmark.css';
 
 // A source pane may render hundreds of citations. Coalesce status reads per
@@ -34,6 +35,7 @@ export default function EvidenceBookmark(props:{
   workspace:string; id:string; saved?:boolean; compact?:boolean; origin?:'chat'|'wiki'|'library';
   capture?:{doc_id:string;kind:'chunk'|'fact';ref:string};
 }) {
+  const available = !namedSite || (!!capabilities()?.wiki && !props.capture);
   const [saved,setSaved] = createSignal(false);
   const [busy,setBusy] = createSignal(false);
   const [error,setError] = createSignal('');
@@ -43,7 +45,7 @@ export default function EvidenceBookmark(props:{
     setSaved(Boolean(marked));
     setError('');
     setBusy(false);
-    const stop = marked === undefined ? lookup(workspace,id,v=>{if(!changed) setSaved(v);}) : undefined;
+    const stop = available && marked === undefined ? lookup(workspace,id,v=>{if(!changed) setSaved(v);}) : undefined;
     const sync = (e:Event)=>{
       const d = (e as CustomEvent<BookmarkEvent>).detail;
       if (d.workspace===workspace && d.evidence_id===id) {changed=true; setSaved(d.saved);}
@@ -65,14 +67,14 @@ export default function EvidenceBookmark(props:{
     } finally { if (seq===version) setBusy(false); }
   }
   return <span class="ev-pin">
-    <button type="button" disabled={busy()} aria-label={saved()?'取消收藏证据':'收藏证据'} aria-pressed={saved()}
-      title={saved()?'取消收藏，不删除原证据':'收藏到证据库，不复制文件'} onClick={()=>void toggle()}>
+    <button type="button" disabled={!available || busy()} aria-label={saved()?'取消收藏证据':'收藏证据'} aria-pressed={saved()}
+      title={!available ? '本站未启用此项收藏' : saved()?'取消收藏，不删除原证据':'收藏到证据库，不复制文件'} onClick={()=>void toggle()}>
       <svg width="17" height="17" viewBox="0 0 20 20" fill={saved()?'currentColor':'none'} aria-hidden="true">
         <path stroke="currentColor" stroke-linejoin="round" stroke-width="1.6" d="M5 2.8h10a1 1 0 0 1 1 1V18l-6-4-6 4V3.8a1 1 0 0 1 1-1Z"/>
       </svg>
       <Show when={!props.compact}>{saved()?'已收藏':'收藏'}</Show>
     </button>
-    <Show when={props.origin && (!props.capture || saved())}>
+    <Show when={available && props.origin && (!props.capture || saved())}>
       <button type="button" onClick={()=>openEvidenceLibrary({evidenceId:props.id,workspace:props.workspace,origin:props.origin})}>证据库 ↗</button>
     </Show>
     <Show when={error()}><small role="alert">{error()}</small></Show>

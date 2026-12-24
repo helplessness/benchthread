@@ -472,6 +472,8 @@ class Station:
             if isinstance(actor, Client):
                 spec["client_id"] = actor.client_id
             if session is not None:
+                from ..session_lifecycle import _SESSION_DELETE_PENDING
+                require(session not in _SESSION_DELETE_PENDING, 409, "version_conflict")
                 _, spec["session"] = session_link(actor, session)
             db.execute(
                 """INSERT INTO station_request VALUES(
@@ -585,6 +587,8 @@ class Station:
             submitted_via="integration" if spec.get("client_id") else "desktop" if spec["device"] or spec.get("via_studio") else "web",
             accepted_at=datetime.fromtimestamp(row["accepted_ms"] / 1000, timezone.utc).isoformat(),
             target_label=spec["target"]["label"],
+            target_server=spec["target"].get("server", row["target_id"]),
+            target_tool=spec["target"]["tool"],
             time_limits=spec["limits"],
             allowed_actions=[],
             origin_ref=spec["request"]["origin_ref"],
@@ -641,7 +645,13 @@ class Station:
                 result["result_available"] = False
         return result
 
-    def jobs(self, actor, *, q="", after=0, limit=30):
+    def can_dismiss(self, row):
+        return bool(self.enabled and self.gateway and not self.paused
+                    and row["execution_state"] in TERMINAL and row["queue_state"] == "done"
+                    and row["check_state"] == "known" and row["handoff_state"] == "finished"
+                    and row["publication_state"] != "pending")
+
+    def jobs(self, actor, *, q="", after=0, limit=30, board=None):
         scope = subject(actor)
         require(not isinstance(actor, Client), 403, "forbidden")
         registry = Catalog()
@@ -649,22 +659,41 @@ class Station:
         if not allowed:
             return dict(jobs=[], next=None)
         marks = ",".join("?" for _ in allowed)
+        # Apply the board scope before pagination. Only the existing Web
+        # session route may request these links, never a public API parameter.
+        filters, params = [], []
+        if board is not None:
+            workspace, sessions = board
+            base = "json_extract(r.approved_spec_ref,'$.session."
+            filters.append(base + "session_id') IS NOT NULL")
+            filters.append("NOT EXISTS (SELECT 1 FROM station_board_dismissal b WHERE b.execution_id=r.execution_id)")
+            if workspace:
+                filters.append(base + "workspace_id')=?")
+                params.append(workspace)
+            if sessions:
+                filters.append(base + "session_id') IN (" + ",".join("?" for _ in sessions) + ")")
+                params.extend(sessions)
+        extra = "".join(" AND " + clause for clause in filters)
         query = (
             JOIN
             + f"""WHERE r.instance_id=? AND r.tenant_id=? AND r.user_id=? AND r.authority_ref=?
                 AND r.protected=1 AND r.target_id IN ({marks}) AND (?=0 OR r.rowid<?)
                 AND (instr(r.request_id,?) OR instr(r.execution_id,?) OR instr(r.target_id,?)
                   OR instr(json_extract(r.approved_spec_ref,'$.target.label'),?))
-                ORDER BY r.rowid DESC LIMIT ?"""
+                {extra} ORDER BY r.rowid DESC LIMIT ?"""
         )
         with self.store.open() as db:
             rows = db.execute(
-                query, (*scope, authority(scope), *allowed, after, after, q, q, q, q, limit + 1)
+                query, (*scope, authority(scope), *allowed, after, after, q, q, q, q, *params, limit + 1)
             ).fetchall()
             jobs = []
             for item in rows[:limit]:
                 self.store.verify(db, item["execution_id"])
-                jobs.append(self.view(dict(item), actor, registry))
+                job = self.view(dict(item), actor, registry)
+                if board is not None:
+                    job["session"] = json.loads(item["approved_spec_ref"])["session"]
+                    job["board_delete"] = self.can_dismiss(item)
+                jobs.append(job)
             cursor = (
                 db.execute(
                     "SELECT rowid FROM station_request WHERE execution_id=?", (jobs[-1]["execution_id"],)
@@ -674,24 +703,31 @@ class Station:
             )
         return dict(jobs=jobs, next=cursor)
 
+    @staticmethod
+    def event_page(db, row, cursor):
+        """Project events from the same authorized read transaction as the job."""
+        key, revision = row["execution_id"], row["revision"]
+        require(cursor <= revision, 409, "cursor_invalid")
+        records = [
+            json.loads(r[0])
+            for r in db.execute(
+                """SELECT event FROM station_event WHERE
+          execution_id=? AND revision>? ORDER BY revision LIMIT 100""",
+                (key, cursor),
+            )
+        ]
+        require(
+            [r["revision"] for r in records]
+            == list(range(cursor + 1, min(cursor + 100, revision) + 1)),
+            409,
+            "cursor_invalid",
+        )
+        return records
+
     def events(self, actor, key, cursor):
         with self.store.open() as db:
             row = self.read(db, actor, key)
-            require(cursor <= row["revision"], 409, "cursor_invalid")
-            records = [
-                json.loads(r[0])
-                for r in db.execute(
-                    """SELECT event FROM station_event WHERE
-              execution_id=? AND revision>? ORDER BY revision LIMIT 100""",
-                    (key, cursor),
-                )
-            ]
-            require(
-                [r["revision"] for r in records]
-                == list(range(cursor + 1, min(cursor + 100, row["revision"]) + 1)),
-                409,
-                "cursor_invalid",
-            )
+            records = self.event_page(db, row, cursor)
             return dict(events=records, event_cursor=cursor + len(records))
 
     def action(self, actor, key, op, action: Action | None = None):

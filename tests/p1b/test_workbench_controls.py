@@ -128,6 +128,106 @@ def test_web_queue_only_when_same_live_owner_and_one_receipt(lab, monkeypatch):
         assert len(GuidanceSQLiteStore.list_for_session(session_id=sid, owner=owner, workdir=root)) == 1
 
 
+def test_basic_lab_steers_and_queues_plain_text_only_on_the_owning_live_turn(lab, monkeypatch):
+    import json
+    from tcode_agent.maintenance.runtime import background_allowed
+    from tcode_agent.server import site_turns, site_identity
+    from tcode_agent.session.manager import SessionManager
+    from tcode_agent.runtime.guidance import GuidanceSafePoint
+    a, d, sel = linked(lab)
+    sid = sel["session_id"]
+    capabilities = a.get("auth/context")["capabilities"]
+    assert capabilities["chat_guidance"] and not capabilities["execution"] and not background_allowed()
+    meta = dict(tenant_id=a.tid, user_id=a.uid, workspace_id="demo")
+    with signed(a), monkeypatch.context() as patch:
+        patch.setitem(ServerState.sessions, sid, meta)
+        patch.setitem(ServerState.agents, sid, SimpleNamespace(_engine=SimpleNamespace(_active_guidance_turn_id="live")))
+        patch.setitem(ServerState.turn_tasks, sid, SimpleNamespace(done=lambda: False))
+        patch.setitem(ServerState._running, sid, True)
+        session = asyncio.run(SessionManager.get(sid))
+        chain = site_turns.ForegroundGuidance(session, meta, site_identity.principal.get())
+        owned = dict(session_id=sid, owner=chain.owner, workdir=chain.workdir)
+        live = dict(**owned, turn_id="live", owner_id="one")
+        GuidanceSQLiteStore.register_turn_owner(**live, phase="running", lease_seconds=60)
+        ui = d.client.get(f"/api/chat/guidance/{sid}", headers=d.headers)
+        assert ui.json()["active_turn_id"] == "live"
+        message = dict(session_id=sid, client_request_id="first", message="plain text",
+                       target_turn_id="live", mode="steer")
+        for change in (dict(file_refs=[{}]), dict(cancel_descendants=True), dict(outcome_contract={"kind":1})):
+            a.call("chat/guide", status=400, **(message | change))
+        a.call("chat/guide", status=409, **(message | {"target_turn_id":"expired"}))
+        accepted = d.client.post("/api/chat/guide", headers=d.headers, json=message)
+        assert accepted.status_code == 202 and accepted.json()["guidance_status"] == "pending"
+        [item] = GuidanceSQLiteStore.claim_for_turn(**live, safe_point=GuidanceSafePoint.BEFORE_FINALIZE)
+        assert item.message == "plain text"
+        active = GuidanceSQLiteStore.mark_applying(items=[item], owner=chain.owner, workdir=chain.workdir)
+        GuidanceSQLiteStore.mark_applied(items=active, owner=chain.owner, workdir=chain.workdir, effect="in_turn")
+        follow = dict(message, client_request_id="second", mode="queue", message="one follow-up")
+        accepted = a.call("chat/guide", status=202, **follow)
+        assert a.call("chat/guide", **follow)["guidance_id"] == accepted["guidance_id"]
+        assert asyncio.run(chain.next_frame({})) is None
+        GuidanceSQLiteStore.fence_completion(**live, expected_version=None)
+        assert not GuidanceSQLiteStore.claim_next_queue(**owned, owner_id="worker", new_turn_id="other")
+        previous = dict(model="station-model", site_attachments=[{"ref":"private"}], file_refs=["x"],
+                        selected_skills=["prior"], saved_draft_revision=7, permission_mode="full")
+        frame = json.loads(asyncio.run(chain.next_frame(previous)))
+        assert frame["message"] == follow["message"] and frame["model"] == previous["model"]
+        assert not (set(previous) - {"model"}) & set(frame)
+        op = site_turns.prepare(session, frame)
+        asyncio.run(op.admit(session, chain.message_id, frame["message"],
+                             dict(tenant_id=a.tid, user_id=a.uid, workspace_id="demo")))
+        asyncio.run(chain.admitted())
+        assert not asyncio.run(chain.next_frame(previous))
+        assert all(item.status.value == "applied" for item in GuidanceSQLiteStore.list_for_session(**owned))
+        asyncio.run(chain.close())
+        assert "site_chat_run" not in meta and not background_allowed()
+
+
+def test_lost_site_chat_settles_only_its_own_messages_and_never_replays(lab, monkeypatch):
+    from tcode_agent.server import site_turns, site_identity
+    from tcode_agent.session.manager import SessionManager
+
+    a, _, sel = linked(lab)
+    sid = sel["session_id"]
+    meta = dict(tenant_id=a.tid, user_id=a.uid, workspace_id="demo")
+    with signed(a), monkeypatch.context() as patch:
+        patch.setitem(ServerState.sessions, sid, meta)
+        patch.setitem(ServerState.agents, sid, SimpleNamespace(_engine=SimpleNamespace(_active_guidance_turn_id="live")))
+        patch.setitem(ServerState.turn_tasks, sid, SimpleNamespace(done=lambda: False))
+        session = asyncio.run(SessionManager.get(sid))
+        chain = site_turns.ForegroundGuidance(session, meta, site_identity.principal.get())
+        owned = dict(session_id=sid, owner=chain.owner, workdir=chain.workdir)
+        GuidanceSQLiteStore.register_turn_owner(**owned, turn_id="live", owner_id="one",
+                                                 phase="running", lease_seconds=60)
+        message = dict(session_id=sid, client_request_id="prior", message="one",
+                       target_turn_id="live", mode="queue")
+        a.call("chat/guide", status=202, **message)
+        replacement = site_turns.ForegroundGuidance(session, meta, site_identity.principal.get())
+        a.call("chat/guide", status=409, **message)
+        a.call("chat/guide", status=202, **(message | {"client_request_id":"later"}))
+        asyncio.run(chain.close())
+        assert meta["site_chat_run"] == replacement.run
+        prior, later = GuidanceSQLiteStore.list_for_session(**owned)
+        assert prior.failure_code == "expired_turn_unapplied" and later.status.value == "pending"
+        assert GuidanceSQLiteStore.expire_site_foreground(workdir=chain.workdir, run_id=None) == 1
+        assert GuidanceSQLiteStore.expire_site_foreground(workdir=chain.workdir, run_id=None) == 0
+        assert all(item.status.value == "failed" for item in GuidanceSQLiteStore.list_for_session(**owned))
+        assert not GuidanceSQLiteStore.claim_next_queue(**owned, owner_id="worker", new_turn_id="other")
+        asyncio.run(replacement.close())
+
+
+def test_close_sessions_drains_accepted_deletions(monkeypatch):
+    from tcode_agent.server.app import _close_sessions, _SESSION_DELETE_TASKS
+
+    async def check():
+        removal = asyncio.create_task(asyncio.sleep(0))
+        monkeypatch.setitem(_SESSION_DELETE_TASKS, "closing", removal)
+        await _close_sessions(set(ServerState.sessions) | set(ServerState.agents))
+        assert removal.done() and not removal.cancelled()
+
+    asyncio.run(check())
+
+
 def test_session_menu_uses_web_contract_and_never_deletes_other_users_or_busy_turns(lab, monkeypatch):
     import time
     from contextlib import closing

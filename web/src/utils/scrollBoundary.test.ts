@@ -1,7 +1,23 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { passVerticalScrollToParent } from './scrollBoundary';
+import { followsChatBottom, passVerticalScrollToParent } from './scrollBoundary';
 
 afterEach(() => vi.unstubAllGlobals());
+
+it('keeps following when a queued turn grows before the last automatic scroll event', () => {
+  const pane = { scrollTop: 59, clientHeight: 783, scrollHeight: 842 };
+  const followedTop = pane.scrollTop;
+  expect(followsChatBottom(pane)).toBe(true);
+  pane.scrollHeight = 1055;
+  expect(followsChatBottom(pane, followedTop)).toBe(true);
+  expect(followsChatBottom(pane)).toBe(false);
+});
+
+it('leaves a reader in place after a small upward scroll and resumes at the bottom', () => {
+  const pane = { scrollTop: 52, clientHeight: 783, scrollHeight: 842 };
+  expect(followsChatBottom(pane, 59)).toBe(false);
+  pane.scrollTop = 58.5;
+  expect(followsChatBottom(pane)).toBe(true);
+});
 
 it('hands off at both edges, preserves nested scrolling, zoom and wheel units', () => {
   const outer = { parentElement: null, scrollTop: 100, clientHeight: 200, scrollHeight: 900, scrollBy: vi.fn() };

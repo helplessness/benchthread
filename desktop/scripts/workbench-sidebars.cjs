@@ -224,7 +224,7 @@ module.exports = async function exerciseSidebars({win,wc,run,until,box,visible,c
       .filter(el=>el.getClientRects().length && el.getBoundingClientRect().height > 46).map(el=>el.textContent));
     assert.deepEqual(stacked,[],'Stacked buttons in '+label);
     if (label==='结果审查' || label==='远程计算') {
-      await click('.studio-context .bench-panel-head .bench-primary','打开列表');
+      await click('.studio-context .bench-panel-head .bench-primary',label==='远程计算'?'打开看板':'打开列表');
       const dialog = 'dialog.bench-queue-dialog[open]';
       await visible(dialog);
       await noXOverflow(dialog+',.bench-queue-meta');

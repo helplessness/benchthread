@@ -5,7 +5,7 @@ from uuid import uuid4
 import pytest
 
 from test_devices import Device
-from test_workspace_page import approved, context, page
+from test_workspace_page import signed_in, context, page
 from test_site_workflows import signed
 from test_surface import start
 from tcode_agent.server import site_turns
@@ -14,7 +14,7 @@ from tcode_agent.session.manager import SessionManager
 
 
 def desktop(site, web):
-    d = approved(site, web)
+    d = signed_in(site, web)
     d.headers = context(d, page(d))
     return d
 
@@ -34,6 +34,33 @@ def detail(d, sid):
     r = d.client.get("/api/sessions/" + sid, headers=d.headers)
     assert r.status_code == 200, r.text[:120]
     return r.json()
+
+
+def test_session_list_shows_a_receipt_but_does_not_override_a_failed_check(monkeypatch):
+    from types import SimpleNamespace
+    from tcode_agent.server import site_history
+    from tcode_agent.types import ToolCall, ToolState
+
+    monkeypatch.setattr(site_history, "configured", lambda: True)
+    validation = {"validator": "terminal_fallback", "verification_status": "UNVERIFIED"}
+    turn = dict(user_message_id="question", assistant_message_id="action",
+                extra=dict(outcome_status="blocked", outcome_validation=validation))
+    call = ToolCall("mcp_job-protocol-mcp_submit_job", "tool", {}, state=ToolState.COMPLETED,
+                    metadata=dict(accepted_async=True, execution_id="exec-" + "f" * 32))
+    message = SimpleNamespace(role="assistant", tool_calls=[call], id="action", parent_id="question")
+    session = SimpleNamespace(metadata={"last_turn": turn}, messages=[message])
+    assert site_history.list_outcome(session) == "submitted"
+    assert turn["extra"]["outcome_status"] == "blocked"
+    assert site_history.list_outcome(session, "failed") == "failed"
+    validation["needs_user_confirmation"] = True
+    assert site_history.list_outcome(session) == "blocked"
+    turn["extra"]["outcome_validation"] = ["invalid"]
+    assert site_history.list_outcome(session) == "blocked"
+    turn["extra"]["outcome_validation"] = validation
+    validation.clear()
+    validation.update(validator="terminal_fallback")
+    message.parent_id = "other"
+    assert site_history.list_outcome(session) == "blocked"
 
 
 def test_new_grant_only_and_same_name_account_boundary(lab):
@@ -114,8 +141,10 @@ def test_only_matching_committed_user_row_clears_text(lab):
     assert detail(d, sid)["messages"][0]["content"] == "exact"
     assert web.get("sessions/" + sid)["messages"][0]["content"] == "exact"
 
-def test_two_libraries_recheck_identity_and_generation(lab):
-    from test_assets import seed
+def test_two_libraries_recheck_identity_and_generation(lab, monkeypatch):
+    from test_assets import seed, context
+    from tcode_agent.research.knowledge_search import KnowledgeSearch
+    experience_refs = []
     a = lab.owner()
     a.create("b@example.test")
     b = lab.web("b@example.test")
@@ -131,17 +160,78 @@ def test_two_libraries_recheck_identity_and_generation(lab):
             path = workdirs.verified_site_path(web.tid, web.uid, "demo")
             assert device.client.get("/api/evidence/evidence-one?workdir_name=demo", headers=device.headers).status_code == 404
             assert not (path / ".tcode/evidence/evidence.sqlite3").exists()
-            seed(lab.root, path, label)
+            xid, refs = seed(lab.root, path, label)
+            search = KnowledgeSearch(**context(path), personal_notes=True)
+            data = search._source("experience", xid)
+            experience_refs.append(search._reference("experience", xid, "", data["content_hash"], pin=data))
+        query = dict(workspace_id="demo", session_id=selected["session_id"])
+        note = dict(query, kind="knowledge", id=experience_refs[-1])
+        result = web.call("evidence/resolve", **note)
+        assert result["state"] == "available" and label in result["content"]
+        native = device.client.post("/api/evidence/resolve", headers=device.headers, json=note)
+        assert native.status_code == 200 and native.json() == result
+        if len(experience_refs) > 1:
+            assert web.call("evidence/resolve", **(note | {"id":experience_refs[0]})) == {"state":"forbidden"}
+        wiki = dict(query, kind="knowledge", id=refs[0])
+        with monkeypatch.context() as patch:
+            patch.setenv("TCODE_SITE_WIKI", "1")
+            assert web.call("evidence/resolve", **wiki)["state"] == "available"
+            patch.delenv("TCODE_SITE_WIKI")
+            assert web.call("evidence/resolve", **wiki) == {"state":"missing"}
+        for kind, key in (("evidence", "evidence-one"), ("knowledge", refs[1])):
+            body = dict(query, kind=kind, id=key)
+            browser = web.call("evidence/resolve", **body)
+            native = device.client.post("/api/evidence/resolve", headers=device.headers, json=body)
+            assert native.status_code == 200 and label in native.text
+            assert browser["state"] == native.json()["state"] == "available"
+            assert browser["content"] == native.json()["content"]
+            assert browser["content"].startswith(label + " excerpt")
+            assert str(lab.root) not in native.text
+        web.call("evidence/maintenance", status=403, workspace_id="demo")
+        web.get("evidence/evidence-one", 403)
         devices.append((device, selected, label))
     for device, selected, label in devices:
         res = device.client.get("/api/evidence/evidence-one?workdir_name=demo", headers=device.headers)
         assert res.status_code == 200 and label in res.text
         assert all(other_label not in res.text for _, _, other_label in devices if label != other_label)
+        other = next(fields for _, fields, name in devices if name != label)
+        body = dict(kind="evidence", id="evidence-one", workspace_id="demo", session_id=other["session_id"])
+        response = device.client.post("/api/evidence/resolve", headers=device.headers, json=body)
+        assert response.status_code == 404 and label not in response.text
         do(device, 409, action="draft", **{**selected, "generation": 233})
     d, fields, _ = devices[0]
     a.call("devices/" + d.device, "DELETE")
     assert d.client.get("/api/evidence/evidence-one?workdir_name=demo", headers=d.headers).status_code == 401
     do(d, 401, action="draft", **fields)
+
+
+def test_site_evidence_center_limits_actions_to_own_project(sites):
+    from test_assets import seed
+    from tcode_agent.server import workdirs
+
+    with sites(TCODE_SITE_WIKI="1") as site:
+        owner = site.owner()
+        owner.create("friend@example.test")
+        peer = site.web("friend@example.test")
+        for who, text in ((owner, "orchard"), (peer, "forest")):
+            start(site, who)
+            with signed(who):
+                seed(site.root, workdirs.verified_site_path(who.tid, who.uid, "demo"), text)
+        base = "paper-wiki/evidence-center/"
+        item = dict(workspace_id="demo", evidence_id="evidence-one")
+        lookup = dict(workspace_id="demo", ids=["evidence-one"])
+        assert not owner.call(base + "saved", **lookup)
+        owner.call(base + "bookmark", source_id="foreign", saved=True, status=403, **item)
+        assert owner.call(base + "bookmark", saved=True, **item)["saved"]
+        assert owner.call(base + "saved", **lookup) == ["evidence-one"]
+        assert not peer.call(base + "saved", **lookup)
+        assert owner.call(base + "list", workspace_id="demo", saved_only=True)["total"] == 1
+        assert peer.call(base + "list", workspace_id="demo", saved_only=True)["total"] == 0
+        assert "orchard" in str(owner.call(base + "detail", **item))
+        assert "orchard" not in str(peer.call(base + "detail", **item))
+        for action in ("repair", "status", "sync", "capture"):
+            owner.call(base + action, status=403, **item)
+        assert not owner.call(base + "bookmark", saved=False, **item)["saved"]
 
 
 def test_relocated_site_replays_each_owner_without_authorizing_a_user(sites, monkeypatch):

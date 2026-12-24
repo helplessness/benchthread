@@ -1,4 +1,5 @@
-import { workspaceStorage } from '../siteSession';
+import { namedSite, workspaceStorage } from '../siteSession';
+import { handoff, handoffText } from '../api/compute';
 import { showFeedback, confirmAction } from './FeedbackDialog';
 import { For, Show, createMemo, createSignal, on, onCleanup, createEffect } from 'solid-js';
 import { QueueDialog, QueueToolbar } from './PanelToolbar';
@@ -24,7 +25,9 @@ export const issueStateLabel = (state?: string, issue?: SymphonyLocalIssue) => {
   if (issue?.workspace?.recovery?.state === 'submission_unknown') return '提交状态待核对';
   if (issue?.workspace?.transfer_state === 'retry_wait') return '状态待核对';
   if (issue?.workspace?.transfer_state === 'downloading') return '计算完成 · 正在保存';
-  if (issue?.workspace?.cancellation?.state === 'pending') return '取消待确认 · 自动重试';
+  if (issue?.workspace?.cancellation?.state === 'pending') {
+    return issue.workspace.job_ref?.broker === 'tcode-site' ? '取消待确认' : '取消待确认 · 自动重试';
+  }
   if (issue?.workspace?.recovery?.state === 'retry_wait' && !['done','completed','closed','failed','cancelled','canceled'].includes(String(state).toLowerCase())) return '状态待核对';
   const normalized = String(state || '').trim().toLowerCase();
   if (isDispatchingSubmission(issue)) return '派发中 · 尚未取得远端受理回执';
@@ -125,16 +128,36 @@ function saveAnnouncedIssueKeys(keys: Set<string>) {
 
 export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: boolean; focusRequest?: {id: string; key: number}} = {}) {
   const [issues, setIssues] = createSignal<SymphonyLocalIssue[]>([]);
+  const [readError, setReadError] = createSignal(false);
+  const [verifiedAt, setVerifiedAt] = createSignal(0);
+  const [now, setNow] = createSignal(Date.now());
+  let listing = 0;
+  let refreshing = false;
+  onCleanup(() => { listing++; });
+  createEffect(() => {
+    if (!issues().some(issue => issue.workspace?.handoff) || !pageVisible()) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    onCleanup(() => clearInterval(timer));
+  });
+  const hint = (issue: SymphonyLocalIssue) => {
+    const proof = issue.workspace?.handoff;
+    if (!proof || issue.workspace?.cancellation?.state === 'pending') return '';
+    const stale = !verifiedAt() || now() < verifiedAt() || now() - verifiedAt() >= 9000 || !pageVisible();
+    return handoffText(handoff(proof, { stale }, now()));
+  };
   const [issueSnapshot, setIssueSnapshot] = createSignal('');
   const [total, setTotal] = createSignal(0);
+  const [partial, setPartial] = createSignal(false);
   const [loading, setLoading] = createSignal(false);
   const [expandedIssue, setExpandedIssue] = createSignal<string | null>(null);
   const [selectedIssueModal, setSelectedIssueModal] = createSignal<SymphonyLocalIssue | null>(null);
   createEffect(on(() => props.focusRequest, request => {
     if (!request) {setSelectedIssueModal(null);return;}
     const workspace = currentWorkspaceId();
+    if (namedSite) setIssueFilterMode('workspace');
     void getSymphonyLocalIssues(10, '', {workspaceId: workspace, query: request.id}).then(data => {
       if (props.focusRequest?.key !== request.key || currentWorkspaceId() !== workspace) return;
+      if (data.unavailable) { void showFeedback('暂时无法读取原任务，请稍后重试。'); return; }
       const issue = data.issues.find(item => item.id === request.id || item.identifier === request.id);
       setSelectedIssueModal(issue ?? null);
       if (!issue) void showFeedback('当前工作区找不到这条任务记录，可能已被删除。');
@@ -151,6 +174,8 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
   const [autoRefresh, setAutoRefresh] = createSignal(true);
   const [workspaceBrowserOpen, setWorkspaceBrowserOpen] = createSignal(false);
   const [issuePanelOpen, setIssuePanelOpen] = createSignal(false);
+  // Once full size, keep scope controls in place through reloads and empty filters.
+  const compactPanel = createMemo((compact: boolean) => !issuePanelOpen() || (compact && !issues().length), true);
   const [activeTasksOpen, setActiveTasksOpen] = createSignal(true);
   const [issueFilterMode, setIssueFilterMode] = createSignal<IssueFilterMode>('workspace');
   const [lastUpdatedAt, setLastUpdatedAt] = createSignal<string>('');
@@ -174,7 +199,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
 
   const toggleIssueSelection = (issue: SymphonyLocalIssue) => {
     const key = issueKey(issue);
-    if (!key) return;
+    if (!key || !canSelect(issue)) return;
     setSelectedIssueKeys((current) => {
       const next = new Set(current);
       if (next.has(key)) {
@@ -189,7 +214,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
   const selectVisibleIssues = () => {
     setSelectedIssueKeys(
       new Set(
-        issues()
+        selectableIssues()
           .map(issueKey)
           .filter(Boolean)
           .slice(0, BATCH_DELETE_LIMIT),
@@ -222,7 +247,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
 
     const notice: CompletionNotice = {
       key,
-      title: String(issue.title || '异步任务已完成').trim(),
+      title: String(issue.title || '异步任务').trim(),
       summary,
       state: String(issue.state || '').trim(),
     };
@@ -254,27 +279,16 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
     completionNoticeTimers.clear();
   });
 
-  const currentWorkspaceId = () => {
+  const currentWorkspaceId = createMemo(() => {
     const session = sessionStore.currentSession();
-    const explicit = String(session?.workdir_name || '').trim();
+    const explicit = String((namedSite && session?.workspace_id) || session?.workdir_name || '').trim();
     if (explicit) return explicit;
     const workdir = String(session?.workdir || '').trim().replace(/\/+$/, '');
     return workdir ? workdir.split('/').pop() || '' : '';
-  };
+  });
 
-  const syncVisibleSessionIds = async (options: { includePersisted?: boolean } = {}) => {
-    if (!pageVisible()) {
-      return visibleSessionIds();
-    }
-    const includePersisted = Boolean(options.includePersisted);
-    const currentSessionId = sessionStore.currentSessionId();
-    if (!currentSessionId) {
-      if (visibleSessionIds().size > 0) {
-        setVisibleSessionIds(new Set<string>());
-      }
-      return new Set<string>();
-    }
-
+  const relatedSessions = async (currentSessionId: string) => {
+    if (!currentSessionId) return new Set<string>();
     const nextVisible = new Set<string>([currentSessionId]);
     for (const subagent of sessionStore.subagentStates()) {
       if (subagent.parent_session_id === currentSessionId && subagent.session_id) {
@@ -282,22 +296,12 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
       }
     }
 
-    if (includePersisted) {
-      try {
-        const subagents = await getSubagents(currentSessionId);
-        for (const item of subagents) {
-          if (item.session_id) nextVisible.add(item.session_id);
-        }
-      } catch (e) {
-        console.error('Failed to sync visible Symphony session ids:', e);
+    try {
+      for (const item of await getSubagents(currentSessionId)) {
+        if (item.session_id) nextVisible.add(item.session_id);
       }
-    }
-
-    const currentVisible = visibleSessionIds();
-    const sameSize = currentVisible.size === nextVisible.size;
-    const sameValues = sameSize && Array.from(nextVisible).every((item) => currentVisible.has(item));
-    if (!sameValues) {
-      setVisibleSessionIds(nextVisible);
+    } catch (e) {
+      console.error('Failed to sync visible Symphony session ids:', e);
     }
     return nextVisible;
   };
@@ -305,7 +309,6 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
 
 
   const formatIssueChatSummary = (issue: SymphonyLocalIssue) => {
-    const state = String(issue.state || '已完成').trim();
     const formatted = formatAsyncResultSummary(
       issue.result_summary,
       issue.error_summary,
@@ -314,12 +317,8 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
       return formatted.text;
     }
 
-    const fallback = formatted.text || '(无摘要)';
-    const firstBlock = fallback.split(/Found \d+ MCP server\(s\)/, 1)[0].trim();
-    return [
-      `任务状态: ${state}`,
-      firstBlock || fallback,
-    ].filter(Boolean).join('\n');
+    const text = formatted.text.split(/Found \d+ MCP server\(s\)/, 1)[0].trim();
+    return text === issueStateLabel(issue.state, issue) ? '' : text;
   };
 
   const selectedFinalResult = createMemo(() => {
@@ -559,15 +558,21 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
     return [tool, taskType].filter(Boolean).join('.') || String(issue.title || '异步 MCP 任务').trim();
   };
 
-  const isDeletableIssue = (state?: string) => {
-    const normalized = String(state || '').toLowerCase();
-    return normalized === 'done' || normalized === 'completed' || normalized === 'closed' || normalized === 'failed' || normalized === 'cancelled' || normalized === 'canceled' || normalized === 'duplicate';
+  // Owner-bound jobs use the runtime cancel button in JobWorkspacePanel.
+  // The local tracker controls only apply to tracker records.
+  const trackerActions = (issue?: SymphonyLocalIssue | null) =>
+    !namedSite && !!issue && issue.workspace?.job_ref?.broker !== 'tcode-site';
+  const canDelete = (issue?: SymphonyLocalIssue | null) => {
+    if (!issue) return false;
+    if (trackerActions(issue)) return isTerminalIssue(issue.state)
+      || issue.state?.toLowerCase() === 'duplicate' || isUnresolvedSubmission(issue);
+    return namedSite && issue.workspace?.job_ref?.broker === 'tcode-site'
+      && isTerminalIssue(issue.state) && issue.workspace.action_policy?.delete === true;
   };
-
-  const isCancellableIssue = (state?: string) => {
-    const normalized = String(state || '').toLowerCase();
-    return normalized !== 'done' && normalized !== 'completed' && normalized !== 'closed' && normalized !== 'failed' && normalized !== 'cancelled' && normalized !== 'canceled' && normalized !== 'duplicate';
-  };
+  // Only local tracker batches may stop active jobs as part of deletion.
+  const canSelect = (issue: SymphonyLocalIssue) => trackerActions(issue) || canDelete(issue);
+  const selectableIssues = createMemo(() => issues().filter(canSelect));
+  const isCancellableIssue = (state?: string) => !isTerminalIssue(state) && state?.toLowerCase() !== 'duplicate';
 
   const extractSessionIdFromDescription = (description?: string) => {
     const text = String(description || '');
@@ -617,42 +622,52 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
     setObservedIssueTerminalState(nextTerminalState);
   };
 
-  const loadIssues = async (options: { silent?: boolean; visibleIds?: Set<string> } = {}) => {
-    if (!pageVisible()) {
-      return;
-    }
-    const silent = Boolean(options.silent);
+  const loadIssues = async ({ silent = false, refreshSessions = false } = {}) => {
+    if (!pageVisible()) return;
+    const turn = ++listing;
+    refreshing = true;
+    const currentSessionId = sessionStore.currentSessionId() || '';
+    const workspace = currentWorkspaceId();
+    const filterMode = issueFilterMode();
+    const current = () => turn === listing && currentSessionId === (sessionStore.currentSessionId() || '')
+      && workspace === currentWorkspaceId() && filterMode === issueFilterMode();
     if (!silent) setLoading(true);
     try {
-      const currentSessionId = sessionStore.currentSessionId();
-      if (!currentSessionId && visibleSessionIds().size > 0) {
-        setVisibleSessionIds(new Set<string>());
-      }
-
-      const relatedSessionIds = options.visibleIds && options.visibleIds.size > 0
-        ? options.visibleIds
-        : (visibleSessionIds().size > 0
-          ? visibleSessionIds()
-          : (currentSessionId ? new Set<string>([currentSessionId]) : new Set<string>()));
-
-      const filterMode = issueFilterMode();
+      // Do not let an old session's child lookup replace the new filter or
+      // expand an empty filter into an unscoped request.
+      if (namedSite && ((filterMode === 'session' && !currentSessionId)
+          || (filterMode === 'workspace' && !workspace))) return;
+      const relatedSessionIds = refreshSessions || !visibleSessionIds().has(currentSessionId)
+        ? await relatedSessions(currentSessionId) : visibleSessionIds();
+      if (!current()) return;
+      setVisibleSessionIds(relatedSessionIds);
       const data = await getSymphonyLocalIssues(
         500,
         currentSessionId || '',
         {
           sessionIds: filterMode === 'session' ? relatedSessionIds : undefined,
-          workspaceId: filterMode === 'workspace' ? currentWorkspaceId() : undefined,
+          workspaceId: filterMode === 'workspace' ? workspace : undefined,
         },
       );
+      if (!current()) return;
+      if (data.unavailable) {
+        setReadError(true);
+        setVerifiedAt(0);
+        return;
+      }
+      setReadError(false);
+      const seen = Date.now();
+      setVerifiedAt(seen); setNow(seen);
       const allIssues = Array.isArray(data.issues) ? data.issues : [];
       const nextIssues = sortIssuesForQueue(allIssues, relatedSessionIds);
+      setPartial(!!data.has_more || data.total > allIssues.length);
       const nextSnapshot = issueListSignature(nextIssues);
       const issuesChanged = nextSnapshot !== issueSnapshot();
       if (issuesChanged) {
         setIssues(nextIssues);
         setIssueSnapshot(nextSnapshot);
       }
-      const availableKeys = new Set(nextIssues.map(issueKey).filter(Boolean));
+      const availableKeys = new Set(nextIssues.filter(canSelect).map(issueKey).filter(Boolean));
       setSelectedIssueKeys((current) => {
         const next = new Set(Array.from(current).filter((key) => availableKeys.has(key)));
         return next.size === current.size ? current : next;
@@ -665,9 +680,13 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
         setLastUpdatedAt(new Date().toLocaleTimeString());
       }
     } catch (e) {
+      if (current()) { setReadError(true); setVerifiedAt(0); }
       console.error('Failed to load symphony issues:', e);
     } finally {
-      if (!silent) setLoading(false);
+      if (turn === listing) {
+        refreshing = false;
+        setLoading(false);
+      }
     }
   };
 
@@ -677,10 +696,31 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
     setExpandedIssue((prev) => (prev === key ? null : key));
   };
 
+  const removeFromBoard = (keys: Set<string>) => {
+    const remaining = issues().filter(issue => !keys.has(issueKey(issue)));
+    setIssues(remaining);
+    setIssueSnapshot(issueListSignature(remaining));
+    setTotal(remaining.length);
+    for (const key of keys) {
+      dismissCompletionNotice(key);
+      if (expandedIssue() === key) setExpandedIssue(null);
+      const detail = selectedIssueModal();
+      if (detail && issueKey(detail) === key) setSelectedIssueModal(null);
+    }
+    // Supersede any earlier poll and refill a limited page.
+    void loadIssues({ silent: true });
+  };
+
+  const confirmRemoval = (count: number) => confirmAction(
+    '只从任务看板移除，原会话和结果文件会保留。',
+    { title: count === 1 ? '删除这条任务记录？' : `删除这 ${count} 条任务记录？`, tone: 'danger', confirmLabel: '删除记录' },
+  );
+
   const deleteIssue = async (issue: SymphonyLocalIssue) => {
     const key = issueKey(issue);
     const localOnly = isUnresolvedSubmission(issue);
-    if (!key || (!isDeletableIssue(issue.state) && !localOnly)) return;
+    if (!key || !canDelete(issue) || batchDeleting() || deletingIssue()) return;
+    if (namedSite && !await confirmRemoval(1)) return;
     if (localOnly && !await confirmAction('此任务的远程提交状态无法确认。删除只移除本地记录，不代表远程计算已停止；删除后本应用不再自动核对该任务。已有产物不会被删除。如远端实际已启动，仍需在远程服务中核对并停止。确定删除本地记录吗？', { confirmLabel: '仅删除本地记录' })) return;
     try {
       setDeletingIssue(key);
@@ -689,12 +729,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
         identifier: issue.identifier,
         ...(localOnly ? { forget_unresolved_submission: true } : {}),
       });
-      setIssues((prev) => prev.filter((x) => issueKey(x) !== key));
-      setTotal((prev) => Math.max(0, prev - 1));
-      if (expandedIssue() === key) setExpandedIssue(null);
-      if (issueKey(selectedIssueModal() || ({} as SymphonyLocalIssue)) === key) {
-        setSelectedIssueModal(null);
-      }
+      removeFromBoard(new Set([key]));
     } catch (e) {
       console.error('Failed to delete symphony issue:', e);
       await showFeedback(e instanceof Error ? e.message : String(e));
@@ -705,7 +740,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
 
   const batchDeleteSelectedIssues = async () => {
     const selectedKeys = selectedIssueKeys();
-    const selectedIssues = issues().filter((issue) => selectedKeys.has(issueKey(issue)));
+    const selectedIssues = selectableIssues().filter((issue) => selectedKeys.has(issueKey(issue)));
     if (selectedIssues.length === 0 || batchDeleting()) return;
 
     const unresolvedCount = selectedIssues.filter(isUnresolvedSubmission).length;
@@ -718,13 +753,13 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
       unresolvedCount > 0 ? `${unresolvedCount} 个提交状态待核对任务仅删除本地记录，不会停止可能已启动的远程计算；删除后不再自动核对，需自行在远程服务确认。` : '',
       '此操作只删除任务记录，不删除 Protein Run 结果目录。',
     ].filter(Boolean).join('\n');
-    if (!await confirmAction(detail)) return;
+    if (!(await (namedSite ? confirmRemoval(selectedIssues.length) : confirmAction(detail)))) return;
 
     try {
       setBatchDeleting(true);
       const response = await batchDeleteSymphonyLocalIssues(
         selectedIssues.map((issue) => ({ id: issue.id, identifier: issue.identifier, ...(isUnresolvedSubmission(issue) ? { forget_unresolved_submission: true } : {}) })),
-        true,
+        !namedSite,
       );
       const removedKeys = new Set(
         response.results
@@ -732,16 +767,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
           .map((item) => item.identifier || item.id)
           .filter(Boolean),
       );
-      const remaining = issues().filter((issue) => !removedKeys.has(issueKey(issue)));
-      setIssues(remaining);
-      setTotal(remaining.length);
-      for (const key of removedKeys) {
-        dismissCompletionNotice(key);
-        if (expandedIssue() === key) setExpandedIssue(null);
-        if (issueKey(selectedIssueModal() || ({} as SymphonyLocalIssue)) === key) {
-          setSelectedIssueModal(null);
-        }
-      }
+      removeFromBoard(removedKeys);
 
       const failedKeys = new Set(
         response.results
@@ -770,7 +796,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
 
   const cancelIssue = async (issue: SymphonyLocalIssue) => {
     const key = issueKey(issue);
-    if (!key || !isCancellableIssue(issue.state)) return;
+    if (!trackerActions(issue) || !key || !isCancellableIssue(issue.state)) return;
     try {
       setCancellingIssue(key);
       const response = await updateSymphonyLocalIssue({
@@ -816,26 +842,30 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
       ? ACTIVE_ISSUES_POLL_INTERVAL_MS
       : ISSUES_POLL_INTERVAL_MS;
     const timer = window.setInterval(() => {
-      void loadIssues({ silent: true });
+      if (!refreshing) void loadIssues({ silent: true });
     }, intervalMs);
     onCleanup(() => window.clearInterval(timer));
   });
 
-  createEffect(on(() => sessionStore.currentSessionId(), async () => {
-    // Keep Symphony panel in sync with current chat session.
-    const nextVisible = await syncVisibleSessionIds({ includePersisted: true });
-    void loadIssues({ silent: true, visibleIds: nextVisible });
-  }));
-
-  createEffect(on(() => sessionStore.subagentsVersion(), async () => {
-    const nextVisible = await syncVisibleSessionIds({ includePersisted: true });
-    void loadIssues({ silent: true, visibleIds: nextVisible });
-  }, { defer: true }));
-
-  createEffect(on(issueFilterMode, async () => {
-    const nextVisible = await syncVisibleSessionIds({ includePersisted: true });
-    void loadIssues({ visibleIds: nextVisible });
-  }, { defer: true }));
+  createEffect(on(
+    [() => sessionStore.currentSessionId(), currentWorkspaceId, issueFilterMode, () => sessionStore.subagentsVersion(), pageVisible],
+    ([session, workspace, mode, , visible], previous) => {
+      const moved = !previous || previous[2] !== mode || previous[1] !== workspace
+        || (mode === 'session' && previous[0] !== session);
+      if (moved && namedSite) {
+        setIssueSelectionMode(false); setExpandedIssue(null);
+        setIssues([]); setIssueSnapshot(''); setTotal(0); setPartial(false);
+        setReadError(false); setVerifiedAt(0); setSelectedIssueModal(null);
+      }
+      if (visible) void loadIssues({ silent: !moved, refreshSessions: true });
+      else {
+        listing++;
+        refreshing = false;
+        setLoading(false);
+        setVerifiedAt(0);
+      }
+    }
+  ));
 
   createEffect(() => {
     const selected = selectedIssueModal();
@@ -843,22 +873,22 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
     const key = issueKey(selected);
     if (!key) return;
     const latest = issues().find((issue) => issueKey(issue) === key);
-    if (latest && latest !== selected) {
+    if (!latest && namedSite && !loading()) {
+      setSelectedIssueModal(null);
+    } else if (latest && latest !== selected) {
       setSelectedIssueModal(latest);
     }
   });
 
   return (
     <div class="h-full min-w-0 flex flex-col bg-[#171c20]/92">
-      <QueueToolbar title={props.jobsOnly ? '异步任务' : '运行详情'} loading={loading()} auto={autoRefresh()}
-        status={<span class="bench-count">{total()} 个任务</span>}
+      <QueueToolbar openLabel="打开看板" title={props.jobsOnly ? '异步任务' : '运行详情'} loading={loading()} auto={autoRefresh()}
+        status={<span class="bench-count">{partial() ? '最近 ' : ''}{total()} 个任务</span>}
         onToggle={() => setAutoRefresh(prev => !prev)}
-        onRefresh={async () => {
-          const nextVisible = await syncVisibleSessionIds({ includePersisted: true });
-          void loadIssues({ visibleIds: nextVisible });
-        }} onOpen={openIssuePanel}/>
+        onRefresh={() => void loadIssues({ refreshSessions: true })} onOpen={openIssuePanel}/>
 
-      <Show when={activeIssues().length > 0}>
+      <Show when={readError()}><p class="bench-empty" role="status">暂时无法更新任务，正在恢复连接…</p></Show>
+      <Show when={!props.jobsOnly && activeIssues().length > 0}>
         <div class="border-b border-[#2a3136] px-4 py-3">
           <section class="overflow-hidden rounded-2xl border border-[#38bdf8]/24 bg-[#10171c]">
             <button
@@ -963,10 +993,15 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
       </div>
       </Show>
       <Show when={props.jobsOnly}><div class="tcode-scrollbar min-h-0 flex-1 overflow-auto p-4 space-y-3">
-        <Show when={!issues().length}><p class="bench-empty">{loading() ? '正在读取任务…' : '这里还没有任务。打开列表可切换会话或工作区。'}</p></Show>
+        <Show when={!issues().length && !readError()}><p class="bench-empty">{loading() ? '正在读取任务…' : '暂无异步任务。打开看板可查看其他会话或工作区。'}</p></Show>
         <For each={issues()}>{issue => (
-          <button type="button" class="bench-issue-row" onClick={() => setSelectedIssueModal(issue)}>
-            <span>{issue.title || issue.identifier || issue.id}</span>
+          <button type="button" class="bench-issue-row" title={issueKey(issue)} onClick={() => setSelectedIssueModal(issue)}>
+            <span>{issue.title || issue.identifier || issue.id}
+              <Show when={issue.created_at || issue.updated_at}>
+                <small class="block bench-issue-meta">{formatTimestamp(issue.created_at || issue.updated_at)}</small>
+              </Show>
+              <Show when={hint(issue)}>{value => <small class="block mt-1">{value()}</small>}</Show>
+            </span>
             <span class={issueStateClass(issue.state)}>{issueStateLabel(issue.state, issue)}</span>
           </button>
         )}</For>
@@ -976,44 +1011,19 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
         <div class="fixed bottom-4 right-4 z-[94] flex w-[min(420px,calc(100vw-2rem))] flex-col gap-2">
           <For each={completionNotices()}>
             {(notice) => (
-              <div class="overflow-hidden rounded-2xl border border-[#38b46a]/30 bg-[#10161a]/96 shadow-[0_18px_48px_rgba(0,0,0,0.42)] backdrop-blur">
-                <div class="flex items-start gap-3 px-4 py-3">
-                  <div class="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[#38b46a]/24 bg-[#38b46a]/12 text-[#9ee6bb]">
-                    <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                      <path stroke-linecap="round" stroke-linejoin="round" d="M20 6 9 17l-5-5" />
-                    </svg>
-                  </div>
-                  <div class="min-w-0 flex-1">
-                    <div class="flex flex-wrap items-center gap-2">
-                      <div class="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#9ee6bb]">异步任务完成</div>
-                      <span class={`rounded-full px-2 py-0.5 text-[10px] ${issueStateClass(notice.state)}`}>
-                        {issueStateLabel(notice.state)}
-                      </span>
-                    </div>
-                    <div class="mt-1 truncate text-sm font-semibold text-[#f5f7fa]" title={notice.title}>
-                      {notice.title}
-                    </div>
-                    <pre class="mt-2 max-h-28 overflow-auto whitespace-pre-wrap break-words text-[11px] leading-5 text-[#bdc8d1]">{notice.summary}</pre>
-                    <div class="mt-2 text-[11px] leading-5 text-[#7f8b93]">
-                      关闭提醒不会删除任务，之后仍可在任务看板或“显示运行详情”中查看。
-                    </div>
-                    <div class="mt-3 flex items-center gap-2">
-                      <button
-                        type="button"
-                        class="rounded-full border border-[#7bd0ff]/30 bg-[#38bdf8]/12 px-3 py-1.5 text-[11px] font-semibold text-[#8ed5ff] transition-colors hover:border-[#7bd0ff]/45 hover:text-[#bdeaff]"
-                        onClick={() => openCompletionNotice(notice.key)}
-                      >
-                        查看任务
-                      </button>
-                      <button
-                        type="button"
-                        class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1.5 text-[11px] font-semibold text-[#9faeb7] transition-colors hover:border-[#7bd0ff]/30 hover:text-[#bdc8d1]"
-                        onClick={() => dismissCompletionNotice(notice.key)}
-                      >
-                        稍后查看
-                      </button>
-                    </div>
-                  </div>
+              <div role="status" class="bench-job-notice">
+                <div class="flex items-center gap-2">
+                  <span class="truncate text-sm font-semibold" title={notice.title}>{notice.title}</span>
+                  <span class={`shrink-0 rounded-full px-2 py-0.5 text-[11px] ${issueStateClass(notice.state)}`}>
+                    {issueStateLabel(notice.state)}
+                  </span>
+                </div>
+                <Show when={notice.summary}>
+                  <pre class="mt-2 max-h-24 overflow-auto whitespace-pre-wrap break-words text-xs">{notice.summary}</pre>
+                </Show>
+                <div class="mt-3 flex items-center gap-2">
+                  <button type="button" class="btn btn-sm" onClick={() => openCompletionNotice(notice.key)}>查看任务</button>
+                  <button type="button" class="btn btn-sm" onClick={() => dismissCompletionNotice(notice.key)}>稍后查看</button>
                 </div>
               </div>
             )}
@@ -1022,17 +1032,14 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
       </Show>
 
       <Show when={issuePanelOpen()}>
-        <QueueDialog label="异步任务看板" empty={!issues().length} onClose={closeIssuePanel}>
+        <QueueDialog label="异步任务看板" empty={compactPanel()} onClose={closeIssuePanel}>
             <div class="bench-queue-header">
               <h2>异步任务看板</h2>
               <div class="flex items-center gap-2">
-                <span class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1 text-[11px] text-[#9faeb7]">{issues().length} 项</span>
+                <span class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1 text-[11px] text-[#9faeb7]">{partial() ? '最近 ' : ''}{issues().length} 项</span>
                 <button
                   class="rounded-full border border-[#3e484f] bg-[#171c20] px-2.5 py-1.5 text-[11px] font-semibold text-[#8b949e] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff] disabled:opacity-50"
-                  onClick={async () => {
-                    const nextVisible = await syncVisibleSessionIds({ includePersisted: true });
-                    void loadIssues({ visibleIds: nextVisible });
-                  }}
+                  onClick={() => void loadIssues({ refreshSessions: true })}
                   disabled={loading()}
                 >
                   {loading() ? '刷新中...' : '刷新'}
@@ -1060,7 +1067,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                       }`}
                       aria-pressed={issueFilterMode() === filter.value}
                       onClick={() => setIssueFilterMode(filter.value)}
-                      disabled={filter.value === 'workspace' && !currentWorkspaceId()}
+                      disabled={(filter.value === 'workspace' && !currentWorkspaceId()) || (filter.value === 'session' && !sessionStore.currentSessionId())}
                     >
                       {filter.label}
                     </button>
@@ -1071,7 +1078,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                 <Show
                   when={selectionMode()}
                   fallback={(
-                    <Show when={issues().length}>
+                    <Show when={selectableIssues().length}>
                       <button type="button" class="bench-queue-select" onClick={() => setIssueSelectionMode(true)}>
                         多选删除
                       </button>
@@ -1083,10 +1090,10 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                     type="button"
                     class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1.5 text-[11px] font-semibold text-[#bdc8d1] disabled:opacity-50"
                     onClick={selectVisibleIssues}
-                    disabled={issues().length === 0 || batchDeleting()}
+                    disabled={!selectableIssues().length || batchDeleting()}
                     title={`单次最多选择 ${BATCH_DELETE_LIMIT} 项`}
                   >
-                    {issues().length > BATCH_DELETE_LIMIT ? `选择前 ${BATCH_DELETE_LIMIT} 项` : '全选'}
+                    {selectableIssues().length > BATCH_DELETE_LIMIT ? `选择前 ${BATCH_DELETE_LIMIT} 项` : namedSite ? '全选已结束' : '全选'}
                   </button>
                   <button
                     type="button"
@@ -1114,7 +1121,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                   </button>
                 </Show>
                 <div class="text-[11px] text-[#6f7d87]">
-                  <Show when={issueFilterMode() === 'session'}>会话：{sessionStore.currentSessionId() || '-'}</Show>
+                  <Show when={issueFilterMode() === 'session'}><span class="inline-block max-w-48 truncate align-bottom">{sessionStore.currentSession()?.title || '当前会话'}</span></Show>
                   <Show when={issueFilterMode() === 'workspace'}>工作区：{currentWorkspaceId() || '-'}</Show>
                   <Show when={issueFilterMode() === 'all'}>当前用户可见范围</Show>
                   <Show when={lastUpdatedAt()}> · 更新于 {lastUpdatedAt()}</Show>
@@ -1123,7 +1130,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
             </div>
 
             <div class="tcode-scrollbar bench-queue-body">
-              <Show when={issues().length} fallback={<p class="bench-queue-empty">{loading() ? '正在读取任务…' : '这个范围还没有任务，可切换上方范围查看。'}</p>}>
+              <Show when={issues().length} fallback={<p class="bench-queue-empty" role="status">{loading() ? '正在读取任务…' : readError() ? '暂时无法读取任务，请稍后刷新。' : '这个范围还没有任务，可切换上方范围查看。'}</p>}>
               <div class="bench-queue-columns">
                 <For each={ISSUE_KANBAN_COLUMNS}>
                   {(column) => (
@@ -1152,17 +1159,18 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                               const issue = () => issuesByKey().get(key)!;
                               return (
                               <article class={`overflow-hidden rounded-2xl border bg-[#171c20] shadow-[0_12px_28px_rgba(0,0,0,0.16)] ${selectedIssueKeys().has(key) ? 'border-[#ff9c96]/55 ring-1 ring-[#ff9c96]/20' : 'border-[#2a3136]'}`}>
-                                <div class="flex items-start">
+                                <div class="relative flex items-start">
                                   <Show when={selectionMode()}>
                                     <label
                                       class="flex shrink-0 cursor-pointer items-center self-stretch px-3 transition-colors hover:bg-[#1a2126]"
-                                      title="选择此任务"
+                                      title={canSelect(issue()) ? '选择此任务' : '请等待任务结束并保存结果'}
                                     >
                                       <input
                                         type="checkbox"
                                         class="h-4 w-4 cursor-pointer accent-[#da3633]"
+                                        aria-label={`选择任务 ${key}`}
                                         checked={selectedIssueKeys().has(key)}
-                                        disabled={batchDeleting() || (selectedIssueKeys().size >= BATCH_DELETE_LIMIT && !selectedIssueKeys().has(key))}
+                                        disabled={!canSelect(issue()) || batchDeleting() || (selectedIssueKeys().size >= BATCH_DELETE_LIMIT && !selectedIssueKeys().has(key))}
                                         onChange={() => toggleIssueSelection(issue())}
                                       />
                                     </label>
@@ -1180,8 +1188,9 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                                     </span>
                                   </div>
                                   <div class="mt-2 line-clamp-3 text-sm font-semibold leading-5 text-[#f1f5f8]">{issue().title || '(未命名)'}</div>
+                                  <Show when={hint(issue())}>{value => <small class="block mt-1">{value()}</small>}</Show>
                                   <div class="mt-3 flex items-center justify-between gap-2 text-[10px] text-[#6f7d87]">
-                                    <span class="truncate" title={issueWorkspaceLabel(issue())}>Workspace: {issueWorkspaceLabel(issue())}</span>
+                                    <span class="truncate" title={issueWorkspaceLabel(issue())}>工作区：{issueWorkspaceLabel(issue())}</span>
                                     <span>{formatTimestamp(issue().updated_at)}</span>
                                   </div>
                                   <div class="mt-2 flex items-center gap-1.5 text-[10px] text-[#8b949e]">
@@ -1197,6 +1206,15 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                                     {expandedIssue() === key ? '收起详情' : '展开详情'}
                                   </div>
                                   </button>
+                                  <Show when={namedSite && !selectionMode() && expandedIssue() !== key && canDelete(issue())}>
+                                    <button type="button" class="bench-board-delete" title="删除任务记录"
+                                      aria-label={`删除任务记录 ${key}`} disabled={!!deletingIssue() || batchDeleting()}
+                                      onClick={() => void deleteIssue(issue())}>
+                                      <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                                        <path d="M4 6h16M9 6V3h6v3M6 6l1 14h10M17 20l1-14M10 10v6m4-6v6" />
+                                      </svg>
+                                    </button>
+                                  </Show>
                                 </div>
 
                                 <Show when={expandedIssue() === key}>
@@ -1238,7 +1256,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                                       >
                                         查看完整结果
                                       </button>
-                                      <Show when={isCancellableIssue(issue().state) && !isUnresolvedSubmission(issue())}>
+                                      <Show when={trackerActions(issue()) && isCancellableIssue(issue().state) && !isUnresolvedSubmission(issue())}>
                                         <button
                                           class="rounded-full border border-[#f1a02b]/28 bg-[#f1a02b]/12 px-3 py-2 text-[11px] font-semibold text-[#ffe1b3]"
                                           onClick={() => cancelIssue(issue())}
@@ -1247,13 +1265,13 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                                           {cancellingIssue() === key ? '正在确认...' : issue().workspace?.cancellation?.state === 'pending' ? '重试取消' : '停止任务'}
                                         </button>
                                       </Show>
-                                      <Show when={isDeletableIssue(issue().state) || isUnresolvedSubmission(issue())}>
+                                      <Show when={canDelete(issue()) && !selectionMode()}>
                                         <button
                                           class="rounded-full border border-[#ff9c96]/28 bg-[#ff9c96]/12 px-3 py-2 text-[11px] font-semibold text-[#ffd0cb]"
                                           onClick={() => deleteIssue(issue())}
                                           disabled={deletingIssue() === key}
                                         >
-                                          {deletingIssue() === key ? '删除中...' : isUnresolvedSubmission(issue()) ? '删除本地记录' : '删除任务'}
+                                          {deletingIssue() === key ? '删除中...' : isUnresolvedSubmission(issue()) ? '删除本地记录' : namedSite ? '删除任务记录' : '删除任务'}
                                         </button>
                                       </Show>
                                     </div>
@@ -1287,6 +1305,9 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                 <span class={`text-[11px] px-3 py-1 rounded-full ${issueStateClass(selectedIssueModal()?.state)}`}>
                   {issueStateLabel(selectedIssueModal()?.state, selectedIssueModal() || undefined)}
                 </span>
+                <Show when={selectedIssueModal() && hint(selectedIssueModal()!)}>
+                  {value => <small class="ml-2" role="status">{value()}</small>}
+                </Show>
               </div>
               <Show when={formatAsyncResultSummary(selectedIssueModal()?.result_summary).text}>
                 <div>
@@ -1319,7 +1340,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
               <Show when={isUnresolvedSubmission(selectedIssueModal())}>
                 <p class="text-xs text-[#ffe1b3]">远端是否接单尚未确认，请勿重复提交；无法凭本地记录确认停止。可以删除本地记录，但这不会停止可能已启动的远程计算。</p>
               </Show>
-              <Show when={isDeletableIssue(selectedIssueModal()?.state) || isUnresolvedSubmission(selectedIssueModal())}>
+              <Show when={canDelete(selectedIssueModal()) && !selectionMode()}>
                 <div class="pt-3 border-t border-[#2a3136]">
                   <button
                     class="rounded-full border border-[#ff9c96]/28 bg-[#ff9c96]/12 px-4 py-2 text-sm font-semibold text-[#ffd0cb]"
@@ -1329,11 +1350,11 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                     }}
                     disabled={deletingIssue() === issueKey(selectedIssueModal() || ({} as SymphonyLocalIssue))}
                   >
-                    {deletingIssue() === issueKey(selectedIssueModal() || ({} as SymphonyLocalIssue)) ? '删除中...' : isUnresolvedSubmission(selectedIssueModal()) ? '删除本地记录' : '删除此已完成/失败/取消任务'}
+                    {deletingIssue() === issueKey(selectedIssueModal() || ({} as SymphonyLocalIssue)) ? '删除中...' : isUnresolvedSubmission(selectedIssueModal()) ? '删除本地记录' : '删除任务记录'}
                   </button>
                 </div>
               </Show>
-              <Show when={isCancellableIssue(selectedIssueModal()?.state) && !isUnresolvedSubmission(selectedIssueModal())}>
+              <Show when={trackerActions(selectedIssueModal()) && isCancellableIssue(selectedIssueModal()?.state) && !isUnresolvedSubmission(selectedIssueModal())}>
                 <div class="pt-3 border-t border-[#2a3136]">
                   <button
                     class="rounded-full border border-[#f1a02b]/28 bg-[#f1a02b]/12 px-4 py-2 text-sm font-semibold text-[#ffe1b3]"

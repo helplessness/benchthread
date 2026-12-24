@@ -917,10 +917,12 @@ export default function SessionList(props: SessionListProps) {
   }
   const stationRow = (row: StationRow) => {
     const state = () => row.attention ? 'review' : row.running ? 'running' : undefined;
-    const status = () => row.attention ? '等待审核' : row.running ? '运行中' : '空闲';
+    const badge = () => taskRuntimeSessionOutcomeBadge({ session_outcome_status: row.outcome });
+    const status = () => row.attention ? '等待审核' : row.running ? '运行中' : badge()?.label || '空闲';
     return <SessionRow id={row.id} title={row.title} station={row} current={row.current} pin={row.pinned}
       description={[row.title, formatTime(normalizeTimestampMs(row.updated)), status()].join(' · ')}
       activity={state()} activityLabel={state() ? status() : ''} running={row.running}
+      showStatus={!state() && !!badge() && status() !== '已完成'} badge={badge()?.class}
       time={normalizeTimestampMs(row.updated)} status={status()} select={() => row.select()} move={row.move}/>;
   };
 

@@ -73,6 +73,38 @@ def inspect(root, work, label, expected):
         store.close()
 
 
+def test_explicit_personal_experience_cannot_bridge_projects_packs_or_stale_sources(lab):
+    user = lab.owner()
+    work = prepare(lab, user, "testxp")
+    with signed(user):
+        owner = context(work)
+        def note(name, **fields):
+            return ResearchExperienceStore.append(**owner, kind="decision", title="ORBIT",
+                summary=name, occurred_at="2026-01-01T00:00:00Z", experience_key=name, **fields)[0]
+
+        live = note("ORBIT-NOTE")
+        note("ORBIT-PACK", origin_pack_ids=["pack"])
+        note("ORBIT-IMPORTED", provenance="imported")
+        note("ORBIT-SESSION", source_activity_ids=["event"])
+        note("ORBIT-TOPIC", source_research_ids=["other"], routing_state="resolved")
+        note("ORBIT-LIMITED", summary_state="incomplete")
+        search = KnowledgeSearch(**owner, personal_notes=True)
+        item, = search.search("ORBIT 个人研究经验 核对记录")["items"]
+        assert item["kind"] == "个人研究经验" and "ORBIT-NOTE" in item["snippet"]
+        assert search.read(item["reference"])["status"] == "active"
+        resolve = dict(kind="knowledge", workspace_id=work.name, id=item["reference"])
+        assert user.call("evidence/resolve", **resolve)["state"] == "available"
+        ordinary = KnowledgeSearch(**owner)
+        assert not ordinary.search("ORBIT")["items"]
+        with pytest.raises(LookupError):
+            ordinary.read(item["reference"])
+        note("ORBIT-NOTE", state="removed", expected_revision=live.revision)
+        with pytest.raises(LookupError):
+            search.read(item["reference"])
+        assert not search.search("ORBIT")["items"]
+        assert user.call("evidence/resolve", **resolve) == {"state":"missing"}
+
+
 def test_k03_personal_assets_are_not_administrator_or_team_assets(lab):
     first = lab.owner()
     first.create("second@example.test")
@@ -123,6 +155,7 @@ def test_skills_pin_by_package_agent_user_and_source(lab):
     route = "skills/" + ids["second"] + "/activation"
     options = dict(enabled=True, agent="build", workspace_id="demo")
     a.call(route, "PATCH", **options)
+    assert [i["skill_id"] for i in a.get("skills?workspace_id=demo")["skills"] if i["invocable"]] == [ids["second"]]
     assert not any(i["agent_states"]["build"]["enabled"] for i in b.get("skills?workspace_id=demo")["skills"])
     with signed(a), registry_workspace(path):
         info = SkillManager.get("private-note")
@@ -265,12 +298,20 @@ def test_registered_site_snapshot_can_only_read_its_private_project(runner, lab)
                                 _existing_session=asyncio.run(SessionManager.get("one")))
         prompt = ProjectPromptAssembler(agent)
         assert "PINE" in str(prompt.build_memory_sections("PINE"))
+        hint = call(SkillTool(), name="human friendly label")
+        assert "review" in hint.error and "PRIVATE-INSTRUCTION" not in hint.error and not hint.output
         result = call(SkillTool(), name="review")
         assert not result.error and "PRIVATE-INSTRUCTION" in result.output
         assert "extra.txt" not in result.output and str(lab.root) not in str(result.metadata) + result.output
         assert not list(snapshot.rglob("SKILL.md")) and not list(snapshot.rglob("extra.txt"))
         assert "PINE" in call(MemoryReadTool(), scope="global", query="PINE", level="l2").output
-        assert "PINE" in call(OntologyQueryTool(), scope="private", text="PINE").output
+        match = json.loads(call(OntologyQueryTool(), scope="private", text="PINE").output)
+        [entity] = match["candidates"]
+        assert entity["label"] == "PINE entity" and not match["facts"]
+        selected = json.loads(call(OntologyQueryTool(), scope="private", entity_id=entity["id"]).output)
+        assert not selected["facts"] and "no recorded assertions" in selected["message"]
+        missing = json.loads(call(OntologyQueryTool(), scope="private", entity_id="absent").output)
+        assert not missing["candidates"] and "without entity_id" in missing["message"]
         evidence = call(EvidenceSearchTool(), query="PINE")
         assert not evidence.error and "PINE excerpt" in evidence.output
         assert str(lab.root) not in evidence.output
@@ -285,6 +326,7 @@ def test_registered_site_snapshot_can_only_read_its_private_project(runner, lab)
         ctx.session_id = "one"
     with signed(b):
         assert call(SkillTool(), name="review").error
+        assert "review" not in call(SkillTool(), name="human friendly label").error
         assert not prompt.build_memory_sections("PINE")
         assert call(EvidenceSearchTool(), query="PINE").error
         assert call(MemoryReadTool(), scope="global", query="PINE", level="l2").error

@@ -1,10 +1,9 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { type Job, computeClient, handoff } from './compute';
+import { type Job, handoff } from './compute';
 import {
   connections,
   deadline,
   matches,
-  original,
   readLink,
   unlink,
 } from './localCompute';
@@ -73,12 +72,10 @@ describe('P7-A Desktop links', () => {
     const focus = { ...source, ...link };
     await readLink(focus, focus, signal);
     await unlink(source, link, signal);
-    await original(link, signal);
     expect(seen).toEqual([
       { action: 'links', ...source },
       { action: 'linked', ...source, target, key: link.reference },
       { action: 'unlink', ...source, target, key: link.reference },
-      { action: 'origin', workspace_id: '', session_id: '', target, key: link.reference },
     ]);
   });
   it('fails closed when a binding disappears, changes or a read is interrupted', async () => {
@@ -93,19 +90,5 @@ describe('P7-A Desktop links', () => {
       return Response.json({ job: live, reference: link.reference });
     });
     await expect(readLink(source, link, controller.signal)).rejects.toThrow();
-  });
-  it('does not allow a station client to bind a local conversation or instruction', async () => {
-    const send = vi.fn();
-    vi.stubGlobal('fetch', send);
-    const client = computeClient(
-      { ...target, origin: 'https://s1.test', account: 'a', instance: 'i', tenant: 'lab', label: 'lab' },
-      false,
-      'project',
-      'x'
-    );
-    await expect(
-      client.submit({ request_id: 'r' }, { instruction: 'keep private', follow_up: true })
-    ).rejects.toThrow();
-    expect(send).not.toHaveBeenCalled();
   });
 });

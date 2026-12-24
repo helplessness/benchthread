@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS site_inference_calls(
  model TEXT NOT NULL, version TEXT NOT NULL, digest TEXT NOT NULL, status TEXT NOT NULL,
  run TEXT NOT NULL, created REAL NOT NULL, reason TEXT NOT NULL DEFAULT '', usage TEXT NOT NULL DEFAULT '{}',
  PRIMARY KEY(tenant,user,id))"""
-STUDIO_SCHEMA = "CREATE TABLE IF NOT EXISTS site_studio_access(device TEXT PRIMARY KEY)"
+STUDIO_SCHEMA = "CREATE TABLE IF NOT EXISTS site_studio_access(device TEXT PRIMARY KEY, workspace INTEGER NOT NULL DEFAULT 0)"
 CLIENT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS site_clients(
  id TEXT PRIMARY KEY, tenant TEXT NOT NULL, user TEXT NOT NULL, name TEXT NOT NULL,
@@ -61,9 +61,6 @@ CREATE TABLE IF NOT EXISTS site_devices(
  access TEXT UNIQUE, access_until REAL NOT NULL, refresh TEXT UNIQUE, refresh_until REAL NOT NULL,
  generation INTEGER NOT NULL, created REAL NOT NULL, revoked REAL);
 CREATE INDEX IF NOT EXISTS site_devices_subject ON site_devices(user,tenant);
-CREATE TABLE IF NOT EXISTS site_codes(
- id TEXT PRIMARY KEY, challenge TEXT NOT NULL, redirect TEXT NOT NULL,
- session TEXT NOT NULL, user TEXT NOT NULL, tenant TEXT NOT NULL, expires REAL NOT NULL, state TEXT UNIQUE);
 CREATE TABLE IF NOT EXISTS site_pauses(
  tenant TEXT PRIMARY KEY, operation TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS site_removed(
@@ -124,6 +121,9 @@ def setup(db, *, new: bool):
         db.execute(INFERENCE_SCHEMA)
         db.execute(CLIENT_SCHEMA)
         db.execute(STUDIO_SCHEMA)
+        if not any(row[1] == "workspace" for row in db.execute("PRAGMA table_info(site_studio_access)")):
+            # Prior narrow account grants must never become full workspaces.
+            db.execute("ALTER TABLE site_studio_access ADD COLUMN workspace INTEGER NOT NULL DEFAULT 0")
         return
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='site_identity'").fetchone():
         raise Blocked("site_reenrollment_refused")
@@ -179,7 +179,6 @@ def throttle(key: str, *, limit=18, window=60):
 def cleanup(db):
     at = now()
     db.execute("DELETE FROM site_ephemeral WHERE expires<=?", (at,))
-    db.execute("DELETE FROM site_codes WHERE expires<=?", (at,))
     db.execute("DELETE FROM auth_sessions WHERE expires_at<=?", (at,))
 
 
@@ -235,7 +234,6 @@ def issue_web(db, user):
 
 def clear_web(db, sid):
     db.execute("DELETE FROM auth_sessions WHERE id=?", (sid,))
-    db.execute("DELETE FROM site_codes WHERE session=?", (sid,))
     db.execute("DELETE FROM site_ephemeral WHERE session=?", (sid,))
 
 
@@ -251,10 +249,8 @@ def invalidate(db, *, tenant="", user=""):
                   ON CONFLICT(tenant,user) DO UPDATE SET generation=generation+1""", (tenant, user))
     predicate = "(?='' OR tenant_id=?) AND (?='' OR user_id=?)"
     args = (tenant, tenant, user, user)
-    db.execute("DELETE FROM site_codes WHERE session IN (SELECT id FROM auth_sessions WHERE "+predicate+")", args)
     db.execute("DELETE FROM auth_sessions WHERE "+predicate, args)
     args = (tenant, tenant, user, user)
-    db.execute("DELETE FROM site_codes WHERE (?='' OR tenant=?) AND (?='' OR user=?)", args)
     db.execute("""UPDATE site_clients SET token=NULL,revoked=?
                   WHERE revoked IS NULL AND (?='' OR tenant=?) AND (?='' OR user=?)""", (now(), *args))
     db.execute("""UPDATE site_devices SET access=NULL,refresh=NULL,revoked=?
@@ -307,10 +303,9 @@ def resolve(db, key, *, device=False):
 
 
 def workspace_granted(db, device):
-    return db.execute("""SELECT 1 FROM site_studio_access a
-        JOIN site_ephemeral s ON s.session=a.device AND s.purpose='web-workspace'
-        WHERE a.device=? AND s.id=? AND s.expires>?""",
-        (device, fingerprint("web-workspace", device), now())).fetchone() is not None
+    return db.execute("""SELECT 1 FROM site_studio_access a JOIN site_devices d ON a.device=d.id
+        WHERE a.device=? AND a.workspace=1 AND d.revoked IS NULL AND d.refresh_until>?""",
+        (device, now())).fetchone() is not None
 
 
 def workspace_principal(db, device, key):

@@ -949,6 +949,201 @@ def records_digest(path):
         }
 
 
+def test_board_uses_owned_session_job_without_side_effects(rig):
+    from test_site_workflows import prepare
+    from tcode_agent.protocol.compute import ROOT
+
+    with rig.server() as s:
+        owner = s.owner()
+        owner.create("other@example.test")
+        other = s.web("other@example.test")
+        prepare(s, owner)
+        raw = owner.client.post(ROOT + "/jobs", json=data(owner),
+                                headers={**owner.headers, "x-tcode-session": "one"})
+        assert raw.status_code == 201
+        job = raw.json()["execution_id"]
+        board = "symphony/local-issues"
+        filters = "?workspace_id=demo&filter_session_ids=one"
+        assert not other.get(board)["issues"]
+        assert not owner.get(board + "?workspace_id=another")["issues"]
+        assert not owner.get(board + "?filter_session_ids=two")["issues"]
+        assert not owner.get(board + "?q=unrelated")["issues"]
+        assert owner.get(board + "?q=" + job)["issues"][0]["id"] == job
+        before = [records_digest(p) for p in (rig.station, rig.gateway)]
+        for _ in range(3):
+            [row] = owner.get(board + filters)["issues"]
+            assert row["state"] == "queued"
+            workspace = row["workspace"]
+            assert workspace["job_ref"] == dict(broker="tcode-site", job_id=job)
+            assert workspace["session_id"] == "one" and workspace["workspace_id"] == "demo"
+            assert "workdir" not in workspace
+            assert workspace["handoff"]["execution_id"] == job
+        assert not rig.sent and before == [records_digest(p) for p in (rig.station, rig.gateway)]
+        rig.run()
+        rig.tick()
+        [active] = owner.get(board + filters)["issues"]
+        assert active["state"] == "running"
+        assert rig.count("submitTool") == 1
+        runtime = "runtime/jobs/" + job
+        detail = owner.get(runtime + "?workspace_id=demo&session_id=one")["job"]
+        assert detail["cancellation_supported"] and detail["external_id"] == job
+        history = detail["metadata"]["site_timeline"]
+        assert history[0]["kind"] == "queued" and history[-1]["kind"] == "running"
+        assert all(set(entry) == {"kind", "at"} for entry in history)
+        assert detail["cursor"] == 1 < detail["revision"]
+        decision = dict(workspace_id="demo", session_id="one", expected_cursor=detail["cursor"],
+                        attempt=detail["attempt"], expected_revision=detail["revision"], operation_id="from-board")
+        other.call(runtime + "/cancel", status=404, **decision)
+        owner.call(runtime + "/cancel", **decision)
+        [stopping] = owner.get(board + filters)["issues"]
+        assert stopping["workspace"]["cancellation"]["state"] == "pending"
+        rig.run()
+        rig.tick()
+        [ended] = owner.get(board + filters)["issues"]
+        assert ended["state"] == "cancelled" and "handoff" not in ended["workspace"]
+        timeline = owner.get(runtime + "?workspace_id=demo&session_id=one")["job"]["metadata"]["site_timeline"]
+        assert [step["kind"] for step in timeline][-2:] == ["cancel_pending", "cancelled"]
+        assert rig.count("submitTool") == 1
+        set_target(rig.home, members={})
+        assert not owner.get(board)["issues"]
+
+
+def submit_session_job(owner, request_id, sid="one"):
+    from tcode_agent.protocol.compute import ROOT
+
+    response = owner.client.post(ROOT + "/jobs", json=data(owner, request_id),
+                                 headers={**owner.headers, "x-tcode-session": sid})
+    assert response.status_code in (200, 201), response.text
+    return response.json()["execution_id"]
+
+
+def test_board_delete_terminal_only_preserves_receipts_and_history(rig):
+    from test_site_workflows import prepare
+    from test_workbench import desktop
+
+    board = "symphony/local-issues"
+    remove = "symphony/local-issue"
+    batch = board + "/batch-delete"
+    with rig.server() as s:
+        owner = s.owner()
+        owner.create("peer@example.test")
+        peer = s.web("peer@example.test")
+        prepare(s, owner)
+        first = submit_session_job(owner, "visible")
+        owner.call(remove, "DELETE", 409, id=first)
+        rig.remote = "completed"
+        rig.run()
+        rig.tick()
+        second = submit_session_job(owner, "finished")
+        rig.run()
+        rig.tick()
+        third = submit_session_job(owner, "failed")
+        rig.remote = "failed"
+        rig.run()
+        rig.tick()
+        active = submit_session_job(owner, "running")
+        rig.remote = "running"
+        rig.run()
+        rig.tick()
+        rows = owner.get(board)["issues"]
+        assert [row["state"] for row in rows] == ["running", "failed", "completed", "completed"]
+        assert [row["workspace"]["action_policy"]["delete"] for row in rows] == [False, True, True, True]
+        assert rig.count("submitTool") == 4
+        original = call(owner, "jobs/" + second)
+        before = records_digest(rig.station)
+        gateway = records_digest(rig.gateway)
+        peer.call(remove, "DELETE", 404, id=second)
+        owner.call(remove, "DELETE", 400, id=second, identifier=first)
+        owner.call(remove, "DELETE", 400, id=second, forget_unresolved_submission=True)
+        owner.call(remove, "DELETE", 409, id=active)
+        owner.call(batch, status=400, issues=[dict(id=active)])
+        owner.call(batch, status=400, issues=[dict(id=first)] * 101, cancel_active=False)
+        assert before == records_digest(rig.station)
+        device = desktop(s, owner)
+        payload = dict(id=second, identifier=second)
+        url = "/api/" + remove
+        assert device.client.request("DELETE", url, headers=device.auth, json=payload).status_code == 403
+        assert device.client.request("DELETE", url, headers=device.headers | {"X-TCode-CSRF":"bad"},
+                                     json=payload).status_code == 403
+        response = device.client.request("DELETE", url, headers=device.headers, json=payload)
+        assert response.status_code == 200 and response.json()["status"] == "deleted"
+        assert second not in {issue["identifier"] for issue in owner.get(board)["issues"]}
+        assert owner.call(remove, "DELETE", id=second)["status"] == "already_deleted"
+        result = owner.call(batch, issues=[dict(id=k) for k in (third, third, active)], cancel_active=False)
+        assert result["status"] == "partial"
+        assert [item["status"] for item in result["results"]] == ["deleted", "duplicate", "failed"]
+        assert result["results"][-1]["status_code"] == 409
+        peer_result = peer.call(batch, issues=[dict(id=first)], cancel_active=False)
+        assert peer_result["results"][0]["status_code"] == 404
+        assert not owner.get(board + "?q=" + second)["issues"]
+        for filters in ("", "?workspace_id=demo", "?filter_session_ids=one", "?limit=2"):
+            assert [row["id"] for row in owner.get(board + filters)["issues"]] == [active, first]
+        assert original == call(owner, "jobs/" + second)
+        assert owner.get("runtime/jobs/" + second + "?workspace_id=demo&session_id=one")["job"]["external_id"] == second
+        assert gateway == records_digest(rig.gateway)
+        assert [t for t, v in records_digest(rig.station).items() if before[t] != v] == ["station_board_dismissal"]
+        assert submit_session_job(owner, "finished") == second and rig.count("submitTool") == 4
+    with rig.server() as s:
+        assert [row["id"] for row in s.owner().get(board)["issues"]] == [active, first]
+
+
+def test_deletion_cannot_strand_a_job_in_admission(rig, monkeypatch):
+    from test_surface import start
+    from test_compute import wait
+    from tcode_agent.protocol.compute import ROOT
+    from tcode_agent.server import session_lifecycle
+
+    with rig.server() as s:
+        owner = s.owner()
+        _, sid = start(s, owner)
+        with monkeypatch.context() as m:
+            m.setattr(session_lifecycle, "_SESSION_DELETE_PENDING", {sid})
+            response = owner.client.post(ROOT + "/jobs", json=data(owner, "stale"),
+                                         headers={**owner.headers, "x-tcode-session": sid})
+            assert response.status_code == 409
+            assert not rig.rows() and not rig.count("submitTool") and not rig.held()
+        submit_session_job(owner, "ok", sid)
+        assert "任务看板" in owner.call("sessions/" + sid, "DELETE", 409)["detail"]
+        rig.remote = "completed"
+        rig.run()
+        rig.tick()
+        assert owner.call("sessions/" + sid, "DELETE")["pending"]
+        wait(lambda: not owner.get("sessions/" + sid + "/delete-status")["pending"])
+        owner.get("sessions/" + sid, 404)
+        assert len(rig.rows()) == 1 and rig.rows()[0]["execution_state"] == "succeeded"
+
+
+def test_board_read_guard_detects_late_worker_progress(rig, monkeypatch):
+    """A deliberately contaminated GET must fail the same invariant as production reads."""
+    from test_site_workflows import prepare
+
+    with rig.server() as s:
+        owner = s.owner()
+        prepare(s, owner)
+        key = submit_session_job(owner, "control")
+        rig.run()
+        rig.tick()
+        rig.remote = "completed"
+        original = rig.svc.jobs
+
+        def observed():
+            before = [records_digest(p) for p in (rig.station, rig.gateway)]
+            [row] = owner.get("symphony/local-issues")["issues"]
+            assert before == [records_digest(p) for p in (rig.station, rig.gateway)], "GET changed job state"
+            return row["state"]
+
+        def lazy(*args, **kwargs):
+            rig.run(step=1000, only=key)
+            return original(*args, **kwargs)
+
+        assert observed() == "running"
+        with monkeypatch.context() as m:
+            m.setattr(rig.svc, "jobs", lazy)
+            with pytest.raises(AssertionError, match="GET changed job state"):
+                observed()
+        assert observed() == "completed" and rig.count("submitTool") == 1
+
+
 def test_repeated_nonempty_gets_never_progress_and_chat_never_dispatches(rig):
     rig.cfg = config(rig.home, queue=8, per_user=5, user_parallel=3)
     rig.setup()
@@ -989,7 +1184,15 @@ def test_repeated_nonempty_gets_never_progress_and_chat_never_dispatches(rig):
         assert first == [records_digest(p) for p in (rig.station, rig.gateway)]
         assert counts == rig.events
         call(a, "jobs", data(a, "disabled"), 503)
-        for path in ("async-completions", "symphony/local-issues", "notifications"):
+        # The native board is readable. Direct jobs without a Web session
+        # binding must never be presented as a member's session jobs.
+        assert a.get("symphony/local-issues")["issues"] == []
+        for method in ("POST", "PATCH"):
+            a.call("symphony/local-issue", method, 403)
+        a.call("symphony/local-issue", "DELETE", 422)
+        a.call("symphony/local-issue", "DELETE", 503, id=key)
+        assert counts == rig.events and first == [records_digest(p) for p in (rig.station, rig.gateway)]
+        for path in ("async-completions", "notifications"):
             a.get(path, 403)
         print("P4_STATION_GET", json.dumps(dict(repeats=5, hashes=first, downstream_delta=0)))
     with rig.server(TCODE_SITE_PROFILE="chat") as s:

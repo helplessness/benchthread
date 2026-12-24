@@ -1,6 +1,6 @@
 import type { StationCommand } from '../components/sessionSources';
 import { createEffect, createMemo, createSignal, on, onCleanup } from 'solid-js';
-import { installedOwner, siteUser, pageAvailable, tellShell } from '../siteSession';
+import { installedOwner, resumeInstalledPage, siteUser, pageAvailable, tellShell } from '../siteSession';
 import { isStudioPage, studioPages, type StudioPage } from '../utils/studioLayout';
 import { sessionStore } from '../stores/session';
 import type { createSessionNavigator } from '../stores/sessionNavigation';
@@ -9,7 +9,7 @@ import type { createSessionNavigator } from '../stores/sessionNavigation';
 // neither local sessions nor data to be submitted to a model.
 export function bindWorkspace(props: {
   ready: () => boolean; navigation: ReturnType<typeof createSessionNavigator>;
-  navigate: (page: StudioPage) => void; history: () => void;
+  navigate: (page: StudioPage) => void; history: () => void; skills: () => void;
 }) {
   if (!installedOwner) return;
   const [command, deliver] = createSignal<StationCommand>();
@@ -21,7 +21,14 @@ export function bindWorkspace(props: {
   const notify = () => {
     if (!selected || opening) return;
     const [session_id, workspace_id, generation] = JSON.parse(current());
-    if (session_id && workspace_id) tellShell({ kind: 'selection', session_id, workspace_id, generation });
+    if (!session_id || !workspace_id) return;
+    // A fallback after archive/delete can be a list row with no generation.
+    // Hydrate that row in place before telling the shell it owns the selection.
+    if (!Number.isSafeInteger(generation)) {
+      void props.navigation.open(session_id, { hydrate: true }).catch(() => {});
+      return;
+    }
+    tellShell({ kind: 'selection', session_id, workspace_id, generation });
   };
   const receive = async (event: MessageEvent) => {
     if (event.origin !== installedOwner || event.source !== window.parent || !props.ready()) return;
@@ -54,6 +61,12 @@ export function bindWorkspace(props: {
       return;
     }
     if (!selected || opening) return;
+    if (data.kind === 'reconnected') {
+      const id = JSON.stringify([data.session_id, data.workspace_id, data.generation]);
+      if (current() === id && await resumeInstalledPage() && !opening && current() === id)
+        window.dispatchEvent(new CustomEvent('tcode:workspace-reconnected', { detail: data.restore === true }));
+      return;
+    }
     if (data.kind === 'title' && typeof data.title === 'string' && data.title.length <= 480 &&
         current() === JSON.stringify([data.session_id, data.workspace_id, data.generation])) {
       if (sessionStore.currentSession()?.title !== data.title) {
@@ -74,6 +87,7 @@ export function bindWorkspace(props: {
       deliver({ action: data.action, id: data.session_id, consume: () => deliver() });
     }
     if (data.kind === 'history') props.history();
+    if (data.kind === 'skills' && selected && !opening && props.ready()) props.skills();
     if (data.kind === 'navigate' && isStudioPage(data.page) && pageAvailable(data.page)) props.navigate(data.page);
   };
   window.addEventListener('message', receive);

@@ -1,6 +1,6 @@
-import { fileForm, resolveField, type Property } from './computeFiles';
+import type { Property } from './computeFiles';
 import { capabilities, siteName, siteOrigin, siteUser } from '../siteSession';
-import type { Entry, Receipt, Station } from './space';
+import type { Entry, Station } from './space';
 
 export type Location = Station & { instance: string };
 export type Target = {
@@ -32,6 +32,8 @@ export type Job = {
   attempt: number;
   revision: number;
   target_label: string;
+  target_server?: string;
+  target_tool?: string;
   target_id: string;
   execution_state: string;
   check_state: string;
@@ -42,67 +44,16 @@ export type Job = {
   reason_code?: string;
   result_available?: boolean;
   artifact?: { ref: Entry['ref']; count: number };
-  result?: { sum?: number };
+  result?: Record<string, unknown>;
   time_limits: { total_deadline_ms?: number; queue_deadline_ms?: number };
   run_deadline_ms?: number;
 };
-export type Pending = Pick<Job, 'request_id' | 'target_id' | 'request_digest'>;
-type Page = { jobs: Job[]; pending?: Pending[]; next: number | null };
+export type Handoff = Pick<Job,
+  'execution_id' | 'instance_id' | 'request_id' | 'acceptance' | 'attempt' | 'revision' |
+  'execution_state' | 'handoff_state' | 'check_state' | 'stop_origin' | 'time_limits' | 'run_deadline_ms'
+>;
 
-const messages: Record<string, string> = {
-  access_denied: '当前账号无权进行这项操作',
-  authentication_required: '请登录原站点账号，再找回任务',
-  resource_unavailable: '暂无可见记录，请核对站点和账号',
-  capacity_exceeded: '站点队列或空间已满，请稍后再试',
-  protection_pending: '站点正在核对提交记录，稍后再查即可',
-  maintenance_restricted: '站点维护中，请稍后再查',
-  temporarily_unavailable: '站点暂时不可用，请稍后查询',
-  invalid_contract: '工具配置已变化，请重新选择',
-  size_limit: '提交的内容过大，请减少后重试',
-  forbidden: '当前账号没有此计算权限',
-  unsupported_capability: '此工具不支持该操作',
-  queue_full: '站点队列已满，稍后再试',
-  version_conflict: '任务状态已变化，请刷新后再确认',
-  idempotency_conflict: '请求内容有变化，请核对原任务',
-  contract_changed: '站点工具已更新，请重新选择',
-  input_changed: '文件版本已变更，请重新选择',
-  file_unavailable: '站点文件不可用，请重新选择',
-  file_access_denied: '此账号没有站点文件使用权限',
-  not_found: '原站点暂无可见记录，请核对账号和站点',
-  invalid_request: '请核对计算参数',
-  insufficient_storage: '站点空间不足，暂时无法接收新任务',
-  site_unavailable: '站点暂时无法处理新任务',
-};
-export class JobError extends Error {
-  constructor(
-    public readonly status: number,
-    code: string,
-    public readonly preflightRefused = false
-  ) {
-    super(
-      preflightRefused
-        ? '计算服务暂时无法连接，这次未受理。请稍后再试。'
-        : messages[code] || (status === 403 ? '此账号无权执行该操作' : '暂时无法确认，请刷新后核对')
-    );
-  }
-}
-
-export const terminal = (job: Job) => ['succeeded', 'failed', 'cancelled'].includes(job.execution_state);
-// Select a compact editor by the published contract, never a server or tool name.
-function integersField(item: Target) {
-  const fields = item.input_schema?.required;
-  if (!Array.isArray(fields) || fields.length !== 1) return;
-  const field = fields[0],
-    prop = item.input_schema.properties?.[field];
-  if (prop?.type === 'array' && prop.items?.type === 'integer') return field;
-}
-
-export function supportedForm(item: Target) {
-  if (!Array.isArray(item.files) || item.context_revision) return false;
-  if (!['json', 'artifact-bundle-v1'].includes(item.output?.contract)) return false;
-  return item.files.length ? fileForm(item).length > 0 : !!integersField(item);
-}
-
+const terminal = (job: Handoff) => ['succeeded', 'failed', 'cancelled'].includes(job.execution_state);
 // The current machine alone knows whether another local step was requested.
 // Server state or a remote model selection alone cannot make that assertion.
 const hints = {
@@ -116,7 +67,7 @@ const hints = {
 } as const;
 
 export function handoff(
-  job: Job | undefined,
+  job: Handoff | undefined,
   local: {
     upload?: boolean;
     needsLocal?: boolean;
@@ -182,7 +133,7 @@ export async function computeSites(desktop: boolean, signal: AbortSignal): Promi
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'sites' }),
     });
-    if (!res.ok) throw new JobError(res.status, '');
+    if (!res.ok) throw Error('无法读取已连接的站点');
     return (await res.json()).sites;
   }
   const user = siteUser();
@@ -207,168 +158,10 @@ export async function siteTargets(signal: AbortSignal) {
   const [site] = await computeSites(false, signal);
   signal.throwIfAborted();
   if (!site) throw Error('站点连接已变化，请重新选择。');
-  const client = computeClient(site, false, '', '');
-  signal.addEventListener('abort', client.close, { once: true });
-  try { return await client.targets(); }
-  finally { signal.removeEventListener('abort', client.close); client.close(); }
-}
-
-export function computeClient(station: Location, desktop: boolean, workspace: string, session: string) {
-  const channel = new AbortController();
-  const { signal } = channel;
-  const target = { site: station.site, binding: station.binding };
-  async function call<T>(
-    action: string,
-    path: string,
-    fields: Record<string, unknown> = {},
-    data?: object
-  ): Promise<T> {
-    const content = desktop ? { action, target, workspace_id: workspace, ...fields } : data;
-    const headers: Record<string, string> = {};
-    if (!desktop && session && action === 'submit') headers['X-TCode-Session'] = session;
-    if (content) headers['Content-Type'] = 'application/json';
-    const res = await fetch(desktop ? '/api/desktop/compute' : '/api/v1/compute/' + path, {
-      method: content ? 'POST' : 'GET',
-      signal,
-      redirect: 'error',
-      cache: 'no-store',
-      headers,
-      body: content ? JSON.stringify(content) : undefined,
-    });
-    const raw = await res.json();
-    if (signal.aborted) throw new JobError(409, '');
-    const status = desktop && res.ok ? raw.status : res.status;
-    if (![200, 201].includes(status)) {
-      const reason = desktop ? raw.reason : raw.reason_code;
-      const preflight =
-        action === 'submit' &&
-        status === 503 &&
-        reason === 'temporarily_unavailable' &&
-        raw.acceptance === 'rejected' &&
-        typeof raw.request_id === 'string' &&
-        raw.request_id === (data as { request_id?: string })?.request_id;
-      throw new JobError(status, reason, preflight);
-    }
-    return desktop ? raw.value : raw;
-  }
-  function verify(job: Job) {
-    if (
-      job.instance_id !== station.instance ||
-      job.acceptance !== 'accepted' ||
-      !job.execution_id ||
-      !job.request_id ||
-      !job.request_digest ||
-      !Array.isArray(job.allowed_actions) ||
-      job.attempt !== 1 ||
-      !Number.isSafeInteger(job.revision) ||
-      job.revision < 1 ||
-      !Number.isSafeInteger(job.accepted_ms) ||
-      job.accepted_ms < 0 ||
-      job.accepted_ms > 8.64e15
-    )
-      throw new JobError(409, '');
-    return job;
-  }
-  return {
-    signal,
-    close: () => channel.abort(),
-    targets: async () => (await call<{ targets: Target[] }>('targets', 'targets')).targets,
-    list: async (after = 0) => {
-      const page = await call<Page>('jobs', 'jobs?after=' + after + '&limit=10', { after });
-      page.jobs.forEach(verify);
-      return page;
-    },
-    request: async (key: string, reconcile = false) => {
-      const job = verify(
-        await call<Job>(reconcile ? 'reconcile' : 'request', 'requests/' + encodeURIComponent(key), { key })
-      );
-      if (job.request_id !== key) throw new JobError(409, '');
-      return job;
-    },
-    submit: async (task: { request_id: string }, local?: {instruction: string; follow_up: boolean}) => {
-      if (local) throw new JobError(403, "forbidden");
-      const receipt = await call<Job>('submit', 'jobs', { task, session_id: session }, task);
-      // A malformed "success" is not proof that the site refused to execute.
-      try {
-        const job = verify(receipt);
-        if (job.request_id === task.request_id) return job;
-      } catch {
-        // No second POST. Reconcile the original request.
-      }
-      throw new JobError(202, 'protection_pending');
-    },
-    cancel: async (job: Job) => {
-      const decision = {
-        attempt: job.attempt,
-        expected_revision: job.revision,
-        action: 'cancel',
-        operation_id: 'cancel-' + job.attempt + '-' + job.revision,
-      };
-      const key = job.execution_id;
-      return call('cancel', 'jobs/' + encodeURIComponent(key) + '/actions', { key, decision }, decision);
-    },
-  };
-}
-
-export function numbers(text: string) {
-  const pieces = text.trim().split(/[\s,，]+/);
-  if (pieces.length > 100 || !pieces.every((s) => /^-?\d+$/.test(s) && Math.abs(Number(s)) <= 1000000))
-    throw Error('请输入 1 至 100 个整数，每个数的绝对值不超过 100 万');
-  return pieces.map(Number);
-}
-
-// Only SDK manifests (text keys, strings and safe integer sizes). Sort keys in UTF-16 order.
-function manifestJSON(item: unknown): string {
-  if (Array.isArray(item)) return '[' + item.map(manifestJSON).join(',') + ']';
-  if (item && typeof item === 'object')
-    return (
-      '{' +
-      Object.keys(item)
-        .sort()
-        .map((key) => JSON.stringify(key) + ':' + manifestJSON((item as Record<string, unknown>)[key]))
-        .join(',') +
-      '}'
-    );
-  return JSON.stringify(item);
-}
-
-export async function parameters(target: Target, text: string, selected: Record<string, Receipt[]> = {}) {
-  if (!supportedForm(target)) throw Error('当前页面暂不支持此工具的参数');
-  if (!target.files.length) return { parameters: { [integersField(target)!]: numbers(text) }, inputs: [] };
-  const fields = fileForm(target);
-  const inputs = [];
-  let origin: string | undefined;
-  const parameters: Record<string, unknown> = {};
-  if (Object.keys(selected).some((key) => !fields.some((f) => f.pointer === key)))
-    throw Error('文件选项已变化，请重新选择');
-  for (const field of fields) {
-    const entries = selected[field.pointer] ?? [];
-    if (!entries.length && field.optional) continue;
-    if (!entries.length) throw Error('请选择已上传到该站点的文件');
-    const use = resolveField(field, entries);
-    const values = [];
-    for (const { ref, size, manifest } of entries) {
-      const scope = JSON.stringify([ref.service_id, ref.space_id]);
-      if (!ref.service_id || !ref.space_id || (origin && origin !== scope))
-        throw Error('请选择同一站点、同一账号下的文件');
-      origin = scope;
-      const single = ref.kind === 'artifact';
-      const id = single ? 'artifact_id' : 'bundle_id';
-      const hash = single
-        ? manifest.files[0].sha256
-        : Array.from(
-            new Uint8Array(
-              await crypto.subtle.digest('SHA-256', new TextEncoder().encode(manifestJSON(manifest)))
-            ),
-            (b) => b.toString(16).padStart(2, '0')
-          ).join('');
-      const pointer = use.multiple ? use.pointer + '/' + values.length : use.pointer;
-      values.push({ kind: ref.kind, [id]: ref[id] });
-      inputs.push({ pointer, ref, size, sha256: 'sha256:' + hash });
-      if (inputs.length > 64) throw Error('一次最多选择 64 个文件或目录');
-    }
-    parameters[use.pointer.slice(1)] = use.multiple ? values : values[0];
-  }
-  if (!inputs.length) throw Error('请至少选择一个站点文件');
-  return { parameters, inputs };
+  const response = await fetch('/api/v1/compute/targets', {signal, redirect: 'error', cache: 'no-store'});
+  if (!response.ok) throw Error('无法获取本站可用的工具');
+  const data = await response.json();
+  signal.throwIfAborted();
+  if (siteUser()?.instance_id !== site.instance || !Array.isArray(data.targets)) throw Error('站点连接已变化，请重新选择。');
+  return data.targets as Target[];
 }

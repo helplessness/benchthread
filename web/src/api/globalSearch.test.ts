@@ -35,6 +35,28 @@ describe('workspace search', () => {
     expect(fetcher.mock.calls.find(([url]) => url.startsWith('/api/session-search'))?.[0]).toContain('include_archived=true');
     expect(fetcher.mock.calls.find(([url]) => url.startsWith('/api/protein-runs'))?.[0]).toContain('q=');
   });
+  it('opens the same workspace job index on a named site and reports truncated searches', async () => {
+    vi.resetModules();
+    vi.doMock('../siteSession', () => ({ namedSite: true, pageAvailable: (page: string) => page === 'jobs' }));
+    try {
+      const search = await import('./globalSearch');
+      const read = vi.fn(async (raw: string) => {
+        const url = new URL(raw, 'https://lab.test');
+        if (url.pathname !== '/api/symphony/local-issues') return Response.json({}, {status: 503});
+        expect(url.searchParams.get('workspace_id')).toBe('Lab');
+        expect(url.searchParams.get('q')).toBe('统计');
+        return Response.json({issues: [{id:'one', title:'文本统计'}], total:1, has_more:true});
+      });
+      vi.stubGlobal('fetch', read);
+      const result = await search.searchWorkspace('统计', 'Lab', new AbortController().signal);
+      expect(result.hits).toEqual([expect.objectContaining({kind:'job', id:'one', title:'文本统计'})]);
+      expect(result.warnings.some(w => w.includes('远程计算结果较多'))).toBe(true);
+    } finally {
+      vi.doUnmock('../siteSession');
+      vi.resetModules();
+    }
+  });
+
   it('does not search without a workspace or return aborted results', async () => {
     const fetcher = vi.fn(async () => new Response('{}'));
     vi.stubGlobal('fetch', fetcher);

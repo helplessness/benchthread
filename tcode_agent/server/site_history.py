@@ -7,6 +7,7 @@ Filtering is a projection and never rewrites the evidence or event journal.
 from __future__ import annotations
 
 import json
+import re
 import unicodedata
 from typing import Any
 
@@ -71,6 +72,43 @@ def private(session):
                 and not mixed_messages(session.messages) and not mixed_messages(session.display_messages))
 
 
+def basic_project_reads():
+    """A full lab without a runner may use the personal foreground readers."""
+    from ..maintenance.runtime import foreground_allowed
+    from .server_discovery import site
+    from .site_policy import isolated
+    return configured() and foreground_allowed() and site().mode == "lab" and not isolated()
+
+
+def _interactive_origin():
+    from ..runtime.async_resume import active_origin
+    from .site_identity import job_owner, principal
+    from .state import ServerState
+
+    origin = active_origin.get()
+    if not origin or not basic_project_reads() or job_owner.get() or principal.get() is None:
+        return None
+    sid = origin.get("session_id")
+    if (sid and origin.get("request_id") and origin.get("message_id")
+            and ServerState.active_chat_request_ids.get(sid) == origin["request_id"]
+            and ServerState.get_turn_task(sid) is not None and not ServerState.session_cancelled(sid)):
+        return origin
+    return None
+
+
+def foreground_readers(builtins):
+    """Never inherit a plugin shadow, a file tool or a background executor."""
+    if not _interactive_origin():
+        return {}
+    from ..skill.tool import SkillTool
+    from ..tools.builtin.evidence_search import EvidenceSearchTool
+    from ..tools.builtin.knowledge_search import KnowledgeSearchTool
+    from ..tools.builtin.memory_read import MemoryReadTool
+    from ..tools.builtin.ontology_query import OntologyQueryTool
+    readers = (SkillTool, EvidenceSearchTool, KnowledgeSearchTool, MemoryReadTool, OntologyQueryTool)
+    return {name: tool for name, tool in builtins.items() if type(tool) in readers and name == tool.id}
+
+
 def _snapshot_root(session, sid, workdir):
     """Verify the member, project generation and the exact registered main snapshot."""
     from pathlib import Path
@@ -117,6 +155,14 @@ async def personal_read_root(context, *, session=None):
         if session is None:
             session = await SessionManager.get(context.session_id, **identity)
         if session and all(getattr(session, k) == v for k, v in identity.items()):
+            origin = _interactive_origin()
+            if (origin and session.id == context.session_id == origin["session_id"] and not session.parent_id
+                    and extra.get("workdir") == session.workdir and private(session)
+                    and not SessionManager.is_archived_session(session)):
+                from .site_turns import receipt
+                accepted = receipt(session, origin["request_id"])
+                if accepted.get("user_message_id") == origin["message_id"]:
+                    return session.workdir
             return _snapshot_root(session, context.session_id, extra.get("workdir"))
     raise ValueError("当前会话无法读取项目资料，请重新打开会话。")
 
@@ -131,6 +177,38 @@ def display_title(session):
         title = next((m.content.strip().splitlines()[0][:52] for m in SessionManager.visible_messages(session)
                       if m.role == "user" and isinstance(m.content, str) and m.content.strip()), "")
     return "".join(" " if unicodedata.category(c).startswith("C") else c for c in title[:240]).strip() or "新会话"
+
+
+def list_outcome(session, outcome=None):
+    """Display a submission receipt without marking the result as verified."""
+    from ..runtime.task_runtime import TaskRuntimeStore
+    from ..types import ToolState
+
+    metadata = session.metadata or {}
+    if outcome is None:
+        outcome, _ = TaskRuntimeStore._session_outcome_context(metadata)
+    if not configured() or outcome != "blocked":
+        return outcome
+    turn = metadata.get("last_turn")
+    extra = turn.get("extra") if isinstance(turn, dict) else None
+    validation = extra.get("outcome_validation") if isinstance(extra, dict) else None
+    if (not isinstance(validation, dict) or validation.get("validator") != "terminal_fallback"
+            or validation.get("needs_user_confirmation")
+            or validation.get("findings") or validation.get("advisory") or validation.get("confirmation_state")
+            or not turn.get("user_message_id") or not turn.get("assistant_message_id")):
+        return outcome
+    for message in reversed(session.messages):
+        if (message.id != turn["assistant_message_id"] or message.role != "assistant"
+                or message.parent_id != turn["user_message_id"]):
+            continue
+        for call in (message.tool_calls or [])[-1:]:
+            info = call.metadata or {}
+            if (call.tool_name == "mcp_job-protocol-mcp_submit_job" and not call.error
+                    and call.state == ToolState.COMPLETED and info.get("accepted_async") is True
+                    and re.fullmatch(r"exec-[0-9a-f]{32}", str(info.get("execution_id", "")))):
+                return "submitted"
+        break
+    return outcome
 
 
 def projection(session, *runtime):

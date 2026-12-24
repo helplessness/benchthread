@@ -190,12 +190,19 @@ class Store:
         st = self.path.stat()
         self.identity = (st.st_dev, st.st_ino)
         self.expected = receipts(control.actions(), side)
-        with self.open(write=new) as db:
+        # Board visibility is a user preference, independent of sealed execution
+        # receipts. Add it on normal station startup, never on a read or a repair.
+        board = side == "station" and not getattr(control, "compute_review", False)
+        with self.open(write=new or board) as db:
             if new:
                 if side == "station":
                     db.executescript(SCHEMA)
                 db.execute(PENDING)
             audit(db, side, self.expected, pending=True)
+            if board:
+                db.execute("""CREATE TABLE IF NOT EXISTS station_board_dismissal(
+                    execution_id TEXT PRIMARY KEY REFERENCES station_request(execution_id),
+                    dismissed_ms INTEGER NOT NULL)""")
             outstanding = [dict(x) for x in db.execute("SELECT * FROM compute_proof WHERE protected=0")]
         for entry in outstanding:
             self._confirm(entry)

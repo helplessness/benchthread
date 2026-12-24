@@ -15,10 +15,12 @@ export type SiteAction = {
   page?: string;
   command?: Record<string, unknown>; binding?: string;
   id?: string; origin?: string; alias?: string; remember?: boolean; invite?: boolean;
+  email?: string; password?: string; invitation?: string; tenant?: string;
 };
 export type SiteResult = { sites: Connection[]; secure: boolean; official: string;
+  spaces?: { id: string; name: string }[];
   page?: string; workspace?: unknown; status?: number; retryable?: boolean; candidate?: Connection; unconfirmed?: boolean; error?: string };
-const statuses = { authorizing: '等待浏览器确认', offline: '暂时离线', online: '已连接',
+const statuses = { authorizing: '正在登录', offline: '暂时离线', online: '已连接',
   reauth: '未登录', review: '请核对服务器', checking: '正在验证' };
 const warning = '本机已退出，服务器撤销未确认。请登录该站点，在「账号与空间」核对并撤销原设备。';
 
@@ -30,18 +32,11 @@ export function knownSite(id: string, origin: string) {
   return checked()?.sites.find(item => item.id === id && item.origin === origin);
 }
 
-// Resume an existing connection only. Authorization, origin checks and
-// account-change confirmation are identical to the account sheet.
+// Only open the trusted local account sheet, never send saved input automatically.
 export async function loginAgain(id: string, origin: string) {
   const site = knownSite(id, origin);
-  if (!site || site.status !== 'reauth') return false;
-  const result = await desktop?.siteAccount?.({ action: 'login', id, remember: site.remember });
-  const next = result?.sites ? result : await desktop?.siteAccount?.({ action: 'list' });
-  if (next?.sites) {
-    setChecked(next);
-    window.dispatchEvent(new Event('tcode:site-connections'));
-  }
-  if (!result || result.error) throw Error(result?.error || '登录未完成');
+  if (!site || !['reauth', 'review'].includes(site.status)) return false;
+  window.dispatchEvent(new CustomEvent('tcode:manage-sites', { detail: { origin } }));
   return true;
 }
 
@@ -76,7 +71,7 @@ export function monitorConnections() {
   });
 }
 
-export default function SiteConnections(props: { onClose: () => void }) {
+export default function SiteConnections(props: { origin?: string; onClose: () => void }) {
   const data = checked, setData = setChecked;
   const [target, setTarget] = createSignal<Connection>();
   const [remember, setRemember] = createSignal(false);
@@ -84,7 +79,14 @@ export default function SiteConnections(props: { onClose: () => void }) {
   const [error, setError] = createSignal('');
   const [message, setMessage] = createSignal('');
   const [url, setUrl] = createSignal('');
-  const [alias, setAlias] = createSignal('');
+  const [register, setRegister] = createSignal(false);
+  const [spaces, setSpaces] = createSignal<SiteResult['spaces']>();
+  let credentials: HTMLFormElement | undefined;
+  function clearLogin() {
+    credentials?.reset();
+    setSpaces(undefined);
+    setRegister(false);
+  }
   let dialog!: HTMLDialogElement;
   let number = 0;
 
@@ -97,18 +99,23 @@ export default function SiteConnections(props: { onClose: () => void }) {
       const result = await desktop?.siteAccount?.(payload);
       if (request !== number) return;
       if (!result || result.error) throw Error(result?.error || '请从本机桌面连接站点');
+      if (result.spaces?.length) {
+        setSpaces(result.spaces);
+        return;
+      }
       const changed = JSON.stringify(data()?.sites) !== JSON.stringify(result.sites);
       setData(result);
       if ((payload.action === 'list' && changed) ||
           ['login', 'logout', 'remove', 'check', 'alias', 'save'].includes(payload.action)) {
         window.dispatchEvent(new Event('tcode:site-connections'));
       }
+      if (payload.action === 'cancel' || payload.action === 'login' || result.candidate) clearLogin();
       setTarget(result.candidate);
       if (result.candidate) setRemember(result.secure);
       if (payload.action === 'login' || payload.action === 'save') {
-        setAlias('');
         setUrl('');
-        setMessage(payload.action === 'save' ? '仅保存了站点地址。' : '已核对站点身份。本机任务仍在这里运行。');
+        if (payload.action === 'login' && !result.unconfirmed) { props.onClose(); return; }
+        setMessage('已保存服务器地址');
       }
       if (result.unconfirmed) setMessage(warning);
     } catch (cause) {
@@ -133,9 +140,10 @@ export default function SiteConnections(props: { onClose: () => void }) {
   }
   onMount(() => {
     dialog.showModal();
-    void act({ action: 'list' });
+    void act(props.origin ? { action: 'discover', origin: props.origin } : { action: 'list' });
     onCleanup(() => {
       number++;
+      clearLogin();
       if (target()) void desktop?.siteAccount?.({ action: 'cancel', id: target()!.id }).catch(() => {});
     });
   });
@@ -143,19 +151,21 @@ export default function SiteConnections(props: { onClose: () => void }) {
   return <Portal><dialog class="site-dialog site-pane" ref={dialog} aria-labelledby="sites-heading"
     onCancel={event => { event.preventDefault(); close(); }}>
     <header class="site-row">
-      <h2 id="sites-heading">{target() ? '连接服务器' : '服务器连接'}</h2>
+      <h2 id="sites-heading">{target() ? register() ? '使用邀请注册' : '登录服务器' : '服务器连接'}</h2>
       <button type="button" onClick={close} disabled={!target() && busy()}>{target() ? '取消' : '关闭'}</button>
     </header>
     <Show when={target()} keyed fallback={<>
-      <p class="site-subtle">登录后，本站项目会出现在侧栏。本机文件不会自动上传。</p>
-      <form class="site-stack" onSubmit={e => { e.preventDefault(); void act({ action: 'discover', origin: url(), alias: alias() }); }}>
-        <label>服务器地址<input placeholder="https://lab.example.org" type="url" required value={url()}
-          onInput={e => setUrl(e.currentTarget.value)} /></label>
-        <div class="site-row">
-          <input aria-label="本机别名" maxlength={50} placeholder="本机别名（可选）" value={alias()} onInput={e => setAlias(e.currentTarget.value)} />
-          <button class="site-primary" type="submit" disabled={busy()}>添加服务器</button>
-        </div>
+      <form class="site-row site-add" onSubmit={e => {
+        e.preventDefault();
+        if (!busy()) void act({ action: 'discover', origin: url() });
+      }}>
+        <input aria-label="服务器地址" placeholder="IP:端口 或 HTTPS 地址" type="text" required value={url()}
+          autocomplete="off" spellcheck={false} disabled={busy()} onInput={e => setUrl(e.currentTarget.value)} />
+        <button class="site-primary" type="submit" disabled={busy() || !url().trim()}>{busy() ? '连接中…' : '添加服务器'}</button>
       </form>
+      <Show when={!data()?.sites.length}>
+        <p class="site-subtle">登录后，服务器项目会出现在侧栏。本机文件不会自动上传。</p>
+      </Show>
       <Show when={data()?.official && !data()?.sites.some(s => s.official)}>
         <button disabled={busy()} onClick={() => void act({ action: 'discover', origin: data()?.official })}>连接官方站点</button>
       </Show>
@@ -168,7 +178,9 @@ export default function SiteConnections(props: { onClose: () => void }) {
         <Show when={item.subject}>{user => <p>{item.status === 'online' ? '' : '上次登录 · '}
           {user().email} · {user().tenant}{item.status === 'online' && !item.remember ? ' · 仅本次' : ''}</p>}</Show>
         <Show when={item.warning}><p class="site-error">原设备撤销未确认，请在该站点核对。</p></Show>
-        <Show when={item.status === 'review'}><p>服务器身份已变化，已停止连接。核实新地址后再移除并重新添加。</p></Show>
+        <Show when={item.status === 'review'}>
+          <button disabled={busy()} onClick={() => void act({ action: 'discover', origin: item.origin })}>重新核对身份</button>
+        </Show>
         <div class="site-actions">
           <Show when={item.status !== 'review' && item.status !== 'authorizing'} fallback={
             <Show when={item.status === 'authorizing'}>
@@ -195,27 +207,50 @@ export default function SiteConnections(props: { onClose: () => void }) {
           </details>
         </Show>
       </article>}</For>
-    </>}>{item => <>
-      <section class="site-stack">
-        <strong>{item.name} · {item.official ? '官方' : '自建'}</strong>
-        <bdi class="site-origin">{item.origin}</bdi>
-        <p>在系统浏览器核对域名并登录。密码和邀请码只在该站点填写，其他连接保持不变。</p>
-        <Show when={item.registration === 'admin'}><p>没有账号？请联系本站管理员开户。</p></Show>
-        <Show when={data()?.secure} fallback={<p>系统凭据存储不可用，本次登录仅保持到应用关闭。</p>}>
-          <label class="site-check"><input type="checkbox" checked={remember()} disabled={busy()}
-            onChange={e => setRemember(e.currentTarget.checked)} />在这台设备保持本站登录</label>
+    </>}>{item => <form class="site-stack site-signin" ref={form => { credentials = form; }}
+      onSubmit={event => {
+        event.preventDefault();
+        if (busy()) return;
+        const fields = new FormData(event.currentTarget);
+        void act({ action: 'login', id: item.id, remember: remember(), invite: register(),
+          email: String(fields.get('email') || '').trim(), password: String(fields.get('password') || ''),
+          invitation: String(fields.get('invitation') || '').trim(), tenant: String(fields.get('tenant') || '') });
+      }}>
+      <div><strong>{item.alias || item.name}</strong><bdi class="site-origin">{item.origin}</bdi></div>
+      <label>邮箱<input name="email" type="email" autocomplete="username" required maxlength={254}
+        disabled={busy()} value={item.subject?.email || ''} onInput={() => setSpaces(undefined)} /></label>
+      <label>密码<input name="password" type="password" required maxlength={1024}
+        autocomplete={register() ? 'new-password' : 'current-password'} minlength={register() ? 12 : 1}
+        placeholder={register() ? '至少 12 个字符' : ''} disabled={busy()} /></label>
+      <Show when={register()}>
+        <label>邀请码<input name="invitation" required autocomplete="off" maxlength={256} disabled={busy()} /></label>
+      </Show>
+      <Show when={spaces()}>{list => <label>选择空间
+        <select name="tenant" required disabled={busy()}>
+          <option value="">请选择</option>
+          <For each={list()}>{space => <option value={space.id}>{space.name || space.id}</option>}</For>
+        </select>
+      </label>}</Show>
+      <Show when={data()?.secure} fallback={<small>本次登录仅保持到应用关闭。</small>}>
+        <label class="site-check"><input type="checkbox" checked={remember()} disabled={busy()}
+          onChange={e => setRemember(e.currentTarget.checked)} />保持登录</label>
+      </Show>
+      <button class="site-primary" type="submit" disabled={busy()}>
+        {busy() ? '连接中…' : register() ? '注册并登录' : '登录'}
+      </button>
+      <div class="site-row">
+        <Show when={item.registration === 'invite'} fallback={<small>需要账号请联系管理员</small>}>
+          <button type="button" class="site-link" disabled={busy()} onClick={() => {
+            setRegister(!register()); setSpaces(undefined); setError('');
+          }}>{register() ? '已有账号，去登录' : '使用邀请注册'}</button>
         </Show>
-        <Show when={busy()} fallback={<div class="site-actions">
-          <button class="site-primary" onClick={() => void act({ action: 'login', id: item.id, remember: remember() })}>登录已有账号</button>
-          <Show when={item.registration === 'invite'}>
-            <button onClick={() => void act({ action: 'login', id: item.id, remember: remember(), invite: true })}>使用邀请注册</button>
-          </Show>
-          <Show when={!data()?.sites.some(row => row.id === item.id)}>
-            <button onClick={() => void act({ action: 'save', id: item.id })}>仅保存地址</button>
-          </Show>
-        </div>}><p role="status">等待浏览器确认。已注册但未连上时，可重新使用已有账号登录。</p></Show>
-      </section>
-    </>}</Show>
+        <Show when={!data()?.sites.some(s => s.id === item.id)}>
+          <button type="button" class="site-link" disabled={busy()} onClick={() => void act({ action: 'save', id: item.id })}>
+            仅保存地址
+          </button>
+        </Show>
+      </div>
+    </form>}</Show>
     <Show when={error()}><p class="site-error" role="alert">{error()}</p></Show>
     <Show when={message()}><p role="status">{message()}</p></Show>
   </dialog></Portal>;

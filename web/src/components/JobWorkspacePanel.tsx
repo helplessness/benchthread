@@ -21,6 +21,10 @@ import {
   type SymphonyIssueCancelAction,
 } from '../api/client';
 import FileBrowser from './FileBrowser';
+import SiteFiles from './SiteFiles';
+import { namedSite } from '../siteSession';
+import { stations, type Station } from '../api/space';
+import { QueueDialog } from './PanelToolbar';
 import JobActionControls from './JobActionControls';
 import ExecutionQuestionButton from './ExecutionQuestionButton';
 import { taskQuestion, type TaskSnapshot } from './composer/executionReference';
@@ -87,7 +91,18 @@ function relativePathFromRoot(path: string, root: string) {
 
 export function selectJobTimeline(
   workspace: JobWorkspace, jobId: string, runtime: JobTimelineEntry[], legacy: JobTimelineEntry[],
+  station?: JobTimelineEntry[],
 ) {
+  if (workspace.job_ref?.broker === 'tcode-site' && Array.isArray(station)) {
+    // The runtime cursor covers session actions. The site owns the execution history.
+    const labels: Record<string, string> = {
+      dispatching: '正在提交', accepted: '执行端已接收', cancel_pending: '已请求取消',
+      published: '已完成，结果已保存', unknown: '等待执行端确认',
+    };
+    return station.map(({ kind, at }) => ({
+      kind, at, title: labels[kind || ''] || jobStatusLabel(kind), source: '本站',
+    }));
+  }
   const tracker = Array.isArray(workspace.timeline) ? workspace.timeline : [];
   if (runtime.length) {
     // The tracker can already know the task finished while the runtime
@@ -143,7 +158,23 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
     ...(hydratedWorkspace() || {}),
   }));
   const effectiveJobId = createMemo(() => resolveWorkspaceJobId(effectiveWorkspace()));
-  const recoveryAllowed = () => Boolean(effectiveJobId() && effectiveWorkspace().issue_identifier
+  const siteJob = () => namedSite && effectiveWorkspace().job_ref?.broker === 'tcode-site';
+  const result = () => siteJob() ? effectiveWorkspace().artifact_catalog?.ref : undefined;
+  const [fileSites, setFileSites] = createSignal<Station[]>([]);
+  const closeResult = () => setFileSites([]);
+  createEffect(() => {
+    effectiveJobId();
+    closeResult();
+  });
+  const openResult = async () => {
+    const job = effectiveJobId(), ref = result(), workspace = effectiveWorkspace().workspace_id;
+    if (!job || !workspace || !ref) return;
+    const sites = await stations(workspace, false).catch(() => []);
+    if (disposed || job !== effectiveJobId() || result()?.version !== ref.version) return;
+    if (!sites.length) { setWorkspaceError('本站文件服务暂不可用'); return; }
+    setFileSites(sites);
+  };
+  const recoveryAllowed = () => Boolean(!siteJob() && effectiveJobId() && effectiveWorkspace().issue_identifier
     && ['failed', 'cancelled', 'canceled', 'completed', 'done', 'closed'].includes(String(
       effectiveWorkspace().tracker_status || effectiveWorkspace().lifecycle_status || effectiveWorkspace().status || '',
     ).toLowerCase()));
@@ -250,6 +281,7 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
     }));
     return selectJobTimeline(
       effectiveWorkspace(), effectiveJobId(), canonical, hydratedWorkspace()?.timeline || [],
+      runtimeJob()?.metadata?.site_timeline,
     );
   });
 
@@ -552,7 +584,8 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
           setRuntimeJobError('');
           return;
         }
-        const eventPage = await getRuntimeJobEvents(jobId, sessionId, workspaceId);
+        const eventPage = siteJob() && Array.isArray(job.metadata?.site_timeline)
+          ? { events: [] } : await getRuntimeJobEvents(jobId, sessionId, workspaceId);
         if (cancelled) return;
         setRuntimeJob(job);
         setRuntimeEvents(eventPage.events);
@@ -594,18 +627,20 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
           operation_id: `cancel-${job.attempt}-${job.revision}-${job.cursor}`,
         } : undefined,
       );
+      if (disposed || job.job_id !== runtimeJob()?.job_id) return;
       setRuntimeJob(updated);
-      const eventPage = await getRuntimeJobEvents(
-        effectiveJobId(),
-        sessionId,
-        workspaceId,
-      );
-      setRuntimeEvents(eventPage.events);
+      props.onActionComplete?.();
+      if (!siteJob()) {
+        const eventPage = await getRuntimeJobEvents(effectiveJobId(), sessionId, workspaceId);
+        if (disposed || job.job_id !== runtimeJob()?.job_id) return;
+        setRuntimeEvents(eventPage.events);
+      }
       setRuntimeJobError('');
       sessionStore.setStatus(updated.status === 'cancelled' ? '任务已取消'
         : updated.phase === 'cancel_pending' ? '已请求取消，等待执行端确认' : '任务状态已更新');
     } catch (error) {
-      const message = error instanceof Error ? error.message : '取消统一任务失败';
+      if (disposed || job.job_id !== runtimeJob()?.job_id) return;
+      const message = error instanceof Error ? error.message : '取消任务失败';
       setRuntimeJobError(message);
       sessionStore.setStatus(`取消任务失败: ${message}`);
     } finally {
@@ -614,7 +649,7 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
   };
 
   createEffect(() => {
-    props.onBrowserOpenChange?.(browserOpen());
+    props.onBrowserOpenChange?.(browserOpen() || !!fileSites().length);
   });
 
   onCleanup(() => {
@@ -648,7 +683,7 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
               ...props.questionContext, workspace: effectiveWorkspace(), runtime: runtimeJob(),
             })} onAttached={props.onQuestionAttached}/>
           </Show>
-          <Show when={isBuiltInJob(effectiveJobId(), effectiveWorkspace()) && effectiveWorkspace().lifecycle_status === 'completed'}>
+          <Show when={isBuiltInJob(effectiveJobId(), effectiveWorkspace()) && effectiveWorkspace().lifecycle_status === 'completed' && (!siteJob() || result())}>
             <div role="status">{
               effectiveWorkspace().transfer_state === 'catalog' || effectiveWorkspace().artifact_catalog?.source === 'site'
                 ? '结果在原站点的个人文件中，可按需保存到本机。'
@@ -675,6 +710,7 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
             <button
               class={panelButtonClass}
               onClick={() => {
+                if (result()) { void openResult(); return; }
                 const localRoot = localJobResultRoot(effectiveWorkspace());
                 if (localRoot) {
                   openBrowser(localRoot, 'directory', 'workspace');
@@ -687,10 +723,16 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
                   effectiveJobId() && artifactSource().browse_api === 'job_artifacts' ? 'artifacts' : 'workspace'
                 );
               }}
-              disabled={!firstArtifact() && !effectiveWorkspace().workdir}
+              disabled={!result() && !firstArtifact() && !effectiveWorkspace().workdir}
             >
               查看结果文件
             </button>
+            <Show when={result() && fileSites().length}>
+              <QueueDialog label="任务结果" detail onClose={closeResult}>
+                <SiteFiles desktop={false} workspace={effectiveWorkspace().workspace_id!}
+                  sites={fileSites()} result={result()} fromJob leave={closeResult}/>
+              </QueueDialog>
+            </Show>
             <Show when={firstPreviewPort() > 0 && effectiveJobId()}>
               <button
                 class={previewButtonClass}
@@ -700,7 +742,7 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
                 {openingPreview() ? '打开中...' : '打开预览'}
               </button>
             </Show>
-            <Show when={effectiveJobId()}>
+            <Show when={effectiveJobId() && !siteJob()}>
               <JobActionControls
                 loading={actionLoading()}
                 retryAvailable={retryAvailable()}
@@ -758,7 +800,7 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
           <Show when={runtimeJob()}>
             {(jobAccessor) => (
               <div class="space-y-2 border-t border-[#2a3136] pt-2">
-                <Show when={!isTerminalState()}>
+                <Show when={!siteJob() && !isTerminalState()}>
                   <div>执行状态：{describeLifecycleStatus({ status: jobAccessor().status })}</div>
                 </Show>
                 <details><summary class="cursor-pointer">高级：运行时技术信息</summary>
@@ -836,7 +878,7 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
               </For>
             </div>
           </Show>
-          <Show when={Object.keys(actionPolicy()).length > 0}>
+          <Show when={['retry', 'resume', 'cancel', 'continue'].some(name => actionPolicy()[name] && typeof actionPolicy()[name] === 'object')}>
             <details class="space-y-1 border-t border-[#2a3136] pt-2">
               <summary class="cursor-pointer">高级：动作策略与不可用原因</summary>
               <For each={['retry', 'resume', 'cancel', 'continue']}>
@@ -856,12 +898,12 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
             </details>
           </Show>
 
-          <Show when={effectiveJobId() && retryReason()}>
+          <Show when={!siteJob() && effectiveJobId() && retryReason()}>
             <div class="text-[10px] text-[#d29922]">
               当前不可重试: {retryReason()}
             </div>
           </Show>
-          <Show when={effectiveJobId() && !retryReason() && resumeReason()}>
+          <Show when={!siteJob() && effectiveJobId() && !retryReason() && resumeReason()}>
             <div class="text-[10px] text-[#8b949e]">
               恢复不可用: {resumeReason()}
             </div>

@@ -1,0 +1,120 @@
+"""Site configuration must not depend on desktop, private packages or a second registry."""
+import json
+import os
+import stat
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from tcode_agent.mcp.site_targets import reserved
+from tcode_agent.server import job_protocol
+from tcode_agent.server.compute.catalog import Catalog
+from tcode_agent.server.compute.mcp_config import registry
+
+
+@pytest.fixture
+def discovery(monkeypatch):
+    path = Path(__file__).parents[2] / "examples/third_party_mcp/json-async/plugin/async-targets.json"
+    target, = json.loads(path.read_text())["targets"]
+    rules = dict(server="sum", label="求和", version=1, execution=target["execution"], tools=target["tools"])
+    observed = []
+
+    @asynccontextmanager
+    async def open_client(destination, timeout, station):
+        assert station and timeout <= 12
+
+        async def read_resource(name):
+            assert name == "tcode://async-target/v1"
+            observed.append(destination["url"])
+            return [SimpleNamespace(text=json.dumps(rules))]
+
+        async def list_tools():
+            tools = []
+            for k, name in target["execution"].items():
+                if k == "mode":
+                    continue
+                fields = {"request_id": "string", "tool": "string", "arguments": "object"} if k == "submitTool" else {
+                    "request_id" if k == "lookupTool" else "job_id": "string"}
+                schema = {"type": "object", "properties": {k: {"type": v} for k, v in fields.items()}}
+                tools.append(SimpleNamespace(name=name, inputSchema=schema))
+            return tools
+
+        yield SimpleNamespace(read_resource=read_resource, list_tools=list_tools)
+
+    monkeypatch.setattr(job_protocol, "_client", open_client)
+    return rules, observed
+
+
+def settings(**updates):
+    return {**dict(site_async=True, url="http://127.0.0.1:17902/mcp", token="abc-" * 12,
+                   enabled=True, members=["*"]), **updates}
+
+
+def test_web_admin_sole_registry_is_live_and_durable(sites, tmp_path, discovery):
+    file = tmp_path.resolve() / "lab/mcp.json"
+    cfg = dict(TCODE_MCP_CONFIG=str(file))
+    path, targets = "mcp/config/sum", "v1/compute/targets"
+    with sites(**cfg) as lab:
+        admin = lab.owner()
+        assert admin.reload()["capabilities"]["site_mcp"]
+        admin.create("member@example.test")
+        member = lab.web("member@example.test")
+        assert admin.get(targets) == {"targets": []} and not file.exists()
+        member.get("mcp/config", status=403)
+        member.call(path, "PUT", status=403, **settings())
+        assert discovery[1] == []
+        result = admin.call(path, "PUT", **settings(members=[member.uid]))
+        public = admin.get("mcp/config")
+        assert public["servers"] == [result["server"]]
+        assert result["server"]["members"] == [member.uid]
+        assert stat.S_IMODE(file.stat().st_mode) == 0o600
+        assert reserved("sum") and reserved("alias", "http://localhost:17902/mcp")
+        assert not reserved("other", "http://127.0.0.1:17903/mcp")
+        assert not admin.get(targets)["targets"]
+        descriptor, = member.get(targets)["targets"]
+        assert descriptor["tool"] == "sum_numbers" and not descriptor["external"]
+        assert "url" not in descriptor and "members" not in descriptor
+        assert settings()["token"] not in repr([public, result, descriptor, Catalog().entries])
+        assert admin.call(path + "/test")["tools"] == ["sum_numbers"]
+        member.call(path + "/test", status=403)
+        assert member.get("v1/compute/jobs")["jobs"] == []
+        admin.call(path, "PUT", **settings(token=""))
+        assert admin.get(targets)["targets"] == [descriptor]
+    with sites(**cfg) as lab:
+        admin = lab.owner()
+        assert admin.get(targets)["targets"] == [descriptor]
+        admin.call(path, "PUT", **settings(token="", enabled=False))
+        assert admin.get(targets)["targets"] == [] and reserved("sum")
+        assert "sum" in Catalog().readers
+        admin.call(path, "DELETE")
+        assert not reserved("sum") and not admin.get("mcp/config")["servers"]
+
+
+def test_no_direct_or_cross_member_fallback_and_no_credential_reuse(sites, tmp_path, discovery):
+    file = tmp_path.resolve() / "lab/mcp.json"
+    path = "mcp/config/sum"
+    with sites(TCODE_MCP_CONFIG=str(file)) as lab:
+        admin = lab.owner()
+        for payload, code in [
+            (dict(url=settings()["url"]), 403),
+            (settings(command="noop"), 400),
+            (settings(members=["other"]), 400),
+            (settings(url="https://example.test/mcp"), 400),
+            (settings(token=""), 400),
+            (settings(url="http://127.0.0.1:17902/mcp?query"), 400),
+        ]:
+            admin.call(path, "PUT", status=code, **payload)
+        assert not file.exists() and not discovery[1]
+        admin.call(path, "PUT", **settings())
+        original = file.read_bytes()
+        admin.call(path, "PUT", status=400, **settings(url="http://127.0.0.1:17903/mcp", token=""))
+        assert len(discovery[1]) == 1
+        admin.call(path, "PUT", status=400, url=settings()["url"])
+        admin.call("mcp/config/reload", status=403)
+        discovery[0]["server"] = "wrong"
+        admin.call(path, "PUT", status=502, **settings())
+        assert file.read_bytes() == original
+        os.environ["TCODE_DESKTOP_MANAGED"] = "1"
+        assert registry() is None and not reserved("sum")

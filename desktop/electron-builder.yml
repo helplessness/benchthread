@@ -24,7 +24,6 @@ files:
   - project-create.cjs
   - server-connections.cjs
   - site-store.cjs
-  - site-callback.cjs
   - site-transport.cjs
   - site-inference.cjs
   - site-workbench.cjs

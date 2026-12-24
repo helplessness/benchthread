@@ -45,6 +45,9 @@
 }
 .feedback-dialog .settings-form.mcp-editor { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; min-width:0; margin:0; padding:14px 0 0; border:none }
 .feedback-dialog .settings-form.mcp-editor :is(label,details,p) { margin:0; min-width:0; overflow-wrap:anywhere }
+.feedback-dialog .site-mcp-members { display:grid; gap:6px; max-height:20dvh; overflow:auto; padding-inline:2px }
+.feedback-dialog .mcp-editor .site-mcp-members label:not(.settings-toggle) { display:flex; align-items:center; gap:8px; cursor:pointer; min-height:30px }
+.feedback-dialog .site-mcp-members input[type=checkbox] { flex:none; margin:0; width:16px; height:16px }
 .feedback-dialog .mcp-editor .mcp-form-grid { grid-template-columns:repeat(2,minmax(0,1fr)) }
 .feedback-dialog .settings-form.mcp-editor :is(label:not(.settings-toggle),.mcp-form-grid label) { display:grid; gap:5px; font-size:13px; color:var(--tcode-text) }
 .feedback-dialog .settings-form.mcp-editor :is(input:not([type=checkbox]):not([type=radio]),select) {
@@ -70,7 +73,10 @@
 .feedback-dialog .mcp-editor>.feedback-dialog-actions .service-remove { color:var(--tcode-danger,#ae3737); border:1px solid transparent; margin-inline-end:auto }
 @media(max-width:520px) {
   .feedback-dialog:has(.mcp-editor)>.feedback-dialog-body { padding:0 12px }
-  .feedback-dialog .mcp-editor .mcp-form-grid { grid-template-columns:minmax(0,1fr) }
+  .feedback-dialog .site-mcp-members { display:grid; gap:6px; max-height:20dvh; overflow:auto; padding-inline:2px }
+.feedback-dialog .mcp-editor .site-mcp-members label:not(.settings-toggle) { display:flex; align-items:center; gap:8px; cursor:pointer; min-height:30px }
+.feedback-dialog .site-mcp-members input[type=checkbox] { flex:none; margin:0; width:16px; height:16px }
+.feedback-dialog .mcp-editor .mcp-form-grid { grid-template-columns:minmax(0,1fr) }
   .feedback-dialog .mcp-editor>.feedback-dialog-actions { gap:5px }
   .feedback-dialog .mcp-editor>.feedback-dialog-actions button { padding-inline:8px; min-width:0 }
   .feedback-dialog .settings-form.mcp-editor :is(input:not([type=checkbox]):not([type=radio]),select) { font-size:16px }

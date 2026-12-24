@@ -354,6 +354,8 @@ class ResearchExperienceStore:
         workspace_id: str,
         research_id: str = "",
         unassigned_only: bool = False,
+        personal_terms: tuple[str, ...] = (),
+        personal_id: str = "",
         durability: str = "",
         started_at: str = "",
         ended_at: str = "",
@@ -381,6 +383,28 @@ class ResearchExperienceStore:
             params.append(normalized_research)
         elif unassigned_only:
             clauses.append(f"NOT EXISTS (SELECT 1 FROM research_object_scopes s WHERE {_ACTIVE_SCOPE})")
+        relevance = ""
+        if personal_terms or personal_id:
+            if normalized_research or not unassigned_only or include_history:
+                raise ValueError("personal experience must be active and unassigned")
+            # A missing route is not permission to treat project, package or
+            # auto-derived session history as an independent personal note.
+            clauses.extend((
+                "e.routing_state='unassigned'", "e.durability='durable'", "e.summary_state='complete'",
+                "e.provenance IN ('observed','user_stated','verified')",
+                "e.source_research_ids_json='[]'", "e.origin_pack_ids_json='[]'",
+                "e.source_episode_ids_json='[]'", "e.source_activity_ids_json='[]'", "e.source_event_ids_json='[]'",
+            ))
+            if personal_id:
+                clauses.append("e.experience_id=?")
+                params.append(personal_id)
+            if personal_terms:
+                terms = personal_terms[:12]
+                match = "(instr(lower(e.title || ' ' || e.summary), lower(?)) > 0)"
+                score = " + ".join(match for _ in terms)
+                clauses.append(f"({score}) > 0")
+                params.extend(terms)
+                relevance = f"({score}) DESC, "
         if durability:
             normalized_durability = str(durability or "").strip().lower()
             if normalized_durability not in RESEARCH_DURABILITIES:
@@ -396,6 +420,8 @@ class ResearchExperienceStore:
         if not include_history:
             clauses.append("e.superseded_by=''")
             clauses.append("e.state='active'")
+        if relevance:
+            params.extend(terms)
         params.append(max(1, min(int(limit or 500), _MAX_LIST_ITEMS)))
         resolved = settings or load_research_settings()
         connection = cls._connect(workdir, resolved)
@@ -403,7 +429,7 @@ class ResearchExperienceStore:
             rows = connection.execute(
                 f"SELECT e.* FROM research_experience_items e{join} WHERE "
                 + " AND ".join(clauses)
-                + " ORDER BY e.occurred_at DESC,e.revision DESC LIMIT ?",
+                + f" ORDER BY {relevance}e.occurred_at DESC,e.revision DESC LIMIT ?",
                 params,
             )
             return [ResearchExperienceItem.from_row(row) for row in rows]

@@ -36,6 +36,8 @@ function session(value) {
   expect(Number.isFinite(value.updated) && typeof value.running === 'boolean');
   return { ...project(value), session_id: id(value.session_id), updated: value.updated, running: value.running,
     ...(['active', 'attention', 'completed', 'idle'].includes(value.state) ? { state: value.state } : {}),
+    ...(['completed', 'submitted', 'partial', 'blocked', 'failed', 'interrupted', 'cancelled'].includes(value.outcome)
+      ? { outcome: value.outcome } : {}),
     title: label(text(value.title, 480).replace(/\p{C}/gu, ' '), 480) };
 }
 function projectReply(data, cmd, row) {

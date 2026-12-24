@@ -76,13 +76,19 @@ def context(request: Request, response: Response):
     with transaction() as db:
         if p:
             from .site_policy import isolated, schedules_enabled
+            from .site_history import basic_project_reads
             import os
             p.check(db)
             capabilities = {"execution": isolated(), "schedules": schedules_enabled(),
                             "wiki": os.getenv("TCODE_SITE_WIKI") == "1"}
             from ..maintenance.runtime import current
+            if basic_project_reads():
+                capabilities["chat_guidance"] = True
             if getattr(current(), "compute", None):
+                from .compute.mcp_config import available
                 capabilities["compute"] = True
+                if available():
+                    capabilities["site_mcp"] = True
             if os.getenv("TCODE_SITE_FILES"):
                 capabilities["files"] = True
             extra = {"capabilities": capabilities, "user": identity.viewer(db, p),
@@ -93,15 +99,20 @@ def context(request: Request, response: Response):
             "registration": site().registration, **extra}
 
 
+def password_spaces(db, payload):
+    row = identity.password_user(db, payload.get("email", ""), payload.get("password", ""))
+    uid = row["id"]
+    active = [r[0] for r in db.execute("""SELECT m.tenant_id FROM tenant_memberships m
+        JOIN tenants t ON m.tenant_id=t.id WHERE m.user_id=? AND m.status='active'
+        AND t.status='active' ORDER BY t.id""", (uid,))]
+    return uid, active
+
+
 def login(request, payload, response):
     _rate(request, "login")
     with transaction() as db:
         consume_pre(db, request)
-        row = identity.password_user(db, payload.get("email", ""), payload.get("password", ""))
-        uid = row["id"]
-        active = [r[0] for r in db.execute("""SELECT m.tenant_id FROM tenant_memberships m
-            JOIN tenants t ON m.tenant_id=t.id WHERE m.user_id=? AND m.status='active'
-            AND t.status='active' ORDER BY t.id""", (uid,))]
+        uid, active = password_spaces(db, payload)
         tid = payload.get("tenant_id")
         require(tid is None or isinstance(tid, str), 400)
         if tid is None:
@@ -277,59 +288,69 @@ def cancel(tenant_id: str, invitation_id: str, request: Request):
     return {"status": "revoked"}
 
 
-@router.post("/api/invitations/accept")
-def accept(payload: dict, request: Request, response: Response):
+def accept_invite(db, payload, session=None):
+    """Single transaction for the invited address, membership and one-use token."""
     require(site().registration == "invite")
-    _rate(request, "accept")
     raw = payload.get("invitation")
     request_id = payload.get("request_id")
     require(isinstance(raw, str) and isinstance(request_id, str)
             and re.fullmatch(r"[A-Za-z0-9_-]{16,128}", request_id), 400, "请核对邀请和请求编号")
+    entry = db.execute("SELECT * FROM site_invites WHERE token=?", (fingerprint("invite", raw),)).fetchone()
+    if session:
+        user = session.check(db)
+        uid, email = user.user_id, user.email
+        require(not payload.keys() - {"invitation", "request_id", "recover_private"}, 400)
+        if (entry and entry["status"] == "consumed" and entry["request_id"] == request_id
+                and entry["subject"] == uid and membership(db, uid, entry["tenant"])):
+            return _tenant(db, uid, entry["tenant"]), None
+    else:
+        require(not payload.keys() - {"invitation", "request_id", "email", "name", "password"}, 400)
+        email = _email(payload.get("email"))
+    require(entry and entry["status"] == "open" and entry["expires"] > now()
+            and entry["email"] == email, 403, "邀请无效，请核对站点、收件人和有效期")
+    tid = entry["tenant"]
+    issuer = membership(db, entry["issuer"], tid)
+    require(issuer and issuer.role in ("owner", "admin") and
+            (entry["role"] == "member" or issuer.role == "owner"))
+    if not session:
+        require(not db.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone(),
+                409, "请尝试使用本站账号登录后再接受邀请")
+        uid = _create(db, email, payload.get("name"), payload.get("password"))
+    if entry["recover_private"]:
+        require(session and issuer.role == "owner" and payload.get("recover_private") is True,
+                409, "请确认恢复本人在此空间的私有资料，旧分享及任务授权不恢复")
+        require(not db.execute("SELECT 1 FROM site_member_cleanup WHERE tenant=? AND user=?",
+                               (tid, uid)).fetchone(), 409, "原权限清理尚未完成")
+        require(db.execute("DELETE FROM site_removed WHERE tenant=? AND user=?", (tid, uid)).rowcount,
+                409, "恢复邀请已过期")
+        invalidate(db, tenant=tid, user=uid)
+    old = auth._tenant_membership(db, tid, uid)
+    if old:
+        require(old["membership_status"] == "active")
+    else:
+        _join(db, tid, uid, entry["role"])
+    member = _tenant(db, uid, tid)
+    changed = db.execute("""UPDATE site_invites SET status='consumed',request_id=?,subject=?
+                            WHERE id=? AND status='open' AND expires>?""",
+                         (request_id, uid, entry["id"], now()))
+    require(changed.rowcount == 1, 409, "邀请已失效")
+    return member, entry["id"]
+
+
+@router.post("/api/invitations/accept")
+def accept(payload: dict, request: Request, response: Response):
+    require(site().registration == "invite")
+    _rate(request, "accept")
     with transaction() as db:
-        entry = db.execute("SELECT * FROM site_invites WHERE token=?", (fingerprint("invite", raw),)).fetchone()
         session = getattr(request.state, "site_principal", None)
-        if session:
-            user = session.check(db)
-            uid, email = user.user_id, user.email
-            require(not payload.keys() - {"invitation", "request_id", "recover_private"}, 400)
-            if (entry and entry["status"] == "consumed" and entry["request_id"] == request_id
-                    and entry["subject"] == uid and membership(db, uid, entry["tenant"])):
-                return {"status": "accepted", "tenant_id": entry["tenant"]}
-        else:
-            consume_pre(db, request)
-            require(not payload.keys() - {"invitation", "request_id", "email", "name", "password"}, 400)
-            email = _email(payload.get("email"))
-        require(entry and entry["status"] == "open" and entry["expires"] > now()
-                and entry["email"] == email, 403, "邀请无效，请核对站点、收件人和有效期")
-        tid = entry["tenant"]
-        issuer = membership(db, entry["issuer"], tid)
-        require(issuer and issuer.role in ("owner", "admin") and
-                (entry["role"] == "member" or issuer.role == "owner"))
         if not session:
-            require(not db.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone(),
-                    409, "请尝试使用本站账号登录后再接受邀请")
-            uid = _create(db, email, payload.get("name"), payload.get("password"))
-        if entry["recover_private"]:
-            require(session and issuer.role == "owner" and payload.get("recover_private") is True,
-                    409, "请确认恢复本人在此空间的私有资料，旧分享及任务授权不恢复")
-            require(not db.execute("SELECT 1 FROM site_member_cleanup WHERE tenant=? AND user=?",
-                                   (tid, uid)).fetchone(), 409, "原权限清理尚未完成")
-            require(db.execute("DELETE FROM site_removed WHERE tenant=? AND user=?", (tid, uid)).rowcount,
-                    409, "恢复邀请已过期")
-            invalidate(db, tenant=tid, user=uid)
-        old = auth._tenant_membership(db, tid, uid)
-        if old:
-            require(old["membership_status"] == "active")
-        else:
-            _join(db, tid, uid, entry["role"])
-        member = _tenant(db, uid, tid)
-        changed = db.execute("""UPDATE site_invites SET status='consumed',request_id=?,subject=?
-                                WHERE id=? AND status='open' AND expires>?""",
-                             (request_id, uid, entry["id"], now()))
-        require(changed.rowcount == 1, 409, "邀请已失效")
+            consume_pre(db, request)
+        member, invitation = accept_invite(db, payload, session)
+        if invitation is None:
+            return {"status": "accepted", "tenant_id": member.tenant_id}
         result = _rotate(db, response, session, member)
-        publish(db, "accept", uid, entry["id"])
-    return {"status": "accepted", "tenant_id": tid, **result}
+        publish(db, "accept", member.user_id, invitation)
+    return {"status": "accepted", "tenant_id": member.tenant_id, **result}
 
 
 @router.post("/api/registration/start")

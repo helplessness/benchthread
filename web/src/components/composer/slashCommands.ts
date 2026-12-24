@@ -32,9 +32,9 @@ export function skillCommandItems(skills: Pick<SkillCatalogItem, 'name' | 'descr
   return skills.map(skill => {
     const state = skill.agent_states[agent];
     const disabled = runtime !== 'tcode-native' ? '当前 Harness 不支持 TCode Skill 选择'
-      : skill.invocable === false ? '本站仅开放基础聊天，暂时无法使用技能'
       : !state?.available ? (skill.required_agent ? `此技能绑定专用 Agent：${skill.required_agent}` : '当前 Agent 不支持此技能')
-      : !state.enabled ? '此技能已禁用，请在管理技能中启用' : undefined;
+      : !state.enabled ? '此技能已禁用，请在管理技能中启用'
+      : skill.invocable === false ? '本站仅开放基础聊天，暂时无法使用技能' : undefined;
     return {id: `skill:${skill.name}`, label: `$${skill.name}`, value: skill.name, description: skill.description, kind: 'skill', disabled};
   });
 }

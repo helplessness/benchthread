@@ -32,7 +32,7 @@ def target():
         return {"type": "object", "title": title, "x-file-extensions": ext,
                 "properties": {"kind": {"const": "artifact"}, "artifact_id": {"type": "string"}}}
     props = {"source": field("原始文件", [".csv"]), "index": field("索引", [".csv", ".idx"])}
-    return dict(target_id="pair", label="验证", target_version="v-1", contract_digest="sha256:" + "a" * 64,
+    return dict(target_id="pair", tool="compare", label="验证", target_version="v-1", contract_digest="sha256:" + "a" * 64,
                 output={"contract": "artifact-bundle-v1"},
                 files=[dict(pointer="/" + k, kind="file", transport="artifact") for k in props],
                 input_schema=dict(type="object", properties=props, required=list(props)))
@@ -43,7 +43,8 @@ def test_match_unique_or_explain_only_missing(target):
     assert not reason and list(options) == ["source", "index"]
     assert [pair[1] for pair in options.values()] == ["B.csv", "A.idx"]
     _, reason = chat.file_choices(target, ["A.idx"])
-    assert "原始文件" in reason and "索引" not in reason
+    assert "原始文件（.csv）" in reason and "索引" not in reason
+    assert "附件按钮" in reason and "从本站文件选择" in reason
     for names in ([], ["A.csv", "B.csv"], ["A.csv", "A.idx", "B.idx"], ["A.csv"], ["A.txt", "B.txt"]):
         chosen, notice = chat.file_choices(target, names)
         assert not chosen and notice
@@ -81,33 +82,52 @@ def test_site_catalog_only_while_current_and_no_cross_session_or_implicit_grants
         stamp = active_origin.set(origin)
         token = turn_catalog.set(turn)
         try:
-            [(key, desc)] = (await MCPManager.get_tools()).items()
+            tools = await MCPManager.get_tools()
+            assert set(tools) == {"mcp_job-protocol-mcp_" + method for method in (
+                "submit_job", "describe_target_tool", "get_job_status", "collect_job_result")}
+            key = "mcp_job-protocol-mcp_submit_job"
+            desc = tools[key]
             assert "artifact_id" not in str(desc) and "space_id" not in str(desc)
             adapter = MCPTool(desc["server"], desc["tool"], desc["description"], desc["inputSchema"], desc["_meta"])
             assert adapter.id == key and adapter.is_model_visible
             other = active_origin.set(dict(origin))
             assert current_catalog() is None and not await MCPManager.get_tools()
             active_origin.reset(other)
-            args = dict(index="A.idx", source="B.csv")
-            await turn.submit(adapter, dict(args, index="/local/fake"), ctx)
-            await turn.submit(adapter, args, ToolContext("s2", "m", "build", None))
+            fields = dict(index="A.idx", source="B.csv")
+            args = dict(target_server="pair", target_tool="compare", **fields)
+            old = MCPTool(desc["server"], desc["tool"], desc["description"], desc["inputSchema"])
+            assert (await old.execute({"input": args}, ctx)).error
+            await adapter.execute({"input": dict(args, index="/local/fake")}, ctx)
+            await adapter.execute({"input": dict(args, target_server="other")}, ctx)
+            await adapter.execute({"input": args}, ToolContext("s2", "m", "build", None))
+            from tcode_agent.mcp import _proxy
+            from tcode_agent.agent.agents import BuiltinAgents
+            with monkeypatch.context() as patch:
+                patch.setattr(BuiltinAgents, "_agent_mcp_config_path", staticmethod(lambda *_: "policy"))
+                patch.setattr(BuiltinAgents, "get_agent_mcp_config", staticmethod(
+                    lambda *_: {"allowed_tools": "all", "allowed_routed_servers": ["other"]}))
+                assert "未获准" in (await adapter.execute({"input": args}, ctx)).error
             assert not submitted.await_count
-            result = await turn.submit(adapter, args, ctx)
-            assert result.metadata["execution_id"] == "exec-current"
+            shared_proxy = AsyncMock(wraps=_proxy.proxy_submit_job)
+            monkeypatch.setattr(_proxy, "proxy_submit_job", shared_proxy)
+            result = await adapter.execute({"input": args}, ctx)
+            assert result.metadata.get("execution_id") == "exec-current", result.error
+            assert shared_proxy.await_count == 1 and shared_proxy.call_args.kwargs["site_tool"] is adapter
             [(passed_actor, task), kwargs] = submitted.call_args
             assert passed_actor is actor and kwargs == {"session": "s"}
             assert valid_inputs(target["files"], target["input_schema"], task)
-            assert task.request_id == chat.Turn(actor, dict(origin), selected, service).choices[key][1].submission(
-                args, selected, turn.stamp).request_id
+            assert task.request_id == chat.Turn(actor, dict(origin), selected, service).choices[("pair", "compare")].submission(
+                fields, selected, turn.stamp).request_id
             assert chat.Turn(actor, dict(origin, request_id="other"), selected, service).stamp != turn.stamp
 
             def expired():
                 raise HTTPException(401)
 
             actor.check = expired
-            await turn.submit(adapter, args, ctx)
+            await adapter.execute({"input": args}, ctx)
             assert submitted.await_count == 1
             turn.active = False
+            assert (await adapter.execute({"input": args}, ctx)).error
             assert not await MCPManager.get_tools()
         finally:
             turn_catalog.reset(token)

@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 from ..runtime.shared_tracker import SharedTracker, TrackerIssueConflict
 from . import workdirs as workdir_utils
+from .server_discovery import configured
 from ._shared import (
     _cancel_active_issue,
     _issue_managed_workspace_context,
@@ -151,12 +152,19 @@ async def list_symphony_local_issues(
     workspace_id: str = Query(default=""),
     q: str = "",
 ):
-    context = _workspace_context_from_request(request, workspace_id=workspace_id)
     session_filters = [
         item.strip()
         for item in str(filter_session_ids or "").split(",")
         if item.strip()
     ]
+    if configured():
+        from .compute.sessions import board_issues
+        from .site_identity import actor
+
+        return await asyncio.to_thread(
+            board_issues, actor(request), workspace_id.strip(), session_filters, q.strip(), limit,
+        )
+    context = _workspace_context_from_request(request, workspace_id=workspace_id)
     selected, total_count = await _load_visible_symphony_issues(
         session_id=session_id,
         filter_session_ids=session_filters,
@@ -388,15 +396,25 @@ async def _delete_symphony_local_issue_for_owner(
     }
 
 
+async def _delete_board_issue(request, payload, *, cancel_active=False):
+    if configured():
+        from .compute.sessions import dismiss_issue
+        from .site_identity import actor
+
+        if cancel_active:
+            raise HTTPException(400, "请先单独停止运行中的任务")
+        return await asyncio.to_thread(dismiss_issue, actor(request), payload)
+    return await _delete_symphony_local_issue_for_owner(
+        payload, context=_workspace_context_from_request(request), cancel_active=cancel_active,
+    )
+
+
 @router.delete("/api/symphony/local-issue")
 async def delete_symphony_local_issue(
     payload: SymphonyLocalIssueDeleteRequest,
     request: Request,
 ):
-    return await _delete_symphony_local_issue_for_owner(
-        payload,
-        context=_workspace_context_from_request(request),
-    )
+    return await _delete_board_issue(request, payload)
 
 
 @router.post("/api/symphony/local-issues/batch-delete")
@@ -404,7 +422,7 @@ async def batch_delete_symphony_local_issues(
     payload: SymphonyLocalIssueBatchDeleteRequest,
     request: Request,
 ):
-    """Delete multiple visible issues; active items are cancelled first."""
+    """Delete selected records. Only the local tracker can also cancel active items."""
 
     references = list(payload.issues or [])
     if not references:
@@ -412,7 +430,8 @@ async def batch_delete_symphony_local_issues(
     if len(references) > 100:
         raise HTTPException(400, "at most 100 issues can be deleted at once")
 
-    context = _workspace_context_from_request(request)
+    if configured() and payload.cancel_active:
+        raise HTTPException(400, "请先单独停止运行中的任务")
     results: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for reference in references:
@@ -441,11 +460,7 @@ async def batch_delete_symphony_local_issues(
             continue
         seen.add(key)
         try:
-            result = await _delete_symphony_local_issue_for_owner(
-                reference,
-                context=context,
-                cancel_active=bool(payload.cancel_active),
-            )
+            result = await _delete_board_issue(request, reference, cancel_active=payload.cancel_active)
             issue = result.get("issue") if isinstance(result.get("issue"), dict) else {}
             results.append(
                 {
@@ -472,7 +487,7 @@ async def batch_delete_symphony_local_issues(
                     "identifier": identifier,
                     "status": "failed",
                     "status_code": 500,
-                    "error": str(exc),
+                    "error": "暂时无法删除任务记录" if configured() else str(exc),
                 }
             )
 

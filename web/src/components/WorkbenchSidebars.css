@@ -816,6 +816,11 @@ html.studio-theme .studio-shell .side-chat-messages { min-height: 64px }
   color:var(--bench-text); background:var(--bench-bg); border-color:var(--bench-edge); min-width:0;
 }
 .studio-shell .bench-workflow .workflow-publish-form label { color:var(--bench-muted); font-size:12px; min-width:0 }
+.studio-shell .bench-job-notice {
+  padding:12px 16px; background:var(--bench-bg); color:var(--bench-text);
+  border:1px solid var(--bench-edge); border-radius:12px; box-shadow:0 6px 28px #0002;
+}
+.studio-shell .bench-issue-meta { color:var(--bench-muted); font-variant-numeric:tabular-nums }
 .studio-shell .bench-issue-row {
   display:grid; width:100%; grid-template-columns:minmax(0,1fr) auto; gap:8px; padding:10px 12px;
   align-items:center; text-align:start; background:var(--bench-bg); border:1px solid var(--bench-line);

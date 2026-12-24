@@ -59,19 +59,17 @@ test('P4-A-13 use the original device after refresh and reject retired site bind
   await assert.rejects(t.send('compute', { target: first, op: 'targets/example' }));
   await assert.rejects(t.send('compute', { target: first, op: 'jobs', body: { request_id: 'same' } }));
   assert.equal(t.log.length, 0);
-  const receipt = await t.send('compute', { target: first, op: 'jobs/exec-a/actions', body });
-  assert.equal(receipt.status, 201);
+  await assert.rejects(t.send('compute', { target: first, op: 'jobs/exec-a/actions', body }));
   const lookup = await t.send('compute', { target: first, op: 'requests/same' });
-  assert.equal(lookup.value.instance_id, receipt.value.instance_id);
+  assert.equal(lookup.value.instance_id, first.instance);
   assert.deepEqual(t.renewals, ['s1']);
   assert.deepEqual(t.log, [
-    ['s1', root + 'jobs/exec-a/actions', body],
     ['s1', root + 'requests/same', undefined],
   ]);
-  await assert.rejects(t.send('compute', { target: { ...first, site: 's2' }, op: 'jobs/exec-a/actions', body }));
+  await assert.rejects(t.send('compute', { target: { ...first, site: 's2' }, op: 'requests/same' }));
   t.rows.get('s1').subject = { ...t.rows.get('s1').subject, userId: 'changed' };
   await assert.rejects(t.send('compute', { target: first, op: 'requests/same' }));
-  assert.equal(t.log.length, 2);
+  assert.equal(t.log.length, 1);
 });
 
 test('P4-A-13 invalidate a late reply after logout, detach, or switching accounts', async () => {
@@ -83,7 +81,7 @@ test('P4-A-13 invalidate a late reply after logout, detach, or switching account
       else if (action === 'detach') t.detach('s1');
       else t.rows.set(row.id, { ...row, device: 'new-device' });
     };
-    await assert.rejects(t.send('compute', { target, op: 'jobs?after=0&limit=10' }));
+    await assert.rejects(t.send('compute', { target, op: 'requests/original' }));
     assert.equal(t.log.length, 1);
   }
 });
@@ -91,18 +89,11 @@ test('P4-A-13 invalidate a late reply after logout, detach, or switching account
 test('P4-A authenticated relay is limited to named job operations', async () => {
   const t = fixture();
   const [target] = await t.send('compute-sites');
+  assert.equal(computeRoute(root + 'requests/local-1', 'GET'), true);
+  assert.equal(computeRoute(root + 'jobs/exec-a/actions', 'POST'), false);
   for (const op of [
-    'targets',
-    'targets/example.run',
-    'jobs/exec-a/events',
-    'jobs/exec-a/artifacts',
-    'jobs/exec-a/actions/c1',
-    'requests/local-1',
-    'jobs?after=2&limit=10',
-  ])
-    assert.equal(computeRoute(root + op, 'GET'), true, op);
-  assert.equal(computeRoute(root + 'jobs/exec-a/actions', 'POST'), true);
-  for (const op of [
+    'targets', 'targets/example.run', 'jobs/exec-a/events', 'jobs/exec-a/artifacts',
+    'jobs/exec-a/actions/c1', 'jobs?after=2&limit=10', 'requests/..', 'requests/%2f', 'requests/abc\n',
     '../space/list',
     '/other',
     'https://s2.test',

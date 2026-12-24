@@ -29,6 +29,19 @@ afterEach(() => {
 });
 
 describe('session navigation', () => {
+  it('keeps the active conversation when deleting a peer and skips archived rows on fallback', () => {
+    const archived = { ...b, session_id: 'archived', is_archived: true, updated_at: 50 };
+    sessionStore.setSessions([a, b, archived, { ...a, session_id: 'peer' }]);
+    sessionStore.deleteSession('peer');
+    expect(sessionStore.currentSession()?.session_id).toBe('a');
+    sessionStore.deleteSession('a');
+    expect(sessionStore.currentSessionId()).toBe('b');
+    expect(sessionStore.currentSession()?.session_id).toBe('b');
+    sessionStore.deleteSession('b');
+    expect(sessionStore.currentSessionId()).toBeNull();
+    expect(sessionStore.sessions().map(row => row.session_id)).toEqual(['archived']);
+  });
+
   it('tracks only new completed replies and ignores selection, older read callbacks and repeated polls', () => {
     const poll = (id?: string) => sessionStore.mergeSessions([a, sessionFromSummary({
       session_id:'b', title:'任务', agent_name:'build', created_at:10, updated_at:20, message_count:2,

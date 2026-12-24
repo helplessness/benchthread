@@ -546,7 +546,8 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         configured_servers = {
             name: cfg
             for name, cfg in mcp_config.items()
-            if isinstance(name, str) and not name.startswith("$") and isinstance(cfg, dict) and allows_workspace(cfg)
+            if isinstance(name, str) and not name.startswith("$") and isinstance(cfg, dict)
+            and "site_async" not in cfg and allows_workspace(cfg)
         }
 
         cls._console_log(f"Found {len(configured_servers)} MCP server(s) in mcp.json")
@@ -1330,12 +1331,10 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         from .site_targets import current_catalog
         catalog = current_catalog()
         if catalog is not None:
-            for key, entry in catalog.definitions().items():
-                if key in tools:
-                    # A configured service cannot shadow a station definition.
-                    del tools[key]
-                else:
-                    tools[key] = entry
+            # A site turn supplies the owner-scoped implementation of the
+            # ordinary Job Protocol names. Never expose raw worker methods.
+            tools = {key: tool for key, tool in tools.items() if tool["server"].lower() != "job-protocol-mcp"}
+            tools.update(catalog.definitions())
         return tools
 
     @classmethod

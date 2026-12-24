@@ -203,6 +203,7 @@ async def websocket_chat(websocket: WebSocket):
 
     session_id = None
     transport = ChatTransport(websocket)
+    guidance = queued_frame = None
     claimed_turn_session_id: str | None = None
     claimed_turn_task: asyncio.Task | None = None
     claimed_turn_lease: Any = None
@@ -269,7 +270,13 @@ async def websocket_chat(websocket: WebSocket):
                 release_turn_claim()
             # Receive message
             try:
-                data = await websocket.receive_text()
+                if queued_frame is not None:
+                    data, queued_frame = queued_frame, None
+                else:
+                    if guidance is not None:
+                        await guidance.close()
+                        guidance = None
+                    data = await websocket.receive_text()
             except WebSocketDisconnect:
                 transport.closed = True
                 break
@@ -323,7 +330,8 @@ async def websocket_chat(websocket: WebSocket):
                 })
                 continue
             if not background_allowed() and (
-                request.get("selected_skills") or request.get("use_swarms") or request.get("route_symphony_on_mcp_tool")
+                (request.get("selected_skills") and not site_history.basic_project_reads())
+                or request.get("use_swarms") or request.get("route_symphony_on_mcp_tool")
                 or request.get("runtime_id") not in (None, "", "tcode-native")
                 or request.get("scheduler_mode") not in (None, "", "supervisor")
                 or request.get("async_continuation_id")
@@ -653,6 +661,13 @@ async def websocket_chat(websocket: WebSocket):
 
             if (not cancelling and getattr(websocket.state, "site_principal", None)
                     and not request.get("async_continuation_id")):
+                if selected_skills:
+                    from ..skill import site_catalog
+                    allowed = await asyncio.to_thread(site_catalog.active, resource_workdir, requested_agent_name)
+                    if not set(selected_skills).issubset({item.name for item in allowed}):
+                        await websocket.send_json({"type": "error", "code": "capability_disabled",
+                                                   "error": "所选技能尚未启用或已更新，请重新选择。", "done": True})
+                        continue
                 try:
                     site_send = await asyncio.to_thread(site_turns.prepare, resource_persisted, request)
                 except site_turns.Conflict as exc:
@@ -806,7 +821,7 @@ async def websocket_chat(websocket: WebSocket):
                                                    "error": "草稿或本机窗口已变化，请核对原稿。", "done": True})
                         await websocket.close(code=1000)
                         return False
-                message_id = draft_message_id or str(uuid.uuid4())
+                message_id = (guidance.message_id if guidance else None) or draft_message_id or str(uuid.uuid4())
                 origin_token = active_origin.set({"session_id": session_id, "request_id": client_request_id,
                     "request": message, "message_id": message_id})
                 return True
@@ -1165,6 +1180,8 @@ async def websocket_chat(websocket: WebSocket):
                 try:
                     await site_send.admit(resource_persisted, active_origin.get()["message_id"],
                                           message, session_workspace_owner)
+                    if guidance and guidance.applying:
+                        await guidance.admitted()
                     if tools is not None:
                         catalog_token = turn_catalog.set(tools)
                 except site_turns.Conflict as exc:
@@ -1388,7 +1405,12 @@ async def websocket_chat(websocket: WebSocket):
                     getattr(persisted_existing, "messages", []) or []
                 )
                 session["messages"] = list(agent.messages)
-                _bind_guidance_v2_to_agent(agent, persisted_existing)
+                if site_send and site_history.basic_project_reads():
+                    if guidance is None:
+                        guidance = site_turns.ForegroundGuidance(persisted_existing, session, websocket.state.site_principal)
+                    _bind_guidance_v2_to_agent(agent, persisted_existing, foreground=True)
+                else:
+                    _bind_guidance_v2_to_agent(agent, persisted_existing)
             agent._active_client_request_id = client_request_id
             agent._next_selected_skills = selected_skills
             effective_execution_profile = configure_native_agent(
@@ -2605,6 +2627,8 @@ async def websocket_chat(websocket: WebSocket):
                     resume_completed = True
                 if use_protocol_v2 and transport.adapter is not None:
                     await transport.adapter.finish_run(message_data)
+                if guidance is not None:
+                    queued_frame = await guidance.next_frame(request)
 
             except asyncio.CancelledError:
                 # ``__anext__`` is deliberately shielded from heartbeat
@@ -2706,3 +2730,5 @@ async def websocket_chat(websocket: WebSocket):
         # Covers cancellation during admission/startup as well as normal loop
         # exit; a failed restore must not strand the foreground lease or scope.
         release_turn_claim()
+        if guidance is not None:
+            await guidance.close()

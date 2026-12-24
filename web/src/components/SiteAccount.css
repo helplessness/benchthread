@@ -33,6 +33,14 @@
 .site-pane :is(.site-row, .site-actions) { display: flex; align-items: center; gap: 10px; }
 .site-pane .site-row { justify-content: space-between; }
 .site-pane .site-actions { flex-wrap: wrap; }
+.site-pane .site-add > button { flex: none; }
+.site-pane .site-signin { gap: 13px; }
+.site-pane .site-signin > .site-primary { min-height: 38px; }
+.site-pane .site-signin .site-link {
+  border: 0; padding: 4px 0; background: transparent; font-weight: 500;
+  color: var(--tcode-primary-strong); font-size: 13px;
+}
+.site-pane .site-signin .site-link:hover { text-decoration: underline; }
 .site-pane .site-block { border-top: 1px solid var(--tcode-border); padding-top: 14px; }
 .site-pane .site-block > * + :not(.site-origin) { margin-top: 12px; }
 .site-pane summary { font-weight: 600; cursor: pointer; }

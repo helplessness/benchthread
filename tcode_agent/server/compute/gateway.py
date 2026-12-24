@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
 import sqlite3
 from contextlib import closing
@@ -259,9 +258,7 @@ class Gateway(protocol.JobProtocol):
     async def invoke(self, target, context, timeout, action, arguments, *, headers=None, before=None):
         """Only Job Protocol sees credentials. A command's response never triggers a second command."""
         mapping = target.mapping
-        token_name = mapping["token_name"]
-        token = os.getenv(token_name) if token_name else ""
-        require(not token_name or token, 503, "target_unavailable")
+        token = target.credential()
         endpoint = dict(
             url=mapping["url"], token=token, headers=headers or {}, dynamic_headers=mapping["rules"]
         )

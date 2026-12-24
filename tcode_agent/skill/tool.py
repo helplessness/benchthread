@@ -426,7 +426,15 @@ Relative paths in this skill are relative to this base directory.
                 return ToolResult(title="Skill unavailable", output="", error=str(exc))
             skill = current(skill_name, workdir, context.agent)
             if not skill:
-                return ToolResult(title="Skill unavailable", output="", error="所选技能不可用，请重新选择。")
+                from .site_catalog import active
+
+                # A model may pass the display description instead of the
+                # package name. Offer only names visible to this agent here.
+                choices = (active(workdir, context.agent) if context.agent
+                           and self._permission_action("skill", [skill_name], extra) != "deny" else [])
+                names = [s.name for s in choices if self._is_skill_visible(s, extra)][:16]
+                hint = ("请用以下已启用技能的准确名称重试：" + "、".join(names)) if names else "请重新选择。"
+                return ToolResult(title="Skill unavailable", output="", error="所选技能不可用。" + hint)
         else:
             workdir = str(extra.get("workdir") or "").strip() or None
             skill = SkillManager.get(skill_name)

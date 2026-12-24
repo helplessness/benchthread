@@ -45,7 +45,7 @@ export function RefreshButton(props: {loading?: boolean; label: string; onClick:
 
 export function QueueToolbar(props: {
   title: string; status: JSX.Element; loading: boolean; auto: boolean;
-  onToggle: () => void; onRefresh: () => void; onOpen: () => void; count?: string;
+  onToggle: () => void; onRefresh: () => void; onOpen: () => void; count?: string; openLabel?: string;
 }) {
   return <div class="bench-panel-head">
     <div class="bench-title-line"><h2>{props.title}</h2>{props.status}
@@ -56,7 +56,7 @@ export function QueueToolbar(props: {
         <i aria-hidden="true"/>自动刷新
       </button>
       <RefreshButton loading={props.loading} label={`刷新${props.title}`} onClick={props.onRefresh}/>
-      <button type="button" class="bench-action bench-primary" aria-haspopup="dialog" onClick={props.onOpen}>打开列表</button>
+      <button type="button" class="bench-action bench-primary" aria-haspopup="dialog" onClick={props.onOpen}>{props.openLabel || '打开列表'}</button>
     </div>
   </div>;
 }

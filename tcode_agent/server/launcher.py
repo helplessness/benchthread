@@ -129,6 +129,7 @@ Examples:
   TCODE_WORKDIR=/path/to/project %(prog)s
         """,
     )
+    parser.add_argument("--self-host", action="store_true", help="Start an HTTPS site on an explicit private IPv4 --host")
     parser.add_argument("--local", action="store_true", help="Loopback-only setup; discovers .tcode-local/tcode.json in the current directory without loading deployment environment files")
     parser.add_argument(
         "--host", default="127.0.0.1", help="Host to bind to (default: 127.0.0.1)"
@@ -155,6 +156,9 @@ Examples:
     from ..maintenance.deployment import environment, supervise
     from ..maintenance.paths import Blocked, require_root
 
+    if args.self_host:
+        from .self_host import configure
+        configure(args)
     if args.maintenance_read_only:
         if args.local or args.reload:
             parser.error("maintenance cannot run a server")
@@ -162,7 +166,7 @@ Examples:
         return
     if args.snapshot:
         parser.error("--snapshot requires --maintenance-read-only")
-    if args.deployment and not args.local:
+    if args.deployment and not args.local and not args.self_host:
         environment(source_root)
     if args.deployment and not args.workdir and sys.stdin.isatty() and not os.environ.get("TCODE_WORKDIR"):
         selected = input("Runtime directory (enter for current directory): ").strip()
@@ -173,6 +177,12 @@ Examples:
     if not os.environ.get("TCODE_USER_WORKDIRS_ROOT") and root == source_root / "workdirs":
         parser.error("select a server root, not its workdirs directory")
     workdir = os.environ["TCODE_WORKDIR"] = str(root)
+    from .server_discovery import configured, preflight
+    if configured() and not args.local:
+        # A named site owns its configuration. Never pick up the operator's
+        # desktop development tree or a member's project as an implicit root.
+        config_root = Path(os.environ.setdefault("TCODE_CONFIG_ROOT", workdir))
+        os.environ.setdefault("TCODE_MCP_CONFIG", str(config_root / "mcp.json"))
     if not os.environ.get("TCODE_CONFIG_ROOT"):
         candidates = [source_root / ".tcode-local", Path.cwd() / ".tcode-local"]
         fallback = source_root if args.deployment or (source_root / "tcode.json").is_file() else root
@@ -180,13 +190,12 @@ Examples:
         os.environ["TCODE_CONFIG_ROOT"] = str(default)
     if args.local:
         _configure_local_web()
-    elif not args.deployment:
+    elif not args.deployment and not args.self_host:
         _load_env_file(os.environ.get("TCODE_ENV_FILE") or _default_env_file(workdir))
-    from .server_discovery import configured, preflight
-    preflight(local=args.local, host=args.host)
+    preflight(local=args.local, host=args.host, direct_tls=args.self_host)
     if configured() and args.reload:
         raise Blocked("site_single_owner_required")
-    if args.deployment:
+    if args.deployment and not args.self_host:
         os.environ.setdefault("TCODE_WORKER_LOG_DIR", str(source_root / "runs/worker_logs"))
         os.environ.setdefault("TCODE_TRACKER_API_TOKEN_FILE", str(source_root / "tmp/tracker-api.token"))
         os.environ["PYTHON_BIN"] = sys.executable
@@ -198,13 +207,19 @@ Examples:
         with runtime.Control(root).hold(create=True) as check:
             check.require_normal()
         return _run(args, workdir)
-    with runtime.running(root), ExitStack() as stack:
+    def prepare(control):
+        from .self_host import SiteTLS
+        args.site_tls = SiteTLS.prepare(control, args.host)
+
+    with runtime.running(root, prepare=prepare if args.self_host else None), ExitStack() as stack:
         if not runtime.background_allowed():
             if args.local:
                 raise Blocked("site_requires_authentication")
             os.environ.update(TCODE_AUTH_REQUIRED="1", TCODE_ENTERPRISE_MODE="1")
         elif configured():
-            pass  # No implicit worker supervisor or host tools on a named site.
+            # The Web lifespan owns this site's Job Protocol gateway and worker.
+            # Starting the desktop supervisor here would create a second queue.
+            pass
         elif args.deployment and not args.local:
             return supervise(source_root, args)
         else:
@@ -238,13 +253,24 @@ def _run(args, workdir):
     print(f"  Reload:     {args.reload}")
     print(f"  Workdir:    {workdir}")
     print()
-    print(f"  Web UI:     http://localhost:{args.port}")
-    print(f"  API:        http://localhost:{args.port}/api")
-    print(f"  API Docs:   http://localhost:{args.port}/docs")
+    tls = None
+    if args.self_host:
+        from . import auth
+        tls = args.site_tls
+        try:
+            auth.ensure_auth_store()
+        finally:
+            os.environ.pop("TCODE_BOOTSTRAP_PASSWORD", None)
+        print("  站点地址    " + os.environ["TCODE_SITE_ORIGIN"])
+        print("  站点公钥 SHA-256    " + tls.fingerprint, flush=True)
+    else:
+        print(f"  Web UI:     http://localhost:{args.port}")
+        print(f"  API:        http://localhost:{args.port}/api")
+        print(f"  API Docs:   http://localhost:{args.port}/docs")
     print("=" * 60)
     print()
 
-    run_server(host=args.host, port=args.port, reload=args.reload)
+    run_server(host=args.host, port=args.port, reload=args.reload, **({'tls': tls} if tls else {}))
 
 
 if __name__ == "__main__":

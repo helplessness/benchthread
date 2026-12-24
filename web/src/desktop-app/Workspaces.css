@@ -48,6 +48,10 @@ html.studio-theme .studio-shell[data-remote=true]>.studio-topbar {
 .wb-project-add { padding:4px 0 4px 12px }
 .wb-project .wb-group-label { padding:0; font-weight:inherit; color:inherit; font-size:inherit }
 .wb-project .wb-group-label small { margin-left:auto }
+.studio-sessions [data-multi-site] .session-workspace-name {
+  display:block; white-space:nowrap; text-overflow:ellipsis;
+}
+.studio-sessions [data-multi-site] .session-workspace-count { min-width:1em }
 html.studio-theme .studio-shell .studio-sessions .session-list-scroll[data-multi-site] .session-workspace-group { margin-left:13px }
 html.studio-theme .studio-shell .studio-sessions .session-list-scroll[data-multi-site] .session-workspace-heading { gap:4px }
 html.studio-theme .studio-shell .studio-sessions .session-list-scroll[data-multi-site] .wb-project { display:flex; align-items:center }

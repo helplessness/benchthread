@@ -1,11 +1,11 @@
-"""Read-only operator registry. Only explicit, independent loopback services are eligible."""
+"""Resolve approved Job Protocol targets from the server's MCP configuration."""
 
 from __future__ import annotations
 
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from jsonschema import SchemaError, ValidationError
@@ -52,12 +52,14 @@ def _read(path):
     return decode(path.read_bytes())
 
 
-def _entry(entry, config):
-    """Validate the raw declaration before any defaults or authority are added."""
-    path = Path(entry["declaration"])
-    if not path.is_absolute():
-        path = config.parent / path
-    raw = _read(path)
+def _entry(entry, config=None, *, declaration=None, bearer=""):
+    """Compile both static deployments and discovered MCPs through the same validator."""
+    raw = declaration
+    if raw is None:
+        path = Path(entry["declaration"])
+        if not path.is_absolute():
+            path = config.parent / path
+        raw = _read(path)
     _async_target_validator().validate(raw)
     (target,) = [t for t in raw["targets"] if t["id"] == entry["plugin_target"]]
     execution = target["execution"]
@@ -91,7 +93,7 @@ def _entry(entry, config):
     )
     require(mapping["start"] in ("intent", "started"))
     require(not mapping["token_name"] or re.fullmatch("TCODE_COMPUTE_[A-Z0-9_]+", mapping["token_name"]))
-    require(not (files or publishes) or mapping["token_name"])
+    require(not (files or publishes) or mapping["token_name"] or bearer)
     if "output_budget" in entry:
         budget = entry["output_budget"]
         require(publishes and isinstance(budget, dict) and set(budget) == {"bytes", "members"})
@@ -150,7 +152,7 @@ def _entry(entry, config):
     require(
         isinstance(public["label"], str) and public["label"].isprintable() and 0 < len(public["label"]) <= 100
     )
-    return Target(public, mapping, entry)
+    return Target(public, mapping, entry, bearer)
 
 
 @dataclass(frozen=True)
@@ -158,6 +160,13 @@ class Target:
     info: dict
     mapping: dict
     config: dict
+    _bearer: str = field(default="", repr=False, compare=False)
+
+    def credential(self):
+        name = self.mapping["token_name"]
+        token = os.getenv(name) if name else self._bearer
+        require(not name or token, 503, "target_unavailable")
+        return token
 
     def permits(self, scope, device):
         granted = self.config["members"].get(scope[1], [])
@@ -204,8 +213,9 @@ class Target:
 class Catalog:
     def __init__(self):
         try:
-            path = Path(os.environ[CONFIG])
-            data = _read(path)
+            path = Path(os.environ[CONFIG]) if os.getenv(CONFIG) else None
+            data = _read(path) if path else dict(version=1, queue=100, parallel=4,
+                                                  per_user=10, revision="mcp-v1", targets=[])
             require(data["version"] == 1 and type(data["version"]) is int)
             self.queue = _number(data["queue"], 10000)
             self.parallel = _number(data["parallel"], 256)
@@ -233,7 +243,18 @@ class Catalog:
                         self.invalid.add(name)
                 except (Rejected, KeyError, TypeError, OSError, ValueError, SchemaError, ValidationError):
                     self.invalid.add(name)
-        except (Rejected, KeyError, TypeError, OSError, ValueError, RecursionError):
+            from .mcp_config import entries, registry
+            if source := registry():
+                for target in entries(source):
+                    name = target.info["target_id"]
+                    require(name not in self.readers and name not in self.invalid and len(self.readers) < 100)
+                    self.readers[name] = target
+                    if target.config["enabled"]:
+                        self.entries[name] = target
+                    else:
+                        self.invalid.add(name)
+            require(path or source)
+        except (Rejected, KeyError, TypeError, OSError, ValueError, RecursionError, SchemaError, ValidationError):
             raise Rejected(503, "site_unavailable") from None
 
     def get(self, target, scope, device):

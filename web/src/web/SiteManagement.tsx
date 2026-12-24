@@ -87,7 +87,7 @@ export default function SiteManagement(props: { close: () => void }) {
       <JoinForm onCancel={() => setJoining(false)} />
     </Show>
     <Show when={!capabilities()?.execution}><p class="site-subtle">
-      本站未启用隔离执行。{capabilities()?.compute ? '可在“远程计算”中使用已授权的服务。' : '暂时不能启动计算或运行工具。'}
+      本站未开放命令执行。{capabilities()?.compute ? '在会话中描述计算需求，到“远程计算”查看进度和结果。' : ''}
     </p></Show>
     <Show when={capabilities()?.wiki}><SharedReading /></Show>
     <details class="site-block" open><summary>当前空间的桌面设备</summary>

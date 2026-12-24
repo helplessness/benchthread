@@ -70,7 +70,6 @@ def prepare(root, control, reviewer, *, reset_admin=None):
             action, subject = "offline_admin_recovery", account
         db.execute("DELETE FROM auth_sessions")
         db.execute("DELETE FROM site_ephemeral")
-        db.execute("DELETE FROM site_codes")
         if db.execute("SELECT 1 FROM sqlite_schema WHERE name='site_clients'").fetchone():
             db.execute("UPDATE site_clients SET token=NULL,revoked=unixepoch() WHERE revoked IS NULL")
         db.execute("UPDATE site_devices SET revoked=unixepoch(),access=NULL,refresh=NULL WHERE revoked IS NULL")

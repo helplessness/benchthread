@@ -1,8 +1,10 @@
 """Ordinary-chat recall over trusted platform readers."""
 import asyncio
 import json
+import os
 from typing import Literal
 from pydantic import Field
+from ...message_context import latest_user_goal
 from ...research.knowledge_search import KnowledgeSearch
 from ...session.manager import SessionManager
 from ...types import ToolResult
@@ -61,7 +63,13 @@ Respect explicit requests not to search or use tools. Never claim a search occur
             from ...server import site_history
             root = (await site_history.personal_read_root(context, session=session)
                     if site_history.configured() else session.workdir)
-            service = KnowledgeSearch(**identity, workdir=root)
+            wiki_allowed = not site_history.configured() or os.getenv("TCODE_SITE_WIKI") == "1"
+            # Only a user request can widen recall to personal experience
+            # outside a research topic. Tool-generated alternatives cannot.
+            goal = latest_user_goal(context.messages).casefold()
+            notes = any(term in goal for term in ('研究经验', '个人经验', '已有经验', '科研经验',
+                                                 'research experience', 'personal experience'))
+            service = KnowledgeSearch(**identity, workdir=root, wiki_allowed=wiki_allowed, personal_notes=notes)
             if parsed.action == 'read':
                 from ...research.citations import resolve_read_handle
                 parsed.reference = resolve_read_handle(parsed.reference, context.messages)

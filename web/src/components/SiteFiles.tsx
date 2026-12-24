@@ -1,6 +1,7 @@
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import { fileSession, type Entry, type Page, type Receipt, type Selection,
   type Space, type Station, type Ticket } from '../api/space';
+import { installedOwner } from '../siteSession';
 import { StudioGlyph } from './StudioGlyph';
 import './SiteFiles.css';
 
@@ -178,7 +179,7 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result'> & {
     back();
     setFolder();
     const status = choice.action === 'upload' ? '已上传' : choice.action === 'delete' ? '已从本站删除'
-      : props.desktop ? '已保存到本机' : '已交给浏览器下载';
+      : props.desktop ? '已保存到本机' : installedOwner ? '已打开保存窗口' : '已交给浏览器下载';
     setNotice(status + ' · ' + choice.label);
     if (choice.action === 'save' && bundle() && props.desktop) {
       setBundle(await client.info(choice.ref!));

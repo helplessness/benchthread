@@ -1,7 +1,7 @@
 import { ClientPlatformContext, webPlatform } from '../clientPlatform';
 import { createSignal, lazy, Show, Suspense } from 'solid-js';
 import { changeSiteSession, contextChanged, namedSite, siteUser } from '../siteSession';
-import SiteAccess, { approving } from './SiteAccess';
+import SiteAccess from './SiteAccess';
 import SiteManagement from './SiteManagement';
 import App from '../App';
 import { login, logout } from '../api/auth';
@@ -16,7 +16,7 @@ const TenantManagementPanel = lazy(() => import('../components/TenantManagementP
 
 export default function WebApp() {
   const [changed, setChanged] = createSignal(namedSite && contextChanged());
-  if (namedSite && (approving() || !siteUser()?.tenant_id)) return <><Show when={changed()}><p role="status" class="site-notice">此页面的登录状态已变化，请重新核对账号和空间。<button onClick={() => setChanged(false)}>知道了</button></p></Show><SiteAccess /></>;
+  if (namedSite && !siteUser()?.tenant_id) return <><Show when={changed()}><p role="status" class="site-notice">此页面的登录状态已变化，请重新核对账号和空间。<button onClick={() => setChanged(false)}>知道了</button></p></Show><SiteAccess /></>;
   const session = createAccountSession();
   const [email, setEmail] = createSignal('admin@example.com');
   const [manageTenants, setManageTenants] = createSignal(false);

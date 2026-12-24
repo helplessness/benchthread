@@ -1,7 +1,7 @@
 """submit_job proxy helpers for MCP tool calls.
 
 This module owns only the simplified `submit_job` adapter:
-`target_server` + `target_tool` + target args -> Symphony/bridge LOCAL queue.
+`target_server` + `target_tool` + target args -> the session owner's Job Protocol.
 The actual LOCAL issue creation, submit payload construction, and dedupe live in
 `_symphony.py` so submit_job proxy and direct routed MCP calls share one path.
 """
@@ -84,8 +84,9 @@ async def proxy_submit_job(
     input_schema: dict,
     args: dict,
     context: ToolContext,
+    site_tool=None,
 ) -> Optional[ToolResult]:
-    proxy = _ProxyTool(
+    proxy = site_tool or _ProxyTool(
         server_name=server_name,
         tool_name=tool_name,
         description=description,
@@ -650,11 +651,18 @@ async def _register_async_completion_watcher(
 async def _proxy_submit_job(
     self, args: dict, context: ToolContext
 ) -> Optional[ToolResult]:
-    """Queue simplified submit_job requests through the single LOCAL issue path."""
+    """Apply common admission before touching either owner's files or queue."""
+    from .site_targets import current_catalog
+    station = current_catalog()
+    site_tool = bool((getattr(self, "_metadata", None) or {}).get("siteTurn"))
+    if site_tool != (station is not None):
+        return ToolResult(title="异步任务", output="", error="本轮工具授权已变化，未提交任务。")
     parsed, error = _simplified_submit_args(args)
     if error is not None:
         return error
     if parsed is None:
+        if site_tool:
+            return ToolResult(title="异步任务", output="", error="请先选择本站可用的计算工具，尚未提交。")
         if callable((getattr(context, "extra", None) or {}).get("__goal_checkpoint__")):
             return ToolResult(title="目标计算申请", output="请提供明确的 target_server、target_tool 和参数后申请审核；未执行计算。", error="goal_review_requires_target")
         return None
@@ -666,6 +674,15 @@ async def _proxy_submit_job(
         assert_submission_allowed(target_server, target_tool)
     except PermissionError as exc:
         return ToolResult(title="恢复已有结果", output="", error=str(exc), metadata={"async_resume_replay_blocked": True})
+    if site_tool:
+        # A station owns its queue and immutable inputs. Do not look up a
+        # desktop alias, upload a path, or create an additional LOCAL issue.
+        allowed = get_agent_allowed_routed_servers(context, station=True)
+        if allowed is not None and target_server.lower() not in allowed:
+            return ToolResult(title="异步任务", output="", error="当前助手未获准使用该站点工具。")
+        if callable((getattr(context, "extra", None) or {}).get("__goal_checkpoint__")):
+            return ToolResult(title="异步任务", output="", error="本站任务需由用户在普通会话中提交。")
+        return await station.call(self, parsed, context)
     requested_registry_id = target_server.startswith('plugin-')
     from .custom_targets import configured_alias
     target_server_key = configured_alias(target_server, context).lower()

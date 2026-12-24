@@ -15,12 +15,18 @@ export function remoteNavigation(h: Workbench): NonNullable<StudioShellProps['re
   }
   return {
     current: h.current, unavailable,
+    skills() { if (!unavailable('console')) h.command('skills'); },
     open(page) { if (!unavailable(page)) h.command('navigate', page); },
   };
 }
 
-export function SiteViews(props: { hub: Workbench }) {
+export function SiteViews(props: { hub: Workbench; onCreate: () => void }) {
   const h = props.hub;
+  const firstProject = () => {
+    const group = h.selected();
+    return group?.site.status === 'online' && !group.locked && !group.error && !h.reconnecting()
+      && group.data?.projects.length === 0;
+  };
   return <div class="wb-views" hidden={!h.active()} aria-label="远端工作区">
     <For each={h.frames()}>{frame => {
       const active = () => !h.selected()?.locked && (h.view()?.site.binding === frame.site.binding ||
@@ -35,8 +41,18 @@ export function SiteViews(props: { hub: Workbench }) {
       <div class="wb-welcome">
         <StudioGlyph name="cloud" size={25}/>
         <h2>{h.selected()?.site && where(h.selected()!.site)}</h2>
-        <p>{h.reconnecting() ? '正在恢复连接…' : h.selected()?.error || '请在左侧选择会话'}</p>
-        <button type="button" class="wb-link" onClick={manage}>管理连接</button>
+        <Show when={firstProject()} fallback={<>
+          <p>{h.reconnecting() ? '正在恢复连接…' : h.selected()?.error ||
+            (h.selected()?.loading ? '正在读取会话…' : '请在左侧打开或新建会话')}</p>
+          <Show when={h.selected()?.error || h.selected()?.locked}>
+            <button type="button" class="wb-link" onClick={manage}>管理连接</button>
+          </Show>
+        </>}>
+          <p>在本站新建第一个项目，开始会话</p>
+          <button type="button" class="wb-link" disabled={!!h.navigating()} onClick={props.onCreate}>
+            <StudioGlyph name="new" size={15}/>新建项目
+          </button>
+        </Show>
       </div>
     </Show>
     <Show when={h.view() && !h.selected()?.locked && !h.reconnecting() && (h.active() === h.noteSite() && h.note() || h.navigating())}>

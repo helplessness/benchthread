@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { Message } from '../stores/session';
-import { chatRunDirectory, goalElapsedLabel, markRecoveredWorkflowMessages, presentChatTurns, processElapsedLabel, taskStepTitle, toolElapsedLabel } from './chatPresentation';
+import { chatRunDirectory, isSubmissionReceipt, goalElapsedLabel, markRecoveredWorkflowMessages, presentChatTurns, processElapsedLabel, taskStepTitle, toolElapsedLabel } from './chatPresentation';
 
 const message = (id: string, role: Message['role'], content: string): Message => ({
   id,
@@ -28,6 +28,22 @@ describe('chat presentation', () => {
     expect(chatRunDirectory(turns, '复核', 'all')[0].status).toBe('revision_requested');
     reply.verification.delivery_state = 'accepted';
     expect(chatRunDirectory(turns, '复核', 'all')[0].status).toBe('completed');
+  });
+
+  it('presents an accepted station submission without rating the unfinished computation', () => {
+    const reply: Message = { ...message('ack', 'assistant', '任务已受理'), metadata: { outcome_status: 'blocked' },
+      verification: { validator: 'terminal_fallback', verification_status: 'UNVERIFIED', confidence: 0 } };
+    const tool: Message = { ...message('action', 'assistant', ''), tool_calls: [{
+      tool_name: 'mcp_job-protocol-mcp_submit_job', arguments: {}, state: 'completed',
+      metadata: { accepted_async: true, execution_id: 'exec-' + 'a'.repeat(32) },
+    }] };
+    const [turn] = presentChatTurns([message('a','user','提交'), tool, reply], false);
+    expect(isSubmissionReceipt(turn)).toBe(true);
+    expect(chatRunDirectory([turn], '', 'all')[0].status).toBe('submitted');
+    expect(turn.result?.verification?.confidence).toBe(0);
+    expect(isSubmissionReceipt({ ...turn, processMessages: [] })).toBe(false);
+    turn.result!.verification!.needs_user_confirmation = true;
+    expect(isSubmissionReceipt(turn)).toBe(false);
   });
 
   it('keeps failures visible on unverified legacy replies without overriding successful recovery', () => {

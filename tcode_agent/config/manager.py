@@ -89,7 +89,8 @@ class ConfigManager:
     @classmethod
     def _collect_config_paths(cls, workdir: str) -> list[str]:
         current = cls.resolve_config_root(workdir)
-        if (os.environ.get("TCODE_DESKTOP_TEST_INSTANCE") == "1"
+        if (os.environ.get("TCODE_SITE_ORIGIN")
+                or os.environ.get("TCODE_DESKTOP_TEST_INSTANCE") == "1"
                 or os.environ.get("TCODE_DESKTOP_SINGLE_USER") == "1"):
             candidate = os.path.join(current, "tcode.json")
             return [candidate] if os.path.isfile(candidate) else []

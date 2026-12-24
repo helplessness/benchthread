@@ -113,7 +113,19 @@ let quitReason = '';
 function getSiteConnections() {
   if (!siteProfile || quitting) throw new Error('本机还未就绪');
   siteConnections ??= require('./server-connections.cjs').connections({
-    root: dataRoot, profile: siteProfile, secure: safeStorage,
+    root: dataRoot, profile: siteProfile,
+    async confirmTrust({ origin, fingerprint, previous }) {
+      requireInteractiveDesktop();
+      const result = await dialog.showMessageBox(window, {
+        type: previous ? 'warning' : 'question',
+        title: '确认服务器身份',
+        message: previous ? '服务器公钥已更换' : '信任这台服务器？',
+        detail: [origin, '请与服务器启动时显示的公钥指纹核对。', '', 'SHA-256', fingerprint,
+          '', previous ? '确认后需重新登录。' : '确认后，这台电脑将记住该服务器。'].join('\n'),
+        buttons: ['确认连接', '取消'], cancelId: 1, defaultId: 1,
+      });
+      return result.response === 0;
+    },
     studio: () => ({ owner: origin, assets: app.isPackaged
       ? path.join(projectRoot, 'backend', '_internal', 'tcode_agent', 'server', 'static')
       : path.join(projectRoot, 'tcode_agent', 'server', 'static') }),
@@ -411,7 +423,7 @@ function installNativeHandlers() {
       if (profile !== siteProfile || quitting) throw new Error();
       return result;
     } catch (error) {
-      return { error: error instanceof SiteError ? error.message : '未能完成站点操作，请检查连接和系统凭据存储',
+      return { error: error instanceof SiteError ? error.message : '未能完成站点操作，请检查连接后重试',
         status: error instanceof SiteError ? error.status : undefined,
         retryable: error instanceof SiteError && transient(error) };
     }

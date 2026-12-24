@@ -86,7 +86,8 @@ export type JobWorkspace = {
   cancellation?: { state?: string; requested_at?: string; error?: string; remote_status?: string };
   recovery?: { state?: string; error?: string; next_retry_at?: number };
   transfer_state?: 'pending' | 'downloading' | 'retry_wait' | 'ready' | 'catalog';
-  artifact_catalog?: { source?: string; total_files?: number };
+  artifact_catalog?: { source?: string; total_files?: number; ref?: import('./space').Entry['ref'] };
+  handoff?: import('./compute').Handoff;
   last_observed_at?: string;
   tenant_id?: string;
   user_id?: string;
@@ -198,7 +199,7 @@ export async function getJobTimeline(jobId: string, signal?: AbortSignal): Promi
 // built-in broker. Its details already come from the tracker and Job Runtime.
 export function isBuiltInJob(jobId: string, workspace: JobWorkspace): boolean {
   const broker = workspace.job_ref?.broker;
-  return broker === 'tcode-local' || (!broker && jobId.startsWith('tcode-job-'));
+  return broker === 'tcode-local' || broker === 'tcode-site' || (!broker && jobId.startsWith('tcode-job-'));
 }
 
 export async function getLegacyJobDetails(

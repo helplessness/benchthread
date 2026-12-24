@@ -9,6 +9,17 @@ import { issueStateLabel } from './SymphonyWorkspace';
 afterEach(() => vi.unstubAllGlobals());
 
 describe('list-first services and tasks', () => {
+  it('uses the site execution timeline without treating the administrative cursor as progress', () => {
+    const workspace = { job_ref: { broker: 'tcode-site' }, cancellation: { state: 'pending' } };
+    const sessionEvents = [{ kind: 'queued' }];
+    const station = [{ kind: 'running' }, { kind: 'published', at: '2026-12-23T00:00:00Z' }];
+    const events = selectJobTimeline(workspace, 'exec-a', sessionEvents, [], station);
+    expect(events.map(row => row.title)).toEqual(['运行中', '已完成，结果已保存']);
+    expect(events[1].at).toBe(station[1].at);
+    expect(selectJobTimeline({}, 'local', sessionEvents, [], station)).toBe(sessionEvents);
+    expect(issueStateLabel('running', { workspace } as any)).toBe('取消待确认');
+  });
+
   it('keeps the scheduled task list visible without the creation form', () => {
     const html = renderToString(() => <ScheduledTasksWorkspace currentUser={{ role: 'admin' } as any} />);
     expect(html).toContain('新建任务');

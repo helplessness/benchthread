@@ -224,7 +224,15 @@ class MCPTool(Tool):
 
             lazy_artifact_uploads: list[dict[str, Any]] = []
 
-            if MCPManager._server_configs.get(self.server_name, {}).get("file_transfer"):
+            site_call = bool(self._metadata.get("siteTurn"))
+            if self.server_name == "job-protocol-mcp" and not site_call:
+                from .site_targets import current_catalog
+                station = current_catalog()
+                if station is not None:
+                    # A cached adapter must not fall through to a different owner.
+                    return ToolResult(title="异步任务", output="", error="当前会话的工具已更新，请重新选择。")
+
+            if not site_call and MCPManager._server_configs.get(self.server_name, {}).get("file_transfer"):
                 # Both a discovered tool call and submit_job use the same review,
                 # authorization, upload, dedupe and durable queue path.
                 result = await self._proxy_submit_job({"target_server": self.server_name,
@@ -234,14 +242,14 @@ class MCPTool(Tool):
                     return result
 
             if (
-                self._tool_name == "submit_job"
+                not site_call and self._tool_name == "submit_job"
                 and self.server_name.lower() == "job-protocol-mcp"
             ):
                 proxy_result = await self._proxy_submit_job(args, context)
                 if proxy_result is not None:
                     return proxy_result
 
-            if self.server_name.lower() == "job-protocol-mcp" and self._tool_name in {
+            if not site_call and self.server_name.lower() == "job-protocol-mcp" and self._tool_name in {
                 "get_job_status",
                 "collect_job_result",
             }:
@@ -273,7 +281,7 @@ class MCPTool(Tool):
                     else:
                         args = {"input": inner}
 
-            if isinstance(args, dict):
+            if isinstance(args, dict) and not site_call:
                 args = _inject_context_workspace_root_hint(
                     self.server_name,
                     args,
@@ -281,7 +289,7 @@ class MCPTool(Tool):
                     self._tool_name,
                 )
 
-            should_route = self._should_route_to_symphony(context)
+            should_route = not site_call and self._should_route_to_symphony(context)
             if should_route:
                 allowed_servers = get_agent_allowed_routed_servers(context)
                 server_key = self.server_name.strip().lower()
@@ -313,7 +321,7 @@ class MCPTool(Tool):
 
             user_message = ""
             if context and hasattr(context, "extra"):
-                user_message = str(context.extra.get("user_message", "") or "")
+                user_message = str((context.extra or {}).get("user_message", "") or "")
 
             review_check = await _check_human_review_required(
                 self.server_name,
@@ -352,14 +360,16 @@ class MCPTool(Tool):
                     },
                 )
 
-            if self._metadata.get("siteTurn"):
-                # Typed station jobs already use the site's Job Protocol.
-                # Never reinterpret these aliases as local paths or a direct RPC.
+            if site_call:
+                # Station versions are already in the owning file service.
+                # Keep the shared review above, never upload them as host paths.
                 from .site_targets import current_catalog
                 catalog = current_catalog()
                 if catalog is None:
-                    return ToolResult(title="本站计算", output="", error="本轮文件授权已失效。")
-                return await catalog.submit(self, args, context)
+                    return ToolResult(title="异步任务", output="", error="本轮工具授权已失效。")
+                if self._tool_name == "submit_job":
+                    return await self._proxy_submit_job(args, context)
+                return await catalog.call(self, args, context)
 
             if should_route:
                 args, lazy_artifact_uploads = await prepare_mcp_artifact_arguments(
@@ -744,6 +754,7 @@ class MCPTool(Tool):
             input_schema=self._input_schema,
             args=args,
             context=context,
+            **({"site_tool": self} if self._metadata.get("siteTurn") else {}),
         )
 
     def _proxy_local_issue_job_query(

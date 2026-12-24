@@ -16,6 +16,7 @@ export interface StationRow {
   enabled: boolean;
   running: boolean;
   attention: boolean;
+  outcome?: string;
   pinned: boolean;
   move: (step: number) => void;
   canMove: (step: number) => boolean;
