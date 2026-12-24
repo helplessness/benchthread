@@ -61,7 +61,6 @@ function NavigationDivider(props: {value: number; onChange: (value: number) => v
 export default function StudioShell(props: StudioShellProps & {
   remote?: { body: JSX.Element; canCreate: boolean; start: () => void; search: () => void; reveal: number };
   nativeTools?: JSX.Element; commandTrigger?: JSX.Element; onOpenBrowser?: () => void;
-  onOpenTaskBoard?: () => void;
   onThemeChange?: (theme: 'light' | 'dark') => void;
 }) {
   const desktop = useClientPlatform().surface === 'desktop';

@@ -127,11 +127,21 @@ function saveAnnouncedIssueKeys(keys: Set<string>) {
   }
 }
 
-export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: boolean; overview?: BoardOverview; focusRequest?: {id: string; key: number; account?: boolean}; onDismissFocus?: (key: number) => void} = {}) {
+export default function SymphonyWorkspace(props: {
+  active?: boolean;
+  jobsOnly?: boolean;
+  overview?: BoardOverview;
+  onBoardClose?: () => void;
+  focusRequest?: {id: string; key: number; account?: boolean};
+  onDismissFocus?: (key: number) => void;
+} = {}) {
+  // Standalone Web shows this account's existing board. The desktop host
+  // supplies the sources for its cross-site view of the same component.
+  const boardOnly = !!(props.overview || props.onBoardClose);
   const [localIssues, setIssues] = createSignal<SymphonyLocalIssue[]>([]);
   const [source, filterSource] = createSignal('');
   const [query, search] = createSignal('');
-  const title = () => props.overview ? '全部任务' : '异步任务看板';
+  const title = () => boardOnly ? '全部任务' : '异步任务看板';
   const remote = createMemo(() => new Map((props.overview?.rows() || []).map(row => [row.issue, row])));
   const external = (issue: SymphonyLocalIssue) => issue.workspace?.execution_location === 'external' ||
     (!issue.workspace?.execution_location && (issue.execution_channel || issue.workspace?.execution_channel) === 'bridge'
@@ -209,11 +219,11 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
   const [cancellingIssue, setCancellingIssue] = createSignal<string | null>(null);
   const [autoRefresh, setAutoRefresh] = createSignal(true);
   const [workspaceBrowserOpen, setWorkspaceBrowserOpen] = createSignal(false);
-  const [issuePanelOpen, setIssuePanelOpen] = createSignal(!!props.overview);
+  const [issuePanelOpen, setIssuePanelOpen] = createSignal(boardOnly);
   // Once full size, keep scope controls in place through reloads and empty filters.
   const compactPanel = createMemo((compact: boolean) => !issuePanelOpen() || (compact && !issues().length), true);
   const [activeTasksOpen, setActiveTasksOpen] = createSignal(true);
-  const [issueFilterMode, setIssueFilterMode] = createSignal<IssueFilterMode>(props.overview ? 'all' : 'workspace');
+  const [issueFilterMode, setIssueFilterMode] = createSignal<IssueFilterMode>(boardOnly ? 'all' : 'workspace');
   const [lastUpdatedAt, setLastUpdatedAt] = createSignal<string>('');
   const [visibleSessionIds, setVisibleSessionIds] = createSignal<Set<string>>(new Set());
   const [observedIssueTerminalState, setObservedIssueTerminalState] = createSignal<Map<string, boolean>>(new Map());
@@ -555,6 +565,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
     setExpandedIssue(null);
     setIssueSelectionMode(false);
     props.overview?.close();
+    props.onBoardClose?.();
   };
 
   const isTerminalIssue = (state?: string) => {
@@ -936,8 +947,8 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
   });
 
   return (
-    <div class={props.overview ? 'contents' : 'h-full min-w-0 flex flex-col bg-[#171c20]/92'}>
-      <Show when={!props.overview}>
+    <div class={boardOnly ? 'contents' : 'h-full min-w-0 flex flex-col bg-[#171c20]/92'}>
+      <Show when={!boardOnly}>
       <QueueToolbar openLabel="打开看板" title={props.jobsOnly ? '异步任务' : '运行详情'} loading={loading()} auto={autoRefresh()}
         status={<span class="bench-count">{partial() ? '最近 ' : ''}{total()} 个任务</span>}
         onToggle={() => setAutoRefresh(prev => !prev)}

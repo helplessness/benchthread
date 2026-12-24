@@ -21,12 +21,15 @@ const props: StudioShellProps = {
 };
 
 describe('工作区布局', () => {
-  it('全部任务只在桌面顶部显示，独立于功能导航、会话列表和站点页面', () => {
+  it('全部任务只在顶部出现一次，桌面聚合与本站看板共用入口', () => {
     const html = renderToString(() => <DesktopStudioShell {...props}/>);
     const header = html.match(/<header[^>]*class="studio-topbar"[\s\S]*?<\/header>/)?.[0];
     expect(header).toMatch(/studio-tools[\s\S]*studio-inspector-toggle[\s\S]*aria-label="全部任务"[\s\S]*studio-right-toggle/);
     expect(html.match(/aria-label="全部任务"/g)).toHaveLength(1);
     expect(html.replace(header || '', '')).not.toContain('全部任务');
+    const site = renderToString(() => <StudioShell {...props} onOpenTaskBoard={noop}/>);
+    expect(site.match(/aria-label="全部任务"/g)).toHaveLength(1);
+    expect(site).toMatch(/studio-tools[\s\S]*aria-label="全部任务"[\s\S]*studio-right-toggle/);
     expect(renderToString(() => <StudioShell {...props}/>)).not.toContain('全部任务');
   });
 

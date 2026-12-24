@@ -160,6 +160,7 @@ def test_site_catalog_only_while_current_and_no_cross_session_or_implicit_grants
             monkeypatch.setattr(_proxy, "proxy_submit_job", shared_proxy)
             result = await adapter.execute({"input": args}, ctx)
             assert result.metadata.get("execution_id") == "exec-current", result.error
+            assert "identifier" not in result.metadata  # the tool is not a second alias for the job
             assert shared_proxy.await_count == 1 and shared_proxy.call_args.kwargs["site_tool"] is adapter
             [(passed_actor, task), kwargs] = submitted.call_args
             assert passed_actor is actor and kwargs == {"session": "s"}

@@ -124,7 +124,6 @@ def _ordinary_queue_receipt(agent, call, result):
              and str(meta.get("identifier") or "").startswith("LOCAL-"))
     station = (meta.get("tracker") == "station" and meta.get("identifier_kind") == "site_execution_id"
                and call.tool_name == "mcp_job-protocol-mcp_submit_job"
-               and meta.get("identifier") == meta.get("execution_id")
                and re.fullmatch(r"exec-[0-9a-f]{32}", str(meta.get("execution_id") or "")))
     if (
         call.tool_name

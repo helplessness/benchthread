@@ -30,6 +30,7 @@ export type StudioShellProps = {
   activeInspectorTab?: string;
   onInspectorTabSelect?: (id: string) => void;
   inspectorRequest?: number; inspectorCloseRequest?: number; inspectorTitle?: string; onInspectorVisibility?: (visible: boolean) => void;
+  onOpenTaskBoard?: () => void;
   completionNotices?: (onCount: (count: number) => void, close: () => void, isOpen: () => boolean) => JSX.Element;
   notices: RuntimeNotice[]; onNoticeSelect: (notice: RuntimeNotice) => void;
   noticeCounts: Record<'jobs' | 'review' | 'workflow', number>;

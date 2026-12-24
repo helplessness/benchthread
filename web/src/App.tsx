@@ -415,6 +415,7 @@ export default function App(props: AppProps) {
   const chatTurns = createMemo(() => presentChatTurns(sessionStore.messages(), sessionStore.isRunning()));
   const [searchSkill, setSearchSkill] = createSignal('');
   const [searchRecordFocus, setSearchRecordFocus] = createSignal<{kind: string; id: string; key: number; account?: boolean; project?: SearchHit['project']; comparison?:ResearchChangeFocus;hypothesis?:HypothesisFocus}>();
+  const [webTaskBoard, setWebTaskBoard] = createSignal(false);
   const clearJobFocus = (key?: number) => setSearchRecordFocus(current =>
     current?.kind === 'job' && (key === undefined || current.key === key) ? undefined : current);
   createEffect(on(sessionStore.currentSessionId, () => clearJobFocus(), {defer: true}));
@@ -1038,6 +1039,7 @@ export default function App(props: AppProps) {
   ] : []);
   const currentWorkspaceId = createMemo(() => sessionWorkspaceId(currentSession()));
   createEffect(on(() => `${identity()}:${currentWorkspaceId()}`, () => {
+    setWebTaskBoard(false);
     setShowCommandPalette(false); setSearchRecordFocus(); setProteinRunRequest(); setSearchMessageFocus(); setSearchSkill('');
   }));
   createEffect(() => {
@@ -1302,6 +1304,7 @@ export default function App(props: AppProps) {
           </Show>
         }>
         <StudioShell pluginNavigation={<For each={pluginPanels()}>{panel => <button aria-label={panel.title} onClick={() => openCompanion(panelView(panel))}><StudioGlyph name="plugins" size={16}/>{panel.title}</button>}</For>} page={mainSection()} onNavigate={navigate}
+          onOpenTaskBoard={!isDesktop && namedSite && !installedOwner && pageAvailable('jobs') ? () => setWebTaskBoard(true) : undefined}
           mergedMainActive={mergedMainActive()} onMergedChange={setWorkspaceMerged} splitRequest={splitRequest()}
           identity={`${currentUser()?.user_id}:${currentUser()?.tenant_id}`}
           workspace={currentWorkspaceId()} workspaceLabel={workspaceLabel(currentWorkspaceId())} sessionTitle={currentSessionTitle()} status={currentStatusLabel()}
@@ -1515,6 +1518,9 @@ export default function App(props: AppProps) {
                     </div>
                   </section>
         </StudioShell>
+        <Show when={webTaskBoard()}>
+          <Suspense><SymphonyWorkspace jobsOnly onBoardClose={() => setWebTaskBoard(false)}/></Suspense>
+        </Show>
         {SettingsWindow && <SettingsWindow workspaceId={currentWorkspaceId() || undefined}/>}
         <Show when={answerToSave()} keyed>{draft =>
           <Suspense fallback={<LazyPanelFallback/>}>

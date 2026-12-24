@@ -114,6 +114,39 @@ def test_unsuccessful_job_is_a_notification_without_continuation(rig, state):
                                       key, "bad", station_actor=principal(owner))
 
 
+def test_real_submit_tool_and_job_in_same_session_keep_one_station_timeline(rig):
+    from tcode_agent.runtime.task_runtime import TaskRuntimeStore
+
+    rig.remote = "completed"
+    with rig.server() as s:
+        owner = s.owner()
+        owner.create("peer@example.test")
+        peer = s.web("peer@example.test")
+        key, sid = bind(s, owner, rig)
+        portal = s.client().portal
+        with signed(owner):
+            session = portal.call(SessionManager.get, sid)
+        # A previously saved submit call also advertised the execution ID as a
+        # tracker alias. It must not compete with the canonical station job.
+        TaskRuntimeStore.record_event(
+            runtime_id="tool:" + sid + ":old", runtime_kind="agent_tool", status="waiting_external",
+            source="mcp", session_id=sid, workdir=session.workdir, external_id="call_old",
+            metadata={"result_metadata":{"execution_id":key, "identifier":key, "accepted_async":True}},
+        )
+        assert len(TaskRuntimeStore.find_by_reference(key, workdir=session.workdir)) == 2
+        portal.call(completions.deliver, rig.svc, key)
+        path = f"runtime/jobs/{key}?workspace_id=demo&session_id={sid}&tracker_identifier={key}"
+        detail = owner.get(path)["job"]
+        assert detail["external_id"] == key and detail["status"] == "completed"
+        assert detail["metadata"]["site_timeline"]
+        assert peer.client.get("/api/" + path, headers=peer.headers).status_code == 404
+        with signed(owner):
+            session = portal.call(SessionManager.get, sid)
+        summary = TaskRuntimeStore.summary_for_session(sid, workdir=session.workdir, session_metadata=session.metadata)
+        assert summary["active_counts"]["waiting_external"] == 0
+        assert summary["counts"]["queued"] == 0
+
+
 def test_revocation_prevents_resume_and_result_commit(rig):
     rig.remote = "completed"
     with rig.server() as s:

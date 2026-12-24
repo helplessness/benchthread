@@ -500,6 +500,16 @@ class TaskRuntimeStore:
         """
 
         normalized_session_id = str(session_id or "").strip()
+        # The station owns the live job. Its local index is an immutable link,
+        # so resolve the queued link and the waiting tool from the same receipt
+        # used by the conversation. Never mutate runtime history on a read.
+        station_results = {
+            event["identifier"]: event["status"]
+            for event in ((session_metadata or {}).get("async_completion_events") or [])
+            if isinstance(event, dict) and event.get("session_id") == normalized_session_id
+            and isinstance(event.get("identifier"), str) and event["identifier"].startswith("exec-")
+            and event.get("status") in TASK_RUNTIME_TERMINAL_STATUSES and event.get("delivery_status") == "delivered"
+        } if (session_metadata or {}).get("private_site") else {}
         session_outcome_status, session_outcome_updated_at = (
             cls._session_outcome_context(session_metadata)
         )
@@ -534,6 +544,15 @@ class TaskRuntimeStore:
                         if total == 0:
                             updated_at = row_updated_at
                         total += 1
+                        if station_results and status in {"queued", "waiting_external"} and runtime_kind in {"mcp_job", "agent_tool"}:
+                            info = (storage.get_record(conn, scope_id, key) or {}).get("metadata") or {}
+                            if runtime_kind == "mcp_job":
+                                status = station_results.get(str(info.get("site_execution") or ""), status)
+                            else:
+                                tool = info.get("result_metadata") or {}
+                                if (isinstance(tool, dict) and tool.get("accepted_async")
+                                        and str(tool.get("execution_id") or "") in station_results):
+                                    status = "completed"
                         if status:
                             counts[status] = counts.get(status, 0) + 1
                         resolved = finished_turn and (

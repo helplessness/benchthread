@@ -333,6 +333,17 @@ class SessionJobs(TaskRuntimeJobProvider):
         self.actor = actor
         self.service = service
 
+    def _resolve_record(self, job_id):
+        if not re.fullmatch(r"exec-[0-9a-f]{32}", job_id):
+            return super()._resolve_record(job_id)
+        # The submit tool may have recorded the same reference. Only the real
+        # indexed job can be used, and _station still checks its original owner.
+        key = task_runtime_id_for_external_job(job_id)
+        record = TaskRuntimeStore.get(key, workdir=self.workdir)
+        if not record or (record.get("metadata") or {}).get("site_execution") != job_id:
+            raise JobAccessError("invalid link")
+        return record
+
     def _station(self, record, owner, *, detail=False):
         info = record["metadata"]
         key = info["site_execution"]
