@@ -1,0 +1,77 @@
+import { installedOwner, tellShell } from '../siteSession';
+import { fileSession, stations, type Entry } from './space';
+
+export type SiteFileSource = {message_id: string} | {ref: Entry['ref']};
+type Target = {ref: Entry['ref']; member: number; execution?: string};
+type Context = {session_id: string; workspace_id: string; generation: number};
+export type SitePreview = {
+  version: string;
+  text?: string;
+  image?: string;
+  note?: string;
+  save: () => Promise<void>;
+};
+
+async function resolve(source: SiteFileSource, context: Context, name: string, signal: AbortSignal): Promise<Target | null> {
+  if ('ref' in source) return {ref:source.ref, member:0};
+  const response = await fetch('/api/v1/workbench', {method:'POST', signal, cache:'no-store', redirect:'error',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({action:'attachment', ...context, message_id:source.message_id, name})});
+  if (!response.ok) throw Error(response.status === 409 ? '原文件版本无法核对，请从本站文件重新选择。' : '这条消息的文件暂时无法访问。');
+  const data = await response.json();
+  if (data.result !== null && !data.result?.ref?.version) throw Error('未能确认原文件。');
+  return data.result;
+}
+
+// A null result is an explicit project path. Failed or stale references never
+// fall back to a same-named project file. No bearer, path or Blob enters a tab.
+export async function readSitePreview(source: SiteFileSource, context: Context, name: string,
+                                      signal: AbortSignal): Promise<SitePreview | null> {
+  const target = await resolve(source, context, name, signal);
+  if (!target) return null;
+  const [station] = await stations(context.workspace_id, false);
+  signal.throwIfAborted();
+  if (!station) throw Error('本站文件暂时不可用。');
+  const client = fileSession(context.workspace_id, station, false);
+  signal.addEventListener('abort', client.close, {once:true});
+  const check = async () => {
+    await client.open();
+    const data = await client.info(target.ref);
+    const member = data.manifest.files[target.member];
+    if (data.ref.version !== target.ref.version || !member || member.relative_path.split('/').pop() !== name)
+      throw Error('文件版本已变化，请重新选择。');
+    return data;
+  };
+  const entry = await check();
+  const item = entry.manifest.files[target.member];
+  const result: SitePreview = {version:item.sha256, async save() {
+    if ('message_id' in source) {
+      const fresh = await resolve(source, context, name, signal);
+      if (fresh?.ref.version !== target.ref.version || fresh.member !== target.member ||
+          fresh.ref.artifact_id !== target.ref.artifact_id || fresh.ref.bundle_id !== target.ref.bundle_id)
+        throw Error('原消息的文件已变化，请重新选择。');
+    }
+    await client.download(await check(), target.member, () => {}, url => {
+      if (installedOwner && target.execution) tellShell({kind:'job-download',job:target.execution,
+        version:entry.ref.version, member:target.member,url});
+    });
+  }};
+  if (item.size > 8 * 1024 ** 2) return {...result,note:'文件较大，请下载后查看。'};
+  if (/\.(zip|gz|tar|pdf|docx?|pptx?|xlsx?)$/i.test(name)) return {...result,note:'该格式可下载后查看。'};
+  const blob = await client.readBlob(entry, target.member, () => {});
+  signal.throwIfAborted();
+  const raster = /\.(png|jpe?g|gif|webp)$/i.exec(name);
+  if (raster) {
+    const type = 'image/' + raster[1].toLowerCase().replace(/^jpg$/, 'jpeg');
+    const image = URL.createObjectURL(blob.slice(0,blob.size,type));
+    signal.addEventListener('abort', () => URL.revokeObjectURL(image), {once:true});
+    return {...result,image};
+  }
+  // A personal attachment is data. Never execute its HTML or scripts.
+  const bytes = await blob.arrayBuffer();
+  if (!new Uint8Array(bytes).includes(0)) {
+    try { return {...result, text:new TextDecoder('utf-8',{fatal:true}).decode(bytes)}; }
+    catch { /* non-UTF-8 data */ }
+  }
+  return {...result,note:'暂不支持在线预览，请下载后查看。'};
+}

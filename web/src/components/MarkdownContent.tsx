@@ -1,6 +1,7 @@
 import DOMPurify from 'dompurify';
 import { linkWikiProse, type WikiMatcher } from '../utils/wikiInline';
 import { isZipFile } from '../utils/filePreview';
+import { namedSite } from '../siteSession';
 import { useClientPlatform } from '../clientPlatform';
 import { isLiteralSmilesLink } from '../utils/smilesMarkdown';
 import { marked } from 'marked';
@@ -631,6 +632,10 @@ export default function MarkdownContent(props: MarkdownContentProps) {
     return String(currentSession?.workspace_id || currentSession?.workdir_name || '').trim();
   });
   const openLocalFile = (path: string) => {
+    if (namedSite && props.renderKey && !/[\\/]/.test(path) && ['assistant','user'].includes(role())) {
+      sessionStore.requestFilePreview(path, {message_id: props.renderKey});
+      return;
+    }
     if (!isZipFile(path)) {
       sessionStore.requestFilePreview(path);
       return;

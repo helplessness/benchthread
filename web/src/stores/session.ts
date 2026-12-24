@@ -274,6 +274,7 @@ export interface Session {
 
 export interface FilePreviewRequest {
   path: string;
+  siteFile?: import('../api/sitePreview').SiteFileSource;
   key: number;
 }
 
@@ -1462,9 +1463,9 @@ function createSessionStore() {
     );
   };
 
-  const requestFilePreview = (path: string) => {
+  const requestFilePreview = (path: string, siteFile?: FilePreviewRequest['siteFile']) => {
     if (!path) return;
-    setFilePreviewRequest({ path, key: Date.now() });
+    setFilePreviewRequest({ path, siteFile, key: Date.now() });
   };
 
   const upsertSubagentState = (state: Partial<SubagentState> & { session_id: string }) => {

@@ -137,13 +137,18 @@ export default function App(props: AppProps) {
   const [citationRequest, setCitationRequest] = createSignal<{ ref: CitationRef; key: number; scope: string }>();
   const [answerToSave, setAnswerToSave] = createSignal<{text:string; ids:string[]; workspace:string}>();
   let citationTrigger: HTMLElement | null = null;
-  const previewView = (path: string): CompanionView => `preview:${encodeURIComponent(path)}`;
+  const previewView = (path: string, source?: import('./api/sitePreview').SiteFileSource): CompanionView =>
+    `preview:${encodeURIComponent(path)}${source ? '#' + encodeURIComponent(JSON.stringify(source)) : ''}`;
   const paperPreviewView = (id: string, title: string): CompanionView => `paper:${encodeURIComponent(JSON.stringify({id,title}))}`;
   const isPreviewView = (view: CompanionView) => view.startsWith('preview:');
   const isPaperPreviewView = (view: CompanionView) => view.startsWith('paper:');
   const isPageView = (view: CompanionView) => view.startsWith('page:');
   const companionPage = (view: CompanionView) => view.slice('page:'.length) as StudioPage;
-  const previewPath = (view: CompanionView) => isPreviewView(view) ? decodeURIComponent(view.slice('preview:'.length)) : '';
+  const previewPath = (view: CompanionView) => isPreviewView(view) ? decodeURIComponent(view.slice('preview:'.length).split('#')[0]) : '';
+  const previewSource = (view: CompanionView) => {
+    if (!namedSite || !view.includes('#')) return;
+    try { return JSON.parse(decodeURIComponent(view.split('#')[1])); } catch { return; }
+  };
   const previewPaper = (view: CompanionView): {id:string;title:string} => {
     if (!isPaperPreviewView(view)) return {id:'',title:''};
     try { return JSON.parse(decodeURIComponent(view.slice('paper:'.length))); } catch { return {id:'',title:'文献'}; }
@@ -810,7 +815,7 @@ export default function App(props: AppProps) {
     () => sessionStore.filePreviewRequest()?.key,
     () => {
       const req = sessionStore.filePreviewRequest();
-      if (req?.path) { openCompanion(previewView(req.path)); setMainSection('console'); }
+      if (req?.path) { openCompanion(previewView(req.path, req.siteFile)); setMainSection('console'); }
     },
   ));
   onMount(() => {
@@ -1446,7 +1451,7 @@ export default function App(props: AppProps) {
             <WorkspaceSlot active={companionView()==='changes'}><Suspense fallback={<LazyPanelFallback/>}><FileBrowser identityScope={identity()} mode="changes" workdir={currentSession()?.workdir} workspaceId={currentWorkspaceId()} onPreview={path=>sessionStore.requestFilePreview(path)} onQuote={text=>{const key=composerKey(sessionStore.currentSessionId());composerDrafts.update(key,{text:[composerDrafts.get(key).text,text].filter(Boolean).join('\n\n')});navigate('console');window.dispatchEvent(new CustomEvent('tcode-focus-composer'));}}/></Suspense></WorkspaceSlot>
             <WorkspaceSlot active={companionView()==='evidence'}><Suspense fallback={<LazyPanelFallback label="正在加载来源证据…"/>}><EvidencePanel active={companionView()==='evidence'} reading={places.reading()} request={citationRequest()?.scope === places.key() ? citationRequest() : undefined} workspaceId={currentWorkspaceId()} sessionId={sessionStore.currentSessionId() || ''} onClose={closeCitation}/></Suspense></WorkspaceSlot>
             <For each={companionTabs().filter(isPreviewView)}>{tab =>
-              <WorkspaceSlot active={companionView()===tab}><Suspense fallback={<LazyPanelFallback label="正在加载文件预览…"/>}><FilePreviewPanel reading={places.reading()} path={previewPath(tab)} workdir={currentSession()?.workdir} workspaceId={currentWorkspaceId()}/></Suspense></WorkspaceSlot>
+              <WorkspaceSlot active={companionView()===tab}><Suspense fallback={<LazyPanelFallback label="正在加载文件预览…"/>}><FilePreviewPanel reading={places.reading()} path={previewPath(tab)} siteFile={previewSource(tab)} workdir={currentSession()?.workdir} workspaceId={currentWorkspaceId()}/></Suspense></WorkspaceSlot>
             }</For>
             <For each={companionTabs().filter(isPaperPreviewView)}>{tab => {
               const paper=()=>previewPaper(tab);

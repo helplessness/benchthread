@@ -223,8 +223,7 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
     return entry.ref;
   }
 
-  async function download(entry: Receipt, member: number, progress: (n: number) => void,
-    onDownload?: (url: string) => void) {
+  async function readBlob(entry: Receipt, member: number, progress: (n: number) => void) {
     const item = entry.manifest.files[member];
     verify(item.size >= 0 && item.size <= 64 * 1024**2);
     const parts: ArrayBuffer[] = [];
@@ -241,6 +240,13 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
     verify(await sha(await blob.arrayBuffer()) === item.sha256);
     verify((await site<{ valid: boolean }>('verify', { ref: entry.ref })).valid === true);
     signal.throwIfAborted();
+    return blob;
+  }
+
+  async function download(entry: Receipt, member: number, progress: (n: number) => void,
+    onDownload?: (url: string) => void) {
+    const item = entry.manifest.files[member];
+    const blob = await readBlob(entry, member, progress);
     const link = document.createElement('a');
     link.href = URL.createObjectURL(blob);
     link.download = item.relative_path.split('/').pop()!;
@@ -261,6 +267,6 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
     confirm: (ticket: string) => local<{ ref: Entry['ref']; state: string }>('confirm', { ticket }),
     progress: (ticket: string) => local<{ transferred: number }>('progress', { ticket }),
     cancel: (ticket: string) => local('cancel', { ticket }),
-    upload, download, signal, close: () => control.abort(),
+    upload, download, readBlob, signal, close: () => control.abort(),
   };
 }

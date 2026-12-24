@@ -38,6 +38,13 @@ CREATE TABLE IF NOT EXISTS site_chat_receipts(
     accepted INTEGER, PRIMARY KEY(scope,request), UNIQUE(scope,version)
 );
 CREATE INDEX IF NOT EXISTS site_chat_generation ON site_chat_receipts(scope);
+CREATE TABLE IF NOT EXISTS site_chat_attachments(
+    message TEXT PRIMARY KEY, refs TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS site_chat_forget_attachments AFTER DELETE ON site_chat_receipts
+BEGIN
+    DELETE FROM site_chat_attachments WHERE message=OLD.message;
+END;
 CREATE TRIGGER IF NOT EXISTS site_text_accept AFTER UPDATE OF accepted ON site_chat_receipts
 WHEN OLD.accepted IS NULL AND NEW.accepted IS NOT NULL
 BEGIN
@@ -142,6 +149,17 @@ def _row(db, scope, request):
                       (scope, request)).fetchone()
 
 
+def attachments(session, message_id):
+    """Never derive a personal file reference from assistant Markdown or a filename."""
+    with closing(Store._connect()) as db:
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='site_chat_attachments'").fetchone():
+            return {}
+        row = db.execute("""SELECT a.refs FROM site_chat_receipts r JOIN site_chat_attachments a USING(message)
+            WHERE r.sid=? AND r.scope=? AND r.message=? AND r.accepted IS NOT NULL""",
+                         (session.id, _scope(session), message_id)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
 def receipt(session, request):
     with closing(Store._connect()) as db:
         row = _row(db, _scope(session), request)
@@ -169,14 +187,14 @@ class Send:
         if self.expected != version(session, db) or not site_history.private(session):
             raise Conflict("context_stale")
 
-    async def admit(self, session, message_id, text, owner):
+    async def admit(self, session, message_id, text, owner, *, attachments=None):
         # Even contract planning and workflow discovery can consult a model.
         # Persist the actual user message and prove the corresponding commit
         # before entering either path. A server crash here cannot auto-resend.
         def save(current):
             if SessionManager.is_archived_session(current):
                 raise Conflict("context_stale")
-            self.reserve(current, message_id)
+            self.reserve(current, message_id, attachments=attachments)
             item = Message("user", text, id=message_id, metadata={"source_runtime_id": "tcode-native"})
             current.messages.append(item)
             if current.display_messages:
@@ -189,7 +207,7 @@ class Send:
         if record.get("user_message_id") != message_id:
             raise Conflict("outcome_unknown")
 
-    def reserve(self, session, message_id):
+    def reserve(self, session, message_id, *, attachments=None):
         with closing(Store._connect()) as db, db:
             _schema(db)
             db.execute("BEGIN IMMEDIATE")
@@ -204,6 +222,9 @@ class Send:
                 (self.scope, session.id, self.request, self.expected, self.signature, message_id))
             if not inserted.rowcount:
                 raise Conflict("outcome_unknown")
+            if attachments:
+                # Keep only the versions admitted by this turn, outside the transcript and prompt.
+                db.execute("INSERT INTO site_chat_attachments VALUES(?,?)", (message_id, json.dumps(attachments)))
             if self.draft_revision is not None:
                 db.execute("INSERT INTO site_draft_sends VALUES(?,?,?)", (self.scope, self.request, self.draft_revision))
 

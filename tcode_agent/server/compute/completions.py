@@ -145,25 +145,97 @@ def _read_for_analysis(actor, row, spec, receipt):
     return result
 
 
+def _job(session, actor, key):
+    """One authorization path for a reply, a result viewer and an explicit continuation."""
+    service = getattr(current(), "compute", None)
+    require(actor and service and service.enabled and not service.paused, 403)
+    with service.store.open() as db:
+        row = service.read(db, actor, key)
+    spec = json.loads(row["approved_spec_ref"])
+    link = spec.get("session")
+    require(row["request_id"].startswith("chat-") and link and not spec.get("client_id")
+            and _linked(session, ownership(row), link), 409)
+    origin = _origin(session, key)
+    require(origin, 409)
+    return service, row, spec, origin
+
+
+def completed_job(session, actor, key):
+    service, row, spec, origin = _job(session, actor, key)
+    require(_final(row) and row["execution_state"] == "succeeded"
+            and row["review_cycle"] == service.owner.state["cycle"], 409)
+    return row, spec, _receipt(row, spec, actor), origin
+
+
+def attachment(session, actor, message_id, name):
+    """Resolve only a visible turn's selected versions, including pre-index job receipts."""
+    from .. import site_turns
+    from ...protocol.compute import input_fact
+    from .chat import selected_files
+
+    messages = SessionManager.visible_messages(session)
+    message = next((m for m in messages if m.id == message_id), None)
+    if not message or message.role not in ("assistant", "user"):
+        raise HTTPException(404, "这条消息已不可用")
+    parent = message.id if message.role == "user" else message.parent_id
+    user = next((m for m in messages if m.role == "user" and m.id == parent), None)
+    if not user:
+        return None
+    try:
+        refs = site_turns.attachments(session, user.id)
+        if name in refs:
+            info = selected_files(actor, [refs[name]]).get(name)
+            require(info, 409)
+            return dict(ref=info["ref"], member=0)
+
+        # A continuation refers to its original submission. Never search the personal
+        # space by name, even if the old version was deleted and the name reused.
+        resume = (user.metadata or {}).get("async_completion_receipt") or {}
+        key = resume.get("identifier")
+        if not key:
+            key = next((call.metadata["execution_id"] for m in messages
+                        if m.role == "assistant" and m.parent_id == user.id
+                        for call in (m.tool_calls or []) if call.tool_name == _SUBMIT
+                        and (call.metadata or {}).get("accepted_async") is True
+                        and call.metadata.get("execution_id")), None)
+        if key:
+            _, row, spec, origin = _job(session, actor, key)
+            require(origin.id == user.id or resume.get("identifier") == key, 409)
+            inputs = spec["request"]["inputs"]
+            if not refs and inputs:
+                by_name = selected_files(actor, [i["ref"] for i in inputs])
+                if name in by_name:
+                    info = by_name[name]
+                    require(any(input_fact(i["pointer"], info) == i for i in inputs), 409)
+                    return dict(ref=info["ref"], member=0)
+            if (_final(row) and row["execution_state"] == "succeeded"
+                    and spec["request"]["output_contract"] == "artifact-bundle-v1"):
+                result = _receipt(row, spec, actor)
+                matches = [i for i, item in enumerate(result["manifest"]["files"])
+                           if PurePosixPath(item["relative_path"]).name == name]
+                require(len(matches) <= 1, 409)
+                if matches:
+                    return dict(ref=result["ref"], member=matches[0], execution=key)
+        # Old turns without a provable version may never fall back to an unrelated
+        # workspace file merely because the personal attachment had the same name.
+        if '本站附件（文件名）' in user.content and json.dumps(name, ensure_ascii=False) in user.content:
+            raise Rejected(409, "unverified_attachment")
+        return None
+    except (Rejected, HTTPException, ValueError, KeyError, TypeError, OSError, sqlite3.Error):
+        raise HTTPException(409, "无法核对这条消息中的文件版本，请从本站文件重新选择。") from None
+
+
 def restore(session, event, actor):
     """Re-authorize the immutable result, including its file grant, before every model request."""
     key = event.get("identifier")
 
     def check():
-        service = getattr(current(), "compute", None)
-        require(actor and service and service.enabled and not service.paused and key == event.get("job_id"), 403)
-        with service.store.open() as db:
-            row = service.read(db, actor, key)
-        spec = json.loads(row["approved_spec_ref"])
-        link = spec.get("session")
-        require(_final(row) and row["execution_state"] == "succeeded" and row["request_id"].startswith("chat-")
-                and row["review_cycle"] == service.owner.state["cycle"] and link and not spec.get("client_id")
-                and _linked(session, ownership(row), link)
-                and spec["target"].get("server", row["target_id"]) == event["target_server"]
-                and spec["target"]["tool"] == event["target_tool"], 409)
-        origin = _origin(session, key)
-        require(origin and event.get("origin_turn_id") == origin.id, 409)
-        return row, spec, _receipt(row, spec, actor), origin
+        require(key == event.get("job_id"), 403)
+        row, spec, receipt, origin = completed_job(session, actor, key)
+        require(spec["target"].get("server", row["target_id"]) == event["target_server"]
+                and spec["target"]["tool"] == event["target_tool"]
+                and event.get("origin_turn_id") == origin.id, 409)
+        return row, spec, receipt, origin
 
     def recheck():
         try:

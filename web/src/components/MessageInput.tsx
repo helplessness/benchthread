@@ -2023,7 +2023,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         <Show when={namedSite && attachedFiles().some(file => file.siteRef)}>
           <div class="station-chips" aria-label="本轮本站附件">
             <For each={attachedFiles().filter(file => file.siteRef)}>{file =>
-              <span><bdi title={file.name}>{file.name}</bdi>
+              <span><button type="button" class="station-preview" title={file.name} aria-label={`预览附件：${file.name}`}
+                onClick={() => sessionStore.requestFilePreview(file.name, {ref: file.siteRef!})}><bdi>{file.name}</bdi></button>
                 <button type="button" title="移除附件" aria-label={`移除附件：${file.name}`}
                   onClick={() => setAttachedFiles(prev => prev.filter(x => x.id !== file.id))}>×</button>
               </span>}

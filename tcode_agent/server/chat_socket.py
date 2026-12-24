@@ -1188,8 +1188,9 @@ async def websocket_chat(websocket: WebSocket):
                         return
                     tools = None
                 try:
+                    attachments = {name: data["ref"] for name, data in tools.selected.items()} if refs else None
                     await site_send.admit(resource_persisted, active_origin.get()["message_id"],
-                                          message, session_workspace_owner)
+                                          message, session_workspace_owner, attachments=attachments)
                     if guidance and guidance.applying:
                         await guidance.admitted()
                     if tools is not None:

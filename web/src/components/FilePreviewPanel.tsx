@@ -1,6 +1,9 @@
 import { useClientPlatform } from '../clientPlatform';
 import { Show, createEffect, createMemo, createSignal, on, onCleanup } from 'solid-js';
 import { getInlineFileUrl } from '../api/client';
+import { sessionStore } from '../stores/session';
+import { namedSite } from '../siteSession';
+import { readSitePreview, type SiteFileSource, type SitePreview } from '../api/sitePreview';
 import { displayWorkspacePath, isHtmlFile, isImageFile, isOfficeFile, isPdfFile, isZipFile } from '../utils/filePreview';
 import { ZoomableImage } from './ImageLightbox';
 import OfficeFilePreview from './OfficeFilePreview';
@@ -9,6 +12,7 @@ import type { SessionReading } from '../stores/sessionPlaces';
 
 interface FilePreviewPanelProps {
   path?: string;
+  siteFile?: SiteFileSource;
   reading?: SessionReading;
   workspaceId?: string;
   workdir?: string;
@@ -21,9 +25,21 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
   const [truncated, setTruncated] = createSignal(false);
   const [error, setError] = createSignal('');
   const [loading, setLoading] = createSignal(false);
+  const [personal, setPersonal] = createSignal<SitePreview>();
+  const [saving, setSaving] = createSignal(false);
+  const [retry, refresh] = createSignal(0);
+  const [saveError, setSaveError] = createSignal('');
+  async function save(item: SitePreview) {
+    if (saving()) return;
+    setSaving(true); setSaveError('');
+    try { await item.save(); }
+    catch { if (personal() === item) setSaveError('文件未保存，请核对站点连接和文件权限后重试。'); }
+    finally { if (personal() === item) setSaving(false); }
+  }
   const path = () => String(props.path || '').trim();
   const desktop = useClientPlatform().surface === 'desktop';
-  const displayPath = () => displayWorkspacePath(path(), desktop);
+  const displayPath = () => personal() || (props.siteFile && (loading() || error()))
+    ? '本站文件 · ' + path() : displayWorkspacePath(path(), desktop);
   const isRichPreview = () => isImageFile(path()) || isHtmlFile(path()) || isPdfFile(path()) || isOfficeFile(path());
   const previewUrl = () => {
     if (isHtmlFile(path())) {
@@ -40,28 +56,42 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
   const selectedPath = createMemo(path);
   const workspace = createMemo(() => props.workspaceId);
   const workdir = createMemo(() => props.workdir);
-  createEffect(on([selectedPath, workspace, workdir], async ([selected, workspaceId, workdir]) => {
+  const source = createMemo(() => props.siteFile);
+  const session = createMemo(() => source() && namedSite ? sessionStore.currentSessionId() : '');
+  const generation = createMemo(() => session() ? sessionStore.currentSession()?.metadata?.workspace_generation : 0);
+  createEffect(on([selectedPath, workspace, workdir, source, session, generation, retry],
+    async ([selected, workspaceId, workdir, target, sessionId, generation]) => {
     const controller = new AbortController();
     onCleanup(() => controller.abort());
     setContent(''); setError(''); setVersion('');
     setTruncated(false);
     setLoading(false);
-    if (!selected || isRichPreview() || isZipFile(selected)) return;
+    setPersonal(); setSaving(false); setSaveError('');
+    if (!selected) return;
     setLoading(true);
     try {
+      if (target) {
+        if (!namedSite || !workspaceId || !sessionId || !generation) throw Error('请先打开原会话。');
+        const item = await readSitePreview(target, {session_id: sessionId, workspace_id: workspaceId, generation},
+          selected, controller.signal);
+        if (controller.signal.aborted) return;
+        if (item) { setPersonal(item); setVersion(item.version); return; }
+      }
+      if (isRichPreview() || isZipFile(selected)) return;
       const params = new URLSearchParams({ path: selected });
       if (workspaceId) params.set('workspace_id', workspaceId);
       if (workdir) params.set('workdir', workdir);
       const response = await fetch(`/api/files/content?${params}`, { signal: controller.signal });
       const data = await response.json();
-      if (!response.ok) throw new Error(String(data.detail || `读取失败 (${response.status})`));
+      if (!response.ok) throw Error(response.status === 404 ? '项目里找不到这个文件，可能已移动或删除。' : '无法读取文件，请检查访问权限。');
       if (!controller.signal.aborted) {
         setContent(String(data.content || ''));
         setTruncated(data.truncated === true);
         setVersion(String(data.sha256 || ''));
       }
     } catch (reason) {
-      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : '文件预览失败');
+      if (!controller.signal.aborted) setError(reason instanceof Error && /[\u4e00-\u9fff]/.test(reason.message)
+        ? reason.message : '文件暂时无法预览，请检查连接后重试。');
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
@@ -77,7 +107,12 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
   return <section class="file-preview-panel h-full min-h-0 bg-[#171c20]" aria-label="文件预览">
     <header class="flex h-12 items-center border-b border-[#2a3136] px-4">
       <span class="truncate text-xs text-[#b6c2c9]" title={displayPath()}>{displayPath() || '尚未选择文件'}</span>
-      <Show when={path()}>
+      <Show when={personal()}>{item =>
+        <button type="button" class="ml-auto shrink-0 px-3 py-2 text-sm" disabled={saving()} onClick={() => void save(item())}>
+          {saving() ? '正在准备…' : '下载'}
+        </button>}
+      </Show>
+      <Show when={path() && !personal() && !loading() && !error()}>
         <a class="ml-auto shrink-0 rounded px-3 py-2 text-sm text-[#b6c2c9]" download=""
           href={`/api/files/download?${new URLSearchParams({
             path: path(), ...(props.workspaceId ? { workspace_id: props.workspaceId } : {}),
@@ -89,8 +124,16 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
       if (props.reading && version() && pane.clientHeight) props.reading.file = {path: path(), version: version(), top: pane.scrollTop};
     }}>
       <Show when={loading()}><div class="tcode-loading-state" role="status" aria-live="polite">正在加载文件预览…</div></Show>
-      <Show when={error()}><div role="alert" class="rounded border border-[#f85149]/35 bg-[#f85149]/10 p-4 text-sm text-[#ffb4ae]">{error()}</div></Show>
-      <Show when={!loading() && !error() && path()} fallback={<div class="p-3 text-sm text-[#8b949e]">从聊天或文件列表中选择一个文件。</div>}>
+      <Show when={error() || saveError()}><div role="alert" class="p-3 text-sm">{error() || saveError()}
+        <Show when={error()}><button type="button" class="ml-2 underline" onClick={() => refresh(n=>n+1)}>重试</button></Show>
+      </div></Show>
+      <Show when={!path()}><div class="p-3 text-sm">从聊天或文件列表中选择一个文件。</div></Show>
+      <Show when={personal()}>{item => <>
+        <Show when={item().note}><p class="p-3 text-sm">{item().note}</p></Show>
+        <Show when={item().image}>{url => <ZoomableImage src={url()} alt={path()} downloadName={path()} class="mx-auto max-h-[calc(100vh-10rem)] max-w-full rounded" />}</Show>
+        <Show when={item().text !== undefined}><TextFilePreview path={path()} content={item().text || ''} /></Show>
+      </>}</Show>
+      <Show when={!loading() && !personal() && !error() && path()}>
         <Show when={isImageFile(path())}>
           <ZoomableImage src={previewUrl()} alt={path()} downloadName={path()} class="mx-auto max-h-[calc(100vh-10rem)] max-w-full rounded" />
         </Show>

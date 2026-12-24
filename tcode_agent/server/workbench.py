@@ -50,6 +50,12 @@ class Selection(Project):
     session_id: Identifier
 
 
+class Attachment(Selection):
+    action: Literal["attachment"]
+    message_id: Identifier
+    name: str = Field(min_length=1, max_length=255, pattern=r"^[^/\\\x00-\x1f]+$")
+
+
 class Draft(Selection):
     action: Literal["draft"]
 
@@ -67,7 +73,7 @@ class Lookup(Selection):
     operation_id: Token
 
 
-Command = TypeAdapter(Annotated[Union[Draft, Save, Lookup, NewSession, NewProject, Jobs],
+Command = TypeAdapter(Annotated[Union[Draft, Save, Lookup, NewSession, NewProject, Jobs, Attachment],
                                 Field(discriminator="action")])
 
 
@@ -180,6 +186,9 @@ async def _perform(request, actor, cmd):
         return _item(await _session(actor, Selection(workspace_id=cmd.workspace_id,
                                                       generation=cmd.generation, session_id=sid)))
     session = await _session(actor, cmd)
+    if isinstance(cmd, Attachment):
+        from .compute.completions import attachment
+        return await asyncio.to_thread(attachment, session, actor, cmd.message_id, cmd.name)
     if isinstance(cmd, Draft):
         return await asyncio.to_thread(site_turns.draft, session)
     if isinstance(cmd, Lookup):

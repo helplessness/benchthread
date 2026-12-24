@@ -25,6 +25,53 @@ def opened(lab):
         yield web, path, run(SessionManager.get(sid)), scope, frame
 
 
+def test_chat_attachment_version_is_bound_to_the_admitted_turn_and_account(sites):
+    from test_site_files import upload, operation
+    from tcode_agent.types import Message
+
+    with sites(TCODE_SITE_FILES='lab') as lab:
+        web = lab.owner()
+        web.create('peer@example.test')
+        peer = lab.web('peer@example.test')
+        name = 'sample.sdf'
+        ref = upload(web, b'first', name)
+        upload(peer, b'another account', name)
+        _, sid = start(lab, web)
+        snap = web.get('sessions/' + sid)
+        mid = uuid4().hex
+        with signed(web):
+            session = run(SessionManager.get(sid))
+            text = '本站附件（文件名） "sample.sdf"'
+            frame = dict(session_id=sid, workdir_name='demo', request_id=uuid4().hex,
+                         message=text, chat_version=snap['metadata']['chat_version'], site_attachments=[ref])
+            writer = turns.prepare(session, frame)
+            run(writer.admit(session, mid, text, dict(tenant_id=web.tid, user_id=web.uid, workspace_id='demo'),
+                             attachments={name:ref}))
+
+            def reply(current):
+                current.messages.append(Message("assistant", "请查看 `sample.sdf`", id="answer", parent_id=mid))
+                return True
+
+            assert run(SessionManager.mutate(sid, reply))
+            SessionManager.clear_projection_cache()
+            assert turns.attachments(run(SessionManager.get(sid)), mid) == {name: ref}
+
+        params = dict(action='attachment', message_id='answer', name=name, session_id=sid,
+                      generation=session.metadata['workspace_generation'], workspace_id='demo')
+
+        def resolve(account, **change):
+            return account.client.post('/api/v1/workbench', headers=account.headers, json={**params, **change})
+
+        assert resolve(web).json()['result'] == dict(ref=ref, member=0)
+        assert resolve(web, name='project.txt').json()['result'] is None
+        assert resolve(web, name='../sample.sdf').status_code == 422
+        assert resolve(web, message_id='absent').status_code == 404
+        assert resolve(peer).status_code in (403, 404, 409)
+        operation(web, 'delete', binding=operation(web, 'open')['binding'], ref=ref)
+        assert upload(web, b'new', name) != ref
+        assert resolve(web).status_code == 409
+
+
 def test_stale_view_and_same_number_after_cold_reload(opened):
     web, path, session, scope, frame = opened
     first = turns.prepare(session, frame)
