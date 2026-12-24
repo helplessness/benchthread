@@ -81,6 +81,8 @@ export type EffectiveConfigSnapshot = {
 };
 
 export type JobWorkspace = {
+  site_execution?: { attempt: number; revision: number; timeline: JobTimelineEntry[] };
+  workspace_generation?: number;
   artifact_recovery?: { total_files: number; original_status: string; recovered_at: string };
   output_abs_path?: string;
   cancellation?: { state?: string; requested_at?: string; error?: string; remote_status?: string };
@@ -95,6 +97,7 @@ export type JobWorkspace = {
   job_id?: string;
   process_id?: string;
   execution_channel?: string;
+  execution_location?: 'external' | 'local';
   job_ref?: {
     broker?: string;
     job_id?: string;

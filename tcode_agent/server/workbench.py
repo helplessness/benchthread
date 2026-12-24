@@ -40,6 +40,12 @@ class NewSession(Project):
     operation_id: Token
 
 
+class Jobs(Strict):
+    action: Literal["jobs"]
+    after: int = Field(ge=0, lt=2**53)
+    limit: int = Field(ge=1, le=100)
+
+
 class Selection(Project):
     session_id: Identifier
 
@@ -61,7 +67,7 @@ class Lookup(Selection):
     operation_id: Token
 
 
-Command = TypeAdapter(Annotated[Union[Draft, Save, Lookup, NewSession, NewProject],
+Command = TypeAdapter(Annotated[Union[Draft, Save, Lookup, NewSession, NewProject, Jobs],
                                 Field(discriminator="action")])
 
 
@@ -149,6 +155,14 @@ async def _session(actor, selected):
 
 async def _perform(request, actor, cmd):
     user = actor.user
+    if isinstance(cmd, Jobs):
+        from .compute.sessions import job_summaries
+
+        if actor.device:
+            from . import auth
+            with auth._connect() as db:
+                require(site_identity.workspace_granted(db, actor.device), 403)
+        return await asyncio.to_thread(job_summaries, actor, cmd.after, cmd.limit)
     if isinstance(cmd, NewProject):
         from .schemas import WorkdirCreateRequest
         from .workspaces_api import create_workdir
@@ -186,10 +200,10 @@ async def command(request: Request):
         cmd = Command.validate_python(decode(await request.body()))
     except (ValueError, TypeError, RecursionError):
         raise HTTPException(422) from None
-    # The device tree can only create entries. Draft text requires an authenticated
+    # The device tree can create entries and list task summaries. Draft text requires an authenticated
     # Web page and a verified context, including in the installed application.
     if actor.device:
-        require(isinstance(cmd, (NewProject, NewSession)), 403)
+        require(isinstance(cmd, (NewProject, NewSession, Jobs)), 403)
     try:
         result = await _perform(request, actor, cmd)
     except site_turns.Conflict as exc:

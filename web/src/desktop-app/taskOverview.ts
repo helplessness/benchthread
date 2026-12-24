@@ -1,0 +1,328 @@
+import { createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
+import type { SymphonyLocalIssue } from '../api/symphony';
+import { desktop } from './bridge';
+import { desktopNotificationLedger } from './notifications';
+import { marker, taskHistory } from './taskHistory';
+import { host, request, usable, where, type Selection, type Site, type Workbench } from './workbench';
+
+// A site supplies display facts. Only the shell adds routing and navigation.
+export type TaskSummary = {
+  execution_id: string; target_label: string; source: 'site' | 'desktop' | 'integration';
+  execution_state: 'queued' | 'dispatching' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+  check_state: 'unknown' | 'known'; stopping: boolean; revision: number; attempt: number;
+  accepted_ms: number; updated_ms: number; publication_state: 'pending' | 'none' | 'published';
+  file_required: boolean; delivery?: { version: string; count: number };
+  session: Selection | null; detached: boolean; receipt?: string; allowed_actions: string[];
+};
+type LocalRef = {
+  reference: string; created_ms: number; workspace_id: string; session_id: string;
+  target: { site: string; binding: string } | null; receipt?: string; execution_id?: string | null;
+};
+type Snapshot = { site: Site; jobs: TaskSummary[]; error?: boolean };
+type JobPage = { jobs: TaskSummary[]; next: number | null };
+type Source = { value: string; name: string; offline?: boolean };
+export type BoardRow = {
+  key: string; issue: SymphonyLocalIssue; source: string; route: string;
+  status?: string; delivery: string; open?: () => void; origin?: () => void;
+};
+export type BoardOverview = {
+  rows: () => BoardRow[]; sources: () => Source[]; refresh: () => void;
+  busy: () => boolean; error: () => string; close: () => void;
+};
+
+const scope = (s: Site) => [s.origin, s.instance, s.subject.tenant, s.subject.userId];
+const taskKey = (s: Site, id: string) => JSON.stringify([...scope(s), id]);
+const location = (s: Site) => 'site:' + s.id;
+const active = (j: TaskSummary) => ['queued', 'dispatching', 'running'].includes(j.execution_state);
+const needsCheck = (j: TaskSummary) => j.check_state !== 'known';
+const ready = (j: TaskSummary) => !active(j) && !needsCheck(j) && j.publication_state !== 'pending';
+const savedKey = (s: Site, id: string, version: string) => JSON.stringify([...scope(s), id, version]);
+const iso = (ms: number) => new Date(ms).toISOString();
+const byReceipt = (s: {binding: string; id: string}, receipt: string) => JSON.stringify([s.id, s.binding, receipt]);
+
+export async function readTaskPages(site: Site, valid: () => boolean, load = request<JobPage>) {
+  const records = new Map<string, TaskSummary>();
+  let after = 0;
+  while (valid()) {
+    const page = await load(site, { action: 'jobs', after, limit: 100 });
+    if (!valid()) return;
+    for (const job of page.jobs) {
+      const previous = records.get(job.execution_id);
+      if (!previous || previous.revision < job.revision) records.set(job.execution_id, job);
+    }
+    if (page.next === null) return [...records.values()];
+    if (!page.next || (after && page.next >= after)) throw Error('任务列表已变更');
+    after = page.next;
+  }
+}
+
+export function deliveryLabel(job: TaskSummary, members?: Set<number>) {
+  if (job.detached) return '原项目或会话已移除';
+  if (needsCheck(job) || active(job) || job.execution_state !== 'succeeded') return '';
+  if (job.publication_state === 'pending') return '结果保存中';
+  if (job.file_required && !job.delivery) return '结果待核实';
+  if (!job.delivery) return '结果在本站';
+  const { count } = job.delivery;
+  const saved = [...members || []].filter(n => n >= 0 && n < count).length;
+  return saved === count ? '已保存到本机' : saved ? '已部分保存 ' + saved + '/' + count : '仅云端';
+}
+
+export function mergeTasks(snapshots: Snapshot[], links: LocalRef[], copies: Map<string, Set<number>>,
+  label: (s: Site) => string, launch: (s: Site, job: TaskSummary) => void, local: (link: LocalRef) => void) {
+  const rows = new Map<string, BoardRow>();
+  const matched = new Set<LocalRef>();
+  const refs = new Map<string, LocalRef | null>();
+  for (const link of links) {
+    if (!link.target || !link.receipt) continue;
+    const id = byReceipt({id: link.target.site, binding: link.target.binding}, link.receipt);
+    refs.set(id, refs.has(id) ? null : link);
+  }
+  for (const {site, jobs} of snapshots) for (const job of jobs) {
+    const id = job.execution_id;
+    const key = taskKey(site, id);
+    const ref = job.source === 'desktop' && job.receipt ? refs.get(byReceipt(site, job.receipt)) : undefined;
+    const origin = ref && (!ref.execution_id || ref.execution_id === id) ? ref : undefined;
+    if (origin) matched.add(origin);
+    const status = job.stopping && active(job) ? '取消待确认' : needsCheck(job) ? '待核实' : undefined;
+    const state = job.execution_state === 'succeeded' ? 'completed'
+      : job.execution_state === 'dispatching' ? 'queued' : job.execution_state;
+    const route = (job.source === 'desktop' ? '本机 → ' : job.source === 'integration' ? '外部调用 → ' : '') + label(site);
+    const issue: SymphonyLocalIssue = { id, identifier: id, title: job.target_label, state,
+      created_at: iso(job.accepted_ms), updated_at: iso(job.updated_ms),
+      workspace: { workspace_id: job.session?.workspace_id, job_ref: {broker: 'tcode-site', job_id: id} } };
+    rows.set(key, { key, issue, source: location(site), route, status,
+      delivery: deliveryLabel(job, job.delivery && copies.get(savedKey(site, id, job.delivery.version))),
+      open: () => launch(site, job), origin: origin ? () => local(origin) : undefined });
+  }
+  for (const link of links) {
+    if (matched.has(link)) continue;
+    const key = 'local-ref:' + link.reference;
+    const site = snapshots.find(s => s.site.id === link.target?.site && s.site.binding === link.target.binding)?.site;
+    rows.set(key, { key, source: site ? location(site) : 'unverified', status: site ? '待核实' : '需原账号访问',
+      issue: { id: link.reference, title: '本机任务关联', state: 'pending', updated_at: iso(link.created_ms),
+        workspace: { workspace_id: link.workspace_id, job_ref: {broker: 'tcode-site'} } },
+      route: site ? '本机 → ' + label(site) : '本机发起', delivery: '', origin: () => local(link) });
+  }
+  return [...rows.values()];
+}
+
+type Index = { site: Site; running: boolean; due: number; failures: number;
+  scope: Promise<string>; active?: Map<string, number>; focus?: string };
+
+export function createTaskOverview(hub: Workbench, identity: () => string, openLocal: (id: string) => void) {
+  const [visible, show] = createSignal(false);
+  const [pages, setPages] = createSignal<Map<string, Snapshot>>(new Map());
+  const [links, setLinks] = createSignal<LocalRef[]>([]);
+  const [copies, setCopies] = createSignal<Map<string, Set<number>>>(new Map());
+  const [listing, setListing] = createSignal(false);
+  const [problem, setProblem] = createSignal('');
+  const sources = new Map<string, Index>();
+  const banners = new Map<string, { index: Index; id: string }>();
+  const downloads = new Map<string, { event: NonNullable<ReturnType<Workbench['download']>>; time: number }>();
+  // Embedded storage can also be unavailable in a read-only profile. A board
+  // must still open, even when it cannot persist receipts between launches.
+  const storage = (() => {
+    try { if (typeof localStorage !== 'undefined') return localStorage; } catch { /* session only */ }
+    return { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+  })();
+  const enabled = () => {
+    try { return storage.getItem('tcode.settings.notify') !== '0'; } catch { return false; }
+  };
+  const ledger = desktopNotificationLedger('site-jobs', storage);
+  const history = taskHistory(storage);
+  let stopped = false, version = 0, loading: AbortController | undefined;
+  const valid = (s: Site) => {
+    const g = hub.section(s.id);
+    return !stopped && g && usable(g.site) && g.site.binding === s.binding && !g.locked && !g.recovery && !g.error;
+  };
+  const current = (ix: Index) => !!valid(ix.site) && sources.get(ix.site.id) === ix;
+  const name = (s: Site) => {
+    const site = hub.section(s.id)?.site || s;
+    const same = hub.groups().some(g => g.site.id !== s.id && where(g.site) === where(site));
+    return same ? where(site) + ' · ' + host(site) : where(site);
+  };
+  const cleanup = (index: Index, keep = new Set<string>()) => {
+    for (const [id, value] of banners) if (value.index === index && !keep.has(value.id)) {
+      banners.delete(id);
+      void desktop?.dismissTaskNotice?.(id).catch(() => {});
+    }
+  };
+  const replace = (id: string, item?: Snapshot) => setPages(previous => {
+    const next = new Map(previous);
+    if (item) next.set(id, item); else next.delete(id);
+    return next;
+  });
+  const authorized = () => [...pages().values()].filter(p => valid(p.site));
+  const launch = async (site: Site, job: TaskSummary) => {
+    if (!valid(site)) return;
+    const data = await hub.refresh(site.id, true, true);
+    if (!data || !valid(site)) { setProblem('站点暂时不可用，请重试'); return; }
+    const link = job.session;
+    const target = link && data.projects.find(p => p.workspace_id === link.workspace_id &&
+      p.generation === link.generation)?.sessions.find(item => item.session_id === link.session_id);
+    show(false);
+    await hub.open(site.id, target || undefined, undefined, job.execution_id);
+  };
+  const notify = async (ix: Index, job: TaskSummary, key: string) => {
+    const id = 'site-task:' + key;
+    if (!current(ix) || ledger.has(id) || !desktop?.notify || !enabled()) return;
+    const fresh = () => pages().get(ix.site.id)?.jobs.some(j => j.execution_id === job.execution_id && ready(j));
+    if (!fresh()) return;
+    banners.set(id, {index: ix, id: job.execution_id});
+    try {
+      await desktop.notify({ id, title: '异步任务', body: '有一项站点任务已结束，点击查看。' });
+      if (current(ix) && fresh()) ledger.remember(id);
+    } catch { banners.delete(id); }
+  };
+  const read = async (ix: Index, focus?: string) => {
+    if (focus) ix.focus = focus;
+    if (!current(ix) || ix.running) return;
+    ix.running = true;
+    try {
+      const jobs = await readTaskPages(ix.site, () => current(ix));
+      if (!current(ix) || !jobs) return;
+      const owner = await ix.scope;
+      if (!current(ix)) return;
+      const next = new Map<string, number>(), previous = ix.active || history.running(owner);
+      const saved = history.saved(owner);
+      const restored = new Map<string, Set<number>>();
+      const finished: [TaskSummary, string][] = [];
+      await Promise.all(jobs.map(async job => {
+        if (!ready(job) || previous.size) {
+          const key = await marker(taskKey(ix.site, job.execution_id) + ':' + job.attempt);
+          const cursor = previous.get(key);
+          if (!ready(job)) next.set(key, job.revision);
+          else if (cursor !== undefined && job.revision >= cursor) finished.push([job, key]);
+        }
+        if (job.delivery && saved.size) {
+          const key = savedKey(ix.site, job.execution_id, job.delivery.version);
+          const found = saved.get(await marker(key));
+          if (found) restored.set(key, found);
+        }
+      }));
+      if (!current(ix)) return;
+      history.remember(owner, next);
+      if (restored.size) setCopies(old => {
+        const map = new Map(old);
+        for (const [key, set] of restored) if (!map.has(key)) map.set(key, set);
+        return map;
+      });
+      ix.active = next;
+      ix.failures = 0;
+      ix.due = Date.now() + (visible() ? 6000 : next.size ? 15000 : 45000);
+      cleanup(ix, new Set(jobs.map(j => j.execution_id)));
+      replace(ix.site.id, { site: ix.site, jobs });
+      for (const [job, id] of finished.slice(0, 3)) void notify(ix, job, id);
+      const job = ix.focus && jobs.find(j => j.execution_id === ix.focus);
+      ix.focus = undefined;
+      if (job) void launch(ix.site, job);
+    } catch (err) {
+      if (!current(ix)) return;
+      ix.due = Date.now() + Math.min(60000, 3000 * 2 ** Math.min(5, ix.failures++));
+      replace(ix.site.id, {site: ix.site, jobs: [], error: true});
+      if ([401, 403].includes((err as {status?: number})?.status || 0)) {
+        cleanup(ix);
+        ix.active?.clear();
+        void ix.scope.then(history.clear);
+        void hub.sync(ix.site.id);
+      }
+    } finally {
+      ix.running = false;
+      if (!stopped) setListing([...sources.values()].some(v => v.running));
+    }
+  };
+  const loadLinks = async () => {
+    if (!visible() || loading) return;
+    const controller = loading = new AbortController();
+    const before = version;
+    try {
+      const reply = await fetch('/api/desktop/compute', {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({action: 'overview'}), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) });
+      if (!reply.ok) throw Error();
+      const payload = await reply.json();
+      if (!stopped && before === version && !controller.signal.aborted) {
+        setLinks(payload.links); setProblem('');
+      }
+    } catch {
+      if (!stopped && before === version && !controller.signal.aborted) { setLinks([]); setProblem('本机任务关联暂不可用'); }
+    } finally { if (controller === loading) loading = undefined; }
+  };
+  const tick = (force = false) => {
+    if (stopped || (!visible() && !enabled())) return;
+    for (const source of sources.values()) {
+      if (force || Date.now() >= source.due) void read(source);
+    }
+    if (force) setListing([...sources.values()].some(v => v.running));
+    if (visible()) void loadLinks();
+  };
+  const reset = () => {
+    version++;
+    for (const ix of sources.values()) cleanup(ix);
+    sources.clear(); banners.clear(); downloads.clear(); loading?.abort(); loading = undefined;
+    setLinks([]); setPages(new Map()); setCopies(new Map()); show(false);
+  };
+  createEffect(on(identity, reset, { defer: true }));
+  createEffect(on(hub.groups, groups => {
+    for (const [id, ix] of sources) {
+      if (groups.some(g => g.site.id === id && g.site.binding === ix.site.binding && usable(g.site) && !g.locked && !g.error && !g.recovery)) continue;
+      cleanup(ix); sources.delete(id); replace(id);
+      const next = groups.find(g => g.site.id === id);
+      if (!next || ['reauth','review'].includes(next.site.status) ||
+          (next.site.binding && next.site.binding !== ix.site.binding)) void ix.scope.then(history.clear);
+      for (const [url, v] of downloads) if (v.event.site.binding === ix.site.binding) downloads.delete(url);
+    }
+    for (const {site, recovery, locked, error} of groups) {
+      if (sources.has(site.id) || !usable(site) || recovery || locked || error) continue;
+      sources.set(site.id, {site, running: false, due: 0, failures: 0, scope: marker(JSON.stringify(scope(site)))});
+    }
+    tick();
+  }));
+  createEffect(on(hub.download, event => {
+    if (event && valid(event.site)) downloads.set(event.url, {event, time: Date.now()});
+  }));
+  onMount(() => {
+    const unsubscribe = desktop?.onNotification?.(id => {
+      const item = banners.get(id);
+      if (item && current(item.index)) {
+        show(true); void read(item.index, item.id);
+      }
+    });
+    const finished = desktop?.onDownloadResult?.(({ url, state }) => {
+      const item = downloads.get(url);
+      downloads.delete(url);
+      if (state !== 'completed' || !item || !valid(item.event.site)) return;
+      const {site, job, member, version} = item.event;
+      const key = savedKey(site, job, version);
+      setCopies(old => new Map(old).set(key, new Set(old.get(key)).add(member)));
+      const index = sources.get(site.id);
+      if (index) void Promise.all([index.scope, marker(key)]).then(([account, delivery]) => {
+        if (current(index)) history.record(account, delivery, member);
+      });
+    });
+    const resume = () => { if (!document.hidden) tick(true); };
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('online', resume);
+    const timer = window.setInterval(() => {
+      for (const [key, d] of downloads) if (Date.now() - d.time > 1800000) downloads.delete(key);
+      tick();
+    }, 5000);
+    onCleanup(() => {
+      stopped = true;
+      reset(); unsubscribe?.(); finished?.(); clearInterval(timer);
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('online', resume);
+    });
+  });
+  const choices = createMemo(() => hub.groups().map(g => ({
+    value: location(g.site as Site), name: name(g.site as Site),
+    offline: !usable(g.site) || !valid(g.site) || !!pages().get(g.site.id)?.error,
+  })));
+  const rows = createMemo(() => mergeTasks(authorized(), links(), copies(), name, launch, link => {
+    show(false); hub.local(); openLocal(link.session_id);
+  }));
+  return {
+    visible, display: () => { show(true); tick(true); },
+    board: { rows, sources: choices, refresh: () => tick(true), busy: listing, error: problem,
+      close: () => { show(false); setLinks([]); loading?.abort(); loading = undefined; } } satisfies BoardOverview,
+  };
+}

@@ -14,6 +14,7 @@ export function bindWorkspace(props: {
   if (!installedOwner) return;
   const [command, deliver] = createSignal<StationCommand>();
   let revision = 0, opening = false, selected = false, receipt: number | undefined;
+  let accountJob: string | undefined;
   let lookup: { request: number; cancel: AbortController } | undefined;
   const current = createMemo(() => {
     const item = sessionStore.currentSession();
@@ -42,6 +43,13 @@ export function bindWorkspace(props: {
       opening = false;
       return;
     }
+    if (data.kind === 'open-execution' && Number.isSafeInteger(data.request) && Number.isSafeInteger(data.until)
+        && typeof data.job === 'string' && /^exec-[a-f0-9]{32}$/.test(data.job)) {
+      const ok = data.until > Date.now() && pageAvailable('jobs') && !opening;
+      if (ok) { receipt = data.request; accountJob = data.job; }
+      tellShell({ kind: 'opened', request: data.request, ok });
+      return;
+    }
     if (data.kind === 'open' && Number.isSafeInteger(data.request) && Number.isSafeInteger(data.until)) {
       const { session_id, workspace_id, generation } = data;
       if (typeof session_id !== 'string' || typeof workspace_id !== 'string' || !Number.isSafeInteger(generation)) return;
@@ -49,6 +57,7 @@ export function bindWorkspace(props: {
       const cancel = new AbortController();
       lookup = { request: data.request, cancel };
       const seq = ++revision;
+      accountJob = undefined;
       receipt = undefined;
       deliver();
       opening = true;
@@ -73,6 +82,17 @@ export function bindWorkspace(props: {
     }
     if (data.kind === 'theme') {
       window.dispatchEvent(new CustomEvent('tcode:workspace-tone', { detail: data.dark === true }));
+      return;
+    }
+    if (data.kind === 'job' && receipt !== undefined && receipt === data.request && !opening &&
+        typeof data.job === 'string' && /^exec-[a-f0-9]{32}$/.test(data.job) && pageAvailable('jobs')) {
+      if (data.account === true ? data.job !== accountJob :
+        !selected || accountJob || current() !== JSON.stringify([data.session_id, data.workspace_id, data.generation])) return;
+      receipt = undefined;
+      accountJob = undefined;
+      window.dispatchEvent(new CustomEvent('tcode-open-goal-result', { detail: {
+        id: data.job, account: data.account === true, sessionId: data.session_id, workspaceId: data.workspace_id,
+      } }));
       return;
     }
     if (!selected || opening) return;

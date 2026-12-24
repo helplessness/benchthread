@@ -414,7 +414,7 @@ export default function App(props: AppProps) {
   const [evidenceFocus, setEvidenceFocus] = createSignal<ResearchFocus>();
   const chatTurns = createMemo(() => presentChatTurns(sessionStore.messages(), sessionStore.isRunning()));
   const [searchSkill, setSearchSkill] = createSignal('');
-  const [searchRecordFocus, setSearchRecordFocus] = createSignal<{kind: string; id: string; key: number; project?: SearchHit['project']; comparison?:ResearchChangeFocus;hypothesis?:HypothesisFocus}>();
+  const [searchRecordFocus, setSearchRecordFocus] = createSignal<{kind: string; id: string; key: number; account?: boolean; project?: SearchHit['project']; comparison?:ResearchChangeFocus;hypothesis?:HypothesisFocus}>();
   const [structureRequest,setStructureRequest] = createSignal<StructureRequest>();
   const identity = () => props.user ? `${props.user.user_id}:${props.user.tenant_id}` : '';
   const [directory, setDirectory] = createSignal<{owner: string; rows: WorkdirItem[]}>();
@@ -818,8 +818,9 @@ export default function App(props: AppProps) {
       },
       'tcode-open-goal-result': event => {
         const detail = (event as CustomEvent).detail;
-        if (!detail?.id || detail.sessionId !== sessionStore.currentSessionId() || detail.workspaceId !== currentWorkspaceId()) return;
-        setSearchRecordFocus({kind:'job', id:detail.id, key:Date.now()});
+        const account = namedSite && detail?.account === true && /^exec-[a-f0-9]{32}$/.test(detail.id);
+        if (!detail?.id || (!account && (detail.sessionId !== sessionStore.currentSessionId() || detail.workspaceId !== currentWorkspaceId()))) return;
+        setSearchRecordFocus({kind:'job', id:detail.id, key:Date.now(), account});
         navigate('jobs');
       },
       'tcode-open-research-center': () => navigate('research'),
@@ -1310,6 +1311,7 @@ export default function App(props: AppProps) {
           relatedSessionCount={places.related().length} onRelatedSessions={switchRelated}
           sidebarRequest={sessionLauncherRequest()} sidebarCloseRequest={sidebarCloseRequest()}
           onNewSession={openSessionLauncher}
+          onOpenLocalSession={id => { void navigation.open(id, { hydrate: true }); }}
           onCommandPalette={()=>setShowCommandPalette(true)}
           onOpenSkillCenter={openSkillCenter}
           onOpenServiceSettings={openServiceSettings}

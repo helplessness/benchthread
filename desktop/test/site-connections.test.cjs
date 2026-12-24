@@ -564,6 +564,35 @@ test('P6 native projection rejects foreign responses and never handles file path
   assert.equal((await call()).sites[0].binding, binding);
 });
 
+test('P7-B task pages are bounded and reduced to a single verified principal', async t => {
+  const f = scenario(t);
+  const id = await f.login(A, false);
+  const binding = (await f.act('list')).sites[0].binding;
+  const cmd = { action: 'jobs', after: 12, limit: 1 };
+  const get = extra => f.act('workspace', id, { binding, command: { ...cmd, ...extra } });
+  const original = { execution_id: 'exec-' + 'f'.repeat(32), source: 'site', execution_state: 'running',
+    revision: 4, attempt: 1, target_label: '文本统计', check_state: 'known', publication_state: 'pending',
+    stopping: false, detached: false, file_required: true, allowed_actions: ['cancel'], accepted_ms: 1,
+    updated_ms: 3, session: { workspace_id: 'demo', generation: 1, session_id: 'one' } };
+  const page = (extra, next = 9, identity = {}) => {
+    f.server(A).workbench = (row, body) => {
+      assert.deepEqual(body, cmd);
+      return { ...row, ...identity, result: { jobs: [{ ...original, ...extra }], next } };
+    };
+  };
+  const count = f.calls.length;
+  for (const wrong of [{ path: '/' }, { limit: 101 }, { after: -1 }, { limit: 0 }]) await assert.rejects(get(wrong));
+  assert.equal(f.calls.length, count);
+  page({ artifact: { files: ['secret'] }, instruction: 'secret', receipt: 'foreign', result: 'secret' });
+  assert.deepEqual((await get()).workspace, { jobs: [original], next: 9 });
+  for (const bad of [{ source: 'desktop' }, { allowed_actions: ['spawn'] }, { execution_id: '../x' },
+    { accepted_ms: '1' }, { session: { ...original.session, generation: -1 } }]) {
+    page(bad); await assert.rejects(get());
+  }
+  page({}, 12); await assert.rejects(get());
+  page({}, 1, { user_id: 'other' }); await assert.rejects(get());
+});
+
 test('P6 a gateway outage is distinct from an expired login or a forbidden operation', async t => {
   const f = scenario(t);
   const a = await f.login(A, false);

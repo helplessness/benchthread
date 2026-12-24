@@ -9,9 +9,14 @@ type Source = { hub: Workbench };
 type Filters = { render: RenderStation; query: string; filter: string; adding: string; add: (binding: string) => void };
 const labels = { online: '', offline: '离线', reauth: '登录', review: '核对', authorizing: '登录中', checking: '连接中' };
 
-export function LocalHeading(props: Source & { expanded: boolean; toggle: () => void; status: string; create: () => void }) {
+export function LocalHeading(props: Source & { expanded: boolean; toggle: () => void; status: string; create: () => void; tasks?: () => void }) {
   const activity = () => ['待确认', '等待回答', '运行中', '异步运行'].includes(props.status) ? props.status : '';
   return <>
+    <Show when={props.tasks}>
+      <button type="button" class="wb-all-jobs" onClick={() => props.tasks?.()} aria-haspopup="dialog">
+        <StudioGlyph name="jobs" size={16}/>全部任务<StudioGlyph name="next" size={13}/>
+      </button>
+    </Show>
     <div class="wb-group-head" data-active={!props.hub.active()}>
       <button type="button" class="wb-group-label" aria-expanded={props.expanded} onClick={props.toggle}>
         <StudioGlyph name="next" size={13}/><StudioGlyph name="computer" size={16}/>

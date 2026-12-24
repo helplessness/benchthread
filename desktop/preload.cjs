@@ -29,6 +29,7 @@ if (process.isMainFrame) {
     saveFile: resource => ipcRenderer.invoke('desktop:save-file', resource),
     onDownloadResult: callback => subscribe('desktop:download-result', callback),
     notify: event => ipcRenderer.invoke('desktop:notify', event),
+    dismissTaskNotice: id => ipcRenderer.invoke('desktop:dismiss-task-notice', id),
     browserControl: (session, action) => ipcRenderer.invoke('desktop:browser-control', { session, action }),
     browserInput: (session, input) => ipcRenderer.invoke('desktop:browser-input', { session, input }),
     browserPanel: (session, command) => ipcRenderer.invoke('desktop:browser-panel', { session, command }),

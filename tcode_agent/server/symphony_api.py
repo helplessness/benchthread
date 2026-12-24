@@ -17,6 +17,7 @@ from ._shared import (
     _cancel_active_issue,
     _issue_managed_workspace_context,
     _load_visible_symphony_issues,
+    _read_desktop_board,
     _locate_deleted_symphony_issue,
     _locate_symphony_issue_store_entry,
     _resolve_local_issue_store_workdir,
@@ -151,6 +152,8 @@ async def list_symphony_local_issues(
     filter_session_ids: str = Query(default=""),
     workspace_id: str = Query(default=""),
     q: str = "",
+    account: bool = False,
+    after: int = Query(default=0, ge=0, lt=2**53),
 ):
     session_filters = [
         item.strip()
@@ -163,22 +166,25 @@ async def list_symphony_local_issues(
 
         return await asyncio.to_thread(
             board_issues, actor(request), workspace_id.strip(), session_filters, q.strip(), limit,
+            account, after,
         )
     context = _workspace_context_from_request(request, workspace_id=workspace_id)
-    selected, total_count = await _load_visible_symphony_issues(
-        session_id=session_id,
-        filter_session_ids=session_filters,
-        workspace_id=workspace_id,
-        limit=limit,
-        context=context,
-        **({"query": q} if q else {}),
-    )
+    if account and not session_id and not session_filters and not workspace_id:
+        if not getattr(request.state, "desktop_gate", None):
+            raise HTTPException(403, "请从本机工作区查看全部任务")
+        selected, total_count = await asyncio.to_thread(_read_desktop_board, context, limit, after, q)
+    else:
+        selected, total_count = await _load_visible_symphony_issues(
+            session_id=session_id, filter_session_ids=session_filters, workspace_id=workspace_id,
+            limit=limit, context=context, **({"query": q} if q else {}), **({"offset": after} if after else {}),
+        )
     enriched = await asyncio.to_thread(_enrich_issue_timelines, selected)
     # The watcher publishes terminal transitions. Reading a timeline must never claim work.
 
     return {
         "count": len(enriched),
         "total": total_count,
+        "next": after + len(enriched) if enriched and after + len(enriched) < total_count else None,
         "filters": {
             "session_ids": session_filters,
             "workspace_id": str(workspace_id or "").strip(),
@@ -225,12 +231,31 @@ def _enrich_issue_timelines(selected: list[TrackerIssue]) -> list[dict[str, Any]
     return enriched
 
 
+def _board_owner(request):
+    context = _workspace_context_from_request(request)
+    if "workspace_generation" not in request.query_params:
+        return context, True
+    from .. import desktop_scope
+    if not getattr(request.state, "desktop_gate", None):
+        raise HTTPException(403, "仅本机可管理这些任务")
+    path = workdir_utils.resolve_user_workdir_path(ServerState.get_workdir(), context.workspace_id,
+                                                  tenant_id=context.tenant_id, user_id=context.user_id)
+    try:
+        owner = desktop_scope.scope(path)
+        if (request.query_params.get("workspace_id") == context.workspace_id == owner["workspace_id"]
+                and request.query_params["workspace_generation"] == str(owner["generation"])):
+            return context, False
+    except (desktop_scope.Unavailable, OSError):
+        pass
+    raise HTTPException(409, "原项目已变化，请刷新任务列表")
+
+
 @router.patch("/api/symphony/local-issue")
 async def update_symphony_local_issue(
     payload: SymphonyLocalIssueUpdateRequest,
     request: Request,
 ):
-    context = _workspace_context_from_request(request)
+    context, owner_wide = _board_owner(request)
     issue_id = (payload.id or "").strip()
     issue_identifier = (payload.identifier or "").strip()
     if not issue_id and not issue_identifier:
@@ -240,7 +265,7 @@ async def update_symphony_local_issue(
         issue_id=issue_id,
         issue_identifier=issue_identifier,
         context=context,
-        owner_wide=True,
+        owner_wide=owner_wide,
     )
     if located is None:
         not_found_key = issue_id or issue_identifier
@@ -294,6 +319,7 @@ async def _delete_symphony_local_issue_for_owner(
     *,
     context: workdir_utils.WorkspaceContext,
     cancel_active: bool = False,
+    owner_wide: bool = True,
 ) -> dict[str, Any]:
     """Cancel when requested, then tombstone one owner-scoped local issue."""
 
@@ -306,10 +332,11 @@ async def _delete_symphony_local_issue_for_owner(
         issue_id=issue_id,
         issue_identifier=issue_identifier,
         context=context,
-        owner_wide=True,
+        owner_wide=owner_wide,
     )
     if located is None:
         deleted = await _locate_deleted_symphony_issue(
+            owner_wide=owner_wide,
             issue_id=issue_id,
             issue_identifier=issue_identifier,
             context=context,
@@ -404,8 +431,9 @@ async def _delete_board_issue(request, payload, *, cancel_active=False):
         if cancel_active:
             raise HTTPException(400, "请先单独停止运行中的任务")
         return await asyncio.to_thread(dismiss_issue, actor(request), payload)
+    context, owner_wide = _board_owner(request)
     return await _delete_symphony_local_issue_for_owner(
-        payload, context=_workspace_context_from_request(request), cancel_active=cancel_active,
+        payload, context=context, owner_wide=owner_wide, cancel_active=cancel_active,
     )
 
 

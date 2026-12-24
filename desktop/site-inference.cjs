@@ -61,7 +61,8 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
   }
 
   async function exchange(row, route, guard, options = {}) {
-    const read = !options.body && (!options.method || options.method === 'GET');
+    const read = (!options.body && (!options.method || options.method === 'GET')) ||
+      (route === '/api/v1/workbench' && options.body?.action === 'jobs');
     for (let attempt = 0; ; ++attempt) {
       let value;
       try {
@@ -71,7 +72,7 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
         const next = rows.get(row.id);
         if (attempt || error.status !== 401 || !eligible(next) || binding(next) !== binding(row) ||
             next.live?.access === row.live.access) throw error;
-        // Late reply for an older access token. Never resubmit a POST.
+        // Late reply for an older access token. Never replay a mutation.
         row = await ready(next, guard);
         if (!read) throw new SiteError('登录已续期，请核对操作结果', 503);
         continue;
@@ -217,8 +218,10 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
     if (!eligible(original) || binding(original) !== expected) throw new SiteError('站点账号已变化，请重新选择', 409);
     const key = Symbol();
     const cancel = new AbortController();
-    const guard = AbortSignal.any([signal, cancel.signal]);
     const body = api.command(command);
+    const guards = [signal, cancel.signal];
+    if (body?.action === 'jobs') guards.push(AbortSignal.timeout(12000));
+    const guard = AbortSignal.any(guards);
     try {
       const row = await ready(original, guard, 20);
       streams.set(key, { site: row.id, cancel });

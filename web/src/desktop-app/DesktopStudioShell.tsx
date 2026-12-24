@@ -1,4 +1,5 @@
-import { createSignal, createEffect, on, onCleanup, onMount } from 'solid-js';
+import { createSignal, createEffect, lazy, on, onCleanup, onMount, Show, Suspense } from 'solid-js';
+import { createTaskOverview } from './taskOverview';
 import { createWorkbench, where } from './workbench';
 import { SiteViews, remoteNavigation } from './Workspaces';
 import { SessionSources } from '../components/sessionSources';
@@ -11,8 +12,11 @@ import ComputerUsePanel from './ComputerUsePanel';
 import { StudioGlyph } from '../components/StudioGlyph';
 import { desktop } from './bridge';
 
+const TaskBoard = lazy(() => import('../components/SymphonyWorkspace'));
+
 export default function DesktopStudioShell(props: StudioShellProps) {
   const hub = createWorkbench();
+  const tasks = createTaskOverview(hub, () => props.identity, id => props.onOpenLocalSession?.(id));
   const [expanded, expand] = createSignal(true);
   const [adding, add] = createSignal('');
   const [openRequest, ask] = createSignal(0);
@@ -27,7 +31,7 @@ export default function DesktopStudioShell(props: StudioShellProps) {
     localOpen: expanded, searchRequest, homeAction: () => hub.command('navigate', 'console'),
     historyAction: () => hub.command('history'),
     get home() {
-      return <LocalHeading hub={hub} expanded={expanded()} toggle={() => expand(!expanded())}
+      return <LocalHeading hub={hub} tasks={tasks.display} expanded={expanded()} toggle={() => expand(!expanded())}
         status={props.status} create={props.onNewSession}/>;
     },
     stations: (query: () => string, filter: () => string, render: RenderStation) => <SiteGroups hub={hub} query={query()} render={render}
@@ -59,7 +63,7 @@ export default function DesktopStudioShell(props: StudioShellProps) {
     window.addEventListener('keydown', keys, true);
     onCleanup(() => window.removeEventListener('keydown', keys, true));
   });
-  return <StudioShell {...props} remoteActive={!!hub.active()}
+  return <><StudioShell {...props} remoteActive={!!hub.active()}
     actions={<SessionSources.Provider value={sources}>{props.actions}</SessionSources.Provider>}
     sidebar={<SessionSources.Provider value={sources}>{props.sidebar}</SessionSources.Provider>}
     remotePages={remoteNavigation(hub)}
@@ -77,5 +81,9 @@ export default function DesktopStudioShell(props: StudioShellProps) {
       void desktop?.setTheme?.(theme).catch(() => console.warn('未能同步窗口主题'));
     }}
     commandTrigger={<button type="button" class="studio-command-trigger" onClick={props.onCommandPalette}
-      aria-label="搜索" data-hint="打开全局命令面板 (⌘K)"><StudioGlyph name="search"/></button>}/>;
+      aria-label="搜索" data-hint="打开全局命令面板 (⌘K)"><StudioGlyph name="search"/></button>}/>
+    <Show when={tasks.visible()}>
+      <Suspense><TaskBoard jobsOnly overview={tasks.board}/></Suspense>
+    </Show>
+  </>;
 }

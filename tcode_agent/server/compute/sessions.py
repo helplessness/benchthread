@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from fastapi import HTTPException
 
 from ... import desktop_scope
-from ...protocol.compute import Action
+from ...protocol.compute import Action, receipt_key
 from ...protocol.inference import digest
 from ...runtime import task_runtime_db as index
 from ...runtime.jobs import (
@@ -55,13 +55,16 @@ def _issue(job, link):
     )
     pending = bool(job["stop_origin"]) and status not in TASK_RUNTIME_TERMINAL_STATUSES
     workspace = dict(
-        workspace_id=link["workspace_id"], session_id=link["session_id"],
+        workspace_id=link["workspace_id"] if link else "", session_id=link["session_id"] if link else "",
         tool=job["target_server"], task_type=job["target_tool"], job_id=key,
         job_ref=dict(broker="tcode-site", job_id=key), issue_identifier=key,
         issue_state=status, tracker_status=status, status=status, lifecycle_status=status,
         submitted_at=job["accepted_at"], execution_channel="job-protocol",
         action_policy=dict(cancel="cancel" in job["allowed_actions"], delete=job.get("board_delete", False)),
     )
+    if not link:
+        workspace["site_execution"] = dict(attempt=job["attempt"], revision=job["revision"],
+                                           timeline=job.get("timeline", []))
     if pending:
         workspace["cancellation"] = dict(state="pending")
     if job["started_ms"] is not None:
@@ -94,7 +97,52 @@ def _issue(job, link):
                 execution_channel="job-protocol", result_summary=summary, workspace=workspace)
 
 
-def board_issues(actor, workspace, sessions, query, limit):
+def _valid_link(actor, link, valid):
+    if not link:
+        return None
+    sid = link["session_id"]
+    if sid not in valid:
+        try:
+            valid[sid] = session_link(actor, sid)[1]
+        except Rejected as exc:
+            if exc.status != 404:
+                raise HTTPException(exc.status, "无法核对任务归属") from None
+            valid[sid] = None
+    return link if link == valid[sid] else None
+
+
+def job_summaries(actor, after, limit):
+    """Account-scoped, read-only projection. No result resolution or write-side recovery."""
+    from ...maintenance.runtime import current
+
+    service = getattr(current(), "compute", None)
+    if not service or not service.enabled:
+        return dict(jobs=[], next=None)
+    try:
+        page = service.jobs(actor, after=after, limit=limit, overview=True, summary=True)
+    except Rejected as exc:
+        raise HTTPException(exc.status, "无法读取当前账号的任务") from None
+    rows, valid = [], {}
+    for job in page["jobs"]:
+        row = {key: job[key] for key in (
+            "execution_id", "source", "attempt", "revision", "execution_state", "check_state",
+            "publication_state", "file_required", "accepted_ms", "updated_ms", "target_label",
+            "allowed_actions",
+        )}
+        row["stopping"] = bool(job["stop_origin"])
+        if job.get("delivery"):
+            row["delivery"] = job["delivery"]
+        row["session"] = _valid_link(actor, job["session"], valid)
+        row["detached"] = bool(job["session"] and not row["session"])
+        if job["source"] == "desktop":
+            row["receipt"] = receipt_key(job["request_id"], job["request_digest"], job["origin_ref"],
+                                         job["target_id"], job["target_version"], job["contract_digest"])
+        rows.append(row)
+    actor.check()
+    return dict(jobs=rows, next=page["next"])
+
+
+def board_issues(actor, workspace, sessions, query, limit, account=False, after=0):
     """Read the owning installation's Job Protocol jobs in the normal async board."""
     from ...maintenance.runtime import current
 
@@ -102,28 +150,28 @@ def board_issues(actor, workspace, sessions, query, limit):
         raise HTTPException(400, "任务筛选条件过长")
     service = getattr(current(), "compute", None)
     issues = []
-    more = False
+    cursor = None
+    overview = account and not workspace and not sessions
     if service and service.enabled:
         try:
-            page = service.jobs(actor, q=query, limit=min(500, max(1, limit)), board=(workspace, sessions))
+            page = service.jobs(actor, q=query, limit=min(500, max(1, limit)), after=after,
+                                board=None if overview else (workspace, sessions), overview=overview)
         except Rejected as exc:
             raise HTTPException(exc.status, "无法读取当前账号的任务") from None
-        more = page.get("next") is not None
+        cursor = page.get("next")
         valid = {}
         for job in page["jobs"]:
-            link = job["session"]
-            sid = link["session_id"]
-            if sid not in valid:
+            link = _valid_link(actor, job["session"], valid)
+            if overview and not link:
                 try:
-                    valid[sid] = session_link(actor, sid)[1]
+                    events = service.events(actor, job["execution_id"], max(0, job["revision"] - 100))
                 except Rejected as exc:
-                    if exc.status != 404:
-                        raise HTTPException(exc.status, "无法核对任务归属") from None
-                    valid[sid] = None
-            if link == valid[sid]:
+                    raise HTTPException(exc.status, "无法读取原站任务") from None
+                job["timeline"] = _timeline(e for e in events["events"] if e["revision"] <= job["revision"])
+            if link or overview:
                 issues.append(_issue(job, link))
         actor.check()
-    return dict(count=len(issues), total=len(issues), issues=issues, has_more=more,
+    return dict(count=len(issues), total=len(issues), issues=issues, has_more=cursor is not None, next=cursor,
                 filters=dict(session_ids=sessions, workspace_id=workspace))
 
 
@@ -164,8 +212,8 @@ def dismiss_issue(actor, payload):
         service.writable()
         with service.store.open(write=True) as db:
             row = service.read(db, actor, key)
-            link = json.loads(row["approved_spec_ref"]).get("session")
-            require(link and session_link(actor, link["session_id"])[1] == link, 404, "not_found")
+            # The verified execution owner may also dismiss an unlinked job.
+            # This never modifies the session or the original receipt.
             require(service.can_dismiss(row), 409, "not_finished")
             actor.check()
             changed = db.execute(

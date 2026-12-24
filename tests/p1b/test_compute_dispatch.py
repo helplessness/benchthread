@@ -1017,6 +1017,56 @@ def submit_session_job(owner, request_id, sid="one"):
     return response.json()["execution_id"]
 
 
+def test_account_overview_is_paged_read_only_and_uses_station_authority(rig):
+    from test_site_workflows import prepare
+    from test_workspace_page import signed_in
+    from tcode_agent.protocol.compute import receipt_key
+
+    with rig.server() as s:
+        owner = s.owner()
+        owner.create("peer@example.test")
+        peer = s.web("peer@example.test")
+        prepare(s, owner)
+        d, other = signed_in(s, owner), signed_in(s, peer)
+        first = submit_session_job(owner, "site-first")
+        native = call(d, "jobs", data(d, "desktop-second"), 201)
+        second = native["execution_id"]
+        board = "symphony/local-issues"
+
+        def page(who=d, after=0, limit=1, status=200):
+            r = who.client.post("/api/v1/workbench", headers=who.auth,
+                                json=dict(action="jobs", limit=limit, after=after))
+            assert r.status_code == status, r.text[:200]
+            if status == 200:
+                return r.json()["result"]
+
+        before = [records_digest(p) for p in (rig.station, rig.gateway)]
+        result = page()
+        [row] = result["jobs"]
+        assert row["execution_id"] == second and row["source"] == "desktop" and row["session"] is None
+        assert row["receipt"] == receipt_key(*(native[k] for k in (
+            "request_id", "request_digest", "origin_ref", "target_id", "target_version", "contract_digest")))
+        assert not set(row).intersection({"request_id", "origin_ref", "target_server", "result", "artifact", "parameters"})
+        last = page(after=result["next"])
+        [job] = last["jobs"]
+        assert job["execution_id"] == first and last["next"] is None
+        assert job["session"]["session_id"] == "one" and "receipt" not in job
+        assert page(other) == dict(jobs=[], next=None)
+        page(limit=101, status=422)
+        page(after=-1, status=422)
+        assert [x["id"] for x in owner.get(board)["issues"]] == [first]
+        all_jobs = owner.get(board + "?account=true&limit=1")
+        [external] = all_jobs["issues"]
+        assert external["id"] == second and external["workspace"]["site_execution"]
+        assert not external["workspace"]["session_id"]
+        assert owner.get(board + "?account=true&after=" + str(all_jobs["next"]))["issues"][0]["id"] == first
+        assert owner.get(board + "?account=true&filter_session_ids=one")["issues"][0]["id"] == first
+        assert not peer.get(board + "?account=true")["issues"]
+        assert not rig.sent and before == [records_digest(p) for p in (rig.station, rig.gateway)]
+        set_target(rig.home, members={})
+        assert page()["jobs"] == []
+
+
 def test_board_delete_terminal_only_preserves_receipts_and_history(rig):
     from test_site_workflows import prepare
     from test_workbench import desktop

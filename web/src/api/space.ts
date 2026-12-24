@@ -198,7 +198,8 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
     return entry.ref;
   }
 
-  async function download(entry: Receipt, member: number, progress: (n: number) => void) {
+  async function download(entry: Receipt, member: number, progress: (n: number) => void,
+    onDownload?: (url: string) => void) {
     const item = entry.manifest.files[member];
     verify(item.size >= 0 && item.size <= 64 * 1024**2);
     const parts: ArrayBuffer[] = [];
@@ -218,6 +219,7 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
     const link = document.createElement('a');
     link.href = URL.createObjectURL(blob);
     link.download = item.relative_path.split('/').pop()!;
+    onDownload?.(link.href);
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(link.href), 30000);
   }

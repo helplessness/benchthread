@@ -38,6 +38,41 @@ describe('installed Web selection', () => {
   });
   afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
+  it('routes a task only after the verified station acknowledged the original selection', async () => {
+    const { h, event, child, confirm } = await opened();
+    const job = 'exec-' + 'b'.repeat(32);
+    await h.open(site.id, item, undefined, job);
+    const last = () => child.postMessage.mock.calls.slice(-1)[0][0];
+    const command = last();
+    expect(command.kind).toBe('open');
+    await event({kind:'opened',request:command.request-1,ok:true});
+    expect(last()).toBe(command);
+    await confirm();
+    expect(last()).toMatchObject({kind:'job',job,session_id:'one',generation:1});
+    await h.open(site.id, undefined, undefined, job);
+    const standalone = last();
+    expect(standalone).toMatchObject({kind:'open-execution',job});
+    expect(standalone).not.toHaveProperty('session_id');
+    await confirm();
+    expect(last()).toMatchObject({kind:'job',job,account:true});
+    expect(last()).not.toHaveProperty('session_id');
+  });
+
+  it('accepts download receipts only for the displayed station and its own blob URL', async () => {
+    const { h, event } = await opened();
+    const d = {kind:'job-download',job:'exec-' + 'a'.repeat(32),version:'v1',member:1,
+      url:'blob:' + url + '/12345678-abcd-1234-9999-bbbbaaaacccc'};
+    await event(d,'http://127.0.0.1:11111');
+    await event({...d,url:'blob:http://127.0.0.1:11/bad'});
+    await event({...d,member:-1});
+    expect(h.download()).toBeUndefined();
+    await event(d);
+    expect(h.download()?.job).toBe(d.job);
+    h.local();
+    await event({...d,member:2});
+    expect(h.download()?.member).toBe(1);
+  });
+
   it.each([true, false])('resolves a lost creation receipt by the original operation only, match=%s', async match => {
     const { h, child, confirm } = await opened();
     const id = 'site-68ad3d874aa125e1c31a567f5c6d39c2d354190a00b27e36ebb171297399e229';

@@ -553,7 +553,7 @@ class Station:
             and target.info["contract_digest"] == row["contract_digest"]
         )
 
-    def view(self, row, actor, catalog=None):
+    def view(self, row, actor, catalog=None, *, summary=False):
         spec = json.loads(row["approved_spec_ref"])
         result = {
             k: row[k]
@@ -620,7 +620,12 @@ class Station:
             )
         if row["queue_state"] == "dead":
             result.update(handoff_state="unknown", check_state="unknown", allowed_actions=[])
-        if row["result_ref"]:
+        if summary and row["publication_state"] == "published" and row["result_ref"]:
+            # Use the sealed publication facts only. Never open a manifest or an output during polling.
+            raw = json.loads(row["result_ref"])
+            if spec["request"]["output_contract"] == "artifact-bundle-v1":
+                result["delivery"] = {"count": raw["count"], "version": raw["ref"]["version"]}
+        if row["result_ref"] and not summary:
             try:
                 value = json.loads(row["result_ref"])
                 if spec["request"]["output_contract"] == "artifact-bundle-v1":
@@ -651,7 +656,7 @@ class Station:
                     and row["check_state"] == "known" and row["handoff_state"] == "finished"
                     and row["publication_state"] != "pending")
 
-    def jobs(self, actor, *, q="", after=0, limit=30, board=None):
+    def jobs(self, actor, *, q="", after=0, limit=30, board=None, overview=False, summary=False):
         scope = subject(actor)
         require(not isinstance(actor, Client), 403, "forbidden")
         registry = Catalog()
@@ -662,11 +667,12 @@ class Station:
         # Apply the board scope before pagination. Only the existing Web
         # session route may request these links, never a public API parameter.
         filters, params = [], []
+        if board is not None or overview:
+            filters.append("NOT EXISTS (SELECT 1 FROM station_board_dismissal b WHERE b.execution_id=r.execution_id)")
         if board is not None:
             workspace, sessions = board
             base = "json_extract(r.approved_spec_ref,'$.session."
             filters.append(base + "session_id') IS NOT NULL")
-            filters.append("NOT EXISTS (SELECT 1 FROM station_board_dismissal b WHERE b.execution_id=r.execution_id)")
             if workspace:
                 filters.append(base + "workspace_id')=?")
                 params.append(workspace)
@@ -689,9 +695,9 @@ class Station:
             jobs = []
             for item in rows[:limit]:
                 self.store.verify(db, item["execution_id"])
-                job = self.view(dict(item), actor, registry)
-                if board is not None:
-                    job["session"] = json.loads(item["approved_spec_ref"])["session"]
+                job = self.view(dict(item), actor, registry, summary=summary)
+                if board is not None or overview:
+                    job["session"] = json.loads(item["approved_spec_ref"]).get("session")
                     job["board_delete"] = self.can_dismiss(item)
                 jobs.append(job)
             cursor = (

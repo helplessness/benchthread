@@ -83,17 +83,21 @@ export async function getSymphonyLocalIssues(
     sessionIds?: Iterable<string>;
     workspaceId?: string;
     query?: string;
+    account?: boolean;
+    after?: number;
   } = {},
 ): Promise<{
   count: number;
   total: number;
   has_more?: boolean;
+  next?: number;
   filters?: {
     session_ids: string[];
     workspace_id: string;
   };
   issues: SymphonyLocalIssue[];
   unavailable?: boolean;
+  denied?: boolean;
 }> {
   try {
     const search = new URLSearchParams({
@@ -112,8 +116,13 @@ export async function getSymphonyLocalIssues(
       search.set('workspace_id', String(filters.workspaceId || '').trim());
     }
     if (filters.query) search.set('q', filters.query);
+    if (filters.account) search.set('account', 'true');
+    if (filters.after) search.set('after', String(filters.after));
     const resp = await fetch(`${API_BASE}/api/symphony/local-issues?${search.toString()}`);
     const data = await resp.json().catch(() => ({}));
+    if (resp.status === 401 || resp.status === 403) {
+      return { count: 0, total: 0, issues: [], unavailable: true, denied: true };
+    }
     if (!resp.ok || !Array.isArray(data?.issues)) {
       throw new Error(data?.detail || '暂时无法获取异步任务');
     }
@@ -121,6 +130,7 @@ export async function getSymphonyLocalIssues(
       count: Number(data.count || 0),
       total: Number(data.total || 0),
       has_more: data.has_more === true,
+      ...(Number.isSafeInteger(data.next) && data.next > 0 ? { next: data.next } : {}),
       filters: data.filters && typeof data.filters === 'object'
         ? {
             session_ids: Array.isArray(data.filters.session_ids) ? data.filters.session_ids : [],
@@ -140,15 +150,23 @@ export async function getSymphonyLocalIssues(
   }
 }
 
+function trackerPath(project?: JobWorkspace) {
+  const url = API_BASE + '/api/symphony/local-issue';
+  if (!project) return url;
+  if (!project.workspace_id || !project.workspace_generation) throw Error('无法核对原项目，请刷新任务列表。');
+  return url + '?' + new URLSearchParams({ workspace_id: project.workspace_id,
+    workspace_generation: String(project.workspace_generation) });
+}
+
 export async function deleteSymphonyLocalIssue(payload: {
   id?: string;
   identifier?: string;
   forget_unresolved_submission?: boolean;
-}): Promise<{
+}, project?: JobWorkspace): Promise<{
   status: string;
   issue?: SymphonyLocalIssue;
 }> {
-  const resp = await fetch(`${API_BASE}/api/symphony/local-issue`, {
+  const resp = await fetch(trackerPath(project), {
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -206,13 +224,13 @@ export async function updateSymphonyLocalIssue(payload: {
   description?: string;
   state?: string;
   labels?: string[];
-}): Promise<{
+}, project?: JobWorkspace): Promise<{
   status: string;
   refresh_triggered?: boolean;
   issue?: SymphonyLocalIssue;
   cancellation?: SymphonyIssueCancellationResult | null;
 }> {
-  const resp = await fetch(`${API_BASE}/api/symphony/local-issue`, {
+  const resp = await fetch(trackerPath(project), {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),

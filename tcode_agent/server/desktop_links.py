@@ -11,6 +11,7 @@ from fastapi import HTTPException
 
 from .. import desktop_scope
 from ..maintenance.runtime import current
+from ..protocol.compute import receipt_key
 from ..protocol.inference import digest
 from ..providers import site
 from ..runtime import async_resume
@@ -98,6 +99,27 @@ def list_for_session(user, cmd, stations):
                 "target": _target(matches[0]).model_dump() if len(matches) == 1 else None,
             }
         )
+    return {"links": links}
+
+
+def overview(user, stations):
+    """Index existing local references without opening a remote file or reconciling a request."""
+    from .desktop_compute import _scope
+
+    links = []
+    for row in _links("1"):
+        try:
+            _source(user, row)
+        except (HTTPException, desktop_scope.Unavailable, OSError, ValueError):
+            continue
+        matches = [s for s in stations if _scope(s) == row["subject"]]
+        item = dict(reference=row["local_task_ref"], workspace_id=row["workspace_id"],
+                    session_id=row["session_id"], created_ms=row["created"] * 1000, target=None)
+        if len(matches) == 1:
+            item.update(target=_target(matches[0]).model_dump(), execution_id=row["execution_id"],
+                        receipt=receipt_key(row["request_id"], row["digest"], row["source"],
+                                            row["target_id"], row["target_version"], row["contract_digest"]))
+        links.append(item)
     return {"links": links}
 
 

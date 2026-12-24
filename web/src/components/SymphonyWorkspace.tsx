@@ -1,4 +1,5 @@
 import { namedSite, workspaceStorage } from '../siteSession';
+import type { BoardOverview } from '../desktop-app/taskOverview';
 import { handoff, handoffText } from '../api/compute';
 import { showFeedback, confirmAction } from './FeedbackDialog';
 import { For, Show, createMemo, createSignal, on, onCleanup, createEffect } from 'solid-js';
@@ -126,8 +127,32 @@ function saveAnnouncedIssueKeys(keys: Set<string>) {
   }
 }
 
-export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: boolean; focusRequest?: {id: string; key: number}} = {}) {
-  const [issues, setIssues] = createSignal<SymphonyLocalIssue[]>([]);
+export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: boolean; overview?: BoardOverview; focusRequest?: {id: string; key: number; account?: boolean}} = {}) {
+  const [localIssues, setIssues] = createSignal<SymphonyLocalIssue[]>([]);
+  const [source, filterSource] = createSignal('');
+  const [query, search] = createSignal('');
+  const title = () => props.overview ? '全部任务' : '异步任务看板';
+  const remote = createMemo(() => new Map((props.overview?.rows() || []).map(row => [row.issue, row])));
+  const external = (issue: SymphonyLocalIssue) => issue.workspace?.execution_location === 'external' ||
+    (!issue.workspace?.execution_location && (issue.execution_channel || issue.workspace?.execution_channel) === 'bridge'
+      && issue.workspace?.job_ref?.broker !== 'tcode-local');
+  const route = (issue: SymphonyLocalIssue) => remote().get(issue)?.route || (external(issue) ? '本机 → 第三方' : '本机');
+  const origin = (issue: SymphonyLocalIssue) => remote().get(issue)?.source || (external(issue) ? 'external' : 'local');
+  const delivery = (issue: SymphonyLocalIssue) => remote().get(issue)?.delivery ?? ({
+    '': '',
+    ready: '已保存到本机', catalog: '按需下载', downloading: '正在保存', retry_wait: '取回待重试', pending: '等待取回',
+  }[issue.workspace?.transfer_state || ''] || '');
+  const status = (issue: SymphonyLocalIssue) => remote().get(issue)?.status || issueStateLabel(issue.state, issue);
+  const issues = createMemo(() => {
+    if (!props.overview) return localIssues();
+    const tokens = query().toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);
+    return [...localIssues(), ...remote().keys()].filter(issue => {
+      if (source() && origin(issue) !== source()) return false;
+      const text = [route(issue), issue.title, issue.id, issue.identifier, issue.workspace?.workspace_id,
+        status(issue), delivery(issue)].join(' ').toLocaleLowerCase();
+      return tokens.every(token => text.includes(token));
+    }).sort((a,b) => (Date.parse(b.updated_at || '') || 0) - (Date.parse(a.updated_at || '') || 0));
+  });
   const [readError, setReadError] = createSignal(false);
   const [verifiedAt, setVerifiedAt] = createSignal(0);
   const [now, setNow] = createSignal(Date.now());
@@ -154,8 +179,9 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
   createEffect(on(() => props.focusRequest, request => {
     if (!request) {setSelectedIssueModal(null);return;}
     const workspace = currentWorkspaceId();
-    if (namedSite) setIssueFilterMode('workspace');
-    void getSymphonyLocalIssues(10, '', {workspaceId: workspace, query: request.id}).then(data => {
+    const account = namedSite && request.account === true;
+    if (namedSite) setIssueFilterMode(account ? 'all' : 'workspace');
+    void getSymphonyLocalIssues(10, '', {workspaceId: account ? undefined : workspace, account, query: request.id}).then(data => {
       if (props.focusRequest?.key !== request.key || currentWorkspaceId() !== workspace) return;
       if (data.unavailable) { void showFeedback('暂时无法读取原任务，请稍后重试。'); return; }
       const issue = data.issues.find(item => item.id === request.id || item.identifier === request.id);
@@ -173,11 +199,11 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
   const [cancellingIssue, setCancellingIssue] = createSignal<string | null>(null);
   const [autoRefresh, setAutoRefresh] = createSignal(true);
   const [workspaceBrowserOpen, setWorkspaceBrowserOpen] = createSignal(false);
-  const [issuePanelOpen, setIssuePanelOpen] = createSignal(false);
+  const [issuePanelOpen, setIssuePanelOpen] = createSignal(!!props.overview);
   // Once full size, keep scope controls in place through reloads and empty filters.
   const compactPanel = createMemo((compact: boolean) => !issuePanelOpen() || (compact && !issues().length), true);
   const [activeTasksOpen, setActiveTasksOpen] = createSignal(true);
-  const [issueFilterMode, setIssueFilterMode] = createSignal<IssueFilterMode>('workspace');
+  const [issueFilterMode, setIssueFilterMode] = createSignal<IssueFilterMode>(props.overview ? 'all' : 'workspace');
   const [lastUpdatedAt, setLastUpdatedAt] = createSignal<string>('');
   const [visibleSessionIds, setVisibleSessionIds] = createSignal<Set<string>>(new Set());
   const [observedIssueTerminalState, setObservedIssueTerminalState] = createSignal<Map<string, boolean>>(new Map());
@@ -185,7 +211,9 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
   const pageVisible = createPageVisibleSignal();
   const completionNoticeTimers = new Map<string, number>();
 
-  const issueKey = (issue: SymphonyLocalIssue) => issue.identifier || issue.id || '';
+  const issueKey = (issue: SymphonyLocalIssue) => remote().get(issue)?.key || (props.overview
+    ? JSON.stringify(['local', issue.workspace?.workspace_id, issue.workspace?.workspace_generation, issue.id || issue.identifier])
+    : issue.identifier || issue.id || '');
   const issuesByKey = createMemo(() => new Map(issues().map(issue => [issueKey(issue), issue])));
 
   const clearIssueSelection = () => {
@@ -511,6 +539,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
     setIssuePanelOpen(false);
     setExpandedIssue(null);
     setIssueSelectionMode(false);
+    props.overview?.close();
   };
 
   const isTerminalIssue = (state?: string) => {
@@ -561,7 +590,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
   // Owner-bound jobs use the runtime cancel button in JobWorkspacePanel.
   // The local tracker controls only apply to tracker records.
   const trackerActions = (issue?: SymphonyLocalIssue | null) =>
-    !namedSite && !!issue && issue.workspace?.job_ref?.broker !== 'tcode-site';
+    !namedSite && !!issue && !remote().has(issue) && issue.workspace?.job_ref?.broker !== 'tcode-site';
   const canDelete = (issue?: SymphonyLocalIssue | null) => {
     if (!issue) return false;
     if (trackerActions(issue)) return isTerminalIssue(issue.state)
@@ -637,20 +666,29 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
       // expand an empty filter into an unscoped request.
       if (namedSite && ((filterMode === 'session' && !currentSessionId)
           || (filterMode === 'workspace' && !workspace))) return;
-      const relatedSessionIds = refreshSessions || !visibleSessionIds().has(currentSessionId)
+      const relatedSessionIds = props.overview ? new Set<string>() : refreshSessions || !visibleSessionIds().has(currentSessionId)
         ? await relatedSessions(currentSessionId) : visibleSessionIds();
       if (!current()) return;
       setVisibleSessionIds(relatedSessionIds);
-      const data = await getSymphonyLocalIssues(
-        500,
-        currentSessionId || '',
-        {
+      const page = (after?: number) => getSymphonyLocalIssues(
+        500, props.overview ? '' : currentSessionId || '', {
           sessionIds: filterMode === 'session' ? relatedSessionIds : undefined,
           workspaceId: filterMode === 'workspace' ? workspace : undefined,
+          account: !!props.overview || (namedSite && filterMode === 'all'), after,
         },
       );
+      let data = await page();
+      const collected = new Map<string, SymphonyLocalIssue>();
+      const cursors = new Set<number>();
+      while (current() && !data.unavailable) {
+        for (const issue of data.issues) if (!collected.has(issueKey(issue))) collected.set(issueKey(issue), issue);
+        if (!data.next || cursors.has(data.next) || !(props.overview || filterMode === 'all')) break;
+        cursors.add(data.next);
+        data = await page(data.next);
+      }
       if (!current()) return;
       if (data.unavailable) {
+        if (data.denied) { setSelectedIssueModal(null); setIssues([]); setIssueSnapshot(''); setTotal(0); }
         setReadError(true);
         setVerifiedAt(0);
         return;
@@ -658,7 +696,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
       setReadError(false);
       const seen = Date.now();
       setVerifiedAt(seen); setNow(seen);
-      const allIssues = Array.isArray(data.issues) ? data.issues : [];
+      const allIssues = [...collected.values()];
       const nextIssues = sortIssuesForQueue(allIssues, relatedSessionIds);
       setPartial(!!data.has_more || data.total > allIssues.length);
       const nextSnapshot = issueListSignature(nextIssues);
@@ -675,7 +713,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
       if (total() !== nextIssues.length) {
         setTotal(nextIssues.length);
       }
-      syncTerminalIssueNotifications(nextIssues);
+      if (!props.overview) syncTerminalIssueNotifications(nextIssues);
       if (!silent || issuesChanged) {
         setLastUpdatedAt(new Date().toLocaleTimeString());
       }
@@ -697,7 +735,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
   };
 
   const removeFromBoard = (keys: Set<string>) => {
-    const remaining = issues().filter(issue => !keys.has(issueKey(issue)));
+    const remaining = localIssues().filter(issue => !keys.has(issueKey(issue)));
     setIssues(remaining);
     setIssueSnapshot(issueListSignature(remaining));
     setTotal(remaining.length);
@@ -728,7 +766,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
         id: issue.id,
         identifier: issue.identifier,
         ...(localOnly ? { forget_unresolved_submission: true } : {}),
-      });
+      }, props.overview ? issue.workspace : undefined);
       removeFromBoard(new Set([key]));
     } catch (e) {
       console.error('Failed to delete symphony issue:', e);
@@ -803,7 +841,8 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
         id: issue.id,
         identifier: issue.identifier,
         state: 'Cancelled',
-      });
+      }, props.overview ? issue.workspace : undefined);
+      if (props.overview) { await loadIssues({silent:true}); return; }
       const nextIssue = response.issue
         ? { ...issue, ...response.issue }
         : {
@@ -872,8 +911,8 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
     if (!selected) return;
     const key = issueKey(selected);
     if (!key) return;
-    const latest = issues().find((issue) => issueKey(issue) === key);
-    if (!latest && namedSite && !loading()) {
+    const latest = localIssues().find((issue) => issueKey(issue) === key);
+    if (!latest && namedSite && !loading() && !partial()) {
       setSelectedIssueModal(null);
     } else if (latest && latest !== selected) {
       setSelectedIssueModal(latest);
@@ -881,7 +920,8 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
   });
 
   return (
-    <div class="h-full min-w-0 flex flex-col bg-[#171c20]/92">
+    <div class={props.overview ? 'contents' : 'h-full min-w-0 flex flex-col bg-[#171c20]/92'}>
+      <Show when={!props.overview}>
       <QueueToolbar openLabel="打开看板" title={props.jobsOnly ? '异步任务' : '运行详情'} loading={loading()} auto={autoRefresh()}
         status={<span class="bench-count">{partial() ? '最近 ' : ''}{total()} 个任务</span>}
         onToggle={() => setAutoRefresh(prev => !prev)}
@@ -1031,15 +1071,16 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
         </div>
       </Show>
 
+      </Show>
       <Show when={issuePanelOpen()}>
-        <QueueDialog label="异步任务看板" empty={compactPanel()} onClose={closeIssuePanel}>
+        <QueueDialog label={title()} empty={!props.overview && compactPanel()} onClose={closeIssuePanel}>
             <div class="bench-queue-header">
-              <h2>异步任务看板</h2>
+              <h2>{title()}</h2>
               <div class="flex items-center gap-2">
                 <span class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1 text-[11px] text-[#9faeb7]">{partial() ? '最近 ' : ''}{issues().length} 项</span>
                 <button
                   class="rounded-full border border-[#3e484f] bg-[#171c20] px-2.5 py-1.5 text-[11px] font-semibold text-[#8b949e] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff] disabled:opacity-50"
-                  onClick={() => void loadIssues({ refreshSessions: true })}
+                  onClick={() => { props.overview?.refresh(); void loadIssues({ refreshSessions: true }); }}
                   disabled={loading()}
                 >
                   {loading() ? '刷新中...' : '刷新'}
@@ -1049,6 +1090,23 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
             </div>
 
             <div class="bench-queue-meta">
+              <Show when={props.overview}>{overview => <>
+                <div class="bench-job-filters">
+                  <For each={[{value:'',name:'全部'}, {value:'local', name:'本机'}, ...overview().sources(),
+                    {value:'external', name:'第三方'}]}>
+                    {choice => <button type="button" aria-pressed={source() === choice.value}
+                      onClick={() => filterSource(choice.value)} title={choice.name}>
+                      {choice.name}{'offline' in choice && choice.offline ? ' · 离线' : ''}
+                    </button>}
+                  </For>
+                </div>
+                <input type="search" class="bench-job-search" placeholder="搜索任务、项目或状态" aria-label="搜索全部任务"
+                  value={query()} onInput={e => search(e.currentTarget.value)}/>
+                <Show when={overview().busy() || overview().error() || readError()}>
+                  <small role="status">{overview().error() || (readError() ? '本机任务暂不可用' : '正在更新…')}</small>
+                </Show>
+              </>}</Show>
+              <Show when={!props.overview}>
               <div class="flex flex-wrap items-center gap-2">
                 <For
                   each={[
@@ -1127,6 +1185,7 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                   <Show when={lastUpdatedAt()}> · 更新于 {lastUpdatedAt()}</Show>
                 </div>
               </div>
+              </Show>
             </div>
 
             <div class="tcode-scrollbar bench-queue-body">
@@ -1178,19 +1237,26 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                                   <button
                                     type="button"
                                     class="block min-w-0 flex-1 px-3.5 py-3 text-left transition-colors hover:bg-[#1a2126]"
-                                    onClick={() => toggleIssue(issue())}
-                                    aria-expanded={expandedIssue() === key}
+                                    onClick={() => {
+                                      const row = remote().get(issue());
+                                      if (row) (row.open || row.origin)?.(); else toggleIssue(issue());
+                                    }}
+                                    aria-expanded={remote().has(issue()) ? undefined : expandedIssue() === key}
                                   >
                                   <div class="flex items-start justify-between gap-2">
-                                    <span class="min-w-0 truncate font-mono text-[10px] text-[#7bd0ff]">{issue().identifier || issue().id}</span>
+                                    <span class="min-w-0 truncate text-xs text-[#7bd0ff]" title={issue().identifier || issue().id}>
+                                      {props.overview ? route(issue()) : issue().identifier || issue().id}
+                                    </span>
                                     <span class={`shrink-0 rounded-full px-2 py-0.5 text-[10px] ${issueStateClass(issue().state)}`}>
-                                      {issueStateLabel(issue().state, issue())}
+                                      {status(issue())}
                                     </span>
                                   </div>
                                   <div class="mt-2 line-clamp-3 text-sm font-semibold leading-5 text-[#f1f5f8]">{issue().title || '(未命名)'}</div>
                                   <Show when={hint(issue())}>{value => <small class="block mt-1">{value()}</small>}</Show>
                                   <div class="mt-3 flex items-center justify-between gap-2 text-[10px] text-[#6f7d87]">
-                                    <span class="truncate" title={issueWorkspaceLabel(issue())}>工作区：{issueWorkspaceLabel(issue())}</span>
+                                    <span class="truncate" title={issueWorkspaceLabel(issue())}>
+                                      {props.overview ? (delivery(issue()) || issueWorkspaceLabel(issue())) : '工作区：' + issueWorkspaceLabel(issue())}
+                                    </span>
                                     <span>{formatTimestamp(issue().updated_at)}</span>
                                   </div>
                                   <div class="mt-2 flex items-center gap-1.5 text-[10px] text-[#8b949e]">
@@ -1203,7 +1269,8 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                                     >
                                       <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
                                     </svg>
-                                    {expandedIssue() === key ? '收起详情' : '展开详情'}
+                                    {remote().has(issue()) ? remote().get(issue())?.open ? '查看原任务' : '返回本机会话'
+                                      : expandedIssue() === key ? '收起详情' : '展开详情'}
                                   </div>
                                   </button>
                                   <Show when={namedSite && !selectionMode() && expandedIssue() !== key && canDelete(issue())}>
@@ -1217,7 +1284,10 @@ export default function SymphonyWorkspace(props: {active?: boolean; jobsOnly?: b
                                   </Show>
                                 </div>
 
-                                <Show when={expandedIssue() === key}>
+                                <Show when={remote().get(issue())?.origin && remote().get(issue())?.open}>
+                                  <button type="button" class="bench-job-origin" onClick={() => remote().get(issue())?.origin?.()}>返回本机会话</button>
+                                </Show>
+                                <Show when={!remote().has(issue()) && expandedIssue() === key}>
                                   <div class="space-y-3 border-t border-[#2a3136] bg-[#13191d] px-3.5 py-3">
                                     <For each={buildIssueDetailRows(issue())}>
                                       {(row) => (

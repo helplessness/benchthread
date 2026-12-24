@@ -9,6 +9,12 @@ from pydantic import Field, model_validator
 
 from .inference import PROFILE, SHA, Strict, digest
 
+
+def receipt_key(request_id, request_digest, origin_ref, target_id, target_version, contract_digest):
+    """Correlate a local request with a receipt only inside the same verified account."""
+    return digest([request_id, request_digest, origin_ref, target_id, target_version, contract_digest])
+
+
 ROOT = "/api/v1/compute"
 KEY = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
 ROUTE = re.compile(

@@ -97,6 +97,7 @@ let quitting = false;
 let starting = false;
 const notified = new Set();
 const notifications = new Set();
+const taskNotifications = new Map();
 let shortcutEnabled = false;
 let recovery;
 let computer;
@@ -509,6 +510,13 @@ function installNativeHandlers() {
     window.webContents.downloadURL(origin + downloadRoute(resource));
     return { success: true };
   });
+  ipcMain.handle('desktop:dismiss-task-notice', (event, id) => {
+    assertSender(event, window, origin);
+    if (typeof id === 'string' && /^site-task:[a-f0-9]{64}$/.test(id)) {
+      taskNotifications.get(id)?.close();
+      taskNotifications.delete(id);
+    }
+  });
   ipcMain.handle('desktop:notify', (event, value) => {
     assertSender(event, window, origin);
     if (!value || typeof value.id !== 'string' || value.id.length > 256 || typeof value.title !== 'string' || typeof value.body !== 'string') throw new Error('无效通知');
@@ -518,7 +526,11 @@ function installNativeHandlers() {
     const notification = new Notification({ title: value.title.slice(0, 100), body: value.body.slice(0, 300) });
     notifications.add(notification);
     notification.on('click', () => { showWindow(); window.webContents.send('desktop:notification-click', value.id); });
-    notification.on('close', () => notifications.delete(notification));
+    if (/^site-task:[a-f0-9]{64}$/.test(value.id)) taskNotifications.set(value.id, notification);
+    notification.on('close', () => {
+      notifications.delete(notification);
+      taskNotifications.delete(value.id);
+    });
     notification.show();
     return true;
   });

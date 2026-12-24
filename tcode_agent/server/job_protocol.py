@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import ipaddress
 from itertools import islice
 import json
 import os
@@ -15,6 +16,7 @@ import socket
 import sqlite3
 import sys
 import time
+from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
 from starlette.responses import JSONResponse
@@ -471,7 +473,19 @@ class JobProtocol:
 
     @staticmethod
     def receipt(job):
+        # The built-in broker is always local. Its target need not be. Preserve
+        # the original location without publishing a URL, credential or target config.
+        target = job.get("target") or {}
+        remote = {}
+        if target.get("url"):
+            host = urlsplit(target["url"]).hostname
+            try:
+                local = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                local = host in {"localhost", "localhost."}
+            remote["execution_location"] = "local" if local else "external"
         return {**{key: job[key] for key in ("job_id", "process_id", "status", "submitted_at")},
+                **remote,
                 **({"remote_job_id":job["remote_id"]} if job.get("remote_id") else {})}
 
     def submission_id(self, data):

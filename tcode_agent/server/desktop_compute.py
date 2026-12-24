@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import sqlite3
 from contextlib import closing
@@ -22,7 +23,7 @@ router = APIRouter()
 
 
 class Operation(Strict):
-    action: Literal["sites", "links", "linked", "unlink"]
+    action: Literal["sites", "links", "linked", "unlink", "overview"]
     target: Source | None = None
     workspace_id: str = Field(default="", max_length=160)
     session_id: str = Field(default="", max_length=160)
@@ -96,6 +97,8 @@ async def desktop_compute(payload: Operation, request: Request, response: Respon
             return {"sites": [{k: v for k, v in r.items() if k != "user"} for r in choices]}
         if payload.action == "links":
             return desktop_links.list_for_session(user, payload, choices)
+        if payload.action == "overview":
+            return await asyncio.to_thread(desktop_links.overview, user, choices)
         target = payload.target
         _assert(target)
         station = next(

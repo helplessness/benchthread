@@ -48,6 +48,7 @@ type DesktopBridge = {
   saveFile: (resource: { path: string; workspaceId?: string; jobId?: string; root?: string }) => Promise<void>;
   onDownloadResult?: (callback: (result: DownloadResult) => void) => () => void;
   notify: (event: { id: string; title: string; body: string }) => Promise<boolean>;
+  dismissTaskNotice?: (id: string) => Promise<void>;
   browserControl?: BrowserBridge['control'];
   browserInput?: BrowserBridge['input'];
   onNotification: (callback: (id: string) => void) => () => void;

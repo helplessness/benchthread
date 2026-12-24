@@ -1,13 +1,13 @@
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import { fileSession, type Entry, type Page, type Receipt, type Selection,
   type Space, type Station, type Ticket } from '../api/space';
-import { installedOwner } from '../siteSession';
+import { installedOwner, tellShell } from '../siteSession';
 import { StudioGlyph } from './StudioGlyph';
 import './SiteFiles.css';
 
 type Panel = {
   workspace: string; desktop: boolean; sites: Station[]; leave: () => void;
-  returnToChat?: boolean; fromJob?: boolean; result?: Entry['ref'];
+  returnToChat?: boolean; fromJob?: boolean; result?: Entry['ref']; executionId?: string;
 };
 type Item = { path: string; name: string; type: 'directory' | 'file'; size?: number };
 type Review = Selection & { size: number; source: string; blob?: File; item?: Receipt };
@@ -40,13 +40,14 @@ export default function SiteFiles(props: Panel) {
       </header>
       <Show keyed when={current()} fallback={<p class="sf-note">选择站点后查看该账号的文件。</p>}>
         {item => <SpaceBrowser station={item.station} desktop={props.desktop} workspace={props.workspace}
-          multiple={props.sites.length > 1} result={props.result} stopped={item.cycle > 0} stop={() => restart(n => n + 1)} />}
+          multiple={props.sites.length > 1} result={props.result} executionId={props.executionId}
+          stopped={item.cycle > 0} stop={() => restart(n => n + 1)} />}
       </Show>
     </section>
   );
 }
 
-function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result'> & { station: Station; multiple: boolean; stopped: boolean; stop: () => void }) {
+function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'executionId'> & { station: Station; multiple: boolean; stopped: boolean; stop: () => void }) {
   const station = props.station;
   const client = fileSession(props.workspace, station, props.desktop);
   const [space, setSpace] = createSignal<Space>();
@@ -173,7 +174,11 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result'> & {
       await client.upload(choice.blob!, choice.label, setSent);
     } else if (choice.action === 'save') {
       setSending(true);
-      await client.download(choice.item!, choice.member!, setSent);
+      const job = props.executionId, version = choice.item!.ref.version;
+      await client.download(choice.item!, choice.member!, setSent, url => {
+        if (installedOwner && job && version && version === props.result?.version && job === props.executionId)
+          tellShell({ kind: 'job-download', job, version, member: choice.member, url });
+      });
     } else await client.remove(choice.ref!);
     setSending(false);
     back();

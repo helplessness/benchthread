@@ -8,11 +8,11 @@ export type Selection = ProjectRef & { session_id: string };
 export type Summary = Selection & { title: string; updated: number; running: boolean; outcome?: string; state?: 'active' | 'attention' | 'completed' | 'idle' };
 export type Project = ProjectRef & { name: string; sessions: Summary[] };
 type Index = { projects: Project[] };
-type Site = Connection & { binding: string; instance: string; subject: NonNullable<Connection['subject']> };
+export type Site = Connection & { binding: string; instance: string; subject: NonNullable<Connection['subject']> };
 type Group = { site: Connection; data?: Index; error?: string; loading?: boolean; locked?: boolean; recovery?: { due: number; attempt: number; fallbackExpiry: number } };
 type View = { site: Site; project: Project; detail: Summary };
 type Frame = { site: Site; url: string; window?: Window; restoreEditor?: boolean; pages?: string[]; ready: boolean };
-const usable = (site: Connection): site is Site => !!(site.status === 'online' && site.instance && site.binding && site.subject);
+export const usable = (site: Connection): site is Site => !!(site.status === 'online' && site.instance && site.binding && site.subject);
 export const where = (site: Connection) => site.official ? '官方云端' : site.alias || site.name || new URL(site.origin).hostname;
 export const host = (site: Connection) => new URL(site.origin).host;
 export const manage = () => window.dispatchEvent(new Event('tcode:manage-sites'));
@@ -33,7 +33,7 @@ async function createdSession(site: Site, project: ProjectRef, operation_id: str
   return entries.sessions.find(item => item.session_id === id);
 }
 
-async function request<T>(site: Site, command?: Record<string, unknown>): Promise<T> {
+export async function request<T>(site: Site, command?: Record<string, unknown>): Promise<T> {
   const result = await desktop?.siteAccount?.({ action: 'workspace', id: site.id, binding: site.binding, command });
   if (!result || result.error || !result.sites?.some(s => s.id === site.id && s.binding === site.binding))
     throw Object.assign(Error(result?.error || '站点身份已变化，请重新连接'), { status: result?.status, retryable: result?.retryable });
@@ -49,6 +49,7 @@ export function createWorkbench() {
   const [note, changeNote] = createSignal('');
   const [noteSite, setNoteSite] = createSignal('');
   const [empty, setEmpty] = createSignal('');
+  const [download, setDownload] = createSignal<{ site: Site; job: string; member: number; version: string; url: string }>();
   function setNote(message: string, id = navigating() || active()) {
     batch(() => { changeNote(message); setNoteSite(message ? id : ''); });
   }
@@ -60,7 +61,7 @@ export function createWorkbench() {
   const recovering = new Set<string>();
   const updates = new Map<string, number>();
   const checked = new Map<string, number>();
-  let pending: { seq: number; frame: Frame; item: Summary; action?: SessionCommand; timer: number; until: number } | undefined;
+  let pending: { seq: number; frame: Frame; item?: Summary; action?: SessionCommand; job?: string; timer: number; until: number } | undefined;
   let lifecycle = 0, navigation = 0, closed = false, dark = false;
   const section = (id: string) => groups().find(g => g.site.id === id);
   const selected = () => section(active());
@@ -231,11 +232,14 @@ export function createWorkbench() {
 
   const sendOpen = () => {
     if (!pending?.frame.ready) return;
-    post(pending.frame, { kind: 'open', request: pending.seq, until: pending.until, ...target(pending.item) });
+    const { item, job, seq, frame, until } = pending;
+    post(frame, item ? { kind: 'open', request: seq, until, ...target(item) }
+      : { kind: 'open-execution', request: seq, until, job });
   };
-  async function open(id: string, item: Summary, action?: SessionCommand) {
+  async function open(id: string, item?: Summary, action?: SessionCommand, job?: string) {
     const entry = section(id);
-    if (!entry || !usable(entry.site) || entry.recovery || !locate(entry.data, item)) return;
+    if (!entry || !usable(entry.site) || entry.locked || entry.recovery ||
+      (item ? !locate(entry.data, item) : !job) || (job && !/^exec-[a-f0-9]{32}$/.test(job))) return;
     endNavigation();
     const site = entry.site, seq = navigation;
     setNavigating(id);
@@ -256,7 +260,7 @@ export function createWorkbench() {
         if (frame && !frame.ready) release(frame);
         endNavigation('打开较慢，请检查连接后重新选择会话。');
       }, 45000);
-      pending = { seq, frame, item, action, timer, until };
+      pending = { seq, frame, item, action, job, timer, until };
       sendOpen();
     } catch (e) {
       if (seq === navigation) endNavigation(e instanceof Error ? e.message : '无法打开本站工作区');
@@ -317,6 +321,15 @@ export function createWorkbench() {
     const data = event.data;
     if (!f || !bound(f.site) || !data || typeof data !== 'object') return;
     const s = f.site;
+    if (data.kind === 'job-download' && f.ready && active() === s.id && !section(s.id)?.locked &&
+        typeof data.url === 'string' && data.url.startsWith('blob:' + f.url + '/') &&
+        /^[a-f0-9-]{36}$/.test(data.url.slice(f.url.length + 6)) &&
+        typeof data.job === 'string' && /^exec-[a-f0-9]{32}$/.test(data.job) &&
+        typeof data.version === 'string' && data.version.length > 0 && data.version.length <= 160 &&
+        Number.isSafeInteger(data.member) && data.member >= 0 && data.member < 100000) {
+      setDownload({ site: s, job: data.job, member: data.member, version: data.version, url: data.url });
+      return;
+    }
     if (data.kind === 'ready') {
       if (s.subject.userId !== data.user || s.subject.tenant !== data.tenant || s.instance !== data.instance || !Array.isArray(data.pages)) {
         retire(s.id, '站点身份已变化，请重新连接。'); return;
@@ -336,9 +349,17 @@ export function createWorkbench() {
       const op = pending;
       clearTimeout(op.timer);
       pending = undefined;
-      if (data.ok === true && select(s, op.item)) {
+      if (data.ok === true && !op.item && op.job) {
+        batch(() => {
+          setActive(s.id);
+          if (view()?.site.binding !== s.binding) { setView(); setEmpty(s.binding); }
+          changePage('jobs'); closeSidebar(n => n + 1); endNavigation();
+        });
+        post(f, {kind: 'job', request: op.seq, job: op.job, account: true});
+      } else if (data.ok === true && op.item && select(s, op.item)) {
         endNavigation();
         if (op.action) post(f, { kind: 'manage', request: op.seq, ...target(op.item), action: op.action });
+        if (op.job) post(f, { kind: 'job', request: op.seq, ...target(op.item), job: op.job });
       }
       else { endNavigation('本站会话暂时无法打开，请重试。'); void refresh(s.id, true); }
     } else if (data.kind === 'removed') {
@@ -408,7 +429,7 @@ export function createWorkbench() {
     });
   });
   return { active, selected, groups, view, empty, note, noteSite, collapsed, navigating, local, reset, frames, frameFor, theme, command, current,
-    reconnecting, reconnect, open, create, refresh, sync, section, setNote, receive };
+    reconnecting, reconnect, open, create, refresh, sync, section, setNote, receive, download };
 }
 
 export type Workbench = ReturnType<typeof createWorkbench>;

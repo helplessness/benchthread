@@ -108,6 +108,16 @@ export function handoff(
 
 export const handoffText = (state: keyof typeof hints) => hints[state];
 
+/** An execution with no session belongs to its account. Never borrow the open session's cursor. */
+export async function cancelStationExecution(id: string, attempt: number, revision: number) {
+  if (!/^exec-[a-f0-9]{32}$/.test(id)) throw Error('任务标识已变化，请刷新。');
+  const response = await fetch('/api/v1/compute/jobs/' + id + '/actions', {
+    method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'cancel', attempt, expected_revision: revision, operation_id: crypto.randomUUID() }),
+  });
+  if (!response.ok) throw Error(response.status === 409 ? '任务状态已更新，请核对后再操作。' : '取消未确认，请核对原任务。');
+}
+
 export function jobStatus(job: Job) {
   if (job.execution_state === 'succeeded')
     return job.publication_state === 'pending' ? '已算完，待发布' : '已完成';

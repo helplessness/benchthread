@@ -29,6 +29,13 @@ html.studio-theme .bench-queue-dialog[data-detail=true] { width: min(880px,100vw
 .bench-queue-header { position: sticky; top: 0; z-index: 2; background-color: var(--tcode-surface) }
 .bench-queue-header h2 { font-size: 17px; font-weight: 650; line-height: 1.4 }
 .bench-queue-meta { padding-block: 9px; background-color: var(--tcode-surface-soft) }
+.bench-job-filters { display: flex; flex-wrap: wrap; flex: 1 1 auto; align-items: center; }
+.bench-job-filters button { overflow: hidden; max-width: min(250px, 56vw); text-overflow: ellipsis; }
+.bench-job-filters button:hover { background: var(--tcode-surface-hover); }
+.bench-job-search { min-height: 34px; max-width: 100%; width: 220px; padding: 5px 10px;
+  border: 1px solid var(--tcode-border); border-radius: 8px; background: var(--tcode-surface); font-size: 13px; }
+.bench-job-origin { margin: 0 14px 10px; color: var(--tcode-primary-strong); font-size: 12px; }
+.bench-job-origin:hover { text-decoration: underline; }
 .bench-queue-meta>div { min-width: 0; gap: 6px; overflow-wrap: anywhere }
 .bench-queue-dialog .bench-queue-header button,
 .bench-queue-dialog .bench-queue-meta button,

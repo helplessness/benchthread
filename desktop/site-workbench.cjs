@@ -20,6 +20,10 @@ const text = (value, max) => {
 function command(value) {
   if (!value) return undefined;
   expect(Object.getPrototypeOf(value) === Object.prototype);
+  if (value.action === 'jobs') {
+    expect(Object.keys(value).length === 3 && value.limit <= 100);
+    return { action: 'jobs', after: integer(value.after), limit: integer(value.limit, 1) };
+  }
   if (value.action === 'project') {
     expect(Object.keys(value).length === 2 && text(value.name, 100).trim().length);
     return { action: 'project', name: value.name };
@@ -40,6 +44,36 @@ function session(value) {
       ? { outcome: value.outcome } : {}),
     title: label(text(value.title, 480).replace(/\p{C}/gu, ' '), 480) };
 }
+function jobsPage(result, cmd) {
+  expect(Array.isArray(result?.jobs) && result.jobs.length <= cmd.limit);
+  const next = result.next === null ? null : integer(result.next, 1);
+  expect(next === null || (result.jobs.length === cmd.limit && (!cmd.after || next < cmd.after)));
+  const seen = new Set();
+  const jobs = result.jobs.map(item => {
+    const { execution_id, source, execution_state, check_state, publication_state, stopping,
+      file_required, detached, allowed_actions, receipt } = item;
+    expect(typeof execution_id === 'string' && /^exec-[a-f0-9]{32}$/.test(execution_id) && !seen.has(execution_id));
+    seen.add(execution_id);
+    expect(['desktop', 'site', 'integration'].includes(source) &&
+      ['queued', 'dispatching', 'running', 'succeeded', 'failed', 'cancelled'].includes(execution_state) &&
+      ['known', 'unknown'].includes(check_state) && ['none', 'pending', 'published'].includes(publication_state));
+    expect([file_required, stopping, detached].every(v => typeof v === 'boolean'));
+    expect(Array.isArray(allowed_actions) && allowed_actions.length <= 1 && allowed_actions.every(a => a === 'cancel'));
+    expect(source !== 'desktop' || (typeof receipt === 'string' && /^sha256:[a-f0-9]{64}$/.test(receipt)));
+    const session = item.session === null ? null : { ...project(item.session), session_id: id(item.session.session_id) };
+    expect(!session || (source === 'site' && !detached));
+    const when = n => { expect(integer(n) <= 8640000000000000); return n; };
+    const delivery = item.delivery && { version: label(item.delivery.version, 160), count: integer(item.delivery.count, 1) };
+    if (delivery) expect(delivery.count <= 100000 && publication_state === 'published' && !!delivery.version);
+    return { execution_id, source, execution_state, check_state, publication_state,
+      file_required, stopping, detached, session, allowed_actions, target_label: label(item.target_label, 240),
+      accepted_ms: when(item.accepted_ms), updated_ms: when(item.updated_ms),
+      revision: integer(item.revision, 1), attempt: integer(item.attempt, 1),
+      ...(delivery ? { delivery } : {}),
+      ...(source === 'desktop' ? { receipt } : {}) };
+  });
+  return { jobs, next };
+}
 function projectReply(data, cmd, row) {
   expect(data?.instance_id === row.instance && data.device_id === row.device &&
     data.tenant_id === row.subject.tenant && data.user_id === row.subject.userId, '本站身份已变化，请重新连接');
@@ -59,6 +93,7 @@ function projectReply(data, cmd, row) {
     });
     return { projects };
   }
+  if (cmd.action === 'jobs') return jobsPage(data.result, cmd);
   if (cmd.action === 'project') return { workspace_id: id(data.result.workspace_id) };
   const info = session(data.result);
   expect(info.workspace_id === cmd.workspace_id && info.generation === cmd.generation);

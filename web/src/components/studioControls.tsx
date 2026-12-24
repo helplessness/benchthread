@@ -10,6 +10,7 @@ export type StudioShellProps = {
   inspectorScope: string;
   companionBar: CompanionBarProps;
   page: StudioPage; onNavigate: (page: StudioPage)=>void; identity: string;
+  onOpenLocalSession?: (id: string) => void;
   workspace: string; workspaceLabel?: string; sessionTitle: string; status: string;
   sidebar: JSX.Element; inspector: JSX.Element; dock: JSX.Element; children: JSX.Element;
   chatHeader: JSX.Element;

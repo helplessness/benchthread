@@ -23,6 +23,7 @@ import {
 import FileBrowser from './FileBrowser';
 import SiteFiles from './SiteFiles';
 import { namedSite } from '../siteSession';
+import { cancelStationExecution } from '../api/compute';
 import { stations, type Station } from '../api/space';
 import { QueueDialog } from './PanelToolbar';
 import JobActionControls from './JobActionControls';
@@ -159,6 +160,7 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
   }));
   const effectiveJobId = createMemo(() => resolveWorkspaceJobId(effectiveWorkspace()));
   const siteJob = () => namedSite && effectiveWorkspace().job_ref?.broker === 'tcode-site';
+  const accountExecution = () => siteJob() ? effectiveWorkspace().site_execution : undefined;
   const result = () => siteJob() ? effectiveWorkspace().artifact_catalog?.ref : undefined;
   const [fileSites, setFileSites] = createSignal<Station[]>([]);
   const closeResult = () => setFileSites([]);
@@ -168,8 +170,8 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
   });
   const openResult = async () => {
     const job = effectiveJobId(), ref = result(), workspace = effectiveWorkspace().workspace_id;
-    if (!job || !workspace || !ref) return;
-    const sites = await stations(workspace, false).catch(() => []);
+    if (!job || (!workspace && !accountExecution()) || !ref) return;
+    const sites = await stations(workspace || '', false).catch(() => []);
     if (disposed || job !== effectiveJobId() || result()?.version !== ref.version) return;
     if (!sites.length) { setWorkspaceError('本站文件服务暂不可用'); return; }
     setFileSites(sites);
@@ -281,7 +283,7 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
     }));
     return selectJobTimeline(
       effectiveWorkspace(), effectiveJobId(), canonical, hydratedWorkspace()?.timeline || [],
-      runtimeJob()?.metadata?.site_timeline,
+      accountExecution()?.timeline ?? runtimeJob()?.metadata?.site_timeline,
     );
   });
 
@@ -568,7 +570,7 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
       setRuntimeEvents([]);
       setRuntimeJobError('');
     }
-    if (!jobId || !sessionId || !workspaceId) {
+    if (accountExecution() || !jobId || !sessionId || !workspaceId) {
       return;
     }
 
@@ -605,6 +607,24 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
 
   /** 使用当前 Owner 和最新 Cursor 取消统一 Job，并立即更新面板投影。 */
   const handleRuntimeCancel = async () => {
+    const execution = accountExecution();
+    if (execution) {
+      if (runtimeCancelLoading() || !effectiveWorkspace().action_policy?.cancel) return;
+      const id = effectiveJobId();
+      setRuntimeCancelLoading(true);
+      try {
+        await cancelStationExecution(id, execution.attempt, execution.revision);
+        if (!disposed && id === effectiveJobId()) setRuntimeJobError('');
+      } catch (error) {
+        if (!disposed && id === effectiveJobId()) setRuntimeJobError(error instanceof Error ? error.message : '请核对原任务。');
+      } finally {
+        if (!disposed && id === effectiveJobId()) {
+          setRuntimeCancelLoading(false);
+          props.onActionComplete?.();
+        }
+      }
+      return;
+    }
     const job = runtimeJob();
     const currentSession = sessionStore.currentSession();
     const sessionId = String(
@@ -729,8 +749,8 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
             </button>
             <Show when={result() && fileSites().length}>
               <QueueDialog label="任务结果" detail onClose={closeResult}>
-                <SiteFiles desktop={false} workspace={effectiveWorkspace().workspace_id!}
-                  sites={fileSites()} result={result()} fromJob leave={closeResult}/>
+                <SiteFiles desktop={false} workspace={effectiveWorkspace().workspace_id || ''}
+                  sites={fileSites()} result={result()} executionId={effectiveJobId()} fromJob leave={closeResult}/>
               </QueueDialog>
             </Show>
             <Show when={firstPreviewPort() > 0 && effectiveJobId()}>
@@ -796,6 +816,11 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
                 `${String(effectiveWorkspace().review_lineage?.identifier || '').trim()} ${String(effectiveWorkspace().review_lineage?.status || '').trim()}`
               )}
             </div>
+          </Show>
+          <Show when={accountExecution() && !isTerminalState() && effectiveWorkspace().action_policy?.cancel}>
+            <button type="button" class={panelButtonClass} disabled={runtimeCancelLoading()} onClick={() => void handleRuntimeCancel()}>
+              {runtimeCancelLoading() ? '取消中...' : '取消任务'}
+            </button>
           </Show>
           <Show when={runtimeJob()}>
             {(jobAccessor) => (

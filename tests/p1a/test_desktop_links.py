@@ -179,6 +179,31 @@ def test_first_read_after_restart_loads_bundled_sdk_before_space(linked, monkeyp
     assert calls == ["load", "open"]
 
 
+def test_overview_is_local_only_and_does_not_rebind_pending_receipts(linked):
+    from tcode_agent.protocol.compute import receipt_key
+
+    t = linked
+    job = t.receipt
+    [item] = t.call("overview")["links"]
+    assert item["target"]["site"] == "s1" and item["session_id"] == "same"
+    assert item["execution_id"] is None and item["receipt"] == receipt_key(
+        job["request_id"], job["request_digest"], job["origin_ref"], job["target_id"],
+        job["target_version"], job["contract_digest"])
+    assert "my-origin" not in str(item)
+    t.actors[0]["user"] = "other"
+    [other] = t.call("overview")["links"]
+    assert other["target"] is None and "receipt" not in other and "execution_id" not in other
+    assert t.calls == [] and links._link(t.ref)["state"] == "pending"
+    t.actors[0]["user"] = "alice"
+    with pytest.raises(HTTPException) as error:
+        t.call("unlink", key=t.ref)
+    assert error.value.status_code == 409
+    assert t.read()["continuation"] == "ready"
+    assert t.call("overview")["links"][0]["execution_id"] == job["execution_id"]
+    assert t.call("unlink", key=t.ref)["detached"]
+    assert t.call("overview") == {"links": []}
+
+
 def test_cold_recover_and_detach(linked, monkeypatch):
     t = linked
     assert t.ref.startswith(resume.SITE_PREFIX) and "S1" not in t.ref

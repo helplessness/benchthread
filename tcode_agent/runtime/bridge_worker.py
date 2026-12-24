@@ -495,6 +495,10 @@ async def _run_task(session: aiohttp.ClientSession, task: dict[str, Any]) -> Non
         # switch. Preserve the original reference for recovery on switch-back.
         if os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"):
             job_ref["broker"] = "tcode-local"
+            if submit_data.get("execution_location") in ("local", "external"):
+                workspace_patch["execution_location"] = submit_data["execution_location"]
+        else:
+            workspace_patch["execution_location"] = "external"
         workspace_patch.update(
             {
                 "job_id": job_id,

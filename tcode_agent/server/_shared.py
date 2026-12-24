@@ -6871,6 +6871,7 @@ async def _load_visible_symphony_issues(
     filter_session_ids: Optional[list[str]] = None,
     workspace_id: str = "",
     limit: int = 50,
+    offset: int = 0,
     query: str = "",
     context: Optional[workdir_utils.WorkspaceContext] = None,
 ) -> tuple[list[TrackerIssue], int]:
@@ -6882,8 +6883,49 @@ async def _load_visible_symphony_issues(
     return await asyncio.to_thread(
         _read_visible_symphony_issues, candidate_workdirs,
         normalized_session=normalized_session, filter_session_ids=filter_session_ids,
-        workspace_id=workspace_id, limit=limit, query=query, context=context,
+        workspace_id=workspace_id, limit=limit, query=query, context=context, offset=offset,
     )
+
+
+def _read_desktop_board(context, limit, offset, query):
+    """Use the existing per-project reader, then page across the authenticated local owner's projects."""
+    from .. import desktop_scope
+
+    root = ServerState.get_workdir()
+    base = desktop_scope.checked(workdir_utils.user_workdirs_root(
+        root, tenant_id=context.tenant_id, user_id=context.user_id))
+    if not base.is_dir():
+        return [], 0
+    server = _load_symphony_memory_issue_store(root) if SharedTracker.db_path(root).is_file() else {"issues": []}
+    items: list[TrackerIssue] = []
+    for directory in sorted(base.iterdir()):
+        if directory.is_symlink() or not directory.is_dir():
+            continue
+        try:
+            owner = desktop_scope.scope(directory)
+        except (desktop_scope.Unavailable, OSError):
+            continue
+        project = workdir_utils.WorkspaceContext(context.tenant_id, context.user_id, directory.name)
+        if (owner["tenant_id"], owner["user_id"], owner["workspace_id"]) != (
+                project.tenant_id, project.user_id, project.workspace_id):
+            continue
+        paths = [str(directory)] if SharedTracker.db_path(str(directory)).is_file() else []
+        if server["issues"]:
+            paths.append(root)
+        if not paths:
+            continue
+        entries, _ = _read_visible_symphony_issues(
+            paths, normalized_session="", filter_session_ids=None, workspace_id="",
+            limit=None, query=query, context=project, stores={root: server})
+        for entry in entries:
+            info = entry.issue.get("workspace") or {}
+            if info.get("workspace_generation", owner["generation"]) != owner["generation"]:
+                continue
+            entry.issue["workspace"] = dict(info, workspace_id=directory.name, workspace_generation=owner["generation"])
+            items.append(entry)
+    items.sort(key=lambda item: (_issue_timestamp_value(item.issue), item.issue["workspace"]["workspace_id"],
+                                 _issue_lookup_key(item.issue)), reverse=True)
+    return items[offset:offset + max(1, min(500, limit))], len(items)
 
 
 def _read_visible_symphony_issues(
@@ -6892,15 +6934,16 @@ def _read_visible_symphony_issues(
     normalized_session: str,
     filter_session_ids: list[str] | None,
     workspace_id: str,
-    limit: int,
+    limit: int | None,
     query: str,
     context: workdir_utils.WorkspaceContext | None,
+    offset: int = 0,
+    stores: dict | None = None,
 ) -> tuple[list[TrackerIssue], int]:
-    safe_limit = max(1, min(500, int(limit)))
     visible: list[TrackerIssue] = []
 
     for index, workdir in enumerate(candidate_workdirs):
-        store = _load_symphony_memory_issue_store(workdir)
+        store = stores[workdir] if stores and workdir in stores else _load_symphony_memory_issue_store(workdir)
         issues = store.get("issues", [])
         if not isinstance(issues, list) or not issues:
             continue
@@ -6997,7 +7040,9 @@ def _read_visible_symphony_issues(
             if all(token in text for token in tokens):
                 filtered.append(item)
         ordered = filtered
-    return ordered[:safe_limit], len(ordered)
+    if limit is None:
+        return ordered, len(ordered)
+    return ordered[offset:offset + max(1, min(500, int(limit)))], len(ordered)
 
 
 def _read_symphony_issue_candidates(
@@ -7060,17 +7105,20 @@ async def _locate_deleted_symphony_issue(
     issue_id: str = "",
     issue_identifier: str = "",
     context: workdir_utils.WorkspaceContext,
+    owner_wide: bool = True,
 ) -> Optional[dict[str, Any]]:
     """Find an owner-scoped deletion tombstone for idempotent DELETE calls."""
 
-    workdirs = await asyncio.to_thread(_owner_local_issue_store_workdirs, context)
+    workdirs = (await asyncio.to_thread(_owner_local_issue_store_workdirs, context)
+                if owner_wide else await _candidate_local_issue_store_workdirs("", context))
     candidates = await asyncio.to_thread(
         _read_symphony_issue_candidates, workdirs,
         issue_id=issue_id, issue_identifier=issue_identifier, deleted=True,
     )
     matches = [
         issue for workdir, issue in candidates
-        if await _issue_matches_owner_context(issue, context, store_workdir=workdir)
+        if (await _issue_matches_owner_context(issue, context, store_workdir=workdir) if owner_wide
+            else _issue_matches_workspace_context(issue, context, store_workdir=workdir))
     ]
     return max(matches, key=_issue_timestamp_value, default=None)
 
