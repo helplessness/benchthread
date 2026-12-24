@@ -195,7 +195,7 @@ async function exercise(win, webURL) {
   for (const [trigger, label] of [
     ['.studio-focus-button','专注模式'], ['.desktop-services summary','远程服务'],
     ['.computer-use-trigger','电脑控制'], ['.studio-right-toggle','右侧面板'],
-    ['.studio-layout-menu:not(.desktop-services)>summary','布局与面板'],
+    ['.studio-all-tasks','全部任务'],
     ['.session-workspace-toggle','任务'],
   ]) {
     await hover(trigger);
@@ -216,12 +216,12 @@ async function exercise(win, webURL) {
   await click('.desktop-services summary');
   assert.ok((await visible('.desktop-services[open]>div')).inside);
   await click('.desktop-services summary');
-  await click('.studio-layout-menu:not(.desktop-services)>summary');
-  assert.ok((await visible('.studio-layout-menu:not(.desktop-services)[open]>div')).inside);
-  await capture('layout-menu');
-  if (!await box('.studio-tabs')) await click('.studio-layout-menu label','工作标签');
-  await click('.studio-layout-menu:not(.desktop-services)>summary');
-  await visible('.studio-tabs');
+  const board = '.bench-queue-dialog[open][aria-label="全部任务"]';
+  await click('.studio-all-tasks');
+  assert.ok((await visible(board)).inside);
+  await capture('all-tasks');
+  await click(board + ' button', '关闭');
+  await until(async () => !(await box(board)), 'return to the same workbench');
   await click('.studio-chat-info>summary');
   await visible('.studio-chat-info-popover','工作区');
   await click('.studio-chat-info>summary');
@@ -240,9 +240,9 @@ async function exercise(win, webURL) {
   await visible(active,'文件');
   await visible(pane,'测量记录.csv');
   await until(() => run(() => {
-    const bottom = selector => document.querySelector(selector).getBoundingClientRect().bottom;
-    return Math.abs(bottom('.studio-tabs') - bottom('.companion-tabs')) < 1;
-  }), 'work and side tabs share a baseline after the opening animation');
+    const top = selector => document.querySelector(selector).getBoundingClientRect().top;
+    return Math.abs(top('.studio-work') - top('.studio-context')) < 1;
+  }), 'chat and companion panel share the top edge after the opening animation');
   await click('.studio-feature-row [aria-label="任务改动"]');
   await visible(active,'任务改动');
   await hover('.studio-inspector-toggle');
@@ -462,7 +462,11 @@ async function exercise(win, webURL) {
     };
     await menuOverBrowser('.desktop-services summary','.desktop-services[open]>div','.desktop-services[open]>div>button','services');
     await menuOverBrowser(control,'#computer-use-controls','#computer-use-controls .computer-use-switch','computer');
-    await menuOverBrowser('.studio-layout-menu:not(.desktop-services)>summary','.studio-layout-menu:not(.desktop-services)[open]>div','.studio-layout-menu:not(.desktop-services)[open]>div button','layout');
+    await click('.studio-all-tasks');
+    await visible(board);
+    await until(() => !attached(), 'native page detached for all tasks');
+    await click(board + ' button', '关闭');
+    await until(attached, 'browser reattached after all tasks');
     await click('.run-directory-trigger');
     await visible('.run-directory[open]');
     await until(() => !attached(), 'native page detached for modal');

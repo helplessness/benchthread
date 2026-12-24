@@ -69,7 +69,7 @@ export default function DesktopServices(props: { onOpenSettings: (section: 'mcp'
       document.removeEventListener('keydown', closeOnEscape);
     });
   });
-  return <details ref={details} class="studio-layout-menu desktop-services">
+  return <details ref={details} class="studio-tool-popover desktop-services">
     <summary data-hint="" aria-label={summaryLabel()}><StudioGlyph name="cloud"/>
       <span class={`desktop-service-light is-${indicator()}`} aria-hidden="true" /><span class="sr-only">{summaryLabel()}</span>
     </summary>

@@ -240,7 +240,7 @@ export default function ComputerUsePanel() {
     catch { setError('该授权请求已经失效'); }
     finally { setBusy(false); }
   }
-  return <div ref={container} class="studio-layout-menu computer-use-panel">
+  return <div ref={container} class="studio-tool-popover computer-use-panel">
     <button ref={trigger} type="button" class="computer-use-trigger" data-control={controlState()}
       data-hint={'电脑控制 · ' + label() + ' (⌃⌥C)'}
       aria-expanded={panelOpen()} aria-controls="computer-use-controls" aria-keyshortcuts="Control+Alt+C"

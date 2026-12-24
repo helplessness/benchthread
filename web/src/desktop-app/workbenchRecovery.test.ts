@@ -12,8 +12,8 @@ const url = 'http://127.0.0.1:32123';
 const response = { sites: [site], page: url, workspace: index };
 const hello = {kind:'ready',instance:'i',user:'a',tenant:'t',pages:['console','jobs']};
 
-async function opening() {
-  const h = createRoot(() => createWorkbench());
+async function opening(board?: () => void) {
+  const h = createRoot(() => createWorkbench(board));
   await h.sync();
   await h.refresh(site.id);
   await h.open(site.id, item);
@@ -37,6 +37,23 @@ describe('installed Web selection', () => {
     station.mockReset().mockResolvedValue(response);
   });
   afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  it('opens the desktop board only from the verified active header', async () => {
+    const board = vi.fn();
+    const { h, event, confirm } = await opening(board);
+    const ask = {kind:'all-tasks'};
+    await event(ask);
+    await event(hello);
+    await confirm();
+    await event(ask, 'https://other.test');
+    await event(ask, url, { postMessage: vi.fn() });
+    expect(board).not.toHaveBeenCalled();
+    await event(ask);
+    expect(board).toHaveBeenCalledExactlyOnceWith();
+    h.local();
+    await event(ask);
+    expect(board).toHaveBeenCalledTimes(1);
+  });
 
   it('routes a task only after the verified station acknowledged the original selection', async () => {
     const { h, event, child, confirm } = await opened();

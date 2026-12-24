@@ -12,7 +12,7 @@ export type StudioShellProps = {
   page: StudioPage; onNavigate: (page: StudioPage)=>void; identity: string;
   onOpenLocalSession?: (id: string) => void;
   workspace: string; workspaceLabel?: string; sessionTitle: string; status: string;
-  sidebar: JSX.Element; inspector: JSX.Element; dock: JSX.Element; children: JSX.Element;
+  sidebar: JSX.Element; inspector: JSX.Element; children: JSX.Element;
   chatHeader: JSX.Element;
   remoteActive?: boolean;
   remotePages?: {
@@ -70,7 +70,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
     const current = new Set(props.notices.map(noticeKey));
     saveHidden(hiddenNotices().filter(key => !current.has(key)));
   };
-  const defaults=()=>{const value=defaultStudioLayout();value.hidden={rail:false,tree:false,inspector:true,dock:true,tabs:true};value.sizes.tree=sizing.treeShare;value.sizes.inspector=.36;return value;};
+  const defaults=()=>{const value=defaultStudioLayout();value.hidden={rail:false,tree:false,inspector:true,tabs:true};value.sizes.tree=sizing.treeShare;value.sizes.inspector=.36;return value;};
   const [layout,setLayout]=createSignal(defaults());
   const [focused,setFocused]=createSignal(false);
   const [dark, setDark] = createSignal(false);
@@ -83,7 +83,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
     setDark(next);
     try { workspaceStorage().setItem(themeKey(), next ? 'dark' : 'light'); } catch { /* Session only. */ }
   };
-  const [viewport,setViewport]=createSignal({width:1440,height:900});
+  const [viewport,setViewport]=createSignal({width:1440});
   // Narrow windows keep the navigation collapsed independently of the
   // desktop split. The sidebar remains mounted for shortcuts and dialogs.
   const narrow = createMemo(() => viewport().width <= 780);
@@ -109,7 +109,6 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   const settingsMode=()=>props.page==='settings';
   let previousWorkspace = '';
   let root!: HTMLDivElement;
-  let menu!: HTMLDetailsElement;
   let noticeMenu!: HTMLDetailsElement;
   let dragging: {id:ResizablePanel;start:number;size:number;prior:number;priorInspector:number;handle:HTMLElement;pointerId:number;raw:number;velocity:number;time:number}|undefined;
   const storageKey=()=>`${sizing.storagePrefix}:${props.identity}`;
@@ -117,7 +116,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
     (narrow() && (id==='tree' || id==='rail') ? !navigationOpen() :
       narrow() && id === 'inspector' ? navigationOpen() || !compactInspector() : layout().hidden[id]);
   const mainMinimum=()=>sizing.mainMinimum(viewport().width);
-  const dimensions=createMemo(()=>studioDimensions({...layout(),sizes:{...layout().sizes,inspector:Math.min(.38,layout().sizes.inspector)}},viewport().width,viewport().height,focused(),sizing.railWidth,mainMinimum()));
+  const dimensions=createMemo(()=>studioDimensions({...layout(),sizes:{...layout().sizes,inspector:Math.min(.38,layout().sizes.inspector)}},viewport().width,focused(),sizing.railWidth,mainMinimum()));
   const leftBoundary=()=>dimensions().rail+(hidden('tree')?0:dimensions().tree);
   const anchors=()=>inspectorAnchors(viewport().width,leftBoundary());
   const merged = () => !hidden('inspector') && !narrow() && layout().inspectorMerged;
@@ -217,7 +216,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
     }
   }));
   createEffect(() => props.onInspectorVisibility?.(!hidden('inspector')&&!(merged()&&props.mergedMainActive)));
-  function toggle(id:StudioPanel){
+  function toggle(id:ResizablePanel){
     if (narrow() && id === 'inspector') {
       const show = hidden(id);
       setFocused(false);
@@ -225,23 +224,20 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
       setCompactInspector(show);
       return;
     }
-    if (narrow() && (id === 'rail' || id === 'tree')) {
+    if (narrow() && id === 'tree') {
       const show = hidden(id);
       setFocused(false);
       setNavigationOpen(show);
       if (show && root) root.scrollTop = 0;
       return;
     }
-    if(focused()){setFocused(false);setLayout(previous=>({...previous,hidden:{rail:true,tree:true,inspector:true,dock:true,tabs:true}}));}
+    if(focused()){setFocused(false);setLayout(previous=>({...previous,hidden:{...previous.hidden,tree:true,inspector:true}}));}
     setLayout(previous=>({...previous,hidden:{...previous.hidden,[id]:!previous.hidden[id]}}));save();
   }
   function bounds(id:ResizablePanel){
-    const d=dimensions(),{width,height}=viewport();
+    const d=dimensions(),{width}=viewport();
     if(id==='tree')return [180,Math.max(180,Math.min(460,width-d.rail-sizing.treeReserve(d.inspector,!hidden('inspector'))-mainMinimum())),width];
-    if(id==='inspector'){
-      const points=anchors();return [points[0],points[points.length-1],width];
-    }
-    return [100,Math.max(100,Math.min(height*.5,height-280)),height];
+    const points=anchors();return [points[0],points[points.length-1],width];
   }
   function resize(id:ResizablePanel,pixels:number){
     const [min,max,total]=bounds(id);
@@ -255,7 +251,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   function moveDivider(event: MouseEvent) {
     if (!dragging || ('pointerId' in event && dragging.pointerId !== event.pointerId)) return;
     const {id, start, size} = dragging;
-    const delta = (id === 'dock' ? event.clientY : event.clientX) - start;
+    const delta = event.clientX - start;
     const raw = size + delta * (id === 'tree' ? 1 : -1);
     if (raw === dragging.raw) return;
     const now = performance.now();
@@ -287,18 +283,18 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   }
   const divider=(id:ResizablePanel)=>(
     <div class={`studio-divider studio-divider-${id}`} role="separator" tabindex="0"
-      hidden={hidden(id)} aria-label={`调整${studioPanels[id]}${id==='dock'?'高度':'宽度'}`}
-      aria-orientation={id==='dock'?'horizontal':'vertical'} aria-controls={`studio-${id}`}
+      hidden={hidden(id)} aria-label={`调整${studioPanels[id]}宽度`}
+      aria-orientation="vertical" aria-controls={`studio-${id}`}
       aria-valuemin={Math.round(bounds(id)[0])} aria-valuemax={Math.round(bounds(id)[1])} aria-valuenow={Math.round(id==='inspector'?drawerWidth():dimensions()[id])}
       title={id === 'inspector' ? '向左拖动展开为完整界面，向右拖动恢复分栏。双击重置，方向键微调，Enter 收起' : '拖动调整比例，双击重置，方向键微调，Enter 收起'}
-      onPointerDown={event=>{if(event.button!==0)return;event.preventDefault();event.currentTarget.focus();const size=id==='inspector'?drawerWidth():dimensions()[id];stopSpring();dragging={id,start:id==='dock'?event.clientY:event.clientX,size,raw:size,velocity:0,time:performance.now(),prior:layout().sizes[id],priorInspector:layout().sizes.inspector,handle:event.currentTarget,pointerId:event.pointerId};event.currentTarget.setPointerCapture(event.pointerId);document.body.dataset.studioResizing=id==='dock'?'row':'column';}}
+      onPointerDown={event=>{if(event.button!==0)return;event.preventDefault();event.currentTarget.focus();const size=id==='inspector'?drawerWidth():dimensions()[id];stopSpring();dragging={id,start:event.clientX,size,raw:size,velocity:0,time:performance.now(),prior:layout().sizes[id],priorInspector:layout().sizes.inspector,handle:event.currentTarget,pointerId:event.pointerId};event.currentTarget.setPointerCapture(event.pointerId);document.body.dataset.studioResizing='column';}}
       onPointerMove={moveDivider}
       onPointerCancel={event=>{if (dragging?.pointerId === event.pointerId) finishDrag(true);}}
       onLostPointerCapture={event=>{if (dragging?.pointerId === event.pointerId) finishDrag();}}
       onDblClick={()=>{if(id==='inspector'){settleDrawer(snapInspector(defaults().sizes.inspector*viewport().width,0,anchors()));return;}setLayout(previous=>({...previous,sizes:{...previous.sizes,[id]:defaults().sizes[id]}}));save();}}
       onKeyDown={event=>{
-        if(event.key==='Enter'){event.preventDefault();toggle(id);menu.querySelector('summary')?.focus();return;}
-        const delta:Record<string,number>=id==='dock'?{ArrowUp:16,ArrowDown:-16}:id==='tree'?{ArrowRight:16,ArrowLeft:-16}:{ArrowLeft:16,ArrowRight:-16};
+        if(event.key==='Enter'){event.preventDefault();toggle(id);root.querySelector<HTMLButtonElement>(id==='tree'?'.studio-nav-toggle':'.studio-right-toggle')?.focus();return;}
+        const delta:Record<string,number>=id==='tree'?{ArrowRight:16,ArrowLeft:-16}:{ArrowLeft:16,ArrowRight:-16};
         if(!(event.key in delta)&&!['Home','End'].includes(event.key))return;
         event.preventDefault();
         if (id === 'inspector') {
@@ -338,20 +334,18 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
       window.addEventListener('tcode:workspace-tone', change);
       onCleanup(() => window.removeEventListener('tcode:workspace-tone', change));
     }
-    const observer=new ResizeObserver(()=>{finishDrag(true);stopSpring();setDrawerLiveWidth(null);setViewport({width:root.clientWidth,height:root.clientHeight});});observer.observe(root);
+    const observer=new ResizeObserver(()=>{finishDrag(true);stopSpring();setDrawerLiveWidth(null);setViewport({width:root.clientWidth});});observer.observe(root);
     const blur=()=>finishDrag(true);
     const key=(event:KeyboardEvent)=>{
       if(event.key!=='Escape' || event.defaultPrevented || document.querySelector('dialog[open]')) return;
       finishDrag(true);
       if (inspectorPickerOpen()) return closeInspectorPicker();
-      if (menu.open) { menu.open=false; menu.querySelector('summary')?.focus(); return; }
       if (noticeMenu?.open) { noticeMenu.open=false; noticeMenu.querySelector('summary')?.focus(); return; }
       if (navigationOpen()) { closeNavigation(); root.querySelector<HTMLButtonElement>('.studio-nav-toggle')?.focus(); }
     };
     const click = (event: MouseEvent) => {
       // "More" and "later" remove their own trigger before the click bubbles.
       const path = event.composedPath();
-      if (!path.includes(menu)) menu.open = false;
       if (noticeMenu && !path.includes(noticeMenu)) noticeMenu.open = false;
     };
     const dismissPicker = (event: PointerEvent) => {
@@ -372,7 +366,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
     onCleanup(()=>{observer.disconnect();finishDrag(true);stopSpring();window.removeEventListener('pointerup',releaseDivider,true);window.removeEventListener('mouseup',releaseDivider,true);window.removeEventListener('blur',blur);window.removeEventListener('keydown',key);document.removeEventListener('click',click);});
   });
   const Frame = (slot: {children: JSX.Element}) => (
-    <div ref={root} class="studio-shell" data-installed={!!installedOwner || undefined} data-remote={props.remoteActive || undefined} classList={{'studio-layout-motion':layoutMotion()}} data-tone={dark()?'dark':'light'} data-nav={!hidden('tree') && !narrow()} data-merged={merged()} data-merged-main={merged()&&props.mergedMainActive} data-drawer-overlay={!hidden('inspector')&&drawerWidth()>reservedWidth()+1} data-focus={focused()} data-page={props.page} style={{'--studio-drawer-width':`${drawerWidth()}px`,'--studio-rail':`${dimensions().rail}px`,'--studio-tree':`${hidden('tree')?0:dimensions().tree}px`,'--studio-inspector':`${reservedWidth()}px`,'--studio-dock':`${dimensions().dock}px`}}>
+    <div ref={root} class="studio-shell" data-installed={!!installedOwner || undefined} data-remote={props.remoteActive || undefined} classList={{'studio-layout-motion':layoutMotion()}} data-tone={dark()?'dark':'light'} data-nav={!hidden('tree') && !narrow()} data-merged={merged()} data-merged-main={merged()&&props.mergedMainActive} data-drawer-overlay={!hidden('inspector')&&drawerWidth()>reservedWidth()+1} data-focus={focused()} data-page={props.page} style={{'--studio-drawer-width':`${drawerWidth()}px`,'--studio-rail':`${dimensions().rail}px`,'--studio-tree':`${hidden('tree')?0:dimensions().tree}px`,'--studio-inspector':`${reservedWidth()}px`}}>
       <a class="studio-skip" href="#studio-main">跳到主工作区</a>
       {slot.children}
     </div>
@@ -537,14 +531,6 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
       </Show>
     </div>
   );
-  const LayoutMenu = (slot: {device: string}) => (
-    <details ref={menu} class="studio-layout-menu"><summary aria-label="布局与面板" data-hint=""><StudioGlyph name="layout"/></summary><div>
-      <b>显示区域</b><For each={(Object.keys(studioPanels) as StudioPanel[]).filter(id=>!narrow()||id!=='rail')}>{id=><label><input type="checkbox" checked={!hidden(id)} onChange={()=>toggle(id)}/>{studioPanels[id]}</label>}</For>
-      <Show when={!narrow()}><p>拖动边界或用方向键调整，双击重置。</p></Show>
-      <button onClick={()=>{setLayout(defaults());setFocused(false);save();}}>恢复默认布局</button>
-      <small>固定工具与布局按账号保存在{slot.device}</small>
-    </div></details>
-  );
   let featureGroup: HTMLDetailsElement | undefined;
   const GroupButton = (slot: {group: ReturnType<typeof activity>}) => (
     <button data-hint="" aria-label={slot.group} aria-current={activity()===slot.group?'page':undefined} onClick={()=>{
@@ -652,14 +638,11 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
       </Show>
     </nav>
   );
-  const Dock = () => (
-    <section id="studio-dock" class="studio-execution" hidden={hidden('dock')} aria-label="底部执行区"><header><nav><For each={studioPages.filter(p=>['jobs','review','workflow','subagents'].includes(p.id))}>{item=><button onClick={()=>props.onNavigate(item.id)}>{item.label}</button>}</For></nav><button aria-label="收起执行区" onClick={()=>toggle('dock')}>×</button></header><div>{props.dock}</div></section>
-  );
   const expandInspector = () => {
     if (narrow() || hidden('inspector')) return;
     const points = anchors();
     settleDrawer(points[points.length - 1]);
   };
-  return { Frame, Brand, Notices, dark, toggleTheme, expandInspector, FocusButton, OpenedTabs, LayoutMenu, GroupButton, FeatureList, WorkTabs, Dock,
+  return { Frame, Brand, Notices, dark, toggleTheme, expandInspector, FocusButton, OpenedTabs, GroupButton, FeatureList, WorkTabs,
     narrow, hidden, toggle, focused, settingsMode, activeTitle, activity, layout, setLayout, save, divider };
 }

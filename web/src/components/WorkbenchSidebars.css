@@ -107,9 +107,7 @@ html.studio-theme .studio-shell .studio-tab-options button[aria-current=true] {
   html.studio-theme .studio-shell .studio-sidebar-split { display: none }
   html.studio-theme .studio-shell .studio-rail { flex: none; min-height: 52px }
   html.studio-theme .studio-shell .studio-rail button { min-height: 44px }
-  html.studio-theme .studio-shell .studio-layout-menu>div { max-height: calc(100dvh - 114px); overflow-y: auto }
-  html.studio-theme .studio-shell .studio-execution:not([hidden]) { max-height: 32dvh; flex-shrink: 0 }
-  html.studio-theme .studio-shell:has(:is(.studio-explorer,.studio-context):not([hidden])) .studio-execution { display:none }
+  html.studio-theme .studio-shell .studio-tool-popover>div { max-height: calc(100dvh - 114px); overflow-y: auto }
 }
 @media(max-height:560px) {
   html.studio-theme .studio-shell .studio-explorer { overflow: auto }
@@ -148,7 +146,7 @@ html.studio-theme .studio-shell .studio-tab-options button[aria-current=true] {
   html.studio-theme .studio-shell .studio-session-status summary,
   html.studio-theme .session-context-menu button { min-width: 44px; min-height: 44px }
   html.studio-theme .studio-shell .studio-explorer>header { min-height: 54px }
-  html.studio-theme .studio-shell .studio-topbar :is(.studio-nav-toggle,.studio-right-toggle,.studio-inspector-toggle,.studio-focus-button,.studio-profile>button,.studio-profile summary,.studio-layout-menu>summary) {
+  html.studio-theme .studio-shell .studio-topbar :is(.studio-nav-toggle,.studio-right-toggle,.studio-inspector-toggle,.studio-focus-button,.studio-profile>button,.studio-profile summary,.studio-tool-popover>summary) {
     min-width: 44px; min-height: 44px;
   }
 }

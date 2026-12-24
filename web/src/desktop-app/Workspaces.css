@@ -1,27 +1,11 @@
 /* Only the connection tree and host placement live in the desktop shell. */
-.studio-shell[data-remote=true] :is(.studio-context[hidden],.studio-execution,.studio-divider-dock,.studio-divider-inspector,.studio-status,.studio-tools[hidden]),
+.studio-shell[data-remote=true] :is(.studio-context[hidden],.studio-divider-inspector,.studio-status,.studio-tools[hidden]),
 .studio-shell[data-remote=true]>.studio-work[hidden] { display:none!important }
-.studio-shell[data-remote=true] { --studio-dock:0px!important }
 html.studio-theme .studio-shell[data-remote=true]>.studio-topbar {
   grid-column:1 / 3; min-width:0; padding:0; gap:0;
 }
 .studio-shell[data-remote=true][data-nav=false]>.studio-topbar .studio-brand { display:none }
 .studio-shell[data-remote=true][data-nav=false]>.studio-topbar .studio-profile { display:none }
-.studio-shell[data-nav=true] .studio-identity:has(.studio-all-tasks) {
-  container: desktop-title / inline-size;
-}
-html.studio-theme .studio-shell .studio-identity .studio-all-tasks {
-  display: inline-flex; flex: none; align-items: center; justify-content: center;
-  min-width: 32px; height: 32px; padding: 0; gap: 4px; margin-left: auto;
-  font-size: 12px; font-weight: 500; color: var(--bench-muted); white-space: nowrap;
-  border: 0; border-radius: 7px; background: transparent; cursor: pointer;
-}
-.studio-all-tasks span { display: none }
-@container desktop-title (min-width: 258px) {
-  html.studio-theme .studio-shell .studio-identity .studio-brand { gap: 7px }
-  html.studio-theme .studio-shell .studio-identity .studio-all-tasks { padding-inline: 3px }
-  .studio-all-tasks span { display: inline }
-}
 html.studio-theme .studio-shell[data-remote=true][data-nav=false]>.studio-topbar .studio-identity {
   padding: 0; gap: 0;
 }

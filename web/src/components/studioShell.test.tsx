@@ -11,7 +11,7 @@ const props: StudioShellProps = {
   onNavigate: noop, onNewSession: noop, onCommandPalette: noop, onOpenSkillCenter: noop,
   onOpenServiceSettings: noop, skillCount: 0, subagentCount: 0, sidebarRequest: 0,
   notices: [], noticeCounts: {jobs: 0, review: 0, workflow: 0}, onNoticeSelect: noop,
-  sidebar: '会话列表', dock: '运行记录', inspector: '共享预览内容', children: '共享会话内容', actions: '账号',
+  sidebar: '会话列表', inspector: '共享预览内容', children: '共享会话内容', actions: '账号',
   inspectorScope: 'session', companionBar: {
     tabs: ['changes'], active: 'changes', label: () => '任务改动', title: () => '任务改动',
     merged: false, mainActive: false, plugins: [], canCreateChat: false, creatingChat: false,
@@ -24,7 +24,7 @@ describe('工作区布局', () => {
   it('全部任务只在桌面顶部显示，独立于功能导航、会话列表和站点页面', () => {
     const html = renderToString(() => <DesktopStudioShell {...props}/>);
     const header = html.match(/<header[^>]*class="studio-topbar"[\s\S]*?<\/header>/)?.[0];
-    expect(header).toMatch(/studio-identity[\s\S]*aria-label="全部任务"[\s\S]*studio-nav-toggle/);
+    expect(header).toMatch(/studio-tools[\s\S]*studio-inspector-toggle[\s\S]*aria-label="全部任务"[\s\S]*studio-right-toggle/);
     expect(html.match(/aria-label="全部任务"/g)).toHaveLength(1);
     expect(html.replace(header || '', '')).not.toContain('全部任务');
     expect(renderToString(() => <StudioShell {...props}/>)).not.toContain('全部任务');
@@ -57,7 +57,8 @@ describe('工作区布局', () => {
     expect(html).toContain('工作标签');
     expect(html).toContain('展开为完整界面');
     expect(html.includes('computer-use-trigger')).toBe(surface === 'desktop');
-    for (const text of ['共享会话内容', '共享预览内容', '侧边标签', '关闭任务改动标签', '布局与面板']) expect(html).toContain(text);
+    for (const text of ['共享会话内容', '共享预览内容', '侧边标签', '关闭任务改动标签']) expect(html).toContain(text);
+    expect(html).not.toMatch(/布局与面板|studio-dock|studio-divider-dock|底部执行区/);
     for (const text of ['studio-browser-host', 'studio-command-trigger']) {
       expect(html.includes(text)).toBe(surface === 'desktop');
     }

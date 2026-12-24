@@ -11,14 +11,14 @@
 .studio-theme .studio-brand b { font-size:18px; font-weight:650; letter-spacing:-.3px; }
 .studio-theme .studio-breadcrumb { font-size:12px; }
 .studio-theme .studio-tools { gap:8px; }
-.studio-theme :is(.studio-tools>button,.studio-layout-menu summary,.computer-use-trigger) {
+.studio-theme :is(.studio-tools>button,.studio-tool-popover summary,.computer-use-trigger) {
   min-height:32px; padding:6px 10px; border-radius:var(--tcode-radius-control);
   font-size:12px; line-height:1.4;
 }
-.studio-theme :is(.studio-tools>button,.studio-layout-menu summary,.studio-resource-nav button,.companion-tab>button,.session-row) {
+.studio-theme :is(.studio-tools>button,.studio-tool-popover summary,.studio-resource-nav button,.companion-tab>button,.session-row) {
   transition:background-color var(--tcode-feedback-fast) ease,color var(--tcode-feedback-fast) ease,border-color var(--tcode-feedback-fast) ease;
 }
-.studio-theme :is(.studio-tools>button,.studio-layout-menu summary,.studio-resource-nav button):hover {
+.studio-theme :is(.studio-tools>button,.studio-tool-popover summary,.studio-resource-nav button):hover {
   background:var(--tcode-surface-hover); border-color:var(--tcode-border-strong);
 }
 .studio-theme .studio-resource-nav button { min-height:34px; border-radius:var(--tcode-radius-control); font-size:13px; }
@@ -96,7 +96,7 @@
 .session-workspace-menu button.danger { margin-top:4px;color:var(--tcode-danger,#a13e36); }
 @media(prefers-reduced-motion:reduce) { .session-workspace-group,.session-workspace-chevron,.session-workspace-heading { transition:none; }.session-workspace-group.is-session-dragging { scale:1; } }
 html[data-reduce-motion=true] :is(.session-workspace-group,.session-workspace-chevron,.session-workspace-heading) { transition:none;scale:1; }
-.studio-theme .studio-context,.studio-theme .studio-execution { background:var(--tcode-surface-soft); }
+.studio-theme .studio-context { background:var(--tcode-surface-soft); }
 .studio-theme .companion-tabs { gap:4px; padding:8px 8px 0; background:var(--tcode-surface-soft); }
 .studio-theme .companion-tab { border-radius:8px 8px 0 0; font-size:13px; }
 .studio-theme .companion-tab[data-active=true] { background:var(--tcode-surface); border-color:var(--tcode-border); }
@@ -195,7 +195,7 @@ html[data-reduce-motion=true] :is(.session-workspace-group,.session-workspace-ch
 .studio-theme .settings-group { border-radius:12px; padding-inline:16px; }
 .studio-theme :is(.settings-toggle,.settings-select-row) { min-height:64px; padding:12px 4px; gap:16px; }
 .studio-theme :is(.settings-toggle,.settings-select-row) b { font-size:13px; line-height:1.5; }
-.studio-theme :is(.studio-notices-menu,.session-context-menu,.companion-new-menu,.studio-chat-info-popover,.studio-layout-menu>div) {
+.studio-theme :is(.studio-notices-menu,.session-context-menu,.companion-new-menu,.studio-chat-info-popover,.studio-tool-popover>div) {
   background:var(--tcode-surface); color:var(--tcode-text); border-color:var(--tcode-border); border-radius:12px;
 }
 .studio-theme :is(.studio-notices-menu,.session-context-menu,.companion-new-menu) button { font-size:13px; border-radius:6px; }
@@ -401,7 +401,7 @@ html[data-reduce-motion=true] .research-more>summary,html[data-reduce-motion=tru
 @media(min-width:781px){
   .studio-shell.studio-layout-motion{transition:grid-template-columns 420ms cubic-bezier(.2,.7,.2,1)}
   .studio-shell.studio-layout-motion .studio-work{transition:padding-top 320ms cubic-bezier(.2,.7,.2,1)}
-  .studio-shell .studio-context{grid-area:auto;position:absolute;right:0;top:50px;bottom:calc(var(--studio-dock) + 24px);width:min(var(--studio-drawer-width),calc(100% - var(--studio-rail) - var(--studio-tree)));z-index:30;box-shadow:-8px 0 24px #2637240a}
+  .studio-shell .studio-context{grid-area:auto;position:absolute;right:0;top:50px;bottom:24px;width:min(var(--studio-drawer-width),calc(100% - var(--studio-rail) - var(--studio-tree)));z-index:30;box-shadow:-8px 0 24px #2637240a}
   .studio-shell .studio-divider-inspector{right:calc(min(var(--studio-drawer-width),100% - var(--studio-rail) - var(--studio-tree)) - 4px)}
   .studio-shell[data-drawer-overlay=true] .studio-divider-tree{z-index:20}
   .studio-shell[data-merged=true] .studio-work{grid-column:3 / 5;grid-row:2;visibility:hidden}

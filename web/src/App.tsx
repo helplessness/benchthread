@@ -1495,11 +1495,6 @@ export default function App(props: AppProps) {
               composerDrafts.update(key, {text: [composerDrafts.get(key).text, text].filter(Boolean).join('\n\n')});
               navigate('console'); window.dispatchEvent(new CustomEvent('tcode-focus-composer'));
             }} context={sessionInfoContent()}/></Suspense></WorkspaceSlot></>}
-          dock={<div class="studio-runtime-summary">
-            <div><b>{currentStatusLabel()}</b><span>{currentSessionSummary()}</span><button onClick={()=>navigate('symphony')}>打开完整运行总览 ↗</button></div>
-            <For each={sessionStore.subagentStates().slice(0,6)}>{agent=><button class="studio-runtime-row" onClick={()=>navigate('subagents')}>{String(agent.agent_name || agent.session_id || 'Subagent')}<span>{String(agent.status || '')}</span></button>}</For>
-            <p>这里显示当前会话运行信号；完整异步队列、日志、审批与阶段操作保留在各自工作标签中。</p>
-          </div>}
         >
                   <section class="studio-chat flex h-full min-h-0 min-w-0 flex-1 flex-col bg-[#0f1418]/76" hidden={mainSection() !== 'console'}>
                     <div class="studio-chat-body min-h-0 flex flex-1 flex-col">

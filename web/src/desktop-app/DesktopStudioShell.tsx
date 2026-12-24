@@ -15,7 +15,7 @@ import { desktop } from './bridge';
 const TaskBoard = lazy(() => import('../components/SymphonyWorkspace'));
 
 export default function DesktopStudioShell(props: StudioShellProps) {
-  const hub = createWorkbench();
+  const hub = createWorkbench((): void => tasks.display());
   const tasks = createTaskOverview(hub, () => props.identity, id => props.onOpenLocalSession?.(id));
   const [expanded, expand] = createSignal(true);
   const [adding, add] = createSignal('');

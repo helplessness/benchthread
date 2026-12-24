@@ -46,7 +46,7 @@ describe('complete studio shell',()=>{
   });
   it('reserves a readable desktop chat canvas when both sidebars are open',()=>{
     const layout=defaultStudioLayout();layout.sizes.inspector=.6;
-    const d=studioDimensions(layout,1440,900,false,64,560);
+    const d=studioDimensions(layout,1440,false,64,560);
     expect(1440-d.rail-d.tree-d.inspector).toBeGreaterThanOrEqual(560);
   });
   it('persists the sidebar vertical split and safely restores old preferences',()=>{
@@ -63,18 +63,18 @@ describe('complete studio shell',()=>{
   });
   it('allows narrow desktop navigation without changing web dimensions',()=>{
     const layout=defaultStudioLayout();layout.sizes.tree=.08;layout.hidden.inspector=true;
-    expect(studioDimensions(layout,1440,900,false,64).tree).toBe(180);
-    expect(studioDimensions(layout,1440,900,false,52).tree).toBe(200);
+    expect(studioDimensions(layout,1440,false,64).tree).toBe(180);
+    expect(studioDimensions(layout,1440,false,52).tree).toBe(200);
   });
   it('gives desktop navigation room without reducing the minimum main workspace',()=>{
     const layout=defaultStudioLayout();layout.sizes.tree=.5;layout.sizes.inspector=.5;
     for(const width of [800,1024,1440]){
-      const d=studioDimensions(layout,width,900,false,64);
+      const d=studioDimensions(layout,width,false,64);
       expect(d.rail).toBe(64);
       expect(width-d.rail-d.tree-d.inspector).toBeGreaterThanOrEqual(360);
     }
-    expect(studioDimensions(layout,1440,900).rail).toBe(52);
-    expect(studioDimensions(layout,1440,900,true,64).rail).toBe(0);
+    expect(studioDimensions(layout,1440).rail).toBe(52);
+    expect(studioDimensions(layout,1440,true,64).rail).toBe(0);
   });
   it('keeps all prior workspaces and exposes previously nested modules',()=>{
     const ids=studioPages.map(p=>p.id);
@@ -94,13 +94,13 @@ describe('complete studio shell',()=>{
   });
   it('rejects corrupt saved preferences',()=>{
     expect(parseStudioLayout('{')).toEqual(defaultStudioLayout());
-    const parsed=parseStudioLayout(JSON.stringify({sizes:{tree:900,inspector:'200'},hidden:{tree:true,dock:'true'}}));
-    expect(parsed.sizes.tree).toBe(.5);expect(parsed.sizes.inspector).toBe(.19);expect(parsed.hidden.tree).toBe(true);expect(parsed.hidden.dock).toBe(false);
+    const parsed=parseStudioLayout(JSON.stringify({sizes:{tree:900,inspector:'200'},hidden:{tree:true,dock:false,rail:true}}));
+    expect(parsed.sizes.tree).toBe(.5);expect(parsed.sizes.inspector).toBe(.19);expect(parsed.hidden.tree).toBe(true);expect(parsed.hidden).not.toHaveProperty('dock');expect(parsed.hidden.rail).toBe(false);
   });
   it('protects main area and releases every pixel in focus mode',()=>{
     const layout=defaultStudioLayout();layout.sizes.tree=.5;layout.sizes.inspector=.5;
-    for(const width of [800,1024,1440]){const d=studioDimensions(layout,width,900);expect(width-d.rail-d.tree-d.inspector).toBeGreaterThanOrEqual(360);}
-    expect(studioDimensions(layout,1440,900,true)).toEqual({rail:0,tree:0,inspector:0,dock:0});
+    for(const width of [800,1024,1440]){const d=studioDimensions(layout,width);expect(width-d.rail-d.tree-d.inspector).toBeGreaterThanOrEqual(360);}
+    expect(studioDimensions(layout,1440,true)).toEqual({rail:0,tree:0,inspector:0});
     expect(layout.hidden.tree).toBe(false);
   });
   it('allows the companion pane to reach 60% and preserves it across reloads',()=>{
@@ -108,13 +108,13 @@ describe('complete studio shell',()=>{
     const restored=parseStudioLayout(JSON.stringify(layout));
     expect(restored.sizes.inspector).toBe(.6);
     for(const width of [1740,1920,2560]){
-      const d=studioDimensions(restored,width,1000);
+      const d=studioDimensions(restored,width);
       expect(d.inspector).toBeCloseTo(width*.6);
       expect(width-d.rail-d.tree-d.inspector).toBeGreaterThanOrEqual(360);
     }
     restored.sizes.inspector=1;
     expect(parseStudioLayout(JSON.stringify(restored)).sizes.inspector).toBe(1);
-    const narrow=studioDimensions(restored,1024,900);
+    const narrow=studioDimensions(restored,1024);
     expect(narrow.inspector).toBeLessThanOrEqual(1024*.6);
     expect(1024-narrow.rail-narrow.tree-narrow.inspector).toBeGreaterThanOrEqual(360);
   });

@@ -33,9 +33,9 @@ export const studioPageFromHash = (hash: string): StudioPage => {
   const value = hash.replace(/^#\/?/, '').split('?')[0];
   return isStudioPage(value) ? value : 'console';
 };
-export const studioPanels = { rail:'活动导航', tree:'资源与会话', inspector:'右侧面板', dock:'执行区', tabs:'工作标签' };
+export const studioPanels = { rail:'活动导航', tree:'资源与会话', inspector:'右侧面板', tabs:'工作标签' };
 export type StudioPanel = keyof typeof studioPanels;
-export type ResizablePanel = 'tree' | 'inspector' | 'dock';
+export type ResizablePanel = 'tree' | 'inspector';
 export interface StudioLayout {
   pinnedPages: StudioPage[];
   inspectorMerged: boolean;
@@ -47,8 +47,8 @@ export const defaultStudioLayout = (): StudioLayout => ({
   pinnedPages: [],
   inspectorMerged: false,
   navigationShare: .36,
-  sizes: {tree:.205,inspector:.19,dock:.21},
-  hidden: {rail:false,tree:false,inspector:false,dock:false,tabs:false},
+  sizes: {tree:.205,inspector:.19},
+  hidden: {rail:false,tree:false,inspector:false,tabs:false},
 });
 export function parseStudioLayout(raw: string | null): StudioLayout {
   const value=defaultStudioLayout();
@@ -60,10 +60,10 @@ export function parseStudioLayout(raw: string | null): StudioLayout {
     }
     value.inspectorMerged=saved?.inspectorMerged===true;
     if (typeof saved.navigationShare === 'number' && Number.isFinite(saved.navigationShare)) value.navigationShare=Math.max(.10,Math.min(.55,saved.navigationShare));
-    for (const id of ['tree','inspector','dock'] as const) {
+    for (const id of ['tree','inspector'] as const) {
       if (typeof saved?.sizes?.[id]==='number' && Number.isFinite(saved.sizes[id])) value.sizes[id]=Math.max(.08,Math.min(id==='inspector'?1:.5,saved.sizes[id]));
     }
-    for (const id of Object.keys(studioPanels) as StudioPanel[]) value.hidden[id]=saved?.hidden?.[id]===true;
+    for (const id of Object.keys(studioPanels) as StudioPanel[]) value.hidden[id]=id !== 'rail' && saved?.hidden?.[id]===true;
   } catch { /* A stale preference must not prevent startup. */ }
   return value;
 }
@@ -92,7 +92,7 @@ export function drawerSpringStep(width: number, velocity: number, target: number
   const speed = (velocity + (target - width) * .00032 * step) * Math.exp(-.024 * step);
   return { width: width + speed * step, velocity: speed };
 }
-export function studioDimensions(layout: StudioLayout, width: number, height: number, focus=false, railWidth=52, mainMinimum=360) {
+export function studioDimensions(layout: StudioLayout, width: number, focus=false, railWidth=52, mainMinimum=360) {
   const hidden=(id: StudioPanel)=>focus || layout.hidden[id];
   const rail=hidden('rail')?0:railWidth;
   const treeMinimum=railWidth===64?180:200;
@@ -103,6 +103,5 @@ export function studioDimensions(layout: StudioLayout, width: number, height: nu
   tree-=treeReduction;inspector=Math.max(0,inspector-(excess-treeReduction));
   // On small screens panes become stacked; no invisible minimum width leaks out.
   if(width<=780){tree=width;inspector=width;}
-  const dock=hidden('dock')?0:Math.max(100,Math.min(height*.5,height-280,height*layout.sizes.dock));
-  return {rail,tree,inspector,dock};
+  return {rail,tree,inspector};
 }

@@ -42,7 +42,7 @@ export async function request<T>(site: Site, command?: Record<string, unknown>):
 
 // The shell owns navigation and the multi-site index only. Messages, writes,
 // drafts, collaboration, files and jobs are managed by the actual Web app.
-export function createWorkbench() {
+export function createWorkbench(openTaskBoard?: () => void) {
   const [groups, setGroups] = createSignal<Group[]>([]);
   const [active, setActive] = createSignal('');
   const [view, setView] = createSignal<View>();
@@ -321,6 +321,12 @@ export function createWorkbench() {
     const data = event.data;
     if (!f || !bound(f.site) || !data || typeof data !== 'object') return;
     const s = f.site;
+    // The installed Web header may ask the host to display its own board.
+    // No selectors, task identifiers or cross-account data cross this boundary.
+    if (data.kind === 'all-tasks') {
+      if (f.ready && active() === s.id && !navigating() && !section(s.id)?.locked) openTaskBoard?.();
+      return;
+    }
     if (data.kind === 'job-download' && f.ready && active() === s.id && !section(s.id)?.locked &&
         typeof data.url === 'string' && data.url.startsWith('blob:' + f.url + '/') &&
         /^[a-f0-9-]{36}$/.test(data.url.slice(f.url.length + 6)) &&

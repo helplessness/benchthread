@@ -1,4 +1,4 @@
-import { installedOwner, siteName, siteOrigin, siteUser, pageAvailable } from '../siteSession';
+import { installedOwner, siteName, siteOrigin, siteUser, pageAvailable, tellShell } from '../siteSession';
 import { createEffect, For, Show, on } from 'solid-js';
 import { StudioGlyph } from './StudioGlyph';
 import WorkbenchHint from './WorkbenchHint';
@@ -83,12 +83,6 @@ export default function StudioShell(props: StudioShellProps & {
     <header class="studio-topbar" hidden={ui.settingsMode()}>
       <div class="studio-identity">
         <ui.Brand/>
-        <Show when={props.onOpenTaskBoard}>
-          <button type="button" class="studio-all-tasks" aria-haspopup="dialog" aria-label="全部任务"
-            data-hint="全部任务 · 本机和已连接的服务器" onClick={() => props.onOpenTaskBoard?.()}>
-            <StudioGlyph name="kanban" size={17}/><span>全部任务</span>
-          </button>
-        </Show>
         <button type="button" class="studio-nav-toggle"
           aria-label={ui.hidden('tree') ? '工具与会话' : '收起资源与会话'} aria-expanded={!ui.hidden('tree')}
           data-hint={ui.hidden('tree') ? '展开工具与会话' : '收起工具与会话'}
@@ -106,7 +100,13 @@ export default function StudioShell(props: StudioShellProps & {
         <ui.Notices/>
         {props.nativeTools}
         <Show when={!installedOwner}><DesktopServices onOpenSettings={props.onOpenServiceSettings}/></Show>
-        <ui.FocusButton/><ui.OpenedTabs/><ui.LayoutMenu device={desktop ? "此电脑" : "此浏览器"}/>
+        <ui.FocusButton/><ui.OpenedTabs/>
+        <Show when={!props.remoteActive && (props.onOpenTaskBoard || installedOwner)}>
+          <button type="button" class="studio-all-tasks" aria-haspopup="dialog" aria-label="全部任务" data-hint="全部任务"
+            onClick={() => installedOwner ? tellShell({kind: 'all-tasks'}) : props.onOpenTaskBoard?.()}>
+            <StudioGlyph name="kanban"/>
+          </button>
+        </Show>
         <button class="studio-right-toggle" type="button" aria-controls="studio-inspector" aria-expanded={!ui.hidden('inspector')}
           aria-label={ui.hidden('inspector') ? '展开右侧面板' : '收起右侧面板'}
           data-hint="" onClick={() => ui.toggle('inspector')}>
@@ -161,9 +161,8 @@ export default function StudioShell(props: StudioShellProps & {
         {props.inspector}
       </>}</Show></div>
     </aside>
-    <ui.Dock/>
     <WorkbenchHint/>
-    {ui.divider('tree')}{ui.divider('inspector')}{ui.divider('dock')}
+    {ui.divider('tree')}{ui.divider('inspector')}
     <footer class="studio-status sr-only" hidden={ui.focused() || ui.settingsMode()}><span>{props.sessionTitle}</span><span>{props.status}</span><span>{desktop ? '本机工作区' : '当前账号工作区'}</span></footer>
   </ui.Frame>;
 }

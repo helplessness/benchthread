@@ -43,7 +43,7 @@
 :root.studio-theme:has(.studio-shell[data-tone=light]) :where(.wiki-source-pane, .wiki-notes-modal, .wk-type-dialog, .answer-keeper, .bench-queue-dialog),
 .studio-shell ~ dialog,
 .studio-shell :is(.studio-topbar, .studio-rail, .studio-explorer, .studio-context, .studio-tabs,
-  .main-chat-row, .studio-execution, .chat-running-card) {
+  .main-chat-row, .chat-running-card) {
   --tcode-bg: var(--bench-bg);
   --tcode-surface: var(--bench-bg);
   --tcode-surface-soft: var(--bench-side);
@@ -76,16 +76,15 @@
 html.studio-theme .studio-shell {
   background: var(--bench-bg);
   color: var(--bench-text);
-  grid-template-rows: var(--bench-bar) minmax(0, 1fr) var(--studio-dock) 0;
+  grid-template-rows: var(--bench-bar) minmax(0, 1fr) 0;
 }
-html.studio-theme .studio-shell[data-page=settings] { grid-template-rows: 0 minmax(0,1fr) 0 0 }
+html.studio-theme .studio-shell[data-page=settings] { grid-template-rows: 0 minmax(0,1fr) 0 }
 @media(min-width:781px) {
   html.studio-theme .studio-shell :is(.studio-context,.studio-divider-inspector) {
     top: var(--bench-bar);
-    bottom: var(--studio-dock);
+    bottom: 0;
   }
   .studio-shell .studio-divider-tree { top: var(--bench-bar); bottom: var(--bench-tray) }
-  .studio-shell .studio-divider-dock { bottom: calc(var(--studio-dock) - 4px) }
   .studio-shell[data-merged=true] .studio-divider-inspector { z-index: 40; transform: translateX(4px) }
   .studio-shell[data-merged=true]:has(.studio-divider-inspector[data-drop]) .studio-work {
     visibility: visible; width: max(280px, 100% - var(--studio-drawer-width)); pointer-events: none;
@@ -182,7 +181,7 @@ html.studio-theme .studio-topbar .session-nav h1 {
 }
 .studio-topbar .studio-chat-status { max-width: 100px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 html.studio-theme .studio-shell .studio-tools { flex: none; gap: 3px; flex-wrap: nowrap; color: var(--bench-muted) }
-html.studio-theme .studio-topbar :is(.studio-tools>button,.studio-layout-menu>summary,.studio-nav-toggle,
+html.studio-theme .studio-topbar :is(.studio-tools>button,.studio-tool-popover>summary,.studio-nav-toggle,
   .studio-profile>button,.studio-inspector-toggle,.side-chat-trigger,.studio-chat-info>summary,.run-directory-trigger) {
   display: inline-flex;
   align-items: center;
@@ -205,7 +204,7 @@ html.studio-theme .studio-topbar :is(.studio-inspector-toggle,.run-directory-tri
   width: auto; padding: 0 7px; font-size: 12px; font-weight: 500;
 }
 .studio-topbar .studio-inspector-toggle > span { border: 0; min-width: 10px; font-size: 12px }
-.studio-topbar .studio-layout-menu>summary::after { content: none }
+.studio-topbar .studio-tool-popover>summary::after { content: none }
 .studio-topbar .desktop-services>summary { position: relative }
 .studio-topbar .desktop-services>summary .desktop-service-light {
   position: absolute; right: 4px; top: 6px; width: 7px; height: 7px; box-shadow: 0 0 0 2px var(--bench-bg)
@@ -684,7 +683,7 @@ html.studio-theme .studio-shell .studio-chat-header>.run-directory-trigger { wid
 @media(max-width:460px) {
   .studio-shell .session-nav :is(.studio-workspace-link,.crumb-separator) { display: none }
   html.studio-theme .studio-shell .studio-topbar .studio-profile>button { width: 27px }
-  html.studio-theme .studio-shell .studio-topbar :is(.studio-tools>button,.studio-layout-menu>summary) { width: 27px }
+  html.studio-theme .studio-shell .studio-topbar :is(.studio-tools>button,.studio-tool-popover>summary) { width: 27px }
   html.studio-theme .studio-shell .studio-topbar .studio-tools button.studio-inspector-toggle { padding: 0 3px }
   .studio-shell .studio-topbar .studio-tools .computer-use-trigger>svg { display: none }
   html.studio-theme .studio-shell .studio-topbar .studio-chat-status { display: none }
