@@ -196,7 +196,10 @@ async def commit(batch, tool_index, tool_call, result, intercepted, origin):
     tool_result_msg = Message(
         role="tool",
         content=(
-            _PUBLIC_QUEUE_RECEIPT + "\n" + _ACCEPTED_WORK_HINT
+            (result.output + "\n请结合原始需求简要说明提交了什么、还在等待什么以及结果将如何处理。"
+             "结果保留在本站。只做与计算结果无关且已获授权的准备工作，不轮询、不取结果、不重提，不假设结果。"
+             if result.metadata.get("identifier_kind") == "site_execution_id"
+             else _PUBLIC_QUEUE_RECEIPT + "\n" + _ACCEPTED_WORK_HINT)
             if allow_preparation
             else result.output or result.error or ""
         ),

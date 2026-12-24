@@ -209,13 +209,17 @@ def background_task(tenant, user):
     return _resolve(None, scheduler=True, task_owner=(tenant, user))
 
 
-def inspect_output(principal, grant, publication):
-    """A station GET can only project a published receipt under the current member's grant."""
+def inspect_output(principal, grant, publication, *, task_owner=None):
+    """Inspect a sealed receipt for the caller or the dispatcher's recorded owner."""
     service = _service()
     from tcode_artifacts.space import fingerprint, Problem
     from tcode_artifacts.space_http import observed_publication
     issuer = site()
-    tenant, user = principal.user.tenant_id, principal.user.user_id
+    if principal is None:
+        require(task_owner is not None, 403)
+        tenant, user = task_owner
+    else:
+        tenant, user = principal.user.tenant_id, principal.user.user_id
     mode, epoch = _authority(service, tenant, user, principal, observe=True)
     scope = fingerprint(issuer.origin, issuer.instance, tenant, user, service)
     require(service == grant["service"] and mode == "owner" and epoch == grant["authority"]

@@ -325,6 +325,8 @@ async def record_completion_event(
     origin_request_id: str = "",
     continuation_policy: str = "notify",
     task_context: Optional[dict[str, Any]] = None,
+    owner: Optional[dict[str, str]] = None,
+    deliver: Optional[Callable[[Session], str]] = None,
 ) -> Optional[dict[str, Any]]:
     normalized_session_id = str(session_id or "").strip()
     normalized_identifier = str(identifier or "").strip()
@@ -384,6 +386,10 @@ async def record_completion_event(
         from ..server.session_lifecycle import _SESSION_DELETE_PENDING
         if normalized_session_id in _SESSION_DELETE_PENDING:
             return None
+        if deliver is not None:
+            # A station has no local watcher. Append its card and notification
+            # in one revision, without a second tracker row or recovery queue.
+            incoming["delivery_status"] = deliver(session)
         metadata = dict(getattr(session, "metadata", {}) or {})
         events = [
             dict(item)
@@ -396,7 +402,7 @@ async def record_completion_event(
         session.last_active_at = datetime.now().timestamp()
         return dict(stored)
 
-    return await SessionManager.mutate(normalized_session_id, _mutate)
+    return await SessionManager.mutate(normalized_session_id, _mutate, **(owner or {}))
 
 
 async def mark_completion_read(

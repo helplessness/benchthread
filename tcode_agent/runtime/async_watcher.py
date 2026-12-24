@@ -1827,12 +1827,16 @@ def _build_continuation_payload(
     result_output: str,
     additional_artifacts: Optional[list[str]] = None,
     materialized_output_path: str = "",
+    station_receipt: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    collect_payload, result_payload, artifacts = _result_payload_for_summary(
-        reg=reg,
-        issue=issue,
-        result_output=result_output,
-    )
+    if station_receipt is None:
+        collect_payload, result_payload, artifacts = _result_payload_for_summary(
+            reg=reg, issue=issue, result_output=result_output,
+        )
+    else:
+        # The site verifies a sealed receipt independently. Never interpret its
+        # result as a local path, an MCP envelope or a source of tool calls.
+        collect_payload, result_payload, artifacts = station_receipt, station_receipt, []
     for item in list(additional_artifacts or []):
         text = str(item or "").strip()
         if text and text not in artifacts:
@@ -1841,6 +1845,8 @@ def _build_continuation_payload(
     target_server = str(reg.get("target_server") or issue.get("tool_server") or "").strip()
     target_tool = str(reg.get("target_tool") or issue.get("tool_name") or "").strip()
     tool_label = ".".join(part for part in (target_server, target_tool) if part) or "异步任务"
+    if station_receipt is not None:
+        tool_label = issue["title"]
     workspace = _workspace_from_issue(issue)
     output_path = str(materialized_output_path or "").strip() or _nested_get(
         result_payload,
@@ -2007,62 +2013,67 @@ def _upsert_pending_continuation(metadata: dict[str, Any], continuation: dict[st
     return metadata[_PENDING_CONTINUATIONS_METADATA_KEY]
 
 
+def append_continuation(session: Any, continuation: dict[str, Any]) -> str:
+    """Run inside the session mutation that owns this delivery."""
+    from ..types import Message
+
+    session_id = session.id
+    identifier = str(continuation.get("identifier") or continuation.get("id") or "").strip()
+    if not identifier:
+        return "missing_identifier"
+    from ..server.session_lifecycle import _SESSION_DELETE_PENDING
+    if session_id in _SESSION_DELETE_PENDING:
+        return 'session_deleting'
+    metadata = dict(getattr(session, "metadata", {}) or {})
+    messages = list(getattr(session, "messages", []) or [])
+    next_continuation = dict(continuation)
+
+    if _continuation_message_exists(messages, identifier):
+        next_continuation["delivered_at"] = (
+            next_continuation.get("delivered_at") or _utc_now_iso()
+        )
+        next_continuation["delivery_status"] = "delivered"
+        _upsert_pending_continuation(metadata, next_continuation)
+        session.metadata = metadata
+        return "already_delivered"
+
+    # Check inside the SessionManager critical section so a watcher never
+    # appends between a foreground turn claim and that turn's commit.
+    if _session_is_running(session_id):
+        next_continuation["delivery_status"] = "pending"
+        _upsert_pending_continuation(metadata, next_continuation)
+        session.metadata = metadata
+        return "queued"
+
+    message = Message(
+        role="assistant",
+        content=str(next_continuation.get("message") or ""),
+        id=f"msg-async-continuation-{identifier}",
+        presentation="async_completion",
+        metadata={"tool_result_text": next_continuation["tool_result_text"]} if next_continuation.get("tool_result_text") else {},
+        content_blocks=list(next_continuation.get("content_blocks") or []),
+    )
+    messages.append(message)
+    next_continuation["message_id"] = message.id
+    next_continuation["delivered_at"] = _utc_now_iso()
+    next_continuation["delivery_status"] = "delivered"
+    _upsert_pending_continuation(metadata, next_continuation)
+    session.messages = messages
+    session.metadata = metadata
+    session.last_active_at = datetime.now().timestamp()
+    return "delivered"
+
+
 async def _append_or_queue_continuation(
     *,
     session_id: str,
     continuation: dict[str, Any],
 ) -> str:
     from ..session.manager import SessionManager
-    from ..types import Message
 
-    identifier = str(continuation.get("identifier") or continuation.get("id") or "").strip()
-    if not identifier:
+    if not (continuation.get("identifier") or continuation.get("id")):
         return "missing_identifier"
-
-    def _mutate(session: Any) -> str:
-        from ..server.session_lifecycle import _SESSION_DELETE_PENDING
-        if session_id in _SESSION_DELETE_PENDING:
-            return 'session_deleting'
-        metadata = dict(getattr(session, "metadata", {}) or {})
-        messages = list(getattr(session, "messages", []) or [])
-        next_continuation = dict(continuation)
-
-        if _continuation_message_exists(messages, identifier):
-            next_continuation["delivered_at"] = (
-                next_continuation.get("delivered_at") or _utc_now_iso()
-            )
-            next_continuation["delivery_status"] = "delivered"
-            _upsert_pending_continuation(metadata, next_continuation)
-            session.metadata = metadata
-            return "already_delivered"
-
-        # Check inside the SessionManager critical section so a watcher never
-        # appends between a foreground turn claim and that turn's commit.
-        if _session_is_running(session_id):
-            next_continuation["delivery_status"] = "pending"
-            _upsert_pending_continuation(metadata, next_continuation)
-            session.metadata = metadata
-            return "queued"
-
-        message = Message(
-            role="assistant",
-            content=str(next_continuation.get("message") or ""),
-            id=f"msg-async-continuation-{identifier}",
-            presentation="async_completion",
-            metadata={"tool_result_text": next_continuation["tool_result_text"]} if next_continuation.get("tool_result_text") else {},
-            content_blocks=list(next_continuation.get("content_blocks") or []),
-        )
-        messages.append(message)
-        next_continuation["message_id"] = message.id
-        next_continuation["delivered_at"] = _utc_now_iso()
-        next_continuation["delivery_status"] = "delivered"
-        _upsert_pending_continuation(metadata, next_continuation)
-        session.messages = messages
-        session.metadata = metadata
-        session.last_active_at = datetime.now().timestamp()
-        return "delivered"
-
-    result = await SessionManager.mutate(session_id, _mutate)
+    result = await SessionManager.mutate(session_id, lambda session: append_continuation(session, continuation))
     return str(result or "missing_session")
 
 

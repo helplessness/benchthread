@@ -243,8 +243,10 @@ class Turn:
                 dispatching = True
                 receipt, _ = await self.service.submit(self.actor, request, session=context.session_id)
                 key = receipt["execution_id"]
-                return stop(f"{choice.spec['label']}已提交，可在“远程计算”中查看进度。任务号 {key}",
-                            accepted_async=True, execution_id=key, target_server=pair[0], target_tool=pair[1])
+                return stop(f"{choice.spec['label']}已提交，完成后会在这个会话中提醒你。可在“远程计算”查看进度。",
+                            accepted_async=True, execution_id=key, target_server=pair[0], target_tool=pair[1],
+                            identifier=key, identifier_kind="site_execution_id", tracker="station",
+                            status="queued", origin_turn_id=self.origin.get("message_id", ""))
             return ToolResult(title="异步任务", output=json.dumps(result, ensure_ascii=False))
         except Exception as error:
             log.warning("Site Job Protocol %s unavailable (%s)", method, type(error).__name__)

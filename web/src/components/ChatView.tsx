@@ -655,6 +655,15 @@ export default function ChatView(props: ChatViewProps) {
           if (snapshotSynced && latest) {
             const stableNext = mergeAndStabilizeVisibleMessages(currentMessages, latest.messages);
             if (stableNext !== currentMessages) sessionStore.setMessages(stableNext);
+            // The server commits the card and its claimable receipt together.
+            // Adopt the revision only alongside the matching visible history.
+            const metadata = latest.metadata;
+            if (namedSite && metadata?.chat_version && metadata.chat_version !== sessionStore.currentSession()?.metadata?.chat_version
+                && metadata.async_completion_events?.length && ownsSnapshot()) {
+              sessionStore.setSessions(rows => rows.map(row => row.session_id === sessionId
+                ? { ...row, metadata: { ...row.metadata, chat_version: metadata.chat_version,
+                    async_completion_events: metadata.async_completion_events } } : row));
+            }
           }
         }
       } catch (e) {

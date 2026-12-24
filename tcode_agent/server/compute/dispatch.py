@@ -709,6 +709,8 @@ class Dispatcher(Station):
         return self.terminal(lease, state, job.get("reason"), job=job, result=result, executed=executed)
 
     async def run(self):
+        from .completions import notify_sessions
+        notices = asyncio.create_task(notify_sessions(self), name="site-session-notices")
         tasks = set()
         try:
             while self.enabled:
@@ -726,6 +728,7 @@ class Dispatcher(Station):
                 await asyncio.sleep(0.15)
         finally:
             self.enabled = False
+            notices.cancel()
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(notices, *tasks, return_exceptions=True)

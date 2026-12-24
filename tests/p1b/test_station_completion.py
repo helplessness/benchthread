@@ -1,0 +1,136 @@
+"""Use a real station store and the shared session/continuation path. No model or OS secrets."""
+import json
+from functools import partial
+
+import pytest
+
+from test_compute_dispatch import rig, submit_session_job, records_digest
+from test_surface import start
+from test_site_workflows import signed
+from tcode_agent.runtime import async_resume
+from tcode_agent.server import site_identity, site_history
+from tcode_agent.server.compute import completions
+from tcode_agent.session.manager import SessionManager
+from tcode_agent.types import Message, ToolCall, ToolState
+
+
+def bind(s, owner, rig):
+    _, sid = start(s, owner)
+    key = submit_session_job(owner, "chat-" + "a" * 64, sid)
+    portal = s.client().portal
+
+    def append(session):
+        task = ToolCall("mcp_job-protocol-mcp_submit_job", "submitted", {}, state=ToolState.COMPLETED,
+                        metadata={"accepted_async": True, "execution_id": key})
+        session.messages.extend([
+            Message("user", "统计这两个数并解释结果", id="original"),
+            Message("assistant", "已受理", id="answer", parent_id="original", tool_calls=[task]),
+            Message("user", "下一条不相关的问题", id="later"),
+        ])
+        session.metadata["last_turn"] = {"user_message_id": "original", "assistant_message_id": "answer"}
+        return True
+
+    with signed(owner):
+        assert portal.call(SessionManager.mutate, sid, append)
+    rig.run()
+    rig.tick(4)
+    assert rig.rows()[0]["queue_state"] == "done"
+    return key, sid
+
+
+def principal(who):
+    return site_identity.identify(who.client.cookies[site_identity.COOKIE])
+
+
+def test_deliver_resume_once_current_owner_only(rig, monkeypatch):
+    rig.remote = "completed"
+    with rig.server() as s:
+        owner = s.owner()
+        owner.create("other@example.test")
+        peer = s.web("other@example.test")
+        key, sid = bind(s, owner, rig)
+        portal = s.client().portal
+        assert completions._page(rig.svc, 0)[0][1] == key
+        before = [records_digest(p) for p in (rig.station, rig.gateway)]
+        with monkeypatch.context() as p:
+            p.setattr(completions, "_busy", lambda sid: True)
+            with pytest.raises(completions._Busy):
+                portal.call(completions.deliver, rig.svc, key)
+        assert owner.get("async-completions")["events"] == []
+        portal.call(completions.deliver, rig.svc, key)
+        portal.call(completions.deliver, rig.svc, key)
+        [event] = owner.get("async-completions?unread_only=true")["events"]
+        assert event["identifier"] == key and event["can_continue"] and "task_context" not in event
+        assert event["delivery_status"] == "delivered"
+        assert peer.get("async-completions?session_id=" + sid)["events"] == []
+        peer.call(f"async-completions/{event['id']}/read", status=404)
+        peer.call(f"sessions/{sid}/async-completions/read", status=404)
+        peer.call(f"sessions/{sid}/async-completions/{key}/continued", status=404)
+        assert site_identity.job_owner.get() is None
+        with signed(owner):
+            s0 = portal.call(SessionManager.get, sid)
+        assert len([m for m in s0.messages if m.presentation == "async_completion"]) == 1
+        assert site_history.list_outcome(s0, "blocked") == "completed"
+        with pytest.raises(ValueError):
+            async_resume.claim_resume(s0, key, "bad", station_actor=principal(peer))
+        auth = principal(owner)
+        with signed(owner):
+            scope = async_resume.claim_resume(s0, key, "next", station_actor=auth)
+        context = json.loads(async_resume.resume_context_json(scope))
+        assert context["task"]["message_id"] == "original"
+        assert context["station_output"]["data"] == {"sum": 11}
+        with signed(owner), pytest.raises(ValueError, match="already_claimed"):
+            async_resume.claim_resume(s0, key, "duplicate", station_actor=auth)
+        token = async_resume.active_resume.set(scope)
+        try:
+            with pytest.raises(PermissionError):
+                async_resume.assert_submission_allowed("job-protocol-mcp", "submit_job")
+        finally:
+            async_resume.active_resume.reset(token)
+        with signed(owner):
+            portal.call(partial(async_resume.commit_resume, scope, session_id=sid,
+                               tenant_id=owner.tid, user_id=owner.uid, workspace_id="demo"))
+        async_resume.finish_resume(scope, completed=True)
+        owner.call(f"sessions/{sid}/async-completions/{key}/continued")
+        owner.call(f"sessions/{sid}/async-completions/read")
+        portal.call(completions.deliver, rig.svc, key)
+        assert not owner.get("async-completions?unread_only=true")["events"]
+        assert owner.get("async-completions")["events"][0]["continuation_status"] == "continued"
+        assert rig.count("submitTool") == 1
+        assert before == [records_digest(p) for p in (rig.station, rig.gateway)]
+
+
+@pytest.mark.parametrize("state", ["failed", "cancelled"])
+def test_unsuccessful_job_is_a_notification_without_continuation(rig, state):
+    rig.remote = state
+    with rig.server() as s:
+        owner = s.owner()
+        key, sid = bind(s, owner, rig)
+        s.client().portal.call(completions.deliver, rig.svc, key)
+        [event] = owner.get("async-completions")["events"]
+        assert event["status"] == state and not event["can_continue"]
+        with signed(owner), pytest.raises(ValueError, match="result_unavailable"):
+            async_resume.claim_resume(s.client().portal.call(SessionManager.get, sid),
+                                      key, "bad", station_actor=principal(owner))
+
+
+def test_no_delivery_to_a_deleted_or_replaced_origin(rig):
+    rig.remote = "completed"
+    with rig.server() as s:
+        owner = s.owner()
+        key, sid = bind(s, owner, rig)
+        with signed(owner):
+            s.client().portal.call(SessionManager.mutate, sid, lambda session: session.messages.clear())
+        s.client().portal.call(completions.deliver, rig.svc, key)
+        assert not owner.get("async-completions")["events"]
+
+
+def test_continuation_admits_only_a_result_not_new_instructions_or_attachments():
+    key = "exec-" + "e" * 32
+    message = f"继续异步任务 {key}。"
+    request = dict(message=message, async_continuation_id=key)
+    assert completions.is_station_resume(request)
+    assert completions.is_station_resume({"message": message})
+    for extra in (dict(message=message + "\n重提"), dict(async_continuation_id="other"),
+                  dict(site_attachments=[{}]), dict(selected_skills=["a"]), dict(site_task_proof="x")):
+        assert not completions.is_station_resume({**request, **extra})

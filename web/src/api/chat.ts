@@ -459,7 +459,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
   // Use the version of the displayed conversation. Fetching a fresh token
   // for an old tab would silently rebase a send onto somebody else's reply.
   let chatVersion = namedSite ? currentSession?.metadata?.chat_version : undefined;
-  if (namedSite && !chatVersion && !options.async_continuation_id) {
+  if (namedSite && !chatVersion) {
     const fresh = await getSession(sessionId, { bustCache: true });
     if (!fresh?.metadata?.chat_version || fresh.messages.length || sessionStore.messages().length) {
       throw new Error('请重新打开会话并核对草稿后再发送');

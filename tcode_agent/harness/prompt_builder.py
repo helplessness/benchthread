@@ -2300,6 +2300,8 @@ class AgentPromptBuilder:
         resume = active_resume.get()
         if resume and resume.get("site_guard"):
             return await self._continue_site_result(resume)
+        if resume and resume.get("station_check"):
+            await asyncio.to_thread(resume["station_check"])
 
         from ..context.compression.contracts import Owner, Policy
         from ..context.compression.service import CompressionService

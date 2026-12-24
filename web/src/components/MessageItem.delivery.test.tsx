@@ -87,6 +87,32 @@ it('keeps the completion summary, shows short tool text literally and folds long
   }
 });
 
+it('opens the matching station result and only offers to continue a successful job', async () => {
+  const {sessionStore} = await import('../stores/session');
+  const identifier = 'exec-' + 'a'.repeat(32);
+  const card = (state: string) => renderToString(() => <MessageItem message={{
+    id:'msg-async-continuation-' + identifier, role:'assistant', presentation:'async_completion',
+    content:'[Symphony:' + identifier + ']\n文本统计 异步任务已' + state + '。\n结果摘要: 本站已保存 statistics.json',
+  }}/>);
+  expect(card('完成')).not.toContain('查看完整结果');
+  const current = vi.spyOn(sessionStore, 'currentSession').mockReturnValue({
+    metadata: {async_completion_events: [{identifier}]},
+  } as any);
+  try {
+    const success = card('完成');
+    expect(success).toContain('查看完整结果');
+    expect(success).toContain('继续此任务');
+    expect(success).toContain('statistics.json');
+    for (const state of ['失败', '取消']) {
+      const other = card(state);
+      expect(other).toContain('查看任务详情');
+      expect(other).not.toContain('继续此任务');
+    }
+  } finally {
+    current.mockRestore();
+  }
+});
+
 it('offers workspace file actions only for validated paths in the host completion header', () => {
   const card = (path: string) => renderToString(() => <MessageItem message={{
     id:'receipt', role:'assistant', presentation:'async_completion',

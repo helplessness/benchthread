@@ -114,6 +114,10 @@ def permit(path, method, user):
         raise HTTPException(403, "不能读取或代操作其他成员的计划")
     if path == "/api/workdirs" or path in {"/api/sessions", "/api/sessions/bootstrap"}:
         return
+    if path == "/api/async-completions" and read:
+        return
+    if method == "POST" and re.fullmatch(r"/api/async-completions/(?:read-all|async-[a-f0-9]{32}/read)", path):
+        return
     if path.startswith("/api/workdirs/"):
         _require_capability(not path.endswith("/purge"))
         return
@@ -124,6 +128,7 @@ def permit(path, method, user):
             read and re.fullmatch(r"(?:|delete-status|side-chats|model-calls|chat-receipts/[a-zA-Z0-9._:-]{1,160}|archived-(?:events|revisions)(?:/\d+)?)", suffix)
             or method in {"PATCH", "DELETE"} and not suffix and path.count("/") == 3
             or method == "POST" and re.fullmatch(r"(?:un)?archive|archived-revisions/\d+/restore", suffix)
+            or method == "POST" and re.fullmatch(r"async-completions/(?:read|exec-[0-9a-f]{32}/continued)", suffix)
         )
         return
     if path.startswith(("/api/files", "/api/media/")):

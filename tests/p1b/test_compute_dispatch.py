@@ -1242,8 +1242,11 @@ def test_repeated_nonempty_gets_never_progress_and_chat_never_dispatches(rig):
         a.call("symphony/local-issue", "DELETE", 422)
         a.call("symphony/local-issue", "DELETE", 503, id=key)
         assert counts == rig.events and first == [records_digest(p) for p in (rig.station, rig.gateway)]
-        for path in ("async-completions", "notifications"):
-            a.get(path, 403)
+        # Only a genuine chat submission can deliver a notification. Inspecting
+        # an independent job via HTTP must not create an event or dispatch work.
+        assert a.get("async-completions") == {"events": [], "unread_count": 0}
+        a.get("notifications", 403)
+        assert counts == rig.events and first == [records_digest(p) for p in (rig.station, rig.gateway)]
         print("P4_STATION_GET", json.dumps(dict(repeats=5, hashes=first, downstream_delta=0)))
     with rig.server(TCODE_SITE_PROFILE="chat") as s:
         assert rig.svc is None

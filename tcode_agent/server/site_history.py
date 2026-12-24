@@ -187,9 +187,17 @@ def list_outcome(session, outcome=None):
     metadata = session.metadata or {}
     if outcome is None:
         outcome, _ = TaskRuntimeStore._session_outcome_context(metadata)
-    if not configured() or outcome != "blocked":
+    if not configured():
         return outcome
     turn = metadata.get("last_turn")
+    if isinstance(turn, dict) and turn.get("user_message_id"):
+        for event in reversed(metadata.get("async_completion_events") or []):
+            if (isinstance(event, dict) and event.get("origin_turn_id") == turn["user_message_id"]
+                    and re.fullmatch(r"exec-[0-9a-f]{32}", str(event.get("identifier") or ""))
+                    and event.get("status") in {"completed", "failed", "cancelled"}):
+                return event["status"]
+    if outcome != "blocked":
+        return outcome
     extra = turn.get("extra") if isinstance(turn, dict) else None
     validation = extra.get("outcome_validation") if isinstance(extra, dict) else None
     if (not isinstance(validation, dict) or validation.get("validator") != "terminal_fallback"

@@ -1,4 +1,3 @@
-import { namedSite } from '../siteSession';
 import { sanitizeVisibleMessages, type Message } from '../stores/session';
 import { invalidateSessionGetCache, resetShortLivedGetCache, withShortLivedGetCache } from './cache';
 import type {
@@ -77,7 +76,6 @@ export async function listAsyncCompletions(options: {
   sessionId?: string;
   unreadOnly?: boolean;
 } = {}): Promise<{ events: AsyncCompletionEvent[]; unread_count: number }> {
-  if (namedSite) return { events: [], unread_count: 0 };
   const params = new URLSearchParams();
   if (options.sessionId) params.set('session_id', options.sessionId);
   if (options.unreadOnly) params.set('unread_only', 'true');

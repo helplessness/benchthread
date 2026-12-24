@@ -329,13 +329,21 @@ async def websocket_chat(websocket: WebSocket):
                     "code": "session_unavailable", "request_id": request.get("request_id"),
                 })
                 continue
+            from .compute.completions import is_station_resume
+            station_actor = getattr(websocket.state, "site_principal", None)
+            requested_resume = request.get("async_continuation_id") or async_continuation_identifier(
+                str(request.get("message") or ""))
+            station_resume = station_actor and requested_resume and is_station_resume(request)
+            if station_actor and requested_resume and not station_resume:
+                await websocket.send_json({"type": "async_resume_rejected", "session_id": sid,
+                                           "error": "请在原会话的任务卡中继续。", "done": True})
+                continue
             if not background_allowed() and (
                 (request.get("selected_skills") and not site_history.basic_project_reads())
                 or request.get("use_swarms") or request.get("route_symphony_on_mcp_tool")
                 or request.get("runtime_id") not in (None, "", "tcode-native")
                 or request.get("scheduler_mode") not in (None, "", "supervisor")
-                or request.get("async_continuation_id")
-                or async_continuation_identifier(str(request.get("message") or ""))
+                or (requested_resume and not station_resume)
                 or request.get("workflow_run_id") or request.get("goal_mode")
             ):
                 await websocket.send_json({"type": "error", "code": "capability_disabled",
@@ -659,8 +667,7 @@ async def websocket_chat(websocket: WebSocket):
                 await websocket.send_json(data)
                 await websocket.close(code=1000)
 
-            if (not cancelling and getattr(websocket.state, "site_principal", None)
-                    and not request.get("async_continuation_id")):
+            if not cancelling and station_actor:
                 if selected_skills:
                     from ..skill import site_catalog
                     allowed = await asyncio.to_thread(site_catalog.active, resource_workdir, requested_agent_name)
@@ -792,6 +799,9 @@ async def websocket_chat(websocket: WebSocket):
                         resume_scope = await claim_site_result(
                             websocket, workspace_context, resource_persisted, resume_identifier,
                             client_request_id, request.get("site_task_proof"))
+                    elif station_resume:
+                        resume_scope = await asyncio.to_thread(claim_resume, resource_persisted,
+                            resume_identifier, client_request_id, station_actor=station_actor)
                     else:
                         resume_scope = claim_resume(resource_persisted, resume_identifier, client_request_id)
                     resume_token = active_resume.set(resume_scope)

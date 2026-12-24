@@ -120,17 +120,21 @@ _ACCEPTED_WORK_HINT = (
 def _ordinary_queue_receipt(agent, call, result):
     """Only durable submission receipts; status queries and review requests are not receipts."""
     meta = result.metadata or {}
+    local = (meta.get("tracker") == "sqlite" and meta.get("identifier_kind") == "local_acceptance_id"
+             and str(meta.get("identifier") or "").startswith("LOCAL-"))
+    station = (meta.get("tracker") == "station" and meta.get("identifier_kind") == "site_execution_id"
+               and call.tool_name == "mcp_job-protocol-mcp_submit_job"
+               and meta.get("identifier") == meta.get("execution_id")
+               and re.fullmatch(r"exec-[0-9a-f]{32}", str(meta.get("execution_id") or "")))
     if (
         call.tool_name
         not in {
             "mcp_job-protocol-mcp_submit_job",
             f"mcp_{meta.get('routed_server')}_{meta.get('routed_tool')}",
         }
-        or meta.get("tracker") != "sqlite"
+        or not (local or station)
         or result.error
         or not meta.get("accepted_async")
-        or meta.get("identifier_kind") != "local_acceptance_id"
-        or not str(meta.get("identifier") or "").startswith("LOCAL-")
         or meta.get("status") not in {"queued", "deduped"}
         or str(meta.get("duplicate_state") or "").lower()
         in {"done", "closed", "completed", "failed", "cancelled", "canceled", "terminated"}

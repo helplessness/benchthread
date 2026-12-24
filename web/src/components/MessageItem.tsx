@@ -310,6 +310,15 @@ function HumanReviewRequiredCard(props: { alert: HumanReviewAlert }) {
 function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolText?: string; goalReceipt?: string }) {
   const [submitting, setSubmitting] = createSignal(false);
   const [notice, setNotice] = createSignal('');
+  const stationResult = () => /^exec-[a-f0-9]{32}$/.test(props.alert.identifier)
+    && sessionStore.currentSession()?.metadata?.async_completion_events?.some(
+      (event: {identifier?: string}) => event.identifier === props.alert.identifier);
+  const openResult = () => {
+    const session = sessionStore.currentSession();
+    if (session && stationResult()) window.dispatchEvent(new CustomEvent('tcode-open-goal-result', {
+      detail: {sessionId: session.session_id, workspaceId: session.workspace_id, id: props.alert.identifier},
+    }));
+  };
   const continuationAvailable = createMemo(() => !props.goalReceipt && props.alert.status === 'completed');
   const alreadyContinued = createMemo(() =>
     isAsyncJobAlreadyContinued(props.alert.identifier)
@@ -434,7 +443,9 @@ function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolTex
               异步任务{props.alert.status === 'failed' ? '失败' : props.alert.status === 'cancelled' ? '取消' : '完成'}
             </span>
             <Show when={receiptTitle()}><span class={`break-all text-sm font-semibold ${tone().text}`}>{receiptTitle()}</span></Show>
-            <span class={`break-all text-xs ${tone().soft}`}>{hideTargetId(props.alert.identifier)}</span>
+            <Show when={!stationResult()}>
+              <span class={`break-all text-xs ${tone().soft}`}>{hideTargetId(props.alert.identifier)}</span>
+            </Show>
           </div>
           <Show when={displaySummary()}>
             <div class={`mt-2 whitespace-pre-line text-sm ${tone().soft}`}>{displaySummary()}</div>
@@ -462,7 +473,12 @@ function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolTex
           </Show>
 
           <div class="mt-3 flex flex-wrap gap-2 text-xs">
-            <Show when={props.alert.state}>
+            <Show when={stationResult()}>
+              <button type="button" onClick={openResult} class={`rounded-lg border px-2.5 py-1 ${tone().chip}`}>
+                {props.alert.status === 'completed' ? '查看完整结果' : '查看任务详情'}
+              </button>
+            </Show>
+            <Show when={props.alert.state && !stationResult()}>
               <span class={`rounded-lg border px-2.5 py-1 ${tone().chip}`}>
                 状态: <span class="font-mono">{props.alert.state}</span>
               </span>
@@ -493,7 +509,7 @@ function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolTex
           <button
             class={`inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-xl border px-3 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${tone().button}`}
             disabled={!sessionStore.currentSessionId() || submitting() || alreadyContinued() || foregroundBusy()}
-            title={foregroundBusy() ? '当前问题回答结束后才能创建新的异步结果处理轮次' : ''}
+            title={foregroundBusy() ? '请等待当前回答结束' : stationResult() ? '用原任务结果和本站小型文本报告继续分析，不会重新计算' : ''}
             onClick={continueAsyncJob}
           >
             {submitting() ? '处理中...' : alreadyContinued() ? '已继续' : foregroundBusy() ? '等待当前回答' : tone().label}
