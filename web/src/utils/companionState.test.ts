@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { includeCompanion, isCompanionView, parseCompanionState, restoreSideChatTabs, settingsOnlyCompanionState } from './companionState';
+import { includeCompanion, isCompanionView, parseCompanionState, restoreSideChatTabs, settingsOnlyCompanionState, workspaceCompanions } from './companionState';
 
 describe('companion tab state', () => {
+  it('scopes message previews to the original chat without dropping project files or unrelated tabs', () => {
+    const message = 'preview:ester.sdf#' + encodeURIComponent(JSON.stringify({message_id:'m1'}));
+    const shared = 'preview:ester.sdf#' + encodeURIComponent(JSON.stringify({ref:{version:'one'}}));
+    const saved = parseCompanionState(JSON.stringify({tabs:['assets', shared, message, 'sidechat:s1'], active:message,
+      closed:[message.replace('ester.sdf', 'ring.pdb'), 'preview:lab%23a.sdf','sidechat:s2']}));
+    expect(workspaceCompanions(saved)).toEqual({tabs:['assets', shared], active:shared, closed:['preview:lab%23a.sdf']});
+    expect(saved.active).toBe(message);
+  });
   it('keeps distinct previews in order when opening, reselecting and restoring tabs', () => {
     const first = includeCompanion(['assets'], 'preview:a%2Fdata.csv');
     const both = includeCompanion(first, 'preview:b%2Fdata.csv');

@@ -62,6 +62,7 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
   const workspace = createMemo(() => props.workspaceId);
   const workdir = createMemo(() => props.workdir);
   const source = createMemo(() => props.siteFile);
+  const origin = props.siteFile && 'message_id' in props.siteFile ? sessionStore.currentSessionId() : undefined;
   const session = createMemo(() => source() && namedSite ? sessionStore.currentSessionId() : '');
   const generation = createMemo(() => session() ? sessionStore.currentSession()?.metadata?.workspace_generation : 0);
   createEffect(on([selectedPath, workspace, workdir, source, session, generation, retry],
@@ -72,7 +73,7 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
     setTruncated(false);
     setLoading(false);
     setPersonal(); setSaving(false); setSaveError('');
-    if (!selected) return;
+    if (!selected || (origin && origin !== sessionId)) return;
     setLoading(true);
     try {
       if (target) {

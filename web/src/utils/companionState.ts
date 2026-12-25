@@ -34,6 +34,20 @@ export function restoreSideChatTabs(state: CompanionState, ids: string[], prefer
   return {...state, tabs, active, closed: state.closed.filter(tab => !isSideChatView(tab))};
 }
 
+// A reply's filename is resolved using its originating message. Its tab
+// may be restored by that chat's SessionPlaces, never by another chat.
+export function isMessagePreview(view: CompanionView) {
+  if (!view.startsWith('preview:') || !view.includes('#')) return false;
+  try {
+    return !JSON.parse(decodeURIComponent(view.split('#')[1]))?.ref;
+  } catch { return true; }
+}
+
+export function workspaceCompanions(state: CompanionState): CompanionState {
+  const keep = (view: CompanionView) => !isMessagePreview(view);
+  return restoreSideChatTabs({...state, tabs: state.tabs.filter(keep), closed: state.closed.filter(keep)}, []);
+}
+
 export function isCompanionView(value: unknown): value is CompanionView {
   if (typeof value !== 'string') return false;
   if (/^plugin:[a-z0-9._-]+:[a-z0-9_-]+$/.test(value)) return true;

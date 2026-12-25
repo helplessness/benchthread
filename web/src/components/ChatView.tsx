@@ -1,4 +1,5 @@
 import { namedSite } from '../siteSession';
+import { createChatTurnRows } from '../utils/chatTurnRows';
 import { BenchThreadMark, StudioGlyph } from './StudioGlyph';
 import { ModelCallDetails } from './ModelCallDetails';
 import ResearchActionCard from './ResearchActionCard';
@@ -330,6 +331,7 @@ export default function ChatView(props: ChatViewProps) {
   const researchWorkspace = createMemo(() => sessionWorkspaceId(currentSession()));
   const pageVisible = createPageVisibleSignal();
   const presentedTurns = () => props.turns;
+  const turnRows = createChatTurnRows(presentedTurns);
   const unreadReply = createMemo(() => unreadReplyId(currentSession()));
   createEffect(() => {
     const replyId = unreadReply();
@@ -760,10 +762,10 @@ export default function ChatView(props: ChatViewProps) {
         }
       >
         <div ref={setMessageListElement} class="main-chat-transcript mx-auto flex w-full max-w-6xl flex-col gap-4 py-2">
-          <For each={presentedTurns().map((turn) => turn.key)}>
+          <For each={turnRows.keys()}>
             {(key) => {
-              // Keep the container mounted while streamed message objects change.
-              const turn = () => presentedTurns().find((item) => item.key === key)!;
+              const turn = turnRows.row(key);
+              if (!turn) return null;
               return <MainChatTurn turn={turn()} latestAssistantMessageId={latestAssistantMessageId()}/>;
             }}
           </For>

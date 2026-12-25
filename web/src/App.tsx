@@ -33,7 +33,7 @@ import RunDirectory from './components/RunDirectory';
 import { presentChatTurns } from './utils/chatPresentation';
 import { isCollaborationPage, studioPageFromHash, studioPages, type StudioPage } from './utils/studioLayout';
 import type { ResearchFocus } from './utils/wikiNavigation';
-import { includeCompanion, isSideChatView, parseCompanionState, restoreSideChatTabs, type CompanionView } from './utils/companionState';
+import { includeCompanion, isMessagePreview, isSideChatView, parseCompanionState, restoreSideChatTabs, workspaceCompanions, type CompanionView } from './utils/companionState';
 import type { CollaborationTab } from './components/CollaborationPanel';
 import { addSmartReference, composerDrafts, composerKey } from './stores/composer';
 import { readSideChatSelection, saveSideChatSelection, sideChatDraftKey } from './utils/sideChat';
@@ -325,7 +325,7 @@ export default function App(props: AppProps) {
   createEffect(on(companionStorageKey, key => {
     if (!key || key === restoredCompanionScope) return;
     const saved = parseCompanionState(workspaceStorage().getItem(key), page => page !== 'settings');
-    const unrelated = restoreSideChatTabs(saved, []);
+    const unrelated = workspaceCompanions(saved);
     restoredCompanionScope = key;
     setCompanionTabs(unrelated.tabs); setCompanionView(unrelated.active); setClosedCompanionTabs(unrelated.closed);
   }));
@@ -337,7 +337,7 @@ export default function App(props: AppProps) {
     const state = {
       tabs: companionTabs(), active: companionView(), closed: closedCompanionTabs(),
     };
-    const stored = restoreSideChatTabs(state, []);
+    const stored = workspaceCompanions(state);
     workspaceStorage().setItem(key, JSON.stringify(stored));
   });
   const [workflowAlertRuns, setWorkflowAlertRuns] = createSignal<WorkflowRun[] | null>(null);
@@ -353,7 +353,8 @@ export default function App(props: AppProps) {
   createEffect(on(() => JSON.stringify([identity(), currentWorkspaceId(), sessionStore.currentSessionId(), places.key()]), () => {
     const id = sessionStore.currentSessionId() || '';
     const previous = panelPlaces.get(places.key());
-    const restored = restoreSideChatTabs({tabs: companionTabs(), active: companionView(), closed: closedCompanionTabs()}, []);
+    const leavingPreview = isMessagePreview(companionView());
+    const restored = workspaceCompanions({tabs: companionTabs(), active: companionView(), closed: closedCompanionTabs()});
     // Return to this conversation's tab without replacing other open files.
     const desired = previous?.view;
     let active = restored.active;
@@ -381,7 +382,7 @@ export default function App(props: AppProps) {
     if (previous && previous.visible !== inspectorVisible()) {
       if (previous.visible) setInspectorRequest(value => value + 1);
       else setInspectorCloseRequest(value => value + 1);
-    } else if (!previous && (isPreviewView(active) || isPaperPreviewView(active) || active === 'page:research')) {
+    } else if (!previous && (leavingPreview || isPreviewView(active) || isPaperPreviewView(active) || active === 'page:research')) {
       setInspectorCloseRequest(value => value + 1);
     }
     setRestoredPanelKey(places.key());
