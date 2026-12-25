@@ -17,6 +17,7 @@ import uuid
 import os
 import re
 import socket
+import stat
 import subprocess
 import weakref
 import zipfile
@@ -7502,6 +7503,31 @@ async def _refresh_runtime_providers():
 class ImmutableStaticFiles(StaticFiles):
     """Serve Vite's content-hashed assets with long-lived browser caching."""
 
+    def __init__(self, *, directory, previous=None):
+        super().__init__(directory=directory)
+        self.previous = None
+        if previous:
+            root = Path(previous)
+            if not root.is_absolute() or root.is_symlink() or not root.is_dir():
+                raise ValueError("Expected an absolute directory of previous public Web assets")
+            self.previous = root.resolve(strict=True)
+
+    def lookup_path(self, path):
+        selected, info = super().lookup_path(path)
+        # Retain the preceding release's lazy imports for tabs kept open during
+        # a rolling deployment. Never fall back for HTML, vendor paths or APIs.
+        if info is None and self.previous and re.fullmatch(
+            r"[A-Za-z0-9_][-A-Za-z0-9_.]*-[A-Za-z0-9_-]{8}\.(?:js|css|woff2?|ttf)", path
+        ):
+            candidate = self.previous / path
+            try:
+                public = candidate.lstat()
+                if stat.S_ISREG(public.st_mode):
+                    return str(candidate), public
+            except OSError:
+                pass
+        return selected, info
+
     async def __call__(self, scope, receive, send):
         # Only compress public, immutable bundles. A resumed range must still
         # address the exact bytes of the original file. Never wrap API streams.
@@ -7627,7 +7653,10 @@ source_web_dist = Path(__file__).parent.parent.parent / "web" / "dist"
 packaged_web_dist = Path(__file__).parent / "static"
 frontend_dist = source_web_dist if (source_web_dist / "index.html").is_file() else packaged_web_dist
 if (frontend_dist / "assets").is_dir():
-    app.mount("/assets", ImmutableStaticFiles(directory=frontend_dist / "assets"), name="assets")
+    app.mount("/assets", ImmutableStaticFiles(
+        directory=frontend_dist / "assets",
+        previous=os.getenv("TCODE_PREVIOUS_WEB_ASSETS") if os.getenv("TCODE_SITE_MODE") else None,
+    ), name="assets")
 if (frontend_dist / "vendor").is_dir():
     app.mount("/vendor", ImmutableStaticFiles(directory=frontend_dist / "vendor"), name="viewer-vendor")
 

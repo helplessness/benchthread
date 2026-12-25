@@ -22,3 +22,36 @@ def test_large_hashed_assets_on_slow_connections(tmp_path):
         assert resume.status_code == 206 and "content-encoding" not in resume.headers
         assert resume.content == source[123:4568]
         assert client.get("/other.js").status_code == 404
+
+
+def test_previous_public_chunks_allow_pinned_panels_without_falling_back_to_old_html(tmp_path):
+    import pytest
+
+    current, previous = tmp_path / "assets", tmp_path / "previous"
+    current.mkdir()
+    previous.mkdir()
+    (previous / "Panel-0Hbv0_zA.js").write_bytes(b"old chunk")
+    (previous / "new-12345678.css").write_bytes(b"prior")
+    (current / "new-12345678.css").write_bytes(b"latest")
+    (previous / "index.html").write_bytes(b"old html")
+    (previous / "index.js").write_bytes(b"unhashed")
+    (previous / "index-12345678.map").write_bytes(b"sourcemap")
+    (previous / "link-12345678.js").symlink_to(previous / "index.html")
+    (previous / "sub").mkdir()
+    (previous / "sub" / "Panel-12345678.js").write_bytes(b"other")
+    with pytest.raises(ValueError):
+        ImmutableStaticFiles(directory=current, previous="relative")
+    app = FastAPI()
+    app.mount("/assets", ImmutableStaticFiles(directory=current, previous=previous))
+    with TestClient(app) as client:
+        chunk = client.get("/assets/Panel-0Hbv0_zA.js")
+        assert chunk.content == b"old chunk" and "immutable" in chunk.headers["cache-control"]
+        assert client.get("/assets/new-12345678.css").content == b"latest"
+        for path in ("index.html", "index.js", "index-12345678.map", "link-12345678.js", "sub/Panel-12345678.js"):
+            assert client.get("/assets/" + path).status_code == 404
+        assert client.get("/api/Panel-0Hbv0_zA.js").status_code == 404
+        assert client.post("/assets/Panel-0Hbv0_zA.js").status_code == 405
+    isolated = FastAPI()
+    isolated.mount("/assets", ImmutableStaticFiles(directory=current))
+    with TestClient(isolated) as client:
+        assert client.get("/assets/Panel-0Hbv0_zA.js").status_code == 404
