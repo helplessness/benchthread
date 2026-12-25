@@ -454,7 +454,7 @@ export default function ChatView(props: ChatViewProps) {
     followedTop = undefined;
     // Local diagram disclosures/forms can resize the last message. Reading or
     // editing them is explicit intent to keep position, even at the chat bottom.
-    if (event.target instanceof Element && event.target.closest('.intelligent-canvas, .smart-results, .sent-smart-ref')) {
+    if (event.target instanceof Element && event.target.closest('.intelligent-canvas, .smart-results, .sent-smart-ref, [data-mcp-app]')) {
       setUserScrolledUp(true);
     }
   };

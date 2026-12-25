@@ -187,9 +187,10 @@ export default function McpAppHost(props: McpAppHostProps) {
     },
   );
 
-  // A rejected Solid resource throws when read. Check error first so a stale
-  // historical App shows its fallback instead of interrupting chat rendering.
-  const availableResource = () => resource.error ? undefined : resource();
+  // Reading a pending resource suspends the whole card. Keep the host mounted
+  // during the first request so the initial scroll targets the real card.
+  const availableResource = () => resource.loading || resource.error ? undefined : resource();
+  const viewportLimit = 'min(65dvh, max(160px, calc(100dvh - var(--chat-bottom-clearance, 0px) - 100px)))';
 
   const connectBridge = async (frame: HTMLIFrameElement) => {
     const hosted = availableResource();
@@ -354,7 +355,7 @@ export default function McpAppHost(props: McpAppHostProps) {
   return (
     <Show when={!props.block.async_task || opened()} fallback={
       <button type="button" class="inline-flex items-center gap-1.5 rounded-lg border border-[var(--tcode-border-strong)] bg-[var(--tcode-surface)] px-3 py-1.5 text-sm font-medium text-[var(--tcode-text)] hover:bg-[var(--tcode-surface-muted)]"
-        title="只读查看此任务的结果，不会重新计算" onClick={expand}>
+        data-mcp-app title="只读查看此任务的结果，不会重新计算" onClick={expand}>
         <svg aria-hidden="true" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
           <path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10" />
         </svg>
@@ -362,7 +363,7 @@ export default function McpAppHost(props: McpAppHostProps) {
       </button>
     }>
     <div
-      ref={card}
+      ref={card} data-mcp-app
       class={`scroll-mt-2 overflow-hidden rounded-2xl bg-[var(--tcode-surface)] ${
         availableResource()?.resourceMeta.prefersBorder === false
           ? 'border border-transparent'
@@ -410,7 +411,8 @@ export default function McpAppHost(props: McpAppHostProps) {
       <Show
         when={availableResource()}
         fallback={(
-          <div class="px-4 py-4 text-sm text-[var(--tcode-text-muted)]" role={resource.error ? 'alert' : 'status'}>
+          <div class="px-4 py-4 text-sm text-[var(--tcode-text-muted)]" role={resource.error ? 'alert' : 'status'}
+            style={{ height: props.block.async_task && resource.loading ? viewportLimit : undefined }}>
             {resource.error
               ? `${props.block.fallback}（${resource.error.message}）`
               : '正在加载交互界面…'}
@@ -421,7 +423,7 @@ export default function McpAppHost(props: McpAppHostProps) {
         )}
       >
         {(hosted) => (
-          <div class="overflow-auto border-t border-[var(--tcode-border)]" style={{ 'max-height': '65dvh' }}>
+          <div class="overflow-auto border-t border-[var(--tcode-border)]" style={{ 'max-height': viewportLimit }}>
           <div class="relative overflow-hidden" style={{height: `${height() * scale()}px`}}>
           <iframe
             title="交互式分析界面"
