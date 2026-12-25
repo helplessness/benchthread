@@ -1,7 +1,7 @@
 import { workspaceStorage, namedSite, installedOwner, siteName, tellShell } from '../siteSession';
 import { toolDisplayLabel } from '../utils/userFacingLabels';
 import FeedbackDialog, { confirmAction, showFeedback } from './FeedbackDialog';
-import { confirmClear, confirmTrash, WorkspaceHeading } from './WorkspaceMenu';
+import { confirmClear, confirmTrash, WorkspaceHeading, WorkspaceTrash } from './WorkspaceMenu';
 import WorkspaceBatchDialog from './WorkspaceBatchDialog';
 import FolderIcon from './FolderIcon';
 import { useClientPlatform } from '../clientPlatform';
@@ -318,6 +318,7 @@ export default function SessionList(props: SessionListProps) {
     menuHost.addEventListener('scroll', closeContextMenu, true);
     window.addEventListener('blur', closeContextMenu);
     void loadSessions();
+    void poll('deleted', refreshDeleted);
     void poll('usage', loadUsageSummary);
     onCleanup(() => {
       disposed = true;
@@ -358,12 +359,16 @@ export default function SessionList(props: SessionListProps) {
     deletingWorkdirName() || purgingWorkdirName() || restoringWorkdirName(),
   );
 
+  let trashRequest = 0;
+  const recoverable = createMemo(() => deletedWorkdirs().filter(item => item.status === 'deleted'
+    && item.files_present && !workdirs().some(active => active.name === item.workspace_id)));
+  const refreshDeleted = async () => {
+    const current = ++trashRequest;
+    const deleted = await getDeletedWorkdirs();
+    if (!disposed && trashRequest === current) setDeletedWorkdirs(deleted);
+  };
   const refreshWorkdirs = async () => {
-    const [items, deleted] = await Promise.all([
-      props.refreshDirectory(),
-      getDeletedWorkdirs(),
-    ]);
-    setDeletedWorkdirs(deleted);
+    const [items] = await Promise.all([props.refreshDirectory(), refreshDeleted()]);
     return items;
   };
 
@@ -472,7 +477,10 @@ export default function SessionList(props: SessionListProps) {
       await loadSessions();
       setSelectedWorkdirName(name || current[0]?.name || '');
     } catch (e) {
-      setWorkdirError(e instanceof Error ? e.message : '恢复 Workspace 失败');
+      const reason = e instanceof Error ? e.message : '恢复工作区失败';
+      if (showWorkdirModal()) setWorkdirError(reason);
+      else await showFeedback(reason);
+      await refreshDeleted().catch(() => undefined);
     } finally {
       setRestoringWorkdirName('');
     }
@@ -1164,6 +1172,13 @@ export default function SessionList(props: SessionListProps) {
             </section>;}}</For>
           </div>
         </Show>
+        <Show when={!filtering()}>
+          <WorkspaceTrash items={recoverable()}
+            label={item => workspacePreferences().names['id:' + item.workspace_id] || item.display_name || item.workspace_id}
+            original={item => item.display_name || item.workspace_id}
+            disabled={workspaceMutationActive() || !!clearingWorkspace()}
+            restore={item => void handleRestoreWorkdir(item.workspace_id)}/>
+        </Show>
         </Show>
         {sources?.stations(sessionSearch, sessionFilter, stationRow, grouped)}
       </div>
@@ -1386,7 +1401,7 @@ export default function SessionList(props: SessionListProps) {
               <Show when={manageWorkdirs() && deletedWorkdirs().length > 0}>
                 <div class="space-y-2">
                   <div class="flex items-center justify-between text-xs text-[#9faeb7]">
-                    <span>回收站与残留</span>
+                    <span>{namedSite ? '已删除工作区' : '已删除工作区与残留'}</span>
                     <span>{deletedWorkdirs().length} 个工作区</span>
                   </div>
                   <div class="max-h-40 overflow-y-auto rounded-lg border border-[#3a3030] bg-[#120f10]">
@@ -1411,7 +1426,7 @@ export default function SessionList(props: SessionListProps) {
                                     : '文件和历史仍保留'}
                             </div>
                           </div>
-                          <Show when={dir.status === 'deleted' || dir.status === 'deleting'}>
+                          <Show when={dir.status === 'deleted' || (!namedSite && dir.status === 'deleting')}>
                             <button
                               type="button"
                               class="inline-flex h-8 shrink-0 items-center justify-center rounded border border-[#303539] px-2.5 text-xs text-[#9faeb7] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff] disabled:opacity-50"
@@ -1422,6 +1437,7 @@ export default function SessionList(props: SessionListProps) {
                               {restoringWorkdirName() === dir.workspace_id ? '恢复中...' : '恢复'}
                             </button>
                           </Show>
+                          <Show when={!namedSite}>
                           <Show
                             when={dir.status === 'deleting'}
                             fallback={(
@@ -1453,6 +1469,7 @@ export default function SessionList(props: SessionListProps) {
                             >
                               {deletingWorkdirName() === dir.workspace_id ? '删除中...' : '重试删除'}
                             </button>
+                          </Show>
                           </Show>
                         </div>
                       )}

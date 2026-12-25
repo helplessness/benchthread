@@ -47,12 +47,16 @@ export function watchWorkspaceMenus(host: HTMLElement) {
     const height = panel.scrollHeight + 2;
     const below = Math.max(0, bottom - anchor.bottom - 4);
     const above = Math.max(0, anchor.top - top - 4);
-    const up = below < height && above > below;
-    menu.dataset.menuSide = up ? 'up' : 'down';
-    panel.style.maxHeight = `${up ? above : below}px`;
-    // Details and summary share the same origin, even inside translated groups.
+    const side = height > Math.max(above, below);
+    const y = side ? Math.max(top, Math.min(anchor.top - height / 2, bottom - height))
+      : below >= height ? anchor.bottom + 4 : anchor.top - height - 4;
+    const x = (side ? anchor.left - 4 : anchor.right) - width;
+    // In the middle of the list, use the space beside the trigger so
+    // destructive actions don't disappear below a second scrollbar.
     const owner = menu.getBoundingClientRect();
-    panel.style.left = `${Math.max(left, Math.min(anchor.right - width, right - width)) - owner.left}px`;
+    panel.style.maxHeight = String(Math.max(0, bottom - top)) + 'px';
+    panel.style.top = String(y - owner.top) + 'px';
+    panel.style.left = String(Math.max(left, Math.min(x, right - width)) - owner.left) + 'px';
   };
   const update = () => host.querySelectorAll<HTMLDetailsElement>('.session-workspace-menu[open]').forEach(position);
   const toggle = (event: Event) => {
@@ -60,7 +64,7 @@ export function watchWorkspaceMenus(host: HTMLElement) {
       if (event.target.open) {
         host.querySelectorAll<HTMLDetailsElement>('.session-workspace-menu[open]').forEach(other=>{if(other!==event.target)other.open=false;});
         position(event.target);
-      } else delete event.target.dataset.menuSide;
+      }
     }
   };
   const observer = new ResizeObserver(update);

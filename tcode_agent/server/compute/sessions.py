@@ -211,7 +211,7 @@ def require_session_idle(session):
     require_sessions_idle(session.tenant_id, session.user_id, [session.id])
 
 
-def require_sessions_idle(tenant, user, session_ids):
+def require_sessions_idle(tenant, user, session_ids, *, busy_status=409):
     """Check the entire selection in one read, before scheduling its first deletion."""
     from ...maintenance.runtime import current
 
@@ -230,7 +230,7 @@ def require_sessions_idle(tenant, user, session_ids):
     except (Rejected, OSError, sqlite3.Error):
         raise HTTPException(503, "暂时无法核对会话任务，请稍后再试") from None
     if active:
-        raise HTTPException(409, "会话还有未结束的计算，请在任务看板中取消或等待完成后再删除")
+        raise HTTPException(busy_status, "会话还有未结束的计算，请在任务看板中取消或等待完成后再删除")
 
 
 def dismiss_issue(actor, payload):

@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, For, Show } from 'solid-js';
 import type { DeletedWorkdirItem, WorkdirItem } from '../api/workdirs';
 import { batchActions, batchCandidates, runWorkspaceBatch, type BatchAction, type BatchItem } from '../utils/workspaceBatch';
 import FeedbackDialog from './FeedbackDialog';
+import { namedSite } from '../siteSession';
 
 const hints = {
   trash: '将停止运行中的任务并移除沙盒容器。文件和会话历史保留，可从回收站恢复。',
@@ -25,9 +26,10 @@ export default function WorkspaceBatchDialog(props: {
   const [progress, setProgress] = createSignal(0);
   const [result, setResult] = createSignal<Awaited<ReturnType<typeof runWorkspaceBatch>>>();
   const [refreshFailed, setRefreshFailed] = createSignal(false);
-  const actions = Object.keys(batchActions) as BatchAction[];
+  // Named sites support moving to trash and restoring. Purge remains local.
+  const actions: BatchAction[] = namedSite ? ['trash', 'restore'] : Object.keys(batchActions) as BatchAction[];
   const options = createMemo(() => actions.map(key => ({
-    key, items: batchCandidates(key, props.active, props.deleted),
+    key, items: batchCandidates(key, props.active, namedSite ? props.deleted.filter(d => d.status === 'deleted') : props.deleted),
   })));
   const rows = createMemo(() => {
     const term = query().trim().toLowerCase();
@@ -99,7 +101,7 @@ export default function WorkspaceBatchDialog(props: {
           <For each={review()}>{item => <div class="break-all py-1">{item.label}</div>}</For>
         </div>
       </Show>
-      <div class="my-3 text-sm leading-6">{hints[action()]}</div>
+      <div class="my-3 text-sm leading-6">{namedSite && action() === 'trash' ? '文件和会话会保留。运行中或已锁定的工作区不能删除。' : hints[action()]}</div>
       <Show when={review().length && irreversible()}>
         <label class="grid gap-2 text-sm"><span>输入「<strong>{confirmation()}</strong>」以确认</span>
           <input autocomplete="off" aria-label="批量操作确认" disabled={busy()} value={typed()} onInput={e => setTyped(e.currentTarget.value)} />

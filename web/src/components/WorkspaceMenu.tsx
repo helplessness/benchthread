@@ -1,4 +1,4 @@
-import { createSignal, Show, type JSX } from 'solid-js';
+import { createSignal, For, Show, type JSX } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import { StudioGlyph } from './StudioGlyph';
 import type { WorkspaceSessionDeletionPreview } from '../api/sessions';
@@ -23,6 +23,27 @@ export function confirmTrash(title: string, local: boolean) {
     '将「' + title + '」移到已删除工作区。' + (local ? '进行中的会话会停止，相关沙盒会被清理。' : '')
       + '\n\n文件和会话都会保留，可在已删除工作区中恢复。',
     { title: '删除工作区？', tone: 'warning', confirmLabel: '删除工作区' });
+}
+
+export function WorkspaceTrash<T>(props: {
+  items: T[];
+  label: (item: T) => string;
+  original: (item: T) => string;
+  restore: (item: T) => void;
+  disabled: boolean;
+}) {
+  return <Show when={props.items.length > 0}>
+    <details class="session-workspace-trash">
+      <summary>已删除工作区（{props.items.length}）</summary>
+      <For each={props.items}>{item =>
+        <div>
+          <bdi title={props.original(item)}>{props.label(item)}</bdi>
+          <button type="button" aria-label={'恢复工作区：' + props.label(item)} disabled={props.disabled}
+            onClick={() => props.restore(item)}>恢复</button>
+        </div>}
+      </For>
+    </details>
+  </Show>;
 }
 
 function openWorkspaceMenu(event: MouseEvent) {
@@ -67,7 +88,11 @@ export function WorkspaceHeading(props: WorkspaceActions & {
     role="button" tabIndex={0} aria-label={'工作区：' + props.title} aria-description={props.hint}
     aria-expanded={props.expanded} title={(props.hint ? props.hint + ' · ' : '') +
       '点击' + (props.expanded ? '折叠' : '展开') + '，长按拖动工作区，Alt + ↑/↓ 排序'}
-    onClick={() => props.toggle()} onKeyDown={event => {
+    onClick={event => {
+      // Solid portals bubble through the component tree, even when the
+      // rename dialog lives outside this heading in the document.
+      if (event.currentTarget.contains(event.target as Node)) props.toggle();
+    }} onKeyDown={event => {
       if (event.target !== event.currentTarget) return;
       if (event.altKey && ['ArrowUp', 'ArrowDown'].includes(event.key)) {
         event.preventDefault();

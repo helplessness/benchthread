@@ -1265,18 +1265,18 @@ def _site_removal_snapshot(request, context, sessions):
                 or not site_history.private(s)
                 or s.metadata.get("workspace_generation") != state["generation"]):
             raise HTTPException(409, "工作区含无法核对的会话，未执行操作")
-        _require_session_stopped(s)
+        _require_session_stopped(s, busy_status=423)
         versions.append([s.id, s.current_revision, str(s.last_active_at), SessionManager.is_archived_session(s)])
-    require_sessions_idle(user.tenant_id, user.user_id, [s.id for s in sessions])
+    require_sessions_idle(user.tenant_id, user.user_id, [s.id for s in sessions], busy_status=423)
     return [user.tenant_id, user.user_id, context.workspace_id, state["generation"],
             str(state["updated_at"]), sorted(versions)]
 
 
-def _require_session_stopped(target):
+def _require_session_stopped(target, *, busy_status=409):
     if (target.metadata or {}).get("archive_locked"):
-        raise HTTPException(409, "会话已锁定，无法删除")
-    if _is_chat_session_busy(target.id) or ServerState.get_turn_task(target.id):
-        raise HTTPException(409, "会话正在运行，请先停止")
+        raise HTTPException(busy_status, "会话已锁定，无法删除")
+    if _is_chat_session_busy(target.id) or ServerState.get_turn_task(target.id) or ServerState.get_guidance_task(target.id):
+        raise HTTPException(busy_status, "会话正在运行，请先停止")
 
 
 async def _workspace_session_deletion_snapshot(workspace_id: str, request: Request):

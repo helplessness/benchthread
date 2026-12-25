@@ -621,6 +621,17 @@ test('P6 native projection rejects foreign responses and never handles file path
   assert.equal((await call()).sites[0].binding, binding);
 });
 
+test('folder errors distinguish a running task from a stale confirmation without reflecting site text', () => {
+  const { friendly } = require('../site-workbench.cjs');
+  for (const action of ['review_project', 'change_project']) {
+    const conflict = friendly({ status: 409, message: '/server/secret' }, { action, operation: 'trash' });
+    const locked = friendly({ status: 423, message: '/server/secret' }, { action, operation: 'clear' });
+    assert.match(locked.message, /运行/);
+    assert.match(conflict.message, /内容已变化/);
+    assert.doesNotMatch(conflict.message + locked.message, /secret/);
+  }
+});
+
 test('folder operations use the current binding, review the right scope and never accept purge or paths', async t => {
   const f = scenario(t);
   const id = await f.login(A, false);

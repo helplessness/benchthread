@@ -151,10 +151,10 @@ function projectReply(data, cmd, row) {
 }
 
 function friendly(error, cmd) {
-  if (['review_project', 'change_project'].includes(cmd?.action) && error?.status === 409) {
-    const message = cmd.operation === 'restore' ? '已删除列表有变化，请重新选择工作区'
-      : '请先检查是否有任务运行或会话已锁定。内容有变化时，请重新确认。';
-    return new SiteError(message, 409);
+  if (['review_project', 'change_project'].includes(cmd?.action)) {
+    if (error?.status === 423) return new SiteError('工作区内有会话正在运行或已锁定。请等任务结束或解除锁定后再试。', 423);
+    if (error?.status === 409) return new SiteError(cmd.operation === 'restore'
+      ? '已删除列表有变化，请重新选择工作区。' : '工作区内容已变化，请核对最新会话后再确认。', 409);
   }
   const message = { 401: '登录已过期，请重新连接', 403: '此设备没有工作区权限，请重新授权',
     404: '本站工作区不可用，请刷新或在浏览器打开', 409: '内容已变化，请刷新后核对原稿',

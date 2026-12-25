@@ -1201,8 +1201,8 @@ def test_deletion_cannot_strand_a_job_in_admission(rig, monkeypatch):
             assert response.status_code == 409
             assert not rig.rows() and not rig.count("submitTool") and not rig.held()
         submit_session_job(owner, "ok", sid)
-        assert "任务看板" in owner.get("workdirs/demo/session-deletion", 409)["detail"]
-        assert "任务看板" in owner.call("workdirs/demo", "DELETE", 409)["detail"]
+        assert "任务看板" in owner.get("workdirs/demo/session-deletion", 423)["detail"]
+        assert "任务看板" in owner.call("workdirs/demo", "DELETE", 423)["detail"]
         assert "任务看板" in owner.call("sessions/" + sid, "DELETE", 409)["detail"]
         rig.remote = "completed"
         rig.run()

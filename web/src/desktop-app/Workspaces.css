@@ -49,10 +49,6 @@ html.studio-theme .studio-shell[data-remote=true][data-nav=false]>.studio-topbar
 .wb-source { margin-top:5px }
 .wb-no-rows { display:block; margin:4px 0 7px 32px }
 .wb-project-add { padding:4px 0 4px 12px }
-.wb-trash { margin:6px 0 4px 17px; font-size:12px; color:var(--bench-muted) }
-.wb-trash summary { padding:5px 2px; cursor:pointer }
-.wb-trash bdi { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
-.wb-trash .wb-row { padding-left:12px }
 .studio-sessions [data-multi-site] .session-workspace-name {
   display:block; white-space:nowrap; text-overflow:ellipsis;
 }

@@ -2,13 +2,13 @@ import { createEffect, createMemo, createSignal, For, on, Show } from 'solid-js'
 import type { RenderStation } from '../components/sessionSources';
 import { reorderSessions, stationSort } from '../utils/sessionReorder';
 import { workspaceAccentHue, workspaceListDefaults } from '../utils/sessionWorkspaces';
-import { confirmClear, confirmTrash, WorkspaceHeading } from '../components/WorkspaceMenu';
+import { confirmClear, confirmTrash, WorkspaceHeading, WorkspaceTrash } from '../components/WorkspaceMenu';
 import { showFeedback } from '../components/FeedbackDialog';
 import type { WorkspaceSessionDeletionPreview } from '../api/sessions';
 import { flat, projectKey, stationFolders } from './stationFolders';
 import { StudioGlyph } from '../components/StudioGlyph';
 import { loginAgain, type Connection } from './SiteConnections';
-import { host, manage, request, usable, where, type DeletedProject, type ProjectRef, type Summary, type Workbench } from './workbench';
+import { host, manage, request, usable, where, type ProjectRef, type Summary, type Workbench } from './workbench';
 
 type Source = { hub: Workbench };
 type Filters = { grouped: boolean; render: RenderStation; query: string; filter: string; adding: string; add: (binding: string) => void };
@@ -69,7 +69,7 @@ function Station(props: Source & Filters & { id: string }) {
     const current = () => h.section(props.id)?.site.binding === original.binding;
     const target = { workspace_id: project.workspace_id, generation: project.generation, operation };
     setPending(key);
-    let applying = false;
+    let reconcile = false;
     try {
       if (operation !== 'restore') {
         const preview = await request<WorkspaceSessionDeletionPreview>(original, { action: 'review_project', ...target });
@@ -81,14 +81,19 @@ function Station(props: Source & Filters & { id: string }) {
         token = preview.confirmation_token;
       }
       if (!token || !current() || !online() || h.navigating()) return;
-      applying = true;
+      reconcile = true;
       const result = await request<{ failed_count?: number }>(original, { action: 'change_project', ...target, confirmation_token: token });
       if (current() && result.failed_count)
         await showFeedback('还有 ' + result.failed_count + ' 个会话未删除，请刷新后重试。');
     } catch (error) {
-      if (current()) await showFeedback(error instanceof Error ? error.message : '请刷新后核对工作区状态。');
+      const status = (error as {status?: number}).status;
+      reconcile ||= status === 409 || status === 423;
+      if (current()) await showFeedback(error instanceof Error ? error.message : '请刷新后核对工作区状态。', {
+        title: status === 423 ? '暂时无法删除' : status === 409 ? '请重新核对' : '操作未完成',
+        tone: status === 423 || status === 409 ? 'info' : 'danger',
+      });
     } finally {
-      if (applying && current()) await h.refresh(original.id, true, true);
+      if (reconcile && current()) await h.refresh(original.id, true, true);
       setPending('');
     }
   }
@@ -222,17 +227,10 @@ function Station(props: Source & Filters & { id: string }) {
           </Show>
         </section>;
       }}</For>
-      <Show when={!filtered() && deleted().length > 0}>
-        <details class="wb-trash">
-          <summary>已删除工作区（{deleted().length}）</summary>
-          <For each={deleted()}>{(item: DeletedProject) =>
-            <div class="wb-row">
-              <bdi title={item.name}>{item.name}</bdi>
-              <button type="button" class="wb-link" aria-label={'恢复工作区：' + item.name} disabled={disabled()}
-                onClick={() => void mutate('restore', item, item.confirmation_token)}>恢复</button>
-            </div>}
-          </For>
-        </details>
+      <Show when={!filtered()}>
+        <WorkspaceTrash items={deleted()} disabled={disabled()} original={item => item.name}
+          label={item => folders().names[projectKey(item)] || item.name}
+          restore={item => void mutate('restore', item, item.confirmation_token)}/>
       </Show>
     </Show>
   </section>;
