@@ -1,5 +1,6 @@
 import { For, Show } from 'solid-js';
 import { StudioGlyph } from '../components/StudioGlyph';
+import { TaskBoardButton } from '../components/StudioShell';
 import type { StudioShellProps } from '../components/studioControls';
 import type { StudioPage } from '../utils/studioLayout';
 import { manage, where, type Workbench } from './workbench';
@@ -20,7 +21,7 @@ export function remoteNavigation(h: Workbench): NonNullable<StudioShellProps['re
   };
 }
 
-export function SiteViews(props: { hub: Workbench; onCreate: () => void }) {
+export function SiteViews(props: { hub: Workbench; onCreate: () => void; onTaskBoard: () => void }) {
   const h = props.hub;
   const firstProject = () => {
     const group = h.selected();
@@ -38,6 +39,7 @@ export function SiteViews(props: { hub: Workbench; onCreate: () => void }) {
         referrerpolicy="no-referrer" sandbox="allow-same-origin allow-scripts allow-forms allow-downloads"/>;
     }}</For>
     <Show when={h.active() && ((!h.view() && !h.empty()) || h.selected()?.locked)}>
+      <div class="studio-tools wb-welcome-actions"><TaskBoardButton onOpen={props.onTaskBoard}/></div>
       <div class="wb-welcome">
         <StudioGlyph name="cloud" size={25}/>
         <h2>{h.selected()?.site && where(h.selected()!.site)}</h2>

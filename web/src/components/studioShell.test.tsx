@@ -1,6 +1,8 @@
 import { renderToString } from 'solid-js/web';
 import { describe, expect, it } from 'vitest';
 import DesktopStudioShell from '../desktop-app/DesktopStudioShell';
+import { SiteViews } from '../desktop-app/Workspaces';
+import type { Workbench } from '../desktop-app/workbench';
 import StudioShell from './StudioShell';
 import type { StudioShellProps } from './studioControls';
 
@@ -21,6 +23,20 @@ const props: StudioShellProps = {
 };
 
 describe('工作区布局', () => {
+  it('没有项目的账号和断连占位页仍能打开桌面全部任务，有站点页面时不重复显示', () => {
+    const html = (locked: boolean, loaded: boolean) => {
+      const hub = {
+        active: () => 'lab', frames: () => [], view: () => loaded ? {} : null, empty: () => '',
+        selected: () => ({locked, site: {status: 'online', name:'实验室'}, data: {projects: []}}),
+        navigating: () => false, reconnecting: () => false, noteSite: () => '',
+      } as unknown as Workbench;
+      return renderToString(() => <SiteViews hub={hub} onCreate={noop} onTaskBoard={noop}/>);
+    };
+    expect(html(false, false)).toContain('新建项目');
+    expect(html(false, false).match(/aria-label="全部任务"/g)).toHaveLength(1);
+    expect(html(true, true).match(/aria-label="全部任务"/g)).toHaveLength(1);
+    expect(html(false, true)).not.toContain('全部任务');
+  });
   it('全部任务只在顶部出现一次，桌面聚合与本站看板共用入口', () => {
     const html = renderToString(() => <DesktopStudioShell {...props}/>);
     const header = html.match(/<header[^>]*class="studio-topbar"[\s\S]*?<\/header>/)?.[0];

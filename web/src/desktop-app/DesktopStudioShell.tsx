@@ -71,7 +71,7 @@ export default function DesktopStudioShell(props: StudioShellProps) {
     sidebarCloseRequest={(props.sidebarCloseRequest || 0) + hub.collapsed()}
     onInspectorVisibility={v => props.onInspectorVisibility?.(!hub.active() && v)}
     remote={{
-      get body() { return <SiteViews hub={hub} onCreate={project}/>; },
+      get body() { return <SiteViews hub={hub} onCreate={project} onTaskBoard={tasks.display}/>; },
       get reveal() { return openRequest(); },
       get canCreate() { return !!hub.selected()?.data && !hub.navigating() && !hub.reconnecting(); },
       start, search

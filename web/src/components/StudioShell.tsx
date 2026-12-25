@@ -58,6 +58,13 @@ function NavigationDivider(props: {value: number; onChange: (value: number) => v
     }}/>
 }
 
+export function TaskBoardButton(props: { onOpen?: () => void }) {
+  return <button type="button" class="studio-all-tasks" aria-haspopup="dialog" aria-label="全部任务" data-hint="全部任务"
+    onClick={() => installedOwner ? tellShell({kind: 'all-tasks'}) : props.onOpen?.()}>
+    <StudioGlyph name="kanban"/>
+  </button>;
+}
+
 export default function StudioShell(props: StudioShellProps & {
   remote?: { body: JSX.Element; canCreate: boolean; start: () => void; search: () => void; reveal: number };
   nativeTools?: JSX.Element; commandTrigger?: JSX.Element; onOpenBrowser?: () => void;
@@ -101,10 +108,7 @@ export default function StudioShell(props: StudioShellProps & {
         <Show when={!installedOwner}><DesktopServices onOpenSettings={props.onOpenServiceSettings}/></Show>
         <ui.FocusButton/><ui.OpenedTabs/>
         <Show when={!props.remoteActive && (props.onOpenTaskBoard || installedOwner)}>
-          <button type="button" class="studio-all-tasks" aria-haspopup="dialog" aria-label="全部任务" data-hint="全部任务"
-            onClick={() => installedOwner ? tellShell({kind: 'all-tasks'}) : props.onOpenTaskBoard?.()}>
-            <StudioGlyph name="kanban"/>
-          </button>
+          <TaskBoardButton onOpen={props.onOpenTaskBoard}/>
         </Show>
         <button class="studio-right-toggle" type="button" aria-controls="studio-inspector" aria-expanded={!ui.hidden('inspector')}
           aria-label={ui.hidden('inspector') ? '展开右侧面板' : '收起右侧面板'}
