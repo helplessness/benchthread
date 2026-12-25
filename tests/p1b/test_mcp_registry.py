@@ -22,7 +22,8 @@ def discovery(monkeypatch):
     observed = []
 
     @asynccontextmanager
-    async def open_client(destination, timeout, station):
+    async def open_client(destination, context=None, *, timeout, station):
+        assert context is None
         assert station and timeout <= 12
 
         async def read_resource(name):
@@ -90,6 +91,53 @@ def test_web_admin_sole_registry_is_live_and_durable(sites, tmp_path, discovery)
         assert "sum" in Catalog().readers
         admin.call(path, "DELETE")
         assert not reserved("sum") and not admin.get("mcp/config")["servers"]
+
+
+def test_held_publication_allows_only_permissions_without_rediscovery_or_resuming(
+    sites, tmp_path, discovery, monkeypatch
+):
+    import asyncio
+    from test_compute import call, data
+    from tcode_agent.maintenance.runtime import current
+    from tcode_agent.server.compute.dispatch import Dispatcher
+    from tcode_agent.server.compute.station import change_state
+    from tcode_agent.server.compute.storage import find
+
+    async def idle(service):
+        await asyncio.Future()
+
+    monkeypatch.setattr(Dispatcher, "run", idle)
+    path = "mcp/config/sum"
+    with sites(TCODE_MCP_CONFIG=str(tmp_path.resolve() / "lab/mcp.json")) as lab:
+        admin = lab.owner()
+        admin.create("member@example.test")
+        member = lab.web("member@example.test")
+        admin.call(path, "PUT", **settings())
+        key = call(member, "jobs", data(member, target="sum"), 201)["execution_id"]
+        reduced = settings(token="", members=[admin.uid])
+        admin.call(path, "PUT", status=409, **reduced)  # queued, not a held publication
+        service = current().compute
+
+        def held(next_ms):
+            with service.store.change(key) as db:
+                change_state(db, find(db, key), service.clock(), execution_state="succeeded",
+                             handoff_state="finished", queue_state="reconcile", check_state="unknown",
+                             publication_state="pending", next_ms=next_ms, reason_code="publication_pending")
+
+        held(service.clock() + 60000)
+        admin.call(path, "PUT", status=409, **reduced)
+        held(None)
+        original = call(member, "jobs/" + key)
+        before = list(discovery[1])
+        admin.call(path, "PUT", **reduced)
+        call(member, "jobs/" + key, status=404)
+        assert not call(member, "targets")["targets"]
+        assert discovery[1] == before
+        admin.call(path, "PUT", status=409, **settings(token="", enabled=False))
+        admin.call(path, "PUT", status=409, **settings(token="rotated-" * 8))
+        admin.call(path, "DELETE", status=409)
+        admin.call(path, "PUT", **settings(token=""))
+        assert call(member, "jobs/" + key) == original
 
 
 def test_no_direct_or_cross_member_fallback_and_no_credential_reuse(sites, tmp_path, discovery):

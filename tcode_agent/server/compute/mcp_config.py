@@ -151,6 +151,13 @@ async def prepare(name, payload, config, user):
     row = dict(url=url, transport="streamable-http", enabled=payload["enabled"], invocation_mode="async",
                headers={"Authorization": "Bearer " + token},
                site_async=dict(revision=uuid4().hex, members=_members(user, payload.get("members"))))
+    if (old and old["url"] == url and old["headers"] == row["headers"]
+            and old["enabled"] is row["enabled"]
+            and old["site_async"]["members"].get(user.tenant_id) != row["site_async"]["members"][user.tenant_id]):
+        # Editing access must never re-discover a changed contract or require the
+        # compute endpoint to be online. Preserve other tenants' grants exactly.
+        members = {**old["site_async"]["members"], **row["site_async"]["members"]}
+        return {**old, "site_async": {**old["site_async"], "members": members}}
     if old and not row["enabled"]:
         if url != old["url"] or token != _token(old):
             raise HTTPException(409, "更改连接信息时请先启用并验证服务")
@@ -185,11 +192,19 @@ def save(name, row, config, request, write):
             target.mapping["url"] == row["url"] for key, target in known.readers.items() if key in occupied
         ):
             raise HTTPException(409, "服务与现有计算配置冲突或已达到上限")
+    # A frozen publication cannot progress on its own. A permissions-only
+    # change must not unblock it, widen its budget, or rewrite a job receipt.
+    access_only = bool(old and row and row != old and row == {
+        **old, "site_async": {**old["site_async"], "members": row["site_async"]["members"]},
+    })
     with current().compute.store.open(write=True) as db:
         for key in previous:
             if db.execute("""SELECT 1 FROM station_request JOIN dispatch_attempt USING(execution_id)
-                          WHERE target_id=? AND (queue_state!='done' OR publication_state='pending') LIMIT 1""",
-                          (key,)).fetchone():
+                          WHERE target_id=? AND (queue_state!='done' OR publication_state='pending')
+                            AND NOT (? AND handoff_state='finished' AND execution_state='succeeded'
+                              AND publication_state='pending' AND queue_state='reconcile'
+                              AND check_state='unknown' AND holder IS NULL AND next_ms IS NULL)
+                          LIMIT 1""", (key, access_only)).fetchone():
                 raise HTTPException(409, "该服务仍有任务在处理，请等待完成后再修改")
         if row is None:
             del config[name]
