@@ -117,6 +117,18 @@ export default function McpAppHost(props: McpAppHostProps) {
   const [collapsed, setCollapsed] = createSignal(false);
   const [scale, setScale] = createSignal(1);
   const panelId = createUniqueId();
+  let card: HTMLDivElement | undefined;
+  // Align only on the user's open action. Late bridge events and pose changes
+  // must never pull the reader back to a result they have scrolled past.
+  const expand = () => {
+    setOpened(true);
+    setCollapsed(false);
+    requestAnimationFrame(() => {
+      if (card?.isConnected && card.clientHeight && !collapsed() && card.closest('[data-chat-timeline]')) {
+        card.scrollIntoView({block: 'start', inline: 'nearest'});
+      }
+    });
+  };
   let bridge: AppBridge | undefined;
   let transport: PostMessageTransport | undefined;
   let connectedFrame: HTMLIFrameElement | undefined;
@@ -342,7 +354,7 @@ export default function McpAppHost(props: McpAppHostProps) {
   return (
     <Show when={!props.block.async_task || opened()} fallback={
       <button type="button" class="inline-flex items-center gap-1.5 rounded-lg border border-[var(--tcode-border-strong)] bg-[var(--tcode-surface)] px-3 py-1.5 text-sm font-medium text-[var(--tcode-text)] hover:bg-[var(--tcode-surface-muted)]"
-        title="只读查看此任务的结果，不会重新计算" onClick={() => setOpened(true)}>
+        title="只读查看此任务的结果，不会重新计算" onClick={expand}>
         <svg aria-hidden="true" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
           <path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10" />
         </svg>
@@ -350,14 +362,15 @@ export default function McpAppHost(props: McpAppHostProps) {
       </button>
     }>
     <div
-      class={`overflow-hidden rounded-2xl bg-[var(--tcode-surface)] ${
+      ref={card}
+      class={`scroll-mt-2 overflow-hidden rounded-2xl bg-[var(--tcode-surface)] ${
         availableResource()?.resourceMeta.prefersBorder === false
           ? 'border border-transparent'
           : 'border border-[var(--tcode-border)]'
       }`}
     >
       <div class="flex items-center gap-2 px-3 text-xs text-[var(--tcode-text,#b5c2cb)]">
-        <button type="button" class="flex min-w-0 flex-1 items-center justify-between py-2 text-left" aria-expanded={!collapsed()} aria-controls={panelId} onClick={() => setCollapsed(!collapsed())}>
+        <button type="button" class="flex min-w-0 flex-1 items-center justify-between py-2 text-left" aria-expanded={!collapsed()} aria-controls={panelId} onClick={() => collapsed() ? expand() : setCollapsed(true)}>
           <span>交互式分析界面</span><span>{collapsed() && pendingToolCall() ? '待确认 · ' : ''}{collapsed() ? '展开 ▾' : '收起 ▴'}</span>
         </button>
         <Show when={!collapsed()}>
@@ -397,7 +410,7 @@ export default function McpAppHost(props: McpAppHostProps) {
       <Show
         when={availableResource()}
         fallback={(
-          <div class="px-4 py-4 text-sm text-[#ffb6b0]">
+          <div class="px-4 py-4 text-sm text-[var(--tcode-text-muted)]" role={resource.error ? 'alert' : 'status'}>
             {resource.error
               ? `${props.block.fallback}（${resource.error.message}）`
               : '正在加载交互界面…'}
