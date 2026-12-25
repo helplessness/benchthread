@@ -38,6 +38,25 @@ def target():
                 input_schema=dict(type="object", properties=props, required=list(props)))
 
 
+def test_accepted_station_reply_cannot_direct_the_user_to_a_prior_execution():
+    from tcode_agent.harness.turn.response import _checked_receipt_text
+
+    new, old = "exec-" + "a" * 32, "exec-" + "b" * 32
+    stale = f"异步任务已受理，任务 ID 为 {old}，可从看板取消。"
+    turn = SimpleNamespace(station_receipts={})
+    assert _checked_receipt_text(turn, stale) == stale  # ordinary history, not a new submission
+    turn.station_receipts[new] = "本站已收到任务，结果还在等待中。"
+    current = f"已提交一次，编号 `{new}`。"
+    assert _checked_receipt_text(turn, current) == current
+    assert _checked_receipt_text(turn, "已提交。") == "已提交。"
+    for wrong in (stale, current + stale, f"[取消](/{old})", old[:13]):
+        checked = _checked_receipt_text(turn, wrong)
+        assert old[:13] not in checked and new in checked and "取消" not in checked
+        assert turn.station_receipts[new] in checked
+    turn.station_receipts[old] = "另一份站内受理回执"
+    assert _checked_receipt_text(turn, current + stale) == current + stale
+
+
 def test_match_unique_or_explain_only_missing(target):
     options, reason = chat.file_choices(target, ["A.idx", "B.csv"])
     assert not reason and list(options) == ["source", "index"]

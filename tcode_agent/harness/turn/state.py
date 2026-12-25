@@ -90,6 +90,7 @@ class TurnState:
     text_repair: bool
     goal_id: str | None = None
     preparing_local: bool = False
+    station_receipts: dict[str, str] = field(default_factory=dict)
     iteration: int = 0
     max_iterations: int = 0
     tool_count: int = 0

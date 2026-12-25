@@ -191,18 +191,22 @@ async def commit(batch, tool_index, tool_call, result, intercepted, origin):
         print(engine._tool_result_console_line(result))
 
     allow_preparation = _ordinary_queue_receipt(engine.agent, tool_call, result)
+    content = result.output or result.error or ""
     if allow_preparation:
         turn.preparing_local = True
+        if result.metadata.get("identifier_kind") == "site_execution_id":
+            key = result.metadata["execution_id"]
+            turn.station_receipts[key] = content
+            content += (
+                f"\n本站本轮受理编号为 {key}。仅在需要时原样引用，不使用其他轮次的编号。"
+                "请结合原始需求简要说明提交了什么、还在等待什么以及结果将如何处理。"
+                "结果保留在本站。只做与计算结果无关且已获授权的准备工作，不轮询、不取结果、不重提，不假设结果。"
+            )
+        else:
+            content = _PUBLIC_QUEUE_RECEIPT + "\n" + _ACCEPTED_WORK_HINT
     tool_result_msg = Message(
         role="tool",
-        content=(
-            (result.output + "\n请结合原始需求简要说明提交了什么、还在等待什么以及结果将如何处理。"
-             "结果保留在本站。只做与计算结果无关且已获授权的准备工作，不轮询、不取结果、不重提，不假设结果。"
-             if result.metadata.get("identifier_kind") == "site_execution_id"
-             else _PUBLIC_QUEUE_RECEIPT + "\n" + _ACCEPTED_WORK_HINT)
-            if allow_preparation
-            else result.output or result.error or ""
-        ),
+        content=content,
         id=engine.agent._generate_id(),
         parent_id=assistant_msg.id,
     )

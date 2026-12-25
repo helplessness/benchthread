@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 import hashlib
+import re
 
 from ...types import Message
 from . import recovery, sources
 from .policy import _PUBLIC_QUEUE_RECEIPT
 from .state import Iteration, Reply, TurnState
+
+
+def _checked_receipt_text(turn: TurnState, text: str) -> str:
+    """Never pass off a generated or historical execution id as a new receipt."""
+    receipts = turn.station_receipts
+    if receipts and any(key not in receipts for key in re.findall(r"exec-[a-zA-Z0-9]{8,}", text or "")):
+        # Don't change ids in prose or links: that could retarget a reference
+        # to an older job. Use only the server acknowledgements for this turn.
+        return "\n\n".join(f"{summary}\n\n本站任务号 `{key}`" for key, summary in receipts.items())
+    return text
 
 
 def interrupted(turn: TurnState, reply: Reply) -> bool:
@@ -21,7 +32,7 @@ async def deliver_draft(turn: TurnState, step: Iteration, reply: Reply) -> Messa
     engine = turn.engine
     # Do not record incomplete calls as runnable, or spend another call on verification.
     draft = await engine._record_assistant_response(
-        response_content="" if reply.calls else reply.content,
+        response_content="" if reply.calls else _checked_receipt_text(turn, reply.content),
         tool_calls=None,
         model_response=reply.response,
         stream_message_id=step.stream_id,
@@ -109,7 +120,7 @@ async def publish(turn: TurnState, step: Iteration, reply: Reply) -> Message | N
         return None
 
     assistant_msg = await engine._record_assistant_response(
-        response_content=reply.content,
+        response_content=_checked_receipt_text(turn, reply.content),
         tool_calls=reply.calls,
         model_response=reply.response,
         stream_message_id=step.stream_id,

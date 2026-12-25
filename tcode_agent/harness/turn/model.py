@@ -146,7 +146,10 @@ async def prepare(turn: TurnState, step: Iteration) -> Any:
 
     step.goal_chat = engine._goal_has_chat_deliverable(turn.contract)
     stream_to_frontend = (
-        not (step.goal_chat or step.lookup_active and not turn.sources.page_read)
+        # A station receipt summary must be checked before showing the first
+        # draft. Normal chat, progress and completion answers still stream.
+        not turn.station_receipts
+        and not (step.goal_chat or step.lookup_active and not turn.sources.page_read)
         and bool(getattr(engine.agent, "_frontend_stream", False))
         and callable(getattr(engine.agent, "_agent_event_emitter", None))
     )
