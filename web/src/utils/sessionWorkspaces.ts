@@ -1,6 +1,30 @@
 import type { Session } from '../stores/session';
 
 export type WorkspaceListPreferences = { grouped:boolean; order:string[]; pinned:string[]; collapsed:string[]; names:Record<string,string> };
+export type FolderView = { alias: string; pinned: boolean; rank: number };
+export type FolderOperation = 'pin' | 'unpin' | 'order' | 'rename';
+type FolderItem = { folder?: FolderView };
+
+// Site settings come from the authenticated account index. Keep collapse and
+// the grouped/flat switch local to the view, without persisting station names.
+export function siteFolderPreferences<T extends FolderItem>(rows: T[], key: (row: T) => string,
+  view: WorkspaceListPreferences): WorkspaceListPreferences {
+  const names: Record<string, string> = {}, pinned: string[] = [];
+  const rank = (r: T) => r.folder && r.folder.rank >= 0 ? r.folder.rank : Number.MAX_SAFE_INTEGER;
+  const order = [...rows].sort((a, b) => rank(a) - rank(b)).map(row => {
+    const id = key(row);
+    if (row.folder?.alias) names[id] = row.folder.alias;
+    if (row.folder?.pinned) pinned.push(id);
+    return id;
+  });
+  return { grouped: view.grouped, collapsed: view.collapsed, names, pinned, order };
+}
+
+export function folderCommand(operation: FolderOperation, items: {workspace_id: string; generation: number}[], label?: string) {
+  const projects = items.map(({workspace_id, generation}) => ({ workspace_id, generation }));
+  return { action: 'organize', operation, projects, ...(operation === 'rename' ? { label } : {}) };
+}
+
 /** Keep opaque directory keys for API calls; use a human label even while the list loads. */
 export function workspaceDisplayLabel(id: string, label?: string) {
   return label && label !== id ? label : /^ws-[0-9a-f]{24}$/.test(id) ? '工作区' : id;

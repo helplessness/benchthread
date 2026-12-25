@@ -20,7 +20,7 @@ def desktop(site, web):
 
 
 def do(d, expected=200, **args):
-    tree = not args or args.get("action") in ("project", "create", "review_project", "change_project")
+    tree = not args or args.get("action") in ("project", "create", "review_project", "change_project", "organize")
     response = d.client.request("POST" if args else "GET", ROOT, json=args or None,
                                 headers=d.auth if tree else d.headers)
     assert response.status_code == expected, response.text[:300]
@@ -89,6 +89,71 @@ def test_new_grant_only_and_same_name_account_boundary(lab):
     assert do(two)
 
 
+def test_folder_v1_migration_preserves_identity_and_drops_preferences_on_generation_change(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from contextlib import closing
+    from tcode_agent.server import workdirs
+
+    root = str(tmp_path)
+    monkeypatch.delenv("TCODE_WORKSPACE_STATE_DB", raising=False)
+    ctx = workdirs.WorkspaceContext(tenant_id="lab", user_id="a", workspace_id="demo")
+    before = workdirs.set_workspace_state(root, ctx, "active", display_name="原项目")
+    with closing(workdirs._workspace_state_connection(root)) as db, db:
+        for col in ("list_alias", "list_pinned", "list_rank"):
+            db.execute("ALTER TABLE workspace_states DROP COLUMN " + col)
+        db.execute("UPDATE tcode_schema_versions SET version=1 WHERE component='workspace_lifecycle'")
+    assert workdirs.workspace_state(root, ctx) == before
+    ref = SimpleNamespace(generation=1, workspace_id="demo")
+    for operation in ("rename", "pin", "order"):
+        workdirs.organize_folders(root, ctx, [ref], operation, "显示名" if operation == "rename" else None)
+    state = workdirs.set_workspace_state(root, ctx, "deleted")
+    assert workdirs.folder_view(state) == {"alias": "显示名", "rank": 0, "pinned": True}
+    restored = workdirs.set_workspace_state(root, ctx, "active")
+    assert workdirs.folder_view(restored) == workdirs.folder_view(state)
+    workdirs.set_workspace_state(root, ctx, "purging")
+    workdirs.set_workspace_state(root, ctx, "purged")
+    current = workdirs.set_workspace_state(root, ctx, "active")
+    assert current["generation"] == 2 and workdirs.folder_view(current) == workdirs.folder_view(before)
+    with pytest.raises(workdirs.WorkspaceStateConflict):
+        workdirs.organize_folders(root, ctx, [SimpleNamespace(generation=2, workspace_id="demo"), ref], "order", None)
+    assert workdirs.workspace_state(root, ctx) == current
+
+
+def test_folder_preferences_follow_user_and_generation_on_web_and_desktop(lab):
+    web = lab.owner()
+    web.create("member@example.test")
+    other = lab.web("member@example.test")
+    d = desktop(lab, web)
+    root, first = start(lab, web)
+    start(lab, other)
+    first_ref = dict(workspace_id="demo", generation=1)
+    second = dict(**do(d, action="project", name="later"), generation=1)
+    change = dict(action="organize", projects=[first_ref])
+    old = do(d, action="review_project", operation="clear", **first_ref)
+    etag = '"' + web.get("workdirs/demo/session-deletion")["confirmation_token"] + '"'
+    assert do(d, **change, operation="rename", label="文件夹 A") == {"status": "saved"}
+    do(d, 409, action="change_project", operation="clear", confirmation_token=old["confirmation_token"], **first_ref)
+    assert web.client.delete("/api/workdirs/demo", headers={**web.headers, "If-Match": etag}).status_code == 409
+    assert first in str(do(d)) and root.is_dir()
+    before = web.get("workdirs")["workdirs"]
+    assert next(w for w in before if w["name"] == "demo")["folder"]["alias"] == "文件夹 A"
+    assert "文件夹 A" not in str(other.get("workdirs"))
+    web.call("v1/workbench", **change, operation="pin")
+    do(d, action="organize", operation="order", projects=[second, first_ref])
+    state = {x["workspace_id"]: x["folder"] for x in do(d)}
+    assert state["demo"] == {"alias": "文件夹 A", "pinned": True, "rank": 1}
+    assert state["later"]["rank"] == 0
+    for invalid in (dict(operation="pin", label=""), dict(operation="rename", label="bad\nname"),
+                    dict(operation="order", projects=[first_ref, first_ref]), dict(operation="delete"),
+                    dict(operation="pin", path="other"), dict(operation="unpin", projects=[first_ref, second])):
+        do(d, 422, **{**change, **invalid})
+    do(d, 409, operation="order", action="organize", projects=[first_ref, {**second, "generation": 2}])
+    assert state == {x["workspace_id"]: x["folder"] for x in do(d)}
+    do(Device(lab, web).connect(), 403, **change, operation="unpin")
+    do(d, **change, operation="unpin")
+    assert not next(w for w in web.get("workdirs")["workdirs"] if w["name"] == "demo")["folder"]["pinned"]
+
+
 def test_tree_clear_trash_and_restore_are_distinct_scoped_operations(lab):
     owner = lab.owner()
     owner.create("member@example.test")
@@ -129,6 +194,7 @@ def test_tree_clear_trash_and_restore_are_distinct_scoped_operations(lab):
     assert last not in str(do(d)) and not deleted(second)
     item, = deleted(d)
     assert item.pop("name") == "demo" and item["workspace_id"] == "demo"
+    assert item.pop("folder") == {"alias": "", "pinned": False, "rank": -1}
     restore = dict(action="change_project", operation="restore", **item)
     do(second, 409, **restore)
     assert do(d, **restore) == {"status": "restored"}

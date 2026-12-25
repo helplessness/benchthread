@@ -754,7 +754,10 @@ def _resume_interrupted_workspace_purges() -> int:
 
 @router.delete("/api/workdirs/{workdir_name}")
 async def delete_workdir(workdir_name: str, request: Request):
-    return await move_to_trash(workdir_name, request)
+    tag = request.headers.get("if-match")
+    if tag is not None and (len(tag) != 66 or tag[0] != '"' or tag[-1] != '"'):
+        raise _workspace_changed()
+    return await move_to_trash(workdir_name, request, expected_snapshot=tag[1:-1] if tag else None)
 
 
 async def move_to_trash(workdir_name: str, request: Request, *, expected_snapshot=None):

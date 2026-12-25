@@ -1,13 +1,14 @@
 import { batch, createSignal, onCleanup, onMount } from 'solid-js';
 import { setSwitchingSession, type SessionCommand } from '../components/sessionSources';
 import { desktop } from './bridge';
+import type { FolderView } from '../utils/sessionWorkspaces';
 import type { Connection } from './SiteConnections';
 
 export type ProjectRef = { workspace_id: string; generation: number };
 export type Selection = ProjectRef & { session_id: string };
 export type Summary = Selection & { title: string; updated: number; running: boolean; outcome?: string; state?: 'active' | 'attention' | 'completed' | 'idle' };
-export type Project = ProjectRef & { name: string; sessions: Summary[] };
-export type DeletedProject = ProjectRef & { name: string; confirmation_token: string };
+export type Project = ProjectRef & { name: string; folder?: FolderView; sessions: Summary[] };
+export type DeletedProject = ProjectRef & { name: string; folder?: FolderView; confirmation_token: string };
 type Index = { projects: Project[]; deleted?: DeletedProject[] };
 export type Site = Connection & { binding: string; instance: string; subject: NonNullable<Connection['subject']> };
 type Group = { site: Connection; data?: Index; error?: string; loading?: boolean; locked?: boolean; recovery?: { due: number; attempt: number; fallbackExpiry: number } };

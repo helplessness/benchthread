@@ -139,8 +139,8 @@ function WorkspaceMenu(props: WorkspaceActions) {
       <div onClick={event => {
         if ((event.target as Element).closest('button')) event.currentTarget.closest('details')!.open = false;
       }}>
-        <button type="button" onClick={() => props.togglePin()}>{props.pinned ? '取消置顶' : '置顶工作区'}</button>
-        <button type="button" onClick={() => setName(props.title)}>重命名</button>
+        <button type="button" disabled={props.disabled} onClick={() => props.togglePin()}>{props.pinned ? '取消置顶' : '置顶工作区'}</button>
+        <button type="button" disabled={props.disabled} onClick={() => setName(props.title)}>重命名</button>
         <button type="button" disabled={!props.editFolders}
           title={props.editFolders ? undefined : '仅本机可编辑关联目录'}
           onClick={() => props.editFolders?.()}>编辑工作区</button>
@@ -162,7 +162,7 @@ function WorkspaceMenu(props: WorkspaceActions) {
           <form onSubmit={event => {
             event.preventDefault();
             const label = name()?.trim();
-            if (label) { props.rename(label); close(); }
+            if (label && !props.disabled) { props.rename(label); close(); }
           }}>
             <p>只修改会话列表中的显示名称，不修改磁盘目录或会话归属。</p>
             <input class="input w-full mt-3" aria-label="工作区显示名称" maxLength={100} value={name()}
@@ -170,7 +170,7 @@ function WorkspaceMenu(props: WorkspaceActions) {
               onInput={event => setName(event.currentTarget.value)}/>
             <div class="feedback-dialog-actions">
               <button type="button" onClick={close}>取消</button>
-              <button type="submit" class="feedback-primary" disabled={!name()?.trim()}>保存名称</button>
+              <button type="submit" class="feedback-primary" disabled={props.disabled || !name()?.trim()}>保存名称</button>
             </div>
           </form>
         </FeedbackDialog>

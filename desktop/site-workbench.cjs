@@ -33,6 +33,20 @@ function command(value) {
     expect(Object.keys(value).length === 2 && text(value.name, 100).trim().length);
     return { action: 'project', name: value.name };
   }
+  if (value.action === 'organize') {
+    const { action, operation } = value;
+    const rename = operation === 'rename';
+    expect(['rename', 'pin', 'unpin', 'order'].includes(operation) &&
+      Object.keys(value).length === (rename ? 4 : 3) && Array.isArray(value.projects) &&
+      value.projects.length > 0 && value.projects.length <= (operation === 'order' ? 1024 : 1));
+    const projects = value.projects.map(p => {
+      expect(p && Object.keys(p).length === 2);
+      return project(p);
+    });
+    expect(new Set(projects.map(p => p.workspace_id)).size === projects.length);
+    if (rename) expect(value.label && label(value.label, 200) === value.label && [...value.label].length <= 100);
+    return { action, operation, projects, ...(rename ? { label: value.label } : {}) };
+  }
   if (value.action === 'review_project' || value.action === 'change_project') {
     const { action, operation } = value;
     const commit = action === 'change_project';
@@ -104,6 +118,13 @@ function jobsPage(result, cmd, instance) {
   });
   return { jobs, next };
 }
+function folder(item) {
+  if (item.folder === undefined) return {};
+  const { alias, pinned, rank } = item.folder || {};
+  expect(typeof pinned === 'boolean');
+  return { folder: { alias: label(alias, 200), pinned, rank: integer(rank, -1) } };
+}
+
 function projectReply(data, cmd, row) {
   expect(data?.instance_id === row.instance && data.device_id === row.device &&
     data.tenant_id === row.subject.tenant && data.user_id === row.subject.userId, '本站身份已变化，请重新连接');
@@ -119,7 +140,7 @@ function projectReply(data, cmd, row) {
         expect(s.workspace_id === ref.workspace_id && s.generation === ref.generation);
         return s;
       });
-      return { ...ref, name: label(p.name, 200), sessions };
+      return { ...ref, name: label(p.name, 200), ...folder(p), sessions };
     });
     if (data.deleted === undefined) return { projects };
     expect(Array.isArray(data.deleted));
@@ -127,12 +148,16 @@ function projectReply(data, cmd, row) {
       const ref = project(item);
       expect(!seen.has(ref.workspace_id));
       seen.add(ref.workspace_id);
-      return { ...ref, name: label(item.name, 200), confirmation_token: confirmation(item.confirmation_token) };
+      return { ...ref, name: label(item.name, 200), ...folder(item), confirmation_token: confirmation(item.confirmation_token) };
     });
     return { projects, deleted };
   }
   if (cmd.action === 'jobs') return jobsPage(data.result, cmd, row.instance);
   if (cmd.action === 'project') return { workspace_id: id(data.result.workspace_id) };
+  if (cmd.action === 'organize') {
+    expect(data.result?.status === 'saved');
+    return { status: 'saved' };
+  }
   if (cmd.action === 'review_project') {
     const { total, archived, nested, confirmation_token } = data.result;
     expect(integer(archived) <= integer(total));
@@ -151,6 +176,8 @@ function projectReply(data, cmd, row) {
 }
 
 function friendly(error, cmd) {
+  if (cmd?.action === 'organize' && error?.status === 409)
+    return new SiteError('工作区已变化，请刷新后重试。', 409);
   if (['review_project', 'change_project'].includes(cmd?.action)) {
     if (error?.status === 423) return new SiteError('工作区内有会话正在运行或已锁定。请等任务结束或解除锁定后再试。', 423);
     if (error?.status === 409) return new SiteError(cmd.operation === 'restore'

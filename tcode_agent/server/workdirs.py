@@ -34,7 +34,7 @@ DEFAULT_WORKSPACE_ID = "workspace-1"
 _WORKSPACE_STATE_LOCK = threading.RLock()
 _WORKSPACE_STATUSES = {"active", *_HIDDEN_WORKSPACE_STATUSES}
 _SQLITE_TIMEOUT = 30
-_WORKSPACE_SCHEMA_VERSION = 1
+_WORKSPACE_SCHEMA_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -122,6 +122,9 @@ def _migrate_workspace_states(connection: sqlite3.Connection) -> None:
         "generation": "INTEGER NOT NULL DEFAULT 1",
         "purge_stage": "TEXT NOT NULL DEFAULT ''",
         "display_name": "TEXT NOT NULL DEFAULT ''",
+        "list_alias": "TEXT NOT NULL DEFAULT ''",
+        "list_pinned": "INTEGER NOT NULL DEFAULT 0",
+        "list_rank": "INTEGER NOT NULL DEFAULT -1",
     }
     columns = {row["name"] for row in connection.execute("PRAGMA table_info(workspace_states)")}
     for name, definition in migrations.items():
@@ -135,7 +138,7 @@ def _read_workspace_state(
 ) -> dict[str, Any] | None:
     row = connection.execute(
         """
-        SELECT tenant_id, user_id, workspace_id, display_name, status, generation,
+        SELECT tenant_id, user_id, workspace_id, display_name, status, generation, list_alias, list_pinned, list_rank,
                purge_stage, last_error,
                delete_started_at, deleted_at, purge_started_at,
                purged_at, updated_at
@@ -220,7 +223,10 @@ def set_workspace_state(
                 purge_started_at = excluded.purge_started_at,
                 purged_at = excluded.purged_at,
                 updated_at = excluded.updated_at,
-                display_name = excluded.display_name
+                display_name = excluded.display_name,
+                list_alias = CASE WHEN generation = excluded.generation THEN list_alias ELSE '' END,
+                list_pinned = CASE WHEN generation = excluded.generation THEN list_pinned ELSE 0 END,
+                list_rank = CASE WHEN generation = excluded.generation THEN list_rank ELSE -1 END
             """,
             (
                 context.tenant_id,
@@ -239,6 +245,32 @@ def set_workspace_state(
             ),
         )
         return _read_workspace_state(connection, context) or {}
+
+
+def folder_view(state: dict[str, Any]) -> dict[str, Any]:
+    return {"alias": state.get("list_alias", ""), "pinned": bool(state.get("list_pinned")),
+            "rank": state.get("list_rank", -1)}
+
+
+def organize_folders(server_workdir, user, projects, operation, label):
+    """Update just the selected preference. Never rename directories or rebind sessions."""
+    with _WORKSPACE_STATE_LOCK, closing(_workspace_state_connection(server_workdir)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        for rank, project in enumerate(projects):
+            target = (user.tenant_id, user.user_id, project.workspace_id, project.generation)
+            where = " WHERE tenant_id=? AND user_id=? AND workspace_id=? AND generation=? AND status='active'"
+            if operation == "rename":
+                # Invalidate a destructive confirmation made against an older name.
+                row = db.execute("UPDATE workspace_states SET list_alias=?, updated_at=?" + where,
+                                 (label, time.time(), *target))
+            elif operation in ("pin", "unpin"):
+                row = db.execute("UPDATE workspace_states SET list_pinned=?" + where, (int(operation == "pin"), *target))
+            elif operation == "order":
+                row = db.execute("UPDATE workspace_states SET list_rank=?" + where, (rank, *target))
+            else:
+                raise ValueError("unknown folder operation")
+            if row.rowcount != 1:
+                raise WorkspaceStateConflict("workspace state changed")
 
 
 def list_workspace_states(
@@ -266,7 +298,7 @@ def list_workspace_states(
     ) as connection:
         rows = connection.execute(
             f"""
-            SELECT tenant_id, user_id, workspace_id, display_name, status, generation,
+            SELECT tenant_id, user_id, workspace_id, display_name, status, generation, list_alias, list_pinned, list_rank,
                    purge_stage, last_error,
                    delete_started_at, deleted_at, purge_started_at,
                    purged_at, updated_at
@@ -307,7 +339,7 @@ def list_all_workspace_states(
     ) as connection:
         rows = connection.execute(
             f"""
-            SELECT tenant_id, user_id, workspace_id, display_name, status, generation,
+            SELECT tenant_id, user_id, workspace_id, display_name, status, generation, list_alias, list_pinned, list_rank,
                    purge_stage, last_error, delete_started_at, deleted_at,
                    purge_started_at, purged_at, updated_at
             FROM workspace_states
@@ -707,6 +739,7 @@ def list_user_workdirs(
             "name": entry.name,
             "workspace_id": entry.name,
             "display_name": state.get("display_name") or entry.name,
+            **({"generation": state["generation"], "folder": folder_view(state)} if state.get("generation") else {}),
             "tenant_id": safe_tenant_id,
             "owner_user_id": safe_user_id,
             "path": entry.as_posix(),

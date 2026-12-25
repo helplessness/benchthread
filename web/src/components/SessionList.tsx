@@ -1,4 +1,4 @@
-import { workspaceStorage, namedSite, installedOwner, siteName, tellShell } from '../siteSession';
+import { workspaceStorage, namedSite, siteScope, installedOwner, siteName, tellShell } from '../siteSession';
 import { toolDisplayLabel } from '../utils/userFacingLabels';
 import FeedbackDialog, { confirmAction, showFeedback } from './FeedbackDialog';
 import { confirmClear, confirmTrash, WorkspaceHeading, WorkspaceTrash } from './WorkspaceMenu';
@@ -45,7 +45,7 @@ import { preferenceKeys, readPreference } from '../utils/userPreferences';
 import UsageDetailModal from './UsageDetailModal';
 import { reorderSessions, sessionDragSort, stationSort } from '../utils/sessionReorder';
 import {
-  activityLabels, parseWorkspaceList, sessionActivity, sessionIsRunning, sessionWorkspaceKey, sidebarRuntime,
+  activityLabels, folderCommand, siteFolderPreferences, type FolderOperation, parseWorkspaceList, sessionActivity, sessionIsRunning, sessionWorkspaceKey, sidebarRuntime,
   workspaceAccentHue, workspaceActivity, type SessionActivity, type WorkspaceListPreferences,
 } from '../utils/sessionWorkspaces';
 import { watchWorkspaceMenus, watchSessionMenu } from '../utils/workspaceMenu';
@@ -144,7 +144,10 @@ export default function SessionList(props: SessionListProps) {
   const savedView = (() => {
     try { return workspaceStorage().getItem(workspacePreferenceKey); } catch { return null; }
   })();
-  const [workspacePreferences,setWorkspacePreferences]=createSignal(parseWorkspaceList(savedView));
+  const [view, setWorkspacePreferences] = createSignal(parseWorkspaceList(savedView));
+  const [savingFolder, setSavingFolder] = createSignal(false);
+  const workspacePreferences = createMemo(() => namedSite
+    ? siteFolderPreferences(workdirs(), item => 'id:' + item.name, view()) : view());
   const [configuredView, setConfiguredView] = createSignal(!!savedView);
   const sources = useContext(SessionSources);
   const combined = () => !!sources?.combined();
@@ -166,7 +169,7 @@ export default function SessionList(props: SessionListProps) {
     } catch { await showFeedback('未能读取工作区，请重试。', {title:'编辑工作区'}); }
   };
   function saveWorkspaces(change:Partial<WorkspaceListPreferences>){
-    const next={...workspacePreferences(), grouped: grouped(), ...change};
+    const next={...view(), grouped: grouped(), ...change};
     setWorkspacePreferences(next);
     setConfiguredView(true);
     try{workspaceStorage().setItem(workspacePreferenceKey,JSON.stringify(next));}
@@ -356,7 +359,7 @@ export default function SessionList(props: SessionListProps) {
   };
 
   const workspaceMutationActive = () => Boolean(
-    deletingWorkdirName() || purgingWorkdirName() || restoringWorkdirName(),
+    savingFolder() || deletingWorkdirName() || purgingWorkdirName() || restoringWorkdirName(),
   );
 
   let trashRequest = 0;
@@ -444,16 +447,23 @@ export default function SessionList(props: SessionListProps) {
     }
   };
 
-  const removalLabel = (title: string) => (namedSite ? (siteName() || '本站') : '本机') + ' · ' + title;
+  const removalLabel = (title: string, id: string) => {
+    const original = workdirs().find(d => d.name === id)?.display_name || id;
+    const suffix = original === title ? '' : '（' + original + '）';
+    return (namedSite ? (siteName() || '本站') : '本机') + ' · ' + title + suffix;
+  };
 
   const handleDeleteWorkdir = async (name: string, title?: string) => {
     if (clearingWorkspace() || workspaceMutationActive()) return;
     const label = title || workdirs().find(d => d.name === name)?.display_name || name;
-    if (!await confirmTrash(removalLabel(label), !namedSite) || disposed) return;
+    const owner = siteScope();
     setDeletingWorkdirName(name);
     setWorkdirError('');
     try {
-      await deleteWorkdir(name);
+      const preview = namedSite ? await previewWorkspaceSessionDeletion(name) : undefined;
+      if (disposed || owner !== siteScope()) return;
+      if (!await confirmTrash(removalLabel(label, name), !namedSite) || disposed || owner !== siteScope()) return;
+      await deleteWorkdir(name, preview?.confirmation_token);
       const remaining = await refreshWorkdirs();
       await loadSessions();
       if (selectedWorkdirName() === name) {
@@ -588,7 +598,7 @@ export default function SessionList(props: SessionListProps) {
     try {
       const preview = await previewWorkspaceSessionDeletion(workspaceId);
       if (disposed) return;
-      if (!await confirmClear(removalLabel(title), preview, !namedSite) || disposed) return;
+      if (!await confirmClear(removalLabel(title, workspaceId), preview, !namedSite) || disposed) return;
 
       sessionStore.setStatus('正在清空工作区会话…');
       const result = await clearWorkspaceSessions(workspaceId, preview.confirmation_token);
@@ -858,12 +868,49 @@ export default function SessionList(props: SessionListProps) {
     return [...groups.values()].sort((a,b)=>Number(preferences.pinned.includes(b.id))-Number(preferences.pinned.includes(a.id))||(rank.get(a.id)??-1)-(rank.get(b.id)??-1));
   });
   const workspaceMoveGroup=(id:string)=>workspaceGroups().filter(group=>workspacePreferences().pinned.includes(group.id)===workspacePreferences().pinned.includes(id)).map(group=>group.id);
+  async function organize(operation: FolderOperation, ids: string[], label?: string) {
+    const source = siteScope();
+    if (!source || !namedSite || disposed || clearingWorkspace() || workspaceMutationActive()) return;
+    const rows = new Map(workdirs().map(item => ['id:' + item.name, item]));
+    const current = () => !disposed && siteScope() === source;
+    setSavingFolder(true);
+    try {
+      const entries = ids.map(id => {
+        const row = rows.get(id);
+        if (!row?.generation) throw Error('工作区已变化，请刷新后重试。');
+        return { workspace_id: row.name, generation: row.generation };
+      });
+      const response = await fetch('/api/v1/workbench', {
+        method: 'POST', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15000),
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(folderCommand(operation, entries, label)),
+      });
+      if (!response.ok || (await response.json()).result?.status !== 'saved') throw Error();
+      if (current()) await props.refreshDirectory();
+    } catch {
+      if (current()) {
+        await props.refreshDirectory().catch(() => undefined);
+        await showFeedback('未能确认工作区列表的更改，请刷新后核对。');
+      }
+    } finally {
+      if (current()) setSavingFolder(false);
+    }
+  }
+  function renameWorkspace(id: string, name: string) {
+    if (namedSite) return void organize('rename', [id], name);
+    saveWorkspaces({ names: { ...workspacePreferences().names, [id]: name } });
+  }
   function moveWorkspace(id:string,target:string){
     const all=[...new Set([...workspacePreferences().order,...orderedSessions().map(sessionWorkspaceKey),...workspaceGroups().map(group=>group.id)])];
-    saveWorkspaces({order:reorderSessions(all,workspaceMoveGroup(id),id,target)});
+    const order = reorderSessions(all, workspaceMoveGroup(id), id, target);
+    if (namedSite) return void organize('order', order);
+    saveWorkspaces({ order });
   }
   const stepWorkspace=(id:string,delta:number)=>{const group=workspaceMoveGroup(id),target=group[group.indexOf(id)+delta];if(target)moveWorkspace(id,target);};
-  const toggleWorkspace=(key:'pinned'|'collapsed',id:string)=>{const ids=workspacePreferences()[key];saveWorkspaces({[key]:ids.includes(id)?ids.filter(value=>value!==id):[...ids,id]});};
+  const toggleWorkspace = (key: 'pinned'|'collapsed', id: string) => {
+    const ids = workspacePreferences()[key];
+    if (namedSite && key === 'pinned') return void organize(ids.includes(id) ? 'unpin' : 'pin', [id]);
+    saveWorkspaces({ [key]: ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id] });
+  };
   type Menu = NonNullable<ReturnType<typeof contextMenu>>;
   const menuAction = (menu: Menu, action: SessionCommand) => {
     setContextMenu(null);
@@ -1084,7 +1131,7 @@ export default function SessionList(props: SessionListProps) {
                     createLabel={'在本机' + group.title + '新建会话'}
                     pinned={workspacePreferences().pinned.includes(group.id)}
                     togglePin={() => toggleWorkspace('pinned', group.id)}
-                    rename={name => saveWorkspaces({ names: { ...workspacePreferences().names, [group.id]: name } })}
+                    rename={name => renameWorkspace(group.id, name)}
                     editFolders={ProjectFolders && workspaceId ? () => void editProjectFolders(workspaceId) : undefined}
                     canMove={step => {
                       const peers = workspaceMoveGroup(group.id);
@@ -1174,7 +1221,7 @@ export default function SessionList(props: SessionListProps) {
         </Show>
         <Show when={!filtering()}>
           <WorkspaceTrash items={recoverable()}
-            label={item => workspacePreferences().names['id:' + item.workspace_id] || item.display_name || item.workspace_id}
+            label={item => item.list_alias || workspacePreferences().names['id:' + item.workspace_id] || item.display_name || item.workspace_id}
             original={item => item.display_name || item.workspace_id}
             disabled={workspaceMutationActive() || !!clearingWorkspace()}
             restore={item => void handleRestoreWorkdir(item.workspace_id)}/>

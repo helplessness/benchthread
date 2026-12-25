@@ -1,8 +1,12 @@
 /** Workspace creation, deletion, recovery and purge. */
 
+import type { FolderView } from '../utils/sessionWorkspaces';
+
 const API_BASE = '';
 
 export type WorkdirItem = {
+  generation?: number;
+  folder?: FolderView;
   display_name?: string;
   project_name?: string;
   name: string;
@@ -75,18 +79,20 @@ export type DeleteWorkdirResult = {
   sandbox?: Record<string, unknown>;
 };
 
-export async function deleteWorkdir(name: string): Promise<DeleteWorkdirResult> {
+export async function deleteWorkdir(name: string, snapshot?: string): Promise<DeleteWorkdirResult> {
   const resp = await fetch(`${API_BASE}/api/workdirs/${encodeURIComponent(name)}`, {
     method: 'DELETE',
+    ...(snapshot && { headers: { 'If-Match': '"' + snapshot + '"' } }),
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data.detail || '删除工作目录失败');
+    throw new Error(workdirApiError(data.detail, '删除工作目录失败'));
   }
   return data as DeleteWorkdirResult;
 }
 
 export type DeletedWorkdirItem = {
+  list_alias?: string;
   display_name?: string;
   workspace_id: string;
   status: 'deleting' | 'deleted' | 'purging' | 'purge_failed' | 'purged';

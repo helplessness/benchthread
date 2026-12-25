@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { workspaceListDefaults } from '../utils/sessionWorkspaces';
+import { folderCommand, siteFolderPreferences, workspaceListDefaults } from '../utils/sessionWorkspaces';
 import { reorderSessions } from '../utils/sessionReorder';
 import { projectKey, stationFolders } from './stationFolders';
 
@@ -14,6 +14,24 @@ const [ka, kb, kc] = folders.map(projectKey);
 const view = { ...workspaceListDefaults(), grouped: true, names: { [ka]: 'Saved' }, pinned: [kb] };
 
 describe('per-site folder and flat session views', () => {
+  it('reads aliases, pins and order from this account index on both surfaces', () => {
+    const rows = [
+      { ...a, folder: { alias: '临时名', rank: 1, pinned: false } },
+      { ...b, folder: { alias: '', rank: 0, pinned: true } },
+      { ...c, folder: { alias: '', rank: -1, pinned: false } },
+    ];
+    const local = { ...view, collapsed: [ka], names: { [kc]: 'old' } };
+    const site = siteFolderPreferences(rows, projectKey, local);
+    const web = siteFolderPreferences(rows, p => 'id:' + p.workspace_id, local);
+    expect(site).toEqual({ grouped: true, collapsed: [ka], pinned: [kb], names: { [ka]: '临时名' }, order: [kb, ka, kc] });
+    expect(web.order).toEqual(['id:B', 'id:A', 'id:C']);
+    expect(web.names).toEqual({ 'id:A': '临时名' });
+    expect([...stationFolders(rows, site, [], new Map(), 'all', '临时名', []).rows.keys()]).toEqual([ka]);
+    expect(folderCommand('rename', [rows[0]], 'name')).toEqual({ action: 'organize',
+      operation: 'rename', projects: [{ workspace_id: 'A', generation: 1 }], label: 'name' });
+    expect(siteFolderPreferences([{ ...a, generation: 2, folder: undefined }], projectKey, site).names).toEqual({});
+  });
+
   it('keeps empty folders, both names searchable and restores each order independently', () => {
     const orders = new Map([[ka, ['a', 'b']], ['flat', ['b', 'a', 'c']]]);
     for (const label of ['alpha', 'saved', '']) {

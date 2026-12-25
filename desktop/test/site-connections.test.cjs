@@ -632,6 +632,30 @@ test('folder errors distinguish a running task from a stale confirmation without
   }
 });
 
+test('station folder views persist only validated references and display fields', async t => {
+  const f = scenario(t);
+  const id = await f.login(A, false);
+  const binding = (await f.act('list')).sites[0].binding;
+  const call = async command => (await f.act('workspace', id, { binding, command })).workspace;
+  const p = { workspace_id: 'demo', generation: 1 };
+  const rename = { action: 'organize', operation: 'rename', projects: [p], label: '项目A' };
+  const folder = { alias: '项目A', pinned: true, rank: 0 };
+  const size = f.calls.length;
+  for (const extra of [{ projects: [] }, { projects: [p, p] }, { projects: [{ ...p, generation: 0 }] },
+    { projects: [{ ...p, path: '/home' }] }, { label: 'bad\nname' }, { label: '' }, { operation: 'purge' }, { uid: 'foreign' }])
+    await assert.rejects(call({ ...rename, ...extra }));
+  assert.equal(f.calls.length, size);
+  f.server(A).workbench = row => ({ ...row, result: { status: 'saved', secret: 1 } });
+  assert.deepEqual(await call(rename), { status: 'saved' });
+  for (const operation of ['pin', 'unpin', 'order'])
+    assert.deepEqual(await call({ action: 'organize', operation, projects: [p] }), { status: 'saved' });
+  const item = { ...p, name: 'demo', sessions: [], folder };
+  f.server(A).workbench = row => ({ ...row, projects: [{ ...item, folder: { ...folder, secret: 1 } }] });
+  assert.deepEqual(await call(), { projects: [item] });
+  folder.rank = -2;
+  await assert.rejects(call());
+});
+
 test('folder operations use the current binding, review the right scope and never accept purge or paths', async t => {
   const f = scenario(t);
   const id = await f.login(A, false);

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import unicodedata
 from typing import Annotated, Literal, Union
 
 from fastapi import APIRouter, HTTPException, Request
@@ -33,6 +34,13 @@ class Project(Strict):
 class NewProject(Strict):
     action: Literal["project"]
     name: str = Field(min_length=1, max_length=100)
+
+
+class Organize(Strict):
+    action: Literal["organize"]
+    operation: Literal["rename", "pin", "unpin", "order"]
+    projects: list[Project] = Field(min_length=1, max_length=1024)
+    label: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class ReviewProject(Project):
@@ -101,7 +109,7 @@ class Lookup(Selection):
 
 
 Command = TypeAdapter(Annotated[Union[Draft, Save, Lookup, NewSession, NewProject, Jobs, Attachment, FromResult,
-                                    ReviewProject, ChangeProject],
+                                    ReviewProject, ChangeProject, Organize],
                                 Field(discriminator="action")])
 
 
@@ -170,7 +178,7 @@ def _index(actor, sessions, include_deleted):
             except (ValueError, OSError, KeyError):
                 continue
             deleted.append(dict(**ref.model_dump(), name=state.get("display_name") or path.name,
-                                confirmation_token=_restore_token(actor, ref, state)))
+                                folder=workdirs.folder_view(state), confirmation_token=_restore_token(actor, ref, state)))
             continue
         if state.get("status") != "active":
             continue
@@ -184,7 +192,7 @@ def _index(actor, sessions, include_deleted):
                 and s.metadata["workspace_generation"] == generation]
         rows.sort(key=lambda item: (-item["updated"], item["session_id"]))
         result.append(dict(workspace_id=path.name, name=state.get("display_name") or path.name,
-                           generation=generation, sessions=rows))
+                           generation=generation, sessions=rows, folder=workdirs.folder_view(state)))
     return result, deleted
 
 
@@ -264,8 +272,28 @@ async def _manage_project(request, actor, cmd):
     return dict(deleted_count=len(result["deleted_ids"]), failed_count=result["failed_count"])
 
 
+def _organize(actor, cmd):
+    user = actor.check()
+    ids = {p.workspace_id for p in cmd.projects}
+    require(len(ids) == len(cmd.projects) and (len(ids) == 1 or cmd.operation == "order"), 422)
+    if cmd.operation == "rename":
+        require(cmd.label and cmd.label.strip() == cmd.label
+                and not any(unicodedata.category(c).startswith("C") for c in cmd.label), 422)
+    else:
+        require("label" not in cmd.model_fields_set, 422)
+    for project in cmd.projects:
+        _verify(user, project)
+    try:
+        workdirs.organize_folders(str(current().root), actor.check(), cmd.projects, cmd.operation, cmd.label)
+    except workdirs.WorkspaceStateConflict as exc:
+        raise HTTPException(409, "工作区已变化，请刷新后重试") from exc
+    return {"status": "saved"}
+
+
 async def _perform(request, actor, cmd):
     user = actor.user
+    if isinstance(cmd, Organize):
+        return await asyncio.to_thread(_organize, site_identity.check_workspace(request), cmd)
     if isinstance(cmd, (ReviewProject, ChangeProject)):
         return await _manage_project(request, actor, cmd)
     if isinstance(cmd, Jobs):
@@ -327,7 +355,7 @@ async def command(request: Request):
     # The device tree can manage projects and list task summaries. Draft text requires an authenticated
     # Web page and a verified context, including in the installed application.
     if actor.device:
-        require(isinstance(cmd, (NewProject, NewSession, Jobs, ReviewProject, ChangeProject)), 403)
+        require(isinstance(cmd, (NewProject, NewSession, Jobs, ReviewProject, ChangeProject, Organize)), 403)
     try:
         result = await _perform(request, actor, cmd)
     except site_turns.Conflict as exc:

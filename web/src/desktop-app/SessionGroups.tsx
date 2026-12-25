@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createSignal, For, on, Show } from 'solid-js';
 import type { RenderStation } from '../components/sessionSources';
 import { reorderSessions, stationSort } from '../utils/sessionReorder';
-import { workspaceAccentHue, workspaceListDefaults } from '../utils/sessionWorkspaces';
+import { folderCommand, siteFolderPreferences, type FolderOperation, workspaceAccentHue, workspaceListDefaults } from '../utils/sessionWorkspaces';
 import { confirmClear, confirmTrash, WorkspaceHeading, WorkspaceTrash } from '../components/WorkspaceMenu';
 import { showFeedback } from '../components/FeedbackDialog';
 import type { WorkspaceSessionDeletionPreview } from '../api/sessions';
@@ -36,11 +36,11 @@ function Station(props: Source & Filters & { id: string }) {
   const site = () => group().site;
   const active = () => h.active() === props.id;
   const [expanded, expand] = createSignal(true);
-  const [folders, setFolders] = createSignal(workspaceListDefaults());
+  const [collapsed, setCollapsed] = createSignal<string[]>([]);
   const [pending, setPending] = createSignal('');
   const [name, rename] = createSignal('');
   const [busy, wait] = createSignal(false);
-  // Like Web's site preferences, keep order within this device binding only.
+  // Individual conversation order is scoped to this binding, independent of folder preferences.
   const [pinned, pin] = createSignal<string[]>([]);
   const [orders, order] = createSignal(new Map<string,string[]>());
   const adding = () => !!site().binding && props.adding === site().binding;
@@ -52,14 +52,29 @@ function Station(props: Source & Filters & { id: string }) {
   const status = () => h.navigating() === props.id ? '打开中' : group().recovery ? '重连中'
     : busy() ? '连接中' : labels[site().status] || (group().error ? '重试' : '');
   const projects = createMemo(() => new Map((group().data?.projects || []).map(p => [projectKey(p), p])));
+  const folders = createMemo(() => siteFolderPreferences([...projects().values()], projectKey,
+    { ...workspaceListDefaults(), collapsed: collapsed() }));
   const list = createMemo(() => stationFolders([...projects().values()], { ...folders(), grouped: props.grouped },
     pinned(), orders(), props.filter, query(), [where(site()), host(site())]));
   const rows = () => list().rows;
   const deleted = () => group().data?.deleted || [];
   const disabled = () => !online() || !!pending() || !!h.navigating();
 
-  function toggle(key: 'pinned' | 'collapsed', id: string) {
-    setFolders(old => ({ ...old, [key]: old[key].includes(id) ? old[key].filter(k => k !== id) : [...old[key], id] }));
+  async function organize(operation: FolderOperation, ids: string[], label?: string) {
+    const original = site();
+    if (!ids.length || disabled() || !usable(original)) return;
+    const rows = ids.map(key => projects().get(key));
+    if (rows.some(row => !row)) return;
+    const current = () => h.section(props.id)?.site.binding === original.binding;
+    setPending(ids[0]);
+    try {
+      await request(original, folderCommand(operation, rows as ProjectRef[], label));
+    } catch (error) {
+      if (current()) await showFeedback(error instanceof Error ? error.message : '未能保存工作区列表，请刷新后重试。');
+    } finally {
+      if (current()) await h.refresh(original.id, true, true);
+      setPending('');
+    }
   }
 
   async function mutate(operation: 'clear' | 'trash' | 'restore', project: ProjectRef & { name: string }, token?: string) {
@@ -102,7 +117,7 @@ function Station(props: Source & Filters & { id: string }) {
     if (!id || !active()) return;
     expand(true);
     const item = h.view()!.detail;
-    setFolders(old => ({ ...old, collapsed: old.collapsed.filter(id => id !== projectKey(item)) }));
+    setCollapsed(old => old.filter(id => id !== projectKey(item)));
   }));
   async function connect() {
     if (busy()) return;
@@ -170,7 +185,7 @@ function Station(props: Source & Filters & { id: string }) {
         const move = (target: string) => {
           if (!target || disabled() || !grouped) return;
           const order = reorderSessions([...list().names.keys()], peers(), key, target);
-          setFolders(old => ({ ...old, order }));
+          void organize('order', order);
         };
         return <section classList={{ 'session-workspace-group': grouped }}
           style={grouped ? { '--workspace-hue': String(workspaceAccentHue(key)) } : undefined}
@@ -180,9 +195,9 @@ function Station(props: Source & Filters & { id: string }) {
           data-current={grouped && active() && h.view() && projectKey(h.view()!.detail) === key || undefined}>
           <Show when={grouped}>
             <WorkspaceHeading title={title()} scope={where(site())} expanded={open()}
-              toggle={() => toggle('collapsed', key)} count={sessions().size} countLabel={sessions().size + ' 个会话'}
-              pinned={isTop()} togglePin={() => toggle('pinned', key)}
-              rename={label => setFolders(old => ({ ...old, names: { ...old.names, [key]: label } }))}
+              toggle={() => setCollapsed(old => old.includes(key) ? old.filter(id => id !== key) : [...old, key])} count={sessions().size} countLabel={sessions().size + ' 个会话'}
+              pinned={isTop()} togglePin={() => void organize(isTop() ? 'unpin' : 'pin', [key])}
+              rename={label => void organize('rename', [key], label)}
               canMove={step => !disabled() && !!neighbor(step)} move={step => move(neighbor(step))}
               disabled={disabled()} createLabel={'在' + title() + '新建会话'}
               create={() => { const p = project(); if (p && !disabled()) void h.create(props.id, p); }}
@@ -229,7 +244,7 @@ function Station(props: Source & Filters & { id: string }) {
       }}</For>
       <Show when={!filtered()}>
         <WorkspaceTrash items={deleted()} disabled={disabled()} original={item => item.name}
-          label={item => folders().names[projectKey(item)] || item.name}
+          label={item => item.folder?.alias || item.name}
           restore={item => void mutate('restore', item, item.confirmation_token)}/>
       </Show>
     </Show>
