@@ -77,8 +77,9 @@ def _scope(session):
 
 
 def _schema(db):
-    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='site_text_accept'").fetchone():
-        db.executescript(_SCHEMA)
+    # Only writers call this, before BEGIN IMMEDIATE. Older sites can have
+    # the draft trigger without the attachment table or its cleanup trigger.
+    db.executescript(_SCHEMA)
 
 
 def _text(db, scope):

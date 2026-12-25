@@ -72,6 +72,38 @@ def test_chat_attachment_version_is_bound_to_the_admitted_turn_and_account(sites
         assert resolve(web).status_code == 409
 
 
+def test_existing_receipts_upgrade_only_on_write_and_keep_original_turn(opened):
+    from contextlib import closing
+
+    _, _, session, scope, frame = opened
+    first = turns.prepare(session, frame)
+    old_mid = uuid4().hex
+    run(first.admit(session, old_mid, frame["message"], scope))
+    original = turns.receipt(session, first.request)
+    assert original["status"] == "accepted"
+    # An existing site already has the draft trigger, but no attachment storage.
+    with closing(turns.Store._connect()) as db:
+        db.executescript("DROP TRIGGER site_chat_forget_attachments; DROP TABLE site_chat_attachments;")
+        assert turns.attachments(session, old_mid) == {}
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='site_chat_attachments'").fetchone()
+
+    SessionManager.clear_projection_cache()
+    current = run(SessionManager.get(session.id))
+    mid = uuid4().hex
+    refs = {"sample.sdf": {"version": "selected-version"}}
+    next_frame = dict(frame, request_id=uuid4().hex, chat_version=turns.version(current),
+                      message="with file", site_attachments=list(refs.values()))
+    op = turns.prepare(current, next_frame)
+    run(op.admit(current, mid, next_frame["message"], scope, attachments=refs))
+    assert turns.receipt(current, first.request) == original
+    assert turns.receipt(current, op.request)["user_message_id"] == mid
+    assert turns.attachments(current, old_mid) == {}
+    assert turns.attachments(current, mid) == refs
+    with closing(turns.Store._connect()) as db:
+        db.execute("DELETE FROM site_chat_receipts WHERE message=?", (mid,))
+        assert not db.execute("SELECT 1 FROM site_chat_attachments WHERE message=?", (mid,)).fetchone()
+
+
 def test_stale_view_and_same_number_after_cold_reload(opened):
     web, path, session, scope, frame = opened
     first = turns.prepare(session, frame)
