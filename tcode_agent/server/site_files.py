@@ -134,7 +134,7 @@ def _authority(service, tenant, user, principal, *, observe=False):
 
 def _resolve(principal, token="", *, scheduler=False, task_owner=None):
     service = _service()
-    from tcode_artifacts.space import ACTIONS, PERSONAL, fingerprint
+    from tcode_artifacts.space import ACTIONS, PERSONAL, Problem, fingerprint
     from tcode_artifacts.space_access import Access
     from tcode_artifacts.space_http import worker_owner
     issuer = site()
@@ -191,12 +191,32 @@ def _resolve(principal, token="", *, scheduler=False, task_owner=None):
                 rights = rights & {"open", "stat", "read", "verify", "receipt"}
 
     def check_object(row, binding):
-        from .compute.clients import validate_object
-        validate_object(principal, row, binding)
+        if not row["job"] and row["channel"] != binding:
+            raise Problem(403, "input_denied")
+
+    def check_publication(execution, transfer, ref):
+        from .compute.catalog import Rejected
+        if not re.fullmatch("exec-[0-9a-f]{32}", execution):
+            # Non-station SDK jobs belong to the personal namespace only.
+            if limit:
+                raise Problem(403, "input_denied")
+            return
+        station = getattr(current(), "compute", None)
+        try:
+            if not station or not station.enabled:
+                raise Rejected(404)
+            station.check_publication((issuer.instance, tenant, user), principal, execution,
+                                      transfer, ref, auth_version)
+        except Rejected as exc:
+            if exc.status >= 500:
+                raise Problem(503, "storage_unavailable") from None
+            if limit:
+                raise Problem(403, "input_denied") from None
+            raise Problem(404, "object_unavailable") from None
 
     return Access(store, scope=scope, authority=auth_version, channel=channel, check=check,
                   permissions=rights, worker=token, check_job=check_job if token else None,
-                  check_object=check_object if limit else None)
+                  check_object=check_object if limit else None, check_publication=check_publication)
 
 
 def local_task(principal):

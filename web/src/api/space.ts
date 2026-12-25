@@ -22,6 +22,7 @@ export type Ticket = { ticket: string; label: string; size: number; reuse?: bool
 const segment = 512 * 1024;
 const userError: Record<string, string> = {
   name_conflict: '已存在同名文件，请换一个名字',
+  object_unavailable: '文件已移除或没有访问权限',
   object_in_use: '有任务正在使用此文件，暂时无法删除',
   quota_exceeded: '站点剩余空间不足',
   too_large: '文件超过站点限制',
@@ -65,6 +66,8 @@ export function folderSelection(files: File[]) {
   return {root, total, files: ordered, paths: ordered.map(f => f.webkitRelativePath.slice(root.length + 1))};
 }
 
+class FileUnavailable extends Error {}
+
 export class FileNameConflict extends Error {
   constructor() { super(userError.name_conflict); }
 }
@@ -82,6 +85,8 @@ async function post(url: string, body: object, signal?: AbortSignal, fragment?: 
     if (response.status === 409 && detail === 'name_conflict') throw new FileNameConflict();
     const message = typeof detail === 'string' && detail.length < 80 && /[\u4e00-\u9fff]/.test(detail)
       ? detail : userError[detail];
+    if (response.status === 403 || response.status === 404 || detail === 'binding_changed')
+      throw new FileUnavailable(message || userError.object_unavailable);
     if ([408, 502, 503, 504].includes(response.status) && !userError[detail])
       throw new DOMException(message || '站点连接暂不可用，请稍后重试', 'NetworkError');
     throw Error(message || '文件操作未完成，请刷新后重试');
@@ -311,6 +316,15 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
     },
     list: (offset = 0) => call<Page>('list', { offset }),
     info: (ref: Entry['ref']) => call<Receipt>('stat', { ref }),
+    async visible(ref: Entry['ref'], guard: AbortSignal) {
+      try {
+        const response = await post(base + 'verify', {binding, ref}, AbortSignal.any([signal, guard]));
+        return (await response.json()).valid === true;
+      } catch (error) {
+        if (error instanceof FileUnavailable) return false;
+        throw error;
+      }
+    },
     remove: (ref: Entry['ref']) => site('delete', { ref }),
     choose: ({ action, ...source }: Selection) => local<Ticket>(action, source),
     confirm: (ticket: string) => local<{ ref: Entry['ref']; state: string; reused?: boolean }>('confirm', { ticket }),

@@ -12,8 +12,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from ...protocol.compute import Action, Submission
-from .. import job_protocol
-from ..server_discovery import site
+from .. import job_protocol, site_files
 from .catalog import Catalog, Rejected, require
 from .gateway import FINAL, outcome, payload, public_result
 from .station import (
@@ -24,6 +23,7 @@ from .station import (
     close_queue,
     file_access,
     ownership,
+    publication_id,
     registered_output,
     release,
     verify_grant,
@@ -693,14 +693,13 @@ class Dispatcher(Station):
             from tcode_artifacts.space import Problem
 
             try:
-                from ...artifact_delivery import publication
-
                 self.check(row, spec)
-                access = file_access(ownership(row), expected=grant)
-                delivery = publication(
-                    access, job=grant["id"], issuer=site(), tenant=row["tenant_id"], user=row["user_id"]
+                # Verify the exact sealed receipt before crediting it. Ordinary
+                # member and worker file reads require that credit already.
+                receipt = site_files.inspect_output(
+                    None, grant, publication_id(grant, row["execution_id"]), task_owner=ownership(row)[1:]
                 )
-                result = registered_output(delivery["receipt"])
+                result = registered_output(receipt)
             except (ValueError, Problem, HTTPException, Rejected, OSError):
                 if row["execution_state"] == "succeeded":
                     return self.defer(lease, "publication_pending")

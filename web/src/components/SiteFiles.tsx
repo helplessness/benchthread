@@ -1,6 +1,7 @@
-import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import { fileSession, type Entry, type Page, type Receipt, type Selection,
   type Space, type Station, type Ticket } from '../api/space';
+import { accessLost, watchSiteView } from '../api/viewAccess';
 import { installedOwner, tellShell } from '../siteSession';
 import { StudioGlyph } from './StudioGlyph';
 import { isStructurePath } from '../structure/files';
@@ -59,7 +60,7 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
   const [bundle, setBundle] = createSignal<Receipt>();
   const [folder, setFolder] = createSignal<{ path: string; items: Item[]; root_labels?: Record<string, string> }>();
   const [review, setReview] = createSignal<Review>();
-  const [preview, setPreview] = createSignal<{path: string; text: string; sha256: string}>();
+  const [preview, setPreview] = createSignal<{path: string; text: string; sha256: string; ref: Entry['ref']}>();
   const [ticket, setTicket] = createSignal<Ticket>();
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal('');
@@ -80,6 +81,17 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
     if (token) void client.cancel(token).catch(() => {});
   }
   onCleanup(() => { discard(); client.close(); });
+  createEffect(() => {
+    const ref = preview()?.ref ?? review()?.ref ?? bundle()?.ref;
+    if (props.desktop || !ref || busy()) return;
+    onCleanup(watchSiteView(signal => client.visible(ref, signal), () => {
+      back();
+      setPreview();
+      setBundle();
+      setPage();
+      setError(accessLost);
+    }));
+  });
   async function run(task: () => Promise<void>) {
     if (busy()) return;
     setBusy(true);
@@ -160,7 +172,7 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
     const text = await decodeSiteText(bytes);
     if (text === undefined) throw new Error('文件不是 UTF-8 文本，请下载后查看。');
     client.signal.throwIfAborted();
-    setPreview({path: expected, text, sha256: item.sha256});
+    setPreview({path: expected, text, sha256: item.sha256, ref: info.ref});
     panel.scrollTop = 0;
   }
   async function pick(entry: Entry, index = 0, remove = false) {

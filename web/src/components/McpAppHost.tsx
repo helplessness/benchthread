@@ -1,4 +1,4 @@
-import { Show, createResource, createSignal, createUniqueId, onCleanup } from 'solid-js';
+import { Show, createEffect, createResource, createSignal, createUniqueId, onCleanup } from 'solid-js';
 import {
   AppBridge,
   PostMessageTransport,
@@ -6,6 +6,7 @@ import {
 } from '@modelcontextprotocol/ext-apps/app-bridge';
 import { sanitizeMessageContentBlocks, type McpAppContentBlock } from '../utils/contentBlocks';
 import { sessionStore } from '../stores/session';
+import { accessLost, watchSiteResult } from '../api/viewAccess';
 import { jobResultRequest } from '../api/jobApp';
 import { installedOwner, namedSite } from '../siteSession';
 
@@ -113,6 +114,7 @@ const resolveApp = async (block: McpAppContentBlock): Promise<AppResolution> => 
 };
 
 export default function McpAppHost(props: McpAppHostProps) {
+  const [withdrawn, setWithdrawn] = createSignal(false);
   const [opened, setOpened] = createSignal(false);
   const [collapsed, setCollapsed] = createSignal(false);
   const [scale, setScale] = createSignal(1);
@@ -121,6 +123,7 @@ export default function McpAppHost(props: McpAppHostProps) {
   // Align only on the user's open action. Late bridge events and pose changes
   // must never pull the reader back to a result they have scrolled past.
   const expand = () => {
+    setWithdrawn(false);
     setOpened(true);
     setCollapsed(false);
     requestAnimationFrame(() => {
@@ -149,7 +152,7 @@ export default function McpAppHost(props: McpAppHostProps) {
     reject: (reason: unknown) => void;
   };
   const [pendingToolCall, setPendingToolCall] = createSignal<PendingToolCall | null>(null);
-  const [resource, { refetch }] = createResource(
+  const [resource, { refetch, mutate }] = createResource(
     () => (!props.block.async_task || opened()) && JSON.stringify([props.block.app_id,props.block.session_id,props.block.resource_uri,props.block.async_task]),
     async (): Promise<HostedResource> => {
       if (props.block.async_task) {
@@ -297,10 +300,26 @@ export default function McpAppHost(props: McpAppHostProps) {
     }
   };
 
-  onCleanup(() => {
+  function disconnect() {
     pendingToolCall()?.reject(new Error('MCP App 已关闭'));
+    setPendingToolCall(null);
     if (bridge) void bridge.teardownResource({}).catch(() => undefined);
     if (transport) void transport.close().catch(() => undefined);
+    bridge = transport = connectedFrame = bootstrapped = undefined;
+    connectedToken = '';
+  }
+  onCleanup(disconnect);
+  createEffect(() => {
+    const hosted = opened() && namedSite && availableResource();
+    if (!hosted || !hosted.jobPayload) return;
+    onCleanup(watchSiteResult(hosted.resource_token, () => {
+      disconnect();
+      setSelectionNotice('');
+      setBridgeError('');
+      setWithdrawn(true);
+      setOpened(false);
+      mutate(undefined);
+    }));
   });
 
   const rejectToolCall = () => {
@@ -354,13 +373,16 @@ export default function McpAppHost(props: McpAppHostProps) {
 
   return (
     <Show when={!props.block.async_task || opened()} fallback={
+      <>
+      <Show when={withdrawn()}><span role="status" class="mr-2 text-sm">{accessLost}</span></Show>
       <button type="button" class="inline-flex items-center gap-1.5 rounded-lg border border-[var(--tcode-border-strong)] bg-[var(--tcode-surface)] px-3 py-1.5 text-sm font-medium text-[var(--tcode-text)] hover:bg-[var(--tcode-surface-muted)]"
         data-mcp-app title="只读查看此任务的结果，不会重新计算" onClick={expand}>
         <svg aria-hidden="true" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
           <path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10" />
         </svg>
-        打开交互结果
+        {withdrawn() ? '重新核对交互结果' : '打开交互结果'}
       </button>
+      </>
     }>
     <div
       ref={card} data-mcp-app

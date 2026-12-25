@@ -2,6 +2,7 @@ import { useClientPlatform } from '../clientPlatform';
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup } from 'solid-js';
 import { getInlineFileUrl } from '../api/client';
 import { sessionStore } from '../stores/session';
+import { accessLost, watchSiteView } from '../api/viewAccess';
 import { namedSite } from '../siteSession';
 import { readSitePreview, type BundleMember, type SiteFileSource, type SitePreview } from '../api/sitePreview';
 import { siteFileLabel } from '../api/computeFiles';
@@ -87,7 +88,17 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
         const item = await readSitePreview(target, {session_id: sessionId, workspace_id: workspaceId, generation},
           selected, controller.signal, child);
         if (controller.signal.aborted) return;
-        if (item) { setPersonal(item); setVersion(item.version); return; }
+        if (item) {
+          setPersonal(item);
+          setVersion(item.version);
+          const stop = watchSiteView(item.visible, () => {
+            controller.abort();
+            setError(accessLost);
+            setPersonal(); setVersion(''); setSaveError(''); setSaving(false);
+          });
+          controller.signal.addEventListener('abort', stop, {once:true});
+          return;
+        }
       }
       if (isStructurePath(selected)) {
         const structure = await readStructure(getInlineFileUrl(selected, workdir, workspaceId), controller.signal);

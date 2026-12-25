@@ -93,3 +93,20 @@ it('opens the requested bundle member only and never confuses duplicate basename
   await setup(null);
   await expect(readSitePreview(source,context,'example.sdf',new AbortController().signal,child)).rejects.toThrow(/变化/);
 });
+
+it('checks the original version without downloading again and distinguishes revocation from an outage', async () => {
+  await setup({ref,member:0});
+  const item = await read(source);
+  const verify = vi.fn().mockResolvedValueOnce(Response.json({valid:true}))
+    .mockResolvedValueOnce(Response.json({detail:'storage_unavailable'}, {status:503}))
+    .mockResolvedValueOnce(Response.json({detail:'object_unavailable'}, {status:404}));
+  vi.stubGlobal('fetch', verify);
+  const signal = new AbortController().signal;
+  expect(await item!.visible(signal)).toBe(true);
+  await expect(item!.visible(signal)).rejects.toThrow();
+  expect(await item!.visible(signal)).toBe(false);
+  for (const [url, init] of verify.mock.calls) {
+    expect(url).toBe('/api/v1/space/verify');
+    expect(JSON.parse(init.body)).toEqual({binding:'channel',ref});
+  }
+});

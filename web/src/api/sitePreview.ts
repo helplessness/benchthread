@@ -1,3 +1,4 @@
+import type { ViewCheck } from './viewAccess';
 import { sameSiteObject } from './computeFiles';
 import { installedOwner, tellShell } from '../siteSession';
 import { isStructurePath, maxStructureBytes } from '../structure/files';
@@ -27,6 +28,7 @@ export type SitePreview = {
   image?: string;
   note?: string;
   members?: string[];
+  visible: ViewCheck;
   save?: () => Promise<void>;
 };
 
@@ -79,11 +81,12 @@ export async function readSitePreview(source: SiteFileSource, context: Context, 
     return data;
   };
   const entry = await check();
+  const visible: ViewCheck = guard => client.visible(entry.ref, guard);
   if (folder && !member)
-    return {version: entry.ref.version, members: entry.manifest.files.map(m => m.relative_path)};
+    return {visible, version: entry.ref.version, members: entry.manifest.files.map(m => m.relative_path)};
   const filename = member?.path ?? name;
   const item = entry.manifest.files[index];
-  const result: SitePreview = {version:item.sha256, async save() {
+  const result: SitePreview = {visible, version:item.sha256, async save() {
     if ('message_id' in source) {
       const fresh = await resolve(source, context, name, signal);
       if (!fresh || !sameSiteObject(fresh.ref, target.ref) || fresh.member !== target.member)

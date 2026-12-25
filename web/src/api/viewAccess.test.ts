@@ -1,0 +1,42 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { watchSiteResult, watchSiteView } from './viewAccess';
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.stubGlobal('document', Object.assign(new EventTarget(), {hidden: false}));
+  vi.stubGlobal('window', Object.assign(new EventTarget(), {setInterval, clearInterval}));
+});
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+it('keeps the view on a brief outage, closes once on denial, and never calls a tool', async () => {
+  const hit = vi.fn().mockRejectedValueOnce(new TypeError()).mockResolvedValueOnce({status:503})
+    .mockResolvedValueOnce({status:200}).mockResolvedValueOnce({status:404});
+  vi.stubGlobal('fetch', hit);
+  const job = 'exec-' + 'd'.repeat(32);
+  const denied = vi.fn();
+  watchSiteResult(job, denied);
+  watchSiteResult('local', denied);
+  await vi.advanceTimersByTimeAsync(24000);
+  expect(denied).not.toHaveBeenCalled();
+  window.dispatchEvent(new Event('online'));
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(denied).toHaveBeenCalledOnce();
+  expect(hit).toHaveBeenCalledTimes(4);
+  for (const [url] of hit.mock.calls) expect(url).toBe('/api/v1/compute/jobs/' + job + '/artifacts');
+});
+
+it('ignores a late denial from a previously closed preview and does not overlap probes', async () => {
+  let resolve!: (allowed: boolean) => void;
+  const deferred = new Promise<boolean>(finish => { resolve = finish; });
+  const probe = vi.fn(() => deferred);
+  const denied = vi.fn();
+  const stop = watchSiteView(probe, denied);
+  document.dispatchEvent(new Event('visibilitychange'));
+  window.dispatchEvent(new Event('online'));
+  expect(probe).toHaveBeenCalledOnce();
+  stop();
+  resolve(false);
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(denied).not.toHaveBeenCalled();
+  expect(probe).toHaveBeenCalledOnce();
+});

@@ -356,6 +356,20 @@ def test_file_worker_finishes_before_first_read(sites, tmp_path, monkeypatch):
                     operation(actor, "read", 404, **params)
                 else:
                     assert operation(actor, "read", **params) == b"EXAMPLE-FILE"
+            # A cached job ref must not outlive the target ACL, even in personal
+            # file APIs. The member's unrelated uploads and receipt stay intact.
+            binding = params["binding"]
+            assert operation(same, "list", binding=binding, name=key)["entries"][0]["ref"] == out["ref"]
+            set_target(tmp_path, members={"lab": ["different-user"]})
+            call(same, "jobs/" + key, status=404)
+            for op in ("stat", "read", "verify", "delete"):
+                operation(same, op, 404, **params)
+            assert not operation(same, "list", binding=binding, name=key)["entries"]
+            [own] = operation(same, "list", binding=binding)["entries"]
+            assert own["name"] == "r1.txt"
+            assert operation(same, "read", **{**params, "ref": own["ref"]}) == b"EXAMPLE-FILE"
+            set_target(tmp_path, members={"lab": ["*"]})
+            assert operation(same, "read", **params) == b"EXAMPLE-FILE"
             assert call(same, "jobs", body) == existing
             assert len(select(db, "SELECT * FROM activity")) == 1
             assert len(select(s.root / storage.STATION, "SELECT * FROM station_usage")) == 1

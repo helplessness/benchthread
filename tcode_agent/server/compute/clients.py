@@ -156,27 +156,3 @@ def change(request: Request, key: str):
         db.execute("UPDATE site_clients SET token=? WHERE id=?", (identity.fingerprint("client", token), key))
         identity.publish(db, "client-rotated", u.user_id, key)
     return dict(id=key, token=token, endpoint=site().origin + MCP)
-
-
-def validate_object(client, transfer, binding):
-    """Client tokens can only read their own uploads and credited job outputs."""
-    from tcode_artifacts.space import require as permitted
-    if not transfer["job"]:
-        permitted(transfer["channel"] == binding, 403, "input_denied")
-        return
-    from ...maintenance.runtime import current
-    from .storage import JOIN
-    service = getattr(current(), "compute", None)
-    permitted(service and service.enabled, 403)
-    u = client.user
-    with service.store.open() as db:
-        row = db.execute(JOIN + """WHERE r.instance_id=? AND r.tenant_id=? AND r.user_id=?
-                       AND json_extract(r.approved_spec_ref,'$.grant.id')=?""",
-                         (site().instance, u.tenant_id, u.user_id, transfer["job"])).fetchone()
-        permitted(row and row["publication_state"] == "published" and row["result_ref"]
-                  and json.loads(row["result_ref"]).get("publication") == transfer["id"], 403, "input_denied")
-        try:
-            current_row = service.read(db, client, row["execution_id"])
-            permitted(current_row["protected"], 403)
-        except Rejected:
-            permitted(False, 403, "input_denied")

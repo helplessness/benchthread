@@ -24,6 +24,7 @@ import FileBrowser from './FileBrowser';
 import SiteFiles from './SiteFiles';
 import ResultConversation from './ResultConversation';
 import { namedSite } from '../siteSession';
+import { accessLost, watchSiteResult } from '../api/viewAccess';
 import { cancelStationExecution } from '../api/compute';
 import { stations, type Station } from '../api/space';
 import { QueueDialog } from './PanelToolbar';
@@ -163,17 +164,27 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
   const siteJob = () => namedSite && effectiveWorkspace().job_ref?.broker === 'tcode-site';
   const accountExecution = () => siteJob() ? effectiveWorkspace().site_execution : undefined;
   const result = () => siteJob() ? effectiveWorkspace().artifact_catalog?.ref : undefined;
+  const [withdrawn, setWithdrawn] = createSignal(false);
   const [fileSites, setFileSites] = createSignal<Station[]>([]);
   const closeResult = () => setFileSites([]);
   createEffect(() => {
     effectiveJobId();
+    setWithdrawn(false);
     closeResult();
+  });
+  createEffect(() => {
+    const job = effectiveJobId();
+    if (!job || !result() || withdrawn()) return;
+    onCleanup(watchSiteResult(job, () => {
+      closeResult();
+      setWithdrawn(true);
+    }));
   });
   const openResult = async () => {
     const job = effectiveJobId(), ref = result(), workspace = effectiveWorkspace().workspace_id;
     if (!job || (!workspace && !accountExecution()) || !ref) return;
     const sites = await stations(workspace || '', false).catch(() => []);
-    if (disposed || job !== effectiveJobId() || result()?.version !== ref.version) return;
+    if (disposed || withdrawn() || job !== effectiveJobId() || result()?.version !== ref.version) return;
     if (!sites.length) { setWorkspaceError('本站文件服务暂不可用'); return; }
     setFileSites(sites);
   };
@@ -682,7 +693,9 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
   const previewButtonClass = 'rounded-full border border-[#38bdf8]/28 bg-[#38bdf8]/12 px-3 py-2 text-xs font-semibold text-[#8ed5ff] disabled:opacity-50';
 
   return (
-    <Show when={hasWorkspace()}>
+    <Show when={!withdrawn() && hasWorkspace()} fallback={
+      <Show when={withdrawn()}><div role="status" class="p-4 text-sm">{accessLost}</div></Show>
+    }>
       <div class="overflow-hidden rounded-3xl border border-[#2a3136] bg-[#13191d] shadow-[0_14px_34px_rgba(0,0,0,0.16)]">
         <div class="flex items-center justify-between border-b border-[#2a3136] bg-[#10161a] px-4 py-4">
           <div>

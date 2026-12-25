@@ -136,6 +136,11 @@ def register_files(db, req, access, execution, *, size, slots):
     )
 
 
+def publication_id(grant, execution):
+    from tcode_artifacts.space import fingerprint
+    return fingerprint(grant["scope"], execution, 1, execution, "1")
+
+
 def verify_grant(db, row, spec):
     """Use the same read-only checks before handoff and on sealed recovery copies."""
     from tcode_artifacts.space import fingerprint, object_ref
@@ -159,7 +164,7 @@ def verify_grant(db, row, spec):
         issued
         and json.loads(issued["request"]) == request
         and grant["id"] == fingerprint(grant["scope"], key, 1)
-        and issued["publication"] == (fingerprint(grant["scope"], key, 1, key, "1") if publishes else None),
+        and issued["publication"] == (publication_id(grant, key) if publishes else None),
         503,
         "recovery_required",
     )
@@ -549,6 +554,21 @@ class Station:
         row = self._lookup(db, scope, key, Catalog(), actor, request=request)
         require(row, 404, "not_found")
         return row
+
+    def check_publication(self, scope, actor, key, transfer, ref, epoch):
+        """A personal-space ref does not confer continued access to a site result."""
+        with self.store.open() as db:
+            # Use the same reader ACL, client scope and protected proof as job reads.
+            # A paused dispatcher can still serve a credited, immutable publication.
+            row = self._lookup(db, scope, key, Catalog(), actor)
+            require(row and row["protected"] and row["publication_state"] == "published"
+                    and row["execution_state"] == "succeeded" and row["result_ref"], 404, "not_found")
+            grant = json.loads(row["approved_spec_ref"])["grant"]
+            result = json.loads(row["result_ref"])
+            require(grant and grant["id"] == transfer["job"] and grant["scope"] == transfer["binding"]
+                    and grant["authority"] == transfer["channel"] == epoch
+                    and result.get("publication") == transfer["id"] and result.get("ref") == ref,
+                    404, "not_found")
 
     def job(self, actor, key, request=False):
         with self.store.open() as db:

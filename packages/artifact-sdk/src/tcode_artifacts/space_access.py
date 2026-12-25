@@ -46,7 +46,7 @@ class Access:
     """An authenticated request, not a persistent client or process-wide selection."""
 
     def __init__(self, store, *, scope, authority, channel, check, permissions=ACTIONS, worker='', check_job=None,
-                 check_object=None):
+                 check_object=None, check_publication=None):
         self.store, self.scope = store, digest(scope)
         self.authority = digest(authority)
         self.check, self.worker, self.permissions = check, worker, permissions
@@ -54,6 +54,7 @@ class Access:
         self.grant = None
         self.check_job = check_job
         self.check_object = check_object
+        self.check_publication = check_publication
 
     def _job(self, db, jid):
         row = db.execute('SELECT * FROM space_jobs WHERE id=? AND binding=?',
@@ -81,13 +82,31 @@ class Access:
                    (token_hash(credential), expiry, row['id']))
         return {'id': row['id'], 'credential': credential, 'expires': expiry, 'state': row['state']}
 
+    def _authorize(self, db, row):
+        if self.check_object:
+            self.check_object(row, self.binding)
+        if row['job'] and self.check_publication:
+            job = db.execute("SELECT request,publication,state,binding FROM space_jobs WHERE id=?",
+                             (row['job'],)).fetchone()
+            require(job and job['state'] == 'published' and job['publication'] == row['id']
+                    and job['binding'] == row['channel'], 404, 'object_unavailable')
+            self.check_publication(json.loads(job['request'])['execution'], row, objects.reference(self.store, row))
+
+    def _visible(self, db, row):
+        try:
+            self._authorize(db, row)
+            return True
+        except Problem as exc:
+            if exc.status not in (403, 404):
+                raise
+            return False
+
     def _input(self, db, ref):
         if isinstance(ref, dict) and 'space_id' not in ref:
             require(not self.check_object, 403, "input_denied")
             return _legacy_input(self.store, db, ref, self.scope)[0]
         row = objects.find(self.store, db, self.scope, ref)
-        if self.check_object:
-            self.check_object(row, self.binding)
+        self._authorize(db, row)
         return objects.receipt(self.store, db, row)
 
     def _delegate(self, db, body):
@@ -238,11 +257,14 @@ class Access:
                 require(i < len(rows))
                 return objects.read_bytes(self.store, rows[i]['artifact_id'], rows[i], payload)
         row = objects.find(self.store, db, self.scope, ref)
-        if self.check_object:
-            self.check_object(row, self.binding)
+        self._authorize(db, row)
         if action in ('stat', 'verify'):
             return objects.receipt(self.store, db, row)
-        return objects.read_segment(self.store, db, row, payload)
+        segment = objects.read_segment(self.store, db, row, payload)
+        if row['job'] and self.check_publication:
+            # The source tool can be revoked independently during file I/O.
+            self._authorize(db, row)
+        return segment
 
     def _run(self, db, action, body, chunk):
         if action == 'open':
@@ -258,10 +280,10 @@ class Access:
                 require(offset == 0)
                 row = db.execute("SELECT * FROM space_transfers WHERE binding=? AND state='sealed' "
                                  "AND title=?", (self.scope, title)).fetchone()
-                return {'entries': [objects.summary(self.store, row)] if row else [], 'next': None}
+                return {'entries': [objects.summary(self.store, row)] if row and self._visible(db, row) else [], 'next': None}
             rows = db.execute("SELECT * FROM space_transfers WHERE binding=? AND state='sealed' "
                               'ORDER BY rowid DESC LIMIT 51 OFFSET ?', (self.scope, offset)).fetchall()
-            return {'entries': [objects.summary(self.store, row) for row in rows[:50]],
+            return {'entries': [objects.summary(self.store, row) for row in rows[:50] if self._visible(db, row)],
                     'next': offset + 50 if len(rows) > 50 else None}
         if action in ('stat', 'read', 'verify'):
             info = self._read(db, action, body)
@@ -285,6 +307,7 @@ class Access:
             return self._revoke(db, job)
         if action in ('pin', 'release', 'delete'):
             row = objects.find(self.store, db, self.scope, body.get('ref'))
+            self._authorize(db, row)
             oid = row['object_id']
             if action in ('pin', 'release'):
                 holder = 'ref:' + key(body.get('holder'))
