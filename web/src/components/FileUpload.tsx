@@ -309,7 +309,7 @@ export default function FileUpload(props: FileUploadProps) {
               <div class="text-xs text-[#8b949e] mt-1">
                 {station.enabled() ? '确认后上传到当前站点' : props.sitePreview ? '先保存到本机，确认后才发送。最多 4 个文件，图片仅支持 1 张 PNG。' : '单文件上限 100MB；先保存到当前 Workspace，远端 MCP 按需传输'}
               </div>
-              <Show when={props.allowFolders !== false}><button
+              <Show when={props.allowFolders !== false && (!namedSite || station.enabled())}><button
                 type="button"
                 class="btn btn-xs btn-ghost text-[#58a6ff] mt-2"
                 onClick={(e) => {

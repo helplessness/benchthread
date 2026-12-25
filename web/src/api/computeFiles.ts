@@ -1,5 +1,6 @@
 import type { Target } from './compute';
-export type Property = { 'x-file-extensions'?: string[]; title?: string; type?: string };
+export const MAX_STATION_ATTACHMENTS = 64;
+export type Property = { items?: Property; 'x-file-extensions'?: string[]; title?: string; type?: string };
 
 // These are candidate file types only. The server checks the precise version,
 // required fields, ambiguity and authorization again at turn admission.
@@ -7,15 +8,32 @@ export function inputTypes(targets: Target[]) {
   const extensions = new Set<string>();
   for (const t of targets) {
     for (const field of t.files || []) {
-      if (field.kind !== 'file' || !field.pointer.startsWith('/')) continue;
+      if (!['file', 'file_or_directory'].includes(field.kind) || !field.pointer.startsWith('/')) continue;
       const property = t.input_schema.properties?.[field.pointer.slice(1)];
-      const names = property?.['x-file-extensions'];
+      const names = property?.['x-file-extensions'] ?? property?.items?.['x-file-extensions'];
       if (Array.isArray(names)) for (const ext of names) {
         if (typeof ext === 'string' && /^\.[a-z0-9.]+$/i.test(ext)) extensions.add(ext.toLowerCase());
       }
     }
   }
   return [...extensions];
+}
+
+// Keep ordinary files in the project by default when extensions are unknown.
+export function acceptsGenericFile(targets: Target[]) {
+  return targets.some(t => t.files.some(field => {
+    if (!['file', 'file_or_directory'].includes(field.kind)) return false;
+    const key = field.pointer.slice(1);
+    const p = t.input_schema.properties?.[key];
+    const required = t.input_schema.required || [];
+    return !!p && (!required.length || required.includes(key)) &&
+      !(p['x-file-extensions'] || p.items?.['x-file-extensions']);
+  }));
+}
+
+export function sameSiteObject(a?: Record<string,string>, b?: Record<string,string>) {
+  return !!a && !!b && a.kind === b.kind && a.service_id === b.service_id && a.space_id === b.space_id &&
+    a.artifact_id === b.artifact_id && a.bundle_id === b.bundle_id && !!a.version && a.version === b.version;
 }
 
 // Preserve compound extensions and never offer another selected file's name.

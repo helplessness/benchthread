@@ -117,6 +117,7 @@ def overview(user, stations):
                     session_id=row["session_id"], created_ms=row["created"] * 1000, target=None)
         if len(matches) == 1:
             item.update(target=_target(matches[0]).model_dump(), execution_id=row["execution_id"],
+                        later=bool(row["follow_up"]),
                         receipt=receipt_key(row["request_id"], row["digest"], row["source"],
                                             row["target_id"], row["target_version"], row["contract_digest"]))
         links.append(item)

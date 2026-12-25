@@ -1,0 +1,142 @@
+"""Resolve selected station objects against a tool's declared file fields."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+
+MAX_SELECTION = 64  # protocol.compute.Submission.inputs
+
+
+@dataclass(frozen=True)
+class Slot:
+    key: str
+    title: str
+    kind: str
+    extensions: tuple[str, ...]
+    repeated: bool
+    minimum: int
+    maximum: int
+
+    @property
+    def label(self):
+        formats = "、".join(self.extensions)
+        return self.title + (f"（{formats}）" if formats else "")
+
+    def accepts(self, name, kind):
+        if kind == "artifact_bundle":
+            return self.kind in {"directory", "file_or_directory"}
+        return (kind == "artifact" and self.kind in {"file", "file_or_directory"}
+                and (not self.extensions or name.lower().endswith(self.extensions)))
+
+
+def _slot(field, props):
+    key = field["pointer"][1:]
+    prop = props[key]
+    repeated = prop.get("type") == "array"
+    base = prop.get("items", {}) if repeated else prop
+    ext = prop.get("x-file-extensions", base.get("x-file-extensions"))
+    if ext is not None and (not isinstance(ext, list) or not ext or not all(
+        isinstance(x, str) and re.fullmatch(r"[.][a-zA-Z0-9.]+", x) for x in ext
+    )):
+        raise ValueError("invalid extension hint")
+    return Slot(key, str(prop.get("title") or key)[:72], field["kind"],
+                tuple(x.lower() for x in ext or ()), repeated,
+                max(1, prop.get("minItems", 1)) if repeated else 1,
+                min(MAX_SELECTION, prop.get("maxItems", MAX_SELECTION)) if repeated else 1)
+
+
+def file_choices(target, selected):
+    """Return exactly one complete binding, or a question. No partial grants.
+
+    The station has already compiled the schema. Only flat references and lists
+    are eligible here. A list retains selection order, including in the receipt.
+    """
+    if not target["files"]:
+        return {}, ""
+    schema = target["input_schema"]
+    props = schema.get("properties")
+    if not isinstance(props, dict) or len(target["files"]) > MAX_SELECTION:
+        return None
+    try:
+        slots = [_slot(field, props) for field in target["files"]]
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    by_key = {slot.key: slot for slot in slots}
+    required = set(schema.get("required", ())) & by_key.keys()
+    groups = []
+    for operator in ("oneOf", "anyOf"):
+        branches = schema.get(operator, ())
+        if branches and all(set(b) == {"required"} and set(b["required"]) <= by_key.keys()
+                            for b in branches):
+            groups.append((operator, [set(b["required"]) for b in branches]))
+    alternatives = set().union(*(branch for _, group in groups for branch in group))
+    if isinstance(selected, dict):
+        kinds = {name: item["ref"]["kind"] for name, item in selected.items()}
+    else:
+        kinds = dict.fromkeys(selected, "artifact")
+    choices = {s.key: [name for name, kind in kinds.items() if s.accepts(name, kind)]
+               for s in slots}
+    missing = [s.label for s in slots if s.key in required and len(choices[s.key]) < s.minimum]
+    for _, group in groups:
+        if not any(all(len(choices[k]) >= by_key[k].minimum for k in branch) for branch in group):
+            missing.append("或".join("、".join(by_key[k].label for k in sorted(branch)) for branch in group))
+    if missing or not kinds:
+        return {}, ("还缺" + "、".join(missing or ["计算所需的附件"]) +
+                    "。请用附件按钮上传或从本站文件选择，再将所需文件一起发送。")
+
+    # A declared exclusive choice of scalar or list represents one input
+    # role. With a single matching object use the scalar form.
+    for operator, group in groups:
+        if operator != "oneOf" or len(group) != 2 or any(len(g) != 1 for g in group):
+            continue
+        a, b = (by_key[next(iter(g))] for g in group)
+        if (a.repeated != b.repeated and a.kind == b.kind
+                and choices[a.key] == choices[b.key] and len(choices[a.key]) == 1):
+            choices[a.key if a.repeated else b.key] = []
+
+    # Untyped optional fields without a declared role must not silently
+    # capture another file (or displace one of the required fields).
+    eligible = [s for s in slots if s.key in required | alternatives or s.extensions
+                or s.kind == "directory" or not (required or alternatives)]
+    options = {name: [s for s in eligible if name in choices[s.key]] for name in kinds}
+    order = sorted(kinds, key=lambda name: len(options[name]))
+    used = {s.key: set() for s in slots}
+    solutions = []
+    budget = 4096
+
+    def visit(index):
+        nonlocal budget
+        budget -= 1
+        if budget < 0 or len(solutions) > 1:
+            return
+        if index == len(order):
+            assigned = {k for k, names in used.items() if names}
+            if not required <= assigned or any(len(used[k]) < by_key[k].minimum for k in assigned):
+                return
+            for op, group in groups:
+                count = sum(branch <= assigned for branch in group)
+                if not count or (op == "oneOf" and count != 1):
+                    return
+            result = {}
+            for slot in slots:
+                if used[slot.key]:
+                    names = [n for n in kinds if n in used[slot.key]]
+                    result[slot.key] = (slot.title, names if slot.repeated else names[0])
+            solutions.append(result)
+            return
+        name = order[index]
+        for slot in options[name]:
+            group = used[slot.key]
+            if len(group) < slot.maximum:
+                group.add(name)
+                visit(index + 1)
+                group.remove(name)
+                if len(solutions) > 1 or budget < 0:
+                    return
+
+    if len(order) <= MAX_SELECTION:
+        visit(0)
+    if budget < 0 or len(solutions) != 1:
+        return {}, "附件用途不明确，请核对选择的文件或目录。尚未提交。"
+    return solutions[0], ""

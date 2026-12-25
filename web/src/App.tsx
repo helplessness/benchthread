@@ -1,5 +1,6 @@
 import { bindWorkspace } from './web/installedWorkspace';
-import { workspaceStorage, namedSite, installedOwner, tellShell, pageAvailable } from './siteSession';
+import { openResultSession } from './components/ResultConversation';
+import { workspaceStorage, namedSite, installedOwner, tellShell, pageAvailable, siteScope } from './siteSession';
 import { useClientPlatform } from './clientPlatform';
 import { getWorkdirs, type WorkdirItem } from './api/workdirs';
 import {hypothesisMapLink,type HypothesisFocus} from './api/hypothesisMap';
@@ -831,6 +832,15 @@ export default function App(props: AppProps) {
       'tcode-prefill-composer': event => {
         const detail = (event as CustomEvent).detail;
         if (typeof detail?.text === 'string' && detail.text.trim()) void prefillComposer(detail.text, undefined, detail.append === true);
+      },
+      [openResultSession]: event => {
+        const detail = (event as CustomEvent).detail;
+        if (!namedSite || !detail?.source || detail.source !== siteScope() || !detail.session_id) return;
+        void navigation.open(detail.session_id, {station: detail}).then(ok => {
+          if (!ok || detail.source !== siteScope()) return;
+          sessionStore.setStatus(detail.attached ? '结果已加入新会话草稿，尚未发送。' : '已打开原有草稿，内容未改动。');
+          window.dispatchEvent(new CustomEvent('tcode-focus-composer'));
+        }).catch(() => showFeedback('请从本站项目列表打开新会话。'));
       },
       'tcode-open-goal-result': event => {
         const detail = (event as CustomEvent).detail;

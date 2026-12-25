@@ -40,6 +40,13 @@ class NewSession(Project):
     operation_id: Token
 
 
+class FromResult(Project):
+    action: Literal["from_result"]
+    operation_id: Token
+    execution_id: str = Field(pattern=r"^exec-[a-f0-9]{32}$")
+    revision: int = Field(ge=1, lt=2**53)
+
+
 class Jobs(Strict):
     action: Literal["jobs"]
     after: int = Field(ge=0, lt=2**53)
@@ -73,7 +80,7 @@ class Lookup(Selection):
     operation_id: Token
 
 
-Command = TypeAdapter(Annotated[Union[Draft, Save, Lookup, NewSession, NewProject, Jobs, Attachment],
+Command = TypeAdapter(Annotated[Union[Draft, Save, Lookup, NewSession, NewProject, Jobs, Attachment, FromResult],
                                 Field(discriminator="action")])
 
 
@@ -159,6 +166,26 @@ async def _session(actor, selected):
     return session
 
 
+def _result_attachment(actor, cmd):
+    from .compute.catalog import Rejected
+    from .compute.chat import selected_files
+
+    service = getattr(current(), "compute", None)
+    require(service and service.enabled and not service.paused, 403)
+    try:
+        job = service.job(actor, cmd.execution_id)
+        require(job["revision"] == cmd.revision and job["execution_state"] == "succeeded"
+                and job["check_state"] == "known" and job["handoff_state"] == "finished", 409)
+        if job.get("artifact") and job["result_available"]:
+            ref = job["artifact"]["ref"]
+            name, = selected_files(actor, [ref])
+            return dict(name=name, ref=ref)
+        require(isinstance(job.get("result"), dict), 409)
+        return dict(name="任务结果", result=job["result"])
+    except Rejected as exc:
+        raise HTTPException(exc.status, "请重新核对原任务和结果权限") from None
+
+
 async def _perform(request, actor, cmd):
     user = actor.user
     if isinstance(cmd, Jobs):
@@ -175,16 +202,24 @@ async def _perform(request, actor, cmd):
 
         result = await create_workdir(WorkdirCreateRequest(name=cmd.name), request)
         return {"workspace_id": result["workdir"]["name"]}
-    if isinstance(cmd, NewSession):
+    if isinstance(cmd, (NewSession, FromResult)):
         from .subagents_api import bootstrap_session
         from .schemas import BootstrapSessionRequest
 
         _verify(user, cmd)
+        source = isinstance(cmd, FromResult)
+        if source:
+            await asyncio.to_thread(_result_attachment, actor, cmd)
         sid = "site-" + digest([site().instance, user.user_id, user.tenant_id, cmd.model_dump()])[7:]
         await bootstrap_session(BootstrapSessionRequest(session_id=sid, agent_name="build",
                                                         workdir_name=cmd.workspace_id), request)
-        return _item(await _session(actor, Selection(workspace_id=cmd.workspace_id,
-                                                      generation=cmd.generation, session_id=sid)))
+        result = _item(await _session(actor, Selection(workspace_id=cmd.workspace_id,
+                                                        generation=cmd.generation, session_id=sid)))
+        if source:
+            # Never send a turn or copy a file. The Web composer gets only an
+            # authorized reference (or explicitly selected inline JSON).
+            result["attachment"] = await asyncio.to_thread(_result_attachment, actor, cmd)
+        return result
     session = await _session(actor, cmd)
     if isinstance(cmd, Attachment):
         from .compute.completions import attachment

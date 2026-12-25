@@ -49,7 +49,9 @@ def test_match_unique_or_explain_only_missing(target):
         chosen, notice = chat.file_choices(target, names)
         assert not chosen and notice
     del target["input_schema"]["properties"]["source"]["x-file-extensions"]
-    assert chat.file_choices(target, ["A.idx", "B.csv"]) is None
+    # An absent hint is generic. Both roles could be the CSV, so ask instead of hiding.
+    chosen, notice = chat.file_choices(target, ["A.idx", "B.csv"])
+    assert not chosen and notice
 
 
 def test_optional_file_slots_do_not_hide_a_target_or_grant_extra_inputs(target):
@@ -98,6 +100,68 @@ def test_two_services_expose_actual_fields_and_bind_only_the_unique_selection(ta
             chosen.submission(invalid, selected, turn.stamp)
     with pytest.raises(chat.Rejected):
         turn.choices[("pair", "compare")].submission({}, selected, turn.stamp)
+
+
+def test_public_example_file_or_folder_and_no_hint():
+    from pathlib import Path
+    import json
+    examples = Path(__file__).resolve().parents[2] / "examples" / "third_party_mcp"
+    decl = json.loads((examples / "async-plugin/async-targets.json").read_text())
+    tool = decl["targets"][0]["tools"][0]
+    spec = dict(target_id="compute", tool="predict", label="Example", target_version="v-1",
+                contract_digest="sha256:" + "a" * 64, output=tool["output"],
+                files=tool["files"], input_schema=tool["inputSchema"])
+    file = item("source.dat", "a")
+    bundle = item("folder", "b")
+    bundle["ref"].update(kind="artifact_bundle", bundle_id=bundle["ref"].pop("artifact_id"))
+    bundle["manifest"]["kind"] = "artifact_bundle"
+    for name, value, key in [("source.dat", file, "input_file"), ("folder", bundle, "input_directory")]:
+        selected = {name: value}
+        assignment, question = chat.file_choices(spec, selected)
+        assert not question and list(assignment) == [key]
+        choice = chat.Choice(spec, assignment, question)
+        task = choice.submission({"delay_seconds": 2}, selected, "a" * 64)
+        assert valid_inputs(spec["files"], spec["input_schema"], task)
+        assert task.inputs[0].ref == value["ref"]
+        assert task.parameters[key]["kind"] == value["ref"]["kind"]
+    assert chat.file_choices(spec, [])[1]
+
+
+def test_exclusive_file_or_list_preserves_order_and_pins_every_input(target):
+    schema = target["input_schema"]
+    props = schema["properties"]
+    props["index"] = dict(type="array", items=props["source"], maxItems=64)
+    schema.update(required=[], oneOf=[{"required": [k]} for k in props])
+    for n in (1, 2, 12, 64):
+        selected = {f"{i}.csv": item(f"{i}.csv", f"id-{i}") for i in reversed(range(n))}
+        choice = chat.Choice(target, *chat.file_choices(target, selected))
+        assert not choice.question and list(choice.fields) == (["source"] if n == 1 else ["index"])
+        task = choice.submission({}, selected, "b" * 64)
+        assert valid_inputs(target["files"], schema, task)
+        assert [f.ref for f in task.inputs] == [s["ref"] for s in selected.values()]
+        if n > 1:
+            assert task.inputs[-1].pointer == f"/index/{n - 1}"
+            with pytest.raises(chat.Rejected):
+                choice.submission({"index": list(reversed(selected))}, selected, "b" * 64)
+    assert chat.file_choices(target, [f"{i}.csv" for i in range(65)])[1]
+    assert chat.file_choices(target, ["wrong.bin"])[1]
+
+
+def test_optional_role_must_match_and_context_is_not_a_tool_argument(target):
+    schema = target["input_schema"]
+    schema["required"] = ["source"]
+    target.update(context_revision="ctx-v1", call_context_schema={
+        "type": "object", "properties": {"project": {"type": "string"}},
+        "required": ["project"], "additionalProperties": False})
+    for names in (["source.csv"], ["source.csv", "pair.idx"]):
+        selected = {n: item(n, str(i)) for i, n in enumerate(names)}
+        choice = chat.Choice(target, *chat.file_choices(target, selected))
+        assert not choice.question
+        with pytest.raises(chat.Rejected):
+            choice.submission({}, selected, "a" * 64)
+        task = choice.submission({"_tcode_context": {"project": "user-chosen"}}, selected, "a" * 64)
+        assert len(task.inputs) == len(names) and "_tcode_context" not in task.parameters
+        assert task.call_context.values == {"project": "user-chosen"}
 
 
 def test_exact_version_and_scope_only(monkeypatch):

@@ -49,9 +49,9 @@ export type Job = {
   run_deadline_ms?: number;
 };
 export type Handoff = Pick<Job,
-  'execution_id' | 'instance_id' | 'request_id' | 'acceptance' | 'attempt' | 'revision' |
+  'execution_id' | 'instance_id' | 'acceptance' | 'attempt' | 'revision' |
   'execution_state' | 'handoff_state' | 'check_state' | 'stop_origin' | 'time_limits' | 'run_deadline_ms'
->;
+> & ({ request_id: string } | { request_key: string });
 
 const terminal = (job: Handoff) => ['succeeded', 'failed', 'cancelled'].includes(job.execution_state);
 // The current machine alone knows whether another local step was requested.
@@ -90,7 +90,7 @@ export function handoff(
     job.revision < 1 ||
     !job.execution_id ||
     !job.instance_id ||
-    !job.request_id ||
+    ('request_id' in job ? !job.request_id : !/^sha256:[0-9a-f]{64}$/.test(job.request_key)) ||
     job.check_state !== 'known' ||
     job.stop_origin ||
     !['queued', 'dispatching', 'running'].includes(job.execution_state) ||

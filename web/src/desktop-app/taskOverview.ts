@@ -1,4 +1,5 @@
-import { createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
+import { batch, createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
+import type { Handoff } from '../api/compute';
 import type { SymphonyLocalIssue } from '../api/symphony';
 import { desktop } from './bridge';
 import { completionBanner, LOCAL_BATCH } from './notifications';
@@ -11,11 +12,12 @@ export type TaskSummary = {
   execution_state: 'queued' | 'dispatching' | 'running' | 'succeeded' | 'failed' | 'cancelled';
   check_state: 'unknown' | 'known'; stopping: boolean; revision: number; attempt: number;
   accepted_ms: number; updated_ms: number; publication_state: 'pending' | 'none' | 'published';
+  handoff?: Omit<Handoff, 'execution_state' | 'check_state' | 'stop_origin'> & {request_key: string};
   file_required: boolean; delivery?: { version: string; count: number };
   session: Selection | null; detached: boolean; receipt?: string; allowed_actions: string[];
 };
 type LocalRef = {
-  reference: string; created_ms: number; workspace_id: string; session_id: string;
+  later?: boolean; reference: string; created_ms: number; workspace_id: string; session_id: string;
   target: { site: string; binding: string } | null; receipt?: string; execution_id?: string | null;
 };
 type Snapshot = { site: Site; jobs: TaskSummary[]; error?: boolean };
@@ -23,11 +25,12 @@ type JobPage = { jobs: TaskSummary[]; next: number | null };
 type Source = { value: string; name: string; offline?: boolean };
 export type BoardRow = {
   key: string; issue: SymphonyLocalIssue; source: string; route: string;
-  status?: string; delivery: string; open?: () => void; origin?: () => void;
+  later?: boolean; unresolved?: boolean; status?: string; delivery: string; open?: () => void; origin?: () => void;
 };
 export type BoardOverview = {
   rows: () => BoardRow[]; sources: () => Source[]; refresh: () => void;
   busy: () => boolean; error: () => string; close: () => void;
+  verifiedAt?: (source: string) => number;
   focusSource?: () => { value: string } | undefined;
 };
 
@@ -92,10 +95,17 @@ export function mergeTasks(snapshots: Snapshot[], links: LocalRef[], copies: Map
     const state = job.execution_state === 'succeeded' ? 'completed'
       : job.execution_state === 'dispatching' ? 'queued' : job.execution_state;
     const route = (job.source === 'desktop' ? '本机 → ' : job.source === 'integration' ? '外部调用 → ' : '') + label(site);
+    const proof = job.handoff;
+    const handoff: Handoff | undefined = active(job) && proof && proof.execution_id === id &&
+      proof.instance_id === site.instance && proof.revision === job.revision && proof.attempt === job.attempt
+      ? { ...proof, execution_state: job.execution_state, check_state: job.check_state,
+          stop_origin: job.stopping ? 'pending' : undefined } : undefined;
     const issue: SymphonyLocalIssue = { id, identifier: id, title: job.target_label, state,
       created_at: iso(job.accepted_ms), updated_at: iso(job.updated_ms),
-      workspace: { workspace_id: job.session?.workspace_id, job_ref: {broker: 'tcode-site', job_id: id} } };
-    rows.set(key, { key, issue, source: location(site), route, status,
+      workspace: { handoff, workspace_id: job.session?.workspace_id, job_ref: {broker: 'tcode-site', job_id: id} } };
+    rows.set(key, { key, issue, source: location(site), route, status, later: origin?.later,
+      unresolved: active(job) && !job.stopping && (!handoff || needsCheck(job) ||
+        (job.source === 'desktop' && origin?.later === undefined)),
       delivery: deliveryLabel(job, job.delivery && copies.get(savedKey(site, id, job.delivery.version))),
       open: () => launch(site, job), origin: origin ? () => local(origin) : undefined });
   }
@@ -138,6 +148,8 @@ type Index = { site: Site; running: boolean; due: number; failures: number;
 
 export function createTaskOverview(hub: Workbench, identity: () => string, openLocal: (id: string) => void) {
   const [visible, show] = createSignal(false);
+  // Poll timestamps separately so unchanged cards retain keyboard focus.
+  const [verified, setVerified] = createSignal(new Map<string, number>());
   const [pages, setPages] = createSignal<Map<string, Snapshot>>(new Map());
   const [links, setLinks] = createSignal<LocalRef[]>([], { equals: same });
   const [copies, setCopies] = createSignal<Map<string, Set<number>>>(new Map());
@@ -221,6 +233,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
     if (focus) ix.focus = focus;
     if (!current(ix) || ix.running) return;
     ix.running = true;
+    const started = Date.now();
     try {
       const jobs = await readTaskPages(ix.site, () => current(ix));
       if (!current(ix) || !jobs) return;
@@ -246,10 +259,13 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
         return map;
       });
       ix.failures = 0;
-      ix.due = Date.now() + (visible() ? 6000 : rows.some(j => !ready(j)) ? 15000 : 45000);
+      ix.due = Date.now() + (visible() ? 4000 : rows.some(j => !ready(j)) ? 15000 : 45000);
       const settled = new Map(rows.filter(j => ready(j) && !j.detached).map(j => [j.execution_id, noticeKey(j)]));
       cleanup(ix, new Set(settled.values()));
-      replace(ix.site.id, { site: ix.site, jobs: rows });
+      batch(() => {
+        replace(ix.site.id, { site: ix.site, jobs: rows });
+        setVerified(old => new Map(old).set(location(ix.site), started));
+      });
       const delivered = await notify(ix, finished.map(id => settled.get(id)!));
       if (!current(ix)) return;
       if (delivered) {
@@ -301,6 +317,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
     if (visible()) void loadLinks();
   };
   const retire = (ix: Index, clear: boolean) => {
+    setVerified(old => { const next = new Map(old); next.delete(location(ix.site)); return next; });
     cleanup(ix);
     ix.focus = undefined;
     for (const [url, v] of downloads)
@@ -386,6 +403,6 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
   });
   return {
     visible, display: () => { show(true); tick(true); },
-    board: { rows, sources: choices, focusSource, refresh: () => tick(true), busy: listing, error: problem, close } satisfies BoardOverview,
+    board: { rows, sources: choices, verifiedAt: (source: string) => verified().get(source) || 0, focusSource, refresh: () => tick(true), busy: listing, error: problem, close } satisfies BoardOverview,
   };
 }

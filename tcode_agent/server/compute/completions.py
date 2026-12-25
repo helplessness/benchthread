@@ -181,8 +181,7 @@ def _view_binding(session, actor, key):
     require(ref == json.loads(row["downstream_ref"]), 409)
     job = gateway.lookup_submission(ref)
     require(job and job["status"] == "succeeded" and job["send_phase"] == "ack" and job["remote_id"], 409)
-    inputs = {item["ref"]["version"]: item["ref"] for item in spec["request"]["inputs"]}
-    selected_files(actor, list(inputs.values()))
+    selected_files(actor, [item["ref"] for item in spec["request"]["inputs"]])
     return (gateway, target, payload(row, spec)["call_context"], job["remote_id"], receipt["ref"],
             origin.id, row["revision"])
 

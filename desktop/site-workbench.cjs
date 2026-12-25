@@ -44,7 +44,7 @@ function session(value) {
       ? { outcome: value.outcome } : {}),
     title: label(text(value.title, 480).replace(/\p{C}/gu, ' '), 480) };
 }
-function jobsPage(result, cmd) {
+function jobsPage(result, cmd, instance) {
   expect(Array.isArray(result?.jobs) && result.jobs.length <= cmd.limit);
   const next = result.next === null ? null : integer(result.next, 1);
   expect(next === null || (result.jobs.length === cmd.limit && (!cmd.after || next < cmd.after)));
@@ -64,11 +64,28 @@ function jobsPage(result, cmd) {
     expect(!session || (source === 'site' && !detached));
     const when = n => { expect(integer(n) <= 8640000000000000); return n; };
     const delivery = item.delivery && { version: label(item.delivery.version, 160), count: integer(item.delivery.count, 1) };
+    let handoff;
+    const proof = item.handoff;
+    if (proof != null) {
+      expect(['queued', 'dispatching', 'running'].includes(execution_state) &&
+        proof.instance_id === instance && proof.execution_id === execution_id &&
+        proof.attempt === item.attempt && proof.revision === item.revision &&
+        proof.acceptance === 'accepted' && typeof proof.request_key === 'string' &&
+        /^sha256:[0-9a-f]{64}$/.test(proof.request_key));
+      const { queue_deadline_ms, total_deadline_ms } = proof.time_limits || {};
+      handoff = { instance_id: instance, execution_id, request_key: proof.request_key,
+        attempt: item.attempt, revision: item.revision, acceptance: proof.acceptance,
+        handoff_state: ['independent', 'needs_local', 'verifying'].includes(proof.handoff_state)
+          ? proof.handoff_state : 'unknown',
+        run_deadline_ms: proof.run_deadline_ms == null ? undefined : when(proof.run_deadline_ms),
+        time_limits: { queue_deadline_ms: when(queue_deadline_ms), total_deadline_ms: when(total_deadline_ms) } };
+    }
     if (delivery) expect(delivery.count <= 100000 && publication_state === 'published' && !!delivery.version);
     return { execution_id, source, execution_state, check_state, publication_state,
       file_required, stopping, detached, session, allowed_actions, target_label: label(item.target_label, 240),
       accepted_ms: when(item.accepted_ms), updated_ms: when(item.updated_ms),
       revision: integer(item.revision, 1), attempt: integer(item.attempt, 1),
+      ...(handoff ? { handoff } : {}),
       ...(delivery ? { delivery } : {}),
       ...(source === 'desktop' ? { receipt } : {}) };
   });
@@ -93,7 +110,7 @@ function projectReply(data, cmd, row) {
     });
     return { projects };
   }
-  if (cmd.action === 'jobs') return jobsPage(data.result, cmd);
+  if (cmd.action === 'jobs') return jobsPage(data.result, cmd, row.instance);
   if (cmd.action === 'project') return { workspace_id: id(data.result.workspace_id) };
   const info = session(data.result);
   expect(info.workspace_id === cmd.workspace_id && info.generation === cmd.generation);

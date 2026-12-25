@@ -1,3 +1,4 @@
+import { sameSiteObject } from './computeFiles';
 import { installedOwner, tellShell } from '../siteSession';
 import { isStructurePath, maxStructureBytes } from '../structure/files';
 import { fileSession, stations, type Entry } from './space';
@@ -10,7 +11,8 @@ export type SitePreview = {
   text?: string;
   image?: string;
   note?: string;
-  save: () => Promise<void>;
+  members?: string[];
+  save?: () => Promise<void>;
 };
 
 async function resolve(source: SiteFileSource, context: Context, name: string, signal: AbortSignal): Promise<Target | null> {
@@ -38,18 +40,24 @@ export async function readSitePreview(source: SiteFileSource, context: Context, 
   const check = async () => {
     await client.open();
     const data = await client.info(target.ref);
+    if (!sameSiteObject(data.ref, target.ref)) throw Error('原文件已变化，请重新选择。');
+    if (target.ref.kind === 'artifact_bundle' && !target.execution) {
+      if (data.name !== name) throw Error('文件夹版本已变化，请重新选择。');
+      return data;
+    }
     const member = data.manifest.files[target.member];
     if (data.ref.version !== target.ref.version || !member || member.relative_path.split('/').pop() !== name)
       throw Error('文件版本已变化，请重新选择。');
     return data;
   };
   const entry = await check();
+  if (target.ref.kind === 'artifact_bundle' && !target.execution)
+    return {version: entry.ref.version, members: entry.manifest.files.map(m => m.relative_path)};
   const item = entry.manifest.files[target.member];
   const result: SitePreview = {version:item.sha256, async save() {
     if ('message_id' in source) {
       const fresh = await resolve(source, context, name, signal);
-      if (fresh?.ref.version !== target.ref.version || fresh.member !== target.member ||
-          fresh.ref.artifact_id !== target.ref.artifact_id || fresh.ref.bundle_id !== target.ref.bundle_id)
+      if (!fresh || !sameSiteObject(fresh.ref, target.ref) || fresh.member !== target.member)
         throw Error('原消息的文件已变化，请重新选择。');
     }
     await client.download(await check(), target.member, () => {}, url => {

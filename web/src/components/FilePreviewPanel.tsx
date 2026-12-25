@@ -1,5 +1,5 @@
 import { useClientPlatform } from '../clientPlatform';
-import { Show, createEffect, createMemo, createSignal, on, onCleanup } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup } from 'solid-js';
 import { getInlineFileUrl } from '../api/client';
 import { sessionStore } from '../stores/session';
 import { namedSite } from '../siteSession';
@@ -35,7 +35,7 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
   async function save(item: SitePreview) {
     if (saving()) return;
     setSaving(true); setSaveError('');
-    try { await item.save(); }
+    try { await item.save?.(); }
     catch { if (personal() === item) setSaveError('文件未保存，请核对站点连接和文件权限后重试。'); }
     finally { if (personal() === item) setSaving(false); }
   }
@@ -118,7 +118,7 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
   return <section class="file-preview-panel h-full min-h-0 bg-[#171c20]" aria-label="文件预览">
     <header class="flex h-12 items-center border-b border-[#2a3136] px-4">
       <span class="truncate text-xs text-[#b6c2c9]" title={displayPath()}>{displayPath() || '尚未选择文件'}</span>
-      <Show when={personal()}>{item =>
+      <Show when={personal()?.save && personal()}>{item =>
         <button type="button" class="ml-auto shrink-0 px-3 py-2 text-sm" disabled={saving()} onClick={() => void save(item())}>
           {saving() ? '正在准备…' : '下载'}
         </button>}
@@ -143,6 +143,10 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
         <StructurePreview path={path()} text={personal()?.text ?? content()} sha256={version()} />
       </Show>
       <Show when={personal()}>{item => <>
+        <Show when={item().members}>{members => <>
+          <p class="mb-3 text-sm">文件夹 · {members().length} 个文件</p>
+          <ul class="space-y-2 text-sm break-all"><For each={members()}>{name => <li><bdi>{name}</bdi></li>}</For></ul>
+        </>}</Show>
         <Show when={item().note}><p class="p-3 text-sm">{item().note}</p></Show>
         <Show when={item().image}>{url => <ZoomableImage src={url()} alt={path()} downloadName={path()} class="mx-auto max-h-[calc(100vh-10rem)] max-w-full rounded" />}</Show>
         <Show when={item().text !== undefined && !isStructurePath(path())}><TextFilePreview path={path()} content={item().text || ''} /></Show>

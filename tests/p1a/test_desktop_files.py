@@ -12,48 +12,60 @@ from tcode_agent.server import desktop_files as files, project_roots
 
 @pytest.fixture
 def local(home, desktop, monkeypatch):
+    with desktop() as (root, owner, _):
+        yield managed_files(home, root, owner, monkeypatch)
+
+
+def managed_files(home, root, owner, monkeypatch, *, station=None):
     files.sdk()
     from tcode_artifacts.space import parse_header, SEGMENT, fingerprint
     from tcode_artifacts.space_http import Repository
     from tcode_artifacts.space_access import Access
 
-    with desktop() as (root, owner, _):
-        storage = Repository(home/'store', 'lab', 8*SEGMENT, 16*SEGMENT)
-        store = storage.store('a'*64)
-        scope = fingerprint('https://s1.test', 'instance', 'lab', 'user', 'lab')
-        access = Access(store, scope=scope, channel='browser', authority='f'*64, check=lambda: None)
-        controller = SimpleNamespace(root=root, owner=owner, events=[], step=lambda _: None, access=access,
-                                     base=files.Project.get(owner).directory, segment=SEGMENT, received=0)
-        target = dict(site='lab', binding='b'*64)
-        request = page(owner)
-        request.scope['app'] = FastAPI()
+    storage = Repository(home/'store', 'lab', 8*SEGMENT, 16*SEGMENT)
+    store = storage.store('a'*64)
+    scope = fingerprint('https://s1.test', 'instance', 'lab', 'user', 'lab')
+    access = Access(store, scope=scope, channel='browser', authority='f'*64, check=lambda: None)
+    controller = SimpleNamespace(root=root, owner=owner, events=[], step=lambda _: None, access=access,
+                                 base=files.Project.get(owner).directory, segment=SEGMENT, received=0)
+    target = station or dict(site='lab', binding='b'*64)
+    binding = target['binding']
+    previous = files.site.call
+    request = page(owner)
+    request.scope['app'] = FastAPI()
 
-        async def connected():
-            return False
-        request.is_disconnected = connected
+    async def connected():
+        return False
+    request.is_disconnected = connected
 
-        async def relay(action, *, target, op, body, fragment=''):
-            assert action == 'file' and target['binding'] == 'b'*64
-            controller.events.append(op)
-            if op == 'part':
-                data = access.invoke(op, parse_header(fragment), base64.b64decode(body))
-            else:
-                data = access.invoke(op, body)
-            if op == 'read':
-                controller.received += len(data)
-            controller.step(op)
-            if op == 'read':
-                return {'data': base64.b64encode(data).decode()}
-            return data
-        monkeypatch.setattr(files.site, 'call', relay)
+    async def relay(action, *, target, op, body, fragment=''):
+        assert action == 'file' and target['binding'] == binding
+        controller.events.append(op)
+        if op == 'part':
+            data = access.invoke(op, parse_header(fragment), base64.b64decode(body))
+        else:
+            data = access.invoke(op, body)
+        if op == 'read':
+            controller.received += len(data)
+        controller.step(op)
+        if op == 'read' and getattr(controller, 'during_download', None):
+            await controller.during_download()
+        if op == 'read':
+            return {'data': base64.b64encode(data).decode()}
+        return data
+    async def route(action, **kwargs):
+        if action == 'file' or not station:
+            return await relay(action, **kwargs)
+        return await previous(action, **kwargs)
+    monkeypatch.setattr(files.site, 'call', route)
 
-        def call(action, **params):
-            a = files.Action(action=action, workspace_id='demo', target=target,
-                             channel=access.binding, **params)
-            return asyncio.run(files.desktop_space(request, a, Response()))
-        controller.call = call
-        controller.window = request
-        yield controller
+    def call(action, **params):
+        a = files.Action(action=action, workspace_id='demo', target=target,
+                         channel=access.binding, **params)
+        return asyncio.run(files.desktop_space(request, a, Response()))
+    controller.call = call
+    controller.window = request
+    return controller
 
 
 def test_review_cancel_recheck_and_no_replace(local):

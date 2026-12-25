@@ -1,3 +1,4 @@
+import { MAX_STATION_ATTACHMENTS, sameSiteObject } from '../api/computeFiles';
 import RunningActions from './composer/RunningActions';
 import { namedSite, siteUser } from '../siteSession';
 import { createSiteDraft } from './composer/SiteDraft';
@@ -1546,9 +1547,9 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     }
 
     const stationFiles = attachedFiles().filter(file => file.siteRef);
-    if (stationFiles.length && (!namedSite || !input().trim() || stationFiles.length > 8 ||
+    if (stationFiles.length && (!namedSite || !input().trim() || stationFiles.length > MAX_STATION_ATTACHMENTS ||
         stationFiles.some(file => file.sessionId !== sessionStore.currentSessionId()))) {
-      setCommandFeedback('请在原会话说明要处理的任务，一次最多选择 8 个本站文件。');
+      setCommandFeedback(`请在原会话说明要处理的任务，一次最多选择 ${MAX_STATION_ATTACHMENTS} 个本站附件。`);
       return;
     }
     const imageFiles = attachedFiles().filter(isImageAttachment);
@@ -2028,7 +2029,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
           <div class="station-chips" aria-label="本轮本站附件">
             <For each={attachedFiles().filter(file => file.siteRef)}>{file =>
               <span><button type="button" class="station-preview" title={file.name} aria-label={`预览附件：${file.name}`}
-                onClick={() => sessionStore.requestFilePreview(file.name, {ref: file.siteRef!})}><bdi>{file.name}</bdi></button>
+                onClick={() => sessionStore.requestFilePreview(file.name, {ref: file.siteRef!})}><bdi>{file.name}{file.siteRef?.kind === 'artifact_bundle' ? ' · 文件夹' : ''}</bdi></button>
                 <button type="button" title="移除附件" aria-label={`移除附件：${file.name}`}
                   onClick={() => setAttachedFiles(prev => prev.filter(x => x.id !== file.id))}>×</button>
               </span>}
@@ -2135,14 +2136,14 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
             </div>
             <FileUpload
               sitePreview={!!siteModels.selected()}
-              allowFolders={!siteModels.selected() && !namedSite}
+              allowFolders={!siteModels.selected()}
               onReview={setReviewingFiles}
               onSiteAttachments={(entries, complete) => {
                 const current = attachedFiles();
-                const incoming = entries.filter(e => !current.some(f => f.siteRef?.artifact_id === e.ref.artifact_id && f.siteRef?.version === e.ref.version));
-                if (current.filter(f => f.siteRef).length + incoming.length > 8 ||
+                const incoming = entries.filter(e => !current.some(f => sameSiteObject(f.siteRef, e.ref)));
+                if (current.filter(f => f.siteRef).length + incoming.length > MAX_STATION_ATTACHMENTS ||
                     incoming.some(e => current.some(f => f.siteRef && e.name === f.name))) {
-                  setCommandFeedback('一次可添加 8 个不同名的本站文件，请移除同名或多余附件。');
+                  setCommandFeedback(`一次可添加 ${MAX_STATION_ATTACHMENTS} 个不同名的本站附件，请移除同名或多余附件。`);
                   return;
                 }
                 setAttachedFiles([...current, ...incoming.map(({name, ref}) => ({

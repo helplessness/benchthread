@@ -32,7 +32,7 @@ export function buildFinalMessage(text: string, files: AttachedFile[], refs: Str
     const fileContents = files
       .filter(f => f.source !== 'smart')
       .map(f => {
-        if (f.siteRef) return '本站附件（文件名） ' + JSON.stringify(f.name);
+        if (f.siteRef) return (f.siteRef.kind === 'artifact_bundle' ? '本站附件（文件夹） ' : '本站附件（文件名） ') + JSON.stringify(f.name);
         if (f.excerpt) return formatExcerpt(f.excerpt, f.content || '');
         if (f.mode === 'content' && f.content) {
           return `### File: ${f.name}${f.path ? `\nPath: ${f.path}` : ''}\n\n${f.content}`;

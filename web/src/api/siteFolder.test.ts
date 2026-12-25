@@ -1,0 +1,65 @@
+import {afterEach, expect, it, vi} from 'vitest';
+import {fileSession, folderSelection, type Station} from './space';
+import {readSitePreview} from './sitePreview';
+import {acceptsGenericFile, inputTypes, sameSiteObject} from './computeFiles';
+import type {Target} from './compute';
+
+vi.mock('../siteSession', () => ({siteOrigin: ()=>'https://one.test',siteName:()=> 's1',
+  installedOwner:false,tellShell:vi.fn(),capabilities:()=>({files:true}),
+  siteUser:()=>({tenant_id:'lab',email:'example@test'})}));
+afterEach(() => vi.unstubAllGlobals());
+
+function file(path: string) {
+  const value = new File(['data'], path.split('/').pop()!);
+  return Object.defineProperty(value, 'webkitRelativePath', {value:path});
+}
+const ref = {kind:'artifact_bundle',bundle_id:'first',version:'v1',service_id:'s',space_id:'lab'};
+
+it('does not accept hidden files, duplicate names, mixed roots or relative traversal', () => {
+  for (const path of ['lab/../data', 'lab/.hidden', 'lab/DATA', 'lab//b', 'other/a', 'a'])
+    expect(() => folderSelection([file('lab/data'), file(path)])).toThrow();
+  expect(sameSiteObject(ref, {...ref,bundle_id:'second'})).toBe(false);
+  expect(sameSiteObject(ref, {...ref,space_id:'another'})).toBe(false);
+  expect(sameSiteObject(ref, {...ref})).toBe(true);
+});
+
+it('uploads one ordered folder, resumes the right member on lost ACK and previews its manifest only', async () => {
+  const client = fileSession('project', {} as Station, false);
+  const parts: string[] = [];
+  let id = '', manifest: any;
+  vi.stubGlobal('fetch',vi.fn(async (url:string,init:RequestInit) => {
+    const op = url.split('/').pop();
+    if (op === 'open') return Response.json({binding:'one'});
+    if (op === 'reserve') {
+      ({id, manifest} = JSON.parse(init.body as string));
+      expect(manifest.kind).toBe('artifact_bundle');
+      expect(manifest.files.map((f:any)=>f.relative_path)).toEqual(['a.txt','inner/a.txt']);
+      return Response.json({id,state:'receiving',received:[0,0]});
+    }
+    if (op === 'part') {
+      const cursor = new Headers(init.headers).get('X-Artifact-Part')!;
+      parts.push(cursor);
+      if (parts.length === 2) throw new TypeError('lost response');
+      return Response.json({id, received:4});
+    }
+    if (op === 'receipt') return Response.json({id,state:'receiving',received:[4,4]});
+    if (op === 'seal' || op === 'stat') return Response.json({id,name:'lab',manifest,ref,state:'sealed'});
+    throw Error('Unexpected member read or write ' + op);
+  }));
+  await client.open();
+  await expect(client.upload([file('lab/a.txt'),file('lab/inner/a.txt')],'lab',vi.fn())).resolves.toEqual(ref);
+  expect(parts).toEqual(['one.'+id+'.0.0', 'one.'+id+'.1.0']);
+  const listing = await readSitePreview({ref},{session_id:'s',workspace_id:'project',generation:1},'lab',new AbortController().signal);
+  expect(listing?.members).toEqual(['a.txt','inner/a.txt']);
+  expect(listing?.save).toBeUndefined();
+  client.close();
+});
+
+it('handles list hints and a generic file or directory declaration', () => {
+  const item = {files:[{pointer:'/sample',kind:'file_or_directory'}],input_schema:{
+    properties:{sample:{type:'array',items:{'x-file-extensions':['.Txt']}}}}} as unknown as Target;
+  expect(inputTypes([item])).toEqual(['.txt']);
+  expect(acceptsGenericFile([item])).toBe(false);
+  item.input_schema.properties!.sample = {type:'object'};
+  expect(acceptsGenericFile([item])).toBe(true);
+});

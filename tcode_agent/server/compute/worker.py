@@ -100,7 +100,9 @@ async def renew(request, signature):
         # actor's identity, submitter credentials or additional file rights.
         assignment = dict(scope=grant["scope"], service=grant["service"],
                           request=fingerprint(command["target_tool"], command["arguments"]),
-                          target=row["target_id"], version=row["target_version"],
+                          # A multi-tool server has a separate catalogue id per tool.
+                          # The issuer pins the server. The request hash above pins the method.
+                          target=spec["target"].get("server", row["target_id"]), version=row["target_version"],
                           attempt=row["attempt"], gateway=job["job_id"],
                           total_deadline_ms=spec["limits"]["total_deadline_ms"],
                           run_deadline_ms=job["run_deadline_ms"],

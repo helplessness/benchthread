@@ -135,6 +135,7 @@ def linked(desktop, monkeypatch):
 
         monkeypatch.setattr(compute.site, "available", lambda: True)
         monkeypatch.setattr(compute.site, "call", relay)
+        t.original_file_ops = {key: getattr(files, key) for key in ("_open", "_info", "_copies")}
         monkeypatch.setattr(files, "_open", channel)
         monkeypatch.setattr(files, "_info", info)
         monkeypatch.setattr(files, "_copies", lambda *a, **kwargs: t.copies)
@@ -186,6 +187,7 @@ def test_overview_is_local_only_and_does_not_rebind_pending_receipts(linked):
     job = t.receipt
     [item] = t.call("overview")["links"]
     assert item["target"]["site"] == "s1" and item["session_id"] == "same"
+    assert item["later"] is True
     assert item["execution_id"] is None and item["receipt"] == receipt_key(
         job["request_id"], job["request_digest"], job["origin_ref"], job["target_id"],
         job["target_version"], job["contract_digest"])
@@ -222,6 +224,51 @@ def test_cold_recover_and_detach(linked, monkeypatch):
         t.call("unlink", key=t.ref)
     assert t.calls == ["requests/my-origin"]
     assert t.receipt["execution_state"] == "succeeded"
+
+
+@pytest.mark.parametrize("state", ["running", "succeeded", "stopping", "downloading"])
+def test_unlink_never_stops_remote_or_takes_away_saved_files(linked, state, home, monkeypatch):
+    from copy import deepcopy
+    from test_desktop_files import managed_files
+
+    t = linked
+    if state in ("running", "stopping"):
+        t.receipt.update(execution_state="running", handoff_state="running", result_available=False,
+                         continuation_ready=False, publication_state="none", artifact=None,
+                         stop_origin="user" if state == "stopping" else None)
+    before = deepcopy(t.receipt)
+    previous = t.project.directory / "previous.txt"
+    previous.write_text("previously copied")
+    snapshot = t.read()
+    if state == "downloading":
+        for key, operation in t.original_file_ops.items():
+            monkeypatch.setattr(files, key, operation)
+        local = managed_files(home, t.root, t.owner, monkeypatch, station=links._target(t.station).model_dump())
+        data = b"s" * (local.segment + 23)
+        (local.base / "approved.bin").write_bytes(data)
+        ref = local.call("confirm", ticket=local.call("upload", file="approved.bin")["ticket"])["ref"]
+
+        async def during_download():
+            local.during_download = None
+            assert 0 < local.received < len(data)
+            cmd = compute.Operation(action="unlink", target=links._target(t.station),
+                                    workspace_id=t.owner.workspace_id, session_id="same", key=t.ref)
+            assert (await compute.desktop_compute(cmd, t.window, Response()))["detached"]
+
+        local.during_download = during_download
+        local.call("confirm", ticket=local.call("save", ref=ref)["ticket"])
+        assert (local.base / "upload/approved.bin").read_bytes() == data
+        assert local.call("stat", ref=ref)["size"] == len(data)
+    else:
+        assert t.call("unlink", key=t.ref)["detached"]
+    assert not t.call("overview")["links"] and not t.call("links")["links"]
+    assert previous.read_text() == "previously copied"
+    assert t.receipt == before and t.calls == ["requests/my-origin"]
+    with pytest.raises(HTTPException):
+        t.read()
+    if snapshot.get("proof"):
+        with pytest.raises(ValueError, match="原会话"):
+            t.claim(snapshot["proof"])
 
 
 def test_only_original_user_and_selected_copy(linked, monkeypatch):

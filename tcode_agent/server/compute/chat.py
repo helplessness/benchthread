@@ -12,6 +12,7 @@ from ...maintenance.runtime import current
 from ...protocol.compute import Submission, input_fact
 from ...protocol.inference import digest
 from ...types import ToolResult
+from .attachments import MAX_SELECTION, file_choices
 from .catalog import Rejected, require
 from .station import file_access, invoke, subject
 
@@ -25,68 +26,21 @@ def turn_stamp(actor, session_id, request_id):
 
 def selected_files(actor, refs):
     """Stat exact SDK versions with this principal. Never accept a path, URL or raw bytes."""
-    require(isinstance(refs, list) and len(refs) <= 8)
+    require(isinstance(refs, list) and len(refs) <= MAX_SELECTION)
     if not refs:
         return {}
     access = file_access(subject(actor), actor=actor)
     selected = {}
     for ref in refs:
-        require(isinstance(ref, dict) and ref.keys() == {
-            "kind", "service_id", "space_id", "artifact_id", "version"
-        } and ref["kind"] == "artifact" and all(isinstance(v, str) for v in ref.values()))
+        require(isinstance(ref, dict) and ref.get("kind") in ("artifact", "artifact_bundle"))
+        key = "artifact_id" if ref["kind"] == "artifact" else "bundle_id"
+        require(ref.keys() == {"kind", "service_id", "space_id", key, "version"}
+                and all(isinstance(v, str) and v for v in ref.values()))
         info = invoke(access, "stat", ref=ref)
         name = info["manifest"]["name"]
         require(info["ref"] == ref and name not in selected, 409, "input_changed")
         selected[name] = info
     return selected
-
-
-def file_choices(target, names):
-    """Only unambiguous, explicitly described inputs can become a submission."""
-    schema = target["input_schema"]
-    if target.get("call_context_schema") or not isinstance(schema.get("properties", {}), dict):
-        return None
-    if not target["files"]:
-        return {}, ""
-    # Optional slots without a role mapping stay absent, including from the
-    # model's schema. Preserve declaration order for the SDK input manifest.
-    required = set(schema.get("required", []))
-    slots = [f for f in target["files"] if f["pointer"][1:] in required]
-    if (not 1 <= len(slots) <= 8 or "oneOf" in schema
-            or any(f["kind"] != "file" for f in slots)):
-        return None
-    choices, titles, formats = {}, {}, {}
-    for slot in slots:
-        key = slot["pointer"][1:]
-        spec = schema["properties"][key]
-        extensions = spec.get("x-file-extensions")
-        if (not isinstance(extensions, list) or not extensions or spec.get("type") != "object"
-                or not all(isinstance(x, str) and re.fullmatch(r"[.][A-Za-z0-9.]+", x) for x in extensions)):
-            return None
-        titles[key] = str(spec.get("title") or key)[:72]
-        formats[key] = "、".join(extensions)
-        choices[key] = [name for name in names if name.lower().endswith(tuple(x.lower() for x in extensions))]
-    missing = [f"{titles[k]}（{formats[k]}）" for k in choices if not choices[k]]
-    if missing:
-        return {}, ("还缺" + "、".join(missing) + "。请用附件按钮上传或从本站文件选择，"
-                    "再将所需文件一起发送。")
-    solutions = []
-
-    def visit(todo, taken):
-        if len(solutions) >= 2:
-            return
-        if not todo:
-            solutions.append(taken)
-            return
-        key, *rest = todo
-        for name in choices[key]:
-            if name not in taken.values():
-                visit(rest, {**taken, key: name})
-
-    visit(sorted(choices, key=lambda key: len(choices[key])), {})
-    if len(solutions) != 1 or len(names) != len(choices):
-        return {}, "请只选择本次所需的" + "、".join(titles.values()) + "。文件用途不明确，尚未提交。"
-    return {key: (titles[key], solutions[0][key]) for key in choices}, ""
 
 
 @dataclass
@@ -106,8 +60,13 @@ class Choice:
         properties = {k: v for k, v in schema.get("properties", {}).items()
                       if k not in {f["pointer"][1:] for f in self.spec["files"]}}
         required = [k for k in schema.get("required", []) if k in properties]
-        for key, (title, filename) in self.fields.items():
-            properties[key] = dict(type="string", description=title + "（本站已匹配，可省略）", enum=[filename])
+        if context := self.spec.get("call_context_schema"):
+            properties["_tcode_context"] = context
+            if context.get("required"):
+                required.append("_tcode_context")
+        for key, (title, value) in self.fields.items():
+            properties[key] = dict(type="array" if isinstance(value, list) else "string",
+                                   description=title + "（本站已匹配，可省略）", enum=[value])
         return dict(type="object", properties=properties, additionalProperties=False,
                     required=required)
 
@@ -115,16 +74,27 @@ class Choice:
         from ..job_protocol import _errors
         require(not self.question and not _errors(self.schema(), args))
         facts, parameters = [], dict(args)
-        for key, (_, filename) in self.fields.items():
-            info = files[filename]
-            facts.append(input_fact("/" + key, info))
-            parameters[key] = dict(kind="artifact", artifact_id=info["ref"]["artifact_id"])
         target = self.spec
+        extra = {}
+        if target.get("call_context_schema"):
+            extra["call_context"] = dict(context_revision=target["context_revision"],
+                                         values=parameters.pop("_tcode_context", {}))
+        for key, (_, value) in self.fields.items():
+            repeated = isinstance(value, list)
+            refs = []
+            for idx, name in enumerate(value if repeated else [value]):
+                info = files[name]
+                ref = info["ref"]
+                oid = "artifact_id" if ref["kind"] == "artifact" else "bundle_id"
+                facts.append(input_fact(f"/{key}/{idx}" if repeated else "/" + key, info))
+                refs.append({"kind": ref["kind"], oid: ref[oid]})
+            parameters[key] = refs if repeated else refs[0]
+        require(not _errors(target["input_schema"], parameters))
         return Submission(
             request_id="chat-" + stamp, origin_ref="src-" + stamp, target_id=target["target_id"],
             target_version=target["target_version"], digest_profile="jcs-v1",
             contract_digest=target["contract_digest"], output_contract=target["output"]["contract"],
-            parameters=parameters, inputs=facts)
+            parameters=parameters, inputs=facts, **extra)
 
 
 def _definition(method, description, fields, required, stamp):
@@ -185,7 +155,7 @@ class Turn:
                         + labels, route, [], stamp),
             _definition("submit_job", "通过 Job Protocol 提交一次异步任务，仅在用户明确要求时执行。"
                         "先核对工具及参数，缺少必要信息时询问用户。本站自动填入已匹配的附件，"
-                        "仅需文件的任务只填 target_server 和 target_tool。不要传路径或文件内容。"
+                        "文件或目录由本站匹配，勿传路径、文件内容或猜测参数。"
                         + labels, fields, required, stamp),
             _definition("get_job_status", "查询当前会话的任务进度，不重复提交。", jobs, ["job_id"], stamp),
             _definition("collect_job_result", "查询当前会话的结果，保留在本站。", jobs, ["job_id"], stamp),

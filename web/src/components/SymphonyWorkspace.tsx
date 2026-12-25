@@ -178,10 +178,14 @@ export default function SymphonyWorkspace(props: {
     onCleanup(() => clearInterval(timer));
   });
   const hint = (issue: SymphonyLocalIssue) => {
+    const row = remote().get(issue);
+    if (row?.unresolved) return '请回原站核实接管状态';
     const proof = issue.workspace?.handoff;
-    if (!proof || issue.workspace?.cancellation?.state === 'pending') return '';
-    const stale = !verifiedAt() || now() < verifiedAt() || now() - verifiedAt() >= 9000 || !pageVisible();
-    return handoffText(handoff(proof, { stale }, now()));
+    if (!proof || proof.stop_origin || issue.workspace?.cancellation?.state === 'pending') return '';
+    const verified = row ? props.overview?.verifiedAt?.(row.source) : verifiedAt();
+    const current = Math.max(now(), Date.now());
+    const stale = !verified || current < verified || current - verified >= 9000 || !pageVisible();
+    return handoffText(handoff(proof, { stale, later: row?.later }, current));
   };
   const [issueSnapshot, setIssueSnapshot] = createSignal('');
   const [total, setTotal] = createSignal(0);

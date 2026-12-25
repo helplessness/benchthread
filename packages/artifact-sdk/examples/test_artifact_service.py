@@ -143,6 +143,16 @@ def test_one_port_file_round_trip_and_restart(tmp_path):
         named_result = asyncio.run(echo(base, named))
         assert (files.materialize(named_result, tmp_path / 'named-result') / 'echo.dat').read_bytes() == content
 
+    if os.name == 'posix':
+        # The inventory must reject the tampered display copy and symlink
+        # before startup. Restore the disposable fixture offline.
+        with pytest.raises(pytest.fail.Exception, match="offline verification"):
+            with launch(tmp_path, ECHO, ['--data-dir', str(data)]):
+                pytest.fail("accepted an unsafe display tree")
+        assert visible.read_bytes() == b'edited copy'
+        (data / 'files' / 'escape').unlink()
+        visible.write_bytes(content)
+        visible.chmod(0o400)
     # Restart with the original data and without explicitly setting its service ID.
     with launch(tmp_path, ECHO, ['--data-dir', str(data)]) as base:
         files = ArtifactIO(base + '/artifact', token=TOKEN, service_id='shared-files')
@@ -212,9 +222,15 @@ def test_bundle_writes_require_the_same_trusted_workspace_and_owner(tmp_path):
         with httpx.Client(base_url=base + '/artifact/', headers=HEADERS, trust_env=False) as http:
             assert http.post('api/v1/bundles', json=workspace).status_code == 403
         legacy = ArtifactIO(base + '/artifact', token=TOKEN, service_id='scoped-files').upload_directory(source)
-    # Simulate the previous schema in the disposable store. Its completed bundle has no owner row.
-    with closing(sqlite3.connect(data / 'artifacts.sqlite3')) as db, db:
+    # An unscoped bundle is valid. A missing ownership table is not.
+    # Exercise refusal on a clone so the restart below uses the original store.
+    import shutil
+    broken = shutil.copytree(data, tmp_path / 'broken')
+    with closing(sqlite3.connect(broken / 'artifacts.sqlite3')) as db, db:
         db.execute('DROP TABLE bundle_owners')
+    with pytest.raises(pytest.fail.Exception, match="offline verification"):
+        with launch(tmp_path, STANDALONE, ['--data-dir', str(broken)], TMCP_ARTIFACT_PROXY_TOKEN=proxy):
+            pytest.fail("accepted a missing ownership table")
 
     with launch(tmp_path, STANDALONE, options, TMCP_ARTIFACT_PROXY_TOKEN=proxy) as base:
         url = base + '/artifact/'

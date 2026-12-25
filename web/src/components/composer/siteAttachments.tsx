@@ -1,13 +1,13 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { handoffText, siteTargets } from '../../api/compute';
-import { copyName, inputTypes } from '../../api/computeFiles';
-import { FileNameConflict, fileSession, listSiteFiles, readSite, stations, type Entry, type Page } from '../../api/space';
+import { acceptsGenericFile, copyName, inputTypes, MAX_STATION_ATTACHMENTS } from '../../api/computeFiles';
+import { FileNameConflict, folderSelection, fileSession, listSiteFiles, readSite, stations, type Entry, type Page } from '../../api/space';
 import { capabilities, namedSite, siteName, siteOrigin, siteScope } from '../../siteSession';
 import { sessionStore } from '../../stores/session';
 
 export type SiteAttachment = Pick<Entry, 'name' | 'ref'>;
 
-type Review = { files: File[]; personal: File[]; project: File[] };
+type Review = { files: File[]; personal: File[]; project: File[]; generic?: boolean; folder?: ReturnType<typeof folderSelection> };
 type Upload = (files: File[], signal: AbortSignal) => Promise<void>;
 
 export function createSiteAttachments(attach: () => ((entries: SiteAttachment[], complete: boolean) => void) | undefined, projectUpload: Upload) {
@@ -22,13 +22,15 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
   const [library, setLibrary] = createSignal<Page>();
   const [message, setMessage] = createSignal('');
   const [busy, setBusy] = createSignal('');
-  const [onlyProject, setOnlyProject] = createSignal(false);
+  const [destination, setDestination] = createSignal<'project' | 'personal' | 'auto'>('auto');
+  const isPersonal = (item: Review, file: File) =>
+    destination() === 'personal' || (destination() === 'auto' && item.personal.includes(file));
   const [previous, setPrevious] = createSignal<number[]>([]);
   let current: AbortController | undefined;
   const close = () => {
     current?.abort(); current = undefined;
     setStarted(false); setUnverified(); setCopies(new Map());
-    setReview(); setLibrary(); setBusy(''); setMessage(''); setOnlyProject(false); setPrevious([]);
+    setReview(); setLibrary(); setBusy(''); setMessage(''); setDestination('auto'); setPrevious([]);
   };
   const selection = createMemo(() => JSON.stringify([siteScope(), session(), workspace()]));
   createEffect(on(selection, close, { defer: true }));
@@ -51,16 +53,24 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
   async function reviewFiles(files: File[]) {
     if (!files.length || !enabled()) return;
     close();
-    if (files.length > 8 || files.some(f => f.size > 100 * 1024**2 || f.webkitRelativePath ||
+    if (files.some(f => !!f.webkitRelativePath)) {
+      try {
+        const folder = folderSelection(files);
+        setReview({ files, personal: files, project: [], folder });
+      } catch (e) { setMessage((e as Error).message); }
+      return;
+    }
+    if (files.length > MAX_STATION_ATTACHMENTS || files.some(f => f.size > 100 * 1024**2 || f.webkitRelativePath ||
         /[\/\\\u0000-\u001f]/.test(f.name)) || new Set(files.map(f => f.name)).size !== files.length) {
-      setMessage('请选择至多 8 个名称不同、单个不超过 100 MB 的文件。'); return;
+      setMessage(`请选择至多 ${MAX_STATION_ATTACHMENTS} 个名称不同、单个不超过 100 MB 的文件。`); return;
     }
     setUnverified(files);
     await run('正在核对本站支持的文件类型…', async signal => {
-      const types = inputTypes(await readSite(signal, siteTargets));
+      const targets = await readSite(signal, siteTargets);
+      const types = inputTypes(targets);
       signal.throwIfAborted();
       const personal = files.filter(f => types.some(ext => f.name.toLowerCase().endsWith(ext)));
-      setReview({ files, personal, project: files.filter(f => !personal.includes(f)) });
+      setReview({ files, personal, project: files.filter(f => !personal.includes(f)), generic: acceptsGenericFile(targets) });
       setUnverified();
     });
   }
@@ -89,8 +99,8 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
   }
 
   function confirm(item: Review) {
-    const personal = onlyProject() ? [] : item.personal;
-    const project = onlyProject() ? item.files : item.project;
+    const personal = item.files.filter(f => isPersonal(item, f));
+    const project = item.files.filter(f => !isPersonal(item, f));
     void run('正在上传…', async signal => {
       setStarted(true);
       const entries: SiteAttachment[] = [];
@@ -98,12 +108,12 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
         const client = await openSpace(signal);
         try {
           if (personal.some(file => file.size > 64 * 1024**2)) throw Error('个人文件单个上限为 64 MB。');
-          for (const file of personal) {
+          for (const file of item.folder ? personal.slice(0, 1) : personal) {
             signal.throwIfAborted();
-            const name = label(file);
+            const name = copies().get(file) || item.folder?.root || file.name;
             setBusy('正在上传 ' + name);
-            const ref = await client.upload(file, name, size => {
-              if (!signal.aborted) setBusy(name + ' · ' + Math.round(100 * size / Math.max(file.size, 1)) + '%');
+            const ref = await client.upload(item.folder ? personal : file, name, size => {
+              if (!signal.aborted) setBusy(name + ' · ' + Math.round(100 * size / Math.max(item.folder?.total ?? file.size, 1)) + '%');
             }, true).catch(error => {
               signal.throwIfAborted();
               if (!(error instanceof FileNameConflict)) throw error;
@@ -112,7 +122,7 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
               throw Error('“' + name + '”已被使用。另存为“' + next + '”将保留原文件。');
             });
             signal.throwIfAborted();
-            if (ref?.kind !== 'artifact' || !ref.version) throw Error('上传尚未确认，请核对本站文件。');
+            if (ref?.kind !== (item.folder ? 'artifact_bundle' : 'artifact') || !ref.version) throw Error('上传尚未确认，请核对本站文件。');
             entries.push({ name, ref });
           }
         } finally { client.close(); }
@@ -139,18 +149,23 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
         <Show when={review()} keyed>{r => <>
           <div class="station-pick-line">
             <strong title={siteOrigin()}>上传到 {siteName()}</strong>
-            <span>{r.files.length} 个文件</span>
+            <span>{r.folder ? (copies().get(r.files[0]) || r.folder.root) + ' · ' : ''}{r.files.length} 个文件</span>
           </div>
           <div class="station-pick-files">
-            <For each={r.files}>{file => <div><bdi title={label(file)}>{label(file)}</bdi>
-              <span>{onlyProject() || r.project.includes(file) ? '项目文件' : '个人文件 · 可用于计算'}</span>
+            <For each={r.files}>{(file, i) => <div><bdi title={r.folder?.paths[i()] || label(file)}>{r.folder?.paths[i()] || label(file)}</bdi>
+              <span>{isPersonal(r, file) ? (r.folder ? '个人文件夹' : '个人文件 · 可用于计算') : '项目文件'}</span>
             </div>}</For>
           </div>
           <Show when={!busy()}>
             <div class="station-pick-line">
               <Show when={!copies().size}><small class="station-pick-hint">{started() ? '已保留选择，继续时核对进度' : '待本机确认 · 尚未上传'}</small></Show>
-              <Show when={r.personal.length && !started()}><button type="button" onClick={() => setOnlyProject(!onlyProject())}>
-                {onlyProject() ? '按文件类型选择' : '仅存入项目'}</button></Show>
+              <Show when={!r.folder && !started() && (r.personal.length || r.generic)}>
+                <select aria-label="保存位置" value={destination()} onChange={e => setDestination(e.currentTarget.value as ReturnType<typeof destination>)}>
+                  <option value="auto">按文件类型选择</option>
+                  <Show when={r.personal.length}><option value="project">仅存入项目</option></Show>
+                  <Show when={r.generic && r.project.length}><option value="personal">全部用于计算</option></Show>
+                </select>
+              </Show>
               <button type="button" onClick={close}>取消上传</button>
               <button type="button" class="station-confirm" onClick={() => confirm(r)}>
                 {copies().size ? '另存并添加' : started() ? '继续上传' : '上传并添加'}
@@ -163,9 +178,9 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
             <button type="button" onClick={close}>返回</button>
           </div>
           <div class="station-pick-files">
-            <For each={page.entries.filter(e => e.ref.kind === 'artifact')} fallback={<span>本页没有可添加的单个文件</span>}>
+            <For each={page.entries.filter(e => ['artifact', 'artifact_bundle'].includes(e.ref.kind))} fallback={<span>本页暂无可添加的文件</span>}>
               {e => <button type="button" disabled={!!busy()} onClick={() => { attach()?.([e], true); close(); }}>
-                <bdi>{e.name}</bdi><span>添加</span>
+                <bdi title={e.name}>{e.name}</bdi><span>{e.ref.kind === 'artifact_bundle' ? '文件夹 · ' + e.count + ' 项 · ' : ''}添加</span>
               </button>}
             </For>
           </div>

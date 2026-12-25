@@ -607,6 +607,15 @@ test('P7-B task pages are bounded and reduced to a single verified principal', a
   assert.equal(f.calls.length, count);
   page({ artifact: { files: ['secret'] }, instruction: 'secret', receipt: 'foreign', result: 'secret' });
   assert.deepEqual((await get()).workspace, { jobs: [original], next: 9 });
+  const handoff = { instance_id:f.server(A).instance, execution_id:original.execution_id, attempt:1,
+    acceptance:'accepted', revision:4, request_key:'sha256:' + 'a'.repeat(64), handoff_state:'independent',
+    time_limits:{queue_deadline_ms:1000,total_deadline_ms:9000},run_deadline_ms:5000 };
+  page({ handoff: {...handoff, hidden:'secret'} });
+  assert.deepEqual((await get()).workspace.jobs[0].handoff, handoff);
+  for (const bad of [{ instance_id:'elsewhere' }, { execution_id:'wrong' }, { attempt:2 }, { revision:5 },
+    { request_key:'bad' }, { run_deadline_ms:'unlimited' }]) {
+    page({ handoff:{...handoff,...bad} }); await assert.rejects(get());
+  }
   for (const bad of [{ source: 'desktop' }, { allowed_actions: ['spawn'] }, { execution_id: '../x' },
     { accepted_ms: '1' }, { session: { ...original.session, generation: -1 } }]) {
     page(bad); await assert.rejects(get());

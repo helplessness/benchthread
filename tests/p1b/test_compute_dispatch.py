@@ -1044,6 +1044,11 @@ def test_account_overview_is_paged_read_only_and_uses_station_authority(rig):
         result = page()
         [row] = result["jobs"]
         assert row["execution_id"] == second and row["source"] == "desktop" and row["session"] is None
+        proof = row["handoff"]
+        assert proof["execution_id"] == second and proof["revision"] == row["revision"]
+        assert proof["instance_id"] == native["instance_id"] and proof["attempt"] == row["attempt"]
+        assert proof["time_limits"]["total_deadline_ms"] == native["time_limits"]["total_deadline_ms"]
+        assert proof["request_key"].startswith("sha256:") and "request_id" not in proof
         assert row["receipt"] == receipt_key(*(native[k] for k in (
             "request_id", "request_digest", "origin_ref", "target_id", "target_version", "contract_digest")))
         assert not set(row).intersection({"request_id", "origin_ref", "target_server", "result", "artifact", "parameters"})
@@ -1065,6 +1070,41 @@ def test_account_overview_is_paged_read_only_and_uses_station_authority(rig):
         assert not rig.sent and before == [records_digest(p) for p in (rig.station, rig.gateway)]
         set_target(rig.home, members={})
         assert page()["jobs"] == []
+
+
+def test_result_session_only_on_explicit_current_owned_version(rig):
+    from test_site_workflows import prepare
+    from test_workbench import desktop, do
+
+    with rig.server() as s:
+        owner = s.owner()
+        owner.create("peer@example.test")
+        peer = s.web("peer@example.test")
+        prepare(s, owner)
+        prepare(s, peer, sid="peer-one")
+        d = desktop(s, owner)
+        def sessions():
+            return {r["session_id"] for p in do(d) for r in p["sessions"]}
+        before = sessions()
+        execution = submit_session_job(owner, "share-result")
+        cmd = dict(action="from_result", operation_id="open-1", workspace_id="demo",
+                   generation=1, execution_id=execution, revision=call(owner, "jobs/" + execution)["revision"])
+        do(d, 409, **cmd)
+        rig.remote = "completed"
+        rig.run()
+        rig.tick()
+        job = call(owner, "jobs/" + execution)
+        assert job["result"] and job["revision"] > cmd["revision"]
+        do(d, 409, **cmd)
+        assert sessions() == before
+        cmd["revision"] = job["revision"]
+        do(desktop(s, peer), 404, **cmd)
+        do(d, 422, **cmd, attachment={"ref": "fake"})
+        created = do(d, **cmd)
+        assert created["session_id"] != "one" and created["attachment"]["result"] == job["result"]
+        assert do(d, **cmd)["session_id"] == created["session_id"]
+        assert sessions() == before | {created["session_id"]} and rig.count("submitTool") == 1
+        assert not created["running"]
 
 
 def test_board_delete_terminal_only_preserves_receipts_and_history(rig):

@@ -32,6 +32,27 @@ const userError: Record<string, string> = {
   storage_unavailable: '本站个人文件暂不可用',
 };
 
+// Only a directory explicitly selected in the file picker can become a
+// bundle. Reject mixed roots or hidden members before the first request.
+export function folderSelection(files: File[]) {
+  const root = files[0]?.webkitRelativePath?.split('/')[0];
+  const paths = files.map(file => file.webkitRelativePath || '');
+  const total = files.reduce((n, f) => n + f.size, 0);
+  if (!root || files.length > 1024 || total > 500 * 1024 ** 2 ||
+      files.some(f => f.size > 64 * 1024 ** 2))
+    throw Error('请选择一个文件夹，最多 1024 个文件，单个 64 MB，合计 500 MB 以内。');
+  const unique = new Set<string>();
+  paths.forEach((path, i) => {
+    const parts = path.split('/');
+    const normalized = path.normalize('NFC').toLowerCase();
+    if (parts.length < 2 || parts[0] !== root || parts[parts.length - 1] !== files[i].name ||
+        parts.some(p => !p || p.startsWith('.') || /[\\:\u0000-\u001f]/.test(p)) || unique.has(normalized))
+      throw Error('请移除隐藏文件、重名或路径异常的文件，再选择该文件夹。');
+    unique.add(normalized);
+  });
+  return {root, total, paths: paths.map(p => p.slice(root.length + 1))};
+}
+
 export class FileNameConflict extends Error {
   constructor() { super(userError.name_conflict); }
 }
@@ -148,10 +169,19 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
   };
   const call = desktop ? local : site;
 
-  async function upload(file: File, label: string, progress: (n: number) => void, reuseIdentical = false) {
-    const checksum = await sha(await file.arrayBuffer());
-    const manifest = { kind: 'artifact', name: label,
-      files: [{ relative_path: label, size: file.size, sha256: checksum }] };
+  async function upload(source: File | File[], label: string, progress: (n: number) => void, reuseIdentical = false) {
+    const folder = Array.isArray(source) ? folderSelection(source) : undefined;
+    const files = Array.isArray(source) ? source : [source];
+    const members: Member[] = [];
+    for (const [i, file] of files.entries()) {
+      signal.throwIfAborted();
+      members.push({ relative_path: folder ? folder.paths[i] : label,
+        size: file.size, sha256: await sha(await file.arrayBuffer()) });
+    }
+    const manifest = { kind: folder ? 'artifact_bundle' : 'artifact', name: label, files: members };
+    const matches = (other?: Member[]) => other?.length === members.length &&
+      members.every((m, i) => other[i].relative_path === m.relative_path &&
+        other[i].size === m.size && other[i].sha256 === m.sha256);
     // Reselecting the same file after a lost response recovers its exact receipt.
     let id = await sha(new TextEncoder().encode(JSON.stringify([binding, manifest])).buffer);
     type Reservation = { id: string; state: string; received: number[]; manifest?: Receipt['manifest']; ref?: Entry['ref'] };
@@ -177,49 +207,53 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
       // a current, verifiable reference in this same personal space.
       const found = await site<Page>('list', {name:label});
       const fileEntry = found.entries.find(e =>
-        e.name === label && e.size === file.size && e.count === 1 && e.ref.kind === 'artifact');
+        e.name === label && e.size === (folder?.total ?? files[0].size) &&
+        e.count === members.length && e.ref.kind === manifest.kind);
       if (!fileEntry) throw error;
       const {ref} = fileEntry;
       const info = await site<Receipt>('stat', {ref});
-      const [part] = info.manifest.files;
       if (!ref.version || info.ref.version !== ref.version || info.name !== label ||
-          info.manifest.files.length !== 1 || part.relative_path !== label ||
-          part.size !== file.size || part.sha256 !== checksum) throw error;
+          !matches(info.manifest.files)) throw error;
       verify((await site<{ valid:boolean }>('verify', {ref})).valid === true);
       signal.throwIfAborted();
       return ref;
     }
     if (['deleted', 'abandoned'].includes(entry.state)) throw Error('请换一个保存名称后重试');
     if (entry.state === 'receiving') {
-      let offset = entry.received[0];
-      verify(Number.isSafeInteger(offset) && offset >= 0 && offset <= file.size);
-      progress(offset);
-      let step = segment, stalled = 0;
-      while (offset < file.size) {
-        const bytes = file.slice(offset, offset + step);
-        try {
-          const reply = await post(base + 'part', bytes, signal, [binding, id, 0, offset].join('.'));
-          const ack = await reply.json();
-          verify(ack.id === id && ack.received === offset + bytes.size);
-        } catch (error) {
-          const saved = await recover(error);
-          if (saved.state === 'sealed') { entry = saved; break; }
-          verify(saved.state === 'receiving' && saved.received.length === 1);
-          const received = saved.received[0];
-          if (received === offset && stalled++ < 2) {
-            step = Math.max(1024, Math.floor(bytes.size / 2));
-            continue;
+      verify(entry.received.length === files.length);
+      let previous = 0;
+      uploadParts: for (const [index, file] of files.entries()) {
+        let offset = entry.received[index];
+        verify(Number.isSafeInteger(offset) && offset >= 0 && offset <= file.size);
+        progress(previous + offset);
+        let step = segment, stalled = 0;
+        while (offset < file.size) {
+          const bytes = file.slice(offset, offset + step);
+          try {
+            const reply = await post(base + 'part', bytes, signal, [binding, id, index, offset].join('.'));
+            const ack = await reply.json();
+            verify(ack.id === id && ack.received === offset + bytes.size);
+          } catch (error) {
+            const saved = await recover(error);
+            if (saved.state === 'sealed') { entry = saved; break uploadParts; }
+            verify(saved.state === 'receiving' && saved.received.length === files.length);
+            const received = saved.received[index];
+            if (received === offset && stalled++ < 2) {
+              step = Math.max(1024, Math.floor(bytes.size / 2));
+              continue;
+            }
+            verify(received === offset + bytes.size);
           }
-          verify(received === offset + bytes.size);
+          offset += bytes.size;
+          stalled = 0;
+          step = Math.min(segment, step * 2);
+          progress(previous + offset);
         }
-        offset += bytes.size;
-        stalled = 0;
-        step = Math.min(segment, step * 2);
-        progress(offset);
+        previous += file.size;
       }
       if (entry.state !== 'sealed') entry = await site<Reservation>('seal', { id }).catch(recover);
     }
-    verify(entry.id === id && entry.state === 'sealed' && entry.manifest?.files[0]?.sha256 === checksum);
+    verify(entry.id === id && entry.state === 'sealed' && matches(entry.manifest?.files));
     return entry.ref;
   }
 

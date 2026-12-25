@@ -22,6 +22,23 @@ const local = {target:{site:a.id, binding:a.binding}, created_ms:0, workspace_id
 const open = vi.fn(), origin = vi.fn();
 
 describe('P7-B execution identity, routing and delivery', () => {
+  it('retains only original handoff proof and the local follow-up known to this computer', () => {
+    const proof = {instance_id:a.instance,execution_id:job.execution_id,attempt:1,revision:job.revision,
+      request_key:'sha256:'+'b'.repeat(64),acceptance:'accepted',handoff_state:'independent',
+      time_limits:{total_deadline_ms:30000},run_deadline_ms:20000};
+    const entry = {...job,handoff:proof};
+    const [board, other] = mergeTasks([{site:a,jobs:[entry]},{site:b,jobs:[entry]}],
+      [{...local,later:true}],new Map(),where,open,origin);
+    expect(board.later).toBe(true);
+    expect(board.unresolved).toBe(false);
+    expect(board.issue.workspace?.handoff?.handoff_state).toBe('independent');
+    expect(other.issue.workspace?.handoff).toBeUndefined();
+    expect(other.unresolved).toBe(true);
+    for (const change of [{revision:7},{attempt:2},{check_state:'unknown' as const}]) {
+      const [row] = mergeTasks([{site:a,jobs:[{...entry,...change}]}],[{...local,later:false}],new Map(),where,open,origin);
+      expect(row.unresolved).toBe(true);
+    }
+  });
   it('merges only a verified receipt, with the same execution and request ids on two sites', () => {
     const snapshots = [{site:a, jobs:[job, siteJob]}, {site:b, jobs:[job, siteJob]}];
     const two = {...local, target:{site:b.id, binding:b.binding}, reference:'local2'};

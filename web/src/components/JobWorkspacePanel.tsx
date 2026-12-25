@@ -22,6 +22,7 @@ import {
 } from '../api/client';
 import FileBrowser from './FileBrowser';
 import SiteFiles from './SiteFiles';
+import ResultConversation from './ResultConversation';
 import { namedSite } from '../siteSession';
 import { cancelStationExecution } from '../api/compute';
 import { stations, type Station } from '../api/space';
@@ -747,6 +748,10 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
             >
               查看结果文件
             </button>
+            <Show when={siteJob() && !!effectiveJobId() && effectiveWorkspace().result_revision} keyed>{revision =>
+              <ResultConversation job={effectiveJobId()!} revision={revision} buttonClass={panelButtonClass}
+                workspace={effectiveWorkspace().workspace_id} result={result()} close={props.onQuestionAttached}/>
+            }</Show>
             <Show when={result() && fileSites().length}>
               <QueueDialog label="任务结果" detail onClose={closeResult}>
                 <SiteFiles desktop={false} workspace={effectiveWorkspace().workspace_id || ''}

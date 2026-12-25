@@ -62,7 +62,7 @@ function sanitizeFiles(files: unknown, key: string): AttachedFile[] {
       && typeof file.excerpt?.display_path === 'string')
     && file.sessionId === sessionId && typeof file.name === 'string'
     && (typeof file.path === 'string' || typeof file.content === 'string'
-        || namedSite && file.siteRef?.kind === 'artifact' && typeof file.siteRef.version === 'string')) : [];
+        || namedSite && ['artifact', 'artifact_bundle'].includes(file.siteRef?.kind) && typeof file.siteRef.version === 'string')) : [];
 }
 
 function sanitizeStructureRefs(refs: unknown, key: string): StructureRef[] {

@@ -81,6 +81,7 @@ export type EffectiveConfigSnapshot = {
 };
 
 export type JobWorkspace = {
+  result_revision?: number;
   site_execution?: { attempt: number; revision: number; timeline: JobTimelineEntry[] };
   workspace_generation?: number;
   artifact_recovery?: { total_files: number; original_status: string; recovered_at: string };

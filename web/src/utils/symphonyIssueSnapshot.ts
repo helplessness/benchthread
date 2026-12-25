@@ -26,6 +26,7 @@ export const issueListSignature = (items: SymphonyLocalIssue[]) => JSON.stringif
       execution_location: issue.workspace.execution_location,
       workspace_generation: issue.workspace.workspace_generation,
       site_execution: issue.workspace.site_execution,
+      result_revision: issue.workspace.result_revision,
       artifact_catalog: issue.workspace.artifact_catalog,
       handoff: issue.workspace.handoff,
       job_id: issue.workspace.job_id,

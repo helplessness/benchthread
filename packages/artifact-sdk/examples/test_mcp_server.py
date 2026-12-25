@@ -61,6 +61,13 @@ async def test_remote_job_file_result_survives_server_reload(tmp_path, monkeypat
         again = await client.call_tool('submit_prediction', {'request_id': 'sdk-file-test', 'tool': 'predict', 'arguments': arguments})
         assert first.structured_content['job_id'] == again.structured_content['job_id']
         identifier = first.structured_content['job_id']
+        # In-process FastMCP clients don't run __main__'s worker. A status
+        # read must never substitute for a worker tick or trigger publication.
+        status = await client.call_tool('get_prediction_status', {'job_id': identifier})
+        assert status.structured_content['executions'] == 0 and not store.bundles
+        server._process(server.job_root(), None, True, {})
+        status = await client.call_tool('get_prediction_status', {'job_id': identifier})
+        assert status.structured_content['executions'] == 1 and status.structured_content['status'] == 'completed'
         result = await client.call_tool('get_prediction_result', {'job_id': identifier})
         ref = result.structured_content['output_bundle']
     # A fresh server module reads the persisted reference, without a second upload.

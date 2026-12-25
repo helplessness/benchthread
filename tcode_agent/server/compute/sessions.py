@@ -73,6 +73,8 @@ def _issue(job, link):
     if status in TASK_RUNTIME_TERMINAL_STATUSES:
         workspace["completed_at"] = _stamp(job["updated_ms"])
         artifact = job.get("artifact")
+        if status == "completed" and (artifact or job.get("result") is not None):
+            workspace["result_revision"] = job["revision"]
         if artifact:
             workspace["transfer_state"] = "catalog"
             workspace["artifact_catalog"] = dict(source="site", total_files=artifact["count"], ref=artifact["ref"])
@@ -130,6 +132,15 @@ def job_summaries(actor, after, limit):
             "allowed_actions",
         )}
         row["stopping"] = bool(job["stop_origin"])
+        if job["execution_state"] in ("queued", "dispatching", "running"):
+            # Bind to this exact read without exporting the caller's request ID.
+            row["handoff"] = dict(
+                instance_id=job["instance_id"], execution_id=job["execution_id"],
+                attempt=job["attempt"], revision=job["revision"], acceptance=job["acceptance"],
+                request_key=digest([job["instance_id"], job["execution_id"], job["request_id"]]),
+                handoff_state=job["handoff_state"], run_deadline_ms=job["run_deadline_ms"],
+                time_limits={key: job["time_limits"][key] for key in ("queue_deadline_ms", "total_deadline_ms")},
+            )
         if job.get("delivery"):
             row["delivery"] = job["delivery"]
         row["session"] = _valid_link(actor, job["session"], valid)
