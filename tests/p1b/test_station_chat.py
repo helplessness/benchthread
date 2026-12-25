@@ -102,6 +102,25 @@ def test_two_services_expose_actual_fields_and_bind_only_the_unique_selection(ta
         turn.choices[("pair", "compare")].submission({}, selected, turn.stamp)
 
 
+@pytest.mark.parametrize("members, fits", [
+    (["a.csv", "B.CSV"], True),
+    (["report.txt", "report.xml"], False),
+    (["a.csv", "other.txt"], False),
+    ([], False),
+])
+def test_directory_format_checks_each_member_instead_of_the_display_name(target, members, fits):
+    target["files"] = [dict(pointer="/source", kind="file_or_directory", transport="artifact")]
+    target["input_schema"]["required"] = ["source"]
+    bundle = item("reports.csv", "b")
+    bundle["ref"].update(kind="artifact_bundle", bundle_id=bundle["ref"].pop("artifact_id"))
+    bundle["manifest"].update(kind="artifact_bundle", files=[dict(relative_path=p) for p in members])
+    choice, question = chat.file_choices(target, {"reports.csv": bundle})
+    if fits:
+        assert not question and choice["source"][1] == "reports.csv"
+    else:
+        assert not choice and ".csv" in question
+
+
 def test_public_example_file_or_folder_and_no_hint():
     from pathlib import Path
     import json

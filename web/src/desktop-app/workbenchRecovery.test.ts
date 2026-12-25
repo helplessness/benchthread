@@ -1,6 +1,7 @@
 import { createRoot } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWorkbench } from './workbench';
+import { switchingSession } from '../components/sessionSources';
 
 const station = vi.hoisted(() => vi.fn());
 vi.mock('./bridge', () => ({ desktop: { siteAccount: station } }));
@@ -114,6 +115,24 @@ describe('installed Web selection', () => {
     expect(h.download()?.member).toBe(1);
   });
 
+  it('keeps the old composer on hold until the current request finishes, even on supersession', async () => {
+    const { h, child, confirm, event } = await opened();
+    child.postMessage.mockClear();
+    await h.open(site.id, item);
+    expect(switchingSession()).toBe(true);
+    const previous = child.postMessage.mock.calls.slice(-1)[0]?.[0].request;
+    await h.open(site.id, item);
+    await event({kind: 'opened', request: previous, ok: true});
+    expect(switchingSession()).toBe(true);
+    await confirm();
+    expect(switchingSession()).toBe(false);
+    expect(child.postMessage.mock.calls.filter(([v]) => v.kind === 'switching').map(([v]) => v.busy)).toEqual([true, false]);
+    await h.open(site.id, item);
+    h.local();
+    expect(switchingSession()).toBe(false);
+    expect(child.postMessage).toHaveBeenLastCalledWith({ kind: 'switching', busy: false }, url);
+  });
+
   it.each([true, false])('resolves a lost creation receipt by the original operation only, match=%s', async match => {
     const { h, child, confirm } = await opened();
     const id = 'site-68ad3d874aa125e1c31a567f5c6d39c2d354190a00b27e36ebb171297399e229';
@@ -133,9 +152,11 @@ describe('installed Web selection', () => {
         expect(h.note()).toBe('');
       } else {
         expect(h.view()?.detail.session_id).toBe(item.session_id);
-        expect(child.postMessage).not.toHaveBeenCalled();
+        expect(child.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({kind: 'open'}), url);
       }
     } finally { uuid.mockRestore(); }
+    expect(child.postMessage.mock.calls.filter(([v]) => v.kind === 'switching').map(([v]) => v.busy)).toEqual([true, false]);
+    expect(switchingSession()).toBe(false);
   });
 
   it('requires the exact child window and origin before disclosing even a station selection', async () => {
@@ -212,13 +233,14 @@ describe('installed Web selection', () => {
     const {h,event,child,confirm} = await opened();
     child.postMessage.mockClear();
     await h.open(site.id, item, 'delete');
-    const request = child.postMessage.mock.calls[0][0].request;
+    const commands = () => child.postMessage.mock.calls.filter(([v]) => v.kind !== 'switching');
+    const request = commands()[0][0].request;
     await event({kind:'opened', request:request-1,ok:true});
-    expect(child.postMessage).toHaveBeenCalledTimes(1);
+    expect(commands()).toHaveLength(1);
     await confirm();
     await event({kind:'opened', request,ok:true});
-    expect(child.postMessage).toHaveBeenCalledTimes(2);
-    expect(child.postMessage.mock.calls[1]).toEqual([{kind:'manage',session_id:'one',
+    expect(commands()).toHaveLength(2);
+    expect(commands()[1]).toEqual([{kind:'manage',session_id:'one',
       workspace_id:'work',generation:1,request,action:'delete'},url]);
     await event({kind:'removed',session_id:'two'});
     expect(h.view()?.detail.session_id).toBe('one');

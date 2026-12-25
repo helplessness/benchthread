@@ -24,9 +24,20 @@ class Slot:
         count = str(self.minimum) if self.minimum == self.maximum else f"{self.minimum}–{self.maximum}"
         return count + " 个" + self.title + (f"（{formats}）" if formats else "")
 
-    def accepts(self, name, kind):
+    def accepts(self, name, kind, manifest=None):
         if kind == "artifact_bundle":
-            return self.kind in {"directory", "file_or_directory"}
+            if self.kind not in {"directory", "file_or_directory"}:
+                return False
+            if not self.extensions:
+                return True
+            # The SDK display name says nothing about the bundle's contents.
+            # Match every member of this version; never pick a subset silently.
+            files = (manifest or {}).get("files")
+            return bool(files) and all(
+                isinstance(item.get("relative_path"), str)
+                and item["relative_path"].lower().endswith(self.extensions)
+                for item in files
+            )
         return (kind == "artifact" and self.kind in {"file", "file_or_directory"}
                 and (not self.extensions or name.lower().endswith(self.extensions)))
 
@@ -76,8 +87,11 @@ def file_choices(target, selected):
         kinds = {name: item["ref"]["kind"] for name, item in selected.items()}
     else:
         kinds = dict.fromkeys(selected, "artifact")
-    choices = {s.key: [name for name, kind in kinds.items() if s.accepts(name, kind)]
-               for s in slots}
+    choices = {
+        slot.key: [name for name, kind in kinds.items()
+                   if slot.accepts(name, kind, selected[name].get("manifest") if kind == "artifact_bundle" else None)]
+        for slot in slots
+    }
     missing = [s.label for s in slots if s.key in required and len(choices[s.key]) < s.minimum]
     for _, group in groups:
         if not any(all(len(choices[k]) >= by_key[k].minimum for k in branch) for branch in group):

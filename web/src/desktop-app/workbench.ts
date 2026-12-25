@@ -1,5 +1,5 @@
 import { batch, createSignal, onCleanup, onMount } from 'solid-js';
-import type { SessionCommand } from '../components/sessionSources';
+import { setSwitchingSession, type SessionCommand } from '../components/sessionSources';
 import { desktop } from './bridge';
 import type { Connection } from './SiteConnections';
 
@@ -53,7 +53,7 @@ export function createWorkbench(openTaskBoard?: () => void) {
   function setNote(message: string, id = navigating() || active()) {
     batch(() => { changeNote(message); setNoteSite(message ? id : ''); });
   }
-  const [navigating, setNavigating] = createSignal('');
+  const [navigating, changeNavigation] = createSignal('');
   const [frames, setFrames] = createSignal<Frame[]>([]);
   const [collapsed, closeSidebar] = createSignal(0);
   const [current, changePage] = createSignal<import('../utils/studioLayout').StudioPage>('console');
@@ -79,14 +79,27 @@ export function createWorkbench(openTaskBoard?: () => void) {
     dark = value;
     for (const f of frames()) if (f.ready) post(f, { kind: 'theme', dark });
   }
-  function endNavigation(message = '') {
+  let paused: Frame | undefined;
+  function setNavigating(id: string) {
+    // iframe inert stops pointer events, but cannot reliably suppress
+    // a focused editor / keyboard command inside another renderer.
+    const frame = id ? frameFor(selected()?.site) : undefined;
+    if (paused !== frame) {
+      if (paused) post(paused, { kind: 'switching', busy: false });
+      paused = frame?.ready ? frame : undefined;
+      if (paused) post(paused, { kind: 'switching', busy: true });
+    }
+    setSwitchingSession(Boolean(id));
+    changeNavigation(id);
+  }
+  function endNavigation(message = '', next = '') {
     ++navigation;
     if (pending) {
       clearTimeout(pending.timer);
       if (pending.frame.ready) post(pending.frame, { kind: 'cancel-open', request: pending.seq });
     }
     pending = undefined;
-    batch(() => { setNote(message); setNavigating(''); });
+    batch(() => { setNote(message); setNavigating(next); });
   }
   function local() {
     endNavigation();
@@ -243,9 +256,8 @@ export function createWorkbench(openTaskBoard?: () => void) {
     const entry = section(id);
     if (!entry || !usable(entry.site) || entry.locked || entry.recovery ||
       (item ? !locate(entry.data, item) : !job) || (job && !/^exec-[a-f0-9]{32}$/.test(job))) return;
-    endNavigation();
+    endNavigation('', id);
     const site = entry.site, seq = navigation;
-    setNavigating(id);
     try {
       let frame = frameFor(site);
       if (!frame) {

@@ -1,4 +1,4 @@
-import type { StationCommand } from '../components/sessionSources';
+import { setSwitchingSession, type StationCommand } from '../components/sessionSources';
 import { createEffect, createMemo, createSignal, on, onCleanup } from 'solid-js';
 import { installedOwner, resumeInstalledPage, siteUser, pageAvailable, tellShell } from '../siteSession';
 import { isStudioPage, studioPages, type StudioPage } from '../utils/studioLayout';
@@ -33,9 +33,14 @@ export function bindWorkspace(props: {
     tellShell({ kind: 'selection', session_id, workspace_id, generation });
   };
   const receive = async (event: MessageEvent) => {
-    if (event.origin !== installedOwner || event.source !== window.parent || !props.ready()) return;
+    if (event.origin !== installedOwner || event.source !== window.parent) return;
     const data = event.data;
     if (!data || typeof data !== 'object') return;
+    if (data.kind === 'switching' && typeof data.busy === 'boolean') {
+      setSwitchingSession(data.busy);
+      return;
+    }
+    if (!props.ready()) return;
     if (data.kind === 'cancel-open' && lookup && lookup.request === data.request) {
       ++revision;
       lookup.cancel.abort();
@@ -141,6 +146,6 @@ export function bindWorkspace(props: {
   createEffect(on(activity, () => {
     if (selected && !opening) tellShell({ kind: 'updated' });
   }));
-  onCleanup(() => { ++revision; lookup?.cancel.abort(); window.removeEventListener('message', receive); });
+  onCleanup(() => { ++revision; setSwitchingSession(false); lookup?.cancel.abort(); window.removeEventListener('message', receive); });
   return command;
 }

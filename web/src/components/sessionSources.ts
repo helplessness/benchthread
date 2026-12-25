@@ -1,4 +1,8 @@
-import { createContext, type JSX } from 'solid-js';
+import { createContext, createSignal, type JSX } from 'solid-js';
+
+// Each renderer owns its composer. Keep the old draft intact while the
+// desktop is creating or opening a different station session.
+export const [switchingSession, setSwitchingSession] = createSignal(false);
 
 export type SessionFilter = 'all' | 'active' | 'attention' | 'completed';
 

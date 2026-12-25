@@ -1,6 +1,7 @@
 import { MAX_STATION_ATTACHMENTS, sameSiteObject, siteFileLabel } from '../api/computeFiles';
 import RunningActions from './composer/RunningActions';
 import { namedSite, siteUser } from '../siteSession';
+import { switchingSession } from './sessionSources';
 import { createSiteDraft } from './composer/SiteDraft';
 import LocalDrafts, { DraftBoxButton } from './composer/LocalDrafts';
 import { desktopPrincipal, openSessionEditor, type TextReservation } from '../stores/desktopDraft';
@@ -1418,6 +1419,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   const localContext = () => desktop && desktopPrincipal() && sessionStore.currentSessionId() && currentWorkspaceId();
   const handleSubmit = async (e: Event) => {
     e.preventDefault();
+    if (switchingSession()) return;
     const builtin = parseBuiltinCommand(input());
     if (builtin) {
       if ((builtin.name === 'skill' || builtin.name === 'skills') && builtin.arguments) {
@@ -1808,7 +1810,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   };
 
   return (
-    <div data-composer data-site-model={siteModels.selected() ? "true" : undefined} ref={element => {
+    <div data-composer inert={switchingSession()} aria-busy={switchingSession() || undefined} data-site-model={siteModels.selected() ? "true" : undefined} ref={element => {
       onMount(() => {
         const body = element.closest<HTMLElement>('.studio-chat-body');
         if (!body) return;
@@ -2263,6 +2265,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         <ComposerInputCard compact={isMinimalComposer()}>
           <div class="relative">
             <ComposerTextArea
+              disabled={switchingSession()}
               ref={element => { textareaRef = element; }}
               value={input()}
               onInput={handleInput}
@@ -2465,7 +2468,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               fallback={
                 <ComposerSendButton compact={isMinimalComposer()}
                   disabled={
-                    Boolean(modelTurnBlock())
+                    switchingSession() || Boolean(modelTurnBlock())
                     || reviewingFiles() || Boolean(siteModels.pending())
                     || permissionPending()
                     || agentChangePending()
