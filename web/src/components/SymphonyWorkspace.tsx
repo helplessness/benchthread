@@ -21,6 +21,20 @@ import HumanReviewPanel from './HumanReviewPanel';
 import JobWorkspacePanel from './JobWorkspacePanel';
 import WorkflowWorkspacePanel from './WorkflowWorkspacePanel';
 
+export function boardSummary(count: number, source: string, sites: ReturnType<BoardOverview['sources']>,
+  flags: { busy: boolean; failed: boolean; partial: boolean; search: string }) {
+  const offline = sites.some(s => s.offline && (!source || s.value === source));
+  const incomplete = offline || flags.failed;
+  const counter = count || (!incomplete && !flags.busy)
+    ? (incomplete ? '可见 ' : flags.partial ? '最近 ' : '') + count + ' 项'
+    : (offline ? (source ? '离线' : '部分离线') : flags.failed ? '暂不可用' : '读取中');
+  const empty = offline ? (source ? '站点暂时离线，恢复连接后会自动更新。' : '当前没有可见任务。离线站点恢复连接后会自动更新。')
+    : flags.failed ? '暂时无法读取任务，请稍后刷新。'
+    : flags.busy ? '正在读取任务…'
+    : flags.search.trim() ? '没有匹配的任务，请更换搜索词。' : '这个范围还没有任务，可切换上方范围查看。';
+  return { counter, empty };
+}
+
 // A previous acceptance proves identity only. A site awaiting reconciliation
 // cannot say it is still running, even while it retains the original job ID.
 export function awaitingStationReview(issue?: SymphonyLocalIssue) {
@@ -203,6 +217,11 @@ export default function SymphonyWorkspace(props: {
   const [total, setTotal] = createSignal(0);
   const [partial, setPartial] = createSignal(false);
   const [loading, setLoading] = createSignal(false);
+  const boardText = createMemo(() => boardSummary(issues().length, source(), props.overview?.sources() || [], {
+    busy: loading() || !!props.overview?.busy(),
+    failed: (!source() || source() === 'local' || source() === 'external') && (readError() || !!props.overview?.error()),
+    partial: partial(), search: query(),
+  }));
   const [expandedIssue, setExpandedIssue] = createSignal<string | null>(null);
   const [selectedIssueModal, setSelectedIssueModal] = createSignal<SymphonyLocalIssue | null>(null);
   const receiptSession = (id?: string) => namedSite && id && sessionStore.currentSession()?.metadata
@@ -1124,7 +1143,7 @@ export default function SymphonyWorkspace(props: {
             <div class="bench-queue-header">
               <h2>{title()}</h2>
               <div class="flex items-center gap-2">
-                <span class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1 text-[11px] text-[#9faeb7]">{partial() ? '最近 ' : ''}{issues().length} 项</span>
+                <span class="rounded-full border border-[#3e484f] bg-[#171c20] px-3 py-1 text-[11px] text-[#9faeb7]">{boardText().counter}</span>
                 <button
                   class="rounded-full border border-[#3e484f] bg-[#171c20] px-2.5 py-1.5 text-[11px] font-semibold text-[#8b949e] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff] disabled:opacity-50"
                   onClick={() => { props.overview?.refresh(); void loadIssues({ refreshSessions: true }); }}
@@ -1236,7 +1255,7 @@ export default function SymphonyWorkspace(props: {
             </div>
 
             <div class="tcode-scrollbar bench-queue-body">
-              <Show when={issues().length} fallback={<p class="bench-queue-empty" role="status">{loading() ? '正在读取任务…' : readError() ? '暂时无法读取任务，请稍后刷新。' : '这个范围还没有任务，可切换上方范围查看。'}</p>}>
+              <Show when={issues().length} fallback={<p class="bench-queue-empty" role="status">{boardText().empty}</p>}>
               <div class="bench-queue-columns">
                 <For each={ISSUE_KANBAN_COLUMNS}>
                   {(column) => (

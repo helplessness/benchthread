@@ -12,7 +12,7 @@ from ..base import ParameterSchema, Tool, ToolContext
 class OntologyQueryParameters(ParameterSchema):
     operation: Literal['query', 'check_claims'] = 'query'
     claims: list[dict[str, Any]] | None = Field(default=None, min_length=1, max_length=100)
-    text: str | None = Field(default="", description="Search by a short entity name, label or keyword.")
+    text: str | None = Field(default="", description="Use the original entity name or label alone. Keep the requested property out of the name.")
     entity_id: str | None = Field(default="", description="Exact internal id returned by a prior query. Never a name.")
     predicate: str | None = ""
     scope: Literal["public", "private", "both"] = "both"
@@ -34,7 +34,8 @@ class OntologyQueryTool(Tool):
             "Search ontology facts visible to the current user: the read-only system "
             "ontology plus that user's current workspace ontology. Use this before "
             "answering questions about known entities, relations, papers, or their evidence. "
-            "Start with text set to the short entity name or keyword. Omit entity_id until a result supplies an ID. "
+            "Set text to the original entity name alone. Exclude the question, requested attribute and "
+            "source type. Keep multi-word names intact. Omit entity_id until a result supplies an ID. "
             "Translate the user's question into an entity and explicit predicate, evidence_basis, polarity "
             "and exact qualifiers filters (for example {\"pH\":7}); never invent conditions or silently drop them. "
             "When requires_selection is true, compare candidate names and types, then query the appropriate "
@@ -127,6 +128,10 @@ class OntologyQueryTool(Tool):
                 message = "If you have a name, retry using text without entity_id."
             else:
                 message = "No matching ontology facts found. Absence is unknown, not evidence of falsity."
+                if parsed.text and not parsed.after and not parsed.entity_id:
+                    message += (" If text included the requested attribute or question, retry once with only "
+                                "the original entity name from the user. Keep scope and all other filters unchanged. "
+                                "Do not retry an unchanged query.")
         return ToolResult(
             title="Ontology query",
             output=json.dumps({

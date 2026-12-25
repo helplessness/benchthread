@@ -305,6 +305,9 @@ def test_registered_site_snapshot_can_only_read_its_private_project(runner, lab)
         assert "extra.txt" not in result.output and str(lab.root) not in str(result.metadata) + result.output
         assert not list(snapshot.rglob("SKILL.md")) and not list(snapshot.rglob("extra.txt"))
         assert "PINE" in call(MemoryReadTool(), scope="global", query="PINE", level="l2").output
+        combined = json.loads(call(OntologyQueryTool(), scope="private", text="PINE 缺失属性").output)
+        assert not combined["candidates"] and not combined["facts"]
+        assert "original entity name" in combined["message"] and "filters unchanged" in combined["message"]
         match = json.loads(call(OntologyQueryTool(), scope="private", text="PINE").output)
         [entity] = match["candidates"]
         assert entity["label"] == "PINE entity" and not match["facts"]

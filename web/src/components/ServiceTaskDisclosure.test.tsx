@@ -4,7 +4,7 @@ import ScheduledTasksWorkspace from './ScheduledTasksWorkspace';
 import SettingsWorkspace from './SettingsWorkspace';
 import PluginAsyncTargetsSettings from './PluginAsyncTargetsSettings';
 import JobWorkspacePanel, { selectJobTimeline } from './JobWorkspacePanel';
-import { awaitingStationReview, issueStateLabel } from './SymphonyWorkspace';
+import { awaitingStationReview, boardSummary, issueStateLabel } from './SymphonyWorkspace';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -61,6 +61,18 @@ describe('list-first services and tasks', () => {
     expect(html).toContain('查看结果文件');
     expect(html.indexOf('查看结果文件')).toBeLessThan(html.indexOf('提交时间'));
     expect(html).not.toContain('取消时间');
+  });
+  it('keeps offline, limited, searched and truly empty scopes distinct', () => {
+    const sources = [{ value: 'site:a', name: 'A', offline: true }, { value: 'site:b', name: 'B' }];
+    const flags = { busy: false, failed: false, partial: false, search: '' };
+    expect(boardSummary(0, 'site:a', sources, flags).counter).toBe('离线');
+    expect(boardSummary(0, '', sources, flags).empty).toContain('恢复连接');
+    expect(boardSummary(2, '', sources, flags).counter).toBe('可见 2 项');
+    for (const scope of ['site:b', 'local', 'external']) {
+      expect(boardSummary(0, scope, sources, flags).counter).toBe('0 项');
+      expect(boardSummary(0, scope, sources, { ...flags, search: 'missing' }).empty).toContain('匹配');
+      expect(boardSummary(0, scope, sources, { ...flags, busy: true }).counter).toBe('读取中');
+    }
   });
   it('groups unknown station jobs as awaiting review without altering local or terminal tasks', () => {
     const workspace = { job_ref: { broker: 'tcode-site', job_id: 'j1' }, recovery: { state: 'retry_wait' } };

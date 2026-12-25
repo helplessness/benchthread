@@ -24,6 +24,62 @@ def test_batch_member_links_never_choose_by_basename_when_ambiguous():
         completions._member_index(files, "out.txt")
 
 
+def test_fresh_station_read_precedes_resume_request_and_keeps_history_in_order():
+    from types import SimpleNamespace
+    from tcode_agent.harness.prompt_builder import AgentPromptBuilder
+
+    messages = [SimpleNamespace(role=role) for role in ("user", "assistant", "tool", "assistant", "user")]
+    messages.extend([SimpleNamespace(role="user", metadata={"internal": True}),
+                     SimpleNamespace(role="user", _internal=True),
+                     SimpleNamespace(role="assistant"), SimpleNamespace(role="tool")])
+    position = AgentPromptBuilder._resume_position
+    assert position(messages, station=True) == 4
+    assert position(messages, station=False) == 0
+    assert position([], station=True) == 0
+    assert position(messages[5:], station=True) == 0
+
+
+def test_continuation_capsule_only_includes_verified_text_and_keeps_relative_names(monkeypatch):
+    from hashlib import sha256
+    from tcode_agent.server.compute.catalog import Rejected
+
+    data = [("a/out.log", b"one\n"), ("b/out.log", b"two\t3"), ("raw.bin", b"not text"),
+            ("over.txt", b"x" * (24 * 1024)), ("invalid.json", b"\xff"), ("control.md", b"a\x00")]
+    members = [dict(relative_path=path, size=len(body), sha256=sha256(body).hexdigest()) for path, body in data]
+    receipt = {"ref": "private-ref", "manifest": {"files": members}}
+    calls = []
+    spec = {"request": {"output_contract": "artifact-bundle-v1"}, "grant": "signed"}
+    monkeypatch.setattr(completions, "ownership", lambda row: row["owner"])
+
+    def access(owner, *, actor, expected):
+        assert (owner, actor, expected) == ("owner", "actor", "signed")
+        return "access"
+
+    def read(client, op, *, ref, index, offset):
+        assert (client, op, ref, offset) == ("access", "read", "private-ref", 0)
+        calls.append(index)
+        return data[index][1]
+
+    monkeypatch.setattr(completions, "file_access", access)
+    monkeypatch.setattr(completions, "invoke", read)
+    analyze = partial(completions._read_for_analysis, "actor", {"owner": "owner"}, spec, receipt)
+    scope = {"task_context": {}, "result": {"workspace_files": ["not-local"]}, "station_output": analyze()}
+    assert calls == [0, 1, 4, 5]
+    payload = async_resume.resume_context_json(scope)
+    assert "private-ref" not in payload
+    capsule = json.loads(payload)
+    assert "读入 2 个文件" in capsule["file_access"]
+    assert "当前工作区" not in capsule["file_access"]
+    assert [(m["name"], m.get("text")) for m in capsule["station_output"]["members"]] == [
+        ("a/out.log", "one\n"), ("b/out.log", "two\t3"), ("raw.bin", None),
+        ("over.txt", None), ("invalid.json", None), ("control.md", None)]
+    members[0]["sha256"] = "0" * 64
+    with pytest.raises(Rejected):
+        analyze()
+    del scope["station_output"]
+    assert "当前工作区" in json.loads(async_resume.resume_context_json(scope))["file_access"]
+
+
 def test_file_output_reservation_counts_verified_members_and_keeps_operator_limits():
     from types import SimpleNamespace
     from tcode_agent.artifact_sdk import sdk
@@ -126,6 +182,7 @@ def test_deliver_resume_once_current_owner_only(rig, monkeypatch):
         context = json.loads(async_resume.resume_context_json(scope))
         assert context["task"]["message_id"] == "original"
         assert context["station_output"]["data"] == {"sum": 11}
+        assert "已读取本站结构化结果" in context["file_access"]
         with signed(owner), pytest.raises(ValueError, match="already_claimed"):
             async_resume.claim_resume(s0, key, "duplicate", station_actor=auth)
         token = async_resume.active_resume.set(scope)
