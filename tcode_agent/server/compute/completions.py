@@ -167,6 +167,42 @@ def completed_job(session, actor, key):
     return row, spec, _receipt(row, spec, actor), origin
 
 
+def _view_binding(session, actor, key):
+    """Validate history, the signed-off mapping and the original versions on every read."""
+    from .chat import selected_files
+    from .gateway import payload
+
+    row, spec, receipt, origin = completed_job(session, actor, key)
+    require(spec["request"]["output_contract"] == "artifact-bundle-v1" and row["downstream_ref"], 409)
+    service = current().compute
+    target = service.check(row, spec)
+    gateway = service.gateway
+    ref = gateway.reference(row, spec)
+    require(ref == json.loads(row["downstream_ref"]), 409)
+    job = gateway.lookup_submission(ref)
+    require(job and job["status"] == "succeeded" and job["send_phase"] == "ack" and job["remote_id"], 409)
+    inputs = {item["ref"]["version"]: item["ref"] for item in spec["request"]["inputs"]}
+    selected_files(actor, list(inputs.values()))
+    return (gateway, target, payload(row, spec)["call_context"], job["remote_id"], receipt["ref"],
+            origin.id, row["revision"])
+
+
+async def view_result(session, actor, request):
+    """Read outside the site mutation lock: the MCP can itself verify its publication here."""
+    key = request.identifier
+    require(re.fullmatch(r"exec-[0-9a-f]{32}", key) and not (request.probe and request.call), 400)
+    binding = await asyncio.to_thread(_view_binding, session, actor, key)
+    gateway, target, context, remote, bundle = binding[:5]
+    result = await gateway.view_result(target, context, remote, bundle, request)
+    # A session may have been deleted, edited, or accessed under a revoked login while waiting.
+    latest = await SessionManager.get(session.id, tenant_id=session.tenant_id, user_id=session.user_id,
+                                      workspace_id=session.workspace_id)
+    require(latest, 404)
+    checked = await asyncio.to_thread(_view_binding, latest, actor, key)
+    require(checked[0] is gateway and checked[2:] == binding[2:], 409)
+    return result
+
+
 def attachment(session, actor, message_id, name):
     """Resolve only a visible turn's selected versions, including pre-index job receipts."""
     from .. import site_turns

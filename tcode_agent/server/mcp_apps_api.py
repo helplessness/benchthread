@@ -7,6 +7,7 @@ from ..runtime.deferred import deferred
 import hashlib
 import hmac
 import json
+import logging
 import os
 from typing import Any
 
@@ -73,8 +74,8 @@ class ReadResourceBody(BaseModel):
         return validate_resource_uri(value)
 
 
-def _enabled() -> None:
-    if str(os.environ.get("TCODE_MCP_APPS_ENABLED", "0")).lower() not in {
+def _enabled(*, site_result=False) -> None:
+    if str(os.environ.get("TCODE_MCP_APPS_ENABLED", "1" if site_result else "0")).lower() not in {
         "1",
         "true",
         "yes",
@@ -138,6 +139,8 @@ class JobAppBody(BaseModel):
     session_id: str = Field(min_length=1, max_length=200)
     identifier: str = Field(min_length=1, max_length=200)
     call: CallToolBody | None = None
+    probe: bool = False
+    resource_uri: str = Field(default="", max_length=2000)
 
 
 @router.post("/job-result")
@@ -146,8 +149,26 @@ async def access_job_app(payload: JobAppBody, request: Request):
     from ..runtime.shared_tracker import SharedTracker
     from .managed_job_protocol import LOCAL_TOKEN, LOCAL_URL, WORKER_HEADER, WORKER_TOKEN, bridge_worker_environment
 
-    _enabled()
+    from .server_discovery import configured
+    station = configured()
+    _enabled(site_result=station)
     session = await _owned_session(request, payload.session_id)
+    if station:
+        from . import site_identity
+        from .compute.completions import view_result
+        actor = site_identity.actor(request)
+        site_identity.throttle(f"job-app:{actor.user.tenant_id}:{actor.user.user_id}", limit=120)
+        try:
+            return await view_result(session, actor, payload)
+        except Exception as exc:
+            logging.getLogger(__name__).info("Optional job viewer unavailable (%s)", type(exc).__name__)
+            # No station error can fall through to the local tracker, or send a
+            # transport diagnostic (potentially including secrets) to the renderer.
+            if payload.probe:
+                return {"block": None}
+            raise HTTPException(409, "无法打开此任务的交互结果，请核对原服务和文件是否仍可用。") from None
+    if payload.probe:
+        return {"block": None}
     task = SharedTracker.get_task(identifier=payload.identifier, workdir=str(session.workdir))
     ref = (task or {}).get("job_ref") or {}
     owner = {k: getattr(session, k) for k in ("tenant_id", "user_id", "workspace_id")}

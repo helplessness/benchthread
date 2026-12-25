@@ -34,28 +34,49 @@ async def access(protocol, data):
         raise ValueError("原任务的服务连接已变化")
     async with protocol.target_client(target, job["context"]) as client:
         tools = {t.name: t for t in await client.list_tools()}
-        uri = app["uri"]
-        if resource_uri_from_metadata(getattr(tools.get(app["tool"]), "meta", None), {}) != uri:
-            raise ValueError("服务不再提供原结果界面")
-        execution = target["execution"]
-        reserved = {t["name"] for t in target.get("tools", [])} | {job["tool"]["name"], *execution.values()}
-        allowed = {n: t for n, t in tools.items() if n not in reserved and
-                   resource_uri_from_metadata(t.meta, {}) == uri and tool_is_visible_to_app(t.meta)
-                   and t.annotations and t.annotations.readOnlyHint is True
-                   and t.annotations.destructiveHint is not True
-                   and "job_id" in t.inputSchema.get("properties", {}) and job.get("remote_id")}
-        if "call" in data:
-            call = data["call"]
-            if (call["name"] not in allowed or call["arguments"].get("job_id") != job["remote_id"]
-                    or call["arguments"].get("result_id") not in (None, "", job["remote_id"])):
-                raise ValueError("该操作不属于此任务的只读结果界面")
-            result = await client.call_tool(call["name"], call["arguments"], raise_on_error=False)
-            return {"content": [b.model_dump(mode="json", by_alias=True) for b in result.content],
-                    **({"structuredContent": result.structured_content} if result.structured_content is not None else {}),
-                    **({"_meta": result.meta} if result.meta else {}), "isError": result.is_error}
-        contents = validate_resource_contents([r.model_dump(mode="json", by_alias=True)
-            for r in await client.read_resource(uri)], uri)
-        return {"contents": contents, "resourceMeta": grant_resource_ui_metadata(contents[0].get("_meta", {}).get("ui", {})),
-                "tools": [t.model_dump(mode="json", by_alias=True, include={"name","description","inputSchema","annotations"}) for t in allowed.values()],
-                "tool_input": {"job_id": job["remote_id"]} if job.get("remote_id") else {},
-                "tool_result": job["app_payload"]}
+        reserved = {t["name"] for t in target.get("tools", [])} | {job["tool"]["name"], *target["execution"].values()}
+        return await read(client, tools, app, job.get("remote_id"), reserved, job["app_payload"], data.get("call"))
+
+
+def check_view_arguments(tool, arguments):
+    """The site viewer can read this job with an optional opaque view token only."""
+    schema = tool.inputSchema
+    fields = schema.get("properties", {})
+    if (not arguments.keys() <= fields.keys() or not arguments.keys() <= {"job_id", "viewer_token"}
+            or not set(schema.get("required", ())) <= arguments.keys()
+            or any(not isinstance(v, str) or not v or len(v) > 256 * 1024 for v in arguments.values())):
+        raise ValueError("无效的结果查看请求")
+
+
+async def read(client, tools, app, job_id, reserved, payload, call, *, station=False):
+    """Same resource, same remote job, only non-operational read tools."""
+    uri = app["uri"]
+    if resource_uri_from_metadata(getattr(tools.get(app["tool"]), "meta", None), {}) != uri:
+        raise ValueError("服务不再提供原结果界面")
+    allowed = {n: t for n, t in tools.items() if n not in reserved and
+               resource_uri_from_metadata(t.meta, {}) == uri and tool_is_visible_to_app(t.meta)
+               and t.annotations and t.annotations.readOnlyHint is True
+               and t.annotations.destructiveHint is not True
+               and "job_id" in t.inputSchema.get("properties", {}) and job_id}
+    if call is not None:
+        if (call["name"] not in allowed or call["arguments"].get("job_id") != job_id
+                or call["arguments"].get("result_id") not in (None, "", job_id)):
+            raise ValueError("该操作不属于此任务的只读结果界面")
+        if station:
+            check_view_arguments(allowed[call["name"]], call["arguments"])
+        result = await client.call_tool(call["name"], call["arguments"], raise_on_error=False)
+        if station:
+            # Result Apps are not agent tools. Do not forward a remote error,
+            # credential-bearing _meta or arbitrary content to the outer page.
+            if result.is_error or not isinstance(result.structured_content, dict):
+                raise ValueError("当前结果暂时无法读取")
+            return {"content": [], "structuredContent": result.structured_content}
+        return {"content": [b.model_dump(mode="json", by_alias=True) for b in result.content],
+                **({"structuredContent": result.structured_content} if result.structured_content is not None else {}),
+                **({"_meta": result.meta} if result.meta else {}), "isError": result.is_error}
+    contents = validate_resource_contents([r.model_dump(mode="json", by_alias=True)
+        for r in await client.read_resource(uri)], uri)
+    return {"contents": contents, "resourceMeta": {} if station else grant_resource_ui_metadata(contents[0].get("_meta", {}).get("ui", {})),
+            "tools": [t.model_dump(mode="json", by_alias=True, include={"name","description","inputSchema","annotations"}) for t in allowed.values()],
+            "tool_input": {"job_id": job_id} if job_id else {},
+            "tool_result": payload}

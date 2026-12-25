@@ -6,6 +6,8 @@ import {
 } from '@modelcontextprotocol/ext-apps/app-bridge';
 import { sanitizeMessageContentBlocks, type McpAppContentBlock } from '../utils/contentBlocks';
 import { sessionStore } from '../stores/session';
+import { jobResultRequest } from '../api/jobApp';
+import { namedSite } from '../siteSession';
 
 type McpAppHostProps = { block: McpAppContentBlock };
 
@@ -115,10 +117,6 @@ export default function McpAppHost(props: McpAppHostProps) {
   const [collapsed, setCollapsed] = createSignal(false);
   const [scale, setScale] = createSignal(1);
   const panelId = createUniqueId();
-  const jobRequest = (call?: {name: string; arguments: Record<string, unknown>}) => fetch('/api/mcp-apps/v1/job-result', {
-    method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session_id: props.block.session_id, identifier: props.block.async_task, call }),
-  });
   let bridge: AppBridge | undefined;
   let transport: PostMessageTransport | undefined;
   let connectedFrame: HTMLIFrameElement | undefined;
@@ -142,7 +140,7 @@ export default function McpAppHost(props: McpAppHostProps) {
     () => (!props.block.async_task || opened()) && JSON.stringify([props.block.app_id,props.block.session_id,props.block.resource_uri,props.block.async_task]),
     async (): Promise<HostedResource> => {
       if (props.block.async_task) {
-        const response = await jobRequest();
+        const response = await jobResultRequest(props.block);
         if (!response.ok) throw new Error('无法读取原任务的交互结果；已有产物不受影响');
         const payload = await response.json();
         const item = payload.contents?.[0];
@@ -246,6 +244,18 @@ export default function McpAppHost(props: McpAppHostProps) {
       };
       bridge.oncalltool = async (params) => {
         if (hosted.jobPayload && !hosted.tools?.some(t => t.name === params.name)) throw new Error('此操作未获结果界面授权');
+        if (namedSite && hosted.jobPayload && /^exec-[a-f0-9]{32}$/.test(props.block.async_task || '')) {
+          // Opening the result authorizes only its own read-only viewer. The
+          // station checks the task, command, current membership and inputs again.
+          const args = params.arguments || {};
+          if (!args.job_id || args.job_id !== hosted.jobPayload.tool_input.job_id || frame !== connectedFrame
+              || sessionStore.currentSessionId() !== props.block.session_id || collapsed()) {
+            throw new Error('请在原任务中打开交互结果');
+          }
+          const response = await jobResultRequest(props.block, {name: params.name, arguments: args});
+          if (!response.ok) throw new Error('暂时无法读取结果，请重新打开或查看结果文件');
+          return await response.json();
+        }
         if (pendingToolCall()) {
           throw new Error('已有 MCP App 工具调用等待确认');
         }
@@ -295,7 +305,7 @@ export default function McpAppHost(props: McpAppHostProps) {
     if (!pending || !hosted) return;
     setPendingToolCall(null);
     try {
-      const response = hosted.jobPayload ? await jobRequest({ name: pending.name, arguments: pending.arguments }) : await fetch(
+      const response = hosted.jobPayload ? await jobResultRequest(props.block, { name: pending.name, arguments: pending.arguments }) : await fetch(
         `/api/mcp-apps/v1/tools/${encodeURIComponent(hosted.resource_token)}/call`,
         {
           method: 'POST',
@@ -329,12 +339,20 @@ export default function McpAppHost(props: McpAppHostProps) {
   };
 
   return (
-    <Show when={!props.block.async_task || opened()} fallback={<button type="button" class="rounded-lg border border-[#345365] px-3 py-2 text-sm text-[#9dd9fa]" onClick={() => setOpened(true)}>打开交互结果</button>}>
+    <Show when={!props.block.async_task || opened()} fallback={
+      <button type="button" class="inline-flex items-center gap-1.5 rounded-lg border border-[var(--tcode-border-strong)] bg-[var(--tcode-surface)] px-3 py-1.5 text-sm font-medium text-[var(--tcode-text)] hover:bg-[var(--tcode-surface-muted)]"
+        title="只读查看此任务的结果，不会重新计算" onClick={() => setOpened(true)}>
+        <svg aria-hidden="true" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
+          <path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10" />
+        </svg>
+        打开交互结果
+      </button>
+    }>
     <div
-      class={`overflow-hidden rounded-2xl bg-[#0f1418] ${
+      class={`overflow-hidden rounded-2xl bg-[var(--tcode-surface)] ${
         availableResource()?.resourceMeta.prefersBorder === false
           ? 'border border-transparent'
-          : 'border border-[#2a3136]'
+          : 'border border-[var(--tcode-border)]'
       }`}
     >
       <div class="flex items-center gap-2 px-3 text-xs text-[var(--tcode-text,#b5c2cb)]">
@@ -389,7 +407,7 @@ export default function McpAppHost(props: McpAppHostProps) {
         )}
       >
         {(hosted) => (
-          <div class="overflow-auto border-t border-[#2a3136]" style={{ 'max-height': '65dvh' }}>
+          <div class="overflow-auto border-t border-[var(--tcode-border)]" style={{ 'max-height': '65dvh' }}>
           <div class="relative overflow-hidden" style={{height: `${height() * scale()}px`}}>
           <iframe
             title="交互式分析界面"

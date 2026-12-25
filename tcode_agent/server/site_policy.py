@@ -87,6 +87,9 @@ def _require_capability(available):
     require(available, 403, "本站未启用此能力")
 
 
+JOB_RESULT = "/api/mcp-apps/v1/job-result"
+
+
 def permit(path, method, user):
     """Approved HTTP families. Unsupported/background interfaces stay closed."""
     read = method in {"GET", "HEAD"}
@@ -113,6 +116,8 @@ def permit(path, method, user):
     if path.startswith("/api/admin/scheduled"):
         raise HTTPException(403, "不能读取或代操作其他成员的计划")
     if path == "/api/workdirs" or path in {"/api/sessions", "/api/sessions/bootstrap"}:
+        return
+    if path == JOB_RESULT and method == "POST":
         return
     if path == "/api/async-completions" and read:
         return

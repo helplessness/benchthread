@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 import sqlite3
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 
 from ...protocol.inference import canonical, digest
 from .. import job_protocol as protocol
@@ -255,8 +255,8 @@ class Gateway(protocol.JobProtocol):
             require(changed.rowcount == 1, 409, "version_conflict")
         return updated
 
-    async def invoke(self, target, context, timeout, action, arguments, *, headers=None, before=None):
-        """Only Job Protocol sees credentials. A command's response never triggers a second command."""
+    @asynccontextmanager
+    async def _connection(self, target, context, timeout, headers=None):
         mapping = target.mapping
         token = target.credential()
         endpoint = dict(
@@ -266,11 +266,42 @@ class Gateway(protocol.JobProtocol):
             async with protocol._client(
                 endpoint, context or None, timeout=timeout / 1000, station=True
             ) as client:
-                if action in ("describe", "submitTool", "cancelTool"):
-                    verify_methods(mapping, await client.list_tools())
-                if action == "describe":
-                    return target.info
-                if before:
-                    before()
-                raw = await client.call_tool(mapping["execution"][action], arguments, raise_on_error=False)
-                return protocol._unwrap(raw)
+                yield client
+
+    async def invoke(self, target, context, timeout, action, arguments, *, headers=None, before=None):
+        """Only Job Protocol sees credentials. A command's response never triggers a second command."""
+        mapping = target.mapping
+        async with self._connection(target, context, timeout, headers) as client:
+            if action in ("describe", "submitTool", "cancelTool"):
+                verify_methods(mapping, await client.list_tools())
+            if action == "describe":
+                return target.info
+            if before:
+                before()
+            raw = await client.call_tool(mapping["execution"][action], arguments, raise_on_error=False)
+            return protocol._unwrap(raw)
+
+    async def view_result(self, target, context, remote, bundle, request):
+        """Discover or read an existing result. Never re-enter dispatch or take a write lease."""
+        from ...mcp.apps import resource_uri_from_metadata
+        from ..job_apps import read
+
+        execution = target.mapping["execution"]
+        name = execution["resultTool"]
+        async with self._connection(target, context, 3500 if request.probe else 25000) as client:
+            listing = await client.list_tools()
+            verify_methods(target.mapping, listing)
+            tools = {item.name: item for item in listing}
+            uri = resource_uri_from_metadata(tools[name].meta, {})
+            if request.probe:
+                if not uri:
+                    return {"block": None}
+                return {"block": dict(type="mcp_app", session_id=request.session_id,
+                                       server_name=target.info["target_id"], tool_name=name, resource_uri=uri,
+                                       async_task=request.identifier, fallback="交互结果暂不可用")}
+            require(uri and request.resource_uri == uri, 409, "contract_changed")
+            result = dict(job_id=remote, output_bundle={k: bundle[k] for k in ("kind", "service_id", "bundle_id")})
+            return await read(client, tools, dict(tool=name, uri=uri), remote,
+                              {target.info["tool"], *execution.values()},
+                              dict(content=[], structuredContent=result),
+                              request.call.model_dump() if request.call else None, station=True)

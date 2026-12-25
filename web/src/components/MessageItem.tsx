@@ -2,7 +2,9 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX 
 import { Portal } from 'solid-js/web';
 import MarkdownContent from './MarkdownContent';
 import { pageSelectionPreview, splitSmartReferences } from './composer/smartReference';
-import { pageAvailable } from '../siteSession';
+import { namedSite, pageAvailable } from '../siteSession';
+import { discoverJobApp } from '../api/jobApp';
+import type { McpAppContentBlock } from '../utils/contentBlocks';
 import UserMessageText from './UserMessageText';
 import { displayWorkspacePath } from '../utils/filePreview';
 import { confirmModelSwitch } from '../utils/modelSwitchNotice';
@@ -305,6 +307,33 @@ function HumanReviewRequiredCard(props: { alert: HumanReviewAlert }) {
       </div>
     </div>
   );
+}
+
+function StationResultApp(props: { sessionId: string; identifier: string }) {
+  let anchor!: HTMLDivElement;
+  const [block, setBlock] = createSignal<McpAppContentBlock>();
+  createEffect(() => {
+    const session = props.sessionId, key = props.identifier;
+    const controller = new AbortController();
+    setBlock(undefined);
+    const load = async () => {
+      try {
+        const app = await discoverJobApp(session, key, controller.signal);
+        if (!controller.signal.aborted) setBlock(app);
+      } catch { /* The original file and continuation actions remain available. */ }
+    };
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        observer.disconnect();
+        void load();
+      }
+    }, { rootMargin: '100px' });
+    observer.observe(anchor);
+    onCleanup(() => { observer.disconnect(); controller.abort(); });
+  });
+  return <div ref={anchor}>
+    <Show when={block()}>{app => <StructuredContentBlocks class="mt-2" blocks={[app()]} />}</Show>
+  </div>;
 }
 
 function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolText?: string; goalReceipt?: string }) {
@@ -1436,6 +1465,14 @@ function MessageItem(props: MessageItemProps) {
       ? parseAsyncJobCompletionAlert(String(props.message.content || ''))
       : null
   );
+  const siteAppJob = createMemo(() => {
+    const alert = asyncCompletionAlert();
+    if (!namedSite || !alert || alert.status !== 'completed' || !/^exec-[0-9a-f]{32}$/.test(alert.identifier)
+        || props.message.presentation !== 'async_completion'
+        || props.message.content_blocks?.some(block => block.type === 'mcp_app')) return;
+    return sessionStore.currentSession()?.metadata?.async_completion_events?.some(
+      (event: {identifier?: string}) => event.identifier === alert.identifier) ? alert.identifier : undefined;
+  });
   const researchSources = createMemo(() => {
     const raw = props.message.research_grounding?.sources;
     return Array.isArray(raw)
@@ -1997,6 +2034,9 @@ function MessageItem(props: MessageItemProps) {
                 allowSessionActions={allowSessionActions()}
                 class={props.message.content ? 'mt-3' : ''}
               />
+              <Show when={siteAppJob()}>
+                {key => <StationResultApp sessionId={sessionStore.currentSessionId() || ''} identifier={key()} />}
+              </Show>
               {props.renderResultContent?.()}
               <Show when={props.message.role === 'assistant' && props.message.metadata?.unverified_tool_use}>
                 {note => <div role="status" data-tool-evidence-warning

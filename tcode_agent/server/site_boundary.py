@@ -308,6 +308,12 @@ class SiteGate:
                 # The browser may have switched while the body was in flight.
                 latest = _admit(scope)
                 require(value == latest, 409, "页面身份已变化")
+                from .site_policy import JOB_RESULT
+                if path == JOB_RESULT:
+                    # Read-only callback. Its MCP checks the published receipt via
+                    # /space/renew (lookup in the POST body). Holding this lock would deadlock.
+                    mutations.release()
+                    acquired = False
             # The second admission must inspect the actual transport too. Only
             # normalize the scheme once the peer and both admissions passed.
             scope["scheme"] = "wss" if socket else "https"
