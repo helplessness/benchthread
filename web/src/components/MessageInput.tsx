@@ -1,4 +1,4 @@
-import { MAX_STATION_ATTACHMENTS, sameSiteObject } from '../api/computeFiles';
+import { MAX_STATION_ATTACHMENTS, sameSiteObject, siteFileLabel } from '../api/computeFiles';
 import RunningActions from './composer/RunningActions';
 import { namedSite, siteUser } from '../siteSession';
 import { createSiteDraft } from './composer/SiteDraft';
@@ -2029,7 +2029,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
           <div class="station-chips" aria-label="本轮本站附件">
             <For each={attachedFiles().filter(file => file.siteRef)}>{file =>
               <span><button type="button" class="station-preview" title={file.name} aria-label={`预览附件：${file.name}`}
-                onClick={() => sessionStore.requestFilePreview(file.name, {ref: file.siteRef!})}><bdi>{file.name}{file.siteRef?.kind === 'artifact_bundle' ? ' · 文件夹' : ''}</bdi></button>
+                onClick={() => sessionStore.requestFilePreview(file.name, {ref: file.siteRef!})}><bdi>{siteFileLabel(file.name, file.siteRef?.kind)}{file.siteRef?.kind === 'artifact_bundle' ? ' · 文件夹' : ''}</bdi></button>
                 <button type="button" title="移除附件" aria-label={`移除附件：${file.name}`}
                   onClick={() => setAttachedFiles(prev => prev.filter(x => x.id !== file.id))}>×</button>
               </span>}

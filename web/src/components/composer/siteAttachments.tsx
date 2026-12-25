@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { handoffText, siteTargets } from '../../api/compute';
-import { acceptsGenericFile, copyName, inputTypes, MAX_STATION_ATTACHMENTS } from '../../api/computeFiles';
+import { acceptsGenericFile, copyName, inputTypes, MAX_STATION_ATTACHMENTS, siteFileLabel } from '../../api/computeFiles';
 import { FileNameConflict, folderSelection, fileSession, listSiteFiles, readSite, stations, type Entry, type Page } from '../../api/space';
 import { capabilities, namedSite, siteName, siteOrigin, siteScope } from '../../siteSession';
 import { sessionStore } from '../../stores/session';
@@ -180,7 +180,7 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
           <div class="station-pick-files">
             <For each={page.entries.filter(e => ['artifact', 'artifact_bundle'].includes(e.ref.kind))} fallback={<span>本页暂无可添加的文件</span>}>
               {e => <button type="button" disabled={!!busy()} onClick={() => { attach()?.([e], true); close(); }}>
-                <bdi title={e.name}>{e.name}</bdi><span>{e.ref.kind === 'artifact_bundle' ? '文件夹 · ' + e.count + ' 项 · ' : ''}添加</span>
+                <bdi title={e.name}>{siteFileLabel(e.name, e.ref.kind)}</bdi><span>{e.ref.kind === 'artifact_bundle' ? '文件夹 · ' + e.count + ' 项 · ' : ''}添加</span>
               </button>}
             </For>
           </div>

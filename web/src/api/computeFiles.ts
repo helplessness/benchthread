@@ -31,6 +31,12 @@ export function acceptsGenericFile(targets: Target[]) {
   }));
 }
 
+// Keep the original manifest name as the lookup key and title.
+export function siteFileLabel(name: string, kind?: string) {
+  return kind === 'artifact_bundle' && /^exec-[a-f0-9]{32}$/.test(name)
+    ? '计算结果 · ' + name.slice(5,13) : name;
+}
+
 export function sameSiteObject(a?: Record<string,string>, b?: Record<string,string>) {
   return !!a && !!b && a.kind === b.kind && a.service_id === b.service_id && a.space_id === b.space_id &&
     a.artifact_id === b.artifact_id && a.bundle_id === b.bundle_id && !!a.version && a.version === b.version;

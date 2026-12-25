@@ -10,7 +10,8 @@ const context = {session_id:'chat',workspace_id:'project',generation:3};
 const ref = {kind:'artifact',version:'version',artifact_id:'object'};
 const source = {message_id:'reply'};
 
-async function setup(result:unknown, status=200, body='original') {
+const bundle = {kind:'artifact_bundle',version:'batch',bundle_id:'result'};
+async function setup(result:unknown, status=200, body='original', folder=false) {
   const bytes = new TextEncoder().encode('original');
   const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))]
     .map(b=>b.toString(16).padStart(2,'0')).join('');
@@ -25,7 +26,10 @@ async function setup(result:unknown, status=200, body='original') {
     expect(url).toMatch(/^\/api\/v1\/space\//);
     if (url.endsWith('/open')) return Response.json({binding:'channel'});
     expect(data.binding).toBe('channel');
-    expect(data.ref).toEqual(ref);
+    expect(data.ref).toEqual(folder ? bundle : ref);
+    if (folder && url.endsWith('/stat')) return Response.json({ref:bundle,name:'result',manifest:{files:[
+      {relative_path:'a/example.sdf',sha256:hash,size:8},{relative_path:'b/example.sdf',sha256:hash,size:8}]}});
+    if (folder && url.endsWith('/read')) expect(data.index).toBe(1);
     if (url.endsWith('/stat')) return Response.json({ref,manifest:{files:[
       {relative_path:'example.sdf',sha256:hash,size:8}]}});
     if (url.endsWith('/read')) return new Response(body);
@@ -53,4 +57,18 @@ it('never substitutes a workspace file if a bound input is stale, an error occur
   await expect(read(source)).rejects.toThrow();
   await setup(null);
   await expect(read(source)).resolves.toBeNull();
+});
+
+it('opens the requested bundle member only and never confuses duplicate basenames', async()=>{
+  const urls = await setup(null,200,'original',true);
+  const child = {version:bundle.version,index:1,path:'b/example.sdf'};
+  const preview = (pick?: typeof child) => readSitePreview({ref:bundle},context,'result',new AbortController().signal,pick);
+  expect((await preview())?.members).toEqual(['a/example.sdf','b/example.sdf']);
+  expect(urls.some(u=>u.endsWith('/read'))).toBe(false);
+  for (const attempt of [{index:0},{index:-1},{version:'replaced'},{path:'example.sdf'}])
+    await expect(preview({...child,...attempt})).rejects.toThrow(/变化/);
+  expect((await preview(child))?.text).toBe('original');
+  expect(urls.filter(u=>u.endsWith('/read'))).toHaveLength(1);
+  await setup(null);
+  await expect(readSitePreview(source,context,'example.sdf',new AbortController().signal,child)).rejects.toThrow(/变化/);
 });

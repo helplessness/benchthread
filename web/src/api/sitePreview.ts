@@ -5,6 +5,7 @@ import { fileSession, stations, type Entry } from './space';
 
 export type SiteFileSource = {message_id: string} | {ref: Entry['ref']};
 type Target = {ref: Entry['ref']; member: number; execution?: string};
+export type BundleMember = {version: string; index: number; path: string};
 type Context = {session_id: string; workspace_id: string; generation: number};
 export type SitePreview = {
   version: string;
@@ -29,9 +30,13 @@ async function resolve(source: SiteFileSource, context: Context, name: string, s
 // A null result is an explicit project path. Failed or stale references never
 // fall back to a same-named project file. No bearer, path or Blob enters a tab.
 export async function readSitePreview(source: SiteFileSource, context: Context, name: string,
-                                      signal: AbortSignal): Promise<SitePreview | null> {
+                                      signal: AbortSignal, member?: BundleMember): Promise<SitePreview | null> {
   const target = await resolve(source, context, name, signal);
+  const folder = target?.ref.kind === 'artifact_bundle' && !target.execution;
+  if (member && (!folder || target?.ref.version !== member.version || !Number.isSafeInteger(member.index) || member.index < 0))
+    throw Error('原文件夹已变化，请重新打开。');
   if (!target) return null;
+  const index = member?.index ?? target.member;
   const [station] = await stations(context.workspace_id, false);
   signal.throwIfAborted();
   if (!station) throw Error('本站文件暂时不可用。');
@@ -41,36 +46,38 @@ export async function readSitePreview(source: SiteFileSource, context: Context, 
     await client.open();
     const data = await client.info(target.ref);
     if (!sameSiteObject(data.ref, target.ref)) throw Error('原文件已变化，请重新选择。');
-    if (target.ref.kind === 'artifact_bundle' && !target.execution) {
-      if (data.name !== name) throw Error('文件夹版本已变化，请重新选择。');
+    if (folder) {
+      if (data.name !== name || (member && data.manifest.files[index]?.relative_path !== member.path))
+        throw Error('文件夹版本已变化，请重新选择。');
       return data;
     }
-    const member = data.manifest.files[target.member];
-    if (data.ref.version !== target.ref.version || !member || member.relative_path.split('/').pop() !== name)
+    const selected = data.manifest.files[index];
+    if (data.ref.version !== target.ref.version || !selected || selected.relative_path.split('/').pop() !== name)
       throw Error('文件版本已变化，请重新选择。');
     return data;
   };
   const entry = await check();
-  if (target.ref.kind === 'artifact_bundle' && !target.execution)
+  if (folder && !member)
     return {version: entry.ref.version, members: entry.manifest.files.map(m => m.relative_path)};
-  const item = entry.manifest.files[target.member];
+  const filename = member?.path ?? name;
+  const item = entry.manifest.files[index];
   const result: SitePreview = {version:item.sha256, async save() {
     if ('message_id' in source) {
       const fresh = await resolve(source, context, name, signal);
       if (!fresh || !sameSiteObject(fresh.ref, target.ref) || fresh.member !== target.member)
         throw Error('原消息的文件已变化，请重新选择。');
     }
-    await client.download(await check(), target.member, () => {}, url => {
+    await client.download(await check(), index, () => {}, url => {
       if (installedOwner && target.execution) tellShell({kind:'job-download',job:target.execution,
-        version:entry.ref.version, member:target.member,url});
+        version:entry.ref.version, member:index,url});
     });
   }};
-  if (item.size > (isStructurePath(name) ? maxStructureBytes : 8 * 1024 ** 2))
+  if (item.size > (isStructurePath(filename) ? maxStructureBytes : 8 * 1024 ** 2))
     return {...result,note:'文件较大，请下载后查看。'};
-  if (/\.(zip|gz|tar|pdf|docx?|pptx?|xlsx?)$/i.test(name)) return {...result,note:'该格式可下载后查看。'};
-  const blob = await client.readBlob(entry, target.member, () => {});
+  if (/\.(zip|gz|tar|pdf|docx?|pptx?|xlsx?)$/i.test(filename)) return {...result,note:'该格式可下载后查看。'};
+  const blob = await client.readBlob(entry, index, () => {});
   signal.throwIfAborted();
-  const raster = /\.(png|jpe?g|gif|webp)$/i.exec(name);
+  const raster = /\.(png|jpe?g|gif|webp)$/i.exec(filename);
   if (raster) {
     const type = 'image/' + raster[1].toLowerCase().replace(/^jpg$/, 'jpeg');
     const image = URL.createObjectURL(blob.slice(0,blob.size,type));
