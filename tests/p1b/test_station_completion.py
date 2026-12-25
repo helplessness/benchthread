@@ -14,6 +14,16 @@ from tcode_agent.session.manager import SessionManager
 from tcode_agent.types import Message, ToolCall, ToolState
 
 
+def test_batch_member_links_never_choose_by_basename_when_ambiguous():
+    from tcode_agent.server.compute.catalog import Rejected
+    files = [dict(relative_path=path) for path in ("a/out.txt", "b/out.txt", "b/summary.json")]
+    assert completions._member_index(files, "b/out.txt") == 1
+    assert completions._member_index(files, "summary.json") == 2
+    assert completions._member_index(files, "different/out.txt") is None
+    with pytest.raises(Rejected, match="ambiguous_member"):
+        completions._member_index(files, "out.txt")
+
+
 def test_file_output_reservation_counts_verified_members_and_keeps_operator_limits():
     from types import SimpleNamespace
     from tcode_agent.artifact_sdk import sdk

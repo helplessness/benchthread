@@ -64,7 +64,9 @@ def test_chat_attachment_version_is_bound_to_the_admitted_turn_and_account(sites
 
         assert resolve(web).json()['result'] == dict(ref=ref, member=0)
         assert resolve(web, name='project.txt').json()['result'] is None
-        assert resolve(web, name='../sample.sdf').status_code == 422
+        assert resolve(web, name='folder/project.txt').json()['result'] is None
+        for bad in ('../sample.sdf', 'folder/../sample.sdf', '/sample.sdf', 'folder//sample.sdf', r'folder\f.txt'):
+            assert resolve(web, name=bad).status_code == 422
         assert resolve(web, message_id='absent').status_code == 404
         assert resolve(peer).status_code in (403, 404, 409)
         operation(web, 'delete', binding=operation(web, 'open')['binding'], ref=ref)

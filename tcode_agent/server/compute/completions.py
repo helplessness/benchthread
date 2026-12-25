@@ -95,6 +95,14 @@ def _receipt(row, spec, actor=None):
     return receipt
 
 
+def _member_index(files, name):
+    # A bare name is safe only if unique across the entire sealed bundle.
+    matches = [i for i, item in enumerate(files)
+               if (item["relative_path"] if "/" in name else PurePosixPath(item["relative_path"]).name) == name]
+    require(len(matches) <= 1, 409, "ambiguous_member")
+    return matches[0] if matches else None
+
+
 def _continuation(row, spec, receipt):
     key, target = row["execution_id"], spec["target"]
     status = {"succeeded": "completed"}.get(row["execution_state"], row["execution_state"])
@@ -104,7 +112,7 @@ def _continuation(row, spec, receipt):
     elif status == "completed":
         if spec["request"]["output_contract"] == "artifact-bundle-v1":
             files = receipt["manifest"]["files"]
-            names = "、".join(PurePosixPath(f["relative_path"]).name[:80] for f in files[:5])
+            names = "、".join(f["relative_path"][:80] for f in files[:5])
             suffix = " 等" if len(files) > 5 else ""
             issue["result_summary"] = f"本站已保存 {len(files)} 个结果文件（{names}{suffix}）。"
         else:
@@ -127,7 +135,7 @@ def _read_for_analysis(actor, row, spec, receipt):
     budget = 24 * 1024
     for index, member in enumerate(files[:32]):
         name = PurePosixPath(member["relative_path"])
-        summary = {"name": name.name[:160], "bytes": member["size"]}
+        summary = {"name": member["relative_path"][:160], "bytes": member["size"]}
         result["members"].append(summary)
         if name.suffix.lower() not in {".txt", ".json", ".log", ".csv", ".tsv", ".md"}:
             continue
@@ -246,17 +254,17 @@ def attachment(session, actor, message_id, name):
             if (_final(row) and row["execution_state"] == "succeeded"
                     and spec["request"]["output_contract"] == "artifact-bundle-v1"):
                 result = _receipt(row, spec, actor)
-                matches = [i for i, item in enumerate(result["manifest"]["files"])
-                           if PurePosixPath(item["relative_path"]).name == name]
-                require(len(matches) <= 1, 409)
-                if matches:
-                    return dict(ref=result["ref"], member=matches[0], execution=key)
+                index = _member_index(result["manifest"]["files"], name)
+                if index is not None:
+                    return dict(ref=result["ref"], member=index, execution=key)
         # Old turns without a provable version may never fall back to an unrelated
         # workspace file merely because the personal attachment had the same name.
         if '本站附件（文件名）' in user.content and json.dumps(name, ensure_ascii=False) in user.content:
             raise Rejected(409, "unverified_attachment")
         return None
-    except (Rejected, HTTPException, ValueError, KeyError, TypeError, OSError, sqlite3.Error):
+    except (Rejected, HTTPException, ValueError, KeyError, TypeError, OSError, sqlite3.Error) as exc:
+        if isinstance(exc, Rejected) and exc.code == "ambiguous_member":
+            raise HTTPException(409, "ambiguous_member") from None
         raise HTTPException(409, "无法核对这条消息中的文件版本，请从本站文件重新选择。") from None
 
 

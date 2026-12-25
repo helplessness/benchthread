@@ -5,7 +5,7 @@ import asyncio
 from typing import Annotated, Literal, Union
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import Field, TypeAdapter
+from pydantic import Field, TypeAdapter, field_validator
 
 from .. import desktop_scope
 from ..maintenance.runtime import current
@@ -60,7 +60,16 @@ class Selection(Project):
 class Attachment(Selection):
     action: Literal["attachment"]
     message_id: Identifier
-    name: str = Field(min_length=1, max_length=255, pattern=r"^[^/\\\x00-\x1f]+$")
+    name: str = Field(min_length=1, max_length=1024, pattern=r"^[^\\:\x00-\x1f]+$")
+
+    @field_validator("name")
+    @classmethod
+    def member_name(cls, value):
+        # Never join this with a filesystem root. It is an exact manifest key.
+        parts = value.split("/")
+        if len(parts) > 32 or any(p in ("", ".", "..") or len(p) > 255 for p in parts):
+            raise ValueError("invalid member")
+        return value
 
 
 class Draft(Selection):

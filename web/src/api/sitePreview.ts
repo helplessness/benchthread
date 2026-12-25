@@ -35,7 +35,14 @@ async function resolve(source: SiteFileSource, context: Context, name: string, s
   const response = await fetch('/api/v1/workbench', {method:'POST', signal, cache:'no-store', redirect:'error',
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({action:'attachment', ...context, message_id:source.message_id, name})});
-  if (!response.ok) throw Error(response.status === 409 ? '原文件版本无法核对，请从本站文件重新选择。' : '这条消息的文件暂时无法访问。');
+  if (!response.ok) {
+    if (response.status === 409) {
+      const issue = await response.json().catch(() => null);
+      throw Error(issue?.detail === 'ambiguous_member' ? '有多个同名文件，请在完整结果中按目录查看。'
+        : '原文件版本无法核对，请从本站文件重新选择。');
+    }
+    throw Error('这条消息的文件暂时无法访问。');
+  }
   const data = await response.json();
   if (data.result !== null && !data.result?.ref?.version) throw Error('未能确认原文件。');
   return data.result;
@@ -66,7 +73,8 @@ export async function readSitePreview(source: SiteFileSource, context: Context, 
       return data;
     }
     const selected = data.manifest.files[index];
-    if (data.ref.version !== target.ref.version || !selected || selected.relative_path.split('/').pop() !== name)
+    const exact = name.includes('/') ? selected?.relative_path : selected?.relative_path.split('/').pop();
+    if (data.ref.version !== target.ref.version || !selected || exact !== name)
       throw Error('文件版本已变化，请重新选择。');
     return data;
   };

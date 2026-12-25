@@ -632,7 +632,11 @@ export default function MarkdownContent(props: MarkdownContentProps) {
     return String(currentSession?.workspace_id || currentSession?.workdir_name || '').trim();
   });
   const openLocalFile = (path: string) => {
-    if (namedSite && props.renderKey && !/[\\/]/.test(path) && ['assistant','user'].includes(role())) {
+    // A result may contain identical basenames in different subdirectories.
+    // Resolve relative links against the original turn before the project tree.
+    if (namedSite && props.renderKey && !/[\\:\x00-\x1f]/.test(path) && path.length <= 1024
+        && path.split('/').every(part => part && part !== '.' && part !== '..')
+        && ['assistant','user'].includes(role())) {
       sessionStore.requestFilePreview(path, {message_id: props.renderKey});
       return;
     }

@@ -21,7 +21,8 @@ class Slot:
     @property
     def label(self):
         formats = "、".join(self.extensions)
-        return self.title + (f"（{formats}）" if formats else "")
+        count = str(self.minimum) if self.minimum == self.maximum else f"{self.minimum}–{self.maximum}"
+        return count + " 个" + self.title + (f"（{formats}）" if formats else "")
 
     def accepts(self, name, kind):
         if kind == "artifact_bundle":

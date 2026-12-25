@@ -190,8 +190,10 @@ class Turn:
                     and definition and definition["_meta"] == tool._metadata
                     and definition["inputSchema"] == tool._wire_input_schema, 403)
             self.actor.check()
-            data = args.get("input", args)
-            require(isinstance(data, dict))
+            if method != "submit_job":
+                from ..job_protocol import _errors
+                require(not _errors(definition["inputSchema"], args))
+                data = args["input"]
             if method == "describe_target_tool":
                 items = [dict(target_server=server, target_tool=name, label=c.spec["label"],
                               input_schema=c.schema(), missing=c.question)

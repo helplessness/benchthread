@@ -43,7 +43,7 @@ def test_match_unique_or_explain_only_missing(target):
     assert not reason and list(options) == ["source", "index"]
     assert [pair[1] for pair in options.values()] == ["B.csv", "A.idx"]
     _, reason = chat.file_choices(target, ["A.idx"])
-    assert "原始文件（.csv）" in reason and "索引" not in reason
+    assert "1 个原始文件（.csv）" in reason and "索引" not in reason
     assert "附件按钮" in reason and "从本站文件选择" in reason
     for names in ([], ["A.csv", "B.csv"], ["A.csv", "A.idx", "B.idx"], ["A.csv"], ["A.txt", "B.txt"]):
         chosen, notice = chat.file_choices(target, names)
@@ -197,6 +197,19 @@ def test_site_catalog_only_while_current_and_no_cross_session_or_implicit_grants
             tools = await MCPManager.get_tools()
             assert set(tools) == {"mcp_job-protocol-mcp_" + method for method in (
                 "submit_job", "describe_target_tool", "get_job_status", "collect_job_result")}
+            from tcode_agent.runtime.tool_arguments import validate_tool_arguments
+            info = tools["mcp_job-protocol-mcp_describe_target_tool"]
+            read = MCPTool(info["server"], info["tool"], info["description"], info["inputSchema"], info["_meta"])
+            route = {"target_server": "pair", "target_tool": "compare"}
+            for args in (route, {"input": route}, {"input_config": route}):
+                assert validate_tool_arguments(read, args).accepted
+                answer = await read.execute(args, ctx)
+                assert not answer.error and "compare" in answer.output
+            for args in (dict(route, path="/local"), dict(route, target_server="other"),
+                         dict(input=route, other=True), dict(input_config=route, input=route)):
+                assert not validate_tool_arguments(read, args).accepted
+                assert (await read.execute(args, ctx)).error
+            assert not submitted.await_count
             key = "mcp_job-protocol-mcp_submit_job"
             desc = tools[key]
             assert "artifact_id" not in str(desc) and "space_id" not in str(desc)

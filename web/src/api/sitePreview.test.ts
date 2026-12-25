@@ -23,7 +23,7 @@ const ref = {kind:'artifact',version:'version',artifact_id:'object'};
 const source = {message_id:'reply'};
 
 const bundle = {kind:'artifact_bundle',version:'batch',bundle_id:'result'};
-async function setup(result:unknown, status=200, body='original', folder=false) {
+async function setup(result:unknown, status=200, body='original', folder=false, name='example.sdf') {
   const bytes = new TextEncoder().encode('original');
   const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))]
     .map(b=>b.toString(16).padStart(2,'0')).join('');
@@ -32,7 +32,7 @@ async function setup(result:unknown, status=200, body='original', folder=false) 
     urls.push(url);
     const data = JSON.parse(String(init.body));
     if (url === '/api/v1/workbench') {
-      expect(data).toEqual({...context,action:'attachment',...source,name:'example.sdf'});
+      expect(data).toEqual({...context,action:'attachment',...source,name});
       return Response.json({result},{status});
     }
     expect(url).toMatch(/^\/api\/v1\/space\//);
@@ -69,6 +69,15 @@ it('never substitutes a workspace file if a bound input is stale, an error occur
   await expect(read(source)).rejects.toThrow();
   await setup(null);
   await expect(read(source)).resolves.toBeNull();
+});
+
+it('uses the exact nested link on a result response and rejects a stale member index', async()=>{
+  const preview = () => readSitePreview(source,context,'b/example.sdf',new AbortController().signal);
+  const old = await setup({ref:bundle, member:0, execution:'job'},200,'original',true,'b/example.sdf');
+  await expect(preview()).rejects.toThrow(/版本/);
+  expect(old.some(url=>url.endsWith('/read'))).toBe(false);
+  await setup({ref:bundle, member:1, execution:'job'},200,'original',true,'b/example.sdf');
+  expect((await preview())?.text).toBe('original');
 });
 
 it('opens the requested bundle member only and never confuses duplicate basenames', async()=>{

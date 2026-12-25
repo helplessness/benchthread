@@ -397,6 +397,7 @@ export default function SymphonyWorkspace(props: {
   const issueKanbanStatus = (issue: SymphonyLocalIssue): IssueKanbanStatus => {
     const state = String(issue.state || '').trim().toLowerCase();
     const trackerStatus = String(issue.tracker_status || '').trim().toLowerCase();
+    if (issue.workspace?.transfer_state === 'publication_held') return 'todo';
     if (
       state === 'done'
       || state === 'completed'

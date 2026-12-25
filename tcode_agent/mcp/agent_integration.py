@@ -170,8 +170,16 @@ class MCPTool(Tool):
         return tool_is_visible_to_model(self._metadata)
 
     def arguments_for_validation(self, args: dict) -> dict:
-        """Preserve the documented job-protocol input_config compatibility alias."""
+        """Keep the station's documented envelope and validate its exact contents."""
         properties = self._input_schema.get("properties") or {}
+        if (self.server_name == "job-protocol-mcp" and self._metadata.get("siteTurn")
+                and self._tool_name in {"describe_target_tool", "get_job_status", "collect_job_result"}
+                and set(properties) == {"input"}):
+            # Some providers flatten read-only calls. Re-wrap before validating,
+            # never drop a sibling key or infer a route from untrusted content.
+            if set(args) == {"input_config"}:
+                return {"input": args["input_config"]}
+            return args if "input" in args else {"input": args}
         if (self.server_name.lower() == "job-protocol-mcp"
                 and self._tool_name in {"submit_job", "get_job_status", "collect_job_result"}
                 and "input" in properties and "input_config" not in properties
@@ -225,6 +233,8 @@ class MCPTool(Tool):
             lazy_artifact_uploads: list[dict[str, Any]] = []
 
             site_call = bool(self._metadata.get("siteTurn"))
+            if site_call and self._tool_name != "submit_job":
+                args = self.arguments_for_validation(args)
             if self.server_name == "job-protocol-mcp" and not site_call:
                 from .site_targets import current_catalog
                 station = current_catalog()
