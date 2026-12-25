@@ -4,6 +4,39 @@ const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
 
+// A source checkout can be rebuilt or fast-forwarded while a window is open.
+// Pin the same public build for the local shell and all its station frames.
+function desktopAssets(projectRoot, temporary, packaged) {
+  if (packaged) return { directory: path.join(projectRoot, 'backend', '_internal', 'tcode_agent', 'server', 'static') };
+  const built = path.join(projectRoot, 'web', 'dist');
+  const source = fs.existsSync(path.join(built, 'index.html')) ? built : path.join(projectRoot, 'tcode_agent', 'server', 'static');
+  const directory = fs.mkdtempSync(path.join(temporary, 'bt-desktop-ui-'));
+  const clean = () => fs.rmSync(directory, {recursive: true, force: true});
+  try {
+    const files = ['desktop.html', 'index.html', 'molstar.html'];
+    const entries = files.map(file => fs.readFileSync(path.join(source, file)));
+    for (const file of [...files, 'assets', 'vendor']) {
+      fs.cpSync(path.join(source, file), path.join(directory, file), {
+        recursive: true, mode: fs.constants.COPYFILE_FICLONE,
+        filter: location => {
+          const info = fs.lstatSync(location);
+          if (!info.isDirectory() && !info.isFile()) throw Error('桌面资源中存在异常文件');
+          return true;
+        },
+      });
+    }
+    for (const [i, file] of files.entries()) {
+      const initial = entries[i];
+      if (!initial.equals(fs.readFileSync(path.join(directory, file))) ||
+          !initial.equals(fs.readFileSync(path.join(source, file)))) throw Error('桌面资源正在更新，请稍后重试');
+    }
+    return {directory, clean};
+  } catch (error) {
+    clean();
+    throw error;
+  }
+}
+
 function validateReady(message) {
   if (message.type !== 'ready' || message.protocol !== 1 ||
       !Number.isInteger(message.port) || message.port < 1 || message.port > 65535) {
@@ -79,7 +112,7 @@ function privateLog(logPath) {
   }
 }
 
-function startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecutable, environment = process.env, onReserved, onExit, modelSecret, inference }) {
+function startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecutable, uiRoot, environment = process.env, onReserved, onExit, modelSecret, inference }) {
   const token = randomBytes(32).toString('hex');
   const executable = backendExecutable || '/bin/bash';
   const args = backendExecutable ? [] : [path.join(projectRoot, 'desktop/backend.sh')];
@@ -87,6 +120,7 @@ function startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecut
     cwd: backendExecutable ? path.dirname(backendExecutable) : projectRoot,
     env: {
       ...backendEnvironment(environment),
+      ...(uiRoot && !backendExecutable ? { TCODE_DESKTOP_UI_ROOT: uiRoot } : {}),
       TCODE_DESKTOP_NEGOTIATE: '1',
       PYTHONDONTWRITEBYTECODE: '1',
       TCODE_DESKTOP_PYTHON: python,
@@ -220,4 +254,4 @@ function startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecut
   return { ready, stop, token, child };
 }
 
-module.exports = { backendEnvironment, startBackend, validateReady, isLocalNavigation, isExternalLink };
+module.exports = { desktopAssets, backendEnvironment, startBackend, validateReady, isLocalNavigation, isExternalLink };

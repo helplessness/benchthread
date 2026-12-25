@@ -79,6 +79,7 @@ const dataRoot = app.getPath('userData');
 let secrets; // Acquired only after the backend proves the committed installation.
 let siteProfile;
 let siteConnections;
+let uiBuild;
 let modelConfigPending = false;
 const runtimeRoot = testInstance || smoke ? path.join(dataRoot, 'runtime') : process.env.TCODE_DESKTOP_RUNTIME || path.join(dataRoot, 'local-v1');
 const logPath = path.join(dataRoot, 'logs/backend.log');
@@ -127,9 +128,7 @@ function getSiteConnections() {
       });
       return result.response === 0;
     },
-    studio: () => ({ owner: origin, assets: app.isPackaged
-      ? path.join(projectRoot, 'backend', '_internal', 'tcode_agent', 'server', 'static')
-      : path.join(projectRoot, 'tcode_agent', 'server', 'static') }),
+    studio: () => ({ owner: origin, assets: uiBuild.directory }),
     open(url) {
       requireInteractiveDesktop();
       if (process.platform === 'darwin') {
@@ -711,7 +710,9 @@ async function start({ coldStart = false } = {}) {
     const environment = testInstance?.environment || process.env;
     secrets = undefined;
     let instanceVault;
+    uiBuild ??= require('./backend.cjs').desktopAssets(projectRoot, app.getPath('temp'), app.isPackaged);
     backend = startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecutable, environment,
+      uiRoot: uiBuild.directory,
       inference: () => getSiteConnections().inference,
       modelSecret: (key, endpoint) => instanceVault.lookup(key, endpoint),
       onReserved: async ({ background, instance }) => {
@@ -867,6 +868,7 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
       computerPreviewPanel?.destroy();
       trayPanel?.destroy();
       tray?.destroy();
+      try { uiBuild?.clean?.(); } catch { console.warn('未能清理临时桌面资源'); }
       recordLifecycle('cleanup_complete', { reason: quitReason || 'app_event', code: process.exitCode || 0 });
       app.exit(process.exitCode || 0);
     })();

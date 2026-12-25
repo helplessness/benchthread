@@ -7652,6 +7652,8 @@ async def desktop_page():
 source_web_dist = Path(__file__).parent.parent.parent / "web" / "dist"
 packaged_web_dist = Path(__file__).parent / "static"
 frontend_dist = source_web_dist if (source_web_dist / "index.html").is_file() else packaged_web_dist
+if os.environ.get("TCODE_DESKTOP_MANAGED") == "1" and os.environ.get("TCODE_DESKTOP_UI_ROOT"):
+    frontend_dist = Path(os.environ["TCODE_DESKTOP_UI_ROOT"])
 if (frontend_dist / "assets").is_dir():
     app.mount("/assets", ImmutableStaticFiles(
         directory=frontend_dist / "assets",
