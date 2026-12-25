@@ -86,7 +86,7 @@ export async function deleteWorkdir(name: string, snapshot?: string): Promise<De
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(workdirApiError(data.detail, '删除工作目录失败'));
+    throw Object.assign(new Error(workdirApiError(data.detail, '删除工作目录失败')), { status: resp.status });
   }
   return data as DeleteWorkdirResult;
 }

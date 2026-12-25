@@ -302,7 +302,19 @@ export default function SessionList(props: SessionListProps) {
     reviewDecisions.addEventListener('resolved', scheduleSummaryRefresh);
     if (!namedSite) void poll('mcp', loadMCPStatus);
     const mcpInterval = namedSite ? undefined : setInterval(() => void poll('mcp', loadMCPStatus), 30000);
-    const runtimeInterval = setInterval(() => void poll('runtime', refreshTaskRuntimeSummaries), 10000);
+    const runtimeInterval = setInterval(() => {
+      void poll('runtime', refreshTaskRuntimeSummaries);
+      // Workspace labels can change without a session event (even on empty
+      // projects). Update only the index. A draft must never be rehydrated.
+      if (namedSite && !clearingWorkspace() && !workspaceMutationActive()) void poll('folders', async () => {
+        const before = workdirs();
+        const after = await props.refreshDirectory();
+        if (!disposed && (before.length !== after.length ||
+            before.some((row, i) => row.name !== after[i].name || row.generation !== after[i].generation))) {
+          await refreshDeleted();
+        }
+      });
+    }, 10000);
     const usageInterval = setInterval(() => void poll('usage', loadUsageSummary), 10000);
     const closeContextMenu = (event?: Event) => {
       if (event?.target instanceof Element && event.target.closest('.session-context-menu')) return;
@@ -465,14 +477,18 @@ export default function SessionList(props: SessionListProps) {
       if (!await confirmTrash(removalLabel(label, name), !namedSite) || disposed || owner !== siteScope()) return;
       await deleteWorkdir(name, preview?.confirmation_token);
       const remaining = await refreshWorkdirs();
-      await loadSessions();
+      await (namedSite ? refreshTaskRuntimeSummaries() : loadSessions());
       if (selectedWorkdirName() === name) {
         setSelectedWorkdirName(remaining[0]?.name || '');
       }
     } catch (e) {
-      const reason = e instanceof Error ? e.message : '删除工作区失败';
+      const changed = (e as {status?: number})?.status === 409;
+      const refreshed = namedSite && await refreshWorkdirs().then(() => true, () => false);
+      if (disposed || owner !== siteScope()) return;
+      const reason = changed && refreshed ? '工作区内容已变化，请核对最新列表后再确认。'
+        : e instanceof Error ? e.message : '删除工作区失败';
       if (showWorkdirModal()) setWorkdirError(reason);
-      else await showFeedback(reason);
+      else await showFeedback(reason, changed ? { title: '请重新核对', tone: 'info' } : undefined);
     } finally {
       setDeletingWorkdirName('');
     }
@@ -484,7 +500,7 @@ export default function SessionList(props: SessionListProps) {
     try {
       await restoreWorkdir(name);
       const current = await refreshWorkdirs();
-      await loadSessions();
+      await (namedSite ? refreshTaskRuntimeSummaries() : loadSessions());
       setSelectedWorkdirName(name || current[0]?.name || '');
     } catch (e) {
       const reason = e instanceof Error ? e.message : '恢复工作区失败';
@@ -609,8 +625,10 @@ export default function SessionList(props: SessionListProps) {
         remaining.delete(workspaceId);
         setArchiveCounts(remaining);
       }
+      const previous = sessionStore.currentSessionId();
       sessionStore.deleteSessions(result.deleted_ids);
-      await loadSessions();
+      if (namedSite && previous === sessionStore.currentSessionId()) await refreshTaskRuntimeSummaries();
+      else await loadSessions();
       if (disposed) return;
       sessionStore.setStatus('');
       if (result.failed_count) {
@@ -618,7 +636,8 @@ export default function SessionList(props: SessionListProps) {
       }
     } catch (error) {
       if (disposed) return;
-      await loadSessions();
+      if (namedSite) await Promise.all([refreshWorkdirs().catch(() => undefined), refreshTaskRuntimeSummaries()]);
+      else await loadSessions();
       if (disposed) return;
       sessionStore.setStatus('');
       await showFeedback(error instanceof Error ? error.message : '清空工作区会话失败');

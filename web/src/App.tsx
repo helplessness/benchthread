@@ -435,7 +435,10 @@ export default function App(props: AppProps) {
     const owner = identity(), revision = ++directoryRevision;
     const {workdirs} = await getWorkdirs();
     if (identity() !== owner) return [];
-    if (revision === directoryRevision) setDirectory({owner, rows: workdirs});
+    if (revision === directoryRevision) {
+      setDirectory(prior => prior?.owner === owner && JSON.stringify(prior.rows) === JSON.stringify(workdirs)
+        ? prior : { owner, rows: workdirs });
+    }
     return workdirs;
   };
   createEffect(on(identity, () => { void refreshDirectory().catch(() => undefined); }));
